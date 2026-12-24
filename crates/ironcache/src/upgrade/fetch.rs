@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The HTTPS/GitHub AUTO-FETCH for `ironcache upgrade --to` (#394).
+//! Release archives for `ironcache upgrade`: downloaded (`--to` and `--from-url`, #394), or already on this
+//! machine (`--binary`).
 //!
-//! The v1 mechanism (#387/#393) takes a LOCAL `--binary` already on disk. This adds the convenience
-//! fetch: download the release TARBALL + its `SHA256SUMS` over HTTPS, verify the tarball against the
-//! sums, extract the binary, and hand it to the SAME verify -> SAVE-first -> swap -> health-gate ->
-//! rollback flow the local path runs (the orchestrator is unchanged; this just materializes the
-//! binary + a sums locally, exactly as [`super::source`] describes).
+//! What a release publishes is a TARBALL per platform and a signed `SHA256SUMS` over them. This checks the
+//! tarball against the sums, extracts the binary, and hands it to the SAME verify -> SAVE-first -> swap ->
+//! health-gate -> rollback flow a bare local binary runs (the orchestrator is unchanged; this just
+//! materializes the binary + a sums locally, exactly as [`super::source`] describes).
 //!
 //! ## Why shell out to `curl` + `tar` (the posture)
 //!
@@ -22,22 +22,21 @@
 //! ## The verify chain (what is trusted, and why)
 //!
 //! The release publishes `SHA256SUMS` over the TARBALLS (`sha256sum ironcache-*.tar.gz`, release.yml),
-//! so the check HERE is the TARBALL's sha256 against that manifest -- done with the SAME
-//! [`super::verify::Sha256Verifier`] the local flow uses. This is INTEGRITY (the bytes match the
-//! published manifest), NOT publisher AUTHENTICITY: `SHA256SUMS` is fetched over the same TLS channel
-//! as the tarball, so TLS authenticates the SERVER, not the signer. The cryptographic AUTHENTICITY
-//! anchor is the #386 minisign signature over `SHA256SUMS` (verify.rs), which will gate this fetch too
-//! once it lands, behind the same [`super::verify::Verifier`]. Once the tarball's integrity is
-//! checked, the binary is extracted deterministically and that verified state FORWARDED to the
-//! downstream flow as a derived single-entry sums (its own sha256), so `verify -> probe -> swap` runs
+//! so the check HERE is the TARBALL's sha256 against that manifest, and the manifest's minisign signature
+//! against the pinned key (#386): the SAME [`super::verify::MinisignVerifier`] the local flow uses. The
+//! signature is what counts. `SHA256SUMS` comes over the same TLS channel as the tarball, and TLS
+//! authenticates the SERVER, not the signer. Then the binary is extracted, and that verified state FORWARDED
+//! to the downstream flow as a derived single-entry sums (its own sha256), so `verify -> probe -> swap` runs
 //! unchanged.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::minisign::{self, MinisignPublicKey};
 use super::proc::{BoundedError, run_bounded};
-use super::verify::{PINNED_UPGRADE_PUBLIC_KEY, Sha256Verifier, Verifier, VerifyError};
+use super::verify::{
+    MinisignVerifier, PINNED_UPGRADE_PUBLIC_KEY, Sha256Verifier, Verifier, VerifyError,
+    minisig_path,
+};
 
 /// The default cap on a fetched artifact: a release tarball is tens of MB; 512 MiB is generous
 /// headroom that still refuses a runaway/hostile download. Overridable in [`FetchBounds`].
@@ -127,8 +126,8 @@ pub enum FetchError {
         /// The offending URL.
         url: String,
     },
-    /// The downloaded tarball's sha256 did not match its `SHA256SUMS` entry (integrity).
-    #[error("verifying the downloaded tarball: {0}")]
+    /// The tarball did not match its `SHA256SUMS` entry, or `SHA256SUMS` its signature.
+    #[error("verifying the release archive: {0}")]
     Verify(#[from] VerifyError),
     /// The extracted tarball did not contain the expected `ironcache` binary.
     #[error("no `{name}` executable found in the extracted tarball {tarball}")]
@@ -164,9 +163,10 @@ impl TempDir {
             std::process::id(),
             std::thread::current().id()
         ));
-        // A stale dir from a previous run with the same pid/thread is removed first.
+        // A stale dir from a previous run with the same pid/thread is removed first. The new one has to be
+        // new: what is checked and unpacked in here must not be in a folder that belongs to somebody else.
         let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).map_err(|e| FetchError::Io {
+        std::fs::create_dir(&path).map_err(|e| FetchError::Io {
             what: format!("creating temp dir {}", path.display()),
             detail: e.to_string(),
         })?;
@@ -187,7 +187,7 @@ impl Drop for TempDir {
     }
 }
 
-/// A materialized remote release: the extracted binary + a derived single-entry `SHA256SUMS` that
+/// An unpacked release: the extracted binary + a derived single-entry `SHA256SUMS` that
 /// vouches for it, both living under `_dir` (kept alive so the paths stay valid until the caller
 /// finishes the upgrade). Feed `binary` + `sha256sums` straight into the local-file upgrade flow.
 #[derive(Debug)]
@@ -195,8 +195,8 @@ pub struct Fetched {
     /// The extracted `ironcache` binary on disk.
     pub binary: PathBuf,
     /// A derived `<sha256>  ironcache` manifest for [`binary`], so the downstream `Sha256Verifier`
-    /// (which keys on the binary basename) passes -- the tarball INTEGRITY check against its published
-    /// `SHA256SUMS` already happened in [`fetch_release`] (publisher authenticity is the #386 anchor).
+    /// (which keys on the binary basename) passes -- the tarball was already checked against its
+    /// published `SHA256SUMS`, and that against its signature.
     pub sha256sums: PathBuf,
     /// The owning temp dir; dropping it deletes `binary` + `sha256sums`, so hold the whole
     /// [`Fetched`] until the upgrade run completes. Private (a drop guard, not read directly).
@@ -239,56 +239,96 @@ fn fetch_release_with_key(
         detail: format!("the URL {tarball_url} has no path segment to name the artifact"),
     })?;
 
-    // 1. Download the tarball + the manifest (bounded, https-enforced).
+    // Download the tarball, the manifest and, with a pinned key, the signature that the release publishes
+    // next to SHA256SUMS (bounded, https-enforced). FAIL-CLOSED: without its signature a release is no good.
     let tarball = dir.path().join(&asset_name);
     fetch_url(tarball_url, &tarball, bounds)?;
     let sums = dir.path().join("SHA256SUMS");
     fetch_url(sums_url, &sums, bounds)?;
+    if pinned_pubkey.is_some() {
+        let signature = dir.path().join("SHA256SUMS.minisig");
+        fetch_url(&format!("{sums_url}.minisig"), &signature, bounds)?;
+    }
+    unpack(dir, &tarball, &sums, bounds, pinned_pubkey)
+}
 
-    // 1b. AUTHENTICITY (#386, when a key is pinned): download the detached minisign signature
-    //     (`<sums_url>.minisig`, the file the release publishes next to SHA256SUMS) and verify it over
-    //     the downloaded manifest bytes BEFORE trusting that manifest for the integrity comparison.
-    //     FAIL-CLOSED: with a pinned key, a missing or invalid signature aborts the fetch (an
-    //     unauthenticated release must never reach the swap).
-    if let Some(pubkey_b64) = pinned_pubkey {
-        let sig_url = format!("{sums_url}.minisig");
-        let sig_dest = dir.path().join("SHA256SUMS.minisig");
-        fetch_url(&sig_url, &sig_dest, bounds)?;
-        let sig_text = std::fs::read_to_string(&sig_dest).map_err(|e| FetchError::Io {
-            what: format!("reading the downloaded signature {}", sig_dest.display()),
+/// Whether `path` is named like a release archive, and not a bare binary.
+#[must_use]
+pub fn is_release_archive(path: &Path) -> bool {
+    path.to_string_lossy().ends_with(".tar.gz")
+}
+
+/// The same as [`fetch_release`] for a release that is already on this machine: `tarball`, under the name it
+/// was published with, and `sha256sums` with its signature next to it (`<sha256sums>.minisig`).
+///
+/// # Errors
+///
+/// Returns a [`FetchError`] if the signature is missing or not made with the pinned key, if `tarball` is not
+/// what `sha256sums` says, or if there is no binary in it.
+pub fn unpack_release(
+    tarball: &Path,
+    sha256sums: &Path,
+    bounds: FetchBounds,
+) -> Result<Fetched, FetchError> {
+    unpack_release_with_key(tarball, sha256sums, bounds, PINNED_UPGRADE_PUBLIC_KEY)
+}
+
+/// [`unpack_release`] with an explicit pinned key, like [`fetch_release_with_key`].
+fn unpack_release_with_key(
+    tarball: &Path,
+    sha256sums: &Path,
+    bounds: FetchBounds,
+    pinned_pubkey: Option<&str>,
+) -> Result<Fetched, FetchError> {
+    let dir = TempDir::new("release")?;
+    // Copies of our own: what is checked is what gets unpacked, whoever can write to the originals.
+    let copy = |from: &Path, name: &std::ffi::OsStr| {
+        let to = dir.path().join(name);
+        std::fs::copy(from, &to).map_err(|e| FetchError::Io {
+            what: format!("copying {}", from.display()),
             detail: e.to_string(),
         })?;
-        let sums_bytes = std::fs::read(&sums).map_err(|e| FetchError::Io {
-            what: format!("reading the downloaded manifest {}", sums.display()),
-            detail: e.to_string(),
-        })?;
-        let key = MinisignPublicKey::parse(pubkey_b64)
-            .map_err(|e| FetchError::Verify(VerifyError::Signature(e)))?;
-        minisign::verify(&sums_bytes, &sig_text, &key)
-            .map_err(|e| FetchError::Verify(VerifyError::Signature(e)))?;
+        Ok::<PathBuf, FetchError>(to)
+    };
+    let archive = copy(tarball, tarball.file_name().unwrap_or_default())?;
+    let sums = copy(sha256sums, "SHA256SUMS".as_ref())?;
+    if pinned_pubkey.is_some() {
+        copy(&minisig_path(sha256sums), "SHA256SUMS.minisig".as_ref())?;
+    }
+    unpack(dir, &archive, &sums, bounds, pinned_pubkey)
+}
+
+/// Verify `tarball` and extract its binary. All the files are in `dir`.
+fn unpack(
+    dir: TempDir,
+    tarball: &Path,
+    sums: &Path,
+    bounds: FetchBounds,
+    pinned_pubkey: Option<&str>,
+) -> Result<Fetched, FetchError> {
+    // 1. With a pinned key: the manifest is signed with it, and lists these bytes under this name. Without one
+    //    (no key is committed): only the second half.
+    let name = tarball.file_name().unwrap_or_default().to_string_lossy();
+    match pinned_pubkey {
+        Some(key) => MinisignVerifier::new(key)?.verify(tarball, &name, sums)?,
+        None => Sha256Verifier.verify(tarball, &name, sums)?,
     }
 
-    // 2. Verify the TARBALL against the published manifest -- an INTEGRITY check (the manifest lists
-    //    the tarballs). With a pinned key, step 1b just AUTHENTICATED that manifest, so an `ok` here
-    //    means the bytes match a manifest signed by the pinned key; without one (the not-yet-activated
-    //    state) it means the bytes match the same-channel published SHA256SUMS.
-    Sha256Verifier.verify(&tarball, &asset_name, &sums)?;
-
-    // 3. Extract the binary from the (now-verified) tarball.
+    // 2. Extract the binary from the (now-verified) tarball.
     let extract_dir = dir.path().join("extracted");
     std::fs::create_dir_all(&extract_dir).map_err(|e| FetchError::Io {
         what: format!("creating {}", extract_dir.display()),
         detail: e.to_string(),
     })?;
-    extract_tarball(&tarball, &extract_dir, bounds)?;
+    extract_tarball(tarball, &extract_dir, bounds)?;
     let binary =
         find_binary(&extract_dir, RELEASE_BINARY_NAME).ok_or_else(|| FetchError::NoBinary {
             name: RELEASE_BINARY_NAME.to_owned(),
             tarball: tarball.display().to_string(),
         })?;
 
-    // 4. FORWARD the verified state: write a single-entry manifest over the extracted binary so the
-    //    downstream verify -> probe -> swap flow runs unchanged (the tarball INTEGRITY check was step 2).
+    // 3. FORWARD the verified state: write a single-entry manifest over the extracted binary so the
+    //    downstream verify -> probe -> swap flow runs unchanged (the tarball was checked in step 1).
     let bin_bytes = std::fs::read(&binary).map_err(|e| FetchError::Io {
         what: format!("reading the extracted binary {}", binary.display()),
         detail: e.to_string(),
@@ -1135,6 +1175,41 @@ mod tests {
         .expect("a genuinely signed release fetches + authenticates + extracts");
         assert!(fetched.binary.exists(), "the binary was extracted");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_release_on_this_machine_is_checked_like_a_downloaded_one() {
+        if !have_tool("tar") {
+            return;
+        }
+        let dir = TempDir::new("local").unwrap();
+        let archive = dir.path().join("ironcache-9.9.9-test.tar.gz");
+        std::fs::write(&archive, hex_bytes(PIN_TARBALL_HEX)).unwrap();
+        let sums = dir.path().join("SHA256SUMS");
+        std::fs::write(&sums, PIN_SUMS).unwrap();
+        let unpack = || unpack_release_with_key(&archive, &sums, test_bounds(), Some(PIN_PUBKEY));
+
+        // The signature has to be next to the manifest.
+        let signature = dir.path().join("SHA256SUMS.minisig");
+        let missing = unpack().expect_err("no signature").to_string();
+        let named = signature.display().to_string();
+        assert!(missing.contains(&named), "{missing}");
+        std::fs::write(&signature, PIN_MINISIG).unwrap();
+        let unpacked = unpack().expect("a signed release");
+        assert!(unpacked.binary.exists());
+        // The key of a real release did not sign this one.
+        let other_key = unpack_release(&archive, &sums, test_bounds()).expect_err("another key");
+        assert!(
+            matches!(other_key, FetchError::Verify(VerifyError::Signature(_))),
+            "{other_key:?}"
+        );
+
+        std::fs::write(&archive, b"something else").unwrap();
+        let changed = unpack().expect_err("not the published archive");
+        assert!(
+            matches!(changed, FetchError::Verify(VerifyError::Mismatch { .. })),
+            "{changed:?}"
+        );
     }
 
     #[test]

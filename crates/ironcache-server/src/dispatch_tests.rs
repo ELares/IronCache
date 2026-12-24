@@ -5761,7 +5761,7 @@ fn watch_arity_and_multi_key() {
 
 #[test]
 fn parse_shutdown_resolves_the_three_modes() {
-    // Bare SHUTDOWN -> Default (save iff a save policy is configured).
+    // Bare SHUTDOWN -> Default (save iff there is a data_dir).
     assert_eq!(
         parse_shutdown(&req(&[b"SHUTDOWN"])),
         Ok(ShutdownMode::Default)

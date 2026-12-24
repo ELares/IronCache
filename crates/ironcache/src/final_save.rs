@@ -4,6 +4,8 @@
 //!
 //! - Every write that a client got an answer for is in it: the shards refuse writes from before they
 //!   take their snapshots until the end ([`FinalSave::refuse_writes`]).
+//! - A write in several steps on several shards is in it as a whole or not at all: no new one begins
+//!   once writes are refused, and the snapshots wait for those that have begun ([`Steps`]).
 //! - After a signal, shard 0 makes the save, and it needs all the others for it. They stay until shard 0
 //!   says that it is over ([`FinalSave::is_over`]). They cannot tell by themselves: shard 0 may be busy
 //!   with a slow command, and their own part may take a while to write.
@@ -37,6 +39,10 @@ pub struct FinalSave {
     outcome: OnceLock<Result<(), String>>,
     /// How many there are who want writes to be refused.
     refusals: AtomicUsize,
+    /// How many writes in several steps have begun ([`Steps`]).
+    steps: AtomicUsize,
+    /// How many there are who want a shard to refuse also what another one has passed on to it.
+    closed: AtomicUsize,
 }
 
 impl FinalSave {
@@ -61,14 +67,19 @@ impl FinalSave {
         matches!(self.outcome.get(), Some(Ok(())))
     }
 
-    /// Refuse writes until the returned guard is dropped.
+    /// Refuse writes until the returned guard is dropped. The ones that have begun go on until
+    /// [`Self::close`].
+    fn refuse_writes(&self) -> Raised<'_> {
+        Raised::new(&self.refusals)
+    }
+
+    /// Refuse also what a shard has already passed on to another, until the returned guard is dropped.
     ///
-    /// This also stops the ones that a shard has already passed on to another: a shard learns about the
-    /// save from the same queue, so whatever comes behind that request sees the refusal, and whatever
-    /// came before it is part of the snapshot.
-    fn refuse_writes(&self) -> WritesRefused<'_> {
-        self.refusals.fetch_add(1, Ordering::SeqCst);
-        WritesRefused(self)
+    /// A shard learns about the save from the same queue, so whatever comes behind that request sees the
+    /// refusal, and whatever came before it is part of the snapshot. To be called when no [`Steps`] are
+    /// left, or one of them could be cut in half.
+    fn close(&self) -> Raised<'_> {
+        Raised::new(&self.closed)
     }
 
     /// Whether writes are refused at the moment. Every command asks this.
@@ -76,15 +87,58 @@ impl FinalSave {
     pub fn refuses_writes(&self) -> bool {
         self.refusals.load(Ordering::Relaxed) > 0
     }
+
+    /// Whether a shard has to refuse the writes that others pass on to it.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed) > 0
+    }
+
+    /// Wait until all the writes in several steps are done that began before writes were refused.
+    async fn steps_are_done(&self) {
+        let rt = TokioRuntime::new();
+        while self.steps.load(Ordering::SeqCst) > 0 {
+            rt.timer(Duration::from_millis(1)).await;
+        }
+    }
 }
 
-/// Writes are refused as long as this exists.
+/// Counts as one in one of the counters of [`FinalSave`] as long as it exists.
 #[derive(Debug)]
-struct WritesRefused<'a>(&'a FinalSave);
+struct Raised<'a>(&'a AtomicUsize);
 
-impl Drop for WritesRefused<'_> {
+impl<'a> Raised<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Raised(counter)
+    }
+}
+
+impl Drop for Raised<'_> {
     fn drop(&mut self) {
-        self.0.refusals.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A write that is done in several steps on several shards, like `LMOVE` or `MSET`. The save before the
+/// end does not take its snapshots before this is dropped, so none of the steps is refused.
+#[derive(Debug)]
+pub struct Steps(Arc<PersistState>);
+
+impl Steps {
+    /// Begin such a write. `None`: writes are refused.
+    #[must_use]
+    pub fn begin(persist: &Arc<PersistState>) -> Option<Self> {
+        persist.final_save.steps.fetch_add(1, Ordering::SeqCst);
+        let steps = Steps(Arc::clone(persist));
+        // Count first, then look. The save does it the other way round, so one of the two sees the other.
+        (persist.final_save.refusals.load(Ordering::SeqCst) == 0).then_some(steps)
+    }
+}
+
+impl Drop for Steps {
+    fn drop(&mut self) {
+        self.0.final_save.steps.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -144,6 +198,12 @@ pub async fn save_before_exit(
                 return;
             }
             let refused = persist.final_save.refuse_writes();
+            tokio::select! {
+                biased;
+                () = persist.final_save.steps_are_done() => {}
+                () = done.closed() => return,
+            }
+            let closed = persist.final_save.close();
             let now_secs = crate::serve::shard_env().borrow().now_unix_millis() / 1_000;
             let mut save = std::pin::pin!(do_save_all(&persist, &inbox, &ctx, home, db, now_secs));
             let outcome = tokio::select! {
@@ -151,14 +211,14 @@ pub async fn save_before_exit(
                 outcome = &mut save => outcome,
                 () = done.closed() => {
                     // Out of time. Should the server stay up, this is a background save like any other.
-                    drop(refused);
+                    drop((refused, closed));
                     let _ = save.await;
                     return;
                 }
             };
             let saved = outcome.is_ok();
             if done.send(outcome).is_ok() && saved {
-                std::mem::forget((latch, refused));
+                std::mem::forget((latch, refused, closed));
             }
         });
     }
@@ -310,6 +370,32 @@ mod tests {
         assert!(persist.final_save.is_over());
         assert!(!persist.final_save.is_saved());
         wait(&persist).unwrap_err();
+    }
+
+    #[test]
+    fn a_shard_0_that_does_not_get_to_the_save_does_not_hold_up_the_stop() {
+        let persist = persist(1);
+        let shard_0 = ShardZero::new(Arc::clone(&persist));
+        let (over, stopped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || over.send(wait(&persist)));
+        let outcome = stopped.recv_timeout(Duration::from_secs(20));
+        outcome.expect("still waiting").unwrap_err();
+        drop(shard_0);
+    }
+
+    #[test]
+    fn writes_in_several_steps_begin_only_before_the_refusal_and_are_waited_for() {
+        let persist = persist(1);
+        let save = &persist.final_save;
+        let steps = Steps::begin(&persist).unwrap();
+        let refused = save.refuse_writes();
+        assert!(Steps::begin(&persist).is_none());
+        assert!(!save.is_closed(), "the steps that have begun go on");
+        assert_eq!(save.steps.load(Ordering::SeqCst), 1);
+        drop(steps);
+        assert_eq!(save.steps.load(Ordering::SeqCst), 0);
+        drop(refused);
+        assert!(Steps::begin(&persist).is_some());
     }
 
     #[test]

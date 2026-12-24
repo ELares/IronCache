@@ -787,7 +787,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32) -> ShardReply {
     // bool load on the default path, short-circuiting the write classifier. Cross-shard hops are
     // never inside a MULTI (a cross-shard transaction is rejected at queue time), so the classifier
     // runs with `in_multi = false` / no staged batch. Reads pass straight through.
-    if crate::serve::is_shard_loading()
+    if crate::serve::refuses_passed_on_writes()
         && ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[])
     {
         return ShardReply {
@@ -2637,30 +2637,23 @@ fn shard_unavailable_reply() -> ShardReply {
     }
 }
 
-/// The SINGLE canonical message text for the shard-unavailable degradation (the owning
-/// shard's drain loop / receiver is gone, only during shutdown or a shard panic). The
-/// PRODUCER ([`shard_unavailable_error`]) and every CONSUMER (the whole-keyspace merge
-/// classifiers that must tell a genuine command Error apart from this degradation) both
-/// reference this one item via [`is_shard_unavailable`], so the wording lives in ONE
-/// place and a hand-copied literal can never drift out of sync (FIX 6). This is the
-/// `ErrorReply` MESSAGE (the text after `-ERR `), not the full wire line.
+/// The message of [`shard_unavailable_error`], without the `-ERR `.
 pub const SHARD_UNAVAILABLE_MSG: &str = "cross-shard target unavailable";
 
-/// Whether `e` is the shard-unavailable degradation (vs a genuine command Error such as
-/// a wrong-arity reply, which is identical on every shard and must be SURFACED). The
-/// single classifier the producer and all three whole-keyspace merges share, comparing
-/// the `ErrorReply` MESSAGE against [`SHARD_UNAVAILABLE_MSG`] (no `line()` String
-/// allocation). FIX 6: replaces the hand-copied `"-ERR cross-shard target unavailable"`
-/// literals that were coupled by convention only.
-#[must_use]
-pub fn is_shard_unavailable(e: &ironcache_protocol::ErrorReply) -> bool {
-    e.message() == SHARD_UNAVAILABLE_MSG
+/// The error of the first shard that answered with one, if any did. The whole command has failed then:
+/// whatever the other shards have found, without this part it is not the answer.
+pub(crate) fn first_error(
+    replies: &[(usize, ShardReply)],
+) -> Option<ironcache_protocol::ErrorReply> {
+    replies.iter().find_map(|(_, reply)| match &reply.value {
+        Value::Error(error) => Some(error.clone()),
+        _ => None,
+    })
 }
 
 /// The error a home core encodes when the owning shard is unreachable (its drain loop /
 /// receiver is gone, only during shutdown or a shard panic). A generic `-ERR` so the
-/// client gets a well-formed RESP reply instead of a stalled connection. Built from the
-/// shared [`SHARD_UNAVAILABLE_MSG`] so the wording matches [`is_shard_unavailable`].
+/// client gets a well-formed RESP reply instead of a stalled connection.
 fn shard_unavailable_error() -> ironcache_protocol::ErrorReply {
     ironcache_protocol::ErrorReply::err(SHARD_UNAVAILABLE_MSG)
 }

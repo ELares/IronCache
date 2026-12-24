@@ -147,11 +147,11 @@ pub(crate) use serve_classify::{
 pub(crate) use serve_shard_state::SERVING_GATE_TEST_LOCK;
 pub(crate) use serve_shard_state::{
     STORE_SLOTS_PER_DB, TRACKING, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge,
-    ensure_shard_ring, ensure_shard_started, fresh_shard_store, install_receiver_flip_barrier,
-    is_serving, is_shard_loading, quiesce_shard, report_receiver_shard_committed,
-    scan_reserved_bits, set_replica_passive, set_serving, shard_blocking, shard_env, shard_pubsub,
-    shard_started_at, shard_state, shard_store, shard_tracking, shard_wheel, stash_shard_ring,
-    unquiesce_shard,
+    begin_steps, ensure_shard_ring, ensure_shard_started, fresh_shard_store,
+    install_receiver_flip_barrier, is_serving, is_shard_loading, quiesce_shard,
+    refuses_passed_on_writes, report_receiver_shard_committed, scan_reserved_bits,
+    set_replica_passive, set_serving, shard_blocking, shard_env, shard_pubsub, shard_started_at,
+    shard_state, shard_store, shard_tracking, shard_wheel, stash_shard_ring, unquiesce_shard,
 };
 // These shard-state items are referenced ONLY by the shard-state unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal
@@ -170,7 +170,7 @@ pub(crate) use serve_util::{ascii_upper, encode_into};
 // `main.rs` calls `serve::wait_for_signal` and matches `serve::SignalOutcome`; `serve_tests.rs`
 // (via `use super::*`) references `resolve_signal` / `apply_signal_flag`. Re-export the whole module
 // so all of those paths resolve unchanged.
-pub use serve_signal::{SignalOutcome, wait_for_signal};
+pub use serve_signal::{SignalOutcome, Signals, wait_for_signal};
 // `apply_signal_flag` and `resolve_signal` are referenced ONLY by the (deterministic) signal-seam
 // unit tests in `serve_tests.rs` (which `use super::*`), so their re-exports are `#[cfg(test)]`;
 // `resolve_signal` is additionally `#[cfg(unix)]` (the SIGUSR1 arm) like its test.

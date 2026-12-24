@@ -167,16 +167,19 @@ the restart comes back cold.
 
 `ironcache upgrade` is the single operator command (verified: `UpgradeArgs` in
 `crates/ironcache/src/cli.rs`, `cmd_upgrade` in `crates/ironcache/src/main.rs`). It performs the whole
-swap safely: sha256 INTEGRITY of the new artifact (minisign AUTHENTICITY once a public key
-is pinned, #386), a lossless write-freeze (node-wide `CLIENT PAUSE WRITE`, #388) then a
+swap safely: sha256 INTEGRITY of the new artifact and the minisign signature of its
+`SHA256SUMS` (AUTHENTICITY, #386), a lossless write-freeze (node-wide `CLIENT PAUSE WRITE`, #388) then a
 final SAVE into the `data_dir`, an atomic never-absent binary swap keeping one `.old` slot, a
 systemd restart that adopts the socket-activation fd, a health gate, and AUTO-ROLLBACK on any
 miss. If the server cannot save, the upgrade stops there, also with `--yes`.
 
 ```sh
-# From a locally staged artifact + its release checksum manifest:
+# From a release on GitHub:
+ironcache upgrade --to v1.2.3
+# From the files of a release that are already on this machine: the archive for its platform,
+# SHA256SUMS, and SHA256SUMS.minisig next to it. The archive keeps the name it was published with:
 ironcache upgrade \
-  --binary  /tmp/ironcache-new \
+  --binary  /tmp/ironcache-1.2.3-linux-amd64-musl.tar.gz \
   --sha256sums /tmp/SHA256SUMS \
   --target  /usr/local/bin/ironcache \
   --unit    ironcache \
@@ -189,7 +192,7 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 
 | Flag | Default | Purpose |
 |------|---------|---------|
-| `--binary` + `--sha256sums` | -- | LOCAL source + its release checksum manifest |
+| `--binary` + `--sha256sums` | -- | LOCAL release archive + its signed checksum manifest |
 | `--from-url` + `--sums-url` | -- | REMOTE tarball + its `SHA256SUMS` URL (#394) |
 | `--to <TAG\|latest>` `--repo <owner/repo>` | repo `ELares/IronCache` | fetch a GitHub release tag |
 | `--target` | `/usr/local/bin/ironcache` | live binary path to swap onto (`.new`/`.old` live beside it) |
@@ -219,6 +222,10 @@ restart).
 > - The file switches `default` off: the command cannot log in. Switch the user on for the time of
 >   the upgrade, or replace the binary by hand.
 
+> SIGNED RELEASES ONLY: nothing is installed without a valid signature. The formal releases
+> have one, the rolling builds do not have one yet. Install those
+> [by hand](#from-an-older-release-or-by-hand).
+
 > TAG SHAPE: `--to` takes the git TAG, and a FORMAL release tag includes the leading `v`
 > (`--to v1.2.3`, NOT `--to 1.2.3`) even though `ironcache --version` prints the bare
 > `1.2.3`; a rolling build is tagged by its calendar version (e.g. `--to 2026.0701.1`),
@@ -234,10 +241,13 @@ off half way, after it has already written over the good snapshot. With 200 MB i
 snapshot is confirmed, the old server must not save again.
 
 **With the tool**, run the `upgrade` command of the NEW binary, because the installed one does
-not know about this:
+not know about this. It is in the release archive:
 
 ```sh
-/tmp/ironcache-new upgrade --binary /tmp/ironcache-new --sha256sums /tmp/SHA256SUMS
+cd /tmp && tar -xzf ironcache-1.2.3-linux-amd64-musl.tar.gz
+./ironcache upgrade --to v1.2.3
+# or without a network:
+./ironcache upgrade --binary ironcache-1.2.3-linux-amd64-musl.tar.gz --sha256sums SHA256SUMS
 ```
 
 After its SAVE it switches off the old server's save policy (`CONFIG SET save ""`), and puts it
@@ -256,6 +266,11 @@ redis-cli SAVE                        # has to say OK, and LASTSAVE has to advan
 redis-cli CONFIG SET save ""          # the old server must not save again
 systemctl stop ironcache              # then replace the binary and start it
 ```
+
+The `SAVE` of 0.1.0 is slow with many keys, and writes wait meanwhile. On a laptop it took
+5 seconds for 250,000 keys in 4 shards, 20 for 500,000 and 82 for a million. Time one on your
+server beforehand. If it takes more than about 30 seconds, give the tool a longer
+`--save-timeout`, and the `CLIENT PAUSE` above more than 60000.
 
 If the server refuses the `CONFIG SET`, stop it all the same, but copy its `data_dir` before,
 and put the copy back before the new one starts.

@@ -51,6 +51,79 @@ pub(crate) fn apply_signal_flag(outcome: SignalOutcome, flag: &Arc<std::sync::at
     }
 }
 
+/// The signals that [`wait_for_signal`] waits for. To be created once: a signal that arrives while nobody
+/// waits, because a cutover is going on, for example, is then still there for the next call.
+#[derive(Debug)]
+pub struct Signals {
+    rt: tokio::runtime::Runtime,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    /// The trigger of the streamed live cutover (#638). Without it the server can still be stopped.
+    #[cfg(unix)]
+    user1: Option<tokio::signal::unix::Signal>,
+}
+
+impl Signals {
+    /// Catch the signals from now on. `None`: that is not possible.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        #[cfg(unix)]
+        let (interrupt, terminate, user1) = {
+            use tokio::signal::unix::{SignalKind, signal};
+            let _context = rt.enter();
+            (
+                signal(SignalKind::interrupt()).ok()?,
+                signal(SignalKind::terminate()).ok()?,
+                signal(SignalKind::user_defined1()).ok(),
+            )
+        };
+        Some(Signals {
+            rt,
+            #[cfg(unix)]
+            interrupt,
+            #[cfg(unix)]
+            terminate,
+            #[cfg(unix)]
+            user1,
+        })
+    }
+
+    #[cfg(unix)]
+    fn wait(&mut self) -> SignalOutcome {
+        let Self {
+            rt,
+            interrupt,
+            terminate,
+            user1,
+        } = self;
+        rt.block_on(async {
+            if let Some(user1) = user1 {
+                resolve_signal(interrupt.recv(), terminate.recv(), user1.recv()).await
+            } else {
+                resolve_signal(
+                    interrupt.recv(),
+                    terminate.recv(),
+                    std::future::pending::<()>(),
+                )
+                .await
+            }
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn wait(&mut self) -> SignalOutcome {
+        // SIGUSR1 is a unix signal; off unix there is only the graceful ctrl-c stop.
+        let _ = self.rt.block_on(tokio::signal::ctrl_c());
+        SignalOutcome::Shutdown
+    }
+}
+
 /// Block the calling (main) thread until a signal arrives, returning the [`SignalOutcome`] the caller
 /// acts on. SIGINT/SIGTERM behave EXACTLY as before (#139, SHUTDOWN.md): the FIRST such signal sets
 /// `flag` so the shard accept loops + the drain loops begin the GRACEFUL stop, and a SECOND
@@ -66,46 +139,12 @@ pub(crate) fn apply_signal_flag(outcome: SignalOutcome, flag: &Arc<std::sync::at
 /// in the binary only, CLI_BINARY.md, so the determinism boundary holds).
 #[must_use]
 pub fn wait_for_signal(
+    signals: Option<&mut Signals>,
     flag: &Arc<std::sync::atomic::AtomicBool>,
     persist: Option<&Arc<crate::persist::PersistState>>,
 ) -> SignalOutcome {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        // No runtime: treat as a shutdown request (the safe, prior-behavior default).
-        apply_signal_flag(SignalOutcome::Shutdown, flag);
-        return SignalOutcome::Shutdown;
-    };
-    let outcome = rt.block_on(async {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let Ok(mut sigint) = signal(SignalKind::interrupt()) else {
-                return SignalOutcome::Shutdown;
-            };
-            let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
-                return SignalOutcome::Shutdown;
-            };
-            // SIGUSR1 arms the streamed live-cutover trigger (#638). A failure to install it is
-            // NON-FATAL: the cutover trigger is simply unavailable and the graceful-shutdown path
-            // (SIGINT/SIGTERM) still works, so fall back to shutdown-only selection.
-            if let Ok(mut sigusr1) = signal(SignalKind::user_defined1()) {
-                resolve_signal(sigint.recv(), sigterm.recv(), sigusr1.recv()).await
-            } else {
-                tokio::select! {
-                    _ = sigint.recv() => SignalOutcome::Shutdown,
-                    _ = sigterm.recv() => SignalOutcome::Shutdown,
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            // SIGUSR1 is a unix signal; off unix there is only the graceful ctrl-c stop.
-            let _ = tokio::signal::ctrl_c().await;
-            SignalOutcome::Shutdown
-        }
-    });
+    // Without signals: treat it as a shutdown request (the safe, prior-behavior default).
+    let outcome = signals.map_or(SignalOutcome::Shutdown, Signals::wait);
     // Record the stop request ONLY for a Shutdown (a Cutover leaves the flag untouched: it runs
     // before any shutdown so DRAIN_GRACE never bounds it).
     apply_signal_flag(outcome, flag);

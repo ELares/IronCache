@@ -212,6 +212,16 @@ fn spawn_binary(port: u16, data_dir: Option<&std::path::Path>, interval_secs: u6
 
 /// The command that [`spawn_binary`] runs, for tests that want to change it first.
 fn binary(port: u16, data_dir: Option<&std::path::Path>, interval_secs: u64) -> Command {
+    binary_with_shards(port, data_dir, interval_secs, "2")
+}
+
+/// [`binary`] with this number of shards.
+fn binary_with_shards(
+    port: u16,
+    data_dir: Option<&std::path::Path>,
+    interval_secs: u64,
+    shards: &str,
+) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ironcache"));
     cmd.arg("server")
         .arg("--bind")
@@ -219,7 +229,7 @@ fn binary(port: u16, data_dir: Option<&std::path::Path>, interval_secs: u64) -> 
         .arg("--port")
         .arg(port.to_string())
         .arg("--shards")
-        .arg("2")
+        .arg(shards)
         // Metrics endpoint is default-on (127.0.0.1:9091) since #555; this test does not exercise
         // it and several subprocesses run in parallel, so disable it explicitly to avoid a shared
         // ops-port bind conflict (a bind failure is a hard boot error).
@@ -244,7 +254,8 @@ fn connect_blocking(port: u16) -> StdTcpStream {
     for _ in 0..200 {
         if let Ok(s) = StdTcpStream::connect(("127.0.0.1", port)) {
             let _ = s.set_nodelay(true);
-            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            // Only for a server that never answers. A busy machine can take a few seconds.
+            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
             return s;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -685,10 +696,22 @@ fn after_a_shutdown_that_takes_too_long_the_server_goes_on() {
     let mut on_shard_1 = connect_blocking(port);
     assert_eq!(send_cmd(&mut on_shard_0, &["SET", "k", "v"]), b"+OK\r\n");
     assert_eq!(send_cmd(&mut on_shard_1, &["PING"]), b"+PONG\r\n");
+    let mut in_multi = connect_blocking(port);
+    assert_eq!(send_cmd(&mut in_multi, &["MULTI"]), b"+OK\r\n");
+    let queued = send_cmd(&mut in_multi, &["SET", "k", "v2"]);
+    assert_eq!(queued, b"+QUEUED\r\n");
     send_only(&mut on_shard_1, "DEBUG SLEEP 2");
     std::thread::sleep(Duration::from_millis(100));
 
-    let reply = String::from_utf8(send_cmd(&mut on_shard_0, &["SHUTDOWN"])).unwrap();
+    send_only(&mut on_shard_0, "SHUTDOWN");
+    std::thread::sleep(Duration::from_millis(300));
+    // Writes are refused. For its client a transaction is over after that, so it has to be over here.
+    let refused = send_cmd(&mut in_multi, &["EXEC"]);
+    assert!(refused.starts_with(b"-EXECABORT"), "{refused:?}");
+    assert_eq!(send_cmd(&mut in_multi, &["PING"]), b"+PONG\r\n");
+    let mut reply = [0; 512];
+    let len = on_shard_0.read(&mut reply).unwrap();
+    let reply = String::from_utf8_lossy(&reply[..len]);
     assert!(
         reply.starts_with("-ERR Errors trying to SHUTDOWN"),
         "{reply:?}"
@@ -812,5 +835,75 @@ fn writes_that_were_acknowledged_during_a_stop_are_saved() {
         assert_eq!(lost, 0, "sigterm {sigterm}, acknowledged: {acknowledged:?}");
         shutdown_and_wait(child, &mut s, &["SHUTDOWN", "NOSAVE"]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Clients move elements between lists while `SHUTDOWN` fails again and again. With four shards the two
+/// lists of a client are never on the same one, so a move takes several steps. None in the middle is
+/// refused, or the element would be lost.
+#[cfg(unix)]
+#[test]
+fn an_element_on_its_way_to_another_shard_is_not_lost() {
+    const MOVERS: usize = 12;
+    let dir = temp_data_dir("moves");
+    // The manifest cannot be written while there is a folder in the place of its temporary file.
+    std::fs::create_dir_all(dir.join("dump.manifest.tmp")).unwrap();
+    let port = free_port();
+    let child = binary_with_shards(port, Some(&dir), 0, "4")
+        .spawn()
+        .unwrap();
+    let mut admin = connect_blocking(port);
+    for mover in 0..MOVERS {
+        let added = send_cmd(&mut admin, &["RPUSH", &format!("todo:{mover}"), "x", "y"]);
+        assert_eq!(added, b":2\r\n");
+    }
+    let over = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for mover in 0..MOVERS {
+            let over = &over;
+            scope.spawn(move || {
+                let mut s = connect_blocking(port);
+                let (mut from, mut to) = (format!("todo:{mover}"), format!("doing:{mover}"));
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    if send_cmd(&mut s, &["LMOVE", &from, &to, "LEFT", "RIGHT"]) == b"$-1\r\n" {
+                        std::mem::swap(&mut from, &mut to);
+                    }
+                }
+            });
+        }
+        for _ in 0..40 {
+            let reply = send_cmd(&mut admin, &["SHUTDOWN"]);
+            assert!(reply.starts_with(b"-ERR Errors trying to SHUTDOWN"));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let mut left = 0;
+    for mover in 0..MOVERS {
+        for list in [format!("todo:{mover}"), format!("doing:{mover}")] {
+            let reply = String::from_utf8(send_cmd(&mut admin, &["LLEN", &list])).unwrap();
+            left += reply[1..].trim().parse::<usize>().unwrap();
+        }
+    }
+    assert_eq!(left, 2 * MOVERS);
+    shutdown_and_wait(child, &mut admin, &["SHUTDOWN", "NOSAVE"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The main thread does not wait for signals while it runs a live upgrade. A stop that comes then is not
+/// forgotten.
+#[cfg(unix)]
+#[test]
+fn a_signal_is_not_lost_while_nobody_waits_for_it() {
+    use ironcache::serve::{SignalOutcome, Signals, wait_for_signal};
+    let mut signals = Signals::new().unwrap();
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for _ in 0..2 {
+        // SAFETY: raise(2) in our own process, which catches this signal now.
+        unsafe {
+            libc::raise(libc::SIGUSR1);
+        }
+        let outcome = wait_for_signal(Some(&mut signals), &flag, None);
+        assert_eq!(outcome, SignalOutcome::Cutover);
     }
 }

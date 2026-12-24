@@ -190,7 +190,7 @@ impl Verifier for MinisignVerifier {
 
 /// The detached-signature path for `file`: minisign appends `.minisig` to the WHOLE file name
 /// (`SHA256SUMS` -> `SHA256SUMS.minisig`), so append rather than replace-extension.
-fn minisig_path(file: &Path) -> PathBuf {
+pub(super) fn minisig_path(file: &Path) -> PathBuf {
     let mut s = file.as_os_str().to_owned();
     s.push(".minisig");
     PathBuf::from(s)

@@ -139,14 +139,17 @@ pub enum Command {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, clap::Args)]
 pub struct UpgradeArgs {
-    /// Path to the NEW ironcache binary to install (the LOCAL source). Its sha256 must match its
-    /// entry in `--sha256sums`, and it must run + report a version. Mutually exclusive with the
-    /// remote `--from-url` fetch (#394); exactly one source must be given.
+    /// Path to the release archive to install, as it was published
+    /// (`ironcache-<version>-linux-<arch>-<libc>.tar.gz`; the LOCAL source). Its sha256 must match its
+    /// entry in `--sha256sums`. A bare binary works too, but the published `SHA256SUMS` only lists the
+    /// archives. The new binary must run + report a version. Mutually exclusive with the remote
+    /// `--from-url` fetch (#394); exactly one source must be given.
     #[arg(long, value_name = "PATH")]
     pub binary: Option<PathBuf>,
 
     /// Path to the release `SHA256SUMS` to verify `--binary` against (its sha256 must equal the
-    /// entry whose file name matches `--binary`'s basename). Required with `--binary`.
+    /// entry whose file name matches `--binary`'s basename). Its signature, `SHA256SUMS.minisig`, has
+    /// to be next to it. Required with `--binary`.
     #[arg(long, value_name = "PATH")]
     pub sha256sums: Option<PathBuf>,
 

@@ -294,6 +294,21 @@ impl ErrorReply {
         )
     }
 
+    /// `EXECABORT Transaction discarded because of: <error>` - the reply Redis emits (src/multi.c
+    /// `execCommandAbort`) when the server refuses `EXEC` itself, for example because it takes no
+    /// writes at the moment.
+    #[must_use]
+    pub fn exec_abort_because(error: &ErrorReply) -> Self {
+        ErrorReply::new(
+            ErrorCode::ExecAbort,
+            format!(
+                "Transaction discarded because of: {} {}",
+                error.code.token(),
+                error.message
+            ),
+        )
+    }
+
     /// `ERR EXEC without MULTI` - the reply Redis emits (src/multi.c `execCommand`
     /// -> `addReplyError(c,"EXEC without MULTI")`) when EXEC is issued while the
     /// connection is NOT inside a transaction. Byte-exact (the plain `ERR` token, no

@@ -381,8 +381,9 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // (SIGUSR1). A cutover runs the in-server host BEFORE any shutdown flag; on a COMMIT it sets the
     // flag so the normal graceful drain runs (shard 0 exits(0)); on a non-commit it resumes serving
     // and loops back to wait for the next signal (the OLD keeps full authority).
+    let mut signals = serve::Signals::new();
     loop {
-        match serve::wait_for_signal(&flag, handles.persist.as_ref()) {
+        match serve::wait_for_signal(signals.as_mut(), &flag, handles.persist.as_ref()) {
             serve::SignalOutcome::Shutdown => break,
             serve::SignalOutcome::Cutover => {
                 match drive_cutover(&cfg, &set, &handles.cutover_control) {
@@ -866,10 +867,10 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
         no_freeze: args.no_freeze,
     };
 
-    // FETCHED sources (--from-url / --to) hand the orchestrator a DERIVED per-binary manifest whose
-    // AUTHENTICITY was already verified at fetch time when a key is pinned (fetch_release downloads
-    // + verifies the real SHA256SUMS.minisig fail-closed), so they run integrity-only downstream.
-    // The LOCAL --binary flow runs the full pinned-key selection (minisign over the operator's real
+    // A release archive (--from-url, --to, or a local one) hands the orchestrator a DERIVED per-binary
+    // manifest. Its AUTHENTICITY was already verified when it was unpacked, against the real
+    // SHA256SUMS.minisig (fail-closed), so it runs integrity-only downstream.
+    // A bare local --binary runs the full pinned-key selection (minisign over the operator's real
     // SHA256SUMS + .minisig when a key is committed).
     let outcome = if fetched.is_some() {
         upgrade::run_integrity_only(&resolved)
@@ -1071,13 +1072,13 @@ fn describe_stall(step: ironcache_repl::UpgradeStep) -> String {
 
 /// Resolve the upgrade's binary source into a `(binary, sha256sums)` pair plus the optional fetch
 /// guard. EXACTLY ONE source must be given (#394):
-/// - LOCAL: `--binary <path>` + `--sha256sums <path>`.
+/// - LOCAL: `--binary <path>` + `--sha256sums <path>`, where the path is a release archive or a bare binary.
 /// - REMOTE explicit: `--from-url <url>` + `--sums-url <url>`.
 /// - REMOTE GitHub: `--to <version|latest>` (+ optional `--repo`), which resolves this platform's
 ///   asset URLs itself.
 ///
-/// The two remote paths download + verify the tarball, extract the binary, and return the
-/// [`fetch::Fetched`] guard (its temp dir must outlive the run).
+/// A release archive is verified (after the download, on the remote paths), its binary is extracted, and the
+/// [`fetch::Fetched`] guard returned (its temp dir must outlive the run).
 fn resolve_upgrade_source(
     args: &cli::UpgradeArgs,
 ) -> anyhow::Result<(
@@ -1086,6 +1087,11 @@ fn resolve_upgrade_source(
     Option<ironcache::upgrade::fetch::Fetched>,
 )> {
     use ironcache::upgrade::fetch;
+
+    let from_archive = |release: fetch::Fetched| {
+        let (binary, sums) = (release.binary.clone(), release.sha256sums.clone());
+        (binary, sums, Some(release))
+    };
 
     // Exactly one of the three source modes must be selected.
     let n_sources = [
@@ -1129,11 +1135,7 @@ fn resolve_upgrade_source(
         println!("upgrade: fetching {tarball_url}");
         let fetched = fetch::fetch_release(&tarball_url, &sums_url, bounds)
             .context("fetching the release from GitHub")?;
-        return Ok((
-            fetched.binary.clone(),
-            fetched.sha256sums.clone(),
-            Some(fetched),
-        ));
+        return Ok(from_archive(fetched));
     }
 
     // REMOTE explicit: `--from-url <url>` + `--sums-url <url>`.
@@ -1155,11 +1157,7 @@ fn resolve_upgrade_source(
             "upgrade: fetched + verified the tarball; installing the extracted binary {}",
             fetched.binary.display()
         );
-        return Ok((
-            fetched.binary.clone(),
-            fetched.sha256sums.clone(),
-            Some(fetched),
-        ));
+        return Ok(from_archive(fetched));
     }
 
     // LOCAL: `--binary <path>` + `--sha256sums <path>`.
@@ -1171,6 +1169,12 @@ fn resolve_upgrade_source(
         .sha256sums
         .clone()
         .ok_or_else(|| anyhow::anyhow!("--binary requires --sha256sums"))?;
+    if fetch::is_release_archive(&binary) {
+        println!("upgrade: unpacking {}", binary.display());
+        let release = fetch::unpack_release(&binary, &sums, fetch::FetchBounds::default())
+            .context("unpacking the release archive")?;
+        return Ok(from_archive(release));
+    }
     Ok((binary, sums, None))
 }
 
@@ -1202,6 +1206,15 @@ mod tests {
         assert_eq!(bin, std::path::PathBuf::from("/tmp/ic"));
         assert_eq!(sums, std::path::PathBuf::from("/tmp/SUMS"));
         assert!(fetched.is_none(), "local mode does not fetch");
+    }
+
+    #[test]
+    fn a_local_release_archive_is_unpacked() {
+        let archive = "/nowhere/ironcache-1.2.3-linux-amd64-musl.tar.gz";
+        let args = parse_upgrade(&["--binary", archive, "--sha256sums", "/nowhere/SHA256SUMS"]);
+        let err = resolve_upgrade_source(&args).expect_err("there is no such file");
+        let err = format!("{err:#}");
+        assert!(err.contains("unpacking") && err.contains(archive), "{err}");
     }
 
     #[test]

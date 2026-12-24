@@ -187,7 +187,7 @@ full contract.
   acknowledged write is lost in the save-to-reload window; `--no-freeze` opts out. A
   failed upgrade unpauses and leaves the node untouched.
 - **Three upgrade shapes**: the in-place single-node upgrade above (fed from a local
-  `--binary`, a `--from-url` tarball, or `--to <TAG>|latest` fetched from GitHub
+  release archive (`--binary`), a `--from-url` tarball, or `--to <TAG>|latest` fetched from GitHub
   Releases); a whole-cluster rolling upgrade (`ironcache upgrade --cluster
   --inventory <FILE> --to <TAG>`: replicas first, promote an in-sync replica behind
   the failover freeze, old primary last, `--dry-run` to preview the plan); and an
@@ -390,7 +390,7 @@ redis-cli -p 6379 GET hello         # -> "world"
 cargo run -p ironcache -- cli -p 6379   # -> +PONG
 cargo run -p ironcache -- check         # preflight: validate config + self-check
 cargo run -p ironcache -- config        # print the effective configuration
-cargo run -p ironcache -- upgrade --binary ./ironcache --sha256sums ./SHA256SUMS
+cargo run -p ironcache -- upgrade --to v1.2.3   # install a signed release from GitHub
 # `bench` is a stub (tracked by #8); `upgrade` is the verified data-safe
 # self-update (see "Seamless upgrades" and docs/UPGRADE.md)
 ```

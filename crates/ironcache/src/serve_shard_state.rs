@@ -222,7 +222,7 @@ pub(crate) fn adopt_persist(persist: &Arc<crate::persist::PersistState>) {
 /// ([`crate::final_save::FinalSave::refuses_writes`]).
 ///
 /// This is the HOT-PATH read the dispatch write gate ([`route_and_dispatch`]) and the cross-shard
-/// drain gate ([`crate::coordinator::run_remote`]) consult: a core-local `Cell<bool>` load
+/// drain gate ([`refuses_passed_on_writes`]) consult: a core-local `Cell<bool>` load
 /// (shared-nothing ADR-0002) and, with a data_dir, one relaxed load of a value that changes only when
 /// the server stops. `false` on every normal command, so the default path pays one
 /// predictable-not-taken branch and never reaches the write classifier. `pub(crate)` so the
@@ -231,6 +231,23 @@ pub(crate) fn adopt_persist(persist: &Arc<crate::persist::PersistState>) {
 pub(crate) fn is_shard_loading() -> bool {
     LOADING.with(std::cell::Cell::get)
         || PERSIST.with(|cell| cell.get().is_some_and(|p| p.final_save.refuses_writes()))
+}
+
+/// Like [`is_shard_loading`], for a write that another shard passes on to THIS one. Those go on a little
+/// longer before the save at the end of the process: what has begun is done to the end.
+#[must_use]
+pub(crate) fn refuses_passed_on_writes() -> bool {
+    LOADING.with(std::cell::Cell::get)
+        || PERSIST.with(|cell| cell.get().is_some_and(|p| p.final_save.is_closed()))
+}
+
+/// Before a write in several steps on several shards. The save at the end of the process waits until the
+/// returned guard is dropped. `Err`: it has begun already, so writes are refused.
+pub(crate) fn begin_steps() -> Result<Option<crate::final_save::Steps>, ()> {
+    PERSIST.with(|cell| match cell.get() {
+        Some(persist) => crate::final_save::Steps::begin(persist).map(Some).ok_or(()),
+        None => Ok(None),
+    })
 }
 
 /// QUIESCE THIS shard for a streamed live-cutover final delta cut and return the cut offset `E`

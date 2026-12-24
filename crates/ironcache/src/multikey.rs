@@ -11,8 +11,8 @@
 //! - **MGET key [key ...]**: per shard, a sub-`MGET` of ONLY that shard's keys; each
 //!   sub-reply is an array of values in the sub-request's key order. Reassemble into one
 //!   array of length = num keys, placing each value back at its key's ORIGINAL argument
-//!   index (NOT shard order). A shard-unavailable sub-reply -> that shard's keys are Null
-//!   (degraded; shutdown only). Returns [`Value::Array`].
+//!   index (NOT shard order). Returns [`Value::Array`], or the error of a shard: a value that
+//!   could not be read must not look like a key that does not exist.
 //! - **MSET key value [key value ...]**: group the (key, value) PAIRS by `owner(key)`;
 //!   per shard a sub-`MSET` of its pairs (flattened). Returns `+OK` when every shard
 //!   succeeds; per-shard atomic, NO global barrier (see "Atomicity" below). A non-OK
@@ -20,7 +20,7 @@
 //!   denyoom gate) is SURFACED.
 //! - **DEL / EXISTS / UNLINK / TOUCH key [key ...]**: group keys by `owner(key)`; per
 //!   shard a sub-`CMD` of its keys; each sub-reply is an Integer; SUM them into one
-//!   Integer. A shard-unavailable sub-reply contributes 0 (degraded; shutdown only).
+//!   Integer, or return the error of a shard.
 //!
 //! ## Atomicity (MSET is NOT cross-shard atomic)
 //!
@@ -155,10 +155,8 @@ fn group_pairs_by_owner(pairs: &[bytes::Bytes], n_shards: usize) -> Vec<(usize, 
 /// #107, Stage 2a).
 ///
 /// `replies` are the `(shard, ShardReply)` pairs from [`coordinator::fan_out_split`];
-/// `positions[i]` are the original positions of `subreqs[i]`'s keys (SAME order). A
-/// shard-unavailable reply (degraded; shutdown only) leaves that shard's positions as Null.
-/// A per-shard sub-MGET ALWAYS returns an array (its own `cmd_mget` never errors on type),
-/// so a non-array reply can only be a shard-unavailable Error, handled as Null.
+/// `positions[i]` are the original positions of `subreqs[i]`'s keys (SAME order). The error
+/// of a shard is the answer: a Null would say that the key does not exist.
 #[must_use]
 fn reassemble_mget(
     num_keys: usize,
@@ -166,8 +164,9 @@ fn reassemble_mget(
     positions: &[Vec<usize>],
     replies: Vec<(usize, ShardReply)>,
 ) -> Value {
-    // The output, pre-filled with Null so any position a degraded shard could not fill
-    // stays Null (the documented shutdown degradation).
+    if let Some(error) = coordinator::first_error(&replies) {
+        return Value::error(error);
+    }
     let mut out: Vec<Value> = vec![Value::Null; num_keys];
 
     for (shard, reply) in replies {
@@ -177,8 +176,6 @@ fn reassemble_mget(
             continue; // a shard not in subreqs cannot occur, but ignore defensively.
         };
         let pos_list = &positions[idx];
-        // A per-shard sub-MGET ALWAYS returns an array; a non-array reply can only be a
-        // shard-unavailable Error (degraded; shutdown only), whose positions stay Null.
         if let Value::Array(Some(values)) = reply.value {
             // Place each returned value back at its key's ORIGINAL position. The sub-reply
             // is in the sub-request's key order, which equals pos_list's order, so the
@@ -195,22 +192,12 @@ fn reassemble_mget(
     Value::Array(Some(out))
 }
 
-/// SUM per-shard Integer sub-replies into one Integer (DEL / EXISTS / UNLINK / TOUCH).
-/// A shard-unavailable reply contributes 0 (degraded; shutdown only -- documented). A
-/// GENUINE command Error (e.g. a wrong-arity reply, identical on every shard) is SURFACED
-/// rather than summed (it cannot occur here -- the caller validates arity before fanning
-/// out -- but the classifier is kept consistent with the whole-keyspace merges).
+/// SUM per-shard Integer sub-replies into one Integer (DEL / EXISTS / UNLINK / TOUCH), or
+/// the error of a shard.
 #[must_use]
 fn sum_integers(replies: Vec<(usize, ShardReply)>) -> Value {
-    if let Some((_, r)) = replies
-        .iter()
-        .find(|(_, r)| matches!(r.value, Value::Error(_)))
-    {
-        if let Value::Error(e) = &r.value {
-            if !coordinator::is_shard_unavailable(e) {
-                return Value::error(e.clone());
-            }
-        }
+    if let Some(error) = coordinator::first_error(&replies) {
+        return Value::error(error);
     }
     let mut total: i64 = 0;
     for (_, r) in replies {
@@ -234,12 +221,7 @@ fn sum_integers(replies: Vec<(usize, ShardReply)>) -> Value {
 /// deferred to the Stage 3 cross-shard-atomic write path.
 #[must_use]
 fn merge_mset(replies: &[(usize, ShardReply)]) -> Value {
-    for (_, r) in replies {
-        if let Value::Error(e) = &r.value {
-            return Value::error(e.clone());
-        }
-    }
-    Value::ok()
+    coordinator::first_error(replies).map_or_else(Value::ok, Value::error)
 }
 
 /// The home-core SCATTER-GATHER for a SHARD-SPANNING multi-key command (one of the SIX:
@@ -418,9 +400,8 @@ mod tests {
     }
 
     #[test]
-    fn reassemble_mget_missing_and_unavailable_become_null() {
-        // Shard 0 returns [v0, Null] (k2 absent); shard 1 is unavailable -> its key (k1)
-        // stays Null. Output: [v0, Null, Null].
+    fn reassemble_mget_is_an_error_without_one_of_the_shards() {
+        // Shard 0 returns [v0, Null] (k2 absent). Shard 1 is gone, and nobody knows about k1.
         let subreqs = vec![
             (
                 0usize,
@@ -449,10 +430,8 @@ mod tests {
             ),
         ];
         let merged = reassemble_mget(3, &subreqs, &positions, replies);
-        let Value::Array(Some(items)) = merged else {
-            panic!("expected array");
-        };
-        assert_eq!(items, vec![bulk("v0"), Value::Null, Value::Null]);
+        let error = ErrorReply::err(coordinator::SHARD_UNAVAILABLE_MSG);
+        assert_eq!(merged, Value::error(error));
     }
 
     #[test]
@@ -484,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn sum_integers_sums_and_treats_unavailable_as_zero() {
+    fn sum_integers_sums_or_is_an_error() {
         let replies = vec![
             (0usize, reply(Value::Integer(2))),
             (1usize, reply(Value::Integer(3))),
@@ -500,7 +479,7 @@ mod tests {
                 ))),
             ),
         ];
-        assert_eq!(sum_integers(with_dead), Value::Integer(4));
+        assert!(matches!(sum_integers(with_dead), Value::Error(_)));
     }
 
     #[test]
