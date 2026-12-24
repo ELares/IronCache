@@ -113,6 +113,23 @@ async fn pipelined_same_key_rmw_preserves_owner_order() {
     pipeline_expect(&mut c, &frame, &expected).await;
 }
 
+/// What a client sends while it waits is run in one go afterwards, however much it is. More hops than
+/// are parked at a time have to be sent in several rounds, and still answered in order.
+#[tokio::test(flavor = "current_thread")]
+async fn a_long_pipeline_sent_during_a_wait_is_answered_in_order() {
+    let (_set, port) = boot(3);
+    let mut c = connect_retry(port).await;
+    let mut frame = cmd(&["WAIT", "1", "200"]);
+    let mut expected = b":0\r\n".to_vec();
+    for i in 0..3000 {
+        frame.push_str(&cmd(&["SET", &format!("k{i}"), &format!("v{i}")]));
+        frame.push_str(&cmd(&["GET", &format!("k{i}")]));
+        expected.extend_from_slice(b"+OK\r\n");
+        expected.extend_from_slice(&bulk(&format!("v{i}")));
+    }
+    pipeline_expect(&mut c, &frame, &expected).await;
+}
+
 /// TEST 3: BARRIER commands (PING = AlwaysHome, synchronous) interleaved with remote hops. Each PING
 /// forces the pending hop-run to DRAIN before the PING's own reply is appended, so the splice
 /// (drain-before-barrier) must keep strict FIFO: reply order = command order.

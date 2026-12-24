@@ -378,11 +378,23 @@ impl ClientStream {
     pub async fn send(&mut self, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {
         match self {
             ClientStream::Plain(s) => s.write_all(buf.as_ref()).await?,
-            ClientStream::Tls(s) => s.write_all(buf.as_ref()).await?,
+            ClientStream::Tls(s) => write_all_out(s, &buf).await?,
         }
         buf.clear();
         Ok(buf)
     }
+}
+
+/// Write all of `bytes` to a TLS stream, and get them on their way.
+///
+/// A write is done once rustls has taken the bytes. If the socket is full at that moment, the end of
+/// them stays in its buffer until something else is written, and the peer waits for it in vain.
+async fn write_all_out<S>(stream: &mut S, bytes: &[u8]) -> io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    stream.write_all(bytes).await?;
+    stream.flush().await
 }
 
 // ===========================================================================
@@ -660,8 +672,8 @@ impl SecureStream {
     pub async fn send(&mut self, buf: Vec<u8>) -> io::Result<Vec<u8>> {
         match self {
             SecureStream::Plain(s) => s.write_all(buf.as_ref()).await?,
-            SecureStream::ClientTls(s) => s.write_all(buf.as_ref()).await?,
-            SecureStream::ServerTls(s) => s.write_all(buf.as_ref()).await?,
+            SecureStream::ClientTls(s) => write_all_out(s, &buf).await?,
+            SecureStream::ServerTls(s) => write_all_out(s, &buf).await?,
         }
         Ok(buf)
     }
@@ -968,6 +980,92 @@ mod tests {
             client.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"+PONG\r\n");
             server.await.unwrap();
+        });
+    }
+
+    /// Read `len` bytes from `stream`, a little at a time and with a pause after each.
+    async fn read_slowly(mut stream: impl AsyncReadExt + Unpin, len: usize) {
+        let mut chunk = vec![0u8; 16 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed with {left} bytes missing");
+            left -= n;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// The receiver is slow, so the socket is full when the sender has handed over the last bytes. They
+    /// must arrive all the same, without anything else being sent after them.
+    #[test]
+    fn a_large_message_over_tls_arrives_in_full() {
+        const LEN: usize = 1 << 20;
+        let cert = temp_pem("cert", TEST_CERT);
+        let key = temp_pem("key", TEST_KEY);
+        let acceptor = build_acceptor(&cert.to_string_lossy(), &key.to_string_lossy()).unwrap();
+        let _ = std::fs::remove_file(&cert);
+        let _ = std::fs::remove_file(&key);
+        let connector = build_cluster_client_config(None, true).unwrap();
+        // Small socket buffers, so that they are full for as long as the message lasts.
+        let socket = || {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_send_buffer_size(16 * 1024).unwrap();
+            socket.set_recv_buffer_size(16 * 1024).unwrap();
+            socket
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = socket();
+            listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = listener.listen(8).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let dial = || async {
+                let tcp = socket().connect(addr).await.unwrap();
+                match connect_tls(&connector, tcp).await.unwrap() {
+                    SecureStream::ClientTls(stream) => stream,
+                    other => panic!("dialed {other:?}"),
+                }
+            };
+            let accept = || async { listener.accept().await.unwrap().0 };
+            let patience = std::time::Duration::from_secs(20);
+
+            // To a client.
+            let (client, server) = tokio::join!(dial(), async {
+                accept_tls(&acceptor, accept().await).await
+            });
+            let mut server = server.unwrap();
+            let both = async { tokio::join!(server.send(vec![7; LEN]), read_slowly(client, LEN)) };
+            let (sent, ()) = tokio::time::timeout(patience, both)
+                .await
+                .expect("the end of the message never came");
+            assert!(sent.unwrap().is_empty(), "sent bytes must not come back");
+
+            // Between two nodes, in both directions.
+            let (client, server) = tokio::join!(dial(), async {
+                accept_cluster_tls(&acceptor, accept().await).await
+            });
+            let mut server = server.unwrap();
+            let both = async { tokio::join!(server.send(vec![7; LEN]), read_slowly(client, LEN)) };
+            let (sent, ()) = tokio::time::timeout(patience, both)
+                .await
+                .expect("the end of the message never came");
+            sent.unwrap();
+
+            let (client, server) = tokio::join!(dial(), async {
+                accept_cluster_tls(&acceptor, accept().await).await
+            });
+            let SecureStream::ServerTls(server) = server.unwrap() else {
+                panic!("accepted without TLS");
+            };
+            let mut client = SecureStream::ClientTls(client);
+            let both = async { tokio::join!(client.send(vec![7; LEN]), read_slowly(server, LEN)) };
+            let (sent, ()) = tokio::time::timeout(patience, both)
+                .await
+                .expect("the end of the message never came");
+            sent.unwrap();
         });
     }
 

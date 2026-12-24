@@ -279,6 +279,122 @@ fn fifo_fairness_first_blocker_wins_the_single_push() {
 }
 
 // ===========================================================================
+// SEVERAL WAITING CLIENTS: every element finds one, in the order they came.
+// ===========================================================================
+
+/// Return once `count` clients are waiting in a blocking command.
+async fn until_waiting(client: &mut TcpStream, buf: &mut Vec<u8>, count: usize) {
+    let wanted = format!("blocked_clients:{count}\r\n");
+    for _ in 0..1000 {
+        let info = send_and_read(client, buf, &[b"INFO", b"clients"]).await;
+        let Resp::Bulk(Some(info)) = info else {
+            panic!("INFO said {info:?}");
+        };
+        if String::from_utf8_lossy(&info).contains(&wanted) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("never saw {count} waiting clients");
+}
+
+#[test]
+fn every_element_of_one_push_goes_to_a_waiting_client() {
+    run(|| async {
+        let (_set, port) = boot(1);
+        let mut pusher = connect_retry(port).await;
+        let mut pbuf = Vec::new();
+        let mut workers = Vec::new();
+        for waiting in 1..=3 {
+            let mut worker = connect_retry(port).await;
+            send_cmd(&mut worker, &[b"BLPOP", b"jobs", b"0"]).await;
+            until_waiting(&mut pusher, &mut pbuf, waiting).await;
+            workers.push(worker);
+        }
+        send_and_read(
+            &mut pusher,
+            &mut pbuf,
+            &[b"RPUSH", b"jobs", b"1", b"2", b"3"],
+        )
+        .await;
+        for (worker, job) in workers.iter_mut().zip([b"1", b"2", b"3"]) {
+            assert_eq!(
+                read_with_timeout(worker, &mut Vec::new(), 2000).await,
+                Some(Resp::Array(Some(vec![bulk(b"jobs"), bulk(job)])))
+            );
+        }
+    });
+}
+
+#[test]
+fn a_client_that_keeps_talking_does_not_jump_the_queue() {
+    run(|| async {
+        let (_set, port) = boot(1);
+        let mut pusher = connect_retry(port).await;
+        let mut pbuf = Vec::new();
+        for round in 0..20 {
+            let mut first = connect_retry(port).await;
+            send_cmd(&mut first, &[b"BLPOP", b"q", b"0"]).await;
+            until_waiting(&mut pusher, &mut pbuf, 1).await;
+            let mut second = connect_retry(port).await;
+            send_cmd(&mut second, &[b"BLPOP", b"q", b"0"]).await;
+            until_waiting(&mut pusher, &mut pbuf, 2).await;
+
+            // The second client sends something just after the element arrives, before the server has
+            // got round to the first one.
+            tokio::join!(
+                send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"q", b"v"]),
+                send_cmd(&mut second, &[b"PING"])
+            );
+            assert_eq!(
+                read_with_timeout(&mut first, &mut Vec::new(), 2000).await,
+                Some(Resp::Array(Some(vec![bulk(b"q"), bulk(b"v")]))),
+                "round {round}: the client that waited longer must get the element"
+            );
+            drop((first, second));
+            until_waiting(&mut pusher, &mut pbuf, 0).await;
+        }
+    });
+}
+
+#[test]
+fn a_list_that_a_move_or_a_rename_fills_wakes_its_waiting_client() {
+    run(|| async {
+        let (_set, port) = boot(1);
+        let mut pusher = connect_retry(port).await;
+        let mut pbuf = Vec::new();
+
+        // A client waits for `b`, which another one fills from `a` as soon as there is something in it.
+        let mut last = connect_retry(port).await;
+        send_cmd(&mut last, &[b"BLPOP", b"b", b"0"]).await;
+        let mut mover = connect_retry(port).await;
+        send_cmd(&mut mover, &[b"BLMOVE", b"a", b"b", b"LEFT", b"LEFT", b"0"]).await;
+        until_waiting(&mut pusher, &mut pbuf, 2).await;
+        send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"a", b"v"]).await;
+        assert_eq!(
+            read_with_timeout(&mut mover, &mut Vec::new(), 2000).await,
+            Some(bulk(b"v"))
+        );
+        let popped = Some(Resp::Array(Some(vec![bulk(b"b"), bulk(b"v")])));
+        let mut buf = Vec::new();
+        assert_eq!(read_with_timeout(&mut last, &mut buf, 2000).await, popped);
+
+        for rename in [b"RENAME".as_slice(), b"RENAMENX"] {
+            send_cmd(&mut last, &[b"BLPOP", b"b", b"0"]).await;
+            until_waiting(&mut pusher, &mut pbuf, 1).await;
+            send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"a", b"v"]).await;
+            send_and_read(&mut pusher, &mut pbuf, &[rename, b"a", b"b"]).await;
+            assert_eq!(
+                read_with_timeout(&mut last, &mut buf, 2000).await,
+                popped,
+                "after {}",
+                String::from_utf8_lossy(rename)
+            );
+        }
+    });
+}
+
+// ===========================================================================
 // BLMOVE blocking: parks on an empty src, wakes on a push, moves the element.
 // ===========================================================================
 

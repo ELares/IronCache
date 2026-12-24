@@ -7,12 +7,12 @@
 //! the bodies are byte-identical to their former in-`serve.rs` definitions.
 
 use super::{
-    BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, RoutePlan, ShardState,
-    adopt_metrics_cell, adopt_process_memory_gauge, apply_client_tracking, consume_caching_flag,
-    deregister_all_subscriptions, drain_deferred_hops, encode_into, ensure_shard_started,
-    pause_stall, record_command_stats, record_hotkeys, record_slow_command, route_and_dispatch,
-    run_block_park, scan_reserved_bits, shard_env, shard_started_at, shard_state, shard_store,
-    shard_wheel,
+    BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, MAX_PARKED_HOPS, RoutePlan,
+    ShardState, adopt_metrics_cell, adopt_process_memory_gauge, apply_client_tracking,
+    consume_caching_flag, deregister_all_subscriptions, drain_deferred_hops, encode_into,
+    ensure_shard_started, pause_stall, record_command_stats, record_hotkeys, record_slow_command,
+    route_and_dispatch, run_block_park, scan_reserved_bits, shard_env, shard_started_at,
+    shard_state, shard_store, shard_wheel,
 };
 use crate::coordinator;
 use bytes::{Buf, Bytes};
@@ -272,7 +272,10 @@ pub(crate) async fn serve_connection(
                     // parked hops have not been sent yet at this point, and even a command on this
                     // connection's own shard would otherwise overtake them.
                     let plan = RoutePlan::new(&ctx, &conn, &request, home);
-                    if !pending.is_empty() && !plan.joins_hop_run(&conn) {
+                    // A long run is not allowed to grow any further either.
+                    if !pending.is_empty()
+                        && (pending.len() >= MAX_PARKED_HOPS || !plan.joins_hop_run(&conn))
+                    {
                         drain_deferred_hops(
                             &mut pending,
                             &mut out,
@@ -955,7 +958,10 @@ async fn serve_connection_generic<R>(
                     // parked hops have not been sent yet at this point, and even a command on this
                     // connection's own shard would otherwise overtake them.
                     let plan = RoutePlan::new(&ctx, &conn, &request, home);
-                    if !pending.is_empty() && !plan.joins_hop_run(&conn) {
+                    // A long run is not allowed to grow any further either.
+                    if !pending.is_empty()
+                        && (pending.len() >= MAX_PARKED_HOPS || !plan.joins_hop_run(&conn))
+                    {
                         drain_deferred_hops(
                             &mut pending,
                             &mut out,

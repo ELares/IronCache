@@ -625,6 +625,14 @@ pub(crate) fn request_is_client_unpause(request: &Request) -> bool {
         && request.args[1].eq_ignore_ascii_case(b"UNPAUSE")
 }
 
+/// Whether the client has to log in before it may run the command.
+fn must_log_in(ctx: &ServerContext, conn: &ConnState, cmd_upper: &[u8]) -> bool {
+    // Without a password to ask for this is one relaxed load.
+    ctx.requires_auth()
+        && !conn.authenticated
+        && !ironcache_server::command_allowed_pre_auth(cmd_upper)
+}
+
 /// Where one decoded command runs, worked out ONCE, before any of it executes. The serve loop reads
 /// it first, to decide whether the command joins the run of parked hops or must wait for it
 /// ([`RoutePlan::joins_hop_run`]); [`route_and_dispatch`] then routes by the same answer.
@@ -650,10 +658,7 @@ impl RoutePlan {
         home: ShardId,
     ) -> Self {
         let cmd_upper = ascii_upper(request.command());
-        // Without a password to ask for this is one relaxed load.
-        let needs_login = ctx.requires_auth()
-            && !conn.authenticated
-            && !ironcache_server::command_allowed_pre_auth(&cmd_upper);
+        let needs_login = must_log_in(ctx, conn, &cmd_upper);
         let class = route::classify(&cmd_upper);
         let owner = match class {
             _ if needs_login => None,
@@ -846,7 +851,9 @@ pub(crate) async fn route_and_dispatch(
     //
     // The plan has already checked it, before it looked at any key. The reply is the IDENTICAL
     // `-NOAUTH` the dispatch gate emits.
-    if needs_login {
+    // It is asked again, because a `CLIENT PAUSE` may have held the command since then, and somebody may
+    // have set a password meanwhile. The plan's own refusal stands either way: it names no owner.
+    if needs_login || must_log_in(ctx, conn, &cmd_upper) {
         state_rc.borrow_mut().counters.on_command();
         encode_into(
             out,

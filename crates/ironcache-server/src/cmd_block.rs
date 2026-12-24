@@ -625,7 +625,7 @@ pub fn wake_keys_for_write(cmd_upper: &[u8], req: &Request) -> Vec<Vec<u8>> {
             .unwrap_or_default(),
         // Generic key-creating commands that can materialize a list/zset on the dest: the
         // store-into commands. RENAME/COPY dest=args[2]; the *STORE dest=args[1].
-        b"RENAME" | b"COPY" | b"SMOVE" => req
+        b"RENAME" | b"RENAMENX" | b"COPY" | b"SMOVE" => req
             .args
             .get(2)
             .map(|k| vec![k.to_vec()])

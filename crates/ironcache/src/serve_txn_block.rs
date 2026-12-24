@@ -440,15 +440,14 @@ pub(crate) async fn run_block_park(
     // (register-then-recheck) rather than a park-then-attempt: see the re-attempt at the top of the
     // loop and the lost-wakeup note there.
     let registry = shard_blocking();
-    let (_guard, wake) =
+    let (guard, wake) =
         crate::blocking::WaiterGuard::park(&registry, park.db, park.spec.wait_keys(), conn.id);
 
     // Whether to PROBE the store this iteration. Set on the FIRST iteration (the register-then-
-    // recheck) and after a WAKE / pipelined BYTES (a push may have made a key ready). NOT set after a
-    // bare kill-poll timer tick: a periodic tick must only re-check `is_killed()`, NEVER re-probe the
-    // store -- otherwise a NON-front waiter could grab a pushed element off its own poll tick,
-    // breaking FIFO fairness. The pop is driven by the WAKE path (FIFO: a push wakes only the FRONT
-    // waiter); the poll exists solely for prompt kill detection on a forever-park.
+    // recheck) and after a WAKE (a push may have made a key ready), and by nothing else: a waiter that
+    // is not at the front must never look, or it could grab an element from under the front waiter,
+    // which has been woken for it but has not run yet. The poll tick exists solely for prompt kill
+    // detection on a forever-park.
     let mut attempt_pop = true;
 
     loop {
@@ -462,7 +461,7 @@ pub(crate) async fn run_block_park(
         }
 
         // RE-ATTEMPT THE POP (register-then-recheck, PROD-9 FIX1), but ONLY when `attempt_pop` is set
-        // (the first iteration, or after a wake / pipelined bytes -- never on a bare kill-poll tick).
+        // (the first iteration, or after a wake).
         // The waiter is ALREADY registered (above, on the first iteration; the same guard is held on
         // every later iteration), so the FIRST-iteration probe closes the LOST-WAKEUP window: when
         // this blocking command is pipelined behind a reply-producing command, the serve loop FLUSHES
@@ -482,6 +481,14 @@ pub(crate) async fn run_block_park(
                 ironcache_server::try_block_op(&mut *store, park.db, now, &park.spec)
             };
             if let Some(reply) = attempt {
+                // Let others go on before the reply is sent, which may take its time: the next client
+                // in line (the guard does that), and one that waits for the list this one has filled.
+                drop(guard);
+                if let ironcache_server::BlockOp::Move { .. } = park.spec.op {
+                    if let Some(destination) = park.spec.keys.get(1) {
+                        registry.borrow_mut().wake_one(park.db, destination);
+                    }
+                }
                 // A successful blocked pop fires the SAME lpop/rpop/zpopmin keyspace event as a
                 // non-blocking pop; publish it AFTER the reply is flushed (per-connection FIFO).
                 let closed = flush_block_reply(stream, out, conn.proto, reply).await;
@@ -521,39 +528,24 @@ pub(crate) async fn run_block_park(
             Some(dur) => dur.min(KILL_POLL_QUANTUM),
             None => KILL_POLL_QUANTUM,
         };
-        let woken = tokio::select! {
-            () = wake.notified() => WakeOutcome::Wake,
-            () = timer_rt.timer(timer_dur) => WakeOutcome::Timer,
+        //
+        // The arms are looked at in this order. The stream comes first, so that no element is taken for
+        // a client that has gone. The wake comes before the timer, so that an element that arrived in
+        // time is not left behind.
+        attempt_pop = tokio::select! {
+            biased;
             res = stream.recv(Vec::new()) => match res {
-                Ok(r) if r.n > 0 && keep_for_later(ctx, &r.buf[..r.n], read_buf) => {
-                    WakeOutcome::Bytes
-                }
+                // Commands that were sent behind the blocking one. The decode loop runs them once the
+                // wait is over.
+                Ok(r) if r.n > 0 && keep_for_later(ctx, &r.buf[..r.n], read_buf) => false,
                 // The peer closed while parked, or sent more than a connection may buffer.
                 Ok(_) | Err(_) => return true,
             },
+            () = wake.notified() => true,
+            // Either the deadline or a kill-poll tick. The top of the loop finds out which.
+            () = timer_rt.timer(timer_dur) => false,
         };
-
-        // Decide whether the NEXT iteration probes the store. A WAKE (a push woke THIS front waiter)
-        // or pipelined BYTES drive a re-attempt; a bare kill-poll TIMER tick does NOT (it only loops
-        // to re-check `is_killed()` + the deadline, preserving FIFO -- only the woken front waiter
-        // races for the element).
-        attempt_pop = matches!(woken, WakeOutcome::Wake | WakeOutcome::Bytes);
     }
-}
-
-/// The outcome of a single park `select!` (PROD-9): which arm fired.
-enum WakeOutcome {
-    /// The waiter `Notify` fired (a push to a waited key): re-attempt the pop.
-    Wake,
-    /// The park timer elapsed: either the real deadline (the next loop iteration replies the
-    /// nil-array once it confirms the deadline is past) OR a bounded kill-poll tick (the next
-    /// iteration re-checks `is_killed()` ONLY -- it does NOT re-probe the store, so a poll tick
-    /// never lets a non-front waiter steal a pushed element, preserving FIFO fairness). The two are
-    /// distinguished by re-reading the clock at the top of the loop.
-    Timer,
-    /// New bytes arrived while parked (a pipelined command): re-attempt (harmless) and keep the
-    /// bytes in `read_buf` for the decode loop to process after the park ends.
-    Bytes,
 }
 
 /// The WAIT park (PROD-9): poll the in-sync replica count vs `numreplicas` under a short timer

@@ -20,6 +20,11 @@ use ironcache_server::{ConnState, ProtoVersion, Request, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// The most hops to park before they are sent. What a client sends while it waits in a `BLPOP` or `WAIT`
+/// is decoded in one go afterwards. That can be a lot, and a parked hop takes far more memory than the
+/// bytes it came from.
+pub(crate) const MAX_PARKED_HOPS: usize = 1024;
+
 /// One PARKED cross-shard hop (#8 overlap): a command whose keys all belong to one other shard, routed
 /// but neither sent nor answered yet. The serve loop parks a RUN of these and drains them together,
 /// in order, before the next command that is not a hop itself and at the end of the batch. Each reply
