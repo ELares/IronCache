@@ -578,6 +578,7 @@ pub(crate) static STORE_SLOTS_PER_DB: std::sync::atomic::AtomicUsize =
 /// happens-before every shard spawn, and the commit flip is a single monotonic `false -> true` edge
 /// gating a RETRYABLE `-LOADING`, not a data dependency (the durable store was promoted BEFORE the
 /// flip, so a stale read racing the flip at worst returns one more retryable `-LOADING`).
+static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// The test-only serialization for PROCESS-GLOBAL gate mutations (#391 PR-5): `SERVING`
 /// is one bool per process, so tests in DIFFERENT modules that flip it (the upgrade hero
@@ -588,8 +589,6 @@ pub(crate) static STORE_SLOTS_PER_DB: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 pub(crate) static SERVING_GATE_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
-
-static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether THIS process may serve client commands yet (#391 PR-5): the HOT-PATH read the global serve
 /// gate at the top of [`route_and_dispatch`] consults. A single relaxed [`SERVING`] load, `true` on

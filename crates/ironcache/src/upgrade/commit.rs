@@ -965,7 +965,6 @@ mod tests {
     ///       the release (`is_shard_loading()` stays true across the flip), and the NEW begins acking
     ///       writes only at the flip, which is STRICTLY after that release.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn hero_e_client_continuity_across_the_serve_flip() {
         // THE SHARED GATE LOCK (see `serve_shard_state`): this test mutates the
         // PROCESS-GLOBAL `SERVING` gate and asserts its exact transitions, so it must not
@@ -977,11 +976,12 @@ mod tests {
             .enable_all()
             .build()
             .expect("a current-thread runtime")
-            .block_on(hero_e_client_continuity_inner())
+            .block_on(hero_e_client_continuity_inner());
     }
 
     /// The body of [`hero_e_client_continuity_across_the_serve_flip`], async for the
     /// concurrent reader/flipper pair.
+    #[allow(clippy::too_many_lines)]
     async fn hero_e_client_continuity_inner() {
         use std::cell::Cell;
 
@@ -1553,15 +1553,10 @@ mod tests {
 
     // ---- (#638 slice-4) THE RECEIVER-SIDE CROSS-SHARD FLIP BARRIER ----
 
-    /// Serialize the flip-barrier tests among themselves: each mutates the PROCESS-GLOBAL `SERVING`
-    /// gate (set it `false`, drive the barrier, restore it `true`), so they must not interleave with
-    /// one another. A poisoned lock (a prior test panicked mid-critical-section) is RECOVERED rather
-    /// than cascaded. These are plain `#[test]`s (no `.await`), so a `std` mutex guard is never held
-    /// across an await. Each test ALSO restores `SERVING` to the default (`true`) on the way out,
-    /// matching the slice-2 discipline so the other modules' hero tests are not perturbed.
-    // The barrier tests now serialize on the SHARED `SERVING_GATE_TEST_LOCK` (they flip the
-    // same process-global gate the hero tests do), rather than a module-local lock that
-    // the sibling suites could not see.
+    // The barrier tests below each mutate the PROCESS-GLOBAL `SERVING` gate (set it `false`, drive
+    // the barrier, restore it `true`), so they serialize on the SHARED `SERVING_GATE_TEST_LOCK` that
+    // the hero tests also take. They are plain `#[test]`s (no `.await`), and each restores `SERVING`
+    // to its default (`true`) on the way out so no other module sees a leftover gate.
 
     /// N=3: the flip WAITS for ALL shards. After 2 reports the gate is STILL false; the 3rd (Nth)
     /// report flips it to serving -- EXACTLY on the Nth, not before.

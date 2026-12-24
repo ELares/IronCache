@@ -523,9 +523,9 @@ mod tests {
     /// store equals EXACTLY its OLD store, staging is promoted, and the OLD's quiesce is permanent.
     #[tokio::test(flavor = "current_thread")]
     async fn multi_shard_cutover_commits_and_adopts_every_shard() {
-        let _gate = crate::serve::SERVING_GATE_TEST_LOCK.lock().await;
         const SHARDS: u32 = 3;
         const PER: u32 = 400;
+        let _gate = crate::serve::SERVING_GATE_TEST_LOCK.lock().await;
         crate::serve::unquiesce_shard();
         crate::serve::set_serving(true);
 
@@ -616,9 +616,9 @@ mod tests {
     /// nothing (no promote).
     #[tokio::test(flavor = "current_thread")]
     async fn one_shard_failure_aborts_the_whole_flip_and_old_resumes() {
-        let _gate = crate::serve::SERVING_GATE_TEST_LOCK.lock().await;
         const SHARDS: u32 = 3;
         const PER: u32 = 120;
+        let _gate = crate::serve::SERVING_GATE_TEST_LOCK.lock().await;
         crate::serve::unquiesce_shard();
         crate::serve::set_serving(true);
 
@@ -705,12 +705,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::too_many_lines)]
     async fn cutover_write_stall_is_sub_second_and_zero_acked_loss() {
-        let _gate = crate::serve::SERVING_GATE_TEST_LOCK.lock().await;
         use ironcache_env::Clock;
         use std::cell::Cell;
 
         const SHARDS: u32 = 2;
         const SEED: u32 = 5_000; // a non-trivial bulk, to show it does NOT widen the outage.
+        let _gate = crate::serve::SERVING_GATE_TEST_LOCK.lock().await;
         crate::serve::unquiesce_shard();
         crate::serve::set_serving(false); // model the NEW boot: not serving until the commit flip.
 

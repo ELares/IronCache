@@ -77,6 +77,12 @@ arc-swap = { workspace = true, optional = true }
 # to Linux so the dependency tree on macOS/Windows does not try to compile the Linux-only crate.
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio-uring = { workspace = true, optional = true }
+# Raw io_uring bindings for the startup capability probe (see the `io_uring` feature note above +
+# `uring_probe`). Linux + opt-in only; already in the tree via tokio-uring.
+io-uring = { workspace = true, optional = true }
+# The in-flight-op Lifecycle table for the RAW io_uring backend (`io_uring_raw`, #682). Linux +
+# opt-in only; pure-Rust MIT, static-musl safe.
+slab = { workspace = true, optional = true }
 
 # POSIX bindings, gated to ALL unix (not just Linux): the persist-thread CPU pin (#589,
 # `affinity`; the sched_* calls are Linux-only and the module's non-Linux path never touches
@@ -87,12 +93,6 @@ tokio-uring = { workspace = true, optional = true }
 # (MIT/Apache, cargo-deny clean, static-musl safe).
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-# Raw io_uring bindings for the startup capability probe (see the `io_uring` feature note above +
-# `uring_probe`). Linux + opt-in only; already in the tree via tokio-uring.
-io-uring = { workspace = true, optional = true }
-# The in-flight-op Lifecycle table for the RAW io_uring backend (`io_uring_raw`, #682). Linux +
-# opt-in only; pure-Rust MIT, static-musl safe.
-slab = { workspace = true, optional = true }
 
 
 # `test-util` enables tokio's PAUSED-clock test harness (`start_paused`), used to fire the bounded
