@@ -153,6 +153,20 @@ pub const DEFAULT_LIST_MAX_LISTPACK_SIZE: i64 = -2;
 /// `CONFIG SET proto-max-bulk-len` (see [`runtime::RuntimeConfig::proto_max_bulk_len`]).
 pub const DEFAULT_PROTO_MAX_BULK_LEN: u64 = 512 * 1024 * 1024;
 
+/// The largest `proto-max-bulk-len` there can be: 1 GiB. The store keeps a string and its key in one piece
+/// of memory whose length has 32 bits, so the two of them together have to stay below 4 GiB.
+pub const MAX_PROTO_MAX_BULK_LEN: u64 = 1024 * 1024 * 1024;
+
+/// Check a `proto-max-bulk-len` from the configuration or from a `CONFIG SET`. The error says what is wrong
+/// with it. With 0 the decoder would reject every command.
+pub(crate) fn check_proto_max_bulk_len(bytes: u64) -> Result<(), &'static str> {
+    match bytes {
+        0 => Err("must be greater than 0"),
+        1..=MAX_PROTO_MAX_BULK_LEN => Ok(()),
+        _ => Err("must be at most 1gb"),
+    }
+}
+
 /// The default `tcp-keepalive` in SECONDS (Redis default 300): the SO_KEEPALIVE idle
 /// interval applied to a newly-accepted client connection. `0` DISABLES keepalive.
 /// Runtime-settable via `CONFIG SET tcp-keepalive` (affects newly-accepted connections;
@@ -542,8 +556,8 @@ pub struct Config {
     /// is rejected (Redis `checkStringLength`). Runtime-settable: the serve loop builds the
     /// decoder [`Limits`](crate) from the live overlay per connection, and the string /
     /// bitmap ceilings read the live value, so a `CONFIG SET proto-max-bulk-len` takes
-    /// effect without a restart. `0` is rejected at set time (a zero ceiling would reject
-    /// every value).
+    /// effect without a restart. `0` is rejected (a zero ceiling would reject every value),
+    /// and so is more than [`MAX_PROTO_MAX_BULK_LEN`].
     pub proto_max_bulk_len: u64,
     /// The TCP keepalive idle interval in SECONDS applied to a newly-accepted client
     /// connection (Redis `tcp-keepalive`, default [`DEFAULT_TCP_KEEPALIVE`] = 300). `0`
@@ -1295,10 +1309,10 @@ impl Config {
         // runtime (registry.rs); this makes the BOOT path agree, so the two entry points share one
         // rule. `query_buffer_limit` deliberately has NO such guard: `0` there is the legal Redis
         // "disabled" sentinel (the inbound query buffer stays uncapped), not a malformed value.
-        if self.proto_max_bulk_len == 0 {
+        if let Err(reason) = check_proto_max_bulk_len(self.proto_max_bulk_len) {
             return Err(ConfigError::Invalid {
                 field: "proto-max-bulk-len",
-                reason: "must be greater than 0".to_owned(),
+                reason: reason.to_owned(),
             });
         }
         // maxmemory-policy must be one of the eight Redis names (case-insensitive),
@@ -3139,7 +3153,7 @@ mod tests {
     }
 
     #[test]
-    fn proto_max_bulk_len_zero_fails_validate_at_boot() {
+    fn proto_max_bulk_len_is_checked_at_boot() {
         // #527: a `0` inbound bulk-string ceiling would make the decoder reject EVERY bulk string,
         // a self-DoS. Boot validation must reject it with a precise field error, matching the
         // `CONFIG SET proto-max-bulk-len 0` runtime guard so the two entry points agree.
@@ -3161,6 +3175,13 @@ mod tests {
             ..Config::default()
         };
         ok.validate().unwrap();
+        // The store cannot hold a string of more than 1 GiB for sure.
+        let config = |proto_max_bulk_len| Config {
+            proto_max_bulk_len,
+            ..Config::default()
+        };
+        config(MAX_PROTO_MAX_BULK_LEN).validate().unwrap();
+        config(MAX_PROTO_MAX_BULK_LEN + 1).validate().unwrap_err();
         // The default ceiling is the Redis-compatible 512 MB and validates.
         let d = Config::default();
         assert_eq!(d.proto_max_bulk_len, DEFAULT_PROTO_MAX_BULK_LEN);

@@ -756,6 +756,12 @@ impl ErrorReply {
         ErrorReply::new(ErrorCode::Err, "index out of range")
     }
 
+    /// `ERR value is out of range`: a count so large that the reply could not be sent.
+    #[must_use]
+    pub fn value_out_of_range() -> Self {
+        ErrorReply::new(ErrorCode::Err, "value is out of range")
+    }
+
     /// `ERR value is out of range, must be positive` - the reply Redis emits (src/t_list.c
     /// `lpopCommand`/`rpopCommand` -> `addReplyError(c,"value is out of range, must be
     /// positive")`) when the optional LPOP/RPOP `count` argument is negative. A NON-integer

@@ -47,7 +47,7 @@
 //! [`HashValue::is_listpack`]: ironcache_storage::HashValue::is_listpack
 
 use crate::cmd_expire::{ExpireKind, resolve_expire_at};
-use crate::cmd_util::{ascii_upper, parse_f64, parse_i64, parse_i64_strict};
+use crate::cmd_util::{ascii_upper, parse_f64, parse_i64, parse_i64_strict, pick_with_repeats};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
@@ -713,9 +713,14 @@ fn hrandfield_reply(
         }
         // Negative count: WITH REPEATS, exactly |count| fields (each drawn independently).
         Some(c) => {
-            let want = c.unsigned_abs() as usize;
-            let chosen = (0..want).map(|_| (rng.next() % n as u64) as usize);
-            build_field_array(pairs, chosen, with_values)
+            let size = |pick: usize| {
+                let (field, value): &FieldValue = &pairs[pick];
+                field.len() + if with_values { value.len() } else { 0 }
+            };
+            match pick_with_repeats(c.unsigned_abs(), n, || rng.next(), size) {
+                Ok(chosen) => build_field_array(pairs, chosen.into_iter(), with_values),
+                Err(error) => Value::error(error),
+            }
         }
     }
 }
@@ -1159,11 +1164,12 @@ pub fn cmd_hpexpireat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &R
 /// How an HTTL-family reader maps a field's absolute deadline to its reply value.
 #[derive(Clone, Copy)]
 enum HTtlKind {
-    /// HTTL: remaining seconds, Redis rounding `(ms + 500) / 1000`.
+    /// HTTL: remaining seconds. A second that has begun counts, as in Redis, so a field that is
+    /// still there never has 0 left. (TTL of a key rounds to the nearest second.)
     TtlSeconds,
     /// HPTTL: remaining milliseconds.
     TtlMillis,
-    /// HEXPIRETIME: absolute deadline in seconds, `(ms + 500) / 1000`.
+    /// HEXPIRETIME: absolute deadline in seconds, rounded up like HTTL.
     ExpireSeconds,
     /// HPEXPIRETIME: absolute deadline in milliseconds.
     ExpireMillis,
@@ -1207,10 +1213,10 @@ fn httl_generic<S: Store>(
                     Some(at) => {
                         let v = match kind {
                             HTtlKind::TtlSeconds => {
-                                (at.0.saturating_sub(now.0) as i64 + 500) / 1_000
+                                at.0.saturating_sub(now.0).div_ceil(1_000) as i64
                             }
                             HTtlKind::TtlMillis => at.0.saturating_sub(now.0) as i64,
-                            HTtlKind::ExpireSeconds => (at.0 as i64 + 500) / 1_000,
+                            HTtlKind::ExpireSeconds => at.0.div_ceil(1_000) as i64,
                             HTtlKind::ExpireMillis => at.0 as i64,
                         };
                         out.push(Value::Integer(v));
@@ -1664,6 +1670,36 @@ mod tests {
     }
 
     // ---- HEXPIRE family (#408): per-field TTL set/read/persist/expire + errors. ----
+
+    #[test]
+    fn the_seconds_of_a_field_are_rounded_up() {
+        let mut s = test_store();
+        cmd_hset(&mut s, 0, NOW, &req(&[b"HSET", b"h", b"a", b"1"]));
+        let mut ask = |deadline: u64| {
+            let deadline = deadline.to_string();
+            let set: [&[u8]; 6] = [
+                b"HPEXPIREAT",
+                b"h",
+                deadline.as_bytes(),
+                b"FIELDS",
+                b"1",
+                b"a",
+            ];
+            cmd_hpexpireat(&mut s, 0, NOW, &req(&set));
+            let fields: [&[u8]; 5] = [b"HTTL", b"h", b"FIELDS", b"1", b"a"];
+            let left = ints(&cmd_httl(&mut s, 0, NOW, &req(&fields)));
+            let at = ints(&cmd_hexpiretime(&mut s, 0, NOW, &req(&fields)));
+            (left[0], at[0])
+        };
+        assert_eq!(NOW, UnixMillis(0));
+        // One that is still there never has 0 seconds left.
+        assert_eq!(ask(1), (1, 1));
+        assert_eq!(ask(1_000), (1, 1));
+        assert_eq!(ask(1_001), (2, 2));
+        // The last moment there is.
+        let last = i64::MAX / 1_000 + 1;
+        assert_eq!(ask(i64::MAX as u64), (last, last));
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)] // one end-to-end table covering all the per-field codes.

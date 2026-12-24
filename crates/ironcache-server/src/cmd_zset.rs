@@ -63,7 +63,9 @@
 //! [`OccupiedEntryMut::as_zset_mut`]: ironcache_storage::OccupiedEntryMut::as_zset_mut
 //! [`format_human_double`]: ironcache_protocol::format_human_double
 
-use crate::cmd_util::{ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound};
+use crate::cmd_util::{
+    ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_with_repeats,
+};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
@@ -1274,11 +1276,14 @@ fn zrandmember_reply(
         }
         Some(c) => {
             // Negative: WITH REPEATS, exactly |count|, each drawn independently.
-            let want = c.unsigned_abs() as usize;
-            let chosen: Vec<(Vec<u8>, f64)> = (0..want)
-                .map(|_| members[(rng.next() % n as u64) as usize].clone())
-                .collect();
-            members_reply(chosen, with_scores)
+            let size = |pick: usize| members[pick].0.len();
+            match pick_with_repeats(c.unsigned_abs(), n, || rng.next(), size) {
+                Ok(chosen) => {
+                    let chosen = chosen.into_iter().map(|pick| members[pick].clone());
+                    members_reply(chosen.collect(), with_scores)
+                }
+                Err(error) => Value::error(error),
+            }
         }
     }
 }

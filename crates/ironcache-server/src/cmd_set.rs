@@ -55,7 +55,7 @@
 //! [`SetValue::is_listpack`]: ironcache_storage::SetValue::is_listpack
 //! [`OccupiedEntryMut::as_set_mut`]: ironcache_storage::OccupiedEntryMut::as_set_mut
 
-use crate::cmd_util::{ascii_upper, parse_i64};
+use crate::cmd_util::{ascii_upper, parse_i64, pick_with_repeats};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
@@ -439,14 +439,16 @@ fn srandmember_reply(members: &[Vec<u8>], count: Option<i64>, seed: u64) -> Valu
             Value::Array(Some(chosen.into_iter().map(bulk).collect()))
         }
         Some(c) => {
-            // Negative: WITH REPEATS, exactly |count| members (each drawn independently). A
-            // large |count| allocates |count| slots; this MATCHES Redis's own unbounded
-            // SRANDMEMBER-negative-count behavior (parity, not a bug; deferred #8 follow-up).
-            let want = c.unsigned_abs() as usize;
-            let out: Vec<Value> = (0..want)
-                .map(|_| bulk(members[(rng.next() % n as u64) as usize].clone()))
-                .collect();
-            Value::Array(Some(out))
+            // Negative: WITH REPEATS, exactly |count| members (each drawn independently). Redis
+            // has no limit there; it runs out of memory instead.
+            let size = |pick: usize| members[pick].len();
+            match pick_with_repeats(c.unsigned_abs(), n, || rng.next(), size) {
+                Ok(chosen) => {
+                    let chosen = chosen.into_iter().map(|pick| bulk(members[pick].clone()));
+                    Value::Array(Some(chosen.collect()))
+                }
+                Err(error) => Value::error(error),
+            }
         }
     }
 }
