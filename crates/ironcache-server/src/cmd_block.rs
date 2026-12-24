@@ -32,6 +32,12 @@ use ironcache_storage::{ExpireWrite, RmwAction, RmwEntry, RmwStep, Store, UnixMi
 /// the in-MULTI no-block path, and the registry cross-check contract.
 #[must_use]
 pub fn is_blocking_command(cmd_upper: &[u8]) -> bool {
+    is_blocking_pop(cmd_upper) || cmd_upper == b"WAIT"
+}
+
+/// The blocking commands that wait for a key: all of them but `WAIT`.
+#[must_use]
+pub fn is_blocking_pop(cmd_upper: &[u8]) -> bool {
     matches!(
         cmd_upper,
         b"BLPOP"
@@ -42,7 +48,6 @@ pub fn is_blocking_command(cmd_upper: &[u8]) -> bool {
             | b"BZPOPMIN"
             | b"BZPOPMAX"
             | b"BZMPOP"
-            | b"WAIT"
     )
 }
 
@@ -377,8 +382,12 @@ pub fn cmd_block_nonblocking<S: Store>(
         Ok(s) => s,
         Err(e) => return Value::error(e),
     };
-    // Data present (or a WRONGTYPE) -> that reply; every key empty -> the nil-array (no park).
-    try_block_op(store, db, now, &spec).unwrap_or_else(block_timeout_reply)
+    // Data present (or a WRONGTYPE) -> that reply; every key empty -> nothing, at once. Like in Redis
+    // that is a null array, except for a move: its reply is an element, so there it is a null string.
+    try_block_op(store, db, now, &spec).unwrap_or_else(|| match spec.op {
+        BlockOp::Move { .. } => Value::Null,
+        _ => block_timeout_reply(),
+    })
 }
 
 /// BLPOP/BRPOP attempt: pop one element from the FIRST non-empty list (in `keys` order),

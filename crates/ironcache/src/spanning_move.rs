@@ -102,11 +102,7 @@ async fn route_to_owner(
     req: &Request,
 ) -> Value {
     let owner = owner_shard(key, home.total);
-    if owner == home.index {
-        coordinator::run_local_keyed(ctx, req, db).value
-    } else {
-        coordinator::dispatch_one_value(inbox, owner, req, db).await
-    }
+    coordinator::run_on_owner(inbox, ctx, home, owner, req, db).await
 }
 
 /// The home-core dispatch for a SHARD-SPANNING src/dst move command (SMOVE / LMOVE /

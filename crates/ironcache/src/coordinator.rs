@@ -28,8 +28,11 @@
 //! INSIDE one synchronous call and holds NOTHING across the `rx.recv().await` in the
 //! drain loop, exactly the contract the expiry timer task already follows.
 
+use crate::locks::{self, Held, LockSet};
 use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_state, shard_store, shard_wheel};
 use ironcache_env::Clock;
+use ironcache_protocol::ErrorReply;
+use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 // `Admit` (evict_to_fit) + `Store` (used_memory) are brought into scope for the load-on-boot
@@ -38,7 +41,7 @@ use ironcache_server::{
     CommandClass, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, classify,
     dispatch_remote_keyed, dispatch_remote_whole_keyspace,
 };
-use ironcache_storage::{Admit, Store};
+use ironcache_storage::{Admit, Store, Watch, WatchEntry};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -106,6 +109,71 @@ pub enum ShardWork {
         /// The reply channel: one [`ShardReply`] per request, in request order (consumed once).
         reply: oneshot::Sender<Vec<ShardReply>>,
     },
+    /// The commands of a transaction that run on this shard, one after the other with nothing in
+    /// between: all of them, or in a session ([`crate::session`]) those up to the next command that
+    /// needs several shards.
+    Transaction {
+        /// The keys the client watches here. If one of them has changed, nothing runs.
+        watched: Vec<WatchEntry>,
+        /// The database they run in.
+        db: u32,
+        /// The commands, in order.
+        commands: Vec<Request>,
+        /// Where to send what came of it.
+        reply: oneshot::Sender<Transacted>,
+    },
+    /// Hold locks here for a transaction that needs several shards, and run what it sends.
+    Session(Box<crate::session::Join>),
+    /// Watch keys of this shard for a client of another one.
+    Watch {
+        /// The database the client is in.
+        db: u32,
+        /// The keys to watch.
+        keys: Vec<bytes::Bytes>,
+        /// Where to send the entries that tell later whether a key has changed.
+        reply: oneshot::Sender<Vec<WatchEntry>>,
+    },
+    /// Stop watching keys of this shard.
+    Unwatch(Vec<WatchEntry>),
+}
+
+impl ShardWork {
+    /// What this work touches, so what must not be locked by somebody else when it runs. A session is
+    /// not in here: it asks for its locks itself.
+    fn touches(&self) -> LockSet {
+        let mut set = LockSet::default();
+        let mut add = |request: &Request| {
+            set.add_command(&crate::serve::ascii_upper(request.command()), request);
+        };
+        match self {
+            ShardWork::Single { request, .. } => add(request),
+            ShardWork::Batch { requests, .. } => requests.iter().for_each(add),
+            ShardWork::Transaction {
+                watched, commands, ..
+            } => {
+                commands.iter().for_each(add);
+                set.add_watched(watched);
+            }
+            ShardWork::Watch { keys, .. } => {
+                for key in keys {
+                    set.add_key(key.clone(), locks::Access::Read);
+                }
+            }
+            ShardWork::Session(_) | ShardWork::Unwatch(_) => {}
+        }
+        set
+    }
+}
+
+/// What came of a [`ShardWork::Transaction`].
+#[derive(Debug)]
+pub enum Transacted {
+    /// Every command ran. Their replies, in order.
+    Done(Vec<Value>),
+    /// A watched key has changed, so nothing ran.
+    Changed,
+    /// The shard takes no writes at the moment, so nothing ran.
+    Loading,
 }
 
 /// The reply for one [`ShardWork`]: the command's [`Value`] plus the counter deltas it
@@ -125,6 +193,16 @@ pub struct ShardReply {
     pub deltas: CounterDeltas,
 }
 
+impl ShardReply {
+    /// The command has not run.
+    fn refused(error: ErrorReply) -> Self {
+        ShardReply {
+            value: Value::error(error),
+            deltas: CounterDeltas::default(),
+        }
+    }
+}
+
 /// The set of per-shard inbound queues, indexed by shard. Shared (cloned) into every
 /// shard's serve closure so any home core can enqueue to any owning shard.
 ///
@@ -132,7 +210,68 @@ pub struct ShardReply {
 /// boot, never resized, and cloned cheaply per connection; the senders are `Send + Sync`
 /// (tokio MPSC). This is NOT a `std::sync` lock (the invariant the hot-path lint guards):
 /// it is an `Arc` over lock-free channel senders.
-pub type Inbox = Arc<[mpsc::Sender<ShardWork>]>;
+///
+/// A transaction that needs several shards has an inbox of its own ([`crate::session`]). It leads past
+/// the locks that the transaction holds on them.
+#[derive(Debug, Clone)]
+pub struct Inbox {
+    queues: Arc<[mpsc::Sender<ShardWork>]>,
+    in_session: bool,
+}
+
+impl std::ops::Deref for Inbox {
+    type Target = [mpsc::Sender<ShardWork>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.queues
+    }
+}
+
+impl From<Vec<mpsc::Sender<ShardWork>>> for Inbox {
+    fn from(queues: Vec<mpsc::Sender<ShardWork>>) -> Self {
+        Inbox {
+            queues: queues.into(),
+            in_session: false,
+        }
+    }
+}
+
+impl Inbox {
+    /// The inbox of a session, which leads to the tasks that hold its locks.
+    pub(crate) fn of_session(queues: Vec<mpsc::Sender<ShardWork>>) -> Self {
+        Inbox {
+            queues: queues.into(),
+            in_session: true,
+        }
+    }
+
+    /// [`turn`] for `request`. A session has the locks already, so it never waits.
+    pub(crate) async fn turn(&self, request: &Request) -> Result<Option<Held>, ErrorReply> {
+        if self.in_session {
+            return Ok(None);
+        }
+        turn(|| LockSet::of(&crate::serve::ascii_upper(request.command()), request)).await
+    }
+}
+
+/// Wait until a command that `touches` this may run on THIS shard, because no transaction holds a lock
+/// on it. Keep the answer until it has run.
+///
+/// # Errors
+/// The command writes, and the shard takes no writes any more. That has to be known when the command
+/// runs. A live upgrade stands in the same line as the command, and what is written after its turn never
+/// gets to the new server; nor is it in the snapshot of a server that stops.
+pub(crate) async fn turn(touches: impl Fn() -> LockSet) -> Result<Option<Held>, ErrorReply> {
+    let held = if locks::in_use() {
+        locks::turn(touches()).await
+    } else {
+        None
+    };
+    if crate::serve::is_shard_closed() && touches().writes() {
+        return Err(ErrorReply::loading());
+    }
+    Ok(held)
+}
 
 /// The receiver end of a single deferred cross-shard hop (from [`dispatch_via_send`]); the serve
 /// loop parks a run of these and drains them together via [`finish_hop`].
@@ -451,10 +590,10 @@ pub async fn run_drain_loop(
                         idle_ticks = 0;
                         // Run the unit(s) + fire the per-request blocking-wake (PROD-9) + keyspace-
                         // publish (PROD-8) side effects. A `Batch` (#674) runs each request in order
-                        // with the same per-request side effects, one reply Vec back. `spawn_save=true`:
-                        // an `__ICSAVE` runs OFF the drain loop (the #676 HOL-block fix) so this loop
-                        // keeps draining cross-shard hops during the save.
-                        process_shard_work(&ctx, &inbox, shard_index, work, true).await;
+                        // with the same per-request side effects, one reply Vec back. An `__ICSAVE` runs
+                        // OFF the drain loop (the #676 HOL-block fix) so this loop keeps draining
+                        // cross-shard hops during the save.
+                        process_shard_work(&ctx, &inbox, shard_index, work);
                     }
                     // All senders dropped (the process is already tearing down): stop the loop.
                     None => return,
@@ -570,22 +709,47 @@ fn spawn_shard_cutover(
 /// runs each request IN ORDER, folds the per-request side effects for each (identical to the `Single`
 /// path), collects one [`ShardReply`] per request, and sends the `Vec` back once. The final DATA
 /// STATE, the wire bytes, and every counter/keyspace event are identical to N `Single`s; the one
-/// nuance is WAKE-INTERLEAVE TIMING: the shard is single-threaded and `run_drained_unit` yields only for
-/// `__ICSAVE` (never a keyed hop, so never inside a batch), so a batch runs to COMPLETION before any
+/// nuance is WAKE-INTERLEAVE TIMING: the shard is single-threaded and nothing here yields, so a batch
+/// runs to COMPLETION before any
 /// woken blocking waiter is scheduled -- whereas N Singles have a yield point between each. A woken
 /// waiter re-attempts against LIVE state (it snapshots nothing), so this changes only WHEN it observes
 /// the data, not the result, and Redis anyway serves a client's whole input buffer before blocked
 /// clients -- so if anything this is closer to Redis, not a divergence.
-async fn process_shard_work(
+///
+/// Work that has to wait for a transaction's locks does so in a task of its own. The loop itself must
+/// never wait for a lock: everything behind it would be stuck, down to the requests of other
+/// transactions, and two shards could end up waiting for each other. Nothing is reordered by that: a
+/// connection has at most one piece of work on its way to a shard.
+fn process_shard_work(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, work: ShardWork) {
+    if locks::in_use() {
+        let touches = work.touches();
+        if locks::blocked(&touches) {
+            let (ctx, inbox) = (ctx.clone(), inbox.clone());
+            ironcache_runtime::TokioRuntime::new().spawn_on_shard(async move {
+                let _held = locks::take(touches).await;
+                run_shard_work(&ctx, &inbox, shard_index, work, false);
+            });
+            return;
+        }
+    }
+    run_shard_work(ctx, inbox, shard_index, work, false);
+}
+
+/// Run a piece of work whose turn it is.
+///
+/// What a session sends (`in_session`) runs even if the shard has stopped to take writes in the
+/// meantime. The session was let in before that, and it must not end halfway. Whoever stops the writes
+/// has to wait for it.
+pub(crate) fn run_shard_work(
     ctx: &ServerContext,
     inbox: &Inbox,
     shard_index: usize,
     work: ShardWork,
-    spawn_save: bool,
+    in_session: bool,
 ) {
     match work {
         ShardWork::Single { request, db, reply } => {
-            // #676 HOL-BLOCK FIX (STEADY STATE only, `spawn_save`): `__ICSAVE` runs the whole per-shard
+            // #676 HOL-BLOCK FIX: `__ICSAVE` runs the whole per-shard
             // dump (freeze + await the off-core persist thread). Awaiting it INLINE here PARKED this
             // shard's drain loop for the ENTIRE save wall-time, so every cross-shard HOP queued to this
             // shard stalled ~the save duration (measured: during-save p99.9 ~= save wall-time; ~7/8 of
@@ -600,11 +764,9 @@ async fn process_shard_work(
             // so a shard never has two saves in flight. A save produces no keyspace events and wakes no
             // blocking waiter, so those side effects are N/A on this path.
             //
-            // The drain loop always asks for this, also while the server stops: it stays until the save
-            // before the exit is over, so the task is not cut off.
-            if spawn_save && crate::serve::ascii_upper(request.command()) == crate::persist::ICSAVE
-            {
-                use ironcache_runtime::Runtime;
+            // This also goes for the save before the exit: the drain loop stays until it is over, so the
+            // task is not cut off.
+            if crate::serve::ascii_upper(request.command()) == crate::persist::ICSAVE {
                 let ctx = ctx.clone();
                 ironcache_runtime::TokioRuntime::new().spawn_on_shard(async move {
                     let r = run_local_save(&ctx, &request).await;
@@ -612,7 +774,7 @@ async fn process_shard_work(
                 });
                 return;
             }
-            let r = run_drained_unit(ctx, &request, db).await;
+            let r = run_remote(ctx, &request, db, in_session);
             let _ = reply.send(r);
             // BLOCKING WAKE (PROD-9) + KEYSPACE NOTIFICATIONS (PROD-8): a cross-shard write that ran
             // here may wake a blocking waiter parked on THIS shard and recorded keyspace events; both
@@ -627,7 +789,7 @@ async fn process_shard_work(
         } => {
             let mut replies = Vec::with_capacity(requests.len());
             for request in &requests {
-                let r = run_drained_unit(ctx, request, db).await;
+                let r = run_remote(ctx, request, db, in_session);
                 replies.push(r);
                 // Per-request side effects, IN ORDER -- identical to the Single path per command.
                 crate::serve::wake_blocking_waiters_for_shard(db, request);
@@ -635,24 +797,102 @@ async fn process_shard_work(
             }
             let _ = reply.send(replies);
         }
+        ShardWork::Transaction {
+            watched,
+            db,
+            commands,
+            reply,
+        } => {
+            let done = if in_session {
+                Transacted::Done(run_commands(ctx, inbox, shard_index, db, &commands))
+            } else {
+                run_transaction(ctx, inbox, shard_index, &watched, db, &commands)
+            };
+            let _ = reply.send(done);
+        }
+        ShardWork::Session(join) => crate::session::join(ctx, inbox, shard_index, *join),
+        ShardWork::Watch { db, keys, reply } => {
+            if let Err(entries) = reply.send(watch_here(ctx, db, &keys)) {
+                // The client is gone.
+                this_shards_store(ctx).borrow_mut().unwatch(&entries);
+            }
+        }
+        ShardWork::Unwatch(entries) => this_shards_store(ctx).borrow_mut().unwatch(&entries),
     }
 }
 
-/// Dispatch ONE drained cross-shard unit, routing the async YIELDING save path for `__ICSAVE`
-/// and the SYNCHRONOUS [`run_remote`] for everything else (#571).
-///
-/// This is the single drain-loop entry point. The `__ICSAVE` partial dumps the WHOLE shard
-/// partition, and the dump now YIELDS between snapshot chunks (a bounded, predictable BGSAVE tail
-/// instead of a full-keyspace block) via [`run_local_save`], so it MUST run on an async path. Every
-/// OTHER unit -- the hot cross-shard keyed commands and the whole-keyspace partials -- stays on the
-/// SYNCHRONOUS `run_remote` (which returns before any await, holding no borrow across one), so the
-/// hot path is NOT dragged onto the async state machine: the `.await` here resolves immediately for
-/// the non-save common case.
-async fn run_drained_unit(ctx: &ServerContext, request: &Request, db: u32) -> ShardReply {
-    if crate::serve::ascii_upper(request.command()) == crate::persist::ICSAVE {
-        return run_local_save(ctx, request).await;
+/// The store of the shard this runs on.
+pub(crate) fn this_shards_store(ctx: &ServerContext) -> Rc<RefCell<ShardStoreImpl>> {
+    shard_store(
+        ctx.databases,
+        ctx.info.maxmemory_policy,
+        crate::serve::scan_reserved_bits(ctx.shards),
+    )
+}
+
+/// Start watching `keys`, which are on this shard, for a client in the database `db`.
+pub(crate) fn watch_here(ctx: &ServerContext, db: u32, keys: &[bytes::Bytes]) -> Vec<WatchEntry> {
+    let now = UnixMillis(shard_env().borrow().now_unix_millis());
+    let store = this_shards_store(ctx);
+    let mut store = store.borrow_mut();
+    keys.iter()
+        .map(|key| store.watch_snapshot(db, key, now))
+        .collect()
+}
+
+/// Whether a client's watch on `watched`, keys of this shard, has caught a change.
+pub(crate) fn has_changed(ctx: &ServerContext, watched: &[WatchEntry]) -> bool {
+    if watched.is_empty() {
+        return false;
     }
-    run_remote(ctx, request, db)
+    let now = UnixMillis(shard_env().borrow().now_unix_millis());
+    let store = this_shards_store(ctx);
+    let mut store = store.borrow_mut();
+    watched.iter().any(|entry| store.watch_is_dirty(entry, now))
+}
+
+/// Run a transaction that this shard has all the keys of, unless it is not to run.
+pub(crate) fn run_transaction(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    shard_index: usize,
+    watched: &[WatchEntry],
+    db: u32,
+    commands: &[Request],
+) -> Transacted {
+    if crate::serve::is_shard_closed()
+        && commands.iter().any(|request| {
+            ironcache_server::is_write(&crate::serve::ascii_upper(request.command()))
+        })
+    {
+        return Transacted::Loading;
+    }
+    if has_changed(ctx, watched) {
+        return Transacted::Changed;
+    }
+    Transacted::Done(run_commands(ctx, inbox, shard_index, db, commands))
+}
+
+/// Run `commands` on this shard, which owns all their keys, with nothing in between. They all see the
+/// same time, like the commands of a transaction that stays on the client's own shard.
+pub(crate) fn run_commands(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    shard_index: usize,
+    db: u32,
+    commands: &[Request],
+) -> Vec<Value> {
+    let now = UnixMillis(shard_env().borrow().now_unix_millis());
+    let replies = commands
+        .iter()
+        .map(|request| {
+            let reply = run_keyed_at(ctx, request, db, now);
+            crate::serve::wake_blocking_waiters_for_shard(db, request);
+            reply.value
+        })
+        .collect();
+    publish_pending_keyspace_events(inbox, shard_index);
+    replies
 }
 
 /// Run ONE unit of remote keyed work against THIS shard's thread-local state, returning
@@ -668,7 +908,7 @@ async fn run_drained_unit(ctx: &ServerContext, request: &Request, db: u32) -> Sh
 ///
 /// Every borrow is taken and dropped inside this function: nothing escapes to be held
 /// across the caller's `.await` (the no-borrow-across-await contract).
-fn run_remote(ctx: &ServerContext, request: &Request, db: u32) -> ShardReply {
+fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool) -> ShardReply {
     // INTERNAL `__ICPUBLISH <channel> <payload>` (SERVER_PUSH.md #20, PR 91a): the cross-shard
     // PUBLISH fan-out. It touches the per-shard SUBSCRIPTION table, NOT the store/wheel/env, so
     // it is handled BEFORE any store borrow and produces NO counter deltas (a PUBLISH is not a
@@ -696,12 +936,12 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32) -> ShardReply {
     }
 
     // NOTE (#571): `__ICSAVE` is NOT handled here. Because the per-shard dump now YIELDS between
-    // snapshot chunks (a bounded save tail, not a full-keyspace block), it is an ASYNC unit and is
-    // dispatched by [`run_drained_unit`] on the drain loop BEFORE this synchronous `run_remote` is
-    // reached (via the yielding [`run_local_save`]). Keeping `run_remote` fully SYNCHRONOUS keeps the
+    // snapshot chunks (a bounded save tail, not a full-keyspace block), it is an ASYNC unit, and
+    // [`run_shard_work`] gives it a task of its own BEFORE this synchronous `run_remote` is
+    // reached (the yielding [`run_local_save`]). Keeping `run_remote` fully SYNCHRONOUS keeps the
     // hot cross-shard keyed / whole-keyspace path off the async state machine; only the save path is
     // async. A stray `__ICSAVE` reaching here would fall through to the keyed dispatcher, which
-    // defensively refuses a mis-routed internal verb -- but `run_drained_unit` intercepts it first.
+    // defensively refuses a mis-routed internal verb -- but `run_shard_work` intercepts it first.
 
     // INTERNAL `__ICPUBSUB <subcommand> [args]` (SERVER_PUSH.md #20, PR 91b): the cross-shard
     // PUBSUB-introspection gather. Like `__ICPUBLISH` it touches ONLY the per-shard SUBSCRIPTION
@@ -784,16 +1024,15 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32) -> ShardReply {
     // shard's latched cut offset E during the brief window where the owner is quiesced but the
     // sender's home shard is not yet (the flag is PER-SHARD, so the two do not flip atomically). It
     // reads THIS (owning) shard's core-local flag on THIS shard's thread: one predictable-not-taken
-    // bool load on the default path, short-circuiting the write classifier. Cross-shard hops are
-    // never inside a MULTI (a cross-shard transaction is rejected at queue time), so the classifier
-    // runs with `in_multi = false` / no staged batch. Reads pass straight through.
-    if crate::serve::refuses_passed_on_writes()
+    // bool load on the default path, short-circuiting the write classifier. Nothing that comes here is
+    // being queued in a MULTI (a transaction's commands are sent once it runs), so the classifier
+    // runs with `in_multi = false` / no staged batch. Reads pass straight through, and so does a
+    // session, which had its turn when it got its locks.
+    if !in_session
+        && crate::serve::is_shard_closed()
         && ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[])
     {
-        return ShardReply {
-            value: Value::error(ironcache_protocol::ErrorReply::loading()),
-            deltas: CounterDeltas::default(),
-        };
+        return ShardReply::refused(ErrorReply::loading());
     }
 
     // The internal whole-keyspace partials run `cmd_keyspace` / `db_len` reads over THIS shard's
@@ -1071,6 +1310,26 @@ pub async fn dispatch_one_value(inbox: &Inbox, target: usize, request: &Request,
     }
 }
 
+/// Run `request` on shard `owner`, which owns all its keys, and return the reply unencoded: right here
+/// if that is this shard, else by a hop.
+pub async fn run_on_owner(
+    inbox: &Inbox,
+    ctx: &ServerContext,
+    home: ShardId,
+    owner: usize,
+    request: &Request,
+    db: u32,
+) -> Value {
+    if owner == home.index {
+        match inbox.turn(request).await {
+            Ok(_turn) => run_local_keyed(ctx, request, db).value,
+            Err(error) => Value::error(error),
+        }
+    } else {
+        dispatch_one_value(inbox, owner, request, db).await
+    }
+}
+
 /// CROSS-SHARD KEY-PRESENCE query (HA-6 online slot migration on a MULTI-SHARD node,
 /// COORDINATOR.md #107): ask the shard that OWNS `key` whether it is PRESENT and LIVE, returning
 /// the bool. This is the cross-shard counterpart of a local `contains_live`, reusing the EXACT
@@ -1170,7 +1429,11 @@ pub async fn fan_out_all(
 
     // The HOME shard's partial: run LOCALLY + SYNCHRONOUSLY on the home thread-locals (the
     // `local` closure), exactly like the single-key local fast path -- no self-channel hop.
-    replies.push((home, local()));
+    let reply = match inbox.turn(request).await {
+        Ok(_turn) => local(),
+        Err(error) => ShardReply::refused(error),
+    };
+    replies.push((home, reply));
 
     // Gather the remote replies. A cancelled oneshot (the owning shard's drain loop went
     // away after we enqueued) maps to a shard-unavailable reply, never a hang/panic.
@@ -1251,7 +1514,11 @@ pub async fn fan_out_split(
     // home thread-locals, exactly like the single-key local fast path -- no self-channel
     // hop. The closure returns before any await, so no borrow is held across the awaits.
     if let Some(req) = home_subreq {
-        replies.push((home.index, local(&req)));
+        let reply = match inbox.turn(&req).await {
+            Ok(_turn) => local(&req),
+            Err(error) => ShardReply::refused(error),
+        };
+        replies.push((home.index, reply));
     }
 
     // Gather the remote replies. A cancelled oneshot (the owning shard's drain loop went
@@ -1351,16 +1618,16 @@ pub async fn fan_out_save(
 /// inside this synchronous call (the no-borrow-across-await contract).
 #[must_use]
 pub fn run_local_keyed(ctx: &ServerContext, request: &Request, db: u32) -> ShardReply {
+    let now = UnixMillis(shard_env().borrow().now_unix_millis());
+    run_keyed_at(ctx, request, db, now)
+}
+
+/// [`run_local_keyed`] at a time the caller has read, for several commands that belong together.
+fn run_keyed_at(ctx: &ServerContext, request: &Request, db: u32, now: UnixMillis) -> ShardReply {
     let env = shard_env();
-    let store_rc = shard_store(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        crate::serve::scan_reserved_bits(ctx.shards),
-    );
+    let store_rc = this_shards_store(ctx);
     let wheel_rc = shard_wheel();
     let state_rc = shard_state();
-
-    let now = UnixMillis(env.borrow().now_unix_millis());
     let mut shard_generation = state_rc.borrow().last_policy_generation;
 
     let mut deltas = CounterDeltas::default();
@@ -2631,10 +2898,7 @@ fn merge_pubsub_numpat(replies: Vec<(usize, ShardReply)>) -> Value {
 /// [`fan_out_all`] so a dead shard contributes a well-formed error rather than a hang;
 /// no counter deltas are attributed (the command never ran on that shard).
 fn shard_unavailable_reply() -> ShardReply {
-    ShardReply {
-        value: Value::error(shard_unavailable_error()),
-        deltas: CounterDeltas::default(),
-    }
+    ShardReply::refused(shard_unavailable_error())
 }
 
 /// The message of [`shard_unavailable_error`], without the `-ERR `.
@@ -2654,7 +2918,7 @@ pub(crate) fn first_error(
 /// The error a home core encodes when the owning shard is unreachable (its drain loop /
 /// receiver is gone, only during shutdown or a shard panic). A generic `-ERR` so the
 /// client gets a well-formed RESP reply instead of a stalled connection.
-fn shard_unavailable_error() -> ironcache_protocol::ErrorReply {
+pub(crate) fn shard_unavailable_error() -> ironcache_protocol::ErrorReply {
     ironcache_protocol::ErrorReply::err(SHARD_UNAVAILABLE_MSG)
 }
 

@@ -314,6 +314,81 @@ fn watch_foreign_slot_key_is_moved() {
     });
 }
 
+/// Send `line` (words separated by spaces) and return the raw reply.
+async fn ask(client: &mut TcpStream, line: &str) -> String {
+    use std::fmt::Write as _;
+    let words: Vec<&str> = line.split(' ').collect();
+    let mut frame = format!("*{}\r\n", words.len());
+    for word in words {
+        write!(frame, "${}\r\n{word}\r\n", word.len()).unwrap();
+    }
+    client.write_all(frame.as_bytes()).await.unwrap();
+    String::from_utf8(read_raw(client).await).unwrap()
+}
+
+#[test]
+fn a_blocking_pop_of_a_foreign_slot_is_moved() {
+    with_runtime(async {
+        let (n1, n2, port1, port2) = boot_two_nodes();
+        let mut c = connect_retry(port1).await;
+        let (mine, theirs) = (key_in_range(0, 8191), key_in_range(8192, 16383));
+        let moved = format!(
+            "-MOVED {} 127.0.0.1:{port2}\r\n",
+            key_slot(theirs.as_bytes())
+        );
+        // To wait here would be to wait for ever: the pushes go to the other node.
+        for line in [
+            format!("BLPOP {theirs} 0"),
+            format!("BLMOVE {theirs} {theirs} LEFT RIGHT 0"),
+            format!("BZMPOP 0 1 {theirs} MIN"),
+        ] {
+            assert_eq!(ask(&mut c, &line).await, moved, "{line}");
+        }
+        let both = ask(&mut c, &format!("BLPOP {mine} {theirs} 0")).await;
+        assert!(both.starts_with("-CROSSSLOT "), "{both}");
+        let timed_out = ask(&mut c, &format!("BLPOP {mine} 0.01")).await;
+        assert_eq!(timed_out, "*-1\r\n");
+
+        drop(c);
+        n1.shutdown_and_join().unwrap();
+        n2.shutdown_and_join().unwrap();
+    });
+}
+
+#[test]
+fn a_transaction_is_moved_with_its_slot() {
+    with_runtime(async {
+        let (n1, n2, port1, port2) = boot_two_nodes();
+        let mut c = connect_retry(port1).await;
+        let (mine, theirs) = (key_in_range(0, 8191), key_in_range(8192, 16383));
+        let (slot, foreign) = (key_slot(mine.as_bytes()), key_slot(theirs.as_bytes()));
+
+        // A key that is on the other node already is refused at once, and dooms the transaction.
+        ask(&mut c, "MULTI").await;
+        let queued = ask(&mut c, &format!("SET {theirs} v")).await;
+        assert_eq!(queued, format!("-MOVED {foreign} 127.0.0.1:{port2}\r\n"));
+        let exec = ask(&mut c, "EXEC").await;
+        assert!(exec.starts_with("-EXECABORT "), "{exec}");
+
+        // One that leaves between the queueing and the EXEC: that goes to the new node as a whole.
+        ask(&mut c, "MULTI").await;
+        assert_eq!(ask(&mut c, &format!("SET {mine} v")).await, "+QUEUED\r\n");
+        let mut admin = connect_retry(port1).await;
+        let assigned = ask(&mut admin, &format!("CLUSTER SETSLOT {slot} NODE {ID2}")).await;
+        assert_eq!(assigned, "+OK\r\n");
+        assert_eq!(
+            ask(&mut c, "EXEC").await,
+            format!("-MOVED {slot} 127.0.0.1:{port2}\r\n")
+        );
+        // It is over.
+        assert_eq!(ask(&mut c, "EXEC").await, "-ERR EXEC without MULTI\r\n");
+
+        drop((c, admin));
+        n1.shutdown_and_join().unwrap();
+        n2.shutdown_and_join().unwrap();
+    });
+}
+
 #[test]
 fn cluster_slots_and_info_reflect_the_two_node_map() {
     with_runtime(async {

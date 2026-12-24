@@ -1,65 +1,30 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Routing/dispatch CLASSIFICATION predicates split out of `serve.rs` (#625): the small, pure
-//! command-shape gates the serve router consults to pick a route (home-owned vs hop, serve-layer
-//! pub/sub, the multi-key + spanning-combine fan-out families, the spanning-MOVE reject), plus the
-//! two internal-verb / spanning-MOVE reject encoders. Leaf helpers with no serve state beyond the
-//! reply-encoder shim. Behavior-preserving relocation: the bodies are byte-identical.
+//! command-shape gates the serve router consults to pick a route (the subscribe family, the multi-key
+//! and spanning-combine fan-out families, the spanning-MOVE reject), plus the replies to an internal
+//! verb and to a command that does not work across shards. Leaf helpers with no serve state beyond the
+//! reply-encoder shim.
 
 use super::{ShardState, encode_into};
-use ironcache_runtime::bootstrap::ShardId;
-use ironcache_server::{ConnState, Request, route};
+use ironcache_protocol::ErrorReply;
+use ironcache_server::{ConnState, Request};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Whether EVERY routing key of a KEYED data command (`KeyedSingle`/`KeyedMulti`) is owned
-/// by the HOME shard (COORDINATOR.md #107, the in-MULTI cross-shard guard). Used inside a
-/// transaction to decide whether a queued command is safe to run home-only at EXEC: only a
-/// command whose keys are ALL home-owned may queue (and later EXEC correctly home-only); any
-/// key on a remote shard means home-only EXEC would silently lose the write, so the caller
-/// rejects + dirties the transaction instead.
+/// Whether `cmd_upper` starts or ends a subscription (SERVER_PUSH.md #20).
 ///
-/// It reuses the SAME key-extraction the router uses ([`route::single_key`] for the single-key
-/// fast path, [`route::command_keys`] for multi-key), so "which bytes are keys" cannot drift
-/// from the routing decision. A command with NO extractable key (a malformed / short request,
-/// `KeySpec::None`) has no remote key, so it is treated as home-owned: it queues and the home
-/// handler emits the proper runtime error as the EXEC array element (matching Redis, where a
-/// queued command's argument error surfaces at run time, not queue time).
-pub(crate) fn all_keys_home_owned(cmd_upper: &[u8], request: &Request, home: ShardId) -> bool {
-    let is_home = |key: &[u8]| route::owner_shard(key, home.total) == home.index;
-    match route::classify(cmd_upper) {
-        route::CommandClass::KeyedSingle => route::single_key(request).is_none_or(is_home),
-        route::CommandClass::KeyedMulti => match route::command_keys(cmd_upper, request) {
-            route::KeySpec::None => true,
-            route::KeySpec::One(k) => is_home(k),
-            route::KeySpec::Many(keys) => keys.iter().all(|k| is_home(k)),
-        },
-        // Only keyed commands reach this helper (the caller gates on `keyed`); a control /
-        // whole-keyspace command has no owned key, so treat it as home (it never routes
-        // remotely from inside MULTI anyway).
-        route::CommandClass::AlwaysHome | route::CommandClass::WholeKeyspace => true,
-    }
-}
-
-/// Whether `cmd_upper` is one of the SERVE-LAYER pub/sub commands intercepted by
-/// [`try_handle_pubsub`] (SERVER_PUSH.md #20): SUBSCRIBE / UNSUBSCRIBE / PSUBSCRIBE /
-/// PUNSUBSCRIBE / PUBLISH / PUBSUB. These are handled in the serve layer (not `dispatch_inner`),
-/// so EXEC cannot replay them; the in-MULTI reject (FIX C) uses this to decide which commands to
-/// reject + dirty inside a transaction. PING is NOT in this set (a subscribed PING is handled by
-/// `try_handle_pubsub` but PING is a normal command that DOES reach `dispatch_inner`, so it
-/// queues + replays at EXEC like any other command).
-pub(crate) fn is_serve_pubsub_command(cmd_upper: &[u8]) -> bool {
+/// Their confirmations are pushes, one for each channel, and not a reply. So they cannot be queued in a
+/// `MULTI`: there is no place for them among the replies of the `EXEC`.
+pub(crate) fn is_subscribe_command(cmd_upper: &[u8]) -> bool {
     matches!(
         cmd_upper,
         b"SUBSCRIBE"
             | b"UNSUBSCRIBE"
             | b"PSUBSCRIBE"
             | b"PUNSUBSCRIBE"
-            | b"PUBLISH"
-            | b"PUBSUB"
-            // Sharded Pub/Sub (#410): SSUBSCRIBE / SUNSUBSCRIBE / SPUBLISH are serve-routed too.
+            // Sharded Pub/Sub (#410).
             | b"SSUBSCRIBE"
             | b"SUNSUBSCRIBE"
-            | b"SPUBLISH"
     )
 }
 
@@ -173,8 +138,8 @@ pub(crate) fn is_fan_out_spanning_move(cmd_upper: &[u8]) -> bool {
 /// yet -- `Keyspace::move_object` is same-shard only by design); LMPOP / ZMPOP are
 /// first-non-empty multi-key pops; SORT ... STORE writes a sorted projection. A spanning
 /// invocation is rejected with a clear, descriptive error naming the co-location (hash-tag)
-/// remedy (see [`reject_spanning_move`]), the SAME "correct, or explicitly aborted, never
-/// silently wrong" contract the cross-shard MULTI/EXEC + WATCH guards follow. NOTE: SORT is
+/// remedy (see [`unsupported_across_shards`]): correct, or explicitly refused, never silently
+/// wrong. NOTE: SORT is
 /// only rejected when it carries a STORE dest on a DIFFERENT owner than the source (the gate
 /// caller checks `owner_shard_set == None`, which a SORT without STORE -- one key -- never
 /// triggers). The set is DISJOINT from the fan-out predicates.
@@ -192,30 +157,16 @@ pub(crate) fn is_spanning_move_reject(cmd_upper: &[u8]) -> bool {
     )
 }
 
-/// REJECT a SHARD-SPANNING invocation of a multi-key command this slice cannot apply
-/// atomically (RENAME/RENAMENX/COPY/LMPOP/ZMPOP/SORT...STORE), encoding a clear LOUD error
-/// rather than letting it fall through to the home shard and SILENTLY operate on only the
-/// home subset (the cardinal safety bug). Bumps `commands_processed` like every reply path.
-/// The error names the co-location (hash-tag) remedy so a client can make the command
-/// single-shard. This is a plain `ERR` (not `-CROSSSLOT`): IronCache presents as a SINGLE
-/// NODE, matching the existing cross-shard MULTI/EXEC + WATCH guards' deliberate choice
-/// ([`ironcache_protocol::ErrorReply::txn_cross_shard_command`] et al). With `shards == 1`
-/// every key is home-owned, so this never fires (byte-identical single-shard parity).
-pub(crate) fn reject_spanning_move(
-    conn: &ConnState,
-    state_rc: &Rc<RefCell<ShardState>>,
-    cmd_upper: &[u8],
-    out: &mut Vec<u8>,
-) {
-    state_rc.borrow_mut().counters.on_command();
-    let name = String::from_utf8_lossy(cmd_upper).into_owned();
-    encode_into(
-        out,
-        &ironcache_server::Value::error(ironcache_protocol::ErrorReply::err(format!(
-            "{name} across internal shards is not supported yet; \
-             use a hash tag so the keys co-locate on one shard \
-             (e.g. {{tag}}key1 {{tag}}key2)"
-        ))),
-        conn.proto,
-    );
+/// The error for a SHARD-SPANNING invocation of a multi-key command that cannot be applied across shards
+/// (RENAME/RENAMENX/COPY/LMPOP/ZMPOP/SORT...STORE), a clear LOUD one rather than letting it SILENTLY
+/// operate on only the home subset (the cardinal safety bug). It names the co-location (hash-tag) remedy
+/// so a client can make the command single-shard. This is a plain `ERR` (not `-CROSSSLOT`): IronCache
+/// presents as a SINGLE NODE. With `shards == 1` every key is home-owned, so this never happens.
+pub(crate) fn unsupported_across_shards(cmd_upper: &[u8]) -> ErrorReply {
+    let name = String::from_utf8_lossy(cmd_upper);
+    ErrorReply::err(format!(
+        "{name} across internal shards is not supported yet; \
+         use a hash tag so the keys co-locate on one shard \
+         (e.g. {{tag}}key1 {{tag}}key2)"
+    ))
 }

@@ -715,10 +715,156 @@ fn only_a_command_that_becomes_a_hop_may_follow_parked_hops() {
         .set_default_password(Some("the digest of some password"));
     let mut conn = ConnState::new(1, ProtoVersion::Resp2, true, String::new(), String::new());
     let refused = plan(&conn, &[b"GET", theirs]);
-    assert!(refused.needs_login && refused.remote_owner.is_none());
+    assert!(refused.needs_login && refused.place == Place::Home);
     assert!(!plan(&conn, &[b"AUTH", b"pw"]).needs_login);
     conn.authenticated = true;
     assert!(joins(&conn, &[b"GET", theirs]));
+}
+
+/// The watches of a client on other shards end there too, whichever way they end here.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shard_hears_when_a_watch_of_its_keys_is_over() {
+    use crate::coordinator::{ShardWork, build_inboxes, watch_here};
+    let (total, index) = (3, 0);
+    let home = ShardId { index, total };
+    let ctx = guardrail_ctx(0, 0);
+    let (inbox, mut queues) = build_inboxes(total);
+    let mut conn = ConnState::new(1, ProtoVersion::Resp2, false, String::new(), String::new());
+    let keys: Vec<bytes::Bytes> = (0..20).map(|n| format!("key:{n}").into()).collect();
+
+    // This task plays the other two shards.
+    let others = async {
+        let mut watched = Vec::new();
+        for (shard, queue) in queues.iter_mut().enumerate().skip(1) {
+            let Some(ShardWork::Watch { db, keys, reply }) = queue.recv().await else {
+                panic!("shard {shard} was not asked to watch");
+            };
+            assert!(
+                keys.iter()
+                    .all(|key| route::owner_shard(key, total) == shard)
+            );
+            let entries = watch_here(&ctx, db, &keys);
+            watched.push(entries.clone());
+            reply.send(entries).unwrap();
+        }
+        watched
+    };
+    let watch = watch_across_shards(&ctx, home, &inbox, &mut conn, &keys);
+    let (reply, watched) = tokio::join!(watch, others);
+    assert_eq!(reply, ironcache_server::Value::ok());
+    assert_eq!(conn.watch.len() + conn.watch_elsewhere.len(), keys.len());
+
+    end_watches(&shard_store(ctx.databases, "allkeys-lru", 0), &mut conn);
+    assert!(conn.watch.is_empty() && conn.watch_elsewhere.is_empty());
+    release_watches(&inbox, &mut conn).await;
+    assert!(conn.unwatch_elsewhere.is_empty());
+    for (queue, watched) in queues.iter_mut().skip(1).zip(watched) {
+        let Ok(ShardWork::Unwatch(over)) = queue.try_recv() else {
+            panic!("the watches were not ended");
+        };
+        let keys = |entries: &[ironcache_storage::WatchEntry]| -> Vec<Vec<u8>> {
+            entries.iter().map(|entry| entry.key.to_vec()).collect()
+        };
+        assert_eq!(keys(&over), keys(&watched));
+    }
+}
+
+/// While a shard hands its data over to another process it takes no writes, and so no transaction with
+/// one: neither a part of it nor all of it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
+    use crate::coordinator::{
+        ShardWork, Transacted, build_inboxes, run_shard_work, run_transaction,
+    };
+    use crate::locks::LockSet;
+    use crate::session::{Part, Refusal, Session};
+    use ironcache_server::Value;
+    let ctx = guardrail_ctx(0, 0);
+    let (inbox, _queues) = build_inboxes(1);
+    let home = ShardId { index: 0, total: 1 };
+    let (get, set) = (rreq(&[b"GET", b"k"]), rreq(&[b"SET", b"k", b"v"]));
+    let run = |commands: &[Request]| run_transaction(&ctx, &inbox, 0, &[], 0, commands);
+    let open = |command: &Request| {
+        let part = Part {
+            locks: LockSet::of(&ascii_upper(command.command()), command),
+            watched: Vec::new(),
+        };
+        Session::open(&ctx, home, &inbox, [(0, part)].into())
+    };
+
+    set_shard_loading(true);
+    let both = run(&[get.clone(), set.clone(), get.clone()]);
+    assert!(matches!(both, Transacted::Loading), "{both:?}");
+    let read = run(&[get.clone(), get.clone()]);
+    assert!(matches!(&read, Transacted::Done(replies) if replies.len() == 2));
+    assert_eq!(open(&set).await.err(), Some(Refusal::Loading));
+    assert_eq!(open(&get).await.err(), None);
+
+    // A session that has begun must not end halfway, so what it sends to a shard is not refused.
+    for in_session in [false, true] {
+        let (reply, single) = tokio::sync::oneshot::channel();
+        let work = ShardWork::Single {
+            request: set.clone(),
+            db: 0,
+            reply,
+        };
+        run_shard_work(&ctx, &inbox, 0, work, in_session);
+        assert_eq!(single.await.unwrap().value == Value::ok(), in_session);
+        let (reply, several) = tokio::sync::oneshot::channel();
+        let work = ShardWork::Transaction {
+            watched: Vec::new(),
+            db: 0,
+            commands: vec![set.clone()],
+            reply,
+        };
+        run_shard_work(&ctx, &inbox, 0, work, in_session);
+        let done = matches!(several.await.unwrap(), Transacted::Done(_));
+        assert_eq!(done, in_session);
+    }
+
+    set_shard_loading(false);
+    assert_eq!(open(&set).await.err(), None);
+    let write = run(&[set, get]);
+    assert!(matches!(&write, Transacted::Done(replies) if replies.len() == 2));
+}
+
+/// A live upgrade stands in the same line as the commands that wait for a transaction. A write that gets
+/// its turn after it must not run: the new server would not have it, and the client would think so.
+#[tokio::test(flavor = "current_thread")]
+async fn a_write_whose_turn_comes_after_the_writes_have_stopped_does_not_run() {
+    use crate::coordinator::{build_inboxes, run_on_owner};
+    use crate::locks::{self, Access, LockSet};
+    use ironcache_server::Value;
+    let ctx = guardrail_ctx(0, 0);
+    let (inbox, _queues) = build_inboxes(1);
+    let home = ShardId { index: 0, total: 1 };
+    let ask = |command: &[&[u8]]| {
+        let (request, inbox, ctx) = (rreq(command), &inbox, &ctx);
+        async move { run_on_owner(inbox, ctx, home, 0, &request, 0).await }
+    };
+    let loading = Value::error(ironcache_protocol::ErrorReply::loading());
+    assert_eq!(ask(&[b"SET", b"k", b"early"]).await, Value::ok());
+    let early = ask(&[b"GET", b"k"]).await;
+
+    // Somebody has the key, the upgrade wants the whole shard, and then come a write and a read.
+    let mut key = LockSet::default();
+    key.add_key("k".into(), Access::Write);
+    let transaction = locks::try_take(key).unwrap();
+    let upgrade = async {
+        let turn = locks::take(LockSet::whole(Access::Read)).await;
+        set_shard_loading(true);
+        drop(turn);
+    };
+    let (write, read) = (ask(&[b"SET", b"k", b"late"]), ask(&[b"GET", b"k"]));
+    let end = async { drop(transaction) };
+    let ((), write, read, ()) = tokio::join!(upgrade, write, read, end);
+    assert_eq!((write, &read), (loading.clone(), &early));
+
+    // It may also have been on its way for another reason. Nobody holds any locks now.
+    assert_eq!(ask(&[b"SET", b"k", b"late"]).await, loading);
+    assert_eq!(ask(&[b"GET", b"k"]).await, early);
+    set_shard_loading(false);
+    assert_eq!(ask(&[b"SET", b"k", b"late"]).await, Value::ok());
 }
 
 /// `CLIENT UNPAUSE` (case-insensitive, exactly 2 args) is the pause-recovery command the pause
@@ -924,7 +1070,7 @@ fn a_failed_save_flips_rdb_last_bgsave_status_to_err() {
     // `ctx` is unused on the create-dir failure arm (it returns before the shard fan-out); an
     // empty inbox drives `n_shards == 0`.
     let ctx = guardrail_ctx(0, 0);
-    let inbox: crate::coordinator::Inbox = Arc::from(Vec::new());
+    let inbox = crate::coordinator::Inbox::from(Vec::new());
     let home = ShardId { index: 0, total: 0 };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

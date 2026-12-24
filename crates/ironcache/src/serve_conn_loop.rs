@@ -10,9 +10,9 @@ use super::{
     BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, MAX_PARKED_HOPS, RoutePlan,
     ShardState, adopt_metrics_cell, adopt_process_memory_gauge, apply_client_tracking,
     consume_caching_flag, deregister_all_subscriptions, drain_deferred_hops, encode_into,
-    ensure_shard_started, pause_stall, record_command_stats, record_hotkeys, record_slow_command,
-    route_and_dispatch, run_block_park, scan_reserved_bits, shard_env, shard_started_at,
-    shard_state, shard_store, shard_wheel,
+    end_watches, ensure_shard_started, pause_stall, record_command_stats, record_hotkeys,
+    record_slow_command, release_watches, route_and_dispatch, run_block_park, scan_reserved_bits,
+    shard_env, shard_started_at, shard_state, shard_store, shard_wheel,
 };
 use crate::coordinator;
 use bytes::{Buf, Bytes};
@@ -434,6 +434,10 @@ pub(crate) async fn serve_connection(
                     if slow_threshold >= 0 {
                         record_slow_command(&ctx, &env, &conn, &request, cmd_start, slow_threshold);
                     }
+                    // The watches of a transaction that is over, on other shards.
+                    if !conn.unwatch_elsewhere.is_empty() {
+                        release_watches(&inbox, &mut conn).await;
+                    }
                     batch.advance(consumed);
                     // -- BLOCKING PARK (PROD-9). The blocking-command interception in
                     // `route_and_dispatch` set `block_request`: the command's non-blocking attempt
@@ -743,11 +747,8 @@ pub(crate) async fn serve_connection(
     // (a QUIT, an error close, or the peer closing the socket all land here). A no-op when
     // the connection has no active watch set. Borrow the store separately from the state
     // counter borrow below (distinct RefCells, no alias).
-    if !conn.watch.is_empty() {
-        use ironcache_storage::Watch;
-        store_rc.borrow_mut().unwatch(&conn.watch);
-        conn.clear_watch();
-    }
+    end_watches(&store_rc, &mut conn);
+    release_watches(&inbox, &mut conn).await;
     state_rc.borrow_mut().counters.on_connection_close();
     // This connection's slot in the process-GLOBAL connection gate (PROD-SAFETY #3) is released by
     // the `_conn_gate_guard` RAII guard on Drop (L1) as this function returns, keeping the live count
@@ -1121,6 +1122,10 @@ async fn serve_connection_generic<R>(
                     if slow_threshold >= 0 {
                         record_slow_command(&ctx, &env, &conn, &request, cmd_start, slow_threshold);
                     }
+                    // The watches of a transaction that is over, on other shards.
+                    if !conn.unwatch_elsewhere.is_empty() {
+                        release_watches(&inbox, &mut conn).await;
+                    }
                     batch.advance(consumed);
                     // FIX1: the blocking command parked (`out` is empty). Write its IMMEDIATE
                     // non-blocking reply so it returns at once rather than hanging: the BLPOP-family
@@ -1356,11 +1361,8 @@ async fn serve_connection_generic<R>(
     // guards release on Drop as this function returns.
     deregister_all_subscriptions(&conn);
     drop(push_tx);
-    if !conn.watch.is_empty() {
-        use ironcache_storage::Watch;
-        store_rc.borrow_mut().unwatch(&conn.watch);
-        conn.clear_watch();
-    }
+    end_watches(&store_rc, &mut conn);
+    release_watches(&inbox, &mut conn).await;
     state_rc.borrow_mut().counters.on_connection_close();
 }
 

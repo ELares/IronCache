@@ -8,7 +8,7 @@
 
 use crate::acl::{DEFAULT_USER, User};
 use bytes::Bytes;
-use ironcache_protocol::{ProtoVersion, Request};
+use ironcache_protocol::{ErrorReply, ProtoVersion, Request};
 use ironcache_storage::WatchEntry;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -70,6 +70,8 @@ pub struct ConnState {
     /// [`Request`] cloned at queue time; `EXEC` replays them in order against the
     /// already-borrowed store (no re-borrow, no rollback). Empty unless `in_multi`.
     pub queued: Vec<Request>,
+    /// The memory that `queued` takes, which has a limit ([`Self::queue`]).
+    queued_bytes: usize,
     /// Whether a command that failed validation at queue time (unknown command or a
     /// table-arity error) has dirtied the transaction. When `true`, `EXEC` refuses the
     /// whole batch with `-EXECABORT` and applies nothing, faithful to Redis
@@ -85,10 +87,21 @@ pub struct ConnState {
     /// `Watch::unwatch`) by `EXEC` (every exit path), `UNWATCH`, `DISCARD`, `RESET`, and
     /// a connection close. Empty unless the connection has an active WATCH set.
     ///
-    /// SINGLE-SHARD-PER-CONNECTION (PR-10b scope): every entry's `db`+`key` lives on this
-    /// connection's accept shard, so revalidation + apply run on one owning core; a
-    /// watched key on another shard (cross-shard EXEC) is out of scope (COORDINATOR.md).
+    /// These are the keys on this connection's own shard. The others are in
+    /// [`Self::watch_elsewhere`].
     pub watch: Vec<WatchEntry>,
+    /// The watched keys of other shards, each with its shard: the store that knows whether the key
+    /// has changed is there.
+    pub watch_elsewhere: Vec<(usize, WatchEntry)>,
+    /// Watches on other shards that are over ([`Self::clear_watch`]). This crate cannot reach those
+    /// shards, so the serve loop takes the entries from here and tells them.
+    pub unwatch_elsewhere: Vec<(usize, WatchEntry)>,
+    /// Whether the open transaction has a command that needs more than this connection's own shard.
+    /// Then the serve loop runs its `EXEC`. The serve loop sets it.
+    pub txn_leaves_home: bool,
+    /// The keys that the last `EXEC` here may have given something to pop, each with its database. The
+    /// serve loop takes them from here, to wake the clients that wait for them.
+    pub ready_keys: Vec<(u32, Vec<u8>)>,
     /// The exact channels this connection is SUBSCRIBEd to (classic Pub/Sub, SERVER_PUSH.md
     /// #20, PR 91a). Holds only the channel NAMES (the per-shard subscription table in the
     /// serve layer holds the `Send` push sender); a connection is "in subscribe mode" when
@@ -214,8 +227,13 @@ impl ConnState {
             laddr,
             in_multi: false,
             queued: Vec::new(),
+            queued_bytes: 0,
             dirty_exec: false,
             watch: Vec::new(),
+            watch_elsewhere: Vec::new(),
+            unwatch_elsewhere: Vec::new(),
+            txn_leaves_home: false,
+            ready_keys: Vec::new(),
             sub_channels: HashSet::new(),
             sub_patterns: HashSet::new(),
             sub_shard_channels: HashSet::new(),
@@ -327,8 +345,38 @@ impl ConnState {
     /// reflects exactly the pre-MULTI ASKING with no stale carry.
     pub fn enter_multi(&mut self) {
         self.in_multi = true;
-        self.queued.clear();
+        self.drop_queue();
         self.dirty_exec = false;
+        self.txn_leaves_home = false;
+    }
+
+    /// Queue a command of the open transaction.
+    ///
+    /// The queue holds input that has not been used yet, so it may grow as large as a connection's
+    /// input buffer: `limit` bytes, or any size if that is 0. A transaction that needs more is given
+    /// up. The command gets an error, and `EXEC` will refuse the transaction.
+    pub(crate) fn queue(&mut self, req: &Request, limit: u64) -> Result<(), ErrorReply> {
+        if self.dirty_exec {
+            return Ok(()); // It will be refused anyway, so there is no use in keeping more of it.
+        }
+        self.queued_bytes += req
+            .args
+            .iter()
+            .map(|arg| size_of::<Bytes>() + arg.len())
+            .sum::<usize>();
+        if limit > 0 && self.queued_bytes as u64 > limit {
+            self.drop_queue();
+            self.dirty_exec = true;
+            return Err(ErrorReply::txn_too_large());
+        }
+        self.queued.push(with_its_own_memory(req));
+        Ok(())
+    }
+
+    fn drop_queue(&mut self) {
+        // Give the memory back: a connection may never need as much again.
+        self.queued = Vec::new();
+        self.queued_bytes = 0;
     }
 
     /// Leave the transaction state, dropping the staged queue and the dirty flag.
@@ -342,8 +390,9 @@ impl ConnState {
     /// command -- the one-shot leak-fix invariant, extended across the transaction.
     pub fn clear_txn(&mut self) {
         self.in_multi = false;
-        self.queued.clear();
+        self.drop_queue();
         self.dirty_exec = false;
+        self.txn_leaves_home = false;
         self.txn_asking = false;
     }
 
@@ -353,7 +402,27 @@ impl ConnState {
     /// counts, which `ConnState` cannot reach), then call this. Invoked by `EXEC` (every
     /// exit path), `UNWATCH`, `DISCARD`, `RESET`, and a connection close, so a stale watch
     /// never lingers on either side.
+    ///
+    /// The entries of other shards move to [`Self::unwatch_elsewhere`], for the serve loop.
     pub fn clear_watch(&mut self) {
         self.watch.clear();
+        self.unwatch_elsewhere.append(&mut self.watch_elsewhere);
+    }
+}
+
+/// A copy of `request` that shares no memory with it. The arguments of a request are parts of the input
+/// they arrived in, and any part keeps all of it alive, up to a gigabyte of other commands.
+fn with_its_own_memory(request: &Request) -> Request {
+    let mut copy = Vec::with_capacity(request.args.iter().map(Bytes::len).sum());
+    for arg in &request.args {
+        copy.extend_from_slice(arg);
+    }
+    let mut copy = Bytes::from(copy);
+    Request {
+        args: request
+            .args
+            .iter()
+            .map(|arg| copy.split_to(arg.len()))
+            .collect(),
     }
 }

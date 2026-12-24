@@ -1,7 +1,8 @@
-# Design: Cross-shard coordinator: topology, txid ordering, MGET/MSET atomicity, and back-pressure
+# Design: Cross-shard coordinator: topology, transactions, MGET/MSET atomicity, and back-pressure
 
 Issue: #107. Decisions: ADR-0002 (shared-nothing thread-per-core), ADR-0010
-(transaction and scripting surface scope). Related: #29 (parent coordinator +
+(transaction and scripting surface scope), ADR-0033 (key locks for transactions over
+several shards). Related: #29 (parent coordinator +
 txn-surface umbrella), #109 (apply ADR-0010 to the coordinator), #19/TRANSACTIONS.md,
 #130/BLOCKING_COMMANDS.md, #137/ADMISSION.md, runtime-bakeoff.md (#26) crossover.
 
@@ -27,27 +28,25 @@ transaction command surface itself (TRANSACTIONS.md #19), blocking-command parki
   tasks cut per-connection memory versus a stackful fiber, serving the minimal-memory
   tenet.
 - Fan-out uses bounded MPSC channels, one inbound queue per shard core: the
-  coordinator pushes a work item carrying its txid and the key subset for that shard;
+  coordinator pushes a work item with the commands for that shard;
   the owning core drains its queue, executes in its serialized single-threaded
   context (no lock, ADR-0002, [glommio-locks-never-necessary]), and returns a reply
   on a per-request response channel. The coordinator reassembles replies into the
   client-visible order the command expects (e.g. MGET preserves argument order).
 
-### Global txid order and per-shard ordered apply
+### Transactions and their locks
 
-- A global atomic counter assigns each multi-shard operation a monotonic txid (the
-  VLL scheme [dragonfly-vll-citation]). Each shard keeps an ordered apply queue
-  keyed by txid, so a single-shard op needs no lock and multi-shard hops are
-  deadlock-free by txid order: every shard applies competing transactions in the
-  same global order, so no two coordinators can each hold one shard and wait on the
-  other. The txid counter is the only shared hot-path cell and is touched once per
-  multi-shard op, not per key or per single-shard GET/SET (which never allocate a
-  txid and stay on the lock-free fast path).
-- A transaction declares its full key set up front; the coordinator splits it by
-  `k = HASH(KEY) % N` [dragonfly-shard-formula] into the participating shards and
-  enqueues at the assigned txid on each. A shard applies the op only when it reaches
-  the head of its txid-ordered queue, which is what makes a multi-shard batch apply
-  as one atomic unit relative to other transactions.
+- A command that stays on one shard needs no lock: the shard runs it from start to end
+  before it does anything else. The same goes for a transaction whose keys are all on one
+  shard. It is sent there in one message.
+- A transaction with keys on several shards locks them on each shard for as long as it takes
+  (ADR-0033, TRANSACTIONS.md "Transactions across shards"). No shard keeps data about another
+  one's locks, and there is no counter or queue that all cores share.
+- Work that wants a locked key waits in a task of its own, never in the loop that drains the
+  shard's queue. Everything behind it would be stuck otherwise, down to the messages that
+  would end the wait.
+- `GET` and `SET` read one thread-local number to learn that no lock is in use, and nothing
+  else.
 
 ### MGET/MSET atomicity
 
@@ -56,8 +55,10 @@ transaction command surface itself (TRANSACTIONS.md #19), blocking-command parki
   There is no global cross-shard snapshot and no stop-the-world barrier: MSET is
   visible per shard as each shard applies, matching Redis Cluster multi-key
   semantics rather than a single-instant global commit. This avoids a hop barrier
-  on the common multi-key path; transactions that need cross-shard isolation use
-  the txid-ordered apply above (TRANSACTIONS.md #19).
+  on the common multi-key path. The same goes for the other commands about several
+  keys or all of them (`EXISTS`, `SUNION`, `DEL`, `KEYS`, `FLUSHALL`). A client that
+  needs several keys to change at once, or to see them as they are at one moment,
+  sends the command in a `MULTI` (TRANSACTIONS.md #19).
 
 ### Back-pressure and the cost crossover
 
@@ -78,7 +79,7 @@ transaction command surface itself (TRANSACTIONS.md #19), blocking-command parki
 
 - This coordinator realizes ADR-0010's scoped transaction surface: single-shard
   MULTI/EXEC/WATCH is the lock-free fast path run wholly on the owning core, and
-  multi-shard transactions hop in txid order through this coordinator. Lua
+  multi-shard transactions run through this coordinator under key locks (ADR-0033). Lua
   (EVAL/EVALSHA/SCRIPT) and Functions (FUNCTION/FCALL) are a Tier 4 non-goal
   because server-blocking script execution [functions-redis-7.0] is incompatible
   with thread-per-core; native atomic ops (#23) serve the common atomic use cases.
@@ -101,13 +102,13 @@ transaction command surface itself (TRANSACTIONS.md #19), blocking-command parki
 
 ## Acceptance and test hooks
 
-- Single-key GET/SET never allocates a txid and never enters a shard channel
-  (a fast-path assertion); only multi-shard ops take the coordinator path.
+- Single-key GET/SET of a key on the connection's own shard never enters a shard channel;
+  only work for other shards takes the coordinator path.
 - MGET preserves argument order across shards; MSET is observed per shard with no
   global barrier (a cross-shard ordering test).
-- Two coordinators issuing overlapping multi-shard batches in opposite key order
-  do not deadlock: both apply in txid order on every shared shard (a
-  deadlock-freedom test).
+- Transactions with overlapping keys on several shards, in any key order, do not block each
+  other forever, and neither another transaction nor a command on one shard sees half of one
+  (`tests/coordinator_txn.rs`).
 - A saturated shard channel back-pressures its coordinators (await or -BUSY per
   the chosen policy) and total queued memory stays bounded (a back-pressure test).
 - The coordinator-hop cost and the multi-key-fraction crossover are recorded from
@@ -115,10 +116,10 @@ transaction command surface itself (TRANSACTIONS.md #19), blocking-command parki
 
 ## References
 
-- ADR-0002, ADR-0010; issues #29, #109, #19, #130, #137, #23, #24, #26, #8, #1;
+- ADR-0002, ADR-0010, ADR-0033; issues #29, #109, #19, #130, #137, #23, #24, #26, #8, #1;
   specs TRANSACTIONS.md, BLOCKING_COMMANDS.md, ADMISSION.md, RUNTIME.md,
   runtime-bakeoff.md.
-- Claims: [dragonfly-coordinator-fiber], [dragonfly-vll-citation],
+- Claims: [dragonfly-coordinator-fiber],
   [dragonfly-shard-formula], [glommio-locks-never-necessary],
   [glommio-context-switch-vs-io], [redis-command-execution-single-threaded],
   [functions-redis-7.0].

@@ -14,7 +14,7 @@ core, with no hot-path locks. It ships as a single static binary that carries th
 server plus the operator tooling (config preflight, a verified self-upgrade, a
 connectivity smoke client).
 
-The engine is functional and broad: 196 client-facing commands (what a live server
+The engine is functional and broad: 207 client-facing commands (what a live server
 reports via `COMMAND COUNT`; the registry is `CLIENT_COMMAND_NAMES` in
 `crates/ironcache-server/src/command_spec.rs`) across all the core
 data types, transactions, pub/sub with keyspace notifications, blocking commands,
@@ -58,7 +58,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 
 ### Transactions, pub/sub, and blocking
 
-- **Transactions**: MULTI/EXEC/DISCARD with WATCH/UNWATCH dirty-CAS.
+- **Transactions**: MULTI/EXEC/DISCARD with WATCH/UNWATCH dirty-CAS, on any keys of a
+  node.
 - **Pub/Sub**: SUBSCRIBE/PSUBSCRIBE/UNSUBSCRIBE/PUNSUBSCRIBE, PUBLISH, PUBSUB
   introspection, fanned out across shards by a cross-shard coordinator.
 - **Keyspace notifications**: the Redis `notify-keyspace-events` keyspace and
@@ -245,9 +246,9 @@ not bend the wire protocol or a command's observable behavior to win a benchmark
   [tests/drivers/DRIVER_MATRIX.md](tests/drivers/DRIVER_MATRIX.md).
 
 A few deliberate model differences from single-node Redis are documented rather than
-silently wrong: a single-node MULTI/EXEC (and a cross-shard multi-key move) requires
-the keys to share a shard, mirroring the cluster contract that a transaction's keys
-must share a slot (co-locate them with a `{hash tag}`).
+silently wrong. `RENAME`, `COPY`, `LMPOP`, `ZMPOP`, `MSETEX` and `SORT ... STORE` need
+keys that share a shard: give them a common `{hash tag}`, as for a cluster. `MSET` with
+keys on several shards is atomic per shard only, unless it runs in a `MULTI`.
 
 - **Connecting a client**: copy-paste connect + SET/GET/PING snippets for redis-py, go-redis,
   and ioredis are in [docs/CLIENT_LIBRARIES.md](docs/CLIENT_LIBRARIES.md).

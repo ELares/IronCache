@@ -1,10 +1,10 @@
 # Design: MULTI/EXEC/DISCARD/WATCH with optimistic locking and no rollback
 
 Issue: #19. Decisions: ADR-0010 (transaction and scripting surface scope, applied
-not re-decided), ADR-0002 (shared-nothing thread-per-core). Related: #29/COORDINATOR.md
-(cross-shard execution path), #130/BLOCKING_COMMANDS.md (no-block-inside-EXEC),
-#137/ADMISSION.md (per-connection buffer accounting), #15/PROTOCOL.md (connection
-state machine).
+not re-decided), ADR-0033 (key locks for transactions over several shards), ADR-0002
+(shared-nothing thread-per-core). Related: #29/COORDINATOR.md (cross-shard execution
+path), #130/BLOCKING_COMMANDS.md (no-block-inside-EXEC), #137/ADMISSION.md
+(per-connection buffer accounting), #15/PROTOCOL.md (connection state machine).
 
 ## Goal and scope
 
@@ -45,72 +45,121 @@ mechanics themselves (COORDINATOR.md #29).
 
 - WATCH records, for each watched key, a version stamp owned by the key's shard
   (ADR-0002): any write that modifies the key bumps its version. At EXEC the
-  coordinator revalidates the recorded stamps; if any watched key's version moved,
+  owning shards compare the recorded stamps; if any watched key's version moved,
   EXEC aborts and returns a null reply, leaving the keyspace untouched
   [multi-exec-no-rollback]. Versioning is O(watched keys), avoiding the O(db) cost
   of snapshotting the keyspace at WATCH. WATCH tracking is shard-local on the
   owning core (ADR-0010 consequence); DISCARD and a completed EXEC both clear all
-  watches, matching Redis unwatch timing.
+  watches, matching Redis unwatch timing. WATCH of a key on another shard asks that
+  shard to take the stamp, and the end of the watch is reported to it as well.
 
-### Single-shard fast path vs cross-shard EXEC
+### Three ways to run EXEC
 
-- When every queued key hashes to one shard, the whole transaction runs on that
-  owning core as the lock-free fast path (ADR-0010), with WATCH revalidation and
-  apply in one serialized pass and no coordinator hop.
-- A multi-shard batch declares its full key set up front so the coordinator
-  (COORDINATOR.md #29) acquires a global txid and enqueues per shard in txid order
-  [dragonfly-vll-citation]; each shard revalidates its watched keys and applies its
-  subset at its turn, so the batch commits atomically relative to other
-  transactions without a global lock.
+A client cannot tell which shard a key is on, so the keys of a transaction may be on any of
+them. `EXEC` takes the cheapest way that is enough:
 
-### Cross-shard EXEC on an unreachable shard
+1. **Everything is on the connection's own shard.** The commands run there one after the
+   other. The shard does nothing else in the meantime, so no lock is needed (ADR-0010's fast
+   path).
+2. **Everything is on one other shard.** That shard gets the commands and the watched keys in
+   one message, and does the same.
+3. **Anything else.** The transaction locks what it touches, runs its commands on the shards
+   they belong to, and lets go. The rest of this section is about this case.
 
-- If a participating shard cannot accept the batch at apply time (its bounded
-  coordinator channel is wedged, or in the multi-node future the shard is
-  unreachable), EXEC fails closed: it aborts the whole batch with an error and
-  applies nothing on any shard, rather than partially applying. Because apply is
-  gated on reaching the txid head on every participating shard, a shard that never
-  reaches ready blocks commit, so the coordinator detects it via the channel
-  back-pressure / timeout path (COORDINATOR.md) and turns it into a clean abort.
-  Atomicity is preserved by never letting some shards apply while another is
-  unreachable.
+### Transactions across shards
 
-### Per-connection queue caps and pipelining
+- **What is locked.** Every key that a command names or that the client watches, on the shard
+  that owns it, for reading or for writing. A command that touches keys it does not name
+  (`FLUSHALL`, `KEYS`, `SORT` with `BY` or `GET`) locks whole shards.
+- **For how long.** From before the first command until after the last one, on all shards
+  (strict two-phase locking). So no other transaction, and no command about keys of one shard,
+  sees half of it. The watched keys are checked when all locks are taken, and before anything
+  runs.
+- **Who waits.** Other transactions that need the same keys, and ordinary commands that do.
+  They wait in one line, first come first served. The shard goes on serving everybody else:
+  what has to wait does so in a task of its own. The reply to `CLIENT PAUSE` waits for those who
+  are in line, so nothing changes after it. A live upgrade gets in line too, and refuses the
+  writes behind it with `LOADING`.
+- **What it costs others.** While no transaction holds locks on a shard, an ordinary command
+  reads one thread-local number to find that out. It does not look at its keys.
+- **Why nobody waits forever.** On one shard, a transaction joins the lines for all its locks
+  in one step, so it only waits for those who came before it. Across shards, it first asks all
+  of them at once, and one where a lock is taken says so right away. Then the transaction lets
+  go of everything and asks again, one shard after the other in ascending order, and waits at
+  each. Whoever waits for shard 5 holds locks on shards below 5 only, so there is no circle.
+- **How the commands run.** Those that stay on one shard are collected. They are sent, to all
+  shards at the same time, when a command comes along that needs several shards (`MGET`,
+  `SUNION`) or that is not about keys (`SELECT`, `PUBLISH`), and at the end. So a transaction of
+  single-key commands takes two round trips, one for the locks and one for the commands. The
+  replies are in the order of the commands.
 
-- The staged queue is bounded in both total bytes and command count per connection;
-  exceeding either cap marks the transaction dirty so EXEC errors instead of
-  applying an unbounded batch, bounding memory against a hostile MULTI. The queue
-  bytes are counted in the same per-connection accounting as input buffers
-  (ADMISSION.md #137). Pipelined commands arriving in one flush are staged in
-  order; EXEC is the single atomic flush point, so a pipelined MULTI ... EXEC
-  applies as one unit.
+A command that is refused outside of a transaction because its keys are on several shards
+(`RENAME`, `LMPOP`) is also refused when it is queued.
+
+### When EXEC refuses
+
+- A command that was refused when it was queued: `EXECABORT`, and nothing runs. This includes
+  the replies of a cluster (`MOVED`), of a server that is short of replicas (`NOREPLICAS`), and
+  of one that takes no writes at the moment (`LOADING`).
+- The same reasons are checked again at `EXEC`. If the slot of a key has moved, the reply is
+  the `MOVED` or `ASK` a single command would get. For the others it is
+  `EXECABORT Transaction discarded because of: ` and the reason. Every shard has to agree before
+  the first command runs, so nothing is left half done.
+- A shard that does not answer, which happens only while the server shuts down, refuses too.
+- The rights of the user are checked again as well. A command they no longer allow gets
+  `NOPERM` as its reply, and the others run.
+
+### What atomicity does not cover
+
+- A command about keys on several shards that is not in a `MULTI` runs on each shard on its own,
+  at slightly different moments (COORDINATOR.md, "MGET/MSET atomicity"). `MGET`, `EXISTS`,
+  `SUNION`, `KEYS`, `DBSIZE` and the like can see one shard as it was before a transaction and
+  another as it is after it. `MSET`, `DEL` or `FLUSHALL` can come before the transaction on one
+  shard and after it on another. In a `MULTI` of its own, the same command takes its turn on all
+  the shards at once.
+- Every shard writes its own part of a snapshot and has its own replication stream, and neither
+  says where a transaction begins or ends. A crash, a failover or a snapshot at the very moment
+  that a transaction runs can keep a part of it. The save at a graceful stop does not: it waits
+  for the transactions that have begun (SHUTDOWN.md).
+- Time goes on. A key can expire while a transaction has it locked, also a watched one, after it
+  was checked. Eviction may take a locked key too.
+- Over the memory limit, a write of the transaction gets an `OOM` error as its own reply and the
+  other commands run. Redis refuses the whole transaction.
+
+### Limits on the queue
+
+- The queued commands of a connection may take as much memory as its unread input
+  (`query-buffer-limit`). The command that goes over it gets an error, and `EXEC` refuses the
+  transaction.
+- Commands that arrive in one flush are queued in order, so a pipelined `MULTI ... EXEC` is the
+  same as one sent step by step.
+- `SAVE` and `SHUTDOWN` cannot be queued, as in Redis. The `SUBSCRIBE` family cannot either,
+  unlike in Redis: its replies are not a part of the reply to `EXEC`.
 
 ## Open questions
 
-- Per-connection queue cap values (bytes, command count) and the exact error byte
-  string returned on overflow (pinned to the oracle, #97).
 - WATCH version granularity: a per-key counter vs a per-shard epoch (precision vs
   memory per key).
-- Whether cross-shard EXEC abort-on-unreachable surfaces a distinct error from a
-  WATCH-null abort, or both collapse to the Redis null/err the client expects.
+- Whether to refuse a whole transaction over the memory limit, like Redis.
+- Marks in the snapshots and replication streams, so that they never hold a part of a
+  transaction.
 
 ## Acceptance and test hooks
 
 - EXEC applies queued commands atomically with no interleaving from other
-  connections (an interleaving test).
+  connections, wherever the keys are (`tests/coordinator_txn.rs`).
 - A dirtied WATCH makes EXEC return null and leaves the keyspace untouched
   [multi-exec-no-rollback] (a dirty-CAS abort test).
 - Queue-time command errors abort the whole batch; runtime errors at EXEC do not
   unwind prior commands and EXEC returns the per-command reply array
   [multi-exec-no-rollback] (a no-rollback test).
-- Single-shard and cross-shard batches both apply atomically via the coordinator
-  [dragonfly-vll-citation]; a cross-shard EXEC with one shard unreachable aborts
-  cleanly and applies nothing (an unreachable-shard test).
-- A per-connection queue past its byte/count cap makes EXEC error (a queue-cap
-  test); a pipelined MULTI ... EXEC applies as one unit (a pipeline test).
+- The lock table never grants two locks that exclude each other, forgets nobody who
+  waits, and agrees with a simple model over random sequences (`locks_tests.rs`).
+- A transaction with a shard that takes no writes applies nothing (`serve_tests.rs`).
+- A queue past its limit makes EXEC error; a pipelined MULTI ... EXEC applies as one unit.
 
 ## References
 
-- ADR-0010, ADR-0002; issues #29, #109, #130, #137, #15, #97, #1;
+- ADR-0010, ADR-0033, ADR-0002; issues #29, #109, #130, #137, #15, #97, #1;
   specs COORDINATOR.md, BLOCKING_COMMANDS.md, ADMISSION.md, PROTOCOL.md.
-- Claims: [multi-exec-no-rollback], [dragonfly-vll-citation].
+- Claims: [multi-exec-no-rollback].

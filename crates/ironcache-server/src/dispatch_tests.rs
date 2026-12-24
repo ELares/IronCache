@@ -5177,29 +5177,39 @@ fn queue_time_unknown_command_dirties_and_exec_aborts() {
 }
 
 #[test]
-fn wrong_arity_exec_inside_multi_dirties_and_next_exec_aborts() {
-    // commandCheckArity runs BEFORE the MULTI queue block in Redis, so a wrong-arity
-    // control verb (here EXEC) issued inside a transaction DIRTIES it: the bad EXEC
-    // replies its arity error, the txn stays OPEN + dirty, and a SUBSEQUENT clean EXEC
-    // returns EXECABORT. (MULTI; EXEC x; EXEC -> +OK, arity error, EXECABORT.)
+fn an_exec_with_arguments_ends_the_transaction() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
-    assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"MULTI"]), Value::ok());
-    // EXEC with an extra arg: wrong arity reported NOW, txn dirtied but still open.
+    run_on(&c, &mut s, &mut st, t, &[b"WATCH", b"k"]);
+    run_on(&c, &mut s, &mut st, t, &[b"MULTI"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
+    let wrong = "-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' \
+                 command";
     assert_eq!(
         err_of(run_on(&c, &mut s, &mut st, t, &[b"EXEC", b"x"])),
-        "-ERR wrong number of arguments for 'exec' command"
+        wrong
     );
-    assert!(s.in_multi, "the wrong-arity EXEC does NOT exit the txn");
-    assert!(s.dirty_exec, "the wrong-arity EXEC dirties the txn");
-    // A subsequent clean EXEC aborts because the txn is dirty.
+    assert!(!s.in_multi && s.queued.is_empty() && s.watch.is_empty());
+    assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"GET", b"k"]), Value::Null);
     assert_eq!(
         err_of(run_on(&c, &mut s, &mut st, t, &[b"EXEC"])),
-        "-EXECABORT Transaction discarded because of previous errors."
+        "-ERR EXEC without MULTI"
     );
-    assert!(!s.in_multi);
+}
+
+#[test]
+fn a_queued_command_does_not_keep_the_rest_of_the_input_alive() {
+    let input = bytes::Bytes::from(vec![b'x'; 1 << 20]);
+    let mut s = state(&ctx(None));
+    s.enter_multi();
+    let command = Request {
+        args: vec![input.slice(..3), input.slice(5..5), input.slice(10..20)],
+    };
+    s.queue(&command, 0).unwrap();
+    assert_eq!(s.queued, [command]);
+    assert!(input.is_unique());
 }
 
 #[test]
@@ -5251,18 +5261,12 @@ fn wrong_arity_discard_inside_multi_dirties_and_next_exec_aborts() {
 #[test]
 fn wrong_arity_control_verb_outside_multi_is_a_plain_error() {
     // When NOT in a transaction, a wrong-arity control verb is just its arity error
-    // (nothing to dirty): EXEC x -> arity error; a later clean EXEC is EXEC-without-
-    // MULTI (NOT EXECABORT), confirming nothing was left dirty.
+    // (nothing to dirty): a later clean EXEC is EXEC-without-MULTI (NOT EXECABORT),
+    // confirming nothing was left dirty.
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
-    assert_eq!(
-        err_of(run_on(&c, &mut s, &mut st, t, &[b"EXEC", b"x"])),
-        "-ERR wrong number of arguments for 'exec' command"
-    );
-    assert!(!s.in_multi);
-    assert!(!s.dirty_exec);
     assert_eq!(
         err_of(run_on(&c, &mut s, &mut st, t, &[b"DISCARD", b"x"])),
         "-ERR wrong number of arguments for 'discard' command"

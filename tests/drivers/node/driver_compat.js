@@ -141,10 +141,14 @@ async function runSingle(port) {
   });
 
   await check(mode, "multi-exec", async () => {
-    const res = await r.multi().set(pfx + "t", "0").incr(pfx + "t").incr(pfx + "t").exec();
-    const final = await r.get(pfx + "t");
-    const ok = res[res.length - 1][1] === 2 && final === "2";
-    return [ok, `exec=${JSON.stringify(res.map((x) => x[1]))} final=${final}`];
+    // The eight keys are not all on one shard of the server.
+    const keys = Array.from({ length: 8 }, (_, n) => `${pfx}t${n}`);
+    const multi = r.multi();
+    keys.forEach((key, n) => multi.set(key, n).incr(key));
+    const replies = (await multi.exec()).map((x) => x[1]);
+    const final = await r.mget(keys);
+    const ok = keys.every((_, n) => replies[2 * n + 1] === n + 1 && final[n] === String(n + 1));
+    return [ok, `exec=${JSON.stringify(replies)} final=${JSON.stringify(final)}`];
   });
 
   await check(mode, "pubsub", async () => {

@@ -6,8 +6,10 @@
 //! the INFO-keyspace gate. Behavior-preserving relocation: the bodies are byte-identical.
 
 use super::{ShardState, ShardStoreImpl, encode_into};
+use crate::coordinator::Inbox;
 use ironcache_env::{Clock, SystemEnv};
-use ironcache_observe::{CounterSnapshot, MemoryInfo};
+use ironcache_observe::{CounterSnapshot, KeyspaceDbLine, MemoryInfo};
+use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
     ConnState, CounterDeltas, Request, TimingWheel, UnixMillis, dispatch_with_cmd,
@@ -29,6 +31,24 @@ pub(crate) fn info_reply_includes_keyspace(request: &Request) -> bool {
             s == "default" || s == "all" || s == "everything" || s == "keyspace"
         }
     }
+}
+
+/// The NODE-WIDE `# Keyspace` lines for `request`, if it is an `INFO` that shows them and this shard
+/// does not have all the keys (#531).
+pub(crate) async fn node_keyspace(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    home: ShardId,
+    db: u32,
+    cmd_upper: &[u8],
+    request: &Request,
+) -> Option<Vec<KeyspaceDbLine>> {
+    if cmd_upper != b"INFO" || home.total == 1 || !info_reply_includes_keyspace(request) {
+        return None;
+    }
+    let lines =
+        crate::whole_keyspace::gather_node_keyspace(inbox, ctx, ctx.databases, db, home.index);
+    Some(lines.await)
 }
 
 /// Dispatch one request and append its encoded reply to `out`. Returns whether
@@ -54,7 +74,7 @@ pub(crate) fn handle_request(
     // keyspace fan-out) ONLY for an INFO whose reply includes the keyspace section on a >1-shard
     // node; every other command and the single-shard node pass `None` (byte-identical). Borrowed
     // from the router's stack for the duration of the synchronous dispatch.
-    node_keyspace: Option<&[ironcache_observe::KeyspaceDbLine]>,
+    node_keyspace: Option<&[KeyspaceDbLine]>,
     out: &mut Vec<u8>,
 ) -> bool {
     // #511 GET-BY-REFERENCE HOME FAST PATH (Dragonfly GET-gap, root cause #2). A plain 2-arg `GET`
@@ -76,6 +96,36 @@ pub(crate) fn handle_request(
         return get_home_by_ref(ctx, conn, env, store_rc, state_rc, &request.args[1], out);
     }
     state_rc.borrow_mut().counters.on_command();
+    dispatch_at_home(
+        ctx,
+        conn,
+        env,
+        store_rc,
+        wheel_rc,
+        state_rc,
+        request,
+        cmd_upper,
+        node_keyspace,
+        out,
+    )
+}
+
+/// Run one command through the dispatch, on this shard, and append its encoded reply to `out`. Unlike
+/// [`handle_request`] this does not count the command: those of a transaction were counted when they
+/// were queued.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_at_home(
+    ctx: &ServerContext,
+    conn: &mut ConnState,
+    env: &Rc<RefCell<SystemEnv>>,
+    store_rc: &Rc<RefCell<ShardStoreImpl>>,
+    wheel_rc: &Rc<RefCell<TimingWheel>>,
+    state_rc: &Rc<RefCell<ShardState>>,
+    request: &Request,
+    cmd_upper: &[u8],
+    node_keyspace: Option<&[KeyspaceDbLine]>,
+    out: &mut Vec<u8>,
+) -> bool {
     // INFO ROLLUP (#531): the `# Stats`/`# Clients` counters are the NODE-WIDE sum, not this
     // serving shard's ~1/N view. The metrics registry is always present now (built at boot even
     // with `/metrics` off), and every shard's `ShardCounters` mutate their registered cell, so

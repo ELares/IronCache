@@ -130,6 +130,12 @@ pub(crate) struct NamedByOptions<'a> {
     pub(crate) reads_unnamed_keys: bool,
 }
 
+/// Whether this `SORT` or `SORT_RO` reads keys that it does not name, because of a `BY` or `GET` pattern.
+#[must_use]
+pub fn sort_reads_unnamed_keys(req: &Request) -> bool {
+    named_by_options(req.args.get(2..).unwrap_or_default()).reads_unnamed_keys
+}
+
 /// Find the keys in the option tail (the args after the source key). It steps over the options just
 /// like [`parse_options`] does, so nobody can hide the real destination behind an option's value or a
 /// second `STORE`. It does not judge the options: a tail that does not parse makes SORT itself fail.

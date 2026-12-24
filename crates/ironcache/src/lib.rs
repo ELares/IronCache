@@ -27,6 +27,8 @@ pub mod blocking;
 pub mod coordinator;
 /// The save that a server makes before it ends, after a signal or for `SHUTDOWN`.
 pub mod final_save;
+/// The key locks of one shard, which keep a transaction across shards apart from everybody else.
+mod locks;
 /// The out-of-band operations HTTP endpoint (OBSERVABILITY.md, #152): a bounded, hand-rolled
 /// tokio HTTP/1.1 responder on `--metrics-addr` serving Prometheus `/metrics`, `/livez`, and
 /// `/readyz`. Enabled by DEFAULT on a localhost bind (#555, `127.0.0.1:9091`); disable it with
@@ -72,6 +74,8 @@ pub mod raft_boot;
 /// internal serve wiring, not a client surface.
 pub(crate) mod replica_attach;
 pub mod serve;
+/// What a transaction runs in when it needs more than one shard: locks on all of them.
+mod session;
 pub mod spanning_combine;
 /// Home-core ATOMIC apply for the SHARD-SPANNING src->dst move commands (SMOVE/LMOVE/
 /// RPOPLPUSH) + the spanning all-or-nothing MSETNX (COORDINATOR.md #107, the PROD-9

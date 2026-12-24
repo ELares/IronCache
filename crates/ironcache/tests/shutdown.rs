@@ -600,6 +600,72 @@ fn a_slow_command_on_shard_0_does_not_lose_the_save_at_sigterm() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A transaction that has begun when the server stops ends up in the snapshot as a whole, also if it still
+/// has to wait for another one. After that, none begins.
+#[cfg(unix)]
+#[test]
+fn a_stop_in_the_middle_of_a_transaction_saves_all_of_it_or_nothing() {
+    let key = |shard: usize, prefix: &str| {
+        (0..u32::MAX)
+            .map(|i| format!("{prefix}{i}"))
+            .find(|key| ironcache_server::route::owner_shard(key.as_bytes(), 2) == shard)
+            .unwrap()
+    };
+    // The first two transactions both set the first of these, so the second one has to wait.
+    let (of_both, of_first, of_second) = (key(1, "both"), key(0, "first"), key(0, "second"));
+    let of_late = [key(1, "late"), key(0, "late")];
+    for by_command in [false, true] {
+        let dir = temp_data_dir("mid-transaction");
+        let port = free_port();
+        let mut child = spawn_binary(port, Some(&dir), 0);
+        // Connections go to the shards in turn. Shard 0 makes the save, so it must not be the one that
+        // sleeps.
+        let mut stopping = connect_blocking(port);
+        let mut running = connect_blocking(port);
+        let mut waiting = connect_blocking(port);
+        let _on_shard_1 = connect_blocking(port);
+        let mut late = connect_blocking(port);
+        // It has written on shard 1 when the stop begins, and not yet on shard 0.
+        for line in [
+            "MULTI",
+            &format!("SET {of_both} 1"),
+            "DEBUG SLEEP 0.8",
+            &format!("SET {of_first} 1"),
+            "EXEC",
+        ] {
+            send_only(&mut running, line);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        // This one has to wait for it, and gets its turn after the stop has begun.
+        for line in [
+            "MULTI",
+            &format!("SET {of_both} 2"),
+            &format!("SET {of_second} 2"),
+            "EXEC",
+        ] {
+            send_only(&mut waiting, line);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        if by_command {
+            send_only(&mut stopping, "SHUTDOWN");
+        } else {
+            send_signal(&child, libc::SIGTERM);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        // And this one comes too late. (Should the server be gone already, that is as good.)
+        let [one, other] = &of_late;
+        let lines = format!("MULTI\r\nSET {one} 3\r\nSET {other} 3\r\nEXEC\r\n");
+        let _ = late.write_all(lines.as_bytes());
+        assert!(wait_for_exit(&mut child).success(), "{by_command}");
+        assert_eq!(
+            ask_after_restart(&dir, &["MGET", &of_both, &of_first, &of_second, one, other]),
+            "*5\r\n$1\r\n2\r\n$1\r\n1\r\n$1\r\n2\r\n$-1\r\n$-1\r\n",
+            "with SHUTDOWN: {by_command}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A data_dir is all it takes for the save before the end, for a signal as well as for `SHUTDOWN`.
 #[cfg(unix)]
 #[test]

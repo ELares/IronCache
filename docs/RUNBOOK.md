@@ -300,7 +300,8 @@ leading token, so the spelling is fixed. The catalog lives in
 | Wire line | Means | Check / fix |
 |-----------|-------|-------------|
 | `-ERR cross-shard target unavailable` | A cross-shard hop found the owning shard's drain loop / receiver gone -- only during shutdown or a shard-thread panic (`crates/ironcache/src/coordinator.rs`). | If seen outside a graceful stop, a shard thread panicked: check stderr for a panic and the exit path. The node returns a well-formed error rather than hanging, but a panicked shard means data on that shard is unavailable -- restart the node. |
-| `-EXECABORT Transaction discarded because of previous errors.` | A queued command inside `MULTI` errored, so `EXEC` applied nothing. | Client-side; the transaction was dirtied at queue time. In single-node mode (`shards == 1`) the cross-shard `MULTI` guards never fire. |
+| `-EXECABORT Transaction discarded because of previous errors.` | A queued command inside `MULTI` errored, so `EXEC` applied nothing. | Client-side; the reply to that command says what was wrong with it. |
+| `-EXECABORT Transaction discarded because of: <error>` | Every command was queued, but at `EXEC` the server could not take them (`NOREPLICAS`, `LOADING`, a shard that is shutting down). Nothing was applied. | See the row of the error it names. The client can send the transaction again. |
 | `-NOPROTO unsupported protocol version` | `HELLO <n>` asked for a protocol version the server does not support. | Client should request RESP2 or RESP3 only. |
 
 ---

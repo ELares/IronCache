@@ -947,9 +947,24 @@ async fn config_save_appendonly_and_info_sections_over_the_wire() {
         "INFO save policy reflects the live CONFIG SET save (fix #1/#5): {persistence_section}"
     );
     assert!(
-        persistence_section.contains("rdb_changes_since_last_save:"),
+        persistence_section.contains("rdb_changes_since_last_save:7\r\n"),
         "INFO changes-since-save: {persistence_section}"
     );
+    // The writes of a transaction count once it runs.
+    for (last, changes) in [("DISCARD", 7), ("EXEC", 9)] {
+        cmd(&mut c, &["MULTI"]).await;
+        for key in ["k7", "k8"] {
+            let queued = cmd(&mut c, &["SET", key, "v"]).await;
+            assert_eq!(queued, b"+QUEUED\r\n");
+        }
+        cmd(&mut c, &[last]).await;
+        let section = cmd(&mut c, &["INFO", "persistence"]).await;
+        let section = String::from_utf8_lossy(&section).into_owned();
+        assert!(
+            section.contains(&format!("rdb_changes_since_last_save:{changes}\r\n")),
+            "after {last}: {section}"
+        );
+    }
     let keyspace_section =
         String::from_utf8_lossy(&cmd(&mut c, &["INFO", "keyspace"]).await).into_owned();
     assert!(

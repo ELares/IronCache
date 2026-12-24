@@ -46,3 +46,9 @@ adaptation [dragonfly-vll-citation]), running through the cross-shard coordinato
   tracking is shard-local on the owning core.
 - No scripting VM is linked into the binary, preserving the no-managed-runtime
   and single-static-binary stance.
+
+## Amendment (2026-12-24): another mechanism between shards
+
+The surface decided here is unchanged. How a transaction runs whose keys are on several
+shards is now decided in ADR-0033: it locks its keys. The txid order of VLL was never
+built.

@@ -801,8 +801,7 @@ fn raft_mode_slot_migration_asks_serves_under_asking_and_flips_to_moved() {
         // cluster redirect) and SERVE the migrated value at EXEC -- the ASK second leg now works for
         // a command INSIDE a transaction, not just a bare command. The slot is still IMPORTING here
         // (the FLIP is below), and the migrated key is present on DEST (the `ASKING; SET` above), so
-        // EXEC returns a one-element array with the value. The DEST is single-shard (`shards: 1`), so
-        // the intra-node `all_keys_home_owned` gate passes and the queued GET runs home-only at EXEC.
+        // EXEC returns a one-element array with the value.
         let ask_ok = cmd(&mut clients[dest_idx], &["ASKING"]).await;
         assert!(ask_ok.starts_with("+OK"), "ASKING should reply +OK, got {ask_ok:?}");
         let multi_ok = cmd(&mut clients[dest_idx], &["MULTI"]).await;
@@ -1448,6 +1447,13 @@ fn raft_mode_min_replicas_to_write_rejects_until_a_replica_is_in_sync() {
             rejected,
             "an owned write with 0 in-sync replicas must be rejected with -NOREPLICAS"
         );
+        // In a transaction such a write is refused as well, and the transaction with it.
+        let client = &mut clients[leader_idx];
+        cmd(client, &["MULTI"]).await;
+        let queued = cmd(client, &["SET", &key, "hello"]).await;
+        assert!(queued.starts_with("-NOREPLICAS"), "{queued:?}");
+        let exec = cmd(client, &["EXEC"]).await;
+        assert!(exec.starts_with("-EXECABORT"), "{exec:?}");
 
         // ---- (4) Commit "node B replicates this leader-owned slot" so B attaches + full-syncs and
         // becomes an IN-SYNC replica (the source-side in-sync count rises to 1).

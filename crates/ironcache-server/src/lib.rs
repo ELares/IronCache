@@ -65,13 +65,14 @@ pub use admission::is_denyoom;
 // ready (so it wakes a parked waiter); `block_timeout_reply` is the nil-array timeout reply.
 pub use cmd_block::{
     BlockOp, BlockSpec, BlockTimeoutMs, block_timeout_reply, cmd_block_nonblocking,
-    is_blocking_command, parse_block, try_block_op, wake_keys_for_write,
+    is_blocking_command, is_blocking_pop, parse_block, try_block_op, wake_keys_for_write,
 };
 // The PURE set-algebra combiner + its op enum (the single source of truth shared by the
 // single-shard set handlers and the cross-shard coordinator's gather-combine, COORDINATOR.md
 // #107, Stage 2b), and the INTERNAL `__ICSTORESET` dest-write verb token (client-unreachable;
 // only the coordinator issues it to write a spanning *STORE result to the dest owner).
 pub use cmd_set::{ICSTORESET, SetOp, set_combine};
+pub use cmd_sort::sort_reads_unnamed_keys;
 // The PURE zset-algebra combiner + its op / aggregate enums (the single source of truth
 // shared by the single-shard zset handlers and the cross-shard coordinator's gather-combine,
 // COORDINATOR.md #107, Stage 2b-2), and the INTERNAL `__ICSTOREZSET` dest-write verb token
@@ -105,7 +106,7 @@ pub use dispatch::{
     CmdStatsFn, EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE,
     RollupFn, ServerContext, ShutdownMode, acl_enforce, acl_resolve_if_stale,
     command_allowed_pre_auth, dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace,
-    dispatch_with_cmd, drain_due_keys, in_sync_replica_count, parse_shutdown,
+    dispatch_with_cmd, drain_due_keys, exec_denies, in_sync_replica_count, parse_shutdown,
 };
 pub use route::{
     CommandClass, KeySpec, classify, command_keys, owner_shard, owner_shard_set, single_key,

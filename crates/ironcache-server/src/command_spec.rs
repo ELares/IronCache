@@ -288,9 +288,8 @@ pub fn request_is_write_for_pause(cmd_upper: &[u8], in_multi: bool, queued: &[Re
     if in_multi {
         return false;
     }
-    // The serve layer runs ACL, so it has no entry in the table; it touches no key. An administrator
-    // must be able to lock somebody out during a pause.
-    cmd_upper != b"ACL" && is_write(cmd_upper)
+    // ACL is not one: an administrator must be able to lock somebody out during a pause.
+    is_write(cmd_upper)
 }
 
 /// One SUBCOMMAND record of a CONTAINER command (CLUSTER / CONFIG / CLIENT / SLOWLOG today;
@@ -1143,6 +1142,17 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         b"SHUTDOWN" => &CommandSpec {
             name: b"SHUTDOWN",
             arity: Min(1),
+            class: AlwaysHome,
+            key_spec: NoKeys,
+            denyoom: false,
+            control: false,
+            is_write: false,
+        },
+        // -- ACL. It needs a subcommand. The serve layer handles it, since most of them are about the
+        // users of the whole server, so it has no arm in `dispatch_inner`. --
+        b"ACL" => &CommandSpec {
+            name: b"ACL",
+            arity: Min(2),
             class: AlwaysHome,
             key_spec: NoKeys,
             denyoom: false,
@@ -3245,6 +3255,19 @@ pub const CLIENT_COMMAND_NAMES: &[&[u8]] = &[
     b"SORT_RO",
     // Introspection.
     b"OBJECT",
+    // Pub/sub.
+    b"SUBSCRIBE",
+    b"UNSUBSCRIBE",
+    b"PSUBSCRIBE",
+    b"PUNSUBSCRIBE",
+    b"PUBLISH",
+    b"PUBSUB",
+    b"SSUBSCRIBE",
+    b"SUNSUBSCRIBE",
+    b"SPUBLISH",
+    // The rest.
+    b"ACL",
+    b"ASKING",
 ];
 
 /// The STABLE ordinal of a client command in [`CLIENT_COMMAND_NAMES`] (#527), for indexing a shard's
@@ -3427,12 +3450,19 @@ pub(crate) mod tests {
                 String::from_utf8_lossy(name)
             );
         }
-        // Sanity floor: the full data-command surface is well over 100 commands.
-        assert!(
-            CLIENT_COMMAND_NAMES.len() > 100,
-            "command table looks truncated: {} entries",
-            CLIENT_COMMAND_NAMES.len()
-        );
+        // And the other way round: no command of the table is missing. The table is a `match`, so its
+        // names can only be read from its source, which also names the subcommands.
+        let table = include_str!("command_spec.rs");
+        let names = table
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("name: b\"")?.strip_suffix("\","))
+            .filter(|name| spec_of(name.as_bytes()).is_some());
+        for name in names {
+            assert!(
+                seen.contains(name.as_bytes()) || name.starts_with("__IC"),
+                "CLIENT_COMMAND_NAMES lacks {name}"
+            );
+        }
     }
 
     /// COMMANDSTATS ordinal coherence (#527): every client command has a DENSE ordinal that fits the

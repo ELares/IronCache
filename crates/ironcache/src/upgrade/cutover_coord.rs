@@ -59,6 +59,7 @@ use tokio::sync::{mpsc, watch};
 use super::commit::{decide_cutover, quiesce_old_shard, resume_old_shard};
 use super::orchestrator::{SenderDecision, SenderShard, sender_phase1_bulk};
 use super::stream::{self, CutoverState, HandoffError};
+use crate::locks::{self, Access, LockSet};
 
 /// The host's cross-shard DECISION, carried on the `watch` to every shard on the Commit/Abort edge.
 /// `Copy` (no allocation): it crosses the host->shard thread boundary as a plain enum.
@@ -356,8 +357,11 @@ pub async fn run_shard_cutover_task<E, A, S, F>(
             // PHASE 2: quiesce -- latch THIS shard's OWN `E` + raise its `-LOADING` gate. STAGGERED:
             // each shard reaches this on its own thread at its own instant; the gate (checked on the
             // owner's thread) rejects a sibling-routed write to this quiesced owner, so nothing lands
-            // above this `E`.
+            // above this `E`. Transactions that need several shards and have begun here finish first, and
+            // no other one begins until the gate is up: a part of one must not end up above `E`.
+            let turn = locks::take(LockSet::whole(Access::Read)).await;
             let _e = quiesce_old_shard(&mut shard.store.borrow_mut(), &shard.ring);
+            drop(turn);
             // PHASE 3: ship the bounded delta `(F, E]` and await `Prepared` -> report `E`.
             let prepared =
                 stream::send_delta_await_prepared(&mut shard.stream, &shard.ring, floor, chunk_max)
@@ -696,7 +700,18 @@ mod tests {
             &staging,
             &data_dir,
         );
-        let (_r0, _r1, _r2, host_res, adopted) = tokio::join!(s0, s1, s2, host_fut, recv_fut);
+        // A transaction that has begun on these shards (they are all on this thread) is not cut in half:
+        // the freeze waits until it is done.
+        let mut keys = LockSet::default();
+        keys.add_key("key".into(), Access::Write);
+        let held = locks::try_take(keys).expect("nobody else is here");
+        let transaction = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!crate::serve::is_shard_loading(), "frozen too early");
+            drop(held);
+        };
+        let (_r0, _r1, _r2, host_res, adopted, ()) =
+            tokio::join!(s0, s1, s2, host_fut, recv_fut, transaction);
 
         assert_eq!(
             host_res.expect("host drove to a decision"),

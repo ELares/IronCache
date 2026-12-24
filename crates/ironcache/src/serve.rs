@@ -59,6 +59,10 @@ mod serve_routing;
 mod serve_shard_state;
 #[path = "serve_signal.rs"]
 mod serve_signal;
+#[path = "serve_spanning.rs"]
+mod serve_spanning;
+#[path = "serve_txn.rs"]
+mod serve_txn;
 #[path = "serve_txn_block.rs"]
 mod serve_txn_block;
 #[path = "serve_util.rs"]
@@ -73,24 +77,30 @@ pub(crate) use serve_conn_loop::serve_connection_raw_uring;
 pub(crate) use serve_conn_loop::serve_connection_uring;
 pub(crate) use serve_conn_loop::{serve_connection, subscriber_gate_blocks};
 // #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch +
-// pause_stall), the coordinator drain loop (wake_blocking_waiters_for_shard), and sibling modules
-// (replica_read_in_sync / MigrationCtx used by serve_txn_block) resolve them unchanged.
+// pause_stall), the coordinator drain loop (wake_blocking_waiters_for_shard), and the transactions
+// (redirect_elsewhere, write_guardrail) resolve them unchanged.
 pub(crate) use serve_routing::{
-    MigrationCtx, RoutePlan, cluster_redirect, pause_stall, publish_pending_keyspace_events,
-    replica_read_in_sync, route_and_dispatch, shard_owner_announce_host, shard_owner_home,
-    wake_blocking_waiters_for_shard,
+    RoutePlan, pause_stall, publish_pending_keyspace_events, redirect_elsewhere,
+    replica_read_in_sync, route_and_dispatch, shard_owner_announce_host,
+    wake_blocking_waiters_for_shard, wake_blocking_waiters_home, write_guardrail,
 };
 // These router helpers are referenced ONLY by the routing unit tests in `serve_tests.rs` (via
 // `use super::*`), so their re-exports are `#[cfg(test)]`.
 #[cfg(test)]
 pub(crate) use serve_routing::{
-    consume_one_shot_asking, redirect_for_keys, request_is_client_unpause, write_guardrail,
-    write_guardrail_decision, xshard_presence_keys,
+    MigrationCtx, cluster_redirect, consume_one_shot_asking, redirect_for_keys,
+    request_is_client_unpause, write_guardrail_decision, xshard_presence_keys,
 };
-// #625: MULTI queue-time routing + blocking/WAIT park + spanning-combine dispatch. `pub(crate)`
-// re-export of the entrypoints so route_and_dispatch + the serve loops resolve them unchanged.
+// Where a command runs, and how it runs on several shards.
+pub(crate) use serve_spanning::{Place, Spanning, run_spanning, shards_are_nodes};
+// MULTI, EXEC and WATCH.
+pub(crate) use serve_txn::{
+    HomeShard, discard, end_watches, release_watches, route_in_multi, watch_across_shards,
+};
+// #625: blocking/WAIT park + spanning-combine dispatch. `pub(crate)` re-export of the entrypoints so
+// route_and_dispatch + the serve loops resolve them unchanged.
 pub(crate) use serve_txn_block::{
-    BlockPark, dispatch_spanning_combine, handle_blocking_live, route_in_multi, run_block_park,
+    BlockPark, dispatch_spanning_combine, handle_blocking_live, run_block_park,
 };
 // `block_timeout_value` is used ONLY by the io_uring serve loop's FIX1 immediate-reply path (the
 // tokio loop truly parks), so its re-export is cfg-gated to the io_uring datapath.
@@ -107,7 +117,9 @@ pub(crate) use serve_txn_block::block_timeout_value;
     any(feature = "io_uring", feature = "io_uring_raw")
 ))]
 pub(crate) use serve_home_dispatch::{ZC_SINK, ZcSink, drain_zc_sink};
-pub(crate) use serve_home_dispatch::{handle_request, info_reply_includes_keyspace};
+pub(crate) use serve_home_dispatch::{
+    dispatch_at_home, handle_request, info_reply_includes_keyspace, node_keyspace,
+};
 // #625: the admin (persist/ACL/shutdown) + raft-cluster mutator command handlers. `pub(crate)`
 // re-export of the route_and_dispatch entrypoints so the router resolves them unchanged.
 pub(crate) use serve_admin_cmd::{
@@ -122,9 +134,12 @@ pub(crate) use serve_cluster_cmd::{
     build_failover, build_flushslots, build_unassign, is_valid_node_id, learn_or_synth_meet_id,
     parse_addslots_slots, parse_addslotsrange_slots, rebalance_apply_cmds, synth_meet_node_id,
 };
-// #625: the serve-layer Pub/Sub command handlers. `pub(crate)` re-export of the two entrypoints so
-// route_and_dispatch (interception) + the connection close path resolve them unchanged.
-pub(crate) use serve_pubsub_cmd::{deregister_all_subscriptions, try_handle_pubsub};
+// #625: the serve-layer Pub/Sub command handlers. `pub(crate)` re-export of the entrypoints so
+// route_and_dispatch (interception), the transactions (the handlers of what they may contain) + the
+// connection close path resolve them unchanged.
+pub(crate) use serve_pubsub_cmd::{
+    deregister_all_subscriptions, handle_publish, handle_pubsub, handle_spublish, try_handle_pubsub,
+};
 // #625: the per-command observability + client-tracking hooks (COMMANDSTATS/LATENCY, CLIENT
 // TRACKING, HOTKEYS, SLOWLOG) + the close-path tracking purge. `pub(crate)` re-export so the serve
 // loops resolve them unchanged.
@@ -132,13 +147,13 @@ pub(crate) use serve_hooks::{
     apply_client_tracking, consume_caching_flag, purge_conn_tracking, record_command_stats,
     record_hotkeys, record_slow_command,
 };
-// #625: the routing/dispatch classification predicates + internal-verb/spanning-move reject encoders.
+// #625: the routing/dispatch classification predicates + the internal-verb/spanning-move replies.
 // `pub(crate)` re-export so the spine still in `serve` (route_and_dispatch, handle_request) resolves
 // them unchanged.
 pub(crate) use serve_classify::{
-    all_keys_home_owned, is_fan_out_multikey, is_fan_out_spanning_combine,
-    is_fan_out_spanning_move, is_fan_out_spanning_zset, is_serve_pubsub_command,
-    is_spanning_move_reject, reject_internal_verb, reject_spanning_move,
+    is_fan_out_multikey, is_fan_out_spanning_combine, is_fan_out_spanning_move,
+    is_fan_out_spanning_zset, is_spanning_move_reject, is_subscribe_command, reject_internal_verb,
+    unsupported_across_shards,
 };
 // #625: the per-shard core-local state accessors + lifecycle flags. `pub(crate)` re-export so the
 // spine still in `serve` (serve loops, routing), every sibling submodule, and external callers
@@ -148,10 +163,10 @@ pub(crate) use serve_shard_state::SERVING_GATE_TEST_LOCK;
 pub(crate) use serve_shard_state::{
     STORE_SLOTS_PER_DB, TRACKING, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge,
     begin_steps, ensure_shard_ring, ensure_shard_started, fresh_shard_store,
-    install_receiver_flip_barrier, is_serving, is_shard_loading, quiesce_shard,
-    refuses_passed_on_writes, report_receiver_shard_committed, scan_reserved_bits,
-    set_replica_passive, set_serving, shard_blocking, shard_env, shard_pubsub, shard_started_at,
-    shard_state, shard_store, shard_tracking, shard_wheel, stash_shard_ring, unquiesce_shard,
+    install_receiver_flip_barrier, is_serving, is_shard_closed, is_shard_loading, quiesce_shard,
+    report_receiver_shard_committed, scan_reserved_bits, set_replica_passive, set_serving,
+    shard_blocking, shard_env, shard_pubsub, shard_started_at, shard_state, shard_store,
+    shard_tracking, shard_wheel, stash_shard_ring, unquiesce_shard,
 };
 // These shard-state items are referenced ONLY by the shard-state unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal

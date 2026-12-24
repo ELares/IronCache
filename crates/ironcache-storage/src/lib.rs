@@ -1854,11 +1854,9 @@ pub trait PolicySwap {
 // primitives and does not change their signatures; dispatch bounds on
 // `S: Store + Admit + ActiveExpiry + Keyspace + Watch`.
 //
-// SINGLE-SHARD-PER-CONNECTION (PR-10b scope): a connection's watched keys and its
-// queued writes all live on its accept shard, so WATCH revalidation + EXEC apply run
-// on one owning core (the TRANSACTIONS.md single-shard fast path). CROSS-SHARD EXEC
-// (a watched key on a different shard than the connection's accept shard) is OUT OF
-// SCOPE here; it lands with the coordinator (COORDINATOR.md #29).
+// ONE SHARD AT A TIME: a store watches its own keys and nothing else. A client that
+// watches keys of several shards has entries from each of them, and each shard checks
+// its own when the transaction runs (TRANSACTIONS.md).
 // ---------------------------------------------------------------------------
 
 /// A WATCH snapshot of one key (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Recorded

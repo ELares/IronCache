@@ -153,17 +153,24 @@ func runSingle(port int) {
 	})
 
 	check(mode, "multi-exec", func() (bool, string, error) {
-		// TxPipeline wraps in MULTI/EXEC -> atomic.
-		var incr *redis.IntCmd
+		// TxPipeline wraps in MULTI/EXEC -> atomic. The eight keys are not all on one shard of the server.
+		var incrs []*redis.IntCmd
 		_, err := rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-			pipe.Set(ctx, pfx+"t", "0", 0)
-			pipe.Incr(ctx, pfx+"t")
-			incr = pipe.Incr(ctx, pfx+"t")
+			for n := 0; n < 8; n++ {
+				key := fmt.Sprintf("%st%d", pfx, n)
+				pipe.Set(ctx, key, n, 0)
+				incrs = append(incrs, pipe.Incr(ctx, key))
+			}
 			return nil
 		})
-		final, _ := rdb.Get(ctx, pfx+"t").Result()
-		ok := incr.Val() == 2 && final == "2"
-		return ok, fmt.Sprintf("exec_last=%d final=%q", incr.Val(), final), err
+		ok := true
+		replies := []int64{}
+		for n, incr := range incrs {
+			final, _ := rdb.Get(ctx, fmt.Sprintf("%st%d", pfx, n)).Int64()
+			ok = ok && incr.Val() == int64(n+1) && final == int64(n+1)
+			replies = append(replies, incr.Val())
+		}
+		return ok, fmt.Sprintf("incrs=%v", replies), err
 	})
 
 	check(mode, "pubsub", func() (bool, string, error) {

@@ -47,8 +47,8 @@ rule, and dead-peer reaping. Out of scope: the connection-lifecycle reaper itsel
   element is reserved on the producing shard at wakeup so two waiters cannot both
   claim it. This keeps the wakeup an explicit message, never shared mutation across
   cores (ADR-0002).
-- BLMOVE/BLMPOP that move between keys on different shards reuse the coordinator's
-  txid-ordered hop (COORDINATOR.md) so the pop and push apply in a defined order.
+- A BLMOVE between keys on different shards needs both of them at once. The key locks of
+  ADR-0033 give it that (not built yet).
 
 ### Timeout precision and the zero-timeout rule
 
