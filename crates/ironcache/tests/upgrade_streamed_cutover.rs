@@ -25,6 +25,8 @@
 //! is the ALWAYS-ON lib test `upgrade::orchestrator::tests::*` + the no-RST primitive
 //! `ironcache_runtime::tokio_rt::tests::inherited_listener_serves_backlog_without_rst`.
 
+#![allow(clippy::print_stderr)] // The child process of a test says what went wrong.
+
 use ironcache_env::Clock;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};

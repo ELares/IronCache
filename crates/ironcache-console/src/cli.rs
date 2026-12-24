@@ -33,7 +33,8 @@ pub const BUILD_VERSION: &str = match option_env!("IRONCACHE_BUILD_VERSION") {
     propagate_version = true
 )]
 pub struct Cli {
-    /// Path to a TOML config file (optional; an absent file uses defaults).
+    /// Path to a TOML config file, which has to exist. Without this option the file is
+    /// `/etc/ironcache/console.toml`, if there is one.
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 

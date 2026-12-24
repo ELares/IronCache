@@ -33,9 +33,9 @@ runtime CONFIG SET  >  CLI flags  >  IRONCACHE_* env vars  >  TOML file  >  buil
 ```
 
 The TOML file is `--config <path>` or, if unset, `/etc/ironcache/ironcache.toml`
-when present. The structured cluster topology (`[[cluster_topology.nodes]]`) is
-**TOML-only** -- it has no env/CLI form -- so cluster deployments mount a TOML
-file. Single scalars (the announce id, the secret, the TLS toggles, data_dir, the
+when present. A file that you name with `--config` has to exist. The structured
+cluster topology (`[[cluster_topology.nodes]]`) is **TOML-only** -- it has no
+env/CLI form -- so cluster deployments mount a TOML file. Single scalars (the announce id, the secret, the TLS toggles, data_dir, the
 save policy) are settable by env, which is how the orchestrator injects per-pod
 values without rewriting the file.
 
@@ -230,13 +230,15 @@ cadence (`IRONCACHE_SAVE_INTERVAL_SECS` / `IRONCACHE_SAVE_MIN_CHANGES`, or the T
 keys) -- the built-in periodic-save default is OFF (section 8).
 
 **File descriptors.** At boot the server budgets `RLIMIT_NOFILE` against
-`maxclients` (`fd_budget.rs`, `RESERVED_FDS = 64`): it RAISES the soft limit toward
-the hard limit to fit `maxclients + 64`, and otherwise CLAMPS `maxclients` with a
-loud WARN. Under the shipped unit the `@resources` syscall filter BLOCKS that
-self-raise (`setrlimit` is filtered), so the unit provisions `LimitNOFILE=65535`
-instead -- raise that line if you raise `maxclients` past ~65k. Running WITHOUT
-systemd, make sure the HARD limit (`ulimit -Hn`) is `>= maxclients + 64`; the
-server can only self-raise the soft limit up to it.
+`maxclients` (`fd_budget.rs`). It keeps 64 for itself and 8 for each shard, RAISES
+the soft limit toward the hard limit to fit `maxclients` on top of that, and
+otherwise CLAMPS `maxclients` with a loud WARN. If the limit does not even cover its
+own share, it does not start. Under the shipped unit the `@resources` syscall filter
+BLOCKS that self-raise (`setrlimit` is filtered), so the unit provisions
+`LimitNOFILE=65535` instead -- raise that line if you raise `maxclients` past ~65k.
+Running WITHOUT systemd, make sure the HARD limit (`ulimit -Hn`) is at least
+`maxclients + 64 + 8 * shards`; the server can only self-raise the soft limit up to
+it.
 
 **The 9091-vs-9121 metrics trap.** The server's own metrics default is
 `127.0.0.1:9091` (`DEFAULT_METRICS_ADDR`), but `ironcache upgrade` health-gates
@@ -550,7 +552,7 @@ The endpoint is ON by default at `127.0.0.1:9091` (override with `--metrics-addr
 <ip:port>`, disable with `--metrics-addr off`). It serves:
 
 - `GET /livez` -> `200` once the process is up and serving (liveness). The
-  Kubernetes livenessProbe uses this -- it restarts a hung pod.
+  Kubernetes livenessProbe uses this.
 - `GET /readyz` -> `200` only when EVERY shard has finished load-on-boot AND, in
   raft mode, a leader is known; `503` otherwise. The readinessProbe uses this -- a
   node with a large snapshot to load, or one that has not yet joined a quorum,

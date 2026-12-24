@@ -594,7 +594,7 @@ fn convergence_under_faults_over_many_seeds() {
         total.resyncs += c.resyncs;
     }
     // Surfaced under `--nocapture` to confirm the harness genuinely exercised the faults.
-    eprintln!(
+    println!(
         "convergence: {SEEDS} seeds converged; partitions={} heals={} forced-resyncs={}",
         total.partitions, total.heals, total.resyncs
     );

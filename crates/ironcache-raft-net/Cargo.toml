@@ -40,6 +40,8 @@ ironcache-runtime = { workspace = true }
 # and election-jitter randomness through SystemEnv's Rng. The engine itself owns
 # neither; the adapter passes them in per step.
 ironcache-env = { workspace = true }
+# Peers that cannot be reached or are refused are logged.
+tracing = { workspace = true }
 # Async primitives for the per-node control-plane task: the mpsc event inbox and a
 # watch channel for the status snapshot the run loop publishes for readers.
 tokio = { workspace = true, features = [

@@ -70,6 +70,9 @@ cast_precision_loss = "allow"       # Deliberate in RNG f64 derivation and size 
 cast_possible_wrap = "allow"        # u64 ids/lengths -> i64 RESP integers are within range here.
 cast_lossless = "allow"             # Prefer explicit `as` in numeric-formatting hot paths.
 doc_markdown = "allow"              # Doc prose cites spec filenames (RUNTIME.md) and proper nouns unquoted.
+# `eprintln!` panics if the line cannot be written (a closed terminal, a log file on a full disk), and a
+# panic ends the server. `tracing` drops such a line.
+print_stderr = "warn"
 
 [workspace.dependencies]
 # Buffers and byte handling for the zero-copy-leaning codec (PROTOCOL.md).

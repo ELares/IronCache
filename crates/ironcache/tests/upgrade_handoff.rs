@@ -17,6 +17,8 @@
 //! chosen dir -> the manifest commit -> load-on-boot resolving the handoff vs the durable snapshot
 //! -> the post-load tmpfs cleanup.
 
+#![allow(clippy::print_stderr)] // Says why a test was skipped.
+
 use ironcache::test_support::{
     run_persist_server_with_deltas_and_handoff_for_test, run_persist_server_with_handoff_for_test,
 };

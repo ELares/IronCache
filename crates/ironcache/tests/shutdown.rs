@@ -956,6 +956,65 @@ fn an_element_on_its_way_to_another_shard_is_not_lost() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Read the log of a server up to the line that has `text` in it.
+#[cfg(unix)]
+fn read_log_until(log: &mut impl std::io::BufRead, text: &str) {
+    let mut line = String::new();
+    while !line.contains(text) {
+        line.clear();
+        let length = log.read_line(&mut line).unwrap();
+        assert_ne!(length, 0, "the server ended without {text:?} in the log");
+    }
+}
+
+/// `systemctl reload` sends a hangup, and so does a terminal when it is closed. Without TLS there is
+/// nothing to read again, and the server just goes on.
+#[cfg(unix)]
+#[test]
+fn a_hangup_does_not_end_a_server_without_tls() {
+    let port = free_port();
+    let mut child = binary(port, None, 0)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = std::io::BufReader::new(child.stderr.take().unwrap());
+    read_log_until(&mut log, "ironcache: ready");
+    for _ in 0..2 {
+        send_signal(&child, libc::SIGHUP);
+        read_log_until(&mut log, "SIGHUP received");
+    }
+    let mut s = connect_blocking(port);
+    assert_eq!(send_cmd(&mut s, &["PING"]), b"+PONG\r\n");
+    let status = shutdown_and_wait(child, &mut s, &["SHUTDOWN", "NOSAVE"]);
+    assert!(status.success(), "{status:?}");
+}
+
+/// The log can go away while the server runs: a terminal is closed, a disk is full. Then its lines are
+/// lost, but the server goes on, and it saves before it ends.
+#[cfg(unix)]
+#[test]
+fn a_log_that_cannot_be_written_does_not_end_the_server() {
+    let dir = temp_data_dir("no-log");
+    let port = free_port();
+    let mut child = binary(port, Some(&dir), 0)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = std::io::BufReader::new(child.stderr.take().unwrap());
+    read_log_until(&mut log, "ironcache: ready");
+    drop(log);
+
+    // Both signals make the server write to its log.
+    send_signal(&child, libc::SIGHUP);
+    let mut s = connect_blocking(port);
+    assert_eq!(send_cmd(&mut s, &["SET", "k", "v"]), b"+OK\r\n");
+    send_signal(&child, libc::SIGTERM);
+    let status = wait_for_exit(&mut child);
+    assert!(status.success(), "{status:?}");
+    assert_eq!(ask_after_restart(&dir, &["GET", "k"]), "$1\r\nv\r\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The main thread does not wait for signals while it runs a live upgrade. A stop that comes then is not
 /// forgotten.
 #[cfg(unix)]

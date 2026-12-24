@@ -185,8 +185,7 @@ fn orchestrator_listen_fd() -> Option<std::os::fd::RawFd> {
 /// all fall back to self-bind, so a non-socket-activated boot is byte-unchanged. The binary emits
 /// the LOUD adopt-vs-fallback boot log (#562) from the pure [`crate::listen_fds::classify`] over the
 /// SAME env parse this function acts on; the ONE case that log cannot see -- an inherited fd that
-/// parsed fine but failed validation here (a `ListenDatagram=` UDP socket) -- is surfaced with an
-/// `eprintln!` below, matching this crate's boot-diagnostic convention (it takes no logging dep).
+/// parsed fine but failed validation here (a `ListenDatagram=` UDP socket) -- is logged below.
 ///
 /// ADDRESS AUTHORITY: when socket-activated, the effective listen address is whatever SYSTEMD opened
 /// the socket on (the `.socket` unit's `ListenStream=`); `addr` (the server's `bind` config) is used
@@ -208,7 +207,7 @@ pub fn listener_for(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     if let Some(fd) = orchestrator_listen_fd() {
         match adopt_listener_fd(fd) {
             Ok(listener) => return Ok(listener),
-            Err(e) => eprintln!(
+            Err(e) => tracing::warn!(
                 "streamed-handoff: inherited client listener fd {fd} could not be adopted ({e}); \
                  FELL BACK to the systemd/self-bind listener path"
             ),
@@ -223,7 +222,7 @@ pub fn listener_for(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
         Ok(fds) if !fds.is_empty() => {
             let fd = crate::listen_fds::resp_listener_fd(&fds).map_or(fds[0].fd, |f| f.fd);
             adopt_listener_fd(fd).or_else(|e| {
-                eprintln!(
+                tracing::warn!(
                     "socket-activation: inherited fd {fd} could not be adopted ({e}); FELL BACK to \
                      self-binding {addr}"
                 );

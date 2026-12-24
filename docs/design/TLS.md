@@ -21,7 +21,7 @@ so a reader does not take a sketch for current truth:
   still needs a restart.** The "cert/key reload with no restart" this spec proposed
   shipped for the CLIENT listener: the acceptor is held behind an `ArcSwap`
   (`crates/ironcache-runtime/src/tls.rs`, `ReloadableAcceptor`) and a `SIGHUP` handler
-  (`crates/ironcache/src/serve.rs`, `spawn_tls_reload_on_sighup`) re-reads the configured
+  (`crates/ironcache/src/serve.rs`, `reload_on_sighup`) re-reads the configured
   cert/key and atomically swaps it in, with in-flight connections undisturbed and a bad
   replacement rejected (old cert kept). The intra-cluster acceptor / connector are still
   built once at boot (`raft_boot.rs`, `build_cluster_security`), so a cluster cert rotates

@@ -32,6 +32,7 @@
 //! sane maximum) so a spinning connection never starves the others. This is correct
 //! for the CLIENT (it is not the shared-nothing engine, which is current-thread).
 
+#![allow(clippy::print_stderr)] // A tool for the command line.
 #![forbid(unsafe_code)]
 
 use core::time::Duration;

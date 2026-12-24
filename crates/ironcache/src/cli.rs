@@ -36,7 +36,8 @@ pub const BUILD_VERSION: &str = match option_env!("IRONCACHE_BUILD_VERSION") {
     propagate_version = true
 )]
 pub struct Cli {
-    /// Path to a TOML config file (optional; an absent file uses defaults).
+    /// Path to a TOML config file, which has to exist. Without this option the file is
+    /// `/etc/ironcache/ironcache.toml`, if there is one.
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
@@ -117,7 +118,7 @@ pub enum Command {
         #[arg(long, action = clap::ArgAction::Help)]
         help: Option<bool>,
     },
-    /// Benchmark harness (stub in PR-1).
+    /// Benchmark harness. It is not built yet (#8), and this ends with an error.
     Bench,
     /// Validate config and run a self-check.
     Check,

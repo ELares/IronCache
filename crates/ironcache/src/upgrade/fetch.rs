@@ -947,7 +947,7 @@ mod tests {
     #[test]
     fn fetch_url_downloads_and_follows_redirects() {
         if !have_tool("curl") {
-            eprintln!("skipping: curl not available");
+            println!("skipping: curl not available");
             return;
         }
         let body = b"the-tarball-bytes".to_vec();

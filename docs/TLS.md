@@ -187,8 +187,8 @@ pairing. Setting neither in a clustered mode triggers the unauthenticated-bus wa
 
 **The client-listener cert rotates with NO restart.** The rustls acceptor is held behind
 an atomic `ArcSwap` (`crates/ironcache-runtime/src/tls.rs`, `ReloadableAcceptor`), and the
-binary installs a `SIGHUP` handler at boot when `tls = on`
-(`crates/ironcache/src/serve.rs`, `spawn_tls_reload_on_sighup`). To rotate:
+binary catches `SIGHUP` and re-reads the certificate when `tls = on`
+(`crates/ironcache/src/serve.rs`, `reload_on_sighup`). To rotate:
 
 1. Write the new cert + key to the SAME configured `tls_cert_path` / `tls_key_path`.
 2. Send the node `SIGHUP` (for example `kill -HUP <pid>`, or `nginx`/`haproxy`-style from

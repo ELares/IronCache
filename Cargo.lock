@@ -601,6 +601,7 @@ dependencies = [
  "ironcache-raft",
  "ironcache-runtime",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -629,6 +630,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-uring",
+ "tracing",
 ]
 
 [[package]]

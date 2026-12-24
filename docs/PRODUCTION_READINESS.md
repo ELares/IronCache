@@ -97,7 +97,7 @@ What the public can genuinely trust today, each independently verified:
 26. **[P3, Security] overflow-checks = true in the release profile. OPEN.** `[profile.release]` does not set overflow-checks (Cargo.toml:194-217); the flag is only preserved in the dev/test profile. Cheap defense-in-depth for an I/O-bound cache.
 27. **[P3, Monitoring] Real run_id / redis_mode. OPEN.** run_id is still the 40-zero placeholder (observe/lib.rs:2073-2075) and redis_mode is hardwired `standalone` (observe/lib.rs:1828). MONITOR is intentionally unimplemented (it returns "MONITOR is not supported"), which is honest: README.md:143 documents secret redaction for SLOWLOG, INFO, and logs (NOT MONITOR), so there is no doc mismatch to fix here.
 28. **[P3, Upgrade] listener_for should honor LISTEN_FDNAMES and reject extra inherited fds. DONE (PR #592, part of #389).** listen_fds.rs now parses LISTEN_FDNAMES, maps names to fds, adopts only the fd named `resp` (listen_fds.rs:280), and returns an Err (do NOT adopt, self-bind) on a name/count mismatch rather than hanging (listen_fds.rs:43-129).
-29. **[P3, Troubleshooting] Treat any shard-thread exit before shutdown as fatal. OPEN (partial).** A panicked shard thread is now surfaced as a non-zero exit at join (main.rs:362-364), but a shard thread that exits DURING serving still appears to leave /livez latched true; no evidence a mid-run liveness demotion was added.
+29. **[P3, Troubleshooting] Treat any shard-thread exit before shutdown as fatal. OPEN (partial).** A panicked shard thread is now surfaced as a non-zero exit at join (main.rs:362-364), but a shard thread that exits DURING serving still appears to leave /livez latched true; no evidence a mid-run liveness demotion was added. *[UPDATE 2026-12-24: DONE. In the release build a panic ends the whole process (`panic = "abort"`), so no shard can stop on its own. The one gap was at boot: a shard whose event loop could not be created, for lack of file descriptors, was left out, and the node said it was live. The server does not start then.]*
 
 ### GENUINELY REMAINING (verified still open -- the real trust work)
 
@@ -111,7 +111,7 @@ None are P0 or P1. In rough priority order:
 - **Property tests (item 25).** Promised in TESTING.md, absent; the decode-never-panics invariant is the highest-value first target.
 - **overflow-checks in the release profile (item 26).** Cheap defense-in-depth, still off in release.
 - **run_id / redis_mode honesty (item 27).** A placeholder run_id and hardwired `standalone` mode mislead exporters. MONITOR is intentionally unimplemented (returns "not supported") and README's redaction note covers SLOWLOG/INFO/logs, not MONITOR, so there is no doc mismatch there.
-- **Shard-thread mid-run liveness (item 29).** A serving-time shard exit may leave /livez latched true, masking a limping node.
+- ~~**Shard-thread mid-run liveness (item 29).** A serving-time shard exit may leave /livez latched true, masking a limping node.~~ *[UPDATE 2026-12-24: DONE, see item 29.]*
 - **Minor INFO parity residuals.** total_net_input/output_bytes are not emitted and the per-command COMMANDSTATS table is not cross-shard-aggregated (documented follow-ups to items 15 and 4).
 
 ---

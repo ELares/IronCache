@@ -20,11 +20,12 @@ design hangs off it.
 
 The clap subcommands (ADR-0020) are `server`, `cli`, `bench`, `check`, `config`,
 and `upgrade`. `server` is the daemon; `cli` is the interactive client (with a
-`redis-cli` alias); `bench` is the benchmark harness (#8); `check` validates a
-data directory; `config` reads/edits the config file; `upgrade` self-updates with
-verified rollback (#83). This collapses Redis's six separate binaries
-[redis-separate-binaries-symlinks] into one, following Dragonfly's single
-self-contained binary [dragonfly-single-binary-gflags].
+`redis-cli` alias); `bench` is the benchmark harness (#8), which is not built yet
+(the command ends with an error); `check` validates a data directory; `config`
+reads/edits the config file; `upgrade` self-updates with verified rollback (#83).
+This collapses Redis's six separate binaries [redis-separate-binaries-symlinks]
+into one, following Dragonfly's single self-contained binary
+[dragonfly-single-binary-gflags].
 
 ### Zero-config boot
 
