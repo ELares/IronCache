@@ -173,10 +173,7 @@ pub fn acl_enforce(
     if !user.keys.is_allkeys() {
         // SORT's BY and GET patterns read keys that only show up while it runs, so nothing here can
         // check them. Like Redis, allow them only to a user who may read every key.
-        if matches!(cmd_upper, b"SORT" | b"SORT_RO")
-            && crate::cmd_sort::named_by_options(req.args.get(2..).unwrap_or_default())
-                .reads_unnamed_keys
-        {
+        if matches!(cmd_upper, b"SORT" | b"SORT_RO") && crate::sort_reads_unnamed_keys(req) {
             return Some(ErrorReply::noperm_key());
         }
         let allowed = match crate::route::command_keys(cmd_upper, req) {

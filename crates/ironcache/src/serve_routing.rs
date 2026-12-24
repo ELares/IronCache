@@ -6,13 +6,12 @@
 //! publish post-dispatch hooks. Behavior-preserving relocation: the bodies are byte-identical.
 
 use super::{
-    BlockPark, ShardState, ShardStoreImpl, ascii_upper, begin_steps, deregister_all_subscriptions,
-    dispatch_spanning_combine, encode_into, handle_acl_command, handle_blocking_live,
-    handle_persist_command, handle_request, handle_shutdown_command, info_reply_includes_keyspace,
-    is_fan_out_multikey, is_fan_out_spanning_combine, is_fan_out_spanning_move,
-    is_serve_pubsub_command, is_serving, is_shard_loading, is_spanning_move_reject,
-    reject_internal_verb, reject_spanning_move, route_in_multi, shard_blocking,
-    subscriber_gate_blocks, try_handle_pubsub, try_raft_cluster_mutator,
+    BlockPark, HomeShard, Place, ShardState, ShardStoreImpl, ascii_upper, begin_steps,
+    deregister_all_subscriptions, discard, encode_into, handle_acl_command, handle_blocking_live,
+    handle_persist_command, handle_request, handle_shutdown_command, is_serving, is_shard_loading,
+    is_subscribe_command, node_keyspace, reject_internal_verb, route_in_multi, run_spanning,
+    shard_blocking, subscriber_gate_blocks, try_handle_pubsub, try_raft_cluster_mutator,
+    watch_across_shards,
 };
 use crate::coordinator;
 use ironcache_env::{Clock, SystemEnv};
@@ -20,7 +19,6 @@ use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, Request, TimingWheel, UnixMillis, route};
-use ironcache_storage::Watch as _;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -616,6 +614,69 @@ pub(crate) fn consume_one_shot_asking(cmd_upper: &[u8], conn: &mut ConnState) ->
     }
 }
 
+/// The reply that sends the client to another node of the cluster, if the command belongs there
+/// (CLUSTER_CONTRACT.md #70, slice 2): `-MOVED` or `-ASK`, or an error such as `-CROSSSLOT`.
+///
+/// `ctx.cluster` is `Some` ONLY when cluster mode is enabled AND a topology is configured, so a
+/// standalone (or topology-less) node skips this entirely (Redis parity: a non-cluster node never sends
+/// MOVED).
+pub(crate) async fn redirect_elsewhere(
+    here: HomeShard<'_>,
+    conn: &ConnState,
+    class: route::CommandClass,
+    cmd_upper: &[u8],
+    request: &Request,
+    asking: bool,
+) -> Option<ironcache_protocol::ErrorReply> {
+    let (ctx, home) = (here.ctx, here.id);
+    let map = ctx.cluster.as_deref()?;
+    if cmd_upper == b"WATCH" || ironcache_server::is_blocking_pop(cmd_upper) {
+        // These have keys, though they are not routed by them. A replica may not serve either: WATCH
+        // guards a write, and a pop is one. Neither takes part in the ASK handshake of a migration: they
+        // stay with the owner of the slot until it has moved.
+        let keys = match route::command_keys(cmd_upper, request) {
+            route::KeySpec::None => return None,
+            route::KeySpec::One(key) => vec![key],
+            route::KeySpec::Many(keys) => keys,
+        };
+        return redirect_for_keys(map, keys, false, None, shard_owner_home(ctx, home));
+    }
+    // HA-6 MULTI-SHARD EXACT PRESENCE (COORDINATOR.md #107): while a slot is on its way to another node,
+    // each key of it is served by the node that has it, so this node has to know which it has. A key may
+    // be on another shard; ask that shard before the decision, which cannot wait. This is a COLD path:
+    // `xshard_presence_keys` returns `None` unless a command is about such a slot.
+    let db = conn.db;
+    let mut elsewhere: Vec<(Vec<u8>, bool)> = Vec::new();
+    for (key, owner) in
+        xshard_presence_keys(map, class, cmd_upper, request, home).unwrap_or_default()
+    {
+        let present = coordinator::presence_via(here.inbox, owner, &key, db).await;
+        elsewhere.push((key, present));
+    }
+    let now = UnixMillis(here.env.borrow().now_unix_millis());
+    let key_present = |k: &[u8]| {
+        let asked = elsewhere.iter().find(|(key, _)| key.as_slice() == k);
+        asked.map_or_else(
+            || here.store_rc.borrow().contains_live(db, k, now),
+            |&(_, present)| present,
+        )
+    };
+    let mig = MigrationCtx {
+        asking,
+        key_present: &key_present,
+    };
+    cluster_redirect(
+        map,
+        class,
+        cmd_upper,
+        request,
+        conn.readonly,
+        replica_read_in_sync(ctx),
+        Some(&mig),
+        shard_owner_home(ctx, home),
+    )
+}
+
 /// Whether `request` is `CLIENT UNPAUSE` (case-insensitive), the pause-RECOVERY command that
 /// [`pause_stall`] must never hold. Cheap and short-circuiting: it checks the `CLIENT` token first
 /// (so a non-CLIENT command bails after one compare) and only then the `UNPAUSE` subcommand. Reached
@@ -624,6 +685,15 @@ pub(crate) fn request_is_client_unpause(request: &Request) -> bool {
     request.args.len() == 2
         && request.args[0].eq_ignore_ascii_case(b"CLIENT")
         && request.args[1].eq_ignore_ascii_case(b"UNPAUSE")
+}
+
+/// Whether `request` is a `CLIENT PAUSE`.
+fn request_is_client_pause(cmd_upper: &[u8], request: &Request) -> bool {
+    cmd_upper == b"CLIENT"
+        && request
+            .args
+            .get(1)
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"PAUSE"))
 }
 
 /// Whether the client has to log in before it may run the command.
@@ -644,9 +714,8 @@ pub(crate) struct RoutePlan {
     class: route::CommandClass,
     /// The client has to log in before it may run this command, so it will be refused.
     pub(crate) needs_login: bool,
-    /// The one OTHER shard that owns every key of the command, if there is one. Not worked out for a
-    /// command that will be refused.
-    pub(crate) remote_owner: Option<usize>,
+    /// Where it runs. A command that will be refused stays at home, and nobody looks at its keys.
+    pub(crate) place: Place,
 }
 
 impl RoutePlan {
@@ -661,23 +730,16 @@ impl RoutePlan {
         let cmd_upper = ascii_upper(request.command());
         let needs_login = must_log_in(ctx, conn, &cmd_upper);
         let class = route::classify(&cmd_upper);
-        let owner = match class {
-            _ if needs_login => None,
-            route::CommandClass::KeyedSingle => {
-                route::single_key(request).map(|key| route::owner_shard(key, home.total))
-            }
-            route::CommandClass::KeyedMulti => {
-                let spec = route::command_keys(&cmd_upper, request);
-                route::owner_shard_set(&spec, home.total)
-            }
-            // A whole-keyspace command is not a single-target hop: it fans out in its own branch.
-            route::CommandClass::AlwaysHome | route::CommandClass::WholeKeyspace => None,
+        let place = if needs_login {
+            Place::Home
+        } else {
+            Place::of(ctx, home, class, &cmd_upper, request)
         };
         RoutePlan {
             cmd_upper,
             class,
             needs_login,
-            remote_owner: owner.filter(|&owner| owner != home.index),
+            place,
         }
     }
 
@@ -688,7 +750,7 @@ impl RoutePlan {
     /// even been sent yet. It has to wait until they are answered, or it would overtake them: an
     /// `MGET` would miss the `SET` just before it, a `FLUSHALL` would leave that key behind.
     pub(crate) fn joins_hop_run(&self, conn: &ConnState) -> bool {
-        self.remote_owner.is_some()
+        matches!(self.place, Place::Shard(_))
             && !conn.in_multi
             && !ironcache_server::is_blocking_command(&self.cmd_upper)
     }
@@ -827,9 +889,9 @@ pub(crate) async fn route_and_dispatch(
 
     let RoutePlan {
         cmd_upper,
-        class: route,
+        class,
         needs_login,
-        remote_owner,
+        place,
     } = plan;
 
     // HA-6: every command uses the one-shot ASKING up, also one that is refused below (no login, no
@@ -859,7 +921,7 @@ pub(crate) async fn route_and_dispatch(
     // The plan has already checked it, before it looked at any key. The reply is the IDENTICAL
     // `-NOAUTH` the dispatch gate emits.
     // It is asked again, because a `CLIENT PAUSE` may have held the command since then, and somebody may
-    // have set a password meanwhile. The plan's own refusal stands either way: it names no owner.
+    // have set a password meanwhile. The plan's own refusal stands either way: it did not look at the keys.
     if needs_login || must_log_in(ctx, conn, &cmd_upper) {
         state_rc.borrow_mut().counters.on_command();
         encode_into(
@@ -904,8 +966,14 @@ pub(crate) async fn route_and_dispatch(
     // Only an ACL-governed connection (a narrowed `Some(user)`) pays for the command/key/
     // channel checks. A DENY short-circuits with the `-NOPERM` reply, exactly like the NOAUTH
     // gate above, and never reaches routing / dispatch.
-    if let Some(deny) = ironcache_server::acl_enforce(conn.acl_user.as_deref(), &cmd_upper, request)
+    if let Some(mut deny) =
+        ironcache_server::acl_enforce(conn.acl_user.as_deref(), &cmd_upper, request)
     {
+        if cmd_upper == b"EXEC" {
+            // The transaction ends all the same, as in Redis.
+            discard(store_rc, conn);
+            deny = ironcache_protocol::ErrorReply::exec_abort_because(&deny);
+        }
         // Inside a MULTI the client has to learn at EXEC that part of its transaction is missing.
         conn.dirty_exec |= conn.in_multi;
         state_rc.borrow_mut().counters.on_command();
@@ -923,7 +991,8 @@ pub(crate) async fn route_and_dispatch(
     // CLIENT PAUSE gate uses, so the MULTI/EXEC convention matches exactly: a command merely being
     // QUEUED inside a MULTI is not a write here (it is held at its EXEC), and an EXEC whose staged
     // batch contains any write IS a write (so the whole transaction is rejected, never partially
-    // applied above E). DEFAULT (not quiescing) is BYTE-UNCHANGED and near-free: `is_shard_loading`
+    // applied above E; Redis answers `-EXECABORT` then, and forgets the transaction). DEFAULT (not
+    // quiescing) is BYTE-UNCHANGED and near-free: `is_shard_loading`
     // is a single core-local `Cell<bool>` load that short-circuits the `&&`, so the classifier never
     // runs and this is one predictable-not-taken branch. This is DELIBERATELY not CLIENT PAUSE: a
     // paused write applies AFTER the window (at an offset > E, lost by the cut), whereas this REJECTS
@@ -936,9 +1005,7 @@ pub(crate) async fn route_and_dispatch(
         if cmd_upper == b"EXEC" {
             // This ends the transaction like any other EXEC. The client thinks so too, and would get
             // QUEUED for whatever it sends next.
-            store_rc.borrow_mut().unwatch(&conn.watch);
-            conn.clear_watch();
-            conn.clear_txn();
+            discard(store_rc, conn);
             error = ironcache_protocol::ErrorReply::exec_abort_because(&error);
         }
         encode_into(out, &ironcache_server::Value::error(error), conn.proto);
@@ -1049,8 +1116,8 @@ pub(crate) async fn route_and_dispatch(
     // only the storage waist and cannot exit the process, so it MUST be intercepted before it. This
     // runs REGARDLESS of whether persistence is configured (NOSAVE / a bare SHUTDOWN with no save
     // policy exits without saving even when `persist` is `None`), so it is OUTSIDE the persistence
-    // `Some` block below. Gated `!conn.in_multi` exactly like SAVE: a SHUTDOWN inside a MULTI falls
-    // through to the dispatch fallback at EXEC (a documented minor divergence). On a successful stop
+    // `Some` block below. Gated `!conn.in_multi` exactly like SAVE: neither is allowed in a transaction,
+    // and `route_in_multi` says so. On a successful stop
     // this NEVER returns (the process exits 0); on a refused save (a SAVE/policy save that fails) it
     // replies an error and does NOT exit, so the connection keeps serving. A non-SHUTDOWN command
     // never enters this block, so the hot path is byte-unchanged.
@@ -1063,9 +1130,8 @@ pub(crate) async fn route_and_dispatch(
     // SETUSER/DELUSER/CAT/GENPASS/SAVE/LOAD) is handled HERE in the serve layer (like CONFIG /
     // persistence) because it mutates the shared `ctx.acl` registry and SAVE/LOAD do aclfile
     // I/O the server crate (no std::fs by policy on the data path) does not own. It is gated
-    // `!conn.in_multi` exactly like SAVE/SHUTDOWN: an ACL inside a MULTI falls through to the
-    // generic dispatch (which has no ACL arm -> the standard unknown-command path), a tolerable
-    // minor divergence. The per-command ACL ENFORCEMENT above already ran, so a user without
+    // `!conn.in_multi`: inside a MULTI it is queued like any other command, and EXEC calls the same
+    // handler. The per-command ACL ENFORCEMENT above already ran, so a user without
     // `+acl` cannot reach this; `default` (and any `+acl` user) can. A non-ACL command never
     // enters this block, so the hot path is byte-unchanged.
     if !conn.in_multi && cmd_upper == b"ACL" {
@@ -1074,10 +1140,9 @@ pub(crate) async fn route_and_dispatch(
     }
 
     // -- PERSISTENCE INTERCEPTION (#58): SAVE / BGSAVE / LASTSAVE. When persistence is ENABLED (a
-    // data_dir is configured -> `persist.is_some()`) and the command is NOT inside a MULTI (a SAVE
-    // in MULTI is rare; it falls through to the persistence-disabled dispatch fallback inside EXEC,
-    // a documented minor divergence), this router runs the REAL cross-shard save / reports the real
-    // LASTSAVE -- the generic dispatch sees only the storage waist, not the concrete stores to dump.
+    // data_dir is configured -> `persist.is_some()`) and the command is NOT inside a MULTI (where
+    // `route_in_multi` queues or refuses it), this router runs the REAL cross-shard save / reports the
+    // real LASTSAVE -- the generic dispatch sees only the storage waist, not the concrete stores to dump.
     // With persistence OFF (`None`) this whole block is skipped and the commands fall through to the
     // dispatch persistence-disabled fallback, so the default posture is byte-unchanged.
     if let Some(persist) = persist {
@@ -1092,26 +1157,19 @@ pub(crate) async fn route_and_dispatch(
         // (`is_write`, the registry flag; a read / admin command never bumps it). It is in the SERVE
         // layer, NOT the store hot path, so the store primitives are byte-unchanged. It is
         // intentionally approximate (a write that later errors still bumped it), exactly like Redis's
-        // `server.dirty` heuristic that drives its own `save` points.
-        if ironcache_server::is_write(&cmd_upper) {
+        // `server.dirty` heuristic that drives its own `save` points. The writes of a transaction count
+        // once it has run.
+        if !conn.in_multi && ironcache_server::is_write(&cmd_upper) {
             persist.note_write();
         }
     }
 
-    // -- IN-MULTI PUB/SUB REJECT (SERVER_PUSH.md #20, FIX C). The pub/sub commands are handled in
-    // THIS serve layer (`try_handle_pubsub`), NOT in `dispatch_inner`, so EXEC -- which replays
-    // the queued batch through `dispatch_inner` -- cannot run them. Rather than execute them
-    // EAGERLY inside MULTI (silently wrong + out of transaction order, the bug the interception
-    // order caused) or queue-then-fail-at-EXEC, REJECT them loudly at queue time and dirty the
-    // transaction (so EXEC returns -EXECABORT and applies nothing): the same "correct, or
-    // explicitly aborted, never silently wrong" contract as the cross-shard in-MULTI guards.
-    //
-    // DOCUMENTED DIVERGENCE from current Redis: Redis QUEUES the pub/sub commands inside MULTI
-    // and runs them at EXEC (they do NOT carry CMD_NO_MULTI; verified against redis/redis
-    // src/commands/*.json). Serve-layer EXEC replay of pub/sub is the tracked follow-up that
-    // removes this divergence; until then we reject (never silently mis-execute). The reject runs
-    // BEFORE `try_handle_pubsub` so the command is neither executed nor queued.
-    if conn.in_multi && is_serve_pubsub_command(&cmd_upper) {
+    // -- NO SUBSCRIBING IN A MULTI (SERVER_PUSH.md #20, FIX C). A DOCUMENTED DIVERGENCE from Redis, which
+    // queues the (S|P)SUBSCRIBE family and runs it at EXEC. Its confirmations are pushes of their own,
+    // not a reply, so they have no place among the replies of an EXEC here. Refuse it loudly, and the
+    // transaction with it. The other pub/sub commands (PUBLISH, SPUBLISH, PUBSUB) do have a reply, and
+    // are queued like anything else.
+    if conn.in_multi && is_subscribe_command(&cmd_upper) {
         state_rc.borrow_mut().counters.on_command();
         conn.dirty_exec = true;
         let name = String::from_utf8_lossy(&cmd_upper).into_owned();
@@ -1171,16 +1229,29 @@ pub(crate) async fn route_and_dispatch(
     // the per-connection push sender + the per-shard subscription table that live in this serve
     // layer (the server crate has no tokio dep). By the time we reach here the in-MULTI reject and
     // the RESP2 subscribe-mode gate have already run (FIX C / FIX B), so a pub/sub command that
-    // arrives here is NOT in MULTI and (if a RESP2 subscriber) is in the allowed control set. When
-    // `try_handle_pubsub` handled the command it returns `Some(close)`; every other command
+    // arrives here is (if a RESP2 subscriber) in the allowed control set. In a MULTI they are queued.
+    // When `try_handle_pubsub` handled the command it returns `Some(close)`; every other command
     // (`None`) falls through to the normal routing + dispatch. Split out so this router stays small.
-    if let Some(close) = try_handle_pubsub(
-        conn, home, inbox, push_tx, shed_flag, state_rc, &cmd_upper, request, out,
-    )
-    .await
-    {
-        return close;
+    if !conn.in_multi {
+        if let Some(close) = try_handle_pubsub(
+            conn, home, inbox, push_tx, shed_flag, state_rc, &cmd_upper, request, out,
+        )
+        .await
+        {
+            return close;
+        }
     }
+
+    let here = HomeShard {
+        ctx,
+        id: home,
+        inbox,
+        env,
+        store_rc,
+        wheel_rc,
+        state_rc,
+        persist,
+    };
 
     // -- BLOCKING-COMMAND SERVE-LAYER INTERCEPTION (PROD-9). BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/
     // BZPOPMIN/BZPOPMAX/BZMPOP/WAIT are handled HERE (not in `dispatch_inner`) on the LIVE path
@@ -1201,6 +1272,21 @@ pub(crate) async fn route_and_dispatch(
     // A non-blocking command never enters this block (a single `is_blocking_command` predicate),
     // so the hot path is byte-unchanged.
     if !conn.in_multi && ironcache_server::is_blocking_command(&cmd_upper) {
+        if let Some(error) =
+            redirect_elsewhere(here, conn, class, &cmd_upper, request, asking).await
+        {
+            state_rc.borrow_mut().counters.on_command();
+            encode_into(out, &ironcache_server::Value::error(error), conn.proto);
+            return false;
+        }
+        let turn = match inbox.turn(request).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                state_rc.borrow_mut().counters.on_command();
+                encode_into(out, &ironcache_server::Value::error(error), conn.proto);
+                return false;
+            }
+        };
         let close = handle_blocking_live(
             ctx,
             conn,
@@ -1212,6 +1298,7 @@ pub(crate) async fn route_and_dispatch(
             out,
             block_request,
         );
+        drop(turn);
         // A blocking pop that found data on the FAST path recorded keyspace event(s) (the same
         // lpop/rpop/zpopmin emit as the non-blocking pop); drain + publish them now, AFTER the
         // reply is encoded (per-connection FIFO), through the EXISTING Pub/Sub fan-out -- exactly
@@ -1228,104 +1315,12 @@ pub(crate) async fn route_and_dispatch(
         return close;
     }
 
-    // -- TRANSACTION CORRECTNESS UNDER PARTITIONING (COORDINATOR.md #107, the critical fix).
-    //
-    // The coordinator routes each command to its key's OWNER shard. But a command issued
-    // INSIDE a `MULTI` must be QUEUED (reply `+QUEUED`), not executed: routing it remotely
-    // (the dispatch_via / multikey / whole-keyspace branches below) would EXECUTE it eagerly
-    // and out of transaction order. The queue gate lives in `dispatch` (the server crate) on
-    // the HOME path only, so the remote/fan-out branches bypass it entirely. We close that
-    // hole here, BEFORE the routing decision.
-    //
-    // The KEY INVARIANT we establish: a transaction reaches real (home-only) EXEC ONLY when
-    // ALL its watched keys AND all its queued commands' keys are HOME-OWNED, so home
-    // execution is always correct. Otherwise we reject it LOUDLY (a transaction is correct,
-    // or explicitly aborted -- never silently wrong). True cross-shard transactions (txid +
-    // ordered apply) are Stage 3, out of scope here.
-    //
-    // With `shards == 1` every key is home-owned, so the guards below NEVER fire and the
-    // `in_multi -> home path` branch is exactly the pre-coordinator behavior (home dispatch
-    // was always the path): byte-identical, and every existing transaction test stays green.
-
-    // (1) QUEUE GATE + (2) CROSS-SHARD-IN-MULTI / WHOLE-KEYSPACE GUARDS. Inside a transaction
-    // a command must be QUEUED (or a control verb handled), NEVER routed/executed remotely, and
-    // a transaction may reach real (home-only) EXEC ONLY when all its keys are home-owned. That
-    // transaction-correctness logic lives in `route_in_multi` (kept out of this router so it
-    // stays small); it returns the close flag when it handled the in-MULTI case.
+    // -- TRANSACTIONS (TRANSACTIONS.md). A command inside a `MULTI` is queued, not run, wherever its keys
+    // are. It must never get to the routing below, which would run it at once.
     if conn.in_multi {
-        return route_in_multi(
-            ctx, conn, home, env, store_rc, wheel_rc, state_rc, &cmd_upper, route, request, out,
-        );
+        return route_in_multi(here, conn, &cmd_upper, class, place, request, out).await;
     }
 
-    // (3a) CLUSTER WATCH SLOT GUARD (CLUSTER_CONTRACT.md #70, slice 2). WATCH is classified
-    // `AlwaysHome` (it is a connection-state verb that bypasses MULTI queueing), so the data
-    // `cluster_redirect` below EXEMPTS it; but in Redis WATCH carries a key spec and goes
-    // through `getNodeByQuery`, so a `WATCH <foreign-slot key>` must reply `-MOVED` (and two
-    // keys spanning slots `-CROSSSLOT`), NOT snapshot locally and reply +OK (a bogus optimistic
-    // lock + a parity hole). We therefore run the SAME shared `redirect_for_keys` predicate the
-    // keyed-data path uses, over WATCH's keys (args[1..], read DIRECTLY because `command_keys`
-    // does not extract an AlwaysHome command's keys), and only when a cluster map is configured
-    // (`ctx.cluster` Some). On a redirect we short-circuit exactly like the data redirect below:
-    // bump the command counter, encode the error, do NOT run WATCH, do NOT close. A WATCH whose
-    // keys are all home-slot (or a malformed/arity-wrong WATCH that yields no key) returns None
-    // and falls through to the cross-shard WATCH guard, then the home dispatch, unchanged. This
-    // runs BEFORE the internal cross-shard WATCH guard so cluster MOVED/CROSSSLOT (the
-    // client-visible, retryable redirect) takes precedence over the internal-shard error.
-    if cmd_upper == b"WATCH" && request.args.len() >= 2 {
-        if let Some(map) = ctx.cluster.as_deref() {
-            // WATCH snapshots for a transaction (a CAS that gates a WRITE), so it must NEVER be
-            // served by a replica's stale state: pass `replica_serves = false` so a WATCH of a
-            // foreign slot always MOVEDs to the owner, even on a READONLY replica connection.
-            // WATCH never participates in the HA-6 migration ASK/IMPORTING handshake (it is a CAS
-            // gate, not a data read/write that the client retries with ASKING), so pass `None`:
-            // the migration arm is skipped and WATCH redirects exactly as before HA-6.
-            if let Some(reply) = redirect_for_keys(
-                map,
-                request.args[1..].iter().map(AsRef::as_ref),
-                false,
-                None,
-                shard_owner_home(ctx, home),
-            ) {
-                state_rc.borrow_mut().counters.on_command();
-                encode_into(out, &ironcache_server::Value::error(reply), conn.proto);
-                return false;
-            }
-        }
-    }
-
-    // (3) CROSS-SHARD WATCH GUARD (only when NOT in_multi; WATCH inside MULTI already errors
-    // via dispatch's watch_inside_multi path). A `WATCH` of a key owned by a remote shard
-    // would snapshot the WRONG (home) store, making the dirty-CAS meaningless. `route::classify`
-    // treats WATCH as AlwaysHome and `command_keys` does not extract its keys, so we read
-    // WATCH's keys (args[1..]) DIRECTLY here. If any is not home-owned, reply the cross-shard
-    // WATCH error and do NOT run WATCH (no snapshot, no conn.watch mutation); the connection is
-    // left un-watched so a following MULTI/EXEC works. A WATCH of only home-owned keys (or a
-    // malformed/arity-wrong WATCH) falls through to the home dispatch -> cmd_watch unchanged.
-    if cmd_upper == b"WATCH"
-        && request.args.len() >= 2
-        && request.args[1..]
-            .iter()
-            .any(|k| route::owner_shard(k.as_ref(), home.total) != home.index)
-    {
-        state_rc.borrow_mut().counters.on_command();
-        encode_into(
-            out,
-            &ironcache_server::Value::error(ironcache_protocol::ErrorReply::watch_cross_shard()),
-            conn.proto,
-        );
-        return false;
-    }
-
-    // CLUSTER SLOT OWNERSHIP (CLUSTER_CONTRACT.md #70, slice 2). BEFORE any internal shard
-    // routing (the multikey / spanning / single-target fan-out below): in cluster-map mode a
-    // KEYED data command whose key(s) are not served by THIS node is REDIRECTED (`-MOVED`) or
-    // REJECTED (`-CROSSSLOT`). `ctx.cluster` is `Some` ONLY when cluster mode is enabled AND a
-    // topology is configured, so a standalone (or topology-less) node skips this entirely and
-    // is byte-identical to slice 1 (Redis parity: a non-cluster node never sends MOVED). Keyless
-    // / admin / whole-keyspace commands are exempt (`cluster_redirect` returns None for them).
-    // The in-MULTI path does NOT reach here (it returned to `route_in_multi` above); queued
-    // commands are checked at QUEUE time there, reusing this SAME predicate.
     // HA-6 ASKING: the one-shot per-connection flag. `ASKING` itself just sets the flag and replies
     // +OK (it does NOT consume it -- the NEXT command does). Handled HERE (the router) so the flag
     // is in scope for the migration redirect below; `ASKING` is `AlwaysHome`, so it otherwise falls
@@ -1347,81 +1342,12 @@ pub(crate) async fn route_and_dispatch(
         return false;
     }
 
-    if let Some(map) = ctx.cluster.as_deref() {
-        let in_sync = replica_read_in_sync(ctx);
-        // HA-6: use the one-shot ASKING captured + cleared at the TOP of this function (before any
-        // early return), so a flag set by an earlier `ASKING` can never leak past a pubsub / in_multi
-        // / WATCH early return into this decision. The migration redirect is consulted only in raft
-        // cluster mode (a committed MIGRATING/IMPORTING tag); a non-migrating slot makes the resolver
-        // irrelevant and the decision byte-identical to pre-HA-6.
-        let now = UnixMillis(env.borrow().now_unix_millis());
-        let db = conn.db;
-
-        // HA-6 MULTI-SHARD EXACT PRESENCE (COORDINATOR.md #107): the migration source's ASK
-        // decision classifies each key present/absent against the shard that OWNS it (the FNV
-        // `owner_shard`). On a SINGLE-shard node every key is home, so the local `contains_live`
-        // is already exact -- and `xshard_presence_keys` returns `None`, so this whole block is a
-        // single cheap predicate and the resolver below is BYTE-IDENTICAL to pre-fix (the hot path
-        // is untouched). On a MULTI-shard node a migrating-slot key may live on a SIBLING shard;
-        // there the accept-shard `contains_live` could report a present key ABSENT and emit a
-        // (safe but unnecessary) extra `-ASK`. So when the command's keys are on a slot this node
-        // is MIGRATING (the only case `migration_decision` consults presence) AND some key is NOT
-        // home-owned, we PRE-RESOLVE that key's presence on its owner shard via the coordinator
-        // (`presence_via`, the cross-shard `contains_live`), making the decision EXACT. This is a
-        // COLD path (a slot actually MIGRATING + a keyed command landing on this owner) and the
-        // hop is the same deadlock-free single-key mechanism Stage 1 routing uses (see
-        // `presence_via`); the borrow of `store_rc` for a home key is taken + dropped INSIDE the
-        // closure, never across the awaits done here.
-        let xshard_presence: Vec<(Vec<u8>, bool)> =
-            match xshard_presence_keys(map, route, &cmd_upper, request, home) {
-                None => Vec::new(),
-                Some(remote_keys) => {
-                    let mut resolved = Vec::with_capacity(remote_keys.len());
-                    for (key, owner) in remote_keys {
-                        // Each remote key is resolved on its OWNER shard (a cross-shard hop). No
-                        // `RefCell` borrow is held across this await (the only borrows in this fn
-                        // are the brief `env.borrow()` above, already dropped, and the per-call
-                        // closure borrow below).
-                        let present = coordinator::presence_via(inbox, owner, &key, db).await;
-                        resolved.push((key, present));
-                    }
-                    resolved
-                }
-            };
-
-        // The key-presence resolver. For a HOME-owned key (always true when shards == 1) it reads
-        // THIS shard's store via the pure `contains_live` -- byte-identical to before. For a key
-        // PRE-RESOLVED on a sibling shard above (multi-shard migration only) it returns the EXACT
-        // owner-shard answer. A key that is neither (cannot occur: `xshard_presence_keys` returns
-        // EVERY non-home key of the migrating slot) falls back to the local read, the safe default.
-        let key_present = |k: &[u8]| {
-            if let Some(&(_, present)) = xshard_presence.iter().find(|(key, _)| key.as_slice() == k)
-            {
-                present
-            } else {
-                store_rc.borrow().contains_live(db, k, now)
-            }
-        };
-        let mig = MigrationCtx {
-            asking,
-            key_present: &key_present,
-        };
-        if let Some(reply) = cluster_redirect(
-            map,
-            route,
-            &cmd_upper,
-            request,
-            conn.readonly,
-            in_sync,
-            Some(&mig),
-            shard_owner_home(ctx, home),
-        ) {
-            state_rc.borrow_mut().counters.on_command();
-            encode_into(out, &ironcache_server::Value::error(reply), conn.proto);
-            // Short-circuit WITHOUT closing the connection (same as the WATCH guard above):
-            // the client keeps the connection and retries at the redirect target.
-            return false;
-        }
+    // CLUSTER SLOT OWNERSHIP (CLUSTER_CONTRACT.md #70, slice 2), before any internal shard routing.
+    if let Some(error) = redirect_elsewhere(here, conn, class, &cmd_upper, request, asking).await {
+        state_rc.borrow_mut().counters.on_command();
+        encode_into(out, &ironcache_server::Value::error(error), conn.proto);
+        // The connection stays open: the client goes on using it for the slots that are here.
+        return false;
     }
 
     // WRITE-SIDE REPLICATION GUARDRAIL (ADR-0026, Redis `min-replicas-to-write`). After the
@@ -1437,7 +1363,7 @@ pub(crate) async fn route_and_dispatch(
     // sent foreign / read-replica-served slots away), and ONLY in raft-mode (the count cell is
     // `Some` only there). Reads are never blocked.
     if ctx.boot.min_replicas_to_write > 0 {
-        if let Some(reply) = write_guardrail(ctx, route, &cmd_upper, request) {
+        if let Some(reply) = write_guardrail(ctx, class, &cmd_upper, request) {
             state_rc.borrow_mut().counters.on_command();
             encode_into(out, &ironcache_server::Value::error(reply), conn.proto);
             // Short-circuit WITHOUT closing the connection: the client may retry once enough
@@ -1471,343 +1397,114 @@ pub(crate) async fn route_and_dispatch(
         // unchanged home dispatch.
     }
 
-    // A SHARD-SPANNING KeyedMulti command (its keys land on >1 shard, so `owner_shard_set`
-    // is None) that is one of the SIX fan-out-supported commands routes to the multi-key
-    // SCATTER-GATHER (COORDINATOR.md #107, Stage 2a). Co-located KeyedMulti (Some(shard))
-    // routes via Stage 1 below; any OTHER spanning multi-key command stays on the home sync
-    // fall-through (the documented Stage 2b/2c gap), unchanged. This and the single-target
-    // `remote_owner` hop are mutually exclusive: a spanning command has no single owner.
-    let multikey_fan_out =
-        matches!(route, route::CommandClass::KeyedMulti) && is_fan_out_multikey(&cmd_upper) && {
-            let spec = route::command_keys(&cmd_upper, request);
-            // None from owner_shard_set means EITHER a malformed/short request (keep home,
-            // the handler emits the proper error) OR a genuine spanning command. We only
-            // fan out when the spec actually has MULTIPLE keys spanning shards; a malformed
-            // command (KeySpec::None) must stay home. `command_keys` returns None/One for
-            // the degenerate cases, so require Many AND a None owner set (truly spanning).
-            matches!(spec, route::KeySpec::Many(_))
-                && route::owner_shard_set(&spec, home.total).is_none()
-        };
-
-    // A SHARD-SPANNING gather-combine command -- set algebra (SINTER/SUNION/SDIFF/SINTERCARD
-    // + the three *STORE), zset algebra (ZUNION/ZINTER/ZDIFF/ZINTERCARD + the three *STORE +
-    // ZRANGESTORE), BITOP, or HyperLogLog (PFCOUNT/PFMERGE) -- routes to the GATHER + (shared)
-    // COMBINE + STORE path (COORDINATOR.md #107, Stage 2b-1 + 2b-2 + 2b-3). The gate is the
-    // SAME shape as `multikey_fan_out`: KeyedMulti, one of the supported tokens, and the keys
-    // genuinely SPAN shards (`Many` AND a `None` owner set). Co-located invocations route via
-    // Stage 1 below; a malformed/short request stays home (the handler emits the proper
-    // error). The two predicates are mutually exclusive (their command sets are disjoint). The
-    // remaining spanning multi-key commands (RENAME/COPY/MOVE/SMOVE/LMOVE/RPOPLPUSH moves)
-    // stay on the home fall-through (deferred).
-    let spanning_set_fan_out = matches!(route, route::CommandClass::KeyedMulti)
-        && is_fan_out_spanning_combine(&cmd_upper)
-        && {
-            let spec = route::command_keys(&cmd_upper, request);
-            matches!(spec, route::KeySpec::Many(_))
-                && route::owner_shard_set(&spec, home.total).is_none()
-        };
-
-    // A SHARD-SPANNING element-MOVE command -- SMOVE (set member), LMOVE / RPOPLPUSH (list
-    // element) -- whose two keys span shards routes to the ATOMIC cross-shard apply
-    // (COORDINATOR.md #107, the PROD-9 cross-shard atomicity slice): the spanning_move module
-    // gathers + validates the source (read-only), then COMMITS the dst write + the src
-    // mutation in a deadlock-free deterministic order, ending the prior SILENT home-subset
-    // partial-apply. Co-located invocations route via Stage 1 below (the single-shard
-    // handler); a malformed/short request stays home (the handler emits the proper error). The
-    // gate shape mirrors `multikey_fan_out` / `spanning_set_fan_out` (Many AND a None owner
-    // set = truly spanning); the command sets are disjoint, so the branches are exclusive.
-    let spanning_move_fan_out = matches!(route, route::CommandClass::KeyedMulti)
-        && is_fan_out_spanning_move(&cmd_upper)
-        && {
-            let spec = route::command_keys(&cmd_upper, request);
-            matches!(spec, route::KeySpec::Many(_))
-                && route::owner_shard_set(&spec, home.total).is_none()
-        };
-
-    // A SHARD-SPANNING all-or-nothing MSETNX (COORDINATOR.md #107): EXISTS-scan every key on
-    // its owner FIRST, then (iff none exist) fan a per-owner MSET out -- replacing the prior
-    // home-subset existence check + home-subset write (which set ONLY the home keys and
-    // MISREPORTED its 1/0). Co-located MSETNX routes via Stage 1; a malformed request stays
-    // home. MSETNX is NOT in `is_fan_out_multikey` (the Stage 2a fan-out deliberately deferred
-    // it), so this is its dedicated spanning gate.
-    let spanning_msetnx = cmd_upper == b"MSETNX" && {
-        let spec = route::command_keys(&cmd_upper, request);
-        matches!(spec, route::KeySpec::Many(_))
-            && route::owner_shard_set(&spec, home.total).is_none()
-    };
-
-    // A SHARD-SPANNING multi-key command this slice cannot apply atomically
-    // (RENAME/RENAMENX/COPY/LMPOP/ZMPOP/SORT...STORE) is REJECTED LOUDLY (a clear error naming
-    // the hash-tag remedy) rather than falling through to the home shard and SILENTLY
-    // operating on only the home subset (COORDINATOR.md #107). The gate is the same
-    // truly-spanning shape; co-located invocations (incl. a SORT without STORE -- one key)
-    // route via Stage 1 / the home path, unchanged.
-    let spanning_move_reject = matches!(route, route::CommandClass::KeyedMulti)
-        && is_spanning_move_reject(&cmd_upper)
-        && {
-            let spec = route::command_keys(&cmd_upper, request);
-            matches!(spec, route::KeySpec::Many(_))
-                && route::owner_shard_set(&spec, home.total).is_none()
-        };
-
-    // CLUSTER COUNTKEYSINSLOT / GETKEYSINSLOT in cluster mode (#371): a slot's keys span EVERY
-    // shard (the client CRC16 slot vs the FNV owner-shard are independent), so an honest count /
-    // key list must aggregate cross-shard. This fires ONLY for a fully-valid slot-scan AND only
-    // when cluster mode is on; a malformed one (or standalone) falls to the home `CLUSTER` path,
-    // which returns the exact error (or `-ERR cluster support disabled`). The `args[1]` peek runs
-    // only for the CLUSTER command, never on the GET/SET hot path.
-    let cluster_slot_scan: Option<ironcache_server::SlotScan> = (cmd_upper == b"CLUSTER"
-        && ctx.info.cluster_enabled)
-        .then(|| ironcache_server::parse_slot_scan(request))
-        .flatten();
-
-    // A write that takes several steps on several shards is done as a whole before the save at the end of
-    // the process, or it does not begin.
-    let in_steps = multikey_fan_out
-        || spanning_set_fan_out
-        || spanning_move_fan_out
-        || spanning_msetnx
-        || matches!(route, route::CommandClass::WholeKeyspace);
-    let _steps = if in_steps && ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[])
+    // WATCH of keys on other shards. (A malformed one stays here, where it gets its error.)
+    if cmd_upper == b"WATCH"
+        && request.args[1..]
+            .iter()
+            .any(|key| route::owner_shard(key, home.total) != home.index)
     {
-        let Ok(steps) = begin_steps() else {
-            state_rc.borrow_mut().counters.on_command();
-            encode_into(
-                out,
-                &ironcache_server::Value::error(ironcache_protocol::ErrorReply::loading()),
-                conn.proto,
-            );
-            return false;
-        };
-        steps
-    } else {
-        None
-    };
+        state_rc.borrow_mut().counters.on_command();
+        let reply = watch_across_shards(ctx, home, inbox, conn, &request.args[1..]).await;
+        encode_into(out, &reply, conn.proto);
+        return false;
+    }
 
-    let close = if matches!(route, route::CommandClass::WholeKeyspace) {
-        // WHOLE-KEYSPACE dispatch. In Static/Raft the keyspace is ONE logical whole, so a
-        // whole-keyspace command SCATTER-GATHERS across EVERY shard's partition (SCAN walks one
-        // shard per call via the composite cursor; the rest broadcast + merge on the home core).
-        //
-        // In shard-owners mode (#526) the node advertises its N internal shards as N cluster
-        // nodes (one per port) and each shard's store holds EXACTLY its slot range (#520). So a
-        // whole-keyspace command issued to shard i's port must answer for shard i ONLY -- the
-        // per-node Redis Cluster view -- NOT the global fan-out (which would make a per-node
-        // aggregator over-count DBSIZE by N and return N copies from SCAN). Serve HOME-ONLY: the
-        // connecting shard's local partial IS the whole per-node answer. Both paths run the SAME
-        // per-shard partial; they differ only in whether it is fanned out or served alone.
-        //
-        // These were never on the single-key hot path, so awaiting here is fine.
-        state_rc.borrow_mut().counters.on_command();
-        let home_only = ctx.cluster_mode() == ironcache_config::ClusterMode::ShardOwners;
-        if cmd_upper == b"SCAN" {
-            // SCAN pins to the home shard when `home_only` (start there, finish when it is
-            // exhausted rather than advancing to a sibling); else it walks all shards.
-            crate::whole_keyspace::scan_cross_shard(
-                inbox, ctx, request, conn.db, home.index, out, conn.proto, home_only,
-            )
-            .await;
-        } else if home_only {
-            // HOME-ONLY (no fan-out, no cross-shard RNG shard-pick): DBSIZE / KEYS / RANDOMKEY /
-            // FLUSHDB / FLUSHALL served from the connecting shard's local partition alone.
-            // RANDOMKEY draws from THIS shard's own Env RNG seam inside the partial (ADR-0003);
-            // FLUSHDB / FLUSHALL clear only this shard's slice (each cluster node flushes its
-            // own slots).
-            crate::whole_keyspace::run_home_only(ctx, request, conn.db, out, conn.proto);
-        } else {
-            // RANDOMKEY draws its shard-pick from the home Env RNG seam ONCE (ADR-0003);
-            // the other whole-keyspace merges (DBSIZE / KEYS / FLUSHDB / FLUSHALL) ignore
-            // it. Gate the draw to RANDOMKEY (FIX 3): drawing unconditionally (for a bare
-            // arity-1 DBSIZE / FLUSHALL / FLUSHDB) would PERTURB the per-shard SplitMix64
-            // stream that RANDOMKEY / SPOP / *-random eviction read from, breaking ADR-0003
-            // replay AND the shards == 1 byte-identical parity (the home path draws 0 for
-            // these). Non-RANDOMKEY -> 0, no draw.
-            let pick = if cmd_upper == b"RANDOMKEY" {
-                crate::whole_keyspace::randomkey_pick(request)
-            } else {
-                0
-            };
-            crate::whole_keyspace::fan_out_and_merge(
-                inbox, ctx, &cmd_upper, request, conn.db, home.index, pick, out, conn.proto,
-            )
-            .await;
-        }
-        false
-    } else if multikey_fan_out {
-        // SHARD-SPANNING multi-key SCATTER-GATHER (COORDINATOR.md #107, Stage 2a): one of
-        // the six (MGET/MSET/DEL/EXISTS/UNLINK/TOUCH) whose keys span shards. The multikey
-        // module groups the keys by owner, runs a per-shard sub-request (the home shard's
-        // subset LOCALLY + sync, the rest via their drain loops), and reassembles the reply.
-        // Bump commands_processed here (matching the home / remote / whole-keyspace paths);
-        // the owning shards fold their own data counters.
-        state_rc.borrow_mut().counters.on_command();
-        crate::multikey::fan_out_multikey(
-            inbox, ctx, &cmd_upper, request, conn.db, home, out, conn.proto,
-        )
-        .await;
-        false
-    } else if spanning_set_fan_out {
-        // SHARD-SPANNING gather-combine (COORDINATOR.md #107, Stage 2b-1/2b-2/2b-3): set /
-        // zset algebra, BITOP, or HyperLogLog (PFCOUNT/PFMERGE) whose keys span shards. The
-        // spanning_combine module gathers each source from its owner (the home subset LOCALLY
-        // + sync, the rest via their drain loops), combines with the PURE combiner shared with
-        // the single-shard handler, and for the write forms writes the result to the dest
-        // owner. Bump commands_processed here (matching the home / remote / whole-keyspace /
-        // multikey paths); the owning shards fold their own data counters. The per-command
-        // dispatch is split out so this router stays small.
-        state_rc.borrow_mut().counters.on_command();
-        dispatch_spanning_combine(ctx, conn, home, inbox, &cmd_upper, request, out).await;
-        false
-    } else if spanning_move_fan_out {
-        // SHARD-SPANNING element MOVE (COORDINATOR.md #107, the PROD-9 cross-shard atomicity
-        // slice): SMOVE / LMOVE / RPOPLPUSH whose two keys span shards. The spanning_move
-        // module gathers + validates the source (read-only on its owner), then COMMITS the dst
-        // write + the src mutation across the owner shards in a deadlock-free deterministic
-        // order -- ENDING the prior SILENT home-subset partial-apply. Bump commands_processed
-        // here (matching the home / remote / whole-keyspace / multikey / spanning-combine
-        // paths); the owning shards fold their own data counters.
-        state_rc.borrow_mut().counters.on_command();
-        crate::spanning_move::fan_out_spanning_move(
-            inbox, ctx, &cmd_upper, request, conn.db, home, out, conn.proto,
-        )
-        .await;
-        false
-    } else if spanning_msetnx {
-        // SHARD-SPANNING all-or-nothing MSETNX (COORDINATOR.md #107): EXISTS-scan every key on
-        // its owner FIRST, then (iff none exist) fan a per-owner MSET out. Replaces the prior
-        // home-subset existence check + home-subset write (a SILENT partial that set only the
-        // home keys and misreported 1/0). Bump commands_processed here; the owning shards fold
-        // their own data counters.
-        state_rc.borrow_mut().counters.on_command();
-        crate::spanning_move::fan_out_spanning_msetnx(
-            inbox, ctx, request, conn.db, home, out, conn.proto,
-        )
-        .await;
-        false
-    } else if spanning_move_reject {
-        // SHARD-SPANNING RENAME/RENAMENX/COPY/LMPOP/ZMPOP/SORT...STORE: REJECT LOUDLY (a clear
-        // error naming the hash-tag remedy) rather than fall through to the home shard and
-        // SILENTLY operate on only the home subset (the cardinal safety bug). These need a
-        // value-object cross-shard transfer / multi-key pop the engine does not expose yet;
-        // the reject is the "correct, or explicitly aborted, never silently wrong" contract.
-        reject_spanning_move(conn, state_rc, &cmd_upper, out);
-        false
-    } else if let Some(scan) = cluster_slot_scan {
-        // CLUSTER COUNTKEYSINSLOT/GETKEYSINSLOT CROSS-SHARD FAN-OUT (#371): rewrite the validated
-        // slot-scan into its internal whole-keyspace verb and broadcast + merge across EVERY shard,
-        // exactly like DBSIZE (sum) / KEYS (concat). The home shard's partial runs locally + sync;
-        // the rest via their drain loops. Attribute commands_processed like the other fan-out paths
-        // (the per-shard slot-scan partials fold no data counters). `pick = 0`: only RANDOMKEY draws
-        // from the Env RNG seam, so this never perturbs the per-shard SplitMix64 stream (ADR-0003).
-        state_rc.borrow_mut().counters.on_command();
-        let (verb, internal): (&'static [u8], Request) = match scan {
-            ironcache_server::SlotScan::Count { slot } => (
-                ironcache_server::ICCOUNTKEYSINSLOT,
-                Request {
-                    args: vec![
-                        bytes::Bytes::from_static(ironcache_server::ICCOUNTKEYSINSLOT),
-                        bytes::Bytes::from(slot.to_string()),
-                    ],
-                },
-            ),
-            ironcache_server::SlotScan::Get { slot, count } => (
-                ironcache_server::ICGETKEYSINSLOT,
-                Request {
-                    args: vec![
-                        bytes::Bytes::from_static(ironcache_server::ICGETKEYSINSLOT),
-                        bytes::Bytes::from(slot.to_string()),
-                        bytes::Bytes::from(count.to_string()),
-                    ],
-                },
-            ),
-        };
-        crate::whole_keyspace::fan_out_and_merge(
-            inbox, ctx, verb, &internal, conn.db, home.index, 0, out, conn.proto,
-        )
-        .await;
-        false
-    } else if let Some(target) = remote_owner {
-        // REMOTE keyed hop: enqueue to the owning shard, encode its reply here. The owning shard
-        // folded the data counters; here we only attribute commands_processed.
-        // KEYSPACE NOTIFICATIONS (PROD-8): the MUTATION runs on the OWNER shard, so it records its
-        // keyspace events into the OWNER shard's pending buffer; that shard's drain loop drains +
-        // publishes them (see `run_remote`). The home path here records nothing for a remote write.
-        state_rc.borrow_mut().counters.on_command();
-        // COORDINATOR HOP OBSERVABILITY (#556, the #517 zero-hop measurement harness): THIS shard is
-        // about to DISPATCH a single-target cross-shard keyed hop to `target` -- the hop it PAYS.
-        // Count it here (covering BOTH the deferred #8-overlap enqueue and the fused `dispatch_via`),
-        // ONE relaxed atomic on this already-taken remote branch. hop-rate = hops_sent / (hops_sent +
-        // local_served); in shard-owners mode a client dialing owner ports never reaches this branch,
-        // so `hops_sent` trends to ~0 -- the #517 property, now MEASURABLE instead of merely claimed.
-        state_rc.borrow().counters.on_hop_sent();
-        if defer_hops {
-            // #8 OVERLAP + #674 COALESCING: RECORD the owning shard; do NOT send yet. The serve loop
-            // parks this as a `DeferredHop` and `drain_deferred_hops` groups the whole run's hops per
-            // shard, sending ONE coalesced `ShardWork::Batch` per shard with >= 2 hops (a `Single` for
-            // a lone hop) and demuxing the replies in wire order. `out` is left UNTOUCHED (the reply is
-            // encoded later, in order, at drain). Deferring the send to drain is what enables the
-            // coalescing; the decode-overlap it trades away is negligible (decode is not the cost).
-            *deferred_hop = coordinator::HopOutcome::Deferred(target);
-            // No home post-processing for a deferred remote hop: the wake/keyspace-publish run on the
-            // OWNER shard (via run_remote), and the home probes are no-ops for a remote key. Return
-            // early so we do NOT run the shared post-dispatch (wake/publish) against `out`.
-            return false;
-        }
-        coordinator::dispatch_via(inbox, target, request, conn.db, out, conn.proto).await;
-        false
-    } else {
-        // HOME path: the SYNC fast path (zero await/channel). Covers the home-owned keyed
-        // commands, AlwaysHome, and the key-SPANNING multi-key commands (Stage 2 gap).
-        // COORDINATOR HOP OBSERVABILITY (#556, the #517 zero-hop measurement harness): a KEYED
-        // request whose owner IS the home shard is served here with NO hop -- the ZERO-hop path, the
-        // complement of `hops_sent` (so hop-rate = hops_sent / (hops_sent + local_served)). Count it
-        // ONLY for the keyed classes (AlwaysHome control/conn commands are not keyed requests and
-        // must not dilute the ratio); a co-located KeyedMulti reaches here too (the shard-spanning
-        // forms took their fan-out branches above). ONE relaxed atomic on this existing home branch.
-        if matches!(
-            route,
-            route::CommandClass::KeyedSingle | route::CommandClass::KeyedMulti
-        ) {
-            state_rc.borrow().counters.on_local_served();
-        }
-        // Pass the ALREADY-uppercased command (FIX 5): we computed `cmd_upper` above for
-        // routing, so the home dispatch reuses it instead of re-uppercasing + re-allocating.
-        //
-        // #531: an INFO whose reply includes the `# Keyspace` section reports the NODE-WIDE per-db
-        // key counts on a multi-shard node -- consistent with DBSIZE. Gather them FIRST via the SAME
-        // whole-keyspace scatter-gather DBSIZE uses, then hand the summed lines to the sync INFO
-        // render. This runs ONLY for INFO (a cold, rare command) on a >1-shard node; a single-shard
-        // node (the serving shard IS the whole keyspace) passes `None`, so its local `db_len` render
-        // stays byte-identical. Both serve loops (tokio + io_uring) route through here, so the fix
-        // covers both. AlwaysHome, so INFO reaches this home branch; the await here is off the data
-        // hot path.
-        let node_keyspace: Option<Vec<ironcache_observe::KeyspaceDbLine>> =
-            if home.total > 1 && cmd_upper == b"INFO" && info_reply_includes_keyspace(request) {
-                Some(
-                    crate::whole_keyspace::gather_node_keyspace(
-                        inbox,
-                        ctx,
-                        ctx.databases,
-                        conn.db,
-                        home.index,
-                    )
-                    .await,
-                )
+    let close = match place {
+        Place::Spanning(spanning) => {
+            // COORDINATOR.md #107: the command needs several shards. Bump commands_processed here; the
+            // shards fold their own data counters. (These are not on the single-key hot path, so
+            // awaiting is fine.)
+            state_rc.borrow_mut().counters.on_command();
+            // A write that takes several steps on several shards is done as a whole before the save at
+            // the end of the process, or it does not begin.
+            let _steps = if ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[]) {
+                let Ok(steps) = begin_steps() else {
+                    let error = ironcache_protocol::ErrorReply::loading();
+                    encode_into(out, &ironcache_server::Value::error(error), conn.proto);
+                    return false;
+                };
+                steps
             } else {
                 None
             };
-        handle_request(
-            ctx,
-            conn,
-            env,
-            store_rc,
-            wheel_rc,
-            state_rc,
-            request,
-            &cmd_upper,
-            node_keyspace.as_deref(),
-            out,
-        )
+            run_spanning(ctx, conn, home, inbox, spanning, &cmd_upper, request, out).await;
+            false
+        }
+        Place::Shard(target) => {
+            // REMOTE keyed hop: enqueue to the owning shard, encode its reply here. The owning shard
+            // folded the data counters; here we only attribute commands_processed.
+            // KEYSPACE NOTIFICATIONS (PROD-8): the MUTATION runs on the OWNER shard, so it records its
+            // keyspace events into the OWNER shard's pending buffer; that shard's drain loop drains +
+            // publishes them (see `run_remote`). The home path here records nothing for a remote write.
+            state_rc.borrow_mut().counters.on_command();
+            // COORDINATOR HOP OBSERVABILITY (#556, the #517 zero-hop measurement harness): THIS shard is
+            // about to DISPATCH a single-target cross-shard keyed hop to `target` -- the hop it PAYS.
+            // Count it here (covering BOTH the deferred #8-overlap enqueue and the fused `dispatch_via`),
+            // ONE relaxed atomic on this already-taken remote branch. hop-rate = hops_sent / (hops_sent +
+            // local_served); in shard-owners mode a client dialing owner ports never reaches this branch,
+            // so `hops_sent` trends to ~0 -- the #517 property, now MEASURABLE instead of merely claimed.
+            state_rc.borrow().counters.on_hop_sent();
+            if defer_hops {
+                // #8 OVERLAP + #674 COALESCING: RECORD the owning shard; do NOT send yet. The serve loop
+                // parks this as a `DeferredHop` and `drain_deferred_hops` groups the whole run's hops per
+                // shard, sending ONE coalesced `ShardWork::Batch` per shard with >= 2 hops (a `Single` for
+                // a lone hop) and demuxing the replies in wire order. `out` is left UNTOUCHED (the reply is
+                // encoded later, in order, at drain). Deferring the send to drain is what enables the
+                // coalescing; the decode-overlap it trades away is negligible (decode is not the cost).
+                *deferred_hop = coordinator::HopOutcome::Deferred(target);
+                // No home post-processing for a deferred remote hop: the wake/keyspace-publish run on the
+                // OWNER shard (via run_remote), and the home probes are no-ops for a remote key. Return
+                // early so we do NOT run the shared post-dispatch (wake/publish) against `out`.
+                return false;
+            }
+            coordinator::dispatch_via(inbox, target, request, conn.db, out, conn.proto).await;
+            false
+        }
+        Place::Home => {
+            // HOME path: the home-owned keyed commands and everything that is not about keys. It does not
+            // wait for anything, except for a transaction that holds locks on this shard.
+            // COORDINATOR HOP OBSERVABILITY (#556, the #517 zero-hop measurement harness): a KEYED
+            // request whose owner IS the home shard is served here with NO hop -- the ZERO-hop path, the
+            // complement of `hops_sent` (so hop-rate = hops_sent / (hops_sent + local_served)). Count it
+            // ONLY for the keyed classes (AlwaysHome control/conn commands are not keyed requests and
+            // must not dilute the ratio). ONE relaxed atomic on this existing home branch.
+            if matches!(
+                class,
+                route::CommandClass::KeyedSingle | route::CommandClass::KeyedMulti
+            ) {
+                state_rc.borrow().counters.on_local_served();
+            }
+            let node_keyspace = node_keyspace(ctx, inbox, home, conn.db, &cmd_upper, request).await;
+            let turn = match inbox.turn(request).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    state_rc.borrow_mut().counters.on_command();
+                    encode_into(out, &ironcache_server::Value::error(error), conn.proto);
+                    return false;
+                }
+            };
+            // Pass the ALREADY-uppercased command (FIX 5): we computed `cmd_upper` above for
+            // routing, so the home dispatch reuses it instead of re-uppercasing + re-allocating.
+            let close = handle_request(
+                ctx,
+                conn,
+                env,
+                store_rc,
+                wheel_rc,
+                state_rc,
+                request,
+                &cmd_upper,
+                node_keyspace.as_deref(),
+                out,
+            );
+            drop(turn);
+            if request_is_client_pause(&cmd_upper, request) {
+                // No other command begins now. Once the client has the reply it counts on it that
+                // nothing changes any more, so those that have begun have to be done by then.
+                crate::session::wait_for_all(ctx, home, inbox).await;
+            }
+            close
+        }
     };
 
     // BLOCKING WAKE (PROD-9): a HOME-shard WRITE that may have ADDED an element to a list/zset
@@ -1843,7 +1540,7 @@ pub(crate) async fn route_and_dispatch(
 /// non-adding writes) this is one match + an `is_empty` check and the registry is never touched.
 /// For each ready key it wakes the FRONT (longest-waiting) waiter (Redis fairness); the woken
 /// connection re-attempts its pop. The registry handle is taken + dropped here (cold path).
-fn wake_blocking_waiters_home(db: u32, cmd_upper: &[u8], request: &Request) {
+pub(crate) fn wake_blocking_waiters_home(db: u32, cmd_upper: &[u8], request: &Request) {
     let keys = ironcache_server::wake_keys_for_write(cmd_upper, request);
     if keys.is_empty() {
         return;

@@ -84,14 +84,7 @@ async fn gather_members(
             bytes::Bytes::copy_from_slice(key),
         ],
     };
-    let value = if owner == home.index {
-        // Home-owned: run synchronously on the home thread-locals (no self-channel hop).
-        coordinator::run_local_keyed(ctx, &subreq, db).value
-    } else {
-        // Remote: hop to the owning shard's drain loop and await the un-encoded Value.
-        coordinator::dispatch_one_value(inbox, owner, &subreq, db).await
-    };
-    members_of(value)
+    members_of(coordinator::run_on_owner(inbox, ctx, home, owner, &subreq, db).await)
 }
 
 /// Map an `SMEMBERS` reply [`Value`] to a key's members, or signal an abort. A
@@ -159,11 +152,7 @@ async fn store_result(
     };
 
     let card = result.len() as i64;
-    let write_reply = if owner == home.index {
-        coordinator::run_local_keyed(ctx, &subreq, db).value
-    } else {
-        coordinator::dispatch_one_value(inbox, owner, &subreq, db).await
-    };
+    let write_reply = coordinator::run_on_owner(inbox, ctx, home, owner, &subreq, db).await;
     // A shard-unavailable degradation on the dest write is surfaced (the result was NOT
     // stored); otherwise the *STORE reply is the result cardinality (NOT the sub-command's
     // own integer reply: DEL's 0/1, or __ICSTORESET's echoed cardinality).
@@ -457,11 +446,7 @@ async fn route_to_owner(
     subreq: &Request,
 ) -> Value {
     let owner = owner_shard(key, home.total);
-    if owner == home.index {
-        coordinator::run_local_keyed(ctx, subreq, db).value
-    } else {
-        coordinator::dispatch_one_value(inbox, owner, subreq, db).await
-    }
+    coordinator::run_on_owner(inbox, ctx, home, owner, subreq, db).await
 }
 
 /// Map a `ZRANGE ... WITHSCORES` reply [`Value`] to `(member, score)` pairs. The WITHSCORES

@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Transaction (MULTI queue-time routing) + blocking-command (BLPOP-family / WAIT park) handling
-//! split out of `serve.rs` (#625), plus the shard-spanning gather-combine dispatch. These own the
-//! block-park request shape, the queue-time home/hop gate for an in-MULTI command, and the park
-//! loop the OWNING serve loop drives. Behavior-preserving relocation: the bodies are byte-identical.
+//! Blocking-command (BLPOP-family / WAIT park) handling split out of `serve.rs` (#625), plus the
+//! shard-spanning gather-combine dispatch. These own the block-park request shape and the park loop the
+//! OWNING serve loop drives.
 
 use super::{
-    MigrationCtx, ShardState, ShardStoreImpl, all_keys_home_owned, ascii_upper, cluster_redirect,
-    encode_into, handle_request, is_fan_out_spanning_zset, publish_pending_keyspace_events,
-    replica_read_in_sync, shard_blocking, shard_owner_home, shard_state,
+    ShardState, ShardStoreImpl, ascii_upper, encode_into, is_fan_out_spanning_zset,
+    publish_pending_keyspace_events, shard_blocking, shard_state,
 };
 use crate::coordinator;
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, ProtoVersion, Request, TimingWheel, UnixMillis, route};
+use ironcache_server::{ConnState, ProtoVersion, Request, UnixMillis};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -85,143 +83,6 @@ pub(crate) async fn dispatch_spanning_combine(
             .await;
         }
     }
-}
-
-/// The in-MULTI transaction-correctness guards (COORDINATOR.md #107, the critical fix), split
-/// out of [`route_and_dispatch`] so the router stays small. Returns the connection-close flag
-/// (always `false` here; in-MULTI commands never close).
-///
-/// A command issued inside a transaction must be QUEUED (reply `+QUEUED`), not executed:
-/// routing it remotely (the dispatch_via / multikey / whole-keyspace branches) would EXECUTE it
-/// eagerly and out of transaction order, since the queue gate lives in `dispatch` on the HOME
-/// path only. So EVERY in-MULTI command goes to the HOME path EXCEPT the two reject-loudly
-/// cases below. The KEY INVARIANT: a transaction reaches real (home-only) EXEC ONLY when ALL its
-/// watched keys AND all queued commands' keys are HOME-OWNED, so home execution is always
-/// correct; otherwise it is rejected LOUDLY (correct, or explicitly aborted -- never silently
-/// wrong). True cross-shard transactions (txid + ordered apply) are Stage 3. With `shards == 1`
-/// every key is home-owned, so the guards never fire and this is the pre-coordinator behavior.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn route_in_multi(
-    ctx: &ServerContext,
-    conn: &mut ConnState,
-    home: ShardId,
-    env: &Rc<RefCell<SystemEnv>>,
-    store_rc: &Rc<RefCell<ShardStoreImpl>>,
-    wheel_rc: &Rc<RefCell<TimingWheel>>,
-    state_rc: &Rc<RefCell<ShardState>>,
-    cmd_upper: &[u8],
-    route: route::CommandClass,
-    request: &Request,
-    out: &mut Vec<u8>,
-) -> bool {
-    let keyed = matches!(
-        route,
-        route::CommandClass::KeyedSingle | route::CommandClass::KeyedMulti
-    );
-    // CLUSTER QUEUE-TIME REDIRECT (CLUSTER_CONTRACT.md #70, slice 2). A queued data command
-    // whose key(s) are not served by THIS node must honor cluster routing too, or a
-    // `MULTI; SET foreign-key v; EXEC` would silently execute a non-owned write. Redis replies
-    // the MOVED / CROSSSLOT error at QUEUE time AND dirties the transaction (so `EXEC` returns
-    // `-EXECABORT` and applies nothing). We run the SAME `cluster_redirect` predicate as the
-    // live path (one source of truth, no second key extractor), and on a redirect reply the
-    // error for the queued command and mark the transaction dirty. This is checked BEFORE the
-    // intra-node `all_keys_home_owned` gate: cluster ownership (which NODE) is the outer
-    // question, internal-shard ownership (which of MY shards) the inner one.
-    if let Some(map) = ctx.cluster.as_deref() {
-        let in_sync = replica_read_in_sync(ctx);
-        // HA-6: the in-MULTI QUEUE-TIME redirect honors ASKING exactly like the non-MULTI live path,
-        // by building the SAME `MigrationCtx { asking, key_present }` and passing `Some(&mig)` to the
-        // shared `cluster_redirect`. The `asking` is the TRANSACTION-SCOPED `conn.txn_asking` (the
-        // PRE-MULTI one-shot the router carried into this transaction), NOT the per-command one-shot
-        // (consumed at the top of `route_and_dispatch` and gone by the time commands queue). This
-        // mirrors Redis, whose cluster redirect runs at QUEUE time with `CLIENT_ASKING` still live:
-        // `ASKING; MULTI; <cmd on an IMPORTING slot>; EXEC` is QUEUED + served on the importing
-        // destination, while WITHOUT ASKING the same queued command MOVEDs/dirties (the migration arm
-        // is inert unless the slot is actually MIGRATING/IMPORTING, so a non-migrating slot is
-        // byte-identical to before -- the static MOVED/CROSSSLOT decision). The key-presence resolver
-        // reads THIS connection's accept-shard store at the current time, consulted ONLY when a slot
-        // is mid-migration (the cold path).
-        //
-        // MULTI-SHARD note: unlike the non-MULTI live path (which pre-resolves a sibling-shard key's
-        // presence via the coordinator for an EXACT ASK), the QUEUE-TIME path uses the LOCAL read and
-        // does NOT hop. It does not need to: this redirect runs BEFORE the `all_keys_home_owned` gate
-        // below, which REJECTS (and dirties the transaction with the cross-shard error) any queued
-        // keyed command with a key on a SIBLING shard -- such a command can never EXEC correctly
-        // home-only (cross-shard transactions are Stage 3), so it is aborted regardless of presence.
-        // The only key the local read can mis-classify (a present sibling-shard key) is one that is
-        // about to be rejected anyway; for a HOME-owned key the local read is already exact. So the
-        // queue-time path is correctly conservative without a hop (and `route_in_multi` stays sync).
-        let now = UnixMillis(env.borrow().now_unix_millis());
-        let db = conn.db;
-        let key_present = |k: &[u8]| store_rc.borrow().contains_live(db, k, now);
-        let mig = MigrationCtx {
-            asking: conn.txn_asking,
-            key_present: &key_present,
-        };
-        if let Some(reply) = cluster_redirect(
-            map,
-            route,
-            cmd_upper,
-            request,
-            conn.readonly,
-            in_sync,
-            Some(&mig),
-            shard_owner_home(ctx, home),
-        ) {
-            state_rc.borrow_mut().counters.on_command();
-            conn.dirty_exec = true;
-            encode_into(out, &ironcache_server::Value::error(reply), conn.proto);
-            return false;
-        }
-    }
-    // A KEYED DATA command whose keys are not ALL home-owned is rejected at queue time (Redis's
-    // queue-time-error behavior): reply the cross-shard error NOW and dirty the transaction, so
-    // EXEC returns -EXECABORT and applies nothing. Bump commands_processed like the other paths.
-    if keyed && !all_keys_home_owned(cmd_upper, request, home) {
-        state_rc.borrow_mut().counters.on_command();
-        conn.dirty_exec = true;
-        encode_into(
-            out,
-            &ironcache_server::Value::error(
-                ironcache_protocol::ErrorReply::txn_cross_shard_command(),
-            ),
-            conn.proto,
-        );
-        return false;
-    }
-    // A WHOLE-KEYSPACE command (KEYS/SCAN/DBSIZE/FLUSHALL/FLUSHDB/RANDOMKEY) cannot run correctly
-    // home-only at EXEC when the keyspace is partitioned: EXEC replays synchronously on the HOME
-    // store, so it would cover only the home shard's ~1/N (a `MULTI; FLUSHALL; EXEC` would
-    // partially flush -- silent data RETENTION). There is no single owner to hop to and EXEC
-    // cannot fan out (it is synchronous), so reject at queue time (dirty -> -EXECABORT), the same
-    // "correct or explicitly aborted, never silently wrong" contract as the cross-shard keyed
-    // case. Gate on `home.total > 1`: with one shard the home shard IS the whole keyspace, so
-    // they run correctly home-only and must keep working (shards == 1 byte-identical parity).
-    if matches!(route, route::CommandClass::WholeKeyspace) && home.total > 1 {
-        state_rc.borrow_mut().counters.on_command();
-        conn.dirty_exec = true;
-        encode_into(
-            out,
-            &ironcache_server::Value::error(
-                ironcache_protocol::ErrorReply::txn_whole_keyspace_unsupported(),
-            ),
-            conn.proto,
-        );
-        return false;
-    }
-    // All-home keyed command OR a control verb: HOME path. `dispatch`'s queue gate queues the
-    // keyed command (`+QUEUED`) and runs EXEC/DISCARD/etc. specially. This is the ONLY routing
-    // branch taken while in_multi (no remote hop, no fan-out), so a transaction that reaches real
-    // EXEC has ALL queued keys home-owned -> home-only EXEC is correct.
-    //
-    // #531: `None` node-keyspace here -- the MULTI queue path cannot fan out (EXEC replays
-    // synchronously), so an INFO queued in a transaction falls back to the serving shard's local
-    // `db_len` keyspace (a documented edge, consistent with the rest of the serving-shard-scoped
-    // EXEC-replay data). A bare non-transaction INFO takes the async home branch above with the
-    // node-wide gather.
-    handle_request(
-        ctx, conn, env, store_rc, wheel_rc, state_rc, request, cmd_upper, None, out,
-    )
 }
 
 /// The LIVE (non-MULTI) blocking-command handler (PROD-9): the FIRST attempt + the park
@@ -494,28 +355,37 @@ pub(crate) async fn run_block_park(
                 let reply = ironcache_server::Value::error(denied);
                 return flush_block_reply(stream, out, conn.proto, reply).await;
             }
+            let turn = match inbox.turn(&park.request).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    drop(guard);
+                    let reply = ironcache_server::Value::error(error);
+                    return flush_block_reply(stream, out, conn.proto, reply).await;
+                }
+            };
             let now = UnixMillis(env.borrow().now_unix_millis());
             // Only from the keys for which this client is next. It may have been woken for one key while
             // an element of another one is meant for a client that has waited longer. Nothing is left
             // behind: whoever is first for a key with an element has been woken for it.
-            let mut turn = park.spec.clone();
-            if let ironcache_server::BlockOp::Move { .. } = turn.op {
-                if !turn
+            let mut mine = park.spec.clone();
+            if let ironcache_server::BlockOp::Move { .. } = mine.op {
+                if !mine
                     .keys
                     .first()
                     .is_some_and(|source| guard.is_first(source))
                 {
-                    turn.keys.clear();
+                    mine.keys.clear();
                 }
             } else {
-                turn.keys.retain(|key| guard.is_first(key));
+                mine.keys.retain(|key| guard.is_first(key));
             }
-            let attempt = if turn.keys.is_empty() {
+            let attempt = if mine.keys.is_empty() {
                 None
             } else {
                 let mut store = store_rc.borrow_mut();
-                ironcache_server::try_block_op(&mut *store, park.db, now, &turn)
+                ironcache_server::try_block_op(&mut *store, park.db, now, &mine)
             };
+            drop(turn);
             if let Some(reply) = attempt {
                 // Let others go on before the reply is sent, which may take its time: the next client
                 // in line (the guard does that), and one that waits for the list this one has filled.

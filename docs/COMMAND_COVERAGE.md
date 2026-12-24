@@ -12,7 +12,7 @@ always-current list is the command registry in the code,
 file), which is also what a live server projects through introspection:
 
 ```sh
-redis-cli -p 6379 COMMAND COUNT   # the number of client-facing commands (196)
+redis-cli -p 6379 COMMAND COUNT   # the number of client-facing commands (207)
 redis-cli -p 6379 COMMAND LIST    # the full name list
 redis-cli -p 6379 COMMAND INFO GET
 ```
@@ -29,7 +29,7 @@ the two; only the reply framing differs (RESP3 adds map, set, and push reply typ
 | Category | Commands |
 | --- | --- |
 | Connection / protocol | `PING` `ECHO` `HELLO` `AUTH` `SELECT` `RESET` `QUIT` `LOLWUT` |
-| Server / introspection | `INFO` `CONFIG` `CLIENT` `COMMAND` `DBSIZE` `MEMORY` `OBJECT` `SLOWLOG` `LATENCY` `DEBUG` `HOTKEYS`* `FLUSHDB` `FLUSHALL` `SWAPDB` `SHUTDOWN` |
+| Server / introspection | `INFO` `CONFIG` `CLIENT` `COMMAND` `DBSIZE` `MEMORY` `OBJECT` `SLOWLOG` `LATENCY` `DEBUG` `HOTKEYS`* `FLUSHDB` `FLUSHALL` `SWAPDB` `SHUTDOWN` `ACL` |
 | Persistence | `SAVE` `BGSAVE` `LASTSAVE` |
 | Strings / numerics | `GET` `SET` `GETSET` `GETDEL` `GETEX` `SETEX` `PSETEX` `SETNX` `APPEND` `STRLEN` `SUBSTR` `GETRANGE` `SETRANGE` `INCR` `DECR` `INCRBY` `DECRBY` `INCRBYFLOAT` `MGET` `MSET` `MSETNX` `MSETEX`* `DELIFEQ`* |
 | Generic keyspace | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `SCAN` `RANDOMKEY` `RENAME` `RENAMENX` `COPY` `MOVE` `TOUCH` `SORT` `SORT_RO` `DUMP` `RESTORE` `OBJECT` |
@@ -53,10 +53,14 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
 
 ## Notable behavior notes
 
-- **Transactions are per-shard.** On a single node, every key queued in a `MULTI`/`EXEC` block must
-  live on the connection's home shard; co-locate keys with a shared `{hash tag}` to guarantee it.
-  This mirrors the cluster contract that a transaction's keys must share a slot. See
-  [DRIVER_MATRIX.md](../tests/drivers/DRIVER_MATRIX.md) finding F3.
+- **Transactions take any keys of a node.** The keys of a `MULTI`/`EXEC` block and of its `WATCH` may
+  be on any shard, and neither another transaction nor a command about a single key sees only some
+  of its changes ([TRANSACTIONS.md](design/TRANSACTIONS.md)). In cluster mode the node has to own all
+  their slots, otherwise the reply is `-MOVED`. `SUBSCRIBE` and its relatives are refused in a
+  transaction.
+- **Other commands about keys on several shards are atomic per shard.** Another client may see some
+  keys of an `MSET` before the others, and an `MGET` or a `SUNION` may see some of the changes of a
+  transaction without the others. Send the command in a `MULTI` where that matters.
 - **Cluster routing.** In cluster mode, keyed commands hash to one of 16384 CRC16 slots and route
   with `-MOVED` / `-ASK` exactly like Redis Cluster; a multi-key command that spans slots is
   rejected with `CROSSSLOT`.

@@ -27,9 +27,8 @@ use ironcache_storage::{ActiveExpiry, Admit, Keyspace, PolicySwap, Store, UnixMi
 /// pre-queue commandCheckArity -> flagTransaction), so a MALFORMED WATCH (no keys) inside
 /// MULTI DIRTIES the transaction (`dirty_exec`), and a later clean EXEC returns EXECABORT.
 ///
-/// SINGLE-SHARD-PER-CONNECTION (PR-10b scope): every watched key is registered on this
-/// connection's accept shard `store`; a watched key on a different shard is out of scope
-/// (cross-shard EXEC, COORDINATOR.md #29).
+/// Every key here is on this connection's accept shard: the serve loop sends the keys of other shards
+/// there.
 pub(crate) fn cmd_watch<S: Store + Watch>(
     state: &mut ConnState,
     store: &mut S,
@@ -78,6 +77,24 @@ pub(crate) fn cmd_unwatch<S: Watch>(state: &mut ConnState, store: &mut S, req: &
     Value::ok()
 }
 
+/// Why the user of the connection may not run `req`, a command that `EXEC` is about to run, if that is
+/// so. It was allowed when it was queued, but their rights may have changed since.
+///
+/// `user_is_gone` is what [`acl_resolve_if_stale`] found out at the start of the `EXEC`.
+#[must_use]
+pub fn exec_denies(
+    state: &ConnState,
+    user_is_gone: bool,
+    cmd_upper: &[u8],
+    req: &Request,
+) -> Option<ErrorReply> {
+    if user_is_gone {
+        let name = String::from_utf8_lossy(cmd_upper).to_ascii_lowercase();
+        return Some(ErrorReply::noperm_command(&state.acl_user_name, &name));
+    }
+    acl_enforce(state.acl_user.as_deref(), cmd_upper, req)
+}
+
 /// Run `EXEC` (TRANSACTIONS.md "queue then apply", PR-10a). Decides the three Redis
 /// outcomes and, on the apply path, REPLAYS each queued command against the SAME
 /// already-borrowed store/wheel/env by calling [`dispatch_inner`] per command (the
@@ -89,6 +106,9 @@ pub(crate) fn cmd_unwatch<S: Watch>(state: &mut ConnState, store: &mut S, req: &
 ///   element, and return the array (an empty MULTI;EXEC is an empty array `*0`). There
 ///   is NO rollback: a per-command runtime error (WRONGTYPE, not-an-integer, `-OOM`
 ///   over budget) is an Error element and the batch continues.
+///
+/// Every key is on this connection's accept shard: a transaction that needs other shards is run by the
+/// serve loop. So nothing gets in between, and no lock is needed.
 ///
 /// Determinism (ADR-0003): the whole batch reuses the SINGLE `now` the serve loop read
 /// once for this EXEC command, so a replay reaps/expires identically; no per-queued-
@@ -112,15 +132,13 @@ pub(crate) fn exec_transaction<
     req: &Request,
 ) -> Value {
     if req.args.len() != 1 {
-        // A wrong-arity EXEC issued INSIDE a transaction DIRTIES it (Redis runs
-        // commandCheckArity before the MULTI queue block, so an arity failure on the EXEC
-        // verb itself calls flagTransaction -> CLIENT_DIRTY_EXEC). The txn stays OPEN +
-        // dirty, so a later clean EXEC returns EXECABORT. When NOT in_multi this is just a
-        // plain wrong-arity error (and a clean EXEC then returns EXEC-without-MULTI).
-        if state.in_multi {
-            state.dirty_exec = true;
-        }
-        return Value::error(ErrorReply::wrong_arity("exec"));
+        // In Redis every EXEC that is refused ends the transaction and the watches, this one too.
+        store.unwatch(&state.watch);
+        state.clear_watch();
+        state.clear_txn();
+        return Value::error(ErrorReply::exec_abort_because(&ErrorReply::wrong_arity(
+            "exec",
+        )));
     }
     if !state.in_multi {
         return Value::error(ErrorReply::exec_without_multi());
@@ -179,20 +197,25 @@ pub(crate) fn exec_transaction<
         // no re-borrow of the thread-locals, no double-borrow. Counter deltas
         // ACCUMULATE across the batch (eviction / keyspace hits-misses use `+=`).
         let qcmd = ascii_upper(q.command());
+        let db = state.db;
         // F1: per-queued-command ACL re-check at EXEC. When the user was DELUSER'd mid-txn, deny
         // every command (NOPERM on the now-nonexistent identity); otherwise run the same
         // `acl_enforce` the router runs for a live command, so a permission revoked between MULTI
         // and EXEC denies the affected command (the rest of the batch still runs, Redis parity).
-        let reply = if deauthed {
-            let cmd_lc = String::from_utf8_lossy(&qcmd).to_ascii_lowercase();
-            Value::error(ErrorReply::noperm_command(&state.acl_user_name, &cmd_lc))
-        } else if let Some(deny) = acl_enforce(state.acl_user.as_deref(), &qcmd, q) {
+        let reply = if let Some(deny) = exec_denies(state, deauthed, &qcmd, q) {
             Value::error(deny)
         } else {
-            dispatch_inner(
+            let reply = dispatch_inner(
                 ctx, state, env, store, wheel, now, rollup, cmdstats, keyspace, mem, deltas, q,
                 &qcmd,
-            )
+            );
+            // What follows a command that runs on its own, follows one in a transaction too.
+            crate::notify::notify_for_command(&qcmd, q, &reply, db);
+            let ready = crate::cmd_block::wake_keys_for_write(&qcmd, q);
+            state
+                .ready_keys
+                .extend(ready.into_iter().map(|key| (db, key)));
+            reply
         };
         replies.push(reply);
     }

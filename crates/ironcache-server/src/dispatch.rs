@@ -42,6 +42,7 @@ use dispatch_conn_cmd::{
 // #625: WATCH/UNWATCH/EXEC transaction handling; `dispatch_inner` calls the entrypoints.
 #[path = "dispatch_txn.rs"]
 mod dispatch_txn;
+pub use dispatch_txn::exec_denies;
 use dispatch_txn::{cmd_unwatch, cmd_watch, exec_transaction};
 // #625: the ACL / pre-auth gating. The dispatch engine + the serve router both call these; they are
 // re-exported `pub` so the crate root's `pub use dispatch::{...}` keeps resolving them.
@@ -712,10 +713,10 @@ pub fn dispatch_with_cmd<
     // with the unknown-command error and dirties the txn), exactly as before.
     if state.in_multi && !crate::command_spec::spec_of(cmd).is_some_and(|s| s.control) {
         return match cmd_txn::queue_validate(cmd, &req.args) {
-            Ok(()) => {
-                state.queued.push(req.clone());
-                Value::simple("QUEUED")
-            }
+            Ok(()) => match state.queue(req, ctx.runtime.query_buffer_limit()) {
+                Ok(()) => Value::simple("QUEUED"),
+                Err(e) => Value::error(e),
+            },
             Err(e) => {
                 state.dirty_exec = true;
                 Value::error(e)
@@ -932,19 +933,6 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // which owns the runtime + the drain). A documented minor divergence from Redis, which would
         // exit; the serve-layer interception is the live path for every non-MULTI SHUTDOWN.
         b"SHUTDOWN" => cmd_shutdown_fallback(req),
-        // BLOCKING list/zset pops (PROD-9): BLPOP / BRPOP / BLMOVE / BRPOPLPUSH / BLMPOP /
-        // BZPOPMIN / BZPOPMAX / BZMPOP. The LIVE blocking path (the park-until-pushed-or-timeout)
-        // is handled in the BINARY's serve layer (it needs the per-connection waker + the runtime
-        // timer seam), which intercepts these BEFORE this generic dispatch -- exactly like the
-        // persistence / SHUTDOWN / pub/sub interceptions. This arm is the NON-BLOCKING fallback
-        // reached ONLY via an EXEC replay (a blocking command QUEUED inside a MULTI runs NON-
-        // blocking at EXEC, Redis parity: it returns nil at once if every key is empty) or any path
-        // that reaches dispatch directly. It ATTEMPTS the pop and replies the result / a parse or
-        // WRONGTYPE error / the nil-array (never parks). The pop reuses the keyed store mutation
-        // path, so keyspace notifications fire identically. `AlwaysHome`, so it is here (not in
-        // `dispatch_keyed_data`).
-        b"BLPOP" | b"BRPOP" | b"BLMOVE" | b"BRPOPLPUSH" | b"BLMPOP" | b"BZPOPMIN" | b"BZPOPMAX"
-        | b"BZMPOP" => crate::cmd_block::cmd_block_nonblocking(store, db, now, cmd, req),
         // WAIT numreplicas timeout (PROD-9): the LIVE path (block until the replica ack quorum or
         // the timeout) is handled in the serve layer (it reads the runtime in-sync replica count +
         // the timer seam). This arm is the EXEC-replay / direct-dispatch fallback: it validates
@@ -1146,10 +1134,18 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"UNLINK" => cmd_keyspace::cmd_unlink(store, db, now, req),
         b"FLUSHDB" => cmd_keyspace::cmd_flushdb(store, db, req),
         b"FLUSHALL" => cmd_keyspace::cmd_flushall(store, req),
+        // BLOCKING list/zset pops (PROD-9): BLPOP / BRPOP / BLMOVE / BRPOPLPUSH / BLMPOP /
+        // BZPOPMIN / BZPOPMAX / BZMPOP. The LIVE blocking path (the park-until-pushed-or-timeout)
+        // is handled in the BINARY's serve layer (it needs the per-connection waker + the runtime
+        // timer seam), which intercepts these BEFORE this generic dispatch. They come here from a
+        // transaction, where they do NOT block (Redis parity): the pop is attempted, and an empty
+        // key replies nil at once. It reuses the keyed store mutation path, so keyspace
+        // notifications fire identically.
+        b"BLPOP" | b"BRPOP" | b"BLMOVE" | b"BRPOPLPUSH" | b"BLMPOP" | b"BZPOPMIN" | b"BZPOPMAX"
+        | b"BZMPOP" => crate::cmd_block::cmd_block_nonblocking(store, db, now, cmd, req),
         // -- List commands (PR-5) over the in-place-mutation RMW extension. Mutating
         // commands route through `rmw_mut` (OccupiedMut/Mutated) or Insert (create) /
-        // Delete (emptied); reads through `rmw_mut` with Keep. WRONGTYPE on a non-list.
-        // Blocking variants (BLPOP/...) are DEFERRED. --
+        // Delete (emptied); reads through `rmw_mut` with Keep. WRONGTYPE on a non-list. --
         b"LPUSH" => cmd_list::cmd_lpush(store, db, now, req),
         b"RPUSH" => cmd_list::cmd_rpush(store, db, now, req),
         b"LPUSHX" => cmd_list::cmd_lpushx(store, db, now, req),
@@ -1414,11 +1410,13 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     // A control/conn/txn (AlwaysHome) or whole-keyspace command reaching this path is a
     // classification bug; refuse it rather than run it without the ConnState / fan-out it
     // needs. (A key-SPANNING multi-key command is kept HOME by the serve loop and never
-    // reaches here -- the Stage 2 fan-out gap.)
+    // reaches here -- the Stage 2 fan-out gap.) A blocking pop comes here from a transaction, where
+    // it does not block.
     if !matches!(
         crate::route::classify(&cmd),
         crate::route::CommandClass::KeyedSingle | crate::route::CommandClass::KeyedMulti
-    ) {
+    ) && !crate::cmd_block::is_blocking_pop(&cmd)
+    {
         return Value::error(ErrorReply::err(
             "command routed cross-shard is not key-routable",
         ));

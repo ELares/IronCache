@@ -299,14 +299,30 @@ impl ErrorReply {
     /// writes at the moment.
     #[must_use]
     pub fn exec_abort_because(error: &ErrorReply) -> Self {
+        let mut because = "Transaction discarded because of: ".to_owned();
+        if error.code != ErrorCode::Err {
+            because.push_str(error.code.token());
+            because.push(' ');
+        }
+        because.push_str(&error.message);
+        ErrorReply::new(ErrorCode::ExecAbort, because)
+    }
+
+    /// The queued commands of a transaction take more memory than a connection may use for its input
+    /// (`query-buffer-limit`). There is no Redis equivalent: Redis closes such a connection.
+    #[must_use]
+    pub fn txn_too_large() -> Self {
         ErrorReply::new(
-            ErrorCode::ExecAbort,
-            format!(
-                "Transaction discarded because of: {} {}",
-                error.code.token(),
-                error.message
-            ),
+            ErrorCode::Err,
+            "the queued commands take more than the 'query-buffer-limit'",
         )
+    }
+
+    /// `ERR Command not allowed inside a transaction` - the reply Redis emits (src/server.c
+    /// `processCommand`) to a command that cannot be queued in a `MULTI`, such as `SAVE`.
+    #[must_use]
+    pub fn not_in_a_transaction() -> Self {
+        ErrorReply::new(ErrorCode::Err, "Command not allowed inside a transaction")
     }
 
     /// `ERR EXEC without MULTI` - the reply Redis emits (src/multi.c `execCommand`
@@ -349,66 +365,6 @@ impl ErrorReply {
         ErrorReply::new(ErrorCode::Err, "WATCH inside MULTI is not allowed")
     }
 
-    /// `ERR a queued command references a key on another shard; cross-shard
-    /// transactions are not supported yet` - a TEMPORARY limitation of the
-    /// cross-shard coordinator (COORDINATOR.md #107).
-    ///
-    /// Emitted at QUEUE time (inside a `MULTI`) when a keyed command's key(s) are
-    /// not all owned by the connection's home shard. A correct transaction must
-    /// reach EXEC with EVERY watched key and EVERY queued command's key home-owned,
-    /// so home-only EXEC is always correct; a command that would violate that is
-    /// rejected NOW and the transaction is dirtied (a later EXEC returns -EXECABORT
-    /// and applies nothing), rather than silently executing eagerly + out of order.
-    ///
-    /// IronCache presents as a SINGLE NODE (not a cluster), so this is deliberately
-    /// NOT Redis's `-CROSSSLOT` (which is a cluster-slot contract a client can
-    /// observe); it is a plain `ERR` describing the temporary limitation. The guard
-    /// is removed once Stage 3 (txid + ordered cross-shard apply) lands; with
-    /// `shards == 1` every key is home-owned, so it never fires.
-    #[must_use]
-    pub fn txn_cross_shard_command() -> Self {
-        ErrorReply::new(
-            ErrorCode::Err,
-            "a queued command references a key on another shard; cross-shard transactions are not supported yet",
-        )
-    }
-
-    /// `ERR WATCH of a key on another shard is not supported yet` - the companion
-    /// TEMPORARY limitation for `WATCH` of a key owned by a remote shard
-    /// (COORDINATOR.md #107). A cross-shard WATCH would snapshot the WRONG (home)
-    /// store, so the dirty-CAS at EXEC would be meaningless; we reject the WATCH
-    /// loudly instead and leave the connection un-watched (a following MULTI/EXEC
-    /// still works). Like [`Self::txn_cross_shard_command`] this is a plain `ERR`
-    /// (not `-CROSSSLOT`): IronCache is single-node, and the guard is removed by the
-    /// Stage 3 cross-shard transaction work. With `shards == 1` every key is
-    /// home-owned, so it never fires.
-    #[must_use]
-    pub fn watch_cross_shard() -> Self {
-        ErrorReply::new(
-            ErrorCode::Err,
-            "WATCH of a key on another shard is not supported yet",
-        )
-    }
-
-    /// `ERR a whole-keyspace command in a transaction is not supported across shards
-    /// yet` - the companion TEMPORARY limitation for a WHOLE-KEYSPACE command
-    /// (KEYS/SCAN/DBSIZE/FLUSHALL/FLUSHDB/RANDOMKEY) queued inside `MULTI`
-    /// (COORDINATOR.md #107). Outside a transaction these SCATTER-GATHER across all
-    /// shards; inside `MULTI`, `EXEC` replays synchronously on the HOME store only, so
-    /// they would return a PARTIAL (~1/N) result (a `MULTI; FLUSHALL; EXEC` would flush
-    /// only the home partition -- a silent partial flush). We reject them loudly at
-    /// queue time (dirtying the transaction, so `EXEC` returns `-EXECABORT`) rather than
-    /// return a partial result. A plain `ERR` (not `-CROSSSLOT`): IronCache is
-    /// single-node, and the guard is removed by the Stage 3 cross-shard transaction
-    /// work. With `shards == 1` the home shard IS the whole keyspace, so it never fires.
-    #[must_use]
-    pub fn txn_whole_keyspace_unsupported() -> Self {
-        ErrorReply::new(
-            ErrorCode::Err,
-            "a whole-keyspace command in a transaction is not supported across shards yet",
-        )
-    }
-
     /// `ERR Can't execute '<cmd>': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT /
     /// RESET are allowed in this context` - the reply Redis emits (src/server.c
     /// `processCommand`, the `CLIENT_PUBSUB && resp == 2` gate -> `rejectCommandFormat(c,
@@ -431,30 +387,12 @@ impl ErrorReply {
         )
     }
 
-    /// `ERR <CMD> is not allowed in transactions` - the reply IronCache emits when a
-    /// SERVE-LAYER pub/sub command (SUBSCRIBE / UNSUBSCRIBE / PSUBSCRIBE / PUNSUBSCRIBE /
-    /// PUBLISH / PUBSUB) is issued INSIDE a `MULTI` (SERVER_PUSH.md #20, the pub/sub-in-MULTI
-    /// reject). The `cmd` is rendered UPPERCASE (e.g. `SUBSCRIBE is not allowed in
-    /// transactions`).
+    /// `ERR <CMD> is not allowed in transactions` - the reply to SUBSCRIBE, UNSUBSCRIBE and their
+    /// relatives inside a `MULTI`. The transaction is dirty after it. `cmd` is written in upper case.
     ///
-    /// ## Deliberate divergence from current Redis (documented)
-    ///
-    /// In CURRENT Redis the pub/sub commands do NOT carry `CMD_NO_MULTI` (verified against
-    /// the redis/redis `src/commands/*.json` flags: SUBSCRIBE/PUBLISH carry `PUBSUB` +
-    /// `LOADING`/`STALE`/... but NOT `NO_MULTI`), so Redis QUEUES them and runs them at EXEC.
-    /// IronCache handles pub/sub in the SERVE layer (`route_and_dispatch`), NOT in
-    /// `dispatch_inner` where EXEC replays the queued batch, so EXEC CANNOT replay a pub/sub
-    /// command in this build. Rather than execute them EAGERLY inside MULTI (silently wrong,
-    /// out of transaction order) or queue-then-fail-at-EXEC, we REJECT them LOUDLY at queue
-    /// time and dirty the transaction (so EXEC returns `-EXECABORT`): the same
-    /// "correct, or explicitly aborted, never silently wrong" contract as the cross-shard
-    /// in-MULTI guards. Serve-layer EXEC replay of pub/sub is the tracked follow-up that
-    /// removes this divergence. The verb is rendered UPPERCASE to read as a clear
-    /// per-command rejection.
-    ///
-    /// The historical Redis `CMD_NO_MULTI` rejection (`-ERR Command not allowed inside a
-    /// transaction`, `src/server.c processCommand`) is the nearest precedent; we phrase this
-    /// per-command so the client can see which verb was rejected.
+    /// This differs from Redis on purpose. Redis queues these commands: they do not have its
+    /// `CMD_NO_MULTI` flag. But what they reply is a message of its own for every channel, and those do
+    /// not fit into the one reply per command that `EXEC` returns.
     #[must_use]
     pub fn not_allowed_in_transactions(cmd: &str) -> Self {
         ErrorReply::new(
@@ -1300,48 +1238,22 @@ mod tests {
     }
 
     #[test]
-    fn cross_shard_transaction_strings_are_byte_exact() {
-        // The two TEMPORARY cross-shard transaction limitation errors (COORDINATOR.md
-        // #107): an in-MULTI command whose key is owned by a remote shard, and a WATCH of
-        // a remote-owned key before MULTI. Both use the plain `ERR` token (IronCache is
-        // single-node, NOT a cluster, so deliberately NOT `-CROSSSLOT`); the leading code
-        // is prepended by `line`, so the message carries no double prefix. These are
-        // removed by the Stage 3 cross-shard transaction work; with shards == 1 they never
-        // fire (every key is home-owned).
+    fn a_refused_exec_names_the_reason_like_redis() {
         assert_eq!(
-            ErrorReply::txn_cross_shard_command().line(),
-            "-ERR a queued command references a key on another shard; cross-shard transactions are not supported yet"
+            ErrorReply::exec_abort_because(&ErrorReply::no_replicas()).line(),
+            "-EXECABORT Transaction discarded because of: NOREPLICAS Not enough good replicas to write."
         );
         assert_eq!(
-            ErrorReply::watch_cross_shard().line(),
-            "-ERR WATCH of a key on another shard is not supported yet"
-        );
-        assert_eq!(
-            ErrorReply::txn_whole_keyspace_unsupported().line(),
-            "-ERR a whole-keyspace command in a transaction is not supported across shards yet"
-        );
-        assert_eq!(ErrorReply::txn_cross_shard_command().code(), ErrorCode::Err);
-        assert_eq!(ErrorReply::watch_cross_shard().code(), ErrorCode::Err);
-        assert_eq!(
-            ErrorReply::txn_whole_keyspace_unsupported().code(),
-            ErrorCode::Err
+            ErrorReply::exec_abort_because(&ErrorReply::wrong_arity("exec")).line(),
+            "-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command"
         );
     }
 
     #[test]
     fn not_allowed_in_transactions_is_byte_exact() {
-        // The pub/sub-in-MULTI reject (SERVER_PUSH.md #20): a serve-layer pub/sub command
-        // inside MULTI is rejected per-command and the verb is UPPERCASED. This is a
-        // documented divergence from current Redis (which queues pub/sub at EXEC, since the
-        // commands do not carry CMD_NO_MULTI) because IronCache cannot replay serve-layer
-        // commands at EXEC; see the constructor doc. Plain `ERR` token.
         assert_eq!(
             ErrorReply::not_allowed_in_transactions("subscribe").line(),
             "-ERR SUBSCRIBE is not allowed in transactions"
-        );
-        assert_eq!(
-            ErrorReply::not_allowed_in_transactions("publish").line(),
-            "-ERR PUBLISH is not allowed in transactions"
         );
         assert_eq!(
             ErrorReply::not_allowed_in_transactions("subscribe").code(),

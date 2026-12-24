@@ -15,7 +15,7 @@ in [OPEN.md](OPEN.md); research questions in [QUESTIONS.md](QUESTIONS.md).
 | [0007](0007-memory-ceiling-and-eviction-on-by-default.md) | Memory ceiling + eviction on by default | Accepted | #45 |
 | [0008](0008-default-eviction-policy-s3fifo.md) | Default eviction policy is S3-FIFO | Superseded by 0032 | #46 |
 | [0009](0009-compatibility-tiering.md) | Compatibility tiering (Tier 0-4), behavioral equivalence | Accepted | #16 |
-| [0010](0010-transaction-and-scripting-surface.md) | Transaction + scripting surface scope | Accepted | #30 |
+| [0010](0010-transaction-and-scripting-surface.md) | Transaction + scripting surface scope (between shards see 0033) | Accepted | #30 |
 | [0011](0011-single-node-first-slot-ready.md) | Single-node-first, slot-ready layout | Accepted | #69 |
 | [0012](0012-scale-out-targets.md) | Headline scale-out targets | Accepted | #146 |
 | [0013](0013-advisor-default-posture.md) | Advisor default posture (shadow/off) | Accepted | #155 |
@@ -38,6 +38,7 @@ in [OPEN.md](OPEN.md); research questions in [QUESTIONS.md](QUESTIONS.md).
 | [0030](0030-probabilistic-membership-types.md) | Probabilistic membership types beyond HLL (adopt Bloom-first, staged) | Accepted | #416 |
 | [0031](0031-native-json-document-type.md) | Native JSON document type scope (decline in the core binary for now) | Accepted | #417 |
 | [0032](0032-eviction-by-clock-hand.md) | Eviction by a clock hand over a usage counter (supersedes 0008) | Accepted | #46 |
+| [0033](0033-key-locks-for-cross-shard-transactions.md) | Transactions over several shards lock their keys | Accepted | #30 |
 
 As `[DECISION]` issues close, each adds its row here and its `NNNN-*.md` record.
 The numbering is monotonic and never reused, even after supersession.

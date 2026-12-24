@@ -4,8 +4,9 @@
 //!
 //! - Every write that a client got an answer for is in it: the shards refuse writes from before they
 //!   take their snapshots until the end ([`FinalSave::refuse_writes`]).
-//! - A write in several steps on several shards is in it as a whole or not at all: no new one begins
-//!   once writes are refused, and the snapshots wait for those that have begun ([`Steps`]).
+//! - A write in several steps on several shards is in it as a whole or not at all, and so is a
+//!   transaction: no new one begins once writes are refused, and the snapshots wait for those that have
+//!   begun ([`Steps`]).
 //! - After a signal, shard 0 makes the save, and it needs all the others for it. They stay until shard 0
 //!   says that it is over ([`FinalSave::is_over`]). They cannot tell by themselves: shard 0 may be busy
 //!   with a slow command, and their own part may take a while to write.
@@ -120,8 +121,9 @@ impl Drop for Raised<'_> {
     }
 }
 
-/// A write that is done in several steps on several shards, like `LMOVE` or `MSET`. The save before the
-/// end does not take its snapshots before this is dropped, so none of the steps is refused.
+/// A write that is done in several steps on several shards, like `LMOVE`, `MSET` or a transaction. The
+/// save before the end does not take its snapshots before this is dropped, so none of the steps is
+/// refused.
 #[derive(Debug)]
 pub struct Steps(Arc<PersistState>);
 

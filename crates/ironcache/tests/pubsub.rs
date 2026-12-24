@@ -1070,11 +1070,10 @@ fn fix_b_resp2_subscriber_publish_and_pubsub_are_subscribe_mode_errors() {
 }
 
 #[test]
-fn fix_c_pubsub_commands_in_multi_are_rejected_and_execabort() {
-    // FIX C: a serve-layer pub/sub command inside MULTI must NOT execute eagerly. It is rejected
-    // (the "is not allowed in transactions" error) and dirties the transaction, so EXEC returns
-    // -EXECABORT. This is a documented divergence from Redis (which queues + runs at EXEC); see
-    // the constructor doc. Covers SUBSCRIBE and PUBLISH.
+fn fix_c_subscribing_in_multi_is_rejected_and_execabort() {
+    // FIX C: SUBSCRIBE inside MULTI must NOT execute eagerly. It is rejected (the "is not allowed in
+    // transactions" error) and dirties the transaction, so EXEC returns -EXECABORT. This is a
+    // documented divergence from Redis (which queues + runs at EXEC); see the constructor doc.
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
@@ -1091,13 +1090,6 @@ fn fix_c_pubsub_commands_in_multi_are_rejected_and_execabort() {
             err_text(&sub),
             b"ERR SUBSCRIBE is not allowed in transactions",
             "SUBSCRIBE in MULTI is rejected, not queued"
-        );
-        // PUBLISH inside MULTI: rejected too.
-        let pubr = send_and_read(&mut c, &mut cb, &[b"PUBLISH", b"ch", b"v"]).await;
-        assert_eq!(
-            err_text(&pubr),
-            b"ERR PUBLISH is not allowed in transactions",
-            "PUBLISH in MULTI is rejected, not queued"
         );
 
         // The transaction was dirtied: EXEC -> -EXECABORT, applying nothing.

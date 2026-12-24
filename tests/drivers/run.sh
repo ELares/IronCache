@@ -81,12 +81,11 @@ warn() { printf '\033[1;33m[run]\033[0m %s\n' "$*" >&2; }
 err()  { printf '\033[1;31m[run]\033[0m %s\n' "$*" >&2; }
 
 cleanup() {
-  # Kill exactly OUR ironcache processes by recorded pid (never `pkill -f`, which self-matches).
+  # Kill exactly OUR ironcache processes, by recorded pid. Never by name: there may be a server on this
+  # machine that somebody uses.
   for pid in "${PIDS[@]:-}"; do
     [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null
   done
-  # Belt-and-suspenders: any stray ironcache (exact-name match only).
-  pkill -x ironcache 2>/dev/null
   sleep 0.3
   rm -rf "$WORK_DIR"
 }
@@ -241,18 +240,14 @@ SINGLE_DATA=""
 boot_single() {
   SINGLE_DATA="$WORK_DIR/single"
   mkdir -p "$SINGLE_DATA"
-  # SHARDS=1: IronCache is internally sharded thread-per-core, and MULTI/EXEC requires every queued
-  # key to be on the connection's home shard (cross-shard transactions are by design unsupported).
-  # A default multi-shard single node would abort a transaction whose keys land on a non-home shard,
-  # which a client cannot control. Running the single node with one shard makes MULTI/EXEC
-  # deterministic for the driver tests, while every other op-group is shard-count-agnostic. See
-  # DRIVER_MATRIX.md "Findings" for the multi-shard transaction note.
-  info "booting single-node ironcache on :$SINGLE_PORT (--shards 1 for deterministic MULTI/EXEC)"
+  # Several shards, whatever this machine has: a client has to work without knowing where its keys are.
+  # The default is one shard per CPU core.
+  info "booting single-node ironcache on :$SINGLE_PORT (4 shards)"
   # --metrics-addr off: metrics default to 127.0.0.1:9091, and this harness boots several instances
   # on ONE host (this single node, then the 3-node cluster), which would collide on that port. The
   # driver tests do not exercise /metrics, so disable it here (a real multi-instance host configures
   # a distinct metrics port per instance instead).
-  "$BIN" server --bind 127.0.0.1 --port "$SINGLE_PORT" --shards 1 --metrics-addr off \
+  "$BIN" server --bind 127.0.0.1 --port "$SINGLE_PORT" --shards 4 --metrics-addr off \
       > "$WORK_DIR/single.log" 2>&1 &
   PIDS+=("$!")
   if ! wait_for_ping "$SINGLE_PORT" 25; then

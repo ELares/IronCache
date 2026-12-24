@@ -126,18 +126,29 @@ def run_single(port: int) -> None:
         return ok, f"pipeline_replies={res}"
 
     def g_multi_exec():
-        # MULTI/EXEC atomic transaction (transaction=True is the default pipeline). The single node
-        # is booted with one shard (see run.sh) so all keys share a home shard: IronCache does not
-        # support cross-shard transactions, so a multi-shard node would abort a txn whose keys land
-        # on a non-home shard (a documented model detail, see DRIVER_MATRIX.md).
-        tk = pfx + "t"
+        # MULTI/EXEC atomic transaction (transaction=True is the default pipeline). The eight keys are
+        # not all on one shard of the server.
+        keys = [f"{pfx}t{n}" for n in range(8)]
         with r.pipeline(transaction=True) as p:
-            p.set(tk, "0")
-            p.incr(tk)
-            p.incr(tk)
+            for k in keys:
+                p.set(k, "0")
+            for k in keys:
+                p.incr(k)
             res = p.execute()
-        final = r.get(tk)
-        ok = res[-1] == 2 and final == "2"
+        final = r.mget(keys)
+        ok = res == [True] * 8 + [1] * 8 and final == ["1"] * 8
+        # A change to any of them makes a transaction that watches them fail.
+        with r.pipeline(transaction=True) as p:
+            for k in keys:
+                p.watch(*keys)
+                p.multi()
+                p.set(k, "mine")
+                r.set(k, "theirs")
+                try:
+                    p.execute()
+                    ok = False
+                except redis.WatchError:
+                    ok = ok and r.get(k) == "theirs"
         return ok, f"exec={res} final={final!r}"
 
     def g_pubsub():

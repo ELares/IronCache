@@ -1,532 +1,768 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Transaction correctness UNDER PARTITIONING (COORDINATOR.md #107, the critical fix).
+//! Transactions on a server with several shards (TRANSACTIONS.md), over real sockets.
 //!
-//! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
-//! SO_REUSEPORT thread-per-core topology + cross-shard coordinator) and drive it over real
-//! sockets, exercising the whole serve path: classify -> the in-MULTI queue gate / guards ->
-//! route -> dispatch.
-//!
-//! ## The bug these guard
-//!
-//! `route_and_dispatch` routes each command to its key's OWNER shard. Before this fix it did
-//! NOT check `in_multi` before routing, so a command issued inside a `MULTI` whose key was
-//! owned by a REMOTE shard took the remote-hop / fan-out branch and EXECUTED EAGERLY (the
-//! client got the executed reply instead of `+QUEUED`, and the command ran immediately and
-//! out of transaction order). The queue gate (`+QUEUED`) lived only on the home path.
-//!
-//! The invariant established: a transaction reaches real (home-only) EXEC ONLY when ALL its
-//! watched keys AND all its queued commands' keys are HOME-OWNED (so home execution is always
-//! correct); otherwise it is rejected LOUDLY (queue-time cross-shard error -> -EXECABORT, or a
-//! cross-shard-WATCH error). With shards == 1 every key is home-owned, so the guards never
-//! fire and the behavior is byte-identical to the single-shard transaction tests (PR-10).
+//! A client cannot tell which shard its connection is on, nor which one has a key, so nothing may depend
+//! on it. The tests use a key of every shard, and enough connections to be on all of them.
 
 use ironcache::test_support::run_server_for_test;
+use ironcache_runtime::bootstrap::ShardSet;
 use ironcache_server::route::owner_shard;
+use std::fmt::Write as _;
+use std::future::Future;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::task::{JoinSet, LocalSet};
 
 // jemalloc as this test binary's global allocator, mirroring the server binary.
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+/// How long a reply may take. A transaction that waits for a lock it never gets would hang the test.
+const DEADLINE: Duration = Duration::from_secs(20);
+
+const EXECABORT: &str = "-EXECABORT Transaction discarded because of previous errors.";
+
+fn run(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&runtime, test);
 }
 
-/// Connect with a few short retries (shards bind asynchronously after `run_server` returns).
-async fn connect_retry(port: u16) -> TcpStream {
-    for _ in 0..50 {
-        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)).await {
-            let _ = s.set_nodelay(true);
-            return s;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("server never came up on port {port}");
+fn boot(shards: usize) -> (ShardSet, u16) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    (run_server_for_test(port, shards), port)
 }
 
-/// Boot a multi-shard server, returning (handle, port).
-fn boot(shards: usize) -> (ironcache_runtime::bootstrap::ShardSet, u16) {
-    let port = free_port();
-    let set = run_server_for_test(port, shards);
-    (set, port)
-}
-
-/// Send a command built from `parts` as a RESP2 array.
-async fn send_cmd(client: &mut TcpStream, parts: &[&[u8]]) {
-    let mut frame = format!("*{}\r\n", parts.len()).into_bytes();
-    for p in parts {
-        frame.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
-        frame.extend_from_slice(p);
-        frame.extend_from_slice(b"\r\n");
-    }
-    client.write_all(&frame).await.unwrap();
-}
-
-/// Read one short reply (the small replies here fit a single read) as raw bytes.
-async fn read_raw(client: &mut TcpStream) -> Vec<u8> {
-    let mut buf = [0u8; 512];
-    let n = client.read(&mut buf).await.unwrap();
-    assert!(n > 0, "connection closed mid-reply");
-    buf[..n].to_vec()
-}
-
-/// Send `parts` and read one short reply as raw bytes.
-async fn cmd_raw(client: &mut TcpStream, parts: &[&[u8]]) -> Vec<u8> {
-    send_cmd(client, parts).await;
-    read_raw(client).await
-}
-
-/// Send `parts` and assert the reply matches `expect` exactly.
-async fn expect(client: &mut TcpStream, parts: &[&[u8]], expect: &[u8]) {
-    let got = cmd_raw(client, parts).await;
-    assert_eq!(
-        got,
-        expect,
-        "command {:?}: got {:?}",
-        parts
-            .iter()
-            .map(|p| String::from_utf8_lossy(p))
-            .collect::<Vec<_>>(),
-        String::from_utf8_lossy(&got)
-    );
-}
-
-/// A bulk-string reply `$<len>\r\n<bytes>\r\n`.
-fn bulk(val: &str) -> Vec<u8> {
-    format!("${}\r\n{}\r\n", val.len(), val).into_bytes()
-}
-
-/// Find a connection's HOME shard by probing: SET many keys, GET them back; a key whose owner
-/// is the home shard takes the local fast path. We cannot read the home directly, so we infer
-/// it differently: the home shard is the one a key with `owner_shard(key) == h` belongs to.
-/// Instead of inferring the (hidden) home, the tests below pick keys per owner shard and rely
-/// on the guarantee that, over N distinct-owner keys, at most ONE is home-owned (so >= N-1 are
-/// remote). This helper returns ONE key per distinct owner shard `[0, shards)`.
-fn keys_per_owner(shards: usize) -> Vec<(usize, String)> {
-    let mut found: Vec<Option<String>> = vec![None; shards];
-    let mut remaining = shards;
-    let mut i = 0u64;
-    while remaining > 0 {
-        let key = format!("txn:k:{i}");
-        let owner = owner_shard(key.as_bytes(), shards);
-        if found[owner].is_none() {
-            found[owner] = Some(key);
-            remaining -= 1;
-        }
-        i += 1;
-        assert!(i < 1_000_000, "could not find a key for every owner shard");
-    }
-    found
-        .into_iter()
-        .enumerate()
-        .map(|(s, k)| (s, k.unwrap()))
+/// `count` keys on each shard, those of shard 0 first.
+fn keys_of_each_shard(shards: usize, count: usize) -> Vec<String> {
+    let of_shard = |shard| {
+        let names = (0..u32::MAX).map(|n| format!("key:{n}"));
+        names.filter(move |key| owner_shard(key.as_bytes(), shards) == shard)
+    };
+    (0..shards)
+        .flat_map(|shard| of_shard(shard).take(count))
         .collect()
 }
 
-const CROSS_SHARD_CMD_ERR: &[u8] =
-    b"-ERR a queued command references a key on another shard; cross-shard transactions are not supported yet\r\n";
-const CROSS_SHARD_WATCH_ERR: &[u8] =
-    b"-ERR WATCH of a key on another shard is not supported yet\r\n";
-const WHOLE_KEYSPACE_TXN_ERR: &[u8] =
-    b"-ERR a whole-keyspace command in a transaction is not supported across shards yet\r\n";
-const EXECABORT: &[u8] = b"-EXECABORT Transaction discarded because of previous errors.\r\n";
+struct Client {
+    stream: TcpStream,
+    unread: Vec<u8>,
+}
+
+impl Client {
+    async fn connect(port: u16) -> Self {
+        for _ in 0..50 {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                stream.set_nodelay(true).unwrap();
+                let unread = Vec::new();
+                return Client { stream, unread };
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the server never came up on port {port}");
+    }
+
+    /// Send commands all at once, each written like `SET key value`.
+    async fn send(&mut self, commands: impl IntoIterator<Item = impl AsRef<str>>) {
+        let mut bytes = String::new();
+        for command in commands {
+            let args: Vec<&str> = command.as_ref().split(' ').collect();
+            write!(bytes, "*{}\r\n", args.len()).unwrap();
+            for arg in args {
+                write!(bytes, "${}\r\n{arg}\r\n", arg.len()).unwrap();
+            }
+        }
+        self.stream.write_all(bytes.as_bytes()).await.unwrap();
+    }
+
+    /// The next reply, in the form that [`parse`] describes.
+    async fn reply(&mut self) -> String {
+        loop {
+            if let Some((reply, length)) = parse(&self.unread) {
+                self.unread.drain(..length);
+                return reply;
+            }
+            let read = self.stream.read_buf(&mut self.unread);
+            let read = tokio::time::timeout(DEADLINE, read).await;
+            assert_ne!(read.expect("no reply").unwrap(), 0, "connection closed");
+        }
+    }
+
+    async fn ask(&mut self, command: impl AsRef<str>) -> String {
+        self.send([command]).await;
+        self.reply().await
+    }
+
+    /// Run `commands` in a `MULTI`, and return the reply to the `EXEC`.
+    async fn transaction(&mut self, commands: &[impl AsRef<str>]) -> String {
+        let commands = commands.iter().map(AsRef::as_ref);
+        let sent = commands.len();
+        self.send(std::iter::once("MULTI").chain(commands).chain(["EXEC"]))
+            .await;
+        assert_eq!(self.reply().await, "+OK");
+        for _ in 0..sent {
+            assert_eq!(self.reply().await, "+QUEUED");
+        }
+        self.reply().await
+    }
+}
+
+/// Read one reply from the start of `bytes`. Returns it with its length, or `None` if it is not all there
+/// yet. It is written like the protocol does, `+OK`, `:1`, `$value`, `$-1`, but an array like `[+OK :1]`.
+fn parse(bytes: &[u8]) -> Option<(String, usize)> {
+    let line_end = bytes.windows(2).position(|pair| pair == b"\r\n")?;
+    let line = std::str::from_utf8(&bytes[..line_end]).unwrap();
+    let mut length = line_end + 2;
+    let reply = match line.split_at(1) {
+        ("+" | "-" | ":" | "_", _) | (_, "-1") => line.to_owned(),
+        ("$", size) => {
+            let from = length;
+            length = from + size.parse::<usize>().unwrap() + 2;
+            let value = bytes.get(from..length)?;
+            format!("${}", std::str::from_utf8(value).unwrap().trim_end())
+        }
+        (kind @ ("*" | "%"), size) => {
+            let mut items = Vec::new();
+            for _ in 0..size.parse::<usize>().unwrap() * if kind == "%" { 2 } else { 1 } {
+                let (item, item_length) = parse(&bytes[length..])?;
+                items.push(item);
+                length += item_length;
+            }
+            format!("[{}]", items.join(" "))
+        }
+        _ => panic!("what is {line:?}?"),
+    };
+    Some((reply, length))
+}
+
+/// The items of an array of simple replies.
+fn items(array: &str) -> Vec<&str> {
+    array.trim_matches(['[', ']']).split(' ').collect()
+}
+
+fn all_the_same(array: &str) -> bool {
+    items(array).windows(2).all(|pair| pair[0] == pair[1])
+}
 
 #[test]
-fn regression_in_multi_remote_command_never_executes_eagerly() {
-    // THE REGRESSION (the critical part): inside a `MULTI`, a keyed command (`SET Kremote v`)
-    // whose key is owned by a REMOTE shard must NOT EXECUTE EAGERLY. Before the fix it took the
-    // dispatch_via (remote-hop) branch and ran immediately, returning the EXECUTED reply
-    // (`+OK`) and WRITING the key right away (out of transaction order).
-    //
-    // After the fix, a remote keyed command in MULTI is rejected at queue time with the
-    // cross-shard error (the loud rejection) -- crucially NEVER the executed `+OK` -- and the
-    // key is NOT written. A HOME-owned keyed command in MULTI replies `+QUEUED` and is staged
-    // (also never the executed `+OK`). Either way, the bug behavior (executed `+OK` + an eager
-    // write visible before EXEC) is gone.
-    //
-    // We pick one key per owner shard; at most ONE is home-owned, so >= shards-1 are remote.
-    // For each: the in-MULTI SET reply is either the cross-shard error (remote, >= shards-1
-    // times) or +QUEUED (the single home-owned one) -- and in NO case the executed +OK. A
-    // second connection confirms NO key is set (the GET routes to the true owner, so an eager
-    // leaked write would show up).
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        let shards = 5usize;
-        let (server, port) = boot(shards);
-        let mut c = connect_retry(port).await;
-        let mut probe = connect_retry(port).await;
+fn a_transaction_may_use_keys_of_any_shard() {
+    run(async {
+        for shards in [1, 2, 5] {
+            let (server, port) = boot(shards);
+            let keys = keys_of_each_shard(shards, 1);
+            for n in 0..2 * shards {
+                let mut client = Client::connect(port).await;
+                // All of it on one shard, the client's own or another.
+                for key in &keys {
+                    let commands = [
+                        format!("SET {key} 1"),
+                        format!("INCR {key}"),
+                        format!("GET {key}"),
+                    ];
+                    assert_eq!(client.transaction(&commands).await, "[+OK :2 $2]");
+                }
+                // A bit of it on each.
+                let sets = keys.iter().map(|key| format!("SET {key} {n}"));
+                let gets = keys.iter().map(|key| format!("GET {key}"));
+                let commands: Vec<String> = sets.chain(gets).collect();
+                let replies = client.transaction(&commands).await;
+                let (sets, gets) = (vec!["+OK"; shards], vec![format!("${n}"); shards]);
+                assert_eq!(replies, format!("[{} {}]", sets.join(" "), gets.join(" ")));
+            }
+            server.shutdown_and_join().unwrap();
+        }
+    });
+}
 
-        let keys = keys_per_owner(shards);
+#[test]
+fn nothing_runs_before_exec() {
+    run(async {
+        let (server, port) = boot(4);
+        let keys = keys_of_each_shard(4, 1);
+        let mut client = Client::connect(port).await;
+        let mut other = Client::connect(port).await;
+        for (last, value) in [("DISCARD", "$-1"), ("EXEC", "$v")] {
+            assert_eq!(client.ask("MULTI").await, "+OK");
+            for key in &keys {
+                assert_eq!(client.ask(format!("SET {key} v")).await, "+QUEUED");
+            }
+            for key in &keys {
+                assert_eq!(other.ask(format!("GET {key}")).await, "$-1");
+            }
+            client.ask(last).await;
+            for key in &keys {
+                assert_eq!(other.ask(format!("GET {key}")).await, value);
+            }
+        }
+        drop((client, other));
+        server.shutdown_and_join().unwrap();
+    });
+}
 
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        let mut remote_rejected = 0usize;
-        for (_, key) in &keys {
-            let got = cmd_raw(&mut c, &[b"SET", key.as_bytes(), b"v"]).await;
-            // The CRITICAL regression assertion: the reply is NEVER the executed `+OK`. Before
-            // the fix a remote-owned SET in MULTI returned exactly this.
-            assert_ne!(
-                got, b"+OK\r\n",
-                "in-MULTI SET must NOT return the executed +OK (the pre-fix eager-execution bug)"
+#[test]
+fn the_replies_come_in_the_order_of_the_commands() {
+    run(async {
+        let (server, port) = boot(3);
+        let keys = keys_of_each_shard(3, 1);
+        let [a, b, c] = keys.as_slice() else {
+            unreachable!()
+        };
+        for _ in 0..6 {
+            let mut client = Client::connect(port).await;
+            client.ask("FLUSHALL").await;
+            // Some are about one shard, some about several, and some about none. One fails, and the others
+            // run all the same.
+            let commands = [
+                format!("SET {a} 1"),
+                "PING".to_owned(),
+                format!("RPUSH {b} x"),
+                format!("INCR {b}"),
+                format!("MGET {a} {b} {c}"),
+                format!("SET {c} 3"),
+                "DBSIZE".to_owned(),
+                format!("DEL {a} {c}"),
+                format!("EXISTS {a} {b} {c}"),
+                "ECHO done".to_owned(),
+            ];
+            assert_eq!(
+                client.transaction(&commands).await,
+                "[+OK +PONG :1 -WRONGTYPE Operation against a key holding the wrong kind of value \
+                 [$1 $-1 $-1] +OK :3 :2 :1 $done]"
             );
-            if got == CROSS_SHARD_CMD_ERR {
-                remote_rejected += 1;
-            } else {
+            // The database and the protocol can change on the way.
+            let commands = [
+                format!("SET {a} 0"),
+                "SELECT 1".to_owned(),
+                format!("SET {a} 1"),
+                format!("GET {a}"),
+                "SELECT 0".to_owned(),
+                format!("GET {a}"),
+                format!("GET {c}"),
+                "HELLO 3".to_owned(),
+                format!("GET {c}"),
+            ];
+            let replies = client.transaction(&commands).await;
+            assert!(
+                replies.starts_with("[+OK +OK +OK $1 +OK $0 $-1 [$server $ironcache "),
+                "{replies}"
+            );
+            assert!(replies.ends_with("] _]"), "{replies}");
+        }
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+#[test]
+fn watch_notices_a_change_on_any_shard() {
+    run(async {
+        for shards in [1, 4] {
+            let (server, port) = boot(shards);
+            let keys = keys_of_each_shard(shards, 1);
+            let all = keys.join(" ");
+            let mut other = Client::connect(port).await;
+            for _ in 0..2 * shards {
+                let mut client = Client::connect(port).await;
+                let sets: Vec<String> = keys.iter().map(|key| format!("SET {key} mine")).collect();
+                let done = format!("[{}]", vec!["+OK"; shards].join(" "));
+                for key in &keys {
+                    // Nobody touches anything.
+                    assert_eq!(client.ask(format!("WATCH {all}")).await, "+OK");
+                    assert_eq!(client.transaction(&sets).await, done);
+
+                    // Somebody changes one of the keys. Then nothing at all may run.
+                    client.ask(format!("WATCH {all}")).await;
+                    other.ask(format!("SET {key} theirs")).await;
+                    assert_eq!(client.transaction(&sets).await, "*-1");
+                    assert_eq!(client.ask(format!("GET {key}")).await, "$theirs");
+
+                    // The same if it is only about this one key, on whichever shard that is.
+                    let set = [format!("SET {key} mine")];
+                    for (touch, reply) in [(true, "*-1"), (false, "[+OK]")] {
+                        client.ask(format!("WATCH {key}")).await;
+                        if touch {
+                            other.ask(format!("SET {key} theirs")).await;
+                        }
+                        assert_eq!(client.transaction(&set).await, reply);
+                    }
+
+                    // That ended the watch, and so do these.
+                    for end in ["UNWATCH", "DISCARD"] {
+                        client.ask(format!("WATCH {all}")).await;
+                        if end == "DISCARD" {
+                            client.ask("MULTI").await;
+                        }
+                        other.ask(format!("SET {key} theirs")).await;
+                        assert_eq!(client.ask(end).await, "+OK");
+                        assert_eq!(client.transaction(&sets).await, done);
+                    }
+                }
+            }
+            drop(other);
+            server.shutdown_and_join().unwrap();
+        }
+    });
+}
+
+/// Every transaction adds one to a counter on each shard. If nobody gets in between, it always finds the
+/// same number in all of them.
+#[test]
+fn nobody_sees_half_of_a_transaction() {
+    const CLIENTS: usize = 8;
+    const ROUNDS: usize = 150;
+    run(async {
+        let shards = 4;
+        let (server, port) = boot(shards);
+        let counters = keys_of_each_shard(shards, 1);
+        let mut tasks = JoinSet::new();
+        for n in 0..CLIENTS {
+            let mut counters = counters.clone();
+            tasks.spawn_local(async move {
+                let mut client = Client::connect(port).await;
+                for round in 0..ROUNDS {
+                    // In an order of its own, and now and then on some of the shards only.
+                    counters.rotate_left((n + round) % shards);
+                    counters.swap(0, 1 + round % (shards - 1));
+                    let mut commands: Vec<String> =
+                        counters.iter().map(|key| format!("INCR {key}")).collect();
+                    let replies = client.transaction(&commands).await;
+                    assert!(all_the_same(&replies), "{replies}");
+
+                    // To look at them is no different, all in one command or one by one.
+                    commands = if round % 2 == 0 {
+                        vec![format!("MGET {}", counters.join(" "))]
+                    } else {
+                        counters.iter().map(|key| format!("GET {key}")).collect()
+                    };
+                    let replies = client.transaction(&commands).await;
+                    assert!(all_the_same(&replies), "{replies}");
+
+                    // `MSET` writes the shards one by one, but not in a transaction.
+                    let pairs: Vec<String> = counters
+                        .iter()
+                        .map(|key| format!("copy:{{{key}}} {n}-{round}"))
+                        .collect();
+                    client
+                        .transaction(&[format!("MSET {}", pairs.join(" "))])
+                        .await;
+                    let copies: Vec<String> = counters
+                        .iter()
+                        .map(|key| format!("GET copy:{{{key}}}"))
+                        .collect();
+                    let replies = client.transaction(&copies).await;
+                    assert!(all_the_same(&replies), "{replies}");
+                }
+            });
+        }
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+        let mut client = Client::connect(port).await;
+        for key in &counters {
+            let total = client.ask(format!("GET {key}")).await;
+            assert_eq!(total, format!("${}", CLIENTS * ROUNDS));
+        }
+        drop(client);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// The same for clients that do not use transactions themselves.
+#[test]
+fn a_single_command_sees_nothing_of_a_transaction_before_its_end() {
+    run(async {
+        let shards = 4;
+        let (server, port) = boot(shards);
+        let keys = keys_of_each_shard(shards, 1);
+        for key in &keys {
+            Client::connect(port)
+                .await
+                .ask(format!("SET {key} 0"))
+                .await;
+        }
+        let mut tasks = JoinSet::new();
+        for n in 0..4 {
+            let keys = keys.clone();
+            tasks.spawn_local(async move {
+                let mut client = Client::connect(port).await;
+                for round in 0..200 {
+                    // The command in the middle goes to all the shards, so there is time in between.
+                    let key = &keys[(n + round) % shards];
+                    let add = format!("INCR {key}");
+                    let look = format!("EXISTS {}", keys.join(" "));
+                    let replies = client.transaction(&[&add, &look, &add]).await;
+                    assert!(replies.contains(" :4 "), "{replies}");
+                }
+            });
+            let keys = keys_of_each_shard(shards, 1);
+            tasks.spawn_local(async move {
+                let mut client = Client::connect(port).await;
+                for _ in 0..200 {
+                    let gets = keys.iter().map(|key| format!("GET {key}"));
+                    client.send(gets).await;
+                    let mut replies = Vec::new();
+                    for _ in 0..shards {
+                        replies.push(client.reply().await);
+                    }
+                    // A transaction on a single shard is no different.
+                    for key in &keys {
+                        replies.push(client.transaction(&[format!("GET {key}")]).await);
+                    }
+                    for reply in replies {
+                        let value = reply.trim_matches(['[', '$', ']']);
+                        let value: u32 = value.parse().unwrap();
+                        assert_eq!(value % 2, 0, "half of a transaction");
+                    }
+                }
+            });
+        }
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+#[test]
+fn a_waiting_client_gets_nothing_that_a_transaction_takes_back() {
+    run(async {
+        let shards = 4;
+        let (server, port) = boot(shards);
+        let keys = keys_of_each_shard(shards, 1);
+        let mut tasks = JoinSet::new();
+        for n in 0..8 {
+            let keys = keys.clone();
+            tasks.spawn_local(async move {
+                let mut client = Client::connect(port).await;
+                let all = keys.join(" ");
+                for round in 0..30 {
+                    if n % 2 == 0 {
+                        // Starts to wait at any moment, and is woken by every push.
+                        let reply = client.ask(format!("BLPOP {all} 0.02")).await;
+                        assert_eq!(reply, "*-1");
+                        continue;
+                    }
+                    for _ in 0..10 {
+                        let key = &keys[(n / 2 + round) % shards];
+                        let commands = [
+                            format!("RPUSH {key} job"),
+                            format!("EXISTS {all}"),
+                            format!("LPOP {key}"),
+                        ];
+                        let replies = client.transaction(&commands).await;
+                        assert_eq!(items(&replies)[2], "$job");
+                    }
+                }
+            });
+        }
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// Two counters on different shards are read and written back, one higher. `WATCH` has to notice every
+/// time that somebody else did the same in the meantime.
+#[test]
+fn increments_guarded_by_watch_are_never_lost() {
+    const CLIENTS: usize = 4;
+    const ROUNDS: usize = 60;
+    run(async {
+        let (server, port) = boot(4);
+        let keys = keys_of_each_shard(4, 1);
+        let mut client = Client::connect(port).await;
+        for key in &keys {
+            client.ask(format!("SET {key} 0")).await;
+        }
+        let mut tasks = JoinSet::new();
+        for n in 0..CLIENTS {
+            let keys = keys.clone();
+            tasks.spawn_local(async move {
+                let mut client = Client::connect(port).await;
+                let mut done = 0;
+                while done < ROUNDS {
+                    // All four of them, but by twos: the pairs (0, 1) and (2, 3) do not get in each
+                    // other's way.
+                    let (a, b) = (&keys[n % 2 * 2], &keys[n % 2 * 2 + 1]);
+                    client.ask(format!("WATCH {a} {b}")).await;
+                    let mut sets = Vec::new();
+                    for key in [a, b] {
+                        let value = client.ask(format!("GET {key}")).await;
+                        let value: usize = value.trim_start_matches('$').parse().unwrap();
+                        sets.push(format!("SET {key} {}", value + 1));
+                    }
+                    match client.transaction(&sets).await.as_str() {
+                        "[+OK +OK]" => done += 1,
+                        reply => assert_eq!(reply, "*-1"),
+                    }
+                }
+            });
+        }
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+        for key in &keys {
+            let total = client.ask(format!("GET {key}")).await;
+            assert_eq!(total, format!("${}", CLIENTS / 2 * ROUNDS));
+        }
+        drop(client);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+#[test]
+fn commands_about_all_keys_work_in_a_transaction() {
+    run(async {
+        for shards in [1, 4] {
+            let (server, port) = boot(shards);
+            let keys = keys_of_each_shard(shards, 1);
+            for _ in 0..2 * shards {
+                let mut client = Client::connect(port).await;
+                let mut commands: Vec<String> =
+                    keys.iter().map(|key| format!("SET {key} v")).collect();
+                commands.extend(["DBSIZE", "KEYS nothing*", "FLUSHALL", "DBSIZE"].map(Into::into));
+                let sets = vec!["+OK"; shards].join(" ");
                 assert_eq!(
-                    got,
-                    b"+QUEUED\r\n",
-                    "in-MULTI SET must be the cross-shard error (remote) or +QUEUED (home); got {:?}",
-                    String::from_utf8_lossy(&got)
+                    client.transaction(&commands).await,
+                    format!("[{sets} :{shards} [] +OK :0]")
                 );
             }
+            server.shutdown_and_join().unwrap();
         }
-        assert!(
-            remote_rejected >= shards - 1,
-            "expected >= {} remote rejections (<=1 home-owned key); got {remote_rejected}",
-            shards - 1
-        );
-
-        // No key was written eagerly: every key is still nil, checked via a 2nd connection so
-        // each GET routes to the true owner shard.
-        for (_, key) in &keys {
-            expect(&mut probe, &[b"GET", key.as_bytes()], b"$-1\r\n").await;
-        }
-
-        drop(c);
-        drop(probe);
-        server.shutdown_and_join().unwrap();
     });
 }
 
 #[test]
-fn cross_shard_in_multi_aborts_with_execabort() {
-    // (2) Cross-shard MULTI -> EXECABORT. We need a key that is DEFINITELY remote-owned for
-    // THIS connection's home shard. We discover the home shard by elimination: SET a probe key
-    // OUTSIDE a transaction and read it back is not enough (it routes regardless). Instead we
-    // rely on the guard's observable signal: inside MULTI, a home-owned key returns +QUEUED and
-    // a remote-owned key returns the cross-shard error. So we issue SET for one key PER owner
-    // shard inside MULTI and assert: at least shards-1 of them return the cross-shard error
-    // (only the single home-owned key, if any, queues), the txn is dirtied, and EXEC ->
-    // EXECABORT applying nothing.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        let shards = 5usize;
-        let (server, port) = boot(shards);
-        let mut c = connect_retry(port).await;
-        let mut probe = connect_retry(port).await;
-
-        let keys = keys_per_owner(shards);
-
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        let mut cross_shard_hits = 0usize;
-        let mut queued_hits = 0usize;
-        for (_, key) in &keys {
-            let got = cmd_raw(&mut c, &[b"SET", key.as_bytes(), b"v"]).await;
-            if got == CROSS_SHARD_CMD_ERR {
-                cross_shard_hits += 1;
-            } else if got == b"+QUEUED\r\n" {
-                queued_hits += 1;
-            } else {
-                panic!(
-                    "in-MULTI SET must be either +QUEUED (home) or the cross-shard error; got {:?}",
-                    String::from_utf8_lossy(&got)
-                );
-            }
-        }
-        // At most ONE key is home-owned for this connection, so we see >= shards-1 cross-shard
-        // errors, and at most one +QUEUED. The cross-shard error MUST have fired (the whole
-        // point), so the txn is now dirty.
-        assert!(
-            cross_shard_hits >= shards - 1,
-            "expected >= {} cross-shard errors (one key per owner, <=1 home-owned); got {cross_shard_hits} cross-shard, {queued_hits} queued",
-            shards - 1
-        );
-        assert!(
-            cross_shard_hits >= 1,
-            "the cross-shard guard must have fired at least once"
-        );
-        // EXEC -> EXECABORT (the dirtied batch), applying NOTHING.
-        expect(&mut c, &[b"EXEC"], EXECABORT).await;
-        // Nothing applied: every key (home- or remote-owned) is still nil, checked via a 2nd
-        // connection so each GET routes to the true owner.
-        for (_, key) in &keys {
-            expect(&mut probe, &[b"GET", key.as_bytes()], b"$-1\r\n").await;
-        }
-        // The connection is usable again (clean post-EXECABORT state): a fresh MULTI/EXEC works.
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        expect(&mut c, &[b"PING"], b"+QUEUED\r\n").await;
-        expect(&mut c, &[b"EXEC"], b"*1\r\n+PONG\r\n").await;
-
-        drop(c);
-        drop(probe);
-        server.shutdown_and_join().unwrap();
-    });
-}
-
-#[test]
-fn cross_shard_watch_errors_and_leaves_connection_usable() {
-    // (3) Cross-shard WATCH -> error. WATCH of a remote-owned key replies the cross-shard-WATCH
-    // error and does NOT leave the connection mid-watch (a following MULTI/EXEC works, and the
-    // dirty-CAS does not abort because nothing was actually watched). We WATCH one key per owner
-    // shard; >= shards-1 of them are remote, so the error fires; a home-owned WATCH replies +OK.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        let shards = 5usize;
-        let (server, port) = boot(shards);
-        let mut c = connect_retry(port).await;
-
-        let keys = keys_per_owner(shards);
-
-        let mut watch_errors = 0usize;
-        for (_, key) in &keys {
-            let got = cmd_raw(&mut c, &[b"WATCH", key.as_bytes()]).await;
-            if got == CROSS_SHARD_WATCH_ERR {
-                watch_errors += 1;
-            } else {
+fn a_blocking_command_does_not_wait_in_a_transaction() {
+    run(async {
+        for shards in [1, 3] {
+            let (server, port) = boot(shards);
+            let keys = keys_of_each_shard(shards, 3);
+            let (a, b, z) = (&keys[0], &keys[keys.len() - 1], &keys[1]);
+            for _ in 0..2 * shards {
+                let mut client = Client::connect(port).await;
+                client.ask("FLUSHALL").await;
+                // There is nothing, so each says so at once.
+                let commands = [
+                    format!("BLPOP {a} {b} 0"),
+                    format!("BLMPOP 0 2 {a} {b} LEFT"),
+                    format!("BLMOVE {a} {b} LEFT RIGHT 0"),
+                    format!("BRPOPLPUSH {a} {b} 0"),
+                    format!("BZPOPMIN {z} {b} 0"),
+                ];
+                assert_eq!(client.transaction(&commands).await, "[*-1 *-1 $-1 $-1 *-1]");
+                // Each takes the first there is.
+                let commands = [
+                    format!("RPUSH {b} 1 2 3 4"),
+                    format!("BLPOP {a} {b} 0"),
+                    format!("BLMPOP 0 2 {a} {b} RIGHT"),
+                    format!("BLMOVE {b} {a} LEFT RIGHT 0"),
+                    format!("BRPOPLPUSH {b} {a} 0"),
+                    format!("LRANGE {a} 0 -1"),
+                    format!("EXISTS {b}"),
+                    format!("ZADD {z} 5 m"),
+                    format!("BZPOPMAX {z} 0"),
+                ];
                 assert_eq!(
-                    got,
-                    b"+OK\r\n",
-                    "WATCH of a home-owned key must be +OK; got {:?}",
-                    String::from_utf8_lossy(&got)
+                    client.transaction(&commands).await,
+                    format!("[:4 [${b} $1] [${b} [$4]] $2 $3 [$3 $2] :0 :1 [${z} $m $5]]")
                 );
             }
+            server.shutdown_and_join().unwrap();
         }
-        assert!(
-            watch_errors >= shards - 1,
-            "expected >= {} cross-shard WATCH errors; got {watch_errors}",
-            shards - 1
-        );
-
-        // The connection is NOT left mid-watch in a broken way: UNWATCH clears any home-owned
-        // watch cleanly, then a plain MULTI/EXEC commits (NOT a null-array dirty-CAS abort).
-        // Pick the home-owned key (if any) to drive a real committing transaction; if every
-        // key was remote, just run a non-keyed MULTI/EXEC.
-        expect(&mut c, &[b"UNWATCH"], b"+OK\r\n").await;
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        expect(&mut c, &[b"PING"], b"+QUEUED\r\n").await;
-        // A non-null-array reply proves the connection was not stuck in a failed-WATCH state.
-        expect(&mut c, &[b"EXEC"], b"*1\r\n+PONG\r\n").await;
-
-        drop(c);
-        server.shutdown_and_join().unwrap();
     });
 }
 
 #[test]
-fn happy_path_all_home_transaction_commits_single_shard() {
-    // (4) Happy path: a MULTI/EXEC whose keys are ALL home-owned commits correctly and returns
-    // the per-command reply array. At shards == 1 EVERY key is home-owned (the deterministic
-    // all-home construction), so this is the canonical "all keys home-owned -> home-only EXEC
-    // is correct" path. SET k 1 ; INCR k ; GET k -> array [+OK, :2, $1 2], then the batch
-    // applied (GET k -> "2"). Byte-identical to the single-shard PR-10 transaction test.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        let (server, port) = boot(1);
-        let mut c = connect_retry(port).await;
-
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        expect(&mut c, &[b"SET", b"k", b"1"], b"+QUEUED\r\n").await;
-        expect(&mut c, &[b"INCR", b"k"], b"+QUEUED\r\n").await;
-        expect(&mut c, &[b"GET", b"k"], b"+QUEUED\r\n").await;
-        // EXEC -> the per-command reply array: *3 then +OK then :2 then $1 2.
-        expect(&mut c, &[b"EXEC"], b"*3\r\n+OK\r\n:2\r\n$1\r\n2\r\n").await;
-        // The batch applied.
-        let got = cmd_raw(&mut c, &[b"GET", b"k"]).await;
-        assert_eq!(got, bulk("2"), "the committed transaction wrote k=2");
-
-        drop(c);
-        server.shutdown_and_join().unwrap();
-    });
-}
-
-#[test]
-fn happy_path_all_home_transaction_commits_multi_shard() {
-    // (4b) Happy path under genuine partitioning: a MULTI/EXEC whose keys are all owned by ONE
-    // shard must commit. We pick TWO keys that co-locate on the SAME owner shard, then drive the
-    // transaction from EVERY shard-affinity by trying connections until the chosen keys are
-    // home-owned for the connection. Since we cannot pin a connection's home shard, we instead
-    // assert the WEAKER but still meaningful property: for keys that ARE home-owned (signaled by
-    // +QUEUED rather than the cross-shard error), the transaction commits and applies. We probe
-    // by trying each owner's key and only committing the home-owned one.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        let shards = 4usize;
-        let (server, port) = boot(shards);
-        let mut c = connect_retry(port).await;
-
-        let keys = keys_per_owner(shards);
-
-        // Find a home-owned key for THIS connection: inside a throwaway MULTI, SET each key and
-        // watch for the +QUEUED (home) vs cross-shard error (remote) signal. DISCARD after.
-        let mut home_key: Option<String> = None;
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        for (_, key) in &keys {
-            let got = cmd_raw(&mut c, &[b"SET", key.as_bytes(), b"probe"]).await;
-            if got == b"+QUEUED\r\n" && home_key.is_none() {
-                home_key = Some(key.clone());
+fn a_message_published_in_a_transaction_goes_out_with_it() {
+    run(async {
+        for shards in [1, 4] {
+            let (server, port) = boot(shards);
+            let mut subscriber = Client::connect(port).await;
+            subscriber.ask("SUBSCRIBE news").await;
+            for _ in 0..2 * shards {
+                let mut client = Client::connect(port).await;
+                client
+                    .send(["MULTI", "PUBLISH news never", "DISCARD"])
+                    .await;
+                for reply in ["+OK", "+QUEUED", "+OK"] {
+                    assert_eq!(client.reply().await, reply);
+                }
+                let commands = ["PUBLISH news now", "SPUBLISH news x", "PUBSUB NUMSUB news"];
+                assert_eq!(client.transaction(&commands).await, "[:1 :0 [$news :1]]");
+                assert_eq!(subscriber.reply().await, "[$message $news $now]");
             }
+            drop(subscriber);
+            server.shutdown_and_join().unwrap();
         }
-        expect(&mut c, &[b"DISCARD"], b"+OK\r\n").await;
+    });
+}
 
-        let home_key = home_key.expect("exactly one key per owner -> one is home-owned");
+#[test]
+fn a_transaction_makes_the_same_events_as_its_commands() {
+    run(async {
+        for shards in [1, 4] {
+            let (server, port) = boot(shards);
+            let keys = keys_of_each_shard(shards, 1);
+            let mut subscriber = Client::connect(port).await;
+            subscriber
+                .ask("CONFIG SET notify-keyspace-events E$g")
+                .await;
+            subscriber.ask("PSUBSCRIBE __keyevent@0__:*").await;
+            for _ in 0..2 * shards {
+                let mut client = Client::connect(port).await;
+                // On all the shards, and then on each of them alone.
+                let ones = keys.iter().map(std::slice::from_ref);
+                for keys in std::iter::once(&keys[..]).chain(ones) {
+                    let sets = keys.iter().map(|key| format!("SET {key} v"));
+                    let mut commands: Vec<String> = sets.collect();
+                    commands.push(format!("DEL {}", keys.join(" ")));
+                    client.transaction(&commands).await;
+                    let mut events = Vec::new();
+                    for _ in 0..2 * keys.len() {
+                        events.push(subscriber.reply().await);
+                    }
+                    for key in keys {
+                        let about_key: Vec<&str> = events
+                            .iter()
+                            .filter(|event| event.ends_with(&format!(" ${key}]")))
+                            .map(|event| items(event)[2])
+                            .collect();
+                        assert_eq!(about_key, ["$__keyevent@0__:set", "$__keyevent@0__:del"]);
+                    }
+                }
+            }
+            drop(subscriber);
+            server.shutdown_and_join().unwrap();
+        }
+    });
+}
 
-        // Now run a real committing transaction on that home-owned key.
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        expect(
-            &mut c,
-            &[b"SET", home_key.as_bytes(), b"10"],
-            b"+QUEUED\r\n",
-        )
-        .await;
-        expect(&mut c, &[b"INCR", home_key.as_bytes()], b"+QUEUED\r\n").await;
-        expect(&mut c, &[b"EXEC"], b"*2\r\n+OK\r\n:11\r\n").await;
-        // The write is visible (routes to the owning = home shard).
-        let got = cmd_raw(&mut c, &[b"GET", home_key.as_bytes()]).await;
+#[test]
+fn a_push_in_a_transaction_serves_a_waiting_client() {
+    run(async {
+        for shards in [1, 4] {
+            let (server, port) = boot(shards);
+            let keys = keys_of_each_shard(shards, 1);
+            for _ in 0..2 * shards {
+                // It waits for a key of every shard, and gets the one that is on its own.
+                let mut waiting = Client::connect(port).await;
+                waiting.send([format!("BLPOP {} 0", keys.join(" "))]).await;
+                let mut client = Client::connect(port).await;
+                while !client
+                    .ask("INFO clients")
+                    .await
+                    .contains("blocked_clients:1")
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let pushes: Vec<String> =
+                    keys.iter().map(|key| format!("RPUSH {key} job")).collect();
+                let replies = client.transaction(&pushes).await;
+                assert_eq!(replies, format!("[{}]", vec![":1"; shards].join(" ")));
+                let popped = waiting.reply().await;
+                assert!(popped.ends_with(" $job]"), "{popped}");
+                assert_eq!(client.ask("DBSIZE").await, format!(":{}", shards - 1));
+                client.ask("FLUSHALL").await;
+            }
+            server.shutdown_and_join().unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_refused_command_dooms_the_transaction() {
+    run(async {
+        let (server, port) = boot(2);
+        let keys = keys_of_each_shard(2, 1);
+        let mut client = Client::connect(port).await;
+        for (refused, error) in [
+            ("SAVE", "-ERR Command not allowed inside a transaction"),
+            (
+                "SHUTDOWN NOSAVE",
+                "-ERR Command not allowed inside a transaction",
+            ),
+            (
+                "SUBSCRIBE news",
+                "-ERR SUBSCRIBE is not allowed in transactions",
+            ),
+            ("GET", "-ERR wrong number of arguments for 'get' command"),
+            ("__ICSTORESET a 0", "-ERR unknown command"),
+        ] {
+            client.ask("MULTI").await;
+            assert_eq!(client.ask(format!("SET {} 1", keys[0])).await, "+QUEUED");
+            let reply = client.ask(refused).await;
+            assert!(reply.starts_with(error), "{refused}: {reply}");
+            assert_eq!(client.ask(format!("SET {} 1", keys[1])).await, "+QUEUED");
+            assert_eq!(client.ask("EXEC").await, EXECABORT);
+            assert_eq!(client.ask("DBSIZE").await, ":0");
+        }
+        drop(client);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// After `CLIENT PAUSE` nothing may change, or a snapshot would miss a write that was answered. A write
+/// that waits for a transaction has begun, so the reply has to wait for it.
+#[test]
+fn a_pause_lets_everything_finish_that_has_begun() {
+    run(async {
+        let shards = 4;
+        let (server, port) = boot(shards);
+        let keys = keys_of_each_shard(shards, 1);
+        for n in 0..2 * shards {
+            let (one, other) = (&keys[n % shards], &keys[(n + 1) % shards]);
+            let mut slow = Client::connect(port).await;
+            let mut waiting = Client::connect(port).await;
+            let mut operator = Client::connect(port).await;
+            let (add_one, add_other) = (format!("INCR {one}"), format!("INCR {other}"));
+            slow.send(["MULTI", &add_one, &add_other, "DEBUG SLEEP 0.3", "EXEC"])
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waiting.send([add_one]).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(operator.ask("CLIENT PAUSE 60000 WRITE").await, "+OK");
+            let wait = tokio::time::timeout(Duration::from_millis(100), waiting.reply()).await;
+            operator.ask("CLIENT UNPAUSE").await;
+            assert!(wait.is_ok(), "it was still waiting");
+        }
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+#[test]
+fn a_transaction_cannot_take_any_amount_of_memory() {
+    run(async {
+        let (server, port) = boot(2);
+        let mut client = Client::connect(port).await;
+        client.ask("CONFIG SET query-buffer-limit 5000").await;
+        let set = format!("SET key {}", "x".repeat(400));
+        client.ask("MULTI").await;
+        let mut queued = 0;
+        let refusal = loop {
+            match client.ask(&set).await {
+                reply if reply == "+QUEUED" && queued < 100 => queued += 1,
+                reply => break reply,
+            }
+        };
         assert_eq!(
-            got,
-            bulk("11"),
-            "the committed home-owned transaction applied"
+            refusal,
+            "-ERR the queued commands take more than the 'query-buffer-limit'"
         );
-
-        drop(c);
+        assert!((8..=12).contains(&queued), "{queued}");
+        assert_eq!(client.ask("EXEC").await, EXECABORT);
+        assert_eq!(client.ask("EXISTS key").await, ":0");
+        // The next one starts from nothing.
+        assert_eq!(client.transaction(&[&set]).await, "[+OK]");
+        drop(client);
         server.shutdown_and_join().unwrap();
-    });
-}
-
-#[test]
-fn non_keyed_command_in_multi_queues_and_runs_at_exec() {
-    // (6) A non-keyed command in MULTI (PING) still queues + returns +QUEUED and runs at EXEC,
-    // unaffected by the cross-shard guard (the guard gates only KEYED data commands). Run under
-    // genuine partitioning (shards > 1) to prove the guard does not over-fire on control verbs.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        let (server, port) = boot(4);
-        let mut c = connect_retry(port).await;
-
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        expect(&mut c, &[b"PING"], b"+QUEUED\r\n").await;
-        expect(&mut c, &[b"ECHO", b"hi"], b"+QUEUED\r\n").await;
-        // EXEC -> *2 then +PONG then $2 hi.
-        expect(&mut c, &[b"EXEC"], b"*2\r\n+PONG\r\n$2\r\nhi\r\n").await;
-
-        drop(c);
-        server.shutdown_and_join().unwrap();
-    });
-}
-
-#[test]
-fn shards_one_parity_normal_multi_exec_byte_identical() {
-    // (5) shards == 1 parity: a normal MULTI/SET/EXEC at one shard is byte-identical to the
-    // pre-coordinator home path (every key home-owned -> the guards never fire; the in_multi
-    // branch routes to the same home dispatch that always handled it). This is the same shape
-    // the server-crate PR-10 `transactions_over_real_socket` test asserts, booted via the real
-    // multi-shard run_server at shards == 1.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        let (server, port) = boot(1);
-        let mut c = connect_retry(port).await;
-
-        // MULTI; SET k 1; INCR k; EXEC -> *2 +OK :2 ; GET k -> "2".
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        expect(&mut c, &[b"SET", b"k", b"1"], b"+QUEUED\r\n").await;
-        expect(&mut c, &[b"INCR", b"k"], b"+QUEUED\r\n").await;
-        expect(&mut c, &[b"EXEC"], b"*2\r\n+OK\r\n:2\r\n").await;
-        let got = cmd_raw(&mut c, &[b"GET", b"k"]).await;
-        assert_eq!(got, bulk("2"));
-
-        // DISCARD path is byte-identical too.
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        expect(&mut c, &[b"SET", b"d", b"9"], b"+QUEUED\r\n").await;
-        expect(&mut c, &[b"DISCARD"], b"+OK\r\n").await;
-        expect(&mut c, &[b"GET", b"d"], b"$-1\r\n").await;
-
-        // WATCH of a (home-owned, since shards == 1) key then MULTI/EXEC commits (no dirty-CAS
-        // abort): WATCH never errors at shards == 1 (the cross-shard WATCH guard never fires).
-        expect(&mut c, &[b"WATCH", b"w"], b"+OK\r\n").await;
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        expect(&mut c, &[b"SET", b"w", b"1"], b"+QUEUED\r\n").await;
-        expect(&mut c, &[b"EXEC"], b"*1\r\n+OK\r\n").await;
-
-        drop(c);
-        server.shutdown_and_join().unwrap();
-    });
-}
-
-#[test]
-fn whole_keyspace_in_multi_aborts_at_many_shards_runs_at_one() {
-    // A whole-keyspace command (DBSIZE/KEYS/FLUSHALL/...) inside MULTI cannot run correctly
-    // home-only at EXEC when the keyspace is partitioned: EXEC replays synchronously on the
-    // home store and would cover only ~1/N (a MULTI;FLUSHALL;EXEC would partially flush --
-    // silent data RETENTION). At shards > 1 the guard rejects it at queue time (dirty ->
-    // EXECABORT); at shards == 1 the home shard IS the whole keyspace, so it queues + runs.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        // shards > 1: DBSIZE/KEYS/FLUSHALL inside MULTI are rejected at queue time, EXEC aborts.
-        let (server, port) = boot(4);
-        let mut c = connect_retry(port).await;
-        let mut probe = connect_retry(port).await;
-        // Seed keys spanning shards so a partial FLUSHALL would be observable if it ran.
-        for (_, key) in keys_per_owner(4) {
-            expect(&mut probe, &[b"SET", key.as_bytes(), b"v"], b"+OK\r\n").await;
-        }
-        expect(&mut c, &[b"MULTI"], b"+OK\r\n").await;
-        expect(&mut c, &[b"DBSIZE"], WHOLE_KEYSPACE_TXN_ERR).await;
-        expect(&mut c, &[b"KEYS", b"*"], WHOLE_KEYSPACE_TXN_ERR).await;
-        expect(&mut c, &[b"FLUSHALL"], WHOLE_KEYSPACE_TXN_ERR).await;
-        // The batch is dirty -> EXEC aborts, applying NOTHING (no partial flush).
-        expect(&mut c, &[b"EXEC"], EXECABORT).await;
-        // Every seeded key SURVIVED (the FLUSHALL never ran): DBSIZE outside MULTI fans out
-        // and counts all of them.
-        expect(&mut probe, &[b"DBSIZE"], b":4\r\n").await;
-        drop(c);
-        drop(probe);
-        server.shutdown_and_join().unwrap();
-
-        // shards == 1: the home shard is the whole keyspace, so a whole-keyspace command in
-        // MULTI queues + runs (byte-identical to the pre-coordinator behavior).
-        let (server1, port1) = boot(1);
-        let mut c1 = connect_retry(port1).await;
-        expect(&mut c1, &[b"SET", b"k", b"v"], b"+OK\r\n").await;
-        expect(&mut c1, &[b"MULTI"], b"+OK\r\n").await;
-        expect(&mut c1, &[b"DBSIZE"], b"+QUEUED\r\n").await;
-        expect(&mut c1, &[b"EXEC"], b"*1\r\n:1\r\n").await;
-        drop(c1);
-        server1.shutdown_and_join().unwrap();
     });
 }

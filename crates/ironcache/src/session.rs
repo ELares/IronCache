@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A session: what a transaction runs in when it needs more than one shard (TRANSACTIONS.md,
+//! "Transactions across shards").
+//!
+//! A session holds locks ([`crate::locks`]) for everything the transaction touches, on every shard it
+//! touches, from before its first command until after its last. Nobody else can see or change those
+//! keys in the meantime, so it does not matter that the commands run at slightly different moments on
+//! different shards. This is strict two-phase locking.
+//!
+//! ## How it runs
+//!
+//! On each of the other shards a task holds the locks and runs what the transaction sends it, over a
+//! queue that only the two of them share ([`join`]). The transaction itself runs in the task of the
+//! client's connection. When that is done, or goes away for any reason, the queues close and the
+//! tasks give the locks back.
+//!
+//! ## Why sessions cannot block each other forever
+//!
+//! [`Session::open`] first asks all the shards at once, and a shard where anything is taken says so
+//! right away, so nobody waits while holding locks. If that fails, it lets go of everything and asks
+//! again, one shard after the other in ascending order, and waits at each one. Then a session that
+//! waits for shard 5 holds locks only on shards below 5. Follow any chain of "waits for": the shard
+//! numbers never go down, and on one shard everybody waits for somebody who came earlier
+//! ([`crate::locks`]), so the chain never gets back to where it started.
+
+use crate::coordinator::{self, Inbox, ShardWork};
+use crate::final_save::Steps;
+use crate::locks::{self, Access, Held, LockSet};
+use ironcache_runtime::Runtime;
+use ironcache_runtime::bootstrap::ShardId;
+use ironcache_server::dispatch::ServerContext;
+use ironcache_storage::WatchEntry;
+use std::collections::BTreeMap;
+use tokio::sync::{mpsc, oneshot};
+
+/// How many pieces of work a session can have on its way to one shard. It waits for the replies before
+/// it goes on, so there is hardly ever more than one.
+const QUEUE_DEPTH: usize = 16;
+
+/// What a transaction needs from one shard.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Part {
+    /// Everything it touches there, the watched keys included.
+    pub(crate) locks: LockSet,
+    /// The keys the client watches there.
+    pub(crate) watched: Vec<WatchEntry>,
+}
+
+/// Asks a shard to take part in a session.
+#[derive(Debug)]
+pub struct Join {
+    part: Part,
+    /// Whether to wait in line for the locks, or to give up at once if one is taken.
+    wait: bool,
+    /// The work of the session for this shard. The session is over when the other end is gone.
+    work: mpsc::Receiver<ShardWork>,
+    answer: oneshot::Sender<Answer>,
+}
+
+/// What a shard says to that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// The locks are taken, and no watched key has changed.
+    Ready,
+    /// Somebody else has one of the locks, or is waiting for it.
+    Busy,
+    /// The session cannot go ahead.
+    Refused(Refusal),
+}
+
+/// Why a transaction cannot run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// A key the client watches has changed.
+    Changed,
+    /// A shard takes no writes at the moment.
+    Loading,
+    /// A shard is gone: the server is shutting down.
+    Unavailable,
+}
+
+/// Locks on several shards.
+#[derive(Debug)]
+pub(crate) struct Session {
+    /// Leads to all the shards of the session, past its own locks. Shards that are not part of it
+    /// answer as if they were shut down.
+    pub(crate) inbox: Inbox,
+    /// The locks on the client's own shard.
+    _here: Option<Held>,
+    /// The save at the end of the process waits for a session that writes.
+    _steps: Option<Steps>,
+}
+
+impl Session {
+    /// Take the locks for `parts`, and check the watched keys once they are taken.
+    pub(crate) async fn open(
+        ctx: &ServerContext,
+        home: ShardId,
+        inbox: &Inbox,
+        parts: BTreeMap<usize, Part>,
+    ) -> Result<Session, Refusal> {
+        let steps = if parts.values().any(|part| part.locks.writes()) {
+            crate::serve::begin_steps().map_err(|()| Refusal::Loading)?
+        } else {
+            None
+        };
+        // Hardly ever is anyone in the way, so ask all the shards at once.
+        let mut session = Seats::new(inbox.len());
+        let mut asked = Vec::with_capacity(parts.len());
+        let mut answers = Vec::with_capacity(parts.len());
+        for (&shard, part) in &parts {
+            if shard == home.index {
+                answers.push(session.sit_down_here(ctx, part, locks::try_take(part.locks.clone())));
+            } else {
+                asked.push(session.ask(inbox, shard, part.clone(), false).await);
+            }
+        }
+        for answer in asked {
+            answers.push(answer_of(answer).await);
+        }
+        if let Some(refusal) = answers.iter().find_map(|answer| match answer {
+            Answer::Refused(refusal) => Some(*refusal),
+            Answer::Ready | Answer::Busy => None,
+        }) {
+            return Err(refusal);
+        }
+        if !answers.contains(&Answer::Busy) {
+            return Ok(session.into_session(steps));
+        }
+
+        // Let go of what there is, and wait in line, in the order that everybody keeps to.
+        drop(session);
+        let mut session = Seats::new(inbox.len());
+        for (shard, part) in parts {
+            let answer = if shard == home.index {
+                let held = locks::take(part.locks.clone()).await;
+                session.sit_down_here(ctx, &part, Some(held))
+            } else {
+                let answer = session.ask(inbox, shard, part, true).await;
+                answer_of(answer).await
+            };
+            if let Answer::Refused(refusal) = answer {
+                return Err(refusal);
+            }
+        }
+        Ok(session.into_session(steps))
+    }
+}
+
+/// Wait until every command that has begun on any shard is done, also if it still waits for locks. It
+/// may have to go from one shard to another first, and that is why this goes round twice.
+pub(crate) async fn wait_for_all(ctx: &ServerContext, home: ShardId, inbox: &Inbox) {
+    let part = Part {
+        locks: LockSet::whole(Access::Read),
+        watched: Vec::new(),
+    };
+    for _ in 0..2 {
+        let parts = (0..home.total).map(|shard| (shard, part.clone()));
+        // It cannot be refused: it writes nothing. If a shard is gone, so are its commands.
+        let _ = Session::open(ctx, home, inbox, parts.collect()).await;
+    }
+}
+
+/// A session that is being opened.
+struct Seats {
+    /// The queues to the shards that were asked, by shard.
+    queues: Vec<Option<mpsc::Sender<ShardWork>>>,
+    here: Option<Held>,
+}
+
+impl Seats {
+    fn new(shards: usize) -> Self {
+        Seats {
+            queues: vec![None; shards],
+            here: None,
+        }
+    }
+
+    /// Take part with the locks `held` on the client's own shard, if it got them.
+    fn sit_down_here(&mut self, ctx: &ServerContext, part: &Part, held: Option<Held>) -> Answer {
+        let Some(held) = held else {
+            return Answer::Busy;
+        };
+        let answer = check(ctx, &held, &part.watched);
+        self.here = Some(held);
+        answer
+    }
+
+    /// Ask another shard to take part. Returns where its answer will arrive.
+    async fn ask(
+        &mut self,
+        inbox: &Inbox,
+        shard: usize,
+        part: Part,
+        wait: bool,
+    ) -> oneshot::Receiver<Answer> {
+        let (queue, work) = mpsc::channel(QUEUE_DEPTH);
+        let (answer, answered) = oneshot::channel();
+        self.queues[shard] = Some(queue);
+        let join = Join {
+            part,
+            wait,
+            work,
+            answer,
+        };
+        // If the shard is gone, so is the sending end of the answer, and `answer_of` says so.
+        let _ = inbox[shard].send(ShardWork::Session(Box::new(join))).await;
+        answered
+    }
+
+    fn into_session(self, steps: Option<Steps>) -> Session {
+        // Nobody listens at the other end of this one.
+        let (closed, _) = mpsc::channel(1);
+        let queues = self.queues.into_iter();
+        Session {
+            inbox: Inbox::of_session(
+                queues
+                    .map(|queue| queue.unwrap_or_else(|| closed.clone()))
+                    .collect(),
+            ),
+            _here: self.here,
+            _steps: steps,
+        }
+    }
+}
+
+async fn answer_of(answered: oneshot::Receiver<Answer>) -> Answer {
+    answered
+        .await
+        .unwrap_or(Answer::Refused(Refusal::Unavailable))
+}
+
+/// Whether a transaction that has its locks on this shard can go ahead.
+fn check(ctx: &ServerContext, held: &Held, watched: &[WatchEntry]) -> Answer {
+    if held.writes() && crate::serve::is_shard_closed() {
+        Answer::Refused(Refusal::Loading)
+    } else if coordinator::has_changed(ctx, watched) {
+        Answer::Refused(Refusal::Changed)
+    } else {
+        Answer::Ready
+    }
+}
+
+/// Take part in a session of another shard's client. This does not wait: what may take longer runs in a
+/// task of its own.
+pub(crate) fn join(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, join: Join) {
+    let held = if join.wait {
+        None
+    } else if let Some(held) = locks::try_take(join.part.locks.clone()) {
+        Some(held)
+    } else {
+        let _ = join.answer.send(Answer::Busy);
+        return;
+    };
+    let (ctx, inbox) = (ctx.clone(), inbox.clone());
+    ironcache_runtime::TokioRuntime::new().spawn_on_shard(async move {
+        let Join {
+            part,
+            mut work,
+            answer,
+            ..
+        } = join;
+        let held = match held {
+            Some(held) => held,
+            None => locks::take(part.locks).await,
+        };
+        let ready = check(&ctx, &held, &part.watched);
+        if answer.send(ready).is_ok() && ready == Answer::Ready {
+            while let Some(work) = work.recv().await {
+                coordinator::run_shard_work(&ctx, &inbox, shard_index, work, true);
+            }
+        }
+        drop(held);
+    });
+}

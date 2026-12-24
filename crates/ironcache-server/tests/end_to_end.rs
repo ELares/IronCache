@@ -1258,17 +1258,17 @@ fn transactions_over_real_socket() {
         client.write_all(b"*1\r\n$4\r\nEXEC\r\n").await.unwrap();
         expect_reply(&mut client, b"*0\r\n").await;
 
-        // (d) Control-verb-dirties (fix 1): MULTI; EXEC x (wrong arity dirties the open
-        // txn); EXEC -> EXECABORT. The bad-arity EXEC replies its arity error first.
+        // (d) Control-verb-dirties (fix 1): MULTI; DISCARD x (wrong arity dirties the open
+        // txn); EXEC -> EXECABORT. The bad-arity DISCARD replies its arity error first.
         client.write_all(b"*1\r\n$5\r\nMULTI\r\n").await.unwrap();
         expect_reply(&mut client, b"+OK\r\n").await;
         client
-            .write_all(b"*2\r\n$4\r\nEXEC\r\n$1\r\nx\r\n")
+            .write_all(b"*2\r\n$7\r\nDISCARD\r\n$1\r\nx\r\n")
             .await
             .unwrap();
         expect_reply(
             &mut client,
-            b"-ERR wrong number of arguments for 'exec' command\r\n",
+            b"-ERR wrong number of arguments for 'discard' command\r\n",
         )
         .await;
         client.write_all(b"*1\r\n$4\r\nEXEC\r\n").await.unwrap();

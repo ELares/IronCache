@@ -52,8 +52,8 @@ four primitives, by design:
   not keyspace state; they are delivered as push frames (#20, PROTOCOL.md), not
   through the storage waist.
 
-Multi-key and cross-shard atomic commands (`MSET`, `SINTERSTORE`, `MULTI`/`EXEC`
-across shards) ARE expressed in the four primitives, but decomposed by the
+Commands and transactions over several shards (`MSET`, `SINTERSTORE`, `MULTI`/`EXEC`)
+ARE expressed in the four primitives, but decomposed by the
 coordinator (#29) into per-shard primitive calls.
 
 ### Composition with shared-nothing

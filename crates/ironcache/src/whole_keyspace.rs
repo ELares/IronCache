@@ -280,15 +280,19 @@ pub async fn fan_out_and_merge(
 /// home shard alone and encoded directly (no scatter-gather, no merge, no RNG shard-pick).
 /// Static/Raft never reach here -- they keep the global [`fan_out_and_merge`], so their single
 /// logical keyspace stays byte-unchanged.
-pub fn run_home_only(
+pub async fn run_home_only(
+    inbox: &Inbox,
     ctx: &ServerContext,
     request: &Request,
     db: u32,
     out: &mut Vec<u8>,
     proto: ProtoVersion,
 ) {
-    let reply = coordinator::run_local_whole_keyspace(ctx, request, db);
-    encode_into(out, &reply.value, proto);
+    let reply = match inbox.turn(request).await {
+        Ok(_turn) => coordinator::run_local_whole_keyspace(ctx, request, db).value,
+        Err(error) => Value::error(error),
+    };
+    encode_into(out, &reply, proto);
 }
 
 /// The cross-shard `SCAN cursor [MATCH] [COUNT] [TYPE]` (COORDINATOR.md #107). SCAN routes
@@ -397,7 +401,10 @@ pub async fn scan_cross_shard(
 
     // Run the per-shard SCAN step: LOCAL on the home shard, else a single hop to shard_idx.
     let reply_value = if shard_idx == home {
-        coordinator::run_local_whole_keyspace(ctx, &inner_req, db).value
+        match inbox.turn(&inner_req).await {
+            Ok(_turn) => coordinator::run_local_whole_keyspace(ctx, &inner_req, db).value,
+            Err(error) => Value::error(error),
+        }
     } else {
         coordinator::dispatch_one_value(inbox, shard_idx, &inner_req, db).await
     };

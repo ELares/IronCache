@@ -342,7 +342,7 @@ fn handle_sunsubscribe(conn: &mut ConnState, request: &Request, out: &mut Vec<u8
 /// `SPUBLISH shardchannel message` (#410, the sharded analog of PUBLISH). Fan the message out to
 /// every shard's LOCAL `shard_channels` table via the coordinator (node-local; an SPUBLISH never
 /// reaches a SUBSCRIBE subscriber), replying the integer total receiver count.
-async fn handle_spublish(
+pub(crate) async fn handle_spublish(
     conn: &ConnState,
     inbox: &coordinator::Inbox,
     home: ShardId,
@@ -455,7 +455,7 @@ fn handle_punsubscribe(conn: &mut ConnState, request: &Request, out: &mut Vec<u8
 /// invalid case -- an unknown subcommand, OR a known subcommand with the wrong arg count -- is the
 /// Redis `addReplySubcommandSyntaxError` (our [`ErrorReply::unknown_subcommand`], byte-identical:
 /// `ERR unknown subcommand or wrong number of arguments for '<sub>'. Try PUBSUB HELP.`).
-async fn handle_pubsub(
+pub(crate) async fn handle_pubsub(
     conn: &ConnState,
     inbox: &coordinator::Inbox,
     home: ShardId,
@@ -507,7 +507,7 @@ async fn handle_pubsub(
 /// ALL shards. Classic Pub/Sub channels are not slotted, so delivery FANS OUT to every shard's
 /// local subscriber table via [`coordinator::fan_out_publish`] (the home shard delivers locally,
 /// peers via their drain loops), summing the per-shard counts. Encodes a [`Value::Integer`].
-async fn handle_publish(
+pub(crate) async fn handle_publish(
     conn: &ConnState,
     inbox: &coordinator::Inbox,
     home: ShardId,

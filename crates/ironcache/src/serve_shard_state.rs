@@ -222,7 +222,7 @@ pub(crate) fn adopt_persist(persist: &Arc<crate::persist::PersistState>) {
 /// ([`crate::final_save::FinalSave::refuses_writes`]).
 ///
 /// This is the HOT-PATH read the dispatch write gate ([`route_and_dispatch`]) and the cross-shard
-/// drain gate ([`refuses_passed_on_writes`]) consult: a core-local `Cell<bool>` load
+/// drain gate ([`is_shard_closed`]) consult: a core-local `Cell<bool>` load
 /// (shared-nothing ADR-0002) and, with a data_dir, one relaxed load of a value that changes only when
 /// the server stops. `false` on every normal command, so the default path pays one
 /// predictable-not-taken branch and never reaches the write classifier. `pub(crate)` so the
@@ -233,10 +233,11 @@ pub(crate) fn is_shard_loading() -> bool {
         || PERSIST.with(|cell| cell.get().is_some_and(|p| p.final_save.refuses_writes()))
 }
 
-/// Like [`is_shard_loading`], for a write that another shard passes on to THIS one. Those go on a little
-/// longer before the save at the end of the process: what has begun is done to the end.
+/// Whether THIS shard refuses also the writes that began before [`is_shard_loading`] said so: the ones
+/// that another shard passes on to it, or that were waiting for a transaction. Before the save at the end
+/// of the process that is a little later, because what takes several steps is done to the end.
 #[must_use]
-pub(crate) fn refuses_passed_on_writes() -> bool {
+pub(crate) fn is_shard_closed() -> bool {
     LOADING.with(std::cell::Cell::get)
         || PERSIST.with(|cell| cell.get().is_some_and(|p| p.final_save.is_closed()))
 }

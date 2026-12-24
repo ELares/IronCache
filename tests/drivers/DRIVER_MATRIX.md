@@ -40,7 +40,7 @@ RESULT <client> <mode> <op-group> <PASS|FAIL> [detail]
 
 and `run.sh` collects them into the final matrix. A client whose toolchain is absent is **skipped**
 (reported, never counted as a failure). Cleanup is unconditional: every spawned `ironcache` process
-is killed by recorded PID (never `pkill -f`, which would self-match) and the temp dir wiped.
+is killed by recorded PID (never by name, which would hit other servers) and the temp dir wiped.
 
 ## Clients run vs skipped
 
@@ -189,15 +189,13 @@ asserts the identical property over a raw socket, and
 * **Disposition:** reported, no server change. The ioredis `resp3` group asserts HELLO 2 (the
   protocol ioredis supports) and records the RESP3 gap as a documented client limitation.
 
-### F3 (model note, NOT a bug) -- single-node MULTI/EXEC is per-shard
+### F3 (fixed) -- MULTI/EXEC on a node with several shards
 
-* IronCache is internally sharded thread-per-core; **MULTI/EXEC requires every queued key to be on
-  the connection's home shard** (cross-shard transactions are by design unsupported, returning
-  `a queued command references a key on another shard`). On a default multi-shard single node a
-  transaction whose keys land on a non-home shard aborts -- which a client cannot control.
-* The harness therefore boots the single node with `--shards 1` so MULTI/EXEC is deterministic for
-  the driver tests; every other op-group is shard-count-agnostic. This mirrors the cluster contract
-  (a transaction's keys must share a slot, enforced there with a `{hash tag}`).
+* **Was:** a transaction failed unless all its keys were on the shard of the client's connection, which
+  a client cannot know. The harness hid that by booting the single node with `--shards 1`, while the
+  default is one shard per CPU core.
+* **Now:** a transaction may use any keys of the node (`docs/design/TRANSACTIONS.md`), and the harness
+  boots the single node with 4 shards.
 
 ### F4 (infra grant note, #405) -- ioredis cluster bootstrap also needs `CLUSTER INFO`
 

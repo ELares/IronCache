@@ -191,10 +191,9 @@ fn apply_command_rule(
     if let Some(pipe) = body.iter().position(|&b| b == b'|') {
         let cmd_upper = body[..pipe].to_ascii_uppercase();
         let sub_upper = body[pipe + 1..].to_ascii_uppercase();
-        // The container must be a real command (registry or serve-layer extra), and the subcommand
+        // The container must be a real command, and the subcommand
         // must be in the container's spec table; either miss is the Redis-style ACL error.
-        let cmd_known = crate::command_spec::spec_of(&cmd_upper).is_some()
-            || is_known_extra_command(&cmd_upper);
+        let cmd_known = crate::command_spec::spec_of(&cmd_upper).is_some();
         if !cmd_known || crate::command_spec::subcommand_spec(&cmd_upper, &sub_upper).is_none() {
             return Err(AclParseError::new(
                 rule_str,
@@ -211,7 +210,7 @@ fn apply_command_rule(
     // Single command rule: validate the command is one the server implements (Redis
     // rejects an unknown command in a +cmd rule).
     let cmd_upper = body.to_ascii_uppercase();
-    if crate::command_spec::spec_of(&cmd_upper).is_none() && !is_known_extra_command(&cmd_upper) {
+    if crate::command_spec::spec_of(&cmd_upper).is_none() {
         return Err(AclParseError::new(
             rule_str,
             format!(
@@ -226,22 +225,6 @@ fn apply_command_rule(
         user.commands.deny_command(&cmd_upper);
     }
     Ok(())
-}
-
-/// Commands that are legal targets of a `+cmd`/`-cmd` ACL rule but are NOT in the #89
-/// dispatch registry (they are intercepted in the serve layer: ACL itself, the pub/sub
-/// verbs). Without this a `-publish` or `+acl` rule would be wrongly rejected as unknown.
-fn is_known_extra_command(cmd_upper: &[u8]) -> bool {
-    matches!(
-        cmd_upper,
-        b"ACL"
-            | b"SUBSCRIBE"
-            | b"UNSUBSCRIBE"
-            | b"PSUBSCRIBE"
-            | b"PUNSUBSCRIBE"
-            | b"PUBLISH"
-            | b"PUBSUB"
-    )
 }
 
 /// Apply a bare-keyword rule (`on`/`off`/`nopass`/`resetpass`/`reset`/`allkeys`/`resetkeys`/

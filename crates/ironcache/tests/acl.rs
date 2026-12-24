@@ -850,6 +850,35 @@ fn mid_session_setuser_rechecked_at_exec() {
     });
 }
 
+/// The same when the commands of the transaction run on several shards, or on one other than the
+/// client's own.
+#[test]
+fn rights_lost_before_exec_are_lost_on_every_shard() {
+    let users = "user default on nopass ~* &* +@all\nuser app on >pw ~* &* +@all\n";
+    with_server(4, users, None, |port| async move {
+        let mut admin = connect_retry(port).await;
+        for n in 0..8 {
+            let mut app = login(port, "app").await;
+            for keys in [vec!["a", "b", "c", "d"], vec!["a"]] {
+                expect(&mut admin, "ACL SETUSER app ~* +set", "+OK").await;
+                expect(&mut app, "MULTI", "+OK").await;
+                for key in &keys {
+                    expect(&mut app, &format!("SET {key} v"), "+QUEUED").await;
+                    expect(&mut app, &format!("EXISTS {key}"), "+QUEUED").await;
+                }
+                let rule = ["-set", "resetkeys"][n % 2];
+                expect(&mut admin, &format!("ACL SETUSER app {rule}"), "+OK").await;
+                let exec = cmd(&mut app, &["EXEC"]).await;
+                let (denied, found) = (exec.matches("-NOPERM").count(), exec.matches(":0").count());
+                let commands = keys.len();
+                let expected = [(commands, commands), (2 * commands, 0)][n % 2];
+                assert_eq!((denied, found), expected, "{exec:?}");
+                expect(&mut admin, "DBSIZE", ":0").await;
+            }
+        }
+    });
+}
+
 /// (14) PER-SUBCOMMAND ACL for CLUSTER (Redis 7 `+cluster|slots`): a user granted the read-only
 /// cluster-introspection subcommands but `-@dangerous` can run CLUSTER SLOTS / SHARDS / NODES (the
 /// ACL layer allows them -- NOT `-NOPERM`) yet is `-NOPERM` on every CLUSTER mutator (ADDSLOTS /
@@ -1890,10 +1919,12 @@ fn a_new_user_of_the_same_name_does_not_inherit_the_connections_of_the_old_one()
     });
 }
 
-/// A transaction runs as a whole or not at all, so a command that is refused spoils it.
+/// A transaction runs as a whole or not at all, so a command that is refused spoils it. If that is the
+/// EXEC itself, the transaction is over.
 #[test]
 fn a_transaction_with_a_refused_command_does_not_run() {
-    let users = "user default on nopass ~* &* +@all\nuser app on >pw ~app:* +@all\n";
+    let users = "user default on nopass ~* &* +@all\nuser app on >pw ~app:* +@all\n\
+                 user noexec on >pw ~* +@all -exec -discard\n";
     with_server(1, users, None, |port| async move {
         let mut c = login(port, "app").await;
         expect(&mut c, "MULTI", "+OK").await;
@@ -1906,6 +1937,13 @@ fn a_transaction_with_a_refused_command_does_not_run() {
         expect(&mut c, "MULTI", "+OK").await;
         expect(&mut c, "SET app:1 v", "+QUEUED").await;
         expect(&mut c, "EXEC", "*1\r\n+OK").await;
+
+        let mut c = login(port, "noexec").await;
+        expect(&mut c, "MULTI", "+OK").await;
+        expect(&mut c, "SET app:2 v", "+QUEUED").await;
+        let refused = "-EXECABORT Transaction discarded because of: NOPERM";
+        expect(&mut c, "EXEC", refused).await;
+        expect(&mut c, "GET app:2", "$-1").await;
     });
 }
 

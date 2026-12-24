@@ -81,7 +81,10 @@ there is no cross-core stop barrier:
    before the snapshot and ends if the save fails. Reads continue. Without a
    `data_dir` there is nothing to protect, and writes go on until the end.
 3. **Complete in flight.** Commands already accepted and executing are allowed to
-   finish; the server does not abandon a half-run multi-key command.
+   finish; the server does not abandon a half-run multi-key command. The save waits for
+   them, and for the transactions across shards that have begun (TRANSACTIONS.md), also
+   those that still have to wait for their turn. So the snapshot has all of a
+   transaction or nothing.
 4. **Drain connections.** Idle and finished connections are closed and their
    per-core resources reclaimed exactly as CONNECTION_LIFECYCLE.md (#140) reclaims
    a reaped connection (read/write buffers, pub/sub and blocking-key registrations,
