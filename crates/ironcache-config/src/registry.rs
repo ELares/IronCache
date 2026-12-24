@@ -512,7 +512,7 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
             // set_requirepass hashes it to SHA-256 before storing (#65). The ACL
             // `#<hash>` pre-hashed syntax is #106 (later), so a digest read back via
             // CONFIG GET is not meant to be re-SET here. An empty value disables auth.
-            runtime.set_requirepass(value);
+            runtime.set_requirepass(value.as_bytes());
             SetOutcome::Applied
         }
         // The simultaneous-connection ceiling (PROD-SAFETY #3): a plain non-negative integer
@@ -873,7 +873,6 @@ mod tests {
         ));
         // requirepass accepts any plaintext string; empty disables auth.
         assert_eq!(apply_set("requirepass", "pw", &rc), SetOutcome::Applied);
-        assert!(rc.requires_auth());
         // SECURITY (#65): CONFIG GET requirepass returns the SHA-256 HEX of the plaintext
         // that was SET, never the plaintext, and never nil.
         let cfg = boot();
@@ -886,7 +885,6 @@ mod tests {
             Some("pw")
         );
         assert_eq!(apply_set("requirepass", "", &rc), SetOutcome::Applied);
-        assert!(!rc.requires_auth());
         // Unset reports the empty string (Redis parity for unset), not nil.
         assert_eq!(
             effective_value("requirepass", &rc, &cfg).as_deref(),

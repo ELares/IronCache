@@ -412,28 +412,62 @@ fn config_set_requirepass_then_auth_with_plaintext_succeeds() {
     }
 }
 
+/// A password may be any bytes at all, not only text.
 #[test]
-fn constant_time_eq_matches_naive_equality() {
-    // The hand-rolled constant-time compare agrees with naive equality on a spread
-    // of length/content cases (correctness of the timing-safe path).
-    let cases: &[(&[u8], &[u8])] = &[
-        (b"", b""),
-        (b"a", b"a"),
-        (b"a", b"b"),
-        (b"", b"x"),
-        (b"abc", b"ab"),
-        (b"abc", b"abc"),
-        (b"abc", b"abd"),
-        (b"secret", b"secret"),
-        (b"secret", b"Secret"),
+fn a_password_need_not_be_text() {
+    let c = ctx(None);
+    let mut admin = state(&c);
+    let password: &[u8] = b"\xffp\x00w\xfe";
+    let set: &[&[u8]] = &[b"CONFIG", b"SET", b"requirepass", password];
+    assert_eq!(run(&c, &mut admin, set), Value::ok());
+    let mut fresh = state(&c);
+    assert!(!fresh.authenticated);
+    assert_eq!(run(&c, &mut fresh, &[b"AUTH", password]), Value::ok());
+}
+
+/// `CONFIG SET` changes all it is given or nothing. Whoever gets an error must not find the password
+/// changed all the same.
+#[test]
+fn config_set_with_an_error_in_it_changes_nothing() {
+    let c = ctx(None);
+    let mut admin = state(&c);
+    let bad_ends: [[&[u8]; 2]; 3] = [
+        [b"nosuch", b"1"],
+        [b"maxmemory-policy", b"allkeys-lfru"],
+        [b"databases", b"8"],
     ];
-    for &(a, b) in cases {
-        assert_eq!(
-            constant_time_eq(a, b),
-            a == b,
-            "constant_time_eq disagreed for {a:?} vs {b:?}"
-        );
+    for [name, value] in bad_ends {
+        let set: &[&[u8]] = &[
+            b"CONFIG",
+            b"SET",
+            b"maxmemory",
+            b"100mb",
+            b"requirepass",
+            b"pw",
+            name,
+            value,
+        ];
+        match run(&c, &mut admin, set) {
+            Value::Error(e) => {
+                let name = String::from_utf8_lossy(name);
+                assert!(e.line().contains(&*name), "{name}: {}", e.line());
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+        assert_eq!(c.runtime.maxmemory(), c.boot.maxmemory);
+        assert!(!c.requires_auth());
     }
+    let set: &[&[u8]] = &[
+        b"CONFIG",
+        b"SET",
+        b"maxmemory",
+        b"100mb",
+        b"requirepass",
+        b"pw",
+    ];
+    assert_eq!(run(&c, &mut admin, set), Value::ok());
+    assert_eq!(c.runtime.maxmemory(), 100 << 20);
+    assert!(c.requires_auth());
 }
 
 #[test]

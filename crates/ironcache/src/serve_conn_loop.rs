@@ -477,7 +477,7 @@ pub(crate) async fn serve_connection(
                             &mut stream,
                             &timer_rt,
                             &ctx,
-                            &conn,
+                            &mut conn,
                             &client_handle,
                             &env,
                             &store_rc,
@@ -644,13 +644,19 @@ pub(crate) async fn serve_connection(
         // SAME way (its `invalidate` pushes ride the same channel), without entering subscribe MODE
         // (the RESP2 command gate stays `is_subscriber()`-only, so a tracking client runs any command).
         if conn.is_subscriber() || conn.tracking_on {
+            // An ACL change has to reach a client that only listens, too: it may never send another
+            // command. This wait ends often enough by itself (`SUBSCRIBER_SHUTDOWN_POLL`).
+            if !ironcache_server::acl_resolve_if_stale(&ctx, &mut conn) {
+                break;
+            }
             if subscriber_idle_wait(
                 &mut stream,
                 &mut push_rx,
                 &shed_flag,
                 &mut read_buf,
                 &mut out,
-                conn.proto,
+                &ctx,
+                &mut conn,
                 // #543: race a short poll of the shard shutdown flag so a parked subscriber closes
                 // promptly on a graceful stop. `timer_rt` is the same Runtime timer seam the idle-
                 // timeout arm uses (ADR-0003: no wall-clock on the decision path).
@@ -1294,6 +1300,11 @@ async fn serve_connection_generic<R>(
         // this idle wait, so a push is rendered + sent only AFTER the in-flight command batch's
         // reply went out.
         if conn.is_subscriber() || conn.tracking_on {
+            // An ACL change has to reach a client that only listens, too: it may never send another
+            // command. This wait ends often enough by itself (`SUBSCRIBER_SHUTDOWN_POLL`).
+            if !ironcache_server::acl_resolve_if_stale(&ctx, &mut conn) {
+                break;
+            }
             if subscriber_idle_wait_generic(
                 &rt,
                 &mut stream,
@@ -1301,7 +1312,8 @@ async fn serve_connection_generic<R>(
                 &shed_flag,
                 &mut read_buf,
                 &mut out,
-                conn.proto,
+                &ctx,
+                &mut conn,
                 // #543: race a short poll of the shard shutdown flag so a parked subscriber closes
                 // promptly on a graceful stop. `rt` supplies the timer seam (its `timer` is the
                 // canonical tokio time driver under `tokio_uring::start`), ADR-0003-clean.
@@ -1464,7 +1476,8 @@ async fn subscriber_idle_wait(
     shed: &std::sync::Arc<crate::pubsub::ShedSignal>,
     read_buf: &mut Vec<u8>,
     out: &mut Vec<u8>,
-    proto: ProtoVersion,
+    ctx: &ironcache_server::ServerContext,
+    conn: &mut ConnState,
     shutdown: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     timer_rt: &TokioRuntime,
 ) -> bool {
@@ -1485,12 +1498,8 @@ async fn subscriber_idle_wait(
                 // channel is fully closed. Treat as a disconnect and close.
                 return true;
             };
-            // `out` was flushed before the idle wait, so it is empty here; rendering into it
-            // preserves the flush-before-idle FIFO ordering.
-            out.clear();
-            encode_into(out, &push.render(proto), proto);
-            while let Ok(next) = push_rx.try_recv() {
-                encode_into(out, &next.render(proto), proto);
+            if !render_pushes(ctx, conn, push, push_rx, out) {
+                return true;
             }
             let sent = out.len();
             stream.send(std::mem::take(out)).await.map_or(true, |returned| {
@@ -1523,6 +1532,33 @@ async fn subscriber_idle_wait(
             false
         }
     }
+}
+
+/// Put `first` and the messages that have come after it into `out`, for ONE write. Returns `false`
+/// when the client may not have one of them, because its user or a right of that user is gone; the
+/// connection has to be closed then, as in Redis with what it has not been sent yet.
+///
+/// The rights are looked at for each message (one relaxed atomic load): a message that was published
+/// after they changed comes after the change here as well.
+fn render_pushes(
+    ctx: &ironcache_server::ServerContext,
+    conn: &mut ConnState,
+    first: crate::pubsub::ServerPush,
+    push_rx: &mut tokio::sync::mpsc::Receiver<crate::pubsub::ServerPush>,
+    out: &mut Vec<u8>,
+) -> bool {
+    // `out` was flushed before the idle wait, so it is empty here; rendering into it preserves the
+    // flush-before-idle FIFO ordering.
+    out.clear();
+    let mut next = Some(first);
+    while let Some(push) = next {
+        if !ironcache_server::acl_resolve_if_stale(ctx, conn) {
+            return false;
+        }
+        encode_into(out, &push.render(conn.proto), conn.proto);
+        next = push_rx.try_recv().ok();
+    }
+    true
 }
 
 /// The io_uring-path SUBSCRIBE-mode idle wait (FIX2, the io_uring analog of [`subscriber_idle_wait`]).
@@ -1572,7 +1608,8 @@ async fn subscriber_idle_wait_generic<R>(
     shed: &std::sync::Arc<crate::pubsub::ShedSignal>,
     read_buf: &mut Vec<u8>,
     out: &mut Vec<u8>,
-    proto: ProtoVersion,
+    ctx: &ironcache_server::ServerContext,
+    conn: &mut ConnState,
     shutdown: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> bool
 where
@@ -1601,12 +1638,8 @@ where
                 // channel is fully closed. Treat as a disconnect and close.
                 return true;
             };
-            // `out` was flushed before the idle wait, so it is empty here; rendering into it
-            // preserves the flush-before-idle FIFO ordering.
-            out.clear();
-            encode_into(out, &push.render(proto), proto);
-            while let Ok(next) = push_rx.try_recv() {
-                encode_into(out, &next.render(proto), proto);
+            if !render_pushes(ctx, conn, push, push_rx, out) {
+                return true;
             }
             let sent = out.len();
             rt.send(stream, std::mem::take(out)).await.map_or(true, |returned| {

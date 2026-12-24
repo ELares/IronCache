@@ -14,5 +14,7 @@ publish = false
 workspace = true
 
 [dependencies]
+# The operating system's random source, for `Env::fill_secret`. The version ring already brings in.
+getrandom = { version = "0.2", features = ["std"] }
 
 [dev-dependencies]

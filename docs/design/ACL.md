@@ -52,10 +52,32 @@ storage are AUTH.md (#104); the transport is TLS (#105, separate spec).
   oracle, not asserted here); `CAT` lists the command categories; `GENPASS` returns
   a cryptographically-random secret (an IronCache design requirement, not a pinned
   claim).
+  Its bytes come from the operating system (`Env::fill_secret`), never from the RNG
+  behind eviction and sampling, whose output gives away what follows.
 - Enforcement is a per-connection check (ADR-0002): the connection resolves to a
   user at auth time (AUTH.md), and each command is gated against that user's
   resolved command/key/channel rules on the owning core, with no shared lookup on
   the hot path.
+- EVERY key a command names has to match, including the commands that are not routed
+  by their keys (the blocking pops, `WATCH`, `MEMORY USAGE`). The command table says
+  which arguments those are, for the permission check as well as for `COMMAND
+  GETKEYS`. The keys that a `SORT` with `BY` or `GET` patterns reads only show up
+  while it runs, so such a `SORT` takes a user who may read all keys.
+- Channels: `SUBSCRIBE`, `SSUBSCRIBE`, `PUBLISH` and `SPUBLISH` are checked by name.
+  A `PSUBSCRIBE` pattern has to be one of the user's own patterns (as in Redis) or
+  continue one that ends in a single `*`, so `&news.*` allows `news.eu.*`.
+  Unsubscribing takes no permission.
+- A change reaches the connections that are open: a command sees it at once, and a
+  client that only listens is disconnected within a second when its user is deleted
+  or loses a channel it is subscribed to, and gets nothing any more that is published
+  after the change. So is a client that waits in a `BLPOP` or the like when its user
+  is deleted. If the user only loses the key, the client gets `-NOPERM` once there is
+  something to pop, as in Redis. `RESET`, like a new connection, leaves the client
+  with the rights the default user has at that moment.
+- A user that is deleted and then created again is a new user, although it has the
+  name. Connections of the old one are not logged in as the new one.
+- A command that is refused while a transaction is queued makes `EXEC` fail with
+  `-EXECABORT`, so a transaction never runs without the command.
 
 ### aclfile persistence
 
@@ -66,6 +88,11 @@ storage are AUTH.md (#104); the transport is TLS (#105, separate spec).
   reload-only via `ACL LOAD` is an open question below. When no aclfile is
   configured, only the default user exists (the M1 posture), so aclfile is purely
   additive.
+- `ACL SAVE` writes a new file next to the old one and puts it in its place, so that
+  a server that starts meanwhile finds one or the other. The permissions of the file
+  stay as they were. Where the file cannot be replaced (its folder is not writable, or
+  the file is mounted into a container by itself), it is written over.
+- Names and patterns must not contain blanks, which separate the words in the file.
 
 ### Compatibility tier and deferral
 

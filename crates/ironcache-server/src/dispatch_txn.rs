@@ -186,9 +186,7 @@ pub(crate) fn exec_transaction<
         let reply = if deauthed {
             let cmd_lc = String::from_utf8_lossy(&qcmd).to_ascii_lowercase();
             Value::error(ErrorReply::noperm_command(&state.acl_user_name, &cmd_lc))
-        } else if let Some(deny) =
-            acl_enforce(ctx.acl.is_acl_active(), state.acl_user.as_deref(), &qcmd, q)
-        {
+        } else if let Some(deny) = acl_enforce(state.acl_user.as_deref(), &qcmd, q) {
             Value::error(deny)
         } else {
             dispatch_inner(

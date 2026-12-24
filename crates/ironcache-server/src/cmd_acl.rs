@@ -4,8 +4,8 @@
 //!
 //! These run in the SERVE layer (like CONFIG / persistence) because they mutate the shared
 //! [`crate::acl::AclState`] registry and SAVE/LOAD do file I/O. The handler is PURE w.r.t.
-//! time (no clock); GENPASS draws from the [`ironcache_env::Rng`] determinism seam passed
-//! by the caller, NEVER `rand::thread_rng` directly (ADR-0003).
+//! time (no clock); GENPASS draws from [`Env::fill_secret`], the part of the determinism seam
+//! that is meant for secrets (ADR-0003).
 //!
 //! ## What is in (honest scope)
 //!
@@ -27,8 +27,8 @@
 //! (`+acl|whoami`) is a documented follow-up; the `cmd|sub` rule form is already rejected loudly by
 //! the parser so a typo is not silently ignored.
 
-use crate::acl::{AclState, DEFAULT_USER};
-use ironcache_env::Rng;
+use crate::acl::{AclState, DEFAULT_USER, fits_aclfile};
+use ironcache_env::Env;
 use ironcache_protocol::{ErrorReply, Request, Value};
 
 /// The result of an `ACL` command that may need to PERSIST the registry to the aclfile.
@@ -38,26 +38,23 @@ use ironcache_protocol::{ErrorReply, Request, Value};
 pub enum AclSideEffect {
     /// No file side effect.
     None,
-    /// `ACL SAVE`: the serve layer should write `text` to the configured aclfile, then reply
-    /// the carried `reply` (`+OK` on success, or an error if no aclfile is configured / the
-    /// write fails -- the serve layer maps the I/O outcome).
-    Save(String),
+    /// `ACL SAVE`: the serve layer should write [`AclState::serialize_aclfile`] to the configured
+    /// aclfile, then reply the carried `reply` (`+OK` on success, or an error if no aclfile is
+    /// configured / the write fails -- the serve layer maps the I/O outcome).
+    Save,
     /// `ACL LOAD`: the serve layer should read the configured aclfile and call
     /// [`AclState::load_users`]; the reply is produced there.
     Load,
 }
 
 /// Dispatch an `ACL <subcommand> [args...]`. `acl` is the shared registry, `whoami` is the
-/// CURRENT connection's authenticated username (for WHOAMI), and `rng` is the determinism-
-/// seam RNG (for GENPASS). Returns the reply plus any file side effect the serve layer must
-/// perform (SAVE/LOAD). Pure w.r.t. time.
-///
-/// `whoami` is the resolved username of the connection: the cached ACL user's name, or
-/// `default` when the connection is the implicit all-permissive default (no narrowed user).
+/// CURRENT connection's username (for WHOAMI), and `env` is the determinism seam (for GENPASS).
+/// Returns the reply plus any file side effect the serve layer must perform (SAVE/LOAD). Pure
+/// w.r.t. time.
 pub fn dispatch_acl(
     acl: &AclState,
     whoami: &str,
-    rng: &mut impl Rng,
+    env: &mut impl Env,
     req: &Request,
 ) -> (Value, AclSideEffect) {
     if req.args.len() < 2 {
@@ -72,11 +69,11 @@ pub fn dispatch_acl(
         b"LIST" => acl_list(acl),
         b"USERS" => acl_users(acl),
         b"CAT" => acl_cat(),
-        b"GENPASS" => acl_genpass(rng, req),
+        b"GENPASS" => acl_genpass(env, req),
         b"GETUSER" => acl_getuser(acl, req),
         b"SETUSER" => acl_setuser(acl, req),
         b"DELUSER" => acl_deluser(acl, req),
-        b"SAVE" => (Value::ok(), AclSideEffect::Save(acl.serialize_aclfile())),
+        b"SAVE" => (Value::ok(), AclSideEffect::Save),
         b"LOAD" => (Value::ok(), AclSideEffect::Load),
         other => {
             let sub_str = String::from_utf8_lossy(other).to_ascii_lowercase();
@@ -117,10 +114,10 @@ fn acl_cat() -> (Value, AclSideEffect) {
     (Value::Array(Some(items)), AclSideEffect::None)
 }
 
-/// `ACL GENPASS [bits]`: a random hex secret of `bits` bits (default 256), drawn from the
-/// determinism-seam RNG (NOT thread_rng). `bits` must be 1..=4096 (Redis bound); the hex
-/// length is `ceil(bits/4)` characters. PURE w.r.t. time.
-fn acl_genpass(rng: &mut impl Rng, req: &Request) -> (Value, AclSideEffect) {
+/// `ACL GENPASS [bits]`: a random hex secret of `bits` bits (default 256) from the operating
+/// system's random source. `bits` must be 1..=4096 (Redis bound); the hex length is `ceil(bits/4)`
+/// characters. PURE w.r.t. time.
+fn acl_genpass(env: &mut impl Env, req: &Request) -> (Value, AclSideEffect) {
     use std::fmt::Write as _;
     let bits: u32 = if req.args.len() >= 3 {
         match std::str::from_utf8(&req.args[2])
@@ -143,13 +140,19 @@ fn acl_genpass(rng: &mut impl Rng, req: &Request) -> (Value, AclSideEffect) {
     };
     // One hex char encodes 4 bits; round up.
     let hex_len = bits.div_ceil(4) as usize;
-    let mut out = String::with_capacity(hex_len);
-    while out.len() < hex_len {
-        // Pull 64 bits at a time from the seam and render as hex; truncate to hex_len. `write!`
-        // to the String cannot fail (the `Write` impl for `String` is infallible), so the
-        // Result is intentionally discarded.
-        let chunk = rng.next_u64();
-        let _ = write!(out, "{chunk:016x}");
+    let mut secret = vec![0u8; hex_len.div_ceil(2)];
+    if let Err(e) = env.fill_secret(&mut secret) {
+        return (
+            Value::error(ErrorReply::err(format!(
+                "the system's random source is not available: {e}"
+            ))),
+            AclSideEffect::None,
+        );
+    }
+    let mut out = String::with_capacity(secret.len() * 2);
+    for byte in secret {
+        // `write!` to a String cannot fail, so the Result is intentionally discarded.
+        let _ = write!(out, "{byte:02x}");
     }
     out.truncate(hex_len);
     (Value::bulk_str(&out), AclSideEffect::None)
@@ -203,6 +206,14 @@ fn acl_setuser(acl: &AclState, req: &Request) -> (Value, AclSideEffect) {
         );
     }
     let name = String::from_utf8_lossy(&req.args[2]).into_owned();
+    if name.is_empty() || !fits_aclfile(&name) {
+        return (
+            Value::error(ErrorReply::err(
+                "Usernames can't be empty or contain spaces or null characters",
+            )),
+            AclSideEffect::None,
+        );
+    }
     let rules: Vec<&[u8]> = req.args[3..].iter().map(AsRef::as_ref).collect();
     match acl.set_user(&name, &rules) {
         Ok(()) => (Value::ok(), AclSideEffect::None),
@@ -219,7 +230,7 @@ fn acl_setuser(acl: &AclState, req: &Request) -> (Value, AclSideEffect) {
 
 /// `ACL DELUSER <name> [<name> ...]`: delete users; the `default` user is protected. Replies
 /// the count deleted. Deleting a non-existent user is silently 0 for it (Redis counts only
-/// removed users); deleting `default` is a hard error.
+/// removed users); with `default` among them it is an error and nobody is deleted.
 fn acl_deluser(acl: &AclState, req: &Request) -> (Value, AclSideEffect) {
     if req.args.len() < 3 {
         return (
@@ -227,18 +238,16 @@ fn acl_deluser(acl: &AclState, req: &Request) -> (Value, AclSideEffect) {
             AclSideEffect::None,
         );
     }
+    let names = &req.args[2..];
+    if names.iter().any(|name| name == DEFAULT_USER.as_bytes()) {
+        return (
+            Value::error(ErrorReply::err("The 'default' user cannot be removed")),
+            AclSideEffect::None,
+        );
+    }
     let mut deleted = 0i64;
-    for raw in &req.args[2..] {
-        let name = String::from_utf8_lossy(raw).into_owned();
-        if name == DEFAULT_USER {
-            return (
-                Value::error(ErrorReply::err("The 'default' user cannot be removed")),
-                AclSideEffect::None,
-            );
-        }
-        if acl.del_user(&name) {
-            deleted += 1;
-        }
+    for name in names {
+        deleted += i64::from(acl.del_user(&String::from_utf8_lossy(name)));
     }
     (Value::Integer(deleted), AclSideEffect::None)
 }
@@ -247,7 +256,7 @@ fn acl_deluser(acl: &AclState, req: &Request) -> (Value, AclSideEffect) {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use ironcache_env::{Env, TestEnv};
+    use ironcache_env::TestEnv;
 
     fn req(parts: &[&[u8]]) -> Request {
         Request {
@@ -256,7 +265,7 @@ mod tests {
     }
 
     fn run(acl: &AclState, whoami: &str, env: &mut TestEnv, parts: &[&[u8]]) -> Value {
-        dispatch_acl(acl, whoami, env.rng(), &req(parts)).0
+        dispatch_acl(acl, whoami, env, &req(parts)).0
     }
 
     #[test]
@@ -297,11 +306,14 @@ mod tests {
             run(&acl, "default", &mut env, &[b"ACL", b"DELUSER", b"app"]),
             Value::Integer(1)
         );
-        // DELUSER default is refused.
-        match run(&acl, "default", &mut env, &[b"ACL", b"DELUSER", b"default"]) {
+        // DELUSER default is refused, and the other users it names stay as well.
+        acl.set_user("app", &[]).unwrap();
+        let both: &[&[u8]] = &[b"ACL", b"DELUSER", b"app", b"default"];
+        match run(&acl, "default", &mut env, both) {
             Value::Error(e) => assert!(e.message().contains("cannot be removed")),
             other => panic!("expected error, got {other:?}"),
         }
+        assert!(acl.get_user("app").is_some());
     }
 
     #[test]
@@ -354,14 +366,12 @@ mod tests {
     }
 
     #[test]
-    fn save_returns_serialized_text_side_effect() {
+    fn save_is_left_to_the_serve_layer() {
         let acl = AclState::from_requirepass(None);
         let mut env = TestEnv::new(1);
-        let (_v, eff) = dispatch_acl(&acl, "default", env.rng(), &req(&[b"ACL", b"SAVE"]));
-        match eff {
-            AclSideEffect::Save(text) => assert!(text.contains("user default")),
-            other => panic!("expected Save, got {other:?}"),
-        }
+        let (_v, eff) = dispatch_acl(&acl, "default", &mut env, &req(&[b"ACL", b"SAVE"]));
+        assert_eq!(eff, AclSideEffect::Save);
+        assert!(acl.serialize_aclfile().contains("user default"));
     }
 
     #[test]

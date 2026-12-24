@@ -39,6 +39,15 @@ selector ACL engine and `aclfile` (#106), and the TLS transport (#105).
   `requirepass`, `AUTH default <pass>`, and `ACL SETUSER default >pass` all
   converge on the same default-user credential, so the three configuration routes
   cannot disagree about the effective password.
+- A new connection IS the default user, so it has to log in exactly when that user
+  has a password or is `off`, whichever route set it. A connection that is already
+  in stays in, as in Redis.
+- Loading an aclfile that lets `default` in without a password does not switch off a
+  configured `requirepass`; a password for `default` in the file replaces it (as in
+  Redis, with a warning at boot). `ACL SAVE` writes the password that is in force.
+- `AUTH <pass>` on a server whose default user is `nopass` is an error, because a
+  client that sends one is most likely connected to the wrong server; `AUTH default
+  <anything>` succeeds.
 
 ### Handshake surface: HELLO AUTH and AUTH
 

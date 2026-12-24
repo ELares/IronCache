@@ -871,8 +871,8 @@ pub(crate) async fn route_and_dispatch(
     // path (and whenever no `ACL` admin verb has run since this connection cached its user) the
     // generations match and this returns immediately -- byte-unchanged. ONLY when the generation
     // MOVED (rare) does it take the registry lock to re-resolve the connection's user by name. A
-    // `false` return means the connection's user was DELUSER'd: it is now deauthenticated, so we
-    // reply NOAUTH and CLOSE it (Redis kills a deleted user's clients).
+    // `false` return means the connection's user was DELUSER'd, or lost a channel it is subscribed
+    // to: reply NOAUTH and CLOSE it (Redis kills such a client too).
     if !ironcache_server::acl_resolve_if_stale(ctx, conn) {
         state_rc.borrow_mut().counters.on_command();
         encode_into(
@@ -893,16 +893,14 @@ pub(crate) async fn route_and_dispatch(
     //
     // DEFAULT (no ACL config) is BYTE-UNCHANGED + adds at most ~two bool tests: `acl_user` is
     // `None` for every connection on the no-ACL path, so `acl_enforce` returns `None` after a
-    // single match, and `ctx.acl.is_acl_active()` is one relaxed atomic load that is `false`.
+    // single match.
     // Only an ACL-governed connection (a narrowed `Some(user)`) pays for the command/key/
     // channel checks. A DENY short-circuits with the `-NOPERM` reply, exactly like the NOAUTH
     // gate above, and never reaches routing / dispatch.
-    if let Some(deny) = ironcache_server::acl_enforce(
-        ctx.acl.is_acl_active(),
-        conn.acl_user.as_deref(),
-        &cmd_upper,
-        request,
-    ) {
+    if let Some(deny) = ironcache_server::acl_enforce(conn.acl_user.as_deref(), &cmd_upper, request)
+    {
+        // Inside a MULTI the client has to learn at EXEC that part of its transaction is missing.
+        conn.dirty_exec |= conn.in_multi;
         state_rc.borrow_mut().counters.on_command();
         encode_into(out, &ironcache_server::Value::error(deny), conn.proto);
         return false;

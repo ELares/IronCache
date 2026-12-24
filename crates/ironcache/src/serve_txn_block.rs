@@ -5,8 +5,8 @@
 //! loop the OWNING serve loop drives. Behavior-preserving relocation: the bodies are byte-identical.
 
 use super::{
-    MigrationCtx, ShardState, ShardStoreImpl, all_keys_home_owned, cluster_redirect, encode_into,
-    handle_request, is_fan_out_spanning_zset, publish_pending_keyspace_events,
+    MigrationCtx, ShardState, ShardStoreImpl, all_keys_home_owned, ascii_upper, cluster_redirect,
+    encode_into, handle_request, is_fan_out_spanning_zset, publish_pending_keyspace_events,
     replica_read_in_sync, shard_blocking, shard_owner_home, shard_state,
 };
 use crate::coordinator;
@@ -30,6 +30,8 @@ pub(crate) struct BlockPark {
     pub(crate) spec: ironcache_server::BlockSpec,
     /// The connection's selected DB at park time (the re-attempt + the waiter key are db-scoped).
     pub(crate) db: u32,
+    /// The command as it was sent. The client may lose the right to run it while it waits.
+    pub(crate) request: Request,
 }
 /// Dispatch ONE shard-spanning gather-combine command to its per-command fan-out
 /// (COORDINATOR.md #107, Stage 2b), split out of [`route_and_dispatch`] so the router stays
@@ -277,7 +279,11 @@ pub(crate) fn handle_blocking_live(
     if let Some(reply) = attempt {
         encode_into(out, &reply, conn.proto);
     } else {
-        *block_request = Some(BlockPark { spec, db: conn.db });
+        *block_request = Some(BlockPark {
+            spec,
+            db: conn.db,
+            request: request.clone(),
+        });
     }
     false
 }
@@ -345,6 +351,7 @@ fn handle_wait_live(
             },
         },
         db: conn.db,
+        request: request.clone(),
     });
     false
 }
@@ -400,7 +407,7 @@ pub(crate) async fn run_block_park(
     stream: &mut ironcache_runtime::ClientStream,
     timer_rt: &TokioRuntime,
     ctx: &ServerContext,
-    conn: &ConnState,
+    conn: &mut ConnState,
     client_handle: &std::sync::Arc<ironcache_observe::ClientHandle>,
     env: &Rc<RefCell<SystemEnv>>,
     store_rc: &Rc<RefCell<ShardStoreImpl>>,
@@ -456,8 +463,9 @@ pub(crate) async fn run_block_park(
         // is torn down). Cold relaxed load. With the bounded KILL_POLL_QUANTUM arm in the select!
         // below, a forever-park (no timeout) on an idle key still reaches this check within ~50ms
         // of a `CLIENT KILL`, so a killed blocked client is torn down promptly (PROD-9 FIX2) rather
-        // than only on the next push / pipelined bytes / peer close.
-        if client_handle.is_killed() {
+        // than only on the next push / pipelined bytes / peer close. A client whose user has been
+        // deleted is disconnected as well.
+        if client_handle.is_killed() || !ironcache_server::acl_resolve_if_stale(ctx, conn) {
             return true;
         }
 
@@ -476,6 +484,16 @@ pub(crate) async fn run_block_park(
         // is the same re-attempt the prior park-then-attempt loop did, so the keep-FIFO-position
         // behavior is unchanged (the guard is held the whole time).
         if attempt_pop {
+            if let Some(denied) = ironcache_server::acl_enforce(
+                conn.acl_user.as_deref(),
+                &ascii_upper(park.request.command()),
+                &park.request,
+            ) {
+                // Out of the line first, as for a wait that times out below.
+                drop(guard);
+                let reply = ironcache_server::Value::error(denied);
+                return flush_block_reply(stream, out, conn.proto, reply).await;
+            }
             let now = UnixMillis(env.borrow().now_unix_millis());
             // Only from the keys for which this client is next. It may have been woken for one key while
             // an element of another one is meant for a client that has waited longer. Nothing is left
@@ -583,7 +601,7 @@ async fn wait_park(
     stream: &mut ironcache_runtime::ClientStream,
     timer_rt: &TokioRuntime,
     ctx: &ServerContext,
-    conn: &ConnState,
+    conn: &mut ConnState,
     client_handle: &std::sync::Arc<ironcache_observe::ClientHandle>,
     env: &Rc<RefCell<SystemEnv>>,
     read_buf: &mut Vec<u8>,
@@ -592,7 +610,7 @@ async fn wait_park(
     deadline: Option<ironcache_env::Monotonic>,
 ) -> bool {
     loop {
-        if client_handle.is_killed() {
+        if client_handle.is_killed() || !ironcache_server::acl_resolve_if_stale(ctx, conn) {
             return true;
         }
         let current = ironcache_server::in_sync_replica_count(ctx);

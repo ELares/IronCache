@@ -61,7 +61,8 @@ notify_keyspace_events = ""
 # running process holds only the digest. Leave commented for no authentication.
 # requirepass = "change-me"
 
-# Path to an ACL user file loaded at boot (per-user command / key / channel rules).
+# Path to an ACL user file loaded at boot (per-user command / key / channel rules). A password
+# for the `default` user in this file replaces requirepass; `nopass` there does not.
 # aclfile = "/etc/ironcache/aclfile.conf"
 
 # --- TLS on the client port (commented out; plaintext by default) ------------------

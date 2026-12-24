@@ -711,7 +711,8 @@ fn only_a_command_that_becomes_a_hop_may_follow_parked_hops() {
     assert!(!joins(&conn, &[b"GET", theirs]));
 
     // Of a client that has yet to log in, the keys are not even looked at.
-    ctx.runtime.set_requirepass("pw");
+    ctx.acl
+        .set_default_password(Some("the digest of some password"));
     let mut conn = ConnState::new(1, ProtoVersion::Resp2, true, String::new(), String::new());
     let refused = plan(&conn, &[b"GET", theirs]);
     assert!(refused.needs_login && refused.remote_owner.is_none());

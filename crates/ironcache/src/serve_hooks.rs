@@ -356,8 +356,8 @@ const SLOWLOG_REDACTED: &[u8] = b"(redacted)";
 /// - `HELLO`: redact the two args following an `AUTH` token (the username and password).
 /// - `CONFIG SET`: when the parameter (arg2, case-insensitive) is `requirepass` or `masterauth`,
 ///   redact its value (arg3).
-/// - `ACL SETUSER`: redact every password/hash rule token (`>`/`<`/`#`/`!`) via the shared
-///   [`ironcache_server::acl::redacted_rule`] so the redaction matches the ACL error reply.
+/// - `ACL SETUSER`/`DELUSER`/`GETUSER`: redact the user's name and all rules, as Redis does. A
+///   password that is typed without its `>` is not recognizable as one.
 fn redact_args_for_slowlog(cmd_upper: &[u8], mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     match cmd_upper {
         b"AUTH" => {
@@ -395,15 +395,13 @@ fn redact_args_for_slowlog(cmd_upper: &[u8], mut args: Vec<Vec<u8>>) -> Vec<Vec<
             }
         }
         b"ACL" => {
-            // ACL SETUSER <name> <rule>...: redact each password/hash rule token, reusing the
-            // canonical ACL redactor so SLOWLOG and the ACL error reply never drift.
-            if args.len() >= 3 && args[1].eq_ignore_ascii_case(b"SETUSER") {
-                for a in args.iter_mut().skip(3) {
-                    let token = String::from_utf8_lossy(a);
-                    let redacted = ironcache_server::acl::redacted_rule(&token);
-                    if redacted != token {
-                        *a = redacted.into_bytes();
-                    }
+            let about_users = [&b"SETUSER"[..], b"DELUSER", b"GETUSER"];
+            if args
+                .get(1)
+                .is_some_and(|sub| about_users.iter().any(|s| sub.eq_ignore_ascii_case(s)))
+            {
+                for a in args.iter_mut().skip(2) {
+                    *a = SLOWLOG_REDACTED.to_vec();
                 }
             }
         }

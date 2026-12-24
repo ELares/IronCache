@@ -5,7 +5,7 @@
 
 use super::{encode_into, shard_env, shard_state};
 use crate::coordinator;
-use ironcache_env::{Clock, Env, SystemEnv};
+use ironcache_env::{Clock, SystemEnv};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, Request};
@@ -144,13 +144,12 @@ pub(crate) async fn handle_persist_command(
     }
 }
 
-/// Handle the `ACL` admin command family (#106) in the serve layer. Resolves the connection's
-/// WHOAMI (the cached ACL user's name, or `default` for the implicit all-permissive default),
-/// runs [`ironcache_server::dispatch_acl`] against the shared registry with the determinism-seam
-/// RNG (for GENPASS), then performs any aclfile SAVE/LOAD I/O the handler asks for (the server
-/// crate cannot touch `std::fs` on the data path, so the file I/O lives here, next to boot LOAD).
+/// Handle the `ACL` admin command family (#106) in the serve layer. Runs
+/// [`ironcache_server::dispatch_acl`] against the shared registry, then performs any aclfile
+/// SAVE/LOAD I/O the handler asks for (the server crate cannot touch `std::fs` on the data path, so
+/// the file I/O lives here, next to boot LOAD).
 ///
-/// SAVE writes [`AclState::serialize_aclfile`] to the configured `aclfile`; LOAD reads it and
+/// SAVE writes the users to the configured `aclfile` ([`save_aclfile`]); LOAD reads it and
 /// calls [`AclState::load_users`]. With NO `aclfile` configured both reply the Redis-faithful
 /// `-ERR This Redis instance is not configured to use an ACL file...`. Passwords are persisted
 /// only as `#<sha256-hex>` digests; an I/O or parse error is surfaced (never a plaintext secret).
@@ -164,29 +163,23 @@ pub(crate) fn handle_acl_command(
     use ironcache_server::{AclSideEffect, Value};
     shard_state().borrow_mut().counters.on_command();
 
-    // WHOAMI: the cached ACL identity's name, or `default` (the implicit all-permissive default
-    // / legacy-requirepass posture caches `None`). Resolved here, not on the data path.
-    let whoami: &str = conn
-        .acl_user
-        .as_deref()
-        .map_or(ironcache_server::DEFAULT_USER, |u| u.name.as_str());
-
-    // Run the pure ACL handler with the determinism-seam RNG (GENPASS draws from it, ADR-0003).
-    let (reply, effect) = {
-        let mut env_ref = env.borrow_mut();
-        ironcache_server::dispatch_acl(&ctx.acl, whoami, env_ref.rng(), request)
-    };
+    let (reply, effect) = ironcache_server::dispatch_acl(
+        &ctx.acl,
+        &conn.acl_user_name,
+        &mut *env.borrow_mut(),
+        request,
+    );
 
     let reply = match effect {
         AclSideEffect::None => reply,
-        AclSideEffect::Save(text) => match ctx.boot.aclfile.as_ref() {
+        AclSideEffect::Save => match ctx.boot.aclfile.as_ref() {
             None => Value::error(ironcache_protocol::ErrorReply::err(
                 "This Redis instance is not configured to use an ACL file. \
                  You may want to specify users via the ACL SETUSER command and then issue a \
                  CONFIG REWRITE (assuming you have a Redis configuration file set) in order to \
                  store users in the Redis configuration.",
             )),
-            Some(path) => match std::fs::write(path, text.as_bytes()) {
+            Some(path) => match save_aclfile(path, &ctx.acl) {
                 Ok(()) => reply,
                 Err(e) => Value::error(ironcache_protocol::ErrorReply::err(format!(
                     "ACL SAVE failed writing the aclfile: {e}"
@@ -201,7 +194,10 @@ pub(crate) fn handle_acl_command(
                  store users in the Redis configuration.",
             )),
             Some(path) => match std::fs::read_to_string(path) {
-                Ok(text) => match ctx.acl.load_users(&text) {
+                Ok(text) => match ctx
+                    .acl
+                    .load_users(&text, ctx.runtime.requirepass().as_deref())
+                {
                     Ok(_) => reply,
                     // The error never includes a plaintext password (the file holds only
                     // #digests / the redacted rule), so it is safe to surface verbatim.
@@ -217,6 +213,46 @@ pub(crate) fn handle_acl_command(
         },
     };
     encode_into(out, &reply, conn.proto);
+}
+
+/// Write the users to the aclfile, which holds either the old ones or the new ones at any moment: a
+/// server that starts with half a file would be missing users, and with an empty one the password too.
+fn save_aclfile(path: &std::path::Path, acl: &ironcache_server::AclState) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // One client after the other, each with the users as they are when its turn comes. Otherwise the
+    // last one to write could put users back that another client has just seen saved as deleted.
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = SAVING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let text = acl.serialize_aclfile();
+    // A symbolic link stays one, and the file it leads to is replaced.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    let Ok(mut file) = options.write(true).create_new(true).mode(0o600).open(&tmp) else {
+        // The folder takes no new files, so the file has to be written over.
+        return std::fs::write(&path, text);
+    };
+    let saved = file
+        .write_all(text.as_bytes())
+        // It holds password hashes, so nobody else may read it than before.
+        .and_then(|()| match std::fs::metadata(&path) {
+            Ok(old) => file.set_permissions(old.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| file.sync_all())
+        // A file that is mounted into a container by itself cannot be replaced, only written over.
+        .and_then(|()| std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, &text)));
+    let _ = std::fs::remove_file(&tmp);
+    if let Some(Ok(folder)) = path.parent().map(std::fs::File::open) {
+        // So that the replacement outlasts a power failure. Not every file system can do it.
+        let _ = folder.sync_all();
+    }
+    saved
 }
 
 /// Handle the `SHUTDOWN [NOSAVE|SAVE]` graceful-shutdown command (#139, SHUTDOWN.md). This is the

@@ -119,6 +119,44 @@ fn subst_key(prefix: &[u8], suffix: &[u8], elem: &[u8]) -> Vec<u8> {
     k
 }
 
+/// What SORT's options say about keys other than the source key.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NamedByOptions<'a> {
+    /// The key the result is written to. With several `STORE`s the last one counts.
+    pub(crate) store: Option<&'a [u8]>,
+    /// Whether a `BY` or `GET` pattern makes it read keys that the command does not name: a `BY`
+    /// without a `*` only switches sorting off, and `GET #` is the element itself.
+    pub(crate) reads_unnamed_keys: bool,
+}
+
+/// Find the keys in the option tail (the args after the source key). It steps over the options just
+/// like [`parse_options`] does, so nobody can hide the real destination behind an option's value or a
+/// second `STORE`. It does not judge the options: a tail that does not parse makes SORT itself fail.
+pub(crate) fn named_by_options(args: &[Bytes]) -> NamedByOptions<'_> {
+    let mut named = NamedByOptions::default();
+    let mut i = 0;
+    while let Some(option) = args.get(i) {
+        let value = args.get(i + 1);
+        i += match ascii_upper(option).as_slice() {
+            b"BY" => {
+                named.reads_unnamed_keys |= value.is_some_and(|pattern| pattern.contains(&b'*'));
+                2
+            }
+            b"GET" => {
+                named.reads_unnamed_keys |= value.is_some_and(|pattern| pattern.as_ref() != b"#");
+                2
+            }
+            b"STORE" => {
+                named.store = value.map(Bytes::as_ref).or(named.store);
+                2
+            }
+            b"LIMIT" => 3,
+            _ => 1,
+        };
+    }
+    named
+}
+
 /// Parse the SORT option tail (the args after the source key). `allow_store` is false for
 /// `SORT_RO` (a `STORE` token there is a syntax error). Returns the parsed options or the
 /// Redis-canonical error.
@@ -554,4 +592,40 @@ pub fn cmd_sort<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
 /// `SORT_RO key [BY ...] [LIMIT ...] [GET ...] [ASC|DESC] [ALPHA]` (no STORE).
 pub fn cmd_sort_ro<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     sort_generic(store, db, now, req, false, "sort_ro")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_options_name_the_last_store_and_tell_of_unnamed_keys() {
+        for (options, store, reads_unnamed_keys) in [
+            ("", None, false),
+            ("ALPHA DESC LIMIT 0 5", None, false),
+            ("STORE a", Some("a"), false),
+            ("store a ASC Store b", Some("b"), false),
+            // An option's value is not an option, whatever it looks like.
+            ("BY STORE a STORE b", Some("b"), false),
+            ("LIMIT STORE a STORE b", Some("b"), false),
+            ("GET # STORE get", Some("get"), false),
+            ("BY nosort", None, false),
+            ("BY w_*", None, true),
+            ("GET # GET w_* STORE a", Some("a"), true),
+            // Without a `*` it still reads a key: the one with this very name.
+            ("GET w", None, true),
+            // Cut short; SORT refuses it.
+            ("STORE a STORE", Some("a"), false),
+        ] {
+            let args: Vec<Bytes> = options
+                .split_whitespace()
+                .map(|word| Bytes::copy_from_slice(word.as_bytes()))
+                .collect();
+            let expected = NamedByOptions {
+                store: store.map(str::as_bytes),
+                reads_unnamed_keys,
+            };
+            assert_eq!(named_by_options(&args), expected, "{options}");
+        }
+    }
 }

@@ -50,25 +50,22 @@ impl AclParseError {
     /// leaks its secret into an error string or log). Used to build the error reply.
     #[must_use]
     pub fn redacted_rule(&self) -> String {
-        redacted_rule(&self.rule)
+        match self.rule.as_bytes().first() {
+            Some(b'>') => ">(password)".to_owned(),
+            Some(b'<') => "<(password)".to_owned(),
+            Some(b'#') => "#(password)".to_owned(),
+            Some(b'!') => "!(password)".to_owned(),
+            _ => self.rule.clone(),
+        }
     }
 }
 
-/// Redact a single `ACL SETUSER` rule token if it carries a secret: the password rules
-/// `>cleartext` / `<cleartext` and the digest rules `#hash` / `!hash` are replaced by their
-/// `<prefix>(password)` placeholder; any non-secret rule (`on`, `~k:*`, `+get`, ...) is
-/// returned verbatim. This is the canonical redaction reused both for the `ACL SETUSER`
-/// modifier-error reply ([`AclParseError::redacted_rule`]) and for SLOWLOG argument
-/// redaction, so the two never drift.
+/// Whether the aclfile can hold `word`, a user's name or a rule: it has one user per line, with
+/// blanks between the words. A server would not start with a file that `ACL SAVE` has written and
+/// that cannot be read again.
 #[must_use]
-pub fn redacted_rule(rule: &str) -> String {
-    match rule.as_bytes().first() {
-        Some(b'>') => ">(password)".to_owned(),
-        Some(b'<') => "<(password)".to_owned(),
-        Some(b'#') => "#(password)".to_owned(),
-        Some(b'!') => "!(password)".to_owned(),
-        _ => rule.to_owned(),
-    }
+pub fn fits_aclfile(word: &str) -> bool {
+    !word.contains(|c: char| c.is_whitespace() || c == '\0')
 }
 
 /// Apply ONE rule token to `user`, mutating it. The token is the verbatim ACL rule (e.g.
@@ -116,6 +113,10 @@ pub fn apply_rule(user: &mut User, rule: &[u8]) -> Result<(), AclParseError> {
             user.passwords.retain(|d| d != &digest);
             Ok(())
         }
+        Some(b'~' | b'&') if !fits_aclfile(&rule_str) => Err(AclParseError::new(
+            &rule_str,
+            "patterns can't contain spaces or null characters",
+        )),
         Some(b'~') => {
             // ~pattern / ~* (allkeys).
             if rule == b"~*" {

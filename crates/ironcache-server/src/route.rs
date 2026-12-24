@@ -185,9 +185,9 @@ pub fn single_key(req: &Request) -> Option<&[u8]> {
 /// mapping (args[1] only / args[1..] / MSET stride / two keys / dest+sources / BITOP /
 /// numkeys-prefixed / OBJECT args[2]) is documented on [`crate::command_spec::KeySpecKind`].
 ///
-/// WATCH is [`CommandClass::AlwaysHome`] with `key_spec = Arg1`, but the serve loop never
-/// calls `command_keys` for an AlwaysHome command (it reads WATCH's keys directly), so
-/// WATCH is never routed via this path.
+/// This says which keys a command NAMES, for every command: the permission check, the hot-key
+/// report and COMMAND GETKEYS rely on it. Whether it is ROUTED by them is its [`CommandClass`]:
+/// WATCH and the blocking pops name keys, yet are [`CommandClass::AlwaysHome`].
 #[must_use]
 pub fn command_keys<'a>(cmd_upper: &[u8], req: &'a Request) -> KeySpec<'a> {
     match crate::command_spec::spec_of(cmd_upper).map(|s| s.key_spec) {

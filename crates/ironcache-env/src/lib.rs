@@ -141,6 +141,18 @@ pub trait Env: Clock {
 
     /// Borrow a mutable handle to the environment's RNG.
     fn rng(&mut self) -> &mut Self::Rng;
+
+    /// Fill `out` with bytes that nobody can predict, for anything that has to stay secret, such as a
+    /// generated password. [`Env::rng`] is no good for that: whoever sees one of its values can
+    /// compute all that follow.
+    ///
+    /// [`SystemEnv`] asks the operating system. [`TestEnv`] draws from its seeded RNG, so a replay
+    /// gets the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// The operating system had none to give. The caller must then fail, not fall back on [`Env::rng`].
+    fn fill_secret(&mut self, out: &mut [u8]) -> std::io::Result<()>;
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +214,10 @@ impl Env for SystemEnv {
     fn rng(&mut self) -> &mut Self::Rng {
         &mut self.rng
     }
+
+    fn fill_secret(&mut self, out: &mut [u8]) -> std::io::Result<()> {
+        getrandom::getrandom(out).map_err(std::io::Error::from)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +278,13 @@ impl Env for TestEnv {
     #[inline]
     fn rng(&mut self) -> &mut Self::Rng {
         &mut self.rng
+    }
+
+    fn fill_secret(&mut self, out: &mut [u8]) -> std::io::Result<()> {
+        for chunk in out.chunks_mut(8) {
+            chunk.copy_from_slice(&self.rng.next_u64().to_le_bytes()[..chunk.len()]);
+        }
+        Ok(())
     }
 }
 
@@ -371,5 +394,21 @@ mod tests {
         let mut e1 = TestEnv::new(99);
         let mut e2 = TestEnv::new(99);
         assert_eq!(e1.rng().next_u64(), e2.rng().next_u64());
+    }
+
+    #[test]
+    fn a_secret_replays_in_a_test_only() {
+        fn secret(env: &mut impl Env) -> [u8; 13] {
+            let mut bytes = [0; 13];
+            env.fill_secret(&mut bytes).unwrap();
+            bytes
+        }
+        assert_eq!(secret(&mut TestEnv::new(99)), secret(&mut TestEnv::new(99)));
+        assert_ne!(secret(&mut TestEnv::new(99)), secret(&mut TestEnv::new(98)));
+
+        let mut env = SystemEnv::new();
+        let first = secret(&mut env);
+        assert_ne!(first, [0; 13]);
+        assert_ne!(first, secret(&mut env));
     }
 }

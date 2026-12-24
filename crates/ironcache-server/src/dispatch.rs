@@ -39,10 +39,6 @@ use dispatch_conn_cmd::{
     cmd_persist_bgsave_fallback, cmd_persist_lastsave_fallback, cmd_persist_save_fallback,
     cmd_ping, cmd_select, cmd_shutdown_fallback, cmd_wait_fallback,
 };
-// `constant_time_eq` is referenced only by the dispatch unit tests (dispatch_tests.rs via
-// `use super::*`), so its re-export is `#[cfg(test)]`.
-#[cfg(test)]
-pub(crate) use dispatch_conn_cmd::constant_time_eq;
 // #625: WATCH/UNWATCH/EXEC transaction handling; `dispatch_inner` calls the entrypoints.
 #[path = "dispatch_txn.rs"]
 mod dispatch_txn;
@@ -155,8 +151,8 @@ pub struct ServerContext {
     /// permissions; the serve layer reads it for `AUTH` (resolve + cache the connection's
     /// `Arc<User>` once) and for the rare `ACL` admin verbs. The per-command ENFORCEMENT
     /// reads the connection's cached `Arc<User>`, NOT this registry, so the data hot path
-    /// never locks. `AclState::is_acl_active()` is a single relaxed-atomic gate the
-    /// enforcement layer checks first, so the no-ACL default deployment is byte-identical.
+    /// never locks. A connection without limits caches no user at all, so the no-ACL default
+    /// deployment pays a single test.
     pub acl: Arc<crate::acl::AclState>,
     /// The boot-resolved config (CLI > env > TOML > defaults), the lower-layer fold.
     /// `CONFIG GET` reads it for the restart-required params (bind/port/databases/...).
@@ -293,13 +289,11 @@ pub struct ServerContext {
 }
 
 impl ServerContext {
-    /// Whether a password is currently configured (auth required). Reads the runtime
-    /// overlay so a `CONFIG SET requirepass` takes effect for new commands. Takes the
-    /// overlay's lock (off the per-command hot path: the auth check is rare relative to
-    /// data commands, and the lock is uncontended in the single-threaded-per-shard model).
+    /// Whether a connection has to log in before it may do anything. One relaxed atomic load, read
+    /// on every command; see [`crate::acl::AclState::login_required`].
     #[must_use]
     pub fn requires_auth(&self) -> bool {
-        self.runtime.requires_auth()
+        self.acl.login_required()
     }
 
     /// The current effective `maxmemory` ceiling in bytes (a cheap atomic load from the
