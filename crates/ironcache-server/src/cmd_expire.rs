@@ -18,8 +18,10 @@
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores. What
 //! happens when the deadline comes is up to the store ([`ironcache_storage::ActiveExpiry`]).
 
+use crate::cmd_string::record_set;
 use crate::cmd_util::{ascii_upper, parse_i64};
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValue, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
@@ -213,6 +215,7 @@ fn expire_generic<S: Store>(
         }
 
         let at = UnixMillis(deadline_ms as u64);
+        record(EventClass::Generic, "expire", &req.args[1], db);
         RmwStep {
             action: RmwAction::Keep,
             expire: ExpireWrite::Set(at),
@@ -311,11 +314,14 @@ pub fn cmd_persist<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
         return Value::error(ErrorReply::wrong_arity("persist"));
     }
     store.rmw(db, &req.args[1], now, |entry| match entry {
-        RmwEntry::Occupied(o) if o.expire_at().is_some() => RmwStep {
-            action: RmwAction::Keep,
-            expire: ExpireWrite::Clear,
-            reply: Value::Integer(1),
-        },
+        RmwEntry::Occupied(o) if o.expire_at().is_some() => {
+            record(EventClass::Generic, "persist", &req.args[1], db);
+            RmwStep {
+                action: RmwAction::Keep,
+                expire: ExpireWrite::Clear,
+                reply: Value::Integer(1),
+            }
+        }
         // Present with no TTL, or absent: nothing to remove, reply 0.
         _ => keep_int(0),
     })
@@ -373,8 +379,16 @@ pub fn cmd_getex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
             // boundary); every other case keeps the key and adjusts the TTL.
             let (action, expire) = match ttl {
                 GetexTtl::Unchanged => (RmwAction::Keep, ExpireWrite::Unchanged),
-                GetexTtl::Set(at) => (RmwAction::Keep, ExpireWrite::Set(at)),
-                GetexTtl::Persist => (RmwAction::Keep, ExpireWrite::Clear),
+                GetexTtl::Set(at) => {
+                    record(EventClass::Generic, "expire", &req.args[1], db);
+                    (RmwAction::Keep, ExpireWrite::Set(at))
+                }
+                GetexTtl::Persist => {
+                    if o.expire_at().is_some() {
+                        record(EventClass::Generic, "persist", &req.args[1], db);
+                    }
+                    (RmwAction::Keep, ExpireWrite::Clear)
+                }
                 GetexTtl::SetPast => (RmwAction::Delete, ExpireWrite::Unchanged),
             };
             RmwStep {
@@ -487,14 +501,9 @@ fn setex_generic<S: Store>(
     if deadline_ms <= 0 {
         return Value::error(ErrorReply::invalid_expire_time(cmd_name));
     }
-    let at = UnixMillis(deadline_ms as u64);
-    store.upsert(
-        db,
-        &req.args[1],
-        NewValue::Bytes(&req.args[3]),
-        ExpireWrite::Set(at),
-        now,
-    );
+    let expire = ExpireWrite::Set(UnixMillis(deadline_ms as u64));
+    store.upsert(db, &req.args[1], NewValue::Bytes(&req.args[3]), expire, now);
+    record_set(&req.args[1], db, expire);
     Value::ok()
 }
 

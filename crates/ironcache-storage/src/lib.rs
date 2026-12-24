@@ -1042,8 +1042,8 @@ pub struct ZAddOutcome {
 }
 
 /// The outcome of a single ZINCRBY / ZADD INCR (one increment against one member).
-/// Distinguishes the three cases the command layer must reply to differently: the
-/// increment APPLIED (the new score), the increment was SUPPRESSED by a NX/XX/GT/LT flag
+/// Distinguishes the cases the command layer must treat differently: the increment APPLIED
+/// (the new score, and whether that is another one), it was SUPPRESSED by a NX/XX/GT/LT flag
 /// (the reply is nil), or the resulting score is NaN (an existing `+inf` incremented by
 /// `-inf`, or vice versa) which Redis reports as an error WITHOUT mutating the member.
 ///
@@ -1054,6 +1054,9 @@ pub struct ZAddOutcome {
 pub enum IncrOutcome {
     /// The increment applied; the value is the member's new (finite or infinite) score.
     Updated(f64),
+    /// The increment applied and made no difference: it was 0, or too small for this score,
+    /// which is the value. Nothing was written.
+    Same(f64),
     /// A NX/XX/GT/LT flag blocked the increment; the member is unchanged. INCR replies nil.
     Suppressed,
     /// The resulting score would be NaN (`+inf + -inf`); the member is left UNCHANGED and
@@ -1098,8 +1101,9 @@ pub trait ZSetValue {
 
     /// ZINCRBY / ZADD INCR: add `delta` to `member`'s score (creating it at `delta` if
     /// absent, UNLESS suppressed by `flags`), returning an [`IncrOutcome`]:
-    /// [`IncrOutcome::Updated`] with the new score on success, [`IncrOutcome::Suppressed`]
-    /// when a NX/XX/GT/LT flag blocks it (INCR replies nil), or [`IncrOutcome::Nan`] when
+    /// [`IncrOutcome::Updated`] with the new score on success, [`IncrOutcome::Same`] if that
+    /// is the score which the member had already, [`IncrOutcome::Suppressed`] when a
+    /// NX/XX/GT/LT flag blocks it (INCR replies nil), or [`IncrOutcome::Nan`] when
     /// the resulting score is NaN (`+inf + -inf`). The store NEVER stores a NaN: on the Nan
     /// outcome the member is left UNCHANGED so the command layer can return the
     /// resulting-score-is-NaN error over an unmutated value. The member ordering is

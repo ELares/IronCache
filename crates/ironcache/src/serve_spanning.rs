@@ -5,8 +5,8 @@
 //! [`super::serve_txn`]. For a command that needs several shards the two hardly differ: both use
 //! [`run_spanning`], and give it the inbox of a session if it needs to have the keys to itself.
 
-use super::{HomeShard, begin_steps, encode_into, publish_pending_keyspace_events};
-use crate::coordinator::Inbox;
+use super::{HomeShard, begin_steps, encode_into};
+use crate::coordinator::{Inbox, publish_pending_keyspace_events};
 use crate::locks::{self, Access};
 use crate::session::{Part, Refusal, Session};
 use crate::shards::{Shards, command};
@@ -162,25 +162,6 @@ impl Spanning {
             }
         }
     }
-
-    /// Whether the shards do their parts of it without knowing what the command is. Then what subscribers
-    /// are told about it (keyspace events) is up to the shard that runs it.
-    fn tells_at_home(self) -> bool {
-        match self {
-            Spanning::Combine
-            | Spanning::Sort
-            | Spanning::HandOver
-            | Spanning::SetAll
-            | Spanning::SwapDatabases => true,
-            // These are taken apart into commands, or the shards run the command itself.
-            Spanning::WholeKeyspace
-            | Spanning::Slot(_)
-            | Spanning::EachKey
-            | Spanning::MoveMember
-            | Spanning::MoveElement
-            | Spanning::PopFromFirst => false,
-        }
-    }
 }
 
 /// Whether a whole-keyspace command is only about the shard it arrives at.
@@ -307,10 +288,6 @@ pub(crate) async fn run_spanning(
         Spanning::SwapDatabases => crate::spanning_move::swap_databases(shards, request).await,
     };
     let reply = reply.unwrap_or_else(Value::error);
-    if spanning.tells_at_home() {
-        ironcache_config::notify::set_command_flags(home.ctx.runtime.notify_flags());
-        ironcache_server::notify::notify_for_command(cmd_upper, request, &reply, conn.db);
-    }
     encode_into(out, &reply, conn.proto);
 }
 

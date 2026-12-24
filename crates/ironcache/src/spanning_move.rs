@@ -8,12 +8,18 @@
 //! in its new place before it leaves the old one: if it cannot get there, it is not lost.
 //!
 //! A key can still expire on the way. Then what was found there has been moved, and that is the answer.
+//!
+//! What subscribers are told about a key (keyspace events) comes from the shard that has it. Since the
+//! element arrives before it leaves, an `SMOVE` is told as `sadd` and then `srem`, which on one shard, as
+//! in Redis, is the other way round. The two events of a `RENAME` belong together, so they both come from
+//! the shard that runs it.
 
 use crate::locks::{Access, LockSet};
 use crate::shards::{Here, Shards, command};
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record, set_command_flags};
 use ironcache_protocol::ErrorReply;
-use ironcache_server::cmd_keyspace::{parse_copy, parse_swapdb};
+use ironcache_server::cmd_keyspace::{parse_copy, parse_swapdb, record_rename};
 use ironcache_server::cmd_list::parse_move;
 use ironcache_server::{BlockOp, Request, Value, is_blocking_pop, parse_block};
 use ironcache_storage::{Keyspace, Store};
@@ -130,8 +136,14 @@ pub(crate) async fn hand_over(
         db: to_db,
         ..shards
     };
-    let put = there.write(destination, move |here, _| {
+    let put = there.write(destination, move |here, key| {
+        // If there is something whose time is up, it goes for that reason, and not because it is
+        // overwritten.
+        here.store.contains(here.db, key, here.now);
         here.store.insert_object(here.db, value);
+        if copies {
+            record(EventClass::Generic, "copy_to", key, here.db);
+        }
     });
     put.await?;
     if !copies {
@@ -139,6 +151,8 @@ pub(crate) async fn hand_over(
             here.store.delete(here.db, key, here.now);
         });
         delete.await?;
+        set_command_flags(shards.ctx.runtime.notify_flags());
+        record_rename(source, destination, shards.db);
     }
     Ok(match cmd_upper {
         b"RENAME" => Value::ok(),

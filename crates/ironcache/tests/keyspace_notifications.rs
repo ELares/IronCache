@@ -15,6 +15,9 @@
 //! pins it explicitly: a mutation with notifications disabled delivers NOTHING to a `__keyspace@`
 //! PSUBSCRIBE.
 
+mod common;
+
+use common::{Client, keys_of_each_shard};
 use ironcache::test_support::run_server_for_test;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -526,5 +529,56 @@ fn default_off_fires_nothing() {
         );
 
         server.shutdown_and_join().unwrap();
+    });
+}
+
+#[test]
+fn a_blocking_pop_tells_what_it_has_taken() {
+    common::run(async {
+        for shards in [1, 4] {
+            let (server, port) = common::boot(shards);
+            let keys = keys_of_each_shard(shards, 1);
+            let push = keys.iter().map(|key| format!("RPUSH {key} job"));
+            let push: Vec<String> = push.collect();
+            let pop = format!("BLPOP {} 0", keys.join(" "));
+            let mut other = Client::connect(port).await;
+            let mut subscriber = Client::connect(port).await;
+            subscriber.ask("SUBSCRIBE __keyevent@0__:lpop").await;
+            for round in 0..4 * shards {
+                let mut client = Client::connect(port).await;
+                if round % 2 == 0 {
+                    // The jobs are there already. The shard of this client has not run any other command
+                    // since the events were switched on.
+                    other.transaction(&push).await;
+                    other.ask("CONFIG SET notify-keyspace-events El").await;
+                    client.send([&pop]).await;
+                } else {
+                    // They come later.
+                    other.ask("CONFIG SET notify-keyspace-events El").await;
+                    client.send([&pop]).await;
+                    while !other
+                        .ask("INFO clients")
+                        .await
+                        .contains("blocked_clients:1")
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    other.transaction(&push).await;
+                }
+                let popped = client.reply().await;
+                let key = keys.iter().find(|key| popped == format!("[${key} $job]"));
+                let key = key.unwrap_or_else(|| panic!("{popped}"));
+                assert_eq!(
+                    subscriber.reply().await,
+                    format!("[$message $__keyevent@0__:lpop ${key}]"),
+                    "round {round}, {shards} shards"
+                );
+                // Off.
+                other.ask("CONFIG SET notify-keyspace-events ").await;
+                other.ask("FLUSHALL").await;
+            }
+            drop((other, subscriber));
+            server.shutdown_and_join().unwrap();
+        }
     });
 }

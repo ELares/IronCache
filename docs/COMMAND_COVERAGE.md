@@ -69,7 +69,13 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   with `-MOVED` / `-ASK` exactly like Redis Cluster; a multi-key command that spans slots is
   rejected with `CROSSSLOT`.
 - **Keyspace notifications.** `notify-keyspace-events` drives keyspace / keyevent Pub/Sub messages
-  (including `expired` / `evicted`); disabled by default so the write hot path pays nothing.
+  (including `expired` / `evicted`); disabled by default so the write hot path pays nothing. Every
+  command makes the events that it makes in Redis 7.4, also the `del` of a key whose last element is
+  taken. `keymiss` (`m`) and `new` (`n`) can be set, but are never sent.
+- **What counts as a change for `WATCH`** is what Redis counts: `HSET` of the value that a field has
+  already is a change, `SADD` of a member that is there already is none. The one difference is `PFCOUNT`.
+  In Redis it can be a change, because it stores the count it has worked out with the value. Here it
+  never writes.
 - **Hash fields with a TTL.** A field whose time is up is gone for every command from that moment on.
   (Redis 7.4 still counts it in `HLEN`, `HDEL` and `HSET` until its background task has removed it.) A
   replica hides it until the primary has removed it. There is no background task for fields here yet: the

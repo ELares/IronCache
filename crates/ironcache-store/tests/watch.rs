@@ -5,13 +5,14 @@
 //! (watch_snapshot/watch_is_dirty/unwatch) + the write-funnel notify, asserting:
 //!
 //! - a watched key that is OVERWRITTEN / DELETED / created-while-absent reads dirty;
-//! - a NO-OP in-place write (SADD of an existing member) still bumps the version ->
-//!   dirty (any write touches the version, matching Redis);
+//! - an in-place write that leaves the value as it was (HSET of the same value) still bumps
+//!   the version -> dirty; that a command has written nothing (SADD of an existing member)
+//!   is for the command to say, with `Keep` -> clean (both match Redis);
 //! - an EXPIRY (lazy reap) of a watched-live key reads dirty (present->absent);
 //! - the already-absent-at-WATCH rule: a watched-absent key that STAYS absent is clean,
 //!   but one that becomes present is dirty (the Redis 6.0.9+ `wk->expired` rule);
-//! - FLUSHDB / SWAPDB dirty every watched key in the affected db(s), INCLUDING
-//!   watched-but-absent keys;
+//! - FLUSHDB / SWAPDB dirty every watched key that is in the affected db(s), and leave one
+//!   that is not there clean;
 //! - the HOT-PATH fast gate: a connection that never WATCHes leaves `watched_count == 0`
 //!   and the `version_clock` does not advance across writes (the funnel notify does no
 //!   per-key work / no hash probe on the non-watching path);
@@ -35,8 +36,8 @@ fn store() -> ShardStore {
 }
 
 /// SADD one member through the store's in-place-mutation arm (create-on-missing via
-/// Insert, else Mutated), mirroring the command-layer handler so the no-op-write notify
-/// path is exercised through the real `Mutated` route.
+/// Insert, else Mutated, or Keep if it is there already), mirroring the command-layer
+/// handler.
 fn sadd(store: &mut ShardStore, key: &[u8], member: &[u8]) -> bool {
     let m = member.to_vec();
     store.rmw_mut(0, key, NOW, move |entry| match entry {
@@ -50,13 +51,34 @@ fn sadd(store: &mut ShardStore, key: &[u8], member: &[u8]) -> bool {
             let set = o.as_set_mut().expect("set");
             let was_new = set.add(&m, &th);
             RmwStep {
-                action: RmwAction::Mutated,
+                action: if was_new {
+                    RmwAction::Mutated
+                } else {
+                    RmwAction::Keep
+                },
                 expire: ExpireWrite::Unchanged,
                 reply: was_new,
             }
         }
         RmwEntry::Occupied(_) => unreachable!(),
     })
+}
+
+/// HSET one field of the hash that is at `key`, mirroring the command-layer handler: this is
+/// a write (`Mutated`) also if the field has this value already.
+fn hset(store: &mut ShardStore, key: &[u8], field: &[u8], value: &[u8]) {
+    store.rmw_mut(0, key, NOW, |entry| {
+        let RmwEntry::OccupiedMut(mut o) = entry else {
+            panic!("no hash");
+        };
+        let th = o.thresholds();
+        o.as_hash_mut().expect("hash").set(field, value, &th);
+        RmwStep {
+            action: RmwAction::Mutated,
+            expire: ExpireWrite::Unchanged,
+            reply: (),
+        }
+    });
 }
 
 /// EXPIRE-style TTL write through the read-only `rmw` Keep arm: set a new deadline on a
@@ -157,8 +179,8 @@ fn persist_of_a_watched_key_with_ttl_is_dirty() {
 #[test]
 fn bare_getex_no_ttl_option_does_not_dirty() {
     // SET k v; WATCH k; bare GETEX k (no TTL option -> ExpireWrite::Unchanged) -> CLEAN.
-    // The fix scopes the notify to the real-change branch, so a no-op TTL write keeps the
-    // key clean (matches Redis: a bare GETEX does not signalModifiedKey).
+    // This asks for no change of the TTL (matches Redis: a bare GETEX does not
+    // signalModifiedKey).
     let mut s = store();
     s.upsert(0, b"k", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
     let e = s.watch_snapshot(0, b"k", NOW);
@@ -170,9 +192,10 @@ fn bare_getex_no_ttl_option_does_not_dirty() {
 }
 
 #[test]
-fn no_op_expire_same_deadline_does_not_dirty() {
-    // A watched key with a TTL; EXPIRE to the SAME deadline -> no change -> CLEAN. The
-    // real-change scoping means an EXPIRE that does not move the deadline stays clean.
+fn expire_to_the_same_deadline_is_dirty() {
+    // A watched key with a TTL; EXPIRE to the SAME deadline -> dirty. Redis does not look
+    // whether the deadline was another one before (expireGenericCommand always calls
+    // signalModifiedKey).
     let mut s = store();
     let deadline = UnixMillis(100_000);
     s.upsert(
@@ -185,8 +208,8 @@ fn no_op_expire_same_deadline_does_not_dirty() {
     let e = s.watch_snapshot(0, b"k", NOW);
     assert!(expire(&mut s, b"k", deadline), "key was live");
     assert!(
-        !s.watch_is_dirty(&e, NOW),
-        "an EXPIRE that does not move the deadline is a no-op and does NOT dirty"
+        s.watch_is_dirty(&e, NOW),
+        "an EXPIRE dirties the watched key also if it does not move the deadline"
     );
 }
 
@@ -261,19 +284,32 @@ fn unrelated_write_does_not_dirty() {
 }
 
 #[test]
-fn no_op_in_place_write_dirties() {
-    // SADD s a; WATCH s; SADD s a (already a member -> no value change); -> dirty.
+fn whether_an_edit_dirties_is_for_the_command_to_say() {
+    // SADD s a; WATCH s; SADD s a (already a member -> the command keeps the value) -> clean.
     let mut s = store();
     assert!(sadd(&mut s, b"s", b"a"), "first SADD is new");
     let e = s.watch_snapshot(0, b"s", NOW);
     assert!(e.present_at_watch);
+    assert!(!sadd(&mut s, b"s", b"a"), "a member already");
     assert!(
-        !sadd(&mut s, b"s", b"a"),
-        "re-SADD of an existing member is a no-op"
+        !s.watch_is_dirty(&e, NOW),
+        "SADD of an existing member writes nothing"
     );
+    assert!(sadd(&mut s, b"s", b"b"), "a new one");
+    assert!(s.watch_is_dirty(&e, NOW), "a new member is a write");
+
+    // WATCH h; HSET h f v (the value that it has) -> dirty.
+    let hash = NewValueOwned::hash(vec![(b"f".to_vec(), b"v".to_vec())]);
+    s.rmw(0, b"h", NOW, |_| RmwStep {
+        action: RmwAction::Insert(hash),
+        expire: ExpireWrite::Clear,
+        reply: (),
+    });
+    let e = s.watch_snapshot(0, b"h", NOW);
+    hset(&mut s, b"h", b"f", b"v");
     assert!(
         s.watch_is_dirty(&e, NOW),
-        "a no-op write (SADD of an existing member) still bumps the version (Redis: any write touches the key)"
+        "HSET is a write also if the value is the same (Redis: hsetCommand always signals)"
     );
 }
 
@@ -337,10 +373,10 @@ fn watched_absent_then_created_dirties() {
 }
 
 #[test]
-fn flushdb_dirties_all_watches_including_absent() {
-    // SET k v; WATCH k (present) + WATCH gone (absent); FLUSHDB -> BOTH dirty (the
-    // resident key by remove_object's notify, the absent key by the bulk
-    // touch_all_watches_in_db).
+fn flushdb_dirties_the_watched_keys_that_were_there() {
+    // SET k v; WATCH k (present) + WATCH gone (absent); FLUSHDB -> k is dirty (by the notify
+    // of remove_object), and for gone nothing has changed (Redis: touchAllWatchedKeysInDb
+    // looks for the key too).
     let mut s = store();
     s.upsert(0, b"k", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
     let ek = s.watch_snapshot(0, b"k", NOW);
@@ -352,11 +388,9 @@ fn flushdb_dirties_all_watches_including_absent() {
         s.watch_is_dirty(&ek, NOW),
         "FLUSHDB dirties the resident watched key"
     );
-    // `gone` is still absent (present/absent unchanged), but its VERSION was bumped by
-    // the bulk flush signal, so it reads dirty.
     assert!(
-        s.watch_is_dirty(&eg, NOW),
-        "FLUSHDB dirties even a watched-but-absent key (touchAllWatchedKeysOnDb)"
+        !s.watch_is_dirty(&eg, NOW),
+        "FLUSHDB changes nothing about a key that was not there"
     );
 }
 
@@ -374,15 +408,26 @@ fn flushdb_does_not_dirty_a_watch_in_another_db() {
 
 #[test]
 fn swapdb_dirties_watches_in_both_dbs() {
-    // A key watched in db 0 and a key watched in db 1; SWAPDB 0 1 dirties both.
+    // A key watched in db 0 and a key watched in db 1; SWAPDB 0 1 dirties both. One that is
+    // in neither db stays clean, and so does one in another db.
     let mut s = store();
     s.upsert(0, b"a", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
     s.upsert(1, b"b", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
+    s.upsert(2, b"a", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
     let ea = s.watch_snapshot(0, b"a", NOW);
     let eb = s.watch_snapshot(1, b"b", NOW);
+    let elsewhere = s.watch_snapshot(1, b"a", NOW);
+    let gone = s.watch_snapshot(0, b"gone", NOW);
+    let other_db = s.watch_snapshot(2, b"a", NOW);
     s.swap_db(0, 1);
     assert!(s.watch_is_dirty(&ea, NOW), "SWAPDB dirties a watch in db a");
     assert!(s.watch_is_dirty(&eb, NOW), "SWAPDB dirties a watch in db b");
+    assert!(
+        s.watch_is_dirty(&elsewhere, NOW),
+        "it was not there, and is now"
+    );
+    assert!(!s.watch_is_dirty(&gone, NOW), "it is in neither of them");
+    assert!(!s.watch_is_dirty(&other_db, NOW), "db 2 is not swapped");
 }
 
 #[test]

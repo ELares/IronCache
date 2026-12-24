@@ -21,29 +21,43 @@
 use crate::cmd_util::parse_i64;
 use crate::dispatch::ServerContext;
 use crate::glob::glob_match;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, key_slot};
 use ironcache_storage::{DataType, Keyspace, MoveMode, MoveOutcome, ScanCursor, Store, UnixMillis};
 
 /// The default COUNT hint for SCAN when none is given (Redis SCAN default is 10).
 const SCAN_DEFAULT_COUNT: usize = 10;
 
-/// `DEL key [key ...]` -> the number of keys actually removed (live keys only).
-pub fn cmd_del<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("del"));
+/// Delete `key`, and record the event if it was there. Returns whether it was.
+pub(crate) fn remove_key<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> bool {
+    let removed = store.delete(db, key, now);
+    if removed {
+        record(EventClass::Generic, "del", key, db);
     }
-    let mut removed: i64 = 0;
+    removed
+}
+
+/// `DEL` and `UNLINK`: the number of keys actually removed (live keys only).
+fn del_generic<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    req: &Request,
+    cmd_name: &str,
+) -> Value {
+    if req.args.len() < 2 {
+        return Value::error(ErrorReply::wrong_arity(cmd_name));
+    }
+    let mut removed = 0;
     for key in &req.args[1..] {
-        if store.delete(db, key, now) {
-            removed += 1;
-            // KEYSPACE NOTIFICATION (PROD-8): fire `del` (class g) PER actually-deleted key. DEL is
-            // recorded HERE rather than in the central reply-driven table because the reply is the
-            // removed COUNT, not WHICH keys existed; only this loop knows which deletes really
-            // happened. `record` short-circuits on the disabled default, so this is zero-cost off.
-            ironcache_config::notify::record(ironcache_config::EventClass::Generic, "del", key, db);
-        }
+        removed += i64::from(remove_key(store, db, now, key));
     }
     Value::Integer(removed)
+}
+
+/// `DEL key [key ...]` -> the number of keys actually removed (live keys only).
+pub fn cmd_del<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    del_generic(store, db, now, req, "del")
 }
 
 /// `EXISTS key [key ...]` -> the count of existing keys, counting repeats (Redis:
@@ -95,19 +109,7 @@ pub fn cmd_touch<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 /// background free lands, UNLINK enqueues large-value frees; the wire result (the
 /// removed count) is unchanged, so this is forward-compatible.
 pub fn cmd_unlink<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("unlink"));
-    }
-    let mut removed: i64 = 0;
-    for key in &req.args[1..] {
-        if store.delete(db, key, now) {
-            removed += 1;
-            // KEYSPACE NOTIFICATION (PROD-8): UNLINK fires the same `del` event as DEL (Redis emits
-            // `del` for both), per actually-deleted key. Zero-cost when notifications are disabled.
-            ironcache_config::notify::record(ironcache_config::EventClass::Generic, "del", key, db);
-        }
-    }
-    Value::Integer(removed)
+    del_generic(store, db, now, req, "unlink")
 }
 
 /// `KEYS pattern` -> an array of every live key whose bytes match the glob `pattern`.
@@ -364,6 +366,15 @@ pub fn cmd_randomkey<S: Store + Keyspace>(
     }
 }
 
+/// Record the events of a `RENAME` or `RENAMENX` that has done its work. A key that was renamed to itself
+/// is as it was, so there is nothing to tell.
+pub fn record_rename(source: &[u8], destination: &[u8], db: u32) {
+    if source != destination {
+        record(EventClass::Generic, "rename_from", source, db);
+        record(EventClass::Generic, "rename_to", destination, db);
+    }
+}
+
 /// `RENAME src dst` -> `+OK`, or `-ERR no such key` if `src` is absent. Moves the
 /// value object INTACT (encoding + remaining TTL preserved); overwrites `dst` if it
 /// exists.
@@ -388,7 +399,10 @@ pub fn cmd_rename<S: Store + Keyspace>(
     match outcome {
         // RENAME never declines on a destination (replace=true), so DestExists/Copied
         // cannot occur; they fold into the success arm defensively.
-        MoveOutcome::Moved | MoveOutcome::DestExists | MoveOutcome::Copied => Value::ok(),
+        MoveOutcome::Moved | MoveOutcome::DestExists | MoveOutcome::Copied => {
+            record_rename(&req.args[1], &req.args[2], db);
+            Value::ok()
+        }
         MoveOutcome::NoSource => Value::error(ErrorReply::no_such_key()),
     }
 }
@@ -415,7 +429,10 @@ pub fn cmd_renamenx<S: Store + Keyspace>(
     );
     match outcome {
         // Copied cannot occur for a Rename mode; folded into success defensively.
-        MoveOutcome::Moved | MoveOutcome::Copied => Value::Integer(1),
+        MoveOutcome::Moved | MoveOutcome::Copied => {
+            record_rename(&req.args[1], &req.args[2], db);
+            Value::Integer(1)
+        }
         MoveOutcome::DestExists => Value::Integer(0),
         MoveOutcome::NoSource => Value::error(ErrorReply::no_such_key()),
     }
@@ -446,7 +463,10 @@ pub fn cmd_copy<S: Store + Keyspace>(
     );
     match outcome {
         // Moved cannot occur for a Copy mode; folded into success defensively.
-        MoveOutcome::Copied | MoveOutcome::Moved => Value::Integer(1),
+        MoveOutcome::Copied | MoveOutcome::Moved => {
+            record(EventClass::Generic, "copy_to", &req.args[2], dst_db);
+            Value::Integer(1)
+        }
         MoveOutcome::DestExists | MoveOutcome::NoSource => Value::Integer(0),
     }
 }
@@ -521,7 +541,11 @@ pub fn cmd_move<S: Store + Keyspace>(
     );
     match outcome {
         // Copied cannot occur for a Rename mode; folded into success defensively.
-        MoveOutcome::Moved | MoveOutcome::Copied => Value::Integer(1),
+        MoveOutcome::Moved | MoveOutcome::Copied => {
+            record(EventClass::Generic, "move_from", &req.args[1], db);
+            record(EventClass::Generic, "move_to", &req.args[1], dst_db);
+            Value::Integer(1)
+        }
         MoveOutcome::NoSource | MoveOutcome::DestExists => Value::Integer(0),
     }
 }

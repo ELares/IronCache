@@ -1696,6 +1696,7 @@ impl ZSetValue for ZSetVal {
         }
     }
 
+    #[allow(clippy::float_cmp)] // Redis compares the scores like this too.
     fn incr(
         &mut self,
         member: &[u8],
@@ -1729,6 +1730,9 @@ impl ZSetValue for ZSetVal {
         }
         if !gate_passes(cur, new, flags) {
             return IncrOutcome::Suppressed; // GT/LT gate failed: INCR -> nil.
+        }
+        if new == cur {
+            return IncrOutcome::Same(new);
         }
         self.put(member, new, thresholds);
         IncrOutcome::Updated(new)

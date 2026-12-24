@@ -62,7 +62,7 @@ pub(crate) async fn combine(
                 range.read(here.store, here.db, here.now, key)
             });
             let pairs = pairs.await??;
-            store_pairs(shards, &args[1], pairs).await
+            store_pairs(shards, &args[1], "zrangestore", pairs).await
         }
         b"BITOP" => {
             let op = parse_bitop(request)?;
@@ -120,7 +120,7 @@ async fn combine_and_store_sets(
 ) -> Result<Value, ErrorReply> {
     let members = set_combine(op, &read_sets(shards, &args[2..]).await?);
     let store = shards.write(&args[1], move |here, key| {
-        store_set(here.store, here.db, here.now, key, members)
+        store_set(here.store, here.db, here.now, key, op, members)
     });
     store.await
 }
@@ -147,16 +147,17 @@ async fn aggregate_and_store(
 ) -> Result<Value, ErrorReply> {
     let args = Aggregation::parse(request, op, true)?;
     let pairs = args.combine(read_agg_sources(shards, &args.keys).await?);
-    store_pairs(shards, &request.args[1], pairs).await
+    store_pairs(shards, &request.args[1], op.store_command(), pairs).await
 }
 
 async fn store_pairs(
     shards: Shards<'_>,
     destination: &Bytes,
+    command: &'static str,
     pairs: Vec<ScoredMember>,
 ) -> Result<Value, ErrorReply> {
     let store = shards.write(destination, move |here, key| {
-        store_zset(here.store, here.db, here.now, key, pairs)
+        store_zset(here.store, here.db, here.now, key, command, pairs)
     });
     store.await
 }

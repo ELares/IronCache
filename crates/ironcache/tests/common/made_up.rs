@@ -3,7 +3,7 @@
 //! too, and has to do the same there.
 
 use super::{Client, Reply};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 /// What a server is compared with.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14,41 +14,66 @@ pub enum Like {
     Redis,
 }
 
-/// Send `rounds` commands and transactions to the server at `port`, and the same ones to `other`, which it
-/// is compared with. They have to give the same replies, and to have the same data all along.
+/// Send `rounds` commands and transactions to the server at `port`, and the same ones to the server at
+/// `other_port`, which it is compared with. They have to give the same replies, to have the same data all
+/// along, and to agree about what has changed: in what they tell subscribers about each key (keyspace
+/// events), and to a client that watches one.
 ///
-/// The server gets them over `connections` different ones, so that they do not all come in at the same
-/// shard.
+/// The server gets the commands over `connections` different ones, so that they do not all come in at the
+/// same shard.
 pub async fn compare(
     like: Like,
-    other: &mut Client,
+    other_port: u16,
     port: u16,
     connections: usize,
     seed: u64,
     rounds: usize,
 ) {
     let mut script = Script { state: seed, like };
-    let mut clients = Vec::new();
-    for _ in 0..connections {
-        clients.push(Client::connect(port).await);
-    }
+    let mut other = Side::connect(other_port, 1).await;
+    let mut ours = Side::connect(port, connections).await;
     let mut latest = VecDeque::new();
     for round in 1..=rounds {
         let commands = script.next();
-        let client = script.below(clients.len());
-        let client = &mut clients[client];
-        other.send(&commands).await;
-        client.send(&commands).await;
+        let client_number = script.below(connections);
         latest.push_back(commands.join("; "));
         if latest.len() > 25 {
             latest.pop_front();
         }
-        let expected = replies(other, &commands, like).await;
+        let keys = keys_of(&commands);
+        let watched = (!keys.is_empty()).then(|| script.one_of(&keys));
+        if let Some(key) = watched {
+            other.watch(key).await;
+            ours.watch(key).await;
+        }
+
+        let other_client = &mut other.clients[0];
+        let client = &mut ours.clients[client_number];
+        other_client.send(&commands).await;
+        client.send(&commands).await;
+        let expected = replies(other_client, &commands, like).await;
         let found = replies(client, &commands, like).await;
         assert_eq!(found, expected, "seed {seed}, after\n{latest:#?}");
+
+        if let Some(key) = watched {
+            let expected = other.has_changed().await;
+            let found = ours.has_changed().await;
+            assert_eq!(
+                found, expected,
+                "seed {seed}: has {key} changed, after\n{latest:#?}"
+            );
+        }
+        let expected = other.events().await;
+        let found = ours.next_events(expected.len()).await;
+        assert_eq!(
+            by_key(found),
+            by_key(expected),
+            "seed {seed}, after\n{latest:#?}"
+        );
+
         if round % 25 == 0 {
-            let expected = everything(other, like).await;
-            let found = everything(client, like).await;
+            let expected = everything(&mut other.clients[0], like).await;
+            let found = everything(&mut ours.clients[client_number], like).await;
             let pairs = expected.iter().zip(&found);
             let different: Vec<_> = pairs
                 .filter(|(expected, found)| expected != found)
@@ -59,6 +84,102 @@ pub async fn compare(
             );
         }
     }
+    let too_many = ours.events().await;
+    assert!(too_many.is_empty(), "seed {seed}: {too_many:?}");
+}
+
+/// One of the two servers.
+struct Side {
+    /// They send the commands.
+    clients: Vec<Client>,
+    /// This one watches a key meanwhile.
+    watcher: Client,
+    /// And this one is told what happens to all the keys.
+    subscriber: Client,
+}
+
+/// A channel and a message.
+type Event = (String, String);
+
+impl Side {
+    /// The server at `port`. It has to be empty in the beginning.
+    async fn connect(port: u16, connections: usize) -> Self {
+        let mut clients = Vec::new();
+        for _ in 0..connections {
+            clients.push(Client::connect(port).await);
+        }
+        let watcher = Client::connect(port).await;
+        let mut subscriber = Client::connect(port).await;
+        subscriber.ask("FLUSHALL").await;
+        // Without `x`: nobody knows when a key goes whose time was up from the start.
+        subscriber
+            .ask("CONFIG SET notify-keyspace-events Kg$lshze")
+            .await;
+        subscriber.ask("PSUBSCRIBE __keyspace@*").await;
+        Side {
+            clients,
+            watcher,
+            subscriber,
+        }
+    }
+
+    async fn watch(&mut self, key: &str) {
+        assert_eq!(self.watcher.ask(format!("WATCH {key}")).await, "+OK");
+    }
+
+    /// Whether the key that is watched has changed. This ends the watch.
+    async fn has_changed(&mut self) -> bool {
+        self.watcher.transaction(&["PING"]).await == "*-1"
+    }
+
+    /// The events so far. (On a server with several shards, this can miss the latest ones.)
+    async fn events(&mut self) -> Vec<Event> {
+        self.clients[0].ask("PUBLISH __keyspace@end x").await;
+        let mut events = Vec::new();
+        loop {
+            let next = self.next_events(1).await.pop().expect("the end");
+            if next.0 == "$__keyspace@end" {
+                return events;
+            }
+            events.push(next);
+        }
+    }
+
+    /// The next events. There are fewer than `count` if no more come.
+    async fn next_events(&mut self, count: usize) -> Vec<Event> {
+        let mut events = Vec::new();
+        while events.len() < count {
+            match self.subscriber.value_in_time().await {
+                Some(Reply::Array(message)) => {
+                    events.push((message[2].to_string(), message[3].to_string()));
+                }
+                Some(reply) => panic!("what is {reply}?"),
+                None => break,
+            }
+        }
+        events
+    }
+}
+
+/// What has happened to each key, one after the other. What happens to different keys can be told in another
+/// order.
+fn by_key(events: Vec<Event>) -> BTreeMap<String, Vec<String>> {
+    let mut keys = BTreeMap::<_, Vec<_>>::new();
+    for (channel, event) in events {
+        keys.entry(channel).or_default().push(event);
+    }
+    keys
+}
+
+/// The keys that are named in `commands`.
+fn keys_of(commands: &[String]) -> Vec<&str> {
+    let words = commands.iter().flat_map(|command| command.split(' '));
+    words
+        .filter(|word| {
+            let kind = word.split_once(':').map_or("", |(kind, _)| kind);
+            KINDS.contains(&kind)
+        })
+        .collect()
 }
 
 /// The replies to `commands`, each with its command. Those of a transaction follow its `+QUEUED`s.
@@ -158,6 +279,7 @@ const FORMS: &[&str] = &[
     // From one to another.
     "RENAME[|NX] [{list} {list}|{set} {set}|{zset} {zset}|{string} {string}|{hll} {hll}|{any} {any}]",
     "COPY [{list} {list}|{set} {set}|{zset} {zset}|{any} {any}][| DB 1| DB 0][| REPLACE]",
+    "MOVE {any} [0|1]",
     "SMOVE {set} {set} {element}",
     "SMOVE {set} {set} {element}",
     "LMOVE {list} {list} [LEFT|RIGHT] [LEFT|RIGHT]",

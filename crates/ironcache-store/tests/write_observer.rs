@@ -94,8 +94,9 @@ fn install(s: &mut ShardStore) -> Rc<RefCell<Vec<Event>>> {
 }
 
 /// SADD one member through the in-place-mutation arm (create-on-missing via Insert, else
-/// Mutated), mirroring the command-layer handler so the non-emptying in-place fire path is
-/// exercised through the real `Mutated` route. Returns whether the member was new.
+/// Mutated), so the non-emptying in-place fire path is exercised through the real `Mutated`
+/// route. (The command-layer handler keeps the value if the member is there already. This one
+/// says `Mutated` then too.) Returns whether the member was new.
 fn sadd(s: &mut ShardStore, key: &[u8], member: &[u8]) -> bool {
     let m = member.to_vec();
     s.rmw_mut(0, key, NOW, move |entry| match entry {
@@ -344,9 +345,9 @@ fn inplace_collection_edit_fires_on_put_post_image() {
 
 #[test]
 fn noop_inplace_edit_still_fires_on_put() {
-    // SADD s a; SADD s a (member already present -> no value change). Any write is observed,
-    // so the no-op in-place edit STILL fires on_put (the same any-write semantics the WATCH
-    // gate uses).
+    // SADD s a; SADD s a (member already present -> no value change). Whether an edit is a
+    // write is for the command to say, and `Mutated` says so: it fires on_put, whatever the
+    // value is (the same semantics the WATCH gate uses).
     let mut s = store();
     assert!(sadd(&mut s, b"s", b"a"), "first SADD is new");
     let log = install(&mut s);
@@ -359,7 +360,7 @@ fn noop_inplace_edit_still_fires_on_put() {
             bytes: Vec::new(),
             ty: DataType::Set,
         }],
-        "a no-op in-place edit still fires on_put (any write is observed)"
+        "an in-place edit fires on_put if the command calls it a write"
     );
 }
 

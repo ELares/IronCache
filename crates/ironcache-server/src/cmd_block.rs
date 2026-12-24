@@ -21,8 +21,9 @@
 //! mutation path (the rmw closures), so a blocking pop fires the same `lpop`/`rpop`/
 //! `zpopmin`/`zpopmax` event as the non-blocking pop.
 
-use crate::cmd_list::{MpopArgs, parse_mpop_args};
+use crate::cmd_list::{MpopArgs, parse_mpop_args, record_pop};
 use crate::cmd_util::{ascii_upper, parse_f64};
+use crate::cmd_zset::{finish_removal, pop_event};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{ExpireWrite, RmwAction, RmwEntry, RmwStep, Store, UnixMillis};
@@ -417,6 +418,7 @@ fn try_bpop<S: Store>(
                     // An empty list is never stored, so this is unreachable; skip defensively.
                     return keep(Value::Null);
                 };
+                record_pop(key, db, left);
                 let reply = Value::Array(Some(vec![bulk(key.clone()), bulk(elem)]));
                 let action = if list.is_empty() {
                     RmwAction::Delete
@@ -538,16 +540,7 @@ fn try_bzpop<S: Store>(
                     bulk(member),
                     Value::Double(score),
                 ]));
-                let action = if zset.is_empty() {
-                    RmwAction::Delete
-                } else {
-                    RmwAction::Mutated
-                };
-                RmwStep {
-                    action,
-                    expire: ExpireWrite::Unchanged,
-                    reply,
-                }
+                finish_removal(zset, pop_event(max), key, db, reply)
             }
             RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
         });

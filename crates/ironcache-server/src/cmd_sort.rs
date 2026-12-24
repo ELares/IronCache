@@ -31,8 +31,10 @@
 //! Text is compared byte by byte, which is what Redis does in the C locale.
 
 use crate::cmd_hash::value_of_field;
+use crate::cmd_keyspace::remove_key;
 use crate::cmd_util::{ascii_upper, parse_f64, parse_i64};
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, key_slot};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
@@ -398,14 +400,17 @@ pub fn store_sorted<S: Store>(
 ) -> Value {
     let length = result.len() as i64;
     if result.is_empty() {
-        store.delete(db, destination, now);
+        remove_key(store, db, now, destination);
     } else {
         // What a `GET` did not find is an empty element.
         let elements = result.into_iter().map(Option::unwrap_or_default).collect();
-        store.rmw(db, destination, now, move |_| RmwStep {
-            action: RmwAction::Replace(NewValueOwned::list(elements)),
-            expire: ExpireWrite::Clear,
-            reply: (),
+        store.rmw(db, destination, now, move |_| {
+            record(EventClass::List, "sortstore", destination, db);
+            RmwStep {
+                action: RmwAction::Replace(NewValueOwned::list(elements)),
+                expire: ExpireWrite::Clear,
+                reply: (),
+            }
         });
     }
     Value::Integer(length)

@@ -38,7 +38,6 @@ pub mod conn;
 pub mod dispatch;
 pub mod glob;
 pub mod memory;
-pub mod notify;
 pub mod rdb;
 pub mod route;
 

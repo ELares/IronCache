@@ -995,25 +995,29 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
     }
 
-    /// Dirty EVERY watched key in `db` (TRANSACTIONS.md, PR-10b): bump the version of
-    /// each watch slot whose db matches, INCLUDING watched-but-ABSENT keys. This is the
-    /// FLUSHDB/SWAPDB signal -- Redis's `touchAllWatchedKeysOnDb` (src/multi.c) dirties
-    /// every key watched in the flushed/swapped db, not just the resident ones, so a
-    /// watched key that was absent at WATCH and would have stayed absent is now dirtied
-    /// by the bulk operation (a flushed db is a structural change every watcher must see).
+    /// The WATCH notify for SWAPDB (TRANSACTIONS.md, PR-10b): the databases `a` and `b` trade
+    /// places. That changes a watched key which is in one of them, or in both. For one that is
+    /// in neither nothing changes, and Redis leaves it out too (`touchAllWatchedKeysInDb`).
     ///
     /// Gated behind the `watched_count` fast path: when nothing is watched this is a
-    /// single integer check. Otherwise it iterates the watch slots ONCE (O(watched keys),
-    /// not O(db)). Determinism: bumps the u64 `version_clock` counter, no clock/RNG.
-    fn touch_all_watches_in_db(&mut self, db: u32) {
+    /// single integer check. Otherwise it looks at each watched key once (O(watched keys),
+    /// not O(db)).
+    fn touch_watches_of_swap(&mut self, a: u32, b: u32) {
         if self.watched_count == 0 {
             return;
         }
-        for (slot_db, slot) in &mut self.watch_versions {
-            if slot_db.0 == db {
-                self.version_clock += 1;
-                slot.version = self.version_clock;
-            }
+        let is_there = |db: u32, key: &[u8]| {
+            let hash = self.key_hash(key);
+            let table = self.slot_table(self.db_index(db), key);
+            table.is_some_and(|table| table.find(hash, |e| e.key() == key).is_some())
+        };
+        let watched = self.watch_versions.keys();
+        let changed: Vec<(u32, Box<[u8]>)> = watched
+            .filter(|(db, key)| (*db == a || *db == b) && (is_there(a, key) || is_there(b, key)))
+            .cloned()
+            .collect();
+        for (db, key) in changed {
+            self.touch_watch(db, &key);
         }
     }
 
@@ -1394,6 +1398,40 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         Some(entry)
     }
 
+    /// Remove the live `key` because of what a command did to it ([`RmwAction::Delete`], or an edit that
+    /// left nothing), and record the `del` that Redis sends then.
+    ///
+    /// [`Store::delete`] records nothing. It also takes away what goes for another reason, such as the
+    /// source of a `RENAME`, or a key that the primary has removed.
+    fn remove_for_step(&mut self, db: u32, db_idx: usize, key: &[u8]) {
+        // This also tells those who WATCH the key, and the write observer.
+        if self.remove_object(db, db_idx, key) {
+            ironcache_config::notify::record(ironcache_config::EventClass::Generic, "del", key, db);
+        }
+    }
+
+    /// Leave the value of the live `key` as it is, and do to its deadline what a command asked for
+    /// ([`RmwAction::Keep`]). `old` is the deadline that it has.
+    fn keep_value(
+        &mut self,
+        db: u32,
+        db_idx: usize,
+        key: &[u8],
+        expire: ExpireWrite,
+        old: Option<UnixMillis>,
+    ) {
+        let new = resolve_expire(expire, old);
+        // To set a deadline counts as a change for a WATCH, as in Redis, also if it was the same before.
+        if new != old || matches!(expire, ExpireWrite::Set(_)) {
+            self.touch_watch(db, key);
+        }
+        if new != old {
+            self.set_entry_expire(db_idx, key, new);
+            // The deadline changes in place, without `put_object`, so the write observer is told here.
+            self.observe_put(db, db_idx, key);
+        }
+    }
+
     /// Set the TTL deadline of the entry for `key` in table `db_idx` (the TTL-only
     /// write path shared by the `rmw`/`rmw_mut` Keep/Mutated arms). For a Str entry an
     /// add/remove of the deadline rebuilds the blob (the 8-byte field appears/
@@ -1667,36 +1705,15 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         };
 
         match step.action {
-            RmwAction::Keep => {
-                // Value untouched; the TTL may still change (e.g. a future GETEX).
+            // The value stays; the TTL may change. This arm hands out nothing that could be edited, so
+            // `Mutated` says the same as `Keep` here.
+            RmwAction::Keep | RmwAction::Mutated => {
                 if live {
-                    let new_deadline = match step.expire {
-                        ExpireWrite::Unchanged => old_deadline,
-                        other => resolve_expire(other, old_deadline),
-                    };
-                    if new_deadline != old_deadline {
-                        // WATCH notify (PR-10b): a TTL change on a watched key IS a write
-                        // (EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT/PERSIST/GETEX-with-TTL all
-                        // signal in Redis -> keyModified -> touchWatchedKey). Scoped to the
-                        // real-change branch: a no-op TTL write (bare GETEX, an EXPIRE that
-                        // does not move the deadline) keeps the key CLEAN, matching Redis.
-                        self.touch_watch(db, key);
-                        self.set_entry_expire(db_idx, key, new_deadline);
-                        // Write observer (HA-5a): a real TTL change (EXPIRE/PEXPIRE/PERSIST/
-                        // GETEX-with-TTL) is an applied write to the key. `set_entry_expire`
-                        // patches the deadline in place (it does not go through put_object),
-                        // so fire the post-image here with the new deadline; gated behind the
-                        // `repl_active` fast path. Scoped to the real-change branch (mirrors
-                        // the WATCH notify above), so a no-op TTL write fires nothing.
-                        self.observe_put(db, db_idx, key);
-                    }
+                    self.keep_value(db, db_idx, key, step.expire, old_deadline);
                 }
             }
             RmwAction::Insert(v) | RmwAction::Replace(v) => {
-                let new_deadline = match step.expire {
-                    ExpireWrite::Unchanged => old_deadline,
-                    other => resolve_expire(other, old_deadline),
-                };
+                let new_deadline = resolve_expire(step.expire, old_deadline);
                 // Materialize the new value against the LIVE encoding thresholds (#40): a
                 // create-on-missing collection (e.g. RPUSH on a fresh key) respects a runtime
                 // `CONFIG SET *-max-listpack-*`. A `Copy` snapshot read; non-collection values ignore
@@ -1708,22 +1725,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             }
             RmwAction::Delete => {
                 if live {
-                    // remove_object fires the write observer (on_remove).
-                    self.remove_object(db, db_idx, key);
-                }
-            }
-            // The READ-ONLY rmw arm hands out no mutable handle, so there is nothing
-            // to measure: Mutated is treated as Keep (TTL effect still honored). A
-            // value-internal in-place edit must go through `rmw_mut` (OccupiedMut).
-            RmwAction::Mutated => {
-                if live {
-                    let new_deadline = match step.expire {
-                        ExpireWrite::Unchanged => old_deadline,
-                        other => resolve_expire(other, old_deadline),
-                    };
-                    if new_deadline != old_deadline {
-                        self.set_entry_expire(db_idx, key, new_deadline);
-                    }
+                    self.remove_for_step(db, db_idx, key);
                 }
             }
         }
@@ -1827,29 +1829,11 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         match step.action {
             RmwAction::Keep => {
                 if live {
-                    let new_deadline = match step.expire {
-                        ExpireWrite::Unchanged => old_deadline,
-                        other => resolve_expire(other, old_deadline),
-                    };
-                    if new_deadline != old_deadline {
-                        // WATCH notify (PR-10b): same as the read-only `rmw` Keep arm -- a
-                        // TTL change on a watched key is a write, scoped to the real-change
-                        // branch so a no-op TTL write stays clean (matches Redis).
-                        self.touch_watch(db, key);
-                        self.set_entry_expire(db_idx, key, new_deadline);
-                        // Write observer (HA-5a): a real TTL change is an applied write;
-                        // `set_entry_expire` patches in place (not through put_object), so
-                        // fire the post-image here. Same real-change scoping as the WATCH
-                        // notify, gated behind `repl_active`.
-                        self.observe_put(db, db_idx, key);
-                    }
+                    self.keep_value(db, db_idx, key, step.expire, old_deadline);
                 }
             }
             RmwAction::Insert(v) | RmwAction::Replace(v) => {
-                let new_deadline = match step.expire {
-                    ExpireWrite::Unchanged => old_deadline,
-                    other => resolve_expire(other, old_deadline),
-                };
+                let new_deadline = resolve_expire(step.expire, old_deadline);
                 // Materialize the new value against the LIVE encoding thresholds (#40): a
                 // create-on-missing collection (e.g. RPUSH on a fresh key) respects a runtime
                 // `CONFIG SET *-max-listpack-*`. A `Copy` snapshot read; non-collection values ignore
@@ -1861,7 +1845,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             }
             RmwAction::Delete => {
                 if live {
-                    self.remove_object(db, db_idx, key);
+                    self.remove_for_step(db, db_idx, key);
                 }
             }
             // The in-place collection edit already happened on the borrowed handle, and its size
@@ -1870,24 +1854,14 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             RmwAction::Mutated => {
                 if live {
                     if emptied {
-                        // The WATCH notify fires inside remove_object (an
-                        // emptied collection is a delete), so it is NOT fired again here
-                        // -- each logical write bumps the version exactly once.
-                        self.remove_object(db, db_idx, key);
+                        // This also tells those who WATCH the key.
+                        self.remove_for_step(db, db_idx, key);
                     } else {
-                        // WATCH notify (PR-10b): a non-emptying in-place collection edit IS
-                        // a write to the key, so it must bump a watched key's version EVEN
-                        // when the edit is a no-op on the value (SADD of an existing member,
-                        // HSET of the same value) -- Redis treats any write command touching
-                        // the key as a modification. The funnel functions
-                        // (put_object/remove_object) are NOT called on this non-emptying
-                        // same-size in-place path, so the notify must fire here. (The emptied
-                        // branch above already notifies via remove_object.)
+                        // Whether the edit changed the key is for the command to say, and it says so
+                        // with `Mutated`. In Redis, HSET counts as a change also if the field had this
+                        // value before, but SADD of a member that is there does not: that is a `Keep`.
                         self.touch_watch(db, key);
-                        let new_deadline = match step.expire {
-                            ExpireWrite::Unchanged => old_deadline,
-                            other => resolve_expire(other, old_deadline),
-                        };
+                        let new_deadline = resolve_expire(step.expire, old_deadline);
                         if new_deadline != old_deadline {
                             self.set_entry_expire(db_idx, key, new_deadline);
                         }
@@ -1895,11 +1869,8 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                         // (LPUSH/SADD/HSET/ZADD...) is an applied write that NEVER funnels
                         // through put_object/remove_object on this path, so fire it here --
                         // AFTER the encoding recompute + TTL apply, so the post-image the
-                        // observer borrows is the fully-committed edited entry. Fired
-                        // unconditionally in the non-emptying branch (like the WATCH notify
-                        // above), so even a no-op same-size edit (SADD of an existing member)
-                        // is observed. Gated behind `repl_active`. (The emptied branch above
-                        // already fired on_remove via remove_object.)
+                        // observer borrows is the fully-committed edited entry. Gated behind
+                        // `repl_active`. (In the emptied branch above, the removal told it.)
                         self.observe_put(db, db_idx, key);
                     }
                 }
@@ -2078,15 +2049,12 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
         let mut removed = 0u64;
         for key in &keys {
             // remove_object fires the accounting hook and frees bytes
-            // (and notifies the WATCH version of each resident watched key, PR-10b).
+            // (and notifies the WATCH version of each resident watched key, PR-10b. For a
+            // watched key that is not there, nothing changes).
             if self.remove_object(db, db_idx, key) {
                 removed += 1;
             }
         }
-        // WATCH (PR-10b): also dirty every key WATCHED in this db that was NOT resident
-        // (a watched-absent key), matching Redis touchAllWatchedKeysOnDb -- a FLUSHDB
-        // signals all of the db's watched keys, not only the ones that held a value.
-        self.touch_all_watches_in_db(db);
         // Often there are no deadlines left now, and then this frees all timers.
         self.trim_timers(0);
         removed
@@ -2176,12 +2144,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             self.dbs.swap(ai, bi);
             self.may_expire.swap(ai, bi);
             self.timers.swap_dbs(ai, bi);
-            // WATCH (PR-10b): the contents under db `a` and db `b` both changed wholesale,
-            // so every key watched in EITHER db is dirtied. Redis treats SWAPDB like a
-            // flush of both dbs for watch purposes (the watched (db,key) now maps to a
-            // different value or to absence). Bumps all watch slots in both dbs.
-            self.touch_all_watches_in_db(a);
-            self.touch_all_watches_in_db(b);
+            self.touch_watches_of_swap(a, b);
             // SNAPSHOT DIRTY-TRACKING (#676): SWAPDB creates/destroys no entry, so the write
             // funnel fires no `observe_*` hook, yet both dbs' contents changed wholesale. When a
             // delta is tracking, dirty (a, k) AND (b, k) for every key now resident in EITHER db:

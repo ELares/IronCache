@@ -22,12 +22,28 @@
 //! compact bitset, with the canonical Redis re-emit order; and (b) a PER-SHARD
 //! thread-local [`PENDING`] buffer the engine RECORDS events into during a command and
 //! DRAINS after the reply, plus the free functions over it ([`record`], [`drain`],
-//! [`flags_for_command`]). The engine (the `ironcache-server` command handlers + the
-//! `ironcache-store` expiry/eviction paths) calls [`record`] after a successful
-//! mutation; the serve layer reads [`flags_for_command`] / [`drain`] and PUBLISHes each
-//! recorded event through the existing Pub/Sub fan-out. Keeping the buffer here (the one
-//! crate both the command layer AND the store depend on) avoids a new cross-crate edge
-//! while staying lock-free (a thread-local, ADR-0002 shared-nothing).
+//! [`flags_for_command`]). The engine calls [`record`] when it has changed something; the
+//! serve layer sets the flags, and then [`drain`]s and PUBLISHes each recorded event through
+//! the existing Pub/Sub fan-out. Keeping the buffer here (the one crate both the command
+//! layer AND the store depend on) avoids a new cross-crate edge while staying lock-free (a
+//! thread-local, ADR-0002 shared-nothing).
+//!
+//! ## Who records what
+//!
+//! - A command handler records its own event, at the place where it knows that it has
+//!   changed something, and only then: `SADD` of a member that is in the set already is no
+//!   event. The names are those of Redis, which are not always the name of the command
+//!   (`SETEX` is a `set` and an `expire`, `INCR` an `incrby`, `BLPOP` an `lpop`).
+//! - The store records the `del` of a key that goes because a command has taken the last
+//!   element out of it, or has set a deadline in the past. That comes after the event of the
+//!   command. (`DEL` itself and a command with an empty result to store use a helper of the
+//!   handlers for it.) It records `expired` and `evicted` too.
+//!
+//! ## What never fires
+//!
+//! - Streams (`t`) and modules (`d`): IronCache has none.
+//! - `keymiss` (`m`) and `new` (`n`), which are not in `A` either. The letters are recognized,
+//!   so that a `CONFIG SET notify-keyspace-events Km` round-trips, but there is no such event.
 
 use std::cell::{Cell, RefCell};
 
@@ -48,8 +64,10 @@ use std::cell::{Cell, RefCell};
 /// - `z` zset    (ZADD / ZREM / ZINCR / ZPOPMIN ...)
 /// - `x` expired (a key removed because its TTL passed -> the `expired` event)
 /// - `e` evicted (a key removed by the maxmemory policy -> the `evicted` event)
-/// - `n` new key (a key created where none existed -> the `new` event; EXCLUDED from `A`)
-/// - `m` key miss (a read of an absent key -> the `keymiss` event; EXCLUDED from `A`)
+/// - `n` new key (a key created where none existed -> the `new` event; EXCLUDED from `A`;
+///   never fires here)
+/// - `m` key miss (a read of an absent key -> the `keymiss` event; EXCLUDED from `A`; never
+///   fires here)
 /// - `t` stream / `d` module: recognized in the flag string for Redis parity but NEVER
 ///   fire here (IronCache has no streams or modules; documented as skipped).
 /// - `A` alias = `g$lshzxet` (everything EXCEPT `K`/`E`/`m`/`n`, exactly Redis's `A`).

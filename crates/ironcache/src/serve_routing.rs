@@ -13,7 +13,7 @@ use super::{
     shard_blocking, subscriber_gate_blocks, try_handle_pubsub, try_raft_cluster_mutator,
     watch_across_shards,
 };
-use crate::coordinator;
+use crate::coordinator::{self, publish_pending_keyspace_events};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
@@ -1536,43 +1536,4 @@ pub(crate) fn wake_blocking_waiters_home(db: u32, cmd_upper: &[u8], request: &Re
 pub(crate) fn wake_blocking_waiters_for_shard(db: u32, request: &Request) {
     let cmd_upper = ascii_upper(request.command());
     wake_blocking_waiters_home(db, &cmd_upper, request);
-}
-
-/// DRAIN this shard's pending keyspace events (PROD-8) and PUBLISH each through the EXISTING
-/// Pub/Sub fan-out ([`coordinator::fan_out_publish`]), so subscribers of `__keyspace@db__:<key>` /
-/// `__keyevent@db__:<event>` (and PSUBSCRIBE patterns + cross-shard subscribers) receive them
-/// exactly like a client PUBLISH. Called AFTER the command's reply is encoded (per-connection FIFO,
-/// SERVER_PUSH.md "a push arrives after that command's reply").
-///
-/// FAST PATH: when no event was recorded (a read, or `notify-keyspace-events` disabled -- the
-/// common case) the drain returns an empty Vec and this returns immediately, so it costs a single
-/// thread-local `is_empty` check and no fan-out. Only when an event was actually recorded does it
-/// build the channel name(s) + fan out. Each recorded event publishes the `K` keyspace message
-/// (channel `__keyspace@db__:<key>`, payload = the event name) and/or the `E` keyevent message
-/// (channel `__keyevent@db__:<event>`, payload = the key), per the channel selectors resolved at
-/// record time. The receiver COUNT each PUBLISH returns is ignored (a notification's value is the
-/// delivery, not a reply).
-pub(crate) fn publish_pending_keyspace_events(inbox: &coordinator::Inbox, home: usize) {
-    let events = ironcache_config::notify::drain();
-    if events.is_empty() {
-        return;
-    }
-    for ev in events {
-        // FIRE-AND-FORGET (#543): the delivery COUNT is ignored for a notification, so this enqueues
-        // the fan-out and returns rather than awaiting every shard's reply. This keeps notifications
-        // off the command's synchronous cross-shard path (the drain-loop analog in
-        // `coordinator::publish_pending_keyspace_events` MUST be fire-and-forget to avoid a two-shard
-        // drain-loop deadlock; the home path matches it for a consistent, deadlock-free model). FIFO
-        // to any one subscriber is preserved (per source->target inbox ordering); a self-subscribed
-        // connection still receives the push AFTER its command reply because the push rides the
-        // separate per-connection channel drained only after this batch's reply is flushed.
-        if ev.keyspace {
-            let channel = ev.keyspace_channel();
-            coordinator::fan_out_publish_notify(inbox, &channel, ev.event.as_bytes(), ev.db, home);
-        }
-        if ev.keyevent {
-            let channel = ev.keyevent_channel();
-            coordinator::fan_out_publish_notify(inbox, &channel, &ev.key, ev.db, home);
-        }
-    }
 }

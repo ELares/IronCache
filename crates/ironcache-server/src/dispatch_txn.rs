@@ -221,8 +221,6 @@ pub(crate) fn exec_transaction<
             let reply = dispatch_inner(
                 ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, q, &qcmd,
             );
-            // What follows a command that runs on its own, follows one in a transaction too.
-            crate::notify::notify_for_command(&qcmd, q, &reply, db);
             let ready = crate::cmd_block::wake_keys_for_write(&qcmd, q);
             state
                 .ready_keys

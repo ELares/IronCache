@@ -53,8 +53,10 @@
 //! follow-up. The logical type is ALWAYS `DataType::String` (a bitmap is the string
 //! type), so the divergence is purely the embstr-vs-raw internal-representation name.
 
+use crate::cmd_keyspace::remove_key;
 use crate::cmd_util::{UpperToken, ascii_upper};
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
@@ -228,34 +230,38 @@ pub fn cmd_setbit<S: Store>(
         b"1" => 1,
         _ => return Value::error(ErrorReply::bit_not_integer_or_range()),
     };
-    store.rmw(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
-            keep_err(ErrorReply::wrong_type())
-        }
-        RmwEntry::Vacant => {
+    store.rmw(db, &req.args[1], now, move |entry| {
+        let current: &[u8] = match &entry {
             // Create-on-write: a missing key starts as an empty string.
-            let mut buf: Vec<u8> = Vec::new();
-            let old = set_bit(&mut buf, offset, value);
-            RmwStep {
-                action: RmwAction::Insert(NewValueOwned::Bytes(Bytes::from(buf))),
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Integer(i64::from(old)),
+            RmwEntry::Vacant => b"",
+            RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
+                return keep_err(ErrorReply::wrong_type());
             }
-        }
-        RmwEntry::Occupied(o) => {
-            let mut buf = o.as_bytes().to_vec();
-            let old = set_bit(&mut buf, offset, value);
-            RmwStep {
-                // The result is a string value (length-classified embstr/raw; the module
-                // docs note the divergence from Redis's always-raw). SETBIT does NOT
-                // touch the TTL (Redis preserves the existing expire).
-                action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(buf))),
+            RmwEntry::Occupied(o) => o.as_bytes(),
+            // Unreachable: SETBIT uses the read-only `rmw`, never `rmw_mut`.
+            RmwEntry::OccupiedMut(_) => unreachable!("cmd_setbit uses rmw, not rmw_mut"),
+        };
+        let old = get_bit(current, offset);
+        let reply = Value::Integer(i64::from(old));
+        if old == value && (offset >> 3) < current.len() as u64 {
+            // The bit is what it should be, and the string need not grow for it: nothing changes.
+            return RmwStep {
+                action: RmwAction::Keep,
                 expire: ExpireWrite::Unchanged,
-                reply: Value::Integer(i64::from(old)),
-            }
+                reply,
+            };
         }
-        // Unreachable: SETBIT uses the read-only `rmw`, never `rmw_mut`.
-        RmwEntry::OccupiedMut(_) => unreachable!("cmd_setbit uses rmw, not rmw_mut"),
+        let mut buf = current.to_vec();
+        set_bit(&mut buf, offset, value);
+        record(EventClass::String, "setbit", &req.args[1], db);
+        RmwStep {
+            // The result is a string value (length-classified embstr/raw; the module
+            // docs note the divergence from Redis's always-raw). SETBIT does NOT
+            // touch the TTL (Redis preserves the existing expire).
+            action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(buf))),
+            expire: ExpireWrite::Unchanged,
+            reply,
+        }
     })
 }
 
@@ -589,15 +595,18 @@ pub fn store_bits<S: Store>(
 ) -> Value {
     let len = result.len() as i64;
     if result.is_empty() {
-        store.delete(db, dest, now);
+        remove_key(store, db, now, dest);
     } else {
         let bytes = Bytes::from(result);
-        store.rmw(db, dest, now, move |_entry| RmwStep {
-            // Overwrite dest with the RAW result (a bitmap is a raw string). The dest
-            // of a BITOP has no TTL (Redis clears the dest TTL on a STORE-like write).
-            action: RmwAction::Replace(NewValueOwned::Bytes(bytes)),
-            expire: ExpireWrite::Clear,
-            reply: (),
+        store.rmw(db, dest, now, move |_entry| {
+            record(EventClass::String, "set", dest, db);
+            RmwStep {
+                // Overwrite dest with the RAW result (a bitmap is a raw string). The dest
+                // of a BITOP has no TTL (Redis clears the dest TTL on a STORE-like write).
+                action: RmwAction::Replace(NewValueOwned::Bytes(bytes)),
+                expire: ExpireWrite::Clear,
+                reply: (),
+            }
         });
     }
     Value::Integer(len)
@@ -852,7 +861,7 @@ fn bitfield_generic<S: Store>(
             Some(_) => return Value::error(ErrorReply::wrong_type()),
             None => Vec::new(),
         };
-        let results = run_bitfield_ops(&mut data.clone(), &ops);
+        let (results, _) = run_bitfield_ops(&mut data.clone(), &ops);
         return Value::Array(Some(results));
     }
 
@@ -868,15 +877,14 @@ fn bitfield_generic<S: Store>(
             // Unreachable: BITFIELD uses the read-only `rmw`, never `rmw_mut`.
             RmwEntry::OccupiedMut(_) => unreachable!("cmd_bitfield uses rmw, not rmw_mut"),
         };
-        let results = run_bitfield_ops(&mut buf, &ops);
-        // If the value is now empty (only possible when the key was absent and every
-        // op was a no-op GET-style, which cannot happen here since has_write is true and
-        // a write grows the buffer), delete; otherwise write the RAW result. A write op
-        // always touches at least one byte, so `buf` is non-empty here.
-        let action = if buf.is_empty() {
-            RmwAction::Delete
-        } else {
+        let (results, changed) = run_bitfield_ops(&mut buf, &ops);
+        // Without a change (all writes failed with an overflow, or wrote what was there), there is
+        // nothing to store. A missing key stays missing then.
+        let action = if changed {
+            record(EventClass::String, "setbit", &req.args[1], db);
             RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(buf)))
+        } else {
+            RmwAction::Keep
         };
         RmwStep {
             action,
@@ -1020,7 +1028,11 @@ fn parse_field_offset(arg: &[u8], ty: FieldType, ceiling: u64) -> Result<u64, Er
 /// field; SET writes the new value and returns the OLD; INCRBY applies the increment
 /// under the op's overflow mode and returns the new value (or nil under FAIL). A
 /// field beyond the current end grows + zero-fills the buffer exactly as SETBIT does.
-fn run_bitfield_ops(buf: &mut Vec<u8>, ops: &[BitfieldOp]) -> Vec<Value> {
+///
+/// With the replies comes whether any op changed something.
+fn run_bitfield_ops(buf: &mut Vec<u8>, ops: &[BitfieldOp]) -> (Vec<Value>, bool) {
+    let length = buf.len();
+    let mut changed = false;
     let mut out = Vec::with_capacity(ops.len());
     for op in ops {
         match *op {
@@ -1037,6 +1049,7 @@ fn run_bitfield_ops(buf: &mut Vec<u8>, ops: &[BitfieldOp]) -> Vec<Value> {
                 match clamp_overflow(value, ty, overflow) {
                     Some(v) => {
                         set_field(buf, offset, ty, v);
+                        changed |= v != old;
                         out.push(Value::Integer(old as i64));
                     }
                     None => {
@@ -1057,6 +1070,7 @@ fn run_bitfield_ops(buf: &mut Vec<u8>, ops: &[BitfieldOp]) -> Vec<Value> {
                 match clamp_overflow(sum, ty, overflow) {
                     Some(v) => {
                         set_field(buf, offset, ty, v);
+                        changed |= v != cur;
                         out.push(Value::Integer(v as i64));
                     }
                     None => out.push(Value::Null),
@@ -1064,7 +1078,7 @@ fn run_bitfield_ops(buf: &mut Vec<u8>, ops: &[BitfieldOp]) -> Vec<Value> {
             }
         }
     }
-    out
+    (out, changed || buf.len() != length)
 }
 
 /// Apply the OVERFLOW mode to a candidate field `value` for type `ty`. Returns the
