@@ -25,6 +25,16 @@
 //! carries NO wheel back-pointer (no slot index to keep in sync, OBJECT_LAYOUT.md):
 //! registrations are append-only and self-correcting.
 //!
+//! ## What a stale entry costs, and how their number stays bounded
+//!
+//! Harmless is not free: an entry holds a copy of the key, and a stale one would keep it until
+//! the old deadline is reached. A key that is rewritten once a second with a TTL of an hour would
+//! have 3,600 of them. So the owner of the wheel compares [`TimingWheel::len`] with the number of
+//! keys that have a deadline, and when the wheel holds many more it calls [`TimingWheel::sweep`],
+//! which looks at a few entries at a time and drops those whose key has another deadline by now,
+//! or none. [`TimingWheel::bytes`] says what the wheel takes, so that it can be counted against
+//! `maxmemory` like everything else a shard holds.
+//!
 //! ## Structure: a hashed hierarchical wheel
 //!
 //! Four levels of [`WHEEL_SIZE`] slots each, with the bottom level at
@@ -40,15 +50,16 @@
 //!
 //! Time enters ONLY as the `now: UnixMillis` argument the owning core passes (from
 //! the Env clock at the binary edge); this crate imports neither `std::time` nor
-//! `rand`. The wheel is per-shard and unsynchronized: plain owned `Vec`/`VecDeque`
+//! `rand`. The wheel is per-shard and unsynchronized: plain owned `Vec`/`Queue`
 //! fields, no `std::sync` lock, no atomic, no interior mutability beyond `&mut self`
 //! (the server owns it as `Rc<RefCell<TimingWheel>>`, exactly like the store/env).
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+mod queue;
 
-use ironcache_storage::UnixMillis;
+use ironcache_storage::{UnixMillis, allocated_size};
+use queue::Queue;
 
 /// The bottom-level slot resolution in milliseconds (EXPIRATION.md "wheel
 /// granularity", a #8 harness-tunable). A deadline is bucketed at this resolution,
@@ -100,7 +111,7 @@ pub struct TimingWheel {
     /// `slots[level][slot]` is the queue of pending entries bucketed at that level.
     /// Level 0 is the finest ([`TICK_MS`] per slot); each higher level's slot spans
     /// `WHEEL_SIZE` times the level below it.
-    slots: Vec<Vec<VecDeque<Pending>>>,
+    slots: Vec<Vec<Queue<Pending>>>,
     /// The current logical tick the wheel has advanced to (`now_ms / TICK_MS`). An
     /// entry whose tick is `<= current_tick` has had its deadline reached. `None`
     /// until the first `advance` establishes the time base; the first advance does
@@ -108,9 +119,15 @@ pub struct TimingWheel {
     /// `now > deadline` boundary, where a key registered for the current tick is not
     /// yet due.
     current_tick: Option<u64>,
-    /// The number of entries currently registered (for tests/introspection and the
-    /// `is_empty` fast path).
+    /// The number of entries currently registered.
     len: usize,
+    /// What the entries take: see [`Self::bytes`].
+    bytes: usize,
+    /// The slot [`Self::sweep`] is at, counted through all levels (`level * WHEEL_SIZE + slot`).
+    hand: usize,
+    /// How many of the entries in that slot the sweep has not looked at yet. They are the ones at
+    /// the front of the queue: an entry that is kept goes to the back, and so does a new one.
+    unseen: usize,
 }
 
 impl Default for TimingWheel {
@@ -128,7 +145,7 @@ impl TimingWheel {
         for _ in 0..LEVELS {
             let mut level = Vec::with_capacity(WHEEL_SIZE);
             for _ in 0..WHEEL_SIZE {
-                level.push(VecDeque::new());
+                level.push(Queue::default());
             }
             slots.push(level);
         }
@@ -136,6 +153,9 @@ impl TimingWheel {
             slots,
             current_tick: None,
             len: 0,
+            bytes: 0,
+            hand: 0,
+            unseen: 0,
         }
     }
 
@@ -149,6 +169,38 @@ impl TimingWheel {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// What the entries cost the allocator: the copies of the keys and the queues they are in.
+    /// The frame of the wheel (20 KiB, the same for every shard) is not part of it, so an empty
+    /// wheel says 0.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether two deadlines end up in the same place, so that one entry does for both.
+    #[must_use]
+    pub fn same_tick(a: UnixMillis, b: UnixMillis) -> bool {
+        a.0 / TICK_MS == b.0 / TICK_MS
+    }
+
+    /// Put an entry at the back of a slot. The caller has counted the entry and its key.
+    fn enqueue(&mut self, (level, slot): (usize, usize), entry: Pending) {
+        let queue = &mut self.slots[level][slot];
+        let before = queue.bytes();
+        queue.push_back(entry);
+        self.bytes = self.bytes - before + queue.bytes();
+    }
+
+    /// Take the entry at the front of a slot out of the wheel.
+    fn dequeue(&mut self, (level, slot): (usize, usize)) -> Option<Pending> {
+        let queue = &mut self.slots[level][slot];
+        let before = queue.bytes();
+        let entry = queue.pop_front()?;
+        self.len -= 1;
+        self.bytes = self.bytes - before + queue.bytes() - allocated_size(entry.key.len());
+        Some(entry)
     }
 
     /// The span, in ticks, of one slot at `level` (`WHEEL_SIZE^level`).
@@ -199,13 +251,70 @@ impl TimingWheel {
     pub fn register(&mut self, db: u32, key: &[u8], deadline: UnixMillis) {
         let tick = deadline.0 / TICK_MS;
         let base = self.current_tick.unwrap_or(tick);
-        let (level, slot) = Self::position(base, tick);
-        self.slots[level][slot].push_back(Pending {
-            db,
-            key: key.to_vec().into_boxed_slice(),
-            tick,
-        });
         self.len += 1;
+        self.bytes += allocated_size(key.len());
+        self.enqueue(
+            Self::position(base, tick),
+            Pending {
+                db,
+                key: key.into(),
+                tick,
+            },
+        );
+    }
+
+    /// Forget every entry. For an owner who knows that no key has a deadline any more.
+    pub fn clear(&mut self) {
+        for queue in self.slots.iter_mut().flatten() {
+            // Mostly there are few entries, or a single one: a lock that has been released.
+            if !queue.is_empty() {
+                *queue = Queue::default();
+            }
+        }
+        self.len = 0;
+        self.bytes = 0;
+        self.unseen = 0;
+    }
+
+    /// Look at up to `looks` entries and drop those that are stale: the key is gone, or its
+    /// deadline is in another tick than the one the entry stands for. `deadline_of` says what
+    /// deadline a key has now.
+    ///
+    /// Each call goes on where the last one stopped and the sweep goes round the wheel, so every
+    /// entry gets its turn. When `k` keys are rewritten all the time and the wheel is allowed one
+    /// and a half entries per key, one to two looks for each rewrite keep it there.
+    pub fn sweep(
+        &mut self,
+        looks: usize,
+        mut deadline_of: impl FnMut(u32, &[u8]) -> Option<UnixMillis>,
+    ) {
+        for _ in 0..looks {
+            if self.len == 0 {
+                return;
+            }
+            let slot = |hand: usize| (hand / WHEEL_SIZE, hand % WHEEL_SIZE);
+            let mut at = slot(self.hand);
+            // Entries may have fired or moved on to a finer level since the last call.
+            self.unseen = self.unseen.min(self.slots[at.0][at.1].len());
+            while self.unseen == 0 {
+                self.hand = (self.hand + 1) % (LEVELS * WHEEL_SIZE);
+                at = slot(self.hand);
+                self.unseen = self.slots[at.0][at.1].len();
+            }
+            self.unseen -= 1;
+            let queue = &mut self.slots[at.0][at.1];
+            let current = queue.front().is_some_and(|entry| {
+                deadline_of(entry.db, &entry.key)
+                    .is_some_and(|deadline| deadline.0 / TICK_MS == entry.tick)
+            });
+            if current {
+                let before = queue.bytes();
+                queue.rotate();
+                self.bytes = self.bytes - before + queue.bytes();
+            } else {
+                self.dequeue(at);
+            }
+        }
     }
 
     /// Advance the wheel to `now` and pop up to `max` entries whose deadline has
@@ -275,10 +384,9 @@ impl TimingWheel {
             let slot = (cur % WHEEL_SIZE as u64) as usize;
             // Drain this slot up to the remaining budget.
             while due.len() < max {
-                let Some(p) = self.slots[0][slot].pop_front() else {
+                let Some(p) = self.dequeue((0, slot)) else {
                     break;
                 };
-                self.len -= 1;
                 due.push((p.db, p.key));
             }
             if due.len() >= max {
@@ -314,13 +422,13 @@ impl TimingWheel {
             if self.slots[level][slot].is_empty() {
                 continue;
             }
-            let drained: Vec<Pending> = self.slots[level][slot].drain(..).collect();
+            let drained = std::mem::take(&mut self.slots[level][slot]);
+            self.bytes -= drained.bytes();
             for p in drained {
                 // Re-bucket against the new base `tick`; an entry whose deadline is
                 // now within a finer level moves there, otherwise it stays at this
                 // resolution one slot further along (handled by position()).
-                let (new_level, new_slot) = Self::position(tick, p.tick);
-                self.slots[new_level][new_slot].push_back(p);
+                self.enqueue(Self::position(tick, p.tick), p);
             }
         }
     }
@@ -600,6 +708,132 @@ mod tests {
             assert!(calls < 100, "must converge in a bounded number of calls");
         }
         assert!(w.is_empty());
+    }
+
+    /// What `len` and `bytes` have to be, counted from scratch.
+    fn recount(w: &TimingWheel) -> (usize, usize) {
+        let mut len = 0;
+        let mut bytes = 0;
+        for queue in w.slots.iter().flatten() {
+            len += queue.len();
+            bytes += queue.bytes();
+            bytes += queue
+                .iter()
+                .map(|p| allocated_size(p.key.len()))
+                .sum::<usize>();
+        }
+        (len, bytes)
+    }
+
+    /// Numbers that look random and are the same in every run.
+    fn numbers(mut state: u64) -> impl FnMut(u64) -> u64 {
+        move |below| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % below
+        }
+    }
+
+    #[test]
+    fn the_bytes_are_what_a_recount_says_after_every_step() {
+        let mut number = numbers(1);
+        let mut w = TimingWheel::new();
+        let mut now = 5_000_000;
+        w.advance(ms(now), 1);
+        for step in 0..20_000 {
+            match number(100) {
+                // Deadlines on every level, some of them past, for keys of all lengths.
+                0..=59 => {
+                    let key = vec![b'k'; number(70) as usize];
+                    let reach = 10u64.pow(2 + number(8) as u32);
+                    let deadline = ms(now - 1_000 + number(reach));
+                    w.register(number(3) as u32, &key, deadline);
+                }
+                60..=79 => {
+                    let reach = 10u64.pow(1 + number(6) as u32);
+                    now += number(reach);
+                    w.advance(ms(now), number(200) as usize);
+                }
+                // Half of the entries it looks at are stale.
+                80..=98 => w.sweep(number(50) as usize, |db, key| {
+                    (number(2) == 0).then(|| ms(u64::from(db) + key.len() as u64))
+                }),
+                _ if number(20) == 0 => w.clear(),
+                _ => {}
+            }
+            assert_eq!((w.len(), w.bytes()), recount(&w), "after step {step}");
+        }
+        drain_all(&mut w, ms(now + 200_000_000_000), 1_000);
+        assert_eq!(recount(&w), (0, 0), "an empty wheel takes nothing");
+    }
+
+    #[test]
+    fn a_sweep_looks_at_every_entry_and_drops_only_the_stale_ones() {
+        let mut w = TimingWheel::new();
+        w.advance(ms(0), 1);
+        // Entries on several levels, and a few of them in the same slot.
+        let deadline = |i: u64| ms(100 + i * i * 70);
+        for i in 0..300u64 {
+            w.register(0, format!("k{i}").as_bytes(), deadline(i));
+        }
+        // Every third key is gone, and every third one after it has got a later deadline.
+        let mut looked_at = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            w.sweep(3, |_, key| {
+                let i: u64 = std::str::from_utf8(&key[1..]).unwrap().parse().unwrap();
+                assert!(looked_at.insert(i), "k{i} had two turns in one round");
+                match i % 3 {
+                    0 => None,
+                    1 => Some(ms(deadline(i).0 + TICK_MS)),
+                    _ => Some(deadline(i)),
+                }
+            });
+        }
+        assert_eq!(looked_at.len(), 300, "one round is one look at each entry");
+        assert_eq!(w.len(), 100);
+        let mut left = drain_all(&mut w, ms(100 + 300 * 300 * 70 + 200), 1_000);
+        left.sort();
+        let mut expected: Vec<Vec<u8>> = (0..300u64)
+            .filter(|i| i % 3 == 2)
+            .map(|i| format!("k{i}").into_bytes())
+            .collect();
+        expected.sort();
+        assert_eq!(left, expected, "what is left still fires");
+    }
+
+    #[test]
+    fn a_wheel_whose_keys_are_rewritten_all_the_time_stays_in_proportion() {
+        const KEYS: usize = 2_000;
+        let mut number = numbers(2);
+        let mut w = TimingWheel::new();
+        let mut now = 1_000_000;
+        w.advance(ms(now), 1);
+        let mut deadlines: Vec<Option<UnixMillis>> = vec![None; KEYS];
+        let mut looks = 0;
+        let mut longest = 0;
+        // 100 rewrites per key, 20 a millisecond, with a TTL that none of them lives to see.
+        for write in 0..KEYS * 100 {
+            now += u64::from(write % 20 == 0);
+            assert!(w.advance(ms(now), 20).is_empty(), "nothing is due");
+            let i = number(KEYS as u64) as usize;
+            let deadline = ms(now + 3_600_000);
+            let before = deadlines[i].replace(deadline);
+            if !before.is_some_and(|before| TimingWheel::same_tick(before, deadline)) {
+                w.register(0, &i.to_le_bytes(), deadline);
+            }
+            if w.len() > KEYS * 3 / 2 {
+                w.sweep(4, |_, key| {
+                    looks += 1;
+                    deadlines[usize::from_le_bytes(key.try_into().unwrap())]
+                });
+            }
+            longest = longest.max(w.len());
+        }
+        assert!(longest <= KEYS * 8 / 5, "{longest} entries, {KEYS} keys");
+        let per_rewrite = f64::from(looks) / (KEYS * 100) as f64;
+        assert!(per_rewrite < 2.0, "{per_rewrite} looks for each rewrite");
     }
 
     #[test]

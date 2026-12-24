@@ -44,3 +44,9 @@ The ceiling is enforced against allocator-attributed bytes (ADR-0006).
   command-semantics difference).
 - The host-RAM fraction, its floor/ceiling, and container-awareness
   (cgroup limits) are config knobs decided in the config issue (#85).
+
+## Amendment (#118, 2026-12-24)
+
+The decision stands, but the ceiling was not kept: with 16-byte values, a node
+used two and a half times its `maxmemory` and had not evicted a key. ADR-0034
+says how the ceiling is kept now.

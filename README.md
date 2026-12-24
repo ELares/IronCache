@@ -339,7 +339,7 @@ from-source:
   the shipped ones, no rebuild) via `_RJEM_MALLOC_CONF=thp:always`. Measured (A/B in
   [docs/bench/OPTIMIZATION_LOG.md](docs/bench/OPTIMIZATION_LOG.md)): ~45% fewer dTLB
   misses and ~5% fewer cycles on both index arms, qps-neutral. Default off because
-  `thp:always` can raise RSS against the `maxmemory` ceiling.
+  `thp:always` can raise RSS, which the `maxmemory` ceiling does not include.
 - **`hashbrown-index`**: the SwissTable fallback arm for the store's per-slot index
   (the pre-#285 default), kept fully CI-gated so the Dash-index flip is reversible.
 

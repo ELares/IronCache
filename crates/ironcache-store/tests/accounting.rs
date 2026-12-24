@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Accounting smoke test for the PROCESS-GLOBAL jemalloc figures (ADR-0006,
+//! Accounting smoke test for the PROCESS-GLOBAL jemalloc figures (ADR-0034,
 //! OBSERVABILITY.md): `process_allocated_bytes`/`process_resident_bytes`.
 //!
 //! This test installs jemalloc as ITS OWN `#[global_allocator]` so the mallctl
 //! `stats.allocated`/`stats.resident` figures reflect real allocations (the library
 //! crate and the default test harness do not register a global allocator, so
-//! without this the stats would not move). It asserts the figure is > 0 after boot
-//! and STRICTLY grows after storing a large value. It does NOT assert an exact
-//! number: `stats.allocated` reflects ALL process allocations (not just the store),
-//! so only ">0" and "grew" are stable (the brief's accounting-smoke contract).
+//! without this the stats would not move). It asserts the figure is > 0 after boot,
+//! STRICTLY grows after storing a large value, and has no blocks that were freed. It
+//! does NOT assert an exact number: the figure reflects ALL process allocations (not
+//! just the store), so only ">0" and "grew" are stable (the brief's
+//! accounting-smoke contract).
 //!
 //! On MSVC jemalloc is unavailable and `process_*_bytes` returns 0 (no global to
 //! query), so the test is gated to the non-MSVC targets where the figure is live.
@@ -75,6 +76,17 @@ fn process_allocated_bytes_is_positive_and_grows() {
     assert!(
         store.used_memory() >= 1024 * 1024,
         "per-shard counter holds the value"
+    );
+
+    // A block that was freed does not count, although the thread keeps it for its next
+    // allocation. jemalloc's own total still has it.
+    let blocks = [(); 10].map(|()| vec![0_u8; 20_000]);
+    let with_blocks = process_allocated_bytes();
+    drop(blocks);
+    let without = process_allocated_bytes();
+    assert!(
+        with_blocks >= without + 200_000,
+        "with 10 blocks of 20,000 bytes: {with_blocks}, without them: {without}"
     );
 
     // RSS is also readable and positive (it can exceed the logical total under

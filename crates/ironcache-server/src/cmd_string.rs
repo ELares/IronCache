@@ -12,12 +12,14 @@
 //! enters only as the `now` deadline basis (ADR-0003); the command layer converts
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores.
 
+use crate::cmd_expire::register_deadline;
 use crate::cmd_util::{ascii_upper, parse_f64, parse_i64, parse_i64_strict};
 use bytes::Bytes;
 use ironcache_expiry::TimingWheel;
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
-    DataType, ExpireWrite, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+    ActiveExpiry, DataType, ExpireWrite, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep,
+    Store, UnixMillis,
 };
 
 /// Normalize a Redis-style signed range `[start, end]` against a string of `len` bytes
@@ -529,7 +531,7 @@ fn write_condition(opts: &SetOptions, old: Option<&[u8]>, occupied: bool) -> boo
 /// `wheel` registers the resolved deadline after a SET that actually wrote a TTL
 /// (EX/PX/EXAT/PXAT), so the active drain can reclaim it; the lazy backstop in the
 /// store remains the correctness guarantee, so this registration is best-effort.
-pub fn cmd_set<S: Store>(
+pub fn cmd_set<S: Store + ActiveExpiry>(
     store: &mut S,
     wheel: &mut TimingWheel,
     db: u32,
@@ -562,9 +564,10 @@ pub fn cmd_set<S: Store>(
 
     // The fast path: plain SET with no NX/XX/IFEQ/IFNE/GET is a blind upsert.
     if !opts.has_condition() && !opts.get {
-        store.upsert(db, &req.args[1], NewValue::Bytes(&req.args[2]), expire, now);
+        let old = store.upsert(db, &req.args[1], NewValue::Bytes(&req.args[2]), expire, now);
         if let Some(at) = set_deadline {
-            wheel.register(db, &req.args[1], at);
+            let before = old.and_then(|old| old.expire_at);
+            register_deadline(store, wheel, db, &req.args[1], before, at);
         }
         return Value::ok();
     }
@@ -576,8 +579,12 @@ pub fn cmd_set<S: Store>(
     // Tracks whether the rmw actually performed the write (so the deadline is
     // registered only when a TTL was really set, not on a condition no-op or WRONGTYPE).
     let mut wrote = false;
+    let mut before = None;
     let reply = store.rmw(db, &key, now, |entry| {
         let occupied = matches!(entry, RmwEntry::Occupied(_));
+        if let RmwEntry::Occupied(o) = &entry {
+            before = o.expire_at();
+        }
         // We must observe the old value only when GET returns it or IFEQ/IFNE compares it.
         // A plain NX/XX SET skips the read (presence alone gates it).
         let need_old = opts.get || opts.ifeq.is_some() || opts.ifne.is_some();
@@ -630,7 +637,7 @@ pub fn cmd_set<S: Store>(
 
     if wrote {
         if let Some(at) = set_deadline {
-            wheel.register(db, &key, at);
+            register_deadline(store, wheel, db, &key, before, at);
         }
     }
     reply
@@ -790,7 +797,7 @@ pub fn cmd_delifeq<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 /// check, so no key bypasses it). This is the SINGLE-SHARD handler (all keys on the accept
 /// shard, like MSETNX); a cross-shard spanning form is deferred to the coordinator.
 #[allow(clippy::too_many_lines)]
-pub fn cmd_msetex<S: Store>(
+pub fn cmd_msetex<S: Store + ActiveExpiry>(
     store: &mut S,
     wheel: &mut TimingWheel,
     db: u32,
@@ -897,7 +904,7 @@ pub fn cmd_msetex<S: Store>(
     // registering each key's deadline in the wheel when a TTL was set.
     let mut j = 2;
     while j < pairs_end {
-        store.upsert(
+        let old = store.upsert(
             db,
             &req.args[j],
             NewValue::Bytes(&req.args[j + 1]),
@@ -905,7 +912,8 @@ pub fn cmd_msetex<S: Store>(
             now,
         );
         if let Some(at) = set_deadline {
-            wheel.register(db, &req.args[j], at);
+            let before = old.and_then(|old| old.expire_at);
+            register_deadline(store, wheel, db, &req.args[j], before, at);
         }
         j += 2;
     }

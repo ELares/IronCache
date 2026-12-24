@@ -1,14 +1,15 @@
 # Design: Connection admission, max-clients, output-buffer limits, OOM-write/DoS contract
 
 Issue: #137 (merged from connection-admission, client-output-buffer-limits, and
-DoS-and-abuse-limits). Decisions: ADR-0007 (cache mode), ADR-0002 (shared-nothing).
+DoS-and-abuse-limits). Decisions: ADR-0007 (cache mode), ADR-0034 (how memory is
+counted), ADR-0002 (shared-nothing).
 Related: #138 (per-frame parser limits), #51 (reclamation pressure), #86 (metrics),
 #15 (connection lifecycle).
 
 ## Goal and scope
 
-This bounds aggregate inbound and buffer pressure: a `maxclients` cap, the
-OOM-write contract when eviction cannot keep pace, and per-class client
+This bounds aggregate inbound and buffer pressure: a `maxclients` cap, the memory
+limit and what happens to a write that finds it reached, and per-class client
 output-buffer limits. It complements per-frame hardening (#138): that bounds a
 single request, this bounds connections and buffers in aggregate.
 
@@ -30,17 +31,36 @@ single request, this bounds connections and buffers in aggregate.
   true global cap without a static per-core split, which would cliff-edge under
   accept skew (refusing clients on a busy core while others sit idle).
 
+### The memory limit
+
+`maxmemory` limits the live allocations of the whole process, the `used_memory` of
+`INFO`. ADR-0034 has the reasons for what follows.
+
+- Each shard counts what its data costs the allocator, and passes on every 8 KiB of
+  change to a gauge that all shards share (`ProcessMemoryGauge`). The gauge also has
+  the overhead: buffers and whatever else no shard counts. It is worked out every
+  100 ms from the allocator's own figure.
+- While the node is over its limit, a shard evicts before each write that may add
+  data (`admit` in `crates/ironcache-server/src/memory.rs`), and in a background
+  cycle every 100 ms, so a node without traffic also shrinks to a new, lower limit.
+- Usually it is the shards with more than their share that evict. When the node is
+  over by more than a 64th of the limit, all of them do, but none goes below a
+  quarter of its part.
+- The process needs more memory than this: for pages that are only partly used,
+  pages that were freed a moment ago, free blocks that the allocator keeps for each
+  thread, and the old state of tables that a running save still reads. Leave room
+  for that between `maxmemory` and the limit of the host or the container.
+
 ### OOM-write contract
 
-- In cache mode (ADR-0007) the default is to evict, so writes normally succeed. If
-  the write rate outruns eviction (eviction cannot free space fast enough), a
-  write that would exceed the ceiling is rejected with the Redis-recognized
-  `-OOM ...` error (the exact byte string pinned to the oracle, #97), while reads
-  and memory-releasing commands (`GET`, `DEL`, `UNLINK`, `EXPIRE`, `TTL`) are still
-  served. In strict datastore mode
-  (`noeviction`, ADR-0007) the `-OOM` rejection is the normal at-capacity behavior.
-  The contract is explicit so a client sees a clean, Redis-recognized error rather
-  than a stall or an OOM-kill.
+- In cache mode (ADR-0007) a write makes the room it needs, so eviction cannot fall
+  behind the writes. It gets the Redis-recognized `-OOM ...` error (the exact byte
+  string pinned to the oracle, #97) only if there is nothing the policy may evict,
+  as under a `volatile-*` policy when no key has a deadline. Reads and
+  memory-releasing commands (`GET`, `DEL`, `UNLINK`, `EXPIRE`, `TTL`) are always
+  served. In strict datastore mode (`noeviction`, ADR-0007) the `-OOM` rejection is
+  the normal at-capacity behavior. The contract is explicit so a client sees a
+  clean, Redis-recognized error rather than a stall or an OOM-kill.
 
 ### Per-class client output-buffer limits
 
@@ -72,9 +92,8 @@ single request, this bounds connections and buffers in aggregate.
 - Default numeric values: `maxclients`, the per-class output-buffer soft/hard
   limits and the soft window, tuned against real client behavior so no legitimate
   client trips a default.
-- Whether write admission tightens gradually (a CoDel-style shed) before `-OOM`
-  or only hard-rejects at the ceiling (latency vs simplicity), measured on the
-  harness (#8).
+- Whether write admission should tighten gradually (a CoDel-style shed) when
+  reclamation falls behind (latency vs simplicity), measured on the harness (#8).
 
 ## Acceptance and test hooks
 
@@ -82,8 +101,11 @@ single request, this bounds connections and buffers in aggregate.
   is closed; existing connections are unaffected. The cap is global: connections
   arriving skewed onto one core are admitted up to the process-wide limit, not a
   per-core fraction (a skew test).
-- Under a write flood that outruns eviction, writes get `-OOM` while `GET`/`DEL`/
-  `EXPIRE` still succeed (cache mode); strict mode `-OOM`s at capacity.
+- Under a write flood, a node in cache mode stays within 10% of its limit, uses at
+  least 85% of it, and refuses no write (`crates/ironcache/tests/memory_limit.rs`).
+  Strict mode `-OOM`s at capacity while `GET`/`DEL`/`EXPIRE` still succeed.
+- What a shard counts is what the allocator gave it, whatever is done to the data
+  (`crates/ironcache-store/tests/memory_count.rs`).
 - A slow consumer exceeding its class output-buffer hard limit is disconnected and
   memory stays bounded (a slow-consumer test); each rejection bumps its metric.
 - With `maxmemory-clients` set, many individually under-limit slow clients are
@@ -92,5 +114,5 @@ single request, this bounds connections and buffers in aggregate.
 
 ## References
 
-- ADR-0002, ADR-0007; issues #138, #51, #86, #15, #8.
+- ADR-0002, ADR-0007, ADR-0034; issues #138, #51, #86, #15, #8, #118.
 - Claims: [redis-maxmemory-policy-default-rc].

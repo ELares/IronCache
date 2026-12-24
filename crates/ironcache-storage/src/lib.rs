@@ -89,6 +89,10 @@
 
 #![forbid(unsafe_code)]
 
+mod size;
+
+pub use size::allocated_size;
+
 use bytes::Bytes;
 
 // ---------------------------------------------------------------------------
@@ -1596,20 +1600,29 @@ impl EvictionHook for NullEviction {
     }
 }
 
-/// The accounting hook (#41/ADR-0006): every insert/remove updates the shard's
-/// logical byte count so `maxmemory` is honest (invariant 3). PR-2a uses the
-/// logical-byte [`CountingAccounting`]; PR-2b swaps the source of
-/// [`Store::used_memory`] to the jemalloc `stats.allocated` mallctl without
-/// changing this hook.
+/// The accounting hook (#41, ADR-0034). It hears of every change in what the shard counts as its
+/// own ([`Store::used_memory`]). `maxmemory` is a limit for the node, so the server uses the hook to
+/// put the counts of all shards together.
 pub trait AccountingHook {
     /// Add `bytes` to the accounted total.
     fn add(&mut self, bytes: usize);
     /// Subtract `bytes` from the accounted total (saturating at zero).
     fn sub(&mut self, bytes: usize);
+
+    /// A save still reads `bytes` of data that the shard has replaced or deleted since the save
+    /// began. This is not in the accounted total, because the shard cannot free it.
+    fn set_held(&mut self, bytes: usize) {
+        let _ = bytes;
+    }
+
+    /// The accounted total of all shards of the node, as far as this shard knows. `None` if it does
+    /// not know of any others.
+    fn node_total(&self) -> Option<u64> {
+        None
+    }
 }
 
-/// A logical-byte counter (PR-2a accounting). `used()` is what
-/// [`Store::used_memory`] returns in PR-2a.
+/// An accounting hook that adds up what one shard counts.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CountingAccounting {
     used: u64,
@@ -1622,7 +1635,7 @@ impl CountingAccounting {
         CountingAccounting { used: 0 }
     }
 
-    /// The current accounted logical-byte total.
+    /// The current accounted total.
     #[must_use]
     pub fn used(&self) -> u64 {
         self.used
@@ -1645,6 +1658,13 @@ impl AccountingHook for CountingAccounting {
 // The Store trait: the four primitives + the cheap EXISTS/TYPE backstops +
 // used_memory. The trait is concrete (the impl is generic over the hooks).
 // ---------------------------------------------------------------------------
+
+/// What a blind write replaced (see [`Store::upsert`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Replaced {
+    /// The deadline the key had until then.
+    pub expire_at: Option<UnixMillis>,
+}
 
 /// The storage waist (STORAGE_API.md). The command layer is generic over `S: Store`
 /// and names only this trait and the types above; the concrete per-shard
@@ -1671,9 +1691,9 @@ pub trait Store {
     }
 
     /// Blind set: store `value` for `key` with the `expire` TTL effect, replacing
-    /// any existing value. Returns whether a LIVE key existed before the write (so
-    /// a caller can distinguish create from overwrite; a lazily-expired prior
-    /// value counts as not-existing).
+    /// any existing value. Returns what was replaced, or `None` if no LIVE key existed
+    /// before the write (so a caller can distinguish create from overwrite; a
+    /// lazily-expired prior value counts as not-existing).
     fn upsert(
         &mut self,
         db: u32,
@@ -1681,7 +1701,7 @@ pub trait Store {
         value: NewValue<'_>,
         expire: ExpireWrite,
         now: UnixMillis,
-    ) -> bool;
+    ) -> Option<Replaced>;
 
     /// Remove `key`. Returns whether it existed AND was live (a lazily-expired key
     /// is removed but reported as not-existing, matching Redis DEL semantics).
@@ -1715,8 +1735,8 @@ pub trait Store {
     /// post-processing (measure delta / recompute encoding / empty-deletes-key).
     ///
     /// THE STORE MEASURES THE ACCOUNTING DELTA (it does not trust the handler): it
-    /// records `accounted_bytes()` BEFORE handing out the mutable handle and AFTER the
-    /// closure returns `Mutated`, then charges the signed difference. It recomputes the
+    /// takes what the entry costs BEFORE handing out the mutable handle and AFTER the
+    /// closure returns, then charges the signed difference. On `Mutated` it recomputes the
     /// stored `encoding` from the post-edit representation, and if the edit emptied the
     /// collection it removes the key. A handler that already knows the post-edit count is
     /// zero may return [`RmwAction::Delete`] directly instead; both are supported. A
@@ -1738,10 +1758,15 @@ pub trait Store {
     /// returns WRONGTYPE. Lazily expires a stale key as a side effect.
     fn type_of(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<DataType>;
 
-    /// The accounted logical-byte total (PR-2a: the [`CountingAccounting`] counter;
-    /// PR-2b: the jemalloc `stats.allocated` mallctl). Not yet wired into INFO in
-    /// PR-2a (the INFO `used_memory` stub stays as-is per the PR-2a scope line).
+    /// What this shard's data costs the allocator, in bytes (ADR-0034): the keys and values, the
+    /// tables they are in, and the timing wheel ([`ActiveExpiry::set_wheel_bytes`]). The shard keeps
+    /// this up to date with every write, so asking takes no time.
     fn used_memory(&self) -> u64;
+
+    /// What `key` costs of that, or `None` if it is absent or has expired (MEMORY USAGE). The space
+    /// the tables and the timing wheel take is shared by all keys and not part of it. This is not a
+    /// use of the key.
+    fn memory_of(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<u64>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1773,10 +1798,14 @@ pub trait Admit {
     /// returns the exact configured spelling and is safe for INFO and CONFIG GET.
     fn policy_name(&self) -> String;
 
-    /// Evict entries until `used_memory()` is below `budget_bytes`, or until the
+    /// Evict entries until `used_memory()` is at most `budget_bytes`, or until the
     /// policy can free no more. Returns the number of entries evicted (the caller
     /// bumps the `evicted_keys` counter and, if still over budget, replies `-OOM`).
     fn evict_to_fit(&mut self, budget_bytes: u64, now: UnixMillis) -> u64;
+
+    /// What all shards of the node count together ([`Store::used_memory`]), as far as this one
+    /// knows ([`AccountingHook::node_total`]). A shard that knows of no others returns its own count.
+    fn node_memory(&self) -> u64;
 
     /// The usage counter of `(db, key)` for OBJECT FREQ, or `None` if the key is absent or the
     /// policy does not rank keys by frequency (every non-LFU policy). Reading it is not a use of
@@ -1806,6 +1835,17 @@ pub trait ActiveExpiry {
     /// key is left untouched and reported `false`. This is why a wheel registration
     /// need not be kept consistent with the store (the drain self-corrects).
     fn reap_if_expired(&mut self, db: u32, key: &[u8], now: UnixMillis) -> bool;
+
+    /// How many keys have a deadline. The wheel needs no more registrations than that.
+    fn keys_with_deadline(&self) -> usize;
+
+    /// The deadline of `key`, whether or not it has passed. `None` if the key is absent or has none.
+    /// This is not a use of the key.
+    fn deadline_of(&self, db: u32, key: &[u8]) -> Option<UnixMillis>;
+
+    /// Count the timing wheel's memory, now `bytes`, as part of [`Store::used_memory`]. It exists
+    /// for the store's keys, but the store does not own it.
+    fn set_wheel_bytes(&mut self, bytes: usize);
 }
 
 // ---------------------------------------------------------------------------

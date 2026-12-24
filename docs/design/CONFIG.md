@@ -222,8 +222,8 @@ choice, because it is a real tradeoff:
 - Upside: fewer TLB misses on random access, and more predictable RSS granularity.
 - Downside: `thp:always` can RAISE RSS (2 MiB allocation granularity rounds small
   extents up) and, on some kernels, khugepaged compaction adds occasional latency
-  spikes. Because the `maxmemory` ceiling is enforced against the allocator RSS
-  figure (ADR-0006), an inflated RSS is not free.
+  spikes. The `maxmemory` ceiling is on allocated memory, not on RSS (ADR-0034), so
+  it does not hold back a larger RSS.
 
 The default is therefore OFF (opt-in). Two knobs control it, both defaulting off:
 

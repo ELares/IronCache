@@ -1192,7 +1192,7 @@ pub fn render_prometheus(counters: CounterSnapshot, gauges: MetricsGauges) -> St
     );
     gauge(
         "ironcache_used_memory_bytes",
-        "Allocator-attributed live allocated bytes (jemalloc stats.allocated).",
+        "Live allocated bytes (jemalloc stats.allocated without the thread caches).",
         gauges.used_memory,
     );
     gauge(
@@ -1622,12 +1622,11 @@ pub struct ServerInfo {
 
 /// A memory snapshot for the INFO `memory` section (ADR-0006, OBSERVABILITY.md).
 ///
-/// These are the PROCESS-GLOBAL allocator figures (jemalloc `stats.allocated` /
-/// `stats.resident`), read ONCE by the caller on the shard serving INFO. They are
-/// distinct from the per-shard logical-byte counter (`Store::used_memory`, the fast
-/// number PR-3's eviction budget checks): a process-global figure must NOT be
-/// summed across shards or it would N-times over-count, so the caller passes one
-/// already-read value here rather than a per-shard sum.
+/// These are the PROCESS-GLOBAL allocator figures (jemalloc `stats.allocated` without the
+/// thread caches, and `stats.resident`), read ONCE by the caller on the shard serving
+/// INFO. They cover the whole process, not only the data that a shard counts
+/// (`Store::used_memory`). A process-global figure must NOT be summed across shards or
+/// it would N-times over-count, so the caller passes one already-read value here.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryInfo {
     /// `used_memory`: the allocator-attributed live allocated total in bytes
@@ -1937,65 +1936,149 @@ impl ConnectionGate {
     }
 }
 
-/// A process-GLOBAL allocator-memory gauge (PROD-SAFETY #1/#2): the latest jemalloc
-/// `stats.allocated` (the `used_memory` analog) and `stats.resident` (RSS) figures, as two
-/// lock-free atomics. ONE per node, shared by `Arc` onto every shard's server context.
+/// What the memory of the node consists of: ONE per node, shared by `Arc` onto every shard. The
+/// `maxmemory` gate and the background cycle of each shard decide by it.
 ///
-/// ## Why it exists (the host-OOM fix)
+/// ## The parts
 ///
-/// The maxmemory eviction trigger previously compared a per-shard LOGICAL key+value byte
-/// counter against the per-shard budget. The logical figure UNDERCOUNTS true process memory
-/// (slab slack, table overhead) by roughly 2x, so a node configured `maxmemory 4gb` could use
-/// ~8gb RSS and OOM-kill the host: the ceiling protected a fiction, not the host. This gauge
-/// carries the REAL allocator figure (the same one INFO `used_memory` / `used_memory_rss`
-/// report) into the admission gate so the over-limit DECISION is driven off actual process
-/// memory, and against the FULL `maxmemory` (a PROCESS-GLOBAL trigger, so a HOT shard sheds
-/// even when its even-split per-shard budget is not individually exceeded -- PROD-SAFETY #2).
+/// Every shard counts what its data costs the allocator, exactly and at once, but it sees neither
+/// the other shards nor what is not data: connection buffers, replication backlogs, a reply that is
+/// being put together. The allocator sees everything, but asking it is too expensive for every
+/// command, so its figure is up to 100 ms old. This gauge puts the two together:
 ///
-/// ## Why this is NOT new per-command cost
+/// - [`counted`](Self::counted) is the sum of what the shards count. They pass their changes on in
+///   steps of a few KiB.
+/// - [`overhead`](Self::overhead) is the rest of the allocator's figure. It is worked out whenever
+///   a shard [publishes](Self::publish) a new figure, from the sum at that moment.
 ///
-/// The allocator figure is read by the binary (which can call the jemalloc mallctl) OFF the
-/// command hot path -- on the periodic active-expiry tick -- and PUBLISHED here with one
-/// relaxed atomic store. The admission gate then reads it with one relaxed atomic LOAD on the
-/// eviction path (only for a `denyoom` write while the ceiling is enabled), never advancing the
-/// jemalloc epoch per command. `0` (the seed, and the MSVC/system-allocator fallback) means
-/// "no allocator figure available", in which case the gate falls back to the per-shard logical
-/// counter so the default/test behavior is byte-unchanged.
-#[derive(Debug, Default)]
+/// So `counted + overhead` is what the node uses NOW. It goes down with every key that is evicted,
+/// where the allocator's figure alone would call for more and more evictions until it is read
+/// again.
+///
+/// ## A running save
+///
+/// While a save reads the tables, a shard that changes one gets a copy and leaves the old one to
+/// the save. What the save holds on to like this is real memory, but it is neither counted nor part
+/// of the overhead: no eviction frees it before the save ends, and evicting from a table that the
+/// save still needs would even make another copy. Room for it has to be left outside `maxmemory`,
+/// as for the copy-on-write pages of a forked Redis.
+///
+/// ## Cost
+///
+/// A few relaxed atomics and no lock. The gate loads two of them, and only for a write that may
+/// add data while a limit is set. Without a figure from the allocator (unit tests, the build for
+/// MSVC) the overhead is 0 and the limit applies to what the shards count.
+#[derive(Debug)]
 pub struct ProcessMemoryGauge {
     used_memory: AtomicU64,
     used_memory_rss: AtomicU64,
+    counted: AtomicU64,
+    held: AtomicU64,
+    overhead: AtomicU64,
+    shards: u64,
+}
+
+impl Default for ProcessMemoryGauge {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ProcessMemoryGauge {
-    /// A fresh gauge seeded to 0 (no allocator figure read yet). Until the first publish the
-    /// admission gate falls back to the per-shard logical counter (byte-unchanged default).
+    /// A fresh gauge for a node with one shard. All figures are 0.
     #[must_use]
     pub fn new() -> Self {
-        ProcessMemoryGauge::default()
+        Self::with_shards(1)
     }
 
-    /// Publish the latest allocator `(used_memory, used_memory_rss)` pair (two relaxed stores).
-    /// Called by the binary OFF the command hot path (the periodic expiry tick reads the jemalloc
-    /// mallctl once per cycle and stores here), so the per-command path never advances the epoch.
+    /// A fresh gauge for a node with `shards` shards. All figures are 0.
+    #[must_use]
+    pub fn with_shards(shards: usize) -> Self {
+        ProcessMemoryGauge {
+            used_memory: AtomicU64::new(0),
+            used_memory_rss: AtomicU64::new(0),
+            counted: AtomicU64::new(0),
+            held: AtomicU64::new(0),
+            overhead: AtomicU64::new(0),
+            shards: shards.max(1) as u64,
+        }
+    }
+
+    /// The number of shards of the node.
+    #[must_use]
+    pub fn shards(&self) -> u64 {
+        self.shards
+    }
+
+    /// Publish the latest `(used_memory, used_memory_rss)` of the allocator. Every shard does this
+    /// from its background cycle, OFF the command path.
+    ///
+    /// The overhead follows the figure with a delay, because one reading may catch buffers that are
+    /// gone a moment later. In 100 ms, when every shard has published once, it goes about half of
+    /// the way to a new value, so that a short peak drives out little data.
     pub fn publish(&self, used_memory: u64, used_memory_rss: u64) {
-        self.used_memory.store(used_memory, Ordering::Relaxed);
+        let first = self.used_memory.swap(used_memory, Ordering::Relaxed) == 0;
         self.used_memory_rss
             .store(used_memory_rss, Ordering::Relaxed);
+        let held = self.held.load(Ordering::Relaxed);
+        let known = self.counted().saturating_add(held);
+        let reading = used_memory.saturating_sub(known);
+        let before = self.overhead();
+        let after = if first {
+            reading
+        } else if reading < before && held > 0 {
+            // A save frees what it holds before the shards learn that it has ended. Until then the
+            // same bytes would be subtracted here once more.
+            before
+        } else {
+            // Rounded up, so that it gets there.
+            let step = reading.abs_diff(before).div_ceil(2 * self.shards);
+            if reading > before {
+                before + step
+            } else {
+                before - step
+            }
+        };
+        self.overhead.store(after, Ordering::Relaxed);
     }
 
-    /// The latest published allocator `used_memory` (jemalloc `stats.allocated`) figure in bytes,
-    /// a single relaxed load. `0` means no figure has been published yet (or the build has no
-    /// allocator to query), and the admission gate treats `0` as "fall back to the logical counter".
+    /// A shard now counts `bytes` more than it has told so far.
+    pub fn count_more(&self, bytes: u64) {
+        self.counted.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// A shard now counts `bytes` less. It has counted at least as much before.
+    pub fn count_less(&self, bytes: u64) {
+        self.counted.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// What a save holds on to in the tables of one shard has changed from `was` to `is` bytes.
+    pub fn hold(&self, was: u64, is: u64) {
+        self.held.fetch_add(is.wrapping_sub(was), Ordering::Relaxed);
+    }
+
+    /// The sum of what the shards count.
+    #[must_use]
+    pub fn counted(&self) -> u64 {
+        self.counted.load(Ordering::Relaxed)
+    }
+
+    /// What the node uses apart from what the shards count: buffers, and what the server needs for
+    /// itself. 0 as long as no figure was published.
+    #[must_use]
+    pub fn overhead(&self) -> u64 {
+        self.overhead.load(Ordering::Relaxed)
+    }
+
+    /// The latest `used_memory` figure of the allocator in bytes: live allocations. 0 if none has
+    /// been published.
     #[must_use]
     pub fn used_memory(&self) -> u64 {
         self.used_memory.load(Ordering::Relaxed)
     }
 
-    /// The latest published resident-set-size (jemalloc `stats.resident`) figure in bytes, a single
-    /// relaxed load. Surfaced for completeness; the over-limit trigger uses [`Self::used_memory`]
-    /// (the live-allocated analog of Redis `used_memory`), matching how Redis's `getMaxmemoryState`
-    /// compares `zmalloc_used_memory()` (allocated, not RSS) against `maxmemory`.
+    /// The latest resident set size (jemalloc `stats.resident`) in bytes. It is not what
+    /// `maxmemory` limits: like in Redis, the limit is on live allocations.
     #[must_use]
     pub fn used_memory_rss(&self) -> u64 {
         self.used_memory_rss.load(Ordering::Relaxed)
@@ -3560,14 +3643,12 @@ mod tests {
         assert_eq!(gate.live(), 0);
     }
 
-    /// PROD-SAFETY #1/#2: the process-memory gauge publishes/reads the allocator figures, and a
-    /// fresh (un-published) gauge reads 0 so the admission gate falls back to the logical counter.
     #[test]
     fn process_memory_gauge_publishes_and_reads() {
         let gauge = ProcessMemoryGauge::new();
-        // Fresh: 0 means "no allocator figure available" -> the gate falls back to the logical path.
         assert_eq!(gauge.used_memory(), 0);
         assert_eq!(gauge.used_memory_rss(), 0);
+        assert_eq!(gauge.overhead(), 0, "nothing is known yet");
         gauge.publish(4_000, 8_192);
         assert_eq!(gauge.used_memory(), 4_000);
         assert_eq!(gauge.used_memory_rss(), 8_192);
@@ -3575,5 +3656,51 @@ mod tests {
         gauge.publish(1_234, 5_678);
         assert_eq!(gauge.used_memory(), 1_234);
         assert_eq!(gauge.used_memory_rss(), 5_678);
+    }
+
+    #[test]
+    fn the_overhead_is_what_the_shards_do_not_count() {
+        for shards in [1, 8] {
+            let gauge = ProcessMemoryGauge::with_shards(shards);
+            let publish_for = |tenths: usize, used: u64| {
+                for _ in 0..tenths * shards {
+                    gauge.publish(used, used);
+                }
+                gauge.overhead()
+            };
+            gauge.count_more(50_000);
+            assert_eq!(publish_for(1, 60_000), 10_000, "the first figure counts");
+            // Data comes and goes: the overhead is the same.
+            gauge.count_more(30_000);
+            assert_eq!(publish_for(1, 90_000), 10_000);
+            gauge.count_less(70_000);
+            assert_eq!(publish_for(1, 20_000), 10_000);
+
+            // A peak of 80,000 bytes in one reading of 100 ms, and what is left of it afterwards.
+            let peak = publish_for(1, 100_000);
+            assert!((42_000..=50_000).contains(&peak), "{peak}");
+            let after = publish_for(3, 20_000);
+            assert!((15_000..=17_000).contains(&after), "{after}");
+            // What stays is followed to the last byte.
+            assert_eq!(publish_for(60, 100_000), 90_000);
+            assert_eq!(publish_for(60, 20_000), 10_000);
+        }
+    }
+
+    #[test]
+    fn what_a_save_holds_is_not_overhead() {
+        let gauge = ProcessMemoryGauge::new();
+        gauge.count_more(50_000);
+        gauge.publish(60_000, 0);
+        // The shard has replaced 40,000 bytes that the save still reads.
+        gauge.hold(0, 40_000);
+        gauge.publish(100_000, 0);
+        assert_eq!(gauge.overhead(), 10_000);
+        // The save has freed them, and the shard does not know yet.
+        gauge.publish(60_000, 0);
+        assert_eq!(gauge.overhead(), 10_000);
+        gauge.hold(40_000, 0);
+        gauge.publish(60_000, 0);
+        assert_eq!(gauge.overhead(), 10_000);
     }
 }

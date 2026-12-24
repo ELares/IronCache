@@ -412,9 +412,9 @@ pub(crate) fn drain_zc_sink(
 /// are a `&[u8]` into the stored buffer, the #519 single-probe read). That borrow is CONSUMED here,
 /// INSIDE the `store` borrow scope, before it is released: `encode_bulk_ref` copies the bytes into
 /// the SEPARATE `out` buffer immediately, so the value ref can NEVER outlive the store borrow. A
-/// `GET` does not mutate the value; the only write `read` performs is the in-object S3-FIFO freq
-/// bump, which happens BEFORE the bytes are handed back (single `find_mut`), so the byte slice we
-/// encode cannot alias a concurrent mutation or a freed entry.
+/// `GET` does not mutate the value; the only write `read` performs is to count the use of the key
+/// for the eviction policy, in the entry, which happens BEFORE the bytes are handed back (single
+/// probe), so the byte slice we encode cannot alias a concurrent mutation or a freed entry.
 ///
 /// PARITY WITH `dispatch`. The command counter, the `keyspace_hits`/`keyspace_misses` fold, the
 /// per-command notify-flag snapshot (so a lazy-TTL `expired` event fired by `store.read` reads the

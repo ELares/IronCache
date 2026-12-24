@@ -1743,11 +1743,25 @@ fn run_admit(
     (reply, deltas.evicted)
 }
 
-/// A context with the ceiling enabled at `per_shard_budget` bytes (single-shard
-/// tests, so maxmemory == per_shard_budget). The ceiling is seeded into the runtime
-/// overlay (the highest-precedence layer), where the admission gate reads it.
-fn ctx_with_budget(per_shard_budget: u64) -> ServerContext {
-    ctx_full(None, per_shard_budget, "allkeys-lru")
+/// A context with `maxmemory` set to `maxmemory` bytes, for one shard. It is seeded into the
+/// runtime overlay (the highest-precedence layer), where the admission gate reads it.
+fn ctx_with_budget(maxmemory: u64) -> ServerContext {
+    ctx_full(None, maxmemory, "allkeys-lru")
+}
+
+/// A limit that 10,000 keys of [`fill_admitted`] do not fit in. They cost 128 bytes each. How many
+/// do fit depends on what their tables take, and so on the index that the store was built with.
+const LIMIT: u64 = 1_000_000;
+
+/// Write `n` keys with a value of 100 bytes through the admission gate. Returns how many were
+/// evicted.
+fn fill_admitted(c: &ServerContext, s: &mut ConnState, st: &mut TestStore, n: u32) -> u64 {
+    let mut evicted = 0;
+    for i in 0..n {
+        let key = format!("k{i}").into_bytes();
+        evicted += run_admit(c, s, st, UnixMillis(0), &[b"SET", &key, &[b'v'; 100]]).1;
+    }
+    evicted
 }
 
 fn err_of(v: Value) -> String {
@@ -1757,95 +1771,56 @@ fn err_of(v: Value) -> String {
     }
 }
 
-/// PROD-SAFETY #1/#2: the over-limit DECISION is driven off the PROCESS-GLOBAL allocator figure
-/// (the gauge), not only the per-shard logical counter. With the gauge reporting memory ABOVE
-/// `maxmemory`, `over_maxmemory` is true EVEN when this shard's logical `used` is well below its
-/// per-shard budget (the host-OOM / hot-shard fixes); with the gauge at or below `maxmemory`
-/// (and the shard logically under budget) it is false; and with the gauge UNAVAILABLE (0) it
-/// falls back to the per-shard logical-vs-budget test (byte-unchanged).
 #[test]
-fn over_maxmemory_uses_the_global_allocator_figure() {
-    // maxmemory == 1000 (single shard, so per_shard_budget == 1000).
+fn the_memory_limit_follows_the_configuration_and_the_allocator() {
     let c = ctx_with_budget(1000);
+    let limit = c.memory_limit().expect("there is a limit");
+    assert_eq!(limit.excess(1000), 0, "used == maxmemory is within it");
+    assert_eq!(limit.excess(1001), 1);
     assert_eq!(c.per_shard_budget(), 1000);
 
-    // (a) Gauge ABOVE maxmemory -> OVER, regardless of the shard's tiny logical figure. This is
-    // the host-protecting trigger: the real allocator figure (which undercounts ~2x as the
-    // logical counter, so the logical 10 here is a fiction vs a real 2000 bytes) drives the
-    // decision against the FULL maxmemory.
-    c.process_memory.publish(2000, 4096);
-    assert!(
-        c.over_maxmemory(10),
-        "global allocator figure over maxmemory must trigger even with tiny shard-logical bytes"
-    );
+    // The process needs 300 bytes for other things. They are not there for data.
+    c.process_memory.publish(300, 512);
+    let limit = c.memory_limit().expect("there is a limit");
+    assert_eq!((limit.excess(700), limit.excess(701)), (0, 1));
+    assert_eq!(c.per_shard_budget(), 700);
 
-    // (b) Gauge AT/under maxmemory AND shard under its per-shard budget -> NOT over.
-    c.process_memory.publish(500, 1024);
-    assert!(
-        !c.over_maxmemory(10),
-        "under the ceiling on both the global figure and the per-shard logical counter"
-    );
-    // ... but a per-shard logical OVERSHOOT still triggers (the fallback test still fires even
-    // when the global figure is calm, so a local overshoot between gauge refreshes is caught).
-    assert!(
-        c.over_maxmemory(1001),
-        "per-shard logical over budget still triggers regardless of the global figure"
-    );
-
-    // (c) Gauge UNAVAILABLE (0, the system-allocator / pre-publish / MSVC case) -> fall back to
-    // the per-shard logical-vs-budget test ONLY (byte-unchanged default behavior).
-    c.process_memory.publish(0, 0);
-    assert!(
-        !c.over_maxmemory(1000),
-        "used == budget is under-limit (strict >)"
-    );
-    assert!(
-        c.over_maxmemory(1001),
-        "used > budget triggers via the logical fallback"
-    );
-
-    // maxmemory == 0 (disabled) is never over, whatever the gauge says.
-    let off = ctx_with_budget(0);
-    off.process_memory.publish(9_999_999, 9_999_999);
-    assert!(!off.over_maxmemory(9_999_999));
+    // CONFIG SET maxmemory takes effect at once, and 0 switches the limit off.
+    c.runtime.set_maxmemory(500);
+    assert_eq!(c.memory_limit().expect("a new limit").excess(700), 500);
+    c.runtime.set_maxmemory(0);
+    assert_eq!((c.memory_limit(), c.per_shard_budget()), (None, 0));
 }
 
-/// PROD-SAFETY #1/#2: end-to-end through the admission gate -- with the allocator gauge over
-/// `maxmemory`, a `denyoom` write triggers eviction (cache mode) off the GLOBAL figure even
-/// though this shard's logical bytes are under its per-shard budget, and is OOM'd under
-/// `noeviction`. The pre-fix code never looked at the allocator figure, so this write would
-/// have sailed through and let the host OOM.
+/// PROD-SAFETY #1/#2: what the shard does not count (buffers, for example) is under the limit too.
+/// The allocator's figure shows it, and a write is refused although the data alone would fit.
 #[test]
-fn admission_gate_triggers_off_global_allocator_figure() {
+fn admission_gate_counts_what_only_the_allocator_sees() {
     // Strict (noeviction) mode so the trigger surfaces as a clean -OOM (no eviction noise).
-    let c = ctx_full(None, 1000, "noeviction");
+    let c = ctx_full(None, 10_000, "noeviction");
     let mut s = state(&c);
     let mut st = store_with(c.databases, Policy::NoEviction);
     let t = UnixMillis(0);
-    // The shard is logically near-empty (one tiny key, well under the 1000-byte budget), so the
-    // OLD per-shard-logical gate would NOT trigger.
     let (r0, _) = run_admit(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
     assert_eq!(r0, Value::ok());
-    assert!(st.used_memory() < 1000, "shard is logically under budget");
-    // But the PROCESS allocator figure is over maxmemory (the ~2x undercount the logical
-    // counter hides): a denyoom write is now rejected -OOM off the GLOBAL trigger.
-    c.process_memory.publish(5000, 8192);
+    assert!(st.used_memory() < 5_000, "the data fits");
+    c.process_memory.publish(50_000, 80_000);
     let (r1, _) = run_admit(&c, &mut s, &mut st, t, &[b"SET", b"k2", b"v2"]);
     assert_eq!(
         err_of(r1),
-        "-OOM command not allowed when used memory > 'maxmemory'.",
-        "the global allocator figure over maxmemory must OOM a denyoom write even when the \
-             shard is logically under its per-shard budget"
+        "-OOM command not allowed when used memory > 'maxmemory'."
     );
-    // Once the allocator figure drops back under the ceiling, writes are served again.
-    c.process_memory.publish(100, 512);
+    // It is over when the figure has been low for a while (a shard publishes every 100 ms).
+    for _ in 0..10 {
+        c.process_memory.publish(100, 512);
+    }
     let (r2, _) = run_admit(&c, &mut s, &mut st, t, &[b"SET", b"k3", b"v3"]);
     assert_eq!(r2, Value::ok());
 }
 
 #[test]
 fn noeviction_over_budget_rejects_denyoom_write_with_byte_exact_oom() {
-    // Strict datastore mode: a denyoom write at/over the budget gets the exact
+    // Strict datastore mode: a denyoom write over the budget gets the exact
     // -OOM string, and nothing is written.
     let c = ctx_with_budget(50);
     let mut s = state(&c);
@@ -1980,31 +1955,27 @@ fn reads_and_del_are_served_over_budget() {
 
 #[test]
 fn cache_mode_over_budget_evicts_then_the_write_succeeds() {
-    // Cache mode: a denyoom write at the budget triggers evict-to-fit; once there
-    // is room the write proceeds and the evicted count is reported.
-    let c = ctx_with_budget(300);
+    // Cache mode: a denyoom write over the limit evicts what is too much, no more, and
+    // then proceeds. The evicted count is reported.
+    let c = ctx_with_budget(LIMIT);
     let mut s = state(&c);
     let mut st = store_with(c.databases, Policy::cache_default());
     let t = UnixMillis(0);
     let val = vec![b'v'; 100];
-    // Write several keys to get over the 300-byte budget.
-    for i in 0u32..5 {
-        run_admit(
-            &c,
-            &mut s,
-            &mut st,
-            t,
-            &[b"SET", format!("k{i}").as_bytes(), &val],
-        );
+    let evicted = fill_admitted(&c, &mut s, &mut st, 5_000);
+    assert_eq!(evicted + st.len() as u64, 5_000);
+    assert!(st.len() > 2_000, "{} keys", st.len());
+    // One write is accepted at the limit, so what is stored can be over it by one key.
+    let mut more = 0;
+    while st.used_memory() <= LIMIT {
+        more += 1;
+        let key = format!("more{more}").into_bytes();
+        run_admit(&c, &mut s, &mut st, t, &[b"SET", &key, &val]);
     }
-    assert!(
-        st.used_memory() >= 300,
-        "should be over budget after the fills"
-    );
-    // The next denyoom write evicts to fit, then succeeds.
+    let before = st.len();
     let (r, ev) = run_admit(&c, &mut s, &mut st, t, &[b"SET", b"new", &val]);
     assert_eq!(r, Value::ok(), "the write should succeed after eviction");
-    assert!(ev > 0, "cache mode should have evicted at least one key");
+    assert!((1..=5).contains(&ev), "evicted {ev} of {before} keys");
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"GET", b"new"]),
         Value::BulkString(Some(Bytes::copy_from_slice(&val)))
@@ -2013,70 +1984,39 @@ fn cache_mode_over_budget_evicts_then_the_write_succeeds() {
 
 #[test]
 fn cache_mode_eviction_clears_oom_even_with_a_stale_high_global_gauge() {
-    // M1 REGRESSION GUARD: in cache/evicting mode, the per-command -OOM decision is driven off
-    // the FRESH per-shard LOGICAL figure after eviction, NOT the ~100ms-stale process-global
-    // allocator gauge. With the gauge pinned ABOVE maxmemory (the near-ceiling case where the
-    // gauge has not refreshed and the allocator may still hold freed pages), a denyoom write
-    // must STILL SUCCEED once eviction frees logical room -- matching Redis (an evicting policy
-    // clears OOM within the command). Pre-M1, the post-eviction re-check used `over_maxmemory`,
-    // which ORs the stale-high gauge, so this write was spuriously -OOM'd.
-    let c = ctx_with_budget(300);
+    // M1 REGRESSION GUARD: in cache/evicting mode, a denyoom write must not be refused because
+    // of the allocator's figure as long as the shard has something to give. The figure is up to
+    // 100 ms old, and it does not go down within the command. Here it says that something else in
+    // the process takes 50 times the limit. Every write is served, and in the course of a few of
+    // them the shard goes down to the quarter that it may always keep.
+    let c = ctx_with_budget(LIMIT);
     let mut s = state(&c);
     let mut st = store_with(c.databases, Policy::cache_default());
     let t = UnixMillis(0);
     let val = vec![b'v'; 100];
-    // Fill past the 300-byte budget so the next write must evict to fit.
-    for i in 0u32..5 {
-        run_admit(
-            &c,
-            &mut s,
-            &mut st,
-            t,
-            &[b"SET", format!("k{i}").as_bytes(), &val],
+    fill_admitted(&c, &mut s, &mut st, 5_000);
+    c.process_memory.publish(50 * LIMIT, 0);
+    for i in 0..20u32 {
+        let before = st.used_memory();
+        let key = format!("new{i}").into_bytes();
+        let (r, ev) = run_admit(&c, &mut s, &mut st, t, &[b"SET", &key, &val]);
+        assert_eq!(r, Value::ok(), "write {i} with {before} bytes in use");
+        assert!(ev < 1_000, "one write evicted {ev} keys");
+        assert_eq!(
+            run_on(&c, &mut s, &mut st, t, &[b"GET", &key]),
+            Value::BulkString(Some(Bytes::copy_from_slice(&val)))
         );
     }
-    assert!(st.used_memory() >= 300, "over budget after the fills");
-    // Pin the GLOBAL gauge ABOVE maxmemory and keep it there: it never refreshes during this
-    // command (it would only move on the next ~100ms expiry tick). This is the stale-high
-    // near-ceiling condition that pre-M1 spuriously -OOM'd.
-    c.process_memory.publish(5000, 8192);
-    assert!(
-        c.over_maxmemory(st.used_memory()),
-        "the global gauge is over maxmemory (the stale-high trigger condition)"
-    );
-    // The denyoom write triggers eviction (off the global gauge) and -- the M1 fix -- is then
-    // ALLOWED because eviction got the per-shard LOGICAL figure under budget (the post-eviction
-    // -OOM decision now reads the FRESH per-shard logical figure, not the stale-high global
-    // gauge that still reads over). Pre-M1 this write was spuriously -OOM'd.
-    let (r, ev) = run_admit(&c, &mut s, &mut st, t, &[b"SET", b"new", &val]);
-    assert_eq!(
-        r,
-        Value::ok(),
-        "cache mode must serve the write after eviction frees logical room, despite the \
-             stale-high global gauge"
-    );
-    assert!(ev > 0, "eviction must have run to make room");
-    // The global gauge is STILL stale-high (it never moved during the command): proof the
-    // success was driven off the per-shard logical figure, not the global gauge.
-    assert!(
-        c.over_maxmemory(st.used_memory()),
-        "the global gauge is still over (it only refreshes on the next tick); the write \
-             succeeded off the per-shard logical figure, not this gauge"
-    );
-    assert_eq!(
-        run_on(&c, &mut s, &mut st, t, &[b"GET", b"new"]),
-        Value::BulkString(Some(Bytes::copy_from_slice(&val)))
-    );
+    assert!(st.used_memory() < LIMIT / 4 + 3_000);
+    assert!(st.len() > 50, "a part of the data stays");
 }
 
 #[test]
 fn cache_mode_oom_when_eviction_cannot_free_enough_logical_room() {
-    // M1 companion: cache mode STILL -OOMs when eviction CANNOT get the per-shard logical figure
-    // under budget. Under `volatile-lru` ONLY TTL-bearing keys are evictable; with the store
-    // full of NON-TTL keys nothing is evictable, so a denyoom write over budget evicts nothing,
-    // the post-eviction per-shard-logical check stays over budget, and the write is correctly
-    // -OOM'd (Redis `volatile-*` with no expirable key). This is the "eviction could not free
-    // enough" branch, decided off the per-shard logical figure (not the global gauge).
+    // M1 companion: cache mode STILL -OOMs when there is nothing to evict. Under `volatile-lru`
+    // ONLY TTL-bearing keys are evictable; with the store full of NON-TTL keys a denyoom write
+    // over budget evicts nothing, and is correctly -OOM'd (Redis `volatile-*` with no expirable
+    // key).
     let c = ctx_full(None, 300, "volatile-lru");
     let mut s = state(&c);
     let mut st = store_with(
@@ -2101,37 +2041,13 @@ fn cache_mode_oom_when_eviction_cannot_free_enough_logical_room() {
     }
     assert!(st.used_memory() >= 300, "over budget with non-TTL keys");
     // A denyoom write triggers eviction, but nothing is evictable (no TTL keys), so the shard
-    // stays logically over budget and the write is -OOM'd.
+    // stays over budget and the write is -OOM'd.
     let (r, ev) = run_admit(&c, &mut s, &mut st, t, &[b"SET", b"new", &val]);
     assert_eq!(ev, 0, "no TTL-bearing key is evictable under volatile-lru");
     assert_eq!(
         err_of(r),
         "-OOM command not allowed when used memory > 'maxmemory'.",
-        "cache mode -OOMs when eviction cannot bring the per-shard logical figure under budget"
-    );
-}
-
-#[test]
-fn noeviction_global_rss_gauge_is_the_hard_ceiling() {
-    // M1 companion (the NOEVICTION half stays the global-RSS hard ceiling): with the shard
-    // logically UNDER its per-shard budget but the process-global allocator gauge OVER maxmemory,
-    // a denyoom write under `noeviction` is -OOM'd off the global gauge (no eviction can clear
-    // it). This is the host-OOM protection the global trigger exists for, and M1 leaves it
-    // intact (M1 only changed the CACHE-mode post-eviction decision).
-    let c = ctx_full(None, 1000, "noeviction");
-    let mut s = state(&c);
-    let mut st = store_with(c.databases, Policy::NoEviction);
-    let t = UnixMillis(0);
-    let (r0, _) = run_admit(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
-    assert_eq!(r0, Value::ok());
-    assert!(st.used_memory() < 1000, "shard is logically under budget");
-    // Global gauge over maxmemory while the shard is logically lean: -OOM (hard ceiling).
-    c.process_memory.publish(5000, 8192);
-    let (r1, _) = run_admit(&c, &mut s, &mut st, t, &[b"SET", b"k2", b"v2"]);
-    assert_eq!(
-        err_of(r1),
-        "-OOM command not allowed when used memory > 'maxmemory'.",
-        "noeviction keeps the global RSS gauge as the hard ceiling"
+        "cache mode -OOMs when eviction cannot bring the shard under budget"
     );
 }
 
@@ -2139,7 +2055,7 @@ fn noeviction_global_rss_gauge_is_the_hard_ceiling() {
 fn lfu_eviction_preserves_a_hot_key_under_the_ceiling() {
     // End-to-end LFU through the real evict_to_fit flow: a key that has been written often
     // survives a stream of keys that are written once. An overwrite is a use, like a read.
-    let c = ctx_with_budget(400);
+    let c = ctx_with_budget(LIMIT);
     let mut s = state(&c);
     let mut st = store_with(
         c.databases,
@@ -2154,36 +2070,24 @@ fn lfu_eviction_preserves_a_hot_key_under_the_ceiling() {
         run_admit(&c, &mut s, &mut st, t, &[b"SET", b"hot", &val]);
     }
     // Now stream many cold keys, each written once.
-    let mut total_evicted = 0u64;
-    for i in 0u32..15 {
-        let (_r, ev) = run_admit(
-            &c,
-            &mut s,
-            &mut st,
-            t,
-            &[b"SET", format!("cold{i}").as_bytes(), &val],
-        );
-        total_evicted += ev;
-    }
+    let total_evicted = fill_admitted(&c, &mut s, &mut st, 10_000);
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"GET", b"hot"]),
         Value::BulkString(Some(Bytes::copy_from_slice(&val))),
         "the hot key survives"
     );
     assert!(total_evicted > 0, "the cold keys must have been evicted");
-    // The keyspace stayed small (bounded by the budget): far fewer than the 16 keys written.
-    assert!(
-        st.len() < 8,
-        "the ceiling must bound the resident set ({} keys)",
-        st.len()
-    );
+    assert_eq!(total_evicted + st.len() as u64, 10_001);
+    // The limit holds, but for the last key that was let in, and maybe a table for it.
+    let used = st.used_memory();
+    assert!(used < LIMIT + 3_000, "{used} bytes used");
 }
 
 #[test]
 fn ceiling_off_serves_every_write() {
     // maxmemory == 0 (unlimited): the gate is off; writes always succeed.
     let c = ctx(None);
-    assert!(!c.ceiling_enabled());
+    assert_eq!(c.memory_limit(), None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
@@ -3506,6 +3410,127 @@ fn drain_due_keys_helper_skips_stale_re_ttld_entry() {
     let reaped = drain_due_keys(&mut wheel, &mut st, UnixMillis(2_000), 100);
     assert_eq!(reaped, 0, "stale wheel entry must not reap a re-TTL'd key");
     assert_eq!(st.len(), 1, "the re-TTL'd key survives");
+}
+
+/// A store with a wheel, driven through dispatch at a time that moves on.
+struct TtlShard {
+    c: ServerContext,
+    s: ConnState,
+    st: TestStore,
+    wheel: TimingWheel,
+    now: u64,
+}
+
+impl TtlShard {
+    fn new() -> Self {
+        let c = ctx(None);
+        let mut shard = TtlShard {
+            s: state(&c),
+            st: test_store(c.databases),
+            c,
+            wheel: TimingWheel::new(),
+            now: 1_000_000,
+        };
+        shard.run(&[b"PING"]);
+        shard
+    }
+
+    fn run(&mut self, parts: &[&[u8]]) -> Value {
+        let now = UnixMillis(self.now);
+        run_on_wheel(
+            &self.c,
+            &mut self.s,
+            &mut self.st,
+            &mut self.wheel,
+            now,
+            parts,
+        )
+    }
+}
+
+#[test]
+fn keys_whose_ttl_is_renewed_all_the_time_do_not_fill_the_wheel() {
+    // Each renewal leaves the entry for the old deadline in the wheel, a copy of the key with it.
+    // They must not pile up until those deadlines are reached, an hour from now.
+    const KEYS: usize = 500;
+    for active_expiry in [true, false] {
+        let mut shard = TtlShard::new();
+        shard.c.runtime.set_active_expire(active_expiry);
+        for round in 0..40usize {
+            for i in 0..KEYS {
+                shard.now += 1;
+                let key = format!("session:{i}").into_bytes();
+                match (round + i) % 4 {
+                    0 => shard.run(&[b"SET", &key, b"value", b"EX", b"3600"]),
+                    1 => shard.run(&[b"EXPIRE", &key, b"3600"]),
+                    2 => shard.run(&[b"GETEX", &key, b"PX", b"3600000"]),
+                    _ => shard.run(&[b"SETEX", &key, b"3600", b"value"]),
+                };
+            }
+        }
+        let keys = shard.st.keys_with_deadline();
+        assert!(keys > KEYS / 2);
+        assert!(
+            shard.wheel.len() <= keys * 2,
+            "{} entries for {keys} keys, active expiry {active_expiry}",
+            shard.wheel.len()
+        );
+        // What the wheel takes is part of what the shard counts.
+        shard.run(&[b"PING"]);
+        let with_wheel = shard.st.used_memory();
+        shard.st.set_wheel_bytes(0);
+        assert_eq!(
+            with_wheel - shard.st.used_memory(),
+            shard.wheel.bytes() as u64
+        );
+        assert!(shard.wheel.bytes() > keys * 48);
+        // Without a key that has a deadline there is nothing to keep.
+        shard.run(&[b"FLUSHALL"]);
+        shard.run(&[b"PING"]);
+        assert_eq!((shard.wheel.len(), shard.st.used_memory()), (0, 0));
+    }
+}
+
+#[test]
+fn the_same_deadline_again_does_not_need_another_entry_in_the_wheel() {
+    let mut shard = TtlShard::new();
+    let midnight = 80_000_000u64;
+    let at = midnight.to_string().into_bytes();
+    for _ in 0..200 {
+        shard.now += 10;
+        for key in [b"hits:a", b"hits:b", b"hits:c"] {
+            shard.run(&[b"INCR", key]);
+            shard.run(&[b"PEXPIREAT", key, &at]);
+        }
+        shard.run(&[b"SET", b"page", b"x", b"PXAT", &at]);
+        shard.run(&[b"MSETEX", b"1", b"part", b"x", b"PXAT", &at]);
+    }
+    assert_eq!(shard.wheel.len(), 5, "one entry for each key");
+
+    // Keys that did not come in through a command with a TTL are not in the wheel. When they get
+    // the same deadline again, they must not be taken for registered.
+    let mut shard = TtlShard::new();
+    for i in 0..10u32 {
+        shard.st.upsert(
+            0,
+            format!("loaded{i}").as_bytes(),
+            ironcache_storage::NewValue::Bytes(b"1"),
+            ironcache_storage::ExpireWrite::Set(UnixMillis(midnight)),
+            UnixMillis(shard.now),
+        );
+    }
+    for i in 0..10u32 {
+        let key = format!("loaded{i}").into_bytes();
+        assert_eq!(shard.run(&[b"PEXPIREAT", &key, &at]), iv(1));
+    }
+    assert_eq!(shard.wheel.len(), 10);
+    // Past the deadline all of them go, without being asked for. (The wheel turns by at most 256
+    // ticks with each command.)
+    shard.now = midnight + 200;
+    for _ in 0..5_000 {
+        shard.run(&[b"PING"]);
+    }
+    assert_eq!(shard.st.len(), 0);
 }
 
 #[test]
@@ -6595,12 +6620,12 @@ fn memory_usage_doctor_stats_help() {
     let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
-    // Plant a key, then MEMORY USAGE returns an integer estimate >= key+value bytes.
     let _ = run_on(&c, &mut s, &mut st, t, &[b"SET", b"mykey", b"value123"]);
-    match run_on(&c, &mut s, &mut st, t, &[b"MEMORY", b"USAGE", b"mykey"]) {
-        Value::Integer(n) => assert!(n as usize >= b"mykey".len() + b"value123".len()),
-        other => panic!("expected integer estimate, got {other:?}"),
-    }
+    // Header, key and value are one allocation of 24 bytes, and the allocator makes that 32.
+    assert_eq!(
+        run_on(&c, &mut s, &mut st, t, &[b"MEMORY", b"USAGE", b"mykey"]),
+        Value::Integer(32)
+    );
     // MEMORY USAGE of a missing key is nil.
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"MEMORY", b"USAGE", b"nope"]),
@@ -6643,6 +6668,110 @@ fn memory_usage_doctor_stats_help() {
         run(&c, &mut s, &[b"MEMORY", b"HELP"]),
         Value::Array(Some(_))
     ));
+}
+
+/// The shard counts what a collection costs. It must not go through the whole collection for that
+/// whenever one element is looked at or changed.
+#[test]
+fn one_element_takes_as_long_in_a_large_collection_as_in_a_small_one() {
+    use ironcache_env::Clock as _;
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    let mut wheel = TimingWheel::new();
+    let t = UnixMillis(0);
+    let clock = ironcache_env::SystemEnv::new();
+    for (key, n) in [(&b"small"[..], 1_000), (b"large", 100_000)] {
+        for i in (0..n).step_by(1_000) {
+            let members: Vec<Vec<u8>> =
+                (i..i + 1_000).map(|m| m.to_string().into_bytes()).collect();
+            for (command, pairs) in [(&b"HSET"[..], true), (b"SADD", false), (b"ZADD", true)] {
+                let key = [&command[..1], key].concat();
+                let mut args: Vec<&[u8]> = vec![command, &key];
+                for member in &members {
+                    args.push(member);
+                    if pairs {
+                        args.push(member);
+                    }
+                }
+                run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &args);
+            }
+        }
+    }
+    for args in [
+        &[&b"HGET"[..], b"500"][..],
+        &[b"HSET", b"500", b"another value"],
+        &[b"SISMEMBER", b"500"],
+        &[b"SADD", b"500"],
+        &[b"ZSCORE", b"500"],
+        &[b"ZADD", b"0.5", b"500"],
+    ] {
+        // The fastest of some rounds, so that it does not matter what else the machine does.
+        let mut fastest = |size: &[u8]| {
+            let key = [&args[0][..1], size].concat();
+            let args = [&[args[0], &key], &args[1..]].concat();
+            let round = |_| {
+                let start = clock.now();
+                for _ in 0..50 {
+                    let reply = run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &args);
+                    assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
+                }
+                clock.now().saturating_duration_since(start)
+            };
+            (0..10).map(round).min().unwrap()
+        };
+        let (small, large) = (fastest(b"small"), fastest(b"large"));
+        assert!(
+            large < small * 10,
+            "{}: {small:?} with 1,000 elements, {large:?} with 100,000",
+            String::from_utf8_lossy(args[0])
+        );
+    }
+}
+
+/// `MEMORY USAGE` returns what the key adds to the count that `maxmemory` limits, whatever its type.
+#[test]
+fn memory_usage_is_what_the_shard_counts() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    let t = UnixMillis(0);
+    let members: Vec<Vec<u8>> = (0..1_000)
+        .map(|i| format!("{i:016}").into_bytes())
+        .collect();
+    for (command, words) in [
+        (&b"SET"[..], 0),
+        (b"RPUSH", 1_000),
+        (b"SADD", 1_000),
+        (b"HSET", 2_000),
+        (b"ZADD", 2_000),
+    ] {
+        let mut args: Vec<&[u8]> = vec![command, b"key"];
+        let value = vec![b'v'; 40_000];
+        if words == 0 {
+            args.push(&value);
+        }
+        // Pairs of a number and a member, or of a field and a value, where a command takes pairs.
+        for i in 0..words {
+            args.push(&members[if words == 2_000 { i / 2 } else { i }]);
+        }
+        let before = st.used_memory();
+        run_on(&c, &mut s, &mut st, t, &args);
+        let added = st.used_memory() - before;
+        let Value::Integer(usage) = run_on(&c, &mut s, &mut st, t, &[b"MEMORY", b"USAGE", b"key"])
+        else {
+            panic!("no integer");
+        };
+        let name = String::from_utf8_lossy(command);
+        // The table that the key is in belongs to all keys. This one is new.
+        assert!(
+            (usage as u64..usage as u64 + 3_000).contains(&added),
+            "{name}: {usage} bytes, and the count went up by {added}"
+        );
+        assert!(usage > 16_000, "{name}: {usage} bytes for 16,000 of data");
+        run_on(&c, &mut s, &mut st, t, &[b"DEL", b"key"]);
+        assert_eq!(st.used_memory(), before, "{name}");
+    }
 }
 
 #[test]

@@ -13,15 +13,21 @@ use ironcache_observe::ShardCounters;
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, ScanCursor, TimingWheel,
-    UnixMillis, drain_due_keys,
+    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, MemoryLimit, Room,
+    SWEEP_PER_CYCLE, ScanCursor, ShardAccounting, TimingWheel, UnixMillis, drain_due_keys,
+    make_room, maybe_hot_swap_policy, trim_wheel,
 };
-use ironcache_storage::CountingAccounting;
+use ironcache_storage::Admit;
 use ironcache_store::{ShardStore, process_memory};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// How long a shard that has more to evict waits before it goes on ([`evict_cycle_tick`]). The
+/// clients of the shard get their turn in between.
+const EVICT_PAUSE: Duration = Duration::from_millis(1);
 
 thread_local! {
     // The shard's core-local state. Created lazily on first use on each shard
@@ -36,13 +42,12 @@ thread_local! {
     // standalone counter cell, byte-identical to before this feature.
     static METRICS_CELL: RefCell<Option<std::sync::Arc<ironcache_observe::ShardCountersCell>>> =
         const { RefCell::new(None) };
-    // The process-GLOBAL allocator-memory gauge (PROD-SAFETY #1/#2): the SHARED node-level
-    // `Arc<ProcessMemoryGauge>` from the server context, ADOPTED per shard at boot so this shard's
-    // periodic expiry tick can PUBLISH the latest jemalloc figure into it OFF the command hot path.
-    // The admission gate reads the same gauge (via the context) to drive the over-limit trigger off
-    // REAL process memory. `None` until adopted (the first connection / drain-loop boot adopts it);
-    // when unadopted the tick simply does not publish (and the gate's fallback to the per-shard
-    // logical counter keeps the default path byte-unchanged).
+    // What the memory of the node consists of (PROD-SAFETY #1/#2, ADR-0034): the SHARED node-level
+    // `Arc<ProcessMemoryGauge>` from the server context, ADOPTED per shard at boot, BEFORE the store
+    // is built. The store adds what it counts, the background cycle PUBLISHES the allocator's
+    // figure OFF the command hot path, and the `maxmemory` gate reads both (via the context). `None`
+    // until adopted (the first connection / drain-loop boot adopts it); a store that is built
+    // before that, in a test, counts for itself.
     static PROCESS_MEMORY_GAUGE: RefCell<Option<std::sync::Arc<ironcache_observe::ProcessMemoryGauge>>> =
         const { RefCell::new(None) };
     // The shard's per-shard store: the per-DB hashbrown kvobj map (ADR-0005) wired
@@ -73,7 +78,7 @@ thread_local! {
     // reads go through `.borrow()` and `Env::rng` through `.borrow_mut()` with no
     // cross-core synchronization. A bare `Rc<SystemEnv>` would make `.rng()`
     // (which needs `&mut self`) structurally uncallable; PR-2/PR-3 need RNG on the
-    // hot path (S3-FIFO sampling, TTL jitter).
+    // hot path (sampling keys for eviction, RANDOMKEY, SPOP).
     static ENV: RefCell<Option<Rc<RefCell<SystemEnv>>>> = const { RefCell::new(None) };
     static STARTED_AT: RefCell<Option<ironcache_env::Monotonic>> = const { RefCell::new(None) };
     // Whether THIS shard thread has already spawned its background active-expiry timer
@@ -384,18 +389,79 @@ pub(crate) fn spawn_expire_task(
         return;
     }
     EXPIRE_TASK_SPAWNED.with(|c| c.set(true));
+    // The limit has to be right from the first write on, not only after the first cycle.
+    refresh_process_memory_gauge();
     rt.spawn_on_shard(async move {
+        let mut wait = EXPIRE_CYCLE_INTERVAL;
+        let mut waited = Duration::ZERO;
         loop {
             // Await the cycle interval through the Runtime timer seam (NOT tokio::time
             // directly). No RefCell borrow is held across this await.
-            rt.timer(EXPIRE_CYCLE_INTERVAL).await;
-            // One tick: take + release all borrows inside this call, returning a u64.
-            // Nothing borrowed survives to the next await iteration. The runtime `Arc` is
-            // read for the DEBUG SET-ACTIVE-EXPIRE gate (#411); the clone is one shard-local
-            // owned handle, never re-cloned per tick.
-            expire_cycle_tick(&env, &store_rc, &wheel_rc, &state_rc, &runtime);
+            rt.timer(wait).await;
+            waited += wait;
+            if waited >= EXPIRE_CYCLE_INTERVAL {
+                waited = Duration::ZERO;
+                // One tick: take + release all borrows inside this call, returning a u64.
+                // Nothing borrowed survives to the next await iteration. The runtime `Arc` is
+                // read for the DEBUG SET-ACTIVE-EXPIRE gate (#411); the clone is one shard-local
+                // owned handle, never re-cloned per tick.
+                expire_cycle_tick(&env, &store_rc, &wheel_rc, &state_rc, &runtime);
+            }
+            let more_to_evict = evict_cycle_tick(&env, &store_rc, &wheel_rc, &state_rc, &runtime);
+            wait = if more_to_evict {
+                EVICT_PAUSE
+            } else {
+                EXPIRE_CYCLE_INTERVAL.saturating_sub(waited)
+            };
         }
     });
+}
+
+/// Evict this shard's part when the node is over `maxmemory`. The write gate does the same before
+/// every write, but a shard without writes has to give way too: when another shard needs the room,
+/// and after a `CONFIG SET maxmemory` to a lower value. Returns whether there is more to evict, so
+/// that the caller comes back soon.
+///
+/// Like [`expire_cycle_tick`] this is SYNCHRONOUS and releases every borrow before it returns.
+pub(crate) fn evict_cycle_tick(
+    env: &Rc<RefCell<SystemEnv>>,
+    store_rc: &Rc<RefCell<ShardStoreImpl>>,
+    wheel_rc: &Rc<RefCell<TimingWheel>>,
+    state_rc: &Rc<RefCell<ShardState>>,
+    runtime: &ironcache_config::RuntimeConfig,
+) -> bool {
+    // A passive replica holds what its primary holds. A shard that is being handed over must not
+    // change any more. Both as in `expire_cycle_tick`.
+    if is_replica_passive() || is_shard_loading() {
+        return false;
+    }
+    let limit = PROCESS_MEMORY_GAUGE.with(|c| {
+        let gauge = c.borrow();
+        let gauge = gauge.as_ref()?;
+        MemoryLimit::new(runtime.maxmemory(), gauge.overhead(), gauge.shards())
+    });
+    let Some(limit) = limit else { return false };
+    let mut store = store_rc.borrow_mut();
+    if limit.excess(store.node_memory()) == 0 {
+        return false;
+    }
+    let mut state = state_rc.borrow_mut();
+    let mut env = env.borrow_mut();
+    let generation = &mut state.last_policy_generation;
+    maybe_hot_swap_policy(runtime, &mut *env, &mut *store, generation);
+    if !store.policy_evicts() {
+        return false;
+    }
+    let now = UnixMillis(env.now_unix_millis());
+    let mut wheel = wheel_rc.borrow_mut();
+    // The deref is load-bearing, as in `expire_cycle_tick`.
+    #[allow(clippy::explicit_auto_deref)]
+    let (evicted, room) = make_room(limit, &mut *store, &mut *wheel, now, 0);
+    state.counters.apply(CounterDeltas {
+        evicted,
+        ..CounterDeltas::default()
+    });
+    room == Room::MoreToDo
 }
 
 /// Run ONE background active-expiry cycle: read `now` from the Env clock, drain a
@@ -414,6 +480,12 @@ pub(crate) fn expire_cycle_tick(
     state_rc: &Rc<RefCell<ShardState>>,
     runtime: &ironcache_config::RuntimeConfig,
 ) -> u64 {
+    // Refresh what is known of the process's memory OFF the command hot path: read the jemalloc
+    // `(allocated, resident)` pair once and publish it, so that the `maxmemory` gate knows what the
+    // node uses beyond what the shards count. A no-op when the gauge is unadopted. EVERY shard's
+    // tick does this, also on a replica or while a shard is handed over, because the figure is one
+    // for the whole node.
+    refresh_process_memory_gauge();
     // CARRY-FORWARD 2 (PASSIVE replica, HA-7d): a replica shard must NOT run its own active
     // expiry -- it would independently reap keys the slot OWNER still holds and DIVERGE. When
     // this shard is a passive replica, the reaper is INERT: return 0 BEFORE taking any store /
@@ -436,14 +508,6 @@ pub(crate) fn expire_cycle_tick(
     if is_shard_loading() {
         return 0;
     }
-    // DEBUG SET-ACTIVE-EXPIRE (#411): when the node disabled the active-expiry cycle, this
-    // background reaper is INERT too (return 0 before any borrow), so only LAZY reap-on-access
-    // removes a key -- the conformance contract. One relaxed load, default-true so the common
-    // path is byte-unchanged. The flag lives in the per-node runtime `Arc`, so a toggle on any
-    // connection reaches every shard's tick.
-    if !runtime.active_expire_enabled() {
-        return 0;
-    }
     // The WORK (which keys are due) is decided by the Env clock (ADR-0003), so a DST
     // replay reaps the identical keys; only the FIRING schedule is wall-clock.
     let now = UnixMillis(env.borrow().now_unix_millis());
@@ -455,7 +519,18 @@ pub(crate) fn expire_cycle_tick(
         // `&mut RefMut<..>`, which does not satisfy `S: Store + ActiveExpiry`). The
         // deref is load-bearing, so the auto-deref lint is silenced here.
         #[allow(clippy::explicit_auto_deref)]
-        drain_due_keys(&mut *wheel, &mut *store, now, MAX_RECLAIM_PER_CYCLE)
+        // DEBUG SET-ACTIVE-EXPIRE (#411): when the node disabled the active-expiry cycle, this
+        // background reaper is INERT too, so only LAZY reap-on-access removes a key -- the
+        // conformance contract. The flag lives in the per-node runtime `Arc`, so a toggle on any
+        // connection reaches every shard's tick.
+        let reaped = if runtime.active_expire_enabled() {
+            drain_due_keys(&mut *wheel, &mut *store, now, MAX_RECLAIM_PER_CYCLE)
+        } else {
+            0
+        };
+        #[allow(clippy::explicit_auto_deref)]
+        trim_wheel(&mut *wheel, &mut *store, SWEEP_PER_CYCLE);
+        reaped
         // store + wheel borrows DROP here, before the state borrow below and before
         // the caller's next await.
     };
@@ -473,13 +548,6 @@ pub(crate) fn expire_cycle_tick(
     // `store.len()` read (a sum over the per-DB lengths) and one relaxed atomic store do not touch
     // the command path.
     publish_keyspace_keys(store_rc.borrow().len() as u64);
-    // Refresh the PROCESS-GLOBAL allocator-memory gauge (PROD-SAFETY #1/#2) OFF the command hot
-    // path: read the jemalloc `(allocated, resident)` pair once and publish it so the maxmemory
-    // admission gate decides over-limit off REAL process memory (the figure that bounds RSS), not
-    // the logical counter that undercounts ~2x. A no-op when the gauge is unadopted. This runs on
-    // EVERY shard's tick (each shard publishes the same node-global figure), which is harmless: the
-    // last writer wins and the value is a fuzzy, eventually-consistent snapshot by design.
-    refresh_process_memory_gauge();
     reaped
 }
 
@@ -539,11 +607,10 @@ fn publish_keyspace_keys(keys: u64) {
     });
 }
 
-/// Adopt THIS shard's reference to the SHARED process-global allocator-memory gauge (PROD-SAFETY
-/// #1/#2), so the shard's periodic expiry tick can publish the latest jemalloc figure into the
-/// SAME gauge the admission gate reads via the context. Idempotent (a no-op once adopted); MUST run
-/// before the first expiry tick. Both the drain-loop boot and the first connection call it with the
-/// node-level gauge from the context.
+/// Adopt THIS shard's reference to the SHARED memory gauge of the node (PROD-SAFETY #1/#2), into
+/// which its store counts and its background cycle publishes the allocator's figure. Idempotent (a
+/// no-op once adopted); MUST run before the store is built. Both the drain-loop boot and the first
+/// connection call it with the node-level gauge from the context.
 pub(crate) fn adopt_process_memory_gauge(
     gauge: &std::sync::Arc<ironcache_observe::ProcessMemoryGauge>,
 ) {
@@ -556,12 +623,11 @@ pub(crate) fn adopt_process_memory_gauge(
 }
 
 /// Publish the latest PROCESS-GLOBAL allocator figure into the adopted gauge (PROD-SAFETY #1/#2),
-/// OFF the command hot path (called from the periodic active-expiry tick). Reads the jemalloc
-/// `(allocated, resident)` pair via the store's mallctl ONCE per cycle and stores it, so the
-/// maxmemory admission gate sees a live (eventually-consistent, bounded by the expiry cycle)
-/// process-memory figure without ever advancing the jemalloc epoch per command. A no-op when the
-/// gauge is unadopted (the default path before the first connection, or a build with no allocator
-/// to query, where `process_memory()` reports 0 and the gate falls back to the logical counter).
+/// OFF the command hot path (called when the shard starts and from its background cycle). Reads the
+/// jemalloc `(allocated, resident)` pair via the store's mallctl ONCE per cycle and stores it, so
+/// the gate never has to advance the jemalloc epoch. A no-op when the gauge is unadopted (the
+/// default path before the first connection). In a build with no allocator to query,
+/// `process_memory()` reports 0, and the limit applies to what the shards count.
 fn refresh_process_memory_gauge() {
     PROCESS_MEMORY_GAUGE.with(|c| {
         if let Some(gauge) = c.borrow().as_ref() {
@@ -679,7 +745,7 @@ pub(crate) fn report_receiver_shard_committed() {
 /// `make_store` argument. The temp store a full-sync loads into must be the SAME concrete type
 /// the live serve path uses, so an ATOMIC SWAP of it into the live `STORE` handle is
 /// type-identical and behaves the same (same Policy from the configured name, same
-/// `CountingAccounting`, same scan-band bits). It shares the build logic with [`shard_store`]
+/// accounting, same scan-band bits). It shares the build logic with [`shard_store`]
 /// so the two never drift. `pub(crate)` for [`crate::replica_attach`].
 pub(crate) fn fresh_shard_store(
     databases: u32,
@@ -690,12 +756,18 @@ pub(crate) fn fresh_shard_store(
     // from THIS shard's Env RNG (ADR-0003: no std rand; the seed comes through the determinism
     // seam). The name was validated at config time, so map_policy_name cannot return None here;
     // fall back to the cache default defensively if a future un-validated path slips in.
-    let seed = shard_env().borrow_mut().rng().next_u64();
+    let env = shard_env();
+    let seed = env.borrow_mut().rng().next_u64();
     let policy = map_policy_name(policy_name, seed).unwrap_or_else(Policy::cache_default);
+    // The layout of the tables has a say in how much memory they take, and so in what is evicted.
+    // Its random part comes from the Env as well.
+    ironcache_store::seed_hashes(env.borrow_mut().rng().next_u64());
+    let gauge = PROCESS_MEMORY_GAUGE.with(|c| c.borrow().clone());
+    let accounting = ShardAccounting::new(gauge.unwrap_or_default());
     // The reserved-band width makes `scan_step` return band-aligned next cursors for the
     // cross-shard composite cursor (0 on a single-shard server, so SCAN stays byte-identical to
     // before the coordinator layer; FIX 1).
-    ShardStore::with_hooks(databases, policy, CountingAccounting::new())
+    ShardStore::with_hooks(databases, policy, accounting)
         .with_scan_band_bits(reserved_bits)
         // The per-DB slot partition (#570): the configured (or default) slot count, published
         // by `run_server_inner` at boot. Bounds a table resize to ~one slot's entries.

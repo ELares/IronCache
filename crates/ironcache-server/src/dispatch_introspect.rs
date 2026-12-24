@@ -326,8 +326,8 @@ fn hotkeys_help() -> Value {
 
 // -- MEMORY (PROD-7) ---------------------------------------------------------------------------
 
-/// `MEMORY USAGE key [SAMPLES n] | DOCTOR | STATS | HELP` (PROD-7). USAGE estimates one key's byte
-/// footprint via the store; STATS reuses the observe gauges + the process-global allocator figure
+/// `MEMORY USAGE key [SAMPLES n] | DOCTOR | STATS | HELP` (PROD-7). USAGE is what the store counts
+/// for one key; STATS reuses the observe gauges + the process-global allocator figure
 /// `mem`; DOCTOR is a human string.
 pub(crate) fn cmd_memory<S: Store>(
     ctx: &ServerContext,
@@ -353,10 +353,10 @@ pub(crate) fn cmd_memory<S: Store>(
     }
 }
 
-/// `MEMORY USAGE key [SAMPLES n]` -> an integer estimate of the key's total byte footprint
-/// (key bytes + value bytes + a per-key overhead constant), or nil if the key is absent. The
-/// `SAMPLES n` option (used by Redis to bound nested-collection sampling) is parsed + accepted; the
-/// estimate is a deterministic figure that does not depend on it for the v1 surface (documented).
+/// `MEMORY USAGE key [SAMPLES n]` -> what the key and its value take in bytes, or nil if the key is
+/// absent. It is the figure that the shard counts against `maxmemory` ([`Store::memory_of`]), for
+/// collections as well. The shard has it at hand, so there is nothing to sample: `SAMPLES n` is
+/// accepted and has no effect.
 fn memory_usage<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("memory|usage"));
@@ -374,26 +374,11 @@ fn memory_usage<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
             return Value::error(ErrorReply::not_an_integer());
         }
     }
-    let key = &req.args[2];
-    match store.read(db, key, now) {
-        Some(v) => {
-            // A deterministic estimate: the key bytes + the string value bytes + a fixed per-key
-            // overhead (the robj/dictEntry/SDS-header analog Redis's `objectComputeSize` adds).
-            // LIMITATION (documented follow-up): for COLLECTION types (list/hash/set/zset) the
-            // value-bytes figure `v.len()` is currently 0 (the string-value view is empty for a
-            // collection), so the estimate reports only the per-key overhead + key bytes and
-            // UNDERCOUNTS collections. String values are counted exactly. Per-type element sizing
-            // (cardinality x element bytes) is tracked for a later pass.
-            let est = MEMORY_USAGE_PER_KEY_OVERHEAD + key.len() as u64 + v.len() as u64;
-            Value::Integer(est as i64)
-        }
+    match store.memory_of(db, &req.args[2], now) {
+        Some(bytes) => Value::Integer(bytes as i64),
         None => Value::Null,
     }
 }
-
-/// The fixed per-key overhead the MEMORY USAGE estimate adds (the robj + dictEntry + key-SDS
-/// header analog). A conservative constant in the same ballpark Redis reports for a small key.
-const MEMORY_USAGE_PER_KEY_OVERHEAD: u64 = 64;
 
 /// `MEMORY DOCTOR` -> a human-readable health string. With no allocator figure (the system-allocator
 /// build / before the first publish) it reports the no-data message; otherwise a terse "sane"

@@ -1,0 +1,111 @@
+# ADR-0034: Shards count what their data really costs, and the node adds it up
+
+Status: Accepted
+Issue: #118
+
+This replaces the part of ADR-0006 that says how memory is counted. Its choice of
+the allocator stands.
+
+## Context
+
+ADR-0006 has `maxmemory` limit what the allocator has given out, as in Redis
+[redis-maxmemory-accounting]. Each shard was to have its own jemalloc arena and
+to read its own statistics. That was never built. What was built let each shard
+count the bytes of its keys and values, and evict when that count was over its
+share and the process was over the limit. This had two faults:
+
+- The count left out the headers of the objects, the rounding to the
+  allocator's block sizes, the tables, the structure of collections and the
+  copies of keys in the timing wheel. A node with a limit of 64 MB and 16-byte
+  values used 160 MB and had not evicted a key.
+- To learn by how much a collection had changed, every command on a hash, a set
+  or a sorted set added up all of it. `HGET` took 3 ms with a million fields.
+
+A limit has to hold for any kind of data, and with any number of shards. It must
+not make a command slower, or a key bigger. And it must not cost data that did
+not have to go.
+
+## Decision
+
+**A shard counts what its data costs the allocator**: each key with its value and
+all their parts, the tables and the timing wheel, in the block sizes of jemalloc.
+It works this out from lengths and capacities, without asking the allocator. A
+collection keeps its own size, and each change adds or subtracts what it changes.
+The count is exact, with one exception: the tree in a large sorted set does not
+tell how many nodes it has, so the size of the set is estimated, to within 10%.
+
+**The node adds the shards up.** A gauge that all shards share has the sum of the
+counts, and the *overhead*, which is everything else: connection and replication
+buffers, and what the server needs for itself. The overhead is the allocator's
+figure minus that sum. It is read every 100 ms, and it goes half of the way to a
+new reading in that time, so that a short peak drives out little data. The node
+is over its limit when the sum and the overhead are. Each eviction lowers the sum
+at once, so it does no harm that the allocator's figure is a little old.
+
+**Who gives way.** A shard looks at this before each write that may add data, and
+every 100 ms in the background. If the node is over its limit, a shard that has
+more than its share (what the overhead leaves of `maxmemory`, divided by the
+number of shards) evicts until one of the two is no longer so. While the node is
+within its limit, a shard may have more than its share. If the node is over by
+more than a 64th, all shards evict, but none of them below a quarter of its part
+of `maxmemory`: when buffers fill up the memory, eviction does not help. A single
+write evicts about 500 keys at most, or as many as it needs room for. It is
+refused with `-OOM` only if the policy finds nothing to evict.
+
+**The allocator's figure is that of live allocations.** jemalloc's
+`stats.allocated` also has the free blocks that each thread keeps at hand. We
+subtract them, for the limit and for `used_memory` in `INFO`. Redis does not
+count such blocks, evicting a key does not free them, and on a node with 8 shards
+they came and went by several MB within a second.
+
+**The seeds of the tables' hashes come from `Env`** (ADR-0003). They decide when a
+table grows, so they have a say in when a key is evicted.
+
+## Rejected Alternatives
+
+- **Statistics of one arena per shard** (ADR-0006). To bring them up to date takes
+  a pass over all arenas, which is too slow before a write, and old figures lead
+  to evictions that were not needed. They also mix the data of a shard with the
+  buffers of its connections.
+- **Asking the allocator for the size of every block.** The blocks inside the
+  standard library's containers cannot be reached.
+- **A fixed share for each shard.** Large values are not spread evenly. The shard
+  that has them would evict while others have room.
+- **A limit on the resident size.** It depends on how full the pages are and on
+  when freed ones are returned, and evicting a key usually does not change it.
+  Redis does not limit it either.
+
+## Consequences
+
+- Measured on one Apple M1 Pro, before and after, with an evicting policy and a
+  limit of 64 MB. The figures are `used_memory` as a share of the limit after
+  writing several times as much, with 1 and 8 shards.
+
+  | | before | after |
+  | --- | --- | --- |
+  | 16-byte values | 2.55 / 2.51 | 1.00 / 1.00 |
+  | 256-byte values | 1.33 / 1.33 | 1.00 / 1.00 |
+  | 100 KB values | 1.14 / 1.19 | 1.00 / 1.00 |
+  | hashes with 100 fields | 2.23 / 2.31 | 1.00 / 1.00 |
+  | hashes with 10,000 fields | 2.92 / 2.94 | 0.99 / 0.94 |
+  | 50,000 small keys, TTL renewed 40 times | 1.53 / 1.61 | 0.11 / 0.19 |
+  | limit lowered from 128 to 64 MB | 2.55 / 2.51 | 1.00 / 1.00, after less than half a second |
+  | `HGET` with 1,000 / 1,000,000 fields | 1.8 / 2,827 us | 0.8 / 1.0 us |
+  | `HSET` of one field, same sizes | 2.5 / 5,621 us | 0.8 / 0.8 us |
+
+  `GET` and `SET` take the same number of instructions, to within half a percent,
+  and a key takes no more memory. `DEL` of a key with a TTL takes a fifth more: it
+  also removes old entries from the timing wheel.
+- **The process is larger than the limit.** The allocator keeps pages that are
+  partly used, pages that were freed a moment ago, and a few hundred KB to 1 MB of
+  free blocks for each thread. In the measurements above the process had 68 to 95
+  MB. After the limit is lowered, much of what is evicted stays with the process.
+- **A running save is not counted.** While it reads the tables, a shard that
+  changes one works on a copy, and eviction cannot free the other. With many
+  writes, a save can need as much again as the data.
+- The overhead comes from the allocator, so it is an input like the time: a run
+  that is to be repeated exactly needs the same figures. Without any, as in the
+  tests, the overhead is 0 and the limit applies to what the shards count.
+- The block sizes of jemalloc are now written down in the code. A test compares
+  the count with what the allocator says. If they ever differ, the overhead makes
+  up for it, and only the shares are a little off.

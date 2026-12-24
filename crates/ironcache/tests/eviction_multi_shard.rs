@@ -9,14 +9,20 @@ use std::fmt::Write as _;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-#[cfg(not(target_env = "msvc"))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+// jemalloc is not installed here on purpose. Without its figure the limit applies to what the shards
+// count, and what this test allocates itself makes no difference. `memory_limit.rs` is about the
+// memory that is really in use.
 
 const SHARDS: usize = 4;
 
-/// Room for some 4,850 of the keys below, spread over the shards.
-const MAXMEMORY: &str = "512kb";
+/// Room for some 4,850 of the keys below, spread over the shards. The rest goes to the tables they
+/// are in. With the default index that is a third, because each starts with room for four times 64
+/// keys.
+const MAXMEMORY: &str = if cfg!(feature = "hashbrown-index") {
+    "4930kb"
+} else {
+    "7410kb"
+};
 
 struct Client(BufReader<TcpStream>);
 
@@ -92,7 +98,7 @@ fn each(command: &str, keys: &[String]) -> Vec<String> {
 }
 
 fn set(key: &str) -> String {
-    format!("SET {key} {}", "v".repeat(100))
+    format!("SET {key} {}", "v".repeat(1_000))
 }
 
 /// A node that is full of keys, each of them read once.
@@ -120,7 +126,7 @@ async fn full_node() -> (ShardSet, Client) {
     c.pipe(&sets).await;
     c.pipe(&each("GET", &old)).await;
     let stored = c.dbsize().await;
-    assert!((4_500..5_200).contains(&stored), "{stored} keys stored");
+    assert!((4_500..5_300).contains(&stored), "{stored} keys stored");
     (node, c)
 }
 

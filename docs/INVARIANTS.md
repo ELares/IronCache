@@ -13,9 +13,11 @@ resolve in tenet order: Compatible > Efficient > Simple > Scalable > AI-Driven.
    abstractions, so a seeded replay of the same input yields byte-identical
    eviction and expiry decisions. No direct clock or rand calls on decision
    paths. Owner: #31.
-3. **Memory honesty.** `maxmemory` is accounted against allocator-attributed
-   bytes, not naive object sizes [redis-maxmemory-accounting], so the limit is an
-   honest bound rather than a fragmentation-blind estimate. Owner: #41.
+3. **Memory honesty.** `maxmemory` limits what the whole process has allocated, as
+   the allocator sees it, not the sizes of keys and values
+   [redis-maxmemory-accounting]. A shard counts what its data costs the allocator,
+   and a test compares the two (ADR-0034). The limit does not include
+   fragmentation: the resident size is larger. Owner: #41, #118.
 4. **No fork.** No persistence, snapshot, or maintenance path may call `fork()`.
    Copy-on-write RSS doubling is avoided structurally; reclamation uses
    background threads, not process forks. Owner: #59.

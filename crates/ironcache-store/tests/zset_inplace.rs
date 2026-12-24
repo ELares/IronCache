@@ -4,10 +4,9 @@
 //! ZSET_LARGE.md). These drive the concrete [`ShardStore`] through the additive `rmw_mut`
 //! / `OccupiedMut` / `as_zset_mut` / `RmwAction::Mutated` surface and assert:
 //!
-//! - a Mutated edit grows/shrinks `used_memory` by EXACTLY the per-member delta (member
-//!   bytes + the fixed 8-byte score charge), across a random ZADD/ZREM/ZINCRBY/ZPOPMIN
-//!   sequence INCLUDING the listpack->skiplist transition (a property test against a
-//!   from-scratch recompute of a shadow model);
+//! - a Mutated edit changes `used_memory` by EXACTLY what the zset costs more or less,
+//!   across a random ZADD/ZREM/ZINCRBY/ZPOPMIN sequence INCLUDING the listpack->skiplist
+//!   transition (a property test against a recount of the store);
 //! - the encoding transition fires at the Redis thresholds (128 entries / 64-byte member)
 //!   and is a one-way ratchet;
 //! - an emptied zset DELETES the key (no empty zset observable);
@@ -45,18 +44,6 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-}
-
-/// A from-scratch recompute of the per-shard accounting weight for a SINGLE zset key:
-/// `key.len() + sum(member byte len + 8)`, matching `KvObj::accounted_bytes()` for a zset
-/// (member bytes plus the fixed 8-byte score charge). An EMPTY model means the key is
-/// DELETED (empty-collection-deletes-key), so the weight is 0.
-fn expected_bytes(key: &[u8], model: &BTreeMap<Vec<u8>, f64>) -> u64 {
-    if model.is_empty() {
-        return 0;
-    }
-    let elems: usize = model.keys().map(|m| m.len() + 8).sum();
-    (key.len() + elems) as u64
 }
 
 /// ZADD one (member, score) through the store's in-place-mutation arm (create-on-missing
@@ -205,14 +192,14 @@ fn accounting_matches_from_scratch_recompute_across_transition() {
         if step % 7 == 0 {
             assert_eq!(
                 store.used_memory(),
-                expected_bytes(key, &model),
+                store.recounted_memory(),
                 "accounting drift at step {step} (model size {})",
                 model.len()
             );
         }
     }
     // Final exact check.
-    assert_eq!(store.used_memory(), expected_bytes(key, &model));
+    assert_eq!(store.used_memory(), store.recounted_memory());
 
     // Drain everything via ZPOPMIN; the key must end deleted (empty-deletes-key) and the
     // accounting back to zero.

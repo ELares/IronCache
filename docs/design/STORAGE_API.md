@@ -78,8 +78,8 @@ knowing the engine internals:
   is not up to the hook but to the store's `evict_to_fit` (ADR-0007/0032).
 - **expiration hook** (#51): TTL is read/written through the same entry; lazy
   expiry is checked on Read/RMW and active expiry runs in the background.
-- **accounting hook** (#41/ADR-0006): every insert/delete updates the shard's
-  allocator-attributed byte count for honest maxmemory (invariant 3).
+- **accounting hook** (#118/ADR-0034): it is told about every change of what the
+  shard's data costs the allocator, for honest maxmemory (invariant 3).
 - **snapshot hook** (#60): the forkless versioned snapshot observes writes via the
   store-internal write funnel (the OnWrite pre-image hook). This hook attaches at
   the store's internal `put_object`/`remove_object`/`rmw` funnel, which is NOT part
@@ -127,7 +127,7 @@ may assume a single backend.
 
 ## References
 
-- ADR-0002, ADR-0005, ADR-0006, ADR-0007, ADR-0032; issues #15, #35, #64, #48,
-  #51, #41, #60, #29, #128, #129, #95.
+- ADR-0002, ADR-0005, ADR-0006, ADR-0007, ADR-0032, ADR-0034; issues #15, #35,
+  #64, #48, #51, #41, #60, #29, #128, #129, #95.
 - Claims: [garnet-narrow-waist-api], [garnet-two-stores],
   [faster-hybridlog-three-regions].

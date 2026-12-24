@@ -64,3 +64,14 @@ shared-nothing (ADR-0002).
   2 MiB pages to cut TLB misses. It is Linux-only and opt-in because `thp:always` can
   raise the very RSS this ADR accounts against `maxmemory`; the RSS/latency tradeoff
   and the knobs are documented in docs/design/CONFIG.md ("Transparent huge pages").
+
+## Amendment (#118, 2026-12-24): how memory is counted
+
+ADR-0034 replaces what is said above about counting. There are no arenas per
+shard, and no shard reads `mallctl` to learn its share. Each shard works out what
+its data costs, and the node adds that up and compares it with the allocator's
+figure. That figure is now `stats.allocated` without the free blocks that each
+thread keeps at hand.
+
+The limit is on live allocations, as the Decision says. RSS is not counted
+against `maxmemory`, contrary to the last point of the Consequences.

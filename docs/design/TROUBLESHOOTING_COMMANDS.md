@@ -24,12 +24,12 @@ CLIENT/COMMAND family (#150).
 ### MEMORY USAGE key [SAMPLES count]
 
 - Returns the allocator-attributed bytes a key occupies (value plus key plus
-  per-entry overhead), drawn from the same jemalloc accounting that backs
-  `maxmemory` (ADR-0006, [redis-maxmemory-accounting]), not a naive logical size.
-  For a compressed value it reports the compressed stored bytes (COMPRESSION.md
-  #52), since that is what occupies RAM. For a container type it samples nested
-  elements with `SAMPLES` (0 = exact), matching Redis's sampled estimate. The
-  reply is an integer byte count in the Redis shape so existing tooling parses it.
+  per-entry overhead), from the same count that backs `maxmemory` (ADR-0034,
+  [redis-maxmemory-accounting]), not a naive logical size. For a compressed value it
+  reports the compressed stored bytes (COMPRESSION.md #52), since that is what
+  occupies RAM. A collection keeps its own size, so nothing has to be sampled:
+  `SAMPLES` is accepted and has no effect. The reply is an integer byte count in the
+  Redis shape so existing tooling parses it.
 
 ### MEMORY STATS
 

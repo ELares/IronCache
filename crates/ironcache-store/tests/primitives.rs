@@ -5,8 +5,8 @@
 //! EXPIRATION.md).
 
 use ironcache_storage::{
-    DataType, Encoding, ExpireWrite, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store,
-    UnixMillis,
+    DataType, Encoding, ExpireWrite, NewValue, NewValueOwned, Replaced, RmwAction, RmwEntry,
+    RmwStep, Store, UnixMillis,
 };
 use ironcache_store::ShardStore;
 
@@ -25,15 +25,30 @@ fn read_absent_is_none() {
 #[test]
 fn upsert_then_read_round_trips() {
     let mut s = store();
-    let existed = s.upsert(0, b"k", NewValue::Bytes(b"hello"), ExpireWrite::Clear, NOW);
-    assert!(!existed, "first upsert: no prior live key");
+    let old = s.upsert(0, b"k", NewValue::Bytes(b"hello"), ExpireWrite::Clear, NOW);
+    assert_eq!(old, None, "first upsert: no prior live key");
     let v = s.read(0, b"k", NOW).expect("present after upsert");
     assert_eq!(v.as_bytes(), b"hello");
     assert_eq!(v.data_type(), DataType::String);
     assert_eq!(v.encoding(), Encoding::EmbStr);
-    // A second upsert reports the prior live key existed.
-    assert!(s.upsert(0, b"k", NewValue::Bytes(b"world"), ExpireWrite::Clear, NOW));
+    // The next ones report the prior live key and the deadline it had.
+    let at = UnixMillis(NOW.0 + 5);
+    let old = s.upsert(
+        0,
+        b"k",
+        NewValue::Bytes(b"world"),
+        ExpireWrite::Set(at),
+        NOW,
+    );
+    assert_eq!(old, Some(Replaced { expire_at: None }));
     assert_eq!(s.read(0, b"k", NOW).unwrap().as_bytes(), b"world");
+    let old = s.upsert(0, b"k", NewValue::Bytes(b"!"), ExpireWrite::Clear, NOW);
+    assert_eq!(
+        old,
+        Some(Replaced {
+            expire_at: Some(at)
+        })
+    );
 }
 
 #[test]
@@ -298,20 +313,55 @@ fn keepttl_preserves_deadline_clear_removes_it() {
 fn used_memory_tracks_inserts_and_deletes() {
     let mut s = store();
     assert_eq!(s.used_memory(), 0);
+    let value = |len| vec![b'v'; len];
     s.upsert(
         0,
         b"key",
-        NewValue::Bytes(b"value"),
+        NewValue::Bytes(&value(1_000)),
         ExpireWrite::Clear,
         NOW,
-    ); // 3 + 5
-    assert_eq!(s.used_memory(), 8);
-    s.upsert(0, b"k2", NewValue::Bytes(b"xy"), ExpireWrite::Clear, NOW); // 2 + 2
-    assert_eq!(s.used_memory(), 12);
+    );
+    let one = s.used_memory();
+    // A header and the key go with the value into one allocation of 1,024 bytes.
+    assert_eq!(s.memory_of(0, b"key", NOW), Some(1_024));
+    assert!(one > 1_024, "the table the key is in counts as well: {one}");
+    s.upsert(
+        0,
+        b"k2",
+        NewValue::Bytes(&value(2_000)),
+        ExpireWrite::Clear,
+        NOW,
+    );
+    assert!(s.used_memory() >= one + 2_048);
+    let two = s.used_memory();
     // Overwrite swaps the value weight.
-    s.upsert(0, b"key", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW); // 3 + 1
-    assert_eq!(s.used_memory(), 4 + 4); // (3+1) + (2+2)
+    s.upsert(
+        0,
+        b"key",
+        NewValue::Bytes(&value(3_000)),
+        ExpireWrite::Clear,
+        NOW,
+    );
+    assert_eq!(s.used_memory(), two - 1_024 + 3_072);
+    // So does a deadline if the entry has no room for it. It takes 8 bytes.
+    s.upsert(
+        0,
+        b"k2",
+        NewValue::Bytes(&value(2_048 - 4 - 7 - 2)),
+        ExpireWrite::Clear,
+        NOW,
+    );
+    assert_eq!(s.memory_of(0, b"k2", NOW), Some(2_048));
+    s.rmw(0, b"k2", NOW, |_| RmwStep {
+        action: RmwAction::Keep,
+        expire: ExpireWrite::Set(UnixMillis(5_000)),
+        reply: (),
+    });
+    assert_eq!(s.memory_of(0, b"k2", NOW), Some(2_560));
+    assert_eq!(s.used_memory(), two - 1_024 + 3_072 + 512);
+    assert_eq!(s.used_memory(), s.recounted_memory());
+    // An expired key costs nothing and is gone.
+    assert_eq!(s.memory_of(0, b"k2", UnixMillis(5_001)), None);
     s.delete(0, b"key", NOW);
-    s.delete(0, b"k2", NOW);
     assert_eq!(s.used_memory(), 0);
 }

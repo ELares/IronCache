@@ -88,7 +88,10 @@ fn assert_same_records(dash: &DashIndex<Rec>, oracle: &HashTable<Rec>, ctx: &str
 /// given op mix, comparing outcomes op-for-op and the multiset at checkpoints. The small
 /// key space forces heavy overwrite/remove-reinsert churn; the op count forces many
 /// segment splits and directory doublings in the dash index.
-fn run_oracle(seed: u64, ops: usize, key_space: u64) {
+///
+/// With `tides`, the table fills and empties in turns of 4096 operations, so that segments merge and
+/// the directory halves as well.
+fn run_oracle(seed: u64, ops: usize, key_space: u64, tides: bool) {
     let mut rng = SplitMix64::new(seed);
     let mut dash: DashIndex<Rec> = DashIndex::new();
     let mut oracle: HashTable<Rec> = HashTable::new();
@@ -96,7 +99,9 @@ fn run_oracle(seed: u64, ops: usize, key_space: u64) {
     for op_idx in 0..ops {
         let r = rng.next_u64();
         let key = (r >> 8) % key_space;
-        match r % 10 {
+        // At low tide, two in three upserts become a removal.
+        let ebb = tides && (op_idx / 4096) % 2 == 1 && (r >> 40) % 3 != 0;
+        match if ebb && r % 10 <= 5 { 6 } else { r % 10 } {
             // 60% upsert (inserts early, overwrites as the space fills).
             0..=5 => {
                 let val = rng.next_u64();
@@ -152,7 +157,7 @@ fn dash_index_matches_hashbrown_over_deterministic_op_streams() {
         )
     };
     for &seed in seeds {
-        run_oracle(seed, ops, 512);
+        run_oracle(seed, ops, 512, false);
     }
 }
 
@@ -161,7 +166,19 @@ fn dash_index_matches_hashbrown_under_growth_heavy_load() {
     // A larger key space so the run is insert-dominated: the dash index ends with many
     // segments + a deep directory, and the multiset must still match exactly.
     let ops = if cfg!(miri) { 2 * 1024 } else { 32 * 1024 };
-    run_oracle(0xA5A5_A5A5_5A5A_5A5A, ops, 1 << 20);
+    run_oracle(0xA5A5_A5A5_5A5A_5A5A, ops, 1 << 20, false);
+}
+
+#[test]
+fn dash_index_matches_hashbrown_while_it_fills_and_empties() {
+    let (seeds, ops): (&[u64], usize) = if cfg!(miri) {
+        (&[7], 1024)
+    } else {
+        (&[7, 8, 9], 32 * 1024)
+    };
+    for &seed in seeds {
+        run_oracle(seed, ops, 4096, true);
+    }
 }
 
 #[test]

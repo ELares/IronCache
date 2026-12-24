@@ -61,7 +61,7 @@ concrete metric/label/INFO-field registry with cardinality bounds.
 
 ### Memory and admission telemetry
 
-- `used_memory` is the allocator-attributed figure (ADR-0006,
+- `used_memory` is what the process has allocated and not freed (ADR-0034,
   [redis-maxmemory-accounting]); the `mem_fragmentation_ratio` (RSS/used) is
   exposed. Admission/OOM counters (rejected connections, `-OOM` write rejections,
   per-class output-buffer trims) come from #137; the rejected-oversize-frame

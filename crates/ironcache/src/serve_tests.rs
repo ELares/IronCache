@@ -20,7 +20,7 @@ fn timer_fixtures() -> TimerFixtures {
     let store = Rc::new(RefCell::new(ShardStore::with_hooks(
         16,
         Policy::cache_default(),
-        CountingAccounting::new(),
+        ShardAccounting::new(Arc::default()),
     )));
     let wheel = Rc::new(RefCell::new(TimingWheel::new()));
     let state = Rc::new(RefCell::new(ShardState {
@@ -68,7 +68,11 @@ fn quiesce_latches_e_gates_writes_and_unquiesce_resumes() {
     // An always-on observer ring on a fresh store: EVERY applied write is assigned a monotonic
     // ring offset (the keystone the cut relies on). Two client writes give the ring a tail.
     let ring = ReplRing::new(4096, ReplOffset::ZERO);
-    let mut store = ShardStore::with_hooks(16, Policy::cache_default(), CountingAccounting::new());
+    let mut store = ShardStore::with_hooks(
+        16,
+        Policy::cache_default(),
+        ShardAccounting::new(Arc::default()),
+    );
     store.set_write_observer(ReplObserver::boxed(Rc::clone(&ring)));
     let now = UnixMillis(1_000);
     store.upsert(0, b"k1", NewValue::Bytes(b"v1"), ExpireWrite::Clear, now);
@@ -354,6 +358,92 @@ fn expire_cycle_tick_is_a_noop_when_nothing_due() {
     let reaped = expire_cycle_tick(&env, &store, &wheel, &state, &rt_cfg);
     assert_eq!(reaped, 0);
     assert_eq!(state.borrow().counters.snapshot().expired_keys, 0);
+}
+
+#[test]
+fn expire_cycle_tick_clears_the_wheel_of_old_timers() {
+    // Every new TTL leaves the timer of the old one in the wheel until that is due, here in a day.
+    // The cycle takes them out, so that they do not fill the memory, and also while DEBUG
+    // SET-ACTIVE-EXPIRE keeps it from expiring keys.
+    for active in [true, false] {
+        let (env, store, wheel, state) = timer_fixtures();
+        let rt_cfg =
+            ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
+        rt_cfg.set_active_expire(active);
+        let now = env.borrow().now_unix_millis();
+        wheel.borrow_mut().advance(UnixMillis(now), 0);
+        for round in 1..=10 {
+            for i in 0..500 {
+                let key = format!("k{i}").into_bytes();
+                let at = UnixMillis(now + 86_400_000 + round * 1_000);
+                let value = NewValue::Bytes(b"v");
+                let mut store = store.borrow_mut();
+                store.upsert(0, &key, value, ExpireWrite::Set(at), UnixMillis(now));
+                wheel.borrow_mut().register(0, &key, at);
+            }
+        }
+        assert_eq!(wheel.borrow().len(), 5_000);
+        for _ in 0..10 {
+            expire_cycle_tick(&env, &store, &wheel, &state, &rt_cfg);
+        }
+        let left = wheel.borrow().len();
+        assert!((500..=850).contains(&left), "{left} timers for 500 keys");
+        assert_eq!(store.borrow().len(), 500);
+    }
+}
+
+#[test]
+fn evict_cycle_tick_makes_room_on_an_idle_shard() {
+    let gauge = Arc::new(ironcache_observe::ProcessMemoryGauge::new());
+    adopt_process_memory_gauge(&gauge);
+    let (env, _, wheel, state) = timer_fixtures();
+    let store = Rc::new(RefCell::new(fresh_shard_store(16, "noeviction", 0)));
+    let now = UnixMillis(env.borrow().now_unix_millis());
+    for i in 0..20_000 {
+        let key = format!("k{i}").into_bytes();
+        let value = NewValue::Bytes(&[b'x'; 100]);
+        let mut store = store.borrow_mut();
+        store.upsert(0, &key, value, ExpireWrite::Clear, now);
+    }
+    let used = store.borrow().used_memory();
+    let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
+    let tick = || evict_cycle_tick(&env, &store, &wheel, &state, &rt_cfg);
+    let evicted = || state.borrow().counters.snapshot().evicted_keys;
+
+    // No limit, a limit that is not reached, a policy that keeps everything.
+    rt_cfg.set_policy_name("allkeys-lru");
+    rt_cfg.set_maxmemory(0);
+    assert!(!tick());
+    rt_cfg.set_maxmemory(used + 10_000);
+    assert!(!tick());
+    rt_cfg.set_policy_name("noeviction");
+    rt_cfg.set_maxmemory(used / 2);
+    assert!(!tick());
+    // A replica leaves it to its primary to evict.
+    rt_cfg.set_policy_name("allkeys-lru");
+    set_replica_passive(true);
+    assert!(!tick());
+    set_replica_passive(false);
+    assert_eq!((store.borrow().len(), evicted()), (20_000, 0));
+
+    // The shard has seen no command since the policy was changed. It evicts in short turns.
+    let mut turns = 1;
+    while tick() {
+        turns += 1;
+        assert!(evicted() < turns * 1_000, "{} in {turns} turns", evicted());
+    }
+    assert!(turns > 5, "{turns} turns");
+    let left = store.borrow().used_memory();
+    assert!(left <= used / 2 && left > used * 48 / 100, "{left}");
+    assert_eq!(store.borrow().len() as u64 + evicted(), 20_000);
+
+    // What is not data counts as well.
+    rt_cfg.set_maxmemory(left);
+    assert!(!tick());
+    gauge.publish(left + left / 4, 0);
+    while tick() {}
+    let left_now = store.borrow().used_memory();
+    assert!(left_now <= left * 3 / 4 + 10_000, "{left_now} of {left}");
 }
 
 #[test]

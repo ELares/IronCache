@@ -70,11 +70,11 @@ fn fetch(st: &mut TestStore, key: &str, room: u64) -> bool {
     false
 }
 
-/// Evict exactly `n` keys, all the same size.
+/// Evict exactly `n` keys.
 fn evict(st: &mut TestStore, n: u64) {
-    let size = st.used_memory() / st.len() as u64;
-    let evicted = st.evict_to_fit(st.used_memory() - n * size, NOW);
-    assert_eq!(evicted, n);
+    for _ in 0..n {
+        assert_eq!(st.evict_to_fit(st.used_memory() - 1, NOW), 1);
+    }
 }
 
 fn freq(st: &TestStore, key: &str) -> u8 {
@@ -386,14 +386,18 @@ fn eviction_replays_identically() {
                 }
                 st.upsert(1, key.as_bytes(), NewValue::Int(1), ExpireWrite::Clear, NOW);
             }
-            let full = st.used_memory();
             for round in 0..40u32 {
                 for i in 0..600 {
                     if (i * 7 + round) % 11 < 3 {
                         get(&mut st, &format!("k{i}"));
                     }
                 }
-                st.evict_to_fit(full - full * u64::from(round) / 60, NOW);
+                // How many bytes there are to evict depends a little on where the keys sit, because
+                // the tables count as well, so this evicts by number. (800 keys have no deadline.)
+                let left = 1_200 - 9 * round as usize;
+                while policy != "noeviction" && st.len() > left {
+                    evict(&mut st, 1);
+                }
                 set_until(&mut st, &format!("late{round}"), 2_000);
             }
             let mut left: Vec<String> = Vec::new();

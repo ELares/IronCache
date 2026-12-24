@@ -151,11 +151,10 @@ width.
   only on an explicit `shrink_to_fit`/`shrink_to`). An automatic shrink-on-delete
   is therefore an IronCache addition, not a property inherited from `hashbrown`.
   #110 references Redis's 1/32 shrink trigger [redis-dict-resize-ratios] as the
-  prior-art shape; IronCache will provide an equivalent low-watermark shrink, but
-  the exact watermark and how often a per-slot table is allowed to shrink (the
-  churn vs resident-bytes trade) is harness-tuned (#8), not asserted here, and is
-  listed as an open sub-item below. Whatever the policy, `OBJECT ENCODING` and
-  observable behavior are unchanged by any resize [valkey-assert-encoding-vocab]
+  prior-art shape. IronCache shrinks a per-slot table that is less than a quarter
+  full, to room for twice as many entries as it has. (That is the `hashbrown-index`
+  build. The default index merges segments instead, DASHTABLE.md.) `OBJECT ENCODING`
+  and observable behavior are unchanged by any resize [valkey-assert-encoding-vocab]
   (ADR-0009).
 
 ### Remaining open sub-items
@@ -163,10 +162,6 @@ width.
 - The inline hash-tag width stored beside the kvobj pointer in a bucket (probe
   speed vs bytes per entry), tuned against the memory harness (#8). This is the
   same open question listed above and is harness-tied.
-- The automatic shrink-on-delete watermark and shrink cadence for a per-slot
-  table (IronCache adds this on top of `hashbrown`, which does not auto-shrink),
-  also harness-tuned (#8), grounded against Redis's 1/32 trigger
-  [redis-dict-resize-ratios].
 
 ## References
 

@@ -533,6 +533,16 @@ mod tests {
         // private Val internals.
         let reencoded = encode_kvobj(&decoded);
         assert_eq!(reencoded, bytes, "the codec is canonical (value preserved)");
+        // What a value costs is not in the bytes. The decoder works it out as it builds the value.
+        let mut store = ironcache_store::ShardStore::new(1);
+        store.insert_object(0, decoded);
+        assert_eq!(
+            ironcache_storage::Store::used_memory(&store),
+            store.recounted_memory(),
+            "the cost of {:?}/{:?}",
+            obj.header.data_type,
+            obj.header.encoding
+        );
     }
 
     #[test]
@@ -768,7 +778,6 @@ mod tests {
             Encoding::HashTable,
             "the shrunk hash stays a hashtable (one-way ratchet)"
         );
-        assert!(obj.value.logical_len() > 0);
 
         let bytes = encode_kvobj(&obj);
         let decoded = decode_kvobj(&bytes).expect("decodes");
