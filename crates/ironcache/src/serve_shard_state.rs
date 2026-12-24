@@ -114,31 +114,6 @@ thread_local! {
     // Created lazily per shard thread; empty until a tracking client reads (zero non-tracking cost).
     pub(crate) static TRACKING: RefCell<Option<Rc<RefCell<crate::pubsub::ShardTracking>>>> =
         const { RefCell::new(None) };
-    // The shard's PER-SHARD BLOCKING-WAITER registry (PROD-9): `(db, key)` -> a FIFO queue of
-    // parked connections. Core-local (per shard, shared-nothing ADR-0002) with NO lock; held as
-    // Rc<RefCell<..>> exactly like PUBSUB/STORE so a connection that PARKS, a pusher that
-    // WAKES a waiter, and the RAII deregister all reach the SAME table on this shard. Created
-    // lazily per shard thread. The only cross-core handle it stores is a `Send` `Arc<Notify>` per
-    // waiter (the connection lives on this shard; the notify is shared so a wake from this shard's
-    // pusher resumes it spin-free).
-    static BLOCKING: RefCell<Option<Rc<RefCell<crate::blocking::ShardBlocking>>>> =
-        const { RefCell::new(None) };
-}
-
-/// The shard's per-shard blocking-waiter registry handle (PROD-9), lazily created on first use
-/// on this shard thread (mirrors [`shard_pubsub`]). A connection PARKS a [`crate::blocking::Waiter`]
-/// here when a blocking pop finds every key empty; a push on this shard WAKES the longest-waiting
-/// waiter. `pub(crate)` so the serve loop's wake path reaches the SAME table connections park into.
-pub(crate) fn shard_blocking() -> Rc<RefCell<crate::blocking::ShardBlocking>> {
-    BLOCKING.with(|cell| {
-        let mut b = cell.borrow_mut();
-        if b.is_none() {
-            *b = Some(Rc::new(RefCell::new(
-                crate::blocking::ShardBlocking::default(),
-            )));
-        }
-        Rc::clone(b.as_ref().unwrap())
-    })
 }
 
 /// Set THIS shard's core-local `-LOADING` write-quiesce flag (#391, Decision 2 Option C).
@@ -286,15 +261,23 @@ pub(crate) fn ensure_shard_started(
     let reserved_bits = scan_reserved_bits(ctx.shards);
     let store_rc = shard_store(ctx.databases, ctx.info.maxmemory_policy, reserved_bits);
     let state_rc = shard_state();
-    let runtime = Arc::clone(&ctx.runtime);
     let rt = TokioRuntime::new();
-    spawn_expire_task(rt, env, store_rc, state_rc, runtime, inbox.clone(), shard);
+    spawn_expire_task(
+        rt,
+        env,
+        store_rc,
+        state_rc,
+        ctx.clone(),
+        inbox.clone(),
+        shard,
+    );
 }
 
 /// Spawn the task that does what a shard has to do also when no command comes (PR-3c, ADR-0034): it
 /// removes expired keys, it evicts keys when the node is over `maxmemory`, it tells those who listen
-/// for that, and it keeps the figures up to date that others go by. Only the first call on a shard
-/// does anything ([`EXPIRE_TASK_SPAWNED`]).
+/// for that, and it keeps the figures up to date that others go by. It also serves the clients that wait
+/// for an element and could not get it when it came, because writes were stopped at that moment. Only the
+/// first call on a shard does anything ([`EXPIRE_TASK_SPAWNED`]).
 ///
 /// The task sleeps for [`EXPIRE_CYCLE_INTERVAL`], or for [`SHORT_PAUSE`] while there is more to
 /// remove, through the Runtime timer SEAM (NOT `tokio::time` directly, ADR-0003). What it does then
@@ -313,7 +296,7 @@ pub(crate) fn spawn_expire_task(
     env: Rc<RefCell<SystemEnv>>,
     store_rc: Rc<RefCell<ShardStoreImpl>>,
     state_rc: Rc<RefCell<ShardState>>,
-    runtime: Arc<ironcache_config::RuntimeConfig>,
+    ctx: ServerContext,
     inbox: crate::coordinator::Inbox,
     shard: usize,
 ) {
@@ -336,11 +319,11 @@ pub(crate) fn spawn_expire_task(
                 housekeeping_tick(&store_rc);
             }
             // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
-            ironcache_config::notify::set_command_flags(runtime.notify_flags());
-            let more_to_expire = expire_cycle_tick(&env, &store_rc, &state_rc, &runtime);
-            let more_to_evict = evict_cycle_tick(&env, &store_rc, &state_rc, &runtime);
-            // Otherwise they would wait for the next command on this shard.
-            crate::coordinator::publish_pending_keyspace_events(&inbox, shard);
+            ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
+            let more_to_expire = expire_cycle_tick(&env, &store_rc, &state_rc, &ctx.runtime);
+            let more_to_evict = evict_cycle_tick(&env, &store_rc, &state_rc, &ctx.runtime);
+            // Otherwise this would wait for the next command on this shard.
+            crate::coordinator::follow_up(&ctx, &inbox, shard, None);
             wait = if more_to_expire || more_to_evict {
                 SHORT_PAUSE
             } else {

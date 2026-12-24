@@ -2,18 +2,16 @@
 //! The serve-layer ROUTER split out of `serve.rs` (#625): `route_and_dispatch` (the single per-command
 //! router that classifies home vs cross-shard-hop vs fan-out and dispatches accordingly), the cluster
 //! MOVED/ASKING/CROSSSLOT redirect gate, the write guardrail + migration-decision helpers, the
-//! CLIENT-PAUSE stall, the one-shot ASKING/UNPAUSE consumers, and the blocking-wake + keyspace-event
-//! publish post-dispatch hooks. Behavior-preserving relocation: the bodies are byte-identical.
+//! CLIENT-PAUSE stall, and the one-shot ASKING/UNPAUSE consumers.
 
 use super::{
-    BlockPark, HomeShard, Place, ShardState, ShardStoreImpl, ascii_upper,
-    deregister_all_subscriptions, discard, encode_into, handle_acl_command, handle_blocking_live,
-    handle_persist_command, handle_request, handle_shutdown_command, is_serving, is_shard_loading,
-    is_subscribe_command, node_keyspace, reject_internal_verb, route_in_multi, run_by_itself,
-    shard_blocking, subscriber_gate_blocks, try_handle_pubsub, try_raft_cluster_mutator,
-    watch_across_shards,
+    BlockPark, First, HomeShard, Place, ShardState, ShardStoreImpl, ascii_upper, begin_blocking,
+    deregister_all_subscriptions, discard, encode_into, handle_acl_command, handle_persist_command,
+    handle_request, handle_shutdown_command, is_serving, is_shard_loading, is_subscribe_command,
+    node_keyspace, reject_internal_verb, route_in_multi, run_by_itself, subscriber_gate_blocks,
+    try_handle_pubsub, try_raft_cluster_mutator, watch_across_shards,
 };
-use crate::coordinator::{self, publish_pending_keyspace_events};
+use crate::coordinator;
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
@@ -1242,66 +1240,25 @@ pub(crate) async fn route_and_dispatch(
         persist,
     };
 
-    // -- BLOCKING-COMMAND SERVE-LAYER INTERCEPTION (PROD-9). BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/
-    // BZPOPMIN/BZPOPMAX/BZMPOP/WAIT are handled HERE (not in `dispatch_inner`) on the LIVE path
-    // because PARKING needs the per-connection waker + the runtime timer seam + the connection's
-    // stream (to observe a peer close while parked), which the serve loop owns. It fires ONLY when
-    // NOT in a MULTI: inside a transaction a blocking command must NOT block (Redis: it QUEUES and
-    // runs NON-BLOCKING at EXEC, returning nil at once if empty), so an in-MULTI blocking command
-    // FALLS THROUGH to `route_in_multi` below -> the dispatch queue gate stages it (+QUEUED), and
-    // EXEC replays it through its NON-BLOCKING dispatch arm. On the live path:
-    //
-    //   * a parse error is replied immediately (no park);
-    //   * a non-blocking ATTEMPT that finds data replies it immediately (the fast path: NO park);
-    //   * an attempt that finds every key empty sets `block_request` and returns -- the OWNING
-    //     serve loop then runs the park loop (register a FIFO waiter, `select!` on wake/timeout/
-    //     close, re-attempt on wake). WAIT sets a `block_request` too (it parks on the replica-ack
-    //     quorum), with NO keys (it touches no keyspace).
-    //
-    // A non-blocking command never enters this block (a single `is_blocking_command` predicate),
-    // so the hot path is byte-unchanged.
+    // -- BLOCKING COMMANDS (BLOCKING_COMMANDS.md): BLPOP and its relatives, and WAIT. If there is nothing
+    // for the client yet, the serve loop has to wait for it, because it has the connection's stream and
+    // can notice when the client goes away: that is what `block_request` asks for. In a MULTI they do not
+    // block: they are queued like any other command, and EXEC replies with nil if there is nothing.
     if !conn.in_multi && ironcache_server::is_blocking_command(&cmd_upper) {
-        if let Some(error) =
-            redirect_elsewhere(here, conn, class, &cmd_upper, request, asking).await
-        {
-            state_rc.borrow_mut().counters.on_command();
-            encode_into(out, &ironcache_server::Value::error(error), conn.proto);
-            return false;
-        }
-        let turn = match inbox.turn(request).await {
-            Ok(turn) => turn,
-            Err(error) => {
-                state_rc.borrow_mut().counters.on_command();
-                encode_into(out, &ironcache_server::Value::error(error), conn.proto);
-                return false;
-            }
+        state_rc.borrow_mut().counters.on_command();
+        let refused = redirect_elsewhere(here, conn, class, &cmd_upper, request, asking).await;
+        // They are classified as commands of the connection. The guardrail is about their keys.
+        let keyed = route::CommandClass::KeyedMulti;
+        let first = match refused.or_else(|| write_guardrail(ctx, keyed, &cmd_upper, request)) {
+            Some(error) => Err(error),
+            None => begin_blocking(here, conn, place, &cmd_upper, request).await,
         };
-        let close = handle_blocking_live(
-            ctx,
-            conn,
-            env,
-            store_rc,
-            state_rc,
-            &cmd_upper,
-            request,
-            out,
-            block_request,
-        );
-        drop(turn);
-        // A blocking pop that found data on the FAST path recorded keyspace event(s) (the same
-        // lpop/rpop/zpopmin emit as the non-blocking pop); drain + publish them now, AFTER the
-        // reply is encoded (per-connection FIFO), through the EXISTING Pub/Sub fan-out -- exactly
-        // like the normal home dispatch path. On the PARK path the store was not mutated (no pop),
-        // so the drain is a no-op; the re-attempt in the serve loop's park loop publishes its own
-        // events on a successful wake. The drain short-circuits on an empty buffer, so this is a
-        // single thread-local `is_empty` check when notifications are off.
-        publish_pending_keyspace_events(inbox, home.index);
-        // BLMOVE and BRPOPLPUSH that found an element at once have filled a list others may wait for.
-        // (The park loop does the same for those that had to wait.)
-        if block_request.is_none() {
-            wake_blocking_waiters_home(conn.db, &cmd_upper, request);
+        match first {
+            Ok(First::Reply(reply)) => encode_into(out, &reply, conn.proto),
+            Ok(First::Waits(park)) => *block_request = Some(park),
+            Err(error) => encode_into(out, &ironcache_server::Value::error(error), conn.proto),
         }
-        return close;
+        return false;
     }
 
     // -- TRANSACTIONS (TRANSACTIONS.md). A command inside a `MULTI` is queued, not run, wherever its keys
@@ -1398,7 +1355,7 @@ pub(crate) async fn route_and_dispatch(
         return false;
     }
 
-    let close = match place {
+    match place {
         Place::Spanning(spanning) => {
             // COORDINATOR.md #107: the command needs several shards. Bump commands_processed here; the
             // shards fold their own data counters. (These are not on the single-key hot path, so
@@ -1410,9 +1367,7 @@ pub(crate) async fn route_and_dispatch(
         Place::Shard(target) => {
             // REMOTE keyed hop: enqueue to the owning shard, encode its reply here. The owning shard
             // folded the data counters; here we only attribute commands_processed.
-            // KEYSPACE NOTIFICATIONS (PROD-8): the MUTATION runs on the OWNER shard, so it records its
-            // keyspace events into the OWNER shard's pending buffer; that shard's drain loop drains +
-            // publishes them (see `run_remote`). The home path here records nothing for a remote write.
+            // What the command does to the data is followed up there too (`coordinator::follow_up`).
             state_rc.borrow_mut().counters.on_command();
             // COORDINATOR HOP OBSERVABILITY (#556, the #517 zero-hop measurement harness): THIS shard is
             // about to DISPATCH a single-target cross-shard keyed hop to `target` -- the hop it PAYS.
@@ -1429,9 +1384,6 @@ pub(crate) async fn route_and_dispatch(
                 // encoded later, in order, at drain). Deferring the send to drain is what enables the
                 // coalescing; the decode-overlap it trades away is negligible (decode is not the cost).
                 *deferred_hop = coordinator::HopOutcome::Deferred(target);
-                // No home post-processing for a deferred remote hop: the wake/keyspace-publish run on the
-                // OWNER shard (via run_remote), and the home probes are no-ops for a remote key. Return
-                // early so we do NOT run the shared post-dispatch (wake/publish) against `out`.
                 return false;
             }
             coordinator::dispatch_via(inbox, target, request, conn.db, out, conn.proto).await;
@@ -1473,6 +1425,7 @@ pub(crate) async fn route_and_dispatch(
                 node_keyspace.as_deref(),
                 out,
             );
+            coordinator::follow_up(ctx, inbox, home.index, turn.as_ref());
             drop(turn);
             if request_is_client_pause(&cmd_upper, request) {
                 // No other command begins now. Once the client has the reply it counts on it that
@@ -1481,59 +1434,5 @@ pub(crate) async fn route_and_dispatch(
             }
             close
         }
-    };
-
-    // BLOCKING WAKE (PROD-9): a HOME-shard WRITE that may have ADDED an element to a list/zset
-    // (a push / move-dest / zadd / store-into) WAKES the longest-waiting parked waiter on that
-    // destination key, so a BLPOP/BZPOPMIN/... blocked on the key re-attempts its pop and gets the
-    // pushed element (Redis "serve the longest-waiting blocked client first"). It runs on the
-    // HOME (key-owner) shard, the same shard a co-located blocked client parked on, so the wake +
-    // the park share the one per-shard registry with no cross-shard coordination -- the common
-    // co-located/single-key case is fully covered. A REMOTE write (a cross-shard push to a sibling
-    // shard) wakes a waiter parked on THAT shard via its own drain loop (`run_remote`); a blocking
-    // command whose keys SPAN shards is documented as not awaited cross-shard this pass. The wake
-    // is a single registry probe gated on the command being an element-adding write
-    // (`wake_keys_for_write` returns empty for every read / non-adding command), so the hot path is
-    // a single match + an empty-Vec check. An over-broad wake is SAFE: the woken waiter re-checks
-    // and re-parks if the key is still empty.
-    wake_blocking_waiters_home(conn.db, &cmd_upper, request);
-
-    // KEYSPACE NOTIFICATIONS (PROD-8): any HOME-shard mutation in the branches above (the home
-    // keyed path, the home SUBSET of a multikey / spanning fan-out, the active TTL drain) recorded
-    // its keyspace event(s) into THIS shard's pending buffer DURING dispatch. Drain + PUBLISH them
-    // now, AFTER the reply is encoded (per-connection FIFO, SERVER_PUSH.md), through the existing
-    // Pub/Sub fan-out. The drain short-circuits on an EMPTY buffer (the common case: a read, or
-    // notifications disabled), so on the default deployment this is a single thread-local
-    // `is_empty` check and the path is byte-identical. Events recorded on a REMOTE owner shard
-    // (a cross-shard write) are drained + published by THAT shard's drain loop (`run_remote`).
-    publish_pending_keyspace_events(inbox, home.index);
-    close
-}
-
-/// WAKE any blocking waiter parked on a key this HOME-shard WRITE may have made ready (PROD-9).
-/// `wake_keys_for_write` returns the destination key(s) of an element-adding command (push / move
-/// dest / zadd / store-into), or an EMPTY vec for every other command -- so on the hot path (reads,
-/// non-adding writes) this is one match + an `is_empty` check and the registry is never touched.
-/// For each ready key it wakes the FRONT (longest-waiting) waiter (Redis fairness); the woken
-/// connection re-attempts its pop. The registry handle is taken + dropped here (cold path).
-pub(crate) fn wake_blocking_waiters_home(db: u32, cmd_upper: &[u8], request: &Request) {
-    let keys = ironcache_server::wake_keys_for_write(cmd_upper, request);
-    if keys.is_empty() {
-        return;
     }
-    let registry = shard_blocking();
-    let mut reg = registry.borrow_mut();
-    for key in keys {
-        reg.wake_one(db, &key);
-    }
-}
-
-/// WAKE blocking waiters parked on THIS shard for a CROSS-SHARD write that ran here (PROD-9), called
-/// from the coordinator drain loop's `run_remote` path. It uppercases the command itself (the
-/// coordinator carries the raw request) and delegates to the same wake logic as the home path, so a
-/// push that lands on this shard from a writer homed elsewhere still wakes a co-located blocked
-/// client. `pub(crate)` so `crate::coordinator` reaches it on the owner shard thread.
-pub(crate) fn wake_blocking_waiters_for_shard(db: u32, request: &Request) {
-    let cmd_upper = ascii_upper(request.command());
-    wake_blocking_waiters_home(db, &cmd_upper, request);
 }

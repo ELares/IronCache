@@ -64,7 +64,7 @@ pub use admission::is_denyoom;
 // nil-array timeout reply.
 pub use cmd_block::{
     BlockOp, BlockSpec, BlockTimeoutMs, block_timeout_reply, cmd_block_nonblocking,
-    is_blocking_command, is_blocking_pop, parse_block, try_block_op,
+    is_blocking_command, is_blocking_pop, parse_block, parse_wait, try_block_op,
 };
 pub use cmd_sort::{sort_patterns_stay, sort_reads_unnamed_keys};
 // The #89 single-source-of-truth command registry. `CommandClass` is also re-exported via

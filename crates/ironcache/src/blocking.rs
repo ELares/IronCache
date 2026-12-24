@@ -20,7 +20,10 @@
 
 use crate::coordinator::{self, Inbox, ShardWork};
 use crate::locks::{self, Held, LockSet};
-use crate::serve::{Place, Spanning, add_parts, ascii_upper, is_shard_closed, shard_env};
+use crate::serve::{
+    Place, Spanning, add_parts, ascii_upper, is_shard_closed, shard_env, shard_state,
+    write_guardrail,
+};
 use crate::session::{Refusal, Session};
 use crate::shards::{Shards, count_expired};
 use bytes::Bytes;
@@ -39,10 +42,10 @@ use ironcache_store::ready::{self, Created};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Waker};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// Whether a client still waits. Its connection and the shards where it waits share this.
 #[derive(Debug, Default)]
@@ -54,7 +57,8 @@ impl Status {
     const TAKEN: u8 = 1;
     /// A shard has the client, and its time is up. The shard has to answer, even if there is nothing.
     const LAST: u8 = 2;
-    const GONE: u8 = 3;
+    /// The client has its answer, or it does not want one any more.
+    const OVER: u8 = 3;
 
     /// For a shard that has something for the client. If it cannot have the client, it learns why.
     fn take(&self) -> Result<(), u8> {
@@ -81,11 +85,16 @@ impl Status {
             .is_ok()
     }
 
+    /// For the shard that has the client and answers it now.
+    fn end(&self) {
+        self.0.store(Self::OVER, Ordering::Release);
+    }
+
     /// For the client that does not want to wait any longer. Returns whether that is the end of it. If
-    /// not, a shard has the client, and the answer is on its way.
+    /// not, a shard has the client, and the answer is on its way or there already.
     fn leave(&self) -> bool {
         let left = |status| match status {
-            Self::WAITS => Some(Self::GONE),
+            Self::WAITS => Some(Self::OVER),
             Self::TAKEN => Some(Self::LAST),
             _ => None,
         };
@@ -108,14 +117,22 @@ impl Outcome {
     pub(crate) fn nothing() -> Self {
         Outcome::Reply(block_timeout_reply())
     }
+
+    /// The reply, or `None` if the connection has to be closed.
+    pub(crate) fn into_reply(self) -> Option<Value> {
+        match self {
+            Outcome::Reply(reply) => Some(reply),
+            Outcome::Disconnect => None,
+        }
+    }
 }
 
 /// A client that waits, as the shards know it.
 #[derive(Debug)]
 pub(crate) struct Client {
     status: Arc<Status>,
-    /// Where the answer goes. There is only one.
-    answer: Mutex<Option<oneshot::Sender<Outcome>>>,
+    /// Where the answer goes. There is room for one, and there is only one.
+    answer: mpsc::Sender<Outcome>,
     /// Its command.
     request: Request,
     /// What it may do, and when that was looked up. It can change while the client waits.
@@ -139,18 +156,16 @@ impl Client {
             };
         }
         let (cmd_upper, request) = (ascii_upper(self.request.command()), &self.request);
-        let refused = acl_enforce(user.as_deref(), &cmd_upper, request).or_else(|| {
-            crate::serve::write_guardrail(ctx, CommandClass::KeyedMulti, &cmd_upper, request)
-        });
+        let refused = acl_enforce(user.as_deref(), &cmd_upper, request)
+            .or_else(|| write_guardrail(ctx, CommandClass::KeyedMulti, &cmd_upper, request));
         refused.map(|error| Outcome::Reply(Value::error(error)))
     }
 
+    /// Only for the shard that has the client.
     fn answer(&self, outcome: Outcome) {
-        let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(answer) = answer.take() {
-            // The client may be gone.
-            let _ = answer.send(outcome);
-        }
+        self.status.end();
+        // The client may be gone.
+        let _ = self.answer.try_send(outcome);
     }
 }
 
@@ -158,7 +173,7 @@ impl Client {
 #[derive(Debug)]
 pub(crate) struct Waiting {
     status: Arc<Status>,
-    answered: oneshot::Receiver<Outcome>,
+    answered: mpsc::Receiver<Outcome>,
     /// The shards where it waits, and its place at each of them.
     places: Vec<(usize, u64)>,
     /// How long it is willing to wait.
@@ -173,10 +188,10 @@ impl Waiting {
         until: Option<Monotonic>,
     ) -> (Self, Arc<Client>) {
         let status = Arc::new(Status::default());
-        let (answer, answered) = oneshot::channel();
+        let (answer, answered) = mpsc::channel(1);
         let client = Client {
             status: Arc::clone(&status),
-            answer: Mutex::new(Some(answer)),
+            answer,
             request: with_its_own_memory(request),
             user: conn.acl_user.clone(),
             user_name: conn.acl_user_name.clone(),
@@ -199,7 +214,7 @@ impl Waiting {
     /// Wait for the answer. There is only one.
     pub(crate) async fn answer(&mut self) -> Outcome {
         // Without an answer, the shards where the client was in line are gone.
-        (&mut self.answered).await.unwrap_or(Outcome::Disconnect)
+        self.answered.recv().await.unwrap_or(Outcome::Disconnect)
     }
 
     /// After the answer: give up the places at the other shards. The one that has answered has taken care
@@ -271,6 +286,7 @@ impl Wait {
             client,
             reply,
         } = self;
+        shard_state().borrow().counters.on_hop_served();
         let tried = if is_shard_closed() {
             Err(ErrorReply::loading())
         } else {
@@ -324,13 +340,10 @@ struct Waiter {
 }
 
 impl Waiter {
-    fn moves(&self) -> bool {
-        matches!(self.spec.op, BlockOp::Move { .. })
-    }
-
     /// Whether the element goes to another shard than `here`.
     fn moves_away_from(&self, here: ShardId) -> bool {
-        self.moves() && owner_shard(&self.spec.keys[1], here.total) != here.index
+        matches!(self.spec.op, BlockOp::Move { .. })
+            && owner_shard(&self.spec.keys[1], here.total) != here.index
     }
 }
 
@@ -425,6 +438,8 @@ impl Lines {
 thread_local! {
     /// Whether a key has appeared that somebody waits for. Every command has to ask that.
     static READY: Cell<bool> = const { Cell::new(false) };
+    /// Whether [`serve_lines`] is at work. What it does can lead back to it.
+    static SERVING: Cell<bool> = const { Cell::new(false) };
     static LINES: RefCell<Lines> = RefCell::default();
 }
 
@@ -499,6 +514,7 @@ fn serve_lines(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, held: Opt
     if is_shard_closed()
         || writes_are_paused(ctx)
         || coordinator::this_shards_store(ctx).borrow().is_passive()
+        || SERVING.replace(true)
     {
         return;
     }
@@ -514,6 +530,7 @@ fn serve_lines(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, held: Opt
         }
     }
     LINES.with_borrow_mut(|lines| later.into_iter().for_each(|name| lines.note(name)));
+    SERVING.set(false);
 }
 
 /// `CLIENT PAUSE`.
@@ -525,7 +542,7 @@ fn writes_are_paused(ctx: &ServerContext) -> bool {
 }
 
 /// Serve the clients in the line for `name`, one after the other, as long as there is something for them.
-/// Returns `false` if somebody else has to finish first.
+/// Returns `false` if somebody else has to finish first. Nobody is passed over in the meantime.
 fn serve_line(
     ctx: &ServerContext,
     inbox: &Inbox,
@@ -547,13 +564,13 @@ fn serve_line(
         let client = &waiter.client;
         match client.status.take() {
             Ok(()) => {}
-            // This client's own move is under way.
-            Err(Status::TAKEN | Status::LAST) if waiter.moves() => return false,
-            // It got something from another shard, or it has left.
-            Err(_) => {
+            Err(Status::OVER) => {
                 leave(place);
                 continue;
             }
+            // Another shard may have something for it, or its own move is under way. Until that is certain,
+            // it keeps its place.
+            Err(_) => return false,
         }
         let outcome = match client.refused(ctx) {
             Some(refused) => refused,
@@ -577,13 +594,7 @@ fn serve_line(
 
 /// Serve the client at `place`, whose element goes to a list on another shard. That takes a while, so it
 /// gets a task of its own.
-fn start_move(
-    ctx: &ServerContext,
-    inbox: &Inbox,
-    here: ShardId,
-    place: u64,
-    waiter: Rc<Waiter>,
-) {
+fn start_move(ctx: &ServerContext, inbox: &Inbox, here: ShardId, place: u64, waiter: Rc<Waiter>) {
     let (ctx, inbox) = (ctx.clone(), inbox.clone());
     let mut moving = Box::pin(async move {
         move_away(&ctx, &inbox, here, place, &waiter).await;
@@ -596,13 +607,7 @@ fn start_move(
 }
 
 /// Such a move runs like an `LMOVE` that a client of this shard has sent.
-async fn move_away(
-    ctx: &ServerContext,
-    inbox: &Inbox,
-    here: ShardId,
-    place: u64,
-    waiter: &Waiter,
-) {
+async fn move_away(ctx: &ServerContext, inbox: &Inbox, here: ShardId, place: u64, waiter: &Waiter) {
     let request = &waiter.client.request;
     let cmd_upper = ascii_upper(request.command());
     let spanning = Place::Spanning(Spanning::MoveElement);

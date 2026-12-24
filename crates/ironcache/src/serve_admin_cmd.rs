@@ -162,6 +162,7 @@ pub(crate) fn handle_acl_command(
 ) {
     use ironcache_server::{AclSideEffect, Value};
     shard_state().borrow_mut().counters.on_command();
+    let before = ctx.acl.generation();
 
     let (reply, effect) = ironcache_server::dispatch_acl(
         &ctx.acl,
@@ -212,6 +213,10 @@ pub(crate) fn handle_acl_command(
             },
         },
     };
+    if ctx.acl.generation() != before {
+        // A client that waits in a blocking command has to go if its user is gone.
+        ctx.clients.nudge_all();
+    }
     encode_into(out, &reply, conn.proto);
 }
 

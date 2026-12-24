@@ -445,8 +445,6 @@ fn spawn_expire_task_drains_an_idle_shard_via_the_timer_seam() {
         }
 
         let runtime = TokioRuntime::new();
-        let rt_cfg =
-            ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
         let (to_itself, _inbox) = tokio::sync::mpsc::channel(1);
         // EXPIRE_TASK_SPAWNED is thread-local; this test thread spawns exactly once.
         spawn_expire_task(
@@ -454,7 +452,7 @@ fn spawn_expire_task_drains_an_idle_shard_via_the_timer_seam() {
             Rc::clone(&env),
             Rc::clone(&store),
             Rc::clone(&state),
-            rt_cfg,
+            guardrail_ctx(0, 0),
             coordinator::Inbox::from(vec![to_itself]),
             0,
         );
@@ -884,7 +882,7 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
                 db: 0,
                 reply,
             };
-            run_shard_work(&ctx, &inbox, 0, work, in_session);
+            run_shard_work(&ctx, &inbox, 0, work, None, in_session);
             assert_eq!(single.await.unwrap().value == Value::ok(), in_session);
             let (reply, several) = tokio::sync::oneshot::channel();
             let work = ShardWork::Transaction {
@@ -893,7 +891,7 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
                 commands: vec![set.clone(), set.clone()],
                 reply,
             };
-            run_shard_work(&ctx, &inbox, 0, work, in_session);
+            run_shard_work(&ctx, &inbox, 0, work, None, in_session);
             let done = if in_session {
                 Ok(vec![Value::ok(), Value::ok()])
             } else {

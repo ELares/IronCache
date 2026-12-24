@@ -15,8 +15,7 @@ use super::{
     Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, dispatch_at_home,
     encode_into, handle_acl_command, handle_persist_command, handle_publish, handle_pubsub,
     handle_request, handle_spublish, info_reply_includes_keyspace, node_keyspace,
-    redirect_elsewhere, run_spanning, shard_blocking, try_raft_cluster_mutator,
-    wake_blocking_waiters_home, write_guardrail,
+    redirect_elsewhere, run_spanning, try_raft_cluster_mutator, write_guardrail,
 };
 use crate::coordinator::{
     self, Inbox, ShardWork, publish_pending_keyspace_events, shard_unavailable_error,
@@ -405,15 +404,8 @@ impl HomeShard<'_> {
         let turn = coordinator::turn(touches).await;
         let turn = turn.map_err(Refused::Because)?;
         self.dispatch(conn, b"EXEC", request, out);
+        coordinator::follow_up(self.ctx, self.inbox, self.id.index, turn.as_ref());
         drop(turn);
-        if !conn.ready_keys.is_empty() {
-            let blocked = shard_blocking();
-            let mut blocked = blocked.borrow_mut();
-            for (db, key) in conn.ready_keys.drain(..) {
-                blocked.wake_one(db, &key);
-            }
-        }
-        publish_pending_keyspace_events(self.inbox, self.id.index);
         Ok(())
     }
 
@@ -505,7 +497,6 @@ impl HomeShard<'_> {
                     _ => &session.inbox,
                 };
                 run_spanning(self, inbox, conn, spanning, &cmd_upper, &request, to).await;
-                wake_blocking_waiters_home(conn.db, &cmd_upper, &request);
                 publish_pending_keyspace_events(self.inbox, self.id.index);
             } else {
                 self.run_here(conn, &cmd_upper, &request, to).await;
@@ -514,7 +505,7 @@ impl HomeShard<'_> {
         }
         self.run_collected(&session, conn, &mut collected, &mut replies)
             .await;
-        drop(session);
+        session.end(self.ctx, self.inbox, self.id);
         replies.write(out);
         Ok(())
     }

@@ -22,7 +22,7 @@
 //! `zpopmin`/`zpopmax` event as the non-blocking pop.
 
 use crate::cmd_list::{MpopArgs, parse_mpop_args, record_pop};
-use crate::cmd_util::{ascii_upper, parse_f64};
+use crate::cmd_util::{ascii_upper, parse_f64, parse_i64_strict};
 use crate::cmd_zset::{finish_removal, pop_event};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
@@ -69,6 +69,18 @@ fn parse_timeout_secs(arg: &[u8]) -> Result<BlockTimeoutMs, ErrorReply> {
         return Err(ErrorReply::err("timeout is negative"));
     }
     Ok((ms > 0.0).then_some(ms as u64))
+}
+
+/// `WAIT numreplicas timeout`: for how many replicas to wait, and for how long at most.
+pub fn parse_wait(req: &Request) -> Result<(i64, BlockTimeoutMs), ErrorReply> {
+    let [_, replicas, timeout] = req.args.as_slice() else {
+        return Err(ErrorReply::wrong_arity("wait"));
+    };
+    let replicas = parse_i64_strict(replicas).ok_or_else(ErrorReply::not_an_integer)?;
+    let timeout = parse_i64_strict(timeout)
+        .ok_or_else(|| ErrorReply::err("timeout is not an integer or out of range"))?;
+    let timeout = u64::try_from(timeout).map_err(|_| ErrorReply::err("timeout is negative"))?;
+    Ok((replicas, (timeout > 0).then_some(timeout)))
 }
 
 /// A no-write rmw step that returns `reply` (value untouched). The shared short-circuit for

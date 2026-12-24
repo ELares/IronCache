@@ -151,22 +151,13 @@ pub fn in_sync_replica_count(ctx: &ServerContext) -> i64 {
         .map_or(0, |c| i64::try_from(c.count()).unwrap_or(i64::MAX))
 }
 
-/// `WAIT numreplicas timeout` NON-BLOCKING fallback (PROD-9): the EXEC-replay / direct-dispatch
-/// path. The LIVE blocking WAIT lives in the serve layer (it can park on the timer seam until the
-/// quorum is met); this arm validates the two integer args and replies the CURRENT in-sync replica
-/// count immediately. Inside an EXEC, Redis's WAIT does not block, so reporting the current count
-/// is the faithful non-blocking behavior.
+/// `WAIT numreplicas timeout` where it does not wait: in a transaction. As in Redis it replies with the
+/// CURRENT count of in-sync replicas. (Anywhere else the serve layer handles it, which can wait.)
 pub(crate) fn cmd_wait_fallback(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("wait"));
+    match crate::cmd_block::parse_wait(req) {
+        Ok(_) => Value::Integer(in_sync_replica_count(ctx)),
+        Err(error) => Value::error(error),
     }
-    // numreplicas + timeout must both be integers (Redis parses them as longs); a bad value is
-    // the not-an-integer error. The values themselves do not change the non-blocking reply (it is
-    // the current count), but they must validate.
-    if parse_int_arg(&req.args[1]).is_none() || parse_int_arg(&req.args[2]).is_none() {
-        return Value::error(ErrorReply::not_an_integer());
-    }
-    Value::Integer(in_sync_replica_count(ctx))
 }
 
 /// `HELLO [proto] [AUTH user pass] [SETNAME name]` (CONNECTION_LIFECYCLE.md).
