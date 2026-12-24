@@ -88,6 +88,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod changes;
 mod size;
 
 pub use size::allocated_size;

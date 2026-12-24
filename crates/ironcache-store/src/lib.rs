@@ -96,6 +96,7 @@ use hashbrown::{HashMap, HashSet};
 use hashbrown::{HashTable, hash_table::Entry as TableEntry};
 #[cfg(not(feature = "hashbrown-index"))]
 use ironcache_dashtable::index::{DashIndex as HashTable, Entry as TableEntry};
+use ironcache_storage::changes::{self, Changed};
 use ironcache_storage::{
     AccountingHook, ActiveExpiry, CountingAccounting, DataType, EncodingThresholds, EvictionHook,
     ExpireWrite, Keyspace, MAX_TABLES, MoveMode, MoveOutcome, NewValue, NullEviction,
@@ -105,6 +106,17 @@ use ironcache_storage::{
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
+
+/// Why a key is removed. Clients that track it are told accordingly ([`changes`]).
+#[derive(Debug, Clone, Copy)]
+enum Removal {
+    /// Because of a command.
+    Asked,
+    /// Its time is up, or its memory is needed.
+    Due,
+    /// It goes together with all others. Whoever removes them tells that once.
+    Flush,
+}
 
 /// The FIXED-SEED stable key hash that the SCAN cursor iterates in ascending order
 /// (KEYSPACE.md "the full hash recomputed from the embedded key"). It is a small
@@ -996,6 +1008,13 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
     }
 
+    /// A command changes the value or the deadline of `key`: tell those who WATCH it, and the clients
+    /// that track it ([`changes`]).
+    fn has_changed(&mut self, db: u32, key: &[u8]) {
+        self.touch_watch(db, key);
+        changes::tell(Changed::Key(key));
+    }
+
     /// The WATCH notify for SWAPDB (TRANSACTIONS.md, PR-10b): the databases `a` and `b` trade
     /// places. That changes a watched key which is in one of them, or in both. For one that is
     /// in neither nothing changes, and Redis leaves it out too (`touchAllWatchedKeysInDb`).
@@ -1250,7 +1269,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             // Inlining the remove here would skip that notify and rest the dirty signal
             // ONLY on the present/absent fallback. The lazy-backstop counter is bumped
             // AFTER, gated on the funnel actually having removed a resident entry.
-            if self.remove_object(db, db_idx, key) {
+            if self.remove_object(db, db_idx, key, Removal::Due) {
                 // Count the lazy-backstop reclamation for INFO `expired_keys` (PR-3b).
                 // The serve loop drains this with `take_lazy_expired` after each
                 // command. This is the lazy-path signal that complements the count of
@@ -1295,7 +1314,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // fires for a create on a watched-ABSENT key too (a watched-absent key now
         // present is a modification), and for a no-op overwrite that stores the same
         // bytes (any write touches the version, matching Redis).
-        self.touch_watch(db, key);
+        self.has_changed(db, key);
         let new_bytes = obj.accounted_bytes();
         let data_type = obj.data_type();
         let deadline = obj.expire_at();
@@ -1369,10 +1388,10 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     ///
     /// `db` is the validated logical DB id passed to the hooks; `db_idx` is the
     /// (possibly clamped) Vec index for the map (see [`Self::db_index`]).
-    fn remove_object(&mut self, db: u32, db_idx: usize, key: &[u8]) -> bool {
+    fn remove_object(&mut self, db: u32, db_idx: usize, key: &[u8], why: Removal) -> bool {
         debug_assert_eq!(db as usize, db_idx);
         let place = (db_idx, slot_index(key, self.slots));
-        self.remove_entry(place, self.key_hash(key), |e| e.key() == key)
+        self.remove_entry(place, self.key_hash(key), |e| e.key() == key, why)
             .is_some()
     }
 
@@ -1383,6 +1402,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         place: (usize, usize),
         hash: u64,
         is_it: impl FnMut(&Entry) -> bool,
+        why: Removal,
     ) -> Option<Entry> {
         // #515 P2 fence: a REMOVAL frees the value pointee; reap any in-flight zero-copy send that
         // pins it first. INERT until P4 (a single `== 0` compare here). This funnel covers DELETE,
@@ -1397,6 +1417,11 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // A watched-but-ABSENT key flush is handled in flush_db (it iterates the watch
         // slots), since this only fires for a key that was actually resident.
         self.touch_watch(db, entry.key());
+        match why {
+            Removal::Asked => changes::tell(Changed::Key(entry.key())),
+            Removal::Due => changes::tell(Changed::Dropped(entry.key())),
+            Removal::Flush => {}
+        }
         // Write observer (HA-5a): a removal is an applied write. Fire AFTER the entry has
         // left the table, gated behind `repl_active`. Because EVERY removal path funnels
         // through here (explicit delete, the rmw Delete arm, the lazy expiry backstop and
@@ -1406,14 +1431,42 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         Some(entry)
     }
 
+    /// Remove all keys of a database, and return how many those were. The clients that track keys are not
+    /// told about it.
+    fn remove_all_of(&mut self, db: u32) -> u64 {
+        let db_idx = self.db_index(db);
+        // Collect the keys across every slot table of the DB (#570), releasing the table
+        // borrow before the removal funnel mutates.
+        let keys: Vec<Box<[u8]>> = match self.dbs.get(db_idx) {
+            Some(slots) => slots
+                .iter()
+                .flat_map(|t| t.iter())
+                .map(|e| e.key().to_vec().into_boxed_slice())
+                .collect(),
+            None => return 0,
+        };
+        let mut removed = 0u64;
+        for key in &keys {
+            // remove_object fires the accounting hook and frees bytes
+            // (and notifies the WATCH version of each resident watched key, PR-10b. For a
+            // watched key that is not there, nothing changes).
+            if self.remove_object(db, db_idx, key, Removal::Flush) {
+                removed += 1;
+            }
+        }
+        // Often there are no deadlines left now, and then this frees all timers.
+        self.trim_timers(0);
+        removed
+    }
+
     /// Remove the live `key` because of what a command did to it ([`RmwAction::Delete`], or an edit that
     /// left nothing), and record the `del` that Redis sends then.
     ///
     /// [`Store::delete`] records nothing. It also takes away what goes for another reason, such as the
     /// source of a `RENAME`, or a key that the primary has removed.
     fn remove_for_step(&mut self, db: u32, db_idx: usize, key: &[u8]) {
-        // This also tells those who WATCH the key, and the write observer.
-        if self.remove_object(db, db_idx, key) {
+        // This also tells those who WATCH or track the key, and the write observer.
+        if self.remove_object(db, db_idx, key, Removal::Asked) {
             ironcache_config::notify::record(ironcache_config::EventClass::Generic, "del", key, db);
         }
     }
@@ -1429,9 +1482,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         old: Option<UnixMillis>,
     ) {
         let new = resolve_expire(expire, old);
-        // To set a deadline counts as a change for a WATCH, as in Redis, also if it was the same before.
+        // To set a deadline counts as a change, as in Redis, also if it was the same before.
         if new != old || matches!(expire, ExpireWrite::Set(_)) {
-            self.touch_watch(db, key);
+            self.has_changed(db, key);
         }
         if new != old {
             self.set_entry_expire(db_idx, key, new);
@@ -1681,7 +1734,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         if !self.expire_if_due(db, db_idx, key, now) && !self.passive {
             return false;
         }
-        self.remove_object(db, db_idx, key)
+        self.remove_object(db, db_idx, key, Removal::Asked)
     }
 
     fn rmw<R>(
@@ -1863,13 +1916,13 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             RmwAction::Mutated => {
                 if live {
                     if emptied {
-                        // This also tells those who WATCH the key.
+                        // This also tells those who WATCH or track the key.
                         self.remove_for_step(db, db_idx, key);
                     } else {
                         // Whether the edit changed the key is for the command to say, and it says so
                         // with `Mutated`. In Redis, HSET counts as a change also if the field had this
                         // value before, but SADD of a member that is there does not: that is a `Keep`.
-                        self.touch_watch(db, key);
+                        self.has_changed(db, key);
                         let new_deadline = resolve_expire(step.expire, old_deadline);
                         if new_deadline != old_deadline {
                             self.set_entry_expire(db_idx, key, new_deadline);
@@ -2044,36 +2097,15 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
     }
 
     fn flush_db(&mut self, db: u32) -> u64 {
-        let db_idx = self.db_index(db);
-        // Collect the keys across every slot table of the DB (#570), releasing the table
-        // borrow before the removal funnel mutates.
-        let keys: Vec<Box<[u8]>> = match self.dbs.get(db_idx) {
-            Some(slots) => slots
-                .iter()
-                .flat_map(|t| t.iter())
-                .map(|e| e.key().to_vec().into_boxed_slice())
-                .collect(),
-            None => return 0,
-        };
-        let mut removed = 0u64;
-        for key in &keys {
-            // remove_object fires the accounting hook and frees bytes
-            // (and notifies the WATCH version of each resident watched key, PR-10b. For a
-            // watched key that is not there, nothing changes).
-            if self.remove_object(db, db_idx, key) {
-                removed += 1;
-            }
-        }
-        // Often there are no deadlines left now, and then this frees all timers.
-        self.trim_timers(0);
+        let removed = self.remove_all_of(db);
+        changes::tell(Changed::Everything);
         removed
     }
 
     fn flush_all(&mut self) -> u64 {
-        let mut removed = 0u64;
-        for db in 0..self.dbs.len() as u32 {
-            removed += self.flush_db(db);
-        }
+        let databases = 0..self.dbs.len() as u32;
+        let removed = databases.map(|db| self.remove_all_of(db)).sum();
+        changes::tell(Changed::Everything);
         removed
     }
 
@@ -2136,7 +2168,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
         match mode {
             MoveMode::Rename => {
                 // Remove the source (fires remove hooks, credits its bytes).
-                self.remove_object(src_db, src_idx, src);
+                self.remove_object(src_db, src_idx, src, Removal::Asked);
                 MoveOutcome::Moved
             }
             MoveMode::Copy => MoveOutcome::Copied,
@@ -2154,6 +2186,8 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             self.may_expire.swap(ai, bi);
             self.timers.swap_dbs(ai, bi);
             self.touch_watches_of_swap(a, b);
+            // Whoever tracks a key does not know in which database it was.
+            changes::tell(Changed::Everything);
             ready::tell(ready::Created::Databases(a, b));
             // SNAPSHOT DIRTY-TRACKING (#676): SWAPDB creates/destroys no entry, so the write
             // funnel fires no `observe_*` hook, yet both dbs' contents changed wholesale. When a
@@ -2465,6 +2499,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             for key in victims {
                 let db = db_idx as u32;
                 self.touch_watch(db, &key);
+                changes::tell(Changed::Dropped(&key));
                 let place = (db_idx, slot_index(&key, self.slots));
                 let hash = self.key_hash(&key);
                 if self.take_entry(place, hash, |e| e.key() == &*key).is_some() {
