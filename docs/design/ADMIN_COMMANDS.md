@@ -1,8 +1,8 @@
 # Design: Admin and introspection command family (CLIENT LIST/INFO/KILL/PAUSE/NO-EVICT/NO-TOUCH, COMMAND DOCS/INFO/COUNT/GETKEYS)
 
 Issue: #150. Decisions: ADR-0009 (behavioral equivalence, not bit-identical),
-ADR-0002 (shared-nothing thread-per-core, which drives byte-faithful vs
-synthesized fields). Related: #15 (PROTOCOL: Tier 0 handshake CLIENT subset and
+ADR-0002 (shared-nothing thread-per-core, which decides how clients see and reach
+each other). Related: #15 (PROTOCOL: Tier 0 handshake CLIENT subset and
 the open RESET question this resolves), #86 (OBSERVABILITY: INFO/SLOWLOG/LATENCY
 and the metric registry these commands draw on), #104 (AUTH: the default user
 RESET deauthenticates to), #137 (ADMISSION: maxmemory-clients client eviction
@@ -18,90 +18,127 @@ subcommands (`LIST`, `INFO`, `KILL`, `NO-EVICT`, `NO-TOUCH`) and the full
 `COMMAND` introspection family to this audit-filed design. This document owns that
 deferred surface: the operator-facing `CLIENT` administration commands and the
 `COMMAND` introspection family that client libraries use for arity validation and
-tooling. The contract is ADR-0009 behavioral equivalence against the pinned Valkey
-oracle, not bit-identical replies; the load-bearing decision is which per-client
-fields are byte-faithful and which are synthesized to a Redis-recognized shape
-under the thread-per-core model (ADR-0002). It also resolves the RESET semantics
-#15 left open.
+tooling. The contract is ADR-0009 behavioral equivalence, not bit-identical replies:
+the error texts, the order of the checks and the fields of a line are those of Redis
+7.4, and this document says what the fields mean here and where the behavior differs.
+It also resolves the RESET semantics #15 left open.
 
 ## Design
 
-### CLIENT LIST / INFO field fidelity (byte-faithful vs synthesized)
+### How clients see and reach each other
 
-- `CLIENT LIST` returns one line per connection and `CLIENT INFO` returns the
-  same line for the calling connection; both use the Redis per-line field set
-  (`id addr laddr fd name age idle flags db sub psub ssub multi watch qbuf
-  qbuf-free argv-mem multi-mem obl oll omem tot-mem events cmd user redir resp
-  rbs rbp lib-name lib-ver tot-net-in tot-net-out tot-cmds`)
-  [redis-client-list-fields], so an operator pasting Redis tooling or eyeballing
-  the output sees the field names it expects (ADR-0009).
-- Each field is classified as **byte-faithful** (a true value IronCache holds) or
-  **synthesized** (emitted to a recognized shape because the thread-per-core model
-  has no identical internal). Byte-faithful: `id`, `addr`, `laddr`, `fd`, `name`,
-  `age`, `idle`, `db`, `flags`, `sub`/`psub`/`ssub`, `multi`/`watch`, `cmd`,
-  `user`, `resp`, `redir`, `lib-name`, `lib-ver`, `tot-net-in`/`tot-net-out`,
-  `tot-cmds`: all are shard-core-local per-connection state IronCache already
-  tracks (PROTOCOL #15 per-connection state, the read/write byte counters
-  feeding #86). `lib-name`/`lib-ver` come straight from `CLIENT SETINFO`, and the
-  network byte counters are first-class (the same source as the observability
-  counters, #86). Synthesized: the buffer-internal fields (`qbuf`, `qbuf-free`,
-  `argv-mem`, `multi-mem`, `obl`, `oll`, `omem`, `rbs`, `rbp`, `tot-mem`) are
-  reported from IronCache's own per-core buffer accounting (ADR-0002 buffers are
-  per-core, not the Redis single-thread reply list), mapped onto the Redis field
-  so a parser reads a sane number even though the underlying structure differs;
-  `io-thread` has no IronCache analog (every connection is pinned to its owning
-  core, ADR-0002) and reports that core's id. The doc enumerates each field's
-  class so the conformance oracle (#96/#97) knows which fields to diff for value
-  and which to diff for shape only.
-- `CLIENT LIST` accepts the `TYPE NORMAL|MASTER|REPLICA|PUBSUB` filter and the
-  `ID id [id ...]` filter [redis-client-list-fields]; gathering the list walks
-  every core's connection table by message-passing (ADR-0002, no shared client
-  registry), assembled on the issuing core, so the command is O(N) over
-  connections and off the GET/SET fast path.
+- A connection stays on one shard for its whole life, and only that shard touches its
+  state (ADR-0002). What others may know, the connection copies to a small record of its
+  own (`ironcache_observe::clients::ClientHandle`): after each batch of commands, and
+  before it has to wait for something. That is about fifteen plain stores, without a
+  lock.
+- What others want from a connection they leave in the same record: that it is killed, or
+  that its wait is over. It looks there before each command. If it is waiting for
+  something it is woken, whatever that is: input, an element for a `BLPOP`, the end of a
+  `CLIENT PAUSE`, or a client that does not read what it is sent.
+- All shards share one list of these records, like the counters behind `INFO`. So
+  `CLIENT LIST` and `CLIENT KILL` need no messages between shards, and cover the clients
+  of all of them. They take time for each client that is connected. The lock around the
+  list is taken when a client connects or leaves and by commands about clients, never on
+  the way of an ordinary command.
+- Ids are given out once for the whole node, counting up from 1. No other client ever gets
+  the same id until the server restarts.
 
-### CLIENT KILL filter forms
+### CLIENT LIST and CLIENT INFO
 
-- Both `CLIENT KILL` forms are supported: the legacy `CLIENT KILL <addr:port>`
-  (returns `OK`, or an error if no such client) and the filter form
-  `CLIENT KILL <filter> <value> ...` combining `ID`, `ADDR`, `LADDR`,
-  `TYPE normal|master|replica|pubsub`, `USER username`, `SKIPME yes|no`
-  (default `yes`, so the caller is spared unless `SKIPME no`), and `MAXAGE`
-  (kill connections older than N seconds); the filter form returns the integer
-  count killed [redis-client-kill-filters]. Filters combine with logical AND.
-- A kill targeting a connection owned by another core is an explicit cross-core
-  message to that core's reactor (ADR-0002), which closes the connection on its
-  owning core; there is no cross-core mutation of connection state. The integer
-  count is the sum of per-core acknowledgements.
+- `CLIENT LIST` returns one line for each connection and `CLIENT INFO` the same line for
+  the one that asks. The line has all fields of Redis 7.4 in the same order
+  [redis-client-list-fields]: `id addr laddr fd name age idle flags db sub psub ssub multi
+  watch qbuf qbuf-free argv-mem multi-mem rbs rbp obl oll omem tot-mem events cmd user
+  redir resp lib-name lib-ver`. Those of later versions (`io-thread`, `tot-net-in`,
+  `tot-net-out`, `tot-cmds`) are left out.
+- `TYPE normal|master|replica|pubsub` and `ID <id> [<id> ...]` choose among the clients.
+  Replicas and masters talk through listeners of their own, so these two types never
+  find anybody.
+- The line about another client shows it as it was after its latest batch of commands, and
+  the one about the client that asks as it is at this command.
+- Most fields say what they say in Redis. These need a remark:
 
-### CLIENT PAUSE / UNPAUSE (WRITE | ALL)
+  | Field | Here |
+  |---|---|
+  | `flags` | `P` subscribed, `x` in a `MULTI`, `b` waiting in a blocking command or for the end of a `CLIENT PAUSE`, `t` tracking keys, `B` tracking with `BCAST`, `r` `READONLY`, `e` `NO-EVICT`, `T` `NO-TOUCH`, `N` none of these. The other letters of Redis are never shown |
+  | `qbuf`, `qbuf-free` | the bytes that have arrived of a command that is not complete yet, and the room behind them |
+  | `multi-mem` | the commands that are queued in a `MULTI` |
+  | `rbs`, `rbp` | the size of the buffer for replies, and how much of it the last replies have taken |
+  | `obl` | the bytes that are being sent. If it does not go down, the client is not reading |
+  | `argv-mem`, `oll`, `omem` | always 0, since there is nothing here that they could be about |
+  | `tot-mem` | the sum of `qbuf`, `qbuf-free`, `multi-mem` and `rbs` |
+  | `events` | `r`, or `rw` while something is being sent |
+  | `cmd` | the last command, with its subcommand for `CLIENT`, `CLUSTER`, `CONFIG` and `SLOWLOG`. For a client that waits, the command that it waits for |
 
-- `CLIENT PAUSE timeout [WRITE | ALL]` suspends command processing for `timeout`
-  milliseconds; `ALL` (the default when no mode is given) holds all client
-  commands, while `WRITE` holds only writes and keeps serving reads
-  [redis-client-pause-modes]. `CLIENT UNPAUSE` lifts an active pause early. The
-  `PAUSE` command itself replies `OK` immediately and is not itself paused.
-- Pause is a per-core flag set on every shard core via a broadcast message
-  (ADR-0002): each core stops draining its own paused connections, so the pause
-  is shard-local enforcement of a process-wide intent, with no shared pause lock.
-  `WRITE` mode keys off the command's write flag (the same flag surfaced by
-  `COMMAND INFO` below), so reads and memory-releasing commands continue, matching
-  the failover use case (pause writes, let replicas catch up, promote, unpause).
+- In a transaction Redis shows the state in the middle of it (`flags=x`, `cmd=exec`). Here
+  the transaction has been taken from the connection by then, and `CLIENT INFO` in a
+  `MULTI` shows `multi=-1` and itself as the last command.
+
+### CLIENT KILL
+
+- Both forms are supported: `CLIENT KILL <ip:port>`, which returns `OK` or an error if
+  there is no such client, and `CLIENT KILL <option> <value> ...` with `ID`, `ADDR`,
+  `LADDR`, `TYPE`, `USER`, `MAXAGE` (at least that many seconds old) and `SKIPME yes|no`
+  [redis-client-kill-filters]. A client has to fit all options that are given. The reply is
+  how many there were. The one that asks is only among them with `SKIPME no`, or if it
+  gives its own address in the first form.
+- No command of a killed client begins any more, not even one that a `CLIENT PAUSE` has
+  held up, and nothing more is sent to it. Its connection closes at once, whatever it is
+  waiting for, and `CLIENT LIST` does not show it any more even before that. A
+  command that is already running on another shard is not stopped.
+- If the client that asks is one of them, it still gets the reply. The commands behind it in
+  the same pipeline do not run.
+
+### CLIENT UNBLOCK
+
+- `CLIENT UNBLOCK <id> [TIMEOUT|ERROR]` ends the wait of a client in a blocking command: as
+  if its time was up, or with `-UNBLOCKED client unblocked via CLIENT UNBLOCK`. The reply is
+  1, or 0 if the client was not in one. A client that a `CLIENT PAUSE` holds up is not.
+- If a shard has just taken an element for that client, the client gets the element, though
+  the reply was 1. Nothing is lost that way (BLOCKING_COMMANDS.md, "One reply for each
+  client").
+
+### CLIENT PAUSE and CLIENT UNPAUSE
+
+- `CLIENT PAUSE <timeout> [WRITE | ALL]` holds up commands for `timeout` milliseconds: all
+  of them (`ALL`, the default), or only those that write, and `PUBLISH`
+  [redis-client-pause-modes]. `CLIENT UNPAUSE` ends a pause early. No pause holds up
+  `CLIENT UNPAUSE` itself, or nobody could end one of all commands. (In Redis nobody can.)
+- The end of the pause is one number for the whole node. Each connection looks at it right
+  before each command runs, and nothing can come between the two. When the reply to `CLIENT
+  PAUSE` comes, the writes that had passed this point before are done, on all shards. So no
+  client changes anything after it, which failover and live upgrades build on. Keys still
+  expire, and are evicted if there is a memory limit. (Redis puts off both.)
+- A second pause can only add to one that is in force: the later end counts, and `WRITE`
+  does not let through what `ALL` holds up.
+- While a client is held up it gets the replies to its earlier commands, and messages if it
+  has subscribed to something. It is not idle, and it can be killed. If it leaves, the
+  command that was held up does not run.
+- Clients in blocking commands are not served during a pause (BLOCKING_COMMANDS.md).
+
+### CLIENT REPLY
+
+- `CLIENT REPLY OFF` means no replies from now on, not even to this command, until `CLIENT
+  REPLY ON`. `CLIENT REPLY SKIP` leaves out its own reply and the next one. The commands run
+  all the same.
+- Messages still come: those of channels and of client-side caching, and the confirmations of
+  `SUBSCRIBE` and its relatives.
+- A transaction is one command in this respect: with an `OFF` or a `SKIP` in it, the whole reply to
+  its `EXEC` is left out. (Redis sends an incomplete one.)
+- `QUIT` and a violation of the protocol close the connection also while replies are off, without
+  a word. (Redis leaves it open.)
 
 ### CLIENT NO-EVICT and NO-TOUCH
 
-- `CLIENT NO-EVICT ON|OFF` exempts the calling connection from the
-  `maxmemory-clients` client-eviction mechanism (#137): when `ON`, the
-  connection's query/output buffers are not counted as an eviction candidate, so
-  a critical admin or replica connection is not dropped under client-buffer
-  pressure [redis-client-no-evict-no-touch]. This binds directly to the ADMISSION
-  aggregate client-buffer cap (#137): the per-core buffer accounting skips a
-  `NO-EVICT` connection when choosing the largest-buffer victim.
-- `CLIENT NO-TOUCH ON|OFF` stops commands on this connection from updating keys'
-  LRU/LFU access metadata, so an admin or scanning connection can read without
-  perturbing eviction statistics [redis-client-no-evict-no-touch]; `OFF` restores
-  normal touch. This binds to the usage counter that eviction goes by (ADR-0032):
-  the per-connection no-touch flag stops that connection's commands from raising it.
-  Not implemented yet: the command replies `+OK` and has no effect.
+- `CLIENT NO-EVICT ON|OFF` is for the `maxmemory-clients` limit of Redis, which closes the
+  connections with the largest buffers [redis-client-no-evict-no-touch]. There is no such
+  limit here yet (#137), so no connection is ever evicted. Each has limits of its own
+  instead (`query-buffer-limit`, `client-output-buffer-limit`).
+- `CLIENT NO-TOUCH ON|OFF` is to keep the commands of a connection from counting as a use of
+  the keys, so that a scan by an operator does not disturb the eviction
+  [redis-client-no-evict-no-touch]. That would be the usage counter of ADR-0032.
+- Both are accepted and shown in `flags`, and have no effect so far.
 
 ### COMMAND DOCS / INFO / COUNT / GETKEYS
 
@@ -133,54 +170,47 @@ under the thread-per-core model (ADR-0002). It also resolves the RESET semantics
   freshly-connected connection: it discards any `MULTI` queue and `WATCH` set
   (aborting a transaction), resets the protocol to RESP2, deauthenticates to the
   default user (AUTH.md #104 default user, ADR-0009) [acl-default-user],
-  re-`SELECT`s DB 0, clears the connection name, turns off `MONITOR` and
-  client-side-caching tracking, and disables `NO-EVICT`/`NO-TOUCH` and any
-  per-connection reply mode. It does not close the connection and does not touch
-  keyspace data. All of this is shard-core-local state on the owning core
-  (ADR-0002), so RESET is a local state reset with no cross-core effect. RESET
-  replies `+RESET`.
+  re-`SELECT`s DB 0, clears the connection name, ends its subscriptions, turns off
+  client-side-caching tracking, `READONLY` and `NO-EVICT`/`NO-TOUCH`, and turns
+  replies on again, so that the client always gets the `+RESET`. The library that
+  `CLIENT SETINFO` has named stays. It does not close the connection and does not
+  touch keyspace data. All of this is state of the connection on its own core
+  (ADR-0002). Other cores only have to forget the keys that it watches there.
 
 ## Open questions
 
-- Whether the synthesized buffer fields (`qbuf`/`rbs`/`obl`/`omem`/`tot-mem`)
-  should report IronCache's true per-core buffer bytes or a Redis-shaped
-  approximation when the per-core model has no one-to-one mapping; the conformance
-  oracle (#97) decides how tightly these are diffed (value vs shape only).
 - Whether `CLIENT NO-EVICT ON` should also imply a higher output-buffer hard
   limit for that connection (#137) or only exempt it from the aggregate cap.
-- The exact `io-thread` value semantics under thread-per-core (report the owning
-  core id vs a fixed sentinel), decided against the field's only real consumer.
 
 ## Acceptance and test hooks
 
-- `CLIENT LIST`/`CLIENT INFO` emit every Redis field name in the pinned order; the
-  differential oracle (#96/#97) diffs byte-faithful fields for value and
-  synthesized fields for shape, against pinned Valkey [redis-client-list-fields].
-- `CLIENT KILL` legacy form returns `OK`/error and the filter form returns the
-  integer count; an `ADDR`+`TYPE` combined filter kills only matching clients;
-  `SKIPME no` kills the caller (a cross-core kill test) [redis-client-kill-filters].
-- `CLIENT PAUSE timeout WRITE` blocks writes while `GET` still succeeds, `ALL`
-  blocks both, and `CLIENT UNPAUSE` lifts the pause early (a pause-mode test)
-  [redis-client-pause-modes].
+- The same commands get the same replies from Redis 7.4 and from here, word for word, except for
+  numbers that each server has its own of: the texts of all errors, the fields and flags of a
+  line, how a wait ends, and which replies come with `CLIENT REPLY`
+  (`tests/differential.rs`, `clients_are_told_and_shown_the_same_as_in_redis`).
+- With several shards, a client sees all others and finds each of them by all options of `CLIENT
+  LIST` and `CLIENT KILL`. A killed client is gone at once, whatever it is waiting for. A pause
+  holds up nothing but the command and what comes after it, and lets nothing run for a client
+  that has left (`tests/client_command.rs`) [redis-client-list-fields]
+  [redis-client-kill-filters] [redis-client-pause-modes].
 - `CLIENT NO-EVICT ON` keeps the connection alive under a client-buffer flood
   that evicts non-exempt clients (#137); `CLIENT NO-TOUCH ON` leaves a hot key's
-  LRU/LFU metadata unchanged across a read (an eviction-metadata test)
-  [redis-client-no-evict-no-touch].
+  usage counter unchanged across a read (an eviction-metadata test)
+  [redis-client-no-evict-no-touch]. Neither exists yet.
 - `COMMAND COUNT` returns an integer, `COMMAND INFO GET SET MISSING` returns the
   10-element nested arrays with a `nil` for the missing command, `COMMAND GETKEYS
   SET k v` returns `[k]`, and `COMMAND DOCS` returns a map; an unmodified client
   that validates arity from `COMMAND INFO` connects and runs unchanged (a
   client-startup test) [redis-command-introspection].
 - `RESET` returns `+RESET` and clears MULTI/WATCH, proto, auth, name, DB,
-  tracking, MONITOR, and NO-EVICT/NO-TOUCH to defaults without closing the
+  tracking, CLIENT REPLY and NO-EVICT/NO-TOUCH to defaults without closing the
   connection (a RESET state-clear test), confirming the #15 resolution.
 
 ## References
 
-- ADR-0002 (shared-nothing thread-per-core; byte-faithful vs synthesized fields,
-  per-core buffers, cross-core kill/pause messaging), ADR-0009 (behavioral
-  equivalence, the compatibility map COMMAND DOCS honors), ADR-0032 (eviction and
-  the usage counter NO-TOUCH leaves alone);
+- ADR-0002 (shared-nothing thread-per-core; a connection's state stays on its core),
+  ADR-0009 (behavioral equivalence, the compatibility map COMMAND DOCS honors),
+  ADR-0032 (eviction and the usage counter NO-TOUCH is to leave alone);
   AUTH.md (#104, the default user RESET deauthenticates to); issues #15
   (PROTOCOL, deferred CLIENT subset and the RESET open question), #86
   (OBSERVABILITY, INFO and the byte counters), #137 (ADMISSION,

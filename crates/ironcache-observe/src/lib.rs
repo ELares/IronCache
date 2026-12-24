@@ -16,15 +16,19 @@ use ironcache_env::Clock;
 use std::sync::Arc;
 use std::sync::Mutex; // lint-allow: shared-nothing -- the ops/sec sampler ring is node-level cold state, taken only on the rare INFO/metrics READ, never on the per-command hot path (see `OpsPerSecSampler`).
 
-/// Operator-introspection state (PROD-7): the SLOWLOG ring, the LATENCY monitor, and the
-/// live-connection registry CLIENT KILL/PAUSE act through. Kept in its own module since each is a
-/// small node-level structure behind one justified lock (off the per-command hot path); see
-/// [`ops`] for the shared-nothing carve-out rationale.
+/// The clients that are connected, and what they can do to each other (`CLIENT LIST`, `CLIENT KILL`, ...).
+pub mod clients;
+
+pub use clients::{ClientHandle, ClientRegistry};
+
+/// Operator-introspection state (PROD-7): the SLOWLOG ring and the LATENCY monitor. Kept in its own
+/// module since each is a small node-level structure behind one justified lock (off the per-command hot
+/// path); see [`ops`] for the shared-nothing carve-out rationale.
 pub mod ops;
 
 pub use ops::{
-    ClientHandle, ClientRegistry, DEFAULT_SLOWLOG_LOG_SLOWER_THAN, DEFAULT_SLOWLOG_MAX_LEN,
-    LATENCY_COMMAND_FLOOR_MICROS, LatencyMonitor, SlowLog, SlowLogEntry,
+    DEFAULT_SLOWLOG_LOG_SLOWER_THAN, DEFAULT_SLOWLOG_MAX_LEN, LATENCY_COMMAND_FLOOR_MICROS,
+    LatencyMonitor, SlowLog, SlowLogEntry,
 };
 
 /// HOTKEYS: the faithful Redis 8.6 hot-key tracking container (#428). A node-level structure gated

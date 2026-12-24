@@ -22,13 +22,17 @@ scope: the per-frame parser limits (#138) and the maxclients cap itself (#137).
 ### Idle-connection timeout
 
 - A Redis-compatible `timeout` knob closes a client connection after it has been
-  idle (no command) for the configured number of seconds, defaulting to `0` which
+  idle for the configured number of seconds, defaulting to `0` which
   disables idle disconnection [redis-timeout-default-0]. The default matches Redis
   so an unconfigured IronCache does not surprise existing deployments by dropping
   idle clients (ADR-0009); an operator opts into reaping by setting a non-zero
-  value (live-reloadable per CONFIG.md). Idleness is tracked from a per-connection
-  last-activity timestamp on the owning core (ADR-0002), so the check needs no
-  shared structure.
+  value. `CONFIG SET timeout` also counts for clients that are idle already.
+- Idle means that nothing has come from the client and nothing has been sent to it. As
+  in Redis this does not concern clients that are subscribed to something, wait in
+  a blocking command, or are held up by a `CLIENT PAUSE`: they may be waiting for
+  something themselves.
+- Each connection has a timer of its own for this, on its own core (ADR-0002), and only
+  while it waits for its client. Nobody has to go over all connections.
 
 ### TCP keepalive and dead-peer detection
 
@@ -45,7 +49,7 @@ scope: the per-frame parser limits (#138) and the maxclients cap itself (#137).
 
 ### Reaping dead and wedged connections
 
-- The two mechanisms above plus an explicit reaper converge on one outcome: a
+- The two mechanisms above converge on one outcome: a
   connection that is idle past `timeout`, or whose peer keepalive has failed, or
   whose socket the kernel reports as errored, is closed and its resources freed.
   IronCache extends reaping beyond ordinary clients (a deliberate design choice,
@@ -57,9 +61,9 @@ scope: the per-frame parser limits (#138) and the maxclients cap itself (#137).
   - A **blocked client** (BLPOP/BRPOP/WAIT and similar) is woken and reaped on
     timeout or dead-peer detection rather than parked forever, so a blocking call
     cannot leak a connection slot against the maxclients cap (#137).
-- The reaper runs as a periodic per-core sweep (no cross-core scan, ADR-0002),
-  reusing the background-reclamation cadence the shard already runs for TTL
-  (#51) rather than a dedicated global thread.
+- A connection waits for all of this itself, whatever else it waits for, and is closed
+  as soon as it happens. There is no sweep that would find it later. `CLIENT KILL` works
+  the same way (ADMIN_COMMANDS.md).
 
 ### Resource reclamation on close
 
@@ -75,21 +79,16 @@ scope: the per-frame parser limits (#138) and the maxclients cap itself (#137).
 
 ### Observability
 
-- Every reaped connection increments a metric tagged by cause (idle-timeout,
+- Not built yet: every reaped connection increments a metric tagged by cause (idle-timeout,
   keepalive-dead-peer, socket-error, blocked-client-timeout), feeding the
   admission/lifecycle telemetry in OBSERVABILITY.md (#86), so an operator can see
   whether connections are being dropped and why rather than guessing.
 
 ## Open questions
 
-- The reaper sweep interval and whether it is a fixed cadence or scales with the
-  live-connection count (latency of reclamation vs sweep cost), tuned on the
-  harness (#8).
 - Whether IronCache exposes the finer Linux keepalive knobs (probe count and
   inter-probe interval) or only the single Redis `tcp-keepalive` period for
   compatibility; default to the single Redis knob.
-- Whether `CLIENT NO-EVICT`/`CLIENT NO-TOUCH` style exemptions interact with
-  idle reaping (admin command surface is #150).
 
 ## Acceptance and test hooks
 

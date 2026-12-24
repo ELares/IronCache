@@ -1636,3 +1636,264 @@ fn waiting_clients_get_what_they_get_in_redis() {
         }
     });
 }
+
+/// Two clients of one server.
+struct TwoClients {
+    asking: common::Client,
+    other: common::Client,
+    id: String,
+}
+
+impl TwoClients {
+    async fn connect(port: u16) -> Self {
+        let asking = common::Client::connect(port).await;
+        let mut other = common::Client::connect(port).await;
+        let id = other.ask("CLIENT ID").await.replace(':', "");
+        TwoClients { asking, other, id }
+    }
+
+    /// The line about the other client.
+    async fn look(&mut self) -> String {
+        let list = format!("CLIENT LIST ID {}", self.id);
+        facts(&self.asking.ask(list).await)
+    }
+
+    /// The same, as soon as the other client has to wait.
+    async fn look_when_it_waits(&mut self) -> String {
+        loop {
+            let line = self.look().await;
+            let mut flags = line.split(' ').filter_map(|f| f.strip_prefix("flags="));
+            if flags.next().is_some_and(|flags| flags.contains('b')) {
+                return line;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// A reply without the values that every server has its own of, if it is a line about a client: numbers of
+/// clients, addresses, times and sizes. What is left are the names of all fields and the other values.
+fn facts(reply: &str) -> String {
+    const OWN: &str = " id addr laddr fd age idle qbuf qbuf-free argv-mem multi-mem rbs rbp obl oll omem \
+                       tot-mem events ";
+    let fields = reply.split(' ').map(|field| match field.split_once('=') {
+        Some((name, _)) if OWN.contains(&format!(" {} ", name.trim_start_matches('$'))) => name,
+        _ => field,
+    });
+    fields.collect::<Vec<_>>().join(" ")
+}
+
+/// `what` has to come to the same with both servers.
+async fn same(
+    sides: &mut [TwoClients; 2],
+    name: &str,
+    what: impl AsyncFn(&mut TwoClients) -> String,
+) {
+    let [ours, theirs] = sides;
+    assert_eq!(what(ours).await, what(theirs).await, "{name}");
+}
+
+/// Commands whose answers are the same, word for word.
+const ABOUT_CLIENTS: &[&str] = &[
+    "CLIENT",
+    "CLIENT GETNAME",
+    "CLIENT GETNAME x",
+    "CLIENT ID x",
+    "CLIENT INFO",
+    "CLIENT INFO x",
+    "CLIENT SETNAME",
+    "CLIENT SETNAME a b",
+    "CLIENT SETNAME a\nb",
+    "CLIENT SETNAME \u{7f}",
+    "CLIENT SETNAME app",
+    "CLIENT GETNAME",
+    "CLIENT SETNAME ",
+    "CLIENT GETNAME",
+    "CLIENT SETINFO LIB-NAME",
+    "CLIENT SETINFO LIB-NAME redis-py",
+    "CLIENT SETINFO lib-ver 5.0.1",
+    "CLIENT SETINFO Lib-Ver a\nb",
+    "CLIENT SETINFO bogus 1",
+    "CLIENT LIST TYPE pubsub",
+    "CLIENT LIST TYPE master",
+    "CLIENT LIST TYPE Replica",
+    "CLIENT LIST TYPE bogus",
+    "CLIENT LIST TYPE",
+    "CLIENT LIST ID",
+    "CLIENT LIST ID x",
+    "CLIENT LIST ID 0 99999 -5",
+    "CLIENT LIST BOGUS",
+    "CLIENT LIST TYPE normal ID 1",
+    "CLIENT KILL",
+    "CLIENT KILL 1.2.3.4:5",
+    "CLIENT KILL ID",
+    "CLIENT KILL ID 0",
+    "CLIENT KILL ID x",
+    "CLIENT KILL ID 99999",
+    "CLIENT KILL ID 99999 ADDR",
+    "CLIENT KILL BOGUS 1",
+    "CLIENT KILL MAXAGE x",
+    "CLIENT KILL MAXAGE 0",
+    "CLIENT KILL MAXAGE 5000",
+    "CLIENT KILL TYPE bogus",
+    "CLIENT KILL TYPE pubsub",
+    "CLIENT KILL USER bogus",
+    "CLIENT KILL SKIPME maybe",
+    "CLIENT PAUSE",
+    "CLIENT PAUSE x",
+    "CLIENT PAUSE -1",
+    "CLIENT PAUSE 9223372036854775807",
+    "CLIENT PAUSE 1 BOGUS",
+    "CLIENT PAUSE x BOGUS",
+    "CLIENT PAUSE 1 WRITE x",
+    "CLIENT PAUSE 0",
+    "CLIENT PAUSE 0 write",
+    "CLIENT UNPAUSE x",
+    "CLIENT UNPAUSE",
+    "CLIENT UNBLOCK",
+    "CLIENT UNBLOCK x",
+    "CLIENT UNBLOCK 99999",
+    "CLIENT UNBLOCK 1 BOGUS",
+    "CLIENT UNBLOCK x BOGUS",
+    "CLIENT UNBLOCK 99999 ERROR",
+    "CLIENT UNBLOCK 99999 TIMEOUT x",
+    "CLIENT NO-EVICT",
+    "CLIENT NO-EVICT maybe",
+    "CLIENT NO-EVICT on",
+    "CLIENT NO-TOUCH",
+    "CLIENT NO-TOUCH maybe",
+    "CLIENT NO-TOUCH on",
+    "CLIENT INFO",
+    "CLIENT REPLY",
+    "CLIENT REPLY maybe",
+    "CLIENT REPLY on",
+    "CLIENT GETREDIR",
+    "CLIENT GETREDIR x",
+    "CLIENT TRACKINGINFO",
+    "CLIENT TRACKING",
+    "CLIENT TRACKING maybe",
+    "CLIENT CACHING",
+    "CLIENT CACHING yes",
+    "CLIENT HELP x",
+    "RESET",
+    "CLIENT INFO",
+];
+
+/// What the other client does, one step after the other, while the first one looks.
+const IN_PLAIN_SIGHT: &[&[&str]] = &[
+    &["PING"],
+    &[
+        "SELECT 3",
+        "CLIENT SETNAME somebody",
+        "CLIENT SETINFO LIB-NAME mine",
+        "GET a",
+    ],
+    &["WATCH a b"],
+    &["MULTI", "SET a 1", "GET a"],
+    &["EXEC"],
+    &["CONFIG GET port"],
+    &["CLIENT NO-EVICT on", "CLIENT NO-TOUCH on", "CLIENT ID"],
+    &["HELLO 3"],
+    &["SUBSCRIBE a"],
+    &["PSUBSCRIBE a*", "SSUBSCRIBE a", "SLOWLOG LEN"],
+    &["RESET"],
+];
+
+/// Commands that have to wait.
+const WAITS: &[&str] = &[
+    "BLPOP a b 0",
+    "BLMPOP 0 1 a LEFT",
+    "BZPOPMAX a 0",
+    "BZMPOP 0 1 a MIN",
+    "BLMOVE a b LEFT LEFT 0",
+    "BRPOPLPUSH a b 0",
+    "WAIT 1 0",
+];
+
+/// Commands of which only some get a reply.
+const SOME_REPLIES: &[&[&str]] = &[
+    &["CLIENT REPLY SKIP", "PING", "ECHO 1"],
+    &[
+        "CLIENT REPLY OFF",
+        "PING",
+        "CLIENT REPLY SKIP",
+        "PING",
+        "CLIENT REPLY ON",
+        "ECHO 1",
+    ],
+    &["CLIENT REPLY SKIP", "CLIENT REPLY SKIP", "PING", "ECHO 1"],
+    &["CLIENT REPLY SKIP", "CLIENT REPLY ON", "ECHO 1"],
+    &[
+        "CLIENT REPLY OFF",
+        "SUBSCRIBE a",
+        "SUBSCRIBE",
+        "PING",
+        "UNSUBSCRIBE",
+        "CLIENT REPLY ON",
+    ],
+    &["CLIENT REPLY OFF", "BOGUS", "RESET"],
+];
+
+/// What `CLIENT` says about clients and does with them.
+#[test]
+fn clients_are_told_and_shown_the_same_as_in_redis() {
+    let Some(redis) = redis_or_skip("clients_are_told_and_shown_the_same_as_in_redis") else {
+        return;
+    };
+    common::run(async {
+        let (iron, port) = common::boot(4);
+        let mut sides = [
+            TwoClients::connect(port).await,
+            TwoClients::connect(redis.port).await,
+        ];
+        for command in ABOUT_CLIENTS {
+            let what = async |side: &mut TwoClients| facts(&side.asking.ask(command).await);
+            same(&mut sides, command, what).await;
+        }
+        for commands in IN_PLAIN_SIGHT {
+            let what = async |side: &mut TwoClients| {
+                for command in *commands {
+                    side.other.ask_well(command).await;
+                }
+                side.look().await
+            };
+            same(&mut sides, &commands.join(", "), what).await;
+        }
+        for wait in WAITS {
+            for how in ["", " TIMEOUT", " ERROR"] {
+                let what = async |side: &mut TwoClients| {
+                    side.other.send([wait]).await;
+                    let line = side.look_when_it_waits().await;
+                    let unblock = format!("CLIENT UNBLOCK {}{how}", side.id);
+                    let count = side.asking.ask(unblock).await;
+                    format!("{line}, {count}, {}", side.other.reply().await)
+                };
+                same(&mut sides, &format!("{wait}{how}"), what).await;
+            }
+        }
+        let what = async |side: &mut TwoClients| {
+            side.asking.ask_well("CLIENT PAUSE 60000 WRITE").await;
+            side.other.send(["SET a 1"]).await;
+            let line = side.look_when_it_waits().await;
+            let unblock = format!("CLIENT UNBLOCK {}", side.id);
+            let count = side.asking.ask(unblock).await;
+            side.asking.ask_well("CLIENT UNPAUSE").await;
+            format!("{line}, {count}, {}", side.other.reply().await)
+        };
+        same(&mut sides, "a pause", what).await;
+        for commands in SOME_REPLIES {
+            let what = async |side: &mut TwoClients| {
+                side.other.send(*commands).await;
+                side.other.send(["PING the-end"]).await;
+                let mut replies = Vec::new();
+                while replies.last().is_none_or(|reply| reply != "$the-end") {
+                    replies.push(side.other.reply().await);
+                }
+                replies.join(", ")
+            };
+            same(&mut sides, &commands.join(", "), what).await;
+        }
+        drop(sides);
+        iron.shutdown_and_join().expect("ironcache shutdown");
+    });
+}

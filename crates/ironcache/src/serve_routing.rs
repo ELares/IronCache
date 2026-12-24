@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The serve-layer ROUTER split out of `serve.rs` (#625): `route_and_dispatch` (the single per-command
 //! router that classifies home vs cross-shard-hop vs fan-out and dispatches accordingly), the cluster
-//! MOVED/ASKING/CROSSSLOT redirect gate, the write guardrail + migration-decision helpers, the
-//! CLIENT-PAUSE stall, and the one-shot ASKING/UNPAUSE consumers.
+//! MOVED/ASKING/CROSSSLOT redirect gate, the write guardrail + migration-decision helpers, and the
+//! one-shot ASKING consumer.
 
 use super::{
     BlockPark, First, HomeShard, Place, ShardState, ShardStoreImpl, ascii_upper, begin_blocking,
@@ -13,7 +13,6 @@ use super::{
 };
 use crate::coordinator;
 use ironcache_env::{Clock, SystemEnv};
-use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, Request, UnixMillis, route};
@@ -675,16 +674,6 @@ pub(crate) async fn redirect_elsewhere(
     )
 }
 
-/// Whether `request` is `CLIENT UNPAUSE` (case-insensitive), the pause-RECOVERY command that
-/// [`pause_stall`] must never hold. Cheap and short-circuiting: it checks the `CLIENT` token first
-/// (so a non-CLIENT command bails after one compare) and only then the `UNPAUSE` subcommand. Reached
-/// ONLY when a pause is armed, never on the default hot path.
-pub(crate) fn request_is_client_unpause(request: &Request) -> bool {
-    request.args.len() == 2
-        && request.args[0].eq_ignore_ascii_case(b"CLIENT")
-        && request.args[1].eq_ignore_ascii_case(b"UNPAUSE")
-}
-
 /// Whether `request` is a `CLIENT PAUSE`.
 fn request_is_client_pause(cmd_upper: &[u8], request: &Request) -> bool {
     cmd_upper == b"CLIENT"
@@ -751,86 +740,6 @@ impl RoutePlan {
         matches!(self.place, Place::Shard(_))
             && !conn.in_multi
             && !ironcache_server::is_blocking_command(&self.cmd_upper)
-    }
-}
-
-/// The PER-COMMAND `CLIENT PAUSE` gate (#388, write-aware). Called in the serve loop's decode loop
-/// for EACH decoded command, right BEFORE it is dispatched, so the command is HELD while a pause
-/// that applies to it is active and released the instant the window clears or `CLIENT UNPAUSE` runs.
-/// This is the SINGLE point where both pause kinds are honored, which is why it is correct under
-/// PIPELINING (in a batch of mixed reads + writes under a WRITE pause, each read passes here and
-/// each write holds here) and why it holds the VERY NEXT command after a pause begins (the old
-/// post-batch stall let the first command after a pause slip through, since it stalled only AFTER
-/// replying to the current batch):
-///
-/// * an ALL pause holds EVERY command (reads included), matching the prior ALL behavior;
-/// * a WRITE-only pause holds ONLY writes -- reads + admin (PING/INFO/SAVE/...) flow straight
-///   through -- making `CLIENT PAUSE WRITE` genuinely write-only (Redis semantics). This is the fix
-///   for the ironcache-upgrade write-freeze, where the upgrade issues `CLIENT PAUSE WRITE` then
-///   `SAVE`: the old superset stall held the SAVE too, deadlocking the upgrade's own snapshot.
-///
-/// HOT PATH (no pause): a SINGLE relaxed atomic load via [`ClientRegistry::is_pause_armed`] returns
-/// `false`, so this returns immediately -- NO clock read, NO command uppercasing, NO classification,
-/// NO further work. The default (never-paused) connection therefore pays only that one load per
-/// command, and the rest of this function is never entered (the byte-identical hot path).
-///
-/// When a pause IS armed it reads the kind once. For a WRITE-only pause it classifies the command
-/// via [`request_is_write_for_pause`] (which also covers `EXEC` of a write-containing transaction
-/// and does NOT hold a command merely being queued inside a `MULTI`); a non-write proceeds at once.
-/// A held command stalls in a short poll loop (a ~50ms quantum + an Env-monotonic deadline + the
-/// Runtime timer seam) until the relevant remaining-ms reaches `0` (window expiry or `CLIENT
-/// UNPAUSE`) or the connection is `CLIENT KILL`ed. It does NOT itself close the connection: the
-/// caller re-checks `client_handle.is_killed()` after dispatch.
-pub(crate) async fn pause_stall<T: Runtime>(
-    ctx: &ServerContext,
-    conn: &ConnState,
-    request: &Request,
-    env: &Rc<RefCell<SystemEnv>>,
-    timer_rt: &T,
-    client_handle: &ironcache_observe::ClientHandle,
-) {
-    // The single cheap guard: nothing recorded -> return without touching the clock, UPPERCASING the
-    // command token, or classifying it. This keeps the default (no pause) hot path to one relaxed
-    // atomic load per command.
-    if !ctx.clients.is_pause_armed() {
-        return;
-    }
-    // RECOVERY EXEMPTION: `CLIENT UNPAUSE` is NEVER held by a pause -- it is the command that LIFTS
-    // the pause, so an ALL pause (which otherwise holds every command) would be UNRECOVERABLE from
-    // the very connection that set it if its own UNPAUSE were stalled. This is the un-wedge the
-    // ironcache-upgrade safe-abort relies on. (Under a WRITE pause, CLIENT is already a non-write and
-    // passes the classifier below; the exemption is only load-bearing for an ALL pause.) Cheap: only
-    // reached when a pause is armed, and short-circuits on the `CLIENT` token before the subcommand
-    // compare.
-    if request_is_client_unpause(request) {
-        return;
-    }
-    // A pause is armed. A WRITE-only pause holds ONLY writes; an ALL pause holds everything. For a
-    // WRITE pause, classify the command (uppercasing is only paid on this cold, paused path) and let
-    // a non-write through. For an ALL pause every command is held.
-    if ctx.clients.pause_is_writes_only() {
-        let cmd_upper = ascii_upper(request.command());
-        if !ironcache_server::request_is_write_for_pause(&cmd_upper, conn.in_multi, &conn.queued) {
-            return;
-        }
-    }
-    // Hold this command until the applicable pause window clears (a write is blocked by BOTH kinds;
-    // a non-write reaches here only under an ALL pause), an UNPAUSE clears it, or the connection is
-    // killed. `pause_write_remaining_ms` is the raw window for either kind, so it is the correct
-    // remaining for both the write-under-any-pause case and the any-command-under-ALL case.
-    loop {
-        let now_mono_ms = env.borrow().now().as_millis();
-        let remaining = ctx.clients.pause_write_remaining_ms(now_mono_ms);
-        if remaining == 0 {
-            break;
-        }
-        if client_handle.is_killed() {
-            break;
-        }
-        let wait = remaining.min(50);
-        timer_rt
-            .timer(core::time::Duration::from_millis(wait))
-            .await;
     }
 }
 
@@ -917,8 +826,8 @@ pub(crate) async fn route_and_dispatch(
     //
     // The plan has already checked it, before it looked at any key. The reply is the IDENTICAL
     // `-NOAUTH` the dispatch gate emits.
-    // It is asked again, because a `CLIENT PAUSE` may have held the command since then, and somebody may
-    // have set a password meanwhile. The plan's own refusal stands either way: it did not look at the keys.
+    // It is asked again, because the parked hops may have taken a moment since then, and somebody may have
+    // set a password meanwhile. The plan's own refusal stands either way: it did not look at the keys.
     if needs_login || must_log_in(ctx, conn, &cmd_upper) {
         state_rc.borrow_mut().counters.on_command();
         encode_into(

@@ -204,7 +204,7 @@ pub use tokio_uring::net::TcpStream as UringTcpStream;
 pub mod tls;
 #[cfg(feature = "tls")]
 pub use tls::{
-    ClientStream, HANDSHAKE_TIMEOUT, ReloadableAcceptor, TlsConfigError, accept_tls,
+    ClientStream, HANDSHAKE_TIMEOUT, RECEIVE_ROOM, ReloadableAcceptor, TlsConfigError, accept_tls,
     build_acceptor, build_server_config,
 };
 // Intra-cluster transport security (PROD-3): the node-to-node secure stream + the client-side

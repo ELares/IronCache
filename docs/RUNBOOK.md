@@ -185,13 +185,26 @@ Every command below is verified present in the dispatch table
 `cmd_cluster.rs`, `cmd_acl.rs`).
 
 ### CLIENT
-`CLIENT ID | GETNAME | SETNAME <name> | SETINFO <attr> <value> | INFO | LIST [ID id ...]
-| KILL <ID id | ADDR addr | ...> | PAUSE <ms> [WRITE|ALL] | UNPAUSE | NO-EVICT <on|off>
-| NO-TOUCH | TRACKING ... | TRACKINGINFO | CACHING <YES|NO>`.
+`CLIENT ID | INFO | LIST [TYPE type | ID id ...] | KILL <ip:port> | KILL <ID id | ADDR addr |
+LADDR addr | USER user | TYPE type | MAXAGE seconds | SKIPME yes/no> ... | UNBLOCK <id>
+[TIMEOUT|ERROR] | PAUSE <ms> [WRITE|ALL] | UNPAUSE | REPLY <ON|OFF|SKIP> | GETNAME | SETNAME <name>
+| SETINFO <LIB-NAME|LIB-VER> <value> | NO-EVICT <ON|OFF> | NO-TOUCH <ON|OFF> | TRACKING ... |
+TRACKINGINFO | GETREDIR | CACHING <YES|NO> | HELP`.
 
-`CLIENT LIST` / `CLIENT INFO` fields per connection: `id=`, `addr=<ip:port>`,
-`laddr=<ip:port>`, `name=`, `db=`, `resp=<1|2|3>`. Use `CLIENT LIST` to find a noisy or
-stuck peer, then `CLIENT KILL ADDR <ip:port>` (or `KILL ID <id>`) to drop it.
+`CLIENT LIST` shows all clients of the node, one per line, with the fields that Redis 7.4 has
+(what they mean here: [ADMIN_COMMANDS.md](design/ADMIN_COMMANDS.md)). To find a noisy or stuck
+one, look at
+- `addr=`, `name=`, `user=`, `lib-name=`: who it is;
+- `age=` and `idle=`: for how many seconds it has been connected, and has done nothing;
+- `cmd=`: its last command. With a `b` in `flags=` it is waiting in that one, or a `CLIENT
+  PAUSE` holds it up;
+- `obl=`: bytes that are being sent to it. If this does not go down, the client does not read;
+- `tot-mem=`: the memory that its connection takes.
+
+`CLIENT KILL ID <id>` (or `ADDR <ip:port>`) drops it at once, whatever it is doing. All options
+that are given have to fit, so `CLIENT KILL USER worker MAXAGE 3600` closes the connections of
+that user that are at least an hour old. `CLIENT UNBLOCK <id>` only ends its wait in a blocking
+command.
 `CLIENT PAUSE <ms> WRITE` holds writes node-wide (this is what `ironcache upgrade` uses
 for a lossless swap); `CLIENT UNPAUSE` releases early.
 
@@ -469,13 +482,14 @@ load on one shard.
 Symptom: new clients get `-ERR max number of clients reached`; `rejected_connections`
 climbs.
 1. `INFO clients` -- `connected_clients` vs `maxclients`.
-2. `CLIENT LIST` -- look for many idle connections from one `addr` (a client without
-   pooling / a connection leak). `CLIENT KILL ADDR <ip:port>` to reclaim.
+2. `CLIENT LIST` -- look for many connections from one `addr` with a high `idle=` (a client without
+   pooling / a connection leak). `CLIENT KILL ADDR <ip:port>` or `CLIENT KILL USER <name>` to reclaim.
 3. Raise the ceiling with `CONFIG SET maxclients <n>` -- BUT if the boot log shows the
    `maxclients clamped to fit the open-file limit (RLIMIT_NOFILE)` WARN, the fd budget is
    the real cap: raise `ulimit -n` / systemd `LimitNOFILE=` and restart, else the clamp
    re-applies.
-4. Confirm the idle-connection `timeout` is set so dead peers are reaped.
+4. Confirm the idle-connection `timeout` is set so dead peers are reaped. `CONFIG SET timeout
+   <seconds>` also closes those that are idle already.
 
 ### Hung or slow graceful shutdown
 Symptom: `systemctl restart` / a k8s rollout takes a long time, or the supervisor SIGKILLs

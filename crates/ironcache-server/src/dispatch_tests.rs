@@ -7,6 +7,8 @@ use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_storage::CountingAccounting;
 use ironcache_store::ShardStore;
 
+#[path = "client_command_tests.rs"]
+mod client_command;
 #[path = "extreme_arguments_tests.rs"]
 mod extreme_arguments;
 #[path = "hash_deadline_tests.rs"]
@@ -167,6 +169,29 @@ fn run_on_deltas(
     (reply, deltas)
 }
 
+/// A reply as text.
+fn text(value: &Value) -> String {
+    let list = |items: &[Value]| {
+        let items: Vec<String> = items.iter().map(text).collect();
+        format!("[{}]", items.join(" "))
+    };
+    match value {
+        Value::SimpleString(line) => line.clone(),
+        Value::Error(error) => error.line(),
+        Value::Integer(number) => number.to_string(),
+        Value::BulkString(Some(bytes)) | Value::VerbatimString { data: bytes, .. } => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        Value::Null | Value::BulkString(None) | Value::Array(None) => "nil".to_owned(),
+        Value::Array(Some(items)) => list(items),
+        Value::Map(pairs) => {
+            let items = pairs.iter().flat_map(|(field, value)| [field, value]);
+            list(&items.cloned().collect::<Vec<_>>())
+        }
+        other => format!("{other:?}"),
+    }
+}
+
 #[test]
 fn ping_variants() {
     let c = ctx(None);
@@ -257,7 +282,16 @@ fn hello_with_setname() {
     let c = ctx(None);
     let mut s = state(&c);
     let _ = run(&c, &mut s, &[b"HELLO", b"3", b"SETNAME", b"app1"]);
-    assert_eq!(s.name, "app1");
+    assert_eq!(s.client.names().name, "app1");
+    assert_eq!(s.proto, ProtoVersion::Resp3);
+
+    // A name that no client can have changes nothing.
+    let v = run(&c, &mut s, &[b"HELLO", b"2", b"SETNAME", b"a b"]);
+    assert_eq!(
+        text(&v),
+        "-ERR Client names cannot contain spaces, newlines or special characters."
+    );
+    assert_eq!(s.client.names().name, "app1");
     assert_eq!(s.proto, ProtoVersion::Resp3);
 }
 
@@ -496,35 +530,7 @@ fn reset_clears_state() {
     assert_eq!(v, Value::SimpleString("RESET".to_owned()));
     assert_eq!(s.proto, ProtoVersion::Resp2);
     assert_eq!(s.db, 0);
-    assert_eq!(s.name, "");
-}
-
-#[test]
-fn client_subcommands() {
-    let c = ctx(None);
-    let mut s = state(&c);
-    assert_eq!(run(&c, &mut s, &[b"CLIENT", b"ID"]), Value::Integer(7));
-    assert_eq!(
-        run(&c, &mut s, &[b"CLIENT", b"SETNAME", b"app"]),
-        Value::ok()
-    );
-    assert_eq!(s.name, "app");
-    assert_eq!(
-        run(&c, &mut s, &[b"CLIENT", b"GETNAME"]),
-        Value::bulk_str("app")
-    );
-    // Name with space rejected.
-    assert!(matches!(
-        run(&c, &mut s, &[b"CLIENT", b"SETNAME", b"a b"]),
-        Value::Error(_)
-    ));
-    // INFO is a bulk string mentioning the id.
-    match run(&c, &mut s, &[b"CLIENT", b"INFO"]) {
-        Value::BulkString(Some(b)) => {
-            assert!(String::from_utf8_lossy(&b).contains("id=7"));
-        }
-        other => panic!("expected bulk, got {other:?}"),
-    }
+    assert_eq!(s.client.names().name, "");
 }
 
 #[test]
@@ -6199,66 +6205,6 @@ fn latency_reset_latest_history_doctor() {
     ));
     assert!(matches!(
         run(&c, &mut s, &[b"LATENCY", b"BOGUS"]),
-        Value::Error(_)
-    ));
-}
-
-#[test]
-fn client_kill_pause_unpause_info() {
-    let c = ctx(None);
-    let mut s = state(&c);
-    // Register two peers in the registry so KILL has targets.
-    let h1 = c
-        .clients
-        .register("1.1.1.1:1".into(), "0.0.0.0:6379".into(), 0);
-    let _h2 = c
-        .clients
-        .register("1.1.1.1:2".into(), "0.0.0.0:6379".into(), 0);
-    // CLIENT INFO renders this connection's line.
-    match run(&c, &mut s, &[b"CLIENT", b"INFO"]) {
-        Value::BulkString(Some(b)) => {
-            let line = String::from_utf8_lossy(&b);
-            assert!(line.contains("id="));
-            assert!(line.contains("addr="));
-        }
-        other => panic!("expected CLIENT INFO bulk, got {other:?}"),
-    }
-    // CLIENT KILL ID 1 (new filter form) returns the count killed (1) and flags the handle.
-    assert_eq!(
-        run(&c, &mut s, &[b"CLIENT", b"KILL", b"ID", b"1"]),
-        Value::Integer(1)
-    );
-    assert!(h1.is_killed());
-    // CLIENT KILL ADDR (old form) returns +OK on a match, an error on a miss.
-    assert_eq!(
-        run(&c, &mut s, &[b"CLIENT", b"KILL", b"1.1.1.1:2"]),
-        Value::ok()
-    );
-    assert!(matches!(
-        run(&c, &mut s, &[b"CLIENT", b"KILL", b"9.9.9.9:9"]),
-        Value::Error(_)
-    ));
-    // CLIENT PAUSE 100 -> +OK and an active window; UNPAUSE clears it.
-    assert_eq!(
-        run(&c, &mut s, &[b"CLIENT", b"PAUSE", b"100000"]),
-        Value::ok()
-    );
-    // The pause uses the TestEnv clock (now=0 in `run`), so the window is in the future.
-    assert!(c.clients.is_paused(0));
-    assert_eq!(run(&c, &mut s, &[b"CLIENT", b"UNPAUSE"]), Value::ok());
-    assert!(!c.clients.is_paused(0));
-    // CLIENT NO-EVICT on/off ack; a bad arg errors.
-    assert_eq!(
-        run(&c, &mut s, &[b"CLIENT", b"NO-EVICT", b"on"]),
-        Value::ok()
-    );
-    assert!(matches!(
-        run(&c, &mut s, &[b"CLIENT", b"NO-EVICT", b"maybe"]),
-        Value::Error(_)
-    ));
-    // CLIENT PAUSE with a bad timeout errors.
-    assert!(matches!(
-        run(&c, &mut s, &[b"CLIENT", b"PAUSE", b"abc"]),
         Value::Error(_)
     ));
 }

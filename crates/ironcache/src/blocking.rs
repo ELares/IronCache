@@ -512,7 +512,11 @@ fn serve_lines(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, held: Opt
     // Taking an element is a write. When there are writes again, the next one gets here, or the shard's
     // own timer.
     if is_shard_closed()
-        || writes_are_paused(ctx)
+        // `CLIENT PAUSE`. Both kinds of it hold up writes.
+        || ctx
+            .clients
+            .paused(|| shard_env().borrow().now().as_millis())
+            .is_some()
         || coordinator::this_shards_store(ctx).borrow().is_passive()
         || SERVING.replace(true)
     {
@@ -531,14 +535,6 @@ fn serve_lines(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, held: Opt
     }
     LINES.with_borrow_mut(|lines| later.into_iter().for_each(|name| lines.note(name)));
     SERVING.set(false);
-}
-
-/// `CLIENT PAUSE`.
-fn writes_are_paused(ctx: &ServerContext) -> bool {
-    ctx.clients.is_pause_armed() && {
-        let now = shard_env().borrow().now().as_millis();
-        ctx.clients.pause_write_remaining_ms(now) > 0
-    }
 }
 
 /// Serve the clients in the line for `name`, one after the other, as long as there is something for them.

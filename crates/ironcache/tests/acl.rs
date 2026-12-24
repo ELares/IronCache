@@ -705,8 +705,8 @@ fn mid_session_setuser_revokes_live() {
 }
 
 /// (9) F1 LIVE REVOCATION via `ACL DELUSER`: a connection authed as `app`, then an external `ACL
-/// DELUSER app` deletes the identity. The app connection's next command is rejected (the server
-/// DEAUTHENTICATES + CLOSES the connection, mirroring Redis killing a deleted user's clients).
+/// DELUSER app` deletes the identity. The app connection is closed at once, as Redis kills the clients of
+/// a deleted user. If one of its commands is there already, that does not run.
 #[test]
 fn mid_session_deluser_rejects_live() {
     let (r, local) = rt();
@@ -715,40 +715,26 @@ fn mid_session_deluser_rejects_live() {
         let server = run_server_for_test(port, 1);
         let mut c = connect_retry(port).await;
 
-        assert_eq!(
-            cmd(
-                &mut c,
-                &["ACL", "SETUSER", "app", "on", ">pw", "~*", "+@all"]
-            )
-            .await,
-            "+OK\r\n"
-        );
+        expect(&mut c, "ACL SETUSER app on >pw ~* +@all", "+OK").await;
+        let mut a = login(port, "app").await;
+        expect(&mut a, "GET k", "$-1").await;
 
-        let mut a = connect_retry(port).await;
-        assert_eq!(cmd(&mut a, &["AUTH", "app", "pw"]).await, "+OK\r\n");
-        assert_eq!(cmd(&mut a, &["GET", "k"]).await, "$-1\r\n");
+        // External DELUSER on the control connection. The app connection does not have to send anything
+        // to find out.
+        expect(&mut c, "ACL DELUSER app", ":1").await;
+        assert_eq!(read(&mut a).await, "");
 
-        // External DELUSER on the control connection.
-        assert_eq!(cmd(&mut c, &["ACL", "DELUSER", "app"]).await, ":1\r\n");
-
-        // The app connection's next command is rejected: the server replies NOAUTH and closes, so
-        // the read returns the NOAUTH error then an EOF (an empty read) on the following attempt.
-        let rejected = cmd(&mut a, &["GET", "k"]).await;
-        assert!(
-            rejected.starts_with("-NOAUTH"),
-            "mid-session DELUSER must reject the connection's next command, got {rejected:?}"
-        );
-        // The connection was CLOSED: a follow-up read yields EOF (0 bytes).
-        let mut buf = [0u8; 64];
-        a.write_all(&encode_args(&["PING"])).await.ok();
-        let n = a.read(&mut buf).await.unwrap_or(0);
-        assert_eq!(
-            n, 0,
-            "DELUSER'd connection must be closed (EOF), read {n} bytes"
-        );
+        // Here the next command is there before the server gets to close the connection.
+        expect(&mut c, "ACL SETUSER app on >pw ~* +@all", "+OK").await;
+        let mut a = login(port, "app").await;
+        let mut both = encode_args(&["ACL", "DELUSER", "app"]);
+        both.extend(encode_args(&["SET", "k", "v"]));
+        a.write_all(&both).await.unwrap();
+        read_until(&mut a, ":1\r\n-NOAUTH Authentication required.\r\n").await;
+        assert_eq!(read(&mut a).await, "");
 
         // The server itself is still up (the control connection still serves).
-        assert_eq!(cmd(&mut c, &["PING"]).await, "+PONG\r\n");
+        expect(&mut c, "GET k", "$-1").await;
 
         drop(a);
         drop(c);
@@ -1902,7 +1888,6 @@ fn a_new_user_of_the_same_name_does_not_inherit_the_connections_of_the_old_one()
         admin.write_all(&both).await.unwrap();
         read_until(&mut admin, "+OK\r\n").await;
 
-        expect(&mut idle, "GET k", "-NOAUTH").await;
         assert_eq!(read(&mut idle).await, "");
         assert_eq!(read(&mut listening).await, "");
         assert_eq!(read(&mut waiting).await, "");

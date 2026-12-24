@@ -86,6 +86,8 @@ pub enum ErrorCode {
     /// contract. Added at the END of the enum so no existing discriminant churns (the freeze-point
     /// rule above).
     Loading,
+    /// `-UNBLOCKED ...` a client that waited in a blocking command has to go on without what it waited for.
+    Unblocked,
 }
 
 impl ErrorCode {
@@ -111,6 +113,7 @@ impl ErrorCode {
             ErrorCode::TryAgain => "TRYAGAIN",
             ErrorCode::NoReplicas => "NOREPLICAS",
             ErrorCode::Loading => "LOADING",
+            ErrorCode::Unblocked => "UNBLOCKED",
         }
     }
 }
@@ -1175,6 +1178,13 @@ impl ErrorReply {
             "server is loading the dataset in memory",
         )
     }
+
+    /// `-UNBLOCKED client unblocked via CLIENT UNBLOCK`: what a client gets that waited in a blocking
+    /// command until another one sent `CLIENT UNBLOCK <id> ERROR` (`src/networking.c`).
+    #[must_use]
+    pub fn unblocked_by_client() -> Self {
+        ErrorReply::new(ErrorCode::Unblocked, "client unblocked via CLIENT UNBLOCK")
+    }
 }
 
 /// Truncate a `&str` to at most `max` bytes without splitting a UTF-8 char (so
@@ -1378,6 +1388,10 @@ mod tests {
         );
         assert_eq!(ErrorReply::loading().code(), ErrorCode::Loading);
         assert_eq!(ErrorCode::Loading.token(), "LOADING");
+        assert_eq!(
+            ErrorReply::unblocked_by_client().line(),
+            "-UNBLOCKED client unblocked via CLIENT UNBLOCK"
+        );
         // The FULL on-wire line (with the encoder's CRLF) is byte-exact -- this is what the
         // dispatch quiesce gate writes to the client.
         let mut wire = Vec::new();

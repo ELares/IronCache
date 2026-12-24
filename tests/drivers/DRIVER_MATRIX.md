@@ -210,9 +210,10 @@ asserts the identical property over a raw socket, and
   denied) is unchanged. The shipped `svc` aclfile line includes `+cluster|info` for this reason.
 * **Also confirmed safe under `svc`:** `COMMAND` / `COMMAND DOCS` (redis-py's connect-time routing
   table, F1) is `@admin`+`@connection` but **not** `@dangerous`, so `+@connection` grants it under
-  `-@dangerous`; and `CLIENT SETINFO` (go-redis / redis-py lib-name handshake) is `@dangerous` and
-  therefore NOPERM, but both clients treat a `SETINFO` failure as non-fatal -- so the connection
-  still succeeds. No further grant was required.
+  `-@dangerous`; and `CLIENT SETINFO` (go-redis / redis-py lib-name handshake) is NOPERM, since
+  `+@connection` does not cover the subcommands of `CLIENT` here (in Redis it does). Both clients
+  treat a `SETINFO` failure as non-fatal -- so the connection still succeeds. A client that gives
+  itself a name needs `+client|setname`. No further grant was required.
 
 ### F5 (design note, #517) -- the client's CRC16 slots align with the internal shard owner
 

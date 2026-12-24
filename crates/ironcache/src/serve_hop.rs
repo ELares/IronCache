@@ -49,6 +49,8 @@ pub(crate) struct DeferredHop {
     pub(crate) slow_threshold: i64,
     /// The connection's negotiated proto, to encode the reply on the home core.
     pub(crate) proto: ProtoVersion,
+    /// Whether the client does not want the reply (`CLIENT REPLY`).
+    pub(crate) silent: bool,
 }
 
 /// A per-shard reply RECEIVER collected by [`drain_deferred_hops`] after it issues the run's sends: a
@@ -94,7 +96,7 @@ fn encode_and_run_hooks(
             .as_micros(),
     )
     .unwrap_or(u64::MAX);
-    record_command_stats(state_rc, &d.request, out_before, out, cmd_elapsed_us);
+    conn.last_command = record_command_stats(state_rc, &d.request, out_before, out, cmd_elapsed_us);
     if ctx.hotkeys.is_active() {
         let reply_bytes = u64::try_from(out.len().saturating_sub(out_before)).unwrap_or(u64::MAX);
         record_hotkeys(ctx, env, &d.request, cmd_elapsed_us, reply_bytes);
@@ -110,6 +112,9 @@ fn encode_and_run_hooks(
     consume_caching_flag(conn, &d.request);
     if d.slow_threshold >= 0 {
         record_slow_command(ctx, env, conn, &d.request, d.cmd_start, d.slow_threshold);
+    }
+    if d.silent {
+        out.truncate(out_before);
     }
 }
 

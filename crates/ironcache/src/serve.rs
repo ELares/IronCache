@@ -67,6 +67,8 @@ mod serve_spanning;
 mod serve_txn;
 #[path = "serve_util.rs"]
 mod serve_util;
+#[path = "serve_wait.rs"]
+mod serve_wait;
 
 use serve_hop::{DeferredHop, MAX_PARKED_HOPS, drain_deferred_hops};
 // #625: the per-connection serve loops. `serve_connection` is spawned by `run_server_observed`
@@ -76,11 +78,10 @@ pub(crate) use serve_conn_loop::serve_connection_raw_uring;
 #[cfg(all(target_os = "linux", feature = "io_uring"))]
 pub(crate) use serve_conn_loop::serve_connection_uring;
 pub(crate) use serve_conn_loop::{serve_connection, subscriber_gate_blocks};
-// #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch +
-// pause_stall), the transactions and the clients that wait (redirect_elsewhere, write_guardrail)
-// resolve them unchanged.
+// #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch), the
+// transactions and the clients that wait (redirect_elsewhere, write_guardrail) resolve them unchanged.
 pub(crate) use serve_routing::{
-    RoutePlan, pause_stall, redirect_elsewhere, replica_read_in_sync, route_and_dispatch,
+    RoutePlan, redirect_elsewhere, replica_read_in_sync, route_and_dispatch,
     shard_owner_announce_host, write_guardrail,
 };
 // These router helpers are referenced ONLY by the routing unit tests in `serve_tests.rs` (via
@@ -88,8 +89,10 @@ pub(crate) use serve_routing::{
 #[cfg(test)]
 pub(crate) use serve_routing::{
     MigrationCtx, cluster_redirect, consume_one_shot_asking, redirect_for_keys,
-    request_is_client_unpause, write_guardrail_decision, xshard_presence_keys,
+    write_guardrail_decision, xshard_presence_keys,
 };
+#[cfg(test)]
+pub(crate) use serve_wait::request_is_client_unpause;
 // Where a command runs, and how it runs on several shards.
 pub(crate) use serve_spanning::{Place, Spanning, add_parts, run_by_itself, run_spanning};
 // MULTI, EXEC and WATCH.
@@ -133,8 +136,8 @@ pub(crate) use serve_pubsub_cmd::{
 // TRACKING, HOTKEYS, SLOWLOG) + the close-path tracking purge. `pub(crate)` re-export so the serve
 // loops resolve them unchanged.
 pub(crate) use serve_hooks::{
-    apply_client_tracking, consume_caching_flag, purge_conn_tracking, record_command_stats,
-    record_hotkeys, record_slow_command,
+    apply_client_tracking, code_of, consume_caching_flag, hides_reply, purge_conn_tracking,
+    record_command_stats, record_hotkeys, record_slow_command,
 };
 // #625: which commands are handled apart from the others + the internal-verb reply. `pub(crate)`
 // re-export so the spine still in `serve` (route_and_dispatch, handle_request) resolves them unchanged.

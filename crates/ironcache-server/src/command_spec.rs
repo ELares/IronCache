@@ -318,6 +318,28 @@ pub struct SubcommandSpec {
     pub dangerous: bool,
 }
 
+impl SubcommandSpec {
+    /// One that neither is dangerous nor writes anything.
+    const fn for_everybody(name: &'static [u8]) -> Self {
+        SubcommandSpec {
+            name,
+            is_write: false,
+            admin: false,
+            dangerous: false,
+        }
+    }
+
+    /// One in `@admin` and `@dangerous` that writes nothing.
+    const fn for_admins(name: &'static [u8]) -> Self {
+        SubcommandSpec {
+            name,
+            is_write: false,
+            admin: true,
+            dangerous: true,
+        }
+    }
+}
+
 /// The CLUSTER subcommand table, TRANSCRIBED from the authoritative dispatch arms in
 /// [`crate::cmd_cluster::cmd_cluster`] (the read / mutate / deferred split) so ACL and dispatch
 /// can never disagree on which token is which.
@@ -550,108 +572,36 @@ const CONFIG_SUBCOMMANDS: &[SubcommandSpec] = &[
     },
 ];
 
-/// The CLIENT subcommand table, TRANSCRIBED from the authoritative dispatch arms in
-/// [`crate::dispatch::cmd_client`] (dispatch.rs).
+/// The subcommands of `CLIENT`. One that is not in here does not exist: [`crate::cmd_client`] looks here
+/// first, so nobody can use a subcommand without the ACL knowing it.
 ///
-/// ============================ CO-EDIT CONTRACT (READ THIS) ============================
-/// THREE artifacts encode the SAME CLIENT subcommand split and MUST be edited together:
-/// (A) the `match sub` arms in `cmd_client` (dispatch.rs), which decide which subcommands EXIST and
-/// whether each is a privileged control; (B) THIS table, the ACL view that carries each entry's
-/// `admin` / `dangerous` flags; (C) the `non_dangerous` / `dangerous` hand-lists in the
-/// `client_subcommand_table_matches_dispatch_arms` pin test. The pin test asserts (B) == (C); it
-/// CANNOT parse the dispatch arms (A) at runtime, so keeping (A) in sync with (B) and (C) is a
-/// HUMAN obligation enforced by this contract, not by the compiler.
+/// Who may use them is as in Redis (`COMMAND INFO client|<sub>`), and a mistake would give somebody
+/// rights that they must not have. Two of them are easy to get wrong:
+///   * `LIST` only shows something, but that is the address and the name of everybody else.
+///   * `NO-EVICT` exempts the client from a limit, while `NO-TOUCH` is only about its own reads.
 ///
-/// SECURITY BOUNDARY: the `@admin`/`@dangerous` tags below are TRANSCRIBED FROM REDIS (verified
-/// against `redis-server` `COMMAND INFO client|<sub>`); a privileged CLIENT control mistagged as a
-/// plain read would let a `-@dangerous` user run it -- an escalation. Two non-obvious calls:
-///   * `CLIENT LIST` is informational ("a read") but is `@admin @dangerous` in Redis because it
-///     LEAKS every connection's address/name to the caller, so it is tagged dangerous here.
-///   * `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` look alike (both per-connection on/off toggles) but
-///     Redis tags them DIFFERENTLY: `NO-EVICT` is `@admin @dangerous` (it exempts the connection
-///     from client-eviction, a privileged operability control), while `NO-TOUCH` is `@slow
-///     @connection`, NOT dangerous (it only changes whether the caller's OWN reads bump key
-///     idle-time). They are classified accordingly.
-///
-/// `is_write` is `false` for all (CLIENT touches no key; Redis models it `@admin`/`@connection`,
-/// not `@write`). NOTE: the Redis `@connection` category these subcommands also carry is NOT
-/// modeled at subcommand granularity (the effective set is `{@slow}` for the reads, `{@admin,
-/// @dangerous, @slow}` for the privileged ones, mirroring CLUSTER); this is fail-closed -- a
-/// `+@connection`-only user without an explicit `+client|<sub>` is DENIED the CLIENT reads (more
-/// restrictive than Redis, never an escalation), and the read-only monitoring pattern grants the
-/// reads EXPLICITLY (`+client|info +client|list`).
+/// In Redis they are all in `@connection`, too. Here that category is not known for subcommands, so
+/// somebody who has only `+@connection` needs `+client|<sub>` for each of them. That is stricter than
+/// Redis, and never the other way around.
 const CLIENT_SUBCOMMANDS: &[SubcommandSpec] = &[
-    // -- Non-dangerous subcommands (`@slow @connection` in Redis; admin=false, dangerous=false):
-    // per-connection introspection / naming the caller manages for itself.
-    SubcommandSpec {
-        name: b"ID",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"GETNAME",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"SETNAME",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"SETINFO",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"INFO",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"NO-TOUCH",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    // -- Privileged subcommands (`@admin @slow @dangerous` in Redis; admin=true, dangerous=true):
-    // they inspect/kill/pause OTHER connections (LIST/KILL/PAUSE/UNPAUSE) or exempt this one from
-    // eviction (NO-EVICT). A `-@dangerous` user is NOPERM on all of these.
-    SubcommandSpec {
-        name: b"LIST",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"KILL",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"PAUSE",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"UNPAUSE",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"NO-EVICT",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
+    SubcommandSpec::for_everybody(b"CACHING"),
+    SubcommandSpec::for_everybody(b"GETNAME"),
+    SubcommandSpec::for_everybody(b"GETREDIR"),
+    SubcommandSpec::for_everybody(b"HELP"),
+    SubcommandSpec::for_everybody(b"ID"),
+    SubcommandSpec::for_everybody(b"INFO"),
+    SubcommandSpec::for_admins(b"KILL"),
+    SubcommandSpec::for_admins(b"LIST"),
+    SubcommandSpec::for_admins(b"NO-EVICT"),
+    SubcommandSpec::for_everybody(b"NO-TOUCH"),
+    SubcommandSpec::for_admins(b"PAUSE"),
+    SubcommandSpec::for_everybody(b"REPLY"),
+    SubcommandSpec::for_everybody(b"SETINFO"),
+    SubcommandSpec::for_everybody(b"SETNAME"),
+    SubcommandSpec::for_everybody(b"TRACKING"),
+    SubcommandSpec::for_everybody(b"TRACKINGINFO"),
+    SubcommandSpec::for_admins(b"UNBLOCK"),
+    SubcommandSpec::for_admins(b"UNPAUSE"),
 ];
 
 /// The SLOWLOG subcommand table, TRANSCRIBED from the authoritative dispatch arms in
@@ -3243,6 +3193,37 @@ pub fn command_stat_index(name: &[u8]) -> Option<usize> {
         .copied()
 }
 
+/// A command as a number, to be kept where a name would be too much ([`command_name`] finds the name).
+/// `index` is its [`command_stat_index`]. The subcommand is part of it if there is a table for it. 0 is
+/// not used.
+#[must_use]
+pub fn command_code(index: usize, cmd_upper: &[u8], req: &Request) -> u64 {
+    let table = subcommands_of(cmd_upper).unwrap_or_default();
+    let sub = req.args.get(1).and_then(|sub| {
+        let mut names = table.iter().map(|spec| spec.name);
+        names.position(|name| name.eq_ignore_ascii_case(sub))
+    });
+    (index as u64 + 1) | (sub.map_or(0, |i| i as u64 + 1) << 32)
+}
+
+/// The name of a command for its [`command_code`], as Redis writes it: `get`, `client|list`, or `NULL` for
+/// 0.
+#[must_use]
+pub fn command_name(code: u64) -> String {
+    let (command, sub) = (code as u32 as usize, (code >> 32) as usize);
+    let command = command.wrapping_sub(1);
+    let Some(command) = CLIENT_COMMAND_NAMES.get(command) else {
+        return "NULL".to_owned();
+    };
+    let subs = subcommands_of(command).unwrap_or_default();
+    let mut name = String::from_utf8_lossy(command).to_lowercase();
+    if let Some(sub) = subs.get(sub.wrapping_sub(1)) {
+        name.push('|');
+        name.push_str(&String::from_utf8_lossy(sub.name).to_lowercase());
+    }
+    name
+}
+
 /// Render the node-wide INFO `# Commandstats` BODY (no header) from the cross-shard per-command
 /// rollup (#527: [`ironcache_observe::MetricsRegistry::aggregate_command_stats`]). One
 /// `cmdstat_<lowercased name>:calls=..,usec=..,usec_per_call=..,rejected_calls=..,failed_calls=..`
@@ -3976,41 +3957,56 @@ pub(crate) mod tests {
         assert!(subcommand_spec(b"CONFIG", b"BOGUS").is_none());
     }
 
-    /// CLIENT SUBCOMMAND-TABLE PIN (per-subcommand ACL). Same contract as the CLUSTER pin, over the
-    /// `cmd_client` (dispatch.rs) arms. The flags are TRANSCRIBED FROM REDIS (`COMMAND INFO
-    /// client|<sub>`): the reads are `@slow @connection`, the privileged controls `@admin
-    /// @dangerous`.
+    /// Who may use which subcommand of `CLIENT`, as in Redis (`COMMAND INFO client|<sub>`). That the
+    /// table has exactly those that work is a test of `cmd_client`.
     #[test]
-    fn client_subcommand_table_matches_dispatch_arms() {
-        // Non-dangerous (@slow @connection): per-connection introspection / naming.
-        let non_dangerous: &[&[u8]] = &[
-            b"ID",
+    fn the_subcommands_of_client_are_for_the_same_people_as_in_redis() {
+        let for_everybody: &[&[u8]] = &[
+            b"CACHING",
             b"GETNAME",
-            b"SETNAME",
-            b"SETINFO",
+            b"GETREDIR",
+            b"HELP",
+            b"ID",
             b"INFO",
             b"NO-TOUCH",
+            b"REPLY",
+            b"SETINFO",
+            b"SETNAME",
+            b"TRACKING",
+            b"TRACKINGINFO",
         ];
-        // Privileged (@admin @dangerous): inspect/kill/pause OTHER connections, or exempt this one
-        // from eviction. NOTE: LIST is informational but @dangerous (it leaks every client's
-        // addr/name); NO-EVICT is @dangerous while its look-alike NO-TOUCH is not (Redis ground
-        // truth) -- a mutator mistagged as a read would be an escalation.
-        let dangerous: &[&[u8]] = &[b"LIST", b"KILL", b"PAUSE", b"UNPAUSE", b"NO-EVICT"];
-        assert_subcommand_table_pin(b"CLIENT", non_dangerous, dangerous);
+        let for_admins: &[&[u8]] = &[
+            b"KILL",
+            b"LIST",
+            b"NO-EVICT",
+            b"PAUSE",
+            b"UNBLOCK",
+            b"UNPAUSE",
+        ];
+        assert_subcommand_table_pin(b"CLIENT", for_everybody, for_admins);
+        assert!(subcommand_spec(b"CLIENT", b"BOGUS").is_none());
+    }
 
-        // The two look-alike toggles are tagged DIFFERENTLY (the non-obvious call).
-        assert!(
-            subcommand_spec(b"CLIENT", b"NO-EVICT")
-                .expect("client|no-evict")
-                .dangerous
-        );
-        assert!(
-            !subcommand_spec(b"CLIENT", b"NO-TOUCH")
-                .expect("client|no-touch")
-                .dangerous
-        );
-        // CLIENT has NO `HELP` dispatch arm, so it must NOT be in the table (don't invent one).
-        assert!(subcommand_spec(b"CLIENT", b"HELP").is_none());
+    #[test]
+    fn a_command_has_a_number_that_leads_back_to_its_name() {
+        let name = |args: &[&[u8]]| {
+            let cmd_upper = args[0].to_ascii_uppercase();
+            let index = command_stat_index(&cmd_upper).unwrap();
+            command_name(command_code(index, &cmd_upper, &req(args)))
+        };
+        assert_eq!(name(&[b"get", b"list"]), "get");
+        assert_eq!(name(&[b"CLIENT", b"LiSt"]), "client|list");
+        assert_eq!(name(&[b"CLIENT", b"UNPAUSE"]), "client|unpause");
+        // With a subcommand that does not exist, or without one.
+        assert_eq!(name(&[b"CLIENT", b"BOGUS"]), "client");
+        assert_eq!(name(&[b"CLIENT"]), "client");
+        for command in CLIENT_COMMAND_NAMES {
+            assert_eq!(name(&[*command]).to_uppercase().as_bytes(), *command);
+        }
+        // No command yet, and numbers that no command has.
+        for number in [0, 1 << 20, u64::MAX] {
+            assert_eq!(command_name(number), "NULL");
+        }
     }
 
     /// SLOWLOG SUBCOMMAND-TABLE PIN (per-subcommand ACL). Same contract as the CLUSTER pin: it

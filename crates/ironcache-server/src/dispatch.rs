@@ -9,6 +9,7 @@
 //! handshake/connection tier; data commands (GET/SET/...) arrive with the store
 //! in PR-2.
 
+use crate::cmd_client::cmd_client;
 use crate::conn::ConnState;
 use crate::memory::{MemoryLimit, admit, room_needed};
 use crate::{
@@ -34,9 +35,9 @@ use dispatch_introspect::{cmd_hotkeys, cmd_info, cmd_latency, cmd_memory, cmd_sl
 mod dispatch_conn_cmd;
 pub use dispatch_conn_cmd::{ShutdownMode, in_sync_replica_count, parse_shutdown};
 use dispatch_conn_cmd::{
-    cmd_auth, cmd_client, cmd_command, cmd_echo, cmd_hello, cmd_lolwut,
-    cmd_persist_bgsave_fallback, cmd_persist_lastsave_fallback, cmd_persist_save_fallback,
-    cmd_ping, cmd_select, cmd_shutdown_fallback, cmd_wait_fallback,
+    cmd_auth, cmd_command, cmd_echo, cmd_hello, cmd_lolwut, cmd_persist_bgsave_fallback,
+    cmd_persist_lastsave_fallback, cmd_persist_save_fallback, cmd_ping, cmd_select,
+    cmd_shutdown_fallback, cmd_wait_fallback,
 };
 // #625: WATCH/UNWATCH/EXEC transaction handling; `dispatch_inner` calls the entrypoints.
 #[path = "dispatch_txn.rs"]

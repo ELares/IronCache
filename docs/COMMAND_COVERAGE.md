@@ -69,8 +69,11 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   command brings the element, and before any command that comes later. If the keys of one client are on
   several shards, two things can differ from Redis: when one transaction fills two of its keys, it may be
   served from either, and a key that has become something else in the meantime is passed over
-  instead of ending the wait with `-WRONGTYPE`. `CLIENT UNBLOCK` does not exist yet
-  ([BLOCKING_COMMANDS.md](design/BLOCKING_COMMANDS.md)).
+  instead of ending the wait with `-WRONGTYPE` ([BLOCKING_COMMANDS.md](design/BLOCKING_COMMANDS.md)).
+- **`CLIENT` has all subcommands of Redis 7.4, and is about all clients of the node**, whichever shard
+  they are on. `CLIENT LIST` has the same fields in the same order. The sizes of buffers are those of our
+  own ([ADMIN_COMMANDS.md](design/ADMIN_COMMANDS.md)). `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` are
+  accepted and shown, but have no effect.
 - **Cluster routing.** In cluster mode, keyed commands hash to one of 16384 CRC16 slots and route
   with `-MOVED` / `-ASK` exactly like Redis Cluster; a multi-key command that spans slots is
   rejected with `CROSSSLOT`.

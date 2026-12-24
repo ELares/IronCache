@@ -143,8 +143,8 @@ async fn shutdown_refusals_keep_the_server_up() {
 /// SUBSCRIBE / PSUBSCRIBE connection leaves its per-connection serve loop PARKED on the subscribe-
 /// mode idle wait -- the exact state that, before the fix, had no `select!` arm a graceful stop
 /// woke, so `shutdown_and_join` blocked on the parked shard-thread join until the drain grace (an
-/// ops hang on a real SIGTERM). The idle wait now races a short poll of the shared shutdown flag,
-/// so a parked subscriber closes within one poll interval. We drive the join on a SEPARATE thread
+/// ops hang on a real SIGTERM). Now the first shard wakes all connections when the server is about to
+/// stop, and a parked subscriber closes at once. We drive the join on a SEPARATE thread
 /// behind a HARD `recv_timeout` so a regression FAILS FAST here instead of hanging the whole suite.
 #[tokio::test(flavor = "current_thread")]
 async fn shutdown_is_bounded_with_active_subscribers() {

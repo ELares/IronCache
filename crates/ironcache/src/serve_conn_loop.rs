@@ -1,24 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The per-connection SERVE LOOPS split out of `serve.rs` (#625): the tokio datapath loop
 //! (`serve_connection`), the io_uring datapath loop generic over the backend
-//! (`serve_connection_generic`) + its tokio-uring / raw-uring thin wrappers, and the subscribe-mode
-//! idle wait (`subscriber_idle_wait` + its io_uring twin + the `subscriber_gate_blocks` gate). Each
-//! loop decodes RESP, drives route+dispatch, and writes the reply. Behavior-preserving relocation:
-//! the bodies are byte-identical to their former in-`serve.rs` definitions.
+//! (`serve_connection_generic`) + its tokio-uring / raw-uring thin wrappers, and the
+//! `subscriber_gate_blocks` gate. Each loop decodes RESP, drives route+dispatch, and writes the reply. How
+//! it waits in between is in `serve_wait.rs`.
 
+use super::serve_wait::{ClientSide, add_pushes, gets_pushes, held_up_for, publish, send_out};
 use super::{
     BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, HomeShard, MAX_PARKED_HOPS, Parked,
     RoutePlan, ShardState, adopt_metrics_cell, adopt_process_memory_gauge, apply_client_tracking,
-    consume_caching_flag, deregister_all_subscriptions, drain_deferred_hops, encode_into,
-    end_watches, ensure_shard_started, pause_stall, record_command_stats, record_hotkeys,
+    code_of, consume_caching_flag, deregister_all_subscriptions, drain_deferred_hops, encode_into,
+    end_watches, ensure_shard_started, hides_reply, record_command_stats, record_hotkeys,
     record_slow_command, release_watches, route_and_dispatch, scan_reserved_bits, shard_env,
     shard_started_at, shard_state, shard_store,
 };
 use crate::coordinator;
 use bytes::{Buf, Bytes};
 use ironcache_env::Clock;
+use ironcache_observe::clients::Nudges;
+use ironcache_runtime::RECEIVE_ROOM;
 use ironcache_runtime::bootstrap::ShardId;
-use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, DecodeOutcome, Limits, ProtoVersion, decode_shared};
 use std::cell::RefCell;
@@ -30,7 +31,10 @@ use std::sync::Arc;
     target_os = "linux",
     any(feature = "io_uring", feature = "io_uring_raw")
 ))]
-use super::{ZC_SINK, ZcSink, drain_zc_sink};
+use super::{
+    ZC_SINK, ZcSink, drain_zc_sink,
+    serve_wait::{add_push, has_arrived, has_ended, has_gone, woken},
+};
 
 // `too_many_lines` is allowed: this is the per-connection WIRING + read/dispatch/write loop --
 // the shard-handle lazy-inits, the per-connection push channel + shed signal (FIX D), the
@@ -48,12 +52,8 @@ pub(crate) async fn serve_connection(
     tls_acceptor: Option<ironcache_runtime::ReloadableAcceptor>,
     persist: Option<Arc<crate::persist::PersistState>>,
     // The per-shard graceful-shutdown flag (#543), the SAME `Arc<AtomicBool>` the acceptor and the
-    // drain loop watch. The subscribe-mode idle wait races a SHORT poll of it so a connection PARKED
-    // in `subscriber_idle_wait` (a pub/sub subscriber blocked on its push channel, or a CLIENT
-    // TRACKING client) observes a graceful stop within one poll interval and CLOSES -- instead of
-    // sitting on the `select!` forever and blocking the shard-thread join until the DRAIN_GRACE
-    // backstop expires. One that waits in a blocking command looks at it when it is nudged. The hot path
-    // never reads it (it closes when the acceptor drops the connection channel on shutdown).
+    // drain loop watch. A connection that waits for something which may never come looks at it when it is
+    // nudged, and closes ([`super::serve_wait::has_ended`]). The hot path never reads it.
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
     // TLS HANDSHAKE (or plaintext passthrough), #105. When TLS is enabled the accepted TCP
@@ -162,19 +162,17 @@ pub(crate) async fn serve_connection(
 
     state_rc.borrow_mut().counters.on_connection_open();
 
-    // Register this connection in the node-level client registry (PROD-7) so CLIENT LIST sees it
-    // and CLIENT KILL / CLIENT PAUSE can act on it. `client_handle` is THIS connection's record; the
-    // serve loop checks its `is_killed()` flag after each command batch (a cold relaxed load) and
-    // closes if set. The RAII guard deregisters on every exit path. A cold accept-path registration,
-    // never touched per command (except the post-batch kill/pause check, which is also cold).
-    let client_handle = ctx.clients.register(addr.clone(), laddr.clone(), 0);
-    let client_id = client_handle.id;
+    // Register this connection in the node-level client registry (PROD-7), where the other clients see it
+    // (CLIENT LIST) and reach it (CLIENT KILL and its relatives). The RAII guard deregisters it on every
+    // exit path.
+    let now_ms = env.borrow().now().as_millis();
+    let client = ctx.clients.register(addr, laddr, stream.fd(), now_ms);
     let _client_registry_guard = ClientRegistryGuard {
         registry: Arc::clone(&ctx.clients),
-        id: client_id,
+        id: client.id,
     };
-
-    let mut conn = ConnState::new(client_id, default_proto, ctx.requires_auth(), addr, laddr);
+    let mut nudges = Nudges::of(&client);
+    let mut conn = ConnState::of(Arc::clone(&client), default_proto, ctx.requires_auth());
 
     // The per-connection PUSH channel (SERVER_PUSH.md #20, PR 91a). `push_tx` is the `Send`
     // handle registered into the home shard's subscription table on SUBSCRIBE (so a PUBLISH on
@@ -211,21 +209,48 @@ pub(crate) async fn serve_connection(
     // batches (drained before every flush), so it carries no state across the outer loop.
     let mut pending: Vec<DeferredHop> = Vec::new();
 
-    // The IDLE TIMEOUT (PROD-SAFETY #4): a connection that sits idle (no command) longer than
-    // `timeout` seconds is CLOSED, so idle connections cannot accumulate. `0` (the Redis default)
-    // DISABLES it -- the non-subscriber idle wait then stays a plain `recv` with no timer, the
-    // byte-unchanged hot path. The timeout is RUNTIME-SETTABLE (Redis `timeout` is a MODIFIABLE
-    // config): the serve loop RE-READS `ctx.runtime.timeout_secs()` at the top of each connection-
-    // loop iteration (just below, before the idle wait), so a `CONFIG SET timeout` takes effect LIVE
-    // for an already-connected client on its next idle wait -- a non-zero<->0 change switches between
-    // the timer-select arm and the plain-recv arm. One relaxed atomic load per (cold, post-batch)
-    // iteration. It is measured via the Runtime timer SEAM (NOT wall-clock) and the deadline RE-ARMS
-    // on each loop iteration -- i.e. after each command batch is served -- which is the per-command
-    // deadline reset (an active connection is never closed). A zero-sized `TokioRuntime` backend
-    // supplies the timer (the shard's tasks live on the LocalSet; this carries no state). The
-    // OUTPUT-BUFFER cap (PROD-SAFETY #5) is likewise read from the runtime overlay each flush (a
-    // `CONFIG SET` takes effect).
-    let timer_rt = TokioRuntime::new();
+    // The parts of the connection that a wait is about. They are put together anew for each wait: a RESET
+    // gives the connection another push channel.
+    macro_rules! side {
+        () => {
+            ClientSide {
+                ctx: &ctx,
+                env: &env,
+                state_rc: &state_rc,
+                stream: &mut stream,
+                conn: &mut conn,
+                nudges: &mut nudges,
+                pushes: &mut push_rx,
+                shed: &shed_flag,
+                shutdown: &shutdown,
+                read_buf: &mut read_buf,
+                out: &mut out,
+            }
+        };
+    }
+    // Send the replies so far. `false` if the connection has to be closed.
+    macro_rules! flush {
+        () => {
+            send_out(&mut stream, &client, &mut nudges, &env, &state_rc, &mut out).await
+        };
+    }
+    // Send the parked hops, and put the replies to them into `out`.
+    macro_rules! drain_hops {
+        () => {
+            drain_deferred_hops(
+                &mut pending,
+                &mut out,
+                &ctx,
+                &mut conn,
+                &env,
+                &state_rc,
+                &push_tx,
+                &shed_flag,
+                &inbox,
+            )
+            .await
+        };
+    }
 
     'conn: loop {
         // Drain every complete request currently buffered (pipelining), building one combined output
@@ -234,7 +259,7 @@ pub(crate) async fn serve_connection(
         // is no per-command `read_buf` drain (which would memmove all remaining pipelined bytes to the
         // front each time -- O(P^2) over a depth-P pipeline); the unconsumed tail is restored to
         // `read_buf` once after the batch.
-        out.clear();
+        //
         // OUTPUT-BUFFER hard cap (PROD-SAFETY #5 / #529): read the live cap ONCE per batch (one cold
         // relaxed load, off the per-command hot path) and enforce it in TWO places -- after each
         // command's reply is appended INSIDE the decode loop below (#529: bound resident output so a
@@ -254,6 +279,11 @@ pub(crate) async fn serve_connection(
         loop {
             match decode_shared(&batch, &limits) {
                 DecodeOutcome::Complete { request, consumed } => {
+                    // CLIENT KILL (PROD-7): as in Redis, no other command begins, and the client does
+                    // not get the replies either that it has not been sent yet.
+                    if client.is_killed() {
+                        break 'conn;
+                    }
                     // BARRIER (#8): a command that will not itself be parked as a hop must see every
                     // parked hop ahead of it APPLIED, so send and answer them before it starts. The
                     // parked hops have not been sent yet at this point, and even a command on this
@@ -263,18 +293,33 @@ pub(crate) async fn serve_connection(
                     if !pending.is_empty()
                         && (pending.len() >= MAX_PARKED_HOPS || !plan.joins_hop_run(&conn))
                     {
-                        drain_deferred_hops(
-                            &mut pending,
-                            &mut out,
-                            &ctx,
-                            &mut conn,
-                            &env,
-                            &state_rc,
-                            &push_tx,
-                            &shed_flag,
-                            &inbox,
-                        )
-                        .await;
+                        drain_hops!();
+                    }
+                    // CLIENT PAUSE (#388). Whoever has asked for the pause gets its reply when the
+                    // commands are done that got past this point before (`session::wait_for_all`). So
+                    // nothing may be awaited from here until the command runs.
+                    if held_up_for(&ctx, &env, &conn, &request).is_some() {
+                        // What came before this command must not wait, too.
+                        drain_hops!();
+                        conn.last_command = code_of(&request);
+                        publish(&conn, &read_buf, &out);
+                        if !flush!() || !side!().until_unpaused(&request).await {
+                            break 'conn;
+                        }
+                        // The commands behind it are still in `batch`, and what the client has sent in
+                        // the meantime comes after them.
+                        if !read_buf.is_empty() {
+                            let mut rest = Vec::with_capacity(batch.len() + read_buf.len());
+                            rest.extend_from_slice(&batch);
+                            rest.append(&mut read_buf);
+                            batch = Bytes::from(rest);
+                        }
+                        // Begin again with this command. Its key may belong to somebody else by now.
+                        continue;
+                    }
+                    // What others had for the client by now comes before the reply to this command.
+                    if gets_pushes(&conn) && !add_pushes(&ctx, &mut conn, &mut push_rx, &mut out) {
+                        break 'conn;
                     }
                     // SLOWLOG TIMING HOOK (PROD-7). When the SLOWLOG is ENABLED (threshold >= 0) read
                     // the monotonic clock ONCE before dispatch; when DISABLED (-1, the default) this
@@ -309,14 +354,6 @@ pub(crate) async fn serve_connection(
                     // end of the batch, instead of blocking here on the cross-thread round-trip (which
                     // serialized N pipelined hops into 2N wakeups and made 2 shards slower than 1).
                     let mut deferred_hop = coordinator::HopOutcome::NotHop;
-                    // CLIENT PAUSE (#388, write-aware): hold this command HERE while a pause that
-                    // applies to it is active -- an ALL pause holds every command, a WRITE pause
-                    // holds only writes (reads + admin like SAVE proceed). This is the single point
-                    // both kinds are honored, so it is correct under pipelining and holds the very
-                    // next command after a pause begins. Default (no pause): a single relaxed atomic
-                    // load returns immediately, so the hot path is byte-unchanged (no clock read, no
-                    // classify).
-                    pause_stall(&ctx, &conn, &request, &env, &timer_rt, &client_handle).await;
                     let close = route_and_dispatch(
                         &ctx,
                         &mut conn,
@@ -353,6 +390,7 @@ pub(crate) async fn serve_connection(
                             was_bcast,
                             slow_threshold,
                             proto: conn.proto,
+                            silent: conn.hides_reply(),
                         });
                         batch.advance(consumed);
                         continue;
@@ -363,18 +401,7 @@ pub(crate) async fn serve_connection(
                     // (FIFO), re-basing `out_before` so its own hooks read the right reply slice.
                     if !pending.is_empty() {
                         let refusal = out.split_off(out_before);
-                        drain_deferred_hops(
-                            &mut pending,
-                            &mut out,
-                            &ctx,
-                            &mut conn,
-                            &env,
-                            &state_rc,
-                            &push_tx,
-                            &shed_flag,
-                            &inbox,
-                        )
-                        .await;
+                        drain_hops!();
                         out_before = out.len();
                         out.extend_from_slice(&refusal);
                     }
@@ -393,7 +420,8 @@ pub(crate) async fn serve_connection(
                             .as_micros(),
                     )
                     .unwrap_or(u64::MAX);
-                    record_command_stats(&state_rc, &request, out_before, &out, cmd_elapsed_us);
+                    conn.last_command =
+                        record_command_stats(&state_rc, &request, out_before, &out, cmd_elapsed_us);
                     // HOTKEYS (#428): attribute this command's CPU micros + net bytes to its keys
                     // when a tracking session is active. The gate is ONE relaxed atomic load, so the
                     // default (no session) path -- and the perf-gate -- never reach the recorder.
@@ -419,6 +447,10 @@ pub(crate) async fn serve_connection(
                     if slow_threshold >= 0 {
                         record_slow_command(&ctx, &env, &conn, &request, cmd_start, slow_threshold);
                     }
+                    let silent = hides_reply(&mut conn, &request, &out[out_before..]);
+                    if silent {
+                        out.truncate(out_before);
+                    }
                     // The watches of a transaction that is over, on other shards.
                     if !conn.unwatch_elsewhere.is_empty() {
                         release_watches(&inbox, &mut conn).await;
@@ -427,11 +459,9 @@ pub(crate) async fn serve_connection(
                     // BLOCKING COMMANDS (BLOCKING_COMMANDS.md): this one has to wait. That happens here,
                     // where the stream is, so that it is noticed when the client goes away.
                     if let Some(park) = block_request {
-                        // The commands behind this one run after it. (#510: `batch` has nothing else any
-                        // more.) Together with what the client sends in the meantime they are kept in
-                        // `read_buf`, and nothing keeps the large buffer they came in.
-                        read_buf.extend_from_slice(&batch);
-                        drop(std::mem::take(&mut batch));
+                        // The commands behind this one run after it. What the client sends in the
+                        // meantime comes after them.
+                        put_back(&mut batch, &mut read_buf);
                         drop(request);
                         let here = HomeShard {
                             ctx: &ctx,
@@ -443,46 +473,32 @@ pub(crate) async fn serve_connection(
                             persist: persist.as_ref(),
                         };
                         // The replies to the commands before it must not wait.
-                        if !out.is_empty() {
-                            let sent = out.len();
-                            let Ok(returned) = stream.send(std::mem::take(&mut out)).await else {
-                                park.give_up(here).await;
-                                break 'conn;
-                            };
-                            out = returned;
-                            // #527: net output for the pre-park pipelined flush.
-                            state_rc.borrow().counters.on_net_output(sent as u64);
+                        publish(&conn, &read_buf, &out);
+                        if !flush!() {
+                            park.give_up(here).await;
+                            break 'conn;
                         }
                         // #661: count this connection in the node-wide `blocked_clients` gauge for as
                         // long as it waits. The guard clones the shard counters cell (no borrow held
-                        // across the await) and decrements on Drop, however the wait ends.
+                        // across the await) and decrements on Drop, however the wait ends. Whoever sees
+                        // it there can unblock it, so that comes first.
+                        let _waits = client.waits();
                         let _blocked = state_rc.borrow().counters.block_guard();
                         let parked = Parked {
                             home: here,
-                            stream: &mut stream,
-                            conn: &mut conn,
-                            client: &client_handle,
-                            shutdown: &shutdown,
-                            read_buf: &mut read_buf,
+                            side: side!(),
                         };
                         let Some(reply) = parked.wait(park).await else {
                             break 'conn;
                         };
-                        encode_into(&mut out, &reply, conn.proto);
+                        if !silent {
+                            encode_into(&mut out, &reply, conn.proto);
+                        }
                         batch = Bytes::from(std::mem::take(&mut read_buf));
                         continue;
                     }
                     if close {
-                        // Flush the QUIT reply then close. send returns the owned
-                        // buffer (owned-buffer model); we are closing, so the
-                        // returned buffer is dropped rather than reclaimed. Sent over the
-                        // CLIENT stream (plain or TLS); the plain arm is byte-identical to the
-                        // prior `rt.send` (it calls the same TcpStream write_all), #105.
-                        let sent = out.len();
-                        if stream.send(std::mem::take(&mut out)).await.is_ok() {
-                            // #527: net output for the QUIT reply.
-                            state_rc.borrow().counters.on_net_output(sent as u64);
-                        }
+                        flush!();
                         break 'conn;
                     }
                     // OUTPUT-BUFFER intra-batch cap (#529): this command's reply is now appended to
@@ -503,26 +519,11 @@ pub(crate) async fn serve_connection(
                     // any pending cross-shard hops so the replies for the VALID commands that preceded
                     // the malformed frame still go out (in order) before the error + close -- otherwise
                     // the overlap would silently drop them (the inline path flushed them).
-                    if !pending.is_empty() {
-                        drain_deferred_hops(
-                            &mut pending,
-                            &mut out,
-                            &ctx,
-                            &mut conn,
-                            &env,
-                            &state_rc,
-                            &push_tx,
-                            &shed_flag,
-                            &inbox,
-                        )
-                        .await;
+                    drain_hops!();
+                    if !conn.hides_reply() {
+                        encode_into(&mut out, &ironcache_server::Value::Error(e), conn.proto);
                     }
-                    encode_into(&mut out, &ironcache_server::Value::Error(e), conn.proto);
-                    let sent = out.len();
-                    if stream.send(std::mem::take(&mut out)).await.is_ok() {
-                        // #527: net output for the protocol-error reply before close.
-                        state_rc.borrow().counters.on_net_output(sent as u64);
-                    }
+                    flush!();
                     break 'conn;
                 }
             }
@@ -531,26 +532,15 @@ pub(crate) async fn serve_connection(
         // CROSS-SHARD HOP OVERLAP (#8): the batch ended (decode Incomplete) with a run of remote hops
         // still pending (no trailing barrier drained them). Assemble their replies into `out` NOW, in
         // order, BEFORE the flush -- so every reply for this batch is on the wire in command order.
-        if !pending.is_empty() {
-            drain_deferred_hops(
-                &mut pending,
-                &mut out,
-                &ctx,
-                &mut conn,
-                &env,
-                &state_rc,
-                &push_tx,
-                &shed_flag,
-                &inbox,
-            )
-            .await;
+        drain_hops!();
+        // What others have for the client goes along with the replies.
+        if gets_pushes(&conn) && !add_pushes(&ctx, &mut conn, &mut push_rx, &mut out) {
+            break;
         }
 
-        // #510: `batch` now holds exactly the unconsumed trailing bytes (a partial frame, or empty).
-        // Move them back into `read_buf` for the next recv to append to. `read_buf` was emptied when
-        // `batch` was formed at the top of this batch (or by the block-park refresh above), so this
-        // restores it to just the carry-over -- the same buffer state the old post-batch drain left.
-        read_buf.extend_from_slice(&batch);
+        // #510: `batch` now holds exactly the unconsumed trailing bytes (a partial frame, or empty). They
+        // wait in `read_buf` for the rest.
+        put_back(&mut batch, &mut read_buf);
 
         // OUTPUT-BUFFER hard cap (PROD-SAFETY #5): before flushing, if the pending reply buffer has
         // grown past the configured `output_buffer_limit`, CLOSE the connection rather than let a
@@ -564,135 +554,10 @@ pub(crate) async fn serve_connection(
             break;
         }
 
-        if !out.is_empty() {
-            // Owned-buffer send: hand `out` over and take the returned buffer back. Over the
-            // client stream (plain or TLS); the plain arm is the same TcpStream write the prior
-            // `rt.send` did (#105).
-            let sent = out.len();
-            match stream.send(std::mem::take(&mut out)).await {
-                Ok(returned) => {
-                    out = returned;
-                    // #527: count the reply bytes written to the client socket (net output). ONE
-                    // relaxed atomic add through this shard's counters, summed node-wide for INFO.
-                    state_rc.borrow().counters.on_net_output(sent as u64);
-                }
-                Err(_) => break,
-            }
-        }
-
-        // CLIENT KILL (PROD-7): if a peer's `CLIENT KILL` flagged THIS connection, close it now
-        // (after its in-flight batch's reply was flushed above). A single relaxed atomic load on a
-        // cold post-batch path; the default (never killed) is byte-unchanged.
-        if client_handle.is_killed() {
-            break;
-        }
-
-        // CLIENT PAUSE (PROD-7, #388): the pause stall is now PER-COMMAND, done in the decode loop
-        // above (`pause_stall`) right before each command is dispatched, so a WRITE pause holds only
-        // writes (reads + admin like SAVE proceed) and an ALL pause holds every command -- and the
-        // VERY NEXT command after a pause begins is held (a post-batch stall here would only hold the
-        // command AFTER the current batch was already served). The default (no pause) cost is a single
-        // relaxed atomic load per command at that gate; there is no post-batch pause work.
-
-        // The LIVE idle timeout (PROD-SAFETY #4): re-read the runtime overlay (one relaxed atomic
-        // load) so a `CONFIG SET timeout` takes effect for this already-connected client on THIS
-        // idle wait. `0` (the default) is `None` -> the plain-recv arm below (byte-unchanged hot
-        // path); a non-zero value is `Some(Duration)` -> the timer-select arm. Because this is
-        // recomputed each iteration, a runtime non-zero<->0 change correctly switches arms.
-        let idle_timeout: Option<core::time::Duration> = {
-            let secs = ctx.runtime.timeout_secs();
-            if secs == 0 {
-                None
-            } else {
-                Some(core::time::Duration::from_secs(secs))
-            }
-        };
-
-        // IDLE WAIT. The NON-subscriber path (the common, hot path) is BYTE-IDENTICAL to before
-        // pub/sub when no idle timeout is configured: just await `rt.recv`, no select! overhead.
-        // Only a connection in SUBSCRIBE mode pays for the select! that ALSO drains the push channel
-        // (`subscriber_idle_wait`). FIFO ordering holds because `out` was already flushed above
-        // before we reach this idle wait, so a push is rendered and sent only AFTER the in-flight
-        // command batch's reply went out -- a push never precedes a command reply on the connection
-        // (SERVER_PUSH.md FIFO). A CLIENT TRACKING connection (#409) drains the push channel the
-        // SAME way (its `invalidate` pushes ride the same channel), without entering subscribe MODE
-        // (the RESP2 command gate stays `is_subscriber()`-only, so a tracking client runs any command).
-        if conn.is_subscriber() || conn.tracking_on {
-            // An ACL change has to reach a client that only listens, too: it may never send another
-            // command. This wait ends often enough by itself (`SUBSCRIBER_SHUTDOWN_POLL`).
-            if !ironcache_server::acl_resolve_if_stale(&ctx, &mut conn) {
-                break;
-            }
-            if subscriber_idle_wait(
-                &mut stream,
-                &mut push_rx,
-                &shed_flag,
-                &mut read_buf,
-                &mut out,
-                &ctx,
-                &mut conn,
-                // #543: race a short poll of the shard shutdown flag so a parked subscriber closes
-                // promptly on a graceful stop. `timer_rt` is the same Runtime timer seam the idle-
-                // timeout arm uses (ADR-0003: no wall-clock on the decision path).
-                &shutdown,
-                &timer_rt,
-            )
-            .await
-            {
-                break;
-            }
-        } else if let Some(timeout) = idle_timeout {
-            // IDLE-TIMEOUT path (PROD-SAFETY #4): race the read against the Runtime timer seam. The
-            // deadline is fresh on each iteration (re-armed after the command batch above), so an
-            // active connection never trips it; only a connection idle for `timeout` seconds with no
-            // new bytes does, and is then closed. The read is into a FRESH buffer and the new bytes
-            // are APPENDED to `read_buf` (NOT moved into the recv): had the timer won, a `read_buf`
-            // moved into the cancelled recv future would be dropped along with any partial frame it
-            // held; reading into a temporary keeps `read_buf`'s partial bytes safe across
-            // cancellation (the same pattern the subscriber idle-wait uses).
-            tokio::select! {
-                res = stream.recv(Vec::new()) => {
-                    let Ok(res) = res else { break; };
-                    if res.n == 0 {
-                        break; // peer closed
-                    }
-                    read_buf.extend_from_slice(&res.buf[..res.n]);
-                    // #527: count the command bytes read off the client socket (net input).
-                    state_rc.borrow().counters.on_net_input(res.n as u64);
-                }
-                () = timer_rt.timer(timeout) => {
-                    // Idle past the timeout with no new command bytes: close the connection
-                    // (PROD-SAFETY #4). `read_buf` (with any buffered partial frame) is simply
-                    // dropped on the close path below.
-                    break;
-                }
-            }
-        } else {
-            // Need more bytes: read over the client stream (plain or TLS). The plain arm is the
-            // same TcpStream read the prior `rt.recv` did, so the plaintext hot path is unchanged
-            // (no idle timeout configured -> no timer, byte-identical to before PROD-SAFETY #4).
-            let Ok(res) = stream.recv(std::mem::take(&mut read_buf)).await else {
-                break;
-            };
-            read_buf = res.buf;
-            if res.n == 0 {
-                break; // peer closed
-            }
-            // #527: count the command bytes read off the client socket (net input).
-            state_rc.borrow().counters.on_net_input(res.n as u64);
-        }
-
-        // QUERY-BUFFER hard cap (#528): every idle-wait arm above (subscriber drain / idle-timeout
-        // race / plain recv) APPENDS the newly-arrived bytes into `read_buf`, then this loop
-        // re-decodes. If the accumulated inbound query buffer has grown past the configured
-        // `query_buffer_limit`, CLOSE the connection rather than let a client that announces a large
-        // multibulk (`*<huge>\r\n`) and then DRIBBLES the elements force unbounded pre-auth inbound
-        // buffering (a memory-amplification DoS: the frame never completes, so decode keeps returning
-        // Incomplete and `read_buf` grows without bound). A single cold relaxed load on this
-        // post-batch / idle path (never per command); `0` disables the cap (Redis parity, the pre-fix
-        // unbounded behavior). The oversized buffer is dropped and the connection closed.
-        let qbl = ctx.runtime.query_buffer_limit();
-        if qbl > 0 && read_buf.len() as u64 > qbl {
+        // Now wait for the next commands. Messages from others are sent in the meantime, but only after the
+        // replies above (SERVER_PUSH.md).
+        publish(&conn, &read_buf, &out);
+        if !flush!() || !side!().idle().await {
             break;
         }
     }
@@ -748,23 +613,18 @@ pub(crate) async fn serve_connection(
 /// targets. The serve-loop features that the tokio path drives via `tokio::select!` over the stream
 /// behave as follows on the io_uring loop (each is SAFE -- a defined reply, no hang, no silent drop,
 /// close-on-shed):
-///   * PUB/SUB (SERVER_PUSH.md) -- FULLY WIRED. A subscriber's idle wait runs
-///     [`subscriber_idle_wait_uring`], which `select!`s the per-connection push channel alongside
-///     the io_uring `recv`, so a PUSH-while-idle is delivered PROMPTLY (not silently dropped, not
-///     deferred to the next command). Queued pushes coalesce into one write; the SHED kill-signal
-///     is observed in the select! AND re-checked at the post-batch top of the loop, so a flooded
-///     subscriber is CLOSED rather than accumulating forever.
+///   * PUB/SUB (SERVER_PUSH.md) -- FULLY WIRED. While a subscriber is idle, [`idle_generic`] waits for the
+///     per-connection push channel alongside the io_uring `recv`, so a PUSH-while-idle is delivered
+///     PROMPTLY (not silently dropped, not deferred to the next command). Queued pushes coalesce into one
+///     write, and a flooded subscriber is CLOSED rather than accumulating forever.
 ///   * BLOCKING COMMANDS (BLPOP and its relatives, and WAIT) -- they do NOT block. One that would have to
 ///     wait gets the reply for a wait that has timed out, at once: a null array, or from WAIT the CURRENT
 ///     in-sync replica count. LIMITATION: to wait like the tokio path does ([`super::Parked`]) needs a
 ///     `select!` over the io_uring `recv` future, whose cancel-on-drop semantics are unvalidated here;
 ///     that is a documented Linux follow-up.
-///   * The IDLE-TIMEOUT (PROD-SAFETY #4) timer race is deferred; the `maxclients` cap + peer-close
-///     detection still bound connections.
 ///
-/// CLIENT PAUSE (PROD-7) IS enforced: a pause window stalls this connection's command processing
-/// (the same conservative-superset stall the tokio loop applies, re-checking via the Runtime timer
-/// seam so UNPAUSE / CLIENT KILL take effect promptly).
+/// CLIENT PAUSE, CLIENT KILL and the idle timeout (PROD-SAFETY #4) work as in the tokio loop, except that a
+/// client that leaves during a pause is only noticed after it.
 ///
 /// The registered-buffer / multishot fast path (IOURING_DATAPATH.md) and a perf benchmark are
 /// deferred to a Linux soak; no throughput claim is made here.
@@ -789,9 +649,8 @@ async fn serve_connection_generic<R>(
     persist: Option<Arc<crate::persist::PersistState>>,
     addr: String,
     laddr: String,
-    // The per-shard graceful-shutdown flag (#543), mirrored from the tokio serve path: the
-    // subscribe-mode idle wait races a short poll of it so a PARKED io_uring subscriber closes
-    // promptly on a graceful stop instead of blocking the shard-thread join until the drain grace.
+    fd: i32,
+    // The per-shard graceful-shutdown flag (#543), mirrored from the tokio serve path.
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) where
     R: ironcache_runtime::BatchedRecvSend,
@@ -836,19 +695,16 @@ async fn serve_connection_generic<R>(
     // `unsafe` dance on the concrete stream type, which lives in the runtime crate.
 
     state_rc.borrow_mut().counters.on_connection_open();
-    let client_handle = ctx.clients.register(addr.clone(), laddr.clone(), 0);
-    let client_id = client_handle.id;
+    let now_ms = env.borrow().now().as_millis();
+    let client = ctx.clients.register(addr, laddr, fd, now_ms);
     let _client_registry_guard = ClientRegistryGuard {
         registry: Arc::clone(&ctx.clients),
-        id: client_id,
+        id: client.id,
     };
+    let mut nudges = Nudges::of(&client);
+    let mut conn = ConnState::of(Arc::clone(&client), default_proto, ctx.requires_auth());
 
-    let mut conn = ConnState::new(client_id, default_proto, ctx.requires_auth(), addr, laddr);
-
-    // The per-connection PUSH channel + SHED signal are still created (route_and_dispatch needs
-    // the `push_tx`/`push_rx`/`shed_flag` handles for SUBSCRIBE bookkeeping), but the push-while-
-    // idle drain is deferred on this path (see the fn doc): pushes are delivered on the next
-    // command round-trip rather than mid-idle.
+    // The per-connection PUSH channel + SHED signal, as in the tokio serve path.
     let (mut push_tx, mut push_rx) =
         tokio::sync::mpsc::channel::<crate::pubsub::ServerPush>(crate::pubsub::PUSH_CHANNEL_BOUND);
     let mut shed_flag = std::sync::Arc::new(crate::pubsub::ShedSignal::default());
@@ -890,14 +746,42 @@ async fn serve_connection_generic<R>(
     // serializing on each cross-thread round-trip. Always empty between batches (drained before every
     // flush), so it carries no state across the outer loop.
     let mut pending: Vec<DeferredHop> = Vec::new();
-    // The Runtime timer seam for the CLIENT PAUSE stall (FIX3). Under `tokio_uring::start` the
-    // canonical tokio time driver is enabled (the io_uring backend's `timer` is `tokio::time::sleep`),
-    // so the SAME zero-sized `TokioRuntime` timer the tokio serve loop uses drives the pause poll
-    // here too -- no io_uring timeout op needed for the timer abstraction.
-    let timer_rt = TokioRuntime::new();
+    // Send the replies so far. `false` if the connection has to be closed.
+    macro_rules! flush {
+        () => {
+            send_out_generic(
+                &rt,
+                &mut stream,
+                &client,
+                &mut nudges,
+                &env,
+                &state_rc,
+                &mut out,
+                &mut zc_inserts,
+                &mut zc_pins,
+            )
+            .await
+        };
+    }
+    // Send the parked hops, and put the replies to them into `out`.
+    macro_rules! drain_hops {
+        () => {
+            drain_deferred_hops(
+                &mut pending,
+                &mut out,
+                &ctx,
+                &mut conn,
+                &env,
+                &state_rc,
+                &push_tx,
+                &shed_flag,
+                &inbox,
+            )
+            .await
+        };
+    }
 
     'conn: loop {
-        out.clear();
         // OUTPUT-BUFFER hard cap (PROD-SAFETY #5 / #529), identical to the tokio path: read the live
         // cap ONCE per batch and enforce it both INSIDE the decode loop after each command's reply is
         // appended (#529: bound resident output so one pipelined batch of large-reply commands cannot
@@ -912,27 +796,48 @@ async fn serve_connection_generic<R>(
         loop {
             match decode_shared(&batch, &limits) {
                 DecodeOutcome::Complete { request, consumed } => {
+                    // CLIENT KILL (PROD-7), as in the tokio loop: no other command begins.
+                    if client.is_killed() {
+                        break 'conn;
+                    }
                     // BARRIER (#8): a command that will not itself be parked as a hop must see every
                     // parked hop ahead of it APPLIED, so send and answer them before it starts. The
                     // parked hops have not been sent yet at this point, and even a command on this
                     // connection's own shard would otherwise overtake them.
-                    let plan = RoutePlan::new(&ctx, &conn, &request, home);
+                    let mut plan = RoutePlan::new(&ctx, &conn, &request, home);
                     // A long run is not allowed to grow any further either.
                     if !pending.is_empty()
                         && (pending.len() >= MAX_PARKED_HOPS || !plan.joins_hop_run(&conn))
                     {
-                        drain_deferred_hops(
-                            &mut pending,
-                            &mut out,
-                            &ctx,
-                            &mut conn,
-                            &env,
-                            &state_rc,
-                            &push_tx,
-                            &shed_flag,
-                            &inbox,
-                        )
-                        .await;
+                        drain_hops!();
+                    }
+                    // CLIENT PAUSE (#388), as in the tokio loop: nothing may be awaited between the last
+                    // look at the pause and the command. That the client leaves during the pause is only
+                    // noticed afterwards here. To notice it earlier, this would have to receive in the
+                    // meantime, and what it receives is lost if it stops waiting for it.
+                    if held_up_for(&ctx, &env, &conn, &request).is_some() {
+                        drain_hops!();
+                        conn.last_command = code_of(&request);
+                        publish(&conn, &read_buf, &out);
+                        if !flush!() {
+                            break 'conn;
+                        }
+                        let _held_up = client.held_up();
+                        while let Some(left) = held_up_for(&ctx, &env, &conn, &request) {
+                            if has_ended(&ctx, &env, &mut conn, &shed_flag, &shutdown).is_some() {
+                                break 'conn;
+                            }
+                            tokio::select! {
+                                () = woken(&ctx, &env, &conn, &mut nudges, &shed_flag) => {}
+                                () = rt.timer(left) => {}
+                            }
+                        }
+                        // Its key may belong to somebody else by now.
+                        plan = RoutePlan::new(&ctx, &conn, &request, home);
+                    }
+                    // What others had for the client by now comes before the reply to this command.
+                    if gets_pushes(&conn) && !add_pushes(&ctx, &mut conn, &mut push_rx, &mut out) {
+                        break 'conn;
                     }
                     let slow_threshold = ctx.slowlog.log_slower_than_micros();
                     // COMMANDSTATS timing (#413): capture the monotonic start ALWAYS (one read),
@@ -956,12 +861,6 @@ async fn serve_connection_generic<R>(
                     // `Deferred(rx)` without awaiting, so a run of pipelined hops overlaps the owner's
                     // work; we park it in `pending` and drain the run in order at the next barrier.
                     let mut deferred_hop = coordinator::HopOutcome::NotHop;
-                    // CLIENT PAUSE (#388, write-aware), identical to the tokio path: hold this
-                    // command while a pause that applies to it is active -- an ALL pause holds
-                    // everything, a WRITE pause holds only writes (reads + admin like SAVE proceed).
-                    // Default (no pause): one relaxed atomic load returns immediately -- the
-                    // byte-unchanged hot path.
-                    pause_stall(&ctx, &conn, &request, &env, &timer_rt, &client_handle).await;
                     let close = route_and_dispatch(
                         &ctx,
                         &mut conn,
@@ -998,6 +897,7 @@ async fn serve_connection_generic<R>(
                             was_bcast,
                             slow_threshold,
                             proto: conn.proto,
+                            silent: conn.hides_reply(),
                         });
                         batch.advance(consumed);
                         continue;
@@ -1009,18 +909,7 @@ async fn serve_connection_generic<R>(
                     // that hit on THIS shard makes one, and that waits for the parked hops up front.
                     if !pending.is_empty() {
                         let refusal = out.split_off(out_before);
-                        drain_deferred_hops(
-                            &mut pending,
-                            &mut out,
-                            &ctx,
-                            &mut conn,
-                            &env,
-                            &state_rc,
-                            &push_tx,
-                            &shed_flag,
-                            &inbox,
-                        )
-                        .await;
+                        drain_hops!();
                         out_before = out.len();
                         out.extend_from_slice(&refusal);
                     }
@@ -1029,6 +918,7 @@ async fn serve_connection_generic<R>(
                     // reaches here with NO `.await` since `route_and_dispatch` returned (no hop was
                     // parked), so the sink holds exactly THIS command's splices and no other multiplexed
                     // connection can have raced it.
+                    let zc_before = zc_inserts.len();
                     drain_zc_sink(&mut zc_inserts, &mut zc_pins);
                     // COMMANDSTATS / ERRORSTATS (#413): record this command's elapsed micros +
                     // outcome on the serving shard (ALWAYS, the call/usec/failed tally INFO reads).
@@ -1040,7 +930,8 @@ async fn serve_connection_generic<R>(
                             .as_micros(),
                     )
                     .unwrap_or(u64::MAX);
-                    record_command_stats(&state_rc, &request, out_before, &out, cmd_elapsed_us);
+                    conn.last_command =
+                        record_command_stats(&state_rc, &request, out_before, &out, cmd_elapsed_us);
                     // HOTKEYS (#428): attribute this command's CPU micros + net bytes to its keys
                     // when a tracking session is active. The gate is ONE relaxed atomic load, so the
                     // default (no session) path -- and the perf-gate -- never reach the recorder.
@@ -1066,6 +957,13 @@ async fn serve_connection_generic<R>(
                     if slow_threshold >= 0 {
                         record_slow_command(&ctx, &env, &conn, &request, cmd_start, slow_threshold);
                     }
+                    let silent = hides_reply(&mut conn, &request, &out[out_before..]);
+                    if silent {
+                        out.truncate(out_before);
+                        // There is one pin for each value.
+                        zc_inserts.truncate(zc_before);
+                        zc_pins.truncate(zc_before);
+                    }
                     // The watches of a transaction that is over, on other shards.
                     if !conn.unwatch_elsewhere.is_empty() {
                         release_watches(&inbox, &mut conn).await;
@@ -1086,30 +984,12 @@ async fn serve_connection_generic<R>(
                         let Some(reply) = park.give_up(here).await else {
                             break 'conn;
                         };
-                        encode_into(&mut out, &reply, conn.proto);
+                        if !silent {
+                            encode_into(&mut out, &reply, conn.proto);
+                        }
                     }
                     if close {
-                        // #515: the flush SPLICES the pinned zero-copy value regions (`zc_inserts`)
-                        // into the wire stream straight from the store, so the bytes actually SENT are
-                        // `out` PLUS those pinned regions -- count both for the net-output stat. Empty
-                        // `zc_inserts` (no large GET in this batch) makes the flush byte-identical to a
-                        // plain `send_batch(out)`. The pins (`zc_pins`) are OWNED by `send_zc` until its
-                        // CQE, so the pinned store bytes stay valid for the kernel read even if the send
-                        // is cancelled (the #576-COW keeps the frozen value immutable meanwhile).
-                        let sent = out.len() + zc_inserts.iter().map(|i| i.len).sum::<usize>();
-                        let flushed_ok = rt
-                            .send_zc(
-                                &mut stream,
-                                std::mem::take(&mut out),
-                                std::mem::take(&mut zc_inserts),
-                                std::mem::take(&mut zc_pins),
-                            )
-                            .await
-                            .is_ok();
-                        if flushed_ok {
-                            // #527: net output for the io_uring QUIT reply.
-                            state_rc.borrow().counters.on_net_output(sent as u64);
-                        }
+                        flush!();
                         break 'conn;
                     }
                     // OUTPUT-BUFFER intra-batch cap (#529), identical to the tokio path: this
@@ -1128,37 +1008,11 @@ async fn serve_connection_generic<R>(
                     // drain any pending cross-shard hops so the replies for the VALID commands that
                     // preceded the malformed frame still go out (in order) before the error + close --
                     // otherwise the overlap would silently drop them (the inline path flushed them).
-                    if !pending.is_empty() {
-                        drain_deferred_hops(
-                            &mut pending,
-                            &mut out,
-                            &ctx,
-                            &mut conn,
-                            &env,
-                            &state_rc,
-                            &push_tx,
-                            &shed_flag,
-                            &inbox,
-                        )
-                        .await;
+                    drain_hops!();
+                    if !conn.hides_reply() {
+                        encode_into(&mut out, &ironcache_server::Value::Error(e), conn.proto);
                     }
-                    encode_into(&mut out, &ironcache_server::Value::Error(e), conn.proto);
-                    // #515: bytes SENT = `out` plus the spliced pinned regions (see the QUIT flush
-                    // above). `zc_pins` is owned by `send_zc` until its CQE.
-                    let sent = out.len() + zc_inserts.iter().map(|i| i.len).sum::<usize>();
-                    let flushed_ok = rt
-                        .send_zc(
-                            &mut stream,
-                            std::mem::take(&mut out),
-                            std::mem::take(&mut zc_inserts),
-                            std::mem::take(&mut zc_pins),
-                        )
-                        .await
-                        .is_ok();
-                    if flushed_ok {
-                        // #527: net output for the io_uring protocol-error reply before close.
-                        state_rc.borrow().counters.on_net_output(sent as u64);
-                    }
+                    flush!();
                     break 'conn;
                 }
             }
@@ -1167,26 +1021,15 @@ async fn serve_connection_generic<R>(
         // CROSS-SHARD HOP OVERLAP (#8 / #514): the batch ended (decode Incomplete) with a run of remote
         // hops still pending (no trailing barrier drained them). Assemble their replies into `out` NOW,
         // in order, BEFORE the flush -- so every reply for this batch is on the wire in command order.
-        if !pending.is_empty() {
-            drain_deferred_hops(
-                &mut pending,
-                &mut out,
-                &ctx,
-                &mut conn,
-                &env,
-                &state_rc,
-                &push_tx,
-                &shed_flag,
-                &inbox,
-            )
-            .await;
+        drain_hops!();
+        // What others have for the client goes along with the replies.
+        if gets_pushes(&conn) && !add_pushes(&ctx, &mut conn, &mut push_rx, &mut out) {
+            break;
         }
 
-        // #510: `batch` now holds exactly the unconsumed trailing bytes (a partial frame, or empty);
-        // move them back into `read_buf` for the flush + subscriber-idle / recv paths below (which
-        // own `read_buf` and append to it). `read_buf` was emptied when `batch` was formed, so this
-        // restores just the carry-over -- the same buffer state the old post-batch drain left.
-        read_buf.extend_from_slice(&batch);
+        // #510: `batch` now holds exactly the unconsumed trailing bytes (a partial frame, or empty). They
+        // wait in `read_buf` for the rest.
+        put_back(&mut batch, &mut read_buf);
 
         // OUTPUT-BUFFER hard cap (PROD-SAFETY #5), identical to the tokio path: the pre-flush check,
         // using the `obl` read once at the top of this batch (shared with the intra-batch check).
@@ -1194,107 +1037,26 @@ async fn serve_connection_generic<R>(
             break;
         }
 
-        if !out.is_empty() {
-            // OneShotFixed WRITE tier (#284): stage the reply through this shard's REGISTERED
-            // fixed buffer when one is free and the reply fits, else the owned send. Byte-identical
-            // output; hands the buffer back for reuse exactly like the owned `rt.send` did.
-            // #515: bytes SENT = `out` plus the spliced pinned zero-copy value regions (`zc_inserts`),
-            // which are NOT copied into `out` -- count both for the net-output stat. Empty `zc_inserts`
-            // (no large GET this batch) makes the flush byte-identical to a plain `send_batch(out)`. A
-            // large GET always writes its `$len\r\n..\r\n` framing into `out`, so `out` is non-empty
-            // whenever `zc_inserts` is (this guard never skips a pending splice). The pins (`zc_pins`)
-            // are OWNED by `send_zc` until its CQE.
-            let sent = out.len() + zc_inserts.iter().map(|i| i.len).sum::<usize>();
-            let flush_result = rt
-                .send_zc(
-                    &mut stream,
-                    std::mem::take(&mut out),
-                    std::mem::take(&mut zc_inserts),
-                    std::mem::take(&mut zc_pins),
-                )
-                .await;
-            match flush_result {
-                Ok(returned) => {
-                    out = returned;
-                    // #527: net output for the io_uring batch flush (one relaxed atomic add).
-                    state_rc.borrow().counters.on_net_output(sent as u64);
-                }
-                Err(_) => break,
-            }
-        }
-
-        // CLIENT KILL (PROD-7): close if a peer flagged this connection (cold relaxed load). FIX2:
-        // also close if the publisher SHED this connection (its bounded push channel overflowed):
-        // a flooded subscriber must be torn down rather than accumulate forever. For a
-        // non-subscriber `shed_flag` is never tripped (no table sender registered), so this is a
-        // single relaxed atomic load on the cold post-batch path.
-        if client_handle.is_killed() || shed_flag.is_tripped() {
-            break;
-        }
-
-        // CLIENT PAUSE (PROD-7, FIX3, #388): the pause stall is now PER-COMMAND, done in the decode
-        // loop above (`pause_stall`) right before each command is dispatched, identical to the tokio
-        // serve loop -- a WRITE pause holds only writes (reads + admin like SAVE proceed), an ALL
-        // pause holds every command, and the very next command after a pause begins is held. There is
-        // no post-batch pause work; the default (no pause) cost is the single relaxed atomic load per
-        // command at that gate.
-
-        // IDLE WAIT. The NON-subscriber path is the plain io_uring `recv` (byte-unchanged from
-        // before this fix). A connection in SUBSCRIBE mode instead takes the `select!`-based
-        // `subscriber_idle_wait_uring` (FIX2), which delivers a PUSH-while-idle promptly (it selects
-        // on the push channel alongside the recv), coalesces queued pushes into one write, observes
-        // the SHED kill-signal, and detects a peer close -- so pub/sub messages are no longer
-        // silently dropped on the io_uring path. FIFO holds because `out` was flushed above before
-        // this idle wait, so a push is rendered + sent only AFTER the in-flight command batch's
-        // reply went out.
-        if conn.is_subscriber() || conn.tracking_on {
-            // An ACL change has to reach a client that only listens, too: it may never send another
-            // command. This wait ends often enough by itself (`SUBSCRIBER_SHUTDOWN_POLL`).
-            if !ironcache_server::acl_resolve_if_stale(&ctx, &mut conn) {
-                break;
-            }
-            if subscriber_idle_wait_generic(
+        // Now wait for the next commands. Messages from others are sent in the meantime, but only after the
+        // replies above (SERVER_PUSH.md).
+        publish(&conn, &read_buf, &out);
+        if !flush!()
+            || !idle_generic(
                 &rt,
                 &mut stream,
+                &ctx,
+                &env,
+                &state_rc,
+                &mut conn,
+                &mut nudges,
                 &mut push_rx,
                 &shed_flag,
+                &shutdown,
                 &mut read_buf,
                 &mut out,
-                &ctx,
-                &mut conn,
-                // #543: race a short poll of the shard shutdown flag so a parked subscriber closes
-                // promptly on a graceful stop. `rt` supplies the timer seam (its `timer` is the
-                // canonical tokio time driver under `tokio_uring::start`), ADR-0003-clean.
-                &shutdown,
             )
             .await
-            {
-                break;
-            }
-        } else {
-            // Read the next command batch. `recv_batch` uses this shard's REGISTERED fixed-buffer
-            // datapath when the kernel selected it (the startup probe, #495/#496), else the owned
-            // recv seam -- both APPEND into `read_buf`, preserving any partial-frame carryover, so
-            // this is behavior-preserving for the pipelining model. A clean EOF (`n == 0`) or any
-            // error closes the connection.
-            let Ok(n) = rt.recv_batch(&mut stream, &mut read_buf).await else {
-                break;
-            };
-            if n == 0 {
-                break; // peer closed
-            }
-            // #527: count the command bytes read off the client socket (net input), io_uring path.
-            state_rc.borrow().counters.on_net_input(n as u64);
-        }
-
-        // QUERY-BUFFER hard cap (#528), identical to the tokio path: every idle-wait arm above (the
-        // subscriber drain / the plain recv_batch) APPENDS the newly-arrived bytes into `read_buf`,
-        // then this loop re-decodes. If the accumulated inbound query buffer exceeds the configured
-        // `query_buffer_limit`, CLOSE the connection rather than let a slow-dribble multibulk force
-        // unbounded pre-auth inbound buffering. A single cold relaxed load on this post-batch / idle
-        // path; `0` disables the cap. The oversized buffer is dropped and the connection closed.
-        let qbl = ctx.runtime.query_buffer_limit();
-        if qbl > 0 && read_buf.len() as u64 > qbl {
+        {
             break;
         }
     }
@@ -1325,6 +1087,7 @@ pub(crate) async fn serve_connection_uring(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let (addr, laddr) = ironcache_runtime::peer_local_addrs(&stream);
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
     ironcache_runtime::set_keepalive_uring(&stream, ctx.runtime.tcp_keepalive_secs());
     serve_connection_generic(
         rt,
@@ -1336,6 +1099,7 @@ pub(crate) async fn serve_connection_uring(
         persist,
         addr,
         laddr,
+        fd,
         shutdown,
     )
     .await;
@@ -1356,6 +1120,7 @@ pub(crate) async fn serve_connection_raw_uring(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let (addr, laddr) = ironcache_runtime::peer_local_addrs_raw(&stream);
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
     ironcache_runtime::set_keepalive_raw(&stream, ctx.runtime.tcp_keepalive_secs());
     serve_connection_generic(
         rt,
@@ -1367,255 +1132,128 @@ pub(crate) async fn serve_connection_raw_uring(
         persist,
         addr,
         laddr,
+        fd,
         shutdown,
     )
     .await;
 }
 
-/// How often a subscribe-mode idle wait re-checks the shared shutdown flag (#543). A subscriber
-/// parked on the `select!` of (push recv, shed, socket recv) has no arm a graceful stop wakes, so
-/// it races this SHORT timer (the Runtime timer SEAM, ADR-0003 -- NOT wall-clock) to observe the
-/// flag within one interval and close. Chosen well UNDER the shutdown-latency budget (the shard
-/// join must return in ~2s with active subscribers) yet coarse enough that a fully idle subscriber
-/// wakes only a few times a second -- a negligible cost the steady-state push hot path never pays
-/// (a ready push always wins its own arm before this timer elapses).
-const SUBSCRIBER_SHUTDOWN_POLL: core::time::Duration = core::time::Duration::from_millis(250);
-
-/// The SUBSCRIBE-mode idle wait (SERVER_PUSH.md #20, PR 91a): `select!` between draining the
-/// per-connection push channel, observing the SHED kill-signal, and reading the next command.
-/// Returns `true` when the connection should CLOSE (the push consumer was SHED for back-pressure,
-/// a peer close, or an I/O error), `false` to keep looping. Split out of [`serve_connection`] so
-/// the hot non-subscriber path stays a plain `rt.recv` and this select! lives in one place.
-///
-/// The select! is FAIR (no `biased;`, FIX E): a `biased` push-first poll could STARVE the read
-/// arm for a fast-flooded subscriber (the push arm would always be ready first), so the connection
-/// could never re-arm its command read; random fairness re-arms the read promptly. All three arms
-/// are still polled each iteration, so a command is never starved and a ready push is still
-/// delivered. A delivered push is COALESCED with any further already-queued pushes (`try_recv`,
-/// non-blocking) into ONE write. The read branch reads into a FRESH buffer and APPENDS to
-/// `read_buf`: had another branch won, a `read_buf` moved into the CANCELLED recv future would be
-/// lost with any partial frame it held; reading into a temporary keeps `read_buf`'s partial bytes
-/// safe across cancellation. No RefCell borrow is held across the `.await`s (render is pure; the
-/// subscription table is untouched).
-///
-/// The SHED arm (FIX D) `await`s `shed.wait()`: when the publisher overflows this connection's
-/// bound it trips the signal AND drops the table sender, but the serve loop holds its OWN
-/// `push_tx` clone, so `push_rx.recv()` would NOT return `None`. The signal is the disconnect
-/// trigger; `wait()` parks on the signal's `Notify` (SPIN-FREE, no busy poll), so a healthy
-/// subscriber pays nothing for this arm.
-///
-/// The SHUTDOWN arm (#543) races a SHORT periodic poll of the shared per-shard shutdown flag
-/// (`timer_rt.timer(SUBSCRIBER_SHUTDOWN_POLL)`, the SAME Runtime timer seam the idle-timeout arm
-/// uses -- ADR-0003, no wall-clock on the decision path). A non-subscriber closes on shutdown
-/// because the acceptor drops its connection channel, but a subscriber PARKED on this `select!` of
-/// (push recv, shed, socket recv) has NO arm that a graceful stop wakes, so without this it would
-/// sit here until the DRAIN_GRACE backstop expires and block the shard-thread join. The poll fires
-/// ONLY on a fully idle subscriber (a ready push always wins its own arm first, so the steady-state
-/// hot path is unaffected); on each wake it does one relaxed atomic load -- `true` -> close, `false`
-/// -> re-arm the idle wait (the same "return false, re-loop with an unchanged `read_buf`" path a
-/// delivered push already takes), so a false wake costs one cheap loop turn, never a busy spin.
-#[allow(clippy::too_many_arguments)]
-async fn subscriber_idle_wait(
-    stream: &mut ironcache_runtime::ClientStream,
-    push_rx: &mut tokio::sync::mpsc::Receiver<crate::pubsub::ServerPush>,
-    shed: &std::sync::Arc<crate::pubsub::ShedSignal>,
-    read_buf: &mut Vec<u8>,
-    out: &mut Vec<u8>,
-    ctx: &ironcache_server::ServerContext,
-    conn: &mut ConnState,
-    shutdown: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    timer_rt: &TokioRuntime,
-) -> bool {
-    // Fast pre-check: if the publisher already shed this connection between iterations, close
-    // now without entering the select! (the table sender is gone; nothing more will arrive).
-    if shed.is_tripped() {
-        return true;
-    }
-    // Fast pre-check: if a graceful stop already began between iterations, close now (#543) without
-    // entering the select! -- symmetrical to the shed pre-check above.
-    if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-        return true;
-    }
-    tokio::select! {
-        maybe_push = push_rx.recv() => {
-            let Some(push) = maybe_push else {
-                // Both the table sender(s) AND the serve loop's own push_tx are gone: the
-                // channel is fully closed. Treat as a disconnect and close.
-                return true;
-            };
-            if !render_pushes(ctx, conn, push, push_rx, out) {
-                return true;
-            }
-            let sent = out.len();
-            stream.send(std::mem::take(out)).await.map_or(true, |returned| {
-                *out = returned;
-                // #527: net output for a coalesced pub/sub push write (cold path -- reach the
-                // serving shard's counters through the thread-local, no `state_rc` in scope here).
-                shard_state().borrow().counters.on_net_output(sent as u64);
-                false
-            })
-        }
-        () = shed.wait() => {
-            // The publisher SHED this slow consumer (its push channel overflowed past the
-            // bound): close the connection (its subscriptions are cleaned up on the close path).
-            true
-        }
-        () = timer_rt.timer(SUBSCRIBER_SHUTDOWN_POLL) => {
-            // #543: a short poll of the shared shutdown flag. On a graceful stop, close (`true`);
-            // otherwise (`false`) re-arm the idle wait -- the outer serve loop re-decodes the
-            // unchanged `read_buf` (Incomplete), flushes the empty `out`, and re-enters here.
-            shutdown.load(std::sync::atomic::Ordering::Relaxed)
-        }
-        res = stream.recv(Vec::new()) => {
-            let Ok(res) = res else { return true; };
-            if res.n == 0 {
-                return true; // peer closed
-            }
-            read_buf.extend_from_slice(&res.buf);
-            // #527: net input for a command read while in the subscriber idle wait.
-            shard_state().borrow().counters.on_net_input(res.n as u64);
-            false
-        }
-    }
+/// Put the commands that have not run yet into `read_buf`, which is empty, and go on with them later. Nothing
+/// keeps the buffer any more that they came in. That can be a large one.
+fn put_back(batch: &mut Bytes, read_buf: &mut Vec<u8>) {
+    read_buf.reserve(batch.len() + RECEIVE_ROOM);
+    read_buf.extend_from_slice(batch);
+    *batch = Bytes::new();
 }
 
-/// Put `first` and the messages that have come after it into `out`, for ONE write. Returns `false`
-/// when the client may not have one of them, because its user or a right of that user is gone; the
-/// connection has to be closed then, as in Redis with what it has not been sent yet.
-///
-/// The rights are looked at for each message (one relaxed atomic load): a message that was published
-/// after they changed comes after the change here as well.
-fn render_pushes(
-    ctx: &ironcache_server::ServerContext,
-    conn: &mut ConnState,
-    first: crate::pubsub::ServerPush,
-    push_rx: &mut tokio::sync::mpsc::Receiver<crate::pubsub::ServerPush>,
-    out: &mut Vec<u8>,
-) -> bool {
-    // `out` was flushed before the idle wait, so it is empty here; rendering into it preserves the
-    // flush-before-idle FIFO ordering.
-    out.clear();
-    let mut next = Some(first);
-    while let Some(push) = next {
-        if !ironcache_server::acl_resolve_if_stale(ctx, conn) {
-            return false;
-        }
-        encode_into(out, &push.render(conn.proto), conn.proto);
-        next = push_rx.try_recv().ok();
-    }
-    true
-}
-
-/// The io_uring-path SUBSCRIBE-mode idle wait (FIX2, the io_uring analog of [`subscriber_idle_wait`]).
-/// `select!`s between draining this connection's per-connection push channel, observing the SHED
-/// kill-signal, and reading the next command over the io_uring owned-buffer `recv` seam. Returns
-/// `true` when the connection should CLOSE (the push consumer was SHED for back-pressure, a peer
-/// close, or an I/O error), `false` to keep looping.
-///
-/// This is a SEPARATE function from the tokio [`subscriber_idle_wait`] because the io_uring transport
-/// is a distinct type ([`ironcache_runtime::UringTcpStream`] driven through the [`Runtime`] seam's
-/// owned-buffer `recv`/`send`), not the tokio `ClientStream`. The fairness/coalescing/FIFO STRUCTURE
-/// mirrors [`subscriber_idle_wait`], but one io_uring-path semantic differs and is a documented
-/// limitation (a soak-time follow-up): tokio's `recv` is READINESS-based, so cancelling it (a push
-/// or shed arm winning the `select!`) consumes no socket bytes; io_uring's `recv` is COMPLETION-based,
-/// so a recv SQE that already consumed inbound client bytes into its buffer before the push/shed arm
-/// wins is dropped (the buffer is kept alive by tokio-uring's Ignored lifecycle until the kernel CQE,
-/// so this is memory-safe, but those consumed bytes are NOT re-read). In practice this can only lose
-/// inbound bytes for a subscriber that is ACTIVELY PIPELINING commands while simultaneously receiving
-/// a push (an uncommon pattern; an idle subscriber's cancelled recv consumed nothing). A true fix
-/// (an AsyncCancel + drain, or not racing recv against pushes mid-command) is deferred to the Linux
-/// soak where io_uring can be runtime-validated. The rest applies verbatim:
-///   * NO `biased;`, so a fast-flooded subscriber never starves its command-read arm.
-///   * a delivered push coalesces any further already-queued pushes (`try_recv`) into ONE write.
-///   * the read arm reads into a FRESH `Vec::new()` and APPENDS to `read_buf`, so a partial frame
-///     already in `read_buf` survives the recv future being cancelled when another arm wins. The
-///     io_uring `recv` future keeps its OWN throwaway buffer alive until the kernel completes/cancels
-///     the op (tokio-uring's cancel-on-drop contract) -- `read_buf` is never moved into it, so no
-///     buffered bytes are at risk.
-///
-/// The SHED arm parks on the signal's `Notify` (spin-free); the fast pre-check closes promptly when
-/// the publisher already shed this connection between iterations.
-///
-/// The SHUTDOWN arm (#543) mirrors the tokio [`subscriber_idle_wait`]: it races a SHORT poll of the
-/// shared per-shard shutdown flag ([`SUBSCRIBER_SHUTDOWN_POLL`] via `rt.timer`, whose seam is the
-/// canonical tokio time driver under `tokio_uring::start`), so a subscriber parked on this `select!`
-/// observes a graceful stop within one interval and closes instead of blocking the shard-thread join
-/// until the drain grace. It fires only on a fully idle subscriber; a false wake re-arms the wait.
+/// [`send_out`](super::serve_wait::send_out) for the io_uring loop. It also sends the values that a `GET` has
+/// left in the store (#515): `zc_inserts` says where in `out` they belong, and `zc_pins` keeps them alive.
+/// The kernel may read from both until it is done, also if nobody waits for it any more. That is why the
+/// send owns them.
 #[cfg(all(
     target_os = "linux",
     any(feature = "io_uring", feature = "io_uring_raw")
 ))]
 #[allow(clippy::too_many_arguments)]
-async fn subscriber_idle_wait_generic<R>(
+async fn send_out_generic<R>(
     rt: &R,
     stream: &mut R::Stream,
-    push_rx: &mut tokio::sync::mpsc::Receiver<crate::pubsub::ServerPush>,
-    shed: &std::sync::Arc<crate::pubsub::ShedSignal>,
-    read_buf: &mut Vec<u8>,
+    client: &ironcache_observe::ClientHandle,
+    nudges: &mut Nudges,
+    env: &Rc<RefCell<ironcache_env::SystemEnv>>,
+    state_rc: &Rc<RefCell<ShardState>>,
     out: &mut Vec<u8>,
-    ctx: &ironcache_server::ServerContext,
-    conn: &mut ConnState,
-    shutdown: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    zc_inserts: &mut Vec<ironcache_runtime::ZcInsert>,
+    zc_pins: &mut Vec<Box<dyn core::any::Any>>,
 ) -> bool
 where
     R: ironcache_runtime::BatchedRecvSend,
 {
-    // The socket-read arm uses `recv_batch` (NOT a fresh single-shot `rt.recv`): on the raw backend a
-    // MULTISHOT recv may already be armed on this fd from the main loop, and opening a competing
-    // single-shot `Read` would split the byte stream between two ops (#513 review). `recv_batch`
-    // drains the SAME multishot slot; a `select!`-cancel of it is drop-safe (the multishot slot is
-    // persistent, and the owned fallback appends into a fresh buffer). `rt`'s methods resolve through
-    // the `R: BatchedRecvSend` bound directly.
-    // Fast pre-check: if the publisher already shed this connection between iterations, close now
-    // without entering the select! (the table sender is gone; nothing more will arrive). This is
-    // ALSO the close-on-shed for a pure-idle flooded subscriber (FIX2 non-negotiable).
-    if shed.is_tripped() {
+    // Around each value there is something in `out`, so there is nothing to send if that is empty.
+    if out.is_empty() {
         return true;
     }
-    // Fast pre-check: if a graceful stop already began between iterations, close now (#543).
-    if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-        return true;
-    }
-    tokio::select! {
-        maybe_push = push_rx.recv() => {
-            let Some(push) = maybe_push else {
-                // Both the table sender(s) AND the serve loop's own push_tx are gone: the
-                // channel is fully closed. Treat as a disconnect and close.
-                return true;
-            };
-            if !render_pushes(ctx, conn, push, push_rx, out) {
-                return true;
-            }
-            let sent = out.len();
-            rt.send(stream, std::mem::take(out)).await.map_or(true, |returned| {
-                *out = returned;
-                // #527: net output for a coalesced pub/sub push write (io_uring cold path).
-                shard_state().borrow().counters.on_net_output(sent as u64);
-                false
-            })
+    let bytes = out.len() + zc_inserts.iter().map(|i| i.len).sum::<usize>();
+    client.sends(bytes);
+    let sent = rt.send_zc(
+        stream,
+        std::mem::take(out),
+        std::mem::take(zc_inserts),
+        std::mem::take(zc_pins),
+    );
+    let returned = tokio::select! {
+        biased;
+        returned = sent => returned,
+        () = nudges.killed() => return false,
+    };
+    let Ok(returned) = returned else { return false };
+    *out = returned;
+    out.clear();
+    has_gone(client, env, state_rc, bytes);
+    true
+}
+
+/// [`ClientSide::idle`] for the io_uring loop: wait until the client has sent something. It returns `true`,
+/// too, if others had something for the client, which it has been sent by then. `false` means that the
+/// connection has to be closed.
+///
+/// LIMITATION: what has been received is lost if nobody waits for it any more. So this goes on waiting for the
+/// same bytes after a nudge, but it cannot do that when there is a message to send. A client that sends
+/// commands just when it gets a message can lose them. This only happens with the tokio-uring backend: the
+/// raw one keeps what it receives (#513). `recv_batch` must not be mixed with a plain `recv` there.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "io_uring", feature = "io_uring_raw")
+))]
+#[allow(clippy::too_many_arguments)]
+async fn idle_generic<R>(
+    rt: &R,
+    stream: &mut R::Stream,
+    ctx: &ServerContext,
+    env: &Rc<RefCell<ironcache_env::SystemEnv>>,
+    state_rc: &Rc<RefCell<ShardState>>,
+    conn: &mut ConnState,
+    nudges: &mut Nudges,
+    pushes: &mut tokio::sync::mpsc::Receiver<crate::pubsub::ServerPush>,
+    shed: &crate::pubsub::ShedSignal,
+    shutdown: &std::sync::atomic::AtomicBool,
+    read_buf: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> bool
+where
+    R: ironcache_runtime::BatchedRecvSend,
+{
+    let listens = gets_pushes(conn);
+    let ends = async {
+        while has_ended(ctx, env, conn, shed, shutdown).is_none() {
+            woken(ctx, env, conn, nudges, shed).await;
         }
-        () = shed.wait() => {
-            // The publisher SHED this slow consumer (its push channel overflowed past the bound):
-            // close the connection (its subscriptions are cleaned up on the close path).
-            true
+    };
+    let push = tokio::select! {
+        biased;
+        received = rt.recv_batch(stream, read_buf) => {
+            let Ok(bytes) = received else { return false };
+            return has_arrived(ctx, env, state_rc, conn, bytes, read_buf);
         }
-        () = rt.timer(SUBSCRIBER_SHUTDOWN_POLL) => {
-            // #543: a short poll of the shared shutdown flag. On a graceful stop, close (`true`);
-            // otherwise (`false`) re-arm the idle wait (the outer serve loop re-decodes the
-            // unchanged `read_buf`, flushes the empty `out`, and re-enters here).
-            shutdown.load(std::sync::atomic::Ordering::Relaxed)
-        }
-        n = rt.recv_batch(stream, read_buf) => {
-            let Ok(n) = n else { return true; };
-            if n == 0 {
-                return true; // peer closed
-            }
-            // recv_batch already APPENDED the newly-arrived bytes into `read_buf` (multishot slot or
-            // owned fallback); count them. #527: net input for a subscriber-idle-wait command read.
-            shard_state().borrow().counters.on_net_input(n as u64);
-            false
-        }
-    }
+        push = pushes.recv(), if listens => push,
+        () = ends => return false,
+    };
+    let Some(push) = push else { return false };
+    let client = Arc::clone(&conn.client);
+    add_push(ctx, conn, &push, out)
+        && add_pushes(ctx, conn, pushes, out)
+        && send_out_generic(
+            rt,
+            stream,
+            &client,
+            nudges,
+            env,
+            state_rc,
+            out,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .await
 }
 
 /// Whether the SUBSCRIBE-MODE gate BLOCKS `cmd_upper` for this connection (SERVER_PUSH.md #20,
