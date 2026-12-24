@@ -852,9 +852,9 @@ mod tests {
             parse_block(b"BRPOPLPUSH", &req(&[b"BRPOPLPUSH", b"src", b"dst", b"0"])).unwrap();
         assert_eq!(brpoplpush.wait_keys(), &[b"src".to_vec()]);
         assert_eq!(brpoplpush.takes_from(), DataType::List);
-        let bzpop = parse_block(b"BZPOPMIN", &req(&[b"BZPOPMIN", b"z1", b"z2", b"0"])).unwrap();
-        assert_eq!(bzpop.wait_keys(), &[b"z1".to_vec(), b"z2".to_vec()]);
-        assert_eq!(bzpop.takes_from(), DataType::ZSet);
+        let sorted = parse_block(b"BZPOPMIN", &req(&[b"BZPOPMIN", b"z1", b"z2", b"0"])).unwrap();
+        assert_eq!(sorted.wait_keys(), &[b"z1".to_vec(), b"z2".to_vec()]);
+        assert_eq!(sorted.takes_from(), DataType::ZSet);
     }
 
     #[test]

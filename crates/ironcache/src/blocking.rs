@@ -219,7 +219,7 @@ impl Waiting {
 
     /// After the answer: give up the places at the other shards. The one that has answered has taken care
     /// of its own.
-    pub(crate) async fn is_over(self, home: ShardId, inbox: &Inbox) {
+    pub(crate) async fn leave_others(self, home: ShardId, inbox: &Inbox) {
         if self.places.len() > 1 {
             self.leave_all(home, inbox).await;
         }
@@ -362,7 +362,7 @@ struct Lines {
     /// place in all the lines of the shard.
     latest: u64,
     waiting: HashMap<u64, Rc<Waiter>>,
-    lines: HashMap<Name, Line>,
+    by_name: HashMap<Name, Line>,
     /// The keys that have appeared since they were last looked at, in that order.
     appeared: VecDeque<Name>,
 }
@@ -371,7 +371,7 @@ impl Lines {
     fn join(&mut self, waiter: Waiter) -> u64 {
         self.latest += 1;
         for name in &waiter.names {
-            let line = self.lines.entry(name.clone()).or_default();
+            let line = self.by_name.entry(name.clone()).or_default();
             line.places.insert(self.latest);
         }
         self.waiting.insert(self.latest, Rc::new(waiter));
@@ -383,10 +383,10 @@ impl Lines {
             return;
         };
         for name in &waiter.names {
-            if let Some(line) = self.lines.get_mut(name) {
+            if let Some(line) = self.by_name.get_mut(name) {
                 line.places.remove(&place);
                 if line.places.is_empty() {
-                    self.lines.remove(name);
+                    self.by_name.remove(name);
                 }
             }
         }
@@ -394,7 +394,7 @@ impl Lines {
 
     /// This key has appeared, if anybody waits for it.
     fn note(&mut self, name: Name) {
-        if let Some(line) = self.lines.get_mut(&name) {
+        if let Some(line) = self.by_name.get_mut(&name) {
             if !line.noted {
                 line.noted = true;
                 self.appeared.push_back(name);
@@ -405,7 +405,7 @@ impl Lines {
 
     /// Any key of these two databases may have appeared. Who came first is looked at first.
     fn note_databases(&mut self, first: u32, second: u32) {
-        let lines = self.lines.iter();
+        let lines = self.by_name.iter();
         let mut names: Vec<_> = lines
             .filter(|((db, ..), _)| *db == first || *db == second)
             .map(|(name, line)| (line.places.first().copied(), name.clone()))
@@ -420,7 +420,7 @@ impl Lines {
     fn next(&mut self) -> Option<Name> {
         while let Some(name) = self.appeared.pop_front() {
             // Everybody may have left.
-            if let Some(line) = self.lines.get_mut(&name) {
+            if let Some(line) = self.by_name.get_mut(&name) {
                 line.noted = false;
                 return Some(name);
             }
@@ -430,7 +430,7 @@ impl Lines {
     }
 
     fn first(&self, name: &Name) -> Option<(u64, Rc<Waiter>)> {
-        let place = *self.lines.get(name)?.places.first()?;
+        let place = *self.by_name.get(name)?.places.first()?;
         Some((place, Rc::clone(self.waiting.get(&place)?)))
     }
 }

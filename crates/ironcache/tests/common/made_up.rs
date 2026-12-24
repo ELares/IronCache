@@ -172,7 +172,7 @@ pub(super) fn by_key(events: Vec<Event>) -> BTreeMap<String, Vec<String>> {
 }
 
 /// The keys that are named in `commands`.
-pub(super) fn keys_of(commands: &[String]) -> Vec<&str> {
+fn keys_of(commands: &[String]) -> Vec<&str> {
     let words = commands.iter().flat_map(|command| command.split(' '));
     words
         .filter(|word| {

@@ -50,7 +50,7 @@ fn first(name: &Name) -> Option<u64> {
 fn assert_nobody_waits() {
     LINES.with_borrow(|lines| {
         assert!(lines.waiting.is_empty());
-        assert!(lines.lines.is_empty());
+        assert!(lines.by_name.is_empty());
     });
     assert_eq!(next(), None);
     assert!(!READY.get());
@@ -258,7 +258,7 @@ fn a_client_that_gives_up_still_gets_what_a_shard_has_for_it() {
     assert_eq!(client.status.take(), Ok(()));
     client.answer(reply());
     assert_eq!(poll(pin!(waiting.answer())), Some(reply()));
-    assert_eq!(poll(pin!(waiting.is_over(home, &inbox))), Some(()));
+    assert_eq!(poll(pin!(waiting.leave_others(home, &inbox))), Some(()));
     assert_eq!(told_to_leave(), Some(7));
     assert_nobody_waits();
 }

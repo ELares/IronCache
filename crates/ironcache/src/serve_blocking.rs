@@ -267,7 +267,7 @@ impl Parked<'_> {
             tokio::select! {
                 biased;
                 outcome = waiting.answer() => {
-                    waiting.is_over(id, inbox).await;
+                    waiting.leave_others(id, inbox).await;
                     break outcome;
                 }
                 () = self.client.nudged() => {}

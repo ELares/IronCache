@@ -445,17 +445,13 @@ pub(crate) async fn serve_connection(
                         // The replies to the commands before it must not wait.
                         if !out.is_empty() {
                             let sent = out.len();
-                            match stream.send(std::mem::take(&mut out)).await {
-                                Ok(returned) => {
-                                    out = returned;
-                                    // #527: net output for the pre-park pipelined flush.
-                                    state_rc.borrow().counters.on_net_output(sent as u64);
-                                }
-                                Err(_) => {
-                                    park.give_up(here).await;
-                                    break 'conn;
-                                }
-                            }
+                            let Ok(returned) = stream.send(std::mem::take(&mut out)).await else {
+                                park.give_up(here).await;
+                                break 'conn;
+                            };
+                            out = returned;
+                            // #527: net output for the pre-park pipelined flush.
+                            state_rc.borrow().counters.on_net_output(sent as u64);
                         }
                         // #661: count this connection in the node-wide `blocked_clients` gauge for as
                         // long as it waits. The guard clones the shard counters cell (no borrow held
