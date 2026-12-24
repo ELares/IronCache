@@ -5,8 +5,9 @@
 //!
 //! They run in a session ([`crate::session`]), so nobody else sees or changes the keys before they are
 //! done. Whatever can stand in the way is looked at before anything is written. And what is moved arrives
-//! in its new place before it leaves the old one: if the server goes down in between, it is in both, and
-//! not lost.
+//! in its new place before it leaves the old one: if it cannot get there, it is not lost.
+//!
+//! A key can still expire on the way. Then what was found there has been moved, and that is the answer.
 
 use crate::locks::{Access, LockSet};
 use crate::shards::{Here, Shards, command};
@@ -43,7 +44,9 @@ pub(crate) async fn move_member(
     }
     let add = command("SADD", [destination, member]);
     shards.run(destination, &add).await?;
-    shards.run(source, &command("SREM", [source, member])).await
+    let remove = command("SREM", [source, member]);
+    shards.run(source, &remove).await?;
+    Ok(Value::Integer(1))
 }
 
 /// `LMOVE source destination LEFT|RIGHT LEFT|RIGHT` and `RPOPLPUSH source destination`. In a transaction
@@ -79,7 +82,8 @@ pub(crate) async fn move_element(
     let push = command(push, [destination, &element]);
     shards.run(destination, &push).await?;
     let pop = if from_left { "LPOP" } else { "RPOP" };
-    shards.run(source, &command(pop, [source])).await
+    shards.run(source, &command(pop, [source])).await?;
+    Ok(Value::BulkString(Some(element)))
 }
 
 /// Whether the reply of a `TYPE` is `name`.

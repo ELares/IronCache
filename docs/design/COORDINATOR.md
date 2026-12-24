@@ -66,7 +66,8 @@ test `spanning_commands.rs` holds a server with several shards against one with 
 - With locks, the command is a transaction of its own (ADR-0033, TRANSACTIONS.md "Transactions
   across shards"): other clients see it done or not at all. Whatever can make it fail is checked
   before anything is written. What it moves arrives at its new key before it leaves the old one, so
-  a crash in between leaves it at both, and does not lose it.
+  it is not lost if it cannot get there. (A snapshot is another matter: every shard makes its own.
+  See TRANSACTIONS.md, "What atomicity does not cover".)
 - Without locks, each shard does its part at one moment, but not all of them at the same one. So
   `SINTER` can see one set before a change and another after it. In a `MULTI` it cannot.
 - The patterns of a `SORT` can lead to any key, on any shard. With `STORE` it locks all shards for

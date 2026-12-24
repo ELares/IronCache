@@ -247,6 +247,88 @@ fn nobody_sees_a_command_half_done() {
     });
 }
 
+/// A key can expire while a command is at work on several shards. The answer says what the command has done,
+/// and not what was left of the key when it was over.
+#[test]
+fn a_key_may_expire_on_the_way() {
+    run(async {
+        let (server, port) = boot(SHARDS);
+        let keys = keys_of_each_shard(SHARDS, 1);
+        let mut at_work = JoinSet::new();
+        for number in 0..2 * SHARDS {
+            let (one, other) = (keys[1].clone(), keys[2].clone());
+            let mut client = Client::connect(port).await;
+            at_work.spawn_local(async move {
+                // The command that fills the first key, the one to try, and how to count what the second key
+                // has afterwards. Then the reply if the element was moved or popped, and if it was gone.
+                let tries: Vec<[String; 5]> = (0..60)
+                    .map(|n| {
+                        let from = format!("from:{number}:{n}:{{{one}}}");
+                        let to = format!("to:{number}:{n}:{{{other}}}");
+                        match n % 3 {
+                            0 => [
+                                format!("SADD {from} x"),
+                                format!("SMOVE {from} {to} x"),
+                                format!("SCARD {to}"),
+                                ":1".to_owned(),
+                                ":0".to_owned(),
+                            ],
+                            1 => [
+                                format!("RPUSH {from} x"),
+                                format!("LMOVE {from} {to} LEFT LEFT"),
+                                format!("LLEN {to}"),
+                                "$x".to_owned(),
+                                "$-1".to_owned(),
+                            ],
+                            _ => [
+                                format!("RPUSH {from} x"),
+                                format!("LMPOP 2 {from} {to} LEFT"),
+                                format!("LLEN {to}"),
+                                format!("[${from} [$x]]"),
+                                format!("[${to} [$y]]"),
+                            ],
+                        }
+                    })
+                    .collect();
+                let key_of = |command: &str| command.split(' ').nth(1).unwrap().to_owned();
+                for round in 0..25 {
+                    // However fast the machine is, the time of some keys is up at the right moment.
+                    let ttl = 2 << (round % 5);
+                    let mut prepare = Vec::new();
+                    for (n, [fill, _, count, ..]) in tries.iter().enumerate() {
+                        let to = key_of(count);
+                        prepare.push(format!("DEL {to}"));
+                        if n % 3 == 2 {
+                            prepare.push(format!("RPUSH {to} y"));
+                        }
+                        prepare.push(fill.clone());
+                        prepare.push(format!("PEXPIRE {} {ttl}", key_of(fill)));
+                    }
+                    client.send(&prepare).await;
+                    for command in &prepare {
+                        let reply = client.reply().await;
+                        assert!(!reply.starts_with('-'), "{command}: {reply}");
+                    }
+                    let commands = tries
+                        .iter()
+                        .flat_map(|[_, try_it, count, ..]| [try_it, count]);
+                    client.send(commands).await;
+                    for [_, command, _, moved, gone] in &tries {
+                        let (reply, left) = (client.reply().await, client.reply().await);
+                        assert!(
+                            (&reply, left.as_str()) == (moved, ":1")
+                                || (&reply, left.as_str()) == (gone, ":0"),
+                            "{command}: {reply}, and then {left}"
+                        );
+                    }
+                }
+            });
+        }
+        at_work.join_all().await;
+        server.shutdown_and_join().unwrap();
+    });
+}
+
 /// Whichever command brings something that somebody waits for: one of them gets it.
 #[test]
 fn a_waiting_client_gets_what_such_a_command_brings() {

@@ -317,7 +317,8 @@ pub(crate) async fn set_all(
 /// `LMPOP` and `ZMPOP`, and in a transaction the pops that would block elsewhere: pop from the first of
 /// the keys that exists.
 ///
-/// This runs in a session ([`crate::session`]), so that key is still the first when it gets there.
+/// This runs in a session ([`crate::session`]), so that key is still the first when it gets there, unless
+/// it expires on the way. Then it is the next one's turn.
 pub(crate) async fn pop_from_first(
     shards: Shards<'_>,
     cmd_upper: &[u8],
@@ -341,17 +342,21 @@ pub(crate) async fn pop_from_first(
     let to = from + locks::keys_of(cmd_upper, request).count();
     let keys = &args[from..to];
     let exist = shards.exist(keys.iter()).await?;
-    let Some(first) = exist.into_iter().position(|exists| exists) else {
-        return Ok(Value::Array(None));
-    };
-    // The same command, for that key alone.
-    let mut one = args[..from].to_vec();
-    if let Some(at) = numkeys_at {
-        one[at] = Bytes::from_static(b"1");
+    let nothing = Value::Array(None);
+    for (key, _) in keys.iter().zip(exist).filter(|(_, exists)| *exists) {
+        // The same command, for that key alone.
+        let mut one = args[..from].to_vec();
+        if let Some(at) = numkeys_at {
+            one[at] = Bytes::from_static(b"1");
+        }
+        one.push(key.clone());
+        one.extend_from_slice(&args[to..]);
+        let popped = shards.run(key, &Request { args: one }).await?;
+        if popped != nothing {
+            return Ok(popped);
+        }
     }
-    one.push(keys[first].clone());
-    one.extend_from_slice(&args[to..]);
-    shards.run(&keys[first], &Request { args: one }).await
+    Ok(nothing)
 }
 
 /// Clone the per-shard sub-requests (cheap: `Request` is `Vec<Bytes>`, the `Bytes` are
