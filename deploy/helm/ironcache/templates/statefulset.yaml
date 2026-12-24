@@ -163,6 +163,13 @@ spec:
             - name: IRONCACHE_TLS_KEY_PATH
               value: /etc/ironcache/tls/tls.key
             {{- end }}
+            {{- if .Values.acl.existingSecret }}
+            - name: IRONCACHE_ACLFILE
+              value: /etc/ironcache/acl/aclfile
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: client
               containerPort: {{ $clientPort }}
@@ -236,6 +243,11 @@ spec:
               mountPath: /etc/ironcache/tls
               readOnly: true
             {{- end }}
+            {{- if .Values.acl.existingSecret }}
+            - name: acl
+              mountPath: /etc/ironcache/acl
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -272,6 +284,14 @@ spec:
                 path: tls.crt
               - key: tls.key
                 path: tls.key
+        {{- end }}
+        {{- if .Values.acl.existingSecret }}
+        - name: acl
+          secret:
+            secretName: {{ .Values.acl.existingSecret }}
+            items:
+              - key: {{ .Values.acl.key }}
+                path: aclfile
         {{- end }}
         {{- if not .Values.persistence.enabled }}
         - name: data

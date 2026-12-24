@@ -15,9 +15,9 @@
 #   1. Set real console tokens + the node password in the Secret below (PLACEHOLDERS
 #      here -- replace them or create the Secret out-of-band).
 #   2. Pin the image to an immutable tag (not :latest).
-#   3. Set IRONCACHE_CONSOLE_PROMETHEUS_URL to a SHARED Prometheus so every replica
-#      shows the same history (otherwise each replica keeps its own embedded window).
-#   4. Load deploy/aclfile.console.example on the nodes so console_monitor exists.
+#   3. Set IRONCACHE_CONSOLE_PROMETHEUS_URL to a SHARED Prometheus, if you want history.
+#   4. Give the nodes the user console_monitor: the parts marked CONSOLE in ironcache.yaml.
+#      Without it the console cannot log in, and never gets ready.
 #
 # Port 9180 serves everything: /livez + /readyz (the LB health checks) + /metrics +
 # the UI + /api/*.
@@ -94,12 +94,17 @@ spec:
               value: "0.0.0.0:9180"
             - name: IRONCACHE_CONSOLE_LOG_LEVEL
               value: "info"
-            # Poll the cache client Service (adjust the namespace if not `ironcache`).
+            # The nodes to poll (adjust the namespace if not `ironcache`). The console asks the
+            # first one that answers.
             - name: IRONCACHE_CONSOLE_SEEDS
-              value: "ironcache.ironcache.svc.cluster.local:6379"
-            # A SHARED Prometheus keeps history consistent across replicas. Set this.
-            - name: IRONCACHE_CONSOLE_PROMETHEUS_URL
-              value: ""
+              value: "ironcache-0.ironcache-headless.ironcache.svc.cluster.local:6379,ironcache-1.ironcache-headless.ironcache.svc.cluster.local:6379,ironcache-2.ironcache-headless.ironcache.svc.cluster.local:6379"
+            # The metrics port of any node: the view of the cluster comes from there.
+            - name: IRONCACHE_CONSOLE_NODE_HTTP_URL
+              value: "http://ironcache-headless.ironcache.svc.cluster.local:9121"
+            # History, from a Prometheus that all replicas share. Without it there is none.
+            # The NetworkPolicy below has to let the console reach it, too.
+            # - name: IRONCACHE_CONSOLE_PROMETHEUS_URL
+            #   value: "http://prometheus.monitoring.svc.cluster.local:9090"
             - name: IRONCACHE_CONSOLE_NODE_USER
               value: "console_monitor"
             - name: IRONCACHE_CONSOLE_NODE_PASSWORD_FILE
@@ -135,6 +140,12 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 6
+          # Go on answering until the Service has stopped sending requests here. Like the
+          # one in ironcache.yaml this needs k8s >= 1.30: DELETE it on older clusters.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
           resources:
             requests:
               cpu: "50m"

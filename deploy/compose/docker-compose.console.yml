@@ -1,25 +1,35 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # The IronCache CONSOLE as TWO stateless replicas behind an nginx load balancer
-# (epic #352, issue #363). This is an OVERLAY: run it alongside a cache (the
-# single-node docker-compose.yml or the 3-node docker-compose.cluster.yml), e.g.
+# (epic #352, issue #363). This is an OVERLAY: name it after the file of the cache, so
+# that the console joins that project and its network:
 #
-#   docker compose \
-#     -f docker-compose.cluster.yml \
-#     -f docker-compose.console.yml up -d
+#   docker compose -f docker-compose.yml -f docker-compose.console.yml up -d
 #   curl localhost:9180/readyz          # served by whichever replica the LB picks
+#
+# Settings go into a .env file beside this one:
+#
+#   IRONCACHE_CONSOLE_READ_TOKEN     The token to log in with. Without one, only the state
+#                                    of the cache as a whole can be seen.
+#   IRONCACHE_CONSOLE_ADMIN_TOKEN    The token that may also change something.
+#   IRONCACHE_CONSOLE_SEEDS          The nodes to ask. The default is the single node; for
+#   IRONCACHE_CONSOLE_NODE_HTTP_URL  docker-compose.cluster.yml set these two (see README.md).
+#   IRONCACHE_CONSOLE_PROMETHEUS_URL        History: from one Prometheus for both replicas ...
+#   IRONCACHE_CONSOLE_HISTORY_EMBEDDED_HOURS   ... or from memory, different in each replica.
+#   IRONCACHE_CONSOLE_NODE_PASSWORD_FILE    If the cache has a password: the path of a file
+#                                    in the container. ./secrets is mounted at /run/secrets.
+#   IRONCACHE_CONSOLE_NODE_USER      The user to log in as (default: `default`), for example
+#                                    console_monitor from ../aclfile.console.example.
 #
 # The two replicas are IDENTICAL and stateless (Bearer-header auth, per-replica
 # derived topology, per-replica readiness), so the LB can route any request to
-# either and transparently drop a dead one. History is kept consistent by pointing
-# every replica at ONE shared Prometheus (IRONCACHE_CONSOLE_PROMETHEUS_URL); leave
-# it unset only for a single replica. Set IRONCACHE_CONSOLE_SEEDS to the cache
-# node(s) and IRONCACHE_CONSOLE_READ_TOKEN to gate the privileged API.
+# either and transparently drop a dead one.
 #
 # Note: the console image is distroless (no shell/curl), so there is no per-container
 # HTTP healthcheck; the nginx LB is the HTTP health surface (it proxies /readyz).
 
-name: ironcache-console
+# This file has no `name:` of its own. It would win over the name in the file of the cache,
+# and `up` would start a second cache with empty volumes instead of adding to the first.
 
 # The common console replica config (both replicas are identical).
 x-console: &console
@@ -27,15 +37,18 @@ x-console: &console
   command: [run]
   environment:
     IRONCACHE_CONSOLE_HTTP_ADDR: 0.0.0.0:9180
-    # Point at the cache node(s). Defaults to the single-node compose service name.
     IRONCACHE_CONSOLE_SEEDS: ${IRONCACHE_CONSOLE_SEEDS:-ironcache:6379}
-    # A SHARED Prometheus keeps history consistent across the two replicas.
-    IRONCACHE_CONSOLE_PROMETHEUS_URL: ${IRONCACHE_CONSOLE_PROMETHEUS_URL:-}
-    # Dial nodes as the least-privilege user (deploy/aclfile.console.example).
-    IRONCACHE_CONSOLE_NODE_USER: ${IRONCACHE_CONSOLE_NODE_USER:-console_monitor}
-    IRONCACHE_CONSOLE_NODE_PASSWORD_FILE: ${IRONCACHE_CONSOLE_NODE_PASSWORD_FILE:-}
-    # Set a read token so the privileged API is not open behind the LB.
-    IRONCACHE_CONSOLE_READ_TOKEN: ${IRONCACHE_CONSOLE_READ_TOKEN:-}
+    IRONCACHE_CONSOLE_NODE_HTTP_URL: ${IRONCACHE_CONSOLE_NODE_HTTP_URL:-http://ironcache:9121}
+    # Without a value here, a variable is only set in the container if the .env file (or the
+    # shell) sets it.
+    IRONCACHE_CONSOLE_READ_TOKEN:
+    IRONCACHE_CONSOLE_ADMIN_TOKEN:
+    IRONCACHE_CONSOLE_PROMETHEUS_URL:
+    IRONCACHE_CONSOLE_HISTORY_EMBEDDED_HOURS:
+    IRONCACHE_CONSOLE_NODE_USER:
+    IRONCACHE_CONSOLE_NODE_PASSWORD_FILE:
+  volumes:
+    - ./secrets:/run/secrets:ro
   restart: unless-stopped
 
 services:

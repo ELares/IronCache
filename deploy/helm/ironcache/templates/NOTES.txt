@@ -41,7 +41,30 @@ NOTE: clusterTls is OFF -- the cluster_secret travels in cleartext on the pod
 network. Enable clusterTls for a zero-trust network.
 {{- end }}
 {{- end }}
-{{- if not .Values.auth.enabled }}
+{{- if not (or .Values.auth.enabled .Values.acl.existingSecret) }}
 
 NOTE: client auth is OFF (no requirepass). Enable auth.* for production.
+{{- end }}
+{{- if .Values.console.enabled }}
+
+The web console, on http://localhost:{{ int .Values.console.httpPort }} after:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ironcache.console.fullname" . }} {{ int .Values.console.httpPort }}
+{{- if not .Values.console.tokensSecret.existingSecret }}
+
+NOTE: console.tokensSecret is not set, so the console shows its health and a summary only.
+{{- end }}
+{{- if not .Values.console.seeds }}
+{{- if .Values.console.nodePasswordSecret.existingSecret }}
+{{- if and (ne .Values.console.nodeUser "default") (not .Values.acl.existingSecret) }}
+
+WARNING: the console logs in to the nodes as {{ .Values.console.nodeUser | quote }}, and nothing here gives
+them that user. Set acl.existingSecret (deploy/aclfile.console.example), or
+console.nodeUser=default to use the client password. The console is not ready before that.
+{{- end }}
+{{- else if or .Values.auth.enabled .Values.acl.existingSecret }}
+
+WARNING: the nodes want a login, and console.nodePasswordSecret is not set. The console cannot
+read anything from them and is not ready before that. See deploy/CONSOLE_DEPLOY.md.
+{{- end }}
+{{- end }}
 {{- end }}

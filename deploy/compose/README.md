@@ -1,18 +1,20 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # IronCache docker-compose
 
-Two compose files:
+Three compose files:
 
 | File | What it runs |
 | --- | --- |
 | `docker-compose.yml` | A single standalone node (no cluster). Quick local use. |
 | `docker-compose.cluster.yml` | A 3-node Raft cluster on one host, peering by compose service DNS. |
+| `docker-compose.console.yml` | The web console, on top of one of the other two. |
 
-Both use the published image `ghcr.io/elares/ironcache:latest`. Pin an immutable
-tag (e.g. `:0.1.0` -- the registry tag has NO leading `v`; the image CI strips it
-from the release tag) for anything but local play. Channel skew to know about:
-images are published only on `v*` release tags, while binary tarballs roll on
-every push to `main`, so `:latest` here can lag the rolling-binary channel.
+They use the published images `ghcr.io/elares/ironcache` and `ironcache-console` with
+the tag `0.1.0`. Set `IRONCACHE_VERSION` in a `.env` file beside the compose files for
+another one (the registry tag has NO leading `v`; the image CI strips it from the
+release tag). Channel skew to know about: images are published only on `v*` release
+tags, while binary tarballs roll on every push to `main`, so an image can lag the
+rolling-binary channel.
 
 ## Single node
 
@@ -78,17 +80,54 @@ every service. See the commented block at the bottom of
 `docker-compose.console.yml` adds the monitoring/management console as TWO stateless
 replicas behind an nginx load balancer (`console-lb`), overlaid on either cache file.
 The console stays OUT of the client data path -- it only polls the nodes -- so a
-replica loss is transparent:
+replica loss is transparent. Its settings go into the `.env` file:
 
 ```sh
 cd deploy/compose
+# The token to log in with. Without one the console shows only a summary.
+printf 'IRONCACHE_CONSOLE_READ_TOKEN=%s\n' "$(openssl rand -hex 24)" >> .env
+# With docker-compose.cluster.yml only: its nodes. The default is the single node.
+cat >> .env <<'END'
+IRONCACHE_CONSOLE_SEEDS=ironcache-1:6379,ironcache-2:6379,ironcache-3:6379
+IRONCACHE_CONSOLE_NODE_HTTP_URL=http://ironcache-1:9121
+END
+
 docker compose -f docker-compose.cluster.yml -f docker-compose.console.yml up -d
 curl localhost:9180/readyz    # served by whichever replica the LB picks
 ```
 
-Point it at the cache node(s) (`IRONCACHE_CONSOLE_SEEDS`), a SHARED metrics backend
-(`IRONCACHE_CONSOLE_PROMETHEUS_URL`), and set `IRONCACHE_CONSOLE_READ_TOKEN` so the
-privileged API is not open. Full HA + security walkthrough:
+Name the file of the cache first, and name both files in later commands (`logs`,
+`down`), too.
+
+If the cache has a password (`IRONCACHE_REQUIREPASS`), the console needs it in a file.
+The folder `secrets` is mounted for that, and nothing in it is committed to git:
+
+```sh
+sed -n 's/^IRONCACHE_REQUIREPASS=//p' .env > secrets/console_node_password
+chmod 644 secrets/console_node_password   # the console runs as user 65532, not as you
+echo 'IRONCACHE_CONSOLE_NODE_PASSWORD_FILE=/run/secrets/console_node_password' >> .env
+```
+
+That logs in as the user `default`, who may do everything. For a console that can only
+watch, give the nodes the users of
+[`../aclfile.console.example`](../aclfile.console.example): put a copy with your own
+passwords into `secrets/aclfile` (readable for user 65532, too), and load it with a file
+like this one, `docker-compose.acl.yml`:
+
+```yaml
+services:
+  ironcache:            # with docker-compose.cluster.yml: ironcache-1, ironcache-2 and ironcache-3
+    environment:
+      IRONCACHE_ACLFILE: /run/secrets/aclfile
+    volumes:
+      - ./secrets:/run/secrets:ro
+```
+
+Then set `IRONCACHE_CONSOLE_NODE_USER=console_monitor` in the `.env` file, put its password
+into `secrets/console_node_password`, and add `-f docker-compose.acl.yml` to the commands.
+
+The other settings are at the top of `docker-compose.console.yml`: a token for changes,
+and history. Full HA + security walkthrough:
 [`../CONSOLE_DEPLOY.md`](../CONSOLE_DEPLOY.md).
 
 ## Ports reference

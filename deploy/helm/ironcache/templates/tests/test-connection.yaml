@@ -1,10 +1,10 @@
 {{- /* SPDX-License-Identifier: MIT OR Apache-2.0 */ -}}
-{{- if not .Values.auth.enabled }}
+{{- if not .Values.tls.enabled }}
 # `helm test` connectivity smoke check: PING the client Service using the image's built-in
-# RESP client (`ironcache cli`, PING-only, exits 0 on +PONG). Runs only on
-# `helm test <release>`, never on install (the helm.sh/hook: test annotation). Rendered only
-# when auth is off -- the PING subcommand has no password flag; with auth enabled, run your
-# own authenticated check. Uses the same distroless image (no shell needed).
+# RESP client (`ironcache cli`). It succeeds if the cache answers, also with -NOAUTH: the
+# client cannot log in. Runs only on `helm test <release>`, never on install (the
+# helm.sh/hook: test annotation). Rendered only without TLS, which the client cannot use;
+# run your own check with it. Uses the same distroless image (no shell needed).
 apiVersion: v1
 kind: Pod
 metadata:

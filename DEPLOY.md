@@ -411,8 +411,9 @@ helm install ic deploy/helm/ironcache --namespace cache --create-namespace \
 Production guidance baked into `values.yaml`:
 
 - Set a STABLE `clusterSecret.value` (or `clusterSecret.existingSecret`). A blank
-  value auto-generates a RANDOM secret on install that a `helm upgrade` would
-  rotate -- which would split the cluster.
+  value auto-generates a RANDOM secret on install. A `helm upgrade` keeps it, but
+  `helm template` and GitOps tools make a new one every time -- which would split the
+  cluster.
 - Enable `auth.*` and pin `image.tag` to an immutable version.
 - Consider `clusterTls.enabled=true` for a zero-trust pod network (without it the
   `cluster_secret` travels in cleartext on the pod network).
@@ -434,20 +435,22 @@ off by default. It is a Deployment of N identical replicas behind a Service (no
 PVC, no per-pod identity), so it scales horizontally and any replica serves any
 request; see "Console HA" under section 7 for the statelessness details.
 
-- **Helm:** enable it in the same release with `--set console.enabled=true`
-  (tune `console.replicas`, `console.seeds`, `console.prometheusUrl`, and the
-  `console.nodePasswordSecret` / `console.tokensSecret` references). It renders a
-  Deployment + Service + (at 2+ replicas) a PodDisruptionBudget.
+- **Helm:** enable it in the same release with `--set console.enabled=true`. It polls
+  the nodes of that release (tune `console.replicas`, `console.prometheusUrl`, and the
+  `acl.existingSecret` / `console.nodePasswordSecret` / `console.tokensSecret`
+  references). It renders a Deployment + Service + (at 2+ replicas) a
+  PodDisruptionBudget.
 - **Raw manifests:** `kubectl -n ironcache apply -f deploy/k8s/ironcache-console.yaml`
-  (edit the Secret placeholders + the seeds/Prometheus env first).
+  (edit the Secret placeholders + the Prometheus env first, and switch on the parts
+  marked CONSOLE in `ironcache.yaml`).
 - **docker-compose:** overlay `docker-compose.console.yml` (two replicas + an nginx
   LB) onto a cache compose file.
 
-In every form: point the console at the cache client Service/nodes
-(`IRONCACHE_CONSOLE_SEEDS`), a SHARED Prometheus for consistent history
-(`IRONCACHE_CONSOLE_PROMETHEUS_URL`), and the least-privilege node user
-(`console_monitor`, section 6); set a read token so the privileged API is not open;
-and keep the console Service behind a VPN-locked LB (#369). The dedicated runbook
+In every form: point the console at the nodes (`IRONCACHE_CONSOLE_SEEDS`), a SHARED
+Prometheus for consistent history (`IRONCACHE_CONSOLE_PROMETHEUS_URL`), and the
+least-privilege node user (`console_monitor`, section 6); set a read token, because it
+shows no more than a summary without one; and keep the console Service behind a
+VPN-locked LB (#369). The dedicated runbook
 (HA model, data-path isolation, security posture, 2-replica walkthroughs) is
 [`deploy/CONSOLE_DEPLOY.md`](deploy/CONSOLE_DEPLOY.md).
 
@@ -460,7 +463,8 @@ and keep the console Service behind a VPN-locked LB (#369). The dedicated runboo
 Set `requirepass` (TOML) or `IRONCACHE_REQUIREPASS` (env). The server hashes it at
 rest (SHA-256); the plaintext never persists past config load. In Helm,
 `auth.enabled=true` + `auth.password=...` (or `auth.existingSecret`). Richer ACL
-users are loaded from an `aclfile` (`IRONCACHE_ACLFILE`) if you provide one.
+users are loaded from an `aclfile` (`IRONCACHE_ACLFILE`) if you provide one, in Helm
+from the Secret in `acl.existingSecret`.
 
 ### Least-privilege monitoring users (per-subcommand ACL)
 
@@ -484,21 +488,22 @@ user monitor on >CHANGE_ME resetkeys resetchannels -@all +ping +info +slowlog|ge
 ```
 
 (no key access, no writes, no CONFIG, no KEYS/SCAN, no flush, no bare
-`+client`/`+cluster`). Management actions belong on a SEPARATE scoped credential
-supplied only at action time, never held by the long-running poller.
+`+client`/`+cluster`). Management actions belong on a SEPARATE scoped credential.
 
 `deploy/aclfile.console.example` is a ready-to-adapt aclfile applying this model
 to the bundled console, defining the two scoped users it authenticates as
-(`IRONCACHE_CONSOLE_NODE_USER` + `IRONCACHE_CONSOLE_NODE_PASSWORD_FILE`):
-`console_monitor` (read-only: PING/INFO/SLOWLOG GET/CLIENT LIST, no key access,
-no mutation) for the polling replicas, and `console_admin` (the management
-surface: CONFIG GET/SET, the CLUSTER mutators, INFO, SAVE, key CRUD) that is
+(`IRONCACHE_CONSOLE_NODE_USER` + `IRONCACHE_CONSOLE_NODE_PASSWORD_FILE`; a console has
+one login, for polling and for changes): `console_monitor` (read-only:
+PING/INFO/SLOWLOG GET/CLIENT LIST, no key access, no mutation) for a console that only
+watches, and `console_admin` (the management surface: CONFIG GET/SET, the CLUSTER
+mutators, INFO, SAVE, key CRUD) for one that is to manage the cache, and that is
 still denied the destructive verbs (FLUSHALL, FLUSHDB, SHUTDOWN, KEYS, SWAPDB,
 DEBUG, MIGRATE, SLOWLOG RESET, the destructive CLUSTER slot ops, ...) and, by
 default, ACL (so a scoped admin cannot rewrite the node's users to escalate
 itself; node-ACL management stays on a separate credential). Replace the
 `CHANGE_ME_*` passwords, decide how the `default` user is secured, and load it via
-`IRONCACHE_ACLFILE`. The exact enforcement is pinned by the
+`IRONCACHE_ACLFILE`. (Version 0.1.0 does not know `+slowlog|get` and does not start with
+it: take it out there.) The exact enforcement is pinned by the
 `reference_console_aclfile_loads_and_enforces_least_privilege` test.
 
 TLS uses rustls + the `ring` provider (pure Rust, compiled into the binary by
