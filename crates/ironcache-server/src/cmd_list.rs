@@ -581,11 +581,11 @@ pub fn cmd_ltrim<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 /// or nil if `src` is absent/empty. When `src == dst` this is a rotation (a single
 /// list edited in one rmw). WRONGTYPE if either key holds a non-list.
 ///
-/// SAME-SHARD only: both keys live on this connection's store (no cross-shard routing
-/// exists yet). The cross-key case follows Redis `lmoveGenericCommand`'s SOURCE-FIRST
-/// ordering: pop from src FIRST (a missing/empty src replies nil without inspecting dst;
-/// a wrong-type src is WRONGTYPE), then type-check dst (a wrong-type dst is WRONGTYPE
-/// and the popped element is RESTORED to src so nothing is lost), then push to dst.
+/// This is for two keys on one shard; otherwise the coordinator takes the two halves apart.
+///
+/// The source matters first, as in Redis (`lmoveGenericCommand`): if it is missing the reply is nil,
+/// whatever the destination holds. And an element is only taken out if it can be put in: a source with a
+/// single element would otherwise be gone in between, and with it its time to live.
 fn move_generic<S: Store>(
     store: &mut S,
     db: u32,
@@ -600,40 +600,29 @@ fn move_generic<S: Store>(
         return rotate_in_place(store, db, now, src, from_left, to_left);
     }
 
-    // Cross-key: match Redis lmoveGenericCommand's SOURCE-FIRST ordering. Redis looks
-    // up the source first; if the source is missing OR an empty list it replies nil and
-    // returns WITHOUT ever inspecting the destination. Only when the source is a present,
-    // non-empty list does it type-check the destination. So `LMOVE missing wrongtype-dst`
-    // is NIL (not WRONGTYPE), and a destination-WRONGTYPE with a present source must NOT
-    // lose the element.
-    //
-    // (a) Pop one element from src (this also WRONGTYPE-checks src). We do NOT inspect
-    // dst yet.
-    let elem = match pop_one_from_src(store, db, now, src, from_left) {
-        // src is the wrong type -> WRONGTYPE (no dst inspection).
-        Err(()) => return Value::error(ErrorReply::wrong_type()),
-        // src is missing or empty -> nil, WITHOUT inspecting dst (Redis source-first).
-        Ok(None) => return Value::Null,
-        Ok(Some(e)) => e,
-    };
-
-    // (b) The source was present and non-empty: NOW type-check the destination. If dst
-    // holds a non-list, Redis aborts with WRONGTYPE and does NOT pop/lose the element.
-    // Since we have already committed the pop on src, RESTORE the element to the end it
-    // came from before returning WRONGTYPE, so the move is a no-op on a dst-WRONGTYPE.
-    match store.type_of(db, dst, now) {
-        Some(DataType::List) | None => {}
-        Some(_) => {
-            // Restore to the end it was popped from (from_left), so src is unchanged.
-            push_one_to_end(store, db, now, src, &elem, from_left);
-            return Value::error(ErrorReply::wrong_type());
+    let fits = matches!(store.type_of(db, dst, now), Some(DataType::List) | None);
+    let moved = store.rmw_mut(db, src, now, move |entry| match entry {
+        RmwEntry::Vacant => keep(Value::Null),
+        RmwEntry::OccupiedMut(mut o) => {
+            let Some(list) = o.as_list_mut() else {
+                return wrong_type();
+            };
+            if !fits {
+                return wrong_type();
+            }
+            let popped = if from_left {
+                list.pop_front()
+            } else {
+                list.pop_back()
+            };
+            finish_pop(list, popped.map_or(Value::Null, bulk))
         }
+        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    });
+    if let Value::BulkString(Some(elem)) = &moved {
+        push_one_to_end(store, db, now, dst, elem, to_left);
     }
-
-    // (c) Push the element to dst (create the list if dst is absent). dst's type was
-    // just validated above.
-    push_one_to_end(store, db, now, dst, &elem, to_left);
-    bulk(elem)
+    moved
 }
 
 /// The `src == dst` rotation for LMOVE/RPOPLPUSH: one list, one rmw (pop one end, push
@@ -678,59 +667,9 @@ fn rotate_in_place<S: Store>(
     })
 }
 
-/// Pop one element from `src` at the `from_left` end (the cross-key move's step (a)).
-/// The pop deletes src if it drains the last element. Returns `Ok(Some(elem))` on a
-/// successful pop, `Ok(None)` if src is missing or empty, and `Err(())` if src holds a
-/// non-list (WRONGTYPE). The typed reply is carried out of the closure directly.
-fn pop_one_from_src<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    src: &[u8],
-    from_left: bool,
-) -> Result<Option<Vec<u8>>, ()> {
-    store.rmw_mut(db, src, now, move |entry| {
-        let kept = |r: Result<Option<Vec<u8>>, ()>| RmwStep {
-            action: RmwAction::Keep,
-            expire: ExpireWrite::Unchanged,
-            reply: r,
-        };
-        match entry {
-            RmwEntry::Vacant => kept(Ok(None)),
-            RmwEntry::OccupiedMut(mut o) => {
-                let Some(list) = o.as_list_mut() else {
-                    return kept(Err(()));
-                };
-                let moved = if from_left {
-                    list.pop_front()
-                } else {
-                    list.pop_back()
-                };
-                match moved {
-                    Some(elem) => {
-                        let action = if list.is_empty() {
-                            RmwAction::Delete
-                        } else {
-                            RmwAction::Mutated
-                        };
-                        RmwStep {
-                            action,
-                            expire: ExpireWrite::Unchanged,
-                            reply: Ok(Some(elem)),
-                        }
-                    }
-                    None => kept(Ok(None)),
-                }
-            }
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        }
-    })
-}
-
 /// Push one `elem` to `key` at the `to_left` end, creating the list if the key is
-/// absent. Used both to push to the destination (move step (c)) AND to restore the
-/// element to src on a dst-WRONGTYPE (move step (b)). The caller has already validated
-/// that `key` is a list or absent, so the OccupiedMut non-list arm is defensive.
+/// absent: the second half of a move. The caller has already validated that `key` is a
+/// list or absent, so the OccupiedMut non-list arm is defensive.
 fn push_one_to_end<S: Store>(
     store: &mut S,
     db: u32,
@@ -767,35 +706,49 @@ fn push_one_to_end<S: Store>(
 
 /// `LMOVE source destination LEFT|RIGHT LEFT|RIGHT` -> the moved element, or nil.
 pub fn cmd_lmove<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() != 5 {
-        return Value::error(ErrorReply::wrong_arity("lmove"));
-    }
-    let from = ascii_upper(&req.args[3]);
-    let to = ascii_upper(&req.args[4]);
-    let from_left = match from.as_slice() {
-        b"LEFT" => true,
-        b"RIGHT" => false,
-        _ => return Value::error(ErrorReply::syntax_error()),
-    };
-    let to_left = match to.as_slice() {
-        b"LEFT" => true,
-        b"RIGHT" => false,
-        _ => return Value::error(ErrorReply::syntax_error()),
-    };
-    let src = req.args[1].clone();
-    let dst = req.args[2].clone();
-    move_generic(store, db, now, &src, &dst, from_left, to_left)
+    move_between_ends(store, db, now, req)
 }
 
 /// `RPOPLPUSH source destination` -> the moved element, or nil. Equivalent to
 /// `LMOVE source destination RIGHT LEFT`.
 pub fn cmd_rpoplpush<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("rpoplpush"));
+    move_between_ends(store, db, now, req)
+}
+
+fn move_between_ends<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    match parse_move(req) {
+        Ok((from_left, to_left)) => move_generic(
+            store,
+            db,
+            now,
+            &req.args[1],
+            &req.args[2],
+            from_left,
+            to_left,
+        ),
+        Err(error) => Value::error(error),
     }
-    let src = req.args[1].clone();
-    let dst = req.args[2].clone();
-    move_generic(store, db, now, &src, &dst, false, true)
+}
+
+/// Parse a `LMOVE source destination LEFT|RIGHT LEFT|RIGHT` or a `RPOPLPUSH source destination`: whether
+/// the element is taken from the left end of the source, and whether it is put at the left end of the
+/// destination.
+pub fn parse_move(req: &Request) -> Result<(bool, bool), ErrorReply> {
+    let is_left = |end: &[u8]| match ascii_upper(end).as_slice() {
+        b"LEFT" => Ok(true),
+        b"RIGHT" => Ok(false),
+        _ => Err(ErrorReply::syntax_error()),
+    };
+    if ascii_upper(req.command()) == b"RPOPLPUSH" {
+        match req.args.len() {
+            3 => Ok((false, true)),
+            _ => Err(ErrorReply::wrong_arity("rpoplpush")),
+        }
+    } else if let [_, _, _, from, to] = req.args.as_slice() {
+        Ok((is_left(from)?, is_left(to)?))
+    } else {
+        Err(ErrorReply::wrong_arity("lmove"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -814,11 +767,10 @@ pub fn cmd_rpoplpush<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Re
 /// syntax / out-of-range error. WRONGTYPE if the FIRST non-empty matching key holds a
 /// non-list (Redis stops at the first key that exists and errors if it is the wrong type).
 ///
-/// SINGLE-SHARD handler: it scans the named keys on the connection's accept shard. A
-/// SPANNING LMPOP is kept HOME by the serve loop (all keys live on the one store there),
-/// preserving the "first non-empty wins" order.
+/// This is for keys that are all on one shard. When they are not, the coordinator finds the first key
+/// that exists, and then runs the command for that one alone.
 pub fn cmd_lmpop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    let parsed = match parse_mpop_args(req, "LMPOP", &[b"LEFT", b"RIGHT"]) {
+    let parsed = match parse_mpop_args(req, "lmpop", &[b"LEFT", b"RIGHT"]) {
         Ok(p) => p,
         Err(e) => return Value::error(e),
     };
@@ -865,7 +817,7 @@ pub fn cmd_lmpop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 }
 
 /// The parsed form of an `LMPOP`/`ZMPOP`-style multi-key pop request (shared shape).
-pub(crate) struct MpopArgs {
+pub struct MpopArgs {
     /// The key names (already validated to equal `numkeys`).
     pub keys: Vec<Vec<u8>>,
     /// The chosen direction/order token (UPPERCASE), one of `allowed`.
@@ -881,7 +833,7 @@ pub(crate) struct MpopArgs {
 /// matched. Errors mirror Redis: wrong arity, a `numkeys` that is not a positive integer or
 /// does not match the key count, a missing/invalid direction, a malformed COUNT, or trailing
 /// junk are the matching syntax / out-of-range errors.
-pub(crate) fn parse_mpop_args(
+pub fn parse_mpop_args(
     req: &Request,
     cmd_name: &str,
     allowed: &[&[u8]],
@@ -890,13 +842,10 @@ pub(crate) fn parse_mpop_args(
     if req.args.len() < 4 {
         return Err(ErrorReply::wrong_arity(cmd_name));
     }
-    // numkeys: a positive integer (Redis rejects <= 0 with "numkeys should be greater than 0").
     let numkeys = match parse_i64_strict(&req.args[1]) {
         Some(n) if n > 0 => n as usize,
-        Some(_) => {
-            return Err(ErrorReply::err("numkeys should be greater than 0"));
-        }
-        None => return Err(ErrorReply::not_an_integer()),
+        // Too small, or no number at all: Redis has the same words for both.
+        _ => return Err(ErrorReply::numkeys_should_be_positive()),
     };
     // The keys span args[2..2+numkeys]; the direction follows, then an optional COUNT count.
     let dir_idx = 2usize.saturating_add(numkeys);
@@ -918,11 +867,7 @@ pub(crate) fn parse_mpop_args(
         [kw, cnt] if ascii_upper(kw) == b"COUNT" => {
             count = match parse_i64_strict(cnt) {
                 Some(n) if n > 0 => n as usize,
-                // Redis: a count <= 0 is "count should be greater than 0".
-                Some(_) => {
-                    return Err(ErrorReply::err("count should be greater than 0"));
-                }
-                None => return Err(ErrorReply::not_an_integer()),
+                _ => return Err(ErrorReply::err("count should be greater than 0")),
             };
         }
         // Anything else after the direction (a lone COUNT, a bad keyword, extra tokens) is
@@ -1036,8 +981,8 @@ mod tests {
 
     #[test]
     fn lmove_present_src_wrongtype_dst_is_wrongtype_and_does_not_lose_element() {
-        // Source present + non-empty, destination wrong type: WRONGTYPE, and the popped
-        // element must be RESTORED to src (the move is a no-op on a dst-WRONGTYPE).
+        // Source present + non-empty, destination wrong type: WRONGTYPE, and src keeps
+        // its element (the move is a no-op on a dst-WRONGTYPE).
         let mut store = test_store();
         // src = [a, b, c]
         cmd_rpush(
@@ -1073,9 +1018,8 @@ mod tests {
     }
 
     #[test]
-    fn lmove_present_src_wrongtype_dst_restores_when_src_drains_to_empty() {
-        // The restore path also covers the case where the pop drained src to empty (so
-        // src was deleted): the element is re-created as a fresh single-element src.
+    fn lmove_present_src_wrongtype_dst_keeps_the_only_element() {
+        // Taking this one out would have deleted src.
         let mut store = test_store();
         cmd_rpush(&mut store, 0, NOW, &req(&[b"RPUSH", b"src", b"only"]));
         store.upsert(
@@ -1095,11 +1039,7 @@ mod tests {
             err_line(&reply),
             "-WRONGTYPE Operation against a key holding the wrong kind of value"
         );
-        assert_eq!(
-            contents(&mut store, b"src"),
-            vec![b"only".to_vec()],
-            "the sole element is restored even though src was momentarily drained"
-        );
+        assert_eq!(contents(&mut store, b"src"), vec![b"only".to_vec()]);
     }
 
     #[test]

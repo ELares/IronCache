@@ -2162,16 +2162,13 @@ pub enum MoveOutcome {
 /// additive waist trait alongside [`Admit`]/[`ActiveExpiry`]. The concrete per-shard
 /// store implements it; dispatch bounds on `S: Store + Admit + ActiveExpiry + Keyspace`.
 ///
-/// ## Cross-shard scope (single-shard-per-connection for now)
+/// ## Several shards
 ///
-/// Every method operates on ONE shard's DB(s). Since no cross-shard key routing exists
-/// yet (the store IS the connection's whole keyspace, ADR-0011 single-node-first), SCAN
-/// / KEYS / DBSIZE / RANDOMKEY / FLUSHDB cover the connection's entire keyspace. A true
-/// cross-shard fan-out (SCAN every node and merge, with the cursor's reserved slot bits
-/// driving MOVED-style redirection) is DEFERRED to the coordinator/clustering work
-/// (#29/#75); the iteration seam is SHAPED for it ([`ScanCursor`]'s reserved high bits)
-/// but PR-4a builds no fan-out. `move_object` is same-shard only for the same reason
-/// (a cross-shard RENAME/COPY routes through the coordinator later, KEYSPACE.md).
+/// Every method operates on ONE shard's part of the DB(s). What a client sees as one keyspace is
+/// the matter of the coordinator (COORDINATOR.md): it has SCAN / KEYS / DBSIZE / RANDOMKEY /
+/// FLUSHDB run on every shard and merges the replies, and it brings the value of a RENAME or a
+/// COPY from one shard to another. The reserved high bits of a [`ScanCursor`] say which shard is
+/// being scanned.
 pub trait Keyspace {
     /// Run ONE bounded SCAN batch over `db` in ascending full-key-hash order, starting
     /// after `cursor` (KEYSPACE.md cursor-stability contract). `count` bounds the keys
@@ -2216,8 +2213,7 @@ pub trait Keyspace {
     /// RENAME/RENAMENX/COPY/MOVE (KEYSPACE.md "moves the value object INTACT"). `mode`
     /// selects move-vs-copy; `replace` permits overwriting a live destination. Returns
     /// the [`MoveOutcome`]. A lazily-expired source reads as [`MoveOutcome::NoSource`].
-    /// SAME-SHARD only (no cross-shard routing exists; a cross-shard form goes through
-    /// the coordinator later, KEYSPACE.md).
+    /// This is for two keys on one shard.
     #[allow(clippy::too_many_arguments)]
     fn move_object(
         &mut self,

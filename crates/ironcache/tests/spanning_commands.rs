@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Commands with several keys, on a server where these are on several shards (COORDINATOR.md).
+//!
+//! A client cannot tell which shard has a key, so where the keys are must not make a difference. With one
+//! shard they are always together, and a command runs in one piece. That is what the others are held
+//! against here: made-up commands go to both, and have to do the same. (`differential.rs` does that with a
+//! real Redis.)
+
+mod common;
+
+use common::made_up::{Like, compare};
+use common::{Client, boot, keys_of_each_shard, run};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::task::JoinSet;
+
+// jemalloc as this test binary's global allocator, mirroring the server binary.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[test]
+fn it_makes_no_difference_where_the_keys_are() {
+    run(async {
+        let (alone, alone_port) = boot(1);
+        for (shards, seed) in [(2, 1), (3, 2), (4, 3), (8, 4)] {
+            let mut expected = Client::connect(alone_port).await;
+            expected.ask("FLUSHALL").await;
+            let (server, port) = boot(shards);
+            let connections = 2 * shards;
+            compare(
+                Like::OneShard,
+                &mut expected,
+                port,
+                connections,
+                seed,
+                3_000,
+            )
+            .await;
+            server.shutdown_and_join().unwrap();
+        }
+        alone.shutdown_and_join().unwrap();
+    });
+}
+
+const SHARDS: usize = 4;
+
+/// Have a number of clients send one command each, all at the same moment. Returns the replies.
+async fn all_at_once(clients: &mut Vec<Client>, commands: Vec<String>) -> Vec<String> {
+    let mut sending = JoinSet::new();
+    for (number, command) in commands.into_iter().enumerate() {
+        let mut client = clients.remove(0);
+        sending.spawn_local(async move {
+            let reply = client.ask(command).await;
+            (number, client, reply)
+        });
+    }
+    let mut done = sending.join_all().await;
+    done.sort_unstable_by_key(|(number, ..)| *number);
+    let mut replies = Vec::new();
+    for (_, client, reply) in done {
+        clients.push(client);
+        replies.push(reply);
+    }
+    replies
+}
+
+fn count(replies: &[String], reply: &str) -> usize {
+    replies.iter().filter(|other| *other == reply).count()
+}
+
+/// These look at one shard to know what to do on another. Of several clients that want the same thing,
+/// only one must find it there.
+#[test]
+fn only_one_client_gets_it() {
+    const CLIENTS: usize = 8;
+    run(async {
+        let (server, port) = boot(SHARDS);
+        let mut clients = Vec::new();
+        for _ in 0..CLIENTS {
+            clients.push(Client::connect(port).await);
+        }
+        let mut client = Client::connect(port).await;
+        let keys = keys_of_each_shard(SHARDS, 2 + CLIENTS);
+        let of_shard = |shard: usize| &keys[shard * (2 + CLIENTS)..][..2 + CLIENTS];
+        let (from, to) = (of_shard(1), of_shard(2));
+        let (a, b) = (&from[0], &to[0]);
+        for round in 0..100 {
+            client.ask("FLUSHALL").await;
+            // They want the same two keys. Each names them in another order.
+            let set = |n: usize| match n % 2 {
+                0 => format!("MSETNX {a} {n} {b} {n}"),
+                _ => format!("MSETNX {b} {n} {a} {n}"),
+            };
+            let replies = all_at_once(&mut clients, (0..CLIENTS).map(set).collect()).await;
+            assert_eq!(count(&replies, ":1"), 1, "round {round}: {replies:?}");
+            let winner = replies.iter().position(|reply| reply == ":1").unwrap();
+            assert_eq!(
+                client.ask(format!("MGET {a} {b}")).await,
+                format!("[${winner} ${winner}]"),
+                "round {round}"
+            );
+
+            client
+                .send([format!("DEL {a} {b}"), format!("SADD {a} member")])
+                .await;
+            assert_eq!([client.reply().await, client.reply().await], [":2", ":1"]);
+            let replies =
+                all_at_once(&mut clients, vec![format!("SMOVE {a} {b} member"); CLIENTS]).await;
+            assert_eq!(count(&replies, ":1"), 1, "round {round}: {replies:?}");
+            assert_eq!(
+                count(&replies, ":0"),
+                CLIENTS - 1,
+                "round {round}: {replies:?}"
+            );
+            assert_eq!(client.ask(format!("SMEMBERS {b}")).await, "[$member]");
+
+            // Each has a key of its own, and they all want the same new name for it.
+            client.ask(format!("DEL {b}")).await;
+            let sources = &from[2..];
+            for (n, source) in sources.iter().enumerate() {
+                client.ask(format!("SET {source} {n}")).await;
+            }
+            let renames = sources
+                .iter()
+                .map(|source| format!("RENAMENX {source} {b}"));
+            let replies = all_at_once(&mut clients, renames.collect()).await;
+            assert_eq!(count(&replies, ":1"), 1, "round {round}: {replies:?}");
+            for (n, source) in sources.iter().enumerate() {
+                let at = if replies[n] == ":1" { b } else { source };
+                assert_eq!(client.ask(format!("GET {at}")).await, format!("${n}"));
+            }
+            assert_eq!(
+                client.ask(format!("EXISTS {}", sources.join(" "))).await,
+                format!(":{}", CLIENTS - 1)
+            );
+
+            // The first list has too few elements for all of them, and even with the second one some get
+            // nothing.
+            client.ask("FLUSHALL").await;
+            client.ask(format!("RPUSH {a} 0 1 2")).await;
+            client.ask(format!("RPUSH {b} 3 4")).await;
+            let replies =
+                all_at_once(&mut clients, vec![format!("LMPOP 2 {a} {b} LEFT"); CLIENTS]).await;
+            let mut got = replies.clone();
+            got.sort_unstable();
+            let mut expected: Vec<String> = (0..5)
+                .map(|n| format!("[${} [${n}]]", if n < 3 { a } else { b }))
+                .collect();
+            expected.resize(CLIENTS, "*-1".to_owned());
+            expected.sort_unstable();
+            assert_eq!(got, expected, "round {round}");
+        }
+        drop((clients, client));
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// While some clients send such commands one after the other, another one looks at the keys. It must never
+/// find something that is neither how it was before a command nor how it is afterwards.
+#[test]
+fn nobody_sees_a_command_half_done() {
+    run(async {
+        let (server, port) = boot(SHARDS);
+        let keys = keys_of_each_shard(SHARDS, 4);
+        // Of each kind there is a key on every shard.
+        let [name, list, set, marker] = [0, 1, 2, 3].map(|n| {
+            let keys = keys.iter().skip(n).step_by(4);
+            keys.cloned().collect::<Vec<String>>()
+        });
+        let mut client = Client::connect(port).await;
+        client.ask(format!("SET {} value", name[0])).await;
+        client.ask(format!("RPUSH {} 1 2 3 4 5 6", list[1])).await;
+        client.ask(format!("SADD {} 1 2 3 4 5 6", set[2])).await;
+        for db in ["2", "3"] {
+            client.ask(format!("SELECT {db}")).await;
+            for marker in &marker {
+                client.ask(format!("SET {marker} {db}")).await;
+            }
+        }
+        client.ask("SELECT 0").await;
+
+        let renames = (0..SHARDS).map(|n| (&name[n], &name[(n + 1) % SHARDS]));
+        let there_and_back = (1..7).flat_map(|n| [(2, 0, n), (0, 2, 7 - n)]);
+        let busy: [Vec<String>; 4] = [
+            renames.map(|(a, b)| format!("RENAME {a} {b}")).collect(),
+            vec![
+                format!("LMOVE {} {} LEFT RIGHT", list[1], list[3]),
+                format!("RPOPLPUSH {} {}", list[3], list[1]),
+                format!("LMOVE {} {} RIGHT LEFT", list[1], list[3]),
+            ],
+            there_and_back
+                .map(|(from, to, member)| format!("SMOVE {} {} {member}", set[from], set[to]))
+                .collect(),
+            vec!["SWAPDB 2 3".to_owned()],
+        ];
+        let over = Rc::new(Cell::new(false));
+        let mut at_work = JoinSet::new();
+        for commands in busy {
+            let over = over.clone();
+            let mut client = Client::connect(port).await;
+            at_work.spawn_local(async move {
+                while !over.get() {
+                    client.send(&commands).await;
+                    for command in &commands {
+                        let reply = client.reply().await;
+                        assert!(!reply.starts_with('-'), "{command}: {reply}");
+                    }
+                }
+            });
+        }
+
+        let get_all = marker.iter().map(|marker| format!("GET {marker}"));
+        let look: Vec<String> = [
+            format!("EXISTS {}", name.join(" ")),
+            format!("LLEN {}", list[1]),
+            format!("LLEN {}", list[3]),
+            format!("SCARD {}", set[0]),
+            format!("SCARD {}", set[2]),
+            "SELECT 2".to_owned(),
+        ]
+        .into_iter()
+        .chain(get_all)
+        .chain(["SELECT 0".to_owned()])
+        .collect();
+        for _ in 0..1_500 {
+            let seen = client.transaction(&look).await;
+            let seen: Vec<&str> = seen.trim_matches(['[', ']']).split(' ').collect();
+            let number = |at: usize| seen[at][1..].parse::<u32>().unwrap();
+            assert_eq!(number(0), 1, "RENAME: {seen:?}");
+            assert_eq!(number(1) + number(2), 6, "LMOVE: {seen:?}");
+            assert_eq!(number(3) + number(4), 6, "SMOVE: {seen:?}");
+            let markers = &seen[6..][..SHARDS];
+            assert!(
+                markers.iter().all(|one| one == &markers[0]),
+                "SWAPDB: {seen:?}"
+            );
+            // This one reads two shards, and then writes to a third.
+            let union = format!("SUNIONSTORE union:{{{}}} {} {}", marker[1], set[0], set[2]);
+            assert_eq!(client.ask(union).await, ":6");
+        }
+        over.set(true);
+        at_work.join_all().await;
+        drop(client);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// Whichever command brings something that somebody waits for: one of them gets it.
+#[test]
+fn a_waiting_client_gets_what_such_a_command_brings() {
+    run(async {
+        let (server, port) = boot(SHARDS);
+        let keys = keys_of_each_shard(SHARDS, 1);
+        let (from, to) = (&keys[0], &keys[2]);
+        let mut client = Client::connect(port).await;
+        let (list, sorted_set) = (format!("RPUSH {from} 1"), format!("ZADD {from} 1 1"));
+        for (kind, prepare, command) in [
+            ("BLPOP", &list, format!("RENAME {from} {to}")),
+            ("BLPOP", &list, format!("RENAMENX {from} {to}")),
+            ("BLPOP", &list, format!("COPY {from} {to}")),
+            ("BLPOP", &list, format!("RPOPLPUSH {from} {to}")),
+            ("BLPOP", &list, format!("LMOVE {from} {to} LEFT LEFT")),
+            ("BLPOP", &list, format!("SORT {from} STORE {to}")),
+            ("BZPOPMIN", &sorted_set, format!("RENAME {from} {to}")),
+            (
+                "BZPOPMIN",
+                &sorted_set,
+                format!("ZUNIONSTORE {to} 1 {from}"),
+            ),
+            (
+                "BZPOPMIN",
+                &sorted_set,
+                format!("ZRANGESTORE {to} {from} 0 -1"),
+            ),
+        ] {
+            client.ask("FLUSHALL").await;
+            // Some of them are connected to the shard of the key, some to others.
+            let mut waiting = JoinSet::new();
+            for _ in 0..4 * SHARDS {
+                let mut client = Client::connect(port).await;
+                let wait = format!("{kind} {to} 5");
+                client.send([&wait]).await;
+                waiting.spawn_local(async move { client.reply().await });
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            client.ask(prepare).await;
+            let reply = client.ask(&command).await;
+            assert!(!reply.starts_with('-'), "{command}: {reply}");
+            let first = waiting.join_next().await.unwrap().unwrap();
+            assert!(
+                first.starts_with(&format!("[${to} $1")),
+                "{command}: {first}"
+            );
+            assert_eq!(client.ask(format!("EXISTS {to}")).await, ":0", "{command}");
+            waiting.abort_all();
+        }
+        drop(client);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// Over the memory limit, everything that adds data is refused, and has changed nothing. What needs no more
+/// memory still works, above all what frees some.
+#[test]
+fn over_the_memory_limit_nothing_adds_data() {
+    const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
+    run(async {
+        for shards in [1, SHARDS] {
+            let (server, port) = boot(shards);
+            // On each shard there is one of these, and names that are free.
+            let keys = keys_of_each_shard(SHARDS, 4);
+            let [string, list, set, scored] = [0, 5, 10, 15].map(|n| keys[n].as_str());
+            let [free, also_free] = [1, 7].map(|n| keys[n].as_str());
+            let mut client = Client::connect(port).await;
+            for prepare in [
+                format!("SET {string} value"),
+                format!("RPUSH {list} 1 2 3"),
+                format!("SADD {set} 1 2 3"),
+                format!("ZADD {scored} 1 1"),
+                "CONFIG SET maxmemory-policy noeviction".to_owned(),
+                "CONFIG SET maxmemory 1".to_owned(),
+            ] {
+                let reply = client.ask(&prepare).await;
+                assert!(!reply.starts_with('-'), "{prepare}: {reply}");
+            }
+            let refused = [
+                format!("SET {free} value"),
+                format!("MSET {free} 1 {also_free} 2"),
+                format!("MSETNX {free} 1 {also_free} 2"),
+                format!("MSETEX 2 {free} 1 {also_free} 2"),
+                format!("COPY {string} {also_free}"),
+                format!("LMOVE {list} {free} LEFT LEFT"),
+                format!("RPOPLPUSH {list} {free}"),
+                format!("SORT {list} STORE {free}"),
+                format!("SUNIONSTORE {free} {set} {also_free}"),
+                format!("SINTERSTORE {free} {set} {set}"),
+                format!("SDIFFSTORE {free} {set} {also_free}"),
+                format!("ZUNIONSTORE {free} 2 {set} {scored}"),
+                format!("ZRANGESTORE {free} {scored} 0 -1"),
+                format!("BITOP NOT {also_free} {string}"),
+                format!("PFMERGE {free} {also_free}"),
+            ];
+            for command in &refused {
+                assert_eq!(client.ask(command).await, format!("-{OOM}"), "{command}");
+            }
+            // Clients come to the shards in turn. So for each of them the transaction is at home, on one
+            // other shard, or on several.
+            for _ in 0..shards {
+                let mut client = Client::connect(port).await;
+                for command in &refused {
+                    let transaction = [&format!("DEL {string}"), command];
+                    assert_eq!(
+                        client.transaction(&transaction).await,
+                        format!("-EXECABORT Transaction discarded because of: {OOM}"),
+                        "{command}"
+                    );
+                }
+                let on_one_shard = [format!("GET {string}"), format!("APPEND {string} 1")];
+                let reply = client.transaction(&on_one_shard).await;
+                assert!(reply.contains(OOM), "{reply}");
+            }
+            assert_eq!(client.ask("DBSIZE").await, ":4");
+            assert_eq!(client.ask(format!("GET {string}")).await, "$value");
+            let all = client.ask(format!("LRANGE {list} 0 -1")).await;
+            assert_eq!(all, "[$1 $2 $3]");
+
+            for (command, reply) in [
+                (format!("RENAME {string} {also_free}"), "+OK"),
+                (format!("SMOVE {set} {free} 1"), ":1"),
+                (
+                    format!("LMPOP 2 {string} {list} LEFT"),
+                    &format!("[${list} [$1]]"),
+                ),
+                (format!("MGET {string} {also_free}"), "[$-1 $value]"),
+                (format!("DEL {list} {scored}"), ":2"),
+            ] {
+                assert_eq!(client.ask(&command).await, reply, "{command}");
+            }
+            let frees = [format!("GET {also_free}"), format!("DEL {set} {free}")];
+            assert_eq!(client.transaction(&frees).await, "[$value :2]");
+            client.ask("CONFIG SET maxmemory 0").await;
+            let copies = client.ask(format!("COPY {also_free} {string}")).await;
+            assert_eq!(copies, ":1");
+            drop(client);
+            server.shutdown_and_join().unwrap();
+        }
+    });
+}

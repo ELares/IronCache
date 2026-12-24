@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Where a command runs, and how it runs when that is more than one shard (COORDINATOR.md #107).
 //!
-//! The router uses this for a single command, and a transaction ([`super::serve_txn`]) for each
-//! command it contains. For a command that needs several shards the two only differ in the inbox: a
-//! transaction passes the one of its session, which leads past its own locks.
+//! A command that comes by itself is run by [`run_by_itself`], one in a transaction by
+//! [`super::serve_txn`]. For a command that needs several shards the two hardly differ: both use
+//! [`run_spanning`], and give it the inbox of a session if it needs to have the keys to itself.
 
-use super::{
-    dispatch_spanning_combine, encode_into, is_fan_out_multikey, is_fan_out_spanning_combine,
-    is_fan_out_spanning_move, is_spanning_move_reject, unsupported_across_shards,
-};
-use crate::coordinator;
+use super::{HomeShard, begin_steps, encode_into, publish_pending_keyspace_events};
+use crate::coordinator::Inbox;
+use crate::locks::{self, Access};
+use crate::session::{Part, Refusal, Session};
+use crate::shards::{Shards, command};
 use bytes::Bytes;
-use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, Request, SlotScan, Value, is_blocking_pop, route};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a command runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +49,9 @@ impl Place {
         let by_keys = || {
             let keys = route::command_keys(cmd_upper, request);
             match route::owner_shard_set(&keys, home.total) {
+                Some(shard) if leads_elsewhere(cmd_upper, request, shard, home) => {
+                    Place::Spanning(Spanning::Sort)
+                }
                 Some(shard) => on(shard),
                 None if matches!(keys, route::KeySpec::Many(_)) => {
                     Spanning::of_keys(cmd_upper).map_or(Place::Home, Place::Spanning)
@@ -62,6 +65,9 @@ impl Place {
             route::CommandClass::KeyedMulti => by_keys(),
             route::CommandClass::WholeKeyspace => Place::Spanning(Spanning::WholeKeyspace),
             route::CommandClass::AlwaysHome if is_blocking_pop(cmd_upper) => by_keys(),
+            route::CommandClass::AlwaysHome if cmd_upper == b"SWAPDB" && home.total > 1 => {
+                Place::Spanning(Spanning::SwapDatabases)
+            }
             // Outside of cluster mode this command is an error, and so is a malformed one. The home
             // dispatch has the right words for both.
             route::CommandClass::AlwaysHome
@@ -73,6 +79,16 @@ impl Place {
             route::CommandClass::AlwaysHome => Place::Home,
         }
     }
+}
+
+/// Whether this is a `SORT` that may read keys on other shards than `shard`, which has all the keys that
+/// it names: a `BY` or `GET` pattern can lead anywhere.
+fn leads_elsewhere(cmd_upper: &[u8], request: &Request, shard: usize, home: ShardId) -> bool {
+    home.total > 1
+        && matches!(cmd_upper, b"SORT" | b"SORT_RO")
+        && !ironcache_server::sort_patterns_stay(request, |slot| {
+            route::slot_to_shard(slot, home.total) == shard
+        })
 }
 
 /// How a command runs that needs more than one shard.
@@ -88,37 +104,81 @@ pub(crate) enum Spanning {
     /// The keys are read and combined, and the result may be written to one more: `SINTERSTORE`,
     /// `BITOP`, `PFCOUNT`.
     Combine,
-    /// An element goes from one key to another: `SMOVE`, `LMOVE`.
-    Move,
-    /// `MSETNX`: it looks at all the keys, and then writes all of them or none.
-    SetIfNone,
-    /// It pops from the first of its keys that has something. Only the blocking pops do this so far, and
-    /// only in a transaction, where they do not block: anywhere else they are caught earlier.
-    FirstWithData,
-    /// It would need a step that does not exist between shards yet: `RENAME`, `LMPOP`. It gets an error
-    /// that says so, instead of silently working on the keys of one shard only.
-    Unsupported,
+    /// `SORT` and `SORT_RO`. The elements can lead to further keys, which the command does not name.
+    Sort,
+    /// `SMOVE`: a member goes from one set to another.
+    MoveMember,
+    /// `LMOVE` and `RPOPLPUSH`: an element goes from one list to another. `BLMOVE` and `BRPOPLPUSH` only
+    /// get here in a transaction, where they do not block. Anywhere else they are caught earlier.
+    MoveElement,
+    /// `RENAME`, `RENAMENX` and `COPY`: a key gets the whole value of another.
+    HandOver,
+    /// `MSETNX` and `MSETEX`: they look at all the keys, and then set all of them or none.
+    SetAll,
+    /// `LMPOP` and `ZMPOP`: they pop from the first of the keys that exists. So do the blocking pops in a
+    /// transaction.
+    PopFromFirst,
+    /// `SWAPDB`: every shard has a part of each database.
+    SwapDatabases,
 }
 
 impl Spanning {
     /// How the multi-key command `cmd_upper` runs when its keys are on more than one shard.
     fn of_keys(cmd_upper: &[u8]) -> Option<Self> {
-        if is_fan_out_multikey(cmd_upper) {
-            Some(Spanning::EachKey)
-        } else if is_fan_out_spanning_combine(cmd_upper) {
-            Some(Spanning::Combine)
-        } else if is_fan_out_spanning_move(cmd_upper)
-            || matches!(cmd_upper, b"BLMOVE" | b"BRPOPLPUSH")
-        {
-            Some(Spanning::Move)
-        } else if cmd_upper == b"MSETNX" {
-            Some(Spanning::SetIfNone)
-        } else if is_blocking_pop(cmd_upper) {
-            Some(Spanning::FirstWithData)
-        } else if is_spanning_move_reject(cmd_upper) {
-            Some(Spanning::Unsupported)
-        } else {
-            None
+        Some(match cmd_upper {
+            b"MGET" | b"MSET" | b"DEL" | b"EXISTS" | b"UNLINK" | b"TOUCH" => Spanning::EachKey,
+            b"SINTER" | b"SUNION" | b"SDIFF" | b"SINTERCARD" | b"SINTERSTORE" | b"SUNIONSTORE"
+            | b"SDIFFSTORE" | b"ZINTER" | b"ZUNION" | b"ZDIFF" | b"ZINTERCARD" | b"ZINTERSTORE"
+            | b"ZUNIONSTORE" | b"ZDIFFSTORE" | b"ZRANGESTORE" | b"BITOP" | b"PFCOUNT"
+            | b"PFMERGE" => Spanning::Combine,
+            b"SORT" | b"SORT_RO" => Spanning::Sort,
+            b"SMOVE" => Spanning::MoveMember,
+            b"LMOVE" | b"RPOPLPUSH" | b"BLMOVE" | b"BRPOPLPUSH" => Spanning::MoveElement,
+            b"RENAME" | b"RENAMENX" | b"COPY" => Spanning::HandOver,
+            b"MSETNX" | b"MSETEX" => Spanning::SetAll,
+            b"LMPOP" | b"ZMPOP" | b"BLPOP" | b"BRPOP" | b"BLMPOP" | b"BZPOPMIN" | b"BZPOPMAX"
+            | b"BZMPOP" => Spanning::PopFromFirst,
+            _ => return None,
+        })
+    }
+
+    /// Whether other clients have to keep off the keys until `request` is done.
+    ///
+    /// They have to if it changes something that depends on what it has seen on another shard. If it only
+    /// reads, it sees what is there on each shard at some moment, which need not be the same one for all
+    /// of them. Who needs that puts it into a `MULTI`.
+    fn needs_a_session(self, cmd_upper: &[u8], request: &Request) -> bool {
+        match self {
+            Spanning::WholeKeyspace | Spanning::Slot(_) | Spanning::EachKey => false,
+            Spanning::SwapDatabases => true,
+            Spanning::Combine
+            | Spanning::Sort
+            | Spanning::MoveMember
+            | Spanning::MoveElement
+            | Spanning::HandOver
+            | Spanning::SetAll
+            | Spanning::PopFromFirst => {
+                locks::keys_of(cmd_upper, request).any(|(_, access)| access == Access::Write)
+            }
+        }
+    }
+
+    /// Whether the shards do their parts of it without knowing what the command is. Then what subscribers
+    /// are told about it (keyspace events) is up to the shard that runs it.
+    fn tells_at_home(self) -> bool {
+        match self {
+            Spanning::Combine
+            | Spanning::Sort
+            | Spanning::HandOver
+            | Spanning::SetAll
+            | Spanning::SwapDatabases => true,
+            // These are taken apart into commands, or the shards run the command itself.
+            Spanning::WholeKeyspace
+            | Spanning::Slot(_)
+            | Spanning::EachKey
+            | Spanning::MoveMember
+            | Spanning::MoveElement
+            | Spanning::PopFromFirst => false,
         }
     }
 }
@@ -128,157 +188,195 @@ impl Spanning {
 /// In shard-owners mode (#526) every shard is a cluster node of its own to the clients, and has exactly
 /// the slots of that node (#520). There `DBSIZE` answers for one node, as in Redis Cluster. A cluster
 /// tool that asks every node would otherwise count all the keys once per shard.
-pub(crate) fn shards_are_nodes(ctx: &ServerContext) -> bool {
+fn shards_are_nodes(ctx: &ServerContext) -> bool {
     ctx.cluster_mode() == ironcache_config::ClusterMode::ShardOwners
 }
 
-/// Run `request`, which needs more than one shard, and encode its reply into `out`.
-///
-/// The shards count what it does to their data. Counting the command itself is up to the caller.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_spanning(
+/// Add what a command touches, which runs at `place`, to what a session needs from each shard.
+pub(crate) fn add_parts(
+    parts: &mut BTreeMap<usize, Part>,
     ctx: &ServerContext,
-    conn: &ConnState,
     home: ShardId,
-    inbox: &coordinator::Inbox,
+    place: Place,
+    cmd_upper: &[u8],
+    request: &Request,
+) {
+    let room = ironcache_server::room_needed(cmd_upper, request);
+    let mut grow = BTreeSet::new();
+    for (key, access) in locks::keys_of(cmd_upper, request) {
+        let shard = route::owner_shard(key, home.total);
+        let part = parts.entry(shard).or_default();
+        part.locks.add_key(key.clone(), access);
+        if room > 0 && access == Access::Write && grow.insert(shard) {
+            part.room += room;
+        }
+    }
+    if let Some(access) = locks::whole_shard(cmd_upper, request) {
+        let shards = match place {
+            Place::Shard(shard) => shard..shard + 1,
+            Place::Spanning(_) if !shards_are_nodes(ctx) => 0..home.total,
+            Place::Home | Place::Spanning(_) => home.index..home.index + 1,
+        };
+        for shard in shards {
+            parts.entry(shard).or_default().locks.add_whole(access);
+        }
+    }
+}
+
+/// Run `request`, which needs more than one shard and is not part of a transaction, and encode its reply
+/// into `out`.
+pub(crate) async fn run_by_itself(
+    home: HomeShard<'_>,
+    conn: &ConnState,
     spanning: Spanning,
     cmd_upper: &[u8],
     request: &Request,
     out: &mut Vec<u8>,
 ) {
-    let (db, proto) = (conn.db, conn.proto);
-    match spanning {
-        Spanning::WholeKeyspace => {
-            let home_only = shards_are_nodes(ctx);
-            if cmd_upper == b"SCAN" {
-                // Each call walks one shard; the cursor says which. With `home_only` it never moves on
-                // to another.
-                crate::whole_keyspace::scan_cross_shard(
-                    inbox, ctx, request, db, home.index, out, proto, home_only,
-                )
-                .await;
-            } else if home_only {
-                crate::whole_keyspace::run_home_only(inbox, ctx, request, db, out, proto).await;
-            } else {
-                // RANDOMKEY picks one of the shards' answers with a number from this shard's Env RNG
-                // seam (ADR-0003). Nothing else may draw one: that would change what RANDOMKEY, SPOP
-                // and random eviction get next, and a replay would no longer match.
-                let pick = if cmd_upper == b"RANDOMKEY" {
-                    crate::whole_keyspace::randomkey_pick(request)
-                } else {
-                    0
-                };
-                crate::whole_keyspace::fan_out_and_merge(
-                    inbox, ctx, cmd_upper, request, db, home.index, pick, out, proto,
-                )
-                .await;
+    let refused = if spanning.needs_a_session(cmd_upper, request) {
+        let mut parts = BTreeMap::new();
+        let place = Place::Spanning(spanning);
+        add_parts(&mut parts, home.ctx, home.id, place, cmd_upper, request);
+        match Session::open(home.ctx, home.id, home.inbox, parts).await {
+            Ok(session) => {
+                let inbox = &session.inbox;
+                run_spanning(home, inbox, conn, spanning, cmd_upper, request, out).await;
+                // Subscribers get to know about it before anybody else can go on with the keys.
+                return publish_pending_keyspace_events(home.inbox, home.id.index);
             }
+            Err(refusal) => refusal,
         }
-        Spanning::Slot(scan) => {
-            // Ask every shard with the internal form of the command, and add up or join the answers.
-            let (verb, args): (&'static [u8], _) = match scan {
-                SlotScan::Count { slot } => (
-                    ironcache_server::ICCOUNTKEYSINSLOT,
-                    vec![slot.to_string().into()],
-                ),
-                SlotScan::Get { slot, count } => (
-                    ironcache_server::ICGETKEYSINSLOT,
-                    vec![slot.to_string().into(), count.to_string().into()],
-                ),
-            };
-            let internal = command(verb, args);
-            crate::whole_keyspace::fan_out_and_merge(
-                inbox, ctx, verb, &internal, db, home.index, 0, out, proto,
-            )
-            .await;
+    } else {
+        // What a write does on several shards is done as a whole before the save at the end of the
+        // process, or it does not begin. (A session sees to that by itself.)
+        let steps = if ironcache_server::is_write(cmd_upper) {
+            begin_steps()
+        } else {
+            Ok(None)
+        };
+        match steps {
+            Ok(_until_it_is_done) => {
+                let inbox = home.inbox;
+                return run_spanning(home, inbox, conn, spanning, cmd_upper, request, out).await;
+            }
+            Err(()) => Refusal::Loading,
         }
-        Spanning::EachKey => {
-            crate::multikey::fan_out_multikey(inbox, ctx, cmd_upper, request, db, home, out, proto)
-                .await;
-        }
-        Spanning::Combine => {
-            dispatch_spanning_combine(ctx, conn, home, inbox, cmd_upper, request, out).await;
-        }
-        Spanning::Move => {
-            // A blocking move that does not block is a plain one, without the timeout.
-            let plain = is_blocking_pop(cmd_upper).then(|| {
-                ironcache_server::parse_block(cmd_upper, request)?;
-                let (verb, end): (&'static [u8], _) = match cmd_upper {
-                    b"BLMOVE" => (b"LMOVE", 5),
-                    _ => (b"RPOPLPUSH", 3),
-                };
-                Ok::<_, ErrorReply>((verb, command(verb, request.args[1..end].to_vec())))
-            });
-            let (cmd_upper, request) = match &plain {
-                None => (cmd_upper, request),
-                Some(Ok((verb, request))) => (*verb, request),
-                Some(Err(error)) => return encode_into(out, &Value::error(error.clone()), proto),
-            };
-            crate::spanning_move::fan_out_spanning_move(
-                inbox, ctx, cmd_upper, request, db, home, out, proto,
-            )
-            .await;
-        }
-        Spanning::SetIfNone => {
-            crate::spanning_move::fan_out_spanning_msetnx(
-                inbox, ctx, request, db, home, out, proto,
-            )
-            .await;
-        }
-        Spanning::FirstWithData => {
-            let reply = pop_from_first_with_data(ctx, home, inbox, db, cmd_upper, request).await;
-            encode_into(out, &reply, proto);
-        }
-        Spanning::Unsupported => {
-            encode_into(
-                out,
-                &Value::error(unsupported_across_shards(cmd_upper)),
-                proto,
-            );
-        }
-    }
+    };
+    encode_into(out, &Value::error(refused.into_error()), conn.proto);
 }
 
-/// Run a blocking pop, without blocking, for one of its keys after the other, until one has something.
-async fn pop_from_first_with_data(
-    ctx: &ServerContext,
-    home: ShardId,
-    inbox: &coordinator::Inbox,
-    db: u32,
+/// Run `request`, which needs more than one shard, and encode its reply into `out`. `inbox` leads to the
+/// shards: past the locks of a session if there is one.
+///
+/// The shards count what it does to their data. Counting the command itself is up to the caller.
+pub(crate) async fn run_spanning(
+    home: HomeShard<'_>,
+    inbox: &Inbox,
+    conn: &ConnState,
+    spanning: Spanning,
     cmd_upper: &[u8],
     request: &Request,
-) -> Value {
-    let args = &request.args;
-    // `BLMPOP timeout numkeys key [key ...] LEFT`, but `BLPOP key [key ...] timeout`.
-    let (before, keys) = match cmd_upper {
-        b"BLMPOP" | b"BZMPOP" => (vec![args[1].clone(), Bytes::from_static(b"1")], 3),
-        _ => (Vec::new(), 1),
+    out: &mut Vec<u8>,
+) {
+    let shards = Shards {
+        ctx: home.ctx,
+        home: home.id,
+        inbox,
+        db: conn.db,
     };
-    let mut after = keys;
-    if let route::KeySpec::Many(names) = route::command_keys(cmd_upper, request) {
-        after += names.len();
-    }
-    for key in &args[keys..after] {
-        let mut one = before.clone();
-        one.push(key.clone());
-        one.extend_from_slice(&args[after..]);
-        let one = command(&args[0], one);
-        let owner = route::owner_shard(key, home.total);
-        let reply = coordinator::run_on_owner(inbox, ctx, home, owner, &one, db).await;
-        if !matches!(reply, Value::Array(None)) {
-            return reply;
+    let reply = match spanning {
+        Spanning::WholeKeyspace => {
+            return run_whole_keyspace(shards, conn, cmd_upper, request, out).await;
         }
+        Spanning::Slot(scan) => return run_slot_scan(shards, conn, scan, out).await,
+        Spanning::EachKey => {
+            return crate::multikey::fan_out_multikey(
+                inbox, home.ctx, cmd_upper, request, conn.db, home.id, out, conn.proto,
+            )
+            .await;
+        }
+        Spanning::Combine => crate::spanning_combine::combine(shards, cmd_upper, request).await,
+        Spanning::Sort => crate::spanning_sort::sort(shards, cmd_upper, request).await,
+        Spanning::MoveMember => crate::spanning_move::move_member(shards, request).await,
+        Spanning::MoveElement => {
+            crate::spanning_move::move_element(shards, cmd_upper, request).await
+        }
+        Spanning::HandOver => crate::spanning_move::hand_over(shards, cmd_upper, request).await,
+        Spanning::SetAll => crate::multikey::set_all(shards, cmd_upper, request).await,
+        Spanning::PopFromFirst => crate::multikey::pop_from_first(shards, cmd_upper, request).await,
+        Spanning::SwapDatabases => crate::spanning_move::swap_databases(shards, request).await,
+    };
+    let reply = reply.unwrap_or_else(Value::error);
+    if spanning.tells_at_home() {
+        ironcache_config::notify::set_command_flags(home.ctx.runtime.notify_flags());
+        ironcache_server::notify::notify_for_command(cmd_upper, request, &reply, conn.db);
     }
-    ironcache_server::block_timeout_reply()
+    encode_into(out, &reply, conn.proto);
 }
 
-/// The command `name` with `args`.
-fn command(name: &[u8], args: Vec<Bytes>) -> Request {
-    Request {
-        args: std::iter::once(Bytes::copy_from_slice(name))
-            .chain(args)
-            .collect(),
+/// Run a command that is about all the keys there are.
+async fn run_whole_keyspace(
+    shards: Shards<'_>,
+    conn: &ConnState,
+    cmd_upper: &[u8],
+    request: &Request,
+    out: &mut Vec<u8>,
+) {
+    let Shards {
+        ctx,
+        home,
+        inbox,
+        db,
+    } = shards;
+    let proto = conn.proto;
+    let home_only = shards_are_nodes(ctx);
+    if cmd_upper == b"SCAN" {
+        // Each call walks one shard; the cursor says which. With `home_only` it never moves on to another.
+        crate::whole_keyspace::scan_cross_shard(
+            inbox, ctx, request, db, home.index, out, proto, home_only,
+        )
+        .await;
+    } else if home_only {
+        crate::whole_keyspace::run_home_only(inbox, ctx, request, db, out, proto).await;
+    } else {
+        // RANDOMKEY picks one of the shards' answers with a number from this shard's Env RNG seam
+        // (ADR-0003). Nothing else may draw one: that would change what RANDOMKEY, SPOP and random
+        // eviction get next, and a replay would no longer match.
+        let pick = if cmd_upper == b"RANDOMKEY" {
+            crate::whole_keyspace::randomkey_pick(request)
+        } else {
+            0
+        };
+        crate::whole_keyspace::fan_out_and_merge(
+            inbox, ctx, cmd_upper, request, db, home.index, pick, out, proto,
+        )
+        .await;
     }
+}
+
+/// Ask every shard with the internal form of the command, and add up or join the answers.
+async fn run_slot_scan(shards: Shards<'_>, conn: &ConnState, scan: SlotScan, out: &mut Vec<u8>) {
+    let (verb, args) = match scan {
+        SlotScan::Count { slot } => (ironcache_server::ICCOUNTKEYSINSLOT, vec![slot.to_string()]),
+        SlotScan::Get { slot, count } => (
+            ironcache_server::ICGETKEYSINSLOT,
+            vec![slot.to_string(), count.to_string()],
+        ),
+    };
+    let args: Vec<Bytes> = args.into_iter().map(Bytes::from).collect();
+    let internal = command(verb, &args);
+    crate::whole_keyspace::fan_out_and_merge(
+        shards.inbox,
+        shards.ctx,
+        verb,
+        &internal,
+        shards.db,
+        shards.home.index,
+        0,
+        out,
+        conn.proto,
+    )
+    .await;
 }
 
 #[cfg(test)]

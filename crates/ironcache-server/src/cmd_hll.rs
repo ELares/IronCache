@@ -74,10 +74,8 @@ use std::collections::BTreeMap;
 
 /// The HLL precision: 2^14 = 16384 registers (Redis `HLL_P`).
 const HLL_P: u32 = 14;
-/// The number of registers, 2^P (Redis `HLL_REGISTERS`). `pub` so the cross-shard
-/// coordinator can size its working union register array to the EXACT same width as the
-/// single-shard estimator (COORDINATOR.md #107, Stage 2b-3).
-pub const HLL_REGISTERS: usize = 1 << HLL_P; // 16384
+/// The number of registers, 2^P (Redis `HLL_REGISTERS`).
+const HLL_REGISTERS: usize = 1 << HLL_P; // 16384
 /// Bits per dense register (Redis `HLL_BITS`).
 const HLL_BITS: usize = 6;
 /// The maximum value a 6-bit register can hold (Redis `HLL_REGISTER_MAX`).
@@ -264,11 +262,9 @@ fn mark_cache_invalid(buf: &mut [u8]) {
 /// Whether `bytes` is a valid DENSE HLL object: the exact dense length, the `HYLL`
 /// magic, and the dense encoding tag. A string that is not a valid (dense) HLL is the
 /// [`ErrorReply::hll_invalid_value`] error; a non-string is WRONGTYPE (checked by the
-/// caller before this). `pub` so the cross-shard coordinator validates a GET-gathered HLL
-/// string on the home core with the EXACT same check as the single-shard handler
-/// (COORDINATOR.md #107, Stage 2b-3).
+/// caller before this).
 #[must_use]
-pub fn is_valid_dense(bytes: &[u8]) -> bool {
+fn is_valid_dense(bytes: &[u8]) -> bool {
     bytes.len() == HLL_DENSE_SIZE && &bytes[0..4] == b"HYLL" && bytes[4] == HLL_DENSE
 }
 
@@ -300,12 +296,9 @@ fn dense_add(obj: &mut [u8], element: &[u8]) -> bool {
 /// Merge the source HLL object's registers into `max_regs` (per-register max), where
 /// `max_regs` is a working array of 16384 register values. Dispatches on the encoding byte:
 /// a DENSE source reads its packed register block; a SPARSE source walks its opcode stream.
-/// Used by PFCOUNT (multi-key union) and PFMERGE. `pub` so the cross-shard coordinator
-/// unions the GET-gathered HLL objects with the EXACT same per-register max as the
-/// single-shard PFCOUNT/PFMERGE (COORDINATOR.md #107, Stage 2b-3); `src_obj` MUST be a
-/// validated HLL object (the coordinator runs [`is_valid_hll`] on the home core first, as
-/// the single-shard handler does before this), so the sparse walk cannot run off the end.
-pub fn merge_into(max_regs: &mut [u8; HLL_REGISTERS], src_obj: &[u8]) {
+/// Used by PFCOUNT (multi-key union) and PFMERGE. `src_obj` MUST be a validated HLL object
+/// ([`read_hll`] sees to that), so the sparse walk cannot run off the end.
+fn merge_into(max_regs: &mut [u8; HLL_REGISTERS], src_obj: &[u8]) {
     if is_sparse_encoded(src_obj) {
         // Validated sparse: each VAL run raises `run` registers to at least `value`.
         sparse_walk(src_obj, |start, run, value| {
@@ -406,13 +399,10 @@ fn is_valid_sparse(bytes: &[u8]) -> bool {
         && sparse_walk(bytes, |_, _, _| {}) == Some(HLL_REGISTERS)
 }
 
-/// Whether `bytes` is a valid HLL object of EITHER encoding (dense or sparse). The
-/// encoding-agnostic gate the command handlers and the cross-shard coordinator use before
-/// operating on a GET-gathered HLL string; an invalid one is [`ErrorReply::hll_invalid_value`].
-/// `pub` so the coordinator validates a gathered HLL on the home core with the EXACT same
-/// check as the single-shard handlers (COORDINATOR.md #107, Stage 2b-3).
+/// Whether `bytes` is a valid HLL object of EITHER encoding (dense or sparse). An invalid one is
+/// [`ErrorReply::hll_invalid_value`].
 #[must_use]
-pub fn is_valid_hll(bytes: &[u8]) -> bool {
+fn is_valid_hll(bytes: &[u8]) -> bool {
     is_valid_dense(bytes) || is_valid_sparse(bytes)
 }
 
@@ -527,11 +517,9 @@ fn hll_from_nonzero(nonzero: &[(u16, u8)]) -> Vec<u8> {
 /// Build the smallest valid HLL object from a working register array: SPARSE when it fits,
 /// else DENSE. The register-array counterpart of `hll_from_nonzero`, so PFMERGE emits a
 /// COMPACT result (a merge of low-cardinality sources stays sparse rather than always
-/// materializing a 12304-byte dense object). `pub` so the cross-shard coordinator writes the
-/// SAME encoding as the single-shard PFMERGE (COORDINATOR.md #107, Stage 2b-3); the two
-/// paths MUST agree so a spanning PFMERGE is byte-identical to the single-shard write.
+/// materializing a 12304-byte dense object).
 #[must_use]
-pub fn hll_from_regs(regs: &[u8; HLL_REGISTERS]) -> Vec<u8> {
+fn hll_from_regs(regs: &[u8; HLL_REGISTERS]) -> Vec<u8> {
     let nonzero: Vec<(u16, u8)> = regs
         .iter()
         .enumerate()
@@ -685,11 +673,9 @@ fn hll_estimate(reghisto: &[i32; 64]) -> u64 {
 /// `as i64` cast would wrap that to -1 (a negative cardinality). Redis computes
 /// `(uint64_t) llroundl(+inf)` = `LLONG_MAX` and replies that large POSITIVE value, so
 /// saturating an out-of-`i64`-range estimate to `i64::MAX` matches Redis exactly while
-/// guaranteeing PFCOUNT is never negative. `pub` so the cross-shard coordinator's spanning
-/// PFCOUNT estimates the union with the EXACT same estimator as the single-shard PFCOUNT
-/// (COORDINATOR.md #107, Stage 2b-3), so the cross-shard count CAN NOT drift.
+/// guaranteeing PFCOUNT is never negative.
 #[must_use]
-pub fn estimate_reply(reghisto: &[i32; 64]) -> i64 {
+fn estimate_reply(reghisto: &[i32; 64]) -> i64 {
     i64::try_from(hll_estimate(reghisto)).unwrap_or(i64::MAX)
 }
 
@@ -705,11 +691,8 @@ fn dense_reghisto(obj: &[u8]) -> [i32; 64] {
 }
 
 /// Build the register-value histogram from a working register array (the union path).
-/// `pub` so the cross-shard coordinator histograms its unioned register array with the
-/// EXACT same path as the single-shard multi-key PFCOUNT (COORDINATOR.md #107, Stage
-/// 2b-3) before calling [`estimate_reply`].
 #[must_use]
-pub fn regs_reghisto(regs: &[u8; HLL_REGISTERS]) -> [i32; 64] {
+fn regs_reghisto(regs: &[u8; HLL_REGISTERS]) -> [i32; 64] {
     let mut reghisto = [0i32; 64];
     for &v in regs {
         reghisto[v as usize] += 1;
@@ -816,7 +799,7 @@ pub fn cmd_pfadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 /// UNION (per-register max across all existing valid HLLs). Missing keys contribute
 /// nothing. Any wrong-type or invalid-HLL input aborts with the matching error and NO
 /// partial result. READ-ONLY: it never writes (the cache is always recomputed, never
-/// written back). SINGLE-SHARD-PER-CONNECTION like the other multi-key commands.
+/// written back). This is for keys that are all on one shard.
 pub fn cmd_pfcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("pfcount"));
@@ -858,6 +841,43 @@ pub fn cmd_pfcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     Value::Integer(estimate_reply(&reghisto))
 }
 
+/// Read the HyperLogLog at `key`, one source of a union, or `None` if there is nothing. Anything else is
+/// an error.
+///
+/// This is for a union of keys on several shards ([`count_union`], [`merge_objects`]). With all of them on
+/// one, there is no need to copy.
+pub fn read_hll<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, ErrorReply> {
+    match crate::cmd_string::read_string(store, db, now, key)? {
+        Some(object) if !is_valid_hll(&object) => Err(ErrorReply::hll_invalid_value()),
+        object => Ok(object),
+    }
+}
+
+/// The reply of a `PFCOUNT`: how many elements the union of `objects` has.
+#[must_use]
+pub fn count_union(objects: &[Vec<u8>]) -> Value {
+    Value::Integer(estimate_reply(&regs_reghisto(&union_of(objects))))
+}
+
+/// What a `PFMERGE` stores: the union of `objects`.
+#[must_use]
+pub fn merge_objects(objects: &[Vec<u8>]) -> Vec<u8> {
+    hll_from_regs(&union_of(objects))
+}
+
+fn union_of(objects: &[Vec<u8>]) -> [u8; HLL_REGISTERS] {
+    let mut max_regs = [0u8; HLL_REGISTERS];
+    for object in objects {
+        merge_into(&mut max_regs, object);
+    }
+    max_regs
+}
+
 /// `PFMERGE destkey [sourcekey ...]` -> `+OK`. Computes the per-register max across the
 /// destination's current HLL (if any) and all source HLLs (each read through the
 /// encoding-agnostic [`merge_into`], so sparse and dense sources mix freely), and writes the
@@ -888,15 +908,25 @@ pub fn cmd_pfmerge<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
         }
     }
 
-    // Build the merged object (SPARSE when it fits, else dense) and write it to the
-    // destination through the store write path (so accounting + WATCH notify fire). Redis
-    // PRESERVES an existing destination's TTL: pfmergeCommand mutates the existing object in
-    // place (dbUnshareStringValue -> dbSetValue with keepTTL=1) and never touches the expires
-    // dict; a newly created destination simply has no TTL. ExpireWrite::Unchanged matches
-    // both cases (keep an existing deadline; a vacant entry gets none), like cmd_pfadd.
-    let merged = hll_from_regs(&max_regs);
-    let dest = req.args[1].clone();
-    store.rmw(db, &dest, now, move |_entry| RmwStep {
+    // Build the merged object (SPARSE when it fits, else dense).
+    store_merged(store, db, now, &req.args[1], hll_from_regs(&max_regs))
+}
+
+/// Store the result of a `PFMERGE` at `dest`, which was one of its sources, and reply `+OK`.
+///
+/// It goes through the store write path (so accounting + WATCH notify fire). Redis PRESERVES an existing
+/// destination's TTL: pfmergeCommand mutates the existing object in place (dbUnshareStringValue ->
+/// dbSetValue with keepTTL=1) and never touches the expires dict; a newly created destination simply has
+/// no TTL. ExpireWrite::Unchanged matches both cases (keep an existing deadline; a vacant entry gets
+/// none), like cmd_pfadd.
+pub fn store_merged<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    dest: &[u8],
+    merged: Vec<u8>,
+) -> Value {
+    store.rmw(db, dest, now, move |_entry| RmwStep {
         action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(merged))),
         expire: ExpireWrite::Unchanged,
         reply: Value::ok(),
@@ -1030,59 +1060,6 @@ fn pfdebug_todense<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
             }
         }
         RmwEntry::OccupiedMut(_) => unreachable!("cmd_pfdebug todense uses rmw, not rmw_mut"),
-    })
-}
-
-// ---------------------------------------------------------------------------
-// INTERNAL cross-shard PFMERGE dest-write verb (COORDINATOR.md #107, Stage 2b-3).
-// ---------------------------------------------------------------------------
-
-/// The internal token the cross-shard coordinator uses to write a merged HLL to the
-/// PFMERGE dest owner shard (COORDINATOR.md #107, Stage 2b-3). NOT a client command: the
-/// router gates it so a client sending it gets `unknown command`; only the coordinator
-/// issues it (via `dispatch_one_value` / `run_local_keyed`) after it has GATHERED the dest
-/// plus sources cross-shard and UNIONED their registers with the shared [`merge_into`]. See
-/// [`cmd_icstorehll`].
-///
-/// Unlike the set/zset `*STORE` (a blind overwrite CLEARING the dest TTL), a single-shard
-/// PFMERGE PRESERVES the dest's existing TTL and NEVER deletes the dest (an empty merge
-/// still ensures an empty dense HLL at the dest). A plain routed `SET dest <bytes>` would
-/// CLEAR the TTL, so PFMERGE needs this dedicated TTL-preserving verb rather than reusing
-/// SET (which is what the cross-shard BITOP dest write does, since BITOP DOES clear TTL).
-pub const ICSTOREHLL: &[u8] = b"__ICSTOREHLL";
-
-/// INTERNAL: `__ICSTOREHLL dest <dense-hll-bytes>` -> `+OK`. The dest-write half of the
-/// cross-shard PFMERGE (COORDINATOR.md #107, Stage 2b-3): write the supplied dense HLL
-/// object to `dest` on its OWNER shard with the EXACT TTL-PRESERVING semantics the
-/// single-shard [`cmd_pfmerge`] uses (`RmwAction::Replace` + `ExpireWrite::Unchanged`), so
-/// a spanning PFMERGE is byte-identical to the single-shard write AND keeps any existing
-/// dest deadline (a vacant dest simply gets no TTL). The coordinator gathers + unions the
-/// dest + sources itself (the shared [`merge_into`] + [`hll_from_regs`]) and passes the
-/// already-built object (sparse or dense) as `args[2]`, so this verb does NO HLL math; it is
-/// purely the owner-shard write. It is a single-key write keyed on `dest` (`args[1]`), so it
-/// routes + admits like any keyed write through the existing substrate. `denyoom` (up to a
-/// value).
-///
-/// CLIENT-UNREACHABLE: this is gated out of the client command path (the serve-loop router
-/// rejects [`ICSTOREHLL`] before routing), so a client sending `__ICSTOREHLL` gets the
-/// standard unknown-command error; only the coordinator reaches this arm, via the internal
-/// `dispatch_remote_keyed` / `run_local_keyed` path.
-pub fn cmd_icstorehll<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    // `__ICSTOREHLL dest <bytes>`: exactly the dest key + the dense object.
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("__icstorehll"));
-    }
-    let dest = req.args[1].clone();
-    let obj = req.args[2].clone();
-    // TTL-PRESERVING blind write of the merged dense HLL -- the EXACT single-shard PFMERGE
-    // write (`RmwAction::Replace` + `ExpireWrite::Unchanged`): Replace on a vacant entry
-    // behaves like Insert (a fresh dest gets no TTL), and Unchanged keeps an existing dest's
-    // deadline. The coordinator already validated + unioned + packed the object, so we write
-    // it verbatim.
-    store.rmw(db, &dest, now, move |_entry| RmwStep {
-        action: RmwAction::Replace(NewValueOwned::Bytes(obj.clone())),
-        expire: ExpireWrite::Unchanged,
-        reply: Value::ok(),
     })
 }
 

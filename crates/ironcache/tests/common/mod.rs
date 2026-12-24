@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What the tests with real servers and clients share.
+//!
+//! Each test file is a program of its own and uses some of this, hence the `allow`.
+#![allow(dead_code)]
+
+pub mod made_up;
+
+use ironcache::test_support::run_server_for_test;
+use ironcache_runtime::bootstrap::ShardSet;
+use ironcache_server::route::owner_shard;
+use std::fmt::{self, Write as _};
+use std::future::Future;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::task::LocalSet;
+
+/// How long a reply may take. A transaction that waits for a lock it never gets would hang the test.
+pub const DEADLINE: Duration = Duration::from_secs(20);
+
+pub fn run(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&runtime, test);
+}
+
+pub fn boot(shards: usize) -> (ShardSet, u16) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    (run_server_for_test(port, shards), port)
+}
+
+/// `count` keys on each shard, those of shard 0 first.
+pub fn keys_of_each_shard(shards: usize, count: usize) -> Vec<String> {
+    let of_shard = |shard| {
+        let names = (0..u32::MAX).map(|n| format!("key:{n}"));
+        names.filter(move |key| owner_shard(key.as_bytes(), shards) == shard)
+    };
+    (0..shards)
+        .flat_map(|shard| of_shard(shard).take(count))
+        .collect()
+}
+
+pub struct Client {
+    stream: TcpStream,
+    unread: Vec<u8>,
+}
+
+impl Client {
+    pub async fn connect(port: u16) -> Self {
+        for _ in 0..50 {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                stream.set_nodelay(true).unwrap();
+                let unread = Vec::new();
+                return Client { stream, unread };
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the server never came up on port {port}");
+    }
+
+    /// Send commands all at once, each written like `SET key value`.
+    pub async fn send(&mut self, commands: impl IntoIterator<Item = impl AsRef<str>>) {
+        let mut bytes = String::new();
+        for command in commands {
+            let args: Vec<&str> = command.as_ref().split(' ').collect();
+            write!(bytes, "*{}\r\n", args.len()).unwrap();
+            for arg in args {
+                write!(bytes, "${}\r\n{arg}\r\n", arg.len()).unwrap();
+            }
+        }
+        self.stream.write_all(bytes.as_bytes()).await.unwrap();
+    }
+
+    /// The next reply, the way it is written ([`Reply`]).
+    pub async fn reply(&mut self) -> String {
+        self.value().await.to_string()
+    }
+
+    /// The next reply.
+    pub async fn value(&mut self) -> Reply {
+        loop {
+            if let Some((reply, length)) = parse(&self.unread) {
+                self.unread.drain(..length);
+                return reply;
+            }
+            let read = self.stream.read_buf(&mut self.unread);
+            let read = tokio::time::timeout(DEADLINE, read).await;
+            assert_ne!(read.expect("no reply").unwrap(), 0, "connection closed");
+        }
+    }
+
+    pub async fn ask(&mut self, command: impl AsRef<str>) -> String {
+        self.send([command]).await;
+        self.reply().await
+    }
+
+    /// Run `commands` in a `MULTI`, and return the reply to the `EXEC`.
+    pub async fn transaction(&mut self, commands: &[impl AsRef<str>]) -> String {
+        let commands = commands.iter().map(AsRef::as_ref);
+        let sent = commands.len();
+        self.send(std::iter::once("MULTI").chain(commands).chain(["EXEC"]))
+            .await;
+        assert_eq!(self.reply().await, "+OK");
+        for _ in 0..sent {
+            assert_eq!(self.reply().await, "+QUEUED");
+        }
+        self.reply().await
+    }
+}
+
+/// A reply. It is written like in the protocol, `+OK`, `:1`, `$value`, `$-1`, but an array like `[+OK :1]`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reply {
+    One(String),
+    Array(Vec<Reply>),
+}
+
+impl fmt::Display for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Reply::One(line) => f.write_str(line),
+            Reply::Array(items) => {
+                let items: Vec<String> = items.iter().map(ToString::to_string).collect();
+                write!(f, "[{}]", items.join(" "))
+            }
+        }
+    }
+}
+
+/// Read one reply from the start of `bytes`. Returns it with its length, or `None` if it is not all there
+/// yet.
+fn parse(bytes: &[u8]) -> Option<(Reply, usize)> {
+    let line_end = bytes.windows(2).position(|pair| pair == b"\r\n")?;
+    let line = std::str::from_utf8(&bytes[..line_end]).unwrap();
+    let mut length = line_end + 2;
+    let reply = match line.split_at(1) {
+        ("+" | "-" | ":" | "_", _) | (_, "-1") => Reply::One(line.to_owned()),
+        ("$", size) => {
+            let from = length;
+            length = from + size.parse::<usize>().unwrap() + 2;
+            let value = bytes.get(from..length)?;
+            // Not every value is text.
+            Reply::One(format!("${}", value[..value.len() - 2].escape_ascii()))
+        }
+        (kind @ ("*" | "%"), size) => {
+            let mut items = Vec::new();
+            for _ in 0..size.parse::<usize>().unwrap() * if kind == "%" { 2 } else { 1 } {
+                let (item, item_length) = parse(&bytes[length..])?;
+                items.push(item);
+                length += item_length;
+            }
+            Reply::Array(items)
+        }
+        _ => panic!("what is {line:?}?"),
+    };
+    Some((reply, length))
+}

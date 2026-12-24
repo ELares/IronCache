@@ -53,7 +53,7 @@
 //! follow-up. The logical type is ALWAYS `DataType::String` (a bitmap is the string
 //! type), so the divergence is purely the embstr-vs-raw internal-representation name.
 
-use crate::cmd_util::ascii_upper;
+use crate::cmd_util::{UpperToken, ascii_upper};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
@@ -532,88 +532,75 @@ fn bitpos(data: &[u8], target: u8, start: Option<i64>, end: Option<i64>, unit: R
 // BITOP.
 // ---------------------------------------------------------------------------
 
-/// Validate a BITOP operator token (already ASCII-uppercased) against `nsrc`, the number of
-/// source keys (BITOP op dest src...). SHARED by the single-shard [`cmd_bitop`] and the
-/// cross-shard `fan_out_bitop` so the op allow-list and the per-op minimum-source rule cannot
-/// drift between the two paths. Mirrors Redis 8.2 `bitopCommand`: an unknown op is a syntax
-/// error; NOT takes exactly one source; DIFF/DIFF1/ANDOR take at least two; AND/OR/XOR/ONE
-/// take one or more (the caller still enforces the command-level Min(4) arity, so `nsrc >= 1`).
-///
-/// # Errors
-/// Returns the Redis-faithful [`ErrorReply`] for an unknown operator or a per-op source-count
-/// violation; `Ok(())` when the operator and source count are valid.
-pub fn bitop_validate_op(op: &[u8], nsrc: usize) -> Result<(), ErrorReply> {
-    if !matches!(
-        op,
-        b"AND" | b"OR" | b"XOR" | b"NOT" | b"DIFF" | b"DIFF1" | b"ANDOR" | b"ONE"
-    ) {
-        return Err(ErrorReply::syntax_error());
+/// Parse `BITOP op dest src [src ...]`: the operator, in upper case. Mirrors Redis 8.2 `bitopCommand`: an
+/// unknown op is a syntax error; NOT takes exactly one source; DIFF/DIFF1/ANDOR take at least two;
+/// AND/OR/XOR/ONE take one or more.
+pub fn parse_bitop(req: &Request) -> Result<UpperToken, ErrorReply> {
+    let [_, op, _, sources @ ..] = req.args.as_slice() else {
+        return Err(ErrorReply::wrong_arity("bitop"));
+    };
+    if sources.is_empty() {
+        return Err(ErrorReply::wrong_arity("bitop"));
     }
-    if op == b"NOT" && nsrc != 1 {
-        return Err(ErrorReply::bitop_not_single_source());
+    let op = ascii_upper(op);
+    match op.as_slice() {
+        b"NOT" if sources.len() != 1 => Err(ErrorReply::bitop_not_single_source()),
+        name @ (b"DIFF" | b"DIFF1" | b"ANDOR") if sources.len() < 2 => Err(
+            ErrorReply::bitop_min_two_sources(&String::from_utf8_lossy(name)),
+        ),
+        b"AND" | b"OR" | b"XOR" | b"ONE" | b"NOT" | b"DIFF" | b"DIFF1" | b"ANDOR" => Ok(op),
+        _ => Err(ErrorReply::syntax_error()),
     }
-    if matches!(op, b"DIFF" | b"DIFF1" | b"ANDOR") && nsrc < 2 {
-        // SAFETY: `op` is an ASCII command token, so the lossy decode is exact.
-        return Err(ErrorReply::bitop_min_two_sources(&String::from_utf8_lossy(
-            op,
-        )));
-    }
-    Ok(())
 }
 
 /// `BITOP AND|OR|XOR|NOT|DIFF|DIFF1|ANDOR|ONE destkey srckey [srckey ...]` -> the byte
 /// length of the result. The op is applied across the source strings (shorter strings
 /// zero-padded to the longest), stored in `destkey`; an empty result DELETES `destkey`.
 /// NOT takes exactly one source; DIFF/DIFF1/ANDOR (Redis 8.2 set-algebra) take at least
-/// two; AND/OR/XOR/ONE take one or more. WRONGTYPE if any source is a non-string. SAME-SHARD only
-/// (single-shard-per-connection, like the other multi-key commands: sources are read
-/// on the accept shard and dest is written there). `denyoom` (it materializes a value
-/// at the destination).
+/// two; AND/OR/XOR/ONE take one or more. WRONGTYPE if any source is a non-string. `denyoom` (it
+/// materializes a value at the destination).
 pub fn cmd_bitop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    // BITOP op destkey srckey [srckey ...]: at least op + dest + one source.
-    if req.args.len() < 4 {
-        return Value::error(ErrorReply::wrong_arity("bitop"));
-    }
-    let op = ascii_upper(&req.args[1]);
-    // Validate the operator and its per-op source-key count through the SHARED helper so the
-    // single-shard and cross-shard (`fan_out_bitop`) paths cannot drift (#414 review). nsrc is
-    // the source-key count; the `len < 4` guard above keeps it at least 1.
-    if let Err(e) = bitop_validate_op(op.as_slice(), req.args.len() - 3) {
-        return Value::error(e);
-    }
-    let dest = req.args[1 + 1].clone();
-    let src_keys: Vec<Bytes> = req.args[3..].to_vec();
-
-    // Read every source string on the accept shard. A WRONGTYPE on any source aborts
-    // with no write (checked before the dest mutation). A missing source contributes
-    // an empty string (zero-padded to the longest in the op).
-    let mut sources: Vec<Vec<u8>> = Vec::with_capacity(src_keys.len());
-    for k in &src_keys {
-        match store.read(db, k, now) {
-            Some(v) if v.data_type() == DataType::String => sources.push(v.as_bytes().to_vec()),
-            Some(_) => return Value::error(ErrorReply::wrong_type()),
-            None => sources.push(Vec::new()),
+    let op = match parse_bitop(req) {
+        Ok(op) => op,
+        Err(error) => return Value::error(error),
+    };
+    // Read every source string. A WRONGTYPE on any source aborts with no write (checked before
+    // the dest mutation). A missing source contributes an empty string (zero-padded to the
+    // longest in the op).
+    let mut sources: Vec<Vec<u8>> = Vec::with_capacity(req.args.len() - 3);
+    for k in &req.args[3..] {
+        match crate::cmd_string::read_string(store, db, now, k) {
+            Ok(source) => sources.push(source.unwrap_or_default()),
+            Err(error) => return Value::error(error),
         }
     }
-
     let result = bitop_compute(op.as_slice(), &sources);
+    store_bits(store, db, now, &req.args[2], result)
+}
 
+/// Store the result of a `BITOP` at `dest`, whatever is there now, and reply its length. An empty one
+/// deletes what is there (Redis BITOP deletes dest).
+pub fn store_bits<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    dest: &[u8],
+    result: Vec<u8>,
+) -> Value {
+    let len = result.len() as i64;
     if result.is_empty() {
-        // An empty result deletes the destination key (Redis BITOP deletes dest).
-        store.delete(db, &dest, now);
+        store.delete(db, dest, now);
     } else {
-        let len = result.len();
         let bytes = Bytes::from(result);
-        store.rmw(db, &dest, now, move |_entry| RmwStep {
+        store.rmw(db, dest, now, move |_entry| RmwStep {
             // Overwrite dest with the RAW result (a bitmap is a raw string). The dest
             // of a BITOP has no TTL (Redis clears the dest TTL on a STORE-like write).
             action: RmwAction::Replace(NewValueOwned::Bytes(bytes)),
             expire: ExpireWrite::Clear,
             reply: (),
         });
-        return Value::Integer(len as i64);
     }
-    Value::Integer(0)
+    Value::Integer(len)
 }
 
 /// Compute the BITOP result bytes over `sources` (already materialized, missing keys
@@ -622,11 +609,7 @@ pub fn cmd_bitop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 /// set-algebra ops combine the FIRST source against the disjunction (bitwise OR) of the
 /// rest: DIFF = `first & !disjunction`, DIFF1 = `!first & disjunction`, ANDOR =
 /// `first & disjunction`, and ONE keeps a bit set only where it appears in exactly one
-/// source. Factored out for unit testing AND so the cross-shard coordinator's spanning
-/// BITOP shares the EXACT SAME combine as the single-shard handler (COORDINATOR.md #107,
-/// Stage 2b-3); the coordinator gathers each source's bytes from its owner shard (a missing
-/// key as an empty vec, a non-string as a WRONGTYPE abort) and passes them here, so a
-/// spanning BITOP can NOT drift from the single-shard one.
+/// source. The coordinator uses this too, when the keys are on several shards.
 ///
 /// Complexity: O(L * k) for a result of length L over k sources, optimal because every op
 /// must read each source bit at least once; working memory is the O(L) output buffer alone
@@ -656,7 +639,7 @@ pub fn bitop_compute(op: &[u8], sources: &[Vec<u8>]) -> Vec<u8> {
         b"DIFF1" => Op::Diff1,
         b"ANDOR" => Op::AndOr,
         b"ONE" => Op::One,
-        // Unreachable: callers validate the op via `bitop_validate_op` first. An empty result
+        // Unreachable: callers get the op from `parse_bitop`. An empty result
         // is the safe no-panic default (it deletes the dest, like an empty combine).
         _ => return Vec::new(),
     };

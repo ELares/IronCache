@@ -4,10 +4,9 @@
 //! Between MULTI and EXEC each command is acknowledged with `+QUEUED`; EXEC then executes
 //! the whole batch atomically and returns an array with one reply per queued command.
 //!
-//! IronCache is internally sharded, so a single-node transaction requires every queued key
-//! to live on the connection's home shard. The reliable way to guarantee that is a shared
-//! `{hash tag}`: keys that share the braced substring hash to the same slot (and shard).
-//! This example tags every key with `{acct}` for that reason.
+//! The keys of a transaction can be any keys of the node. Those with a common `{hash tag}`, like
+//! `{acct}` in this example, are on the same shard, and that is the fastest way to run it. In a
+//! cluster they are also sure to be on the same node, which has to own all of them.
 //!
 //! Start `ironcache server` on 127.0.0.1:6379 first, then run this example:
 //!

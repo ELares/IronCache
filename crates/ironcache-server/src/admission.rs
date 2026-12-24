@@ -26,8 +26,8 @@
 ///
 /// - String writes/RMW (SET/SETNX/GETSET/APPEND/INCR*/DECR*/SETEX/PSETEX/MSET) -- allocate
 ///   a value.
-/// - RENAME/RENAMENX/COPY -- materialize a value at the destination. MOVE and SMOVE are NOT
-///   denyoom (Redis flags them write-fast: they RELOCATE rather than duplicate).
+/// - COPY -- duplicates a value. RENAME, RENAMENX, MOVE and SMOVE are NOT denyoom: they move
+///   what is there already.
 /// - Collection writes that allocate value bytes: list (LPUSH/RPUSH/LPUSHX/RPUSHX/LSET/
 ///   LINSERT/LMOVE/RPOPLPUSH), hash (HSET/HMSET/HSETNX/HINCRBY/HINCRBYFLOAT), set
 ///   (SADD/SINTERSTORE/SUNIONSTORE/SDIFFSTORE), zset (ZADD/ZINCRBY/ZRANGESTORE/
@@ -62,8 +62,6 @@ mod tests {
             // MSET / MSETEX are denyoom multi-key writes.
             b"MSET",
             b"MSETEX",
-            b"RENAME",
-            b"RENAMENX",
             b"COPY",
             // List writes (PR-5).
             b"LPUSH",

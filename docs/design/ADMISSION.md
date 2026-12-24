@@ -61,6 +61,10 @@ single request, this bounds connections and buffers in aggregate.
   served. In strict datastore mode (`noeviction`, ADR-0007) the `-OOM` rejection is
   the normal at-capacity behavior. The contract is explicit so a client sees a
   clean, Redis-recognized error rather than a stall or an OOM-kill.
+- A transaction is let in or refused as a whole, before its first command runs, and so
+  is a command that needs several shards. Each shard that gets new data evicts first, or
+  refuses. So neither of them ends halfway, and both can go over the limit by what they
+  add, as any single write can. The next write makes up for it.
 
 ### Per-class client output-buffer limits
 

@@ -23,9 +23,10 @@
 //! numbers never go down, and on one shard everybody waits for somebody who came earlier
 //! ([`crate::locks`]), so the chain never gets back to where it started.
 
-use crate::coordinator::{self, Inbox, ShardWork};
+use crate::coordinator::{self, Inbox, ShardWork, shard_unavailable_error};
 use crate::final_save::Steps;
 use crate::locks::{self, Access, Held, LockSet};
+use ironcache_protocol::ErrorReply;
 use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
@@ -44,6 +45,8 @@ pub(crate) struct Part {
     pub(crate) locks: LockSet,
     /// The keys the client watches there.
     pub(crate) watched: Vec<WatchEntry>,
+    /// About how many bytes of data it adds there, at most ([`ironcache_server::room_needed`]).
+    pub(crate) room: u64,
 }
 
 /// Asks a shard to take part in a session.
@@ -68,15 +71,30 @@ enum Answer {
     Refused(Refusal),
 }
 
-/// Why a transaction cannot run.
+/// Why a transaction cannot run, or a command that needs several shards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     /// A key the client watches has changed.
     Changed,
     /// A shard takes no writes at the moment.
     Loading,
+    /// The server is over its memory limit, and a shard that the transaction adds data to can evict
+    /// nothing.
+    OutOfMemory,
     /// A shard is gone: the server is shutting down.
     Unavailable,
+}
+
+impl Refusal {
+    /// What to tell a client that watches nothing.
+    pub(crate) fn into_error(self) -> ErrorReply {
+        match self {
+            Refusal::Loading => ErrorReply::loading(),
+            Refusal::OutOfMemory => ErrorReply::oom(),
+            // Without watched keys, nothing has changed.
+            Refusal::Unavailable | Refusal::Changed => shard_unavailable_error(),
+        }
+    }
 }
 
 /// Locks on several shards.
@@ -152,7 +170,7 @@ impl Session {
 pub(crate) async fn wait_for_all(ctx: &ServerContext, home: ShardId, inbox: &Inbox) {
     let part = Part {
         locks: LockSet::whole(Access::Read),
-        watched: Vec::new(),
+        ..Part::default()
     };
     for _ in 0..2 {
         let parts = (0..home.total).map(|shard| (shard, part.clone()));
@@ -181,7 +199,7 @@ impl Seats {
         let Some(held) = held else {
             return Answer::Busy;
         };
-        let answer = check(ctx, &held, &part.watched);
+        let answer = check(ctx, &held, &part.watched, part.room);
         self.here = Some(held);
         answer
     }
@@ -231,13 +249,10 @@ async fn answer_of(answered: oneshot::Receiver<Answer>) -> Answer {
 }
 
 /// Whether a transaction that has its locks on this shard can go ahead.
-fn check(ctx: &ServerContext, held: &Held, watched: &[WatchEntry]) -> Answer {
-    if held.writes() && crate::serve::is_shard_closed() {
-        Answer::Refused(Refusal::Loading)
-    } else if coordinator::has_changed(ctx, watched) {
-        Answer::Refused(Refusal::Changed)
-    } else {
-        Answer::Ready
+fn check(ctx: &ServerContext, held: &Held, watched: &[WatchEntry], room: u64) -> Answer {
+    match coordinator::let_in(ctx, || held.writes(), || room, watched) {
+        Ok(()) => Answer::Ready,
+        Err(refusal) => Answer::Refused(refusal),
     }
 }
 
@@ -264,7 +279,7 @@ pub(crate) fn join(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, join:
             Some(held) => held,
             None => locks::take(part.locks).await,
         };
-        let ready = check(&ctx, &held, &part.watched);
+        let ready = check(&ctx, &held, &part.watched, part.room);
         if answer.send(ready).is_ok() && ready == Answer::Ready {
             while let Some(work) = work.recv().await {
                 coordinator::run_shard_work(&ctx, &inbox, shard_index, work, true);

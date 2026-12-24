@@ -847,9 +847,7 @@ async fn a_shard_hears_when_a_watch_of_its_keys_is_over() {
 /// one: neither a part of it nor all of it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
-    use crate::coordinator::{
-        ShardWork, Transacted, build_inboxes, run_shard_work, run_transaction,
-    };
+    use crate::coordinator::{ShardWork, build_inboxes, run_shard_work, run_transaction};
     use crate::locks::LockSet;
     use crate::session::{Part, Refusal, Session};
     use ironcache_server::Value;
@@ -857,49 +855,111 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
     let (inbox, _queues) = build_inboxes(1);
     let home = ShardId { index: 0, total: 1 };
     let (get, set) = (rreq(&[b"GET", b"k"]), rreq(&[b"SET", b"k", b"v"]));
-    let run = |commands: &[Request]| run_transaction(&ctx, &inbox, 0, &[], 0, commands);
+    let run = |commands: &[Request]| run_transaction(&ctx, &[], 0, commands, false);
     let open = |command: &Request| {
         let part = Part {
-            locks: LockSet::of(&ascii_upper(command.command()), command),
-            watched: Vec::new(),
+            locks: LockSet::of_all([command]),
+            room: ironcache_server::room_needed(command.command(), command),
+            ..Part::default()
         };
         Session::open(&ctx, home, &inbox, [(0, part)].into())
     };
+    ctx.runtime.set_policy_name("noeviction");
+    assert_eq!(run(&[set.clone(), get.clone()]).unwrap().len(), 2);
 
-    set_shard_loading(true);
-    let both = run(&[get.clone(), set.clone(), get.clone()]);
-    assert!(matches!(both, Transacted::Loading), "{both:?}");
-    let read = run(&[get.clone(), get.clone()]);
-    assert!(matches!(&read, Transacted::Done(replies) if replies.len() == 2));
-    assert_eq!(open(&set).await.err(), Some(Refusal::Loading));
-    assert_eq!(open(&get).await.err(), None);
+    for refusal in [Refusal::Loading, Refusal::OutOfMemory] {
+        set_shard_loading(refusal == Refusal::Loading);
+        ctx.runtime
+            .set_maxmemory(u64::from(refusal == Refusal::OutOfMemory));
+        let both = run(&[get.clone(), set.clone(), get.clone()]);
+        assert_eq!(both, Err(refusal));
+        assert_eq!(run(&[get.clone(), get.clone()]).unwrap().len(), 2);
+        assert_eq!(open(&set).await.err(), Some(refusal));
+        assert_eq!(open(&get).await.err(), None);
 
-    // A session that has begun must not end halfway, so what it sends to a shard is not refused.
-    for in_session in [false, true] {
-        let (reply, single) = tokio::sync::oneshot::channel();
-        let work = ShardWork::Single {
-            request: set.clone(),
-            db: 0,
-            reply,
-        };
-        run_shard_work(&ctx, &inbox, 0, work, in_session);
-        assert_eq!(single.await.unwrap().value == Value::ok(), in_session);
-        let (reply, several) = tokio::sync::oneshot::channel();
-        let work = ShardWork::Transaction {
-            watched: Vec::new(),
-            db: 0,
-            commands: vec![set.clone()],
-            reply,
-        };
-        run_shard_work(&ctx, &inbox, 0, work, in_session);
-        let done = matches!(several.await.unwrap(), Transacted::Done(_));
-        assert_eq!(done, in_session);
+        // A session that has begun must not end halfway, so what it sends to a shard is not refused.
+        for in_session in [false, true] {
+            let (reply, single) = tokio::sync::oneshot::channel();
+            let work = ShardWork::Single {
+                request: set.clone(),
+                db: 0,
+                reply,
+            };
+            run_shard_work(&ctx, &inbox, 0, work, in_session);
+            assert_eq!(single.await.unwrap().value == Value::ok(), in_session);
+            let (reply, several) = tokio::sync::oneshot::channel();
+            let work = ShardWork::Transaction {
+                watched: Vec::new(),
+                db: 0,
+                commands: vec![set.clone(), set.clone()],
+                reply,
+            };
+            run_shard_work(&ctx, &inbox, 0, work, in_session);
+            let done = if in_session {
+                Ok(vec![Value::ok(), Value::ok()])
+            } else {
+                Err(refusal)
+            };
+            assert_eq!(several.await.unwrap(), done);
+        }
     }
 
     set_shard_loading(false);
+    ctx.runtime.set_maxmemory(0);
     assert_eq!(open(&set).await.err(), None);
-    let write = run(&[set, get]);
-    assert!(matches!(&write, Transacted::Done(replies) if replies.len() == 2));
+    assert_eq!(run(&[set, get]).unwrap().len(), 2);
+}
+
+/// Over the memory limit, a shard evicts before it lets something in that adds data. It does not wait for
+/// the background task.
+#[tokio::test(flavor = "current_thread")]
+async fn a_transaction_makes_room_on_the_shards_it_writes_on() {
+    use crate::coordinator::{build_inboxes, run_transaction};
+    use crate::session::{Part, Session};
+    let ctx = guardrail_ctx(0, 0);
+    let (inbox, _queues) = build_inboxes(1);
+    let home = ShardId { index: 0, total: 1 };
+    let store = crate::coordinator::this_shards_store(&ctx);
+    let fill = || {
+        ctx.runtime.set_maxmemory(0);
+        let set = |i: u32| rreq(&[b"SET", &i.to_be_bytes(), &[b'x'; 100]]);
+        let sets: Vec<Request> = (0..400).map(set).collect();
+        assert_eq!(
+            run_transaction(&ctx, &[], 0, &sets, false).unwrap().len(),
+            400
+        );
+        let used = store.borrow().used_memory();
+        ctx.runtime.set_maxmemory(used / 2);
+        used
+    };
+    let evicted = || shard_state().borrow().counters.snapshot().evicted_keys;
+    let (get, set) = (rreq(&[b"GET", b"k"]), rreq(&[b"SET", b"k", b"v"]));
+
+    // The policy is changed at the same time, and no command has told this shard yet.
+    fill();
+    ctx.runtime.set_policy_name("allkeys-lru");
+    run_transaction(&ctx, &[], 0, &[get.clone(), get], false).unwrap();
+    assert_eq!((store.borrow().len(), evicted()), (400, 0));
+    let used = fill();
+    run_transaction(&ctx, &[], 0, &[set.clone(), set.clone()], false).unwrap();
+    let left = store.borrow().used_memory();
+    // A new key may bring a table with it.
+    assert!(left <= used / 2 + 3_000, "{left} of {used}");
+    assert!(evicted() > 100, "{}", evicted());
+
+    let before = evicted();
+    for room in [0, 100] {
+        let used = fill();
+        let part = Part {
+            room,
+            ..Part::default()
+        };
+        let session = Session::open(&ctx, home, &inbox, [(0, part)].into()).await;
+        assert!(session.is_ok());
+        let left = store.borrow().used_memory();
+        assert_eq!(left <= used / 2, room > 0, "{left} of {used}");
+        assert_eq!(evicted() > before, room > 0);
+    }
 }
 
 /// A live upgrade stands in the same line as the commands that wait for a transaction. A write that gets

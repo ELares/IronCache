@@ -6,10 +6,10 @@
 //! publish post-dispatch hooks. Behavior-preserving relocation: the bodies are byte-identical.
 
 use super::{
-    BlockPark, HomeShard, Place, ShardState, ShardStoreImpl, ascii_upper, begin_steps,
+    BlockPark, HomeShard, Place, ShardState, ShardStoreImpl, ascii_upper,
     deregister_all_subscriptions, discard, encode_into, handle_acl_command, handle_blocking_live,
     handle_persist_command, handle_request, handle_shutdown_command, is_serving, is_shard_loading,
-    is_subscribe_command, node_keyspace, reject_internal_verb, route_in_multi, run_spanning,
+    is_subscribe_command, node_keyspace, reject_internal_verb, route_in_multi, run_by_itself,
     shard_blocking, subscriber_gate_blocks, try_handle_pubsub, try_raft_cluster_mutator,
     watch_across_shards,
 };
@@ -1027,24 +1027,15 @@ pub(crate) async fn route_and_dispatch(
         conn.txn_asking = asking;
     }
 
-    // -- INTERNAL-VERB CLIENT GATE (COORDINATOR.md #107, Stage 2b). `__ICSTORESET` /
-    // `__ICSTOREZSET` / `__ICSTOREHLL` are the coordinator's INTERNAL cross-shard *STORE
-    // dest-write verbs (set / zset / PFMERGE-HLL): each lives in the command registry + has a
-    // real dispatch arm (so it routes / admits like any keyed write and the registry-vs-dispatch
-    // cross-check stays exact) but must be UNREACHABLE from clients -- only the coordinator
-    // issues them (via `dispatch_one_value` / `run_local_keyed`, which call
-    // `dispatch_remote_keyed` DIRECTLY and never pass through this router). A CLIENT socket only
-    // ever reaches dispatch THROUGH this router, so rejecting them here -- before any routing or
-    // queueing -- makes a client `__ICSTORE*` (in or out of MULTI) get the standard
-    // unknown-command error while the coordinator's internal path is untouched.
-    if cmd_upper == ironcache_server::ICSTORESET
-        || cmd_upper == ironcache_server::ICSTOREZSET
-        || cmd_upper == ironcache_server::ICSTOREHLL
+    // -- INTERNAL-VERB CLIENT GATE (COORDINATOR.md #107). The coordinator has a few verbs of its own,
+    // which it sends to the shards. They must be UNREACHABLE from clients. A CLIENT socket only ever
+    // reaches dispatch THROUGH this router, so rejecting them here -- before any routing or queueing --
+    // makes a client that sends one (in or out of MULTI) get the standard unknown-command error, while
+    // the coordinator's internal path is untouched.
+    if cmd_upper == ironcache_server::ICPUBLISH
         // `__ICPUBLISH` is the INTERNAL cross-shard PUBLISH fan-out verb (SERVER_PUSH.md #20, PR
         // 91a): in the registry so the cross-check stays exact, but client-unreachable -- only
-        // the coordinator issues it (via the inbox). Reject a CLIENT `__ICPUBLISH` here with the
-        // same unknown-command reply as the *STORE verbs.
-        || cmd_upper == ironcache_server::ICPUBLISH
+        // the coordinator issues it (via the inbox).
         // `__ICSPUBLISH` is the INTERNAL cross-shard SHARDED-PUBLISH fan-out verb (#410): the same
         // gate as `__ICPUBLISH` -- registry-present (cross-check exact) but client-unreachable; only
         // the coordinator issues it.
@@ -1413,19 +1404,7 @@ pub(crate) async fn route_and_dispatch(
             // shards fold their own data counters. (These are not on the single-key hot path, so
             // awaiting is fine.)
             state_rc.borrow_mut().counters.on_command();
-            // A write that takes several steps on several shards is done as a whole before the save at
-            // the end of the process, or it does not begin.
-            let _steps = if ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[]) {
-                let Ok(steps) = begin_steps() else {
-                    let error = ironcache_protocol::ErrorReply::loading();
-                    encode_into(out, &ironcache_server::Value::error(error), conn.proto);
-                    return false;
-                };
-                steps
-            } else {
-                None
-            };
-            run_spanning(ctx, conn, home, inbox, spanning, &cmd_upper, request, out).await;
+            run_by_itself(here, conn, spanning, &cmd_upper, request, out).await;
             false
         }
         Place::Shard(target) => {

@@ -1,51 +1,36 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Home-core SCATTER-GATHER for the SHARD-SPANNING multi-key DATA commands
-//! (COORDINATOR.md #107, coordinator Stage 2a).
+//! The commands that name several keys and do the same with each (COORDINATOR.md #107), when the keys are
+//! not all on one shard.
 //!
-//! Stage 1 routes a multi-key command whose keys ALL co-locate on one shard to that
-//! shard (a single hop / the local fast path). A key-SPANNING invocation (the keys land
-//! on more than one shard, so [`ironcache_server::owner_shard_set`] returns `None`) used
-//! to fall to the home-only sync path -- correct only for the home shard's subset of the
-//! keys (the documented Stage 2 gap). This module fills that gap for exactly SIX commands:
+//! For some of them every key is a matter of its own ([`fan_out_multikey`]). Each shard gets the command
+//! for the keys that it has, all of them at the same time, and the replies are put together here:
 //!
-//! - **MGET key [key ...]**: per shard, a sub-`MGET` of ONLY that shard's keys; each
-//!   sub-reply is an array of values in the sub-request's key order. Reassemble into one
-//!   array of length = num keys, placing each value back at its key's ORIGINAL argument
-//!   index (NOT shard order). Returns [`Value::Array`], or the error of a shard: a value that
-//!   could not be read must not look like a key that does not exist.
-//! - **MSET key value [key value ...]**: group the (key, value) PAIRS by `owner(key)`;
-//!   per shard a sub-`MSET` of its pairs (flattened). Returns `+OK` when every shard
-//!   succeeds; per-shard atomic, NO global barrier (see "Atomicity" below). A non-OK
-//!   sub-reply (a shard-unavailable Error, or a genuine `-OOM` from a shard's per-shard
-//!   denyoom gate) is SURFACED.
-//! - **DEL / EXISTS / UNLINK / TOUCH key [key ...]**: group keys by `owner(key)`; per
-//!   shard a sub-`CMD` of its keys; each sub-reply is an Integer; SUM them into one
-//!   Integer, or return the error of a shard.
+//! - `MGET`: the values, back in the order of the client's keys.
+//! - `MSET`: `+OK`.
+//! - `DEL`, `EXISTS`, `UNLINK` and `TOUCH`: the sum.
 //!
-//! ## Atomicity (MSET is NOT cross-shard atomic)
+//! If one of the shards answers with an error, so does the command: a value that could not be read must
+//! not look like a key that does not exist.
 //!
-//! Each shard's sub-MSET applies atomically ON THAT SHARD, but the fan-out has NO global
-//! barrier across shards: a reader on shard B can observe B's pairs before A's pairs land
-//! (the sub-requests run concurrently on independent shard threads). A second consequence:
-//! because `MSET` is `denyoom` and admission runs PER SHARD, a spanning `MSET` under
-//! maxmemory can PARTIALLY apply (some shards commit) and STILL reply `-OOM` (a shard over
-//! budget rejects its subset) -- single-node Redis instead checks `denyoom` once before any
-//! write, so its `MSET` is all-or-nothing. Both divergences are the same Stage 2a no-barrier
-//! limitation. A TRUE cross-shard-atomic multi-key write (a pre-flight all-shards budget
-//! check; the basis a correct MSETNX needs) is Stage 3 and is explicitly deferred. MSETNX is
-//! therefore NOT implemented here (it would need the cross-shard atomicity Stage 3 provides).
+//! That is atomic on each shard, but not across them: another client can see that an `MSET` has arrived
+//! on one shard and not yet on another, and with a memory limit one shard can take its part of it while
+//! another refuses. Who needs more puts the command into a `MULTI`.
 //!
-//! ## shards == 1 parity (byte-identical)
-//!
-//! With one shard every key is home-owned, so `owner_shard_set` ALWAYS returns `Some(0)`
-//! and a multi-key command NEVER enters this spanning path -- it routes co-located via
-//! Stage 1 (the local fast path). So this module is dormant at `shards == 1` and the wire
-//! reply is byte-identical to the single-shard handler.
+//! The others look at all the keys before they do anything ([`set_all`], [`pop_from_first`]). They run in
+//! a session, which keeps everybody else off the keys until they are done.
 
 use crate::coordinator::{self, Inbox, ShardReply};
+use crate::locks::{self, Access, LockSet};
+use crate::shards::{Here, Shards};
+use bytes::Bytes;
+use ironcache_env::Clock;
+use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
+use ironcache_server::cmd_list::parse_mpop_args;
+use ironcache_server::cmd_string::{SetAll, set_pairs};
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ProtoVersion, Request, Value, owner_shard};
+use ironcache_server::{ProtoVersion, Request, UnixMillis, Value, owner_shard, parse_block};
+use std::collections::BTreeMap;
 
 /// One key's routing fact: its OWNER shard and its ORIGINAL position in the command's key
 /// list (the index used to place its reply back in the requested order, MGET's invariant).
@@ -214,11 +199,9 @@ fn sum_integers(replies: Vec<(usize, ShardReply)>) -> Value {
 /// panic) OR a genuine `-OOM`: `MSET` is `denyoom`, and the admission gate runs PER SHARD,
 /// so a shard over its budget rejects its sub-`MSET` with `-OOM`. We surface any error
 /// uniformly (the right behavior). Note the divergence this exposes: because the fan-out
-/// has NO global barrier (see the module-level "Atomicity" note) and admission is per-shard,
-/// a spanning `MSET` can PARTIALLY apply on some shards and still reply `-OOM` -- unlike
-/// single-node Redis, where `denyoom` is checked once before any write so `MSET` is
-/// all-or-nothing. A pre-flight cross-shard budget check (all-or-nothing under maxmemory) is
-/// deferred to the Stage 3 cross-shard-atomic write path.
+/// has NO global barrier and admission is per-shard, a spanning `MSET` can PARTIALLY apply on
+/// some shards and still reply `-OOM` -- unlike single-node Redis, where `denyoom` is checked
+/// once before any write so `MSET` is all-or-nothing. In a `MULTI` it is all-or-nothing here too.
 #[must_use]
 fn merge_mset(replies: &[(usize, ShardReply)]) -> Value {
     coordinator::first_error(replies).map_or_else(Value::ok, Value::error)
@@ -260,7 +243,7 @@ pub async fn fan_out_multikey(
             let (subreqs, positions) = group_by_owner(b"MGET", keys, n_shards);
             let replies =
                 coordinator::fan_out_split(inbox, home, db, clone_subreqs(&subreqs), |r| {
-                    coordinator::run_local_keyed(ctx, r, db)
+                    coordinator::run_local_keyed(inbox, ctx, r, db)
                 })
                 .await;
             reassemble_mget(keys.len(), &subreqs, &positions, replies)
@@ -270,7 +253,7 @@ pub async fn fan_out_multikey(
             let pairs = &request.args[1..];
             let subreqs = group_pairs_by_owner(pairs, n_shards);
             let replies = coordinator::fan_out_split(inbox, home, db, subreqs, |r| {
-                coordinator::run_local_keyed(ctx, r, db)
+                coordinator::run_local_keyed(inbox, ctx, r, db)
             })
             .await;
             merge_mset(&replies)
@@ -281,7 +264,7 @@ pub async fn fan_out_multikey(
             let keys = &request.args[1..];
             let (subreqs, _positions) = group_by_owner(cmd_upper, keys, n_shards);
             let replies = coordinator::fan_out_split(inbox, home, db, subreqs, |r| {
-                coordinator::run_local_keyed(ctx, r, db)
+                coordinator::run_local_keyed(inbox, ctx, r, db)
             })
             .await;
             sum_integers(replies)
@@ -293,6 +276,82 @@ pub async fn fan_out_multikey(
         )),
     };
     encode_into(out, &merged, proto);
+}
+
+/// `MSETNX` and `MSETEX`: set all the keys, or none of them if that is not what the client wants.
+///
+/// This runs in a session ([`crate::session`]), so nobody creates or deletes one of the keys in between.
+pub(crate) async fn set_all(
+    shards: Shards<'_>,
+    cmd_upper: &[u8],
+    request: &Request,
+) -> Result<Value, ErrorReply> {
+    let all = if cmd_upper == b"MSETNX" {
+        SetAll::parse_msetnx(request)?
+    } else {
+        // Whichever shard they are on, they all get the same deadline.
+        let now = UnixMillis(crate::serve::shard_env().borrow().now_unix_millis());
+        SetAll::parse_msetex(request, now)?
+    };
+    let exist = shards.exist(all.keys()).await?;
+    if !all.only_if.allows(exist.into_iter()) {
+        return Ok(Value::Integer(0));
+    }
+    let mut by_shard: BTreeMap<usize, Vec<Bytes>> = BTreeMap::new();
+    for pair in all.pairs.chunks_exact(2) {
+        let pairs = by_shard.entry(shards.owner(&pair[0])).or_default();
+        pairs.extend_from_slice(pair);
+    }
+    let expire = all.expire;
+    let sets = by_shard.into_iter().map(|(shard, pairs)| {
+        let touches = LockSet::of_keys(pairs.iter().step_by(2), Access::Write);
+        let set = move |here: &mut Here<'_>| {
+            set_pairs(here.store, here.db, here.now, &pairs, expire);
+        };
+        (shard, touches, set)
+    });
+    shards.on_each(sets).await?;
+    Ok(Value::Integer(1))
+}
+
+/// `LMPOP` and `ZMPOP`, and in a transaction the pops that would block elsewhere: pop from the first of
+/// the keys that exists.
+///
+/// This runs in a session ([`crate::session`]), so that key is still the first when it gets there.
+pub(crate) async fn pop_from_first(
+    shards: Shards<'_>,
+    cmd_upper: &[u8],
+    request: &Request,
+) -> Result<Value, ErrorReply> {
+    // The command has to make sense as a whole, also if none of the keys exists.
+    match cmd_upper {
+        b"LMPOP" => drop(parse_mpop_args(request, "lmpop", &[b"LEFT", b"RIGHT"])?),
+        b"ZMPOP" => drop(parse_mpop_args(request, "zmpop", &[b"MIN", b"MAX"])?),
+        _ => drop(parse_block(cmd_upper, request)?),
+    }
+    // `LMPOP numkeys key [key ...] LEFT`, `BLMPOP timeout numkeys key [key ...] LEFT`, and
+    // `BLPOP key [key ...] timeout`.
+    let numkeys_at = match cmd_upper {
+        b"LMPOP" | b"ZMPOP" => Some(1),
+        b"BLMPOP" | b"BZMPOP" => Some(2),
+        _ => None,
+    };
+    let args = &request.args;
+    let from = numkeys_at.map_or(1, |at| at + 1);
+    let to = from + locks::keys_of(cmd_upper, request).count();
+    let keys = &args[from..to];
+    let exist = shards.exist(keys.iter()).await?;
+    let Some(first) = exist.into_iter().position(|exists| exists) else {
+        return Ok(Value::Array(None));
+    };
+    // The same command, for that key alone.
+    let mut one = args[..from].to_vec();
+    if let Some(at) = numkeys_at {
+        one[at] = Bytes::from_static(b"1");
+    }
+    one.push(keys[first].clone());
+    one.extend_from_slice(&args[to..]);
+    shards.run(&keys[first], &Request { args: one }).await
 }
 
 /// Clone the per-shard sub-requests (cheap: `Request` is `Vec<Bytes>`, the `Bytes` are
@@ -314,7 +373,6 @@ fn encode_into(out: &mut Vec<u8>, value: &Value, proto: ProtoVersion) {
 mod tests {
     use super::*;
     use ironcache_observe::CounterDeltas;
-    use ironcache_protocol::ErrorReply;
 
     fn reply(value: Value) -> ShardReply {
         ShardReply {

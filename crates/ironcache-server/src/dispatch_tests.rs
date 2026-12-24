@@ -3221,6 +3221,33 @@ fn set_spop_srandmember_sscan_are_deterministic_through_the_env_seam() {
     assert_eq!(p1, p2, "SPOP deterministic under the seeded env");
 }
 
+/// The source of such a move used to be emptied and filled again. If it had only the one element, it lost
+/// its deadline.
+#[test]
+fn a_move_that_is_refused_leaves_the_source_alone() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    let t = UnixMillis(0);
+    run_on(&c, &mut s, &mut st, t, &[b"RPUSH", b"list", b"only"]);
+    run_on(&c, &mut s, &mut st, t, &[b"PEXPIRE", b"list", b"5000"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"string", b"x"]);
+    for request in [
+        &[b"RPOPLPUSH".as_slice(), b"list", b"string"][..],
+        &[b"LMOVE", b"list", b"string", b"LEFT", b"LEFT"],
+        &[b"BLMOVE", b"list", b"string", b"LEFT", b"LEFT", b"0"],
+    ] {
+        match run_on(&c, &mut s, &mut st, t, request) {
+            Value::Error(e) => assert!(e.line().starts_with("-WRONGTYPE"), "{}", e.line()),
+            other => panic!("expected an error, got {other:?}"),
+        }
+        assert_eq!(
+            run_on(&c, &mut s, &mut st, t, &[b"PTTL", b"list"]),
+            Value::Integer(5000)
+        );
+    }
+}
+
 #[test]
 fn rename_preserves_value_and_renamenx_copy_semantics() {
     let c = ctx(None);
@@ -3256,6 +3283,15 @@ fn rename_preserves_value_and_renamenx_copy_semantics() {
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"RENAMENX", b"a", b"c"]),
         Value::Integer(1)
+    );
+    // A key is in its own way, but not in that of RENAME.
+    assert_eq!(
+        run_on(&c, &mut s, &mut st, t, &[b"RENAMENX", b"c", b"c"]),
+        Value::Integer(0)
+    );
+    assert_eq!(
+        run_on(&c, &mut s, &mut st, t, &[b"RENAME", b"c", b"c"]),
+        Value::ok()
     );
     // COPY with REPLACE overwrites; without REPLACE onto an existing dst -> 0.
     run_on(&c, &mut s, &mut st, t, &[b"SET", b"from", b"X"]);
@@ -4709,42 +4745,37 @@ fn reset_mid_multi_clears_the_transaction() {
 }
 
 #[test]
-fn per_command_admission_runs_inside_exec() {
-    // The maxmemory denyoom gate is evaluated PER QUEUED COMMAND at EXEC time (it
-    // lives in dispatch_inner). With a tiny budget + noeviction, a queued write that
-    // tips strictly over budget becomes an -OOM error ELEMENT in the array; the batch
-    // does not roll back the writes that already applied.
+fn exec_asks_for_memory_once_for_the_whole_transaction() {
+    // As in Redis: whether the node is over its limit matters when EXEC arrives, and then for the
+    // whole transaction. None of it runs, or all of it does.
     let c = ctx_with_budget(50);
     let mut s = state(&c);
     let mut st = store_with(c.databases, Policy::NoEviction);
     let t = UnixMillis(0);
     let big = vec![b'v'; 100];
-    assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"MULTI"]), Value::ok());
-    // First queued SET: at EXEC time used starts at 0 (< 50), so it is served and
-    // pushes the store over budget.
-    let _ = run_on(&c, &mut s, &mut st, t, &[b"SET", b"k1", &big]);
-    // Second queued SET: at EXEC time used is now strictly over budget -> -OOM.
-    let _ = run_on(&c, &mut s, &mut st, t, &[b"SET", b"k2", &big]);
-    match run_on(&c, &mut s, &mut st, t, &[b"EXEC"]) {
-        Value::Array(Some(items)) => {
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[0], Value::ok(), "first write served");
-            match &items[1] {
-                Value::Error(e) => assert_eq!(
-                    e.line(),
-                    "-OOM command not allowed when used memory > 'maxmemory'."
-                ),
-                other => panic!("element 1 should be -OOM, got {other:?}"),
-            }
+    let mut exec = |commands: &[&[&[u8]]]| {
+        run_on(&c, &mut s, &mut st, t, &[b"WATCH", b"watched"]);
+        assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"MULTI"]), Value::ok());
+        for command in commands {
+            let queued = run_on(&c, &mut s, &mut st, t, command);
+            assert_eq!(queued, Value::simple("QUEUED"));
         }
-        other => panic!("EXEC -> {other:?}"),
-    }
-    // No rollback: k1 is present, k2 was rejected.
-    assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"GET", b"k1"]), bulk(&big));
+        let reply = run_on(&c, &mut s, &mut st, t, &[b"EXEC"]);
+        assert!(!s.in_multi && s.queued.is_empty() && s.watch.is_empty());
+        reply
+    };
+    // There is nothing yet, so this is let in, and the first write alone goes over the limit.
+    let both = exec(&[&[b"SET", b"k1", &big], &[b"SET", b"k2", &big]]);
+    assert_eq!(both, Value::Array(Some(vec![Value::ok(), Value::ok()])));
+    let refused = exec(&[&[b"DEL", b"k1"], &[b"SET", b"k3", &big]]);
     assert_eq!(
-        run_on(&c, &mut s, &mut st, t, &[b"GET", b"k2"]),
-        Value::Null
+        err_of(refused),
+        "-EXECABORT Transaction discarded because of: OOM command not allowed when used memory > 'maxmemory'."
     );
+    // Without a command that adds data, it is not refused. The DEL of the last one did not run.
+    let frees = exec(&[&[b"EXISTS", b"k3"], &[b"DEL", b"k1"]]);
+    let replies = vec![Value::Integer(0), Value::Integer(1)];
+    assert_eq!(frees, Value::Array(Some(replies)));
 }
 
 #[test]
@@ -5575,9 +5606,12 @@ fn sort_numeric_alpha_limit_desc() {
         run_on(&c, &mut s, &mut st, t, &[b"SORT", b"nums", b"ALPHA"]),
         arr(&[b"1", b"10", b"2", b"3"])
     );
-    // A non-numeric element WITHOUT ALPHA is the SORT-not-numbers error.
+    // An element that is not a number is an error without ALPHA.
     run_on(&c, &mut s, &mut st, t, &[b"RPUSH", b"words", b"b", b"a"]);
-    assert!(err_of(run_on(&c, &mut s, &mut st, t, &[b"SORT", b"words"])).contains("not numbers"));
+    assert_eq!(
+        err_of(run_on(&c, &mut s, &mut st, t, &[b"SORT", b"words"])),
+        "-ERR One or more scores can't be converted into double"
+    );
     // ALPHA on those words works.
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"SORT", b"words", b"ALPHA"]),

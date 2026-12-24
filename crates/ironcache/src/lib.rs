@@ -76,12 +76,11 @@ pub(crate) mod replica_attach;
 pub mod serve;
 /// What a transaction runs in when it needs more than one shard: locks on all of them.
 mod session;
-pub mod spanning_combine;
-/// Home-core ATOMIC apply for the SHARD-SPANNING src->dst move commands (SMOVE/LMOVE/
-/// RPOPLPUSH) + the spanning all-or-nothing MSETNX (COORDINATOR.md #107, the PROD-9
-/// cross-shard atomicity slice). Ends the prior SILENT home-subset partial-apply for these
-/// commands; spanning RENAME/RENAMENX/COPY/LMPOP/ZMPOP/SORT-STORE are FAIL-LOUD instead.
-pub mod spanning_move;
+/// How a command gets at keys that are on several shards.
+mod shards;
+mod spanning_combine;
+mod spanning_move;
+mod spanning_sort;
 pub mod test_support;
 /// The structured topology read endpoint (#365): the versioned JSON `/topology` document the
 /// console reads membership/slots/epoch/raft state from, coherent in standalone mode.

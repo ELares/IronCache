@@ -246,9 +246,9 @@ not bend the wire protocol or a command's observable behavior to win a benchmark
   [tests/drivers/DRIVER_MATRIX.md](tests/drivers/DRIVER_MATRIX.md).
 
 A few deliberate model differences from single-node Redis are documented rather than
-silently wrong. `RENAME`, `COPY`, `LMPOP`, `ZMPOP`, `MSETEX` and `SORT ... STORE` need
-keys that share a shard: give them a common `{hash tag}`, as for a cluster. `MSET` with
-keys on several shards is atomic per shard only, unless it runs in a `MULTI`.
+silently wrong. `MGET`, `MSET`, `DEL` and commands that only read, like `SINTER`, see or
+change their keys at one moment per shard, not at the same moment on all shards. Where that
+matters, send them in a `MULTI`.
 
 - **Connecting a client**: copy-paste connect + SET/GET/PING snippets for redis-py, go-redis,
   and ioredis are in [docs/CLIENT_LIBRARIES.md](docs/CLIENT_LIBRARIES.md).
