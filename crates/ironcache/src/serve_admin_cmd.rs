@@ -70,9 +70,9 @@ pub(crate) async fn handle_persist_command(
         b"SAVE" => {
             // `SAVE` -> the normal DURABLE data_dir save (Redis parity). `SAVE HANDOFF` -> the #390
             // upgrade-handoff save, staged on tmpfs when the RAM-headroom guard admits it (else the
-            // durable data_dir); it is issued by `ironcache upgrade` to shrink the reload window and
-            // is client-reachable only over the auth-gated loopback the upgrade CLI uses. Any other
-            // argument shape is a syntax error.
+            // durable data_dir). Older versions of `ironcache upgrade` issue it to shrink the reload
+            // window; the present one needs a snapshot that is durable. Any other argument shape is a
+            // syntax error.
             let handoff = match request.args.len() {
                 1 => false,
                 2 if request.args[1].eq_ignore_ascii_case(b"HANDOFF") => true,

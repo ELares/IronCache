@@ -9,8 +9,9 @@
 
 use ironcache::test_support::{
     run_persist_server_for_test, run_persist_server_with_auth_for_test,
-    run_persist_server_with_deltas_for_test,
+    run_persist_server_with_deltas_for_test, run_server_for_test,
 };
+use ironcache::upgrade::save::{LoopbackSaver, SaveError, SaveOutcome, SaveTarget, Saver};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -969,6 +970,71 @@ async fn config_save_appendonly_and_info_sections_over_the_wire() {
     drop(c);
     server.shutdown_and_join().unwrap();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// What `ironcache upgrade` does to the old server before it swaps the binary: one confirmed save,
+/// then none on its own. If the upgrade is called off, the save policy is back.
+#[tokio::test(flavor = "current_thread")]
+async fn the_upgrade_saves_once_and_then_holds_the_save_policy() {
+    /// The saver is blocking and brings its own runtime, so it runs on another thread.
+    async fn ask<T: Send + 'static>(
+        port: u16,
+        f: impl FnOnce(&SaveTarget) -> Result<T, SaveError> + Send + 'static,
+    ) -> Result<T, SaveError> {
+        let target = SaveTarget {
+            resp_addr: format!("127.0.0.1:{port}"),
+            auth: None,
+            save_timeout: Duration::from_secs(20),
+        };
+        tokio::task::spawn_blocking(move || f(&target))
+            .await
+            .unwrap()
+    }
+
+    let dir = temp_data_dir("upgrade-save");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 900, 1);
+    let mut c = connect_retry(port).await;
+    set(&mut c, "k", "v").await;
+
+    // The manifest cannot be written while there is a folder in the place of its temporary file.
+    std::fs::create_dir(dir.join("dump.manifest.tmp")).unwrap();
+    let failed = ask(port, |t| LoopbackSaver.save_first(t)).await;
+    assert!(matches!(failed, Err(SaveError::Failed(_))), "{failed:?}");
+    std::fs::remove_dir(dir.join("dump.manifest.tmp")).unwrap();
+
+    let saved = ask(port, |t| LoopbackSaver.save_first(t)).await;
+    assert!(
+        matches!(saved, Ok(SaveOutcome::Confirmed { .. })),
+        "{saved:?}"
+    );
+    assert!(dir.join("dump.manifest").exists(), "it is in the data_dir");
+
+    let get = ["CONFIG", "GET", "save"];
+    let policy = ask(port, |t| LoopbackSaver.stop_saves(t)).await.unwrap();
+    assert_eq!(policy.as_deref(), Some("900 1"));
+    assert_eq!(cmd(&mut c, &get).await, b"*2\r\n$4\r\nsave\r\n$0\r\n\r\n");
+    ask(port, |t| LoopbackSaver.resume_saves(t, "900 1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        cmd(&mut c, &get).await,
+        b"*2\r\n$4\r\nsave\r\n$5\r\n900 1\r\n"
+    );
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+
+    // Without a data_dir there is nothing to save to, which is not the same as a save that failed.
+    let port = free_port();
+    let server = run_server_for_test(port, 2);
+    drop(connect_retry(port).await);
+    let nothing = ask(port, |t| LoopbackSaver.save_first(t)).await;
+    assert!(
+        matches!(nothing, Ok(SaveOutcome::NoPersistence { .. })),
+        "{nothing:?}"
+    );
+    server.shutdown_and_join().unwrap();
 }
 
 /// Stopping the shards saves, too, and waits until that is done.

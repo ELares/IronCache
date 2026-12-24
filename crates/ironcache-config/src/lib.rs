@@ -696,10 +696,10 @@ pub struct Config {
     /// byte-unchanged. (It is read by the PERSISTENCE path regardless of cluster mode; the Raft
     /// log use of it is the separate raft-governance concern above.)
     pub data_dir: Option<PathBuf>,
-    /// The tmpfs BASE directory the `ironcache upgrade` HANDOFF snapshot is staged under (#390,
-    /// Phase 2b). During an upgrade the reload window is dominated by the snapshot save+load
-    /// against the durable [`Self::data_dir`] (EBS on prod); staging the EPHEMERAL handoff snapshot
-    /// on a RAM-backed tmpfs mount removes the disk I/O legs. The staging dir is
+    /// The tmpfs BASE directory the snapshot of `SAVE HANDOFF` is staged under (#390, Phase 2b).
+    /// Older versions of `ironcache upgrade` ask for it; the present one saves into the durable
+    /// [`Self::data_dir`], so that the snapshot survives whatever happens in between. Staging the
+    /// EPHEMERAL handoff snapshot on a RAM-backed tmpfs mount removes the disk I/O legs. The staging dir is
     /// `<upgrade_handoff_dir>/ironcache-handoff`; the durable periodic snapshot in `data_dir` is
     /// UNCHANGED and remains the crash-recovery source.
     ///
@@ -713,8 +713,8 @@ pub struct Config {
     /// The unix-socket path the STREAMED upgrade handoff (#391 Phase 2c) rendezvouses on: the old
     /// process (sender) and the new sibling (receiver) meet here to stream the live keyspace
     /// old->new with no disk round-trip, so the sibling serves before the old drains. `None` (the
-    /// default) disables the streamed path -- an `ironcache upgrade` uses the SAVE-first / tmpfs
-    /// (#390) reload instead, and the streamed core never runs. TOML
+    /// default) disables the streamed path -- an `ironcache upgrade` uses the SAVE-first
+    /// reload instead, and the streamed core never runs. TOML
     /// (`handoff_socket = "/run/ironcache/handoff.sock"`) + the `IRONCACHE_HANDOFF_SOCKET` env var.
     /// The durable `data_dir` snapshot always remains a valid fallback, so a bad/absent socket
     /// degrades cleanly to the durable path (never data loss).
@@ -974,10 +974,10 @@ impl Default for Config {
             data_dir: None,
             // No explicit upgrade-handoff dir by default (#390): the resolver picks the built-in
             // `/dev/shm` on Linux (guarded), else falls back to data_dir. A byte-unchanged default
-            // (the handoff staging only ever runs during an `ironcache upgrade`).
+            // (the handoff staging only ever runs for `SAVE HANDOFF`).
             upgrade_handoff_dir: None,
             // No streamed-handoff socket by default (#391): the streamed old->new transfer is opt-in;
-            // with it unset an upgrade uses the SAVE-first / tmpfs reload path, byte-unchanged.
+            // with it unset an upgrade uses the SAVE-first reload path, byte-unchanged.
             handoff_socket: None,
             // The default handoff role is SENDER (#391): a process is the receiver ONLY when the
             // orchestrator explicitly boots it as one, so the default boot path (disk load) is

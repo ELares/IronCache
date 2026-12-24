@@ -5,6 +5,10 @@
 //! `data_dir` (EBS gp3 on prod). For the HANDOFF snapshot ONLY, staging it on tmpfs (`/dev/shm`)
 //! removes the disk I/O legs; the durable periodic snapshot in `data_dir` is unchanged.
 //!
+//! Only `SAVE HANDOFF` uses it. The present `ironcache upgrade` does not send that any more, because
+//! what it saves is the only copy until the new process has saved (see [`crate::upgrade::save`]).
+//! Older versions of the tool still do.
+//!
 //! The hazard this module guards: tmpfs pages ARE RAM, so writing a handoff snapshot LARGER than the
 //! free RAM would push the box into swap or OOM -- strictly worse than the disk it replaced, and
 //! during a handoff the live dataset is still resident (a transient ~2x footprint). So the target is

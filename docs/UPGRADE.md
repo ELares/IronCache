@@ -169,8 +169,9 @@ the restart comes back cold.
 `crates/ironcache/src/cli.rs`, `cmd_upgrade` in `crates/ironcache/src/main.rs`). It performs the whole
 swap safely: sha256 INTEGRITY of the new artifact (minisign AUTHENTICITY once a public key
 is pinned, #386), a lossless write-freeze (node-wide `CLIENT PAUSE WRITE`, #388) then a
-final SAVE, an atomic never-absent binary swap keeping one `.old` slot, a systemd restart
-that adopts the socket-activation fd, a health gate, and AUTO-ROLLBACK on any miss.
+final SAVE into the `data_dir`, an atomic never-absent binary swap keeping one `.old` slot, a
+systemd restart that adopts the socket-activation fd, a health gate, and AUTO-ROLLBACK on any
+miss. If the server cannot save, the upgrade stops there, also with `--yes`.
 
 ```sh
 # From a locally staged artifact + its release checksum manifest:
@@ -197,10 +198,11 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 | `--resp-addr` | `127.0.0.1:6379` | RESP addr for the SAVE-first + `PING` probe |
 | `--auth-file` | -- | file holding the password of the `default` user (kept out of argv/logs) |
 | `--health-timeout` | `30` (s) | how long to wait for the restarted server before failing/rolling back |
+| `--save-timeout` | `60` (s) | how long the SAVE may take before the upgrade is called off; writes wait meanwhile, and a large data set on a slow disk needs more |
 | `--no-rollback` | off | leave the new binary in place on a failed gate (debug in situ) |
 | `--yes` | off | skip the confirm prompt; also allow persistence-off + same-version |
 | `--allow-same` | off | permit re-installing the SAME version without `--yes` |
-| `--no-freeze` | off | skip the `CLIENT PAUSE WRITE` freeze (SAVE-first only) |
+| `--no-freeze` | off | skip the `CLIENT PAUSE WRITE` freeze (SAVE-first only); an [older server](#from-an-older-release-or-by-hand) then loses what it still acknowledges after the SAVE, for up to 5 s |
 
 Exactly one source (`--binary`, `--from-url`, or `--to`) must be given. If persistence is
 NOT configured, `ironcache upgrade` refuses unless `--yes` (you are accepting a cold
@@ -222,6 +224,45 @@ restart).
 > `1.2.3`; a rolling build is tagged by its calendar version (e.g. `--to 2026.0701.1`),
 > and `--to latest` follows the `releases/latest` redirect to the newest rolling build
 > (the `--to` doc on `UpgradeArgs` in `crates/ironcache/src/cli.rs`).
+
+### From an older release, or by hand
+
+A server also saves when it is stopped. In releases that do not have the setting
+`shutdown_save_timeout_secs` (up to 2026.0921.1, and a few after it), that save can be cut
+off half way, after it has already written over the good snapshot. With 200 MB in 4 shards,
+7 of 12 upgrades from such a release came up without some or all of the keys. So once the
+snapshot is confirmed, the old server must not save again.
+
+**With the tool**, run the `upgrade` command of the NEW binary, because the installed one does
+not know about this:
+
+```sh
+/tmp/ironcache-new upgrade --binary /tmp/ironcache-new --sha256sums /tmp/SHA256SUMS
+```
+
+After its SAVE it switches off the old server's save policy (`CONFIG SET save ""`), and puts it
+back if the upgrade is called off. If the server refuses that, the upgrade stops before the
+swap. Such an old server takes up to 5 seconds longer to stop while clients are connected.
+
+`--cluster` runs the installed binary on each node. That is fine there: a node is restarted as
+a replica, and then copies everything from its primary again.
+
+**By hand**, also for packages and images:
+
+```sh
+redis-cli CONFIG GET save             # note it, in case the old server has to go on
+redis-cli CLIENT PAUSE 60000 WRITE    # writes wait for up to 60 s; the SAVE and the stop have to fit in
+redis-cli SAVE                        # has to say OK, and LASTSAVE has to advance
+redis-cli CONFIG SET save ""          # the old server must not save again
+systemctl stop ironcache              # then replace the binary and start it
+```
+
+If the server refuses the `CONFIG SET`, stop it all the same, but copy its `data_dir` before,
+and put the copy back before the new one starts.
+
+To call the upgrade off, set the policy again (`CONFIG SET save "900 1"`, or whatever it was)
+and send `CLIENT UNPAUSE`. Do the same if the tool was killed half way: `CONFIG GET save` shows
+whether the policy is off.
 
 ### In-server streamed live cutover (SIGUSR1, #391/#638) -- opt-in via `handoff_socket`
 
@@ -301,7 +342,7 @@ and deliberately does NOT run the default destructive swap+restart (which would 
 live process the cutover hands off from) -- see `cmd_upgrade` -> `cmd_upgrade_streamed` in
 `crates/ironcache/src/main.rs`. The actual trigger remains the `kill -USR1` above, sent to
 the running server. Corollary: a node with `handoff_socket` configured cannot be driven
-through the default tmpfs swap+restart via `ironcache upgrade` on that config.
+through the default swap + restart via `ironcache upgrade` on that config.
 
 **Composition with socket activation.** The sibling adopts the inherited fd through the
 SAME `adopt_listener_fd` path the systemd socket-activation boot uses; the orchestrator
@@ -569,7 +610,9 @@ raft-log reload from the **retained** PVC, then `/readyz` passes.
   recreate (`persistentVolumeClaimRetentionPolicy`), so the node reloads exactly what it had.
   If the save fails or takes longer than `shutdown_save_timeout_secs`, the container ends with
   a non-zero code and the log says `STOPPED WITHOUT SAVING`. If you disable persistence, a
-  rolled pod comes back cold.
+  rolled pod comes back cold. Pods of an [older release](#from-an-older-release-or-by-hand) can
+  ruin their snapshot when they stop: roll them one at a time (`updateStrategy.partition`), each
+  after the steps by hand.
 - **Availability: a per-node gap.** Each node's slots are down for its restart window. The
   readiness gate + one-at-a-time ordinal serialization confine it to one node at a time; size
   `startupProbe.failureThreshold * periodSeconds` and `terminationGracePeriodSeconds` to your

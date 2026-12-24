@@ -14,7 +14,9 @@
 //!    executed or acked while the freeze is active.
 //! 2. let in-flight writes DRAIN -- a short fixed pause so any command already buffered on a
 //!    connection at the instant the freeze landed finishes and is reflected in the snapshot.
-//! 3. `SAVE` (confirm `LASTSAVE` advanced) -- captures a state AFTER which no write is acked.
+//! 3. `SAVE` (confirm `LASTSAVE` advanced) -- captures a state AFTER which no write is acked. The old
+//!    process will not save again (see [`super::save`]), so from here on the pause is all that keeps
+//!    a write from being acknowledged and lost.
 //! 4. swap + `systemctl restart` -- the old process dies; the new one boots UNPAUSED from the
 //!    complete snapshot and accepts writes once `/readyz` is `200`.
 //!
@@ -61,23 +63,23 @@ const PAUSE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// runtime timer seam (no wall-clock sleep).
 pub const DRAIN_PAUSE: Duration = Duration::from_millis(500);
 
-/// The safety MARGIN added on top of `--health-timeout` when deriving the freeze window: the old
-/// process is killed early (right after the swap, at `systemctl restart`), so the window only has to
-/// outlast pause -> restart, NOT the whole health gate; a window of `health_timeout + MARGIN` is
-/// comfortably safe and self-cancels when the old process dies. See [`derive_pause_window`].
+/// The safety MARGIN added to the time for the save and `--health-timeout` when deriving the freeze
+/// window. See [`derive_pause_window`].
 pub const PAUSE_WINDOW_MARGIN: Duration = Duration::from_secs(10);
 
-/// Derive the freeze window (the `<ms>` for `CLIENT PAUSE <ms> WRITE`) from the health-gate budget.
+/// Derive the freeze window (the `<ms>` for `CLIENT PAUSE <ms> WRITE`) from the time that the save may
+/// take and the health-gate budget.
 ///
-/// The window must COMFORTABLY exceed the time from the freeze to the old process dying. The old
-/// process dies at `systemctl restart`, which the orchestrator issues right after the swap -- i.e.
-/// shortly after the freeze, NOT after the whole health gate. So `health_timeout + [`PAUSE_WINDOW_MARGIN`]`
-/// is a generous upper bound (the restart almost always happens far sooner), and the window is moot
-/// once the old process is gone. Saturating + clamped to a `u64` millis so an absurd `--health-timeout`
-/// cannot overflow.
+/// The window must COMFORTABLY exceed the time from the freeze to the old process dying. In between
+/// are the save, which may take `save_timeout`, and the swap; the old process dies at `systemctl restart`, right after that and NOT after the whole health gate. So the time for
+/// the save plus `health_timeout + [`PAUSE_WINDOW_MARGIN`]` is a generous upper bound, and the window
+/// is moot once the old process is gone. An upgrade that is called off lifts the freeze itself.
+/// Saturating + clamped to a `u64` millis so an absurd `--health-timeout` cannot overflow.
 #[must_use]
-pub fn derive_pause_window(health_timeout: Duration) -> u64 {
-    let total = health_timeout.saturating_add(PAUSE_WINDOW_MARGIN);
+pub fn derive_pause_window(save_timeout: Duration, health_timeout: Duration) -> u64 {
+    let total = save_timeout
+        .saturating_add(health_timeout)
+        .saturating_add(PAUSE_WINDOW_MARGIN);
     u64::try_from(total.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -390,17 +392,12 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
-    fn window_derivation_adds_margin() {
-        // 30s budget -> (30 + 10)s = 40000 ms.
-        assert_eq!(
-            derive_pause_window(Duration::from_secs(30)),
-            40_000,
-            "health_timeout + PAUSE_WINDOW_MARGIN, in millis"
-        );
-        // 0s budget -> just the margin (10000 ms).
-        assert_eq!(derive_pause_window(Duration::ZERO), 10_000);
+    fn the_window_covers_the_save_the_health_budget_and_a_margin() {
+        let secs = Duration::from_secs;
+        assert_eq!(derive_pause_window(secs(60), secs(30)), 100_000);
+        assert_eq!(derive_pause_window(secs(300), Duration::ZERO), 310_000);
         // A huge budget saturates rather than overflowing.
-        assert_eq!(derive_pause_window(Duration::MAX), u64::MAX);
+        assert_eq!(derive_pause_window(secs(60), Duration::MAX), u64::MAX);
     }
 
     /// A scripted fake server: reads each command array and replies with the next scripted raw reply.

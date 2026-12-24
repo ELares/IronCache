@@ -7,10 +7,10 @@
 //! ## What this lands (correct + tested)
 //!
 //! - The OPT-IN GATE: [`HandoffPlan::from_config`] is `Some` ONLY when `handoff_socket` is
-//!   configured. With NO `handoff_socket` it is `None`, so the DEFAULT upgrade path (the #390 tmpfs
-//!   / durable `SAVE` -> reload, [`crate::persist`] + [`crate::handoff`]) is BYTE-UNCHANGED -- the
-//!   streamed handoff is never consulted, no socket is bound, no code on the default boot/hot path
-//!   changes. This is the paramount property: streamed handoff is used ONLY when explicitly enabled.
+//!   configured. With NO `handoff_socket` it is `None`, so the DEFAULT upgrade path (`SAVE` ->
+//!   reload, [`super::save`] + [`crate::persist`]) is BYTE-UNCHANGED -- the streamed handoff is
+//!   never consulted, no socket is bound, no code on the default boot/hot path changes. This is the
+//!   paramount property: streamed handoff is used ONLY when explicitly enabled.
 //! - The REAL-SOCKET RENDEZVOUS: [`bind_handoff_listener`] (the OLD/sender process binds the
 //!   node-local well-known socket), [`accept_handoff`] (accept one stream per shard), and
 //!   [`connect_handoff`] (the NEW/receiver sibling connects, retrying while the sender is still
@@ -115,7 +115,7 @@ impl HandoffPlan {
     /// Resolve the streamed-handoff plan from the config, or `None` when NO `handoff_socket` is set.
     ///
     /// `None` is the OPT-IN gate: the caller that gets `None` MUST take the unchanged default path
-    /// (the #390 tmpfs / durable `SAVE` -> reload). Only a `Some` plan ever binds a socket or streams
+    /// (`SAVE` -> reload). Only a `Some` plan ever binds a socket or streams
     /// state, so a node without `handoff_socket` configured behaves exactly as before this wiring.
     #[must_use]
     pub fn from_config(config: &Config) -> Option<Self> {

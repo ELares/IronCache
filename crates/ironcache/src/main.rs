@@ -830,7 +830,7 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
     // #391 PR-6 STREAMED LIVE-CUTOVER SELECTION: when a `handoff_socket` is configured, the upgrade
     // takes the STREAMED live-cutover path (a sibling receiver + a live keyspace stream over a unix
     // socket to a committed serve-flip, with a bounded sub-second write pause and no acked-write loss)
-    // instead of the default #390 tmpfs SAVE -> swap -> restart. The gate is fail-SAFE toward the
+    // instead of the default SAVE -> swap -> restart. The gate is fail-SAFE toward the
     // default: a config that does not load, or one with NO `handoff_socket`, yields `None` and the
     // byte-unchanged default flow below runs -- the streamed path is entered ONLY when it is
     // explicitly configured, so a default deployment's upgrade is untouched.
@@ -859,6 +859,7 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
         resp_addr: args.resp_addr.clone(),
         auth,
         health_timeout: std::time::Duration::from_secs(args.health_timeout),
+        save_timeout: std::time::Duration::from_secs(args.save_timeout),
         no_rollback: args.no_rollback,
         yes: args.yes,
         allow_same: args.allow_same,
@@ -904,7 +905,7 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
 }
 
 /// `ironcache upgrade` STREAMED live-cutover path (#391 PR-6), selected when `handoff_socket` is
-/// configured. Unlike the default #390 path -- which SAVEs to tmpfs, swaps the binary, and RESTARTs
+/// configured. Unlike the default path -- which SAVEs, swaps the binary, and RESTARTs
 /// the unit (a short process restart) -- the streamed live cutover keeps the OLD process serving while
 /// it streams its live keyspace to a freshly-spawned sibling, then flips write authority to the NEW at
 /// a single committed linearization point with no acknowledged-write loss and no orphaned-backlog RST.
@@ -932,12 +933,12 @@ fn cmd_upgrade_streamed(
         socket = %plan.socket.display(),
         "ironcache upgrade: STREAMED live-cutover path selected (handoff_socket configured). The \
          live old->new cutover is driven by the running server via the upgrade orchestrator (sibling \
-         spawn + streamed handoff + committed serve-flip); the default tmpfs swap+restart is NOT run."
+         spawn + streamed handoff + committed serve-flip); the default swap + restart is NOT run."
     );
     println!(
         "streamed live-cutover selected: handoff socket {}. The running ironcache server drives the \
          sibling spawn + live keyspace stream to a committed serve-flip (no acked-write loss, no \
-         connection RST via the inherited listener). The default tmpfs swap+restart path is not used.",
+         connection RST via the inherited listener). The default swap + restart path is not used.",
         plan.socket.display()
     );
     Ok(())
