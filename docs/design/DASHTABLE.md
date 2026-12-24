@@ -2,9 +2,9 @@
 
 Issue: #285. Decisions: ADR-0002 (shared-nothing thread-per-core), ADR-0003
 (determinism / Env seam), ADR-0005 (per-shard unsynchronized index), ADR-0006
-(allocator + accounting). Related: #35 (HASHTABLE.md, the current hashbrown
-index), EVICTION.md (the freq-in-object pooled evictor), #284 (io_uring datapath),
-#28.
+(allocator), ADR-0034 (accounting). Related: #35 (HASHTABLE.md, the current
+hashbrown index), EVICTION.md (the freq-in-object pooled evictor), #284 (io_uring
+datapath), #28.
 
 ## Goal and scope
 
@@ -130,8 +130,10 @@ the serve layer, encodings, and command handlers are untouched.
   keys (the fingerprint win).
 - **Insert.** Place into the least-loaded of (target, probing); on a full pair,
   use a stash slot; on a full segment, SPLIT (cache-mode: EVICT instead, below).
-- **Delete.** Clear the slot + its fingerprint; segments do not shrink-merge in v1
-  (a documented follow-up; Dragonfly also defers merge).
+- **Delete.** Clear the slot + its fingerprint. In the store's index (`DashIndex`),
+  two buddy segments that together are at most five eighths full are merged, a
+  directory that no segment needs any more in its full length is halved, and an
+  empty table takes no memory. The standalone `Dashtable` does not shrink.
 
 ### Segment-local O(1) eviction (the freq-in-object integration)
 
@@ -161,10 +163,9 @@ side state, versus today's O(N/CAP)-amortized full-table scan.
 
 ### Accounting, determinism, and the gates it must hold
 
-- **jemalloc accounting (ADR-0006).** Each segment is one sized allocation; the
-  per-shard byte counter adds the segment size on allocation and the entry bytes on
-  upsert, exactly as today, so `bytes_per_key` and the maxmemory admission gate are
-  unchanged in semantics.
+- **Accounting (ADR-0034).** The table can say how large its allocations are
+  (`allocation_sizes`: the segments and the directory). The shard counts them, at
+  the allocator's block sizes, together with the entries.
 - **Determinism (ADR-0003).** SCAN walks segments + slots in directory-index then
   slot order, emitting `scan_hash`-ordered cursors as today; the eviction victim
   tie-break is the same `(freq, scan_hash, key, db)` total order. Two shards with
@@ -232,8 +233,6 @@ wins to gain memory (if it does, it is not worth it, per #285):
 - **Validation needs a Linux box.** The acceptance head-to-heads (pinned-Linux,
   Dragonfly with its multi-GB boot floor) do not run on the macOS dev box, so
   stages 3-4 are CI/Linux-iterated and multi-session.
-- **Segment merge on delete** is deferred (v1 never shrinks the directory); a
-  delete-heavy workload could hold segments. Dragonfly also defers this.
 - **Parameter tuning** (`REGULAR/STASH/SLOTS`, split threshold) is empirical; the
   Dragonfly numbers are the starting point, not contract.
 
@@ -242,7 +241,7 @@ wins to gain memory (if it does, it is not worth it, per #285):
 - Issues: #285, #35 (HASHTABLE.md), #28, #284; docs/design/HASHTABLE.md,
   docs/design/EVICTION.md, docs/design/STORAGE_API.md, docs/design/OBJECT_LAYOUT.md,
   docs/bench/OPTIMIZATION_LOG.md, docs/research/dragonfly.md.
-- ADR-0002, ADR-0003, ADR-0005, ADR-0006.
+- ADR-0002, ADR-0003, ADR-0005, ADR-0006, ADR-0034.
 - Claims: [dragonfly-dash-paper-citation] Lu, Hao, Wang, Lo, "Dash: Scalable Hashing on Persistent
   Memory", PVLDB 13(8):1147-1161, 2020 (http://www.vldb.org/pvldb/vol13/p1147-lu.pdf);
   [dash-load-factor] Dash >90% load factor (ibid., abstract);

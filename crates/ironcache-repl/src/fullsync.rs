@@ -466,6 +466,7 @@ mod tests {
             fingerprint(&primary),
             "the replica's store matches the primary key-for-key"
         );
+        assert_eq!(loaded.store.used_memory(), loaded.store.recounted_memory());
 
         // Spot-check a few reads through the store's read API directly.
         let mut rep = loaded.store;

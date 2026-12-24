@@ -2042,6 +2042,7 @@ mod tests {
         );
         let got = hash_pairs(&mut s, b"h");
         assert_eq!(got.len(), 3);
+        assert_eq!(s.used_memory(), s.recounted_memory(), "with field TTLs");
         assert_eq!(got.get(&b"name"[..]).map(Vec::as_slice), Some(&b"bob"[..]));
         assert_eq!(got.get(&b"age"[..]).map(Vec::as_slice), Some(&b"42"[..]));
         assert_eq!(got.get(&b"7"[..]).map(Vec::as_slice), Some(&b"lucky"[..]));
@@ -2964,6 +2965,36 @@ mod tests {
         match cmd_dump(store, 0, NOW, &req(&[b"DUMP", key])) {
             Value::BulkString(Some(b)) => b,
             other => panic!("DUMP should be a bulk string, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_restored_value_is_counted_in_full() {
+        // A collection knows what it costs, and RESTORE is one of the ways to build one. The memory
+        // that the store counts then has to be what a recount of every element says.
+        let (mut from, mut to) = (test_store(), test_store());
+        for n in [3, 700] {
+            let texts: Vec<Vec<u8>> = (0..n).map(|i| format!("element{i}").into_bytes()).collect();
+            let numbers = (0..n).map(|i| i.to_string().into_bytes()).collect();
+            let pairs = texts.iter().map(|t| (t.clone(), t.clone())).collect();
+            let scores = texts.iter().map(|t| (t.clone(), 1.5)).collect();
+            for value in [
+                NewValueOwned::List(texts.clone()),
+                NewValueOwned::Set(texts.clone()),
+                NewValueOwned::Set(numbers),
+                NewValueOwned::Hash(pairs),
+                NewValueOwned::ZSet(scores),
+            ] {
+                seed_value(&mut from, b"k", value);
+                let blob = dump_blob(&mut from, b"k");
+                // The first one goes over the value of the round before.
+                for key in [&b"k"[..], b"another"] {
+                    let command = req(&[b"RESTORE", key, b"0", &blob, b"REPLACE"]);
+                    assert_eq!(cmd_restore(&mut to, 0, NOW, &command), Value::ok());
+                    assert_eq!(to.used_memory(), to.recounted_memory());
+                    assert_eq!(to.memory_of(0, key, NOW), from.memory_of(0, b"k", NOW));
+                }
+            }
         }
     }
 

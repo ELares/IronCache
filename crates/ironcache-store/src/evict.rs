@@ -98,6 +98,10 @@ impl<A: AccountingHook> Admit for ShardStore<Policy, A> {
         evicted
     }
 
+    fn node_memory(&self) -> u64 {
+        self.accounting.node_total().unwrap_or(self.used)
+    }
+
     fn access_freq(&self, db: u32, key: &[u8]) -> Option<u8> {
         if !self.eviction.counts_frequency() {
             return None;
@@ -278,14 +282,13 @@ mod tests {
         st.upsert(0, key.as_bytes(), NewValue::Bytes(b"value"), expire, NOW);
     }
 
-    /// Insert `n` new keys, making room for each, and return the number of entries the hand looked
+    /// Insert `n` new keys, evicting one for each, and return the number of entries the hand looked
     /// at for each of them.
     fn looked_per_insert(
         st: &mut TestStore,
         n: usize,
         expire: impl Fn(usize) -> ExpireWrite,
     ) -> f64 {
-        let room = st.used_memory();
         let round = st.dbs.len() * st.slots;
         let mut looked = 0;
         for i in 0..n {
@@ -295,7 +298,7 @@ mod tests {
             } else {
                 Vec::new()
             };
-            assert_eq!(st.evict_to_fit(room, NOW), u64::from(i > 0));
+            assert_eq!(st.evict_to_fit(st.used_memory() - 1, NOW), 1);
             let mut at = from;
             while at != st.hand {
                 looked += lens.get(at).copied().unwrap_or(0);

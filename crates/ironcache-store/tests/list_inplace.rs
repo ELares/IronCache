@@ -4,9 +4,9 @@
 //! drive the concrete [`ShardStore`] through the additive `rmw_mut` / `OccupiedMut` /
 //! `RmwAction::Mutated` surface and assert:
 //!
-//! - a Mutated edit grows/shrinks `used_memory` by EXACTLY the element delta, across
+//! - a Mutated edit changes `used_memory` by EXACTLY what the list costs more or less, across
 //!   a random LPUSH/RPUSH/LPOP/LREM/LSET sequence INCLUDING the listpack->quicklist
-//!   transition (a property test against a from-scratch recompute);
+//!   transition (a property test against a recount of the store);
 //! - the encoding flips to `quicklist` at the threshold and back to `listpack`;
 //! - an emptied list DELETES the key (no empty list observable);
 //! - WRONGTYPE on a string key (the typed view returns None, the handler returns
@@ -22,18 +22,6 @@ use ironcache_storage::{
 use ironcache_store::ShardStore;
 
 const NOW: UnixMillis = UnixMillis(0);
-
-/// A deterministic from-scratch recompute of the per-shard accounting weight for a
-/// SINGLE list key: `key.len() + sum(element byte lengths)`, matching
-/// `KvObj::accounted_bytes()` for a list. An EMPTY model means the key is DELETED
-/// (empty-collection-deletes-key), so the weight is 0 (the key bytes are not resident).
-fn expected_bytes(key: &[u8], model: &[Vec<u8>]) -> u64 {
-    if model.is_empty() {
-        return 0;
-    }
-    let elems: usize = model.iter().map(Vec::len).sum();
-    (key.len() + elems) as u64
-}
 
 /// LPUSH one element through the store's in-place-mutation arm (create-on-missing via
 /// Insert, else Mutated). Mirrors the command-layer handler so the test exercises the
@@ -175,7 +163,7 @@ fn encoding_of(store: &mut ShardStore, key: &[u8]) -> String {
 fn mutated_tracks_used_memory_exactly_across_a_random_sequence() {
     // A seeded LCG (deterministic; no std::time / no rand crate, ADR-0003) drives a
     // mix of LPUSH/RPUSH/LPOP/LREM/LSET on a SINGLE key, and we assert used_memory
-    // equals a from-scratch recompute of the shadow model after every op, INCLUDING
+    // equals a from-scratch recount of the store after every op, INCLUDING
     // across the listpack->quicklist transition (the elements grow past the 8 KB
     // budget). The store measures the delta itself (it does not trust the handler),
     // so this pins the measure-before/after-delta + re-account mechanism.
@@ -254,11 +242,9 @@ fn mutated_tracks_used_memory_exactly_across_a_random_sequence() {
         }
 
         // The accounting invariant after EVERY op: used_memory == from-scratch recompute.
-        // An emptied list deletes the key, so its weight is 0 then.
-        let want = expected_bytes(key, &model);
         assert_eq!(
             store.used_memory(),
-            want,
+            store.recounted_memory(),
             "used_memory drift after op {op} (model len {})",
             model.len()
         );

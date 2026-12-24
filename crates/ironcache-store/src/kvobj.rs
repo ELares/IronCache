@@ -25,10 +25,9 @@
 //! version will pack it, so that follow-up is a representation change only.
 
 use crate::encoding::{Classified, classify};
+use crate::hash::{HashMap, HashSet, TableHash};
 use crate::scan_hash;
 use bytes::Bytes;
-use hashbrown::HashMap;
-use hashbrown::HashSet;
 // The compiled Redis default thresholds are now sourced through `EncodingThresholds` (the live
 // snapshot the store reads); the bare config constants are referenced ONLY by the unit tests below
 // (to pin the default boundaries), so the import is test-gated to keep the non-test build clean.
@@ -42,6 +41,7 @@ use ironcache_config::{
 use ironcache_storage::{
     DataType, Encoding, EncodingThresholds, HashValue, IncrOutcome, LexBound, ListValue, MAX_FREQ,
     NewValueOwned, ScoreBound, SetValue, UnixMillis, ZAddFlags, ZAddOutcome, ZSetValue,
+    allocated_size,
 };
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::collections::{BTreeSet, VecDeque};
@@ -158,24 +158,17 @@ impl ValueRepr {
             ValueRepr::ZSet(z) => z.encoding(),
         }
     }
+}
 
-    /// The logical byte length of the value as the command layer sees it: the
-    /// decimal-digit count for an int, the byte length for a string, the SUM of
-    /// element byte lengths for a list. This is what STRLEN reports for a string and
-    /// what the accounting hook charges for the value bytes.
-    #[must_use]
-    pub fn logical_len(&self) -> usize {
-        match self {
-            ValueRepr::Int(n) => int_decimal_len(*n),
-            // Embstr and raw both hold the value bytes behind a `Box<[u8]>`; the
-            // embstr-vs-raw distinction lives in `Header.encoding`, not the variant.
-            ValueRepr::Inline(b) | ValueRepr::Raw(b) => b.len(),
-            ValueRepr::List(l) => l.element_bytes(),
-            ValueRepr::Hash(h) => h.element_bytes(),
-            ValueRepr::Set(s) => s.element_bytes(),
-            ValueRepr::ZSet(z) => z.element_bytes(),
-        }
-    }
+// ---------------------------------------------------------------------------
+// What a collection costs (ADR-0034). The store asks for it after every edit, so the answer must
+// not take longer for a large collection: each type keeps the sum over its boxed elements up to
+// date as it is edited, and the rest follows from the capacity of its containers.
+// ---------------------------------------------------------------------------
+
+/// What the array of a `Vec` or `VecDeque` with room for `capacity` elements costs.
+fn array_bytes<T>(capacity: usize) -> usize {
+    allocated_size(capacity * size_of::<T>())
 }
 
 // ---------------------------------------------------------------------------
@@ -217,8 +210,10 @@ pub struct ListVal {
     /// The elements in head (front) to tail (back) order.
     elems: VecDeque<Box<[u8]>>,
     /// The running sum of element byte lengths (kept in lockstep with `elems` so the
-    /// accounting weight and the encoding transition are O(1)).
+    /// encoding transition is O(1)).
     total_bytes: usize,
+    /// What the allocations of the elements cost together, kept in lockstep as well.
+    boxes: usize,
     /// The one-way `quicklist` ENCODING RATCHET (#40, runtime `list-max-listpack-size`): latched
     /// `true` once an edit crosses the LIVE `list-max-listpack-size` budget (byte tier and/or the
     /// positive element-count cap), and NEVER reset (Redis's quicklist does not demote, and this
@@ -237,16 +232,31 @@ impl ListVal {
         ListVal {
             elems: VecDeque::new(),
             total_bytes: 0,
+            boxes: 0,
             quicklisted: false,
         }
     }
 
-    /// The sum of element byte lengths (the value-bytes side of accounting and the
-    /// `logical_len` for a list). Does NOT include the key bytes (the kvobj adds
-    /// those) or per-element bookkeeping (the FAM/chunk packing is a #8 follow-up).
-    #[must_use]
-    pub fn element_bytes(&self) -> usize {
-        self.total_bytes
+    /// Count an element of `len` bytes that goes into the list.
+    fn count_in(&mut self, len: usize) {
+        self.total_bytes += len;
+        self.boxes += allocated_size(len);
+    }
+
+    /// Take an element of `len` bytes that left the list off the count.
+    fn count_out(&mut self, len: usize) {
+        self.total_bytes -= len;
+        self.boxes -= allocated_size(len);
+    }
+
+    /// What [`Self::boxes`] must be.
+    fn count_boxes(&self) -> usize {
+        self.elems.iter().map(|e| allocated_size(e.len())).sum()
+    }
+
+    /// What this list costs if its elements cost `boxes`.
+    fn bytes_with(&self, boxes: usize) -> usize {
+        array_bytes::<Box<[u8]>>(self.elems.capacity()) + boxes
     }
 
     /// The encoding this list reports (#40): `quicklist` once the one-way [`Self::quicklisted`]
@@ -327,26 +337,26 @@ impl ListVal {
 
 impl ListValue for ListVal {
     fn push_front(&mut self, elem: &[u8], thresholds: &EncodingThresholds) {
-        self.total_bytes += elem.len();
+        self.count_in(elem.len());
         self.elems.push_front(elem.to_vec().into_boxed_slice());
         self.maybe_ratchet_quicklist(thresholds);
     }
 
     fn push_back(&mut self, elem: &[u8], thresholds: &EncodingThresholds) {
-        self.total_bytes += elem.len();
+        self.count_in(elem.len());
         self.elems.push_back(elem.to_vec().into_boxed_slice());
         self.maybe_ratchet_quicklist(thresholds);
     }
 
     fn pop_front(&mut self) -> Option<Vec<u8>> {
         let e = self.elems.pop_front()?;
-        self.total_bytes -= e.len();
+        self.count_out(e.len());
         Some(e.into_vec())
     }
 
     fn pop_back(&mut self) -> Option<Vec<u8>> {
         let e = self.elems.pop_back()?;
-        self.total_bytes -= e.len();
+        self.count_out(e.len());
         Some(e.into_vec())
     }
 
@@ -363,11 +373,10 @@ impl ListValue for ListVal {
         let Some(i) = self.resolve_index(index) else {
             return false;
         };
-        // One in-place entry rewrite (LSET): swap the element, adjust the byte total.
-        let slot = &mut self.elems[i];
-        self.total_bytes -= slot.len();
-        self.total_bytes += elem.len();
-        *slot = elem.to_vec().into_boxed_slice();
+        // One in-place entry rewrite (LSET): swap the element, adjust the count.
+        let old = std::mem::replace(&mut self.elems[i], elem.to_vec().into_boxed_slice());
+        self.count_out(old.len());
+        self.count_in(elem.len());
         // An overwrite that grew the bytes can cross the budget.
         self.maybe_ratchet_quicklist(thresholds);
         true
@@ -383,7 +392,7 @@ impl ListValue for ListVal {
         // VecDeque::insert shifts the shorter side once (one tail memmove, no
         // predecessor rewrite), satisfying the cascade-free contract.
         self.elems.insert(at, elem.to_vec().into_boxed_slice());
-        self.total_bytes += elem.len();
+        self.count_in(elem.len());
         self.maybe_ratchet_quicklist(thresholds);
         Some(self.elems.len())
     }
@@ -396,7 +405,7 @@ impl ListValue for ListVal {
     ) -> Option<usize> {
         let at = self.elems.iter().position(|e| e.as_ref() == pivot)?;
         self.elems.insert(at + 1, elem.to_vec().into_boxed_slice());
-        self.total_bytes += elem.len();
+        self.count_in(elem.len());
         self.maybe_ratchet_quicklist(thresholds);
         Some(self.elems.len())
     }
@@ -414,7 +423,7 @@ impl ListValue for ListVal {
             while i < self.elems.len() && removed < cap {
                 if self.elems[i].as_ref() == elem {
                     let e = self.elems.remove(i).expect("index in range");
-                    self.total_bytes -= e.len();
+                    self.count_out(e.len());
                     removed += 1;
                     // Do not advance `i`: the next element shifted into this slot.
                 } else {
@@ -429,7 +438,7 @@ impl ListValue for ListVal {
                 i -= 1;
                 if self.elems[i].as_ref() == elem {
                     let e = self.elems.remove(i).expect("index in range");
-                    self.total_bytes -= e.len();
+                    self.count_out(e.len());
                     removed += 1;
                 }
             }
@@ -442,18 +451,19 @@ impl ListValue for ListVal {
         if keep.is_empty() {
             self.elems.clear();
             self.total_bytes = 0;
+            self.boxes = 0;
             return;
         }
         // Drop the tail past `keep.end`, then the head before `keep.start`. Crediting
-        // the byte total as we go keeps it exact.
+        // the count as we go keeps it exact.
         while self.elems.len() > keep.end {
             if let Some(e) = self.elems.pop_back() {
-                self.total_bytes -= e.len();
+                self.count_out(e.len());
             }
         }
         for _ in 0..keep.start {
             if let Some(e) = self.elems.pop_front() {
-                self.total_bytes -= e.len();
+                self.count_out(e.len());
             }
         }
     }
@@ -557,8 +567,7 @@ type HashEntry = (Box<[u8]>, Box<[u8]>);
 /// A HASH value (PR-6). Stored as a small listpack-like `Vec<(field, value)>` while it
 /// fits the listpack thresholds, promoting to a `hashbrown::HashMap` once it exceeds the
 /// HASH entry-count cap (512; the 128 default is the ZSET/SET cap, not the hash one) OR
-/// any field-or-value byte length exceeds the per-element byte cap (64). A running
-/// field+value byte total is kept for O(1) accounting. The reported
+/// any field-or-value byte length exceeds the per-element byte cap (64). The reported
 /// encoding is a pure function of the active form (`listpack` vs `hashtable`).
 /// The field/value storage form of a hash, independent of any per-field TTL state. The
 /// listpack/hashtable ratchet (#40) lives here; the per-field TTL side-map lives on the
@@ -577,7 +586,15 @@ enum HashData {
 /// expires at its absolute deadline; a field absent from it never expires. Kept separate
 /// from the field/value [`HashData`] so the no-TTL hash (the overwhelming common case) holds
 /// no TTL allocation at all.
-type FieldTtls = HashMap<Box<[u8]>, UnixMillis>;
+#[derive(Debug, Clone)]
+struct FieldTtls {
+    deadlines: HashMap<Box<[u8]>, UnixMillis>,
+    /// No deadline is earlier than this. Every command on the hash asks for expired fields first,
+    /// and until this moment has come there are none, however many deadlines there are. It can be
+    /// too early (the field it belonged to may be gone or have a later deadline by now), and is
+    /// put right when the deadlines are looked through.
+    earliest: UnixMillis,
+}
 
 /// A HASH value (PR-6). The field/value pairs live in [`HashData`] (a small listpack-like
 /// form that promotes one-way to a `hashbrown::HashMap`); an OPTIONAL per-field TTL side-map
@@ -590,6 +607,9 @@ pub struct HashVal {
     data: HashData,
     /// `None` while no field carries a TTL (zero cost); `Some` once a field TTL is set.
     ttls: Option<Box<FieldTtls>>,
+    /// What the allocations of the fields and values cost together, with the copies of the field
+    /// names in `ttls`. Every edit keeps it up to date.
+    boxes: usize,
 }
 
 impl Default for HashVal {
@@ -606,18 +626,31 @@ impl HashVal {
         HashVal {
             data: HashData::ListPack(Vec::new()),
             ttls: None,
+            boxes: 0,
         }
     }
 
-    /// The sum of field+value byte lengths (the value-bytes side of accounting and the
-    /// `logical_len` for a hash). Does NOT include the key bytes (the kvobj adds those)
-    /// or per-entry bookkeeping (the FAM/packing is a #8 follow-up).
-    #[must_use]
-    pub fn element_bytes(&self) -> usize {
-        match &self.data {
-            HashData::ListPack(v) => v.iter().map(|(f, val)| f.len() + val.len()).sum(),
-            HashData::HashTable(m) => m.iter().map(|(f, val)| f.len() + val.len()).sum(),
-        }
+    /// What [`Self::boxes`] must be.
+    fn count_boxes(&self) -> usize {
+        let pair = |f: &[u8], val: &[u8]| allocated_size(f.len()) + allocated_size(val.len());
+        let pairs: usize = match &self.data {
+            HashData::ListPack(v) => v.iter().map(|(f, val)| pair(f, val)).sum(),
+            HashData::HashTable(m) => m.iter().map(|(f, val)| pair(f, val)).sum(),
+        };
+        let names = self.ttls.iter().flat_map(|t| t.deadlines.keys());
+        pairs + names.map(|f| allocated_size(f.len())).sum::<usize>()
+    }
+
+    /// What this hash costs if its fields and values cost `boxes`.
+    fn bytes_with(&self, boxes: usize) -> usize {
+        let table = match &self.data {
+            HashData::ListPack(v) => array_bytes::<HashEntry>(v.capacity()),
+            HashData::HashTable(m) => allocated_size(m.allocation_size()),
+        };
+        let ttls = self.ttls.as_ref().map_or(0, |t| {
+            allocated_size(size_of::<FieldTtls>()) + allocated_size(t.deadlines.allocation_size())
+        });
+        table + ttls + boxes
     }
 
     /// The encoding this hash reports, a PURE FUNCTION of the active form (#40) and whether
@@ -645,8 +678,11 @@ impl HashVal {
         let Some(ttls) = self.ttls.as_mut() else {
             return false;
         };
-        let removed = ttls.remove(field).is_some();
-        if ttls.is_empty() {
+        let removed = ttls.deadlines.remove(field).is_some();
+        if removed {
+            self.boxes -= allocated_size(field.len());
+        }
+        if ttls.deadlines.is_empty() {
             self.ttls = None;
         }
         removed
@@ -675,7 +711,8 @@ impl HashVal {
     /// already a hashtable.
     fn convert_to_hashtable(&mut self) {
         if let HashData::ListPack(v) = &mut self.data {
-            let mut m: HashMap<Box<[u8]>, Box<[u8]>> = HashMap::with_capacity(v.len());
+            let mut m: HashMap<Box<[u8]>, Box<[u8]>> =
+                HashMap::with_capacity_and_hasher(v.len(), TableHash::default());
             for (f, val) in v.drain(..) {
                 m.insert(f, val);
             }
@@ -705,33 +742,29 @@ impl HashValue for HashVal {
     fn set(&mut self, field: &[u8], value: &[u8], thresholds: &EncodingThresholds) -> bool {
         // Overwrite-in-place if present (no growth); else insert (growth). After an
         // insert into the small form, re-check the listpack -> hashtable transition.
-        match &mut self.data {
+        let new_value = value.to_vec().into_boxed_slice();
+        let old_value = match &mut self.data {
             HashData::ListPack(v) => {
-                if let Some(i) = HashVal::listpack_pos(v, field) {
-                    v[i].1 = value.to_vec().into_boxed_slice();
-                    // An overwrite can still cross the per-element value-byte cap.
-                    if HashVal::should_convert(v.len(), field.len(), value.len(), thresholds) {
-                        self.convert_to_hashtable();
-                    }
-                    false
+                let old_value = if let Some(i) = HashVal::listpack_pos(v, field) {
+                    Some(std::mem::replace(&mut v[i].1, new_value))
                 } else {
-                    v.push((
-                        field.to_vec().into_boxed_slice(),
-                        value.to_vec().into_boxed_slice(),
-                    ));
-                    if HashVal::should_convert(v.len(), field.len(), value.len(), thresholds) {
-                        self.convert_to_hashtable();
-                    }
-                    true
+                    v.push((field.to_vec().into_boxed_slice(), new_value));
+                    None
+                };
+                // An overwrite can cross the per-element value-byte cap too.
+                if HashVal::should_convert(v.len(), field.len(), value.len(), thresholds) {
+                    self.convert_to_hashtable();
                 }
+                old_value
             }
-            HashData::HashTable(m) => m
-                .insert(
-                    field.to_vec().into_boxed_slice(),
-                    value.to_vec().into_boxed_slice(),
-                )
-                .is_none(),
+            HashData::HashTable(m) => m.insert(field.to_vec().into_boxed_slice(), new_value),
+        };
+        self.boxes += allocated_size(value.len());
+        match &old_value {
+            Some(old) => self.boxes -= allocated_size(old.len()),
+            None => self.boxes += allocated_size(field.len()),
         }
+        old_value.is_none()
     }
 
     fn set_nx(&mut self, field: &[u8], value: &[u8], thresholds: &EncodingThresholds) -> bool {
@@ -756,22 +789,17 @@ impl HashValue for HashVal {
         // Drop any per-field TTL for the removed field too (and free the side-map if it
         // becomes empty), so a deleted field leaves no orphan deadline behind.
         let removed = match &mut self.data {
-            HashData::ListPack(v) => {
-                if let Some(i) = HashVal::listpack_pos(v, field) {
-                    v.remove(i);
-                    true
-                } else {
-                    false
-                }
-            }
+            HashData::ListPack(v) => HashVal::listpack_pos(v, field).map(|i| v.remove(i).1),
             // One-way ratchet: a hashtable hash stays a hashtable even as it shrinks
             // (Redis parity), so we do NOT demote back to listpack on removal.
-            HashData::HashTable(m) => m.remove(field).is_some(),
+            HashData::HashTable(m) => m.remove(field),
         };
-        if removed {
-            self.clear_field_ttl(field);
-        }
-        removed
+        let Some(value) = removed else {
+            return false;
+        };
+        self.boxes -= allocated_size(field.len()) + allocated_size(value.len());
+        self.clear_field_ttl(field);
+        true
     }
 
     fn contains(&self, field: &[u8]) -> bool {
@@ -830,13 +858,22 @@ impl HashValue for HashVal {
     // when a field TTL is set and freed when the last one is cleared/reaped. ---
 
     fn field_ttl(&self, field: &[u8]) -> Option<UnixMillis> {
-        self.ttls.as_ref().and_then(|t| t.get(field).copied())
+        let ttls = self.ttls.as_ref()?;
+        ttls.deadlines.get(field).copied()
     }
 
     fn set_field_ttl(&mut self, field: &[u8], deadline: UnixMillis) {
-        self.ttls
-            .get_or_insert_with(|| Box::new(FieldTtls::default()))
-            .insert(field.to_vec().into_boxed_slice(), deadline);
+        let ttls = self.ttls.get_or_insert_with(|| {
+            Box::new(FieldTtls {
+                deadlines: HashMap::default(),
+                earliest: deadline,
+            })
+        });
+        ttls.earliest = ttls.earliest.min(deadline);
+        let name = field.to_vec().into_boxed_slice();
+        if ttls.deadlines.insert(name, deadline).is_none() {
+            self.boxes += allocated_size(field.len());
+        }
     }
 
     fn persist_field(&mut self, field: &[u8]) -> bool {
@@ -844,7 +881,9 @@ impl HashValue for HashVal {
     }
 
     fn min_field_ttl(&self) -> Option<UnixMillis> {
-        self.ttls.as_ref().and_then(|t| t.values().copied().min())
+        self.ttls
+            .as_ref()
+            .and_then(|t| t.deadlines.values().copied().min())
     }
 
     fn has_field_ttls(&self) -> bool {
@@ -854,7 +893,7 @@ impl HashValue for HashVal {
     fn field_ttl_pairs(&self) -> Vec<(Vec<u8>, UnixMillis)> {
         self.ttls.as_ref().map_or_else(Vec::new, |t| {
             let mut v: Vec<(Vec<u8>, UnixMillis)> =
-                t.iter().map(|(f, d)| (f.to_vec(), *d)).collect();
+                t.deadlines.iter().map(|(f, d)| (f.to_vec(), *d)).collect();
             // Sort by field so the wire/snapshot codec is CANONICAL (the side-map is a HashMap
             // with run-to-run iteration order; a stable order keeps encode -> decode -> encode
             // byte-identical, the property the codec round-trip test asserts).
@@ -864,14 +903,18 @@ impl HashValue for HashVal {
     }
 
     fn reap_expired_fields(&mut self, now: UnixMillis) -> Vec<Vec<u8>> {
-        let expired: Vec<Vec<u8>> = match self.ttls.as_ref() {
-            Some(ttls) => ttls
-                .iter()
-                .filter(|&(_, &d)| d <= now)
-                .map(|(f, _)| f.to_vec())
-                .collect(),
-            None => return Vec::new(),
+        let Some(ttls) = self.ttls.as_mut().filter(|t| t.earliest <= now) else {
+            return Vec::new();
         };
+        let mut expired: Vec<Vec<u8>> = Vec::new();
+        ttls.earliest = UnixMillis(u64::MAX);
+        for (f, &deadline) in &ttls.deadlines {
+            if deadline <= now {
+                expired.push(f.to_vec());
+            } else {
+                ttls.earliest = ttls.earliest.min(deadline);
+            }
+        }
         for f in &expired {
             // del() removes the field/value AND its deadline, freeing the side-map when empty.
             self.del(f);
@@ -925,14 +968,9 @@ impl HashValue for HashVal {
 // resize-invariant order. The intset/listpack forms are already deterministic.
 // ---------------------------------------------------------------------------
 
-/// A SET value (PR-7). The three Redis set encodings with a one-way intset -> listpack
-/// -> hashtable ladder (see the module comment). A running member-byte total is NOT kept
-/// (unlike `ListVal`): `element_bytes` is recomputed on demand, which is fine because the
-/// store measures the accounting delta around each in-place edit and the set sizes are
-/// bounded to the listpack thresholds before promotion. The reported encoding is a pure
-/// function of the active form.
+/// The three encodings behind a [`SetVal`].
 #[derive(Debug, Clone)]
-pub enum SetVal {
+enum SetRepr {
     /// The all-integer `intset` form: a SORTED `Vec<i64>`, binary-search membership.
     /// Reports [`Encoding::IntSet`].
     IntSet(Vec<i64>),
@@ -942,6 +980,17 @@ pub enum SetVal {
     /// The large `hashtable` form: a `hashbrown::HashSet`. Reports [`Encoding::HashTable`].
     /// One-way: a set never converts back to a smaller form (Redis parity).
     HashTable(HashSet<Box<[u8]>>),
+}
+
+/// A SET value (PR-7). The three Redis set encodings with a one-way intset -> listpack
+/// -> hashtable ladder (see the module comment). The reported encoding is a pure function of
+/// the active form.
+#[derive(Debug, Clone)]
+pub struct SetVal {
+    repr: SetRepr,
+    /// What the allocations of the members cost together (0 for an intset, which holds its
+    /// members in the array). Every edit keeps it up to date.
+    boxes: usize,
 }
 
 impl Default for SetVal {
@@ -956,32 +1005,39 @@ impl SetVal {
     /// `intsetNew`).
     #[must_use]
     pub fn new() -> Self {
-        SetVal::IntSet(Vec::new())
+        SetVal {
+            repr: SetRepr::IntSet(Vec::new()),
+            boxes: 0,
+        }
     }
 
-    /// The sum of member byte lengths (the value-bytes side of accounting and the
-    /// `logical_len` for a set). For the intset form this is the sum of each integer's
-    /// DECIMAL length (the byte length it would serialize to on the wire, matching how a
-    /// member is returned to the client and how the listpack/hashtable forms store it),
-    /// so the accounting weight is continuous across the intset -> listpack conversion.
-    /// Does NOT include the key bytes (the kvobj adds those).
-    #[must_use]
-    pub fn element_bytes(&self) -> usize {
-        match self {
-            SetVal::IntSet(v) => v.iter().map(|n| int_decimal_len(*n)).sum(),
-            SetVal::ListPack(v) => v.iter().map(|m| m.len()).sum(),
-            SetVal::HashTable(m) => m.iter().map(|m| m.len()).sum(),
+    /// What [`Self::boxes`] must be.
+    fn count_boxes(&self) -> usize {
+        match &self.repr {
+            SetRepr::IntSet(_) => 0,
+            SetRepr::ListPack(v) => v.iter().map(|m| allocated_size(m.len())).sum(),
+            SetRepr::HashTable(m) => m.iter().map(|m| allocated_size(m.len())).sum(),
         }
+    }
+
+    /// What this set costs if its members cost `boxes`.
+    fn bytes_with(&self, boxes: usize) -> usize {
+        let table = match &self.repr {
+            SetRepr::IntSet(v) => array_bytes::<i64>(v.capacity()),
+            SetRepr::ListPack(v) => array_bytes::<Box<[u8]>>(v.capacity()),
+            SetRepr::HashTable(m) => allocated_size(m.allocation_size()),
+        };
+        table + boxes
     }
 
     /// The encoding this set reports, a PURE FUNCTION of the active form (#40):
     /// `intset` / `listpack` / `hashtable`.
     #[must_use]
     pub fn encoding(&self) -> Encoding {
-        match self {
-            SetVal::IntSet(_) => Encoding::IntSet,
-            SetVal::ListPack(_) => Encoding::ListPack,
-            SetVal::HashTable(_) => Encoding::HashTable,
+        match &self.repr {
+            SetRepr::IntSet(_) => Encoding::IntSet,
+            SetRepr::ListPack(_) => Encoding::ListPack,
+            SetRepr::HashTable(_) => Encoding::HashTable,
         }
     }
 
@@ -989,7 +1045,7 @@ impl SetVal {
     /// `hashtable` form (drives SSCAN's small-collection one-shot behavior).
     #[must_use]
     pub fn is_small(&self) -> bool {
-        !matches!(self, SetVal::HashTable(_))
+        !matches!(self.repr, SetRepr::HashTable(_))
     }
 
     /// Parse a member as a CANONICAL i64 the way Redis decides intset membership
@@ -1022,21 +1078,25 @@ impl SetVal {
 
     /// Convert the current form to `hashtable` (one-way). A no-op if already a hashtable.
     fn convert_to_hashtable(&mut self) {
-        match self {
-            SetVal::HashTable(_) => {}
-            SetVal::IntSet(v) => {
-                let mut m: HashSet<Box<[u8]>> = HashSet::with_capacity(v.len());
+        match &mut self.repr {
+            SetRepr::HashTable(_) => {}
+            SetRepr::IntSet(v) => {
+                let mut m: HashSet<Box<[u8]>> =
+                    HashSet::with_capacity_and_hasher(v.len(), TableHash::default());
                 for n in v.drain(..) {
-                    m.insert(int_decimal_bytes(n).as_ref().to_vec().into_boxed_slice());
+                    let member = int_decimal_bytes(n).as_ref().to_vec().into_boxed_slice();
+                    self.boxes += allocated_size(member.len());
+                    m.insert(member);
                 }
-                *self = SetVal::HashTable(m);
+                self.repr = SetRepr::HashTable(m);
             }
-            SetVal::ListPack(v) => {
-                let mut m: HashSet<Box<[u8]>> = HashSet::with_capacity(v.len());
+            SetRepr::ListPack(v) => {
+                let mut m: HashSet<Box<[u8]>> =
+                    HashSet::with_capacity_and_hasher(v.len(), TableHash::default());
                 for member in v.drain(..) {
                     m.insert(member);
                 }
-                *self = SetVal::HashTable(m);
+                self.repr = SetRepr::HashTable(m);
             }
         }
     }
@@ -1045,12 +1105,13 @@ impl SetVal {
     /// on a hashtable). Used when an all-integer intset takes a non-integer member while
     /// still small enough to be a listpack.
     fn convert_intset_to_listpack(&mut self) {
-        if let SetVal::IntSet(v) = self {
+        if let SetRepr::IntSet(v) = &mut self.repr {
             let listpack: Vec<Box<[u8]>> = v
                 .drain(..)
                 .map(|n| int_decimal_bytes(n).as_ref().to_vec().into_boxed_slice())
                 .collect();
-            *self = SetVal::ListPack(listpack);
+            self.repr = SetRepr::ListPack(listpack);
+            self.boxes = self.count_boxes();
         }
     }
 
@@ -1067,7 +1128,7 @@ impl SetVal {
     /// the member was new. The caller guarantees `self` is the intset form and `n` is the
     /// canonical integer for `member`. Reads the LIVE caps from `t`.
     fn add_int(&mut self, n: i64, member: &[u8], t: &EncodingThresholds) -> bool {
-        let SetVal::IntSet(v) = self else {
+        let SetRepr::IntSet(v) = &mut self.repr else {
             unreachable!("add_int called on a non-intset form");
         };
         match v.binary_search(&n) {
@@ -1116,8 +1177,8 @@ impl SetVal {
 
 impl SetValue for SetVal {
     fn add(&mut self, member: &[u8], thresholds: &EncodingThresholds) -> bool {
-        match self {
-            SetVal::IntSet(_) => {
+        match &mut self.repr {
+            SetRepr::IntSet(_) => {
                 if let Some(n) = SetVal::parse_canonical_int(member) {
                     self.add_int(n, member, thresholds)
                 } else {
@@ -1128,38 +1189,45 @@ impl SetValue for SetVal {
                     self.add(member, thresholds)
                 }
             }
-            SetVal::ListPack(v) => {
+            SetRepr::ListPack(v) => {
                 if v.iter().any(|m| m.as_ref() == member) {
                     return false;
                 }
                 v.push(member.to_vec().into_boxed_slice());
+                self.boxes += allocated_size(member.len());
                 // Re-check the listpack thresholds after the insert.
                 if SetVal::listpack_overflows(v.len(), member.len(), thresholds) {
                     self.convert_to_hashtable();
                 }
                 true
             }
-            SetVal::HashTable(m) => m.insert(member.to_vec().into_boxed_slice()),
+            SetRepr::HashTable(m) => {
+                let added = m.insert(member.to_vec().into_boxed_slice());
+                if added {
+                    self.boxes += allocated_size(member.len());
+                }
+                added
+            }
         }
     }
 
     fn remove(&mut self, member: &[u8]) -> bool {
-        match self {
-            SetVal::IntSet(v) => {
+        let removed = match &mut self.repr {
+            SetRepr::IntSet(v) => {
                 let Some(n) = SetVal::parse_canonical_int(member) else {
                     return false;
                 };
-                match v.binary_search(&n) {
+                return match v.binary_search(&n) {
                     Ok(pos) => {
                         v.remove(pos);
                         true
                     }
                     Err(_) => false,
-                }
+                };
             }
             // One-way ratchet: a listpack/hashtable set stays in its form as it shrinks
             // (Redis parity), so we do NOT demote on removal.
-            SetVal::ListPack(v) => {
+            SetRepr::ListPack(v) => {
                 if let Some(pos) = v.iter().position(|m| m.as_ref() == member) {
                     v.remove(pos);
                     true
@@ -1167,25 +1235,29 @@ impl SetValue for SetVal {
                     false
                 }
             }
-            SetVal::HashTable(m) => m.remove(member),
+            SetRepr::HashTable(m) => m.remove(member),
+        };
+        if removed {
+            self.boxes -= allocated_size(member.len());
         }
+        removed
     }
 
     fn contains(&self, member: &[u8]) -> bool {
-        match self {
-            SetVal::IntSet(v) => {
+        match &self.repr {
+            SetRepr::IntSet(v) => {
                 SetVal::parse_canonical_int(member).is_some_and(|n| v.binary_search(&n).is_ok())
             }
-            SetVal::ListPack(v) => v.iter().any(|m| m.as_ref() == member),
-            SetVal::HashTable(m) => m.contains(member),
+            SetRepr::ListPack(v) => v.iter().any(|m| m.as_ref() == member),
+            SetRepr::HashTable(m) => m.contains(member),
         }
     }
 
     fn len(&self) -> usize {
-        match self {
-            SetVal::IntSet(v) => v.len(),
-            SetVal::ListPack(v) => v.len(),
-            SetVal::HashTable(m) => m.len(),
+        match &self.repr {
+            SetRepr::IntSet(v) => v.len(),
+            SetRepr::ListPack(v) => v.len(),
+            SetRepr::HashTable(m) => m.len(),
         }
     }
 
@@ -1194,19 +1266,19 @@ impl SetValue for SetVal {
     }
 
     fn members(&self) -> Vec<Vec<u8>> {
-        match self {
+        match &self.repr {
             // The intset form is already in deterministic ascending-integer order; emit
             // each integer's decimal bytes.
-            SetVal::IntSet(v) => v
+            SetRepr::IntSet(v) => v
                 .iter()
                 .map(|n| int_decimal_bytes(*n).as_ref().to_vec())
                 .collect(),
             // The listpack form is in deterministic insertion order.
-            SetVal::ListPack(v) => v.iter().map(|m| m.to_vec()).collect(),
+            SetRepr::ListPack(v) => v.iter().map(|m| m.to_vec()).collect(),
             // The hashtable form's `hashbrown` iteration order varies run-to-run, so SORT
             // by the fixed-seed stable member hash (then raw bytes) for a deterministic,
             // resize-invariant order (the same order SCAN uses, ADR-0003).
-            SetVal::HashTable(m) => {
+            SetRepr::HashTable(m) => {
                 let mut out: Vec<Vec<u8>> = m.iter().map(|m| m.to_vec()).collect();
                 out.sort_unstable_by(|a, b| scan_hash(a).cmp(&scan_hash(b)).then_with(|| a.cmp(b)));
                 out
@@ -1240,7 +1312,7 @@ impl SetValue for SetVal {
 // documented #134/#136 follow-up [skiplist-vs-btree-cache]. The member bytes ARE
 // duplicated between the index key and the map key here (a v1 simplification; the
 // shared-SDS single-allocation packing is the same #8 follow-up the other collections
-// note), which the store's measured-delta accounting handles correctly regardless.
+// note), and the memory accounting counts them twice accordingly.
 //
 // ## The listpack -> skiplist transition (#40) and its one-way ratchet
 //
@@ -1308,16 +1380,35 @@ enum ZSetRepr {
     /// The small `listpack` form: `(member, score)` pairs kept SORTED by (score, member),
     /// linear-scanned for membership. Reports [`Encoding::ListPack`].
     ListPack(Vec<ZSetEntry>),
-    /// The large `skiplist` form: a dual structure -- an ordered index
-    /// `BTreeSet<(OrderedScore, member)>` for range/rank, plus a parallel
-    /// `HashMap<member, score>` for O(1) score lookup [redis-zset-skiplist-plus-ht].
-    /// Reports [`Encoding::SkipList`]. One-way: never converts back to listpack.
-    SkipList {
-        /// The ordered index keyed by (score, member) for range and rank queries.
-        index: BTreeSet<(OrderedScore, Box<[u8]>)>,
-        /// The member -> score map for O(1) ZSCORE and ZADD score-update.
-        scores: HashMap<Box<[u8]>, f64>,
-    },
+    /// The large `skiplist` form. Reports [`Encoding::SkipList`]. One-way: never converts back
+    /// to listpack. BOXED, or the largest of the four collection values would make every
+    /// [`CollEntry`] larger.
+    SkipList(Box<SkipList>),
+}
+
+/// The large `skiplist` form of a sorted set: a dual structure [redis-zset-skiplist-plus-ht].
+#[derive(Debug, Clone)]
+struct SkipList {
+    /// The ordered index keyed by (score, member) for range and rank queries.
+    index: BTreeSet<(OrderedScore, Box<[u8]>)>,
+    /// The member -> score map for O(1) ZSCORE and ZADD score-update.
+    scores: HashMap<Box<[u8]>, f64>,
+}
+
+/// About what the nodes of [`SkipList::index`] cost for `members` members. A `BTreeSet` does not
+/// say how many nodes it has, so this is an estimate.
+///
+/// A leaf takes 320 bytes and has room for 11 members. In a set that was filled in order of score
+/// they come to 55 bytes per member, in one that was filled at random to 44, and in one that was
+/// thinned out, whose leaves are merged, to 40. Together with the members and the score map, which
+/// are counted exactly, the estimate stays within a tenth of what the sorted set takes.
+fn index_bytes(members: usize) -> usize {
+    match members {
+        0 => 0,
+        1..=11 => 320,
+        // The root, and the average of the three.
+        _ => 384 + members * 47,
+    }
 }
 
 /// A ZSET (sorted set) value (PR-8). The two Redis zset encodings with a one-way
@@ -1325,7 +1416,12 @@ enum ZSetRepr {
 /// [`ZSetRepr`] so the public type exposes no internals. The reported encoding is a pure
 /// function of the active form.
 #[derive(Debug, Clone)]
-pub struct ZSetVal(ZSetRepr);
+pub struct ZSetVal {
+    repr: ZSetRepr,
+    /// What the allocations of the members cost together, each member counted once. Every edit
+    /// keeps it up to date.
+    boxes: usize,
+}
 
 impl Default for ZSetVal {
     fn default() -> Self {
@@ -1338,19 +1434,31 @@ impl ZSetVal {
     /// listpack form.
     #[must_use]
     pub fn new() -> Self {
-        ZSetVal(ZSetRepr::ListPack(Vec::new()))
+        ZSetVal {
+            repr: ZSetRepr::ListPack(Vec::new()),
+            boxes: 0,
+        }
     }
 
-    /// The sum of member byte lengths PLUS a fixed 8-byte score charge per member (the
-    /// value-bytes side of accounting and the `logical_len` for a zset). The 8-byte score
-    /// charge is the f64 score weight (matching the task's "member bytes + a fixed 8-byte
-    /// score charge" accounting basis). Does NOT include the key bytes (the kvobj adds
-    /// those).
-    #[must_use]
-    pub fn element_bytes(&self) -> usize {
-        match &self.0 {
-            ZSetRepr::ListPack(v) => v.iter().map(|(m, _)| m.len() + 8).sum(),
-            ZSetRepr::SkipList { scores, .. } => scores.keys().map(|m| m.len() + 8).sum(),
+    /// What [`Self::boxes`] must be.
+    fn count_boxes(&self) -> usize {
+        match &self.repr {
+            ZSetRepr::ListPack(v) => v.iter().map(|(m, _)| allocated_size(m.len())).sum(),
+            ZSetRepr::SkipList(z) => z.scores.keys().map(|m| allocated_size(m.len())).sum(),
+        }
+    }
+
+    /// What this sorted set costs if its members cost `boxes`. The large form holds every member
+    /// twice.
+    fn bytes_with(&self, boxes: usize) -> usize {
+        match &self.repr {
+            ZSetRepr::ListPack(v) => array_bytes::<ZSetEntry>(v.capacity()) + boxes,
+            ZSetRepr::SkipList(z) => {
+                allocated_size(size_of::<SkipList>())
+                    + allocated_size(z.scores.allocation_size())
+                    + index_bytes(z.index.len())
+                    + 2 * boxes
+            }
         }
     }
 
@@ -1358,9 +1466,9 @@ impl ZSetVal {
     /// `listpack` for the small form, `skiplist` for the large form.
     #[must_use]
     pub fn encoding(&self) -> Encoding {
-        match &self.0 {
+        match &self.repr {
             ZSetRepr::ListPack(_) => Encoding::ListPack,
-            ZSetRepr::SkipList { .. } => Encoding::SkipList,
+            ZSetRepr::SkipList(_) => Encoding::SkipList,
         }
     }
 
@@ -1368,7 +1476,7 @@ impl ZSetVal {
     /// one-shot behavior).
     #[must_use]
     pub fn is_small(&self) -> bool {
-        matches!(self.0, ZSetRepr::ListPack(_))
+        matches!(self.repr, ZSetRepr::ListPack(_))
     }
 
     /// Whether a listpack zset of `entries` members where a new/updated member byte length
@@ -1382,14 +1490,15 @@ impl ZSetVal {
     /// Promote the small listpack form to the large skiplist form (one-way). A no-op if
     /// already a skiplist.
     fn convert_to_skiplist(&mut self) {
-        if let ZSetRepr::ListPack(v) = &mut self.0 {
+        if let ZSetRepr::ListPack(v) = &mut self.repr {
             let mut index: BTreeSet<(OrderedScore, Box<[u8]>)> = BTreeSet::new();
-            let mut scores: HashMap<Box<[u8]>, f64> = HashMap::with_capacity(v.len());
+            let mut scores: HashMap<Box<[u8]>, f64> =
+                HashMap::with_capacity_and_hasher(v.len(), TableHash::default());
             for (m, s) in v.drain(..) {
                 index.insert((OrderedScore(s), m.clone()));
                 scores.insert(m, s);
             }
-            self.0 = ZSetRepr::SkipList { index, scores };
+            self.repr = ZSetRepr::SkipList(Box::new(SkipList { index, scores }));
         }
     }
 
@@ -1423,7 +1532,7 @@ impl ZSetVal {
     /// listpack form, remove-then-reinsert in the skiplist index), and re-checks the
     /// listpack->skiplist transition against the LIVE `t` caps. Returns whether the member was NEW.
     fn put(&mut self, member: &[u8], score: f64, t: &EncodingThresholds) -> bool {
-        match &mut self.0 {
+        let was_new = match &mut self.repr {
             ZSetRepr::ListPack(v) => {
                 let was_new = if let Some(i) = ZSetVal::listpack_pos(v, member) {
                     // Score rewrite: remove the old entry then re-insert in order.
@@ -1439,7 +1548,8 @@ impl ZSetVal {
                 }
                 was_new
             }
-            ZSetRepr::SkipList { index, scores } => {
+            ZSetRepr::SkipList(z) => {
+                let SkipList { index, scores } = &mut **z;
                 if let Some(old) = scores.get(member).copied() {
                     // Score update: remove-then-reinsert in the ordered index plus an
                     // in-place score rewrite in the map (the ZSET_LARGE.md sync invariant).
@@ -1453,17 +1563,19 @@ impl ZSetVal {
                     true
                 }
             }
+        };
+        if was_new {
+            self.boxes += allocated_size(member.len());
         }
+        was_new
     }
 
     /// All `(member, score)` pairs in (score, member) order. The single ordered-snapshot
     /// helper the range/rank/scan methods build on.
     fn ordered(&self) -> Vec<(Vec<u8>, f64)> {
-        match &self.0 {
+        match &self.repr {
             ZSetRepr::ListPack(v) => v.iter().map(|(m, s)| (m.to_vec(), *s)).collect(),
-            ZSetRepr::SkipList { index, .. } => {
-                index.iter().map(|(s, m)| (m.to_vec(), s.0)).collect()
-            }
+            ZSetRepr::SkipList(z) => z.index.iter().map(|(s, m)| (m.to_vec(), s.0)).collect(),
         }
     }
 
@@ -1623,14 +1735,14 @@ impl ZSetValue for ZSetVal {
     }
 
     fn score(&self, member: &[u8]) -> Option<f64> {
-        match &self.0 {
+        match &self.repr {
             ZSetRepr::ListPack(v) => ZSetVal::listpack_pos(v, member).map(|i| v[i].1),
-            ZSetRepr::SkipList { scores, .. } => scores.get(member).copied(),
+            ZSetRepr::SkipList(z) => z.scores.get(member).copied(),
         }
     }
 
     fn remove(&mut self, member: &[u8]) -> bool {
-        match &mut self.0 {
+        let removed = match &mut self.repr {
             ZSetRepr::ListPack(v) => {
                 if let Some(i) = ZSetVal::listpack_pos(v, member) {
                     v.remove(i);
@@ -1641,21 +1753,26 @@ impl ZSetValue for ZSetVal {
             }
             // One-way ratchet: a skiplist zset stays a skiplist as it shrinks (Redis
             // parity), so we do NOT demote back to listpack on removal.
-            ZSetRepr::SkipList { index, scores } => {
-                if let Some(old) = scores.remove(member) {
-                    index.remove(&(OrderedScore(old), member.to_vec().into_boxed_slice()));
+            ZSetRepr::SkipList(z) => {
+                if let Some(old) = z.scores.remove(member) {
+                    z.index
+                        .remove(&(OrderedScore(old), member.to_vec().into_boxed_slice()));
                     true
                 } else {
                     false
                 }
             }
+        };
+        if removed {
+            self.boxes -= allocated_size(member.len());
         }
+        removed
     }
 
     fn len(&self) -> usize {
-        match &self.0 {
+        match &self.repr {
             ZSetRepr::ListPack(v) => v.len(),
-            ZSetRepr::SkipList { scores, .. } => scores.len(),
+            ZSetRepr::SkipList(z) => z.scores.len(),
         }
     }
 
@@ -1831,16 +1948,6 @@ fn parse_set_i64(arg: &[u8]) -> Option<i64> {
         }
         Some(acc as i64)
     }
-}
-
-/// Decimal byte length of an i64 (digit count plus a sign for negatives), without
-/// allocating. Used by STRLEN and accounting for int-encoded values.
-#[must_use]
-pub fn int_decimal_len(n: i64) -> usize {
-    // Fast, allocation-free decimal length. `itoa`-style buffer would also work;
-    // a small fixed buffer keeps it dependency-free and deterministic.
-    let mut buf = [0u8; 20];
-    format_i64(n, &mut buf).len()
 }
 
 /// Format an i64 into `buf` (big enough for any i64: 20 bytes covers
@@ -2189,8 +2296,7 @@ impl KvObj {
     }
 
     /// Replace this object's VALUE in place (and reclassify its encoding) while
-    /// keeping the key. The TTL is set separately by the store. Returns the new
-    /// value's logical length (for accounting deltas).
+    /// keeping the key. The TTL is set separately by the store.
     pub fn set_value_bytes(&mut self, bytes: &[u8]) {
         self.value = match classify(bytes) {
             Classified::Int(n) => ValueRepr::Int(n),
@@ -2198,22 +2304,6 @@ impl KvObj {
             Classified::Raw => ValueRepr::Raw(bytes.to_vec().into_boxed_slice()),
         };
         self.header.encoding = self.value.encoding();
-    }
-
-    /// The logical byte length of the value (STRLEN / accounting).
-    #[must_use]
-    pub fn logical_len(&self) -> usize {
-        self.value.logical_len()
-    }
-
-    /// The accounting weight of this entry: key bytes + value logical bytes. This
-    /// is what the accounting hook charges on insert and credits on remove. (The
-    /// fixed per-object header overhead is added when the FAM layout lands; PR-2a
-    /// counts the variable bytes, which is the honest logical-byte basis the
-    /// `used_memory` counter exposes.)
-    #[must_use]
-    pub fn accounted_bytes(&self) -> usize {
-        self.key.len() + self.logical_len()
     }
 
     /// Whether this entry's TTL deadline has passed at `now` (the lazy-backstop
@@ -2385,14 +2475,28 @@ impl CollVal {
         }
     }
 
-    /// The sum of element byte lengths (the value side of accounting).
+    /// What the elements and the containers they are in cost the allocator. This takes the same
+    /// time for a collection of any size.
     #[must_use]
-    pub fn element_bytes(&self) -> usize {
+    pub fn heap_bytes(&self) -> usize {
+        let bytes = match self {
+            CollVal::List(l) => l.bytes_with(l.boxes),
+            CollVal::Hash(h) => h.bytes_with(h.boxes),
+            CollVal::Set(s) => s.bytes_with(s.boxes),
+            CollVal::ZSet(z) => z.bytes_with(z.boxes),
+        };
+        // An edit that forgets to count shows up in the next test that makes it.
+        debug_assert!(self.len() > 64 || bytes == self.recounted_heap_bytes());
+        bytes
+    }
+
+    /// [`Self::heap_bytes`], with every element counted anew.
+    fn recounted_heap_bytes(&self) -> usize {
         match self {
-            CollVal::List(l) => l.element_bytes(),
-            CollVal::Hash(h) => h.element_bytes(),
-            CollVal::Set(s) => s.element_bytes(),
-            CollVal::ZSet(z) => z.element_bytes(),
+            CollVal::List(l) => l.bytes_with(l.count_boxes()),
+            CollVal::Hash(h) => h.bytes_with(h.count_boxes()),
+            CollVal::Set(s) => s.bytes_with(s.count_boxes()),
+            CollVal::ZSet(z) => z.bytes_with(z.count_boxes()),
         }
     }
 
@@ -3144,22 +3248,32 @@ impl Entry {
         }
     }
 
-    /// The logical byte length of the value (STRLEN basis).
-    #[must_use]
-    pub fn logical_len(&self) -> usize {
-        if let Some(c) = self.coll_ref() {
-            c.value.element_bytes()
-        } else {
-            self.str_value_bytes().len()
-        }
-    }
-
-    /// The accounting weight: key bytes + value logical bytes. Identical model to the
-    /// old `KvObj::accounted_bytes` (the `used_memory` counter and the accounting
-    /// tests rely on this exact figure).
+    /// What this entry costs the allocator, which is what the store counts for it (ADR-0034): one
+    /// allocation for a string, and for a collection the entry, the key and [`CollVal::heap_bytes`].
+    /// Its place in the table is counted with the table.
     #[must_use]
     pub fn accounted_bytes(&self) -> usize {
-        self.key().len() + self.logical_len()
+        self.bytes_with(CollVal::heap_bytes)
+    }
+
+    /// [`Self::accounted_bytes`], with every element of a collection counted anew. For tests.
+    #[must_use]
+    pub(crate) fn recounted_bytes(&self) -> usize {
+        self.bytes_with(CollVal::recounted_heap_bytes)
+    }
+
+    /// What this entry costs, if `heap_bytes` says what is behind a collection.
+    #[inline]
+    fn bytes_with(&self, heap_bytes: impl FnOnce(&CollVal) -> usize) -> usize {
+        if let Some(blob) = self.str_blob() {
+            allocated_size(STR_BLOB_OFFSET + blob.len())
+        } else {
+            self.coll_ref().map_or(0, |c| {
+                allocated_size(size_of::<CollEntry>())
+                    + allocated_size(c.key.len())
+                    + heap_bytes(&c.value)
+            })
+        }
     }
 
     /// Whether this entry is a COLLECTION (list/hash/set/zset).
@@ -3405,8 +3519,6 @@ mod tests {
         let o = KvObj::from_bytes(b"k", b"12345", None);
         assert!(matches!(o.value, ValueRepr::Int(12345)));
         assert_eq!(o.header.encoding, Encoding::Int);
-        // STRLEN of an int is the decimal length.
-        assert_eq!(o.logical_len(), 5);
     }
 
     #[test]
@@ -3414,7 +3526,6 @@ mod tests {
         let o = KvObj::from_bytes(b"k", b"abcdefghij", None);
         assert!(matches!(o.value, ValueRepr::Inline(_)));
         assert_eq!(o.header.encoding, Encoding::EmbStr);
-        assert_eq!(o.logical_len(), 10);
     }
 
     #[test]
@@ -3423,7 +3534,6 @@ mod tests {
         let o = KvObj::from_bytes(b"k", &big, None);
         assert!(matches!(o.value, ValueRepr::Raw(_)));
         assert_eq!(o.header.encoding, Encoding::Raw);
-        assert_eq!(o.logical_len(), 100);
     }
 
     #[test]
@@ -3433,8 +3543,6 @@ mod tests {
         assert_eq!(&int_decimal_bytes(-12345)[..], b"-12345");
         assert_eq!(&int_decimal_bytes(i64::MAX)[..], b"9223372036854775807");
         assert_eq!(&int_decimal_bytes(i64::MIN)[..], b"-9223372036854775808");
-        assert_eq!(int_decimal_len(-12345), 6);
-        assert_eq!(int_decimal_len(i64::MIN), 20);
     }
 
     #[test]
@@ -3473,11 +3581,23 @@ mod tests {
     }
 
     #[test]
-    fn accounted_bytes_is_key_plus_value() {
-        let o = KvObj::from_bytes(b"key", b"value", None);
-        assert_eq!(o.accounted_bytes(), 3 + 5);
-        let i = KvObj::from_int(b"k", 12345, None);
-        assert_eq!(i.accounted_bytes(), 1 + 5); // "12345" is 5 decimal digits
+    fn a_string_costs_its_one_allocation() {
+        // 4 bytes of length, 3 of header, 4 of key length, the key and the value.
+        let e = Entry::str_from_bytes(b"key", b"value", None);
+        assert_eq!(e.accounted_bytes(), allocated_size(4 + 3 + 4 + 3 + 5));
+        assert_eq!(e.accounted_bytes(), 32);
+        // A deadline takes 8 more.
+        let e = Entry::str_from_bytes(b"key", b"0123456789", Some(UnixMillis(1)));
+        assert_eq!(e.accounted_bytes(), allocated_size(4 + 3 + 8 + 4 + 3 + 10));
+        // The digits of an integer are stored as text.
+        let e = Entry::str_from_int(b"k", 12345, None);
+        assert_eq!(e.accounted_bytes(), allocated_size(4 + 3 + 4 + 1 + 5));
+    }
+
+    #[test]
+    fn a_collection_entry_stays_in_its_size_class() {
+        // Every hash, list, set and sorted set has one of these. The class above is 128 bytes.
+        assert_eq!(allocated_size(size_of::<CollEntry>()), 112);
     }
 
     // -- The usage counter on the stored Entry: a Str packs it into the flags byte, a Coll has a
@@ -3716,7 +3836,7 @@ mod tests {
         for _ in 0..pushes {
             l3.push_back(&chunk, TH);
         }
-        assert!(l3.element_bytes() > DEFAULT_LIST_MAX_LISTPACK_SIZE_BYTES);
+        assert!(l3.total_bytes > DEFAULT_LIST_MAX_LISTPACK_SIZE_BYTES);
         assert_eq!(
             l3.encoding(),
             Encoding::QuickList,
@@ -3729,13 +3849,13 @@ mod tests {
         let mut l = ListVal::new();
         l.push_back(b"abc", TH); // 3
         l.push_front(b"de", TH); // 2
-        assert_eq!(l.element_bytes(), 5);
+        assert_eq!(l.total_bytes, 5);
         l.set(0, b"DEFG", TH); // de(2) -> DEFG(4): +2
-        assert_eq!(l.element_bytes(), 7);
+        assert_eq!(l.total_bytes, 7);
         l.pop_back(); // -3
-        assert_eq!(l.element_bytes(), 4);
+        assert_eq!(l.total_bytes, 4);
         l.remove_matching(0, b"DEFG"); // -4
-        assert_eq!(l.element_bytes(), 0);
+        assert_eq!(l.total_bytes, 0);
         assert!(l.is_empty());
     }
 
@@ -3857,8 +3977,6 @@ mod tests {
         // Binary-search membership.
         assert!(s.contains(b"2"));
         assert!(!s.contains(b"9"));
-        // element_bytes is the sum of each integer's DECIMAL length.
-        assert_eq!(s.element_bytes(), 3); // "1","2","3" = 1+1+1
     }
 
     #[test]
@@ -3986,17 +4104,20 @@ mod tests {
     }
 
     #[test]
-    fn setval_element_bytes_tracks_edits_across_forms() {
+    fn setval_counts_its_members_across_forms() {
         let mut s = SetVal::new();
-        s.add(b"10", TH); // intset, decimal len 2
-        s.add(b"200", TH); // intset, decimal len 3
-        assert_eq!(s.element_bytes(), 5);
-        // Convert to listpack with a non-integer member; the integer members keep their
-        // decimal byte weight (continuous across the conversion).
-        s.add(b"ab", TH); // +2 -> listpack
-        assert_eq!(s.element_bytes(), 7);
-        s.remove(b"200"); // -3
-        assert_eq!(s.element_bytes(), 4);
+        s.add(b"10", TH);
+        s.add(b"200", TH);
+        // An intset has no allocation per member, only its array, which starts with room for 4.
+        assert_eq!((s.boxes, s.bytes_with(s.boxes)), (0, 4 * 8));
+        // A member that is not an integer makes it a listpack, with an allocation for each member.
+        s.add(b"ab", TH);
+        assert_eq!(s.boxes, 3 * 8);
+        s.remove(b"200");
+        assert_eq!(s.boxes, 2 * 8);
+        s.add(&[b'q'; DEFAULT_SET_MAX_LISTPACK_VALUE + 1], TH);
+        assert_eq!(s.encoding(), Encoding::HashTable);
+        assert_eq!(s.boxes, 2 * 8 + 80);
     }
 
     #[test]
@@ -4009,8 +4130,6 @@ mod tests {
         assert!(o.is_set());
         assert!(o.is_collection());
         assert!(!o.is_empty_collection());
-        // accounted_bytes = key + member decimal bytes.
-        assert_eq!(o.accounted_bytes(), 1 + 1);
     }
 
     #[test]
@@ -4044,8 +4163,6 @@ mod tests {
         assert_eq!(o.header.encoding, Encoding::ListPack);
         assert!(o.is_list());
         assert!(!o.is_empty_collection());
-        // accounted_bytes = key + element bytes.
-        assert_eq!(o.accounted_bytes(), 1 + 1);
     }
 
     // -- ZSetVal unit tests (PR-8): the (score, member) total order + the
@@ -4344,7 +4461,7 @@ mod tests {
     }
 
     #[test]
-    fn kvobj_from_zset_reports_zset_type_and_encoding_and_accounting() {
+    fn kvobj_from_zset_reports_zset_type_and_encoding() {
         let mut z = ZSetVal::new();
         z.add(b"m", 1.0, no_flags(), TH);
         let o = KvObj::from_zset(b"k", z, None);
@@ -4353,8 +4470,6 @@ mod tests {
         assert!(o.is_zset());
         assert!(o.is_collection());
         assert!(!o.is_empty_collection());
-        // accounted_bytes = key(1) + member bytes(1) + 8-byte score charge.
-        assert_eq!(o.accounted_bytes(), 1 + 1 + 8);
     }
 
     #[test]
@@ -4409,7 +4524,6 @@ mod tests {
             assert_eq!(e.data_type(), DataType::String);
             assert_eq!(e.encoding(), *enc);
             assert_eq!(e.expire_at(), None);
-            assert_eq!(e.accounted_bytes(), key.len() + val.len());
             assert!(!e.is_collection());
             assert_eq!(e.collection_len(), None);
         }
@@ -4541,7 +4655,6 @@ mod tests {
         let e = Entry::str_from_bytes(b"", b"", None);
         assert_eq!(e.key(), b"");
         assert_eq!(e.str_value_bytes(), b"");
-        assert_eq!(e.accounted_bytes(), 0);
         let e2 = Entry::str_from_bytes(b"k", b"", None);
         assert_eq!(e2.key(), b"k");
         assert_eq!(e2.str_value_bytes(), b"");

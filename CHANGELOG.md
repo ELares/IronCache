@@ -46,6 +46,21 @@ breaking changes until `1.0.0`).
   Overwriting a key counts as a use, like reading it, and so does `TOUCH`.
 - Changing `maxmemory-policy` or an encoding threshold with `CONFIG SET` no longer stalls a server
   that holds many keys. Each such change used to set the policy up again from all of them.
+- **`maxmemory` limits what the process really uses.** The shards used to count only the bytes of
+  keys and values. With a limit of 64 MB and 16-byte values, a node had 160 MB in use and had not
+  evicted anything yet. They now count what their data costs the allocator, and buffers are taken into
+  account. A full node stays within a few percent of the limit, and a node without traffic also shrinks
+  when the limit is lowered. With a policy that evicts, a write gets `-OOM` only if there is nothing to
+  evict. **The same `maxmemory` now holds less data than before**, so raise it if you had set it by what
+  a node could hold. ADR-0034 describes the design.
+- Commands that read or change one element of a hash, a set or a sorted set no longer take longer the
+  larger it is. `HGET` took 3 ms with a million fields. It now takes 1 us.
+- Keys whose TTL is renewed again and again no longer fill up the memory with copies of their names,
+  one for each renewal, that were kept until the old TTL would have run out.
+- `used_memory` no longer includes free memory that the allocator keeps at hand for each thread, as in
+  Redis. An idle node with 8 shards reports about 1 MB instead of 9.
+- `MEMORY USAGE` returns what a key adds to the count that `maxmemory` limits, for every type of value,
+  and does not count as a use of the key.
 
 ### Changed
 

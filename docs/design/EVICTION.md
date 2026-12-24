@@ -2,17 +2,18 @@
 
 Issues: #48 (eviction policies), #50 (Redis maxmemory-policy mapping).
 Decisions: ADR-0032 (clock hand, supersedes ADR-0008), ADR-0007 (cache mode
-default), ADR-0005 (per-shard map), ADR-0003 (determinism). Related: #46 (parent
-decision), #47 (bake-off), #51 (TTL), #34 (storage hooks).
+default), ADR-0034 (how memory is counted), ADR-0005 (per-shard map), ADR-0003
+(determinism). Related: #46 (parent decision), #47 (bake-off), #51 (TTL), #34
+(storage hooks).
 
 This describes the code as it is. What was planned but does not exist is under
 [Not implemented](#not-implemented).
 
 ## Goal and scope
 
-A write to a shard that is over its share of `maxmemory` first has to make room
-(ADMISSION.md). This document covers which keys go. The choice has to follow what
-clients ask for now, cost the same however many keys the shard holds, need no
+When a node is over `maxmemory`, its shards have to make room. ADMISSION.md says
+when, and how much. This document covers which keys go. The choice has to follow
+what clients ask for now, cost the same however many keys the shard holds, need no
 memory per key beyond bits the object has to spare, and be the same on every run
 (ADR-0003).
 
@@ -79,6 +80,8 @@ not write to a table while they share it, not even a counter, so it first copies
 table that it has to change. Until then the counters in that table stay as they
 are: uses do not count, and the hand lowers nothing. Storing and evicting keys are
 changes, so a shard that is short of memory soon has its own copy of most tables.
+What only the save still uses does not count towards the limit, because evicting
+keys would not free it.
 
 ### Redis policy names (#50)
 
@@ -110,8 +113,8 @@ Redis.
   starting at 5 [redis-lfu-counter-encoding]. It goes down as the hand passes,
   not with time [redis-lfu-decay-time]. A server that is not short of memory
   never lowers it.
-- `TTL` and its variants, `OBJECT ENCODING`, `OBJECT REFCOUNT` and `MEMORY USAGE`
-  count as a use of the key. In Redis they do not. `EXISTS` and `TYPE` count in
+- `TTL` and its variants, `OBJECT ENCODING` and `OBJECT REFCOUNT` count as a use of
+  the key. In Redis they do not. `EXISTS`, `TYPE` and `MEMORY USAGE` count in
   neither.
 - `allkeys-lrm` and `volatile-lrm`, new in Redis 8.6 [redis-lrm-policy-new], are
   refused, as are `lfu-log-factor` and `lfu-decay-time`. `maxmemory-samples`,
@@ -143,10 +146,12 @@ Redis.
   per eviction, whatever the size of the shard.
 - `crates/ironcache/tests/eviction_multi_shard.rs`: the same over a socket, with
   several shards and with the policy changed while the server runs.
+- `crates/ironcache/tests/memory_limit.rs`: a full node keeps to `maxmemory`, and
+  uses it, whatever is written to it.
 
 ## References
 
-- ADR-0003, ADR-0005, ADR-0007, ADR-0008, ADR-0032; issues #34, #46, #47, #48,
-  #50, #51.
+- ADR-0003, ADR-0005, ADR-0007, ADR-0008, ADR-0032, ADR-0034; issues #34, #46,
+  #47, #48, #50, #51.
 - Claims: [redis-lru-lfu-sampling], [redis-maxmemory-samples-5],
   [redis-lfu-counter-encoding], [redis-lfu-decay-time], [redis-lrm-policy-new].

@@ -50,6 +50,7 @@
 
 pub mod encoding;
 mod evict;
+mod hash;
 pub mod kvobj;
 
 /// Re-export the per-shard table value type at the crate root so the store-public
@@ -63,9 +64,12 @@ pub use kvobj::Entry;
 /// [`ShardStore::insert_object`]. Purely additive.
 pub use kvobj::KvObj;
 
+pub use hash::seed_hashes;
+
 use bytes::Bytes;
+use hash::TableHash;
 use hashbrown::hash_map::Entry as WatchMapEntry;
-use hashbrown::{DefaultHashBuilder, HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
 // THE INDEX BACKEND SEAM (#285). The per-slot INDEX table is the ONLY hashbrown role
 // these cfg'd imports swap: the `HashData::HashTable` VALUE encoding (with its
@@ -93,7 +97,8 @@ use ironcache_dashtable::index::{DashIndex as HashTable, Entry as TableEntry};
 use ironcache_storage::{
     AccountingHook, CountingAccounting, DataType, EncodingThresholds, EvictionHook, ExpireWrite,
     Keyspace, MoveMode, MoveOutcome, NewValue, NullEviction, OccupiedEntry, OccupiedEntryMut,
-    RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis, ValueRef, WatchEntry,
+    Replaced, RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis, ValueRef, WatchEntry,
+    allocated_size,
 };
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -302,8 +307,8 @@ impl std::fmt::Debug for ZcDrainCallback {
 #[derive(Debug)]
 pub struct ZcPin {
     /// The cloned slot `Arc` keeping the ORIGINAL entries + pointees alive. NEVER mutated through this
-    /// clone (a write to the slot forks the LIVE arc via `Arc::make_mut`, #576), so the pinned bytes
-    /// are frozen for the pin's lifetime.
+    /// clone (a write to the slot gives the shard a table of its own, #576), so the pinned bytes are
+    /// frozen for the pin's lifetime.
     _slot: Arc<HashTable<Entry>>,
     ptr: *const u8,
     len: usize,
@@ -359,11 +364,11 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     ///   interior-mutable [`Entry::set_freq`], but never on a table that a save still shares
     ///   ([`may_count`]), so no datapath thread ever mutates a shared frozen pointee -- the
     ///   soundness crux.
-    /// - A write takes `Arc::make_mut` ([`Self::slot_table_mut`]): the COMMON (not-saving)
+    /// - A write goes through [`Self::slot_table_mut`]: the COMMON (not-saving)
     ///   case is `strong_count == 1`, an uncontended in-place mutate; while a save holds a
     ///   frozen clone of this slot (`strong_count > 1`) the FIRST write DEEP-CLONES the
-    ///   slot's entries into a fresh table (`HashTable<Entry>: Clone` clones each `Entry`,
-    ///   and `Entry`'s `Clone` is DEEP -- a new pointee allocation, see its impl), swaps
+    ///   slot's entries into a fresh table ([`Self::fork_table`]: `HashTable<Entry>: Clone`
+    ///   clones each `Entry`, and `Entry`'s `Clone` is DEEP -- a new pointee allocation), swaps
     ///   the live `Arc` to the fresh copy, and leaves the frozen `Arc` owning the ORIGINAL
     ///   entries. So a write during a save is NEVER visible in the concurrent dump and
     ///   NEVER mutates/frees a pointee the persist thread is reading (no data race, no
@@ -377,26 +382,36 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// routes with a mask.
     slots: usize,
     /// The fixed per-store hasher used for EVERY key hash fed to the [`HashTable`]
-    /// explicit-hash API (the table stores no hasher of its own). One `RandomState`
+    /// explicit-hash API (the table stores no hasher of its own). One
     /// instance shared across all dbs so a key hashes identically regardless of which db
-    /// it lands in; constructed once at boot. This is `hashbrown`'s default
-    /// (`foldhash`), the same hasher the prior `HashMap` used internally. It is NOT the
+    /// it lands in; constructed once at boot. It is NOT the
     /// SCAN order hash ([`scan_hash`], a fixed-seed stable hash); this one only needs to
-    /// be a good table hash and may vary run-to-run.
-    hasher: DefaultHashBuilder,
+    /// be a good table hash and may vary run-to-run ([`seed_hashes`]).
+    hasher: TableHash,
     /// The eviction policy (ADR-0032). It holds nothing per key, so it has to be told of uses
     /// only, not of keys that come and go.
     eviction: E,
-    /// The accounting hook (logical-byte counter in PR-2a). It is fed the same
-    /// add/sub deltas as [`Self::used`] so a PR-3 hook (jemalloc) sees every
-    /// insert/remove; the frozen [`AccountingHook`] trait is add/sub-only, so the
-    /// running total `used_memory()` returns is mirrored in [`Self::used`] rather
-    /// than read back out of the hook.
+    /// The accounting hook. It is told of every change to [`Self::used`], and in the server puts
+    /// the counts of all shards together.
     accounting: A,
-    /// The running logical-byte total (what `used_memory()` returns in PR-2a). Kept
-    /// in lockstep with the accounting hook's add/sub deltas so the read is O(1).
-    /// PR-2b swaps `used_memory()` to the jemalloc `stats.allocated` mallctl.
+    /// What this shard's data costs the allocator, which is what `used_memory()` returns
+    /// (ADR-0034): every entry ([`Entry::accounted_bytes`]), every table ([`table_bytes`]) and the
+    /// timing wheel ([`Self::wheel`]). Each write adds what it changes, so this is always up to
+    /// date, and [`Self::recounted_memory`] is what it must be.
+    ///
+    /// A few things are left out, because evicting keys would not free them: the arrays of
+    /// [`Self::dbs`], a fixed 22 KB or so for a database that was ever written to, and the state
+    /// for WATCH, for replication and for a running save ([`Self::held`]).
     used: u64,
+    /// The part of [`Self::used`] that is the server's timing wheel.
+    wheel: usize,
+    /// How many keys have a deadline.
+    deadlines: usize,
+    /// While a save is on, what the tables cost that it still reads and that this shard has
+    /// replaced by a copy of its own since ([`Self::fork_table`]). They go when the save is done and
+    /// not before, so they are not part of [`Self::used`]: evicting keys to make up for them would
+    /// only cause more tables to be copied.
+    held: usize,
     /// The count of keys reaped by the LAZY expiry-on-read backstop since the last
     /// drain (PR-3b INFO `expired_keys`, the lazy-path signal). The serve loop drains
     /// it with [`Self::take_lazy_expired`] after each command and folds it into the
@@ -529,7 +544,7 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// finished reading + dropped its frozen clones. It gates ONE thing on the datapath: the
     /// usage counter on the entries ([`Entry::set_freq`]), which is the ONLY datapath write
     /// that reaches a stored pointee through a SHARED `&Entry` (every other write funnels
-    /// through `Arc::make_mut`, which COW-copies a frozen slot first). Writing it on a
+    /// through [`Self::slot_table_mut`], which copies a frozen slot first). Writing it on a
     /// not-yet-COW'd slot would mutate a byte the persist thread is concurrently reading (a
     /// data race). So while this is set, the counters in a slot stay as they are until the
     /// slot is no longer shared ([`may_count`]). A plain `bool` (NOT an atomic): the shard is
@@ -594,7 +609,7 @@ struct WatchSlot {
 
 impl ShardStore<NullEviction, CountingAccounting> {
     /// A store with `databases` logical DBs and the default hooks (it never evicts, and
-    /// accounts in logical bytes).
+    /// knows of no other shards).
     #[must_use]
     pub fn new(databases: u32) -> Self {
         ShardStore::with_hooks(databases, NullEviction, CountingAccounting::new())
@@ -621,6 +636,38 @@ fn may_count(slot: &Arc<HashTable<Entry>>, saving: bool) -> bool {
     ours
 }
 
+/// The size of each allocation that `table` itself has made. Its entries have their own.
+#[cfg(not(feature = "hashbrown-index"))]
+#[inline]
+fn table_allocations(table: &HashTable<Entry>) -> [usize; 2] {
+    table.allocation_sizes()
+}
+
+#[cfg(feature = "hashbrown-index")]
+#[inline]
+fn table_allocations(table: &HashTable<Entry>) -> [usize; 1] {
+    [table.allocation_size()]
+}
+
+/// What `table` itself costs the allocator.
+fn table_bytes(table: &HashTable<Entry>) -> usize {
+    table_allocations(table).map(allocated_size).iter().sum()
+}
+
+/// What `table` and everything in it costs the allocator.
+fn full_table_bytes(table: &HashTable<Entry>) -> usize {
+    table_bytes(table) + table.iter().map(Entry::accounted_bytes).sum::<usize>()
+}
+
+/// Give back the space `table` has no more use for after a removal. The Dash index does so on its
+/// own.
+#[cfg(feature = "hashbrown-index")]
+fn shrink_table(table: &mut HashTable<Entry>, hasher: &TableHash) {
+    if 4 * table.len() < table.capacity() {
+        table.shrink_to(2 * table.len(), |e| hasher.hash_one(e.key()));
+    }
+}
+
 impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// A store with explicit hooks.
     pub fn with_hooks(databases: u32, eviction: E, accounting: A) -> Self {
@@ -632,10 +679,13 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         ShardStore {
             dbs,
             slots: DEFAULT_SLOTS_PER_DB,
-            hasher: DefaultHashBuilder::default(),
+            hasher: TableHash::default(),
             eviction,
             accounting,
             used: 0,
+            wheel: 0,
+            deadlines: 0,
+            held: 0,
             lazy_expired: 0,
             watch_versions: HashMap::new(),
             version_clock: 0,
@@ -731,11 +781,11 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// signature and changes no observable command behavior, only the table's
     /// pre-allocated capacity.
     pub fn reserve(&mut self, db: u32, additional: usize) {
-        let slots = self.slots;
-        let hasher = self.hasher.clone();
-        let Some(dbv) = self.dbs.get_mut(db as usize) else {
+        let db_idx = db as usize;
+        if db_idx >= self.dbs.len() {
             return;
-        };
+        }
+        let hasher = self.hasher.clone();
         // Materialize this DB's slot tables (lazy per-DB) so the reservation lands on real
         // tables, then SPREAD it across the slots: a bulk fill distributes ~additional/S
         // keys to each slot, so pre-sizing each slot to that share makes the fill
@@ -749,23 +799,13 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // share the power-of-two rounding, the aggregate bucket count matches the
         // pre-#570 single table (the per-slot slack sums back to one table's), so
         // bytes-per-key does not regress.
-        if dbv.is_empty() {
-            // `arc_with_non_send_sync` is EXPECTED and intentional here: `HashTable<Entry>` is
-            // `!Send`/`!Sync` (its `Entry` is a raw tagged pointer), but the #576 design uses `Arc`
-            // (not `Rc`) DELIBERATELY -- its ATOMIC refcount is what lets a save FREEZE a slot into a
-            // cross-thread `FrozenSlot` and COW it via `Arc::make_mut`. See the `dbs` field + the
-            // `FrozenSlot` soundness doc for why sending the frozen `Arc` is sound.
-            #[allow(clippy::arc_with_non_send_sync)]
-            dbv.resize_with(slots, || Arc::new(HashTable::new()));
-            self.may_expire[db as usize].resize(slots, false);
-        }
-        let per_slot = additional.div_ceil(slots);
-        for table in dbv.iter_mut() {
+        let per_slot = additional.div_ceil(self.slots);
+        for slot in 0..self.slots {
             // The explicit-hash table's `reserve` needs a hasher closure to re-place
-            // entries on a grow: hash each entry's embedded key. `Arc::make_mut` yields the
-            // unique `&mut HashTable` (a bulk-load seam runs before any save, so this is the
-            // uncontended strong_count == 1 path; if a save ever raced it would COW first).
-            Arc::make_mut(table).reserve(per_slot, |e| hasher.hash_one(e.key()));
+            // entries on a grow: hash each entry's embedded key.
+            self.edit_table(db_idx, slot, |table| {
+                table.reserve(per_slot, |e| hasher.hash_one(e.key()));
+            });
         }
     }
 
@@ -792,37 +832,105 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             .map(|arc| &**arc)
     }
 
-    /// The MUTABLE per-slot table for `key` in `db_idx` (#570 write routing), ALLOCATING
-    /// this DB's `slots` slot tables on first touch (lazy per-DB: an unused DB carries no
-    /// slot `Vec`). Every write funnel routes through here, so an insert into a fresh DB
-    /// materializes its slot tables exactly once. `db_idx` is the validated/clamped index
-    /// (in range, so the direct `self.dbs[db_idx]` cannot panic).
+    /// The table `slot` of `db_idx` for WRITING, ALLOCATING this DB's tables on first touch (lazy
+    /// per-DB: an unused DB carries no slot `Vec`). Every write funnel routes through here, so an
+    /// insert into a fresh DB materializes its slot tables exactly once. `db_idx` is the
+    /// validated/clamped index (in range, so the direct `self.dbs[db_idx]` cannot panic).
     ///
-    /// COPY-ON-WRITE (#576): the `&mut HashTable` comes from `Arc::make_mut`. In the COMMON
-    /// (no-save) case the slot `Arc` is uniquely owned (`strong_count == 1`), so `make_mut`
-    /// hands back the live table in place -- an uncontended `&mut`, no copy. While a save
-    /// holds a FROZEN clone of this slot (`strong_count > 1`), the FIRST write DEEP-CLONES
-    /// the slot's entries into a fresh table and re-points the live `Arc` at it, leaving the
-    /// frozen `Arc` sole-owning the ORIGINAL entries for the persist thread; the write then
-    /// lands on the fresh copy. `HashTable<Entry>: Clone` clones each `Entry`, and `Entry`'s
-    /// `Clone` is a DEEP clone (a new pointee allocation -- see its impl), so the frozen and
-    /// live tables share NO pointee: a datapath write can never mutate/free what the dump
-    /// reads. Subsequent writes to the same slot in the same save see `strong_count == 1`
-    /// again (one-time COW per written slot, the ~0.7ms-per-slot cost).
+    /// COPY-ON-WRITE (#576): in the COMMON (no-save) case the slot `Arc` is uniquely owned, and this
+    /// is the live table in place, with no copy. While a save holds a FROZEN clone of this slot, the
+    /// FIRST write gives the shard a table of its own ([`Self::fork_table`]), so a datapath write can
+    /// never mutate/free what the dump reads. Subsequent writes to the same slot in the same save see
+    /// a unique `Arc` again (one-time COW per written slot, the ~0.7ms-per-slot cost).
     #[inline]
-    fn slot_table_mut(&mut self, db_idx: usize, key: &[u8]) -> &mut HashTable<Entry> {
-        let slots = self.slots;
-        let slot = slot_index(key, slots);
-        let dbv = &mut self.dbs[db_idx];
-        if dbv.is_empty() {
-            // First write to this DB: fill its slot `Vec` with `slots` empty tables (no
-            // bucket array is allocated until each table's own first insert). `Arc` (not `Rc`) is
-            // deliberate for the #576 cross-thread freeze/COW; the `!Send`/`!Sync` inner is expected.
-            #[allow(clippy::arc_with_non_send_sync)]
-            dbv.resize_with(slots, || Arc::new(HashTable::new()));
-            self.may_expire[db_idx].resize(slots, false);
+    fn slot_table_mut(&mut self, db_idx: usize, slot: usize) -> &mut HashTable<Entry> {
+        if self.dbs[db_idx].is_empty() {
+            self.create_tables(db_idx);
         }
-        Arc::make_mut(&mut dbv[slot])
+        // Only a holder can make another clone. So a table that nobody shares now stays that way,
+        // and `make_mut` does not copy it uncounted.
+        if Arc::strong_count(&self.dbs[db_idx][slot]) != 1 {
+            self.fork_table(db_idx, slot);
+        }
+        Arc::make_mut(&mut self.dbs[db_idx][slot])
+    }
+
+    /// Fill the slot `Vec` of `db_idx` with empty tables. (No bucket array is allocated until each
+    /// table's own first insert.)
+    #[cold]
+    fn create_tables(&mut self, db_idx: usize) {
+        // `arc_with_non_send_sync` is EXPECTED and intentional here: `HashTable<Entry>` is
+        // `!Send`/`!Sync` (its `Entry` is a raw tagged pointer), but the #576 design uses `Arc`
+        // (not `Rc`) DELIBERATELY -- its ATOMIC refcount is what lets a save FREEZE a slot into a
+        // cross-thread `FrozenSlot`. See the `dbs` field + the `FrozenSlot` soundness doc for why
+        // sending the frozen `Arc` is sound.
+        #[allow(clippy::arc_with_non_send_sync)]
+        self.dbs[db_idx].resize_with(self.slots, || Arc::new(HashTable::new()));
+        self.may_expire[db_idx].resize(self.slots, false);
+    }
+
+    /// Give this shard its own copy of a table that someone else is reading, a save or a zero-copy
+    /// reply ([`ZcPin`]), and leave the original to them.
+    ///
+    /// `HashTable<Entry>: Clone` clones each `Entry`, and `Entry`'s `Clone` is a DEEP clone (a new
+    /// pointee allocation -- see its impl), so the two tables share NO pointee.
+    #[cold]
+    fn fork_table(&mut self, db_idx: usize, slot: usize) {
+        let shared = &self.dbs[db_idx][slot];
+        let own = HashTable::clone(shared);
+        // They need not cost the same: a copied container has no room to spare.
+        let (was, is) = (full_table_bytes(shared), full_table_bytes(&own));
+        // See `create_tables` for the lint.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let own = Arc::new(own);
+        self.dbs[db_idx][slot] = own;
+        self.account_change(was, is);
+        if self.saving {
+            self.held += was;
+            self.accounting.set_held(self.held);
+        }
+    }
+
+    /// Edit the table `slot` of `db_idx` and count the change in the space that the table itself
+    /// takes. The entries that go in and out are up to the caller.
+    #[inline]
+    fn edit_table<R>(
+        &mut self,
+        db_idx: usize,
+        slot: usize,
+        edit: impl FnOnce(&mut HashTable<Entry>) -> R,
+    ) -> R {
+        let table = self.slot_table_mut(db_idx, slot);
+        let before = table_allocations(table);
+        let result = edit(table);
+        let after = table_allocations(table);
+        // Few edits make the table grow or shrink.
+        if after != before {
+            self.account_change(
+                before.map(allocated_size).iter().sum(),
+                after.map(allocated_size).iter().sum(),
+            );
+        }
+        result
+    }
+
+    /// Take the entry for `key` out of its table and off the count, if there is one.
+    ///
+    /// The caller drops it. That can take a millisecond for a large collection, and the other
+    /// shards should not make room for the same bytes meanwhile, so the count comes first.
+    fn take_entry(&mut self, db_idx: usize, key: &[u8]) -> Option<Entry> {
+        let h = self.key_hash(key);
+        #[cfg(feature = "hashbrown-index")]
+        let hasher = self.hasher.clone();
+        let entry = self.edit_table(db_idx, slot_index(key, self.slots), |table| {
+            let (entry, _) = table.find_entry(h, |e| e.key() == key).ok()?.remove();
+            #[cfg(feature = "hashbrown-index")]
+            shrink_table(table, &hasher);
+            Some(entry)
+        })?;
+        self.account_sub(entry.accounted_bytes());
+        self.deadlines -= usize::from(entry.expire_at().is_some());
+        Some(entry)
     }
 
     /// The stored entry for `key`, after counting this use of it in its usage counter, which the
@@ -847,8 +955,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     }
 
     /// The WATCH write-funnel NOTIFY (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Called
-    /// from the store-internal write funnel ([`Self::put_object`], [`Self::remove_object`],
-    /// [`Self::remove_object_crediting`]) so EVERY create/overwrite/delete/expiry of a
+    /// from the store-internal write funnel ([`Self::put_object`], [`Self::remove_object`])
+    /// so EVERY create/overwrite/delete/expiry of a
     /// watched key bumps its version. This is the EXACT attach point the funnel doc
     /// comment reserves for the OnWrite hook; it is store-internal, so adding it does NOT
     /// reopen the frozen `Store` waist (STORAGE_API.md).
@@ -1016,15 +1124,40 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     }
 
     /// Charge `bytes` to both the accounting hook and the running total.
+    #[inline]
     fn account_add(&mut self, bytes: usize) {
         self.accounting.add(bytes);
-        self.used = self.used.saturating_add(bytes as u64);
+        self.used += bytes as u64;
     }
 
     /// Credit `bytes` from both the accounting hook and the running total.
+    #[inline]
     fn account_sub(&mut self, bytes: usize) {
+        debug_assert!(self.used >= bytes as u64, "more leaves than was counted");
         self.accounting.sub(bytes);
         self.used = self.used.saturating_sub(bytes as u64);
+    }
+
+    /// Something that cost `was` bytes now costs `is`.
+    #[inline]
+    fn account_change(&mut self, was: usize, is: usize) {
+        if is > was {
+            self.account_add(is - was);
+        } else if is < was {
+            self.account_sub(was - is);
+        }
+    }
+
+    /// [`Store::used_memory`], with every entry, element and table counted anew. For tests: the two
+    /// must always be the same.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recounted_memory(&self) -> u64 {
+        let tables = self.dbs.iter().flatten();
+        let bytes: usize = tables
+            .map(|t| table_bytes(t) + t.iter().map(Entry::recounted_bytes).sum::<usize>())
+            .sum();
+        (bytes + self.wheel) as u64
     }
 
     /// The number of logical databases.
@@ -1152,34 +1285,34 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         let new_bytes = obj.accounted_bytes();
         let has_deadline = obj.expire_at().is_some();
         let h = self.key_hash(key);
+        let slot = slot_index(key, self.slots);
         let hasher = self.hasher.clone();
-        // Replace inside the entry scope, capturing any old weight, then update the
+        // Replace inside the entry scope, keeping any old entry, then update the
         // hooks AFTER the table borrow ends (the hooks borrow `self` mutably). The
         // explicit-hash `entry` takes the probe hash, an eq closure (compare embedded
         // keys), and a hasher closure (re-place entries on a grow).
-        let old_bytes = match self.slot_table_mut(db_idx, key).entry(
-            h,
-            |e| e.key() == key,
-            |e| hasher.hash_one(e.key()),
-        ) {
-            TableEntry::Occupied(mut e) => {
-                let old = e.get().accounted_bytes();
-                // The usage counter belongs to the key, so the new value takes it over.
-                obj.set_freq(e.get().freq());
-                *e.get_mut() = obj;
-                Some(old)
+        let old = self.edit_table(db_idx, slot, |table| {
+            match table.entry(h, |e| e.key() == key, |e| hasher.hash_one(e.key())) {
+                TableEntry::Occupied(mut e) => {
+                    // The usage counter belongs to the key, so the new value takes it over.
+                    obj.set_freq(e.get().freq());
+                    Some(std::mem::replace(e.get_mut(), obj))
+                }
+                TableEntry::Vacant(e) => {
+                    e.insert(obj);
+                    None
+                }
             }
-            TableEntry::Vacant(e) => {
-                e.insert(obj);
-                None
-            }
-        };
-        if let Some(old) = old_bytes {
-            self.account_sub(old);
-        }
-        self.account_add(new_bytes);
+        });
+        // The old entry is dropped at the end, after it was taken off the count, as in `take_entry`.
+        let old_bytes = old.as_ref().map_or(0, Entry::accounted_bytes);
+        self.account_change(old_bytes, new_bytes);
         if has_deadline {
-            self.may_expire[db_idx][slot_index(key, self.slots)] = true;
+            self.deadlines += 1;
+            self.may_expire[db_idx][slot] = true;
+        }
+        if old.as_ref().is_some_and(|e| e.expire_at().is_some()) {
+            self.deadlines -= 1;
         }
         // Write observer (HA-5a): a create or overwrite of `key` is an applied write. Fire
         // the post-image AFTER the table mutation + accounting (so the entry the observer
@@ -1188,7 +1321,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // every put-funnel caller: blind upsert, the rmw/rmw_mut Insert/Replace arms, a
         // RENAME/COPY destination write, and the test/collection `insert_object` seam.
         self.observe_put(db, db_idx, key);
-        old_bytes.is_some()
+        old.is_some()
     }
 
     /// Remove `key`'s object, crediting the hooks (the store-internal REMOVE FUNNEL).
@@ -1212,73 +1345,16 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // A watched-but-ABSENT key flush is handled in flush_db (it iterates the watch
         // slots), since remove_object only fires for a key that was actually resident.
         self.touch_watch(db, key);
-        let h = self.key_hash(key);
-        let removed = match self
-            .slot_table_mut(db_idx, key)
-            .find_entry(h, |e| e.key() == key)
-        {
-            Ok(occ) => {
-                let (obj, _) = occ.remove();
-                Some(obj.accounted_bytes())
-            }
-            Err(_absent) => None,
-        };
-        if let Some(bytes) = removed {
-            self.account_sub(bytes);
+        let removed = self.take_entry(db_idx, key).is_some();
+        if removed {
             // Write observer (HA-5a): a removal is an applied write. Fire AFTER the entry has
             // left the table, gated behind `repl_active`. Because EVERY removal path funnels
             // through here (explicit delete, the rmw Delete arm, the lazy expiry backstop and
             // the active reaper, FLUSHDB/FLUSHALL, eviction, and a RENAME's source removal),
             // this one fire covers them all.
             self.observe_remove(db, key);
-            true
-        } else {
-            false
         }
-    }
-
-    /// Remove `key`'s object, crediting an EXPLICIT `bytes` weight (PR-5 in-place
-    /// path). Unlike [`Self::remove_object`], which reads the object's CURRENT weight,
-    /// this credits the caller-supplied figure: after an in-place collection edit the
-    /// in-memory object is already shorter than at observe time, so the
-    /// `rmw_mut` Delete / empty path must credit the PRE-EDIT weight (the bytes the
-    /// accounting hook was charged at insert time) to avoid leaking the popped bytes.
-    /// Returns whether the key existed.
-    fn remove_object_crediting(
-        &mut self,
-        db: u32,
-        db_idx: usize,
-        key: &[u8],
-        bytes: usize,
-    ) -> bool {
-        // #515 P2 fence: this REMOVAL frees the value pointee; reap any in-flight zero-copy send that
-        // pins it first. INERT until P4 (a single `== 0` compare here).
-        self.drain_barrier();
-        // WATCH notify (PR-10b): the in-place Delete / empty-collection path also
-        // touches a watched key's version (a collection drained to empty by an edit is a
-        // modification, like any delete).
-        self.touch_watch(db, key);
-        let h = self.key_hash(key);
-        let existed = match self
-            .slot_table_mut(db_idx, key)
-            .find_entry(h, |e| e.key() == key)
-        {
-            Ok(occ) => {
-                occ.remove();
-                true
-            }
-            Err(_absent) => false,
-        };
-        if existed {
-            self.account_sub(bytes);
-            // Write observer (HA-5a): the in-place Delete / emptied-collection path also
-            // removes the key, so it is an applied removal. Fire AFTER the entry has left the
-            // table, gated behind `repl_active`.
-            self.observe_remove(db, key);
-            true
-        } else {
-            false
-        }
+        removed
     }
 
     /// Set the TTL deadline of the entry for `key` in table `db_idx` (the TTL-only
@@ -1291,18 +1367,21 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.drain_barrier();
         let h = self.key_hash(key);
         let slot = slot_index(key, self.slots);
-        // A TTL write is a MUTATION, so it takes `Arc::make_mut` (COW): during a save this
-        // deep-clones a still-frozen slot before patching the deadline (so the dump reflects
-        // the pre-freeze TTL); outside a save it is an uncontended in-place `&mut`.
+        // A TTL write is a MUTATION: during a save this copies a still-frozen slot before patching
+        // the deadline (so the dump reflects the pre-freeze TTL); outside a save it is an
+        // uncontended in-place `&mut`.
         if let Some(obj) = self
-            .dbs
-            .get_mut(db_idx)
-            .and_then(|d| d.get_mut(slot))
-            .map(Arc::make_mut)
-            .and_then(|t| t.find_mut(h, |e| e.key() == key))
+            .slot_table_mut(db_idx, slot)
+            .find_mut(h, |e| e.key() == key)
         {
+            let had_deadline = obj.expire_at().is_some();
+            let was = obj.accounted_bytes();
             obj.set_expire_at(deadline);
+            let is = obj.accounted_bytes();
+            self.account_change(was, is);
+            self.deadlines -= usize::from(had_deadline);
             if deadline.is_some() {
+                self.deadlines += 1;
                 self.may_expire[db_idx][slot] = true;
             }
         }
@@ -1381,7 +1460,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// PIN `key`'s STRING value for a zero-copy send with a SLOT-`Arc`-BACKED lifetime guarantee
     /// (#515 P4) -- the pin the serve loop actually uses. Like [`Self::pin_value`], but returns a
     /// [`ZcPin`] that HOLDS a clone of the value's slot `Arc`. Holding the clone bumps the slot's
-    /// strong count, so any subsequent OR concurrent write to that slot COWs it (`Arc::make_mut`
+    /// strong count, so any subsequent OR concurrent write to that slot COWs it ([`Self::fork_table`]
     /// deep-clones into a fresh table and re-points the LIVE arc, leaving THIS clone sole-owning the
     /// ORIGINAL entries + their value pointees -- the exact #576 mechanism). So the returned
     /// `(ptr, len)` stays valid + immutable for as long as the `ZcPin` is held (the io_uring send owns
@@ -1394,7 +1473,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// which is the ONLY range the zero-copy send hands to the kernel. That range is immutable while
     /// the pin is held: every value-MUTATING or value-FREEING store path (overwrite, delete, lazy/
     /// active expiry, eviction, RENAME, FLUSHDB/ALL, in-place APPEND/SETRANGE, begin_save) funnels
-    /// through [`Arc::make_mut`] on the slot, which -- with the pin holding a second strong ref -- deep-
+    /// through [`Self::slot_table_mut`], which -- with the pin holding a second strong ref -- deep-
     /// clones the slot into a fresh table and leaves THIS pin sole-owning the ORIGINAL blob (the #576
     /// COW). The rest of the blob is NOT part of this promise: a CONCURRENT read of the still-shared
     /// (pre-COW) entry may interior-mutably write the usage counter in the FLAGS byte (`blob[2]`,
@@ -1485,10 +1564,10 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         value: NewValue<'_>,
         expire: ExpireWrite,
         now: UnixMillis,
-    ) -> bool {
+    ) -> Option<Replaced> {
         let db_idx = self.db_index(db);
-        // Whether a live key existed before this blind set (the return value), and
-        // its old deadline (for ExpireWrite::Keep).
+        // Whether a live key existed before this blind set, and its old deadline (for
+        // ExpireWrite::Keep): the return value.
         let existed = self.expire_if_due(db, db_idx, key, now);
         let old_deadline = if existed {
             self.touch(db_idx, key).and_then(Entry::expire_at)
@@ -1501,7 +1580,9 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             NewValue::Int(n) => Entry::str_from_int(key, n, new_deadline),
         };
         self.put_object(db, db_idx, key, obj);
-        existed
+        existed.then_some(Replaced {
+            expire_at: old_deadline,
+        })
     }
 
     fn delete(&mut self, db: u32, key: &[u8], now: UnixMillis) -> bool {
@@ -1622,26 +1703,24 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         let db_idx = self.db_index(db);
         let live = self.expire_if_due(db, db_idx, key, now);
 
-        // For the OccupiedMut path the store MEASURES the accounting delta itself (it
-        // does not trust the handler): record the pre-edit weight, hand out a typed
-        // mutable handle, run the closure, then measure the post-edit weight.
-        let key_h = self.key_hash(key);
-        let old_bytes = if live {
-            self.touch(db_idx, key).map_or(0, Entry::accounted_bytes)
-        } else {
-            0
-        };
-
         // Snapshot the LIVE encoding thresholds (#40) BEFORE the mutable entry borrow (a `Copy` of a
         // disjoint field), so the typed collection view carries them into the conversion-deciding
         // `*Value` methods the closure calls. Read once per rmw (cold relative to decode/dispatch);
         // at the default this is the same compiled-default values the constants held.
         let thresholds = self.encoding_thresholds;
+        let mut old_deadline = None;
+        let mut emptied = false;
         let step = if live {
+            // The handler may be about to edit the value, so this use of the key is counted first.
+            self.touch(db_idx, key);
+            let h = self.key_hash(key);
             let obj = self
-                .slot_table_mut(db_idx, key)
-                .find_mut(key_h, |e| e.key() == key)
+                .slot_table_mut(db_idx, slot_index(key, self.slots))
+                .find_mut(h, |e| e.key() == key)
                 .expect("live entry present");
+            // The store MEASURES what the handler does to the size (it does not trust the
+            // handler): what the entry costs before the closure, and what it costs after.
+            let was = obj.accounted_bytes();
             // Read the REAL pre-edit metadata BEFORE taking the typed mutable borrow
             // (these are Copy scalars; `as_*_mut` then borrows the value mutably). The
             // mutable handle carries the same type/encoding/TTL the read-only
@@ -1681,17 +1760,25 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                     data_type, encoding, expire_at,
                 )),
             };
-            f(entry)
+            let step = f(entry);
+            // This does not depend on the action asked for. LPOP, for one, takes the last element
+            // out of the list and then says `Delete`, and what is deleted is an empty list.
+            let is = obj.accounted_bytes();
+            emptied = obj.is_empty_collection();
+            if matches!(step.action, RmwAction::Mutated) {
+                // listpack <-> quicklist, and so on.
+                obj.recompute_encoding();
+            } else {
+                debug_assert!(
+                    is == was || !matches!(step.action, RmwAction::Keep),
+                    "an edit reported as Keep would not reach a replica"
+                );
+            }
+            old_deadline = expire_at;
+            self.account_change(was, is);
+            step
         } else {
             f(RmwEntry::Vacant)
-        };
-
-        let old_deadline = if live {
-            self.slot_table(db_idx, key)
-                .and_then(|t| t.find(key_h, |e| e.key() == key))
-                .and_then(Entry::expire_at)
-        } else {
-            None
         };
 
         match step.action {
@@ -1731,34 +1818,19 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             }
             RmwAction::Delete => {
                 if live {
-                    // The handler may have edited the value in place on the borrowed
-                    // handle BEFORE returning Delete (e.g. LPOP that drains the last
-                    // element pops it, then returns Delete). The in-memory object is
-                    // therefore SHORTER than at observe time, so crediting its current
-                    // weight would leak the popped bytes. Credit the PRE-EDIT weight
-                    // (`old_bytes`) and remove the entry directly.
-                    self.remove_object_crediting(db, db_idx, key, old_bytes);
+                    self.remove_object(db, db_idx, key);
                 }
             }
-            // The in-place collection edit already happened on the borrowed handle.
-            // The store now: (1) if the edit EMPTIED the collection, removes the key
-            // (empty-collection-deletes-key backstop); else (2) measures the byte
-            // delta, charges account_add/sub (the same re-account pattern put_object
-            // uses), recomputes the encoding from the post-edit repr, and applies any TTL
-            // effect.
+            // The in-place collection edit already happened on the borrowed handle, and its size
+            // and encoding have been taken in. The store now removes the key if the edit EMPTIED
+            // the collection (empty-collection-deletes-key backstop), or applies any TTL effect.
             RmwAction::Mutated => {
                 if live {
-                    let emptied = self
-                        .slot_table(db_idx, key)
-                        .and_then(|t| t.find(key_h, |e| e.key() == key))
-                        .is_some_and(Entry::is_empty_collection);
                     if emptied {
-                        // Same pre-edit-weight credit as the Delete arm: the edit
-                        // already shrank the in-memory object, so credit `old_bytes`.
-                        // The WATCH notify fires inside remove_object_crediting (an
+                        // The WATCH notify fires inside remove_object (an
                         // emptied collection is a delete), so it is NOT fired again here
                         // -- each logical write bumps the version exactly once.
-                        self.remove_object_crediting(db, db_idx, key, old_bytes);
+                        self.remove_object(db, db_idx, key);
                     } else {
                         // WATCH notify (PR-10b): a non-emptying in-place collection edit IS
                         // a write to the key, so it must bump a watched key's version EVEN
@@ -1767,29 +1839,12 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                         // the key as a modification. The funnel functions
                         // (put_object/remove_object) are NOT called on this non-emptying
                         // same-size in-place path, so the notify must fire here. (The emptied
-                        // branch above already notifies via remove_object_crediting.)
+                        // branch above already notifies via remove_object.)
                         self.touch_watch(db, key);
-                        let new_bytes = self
-                            .slot_table(db_idx, key)
-                            .and_then(|t| t.find(key_h, |e| e.key() == key))
-                            .map_or(0, Entry::accounted_bytes);
-                        // Re-account the signed delta.
-                        if new_bytes != old_bytes {
-                            self.account_sub(old_bytes);
-                            self.account_add(new_bytes);
-                        }
-                        // Recompute the encoding (listpack <-> quicklist) and apply the
-                        // TTL effect.
                         let new_deadline = match step.expire {
                             ExpireWrite::Unchanged => old_deadline,
                             other => resolve_expire(other, old_deadline),
                         };
-                        if let Some(obj) = self
-                            .slot_table_mut(db_idx, key)
-                            .find_mut(key_h, |e| e.key() == key)
-                        {
-                            obj.recompute_encoding();
-                        }
                         if new_deadline != old_deadline {
                             self.set_entry_expire(db_idx, key, new_deadline);
                         }
@@ -1801,7 +1856,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                         // unconditionally in the non-emptying branch (like the WATCH notify
                         // above), so even a no-op same-size edit (SADD of an existing member)
                         // is observed. Gated behind `repl_active`. (The emptied branch above
-                        // already fired on_remove via remove_object_crediting.)
+                        // already fired on_remove via remove_object.)
                         self.observe_put(db, db_idx, key);
                     }
                 }
@@ -1827,10 +1882,18 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
     }
 
     fn used_memory(&self) -> u64 {
-        // PR-2a: the O(1) running logical-byte total, kept in lockstep with the
-        // accounting hook. PR-2b swaps this for the jemalloc stats.allocated mallctl
-        // behind this same method.
         self.used
+    }
+
+    fn memory_of(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<u64> {
+        let db_idx = self.db_index(db);
+        if !self.expire_if_due(db, db_idx, key, now) {
+            return None;
+        }
+        let h = self.key_hash(key);
+        self.slot_table(db_idx, key)
+            .and_then(|t| t.find(h, |e| e.key() == key))
+            .map(|e| e.accounted_bytes() as u64)
     }
 }
 
@@ -1855,6 +1918,25 @@ impl<E: EvictionHook, A: AccountingHook> ironcache_storage::ActiveExpiry for Sha
         }
         // remove_object frees the bytes through the accounting hook.
         self.remove_object(db, db_idx, key)
+    }
+
+    fn keys_with_deadline(&self) -> usize {
+        self.deadlines
+    }
+
+    fn deadline_of(&self, db: u32, key: &[u8]) -> Option<UnixMillis> {
+        let h = self.key_hash(key);
+        self.slot_table(self.db_index(db), key)?
+            .find(h, |e| e.key() == key)?
+            .expire_at()
+    }
+
+    #[inline]
+    fn set_wheel_bytes(&mut self, bytes: usize) {
+        if bytes != self.wheel {
+            self.account_change(self.wheel, bytes);
+            self.wheel = bytes;
+        }
     }
 }
 
@@ -2374,7 +2456,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// Two phases per database so no table borrow is held across the mutation: COLLECT the matching
     /// keys (a bounded owned `Vec`), then remove each via the crediting removal path.
     pub fn remove_keys_where<P: Fn(&[u8]) -> bool>(&mut self, pred: P) -> usize {
-        // #515 P2 fence: this purge frees value pointees via a DIRECT `occ.remove()` that BYPASSES
+        // #515 P2 fence: this purge frees value pointees via a DIRECT `take_entry` that BYPASSES
         // `remove_object` (the sole such bypass), so it needs its own fence: reap any in-flight
         // zero-copy send before freeing. Once, before the removal phase (the drain clears the count).
         // INERT until P4 (a single `== 0` compare here).
@@ -2394,14 +2476,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             for key in victims {
                 let db = db_idx as u32;
                 self.touch_watch(db, &key);
-                let h = self.key_hash(&key);
-                if let Ok(occ) = self
-                    .slot_table_mut(db_idx, &key)
-                    .find_entry(h, |e| e.key() == &*key)
-                {
-                    let (obj, _) = occ.remove();
-                    let bytes = obj.accounted_bytes();
-                    self.account_sub(bytes);
+                if self.take_entry(db_idx, &key).is_some() {
                     // DIRTY-track the removal (#676), independent of the write-observer skip above:
                     // dirty tracking is a LOCAL persistence concern (an incremental delta must
                     // TOMBSTONE this purge, exactly like `observe_remove`, so a warm-start does not
@@ -2635,7 +2710,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
 /// interior-mutable freq, so it is `!Send`/`!Sync`, which is CORRECT for the otherwise
 /// shard-local, single-core store, ADR-0002/0005). NOTE `HashTable` here is the cfg'd
 /// INDEX-BACKEND alias (#285): the proof below depends only on two properties BOTH
-/// backends provide -- `Clone` is a DEEP clone (so `Arc::make_mut` re-homes every entry
+/// backends provide -- `Clone` is a DEEP clone (so [`ShardStore::fork_table`] re-homes every entry
 /// the live side mutates), and the table's read paths never mutate through `&self` --
 /// hashbrown by its documented semantics, `DashIndex` by construction (100% safe code, no
 /// interior mutability; its oracle suite pins the deep-clone divergence). Sending a
@@ -2643,10 +2718,10 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
 /// of the frozen clone, the slot's table and every entry pointee it holds are DE-FACTO
 /// IMMUTABLE from the datapath's side:
 ///
-/// 1. Any datapath WRITE to this slot goes through `Arc::make_mut`
-///    ([`ShardStore::slot_table_mut`]): while the frozen clone is outstanding the slot's
-///    `strong_count > 1`, so `make_mut` DEEP-CLONES the entries into a FRESH table and
-///    re-points the LIVE `Arc` at it, leaving THIS frozen `Arc` sole-owning the ORIGINAL
+/// 1. Any datapath WRITE to this slot goes through [`ShardStore::slot_table_mut`]: while the
+///    frozen clone is outstanding the slot's `strong_count > 1`, so [`ShardStore::fork_table`]
+///    DEEP-CLONES the entries into a FRESH table and re-points the LIVE `Arc` at it, leaving
+///    THIS frozen `Arc` sole-owning the ORIGINAL
 ///    entries. So a write never forms `&mut` to, nor frees, a pointee this `FrozenSlot`
 ///    reads.
 /// 2. The one datapath write that reaches a pointee through a SHARED `&Entry` -- the
@@ -2670,16 +2745,16 @@ pub struct FrozenSlot {
     /// Solely read (never `&mut`) by the persist thread until it is dropped.
     table: Arc<HashTable<Entry>>,
     /// A copy of the store's hasher (captured at freeze), so [`Self::find`] probes this frozen table
-    /// with the SAME hash the datapath used to insert the entry. `DefaultHashBuilder` is `Clone` over
+    /// with the SAME hash the datapath used to insert the entry. `TableHash` is `Clone` over
     /// its seed (a random per-instance seed plus the process-global one), so a copy PRESERVES the seed
     /// and hashes byte-identically to the original -- the store already relies on this when it clones
     /// the hasher on a table grow. Enables #676's O(1) per-dirty-key lookup.
-    hasher: DefaultHashBuilder,
+    hasher: TableHash,
 }
 
 // SAFETY: see the `FrozenSlot` type doc. A `FrozenSlot` is created ONLY for a slot that is
 // FROZEN for the duration of a save; the datapath never mutates a frozen slot's table or its
-// entries' pointees (every write COWs via `Arc::make_mut` first, and the usage counter is not
+// entries' pointees (every write copies the table first, in `fork_table`, and the usage counter is not
 // written on a slot that is still shared), so handing the `Arc` to the persist thread grants exclusive
 // de-facto-immutable READ access. No `&mut` and no free of those pointees races the persist
 // thread's reads. The `Arc` refcount is atomic, so the cross-thread move + drop is sound.
@@ -2718,8 +2793,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// `Arc` clone of every NON-EMPTY slot table (O(non-empty slots) atomic refcount bumps,
     /// NOT an O(N-keys) copy) and return them as [`FrozenSlot`]s for a dedicated persist
     /// thread to encode + fsync OFF the serving core. Also sets the [`Self::saving`] flag so
-    /// the datapath (a) COWs a frozen slot on its first write ([`Self::slot_table_mut`] via
-    /// `Arc::make_mut`) instead of mutating the frozen entries, and (b) leaves the usage
+    /// the datapath (a) COWs a frozen slot on its first write ([`Self::slot_table_mut`])
+    /// instead of mutating the frozen entries, and (b) leaves the usage
     /// counters in a frozen slot alone (the soundness gate, [`may_count`]).
     ///
     /// EMPTY slots are skipped: they hold nothing to dump, and a key INSERTED into an empty
@@ -2738,7 +2813,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// deep-cloned ONCE (the frozen original is retained by the persist thread until the save
     /// completes), so a save with no concurrent writes costs ~0 extra and a save racing a full
     /// rewrite costs up to ~1x the keyspace transiently -- the same class of COW headroom a fork
-    /// snapshot needs, and freed as the persist thread finishes.
+    /// snapshot needs, and freed as the persist thread finishes. `maxmemory` does not cover it (see
+    /// [`Self::held`]).
     ///
     /// The caller MUST pair this with [`Self::end_save`] once the persist thread has finished
     /// reading and dropped its [`FrozenSlot`]s, so the flag does not stay set (which would
@@ -2756,8 +2832,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                 if slot.is_empty() {
                     continue;
                 }
-                // O(1) freeze: an atomic refcount bump. `make_mut` on a later write to this
-                // slot sees strong_count > 1 and COWs, protecting these frozen entries.
+                // O(1) freeze: an atomic refcount bump. A later write to this slot sees
+                // strong_count > 1 and COWs, protecting these frozen entries.
                 frozen.push(FrozenSlot {
                     db,
                     table: Arc::clone(slot),
@@ -2774,6 +2850,10 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// persist thread's reads. Idempotent (a plain `false` store).
     pub fn end_save(&mut self) {
         self.saving = false;
+        if self.held != 0 {
+            self.held = 0;
+            self.accounting.set_held(0);
+        }
     }
 
     /// Whether an off-thread save is currently frozen over this shard (#576). Introspection /
@@ -2792,7 +2872,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
 /// The frozen scan is TEAR-FREE by construction, which is the whole reason the streamed
 /// handoff (#391) drives it instead of the live [`ShardStore::snapshot_chunk`]: each frozen
 /// slot table is an `Arc` clone captured at the freeze and IMMUTABLE for the save's lifetime
-/// (a concurrent write to that slot COW-copies a fresh table via `Arc::make_mut`, leaving THIS
+/// (a concurrent write to that slot copies it into a fresh table, leaving THIS
 /// frozen `Arc` untouched, see [`FrozenSlot`]). So iterating it visits EXACTLY the keys present
 /// at the freeze, in a stable order, and a concurrent rehash of the LIVE store can never skip a
 /// pre-existing key from this walk -- unlike a live chunked scan whose resize-stable cursor can
@@ -2836,7 +2916,7 @@ impl FrozenCursor {
 ///
 /// It ADDS a read-only accessor over the existing [`FrozenSlot`] surface (same shape the
 /// persist crate's `dump_frozen_slots` consumes); it does NOT touch the frozen-save primitives
-/// ([`ShardStore::begin_save`] / [`ShardStore::end_save`] / the `Arc::make_mut` COW write path),
+/// ([`ShardStore::begin_save`] / [`ShardStore::end_save`] / the COW write path),
 /// so their soundness argument is unchanged.
 ///
 /// CONSTANT MEMORY: the chunk is built from WHOLE slots up to a `max`-entry budget (`max == 0`
@@ -2902,41 +2982,55 @@ pub fn format_int(n: i64) -> Bytes {
 }
 
 // ---------------------------------------------------------------------------
-// Process-global allocator accounting (ADR-0006, OBSERVABILITY.md). This is the
-// HONEST process-wide figure INFO's `used_memory` reports, SEPARATE from the
-// per-shard logical-byte counter [`Store::used_memory`] (which stays the fast
-// per-shard number PR-3's eviction budget checks; it is NOT replaced by these).
+// Process-global allocator accounting (ADR-0034, OBSERVABILITY.md). This is the
+// HONEST process-wide figure INFO's `used_memory` reports. It is SEPARATE from what
+// each shard counts for its own data ([`Store::used_memory`]): it also has whatever
+// belongs to no shard, such as connection and replication buffers, and it is too
+// slow to read on every write. The server puts the two together: the counts say at
+// once what a write or an eviction did, and what the figure shows beyond their sum
+// changes slowly.
 //
 // jemalloc caches its statistics and only refreshes them when the `epoch` is
-// advanced, so each read advances the epoch first, then reads `stats.allocated`
-// (the live allocated total, the analog of Redis `used_memory`) or
-// `stats.resident` (RSS). The tikv-jemalloc-ctl `stats` API is SAFE, so this crate
-// keeps `#![forbid(unsafe_code)]`.
+// advanced, so each read advances the epoch first, then reads what is in use
+// (`live_bytes`, the analog of Redis `used_memory`) or `stats.resident` (RSS). The
+// tikv-jemalloc-ctl API used here is SAFE, so this crate keeps
+// `#![forbid(unsafe_code)]`.
 //
-// PR-3 FOLLOW-UP: per-shard-arena attribution (ADR-0006 "Per-shard arenas keep
-// accounting and fragmentation shard-local") so eviction can budget per shard
-// precisely. PR-2b reports the honest PROCESS-GLOBAL total for INFO; the read is
-// done ONCE on the shard serving INFO (the caller must not sum it across shards,
-// which would N-times over-count a process-global figure).
+// A read is done ONCE on the shard serving INFO (the caller must not sum it across
+// shards, which would N-times over-count a process-global figure).
 // ---------------------------------------------------------------------------
 
-/// The process-wide jemalloc `stats.allocated` total in bytes (the live allocated
-/// total, the analog of Redis `used_memory`), advancing the epoch first so the
-/// figure is fresh. Returns 0 if the stat cannot be read.
+/// What the program has allocated and not freed, in bytes, by jemalloc's latest statistics.
+///
+/// `stats.allocated` is more than that. It has the free blocks that every thread keeps at hand for
+/// its next allocations, which can be a megabyte for each shard. They are left out here for two
+/// reasons. They are not in use, and Redis does not count them in its `used_memory` either. And
+/// `maxmemory` goes by this figure, but evicting a key does not free such blocks, it adds to them.
+#[cfg(not(target_env = "msvc"))]
+fn live_bytes() -> u64 {
+    use tikv_jemalloc_ctl::{Access, AsName};
+    // 4096 stands for all arenas together (`MALLCTL_ARENAS_ALL`).
+    let kept = b"stats.arenas.4096.tcache_bytes\0".name();
+    let allocated = tikv_jemalloc_ctl::stats::allocated::read().unwrap_or(0);
+    let kept: usize = kept.read().unwrap_or(0);
+    allocated.saturating_sub(kept) as u64
+}
+
+/// The process-wide total of live allocations in bytes (the analog of Redis
+/// `used_memory`), advancing the epoch first so the figure is fresh. Returns 0 if
+/// the stat cannot be read.
 ///
 /// This is the PROCESS-GLOBAL figure for INFO `used_memory`; it is NOT the
-/// per-shard logical-byte counter ([`Store::used_memory`]). Read it ONCE per INFO
+/// count that each shard keeps ([`Store::used_memory`]). Read it ONCE per INFO
 /// (on the serving shard); do NOT sum it across shards.
 #[cfg(not(target_env = "msvc"))]
 #[must_use]
 pub fn process_allocated_bytes() -> u64 {
-    // Advance the epoch so the cached stats refresh, then read allocated. Any
-    // mallctl error (e.g. jemalloc not the active allocator) degrades to 0 rather
-    // than panicking the INFO path.
+    // Advance the epoch so the cached stats refresh, then read them. Any mallctl
+    // error (e.g. jemalloc not the active allocator) degrades to 0 rather than
+    // panicking the INFO path.
     let _ = tikv_jemalloc_ctl::epoch::advance();
-    tikv_jemalloc_ctl::stats::allocated::read()
-        .map(|b| b as u64)
-        .unwrap_or(0)
+    live_bytes()
 }
 
 /// The process-wide jemalloc `stats.resident` total in bytes (RSS), advancing the
@@ -2951,10 +3045,10 @@ pub fn process_resident_bytes() -> u64 {
         .unwrap_or(0)
 }
 
-/// The process-wide jemalloc `(allocated, resident)` pair in bytes, read from a
-/// SINGLE epoch snapshot: the epoch is advanced ONCE and both `stats.allocated`
-/// (the `used_memory` analog) and `stats.resident` (RSS) are then read from that
-/// same refreshed snapshot. INFO uses this so its two memory figures are mutually
+/// The process-wide `(live allocations, resident)` pair in bytes, read from a
+/// SINGLE epoch snapshot: the epoch is advanced ONCE and both the live total (the
+/// `used_memory` analog) and `stats.resident` (RSS) are then read from that same
+/// refreshed snapshot. INFO uses this so its two memory figures are mutually
 /// consistent (no skew from two independent epoch advances). Either stat degrades
 /// to 0 if it cannot be read. Process-global; call ONCE per INFO on the serving
 /// shard, NOT summed across shards.
@@ -2964,13 +3058,10 @@ pub fn process_memory() -> (u64, u64) {
     // One epoch advance refreshes the cached stats; both reads then come from the
     // same snapshot.
     let _ = tikv_jemalloc_ctl::epoch::advance();
-    let allocated = tikv_jemalloc_ctl::stats::allocated::read()
-        .map(|b| b as u64)
-        .unwrap_or(0);
     let resident = tikv_jemalloc_ctl::stats::resident::read()
         .map(|b| b as u64)
         .unwrap_or(0);
-    (allocated, resident)
+    (live_bytes(), resident)
 }
 
 /// MSVC fallback: the system allocator is selected there (no jemalloc to query),
@@ -3346,7 +3437,9 @@ mod policy_swap_tests {
                 );
             }
             assert!(st.set_policy_by_name("allkeys-random", seed));
-            assert_eq!(st.evict_to_fit(st.used_memory() / 2, UnixMillis(0)), 100);
+            for _ in 0..100 {
+                assert_eq!(st.evict_to_fit(st.used_memory() - 1, UnixMillis(0)), 1);
+            }
             (0..200u8)
                 .filter(|&i| st.contains(0, &[b'k', i], UnixMillis(0)))
                 .collect::<Vec<_>>()
@@ -3863,7 +3956,9 @@ mod arc_cow_tests {
             store.read(0, &[i], NOW);
         }
         let frozen = store.begin_save();
-        assert_eq!(store.evict_to_fit(store.used_memory() / 2, NOW), 50);
+        for _ in 0..50 {
+            assert_eq!(store.evict_to_fit(store.used_memory() - 1, NOW), 1);
+        }
         for i in 0..100u8 {
             assert_eq!(frozen_value(&frozen, 0, &[i]).as_deref(), Some(&b"v"[..]));
         }
@@ -4299,7 +4394,7 @@ mod zc_fence_tests {
     }
 
     /// #515 P4: `pin_value_frozen` holds a clone of the value's slot `Arc`, so a subsequent OVERWRITE
-    /// or DELETE of the pinned key COWs the live slot (#576 `Arc::make_mut`) and the pin's frozen clone
+    /// or DELETE of the pinned key COWs the live slot (#576) and the pin's frozen clone
     /// keeps the ORIGINAL value bytes valid + unchanged -- the whole-system invariant the zero-copy GET
     /// send rests on (the send owns the pin until its CQE, so no concurrent mutation can free the bytes
     /// the kernel is reading).
@@ -4323,7 +4418,7 @@ mod zc_fence_tests {
         let read = |p: &ZcPin| unsafe { std::slice::from_raw_parts(p.as_ptr(), p.len()) };
         assert_eq!(read(&pin), b"the-original-large-value");
 
-        // OVERWRITE k: put_object -> slot_table_mut -> Arc::make_mut sees strong_count 2 (the pin) and
+        // OVERWRITE k: put_object -> slot_table_mut sees strong_count 2 (the pin) and
         // COWs, forking the live slot; the pin's clone keeps k's ORIGINAL entry + pointee.
         store.upsert(
             0,

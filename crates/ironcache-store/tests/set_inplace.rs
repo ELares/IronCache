@@ -4,9 +4,9 @@
 //! drive the concrete [`ShardStore`] through the additive `rmw_mut` / `OccupiedMut` /
 //! `as_set_mut` / `RmwAction::Mutated` surface and assert:
 //!
-//! - a Mutated edit grows/shrinks `used_memory` by EXACTLY the member-byte delta, across
+//! - a Mutated edit changes `used_memory` by EXACTLY what the set costs more or less, across
 //!   a random SADD/SREM/SPOP sequence INCLUDING the intset->listpack and ->hashtable
-//!   transitions (a property test against a from-scratch recompute of a shadow model);
+//!   transitions (a property test against a recount of the store);
 //! - the encoding ladder fires at each Redis threshold (all-integer stays intset; a
 //!   non-integer member -> listpack; an integer set over set-max-intset-entries (512) ->
 //!   straight to hashtable; a listpack over set-max-listpack-entries (128) or over the
@@ -32,19 +32,6 @@ use ironcache_store::ShardStore;
 use std::collections::BTreeSet;
 
 const NOW: UnixMillis = UnixMillis(0);
-
-/// A from-scratch recompute of the per-shard accounting weight for a SINGLE set key:
-/// `key.len() + sum(member byte len)`, matching `KvObj::accounted_bytes()` for a set
-/// (for canonical-integer members the stored byte form equals the member bytes, so the
-/// model can sum the member bytes directly). An EMPTY model means the key is DELETED
-/// (empty-collection-deletes-key), so the weight is 0.
-fn expected_bytes(key: &[u8], model: &BTreeSet<Vec<u8>>) -> u64 {
-    if model.is_empty() {
-        return 0;
-    }
-    let elems: usize = model.iter().map(Vec::len).sum();
-    (key.len() + elems) as u64
-}
 
 /// SADD one member through the store's in-place-mutation arm (create-on-missing via
 /// Insert, else Mutated). Mirrors the command-layer handler so the test exercises the
@@ -156,7 +143,7 @@ fn splitmix(state: &mut u64) -> u64 {
 #[test]
 fn mutated_tracks_used_memory_exactly_across_a_random_sequence() {
     // A seeded splitmix64 drives a mix of SADD (new + dup) / SREM / SPOP on a SINGLE key,
-    // and we assert used_memory equals a from-scratch recompute of the shadow model after
+    // and we assert used_memory equals a from-scratch recount of the store after
     // every op, INCLUDING across the intset->listpack and ->hashtable transitions. The
     // store measures the delta itself (it does not trust the handler), so this pins the
     // measure-before/after-delta + re-account mechanism for sets.
@@ -207,10 +194,9 @@ fn mutated_tracks_used_memory_exactly_across_a_random_sequence() {
         }
 
         // The accounting invariant after EVERY op: used_memory == from-scratch recompute.
-        let want = expected_bytes(key, &model);
         assert_eq!(
             store.used_memory(),
-            want,
+            store.recounted_memory(),
             "used_memory drift after op {op} (model len {})",
             model.len()
         );

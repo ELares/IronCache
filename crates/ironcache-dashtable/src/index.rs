@@ -22,6 +22,10 @@
 //! FINGERPRINT (the hash's low byte, disjoint from the top routing bits) gates every probe
 //! so non-matching slots are skipped without running the caller's `eq`.
 //!
+//! Removal runs the same steps backwards: two buddy segments that have become sparse MERGE, and
+//! the directory HALVES once no segment needs its full depth. A table that has lost its records,
+//! to eviction for example, does not keep their space.
+//!
 //! Because the table does NOT store hashes (1 fingerprint byte per record, matching
 //! hashbrown's 1 control byte per bucket), every operation that can MOVE records (a split
 //! during `entry`, a pre-size in `reserve`) takes a `hasher` closure to recompute a
@@ -88,6 +92,11 @@ const _: () = assert!(
     SEGMENT_CAP <= 64,
     "match_mask packs one match bit per slot into a u64"
 );
+
+/// Two buddy segments merge when they hold no more than this many records together. A segment
+/// splits when it is full, at [`SEGMENT_CAP`]; the gap between the two keeps a table that gains and
+/// loses records in turn from merging and splitting the same segment again and again.
+const MERGE_AT: usize = SEGMENT_CAP * 5 / 8;
 
 /// The split-retry bound per insert: a backstop on loop iterations. The REAL guards against
 /// pathological collisions are [`MAX_GLOBAL_DEPTH`] and the futility fast-path in
@@ -463,11 +472,22 @@ impl<T> DashIndex<T> {
         self.global_depth
     }
 
-    /// The number of live segments (0 before the first insert; grows by one per split).
+    /// The number of live segments (0 for an empty table; one more per split, one less per merge).
     /// Introspection for tests + tuning.
     #[must_use]
     pub fn segment_count(&self) -> usize {
         self.segments.len()
+    }
+
+    /// The sizes in bytes of the two allocations the table lives in, the directory and the segment
+    /// array, 0 for one that does not exist. The overflow spills of colliding records are not
+    /// included.
+    #[must_use]
+    pub fn allocation_sizes(&self) -> [usize; 2] {
+        [
+            self.directory.capacity() * size_of::<u32>(),
+            self.segments.capacity() * size_of::<Segment<T>>(),
+        ]
     }
 
     /// The directory index for a hash: the top `global_depth` bits (0 at depth 0, where a
@@ -543,10 +563,12 @@ impl<T> DashIndex<T> {
     ) -> Entry<'_, T> {
         self.ensure_init();
         let fp = fingerprint(hash);
-        let si = self.directory[self.dir_index(hash)] as usize;
+        let dir = self.dir_index(hash);
+        let si = self.directory[dir] as usize;
         if let Some(loc) = self.segments[si].locate(fp, eq) {
             return Entry::Occupied(OccupiedEntry {
                 table: self,
+                dir,
                 seg: si,
                 loc,
             });
@@ -580,9 +602,11 @@ impl<T> DashIndex<T> {
             self.split(self.dir_index(hash), &hasher);
             splits += 1;
         }
-        let si = self.directory[self.dir_index(hash)] as usize;
+        let dir = self.dir_index(hash);
+        let si = self.directory[dir] as usize;
         Entry::Vacant(VacantEntry {
             table: self,
+            dir,
             seg: si,
             fp,
         })
@@ -606,6 +630,7 @@ impl<T> DashIndex<T> {
         };
         match self.segments[si].locate(fingerprint(hash), eq) {
             Some(loc) => Ok(OccupiedEntry {
+                dir: self.dir_index(hash),
                 table: self,
                 seg: si,
                 loc,
@@ -766,6 +791,66 @@ impl<T> DashIndex<T> {
             }
         }
     }
+
+    /// Give space back after a removal from the segment that directory entry `dir_idx` leads to:
+    /// the undoing of [`Self::split`]. If that segment and its buddy (the one that differs only in
+    /// the last hash bit the two look at) have become sparse, the records of the buddy move in and
+    /// its slot is freed. No record is hashed again.
+    fn merge(&mut self, dir_idx: usize) {
+        if self.len == 0 {
+            // Back to the empty table that allocates nothing.
+            *self = Self::new();
+            return;
+        }
+        let seg_idx = self.directory[dir_idx] as usize;
+        let local = self.segments[seg_idx].local_depth;
+        if local == 0 {
+            return;
+        }
+        let buddy_dir = dir_idx ^ (1 << (self.global_depth - local));
+        let buddy_idx = self.directory[buddy_dir] as usize;
+        let buddy = &self.segments[buddy_idx];
+        // A deeper buddy has been split again since, and has to merge within itself first.
+        if buddy.local_depth != local || self.segments[seg_idx].count() + buddy.count() > MERGE_AT {
+            return;
+        }
+        for (fp, item) in self.segments[buddy_idx].drain_all() {
+            self.segments[seg_idx].push(fp, item);
+        }
+        self.segments[seg_idx].local_depth = local - 1;
+        // The last segment fills the hole. That can be the one that was just added to.
+        self.segments.swap_remove(buddy_idx);
+        let last_idx = self.segments.len();
+        let merged_idx = if seg_idx == last_idx {
+            buddy_idx
+        } else {
+            seg_idx
+        };
+        for entry in &mut self.directory {
+            let old = *entry as usize;
+            if old == buddy_idx || old == last_idx {
+                #[allow(clippy::cast_possible_truncation)] // both came out of the directory.
+                {
+                    *entry = if old == buddy_idx {
+                        merged_idx
+                    } else {
+                        buddy_idx
+                    } as u32;
+                }
+            }
+        }
+        // Without a segment at the global depth, every two neighbours in the directory are equal.
+        while self.global_depth > 0 && self.directory.chunks_exact(2).all(|two| two[0] == two[1]) {
+            self.directory = self.directory.iter().step_by(2).copied().collect();
+            self.global_depth -= 1;
+        }
+        // Growth leaves up to an eighth of the array unused (see `split`). Do not shrink before
+        // it is twice that.
+        let len = self.segments.len();
+        if self.segments.capacity() > len + len / 4 + 1 {
+            self.segments.shrink_to(len + len / 8);
+        }
+    }
 }
 
 /// The result of [`DashIndex::entry`], mirroring `hashbrown::hash_table::Entry` so the
@@ -780,6 +865,8 @@ pub enum Entry<'a, T> {
 /// A matched record, mirroring `hashbrown::hash_table::OccupiedEntry`.
 pub struct OccupiedEntry<'a, T> {
     table: &'a mut DashIndex<T>,
+    /// The directory entry that led to [`Self::seg`].
+    dir: usize,
     seg: usize,
     loc: Loc,
 }
@@ -814,9 +901,18 @@ impl<'a, T> OccupiedEntry<'a, T> {
     /// store's `_` binding against a unit while the same binding must also compile against
     /// hashbrown's `VacantEntry` arm. NOT `#[must_use]`: hashbrown's `remove` is not, and
     /// the store discards the whole return on one path.
+    ///
+    /// If that leaves the segment sparse, it is merged with its buddy, and a table that has lost
+    /// its last record is as good as new.
     pub fn remove(self) -> (T, RemovedVacancy) {
-        let item = self.table.segments[self.seg].remove_at(self.loc);
+        let segment = &mut self.table.segments[self.seg];
+        let item = segment.remove_at(self.loc);
+        // Of two buddies that can merge, one holds no more than half.
+        let sparse = segment.count() <= MERGE_AT / 2;
         self.table.len -= 1;
+        if sparse {
+            self.table.merge(self.dir);
+        }
         (item, RemovedVacancy)
     }
 }
@@ -831,6 +927,8 @@ pub struct RemovedVacancy;
 /// plain placement (into the inline block, or the overflow spill on the force-place path).
 pub struct VacantEntry<'a, T> {
     table: &'a mut DashIndex<T>,
+    /// The directory entry that led to [`Self::seg`].
+    dir: usize,
     seg: usize,
     fp: u8,
 }
@@ -842,6 +940,7 @@ impl<'a, T> VacantEntry<'a, T> {
         self.table.len += 1;
         OccupiedEntry {
             table: self.table,
+            dir: self.dir,
             seg: self.seg,
             loc,
         }
@@ -975,6 +1074,65 @@ mod tests {
                 "key {k} wrong after interleaved removes"
             );
         }
+    }
+
+    #[test]
+    fn a_table_gives_its_space_back_as_it_empties() {
+        let mut t = DashIndex::new();
+        let n = (SEGMENT_CAP * if cfg!(miri) { 4 } else { 100 }) as u64;
+        for k in 0..n {
+            insert(&mut t, k, k);
+        }
+        let (full, depth) = (t.allocation_sizes(), t.global_depth());
+        // `hash_of` scatters the keys, so going through them in order empties the segments evenly.
+        for k in 0..n {
+            assert_eq!(remove(&mut t, k), Some(k));
+            if k % 97 == 0 {
+                for left in (k + 1)..n {
+                    assert_eq!(get(&t, left), Some(left), "key {left} lost at {k}");
+                }
+            }
+            // Two buddies hold more than 40 records, or they would be one segment. Some segments
+            // have a buddy that is split further, so allow for a little less than 20 on average.
+            assert!(
+                t.segment_count() <= 4 + t.len() / 16,
+                "{} segments for {} records",
+                t.segment_count(),
+                t.len()
+            );
+            if t.len() == n as usize / 8 {
+                assert!(t.global_depth() < depth, "the directory has halved");
+                for (now, before) in t.allocation_sizes().into_iter().zip(full) {
+                    assert!(now * 2 <= before, "{now} bytes, {before} when full");
+                }
+            }
+        }
+        assert_eq!(t.allocation_sizes(), [0, 0], "an empty table has nothing");
+        // And it goes on as a new one.
+        assert_eq!(insert(&mut t, 1, 10), None);
+        assert_eq!(get(&t, 1), Some(10));
+    }
+
+    #[test]
+    fn a_full_table_does_not_split_and_merge_all_the_time() {
+        // Records come and go one for one, as in a cache at its limit.
+        let mut t = DashIndex::new();
+        let n = (SEGMENT_CAP * if cfg!(miri) { 4 } else { 50 }) as u64;
+        for k in 0..n {
+            insert(&mut t, k, k);
+        }
+        let mut changes = 0;
+        for k in n..n * 4 {
+            let before = t.segment_count();
+            remove(&mut t, k - n);
+            changes += u64::from(t.segment_count() != before);
+            let before = t.segment_count();
+            insert(&mut t, k, k);
+            changes += u64::from(t.segment_count() != before);
+        }
+        // Each one moves some tens of records, so one in 40 replacements costs next to nothing.
+        assert!(changes * 40 < n * 3, "{changes} in {} replacements", n * 3);
+        assert_eq!(t.len(), n as usize);
     }
 
     #[test]

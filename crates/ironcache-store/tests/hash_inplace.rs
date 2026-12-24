@@ -4,9 +4,9 @@
 //! These drive the concrete [`ShardStore`] through the additive `rmw_mut` /
 //! `OccupiedMut` / `as_hash_mut` / `RmwAction::Mutated` surface and assert:
 //!
-//! - a Mutated edit grows/shrinks `used_memory` by EXACTLY the field+value delta,
+//! - a Mutated edit changes `used_memory` by EXACTLY what the hash costs more or less,
 //!   across a random HSET/HDEL/HINCRBY sequence INCLUDING the listpack->hashtable
-//!   transition (a property test against a from-scratch recompute of a shadow model);
+//!   transition (a property test against a recount of the store);
 //! - the encoding flips to `hashtable` at BOTH thresholds (the HASH entry count 512 --
 //!   NOT the 128 zset/set cap -- and per-element byte 64) and is a one-way ratchet;
 //! - an emptied hash DELETES the key (no empty hash observable);
@@ -24,18 +24,6 @@ use ironcache_store::ShardStore;
 use std::collections::BTreeMap;
 
 const NOW: UnixMillis = UnixMillis(0);
-
-/// A from-scratch recompute of the per-shard accounting weight for a SINGLE hash key:
-/// `key.len() + sum(field byte len + value byte len)`, matching
-/// `KvObj::accounted_bytes()` for a hash. An EMPTY model means the key is DELETED
-/// (empty-collection-deletes-key), so the weight is 0 (the key bytes are not resident).
-fn expected_bytes(key: &[u8], model: &BTreeMap<Vec<u8>, Vec<u8>>) -> u64 {
-    if model.is_empty() {
-        return 0;
-    }
-    let elems: usize = model.iter().map(|(f, v)| f.len() + v.len()).sum();
-    (key.len() + elems) as u64
-}
 
 /// HSET one field through the store's in-place-mutation arm (create-on-missing via
 /// Insert, else Mutated). Mirrors the command-layer handler so the test exercises the
@@ -102,7 +90,7 @@ fn encoding_of(store: &mut ShardStore, key: &[u8]) -> String {
 fn mutated_tracks_used_memory_exactly_across_a_random_sequence() {
     // A seeded splitmix64 (deterministic; no std::time / no rand crate, ADR-0003) drives
     // a mix of HSET (new + overwrite) and HDEL on a SINGLE key, and we assert
-    // used_memory equals a from-scratch recompute of the shadow model after every op,
+    // used_memory equals a from-scratch recount of the store after every op,
     // INCLUDING across the listpack->hashtable transition (the per-element 64-byte cap is
     // crossed by the variable-length values below; the entry-count transition is pinned
     // separately and exactly in the dedicated threshold test). The store measures the
@@ -149,10 +137,9 @@ fn mutated_tracks_used_memory_exactly_across_a_random_sequence() {
         }
 
         // The accounting invariant after EVERY op: used_memory == from-scratch recompute.
-        let want = expected_bytes(key, &model);
         assert_eq!(
             store.used_memory(),
-            want,
+            store.recounted_memory(),
             "used_memory drift after op {op} (model len {})",
             model.len()
         );

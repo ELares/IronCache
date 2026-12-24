@@ -156,6 +156,8 @@ Load-bearing fields per section:
   Connection saturation = `connected_clients` near `maxclients`.
 - `# Memory`: `used_memory`, `used_memory_human`, `used_memory_rss`, `maxmemory`,
   `maxmemory_policy`, `mem_fragmentation_ratio` (RSS/used), `mem_allocator`.
+  `maxmemory` limits `used_memory`, which is what the process has allocated. The RSS
+  is larger: with 64 MB in use we have seen 68 to 95 MB. A save needs more on top.
 - `# Persistence`: `loading:0` (always 0 -- the readiness gate holds traffic until load
   completes, so `INFO` is only served post-load), `rdb_changes_since_last_save`,
   `rdb_bgsave_in_progress:0`, `rdb_last_save_time`, `aof_enabled:0` (snapshots only, no
@@ -199,7 +201,8 @@ for a lossless swap); `CLIENT UNPAUSE` releases early.
 (per-error-token counts), which pinpoint WHICH command or WHICH error is spiking.
 
 ### MEMORY
-`MEMORY USAGE <key> [SAMPLES n]` (per-key byte footprint, nil if absent),
+`MEMORY USAGE <key> [SAMPLES n]` (what the key and its value count towards `maxmemory` in
+bytes, nil if absent; `SAMPLES` is accepted and has no effect),
 `MEMORY DOCTOR` (human-readable assessment), `MEMORY STATS` (map incl. `peak.allocated`,
 `total.allocated`, `startup.allocated`, `maxmemory`, `maxmemory.policy`,
 `allocator.allocated`, `allocator.resident`, `fragmentation`).
@@ -279,7 +282,7 @@ leading token, so the spelling is fixed. The catalog lives in
 
 | Wire line | Means | Check / fix |
 |-----------|-------|-------------|
-| `-OOM command not allowed when used memory > 'maxmemory'.` | A write was refused at the memory ceiling: eviction could not free enough (cache mode), or the policy is `noeviction`. | See [OOM / eviction storm](#oom--eviction-storm). `INFO memory` (`used_memory` vs `maxmemory`), `INFO stats` (`evicted_keys`). Raise `maxmemory` or change `maxmemory-policy`. |
+| `-OOM command not allowed when used memory > 'maxmemory'.` | A write was refused at the memory ceiling, because the policy may not evict anything: it is `noeviction`, or it is a `volatile-*` policy and no key has a TTL. | See [OOM / eviction storm](#oom--eviction-storm). `INFO memory` (`used_memory` vs `maxmemory`), `INFO stats` (`evicted_keys`). Raise `maxmemory` or change `maxmemory-policy`. |
 | `-ERR max number of clients reached` | The `maxclients` connection ceiling is full; the new connection is rejected and closed (`crates/ironcache/src/serve.rs`). | See [Connection exhaustion](#connection-exhaustion). `INFO clients` (`connected_clients` vs `maxclients`), `INFO stats` (`rejected_connections`). `CLIENT LIST` to find leaked connections; raise `maxclients` (mind the fd budget). |
 
 ### Cluster and replication (raft / multi-node modes)
@@ -442,9 +445,11 @@ Symptom: clients get `-OOM command not allowed when used memory > 'maxmemory'.`,
 3. If policy is `noeviction`, every write past the ceiling gets `-OOM` by design; switch to
    an eviction policy (`CONFIG SET maxmemory-policy allkeys-lru`) or raise the ceiling
    (`CONFIG SET maxmemory <bytes>`).
-4. If policy already evicts but still OOMs, the working set exceeds `maxmemory` faster than
-   eviction frees -- raise `maxmemory`, add shards/nodes, or shed load.
-5. Check the boot log for the `load-on-boot left this shard OVER maxmemory` WARN: a restored
+4. If a `volatile-*` policy still OOMs, no key with a TTL is left to evict -- set TTLs, switch
+   to an `allkeys-*` policy, or raise the ceiling.
+5. If `evicted_keys` climbs fast, the working set does not fit into `maxmemory` -- raise it, add
+   nodes, or shed load.
+6. Check the boot log for the `load-on-boot left this shard OVER maxmemory` WARN: a restored
    snapshot larger than the ceiling starts you over budget.
 
 ### Hot shard

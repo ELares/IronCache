@@ -347,8 +347,8 @@ win: ~45% fewer dTLB misses and ~5% fewer CPU cycles on a 16-core arm64 bench ho
   init, so it cannot be flipped live and there is no `CONFIG SET` for it.
 
 Caveat -- RSS vs `maxmemory`: THP rounds resident memory up to 2 MiB granularity,
-and the `maxmemory` ceiling is enforced against the allocator RSS figure, so an
-inflated RSS eats eviction headroom -- leave margin between `maxmemory` and the
+and the `maxmemory` ceiling is on allocated memory, not on RSS, so the process gets
+larger at the same `maxmemory` -- leave more margin between `maxmemory` and the
 host/cgroup limit when enabling it. Some kernels also add occasional khugepaged
 compaction latency. Verify it is live with
 `grep AnonHugePages /proc/<pid>/smaps | awk '$2>0' | head`.

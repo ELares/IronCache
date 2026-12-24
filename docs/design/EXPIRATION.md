@@ -26,12 +26,19 @@ expiries exactly per shard instead.
 
 ### Per-shard hierarchical timing wheel
 
-- Each shard owns a hierarchical timing wheel keyed by deadline; a key with a TTL
-  is registered in the wheel slot for its expiry, with the slot index stored in
-  the kvobj's TTL handle (OBJECT_LAYOUT #111). The owning core advances the wheel
-  on its own clock (through the Env seam, ADR-0003, so a seeded replay fires the
-  same expiries). Advancing a slot yields exactly the keys due, with no random
-  sampling and no CPU scan of unrelated keys: O(due keys), not O(keyspace).
+- Each shard owns a hierarchical timing wheel keyed by deadline; a command that
+  sets a TTL registers a copy of the key in the wheel slot for its expiry. The
+  owning core advances the wheel on its own clock (through the Env seam, ADR-0003,
+  so a seeded replay fires the same expiries). Advancing a slot yields exactly the
+  keys due, with no random sampling and no CPU scan of unrelated keys: O(due keys),
+  not O(keyspace).
+- The object has no link to its entry in the wheel, so the entry stays when the key
+  is deleted or gets another deadline. It can do no harm, because the deadline in
+  the object decides, but it takes memory. When the wheel has more than one and a
+  half times as many entries as there are keys with a deadline, and 64 more, the
+  shard goes through it, a few entries with each command and up to 2,000 every 100
+  ms, and drops the old ones. What the wheel takes counts towards `maxmemory`
+  (ADR-0034).
 - The wheel is shard-local (no cross-core sharing, ADR-0005); there is no global
   expiry structure and no lock.
 
@@ -88,8 +95,8 @@ expiries exactly per shard instead.
 
 ## References
 
-- ADR-0002, ADR-0003, ADR-0005, ADR-0006, ADR-0014; issues #34, #111, #48, #60,
-  #137, #128, #8, #95, #160.
+- ADR-0002, ADR-0003, ADR-0005, ADR-0006, ADR-0014, ADR-0034; issues #34, #111,
+  #48, #60, #137, #128, #8, #95, #160.
 - Claims: [redis-hz-default], [redis-active-expire-keys-per-loop],
   [redis-active-expire-fast-duration], [redis-active-expire-slow-cpu],
   [keydb-subkey-expire].

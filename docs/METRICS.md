@@ -90,7 +90,7 @@ monotonic; graph them with `rate()`.
 | `ironcache_keyspace_keys`                        | gauge | (none) | Live keys held across all shards and databases (eventually-consistent; published off the hot path). |
 | `ironcache_uptime_seconds`                       | gauge | (none) | Seconds since the process started serving. |
 | `ironcache_shards`                               | gauge | (none) | Configured shard (thread-per-core) count. |
-| `ironcache_used_memory_bytes`                    | gauge | (none) | Allocator-attributed live allocated bytes (jemalloc `stats.allocated`). |
+| `ironcache_used_memory_bytes`                    | gauge | (none) | Live allocated bytes (jemalloc `stats.allocated` without the thread caches). This is what `maxmemory` limits. |
 | `ironcache_used_memory_rss_bytes`                | gauge | (none) | Resident set size in bytes (jemalloc `stats.resident`). |
 | `ironcache_maxmemory_bytes`                      | gauge | (none) | Effective `maxmemory` ceiling in bytes (`0` means unlimited). |
 | `ironcache_persistence_last_save_unixtime`       | gauge | (none) | Unix seconds of the last successful save (`0` when persistence is off / no save yet). |
@@ -186,9 +186,9 @@ IronCache actually emits are listed.
 | `# Clients`      | `connected_clients` | Currently-open client connections. |
 | `# Clients`      | `maxclients` | Configured client connection ceiling (NOT exported to `/metrics`; the "connections near limit" alert is an absolute threshold vs this). |
 | `# Clients`      | `blocked_clients` | Clients blocked on a blocking command. |
-| `# Memory`       | `used_memory` / `used_memory_rss` | Allocated bytes / RSS (match the `ironcache_used_memory*` gauges). |
+| `# Memory`       | `used_memory` / `used_memory_rss` | Live allocated bytes / RSS (match the `ironcache_used_memory*` gauges). |
 | `# Memory`       | `maxmemory` / `maxmemory_policy` | Ceiling bytes and the eviction policy. |
-| `# Memory`       | `mem_fragmentation_ratio` | RSS over allocated. |
+| `# Memory`       | `mem_fragmentation_ratio` | RSS over allocated. High on a node with little data, where most of the RSS is memory that the allocator keeps at hand. |
 | `# Persistence`  | `rdb_changes_since_last_save` | Dirty counter (matches `ironcache_persistence_rdb_changes_since_save`). |
 | `# Persistence`  | `rdb_bgsave_in_progress` | `1` while a background save runs. |
 | `# Persistence`  | `rdb_last_save_time` | Unix seconds of the last save (matches `ironcache_persistence_last_save_unixtime`). |

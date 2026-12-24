@@ -11,6 +11,7 @@
 
 use crate::admission::is_denyoom;
 use crate::conn::ConnState;
+use crate::memory::{MemoryLimit, admit};
 use crate::{
     cmd_bitmap, cmd_cluster, cmd_config, cmd_dump, cmd_expire, cmd_hash, cmd_hll, cmd_introspect,
     cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_txn, cmd_zset,
@@ -129,6 +130,40 @@ pub fn drain_due_keys<S: Store + ActiveExpiry>(
     reaped
 }
 
+/// The number of wheel entries one command looks at while the wheel is too long
+/// ([`trim_wheel`]).
+const SWEEP_PER_CALL: usize = 4;
+
+/// The number of wheel entries the background cycle of a shard looks at while the wheel is too
+/// long ([`trim_wheel`]): well under a millisecond of work.
+pub const SWEEP_PER_CYCLE: usize = 2_000;
+
+/// Keep the timing wheel in proportion to the keys that have a deadline, and tell the store what
+/// the wheel takes, so that it counts against `maxmemory`.
+///
+/// A key that gets another deadline, or is deleted, leaves its old entry in the wheel until that
+/// deadline is reached. While the wheel holds more than one and a half entries for each key with a
+/// deadline, and a few on top ([`WHEEL_SLACK`]), this looks at up to `looks` of them and drops the
+/// stale ones. It is not part of active expiry, and goes on when that is switched off (`DEBUG
+/// SET-ACTIVE-EXPIRE 0`).
+pub fn trim_wheel<S: ActiveExpiry>(wheel: &mut TimingWheel, store: &mut S, looks: usize) {
+    let keys = store.keys_with_deadline();
+    if wheel.len() > keys + keys / 2 + WHEEL_SLACK {
+        if keys == 0 {
+            // All of them are stale. After a FLUSHALL, for example.
+            wheel.clear();
+        } else {
+            wheel.sweep(looks, |db, key| store.deadline_of(db, key));
+        }
+    }
+    store.set_wheel_bytes(wheel.bytes());
+}
+
+/// What the wheel may hold on top, so that a shard with a handful of keys does not sweep for a few
+/// hundred bytes. With a single lock that clients take and release all the time, for example, that
+/// would be work for every command.
+const WHEEL_SLACK: usize = 64;
+
 /// Immutable, server-wide context a handler may read. It is cloned cheaply onto
 /// each shard; the dynamic per-rollup counters are passed in separately.
 ///
@@ -160,10 +195,8 @@ pub struct ServerContext {
     pub boot: Config,
     /// Number of logical databases (`SELECT` range is `[0, databases)`).
     pub databases: u32,
-    /// The shard count, for computing the per-shard admission budget
-    /// (`current maxmemory / shards`). The maxmemory ceiling is split evenly across
-    /// shards (shared-nothing, ADR-0002), recomputed from the CURRENT runtime
-    /// `maxmemory` on each ceiling check so a `CONFIG SET maxmemory` reaches all shards.
+    /// The shard count. `maxmemory` is a limit for the node; each shard gets an even share of it
+    /// when the node is at the limit ([`Self::memory_limit`]).
     pub shards: usize,
     /// Static server facts for INFO/HELLO.
     pub info: ServerInfo,
@@ -244,15 +277,9 @@ pub struct ServerContext {
     /// so this crate holds it without depending on the binary above it. `None` renders the honest
     /// persistence-disabled section (last-save 0, empty policy).
     pub persist_stats: Option<Arc<ironcache_observe::PersistRuntime>>,
-    /// The process-GLOBAL allocator-memory gauge (PROD-SAFETY #1/#2): the latest jemalloc
-    /// `used_memory` / `used_memory_rss` figures, published OFF the hot path by the binary's
-    /// periodic expiry tick and read by the maxmemory admission gate so the over-limit DECISION
-    /// is driven off REAL process memory against the FULL `maxmemory` (protecting the HOST from
-    /// OOM, not a logical fiction that undercounts ~2x), rather than only the per-shard logical
-    /// counter against the even-split per-shard budget. Shared by `Arc` onto every shard's
-    /// context; one relaxed load on the eviction path, never per command. When the figure is `0`
-    /// (no allocator to query / nothing published yet) the gate falls back to the per-shard
-    /// logical counter, so the default and test paths are byte-unchanged.
+    /// What the memory of the node consists of: the count of every shard, and what else the
+    /// allocator has handed out. ONE per node, shared by `Arc` onto every shard. The `maxmemory`
+    /// gate decides by it ([`Self::memory_limit`]).
     pub process_memory: Arc<ironcache_observe::ProcessMemoryGauge>,
     /// The process-GLOBAL live-connection gate (PROD-SAFETY #3, the `maxclients` connection-
     /// exhaustion DoS fix): ONE per node, shared by `Arc` onto every shard's accept path. The
@@ -304,90 +331,21 @@ impl ServerContext {
         self.runtime.maxmemory()
     }
 
-    /// The CURRENT per-shard byte budget: `current maxmemory / shards` (the even split,
-    /// ADR-0002), recomputed from the runtime overlay so a `CONFIG SET maxmemory`
-    /// reaches every shard's admission gate. `0` when `maxmemory == 0` (unlimited).
+    /// The current `maxmemory` with what it takes to keep it, or `None` when it is 0 (no
+    /// limit). It is read from the runtime overlay each time, so a `CONFIG SET maxmemory`
+    /// reaches every shard with its next write.
+    #[must_use]
+    pub fn memory_limit(&self) -> Option<MemoryLimit> {
+        let overhead = self.process_memory.overhead();
+        MemoryLimit::new(self.maxmemory(), overhead, self.shards as u64)
+    }
+
+    /// What one shard can hold when all hold the same ([`MemoryLimit::share`]), or 0 when there is
+    /// no limit. A shard brings itself down to this after it has loaded a snapshot. Once it serves
+    /// clients, it may hold more as long as the node is within its limit.
     #[must_use]
     pub fn per_shard_budget(&self) -> u64 {
-        let max = self.maxmemory();
-        if max == 0 {
-            0
-        } else {
-            (max / self.shards.max(1) as u64).max(1)
-        }
-    }
-
-    /// Whether the memory ceiling is enabled (a non-zero current `maxmemory`). When
-    /// `false`, admission is a no-op and every write is served.
-    #[must_use]
-    pub fn ceiling_enabled(&self) -> bool {
-        self.maxmemory() > 0
-    }
-
-    /// Whether the node is OVER its `maxmemory` ceiling, driving the admission decision off the
-    /// REAL allocator figure rather than only the per-shard LOGICAL counter (PROD-SAFETY #1/#2).
-    ///
-    /// The caller passes `shard_logical_used` (this shard's `store.used_memory()`). The decision is
-    /// the OR of two tests, so the ceiling protects the HOST:
-    ///
-    /// 1. PROCESS-GLOBAL allocator trigger (the host-OOM fix): if a live allocator `used_memory`
-    ///    figure has been published, compare it against the FULL `maxmemory`. This is the real
-    ///    process memory (the same figure INFO reports), which the logical counter undercounts by
-    ///    ~2x (slab slack, table overhead) -- so this is what actually bounds RSS. It is also
-    ///    PROCESS-GLOBAL (vs the even per-shard split), so a HOT shard sheds when the NODE is over
-    ///    the limit even if that shard's individual even-split budget is not exceeded
-    ///    (PROD-SAFETY #2 global trigger). Strict `>` matches Redis `getMaxmemoryState`
-    ///    (under-limit at `used <= maxmemory`).
-    /// 2. PER-SHARD logical fallback: the prior behavior (this shard's logical bytes vs its
-    ///    even-split per-shard budget). Retained so that when NO allocator figure is available
-    ///    (the system-allocator / MSVC build, or before the first publish, or in unit tests with a
-    ///    zeroed gauge) the gate behaves EXACTLY as before -- the default/test path is
-    ///    byte-unchanged -- and so a per-shard logical overshoot still triggers eviction even
-    ///    between allocator-figure refreshes.
-    ///
-    /// Either single relaxed atomic load is off the per-command path (only a `denyoom` write while
-    /// the ceiling is enabled reaches here), so this adds no steady-state per-command cost.
-    #[must_use]
-    pub fn over_maxmemory(&self, shard_logical_used: u64) -> bool {
-        let max = self.maxmemory();
-        if max == 0 {
-            return false;
-        }
-        // (1) the global allocator figure vs the FULL ceiling (the host-protecting trigger).
-        let allocator_used = self.process_memory.used_memory();
-        if allocator_used > 0 && allocator_used > max {
-            return true;
-        }
-        // (2) the per-shard logical fallback vs the even-split budget (the byte-unchanged path).
-        shard_logical_used > self.per_shard_budget()
-    }
-
-    /// Whether this shard's LOGICAL bytes still exceed its even-split per-shard budget -- the
-    /// cache-mode POST-eviction -OOM decision (M1). Unlike [`Self::over_maxmemory`], this reads ONLY
-    /// the per-shard logical counter the shard just acted on; it does NOT consult the process-global
-    /// allocator gauge.
-    ///
-    /// ## Why the cache-mode decision must NOT use the global gauge (M1)
-    ///
-    /// The global allocator gauge is refreshed only on the ~100ms expiry tick (it advances the
-    /// jemalloc epoch). Eviction frees LOGICAL bytes immediately, but the gauge -- and the
-    /// allocator's resident pages, which it may hold after a free -- do NOT drop within the command.
-    /// If the cache-mode post-eviction re-check used [`Self::over_maxmemory`] (which ORs the
-    /// stale-high global gauge), a write that eviction LOGICALLY satisfied would still be spuriously
-    /// `-OOM`'d for up to ~100ms near the ceiling, diverging from Redis (an evicting policy clears
-    /// OOM WITHIN the command). So the cache-mode per-command -OOM decision is driven here, off the
-    /// fresh per-shard logical figure: a successful eviction (logical now <= budget) ALLOWS the
-    /// write. The global gauge still TRIGGERS eviction via [`Self::over_maxmemory`] (so the node
-    /// keeps evicting to work RSS down over ticks); it just must not -OOM a logically-satisfied
-    /// write. NOEVICTION keeps [`Self::over_maxmemory`]'s global gauge as the HARD CEILING (no
-    /// eviction can clear it, so a denyoom write -OOMs when global RSS > maxmemory -- correct).
-    ///
-    /// Strict `>` matches the trigger's getMaxmemoryState semantics (`used <= budget` is under
-    /// limit). `0` budget (maxmemory disabled) is never over.
-    #[must_use]
-    pub fn over_per_shard_budget(&self, shard_logical_used: u64) -> bool {
-        let budget = self.per_shard_budget();
-        budget > 0 && shard_logical_used > budget
+        self.memory_limit().map_or(0, |limit| limit.share())
     }
 
     /// HOW the cluster's slot map is governed (HA-4c): the boot `cluster_mode`. The DEFAULT is
@@ -487,15 +445,18 @@ pub type CmdStatsFn<'a> = &'a dyn Fn() -> (String, String);
 /// next command (at most one command of lag), so a connection on a DIFFERENT shard sees
 /// the new policy on its next command too. `set_policy_by_name` validated the name at
 /// `CONFIG SET` time; a `false` return (defensive) leaves the existing policy in place.
-fn maybe_hot_swap_policy<E: Env, S: PolicySwap>(
-    ctx: &ServerContext,
+///
+/// The background cycle of a shard calls this too, before it looks at the memory limit, so
+/// that a shard without traffic goes by the new policy as well.
+pub fn maybe_hot_swap_policy<E: Env, S: PolicySwap>(
+    runtime: &RuntimeConfig,
     env: &mut E,
     store: &mut S,
     shard_generation: &mut u64,
 ) {
-    let current_generation = ctx.runtime.generation();
+    let current_generation = runtime.generation();
     if current_generation != *shard_generation {
-        let new_name = ctx.runtime.policy_name();
+        let new_name = runtime.policy_name();
         let seed = env.rng().next_u64();
         let _ = store.set_policy_by_name(&new_name, seed);
         // The generation also rises on a `CONFIG SET *-max-listpack-*` (#40): refresh this shard's
@@ -503,7 +464,7 @@ fn maybe_hot_swap_policy<E: Env, S: PolicySwap>(
         // change reaches the encoding-transition decision for FUTURE inserts (existing keys keep
         // their encoding). A plain field write off the hot path; the common no-change path skips it
         // (the generation did not move).
-        store.apply_encoding_thresholds(ctx.runtime.encoding_thresholds());
+        store.apply_encoding_thresholds(runtime.encoding_thresholds());
         *shard_generation = current_generation;
     }
 }
@@ -623,7 +584,7 @@ pub fn dispatch_with_cmd<
 
     // maxmemory-policy HOT-SWAP reach (CONFIG.md, PR-4b): a single relaxed atomic load
     // + compare; the swap (rare) is factored into a helper to keep this fn small.
-    maybe_hot_swap_policy(ctx, env, store, shard_generation);
+    maybe_hot_swap_policy(&ctx.runtime, env, store, shard_generation);
 
     // Active TTL reclamation (EXPIRATION.md #51), BEFORE the command body: drain a
     // BOUNDED batch of due keys from the timing wheel and reap the ones whose stored
@@ -641,6 +602,7 @@ pub fn dispatch_with_cmd<
     if ctx.runtime.active_expire_enabled() {
         deltas.expired += drain_due_keys(wheel, store, now, MAX_RECLAIM_PER_CALL);
     }
+    trim_wheel(wheel, store, SWEEP_PER_CALL);
 
     // Auth gate (DEFENSE IN DEPTH): before authenticating, only the pre-auth allow-list
     // (Redis: HELLO, AUTH, QUIT, RESET) is allowed; everything else is NOAUTH. The PRIMARY
@@ -887,7 +849,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // lives in the serve layer (it needs the command's elapsed micros + keys). `now` supplies the
         // Env-clock unix-ms for the session timestamps. AlwaysHome, no key.
         b"HOTKEYS" => cmd_hotkeys(ctx, now, req),
-        // MEMORY USAGE/DOCTOR/STATS/HELP (PROD-7). USAGE estimates one key's bytes via the store;
+        // MEMORY USAGE/DOCTOR/STATS/HELP (PROD-7). USAGE is what the store counts for a key;
         // STATS reuses the observe gauges; DOCTOR is a human string. AlwaysHome; only USAGE keys.
         b"MEMORY" => cmd_memory(ctx, store, db, now, mem, req),
         // LATENCY RESET/HISTORY/LATEST/DOCTOR/HELP (PROD-7). Reads/resets the node-level monitor in
@@ -978,57 +940,26 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
     req: &Request,
     cmd: &[u8],
 ) -> Value {
-    // maxmemory admission (ADMISSION.md #128, ADR-0007). For a `denyoom` write, before
-    // the command body: if the ceiling is enabled and this shard is STRICTLY OVER its
-    // budget, either evict-to-fit (cache mode) or reply `-OOM` (datastore/noeviction).
-    // The comparison is strict `>` to match Redis's getMaxmemoryState (evict.c):
-    // memory is "under limit" when `used <= maxmemory`, so a write at EXACTLY
-    // used==budget is served, and only used>budget triggers eviction/-OOM (the -OOM
+    // maxmemory admission (ADMISSION.md #128, ADR-0007, ADR-0034). Before a `denyoom` write, if the
+    // node is OVER its limit, this shard evicts its part of the excess (cache mode), or the write is
+    // refused with `-OOM` (noeviction, or a policy that finds nothing to evict). The comparison is
+    // strict `>` to match Redis's getMaxmemoryState (evict.c): a write at EXACTLY
+    // used==maxmemory is served, and only used>maxmemory triggers eviction/-OOM (the -OOM
     // string itself reads "used memory > 'maxmemory'"). Non-denyoom commands (reads,
-    // DEL, Tier-0) are ALWAYS served, even over budget, so a client can read and free
+    // DEL, Tier-0) are ALWAYS served, even over the limit, so a client can read and free
     // under pressure.
     //
     // It runs PER QUEUED COMMAND in the EXEC loop (this helper is the dispatch_inner
     // default arm, which EXEC re-enters per queued command), matching Redis (denyoom is
-    // evaluated per command at EXEC). A queued denyoom write that is over budget becomes
+    // evaluated per command at EXEC). A queued denyoom write that is refused becomes
     // an `-OOM` error ELEMENT in the EXEC array; the batch continues (no rollback). On the
-    // cross-shard remote path the gate runs against the OWNING shard's budget (the shard
-    // holding the key owns its share of the maxmemory ceiling).
-    if ctx.ceiling_enabled() && is_denyoom(cmd) {
-        // OVER-LIMIT TRIGGER off the REAL allocator figure, not only the logical counter
-        // (PROD-SAFETY #1/#2). `over_maxmemory` ORs (a) the PROCESS-GLOBAL allocator `used_memory`
-        // vs the FULL `maxmemory` -- the figure that actually bounds RSS (the logical counter
-        // undercounts ~2x via slab slack / table overhead, so it could let the host OOM), and
-        // PROCESS-GLOBAL so a HOT shard sheds when the NODE is over even if its even-split budget
-        // is not -- with (b) the prior per-shard logical-vs-budget test as the byte-unchanged
-        // fallback when no allocator figure is available (system-allocator / MSVC / tests). Both
-        // are cheap relaxed loads, only on a `denyoom` write while the ceiling is on.
-        if ctx.over_maxmemory(store.used_memory()) {
-            if store.policy_evicts() {
-                // CACHE / EVICTING MODE (M1). The global gauge TRIGGERED eviction above (so the node
-                // keeps shedding to work RSS down over ticks even when a hot shard's own even-split
-                // budget is not exceeded). The eviction TARGET is this shard's even-split per-shard
-                // budget (eviction-locality: a shard can only evict its OWN keys, COORDINATOR.md
-                // #107). The per-command -OOM DECISION, however, is driven off the FRESH per-shard
-                // LOGICAL figure (`over_per_shard_budget`), NOT the global gauge: the gauge is
-                // ~100ms-stale (refreshed on the expiry tick) and the allocator may hold freed pages,
-                // so re-checking the global gauge here would spuriously -OOM a write that eviction
-                // LOGICALLY satisfied -- diverging from Redis, where an evicting policy clears OOM
-                // within the command. So a successful eviction (logical now <= budget) ALLOWS the
-                // write; only when eviction could NOT free enough (the write outruns it, or only
-                // ineligible keys remain) does the shard remain logically over budget and -OOM. The
-                // freed count is reported for INFO.
-                deltas.evicted += store.evict_to_fit(ctx.per_shard_budget(), now);
-                if ctx.over_per_shard_budget(store.used_memory()) {
-                    return Value::error(ErrorReply::oom());
-                }
-            } else {
-                // STRICT DATASTORE / NOEVICTION MODE. No eviction can clear the pressure, so the
-                // global RSS gauge inside `over_maxmemory` stands as the HARD CEILING: a denyoom
-                // write -OOMs whenever the node is over (global RSS > maxmemory, or the per-shard
-                // logical fallback over budget). -OOM is the over-capacity behavior.
-                return Value::error(ErrorReply::oom());
-            }
+    // cross-shard remote path the gate runs on the OWNING shard, which is the one that can evict.
+    if ctx.maxmemory() > 0 && is_denyoom(cmd) {
+        // About what the arguments will take once they are stored: their bytes, and what goes with
+        // each element of a collection.
+        let incoming = req.args.iter().map(|arg| arg.len() as u64 + 64).sum();
+        if let Err(oom) = admit(ctx, store, wheel, now, incoming, deltas) {
+            return Value::error(oom);
         }
     }
 
@@ -1430,7 +1361,7 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
 
     // (1) maxmemory-policy HOT-SWAP reach on the owning shard (CONFIG.md, PR-4b): one
     // relaxed atomic load + compare; the swap (rare) is the shared helper.
-    maybe_hot_swap_policy(ctx, env, store, shard_generation);
+    maybe_hot_swap_policy(&ctx.runtime, env, store, shard_generation);
 
     // (2) Active TTL reclamation on the owning shard (EXPIRATION.md #51), BEFORE the
     // command body, exactly like the home `dispatch`: drain a BOUNDED batch of due keys
@@ -1442,6 +1373,7 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     if ctx.runtime.active_expire_enabled() {
         deltas.expired += drain_due_keys(wheel, store, now, MAX_RECLAIM_PER_CALL);
     }
+    trim_wheel(wheel, store, SWEEP_PER_CALL);
 
     // (3) The keyed command body + the per-command admission gate, via the SINGLE shared
     // keyed-arm definition (so home and remote cannot diverge).

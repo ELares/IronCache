@@ -1155,6 +1155,7 @@ mod tests {
         let loaded = load_body_all(&mut dst, body, now);
         assert_eq!(loaded, expected);
         assert_eq!(dst.len(), src.len(), "DBSIZE-equivalent matches");
+        assert_eq!(dst.used_memory(), dst.recounted_memory());
 
         // Spot-check values + TTL survive (read returns the same bytes; the TTL key is alive).
         assert_read_eq(&mut dst, 0, b"int", b"12345");

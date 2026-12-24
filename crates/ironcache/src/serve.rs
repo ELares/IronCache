@@ -17,8 +17,8 @@ use ironcache_observe::{ServerInfo, ShardCounters};
 use ironcache_runtime::TokioRuntime;
 use ironcache_runtime::bootstrap::{ShardConfig, ShardId, ShardSet};
 use ironcache_server::ProtoVersion;
+use ironcache_server::ShardAccounting;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_storage::CountingAccounting;
 use ironcache_store::ShardStore;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -176,7 +176,7 @@ pub(crate) use serve_shard_state::{
 use ironcache_server::EXPIRE_CYCLE_INTERVAL;
 #[cfg(test)]
 pub(crate) use serve_shard_state::{
-    expire_cycle_tick, set_shard_loading, shard_ring, spawn_expire_task,
+    evict_cycle_tick, expire_cycle_tick, set_shard_loading, shard_ring, spawn_expire_task,
 };
 // #625: `encode_into` (reply-encoder shim, ~28 call sites) + `ascii_upper` (routing-token
 // uppercaser, also used by `crate::coordinator` as `crate::serve::ascii_upper`). `pub(crate)` so the
@@ -279,12 +279,13 @@ fn repl_history_token(rng: &mut impl Rng) -> ironcache_server::ReplId {
 }
 
 /// The concrete per-shard store the binary wires: the `ShardStore` over the
-/// configured eviction [`Policy`] and the logical-byte accounting hook. The generic
-/// dispatch runs against this through the `Store` + `Admit` waist traits.
+/// configured eviction [`Policy`] and the hook that adds what the shard counts to the total
+/// of the node. The generic dispatch runs against this through the `Store` + `Admit` waist
+/// traits.
 ///
 /// `pub(crate)` so the [`crate::coordinator`] drain loop names the same concrete store
 /// type the per-shard thread-locals hold (it runs remote keyed work against it).
-pub(crate) type ShardStoreImpl = ShardStore<Policy, CountingAccounting>;
+pub(crate) type ShardStoreImpl = ShardStore<Policy, ShardAccounting>;
 
 /// Per-shard, core-local mutable state. Single-threaded access on the shard's
 /// thread (no `Send`/`Sync` needed, no locks; shared-nothing ADR-0002).
@@ -529,6 +530,10 @@ pub fn run_server_observed(
     //
     // One small leak at boot in either case.
     let mut boot_env = SystemEnv::new();
+    // What the hash functions of all shards have in common. Each shard sets its own part when it
+    // builds its store. It is done here because the first shard to come would be another one in
+    // every run.
+    ironcache_store::seed_hashes(boot_env.rng().next_u64());
     let cluster_node_id: &'static str =
         match (&config.cluster_topology, &config.cluster_announce_id) {
             (Some(_), Some(id)) if config.cluster_enabled => Box::leak(id.clone().into_boxed_str()),
@@ -775,15 +780,13 @@ pub fn run_server_observed(
     // section and the gauges report 0.
     let persist_stats = persist.as_ref().map(|p| p.stats());
 
-    // The process-GLOBAL allocator-memory gauge (PROD-SAFETY #1/#2): ONE per node, shared by `Arc`
-    // onto every shard's context AND into each shard's periodic expiry tick (which reads the
-    // jemalloc mallctl OFF the command hot path and publishes here). The maxmemory admission gate
-    // reads it so the over-limit DECISION is driven off REAL process memory against the FULL
-    // `maxmemory` (protecting the HOST from OOM), with the per-shard logical counter as the
-    // byte-unchanged fallback when no allocator figure is available. Created unconditionally (it is
-    // two cheap atomics); when `maxmemory == 0` (the default) the gate is never consulted, so this
-    // adds nothing to the default hot path.
-    let process_memory = Arc::new(ironcache_observe::ProcessMemoryGauge::new());
+    // What the memory of the node consists of (PROD-SAFETY #1/#2, ADR-0034): ONE per node, shared by
+    // `Arc`. Every shard adds what it counts, and publishes the allocator's figure from its
+    // background cycle, OFF the command path. The `maxmemory` gate of all shards decides by it. With
+    // `maxmemory == 0` (the default) nothing reads it.
+    let process_memory = Arc::new(ironcache_observe::ProcessMemoryGauge::with_shards(
+        config.shards,
+    ));
 
     // The process-GLOBAL live-connection gate (PROD-SAFETY #3, the `maxclients` connection-
     // exhaustion DoS fix): ONE per node, shared by `Arc` onto every shard's accept path so the

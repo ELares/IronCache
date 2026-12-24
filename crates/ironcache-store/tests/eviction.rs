@@ -31,8 +31,7 @@ fn store_with_name(name: &str) -> PolicyStore {
     store_with(map_policy_name(name, 42).expect("a Redis policy name"))
 }
 
-/// Blind-set a key with a 100-byte value (so the byte budget is easy to reason about)
-/// and no TTL.
+/// Blind-set a key with a 100-byte value and no TTL.
 fn set(st: &mut PolicyStore, key: &[u8]) {
     let val = vec![b'v'; 100];
     st.upsert(
@@ -59,7 +58,7 @@ fn set_ttl(st: &mut PolicyStore, key: &[u8], deadline: u64) {
 #[test]
 fn cache_mode_evicts_to_fit_under_budget() {
     let mut st = store_with(Policy::cache_default());
-    // Write well past a small budget. Each entry is ~101+ bytes (key + 100 value).
+    // Write well past a small budget.
     for i in 0u32..50 {
         set(&mut st, format!("key{i}").as_bytes());
     }
@@ -249,8 +248,10 @@ fn a_read_then_replaced_hot_key_keeps_its_frequency_and_survives_eviction() {
         set(&mut st, format!("cold{i}").as_bytes());
     }
     let before = st.used_memory();
-    // Evict hard. The cold keys (freq 0) are freed first to fit the budget.
-    let _ = st.evict_to_fit(400, UnixMillis(0));
+    // Evict hard, a key at a time. The cold keys (freq 0) are freed first.
+    for _ in 0..20 {
+        assert_eq!(st.evict_to_fit(st.used_memory() - 1, UnixMillis(0)), 1);
+    }
     assert!(st.used_memory() < before, "eviction must free cold keys");
     assert!(
         st.read(0, b"cold0", UnixMillis(0)).is_none(),
@@ -365,7 +366,7 @@ fn volatile_main_resident_ttl_victim_is_evicted_not_false_oom() {
     let live_before = st.len();
     assert_eq!(live_before, 31, "1 TTL + 30 non-TTL keys");
 
-    // A budget that requires freeing roughly one key: only the single TTL key is
+    // A budget that requires freeing one key: only the single TTL key is
     // eligible (volatile-only spares the 30 non-TTL keys). The scan must reach and evict
     // it without spinning or replying -OOM.
     let budget = st.used_memory() - 50; // forces at least one eviction
@@ -396,10 +397,11 @@ fn random_policy_evicts_to_fit() {
     for i in 0u32..30 {
         set(&mut st, format!("r{i}").as_bytes());
     }
-    let budget = 500u64;
+    let budget = st.used_memory() / 2;
     let evicted = st.evict_to_fit(budget, UnixMillis(0));
     assert!(evicted > 0);
     assert!(st.used_memory() <= budget);
+    assert!(!st.is_empty(), "and no more than that");
 }
 
 #[test]
@@ -411,7 +413,7 @@ fn evict_to_fit_is_deterministic_on_replay() {
         for i in 0u32..20 {
             set(&mut st, format!("d{i}").as_bytes());
         }
-        st.evict_to_fit(700, UnixMillis(0));
+        st.evict_to_fit(st.used_memory() / 2, UnixMillis(0));
         (0u32..20)
             .map(|i| {
                 st.read(0, format!("d{i}").as_bytes(), UnixMillis(0))
@@ -469,7 +471,7 @@ fn pool_eviction_frees_lowest_freq_to_fit_a_hot_key_survives_a_cold_one() {
     }
     set(&mut st, b"cold");
     let before = st.used_memory();
-    // Budget fits roughly one of the two ~101-byte entries.
+    // Budget fits one of the two entries.
     let evicted = st.evict_to_fit(before / 2, UnixMillis(0));
     assert!(evicted >= 1, "the cold key must be evicted to fit");
     assert!(
@@ -493,8 +495,8 @@ fn sustained_pool_eviction_stays_under_budget_and_spares_a_hot_key() {
     for _ in 0..8 {
         assert!(st.read(0, b"hot", UnixMillis(0)).is_some());
     }
-    // A budget that holds only a handful of entries (~101 bytes each).
-    let budget = 600u64;
+    // A budget that holds only a handful of entries.
+    let budget = 5 * st.used_memory();
     // Insert WELL past budget, repeatedly, re-touching the hot key each round so it stays
     // hot, and evict-to-fit after each round (the serve loop's post-write evict-to-fit).
     for round in 0u32..200 {

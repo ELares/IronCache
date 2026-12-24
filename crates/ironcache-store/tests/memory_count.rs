@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `used_memory()` is what the store's data costs the allocator (ADR-0034).
+//!
+//! The store never adds it all up: each write adds what it changes, and each collection knows what
+//! its elements cost. So these tests make random writes of every kind and hold the sum against a
+//! full recount, and against what jemalloc has handed to this thread. jemalloc is the global
+//! allocator of this test binary, as it is the server's.
+
+// There is no jemalloc for MSVC, and miri cannot run it.
+#![cfg(not(any(target_env = "msvc", miri)))]
+
+use ironcache_eviction::{Policy, map_policy_name};
+use ironcache_storage::{
+    AccountingHook, ActiveExpiry, Admit, EncodingThresholds, ExpireWrite, Keyspace, MoveMode,
+    NewValue, NewValueOwned, OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, Store,
+    UnixMillis, ZAddFlags, allocated_size,
+};
+use ironcache_store::{FrozenSlot, ShardStore, SnapshotCursor, seed_hashes};
+use std::cell::Cell;
+use std::rc::Rc;
+
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// The bytes this thread has allocated and not freed yet, by the allocator's own count.
+fn live() -> u64 {
+    let allocated = tikv_jemalloc_ctl::thread::allocatedp::read().unwrap();
+    let freed = tikv_jemalloc_ctl::thread::deallocatedp::read().unwrap();
+    allocated.get() - freed.get()
+}
+
+/// What the store tells its accounting hook.
+#[derive(Debug, Default, Clone)]
+struct Told {
+    total: Rc<Cell<u64>>,
+    held: Rc<Cell<u64>>,
+}
+
+impl AccountingHook for Told {
+    fn add(&mut self, bytes: usize) {
+        self.total.set(self.total.get() + bytes as u64);
+    }
+
+    fn sub(&mut self, bytes: usize) {
+        self.total.set(self.total.get() - bytes as u64);
+    }
+
+    fn set_held(&mut self, bytes: usize) {
+        self.held.set(bytes as u64);
+    }
+}
+
+type TestStore = ShardStore<Policy, Told>;
+
+/// splitmix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    /// Text of a random length, mostly short.
+    fn text(&mut self) -> Vec<u8> {
+        let len = match self.below(20) {
+            0 => self.below(3_000),
+            1..=4 => self.below(200),
+            _ => self.below(24),
+        };
+        vec![b'a' + self.below(26) as u8; len as usize]
+    }
+
+    /// An element of a collection, from a small enough choice to come up again. Many are integers,
+    /// for the sake of intsets.
+    fn element(&mut self) -> Vec<u8> {
+        let i = self.below(60);
+        match self.below(8) {
+            0 => format!("element-{i}").into_bytes(),
+            1 => vec![b'e'; i as usize * 3],
+            _ => i.to_string().into_bytes(),
+        }
+    }
+}
+
+/// A store under random writes, with everything needed to check what it counts.
+struct Bench {
+    store: TestStore,
+    told: Told,
+    /// [`live`] when the store had its tables and no key.
+    empty: u64,
+    /// The running save, if there is one.
+    save: Vec<FrozenSlot>,
+    now: UnixMillis,
+    rng: Rng,
+}
+
+const DATABASES: u32 = 2;
+
+impl Bench {
+    fn new(policy: &str, seed: u64) -> Self {
+        let policy = map_policy_name(policy, seed).unwrap();
+        let told = Told::default();
+        // Few enough tables that each has to grow and shrink.
+        let mut store =
+            ShardStore::with_hooks(DATABASES, policy, told.clone()).with_slots_per_db(4);
+        for db in 0..DATABASES {
+            store.reserve(db, 0);
+        }
+        assert_eq!(store.used_memory(), 0);
+        Bench {
+            store,
+            told,
+            empty: live(),
+            save: Vec::new(),
+            now: UnixMillis(1_000),
+            rng: Rng(seed),
+        }
+    }
+
+    /// A key out of 200, most of them short.
+    fn key(&mut self) -> Vec<u8> {
+        let i = self.rng.below(200);
+        let mut key = format!("k{i}").into_bytes();
+        key.resize(key.len() + i as usize % 40, b'-');
+        key
+    }
+
+    fn deadline(&mut self) -> UnixMillis {
+        UnixMillis(self.now.0 + 1 + self.rng.below(2_000))
+    }
+
+    fn expire(&mut self) -> ExpireWrite {
+        match self.rng.below(4) {
+            0 => ExpireWrite::Set(self.deadline()),
+            1 => ExpireWrite::Clear,
+            _ => ExpireWrite::Unchanged,
+        }
+    }
+
+    /// Make one random write and return what it was.
+    #[allow(clippy::too_many_lines)] // One arm for each kind of write.
+    fn write(&mut self) -> &'static str {
+        let db = self.rng.below(u64::from(DATABASES)) as u32;
+        let key = self.key();
+        let now = self.now;
+        match self.rng.below(100) {
+            0..=9 => {
+                let value = self.rng.text();
+                let expire = self.expire();
+                self.store
+                    .upsert(db, &key, NewValue::Bytes(&value), expire, now);
+                "SET"
+            }
+            10..=12 => {
+                let n = self.rng.next() as i64 >> self.rng.below(64);
+                let expire = self.expire();
+                self.store.upsert(db, &key, NewValue::Int(n), expire, now);
+                "SET to an integer"
+            }
+            13..=17 => {
+                self.store.delete(db, &key, now);
+                "DEL"
+            }
+            18..=23 => {
+                let expire = self.expire();
+                self.store.rmw(db, &key, now, |_| RmwStep {
+                    action: RmwAction::Keep,
+                    expire,
+                    reply: (),
+                });
+                "EXPIRE or PERSIST"
+            }
+            24..=71 => self.edit_collection(db, &key),
+            72..=77 => {
+                let (dst_db, dst) = (self.rng.below(u64::from(DATABASES)) as u32, self.key());
+                let mode = if self.rng.below(2) == 0 {
+                    MoveMode::Rename
+                } else {
+                    MoveMode::Copy
+                };
+                self.store
+                    .move_object(db, &key, dst_db, &dst, mode, true, now);
+                "RENAME, MOVE or COPY"
+            }
+            78..=82 => {
+                // As from a snapshot, a primary, or RESTORE.
+                let from = SnapshotCursor::START;
+                let (chunk, _) = self.store.snapshot_chunk(from, 200, now);
+                if !chunk.is_empty() {
+                    let at = self.rng.below(chunk.len() as u64) as usize;
+                    let (_, _, mut object) = chunk.into_iter().nth(at).unwrap();
+                    object.key = key.into_boxed_slice();
+                    self.store.insert_object(db, object);
+                }
+                "a loaded object"
+            }
+            83..=86 => {
+                if self.store.policy_evicts() {
+                    let used = self.store.used_memory();
+                    self.store.evict_to_fit(used - used / 50, now);
+                }
+                "eviction"
+            }
+            87..=89 => {
+                self.now.0 += self.rng.below(400);
+                "nothing but time"
+            }
+            90..=93 => {
+                self.store.read(db, &key, now);
+                "GET"
+            }
+            94 => {
+                let n = self.rng.below(300) as usize;
+                self.store.reserve(db, n);
+                "room for more keys"
+            }
+            95 => {
+                self.store.swap_db(0, 1);
+                "SWAPDB"
+            }
+            96 => {
+                let last = b'0' + self.rng.below(10) as u8;
+                self.store.remove_keys_where(|key| key.contains(&last));
+                "a purge"
+            }
+            97 => {
+                if self.rng.below(4) == 0 {
+                    self.store.flush_db(db);
+                }
+                "FLUSHDB"
+            }
+            98 => {
+                self.store.set_wheel_bytes(self.rng.below(5_000) as usize);
+                "the timing wheel"
+            }
+            _ => {
+                // Low ones, so that small collections change their encoding too.
+                let low = self.rng.below(12) as usize;
+                self.store.set_encoding_thresholds(EncodingThresholds {
+                    hash_max_listpack_entries: low,
+                    set_max_intset_entries: 2 * low,
+                    set_max_listpack_entries: low,
+                    zset_max_listpack_entries: low,
+                    list_max_listpack_size: 1 + low as i64,
+                    ..EncodingThresholds::defaults()
+                });
+                "CONFIG SET of the encoding thresholds"
+            }
+        }
+    }
+
+    /// Edit the collection at `key`, or put one there.
+    fn edit_collection(&mut self, db: u32, key: &[u8]) -> &'static str {
+        // The kind goes by the key, so that a key mostly keeps its kind.
+        let kind = key.iter().map(|&b| u64::from(b)).sum::<u64>() % 4;
+        let (now, deadline, expire) = (self.now, self.deadline(), self.expire());
+        let rng = &mut self.rng;
+        self.store.rmw_mut(db, key, now, |entry| {
+            let action = match entry {
+                RmwEntry::OccupiedMut(mut entry) => {
+                    match edit(&mut entry, kind, rng, now, deadline) {
+                        Some(true) => RmwAction::Delete,
+                        Some(false) => RmwAction::Mutated,
+                        // It holds something else.
+                        None => RmwAction::Replace(collection(kind, rng, deadline)),
+                    }
+                }
+                _ => RmwAction::Insert(collection(kind, rng, deadline)),
+            };
+            RmwStep {
+                action,
+                expire,
+                reply: (),
+            }
+        });
+        ["list", "hash", "set", "sorted set"][kind as usize]
+    }
+
+    /// Begin a save, or end the one that is on.
+    fn toggle_save(&mut self) {
+        if self.save.is_empty() {
+            self.save = self.store.begin_save();
+        } else {
+            self.save = Vec::new();
+            self.store.end_save();
+        }
+    }
+
+    /// What the store counts must be what a full recount says, whatever `what` did.
+    fn check(&self, what: &str) {
+        let used = self.store.used_memory();
+        assert_eq!(used, self.store.recounted_memory(), "after {what}");
+        assert_eq!(used, self.told.total.get(), "after {what}");
+    }
+
+    /// How many keys have a deadline, looking at each.
+    fn deadlines(&mut self) -> usize {
+        let store = &mut self.store;
+        let mut n = 0;
+        for db in 0..DATABASES {
+            let (_, keys) =
+                store.scan_step(db, ScanCursor::START, 1_000, UnixMillis(0), |_, _| true);
+            n += keys
+                .iter()
+                .filter(|k| store.deadline_of(db, k).is_some())
+                .count();
+        }
+        n
+    }
+}
+
+/// A new collection of 1 to 20 elements.
+fn collection(kind: u64, rng: &mut Rng, deadline: UnixMillis) -> NewValueOwned {
+    let elements: Vec<Vec<u8>> = (0..=rng.below(20)).map(|_| rng.element()).collect();
+    match kind {
+        0 => NewValueOwned::List(elements),
+        1 => {
+            let ttls = elements.iter().step_by(3).map(|f| (f.clone(), deadline));
+            let ttls = ttls.collect();
+            NewValueOwned::HashEx(
+                elements.into_iter().map(|f| (f, rng.text())).collect(),
+                ttls,
+            )
+        }
+        2 => NewValueOwned::Set(elements),
+        _ => {
+            let scored = elements.into_iter().map(|m| (m, rng.below(50) as f64));
+            NewValueOwned::ZSet(scored.collect())
+        }
+    }
+}
+
+/// Make a few random edits to a collection of `kind`. Returns whether it is empty then, or `None`
+/// if it is something else.
+fn edit(
+    entry: &mut OccupiedEntryMut<'_>,
+    kind: u64,
+    rng: &mut Rng,
+    now: UnixMillis,
+    deadline: UnixMillis,
+) -> Option<bool> {
+    let th = entry.thresholds();
+    let edits = 1 + rng.below(6);
+    match kind {
+        0 => {
+            let list = entry.as_list_mut()?;
+            for _ in 0..edits {
+                let (elem, at) = (rng.element(), rng.below(30) as i64 - 15);
+                match rng.below(10) {
+                    0..=2 => list.push_front(&elem, &th),
+                    3..=4 => list.push_back(&elem, &th),
+                    5 => drop(list.pop_front()),
+                    6 => drop(list.pop_back()),
+                    7 => drop(list.set(at, &elem, &th)),
+                    8 => drop(list.remove_matching(at.signum(), &elem)),
+                    _ => match rng.below(3) {
+                        0 => drop(list.insert_before(&rng.element(), &elem, &th)),
+                        1 => drop(list.insert_after(&rng.element(), &elem, &th)),
+                        _ => list.trim(rng.below(3) as i64, -1 - rng.below(3) as i64),
+                    },
+                }
+            }
+            Some(list.is_empty())
+        }
+        1 => {
+            let hash = entry.as_hash_mut()?;
+            for _ in 0..edits {
+                let field = rng.element();
+                match rng.below(9) {
+                    0..=2 => drop(hash.set(&field, &rng.text(), &th)),
+                    3 => drop(hash.set_nx(&field, &rng.text(), &th)),
+                    4 => drop(hash.del(&field)),
+                    5..=6 if hash.contains(&field) => {
+                        // Some of them again, with another deadline.
+                        let later = UnixMillis(deadline.0 + rng.below(100));
+                        hash.set_field_ttl(&field, later);
+                    }
+                    7 => drop(hash.persist_field(&field)),
+                    _ => drop(hash.reap_expired_fields(now)),
+                }
+            }
+            Some(hash.is_empty())
+        }
+        2 => {
+            let set = entry.as_set_mut()?;
+            for _ in 0..edits {
+                let member = rng.element();
+                if rng.below(3) == 0 {
+                    set.remove(&member);
+                } else {
+                    set.add(&member, &th);
+                }
+            }
+            Some(set.is_empty())
+        }
+        _ => {
+            let zset = entry.as_zset_mut()?;
+            for _ in 0..edits {
+                let (member, score) = (rng.element(), rng.below(50) as f64);
+                match rng.below(8) {
+                    0..=3 => drop(zset.add(&member, score, ZAddFlags::default(), &th)),
+                    4 => drop(zset.incr(&member, 1.5, ZAddFlags::default(), &th)),
+                    5 => drop(zset.remove(&member)),
+                    6 => drop(zset.pop_min(1)),
+                    _ => drop(zset.remove_range_by_rank(-2, -1)),
+                }
+            }
+            Some(zset.is_empty())
+        }
+    }
+}
+
+#[test]
+fn the_count_is_what_a_recount_says_after_every_kind_of_write() {
+    for (seed, policy) in [
+        (1, "allkeys-lru"),
+        (2, "volatile-ttl"),
+        (3, "allkeys-random"),
+    ] {
+        let mut bench = Bench::new(policy, seed);
+        for i in 0..6_000 {
+            let what = bench.write();
+            bench.check(what);
+            if i % 50 == 0 {
+                assert_eq!(bench.store.keys_with_deadline(), bench.deadlines());
+                bench.toggle_save();
+                bench.check("the start or the end of a save");
+            }
+        }
+        bench.store.flush_all();
+        bench.check("FLUSHALL");
+        assert_eq!(bench.store.keys_with_deadline(), 0);
+    }
+}
+
+#[test]
+fn the_same_seeds_lead_to_the_same_count_and_the_same_evictions() {
+    // ADR-0003. The space that a table takes depends on its hash seed, and with that so does the
+    // moment at which a key is evicted.
+    let run = |seed| {
+        seed_hashes(seed);
+        let mut bench = Bench::new("allkeys-lru", 7);
+        let mut history = Vec::new();
+        for i in 0..30_000u64 {
+            let key = (i * i % 50_021).to_be_bytes();
+            let value = NewValue::Bytes(&[7; 16]);
+            let (keep, now) = (ExpireWrite::Unchanged, bench.now);
+            bench.store.evict_to_fit(500_000, now);
+            bench.store.upsert(0, &key, value, keep, now);
+            bench.write();
+            history.push((bench.store.used_memory(), bench.store.len()));
+        }
+        let (_, keys) = bench
+            .store
+            .scan_step(0, ScanCursor::START, 50_000, bench.now, |_, _| true);
+        (history, keys)
+    };
+    let first = run(1);
+    assert!(first == run(1));
+    assert!(first != run(2), "the test does not reach what it is for");
+}
+
+#[test]
+fn the_count_is_what_the_allocator_has_handed_out() {
+    // Under `noeviction`, because the store keeps a list of the keys to evict next. And with sorted
+    // sets in their small form, because the large one is an estimate (below).
+    let mut bench = Bench::new("noeviction", 4);
+    for i in 0..20_000 {
+        bench.write();
+        bench.store.set_wheel_bytes(0);
+        let thresholds = bench.store.encoding_thresholds();
+        bench.store.set_encoding_thresholds(EncodingThresholds {
+            zset_max_listpack_entries: usize::MAX,
+            zset_max_listpack_value: usize::MAX,
+            ..thresholds
+        });
+        if i % 100 == 0 {
+            bench.toggle_save();
+        }
+        let real = live() - bench.empty;
+        let used = bench.store.used_memory();
+        if bench.save.is_empty() {
+            assert_eq!(used, real, "after {i} writes");
+        } else {
+            // The save keeps the tables that were replaced, its list of tables, and for each of
+            // these a header of the size class for two counters and a table.
+            let list = bench.save.capacity() * size_of::<FrozenSlot>();
+            let known = used + bench.told.held.get() + allocated_size(list) as u64;
+            let headers = real - known;
+            assert!(headers <= 80 * bench.save.len() as u64, "{headers}");
+        }
+    }
+}
+
+/// What the collection that `new` and `edit` make costs really, and what the store counts for it.
+fn measure(
+    new: impl FnOnce() -> NewValueOwned,
+    edit: impl FnOnce(&mut OccupiedEntryMut<'_>, &EncodingThresholds),
+) -> (u64, u64) {
+    let mut bench = Bench::new("noeviction", 5);
+    let (key, now) = (b"collection", bench.now);
+    bench.store.rmw_mut(0, key, now, |_| RmwStep {
+        action: RmwAction::Insert(new()),
+        expire: ExpireWrite::Clear,
+        reply: (),
+    });
+    bench.store.rmw_mut(0, key, now, |entry| {
+        let RmwEntry::OccupiedMut(mut entry) = entry else {
+            unreachable!("it was just inserted")
+        };
+        let th = entry.thresholds();
+        edit(&mut entry, &th);
+        RmwStep {
+            action: RmwAction::Mutated,
+            expire: ExpireWrite::Unchanged,
+            reply: (),
+        }
+    });
+    bench.check("an edit");
+    (live() - bench.empty, bench.store.used_memory())
+}
+
+#[test]
+fn a_large_collection_is_counted_exactly() {
+    for n in [1u64, 10, 1_000, 10_000] {
+        for thin in [false, true] {
+            let kept = |i: u64| !thin || i % 5 == 0;
+            let text = |i: u64| format!("element-{i:0width$}", width = 5 + i as usize % 30);
+
+            let (real, used) = measure(
+                || NewValueOwned::list(vec![b"first".to_vec()]),
+                |e, th| {
+                    let list = e.as_list_mut().unwrap();
+                    for i in 0..n {
+                        list.push_back(text(i).as_bytes(), th);
+                    }
+                    list.trim(if thin { n as i64 / 2 } else { 0 }, -1);
+                },
+            );
+            assert_eq!(real, used, "a list of {n}, thinned out: {thin}");
+
+            let first = || NewValueOwned::hash(vec![(b"first".to_vec(), b"value".to_vec())]);
+            let (real, used) = measure(first, |e, th| {
+                let hash = e.as_hash_mut().unwrap();
+                for i in 0..n {
+                    hash.set(text(i).as_bytes(), text(i + 7).as_bytes(), th);
+                    if i % 3 == 0 {
+                        hash.set_field_ttl(text(i).as_bytes(), UnixMillis(9_000 + i));
+                    }
+                }
+                for i in (0..n).filter(|&i| !kept(i)) {
+                    assert!(hash.del(text(i).as_bytes()));
+                }
+            });
+            assert_eq!(real, used, "a hash of {n}, thinned out: {thin}");
+
+            for integers in [false, true] {
+                let member = |i: u64| if integers { i.to_string() } else { text(i) };
+                let (real, used) = measure(
+                    || NewValueOwned::set(vec![b"0".to_vec()]),
+                    |e, th| {
+                        let set = e.as_set_mut().unwrap();
+                        for i in 0..n {
+                            set.add(member(i).as_bytes(), th);
+                        }
+                        for i in (0..n).filter(|&i| !kept(i)) {
+                            assert!(set.remove(member(i).as_bytes()));
+                        }
+                    },
+                );
+                assert_eq!(real, used, "a set of {n}, integers: {integers}, {thin}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_large_sorted_set_is_counted_to_within_a_tenth() {
+    let mut worst = Vec::new();
+    for n in [129u64, 200, 1_000, 8_000] {
+        for width in [2, 16, 60] {
+            for order in ["rising", "falling", "random"] {
+                for thin in [1, 3, 20] {
+                    let member = |i: u64| format!("m{i:0width$}");
+                    let mut rng = Rng(n);
+                    let first = || NewValueOwned::zset(vec![(b"first".to_vec(), 0.0)]);
+                    let (real, used) = measure(first, |e, th| {
+                        let zset = e.as_zset_mut().unwrap();
+                        for i in 0..n {
+                            let score = match order {
+                                "rising" => i as f64,
+                                "falling" => -(i as f64),
+                                _ => rng.below(1 << 30) as f64,
+                            };
+                            zset.add(member(i).as_bytes(), score, ZAddFlags::default(), th);
+                        }
+                        for i in (0..n).filter(|i| i % thin != 0) {
+                            assert!(zset.remove(member(i).as_bytes()));
+                        }
+                    });
+                    let error = (used as f64 / real as f64 - 1.0) * 100.0;
+                    worst.push((error, n, width, order, thin, real));
+                }
+            }
+        }
+    }
+    worst.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (low, high) = (worst[0], worst[worst.len() - 1]);
+    assert!(low.0 > -10.0 && high.0 < 10.0, "{low:?} to {high:?}");
+}
+
+#[test]
+fn many_keys_are_counted_exactly_as_the_tables_grow_and_shrink() {
+    let mut bench = Bench::new("noeviction", 6);
+    let (n, now) = (60_000u64, bench.now);
+    let check = |bench: &Bench, what: &str| {
+        assert_eq!(bench.store.used_memory(), live() - bench.empty, "{what}");
+    };
+    for i in 0..n {
+        let expire = if i % 2 == 0 {
+            ExpireWrite::Clear
+        } else {
+            ExpireWrite::Set(UnixMillis(5_000))
+        };
+        let key = i.to_be_bytes();
+        bench
+            .store
+            .upsert(0, &key, NewValue::Bytes(&[7; 16]), expire, now);
+        if i % 1_000 == 0 {
+            check(&bench, "filling");
+        }
+    }
+    let full = bench.store.used_memory();
+    for i in 0..n {
+        if i % 10 != 0 {
+            assert!(bench.store.delete(0, &i.to_be_bytes(), now));
+        }
+        if i % 1_000 == 0 {
+            check(&bench, "emptying");
+        }
+    }
+    let left = bench.store.used_memory();
+    assert!(left < full / 5, "{left} bytes for a tenth of {full}");
+    bench.check("emptying");
+    bench.store.flush_all();
+    assert_eq!((bench.store.used_memory(), live()), (0, bench.empty));
+}
