@@ -297,7 +297,7 @@ mod tokio_bootstrap {
         I: Send + 'static,
         // The drain closure receives THIS shard's index (0-based), its inbox, AND the shared
         // shutdown flag, so a per-shard background task (the cross-shard drain loop, and #58
-        // persistence load/save) can name its own shard (e.g. its `dump-shard-<index>.icss`
+        // persistence load/save) can name its own shard (e.g. its snapshot
         // snapshot file) AND observe a graceful stop. The shutdown flag is the SAME `Arc<AtomicBool>`
         // [`ShardSet::shutdown_flag`] hands the signal handler, so the drain loops can save (#139,
         // SHUTDOWN.md) when a signal flips it, before the shard threads join. The index is the same `ShardId.index` the serve closure sees, so the two agree.

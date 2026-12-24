@@ -341,13 +341,15 @@ await `Commit`/`Abort` -> `Served`; only a COMMITTED shard is ever installed).
   OLD and the sibling agree on. Without it, SIGUSR1 is logged and IGNORED (the server
   keeps serving). This is the whole opt-in gate (`HandoffPlan::from_config` in
   `crates/ironcache/src/upgrade/drive.rs`).
-- `data_dir` is OPTIONAL: when configured, each committed shard's post-cutover state is
-  durably published to `dump-shard-<n>.icss` BEFORE the OLD exits (so a crash of the NEW
-  right after the cutover cannot lose the adopted keyspace); without it the adopt is
-  in-memory-only, matching a non-persistent node's steady state (`receive_shard_into`).
+- `data_dir` is OPTIONAL: when configured, the NEW saves everything it has taken over BEFORE
+  the OLD exits (so a crash of the NEW right after the cutover cannot lose the adopted
+  keyspace); without it the adopt is in-memory-only, matching a non-persistent node's steady
+  state (`PersistState::save_takeover`). The OLD waits for a running save before it starts the
+  cutover, and does not save during it. If that save is not over within 30 s, there is no
+  cutover, and the OLD keeps serving.
 - Unix only (the handoff rides an AF_UNIX socket + fork/exec), and the single-listener
   default acceptor; the shard-owners N-listener fd-array inherit is a documented follow-up
-  (`run_cutover_host` in `crates/ironcache/src/main.rs` passes the FIRST client listener fd).
+  (`start_cutover` in `crates/ironcache/src/main.rs` passes the FIRST client listener fd).
 
 **The trigger** is **SIGUSR1** to the running server pid (`wait_for_signal` ->
 `SignalOutcome::Cutover` in `crates/ironcache/src/serve_signal.rs`; `drive_cutover` in
@@ -838,8 +840,9 @@ rot as the code moves; symbols are greppable.
 | `ironcache check` output | `cmd_check` in `crates/ironcache/src/main.rs` |
 | `ironcache upgrade` flags/defaults | `UpgradeArgs` in `crates/ironcache/src/cli.rs`; `cmd_upgrade` in `crates/ironcache/src/main.rs` |
 | Streamed-cutover CLI selection (no `--streamed` flag) | `cmd_upgrade` -> `cmd_upgrade_streamed` in `crates/ironcache/src/main.rs` |
-| SIGUSR1 trigger + COMMIT/ABORT log lines | `wait_for_signal` in `crates/ironcache/src/serve_signal.rs`; `drive_cutover` / `run_cutover_host` in `crates/ironcache/src/main.rs` |
-| Receiver commit protocol + durable publish | `receive_shard_into` / `receive_shard_from_handoff` in `crates/ironcache/src/coordinator.rs` |
+| SIGUSR1 trigger + COMMIT/ABORT log lines | `wait_for_signal` in `crates/ironcache/src/serve_signal.rs`; `drive_cutover` / `start_cutover` in `crates/ironcache/src/main.rs` |
+| Receiver commit protocol | `receive_shard_into` / `receive_shard_from_handoff` in `crates/ironcache/src/coordinator.rs` |
+| The NEW saves what it has taken over | `PersistState::save_takeover` in `crates/ironcache/src/persist.rs` |
 | Streamed-cutover acceptance (commit + abort, zero loss, no RST, sub-second stall) | `crates/ironcache/tests/upgrade_streamed_sigusr1.rs`, `crates/ironcache/tests/upgrade_streamed_cutover.rs` |
 | Sibling spawn + inherited-listener no-RST | `spawn_receiver_sibling` in `crates/ironcache/src/upgrade/orchestrator.rs` |
 | Socket-activation adopt/self-bind | `listener_for` / `adopt_listener_fd` in `crates/ironcache-runtime/src/tokio_rt.rs` |

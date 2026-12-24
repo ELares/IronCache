@@ -1123,7 +1123,116 @@ async fn stopping_the_shards_saves_without_a_save_command() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Count the committed delta files (`dump-shard-<n>-delta-<epoch>.icsd`) present in `dir`.
+/// The names of the files in `dir`, sorted.
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Start a server on `dir` and check that all `keys` have `value`. `dir` is deleted at the end.
+async fn assert_loads(dir: std::path::PathBuf, shards: usize, keys: usize, value: &str) {
+    let port = free_port();
+    let server = run_persist_server_for_test(port, shards, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    let size = cmd1(&mut c, "DBSIZE").await;
+    assert_eq!(size, format!(":{keys}\r\n").into_bytes());
+    for i in 0..keys {
+        assert_eq!(get_raw(&mut c, &format!("k{i}")).await, bulk(value), "k{i}");
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A save that fails leaves the snapshot before it complete, even if only its very last step has failed.
+/// It leaves no files behind either.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_save_leaves_the_snapshot_before_it() {
+    const KEYS: usize = 60;
+    let dir = temp_data_dir("failed-save");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 3, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    for i in 0..KEYS {
+        set(&mut c, &format!("k{i}"), "old").await;
+    }
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    let saved = files_in(&dir);
+    assert_eq!(
+        saved.len(),
+        4,
+        "one file per shard, and the manifest: {saved:?}"
+    );
+
+    for i in 0..KEYS {
+        set(&mut c, &format!("k{i}"), "new").await;
+    }
+    // The manifest cannot be written.
+    let in_the_way = dir.join("dump.manifest.tmp");
+    std::fs::create_dir_all(in_the_way.join("x")).unwrap();
+    let reply = cmd1(&mut c, "SAVE").await;
+    assert!(reply.starts_with(b"-ERR"), "{reply:?}");
+    std::fs::remove_dir_all(&in_the_way).unwrap();
+    assert_eq!(files_in(&dir), saved);
+
+    // As if the server had crashed now.
+    let copy = temp_data_dir("failed-save-copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    for name in files_in(&dir) {
+        std::fs::copy(dir.join(&name), copy.join(&name)).unwrap();
+    }
+    assert_loads(copy, 2, KEYS, "old").await;
+
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    assert_eq!(files_in(&dir).len(), 4, "only those of the last save");
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    assert_loads(dir, 3, KEYS, "new").await;
+}
+
+/// Older versions used the same file names for every save. Such a snapshot loads, with another number of
+/// shards, too, and the first save replaces it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_snapshot_of_an_older_version_loads_and_is_replaced() {
+    const KEYS: usize = 60;
+    let dir = temp_data_dir("older-version");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 3, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    for i in 0..KEYS {
+        set(&mut c, &format!("k{i}"), "v").await;
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    let mut manifest = ironcache_persist::read_manifest(&dir).unwrap();
+    for entry in &mut manifest.entries {
+        let old_name = format!("dump-shard-{}.icss", entry.shard);
+        std::fs::rename(dir.join(&entry.file), dir.join(&old_name)).unwrap();
+        entry.file = old_name;
+    }
+    std::fs::write(dir.join("dump.manifest"), manifest.encode()).unwrap();
+
+    // It saves when it stops.
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    set(&mut c, "k0", "v").await;
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    let names = files_in(&dir);
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(
+        !names.contains(&"dump-shard-0.icss".to_owned()),
+        "{names:?}"
+    );
+    assert_loads(dir, 3, KEYS, "v").await;
+}
+
+/// Count the committed delta files (`dump-shard-<n>-<base>-delta-<epoch>.icsd`) present in `dir`.
 fn count_delta_files(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir)
         .into_iter()

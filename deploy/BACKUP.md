@@ -31,20 +31,23 @@ copy of that directory. It contains:
 
 | File(s) | What | Notes |
 | --- | --- | --- |
-| `dump-shard-<n>.icss` | Per-shard base snapshot (one file per shard) | Binary "ICSS" format, CRC-32 per file |
-| `dump-shard-<n>-delta-<k>.icsd` | Incremental delta snapshots | Only when `snapshot_deltas` is enabled |
-| `dump.manifest` | The commit point | Written + fsync'd **LAST**; names the committed shard/delta files |
+| `dump.manifest` | The commit point | Written + fsync'd **LAST**; names the files that are the snapshot |
+| `dump-shard-<n>-<id>.icss` | Per-shard base snapshot (one file per shard) | Binary "ICSS" format, CRC-32 per file. `<id>` is a new one in every save |
+| `dump-shard-<n>-<id>-delta-<k>.icsd` | Incremental delta snapshots | Only when `snapshot_deltas` is enabled |
 | `ironcache-raft-<port>.log` | The durable raft log (cluster mode) | `<port>` = the raft BUS port (clientPort+10000). Carries committed cluster MEMBERSHIP + slot-ownership config, NOT key writes |
 | `ironcache-raft-<port>.log.snap` | The raft log's snapshot sidecar | Co-located with the log under `data_dir` |
 | `ironcache-raft-<port>.log.cfg` | The committed cluster-membership baseline | Restore-relevant: omit it and a node falls back to the STATIC topology voter set (can restore stale membership) |
 
-Two properties that make this safe to copy:
+What makes this safe to copy:
 
 - **Crash-safe writes.** Each shape is written `tmp -> fsync -> rename`, and the
-  manifest is fsync'd LAST. So whenever a `dump.manifest` exists it points only at
-  fully-written shard files; a crash (or a copy that races a save) mid-write
-  leaves the *previous* good manifest intact. Each shard file carries a CRC-32, so
-  a torn file is detected and skipped on load rather than loaded as garbage.
+  manifest is fsync'd LAST. No save touches the files of the one before, so a
+  `dump.manifest` always names complete files, also after a crash in the middle
+  of a save. The files of the old snapshot are deleted **after** the manifest has
+  changed, so a copy is good if `dump.manifest` did not change meanwhile.
+  Each shard file carries a CRC-32, so a torn file is detected on load.
+- **Room for two snapshots.** During a save the old and the new one are both on
+  the volume.
 - **Portable across nodes and shard counts.** A snapshot taken with 8 shards
   loads on a 2-shard node: each shard re-hashes every key through the ownership
   router and keeps only the keys it owns. So a backup is not pinned to the exact
@@ -138,7 +141,7 @@ constraints drive the design:
 
 The portable pattern is a **backup sidecar** in the StatefulSet pod (it shares the
 data volume) that, on a schedule: (1) triggers a fresh save over RESP to
-localhost, then (2) copies the manifest-referenced files to your bucket. Reference
+localhost, then (2) copies the files of that snapshot to your bucket. Reference
 sketch (adapt the image + destination + credentials to your environment; this is
 NOT shipped by the chart):
 
@@ -150,8 +153,7 @@ NOT shipped by the chart):
   image: <your-image-with-rclone-and-redis-cli>
   volumeMounts:
     - name: data                       # SAME PVC the cache mounts
-      mountPath: /var/lib/ironcache
-      readOnly: true                   # copier only reads
+      mountPath: /var/lib/ironcache    # writable, for the hard links
   env:
     - name: RCLONE_CONFIG_DEST_TYPE
       value: s3
@@ -159,15 +161,26 @@ NOT shipped by the chart):
   command: ["/bin/sh", "-c"]
   args:
     - |
+      data=/var/lib/ironcache
+      links=$data/backup-links
       while true; do
-        # 1. Trigger a consistent save (blocks until the manifest is committed).
-        redis-cli -h 127.0.0.1 -p 6379 SAVE
-        # 2. Copy the committed set. Read dump.manifest FIRST, then the files it
-        #    names, so you never capture a half-written generation. Copying the
-        #    whole dir after a completed SAVE is the simple, safe choice.
-        rclone copy /var/lib/ironcache dest:my-bucket/$(hostname)/ \
-          --include 'dump.manifest' --include 'dump-shard-*.ic*' \
-          --include 'ironcache-raft-*.log*'
+        # 1. Save. SAVE answers when the snapshot is complete. Any answer but OK
+        #    means that the files are older than you think: alert on it.
+        reply=$(redis-cli -h 127.0.0.1 -p 6379 SAVE)
+        [ "$reply" = OK ] || echo "backup: SAVE failed: $reply" >&2
+        # 2. The next save deletes these files, maybe before they are copied, so
+        #    hold on to them with hard links. That takes no space and no time. If
+        #    the manifest has changed meanwhile, some may be missing: once more.
+        until rm -rf $links && mkdir $links &&
+          ln $data/dump.manifest $data/dump-shard-*.ics? $links/ &&
+          cmp -s $data/dump.manifest $links/dump.manifest
+        do sleep 1; done
+        # 3. Copy, into a folder of its own, because every save has other names.
+        dest=dest:my-bucket/$(hostname)/$(date +%Y-%m-%dT%H-%M-%S)
+        rclone copy $links $dest &&
+          rclone copy $data $dest --max-depth 1 --include 'ironcache-raft-*.log*' ||
+          echo "backup: the copy failed" >&2
+        rm -rf $links
         sleep 3600
       done
 ```
@@ -177,8 +190,13 @@ Notes and gotchas:
 - **Consistency:** trigger `SAVE` (blocking; returns `+OK` when the manifest is
   committed) or `BGSAVE` + poll before copying. Always include `dump.manifest` AND
   every file it references; include the `ironcache-raft-*.log*` files for a cluster
-  node. Copying the whole `data_dir` right after a completed SAVE is the simplest
-  safe approach.
+  node.
+- **Hard links** need a file system that has them, and a sidecar that runs as the
+  same user as the server. Without them, copy directly, compare `dump.manifest`
+  before and after, and copy again if it has changed. The periodic save must then
+  be rarer than a copy takes.
+- **One folder per backup.** A tool that only adds files to one folder keeps the
+  files of all saves, and only the last manifest.
 - **Alternative -- a node-pinned CronJob:** a `CronJob` whose pod mounts the same
   PVC read-only can work where the CSI driver permits multiple pods per node for a
   ReadWriteOnce volume (node-affinity it to the cache pod's node). The sidecar
@@ -209,10 +227,11 @@ IronCache snapshot manifest version.
 ## 6. Restore runbook
 
 1. **Provision a clean target.** Recreate the PVC (or the whole release). Ensure
-   the node you are restoring into is **not serving yet** -- restore into the PVC
+   the node you are restoring into is **not running** -- restore into the PVC
    before the pod boots, or scale the workload down first. A load-on-boot reads
-   whatever is in `data_dir` at startup.
-2. **Place the artifact.** Put the backed-up files back under `data_dir`
+   whatever is in `data_dir` at startup, and a server that stops saves its own
+   data there, over yours.
+2. **Place the artifact.** Put the files of ONE backup back under `data_dir`
    (`/var/lib/ironcache`): `dump.manifest`, its `dump-shard-*.icss` (+ any
    `*.icsd`), and -- for a cluster node -- the raft state
    `ironcache-raft-<port>.log` **and its `.log.snap` and `.log.cfg` sidecars** (the

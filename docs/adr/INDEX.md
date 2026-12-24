@@ -40,6 +40,7 @@ in [OPEN.md](OPEN.md); research questions in [QUESTIONS.md](QUESTIONS.md).
 | [0032](0032-eviction-by-clock-hand.md) | Eviction by a clock hand over a usage counter (supersedes 0008) | Accepted | #46 |
 | [0033](0033-key-locks-for-cross-shard-transactions.md) | Transactions over several shards lock their keys | Accepted | #30 |
 | [0034](0034-counting-memory-by-its-real-cost.md) | Shards count what their data really costs, and the node adds it up (amends 0006) | Accepted | #118 |
+| [0035](0035-every-save-has-its-own-files.md) | Every save has its own files | Accepted | #60 |
 
 As `[DECISION]` issues close, each adds its row here and its `NNNN-*.md` record.
 The numbering is monotonic and never reused, even after supersession.

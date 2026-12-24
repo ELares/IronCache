@@ -670,3 +670,87 @@ fn sigusr1_streamed_cutover_aborts_keeps_serving_zero_loss() {
         std::panic::resume_unwind(p);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// TEST 3: a CRASH of the NEW process. It has saved what it took over, and it keeps on saving.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "real two-process SIGUSR1 cutover: Linux/colima on demand (scratchpad/streamed-cutover-smoke.sh)"]
+fn sigusr1_streamed_cutover_survives_a_crash_of_the_new_process() {
+    let port = free_port();
+    let data_dir = temp_path("crash-data");
+    let handoff = temp_path("crash-handoff.sock");
+    let log = temp_path("crash.log");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let mut old = spawn_old(port, &data_dir, &handoff, &log);
+    let old_pid = old.id() as i32;
+    let mut restarted = None;
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let command = |c: &mut BufReader<TcpStream>, args: &[&[u8]]| -> String {
+            write_cmd(c.get_mut(), args).unwrap();
+            match read_reply(c).unwrap() {
+                Reply::Simple(s) => s,
+                Reply::Bulk(b) => String::from_utf8(b).unwrap(),
+                Reply::Error(e) => panic!("{e}"),
+                Reply::Nil | Reply::Eof => panic!("no reply"),
+            }
+        };
+        let write_all = |c: &mut BufReader<TcpStream>, value: &str| {
+            for i in 0..SEED_KEYS {
+                let set = do_set(c, &format!("seed-{i}"), value);
+                assert!(matches!(set, Ok(Reply::Simple(s)) if s == "OK"));
+            }
+        };
+
+        // The old process has saved something older. None of that may come back.
+        wait_serving(port);
+        let mut c = connect_blocking(port);
+        write_all(&mut c, "saved by the old one");
+        assert_eq!(command(&mut c, &[b"SAVE"]), "OK");
+        write_all(&mut c, "taken over");
+
+        send_signal(old_pid, libc::SIGUSR1);
+        let status = wait_exit(&mut old, 1200).expect("the OLD exits after the cutover");
+        assert!(status.success(), "{status:?}");
+
+        // The new one saves by itself, too, as its policy says.
+        let mut c = connect_blocking(port);
+        assert!(poll_until_serving(&mut c), "the NEW serves");
+        let new_pid = info_process_id(&mut c).expect("a pid");
+        assert_ne!(new_pid, old_pid);
+        let taken_over = command(&mut c, &[b"LASTSAVE"]);
+        assert_ne!(taken_over, "0", "it has saved what it took over");
+        assert_eq!(command(&mut c, &[b"CONFIG", b"SET", b"save", b"1 1"]), "OK");
+        assert_eq!(command(&mut c, &[b"SET", b"later", b"1"]), "OK");
+        let saved = (0..400).any(|_| {
+            std::thread::sleep(POLL);
+            command(&mut c, &[b"INFO", b"persistence"]).contains("rdb_changes_since_last_save:0\r")
+        });
+        assert!(saved, "no save by the policy after the cutover");
+        send_signal(new_pid, libc::SIGKILL);
+        while connect(port).is_ok() {
+            std::thread::sleep(POLL);
+        }
+
+        restarted = Some(spawn_old(port, &data_dir, &handoff, &log));
+        wait_serving(port);
+        let mut c = connect_blocking(port);
+        assert_eq!(do_get(&mut c, "later").unwrap().as_deref(), Some("1"));
+        for i in 0..SEED_KEYS {
+            let value = do_get(&mut c, &format!("seed-{i}")).unwrap();
+            assert_eq!(value.as_deref(), Some("taken over"), "seed-{i}");
+        }
+    }));
+
+    if let Some(mut server) = restarted {
+        let _ = server.kill();
+        let _ = server.wait();
+    }
+    cleanup(port, &mut old, &[&data_dir, &handoff, &log]);
+    if let Err(p) = outcome {
+        std::panic::resume_unwind(p);
+    }
+}

@@ -31,9 +31,10 @@
 //!
 //! ## Crash-safety (see [`format`])
 //!
-//! Every shard file is written atomically (tmp -> fsync -> rename) and the COMMIT MANIFEST is
-//! written + fsync'd LAST, so a crash mid-save leaves the PRIOR good snapshot. A torn file is
-//! caught by its CRC and treated as no-snapshot (start empty), never as corrupt-load.
+//! Every save writes files of its own (tmp -> fsync -> rename), and the COMMIT MANIFEST, which names
+//! them, is written + fsync'd LAST. Only then are the files of the snapshot before deleted. So a save
+//! that fails or is interrupted leaves the PRIOR snapshot complete. A torn file is caught by its CRC
+//! and treated as no-snapshot (start empty), never as corrupt-load.
 //!
 //! ## Snapshot consistency: FUZZY (approximate warm-start restore point), by DECISION (#571)
 //!
@@ -84,12 +85,13 @@
 #![forbid(unsafe_code)]
 
 pub mod delta;
+pub mod dir;
 pub mod format;
 
+pub use dir::{SavePlan, SnapshotDir};
 pub use format::{
     DeltaManifestEntry, MANIFEST_VERSION_BASE, MANIFEST_VERSION_DELTA, Manifest,
-    ShardManifestEntry, SnapshotLoadError, crc32, delta_file_name, manifest_path,
-    parse_delta_file_name, shard_file_name, shard_path,
+    ShardManifestEntry, SnapshotLoadError, crc32, delta_file_name, manifest_path, shard_file_name,
 };
 
 use std::io;
@@ -336,8 +338,8 @@ impl ShardDumpBuilder {
 }
 
 /// SAVE one shard: dump its keyspace ([`dump_shard_keyspace`]) and write the resulting file
-/// ATOMICALLY to `<dir>/dump-shard-<shard>.icss` (tmp -> fsync -> rename). Returns the manifest
-/// entry the caller collects to commit the manifest LAST.
+/// ATOMICALLY to `<dir>/dump-shard-<shard>-<save_id>.icss` (tmp -> fsync -> rename). Returns the
+/// manifest entry the caller collects to commit the manifest LAST.
 ///
 /// This is the per-shard half of a save; the manifest (the COMMIT POINT) is written by
 /// [`write_manifest`] only AFTER every shard's file is on disk, so a crash between the shard
@@ -350,15 +352,16 @@ impl ShardDumpBuilder {
 pub fn save_shard_to_dir<E: EvictionHook, A: AccountingHook>(
     store: &ShardStore<E, A>,
     shard: u32,
+    save_id: u64,
     dir: &Path,
     now: UnixMillis,
 ) -> io::Result<ShardManifestEntry> {
     let dump = dump_shard_keyspace(store, shard, now);
-    write_shard_dump(&dump, shard, dir)
+    write_shard_dump(&dump, shard, save_id, dir)
 }
 
 /// WRITE an already-assembled shard [`ShardDump`] ATOMICALLY to
-/// `<dir>/dump-shard-<shard>.icss` (tmp -> fsync -> rename) and return its manifest entry. This is
+/// `<dir>/dump-shard-<shard>-<save_id>.icss` (tmp -> fsync -> rename) and return its manifest entry. This is
 /// the file-write half of a save, split out of [`save_shard_to_dir`] so the YIELDING save path
 /// (#571) can build the dump INCREMENTALLY via [`ShardDumpBuilder`] with the store borrow released
 /// between chunks, then hand the sealed bytes here for the one atomic write. The manifest (the
@@ -372,19 +375,20 @@ pub fn save_shard_to_dir<E: EvictionHook, A: AccountingHook>(
 pub fn write_shard_dump(
     dump: &ShardDump,
     shard: u32,
+    save_id: u64,
     dir: &Path,
 ) -> io::Result<ShardManifestEntry> {
-    let path = format::shard_path(dir, shard);
-    format::write_file_atomic(&path, &dump.bytes)?;
+    let file = format::shard_file_name(shard, save_id);
+    format::write_file_atomic(&dir.join(&file), &dump.bytes)?;
     Ok(ShardManifestEntry {
         shard,
-        file: format::shard_file_name(shard),
+        file,
         keys: dump.keys,
         crc: dump.crc,
     })
 }
 
-/// WRITE one shard's DELTA file ATOMICALLY to `<dir>/dump-shard-<shard>-delta-<delta_epoch>.icsd`
+/// WRITE one shard's DELTA file ATOMICALLY to `<dir>` under its name ([`delta_file_name`])
 /// (tmp -> fsync -> rename) and return the [`DeltaManifestEntry`] the caller appends to the manifest
 /// chain (#676). The delta `bytes` already carry the self-describing header (shard, base_epoch,
 /// delta_epoch); `base_epoch` / `delta_epoch` are passed here only to populate the manifest entry.
@@ -403,7 +407,7 @@ pub fn write_delta_file(
     delta_epoch: u64,
     dir: &Path,
 ) -> io::Result<format::DeltaManifestEntry> {
-    let file = format::delta_file_name(shard, delta_epoch);
+    let file = format::delta_file_name(shard, base_epoch, delta_epoch);
     let path = dir.join(&file);
     format::write_file_atomic(&path, &dump.bytes)?;
     Ok(format::DeltaManifestEntry {
@@ -441,9 +445,7 @@ pub fn write_manifest(
 /// committed snapshot (#676). `deltas` empty -> a byte-identical v1 base-only manifest (this is the
 /// [`write_manifest`] path). `deltas` non-empty -> a v2 manifest; `save_id` MUST be the base
 /// generation the deltas apply onto (each [`DeltaManifestEntry::base_epoch`] equals it). Both lists
-/// are sorted deterministically -- base entries by shard, deltas by `(shard, delta_epoch)` -- so the
-/// manifest is byte-stable regardless of the order shards reported in, and the delta list is in the
-/// loader's authoritative apply order. Written atomically (tmp -> fsync -> rename), the LAST write of
+/// are sorted ([`Manifest::new`]). Written atomically (tmp -> fsync -> rename), the LAST write of
 /// a save (the single commit point).
 ///
 /// # Errors
@@ -453,75 +455,13 @@ pub fn write_manifest_v2(
     dir: &Path,
     save_id: u64,
     save_unix_secs: u64,
-    mut base_entries: Vec<ShardManifestEntry>,
-    mut deltas: Vec<format::DeltaManifestEntry>,
+    base_entries: Vec<ShardManifestEntry>,
+    deltas: Vec<format::DeltaManifestEntry>,
 ) -> io::Result<Manifest> {
-    base_entries.sort_by_key(|e| e.shard);
-    deltas.sort_by(|a, b| {
-        a.shard
-            .cmp(&b.shard)
-            .then(a.delta_epoch.cmp(&b.delta_epoch))
-    });
-    #[allow(clippy::cast_possible_truncation)]
-    let manifest = Manifest {
-        version: if deltas.is_empty() {
-            format::MANIFEST_VERSION_BASE
-        } else {
-            format::MANIFEST_VERSION_DELTA
-        },
-        shards: base_entries.len() as u32,
-        save_id,
-        save_unix_secs,
-        entries: base_entries,
-        deltas,
-    };
+    let manifest = Manifest::new(save_id, save_unix_secs, base_entries, deltas);
     let path = format::manifest_path(dir);
     format::write_file_atomic(&path, &manifest.encode())?;
     Ok(manifest)
-}
-
-/// RECLAIM orphan delta files (#676 GC): delete every `.icsd` delta file in `dir` that the
-/// just-committed `manifest` does NOT reference. Delta files are epoch-unique
-/// ([`format::delta_file_name`]) so they ACCUMULATE; a base compaction ([`SaveMode::Base`]) resets
-/// the manifest to base-only, orphaning the whole prior chain, and a new base generation orphans the
-/// previous base's deltas -- without this sweep those files live on disk forever.
-///
-/// MUST be called only AFTER `manifest` is durably committed (it is [`write_manifest_v2`]'s return,
-/// written LAST as the sole commit point). That ordering is what makes this safe: the loader reads
-/// ONLY files the committed manifest names, so any `.icsd` the manifest omits is provably dead, and a
-/// crash mid-sweep merely leaves orphans for the next save's sweep (never loses a referenced file).
-/// Only files that round-trip through [`format::parse_delta_file_name`] are ever considered, so a
-/// base `.icss`, the manifest, or any foreign file is never touched. Best-effort per file: a removal
-/// error (e.g. a concurrent unlink) is skipped, not propagated, so GC never fails an already-committed
-/// save. Returns the number of files reclaimed.
-///
-/// # Errors
-///
-/// Returns an [`io::Error`] only if the directory itself cannot be READ (`read_dir`); per-file
-/// removal errors are swallowed.
-pub fn gc_orphan_deltas(dir: &Path, manifest: &Manifest) -> io::Result<usize> {
-    // The keep-set: the live delta chain the committed manifest references, by file name.
-    let keep: std::collections::HashSet<&str> =
-        manifest.deltas.iter().map(|d| d.file.as_str()).collect();
-    let mut removed = 0usize;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        // Consider ONLY files this crate wrote as deltas (strict inverse of `delta_file_name`); a
-        // base file / manifest / foreign name never parses and is left alone.
-        if format::parse_delta_file_name(name).is_none() {
-            continue;
-        }
-        if keep.contains(name) {
-            continue; // still referenced by the live chain -> keep.
-        }
-        // Unreferenced delta => dead. Best-effort remove; ignore a race/ENOENT.
-        if std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    Ok(removed)
 }
 
 /// The maximum number of DELTA rounds chained onto one base before a save COMPACTS to a fresh base
@@ -536,7 +476,10 @@ pub enum SaveMode {
     /// A full BASE save: every shard writes a fresh base file, `save_id` is a NEW base generation, the
     /// delta chain resets to empty. Forced on the first save, when deltas are disabled, or on
     /// compaction (the chain reached the cap).
-    Base,
+    Base {
+        /// The id of this save, which no file in the directory has in its name yet.
+        save_id: u64,
+    },
     /// A DELTA save onto the current base generation: every shard appends one delta, the manifest
     /// carries forward the base + prior deltas, and its `save_id` STAYS `base_epoch` (the base
     /// generation) so a delta's `base_epoch` equals the manifest `save_id`.
@@ -550,19 +493,19 @@ pub enum SaveMode {
 
 /// Decide whether the NEXT whole-snapshot save is a BASE or a DELTA (#676), purely from the PRIOR
 /// committed manifest. A BASE is forced when deltas are disabled, there is no prior snapshot (nothing
-/// to delta onto), or the chain has reached `max_deltas` (compaction). Otherwise a DELTA onto the
-/// prior base generation (`prior.save_id`) at the next `delta_epoch` (prior max + 1).
+/// to delta onto), or the chain has reached `max_deltas` (compaction). It then gets the id `next_id`.
+/// Otherwise a DELTA onto the prior base generation (`prior.save_id`) at the next `delta_epoch` (prior
+/// max + 1).
 #[must_use]
 pub fn decide_snapshot_mode(
     prior: Option<&Manifest>,
     deltas_enabled: bool,
     max_deltas: u32,
+    next_id: u64,
 ) -> SaveMode {
-    if !deltas_enabled {
-        return SaveMode::Base;
-    }
-    let Some(prior) = prior else {
-        return SaveMode::Base; // no base generation to delta onto yet.
+    let base = SaveMode::Base { save_id: next_id };
+    let Some(prior) = prior.filter(|prior| deltas_enabled && !prior.entries.is_empty()) else {
+        return base; // no base generation to delta onto yet.
     };
     // The chain depth = the highest delta_epoch across the prior manifest's deltas (0 = base-only).
     let depth = prior
@@ -572,7 +515,7 @@ pub fn decide_snapshot_mode(
         .max()
         .unwrap_or(0);
     if depth >= u64::from(max_deltas) {
-        return SaveMode::Base; // compaction: the chain is full -> fold it back into a fresh base.
+        return base; // compaction: the chain is full -> fold it back into a fresh base.
     }
     SaveMode::Delta {
         base_epoch: prior.save_id,
@@ -1204,11 +1147,11 @@ mod tests {
         let mut src: TestStore = ShardStore::new(2);
         populate(&mut src);
 
-        let entry = save_shard_to_dir(&src, 0, &dir, now).expect("save shard 0");
+        let entry = save_shard_to_dir(&src, 0, 1, &dir, now).expect("save shard 0");
         // CORRUPT the on-disk file body (flip a byte past the header) WITHOUT updating the
         // manifest CRC: load must reject it as torn and load NOTHING (never corrupt-load, never
         // panic).
-        let path = format::shard_path(&dir, 0);
+        let path = dir.join(&entry.file);
         let mut bytes = format::read_file(&path).unwrap();
         let body_start = format::SHARD_HEADER_LEN;
         bytes[body_start] ^= 0xFF;
@@ -1338,7 +1281,7 @@ mod tests {
         src.insert_object(0, KvObj::from_bytes(b"del", b"base", None));
         let base_frozen = src.begin_save();
         let base_dump = dump_frozen_slots(&base_frozen, 0, now);
-        let base_entry = write_shard_dump(&base_dump, 0, &dir).expect("write base file");
+        let base_entry = write_shard_dump(&base_dump, 0, SAVE_ID, &dir).expect("write base file");
         drop(base_frozen);
         src.end_save();
 
@@ -1444,7 +1387,7 @@ mod tests {
         src.insert_object(0, KvObj::from_bytes(b"a", b"base", None));
         src.insert_object(0, KvObj::from_bytes(b"b", b"base", None));
         let bf = src.begin_save();
-        let base_entry = write_shard_dump(&dump_frozen_slots(&bf, 0, now), 0, &dir).unwrap();
+        let base_entry = write_shard_dump(&dump_frozen_slots(&bf, 0, now), 0, 1, &dir).unwrap();
         drop(bf);
         src.end_save();
 
@@ -1525,7 +1468,7 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 1),
                 keys: 1,
                 crc: 0,
             }],
@@ -1546,16 +1489,19 @@ mod tests {
     #[test]
     fn decide_snapshot_mode_base_delta_and_compaction() {
         // Disabled -> always base.
-        assert_eq!(decide_snapshot_mode(None, false, 8), SaveMode::Base);
+        let base = SaveMode::Base { save_id: 77 };
+        assert_eq!(decide_snapshot_mode(None, false, 8, 77), base);
         assert_eq!(
-            decide_snapshot_mode(Some(&base_manifest(5, 0)), false, 8),
-            SaveMode::Base
+            decide_snapshot_mode(Some(&base_manifest(5, 0)), false, 8, 77),
+            base
         );
         // Enabled but no prior snapshot -> base (nothing to delta onto).
-        assert_eq!(decide_snapshot_mode(None, true, 8), SaveMode::Base);
+        assert_eq!(decide_snapshot_mode(None, true, 8, 77), base);
+        let empty = Manifest::new(5, 100, Vec::new(), Vec::new());
+        assert_eq!(decide_snapshot_mode(Some(&empty), true, 8, 77), base);
         // Enabled + a prior BASE (no deltas) -> a delta onto that generation, epoch 1.
         assert_eq!(
-            decide_snapshot_mode(Some(&base_manifest(5, 0)), true, 8),
+            decide_snapshot_mode(Some(&base_manifest(5, 0)), true, 8, 77),
             SaveMode::Delta {
                 base_epoch: 5,
                 delta_epoch: 1
@@ -1563,7 +1509,7 @@ mod tests {
         );
         // A chain at depth 3 (< cap) -> the next delta is epoch 4, same base generation.
         assert_eq!(
-            decide_snapshot_mode(Some(&base_manifest(9, 3)), true, 8),
+            decide_snapshot_mode(Some(&base_manifest(9, 3)), true, 8, 77),
             SaveMode::Delta {
                 base_epoch: 9,
                 delta_epoch: 4
@@ -1571,8 +1517,8 @@ mod tests {
         );
         // A chain at the cap -> compaction (a fresh base).
         assert_eq!(
-            decide_snapshot_mode(Some(&base_manifest(9, 8)), true, 8),
-            SaveMode::Base
+            decide_snapshot_mode(Some(&base_manifest(9, 8)), true, 8, 77),
+            base
         );
     }
 
@@ -1581,7 +1527,7 @@ mod tests {
         let dir = temp_dir("wm-v2");
         let base = vec![ShardManifestEntry {
             shard: 0,
-            file: shard_file_name(0),
+            file: shard_file_name(0, 1),
             keys: 3,
             crc: 7,
         }];
@@ -1608,83 +1554,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_delta_file_name_is_the_strict_inverse_of_delta_file_name() {
-        // Round-trips exactly what `delta_file_name` produces.
-        assert_eq!(parse_delta_file_name(&delta_file_name(0, 1)), Some((0, 1)));
-        assert_eq!(
-            parse_delta_file_name(&delta_file_name(37, 900)),
-            Some((37, 900))
-        );
-        // Rejects a base file, the manifest, and anything non-integer / foreign -> GC never touches it.
-        assert_eq!(parse_delta_file_name(&shard_file_name(0)), None);
-        assert_eq!(parse_delta_file_name("dump.manifest"), None);
-        assert_eq!(parse_delta_file_name("dump-shard-x-delta-1.icsd"), None);
-        assert_eq!(parse_delta_file_name("dump-shard-0-delta-y.icsd"), None);
-        assert_eq!(parse_delta_file_name("unrelated.txt"), None);
-    }
-
-    #[test]
-    fn gc_orphan_deltas_removes_only_unreferenced_deltas() {
-        let dir = temp_dir("gc-orphan");
-        // A base file, three delta files, and two files GC must NEVER touch.
-        let base = shard_file_name(0);
-        std::fs::write(dir.join(&base), b"base").unwrap();
-        for e in [1u64, 2, 3] {
-            std::fs::write(dir.join(delta_file_name(0, e)), b"delta").unwrap();
+    fn only_names_that_a_save_gives_have_a_save_id() {
+        let id = format::save_id_in_name;
+        assert_eq!(id(&shard_file_name(0, 7)), Some(7));
+        assert_eq!(id(&delta_file_name(37, 9, 900)), Some(9));
+        // From older versions.
+        for name in ["dump-shard-0.icss", "dump-shard-12-delta-3.icsd"] {
+            assert_eq!(id(name), Some(0), "{name}");
+            assert_eq!(id(&format!("{name}.tmp")), Some(0), "{name}.tmp");
         }
-        std::fs::write(dir.join("dump.manifest"), b"m").unwrap();
-        std::fs::write(dir.join("unrelated.txt"), b"x").unwrap();
-
-        // A committed manifest referencing ONLY delta epoch 3 (epochs 1 + 2 are now orphans).
-        let base_entries = vec![ShardManifestEntry {
-            shard: 0,
-            file: base.clone(),
-            keys: 1,
-            crc: 0,
-        }];
-        let deltas = vec![DeltaManifestEntry {
-            shard: 0,
-            file: delta_file_name(0, 3),
-            puts: 1,
-            tombstones: 0,
-            crc: 0,
-            base_epoch: 1,
-            delta_epoch: 3,
-        }];
-        let manifest = write_manifest_v2(&dir, 1, 100, base_entries, deltas).unwrap();
-
-        assert_eq!(gc_orphan_deltas(&dir, &manifest).unwrap(), 2);
-        assert!(dir.join(delta_file_name(0, 3)).exists(), "referenced kept");
-        assert!(!dir.join(delta_file_name(0, 1)).exists(), "orphan 1 gone");
-        assert!(!dir.join(delta_file_name(0, 2)).exists(), "orphan 2 gone");
-        assert!(dir.join(&base).exists(), "base untouched");
-        assert!(dir.join("dump.manifest").exists(), "manifest untouched");
-        assert!(dir.join("unrelated.txt").exists(), "foreign untouched");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn gc_orphan_deltas_base_compaction_reclaims_whole_chain() {
-        let dir = temp_dir("gc-compact");
-        let base = shard_file_name(0);
-        std::fs::write(dir.join(&base), b"base").unwrap();
-        for e in [1u64, 2, 3, 4] {
-            std::fs::write(dir.join(delta_file_name(0, e)), b"delta").unwrap();
+        for name in [
+            "dump.manifest",
+            "dump-shard-.icss",
+            "dump-shard-x-1.icss",
+            "dump-shard-+1.icss",
+            "dump-shard-0-1-2.icss",
+            "dump-shard-0-1.icss.bak",
+            "dump-shard-0-1.icsd",
+            "dump-shard-0-delta-y.icsd",
+            "delta-shard-4.icd",
+            "ironcache-raft-17000.log",
+            "repl-backlog-shard-0",
+            "unrelated.txt",
+        ] {
+            assert_eq!(id(name), None, "{name}");
         }
-        // A base-only manifest (compaction): no deltas referenced -> the whole chain is orphaned.
-        let base_entries = vec![ShardManifestEntry {
-            shard: 0,
-            file: base.clone(),
-            keys: 1,
-            crc: 0,
-        }];
-        let manifest = write_manifest_v2(&dir, 2, 100, base_entries, vec![]).unwrap();
-        assert_eq!(gc_orphan_deltas(&dir, &manifest).unwrap(), 4);
-        assert!(dir.join(&base).exists());
-        for e in [1u64, 2, 3, 4] {
-            assert!(!dir.join(delta_file_name(0, e)).exists());
-        }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1704,7 +1598,7 @@ mod tests {
 
         // Write it -> a DeltaManifestEntry, named per the convention.
         let entry = write_delta_file(&dump, 0, 5, 2, &dir).expect("write delta file");
-        assert_eq!(entry.file, "dump-shard-0-delta-2.icsd");
+        assert_eq!(entry.file, "dump-shard-0-5-delta-2.icsd");
         assert_eq!(
             (entry.shard, entry.base_epoch, entry.delta_epoch),
             (0, 5, 2)
@@ -1737,8 +1631,8 @@ mod tests {
         }
 
         // SAVE: per-shard files, then commit the manifest LAST.
-        let e0 = save_shard_to_dir(&s[0], 0, &dir, now).unwrap();
-        let e1 = save_shard_to_dir(&s[1], 1, &dir, now).unwrap();
+        let e0 = save_shard_to_dir(&s[0], 0, 1, &dir, now).unwrap();
+        let e1 = save_shard_to_dir(&s[1], 1, 1, &dir, now).unwrap();
         let manifest = write_manifest(&dir, 1, 1_700_000_000, vec![e1, e0]).unwrap();
         assert_eq!(manifest.shards, 2);
         assert_eq!(manifest.total_keys(), 3);
@@ -1788,7 +1682,7 @@ mod tests {
         let mut entries = Vec::new();
         for (shard, store) in src.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
-            let e = save_shard_to_dir(store, shard as u32, &dir, now).unwrap();
+            let e = save_shard_to_dir(store, shard as u32, 1, &dir, now).unwrap();
             entries.push(e);
         }
         let manifest = write_manifest(&dir, 1, 1_700_000_000, entries).unwrap();
@@ -1834,39 +1728,76 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A crash can stop a save after any of its steps. What loads then is always one complete snapshot:
+    /// the old one until the new manifest is there, and the new one from then on.
     #[test]
     fn crash_mid_save_keeps_prior_snapshot() {
+        const KEYS: usize = 300;
+        const SHARDS: usize = 3;
         let now = UnixMillis(1_000);
-        let dir = temp_dir("crash");
+        let path = temp_dir("crash");
+        let key = |i: usize| format!("key:{i}").into_bytes();
+        let save_shard = |value: &[u8], shard: usize, id: u64| {
+            let mut store: TestStore = ShardStore::new(1);
+            for key in (0..KEYS).map(key) {
+                if test_owner_shard(&key, SHARDS) == shard {
+                    store.insert_object(0, KvObj::from_bytes(&key, value, None));
+                }
+            }
+            save_shard_to_dir(&store, shard as u32, id, &path, now).unwrap()
+        };
+        // Loads with another number of shards, and checks that all keys are from the same save.
+        let expect = |value: &[u8], after: &str| {
+            let mut stores: [TestStore; 2] = [ShardStore::new(1), ShardStore::new(1)];
+            let mut refs: Vec<&mut TestStore> = stores.iter_mut().collect();
+            let loaded = load_all(&mut refs, &path, now, test_owner_shard);
+            assert_eq!(loaded as usize, KEYS, "keys after {after}");
+            for key in (0..KEYS).map(key) {
+                let store = &mut stores[test_owner_shard(&key, 2)];
+                let found = store.read(0, &key, now).expect("loaded");
+                assert_eq!(found.as_bytes(), value, "{key:?} after {after}");
+            }
+        };
+        // Every save is one of a new process, as it is after a crash.
+        let begin = || {
+            let mut dir = SnapshotDir::open(&path);
+            match dir.begin(false).unwrap().unwrap().mode {
+                SaveMode::Base { save_id } => (dir, save_id),
+                delta @ SaveMode::Delta { .. } => panic!("{delta:?}"),
+            }
+        };
 
-        // First good save: shard 0 has key "old".
-        let mut v1: TestStore = ShardStore::new(1);
-        v1.insert_object(0, KvObj::from_bytes(b"old", b"v1", None));
-        let e1 = save_shard_to_dir(&v1, 0, &dir, now).unwrap();
-        write_manifest(&dir, 1, 100, vec![e1]).unwrap();
+        let (mut dir, id) = begin();
+        let first = (0..SHARDS).map(|shard| save_shard(b"old", shard, id));
+        dir.commit(id, 100, first.collect(), Vec::new()).unwrap();
+        expect(b"old", "the first save");
 
-        // Simulate a CRASH MID-SAVE of a SECOND save: a new shard file is half-written (we
-        // overwrite the committed file with a TRUNCATED/garbage body) but the manifest is NEVER
-        // updated (the commit point never reached). The committed manifest still points at the
-        // file with the OLD crc, so load detects the mismatch and treats it as no-snapshot for
-        // that shard -> the prior good data is what a fresh boot would NOT load (it rejects the
-        // torn file), which is the SAFE outcome: never corrupt data.
-        let path = format::shard_path(&dir, 0);
-        let mut bytes = format::read_file(&path).unwrap();
-        // Half-write: truncate the body to simulate a partial flush before a crash.
-        bytes.truncate(format::SHARD_HEADER_LEN + 2);
-        format::write_file_atomic(&path, &bytes).unwrap();
+        let (_, id) = begin();
+        for shard in 0..SHARDS {
+            let unfinished = path.join(shard_file_name(shard as u32, id) + ".tmp");
+            std::fs::write(unfinished, b"ICSS").unwrap();
+            expect(b"old", "a part of a file");
+            save_shard(b"new", shard, id);
+            expect(b"old", "a whole file");
+        }
+        std::fs::write(path.join(format::MANIFEST_TMP_NAME), b"ICSS").unwrap();
+        expect(b"old", "a part of the manifest");
 
-        // The committed manifest is still v1 (crc of the OLD body). Load rejects the torn file.
-        let manifest = read_manifest(&dir).expect("the prior manifest survives");
-        assert_eq!(manifest.save_id, 1, "the prior manifest is still committed");
-        let mut dst: TestStore = ShardStore::new(1);
-        let loaded = load_shard_from_dir(&mut dst, &dir, &manifest.entries[0], now);
-        assert_eq!(
-            loaded, 0,
-            "the torn (crashed) file is rejected, never corrupt-loaded"
-        );
-        std::fs::remove_dir_all(&dir).ok();
+        let (_, id) = begin();
+        expect(b"old", "the start of the next save");
+        let new = (0..SHARDS).map(|shard| save_shard(b"new", shard, id));
+        write_manifest(&path, id, 200, new.collect()).unwrap();
+        expect(b"new", "the manifest");
+        // While it deletes the old files.
+        std::fs::remove_file(path.join(shard_file_name(1, 1))).unwrap();
+        expect(b"new", "a deleted file");
+
+        let (_, id) = begin();
+        expect(b"new", "the start of the save after that");
+        assert_eq!(id, 3);
+        let files = std::fs::read_dir(&path).unwrap().count();
+        assert_eq!(files, SHARDS + 1, "nothing of the old one is left");
+        std::fs::remove_dir_all(&path).ok();
     }
 
     /// A `tracing_subscriber::fmt` WRITER that appends every formatted event to a shared buffer, so a
@@ -1912,7 +1843,7 @@ mod tests {
             save_unix_secs: 1_700_000_000,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 1),
                 keys: 5,
                 crc: 0x1234_5678,
             }],
@@ -1973,7 +1904,7 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 1),
                 keys: 1,
                 crc: 0,
             }],

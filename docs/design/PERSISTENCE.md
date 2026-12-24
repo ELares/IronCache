@@ -158,10 +158,35 @@ chunks** so a `SAVE`/`BGSAVE` does not block the shard for its whole keyspace du
   resizes) and deleting between chunks and asserts every stable key survives.
 
 - **Crash-safety is independent of the fuzziness and still holds.** The **manifest is written LAST**
-  (tmp -> fsync -> rename, after every per-shard file is durable), so a torn or partial dump is never
-  loaded: a boot loads a fully committed (if fuzzy) snapshot or the prior one, never a half-written
-  file. A CRC mismatch on a shard file is treated as no-snapshot for that file, and a foreign / newer
+  (tmp -> fsync -> rename, after every per-shard file is durable), and no save touches the files of the
+  one before (next section), so a boot loads a fully committed (if fuzzy) snapshot or the prior one,
+  never a half-written file or a mix of the two. A CRC mismatch on a shard file is treated as no-snapshot for that file, and a foreign / newer
   format version fails closed loudly (#530) rather than silently starting empty.
+
+### Every save has its own files (ADR-0035)
+
+A save must not damage the snapshot before it, whatever goes wrong and whenever:
+
+1. The save takes an id that no file in the directory has. Each shard writes
+   `dump-shard-<n>-<id>.icss`, a delta `dump-shard-<n>-<id of its full save>-delta-<k>.icsd`
+   (tmp -> fsync -> rename).
+2. `dump.manifest` is replaced. It names the files and their CRCs, so this one rename makes them the
+   snapshot. The directory is fsynced, and only a confirmed rename counts.
+3. Every `dump-shard-*` file that the manifest does not name is deleted.
+
+Until step 2 the snapshot is the old one, and after it the new one, both complete. A save that fails
+deletes what it has written. What a crash leaves behind is deleted at the start of the next save. A disk
+needs room for two snapshots.
+
+- **Before the first save** in a directory there is a manifest that names no files. So files without a
+  manifest always mean that the manifest was lost.
+- **Older versions** wrote `dump-shard-<n>.icss` in every save. Load takes the names from the manifest, so
+  each version reads the files of the other. The next save replaces them.
+- **A streamed live upgrade** has two processes that save to one directory. The old one does not save during
+  the cutover. The new one saves what it has taken over, all shards under one id, before the old one hears
+  that it may stop. If the old one stays as a standby because an answer was missing, it never replaces a
+  snapshot of the new one.
+- `SnapshotDir` (`ironcache-persist`) is the only code that picks names, writes the manifest and deletes.
 
 ### Save-backpressure throttle: the concurrent-snapshot p99.9 stopgap (#577)
 
@@ -244,7 +269,7 @@ it must NOT be used to protect the tail. The actual fix is the per-slot Arc-COW 
 
 ## References
 
-- ADR-0014, ADR-0022, ADR-0023; issues #58, #60, #62, #63, #64, #66, #65, #67,
+- ADR-0014, ADR-0022, ADR-0023, ADR-0035; issues #58, #60, #62, #63, #64, #66, #65, #67,
   #34, #28, #86, #137, #571, #577, #576.
 - Claims: [dragonfly-forkless-snapshot-mechanism], [dragonfly-snapshot-constant-memory],
   [dragonfly-bgsave-memory-efficiency], [redis-cow-rss-doubling],

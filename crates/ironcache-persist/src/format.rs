@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The ON-DISK SNAPSHOT FORMAT (#58 persistence umbrella, #62 warm-restart): the
-//! per-shard snapshot file (`dump-shard-<n>.icss`), the small commit MANIFEST
+//! per-shard snapshot file (`dump-shard-<n>-<save id>.icss`), the small commit MANIFEST
 //! (`dump.manifest`), the CRC that detects a torn file, and the ATOMIC,
 //! CRASH-SAFE write helpers (tmp -> fsync -> rename, then the manifest fsync'd LAST).
 //!
@@ -22,14 +22,14 @@
 //!
 //! ## Crash-safety (the atomic manifest commit)
 //!
-//! A save writes EVERY shard file atomically FIRST (each: write `<file>.tmp` -> fsync ->
-//! rename over `<file>`), and the manifest is written + fsync'd LAST. A crash MID-SAVE
-//! therefore leaves the PRIOR good manifest pointing at the PRIOR good shard files: a
-//! half-written new shard file (a leftover `.tmp`, or a renamed file the not-yet-written
-//! manifest does not reference with a matching CRC) is simply ignored on the next load.
-//! A torn shard file is caught by its CRC (the manifest's recorded CRC will not match the
-//! file's recomputed CRC), and load treats a CRC mismatch as NO-SNAPSHOT (start empty),
-//! never as corrupt-data.
+//! A save writes only files that are not there yet, because their names carry the id of the save. It
+//! writes each as `<file>.tmp`, fsyncs it and renames it. The manifest comes last, and it alone says
+//! which files are the snapshot. So a save that fails, or that a crash interrupts, changes nothing
+//! about the snapshot before it. The files of that one are deleted once the new manifest is safely on
+//! disk ([`crate::SnapshotDir`]).
+//!
+//! A file whose CRC is not the one in the manifest is damaged. Load skips it and never reads corrupt
+//! data from it.
 //!
 //! ## Determinism (ADR-0003)
 //!
@@ -91,44 +91,56 @@ pub enum SnapshotLoadError {
 /// The manifest file name within the data directory (the single COMMIT POINT, written LAST).
 pub const MANIFEST_NAME: &str = "dump.manifest";
 
-/// The per-shard snapshot file name for shard `n` within the data directory.
+/// The manifest while it is being written ([`write_file_atomic`]).
+pub const MANIFEST_TMP_NAME: &str = "dump.manifest.tmp";
+
+/// The file in which the full save `save_id` puts shard `shard`. No other save uses that name, so none
+/// can damage what an earlier one has written.
+///
+/// Older versions called it `dump-shard-<n>.icss`, in every save. Load takes the names from the manifest,
+/// so it reads both, and an older version reads the new names.
 #[must_use]
-pub fn shard_file_name(shard: u32) -> String {
-    format!("dump-shard-{shard}.icss")
+pub fn shard_file_name(shard: u32, save_id: u64) -> String {
+    format!("dump-shard-{shard}-{save_id}.icss")
 }
 
-/// The per-shard DELTA file name for `shard` at chain position `delta_epoch` (#676): distinct from a
-/// base file (`dump-shard-<n>.icss`) by the `-delta-<epoch>.icsd` suffix (and the `ICSD` magic
-/// inside). Each delta round writes one such file per shard; the manifest names them in the chain.
+/// The file in which delta `delta_epoch` on top of the full save `base_epoch` puts shard `shard` (#676).
+/// Its name is as unique as that of a full save. Older versions left the `base_epoch` out.
 #[must_use]
-pub fn delta_file_name(shard: u32, delta_epoch: u64) -> String {
-    format!("dump-shard-{shard}-delta-{delta_epoch}.icsd")
+pub fn delta_file_name(shard: u32, base_epoch: u64, delta_epoch: u64) -> String {
+    format!("dump-shard-{shard}-{base_epoch}-delta-{delta_epoch}.icsd")
 }
 
-/// Parse a file name back into its `(shard, delta_epoch)` iff it is EXACTLY a
-/// [`delta_file_name`] output; `None` for a base `.icss` file, the manifest, or any foreign name.
-/// This is the strict inverse of [`delta_file_name`] (both integer components must round-trip), so
-/// the orphan GC (#676, [`crate::gc_orphan_deltas`]) only ever considers reclaiming files it can
-/// prove this crate wrote as deltas -- never a base file or an unrelated file that merely shares a
-/// prefix.
+/// If `name` is one that a save gives to a file with data, or to its unfinished `.tmp`: the id of that
+/// save, or 0 if there is none in the name because an older version has written it. `None` for every
+/// other file: no save deletes those.
 #[must_use]
-pub fn parse_delta_file_name(name: &str) -> Option<(u32, u64)> {
+pub fn save_id_in_name(name: &str) -> Option<u64> {
+    fn number(digits: &str) -> Option<u64> {
+        if digits.bytes().all(|b| b.is_ascii_digit()) {
+            digits.parse().ok()
+        } else {
+            None
+        }
+    }
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
     let rest = name.strip_prefix("dump-shard-")?;
-    let (shard, rest) = rest.split_once("-delta-")?;
-    let epoch = rest.strip_suffix(".icsd")?;
-    Some((shard.parse().ok()?, epoch.parse().ok()?))
+    let ids = if let Some(ids) = rest.strip_suffix(".icss") {
+        ids
+    } else {
+        let (ids, delta_epoch) = rest.strip_suffix(".icsd")?.split_once("-delta-")?;
+        number(delta_epoch)?;
+        ids
+    };
+    let (shard, save_id) = ids.split_once('-').unwrap_or((ids, "0"));
+    number(shard)?;
+    number(save_id)
 }
 
 /// The full path to the manifest within `dir`.
 #[must_use]
 pub fn manifest_path(dir: &Path) -> PathBuf {
     dir.join(MANIFEST_NAME)
-}
-
-/// The full path to shard `shard`'s snapshot file within `dir`.
-#[must_use]
-pub fn shard_path(dir: &Path, shard: u32) -> PathBuf {
-    dir.join(shard_file_name(shard))
 }
 
 /// A pure CRC-32 (IEEE 802.3 / zlib polynomial `0xEDB88320`, reflected) over `data`, computed
@@ -175,7 +187,7 @@ const fn build_crc_table() -> [u32; 256] {
 /// can validate the file against the committed manifest before decoding it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardManifestEntry {
-    /// The shard index (0-based; matches the file name `dump-shard-<shard>.icss`).
+    /// The shard index (0-based), which is also in the header of the file.
     pub shard: u32,
     /// The file name (relative to the data directory).
     pub file: String,
@@ -230,14 +242,10 @@ pub struct Manifest {
     /// re-shard; the WITHIN-store re-hash on `insert_object` only places a key into its owning DB,
     /// NOT across shards, so the across-shard placement MUST come from the re-shard on load.
     pub shards: u32,
-    /// A monotone SAVE ID that ALSO serves as the BASE-GENERATION EPOCH a delta chain matches
-    /// against (#676): the save-path convention is that `save_id` identifies the current BASE
-    /// generation, so a [`DeltaManifestEntry::base_epoch`] equals it (there is exactly ONE per
-    /// manifest, shared by every base entry -- no per-entry epoch field is needed). While the delta
-    /// build ships dark every save is a base save, so this increments per save exactly as before; a
-    /// later slice preserves it across delta-appends and advances it only when a fresh base is
-    /// written (compaction), so the loader can reject a delta whose `base_epoch` does not match the
-    /// base it is loading. Commit ordering is the manifest rename, not this id.
+    /// The id of the full save that this snapshot starts from. Every full save takes one that is higher
+    /// than all before it in the same directory ([`crate::SnapshotDir`]). A delta keeps the id of the
+    /// full save it builds on, and load rejects one whose [`DeltaManifestEntry::base_epoch`] is another
+    /// (#676).
     pub save_id: u64,
     /// The unix-time (SECONDS) of this save, sourced from the env Clock seam by the caller
     /// (ADR-0003: this module reads no clock). Reported by `LASTSAVE`.
@@ -259,6 +267,38 @@ impl Manifest {
     #[must_use]
     pub fn total_keys(&self) -> u64 {
         self.entries.iter().map(|e| e.keys).sum()
+    }
+
+    /// The manifest of a snapshot. Both lists get sorted, base entries by shard and deltas by
+    /// `(shard, delta_epoch)`, so that its bytes do not depend on the order in which the shards were done,
+    /// and so that the deltas are in the order in which load applies them.
+    #[must_use]
+    pub fn new(
+        save_id: u64,
+        save_unix_secs: u64,
+        mut entries: Vec<ShardManifestEntry>,
+        mut deltas: Vec<DeltaManifestEntry>,
+    ) -> Self {
+        entries.sort_by_key(|e| e.shard);
+        deltas.sort_by_key(|d| (d.shard, d.delta_epoch));
+        Manifest {
+            version: if deltas.is_empty() {
+                MANIFEST_VERSION_BASE
+            } else {
+                MANIFEST_VERSION_DELTA
+            },
+            shards: u32::try_from(entries.len()).unwrap_or(u32::MAX),
+            save_id,
+            save_unix_secs,
+            entries,
+            deltas,
+        }
+    }
+
+    /// The names of all files that make up the snapshot, apart from the manifest itself.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        let full = self.entries.iter().map(|e| e.file.as_str());
+        full.chain(self.deltas.iter().map(|d| d.file.as_str()))
     }
 
     /// Serialize the manifest to its on-disk bytes: a fixed header (`MAGIC`, version, shards,
@@ -534,17 +574,22 @@ impl<'a> RecordReader<'a> {
 /// # Errors
 ///
 /// Returns any underlying [`io::Error`] (create / write / fsync / rename / dir-fsync). The
-/// caller treats a save error as a failed save (the prior snapshot stays the committed one).
+/// caller treats a save error as a failed save (the prior snapshot stays the committed one). Only if
+/// the last step has failed is there a new file at `path`, and a crash may still take it back.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = tmp_path(path);
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?; // fsync the file contents before the rename commits it.
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all() // the contents have to be on disk before the rename commits them.
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = written {
+        // The disk may be full, and the next save needs the space.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
-    fsync_dir(path);
-    Ok(())
+    fsync_dir_of(path)
 }
 
 /// The `<path>.tmp` sibling used as the atomic-write staging file.
@@ -554,17 +599,28 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Best-effort fsync of `path`'s PARENT directory so a rename's directory-entry update is
-/// durable. A failure here (e.g. a directory that cannot be opened for sync on some platforms)
-/// is non-fatal: the file contents are already fsync'd, and the rename is atomic, so the worst
-/// case is a slightly-less-durable directory entry, never corruption. Silently ignored.
-fn fsync_dir(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+/// Fsync the directory that holds `path`, so that a crash cannot undo the rename. A platform or file
+/// system that cannot do that for a directory is no error: there is nothing better to be had. Any other
+/// failure is one, because the snapshot before this one is deleted on the strength of it.
+pub(crate) fn fsync_dir_of(path: &Path) -> io::Result<()> {
+    const EBADF: i32 = 9;
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let Ok(dir) = std::fs::File::open(dir) else {
+        return Ok(());
+    };
+    match dir.sync_all() {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) || e.raw_os_error() == Some(EBADF) =>
+        {
+            Ok(())
         }
+        synced => synced,
     }
 }
 
@@ -635,19 +691,19 @@ mod tests {
             entries: vec![
                 ShardManifestEntry {
                     shard: 0,
-                    file: shard_file_name(0),
+                    file: shard_file_name(0, 42),
                     keys: 10,
                     crc: 0x1234_5678,
                 },
                 ShardManifestEntry {
                     shard: 1,
-                    file: shard_file_name(1),
+                    file: shard_file_name(1, 42),
                     keys: 0,
                     crc: 0,
                 },
                 ShardManifestEntry {
                     shard: 2,
-                    file: shard_file_name(2),
+                    file: shard_file_name(2, 42),
                     keys: 7,
                     crc: 0xDEAD_BEEF,
                 },
@@ -669,7 +725,7 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 1,
                 crc: 9,
             }],
@@ -710,7 +766,7 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 3,
                 crc: 0xABCD,
             }],
@@ -752,7 +808,7 @@ mod tests {
             save_unix_secs: 1_700_000_100,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 3,
                 crc: 0x11,
             }],
@@ -800,7 +856,7 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 4,
                 crc: 7,
             }],
@@ -842,7 +898,7 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 1,
                 crc: 3,
             }],
@@ -913,7 +969,12 @@ mod tests {
         write_file_atomic(&path, &payload).expect("atomic write succeeds");
         assert_eq!(read_file(&path).as_deref(), Some(payload.as_slice()));
         // No stray .tmp remains after a successful rename.
-        assert!(read_file(&tmp_path(&path)).is_none());
+        assert!(!tmp_path(&path).exists());
+        // Nor after a failure, which may be due to a full disk.
+        let in_the_way = dir.join("a-directory");
+        std::fs::create_dir_all(in_the_way.join("not-empty")).unwrap();
+        write_file_atomic(&in_the_way, &payload).expect_err("cannot replace it");
+        assert!(!tmp_path(&in_the_way).exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

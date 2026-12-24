@@ -93,7 +93,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 ### Durability and persistence
 
 - **On-disk snapshot**: SAVE / BGSAVE / LASTSAVE write a per-shard snapshot
-  (`dump-shard-<n>.icss`) plus a manifest under `data_dir`.
+  (`dump-shard-<n>-<save id>.icss`) plus a manifest under `data_dir`. A save that fails or is
+  interrupted leaves the snapshot before it complete.
 - **Load on boot**: a node with a `data_dir` restores its keyspace at startup;
   `/readyz` does not report ready until every shard has finished loading.
 - **Save policy**: `save_interval_secs` + `save_min_changes` (the Redis

@@ -620,7 +620,7 @@ is [`deploy/CONSOLE_DEPLOY.md`](deploy/CONSOLE_DEPLOY.md).
 ## 8. Persistence, RPO, and the PVC
 
 `data_dir` is the SINGLE enable switch for durable persistence (the on-disk
-snapshot `dump-shard-<n>.icss` + `dump.manifest`) AND the durable Raft log
+snapshot, `dump.manifest` and the `dump-shard-*` files it names) AND the durable Raft log
 (`ironcache-raft-<bus-port>.log`). With no `data_dir` the node is purely in-memory
 and the Raft log lands in the OS temp dir (lost on a `/tmp`-clearing reboot) -- so
 ALWAYS set `data_dir` (onto a PVC) for a cluster.
@@ -695,7 +695,7 @@ millisecond-class snapshot tails. Confirm the pin is live: the server logs
 
 ### Dump-format compatibility policy
 
-The on-disk snapshot (`dump.manifest` + `dump-shard-<n>.icss`) carries an integer
+The on-disk snapshot (`dump.manifest` + the `dump-shard-*` files) carries an integer
 FORMAT VERSION, bumped only on a breaking layout change. A binary reads ONLY its own
 format version: a genuinely absent, torn, or foreign dump degrades safely to an empty
 start (the ephemeral-cache posture), but a WELL-FORMED dump written by a DIFFERENT

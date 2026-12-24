@@ -1187,26 +1187,13 @@ fn guardrail_ctx(min_required: u32, count: usize) -> ServerContext {
 #[test]
 fn a_failed_save_flips_rdb_last_bgsave_status_to_err() {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
     // A path that cannot be created: its parent is a regular file, so `create_dir_all` fails.
     let blocker = std::env::temp_dir().join(format!("ic-savefail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&blocker);
     let _ = std::fs::remove_file(&blocker);
     std::fs::write(&blocker, b"x").expect("write the blocking file");
     let broken_dir = blocker.join("nested");
-    let persist = Arc::new(crate::persist::PersistState {
-        dir: broken_dir.clone(),
-        handoff_base: None,
-        boot_load_dir: broken_dir,
-        handoff_cleanup_dir: None,
-        shards_pending_load: std::sync::atomic::AtomicUsize::new(1),
-        stats: Arc::new(ironcache_observe::PersistRuntime::new()),
-        save_id: AtomicU64::new(0),
-        saving: AtomicBool::new(false),
-        needs_base: AtomicBool::new(true),
-        handoff_staged: AtomicBool::new(false),
-        final_save: crate::final_save::FinalSave::default(),
-    });
+    let persist = Arc::new(crate::persist::PersistState::in_dir(broken_dir));
     // Before any save the status is ok (Redis parity).
     assert!(persist.stats.last_bgsave_ok(), "default status is ok");
     // `ctx` is unused on the create-dir failure arm (it returns before the shard fan-out); an

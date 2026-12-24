@@ -8,7 +8,7 @@
 //!
 //! ## Relationship to the base format
 //!
-//! The BASE file ([`crate::format`]) is UNCHANGED: `dump-shard-<n>.icss` with type-less
+//! The BASE file ([`crate::format`]) is UNCHANGED: `dump-shard-<n>-<save id>.icss` with type-less
 //! `[db][len][kvobj]` records. A delta is a SEPARATE file with its OWN magic (`ICSD`) and TYPED
 //! records, so a base and a delta can never be confused and the base format needs no version bump.
 //! A snapshot at rest is one base plus an ordered CHAIN of deltas; the manifest (a later slice) is

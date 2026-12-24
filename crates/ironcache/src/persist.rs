@@ -18,9 +18,10 @@
 //! A node runs `shards` per-core stores (ADR-0002, shared-nothing). A save FANS OUT an internal
 //! `__ICSAVE` verb to every shard via the coordinator: each shard runs
 //! [`ironcache_persist::save_shard_to_dir`] against ITS OWN store ON ITS OWN thread (the forkless,
-//! memory-neutral `snapshot_chunk` pull), writes `<data_dir>/dump-shard-<n>.icss` ATOMICALLY (tmp ->
-//! fsync -> rename), and returns its manifest entry. The home core then COMMITS the snapshot by
-//! writing the manifest LAST (atomic + fsync'd), so a crash mid-save leaves the prior good snapshot.
+//! memory-neutral `snapshot_chunk` pull), writes `<data_dir>/dump-shard-<n>-<save id>.icss` ATOMICALLY
+//! (tmp -> fsync -> rename), and returns its manifest entry. The home core then COMMITS the snapshot by
+//! writing the manifest LAST (atomic + fsync'd). No other save uses these file names, so one that fails
+//! or is interrupted leaves the prior snapshot complete ([`ironcache_persist::SnapshotDir`]).
 //!
 //! Because each shard dumps at its OWN instant, the cross-shard snapshot is PER-SHARD-CONSISTENT but
 //! CROSS-SHARD FUZZY (no global point-in-time); acceptable for a cache, NOT a fork-COW RDB.
@@ -68,11 +69,13 @@
 //! The save TIMESTAMP (`save_unix_secs`, what `LASTSAVE` reports) and the dump's lazy-expiry `now`
 //! are read from the shard's `ironcache-env` Clock seam, never `std::time`.
 
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ironcache_config::Config;
+use ironcache_persist::{SaveMode, SnapshotDir};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{Request, Value};
@@ -94,19 +97,23 @@ pub const ICSAVE: &[u8] = b"__ICSAVE";
 const SHUTDOWN_SAVE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The NODE-LEVEL persistence state: the on-disk snapshot location, the save policy, and the
-/// runtime atomics (the last-save timestamp `LASTSAVE` reports, a monotone save id, the dirty
-/// write counter the periodic policy reads, and a save-in-progress latch that serializes
-/// concurrent saves). ONE per node, shared by `Arc` into the serve + drain + periodic-save paths.
+/// runtime atomics (the last-save timestamp `LASTSAVE` reports, the dirty write counter the periodic
+/// policy reads, and a save-in-progress latch that serializes concurrent saves). ONE per node, shared
+/// by `Arc` into the serve + drain + periodic-save paths.
 ///
 /// `Some` ONLY when a `data_dir` is configured ([`Self::from_config`]); the default static path
 /// carries `None` and never even allocates this, so the default posture is byte-unchanged.
 #[derive(Debug)]
 pub struct PersistState {
-    /// The data directory: the snapshot location (`<dir>/dump-shard-<n>.icss` + `<dir>/dump.manifest`).
+    /// The data directory: the snapshot location (`<dir>/dump.manifest` and the files it names).
     /// This is the DURABLE snapshot target (SAVE/BGSAVE/periodic + the crash-recovery source); the
     /// upgrade handoff (#390) NEVER touches it when it stages on tmpfs, so a crash mid-upgrade always
     /// recovers from the last durable snapshot here.
     pub dir: PathBuf,
+    /// What the saves know about [`Self::dir`]. Only for a save that holds the latch.
+    snapshots: Arc<Mutex<SnapshotDir>>,
+    /// The first save of a process that takes over from another one.
+    takeover: Mutex<Takeover>,
     /// The resolved tmpfs BASE for the upgrade HANDOFF snapshot (#390), or `None` when tmpfs staging
     /// is unavailable (non-Linux, no `/dev/shm`, or a configured base that is not a tmpfs mount).
     /// The handoff staging dir is `ironcache::handoff::handoff_staging_dir(base)`; `None` makes the
@@ -137,8 +144,6 @@ pub struct PersistState {
     /// on a committed save. Lives in `ironcache-observe` (below this binary) so the server crate's
     /// `ServerContext` can hold it without an upward dependency.
     pub stats: Arc<ironcache_observe::PersistRuntime>,
-    /// A monotone SAVE ID, incremented per committed save (informational; recorded in the manifest).
-    pub save_id: AtomicU64,
     /// SERIALIZE concurrent saves: a save sets this `true` (compare-exchange) for its duration so a
     /// second concurrent SAVE/BGSAVE/periodic-tick does not race on the same files + manifest. A
     /// would-be concurrent save observes `true` and is a no-op (BGSAVE already running -> reply
@@ -174,20 +179,33 @@ impl PersistState {
         let (boot_load_dir, handoff_cleanup_dir) =
             resolve_boot_load_dir(&dir, handoff_base.as_deref());
         Some(Arc::new(PersistState {
-            dir,
             handoff_base,
             boot_load_dir,
             handoff_cleanup_dir,
             shards_pending_load: AtomicUsize::new(config.shards.max(1)),
+            final_save: crate::final_save::FinalSave::new(config),
+            ..PersistState::in_dir(dir)
+        }))
+    }
+
+    /// The state of a server with one shard that saves to `dir`, and with defaults for the rest.
+    pub(crate) fn in_dir(dir: PathBuf) -> PersistState {
+        PersistState {
+            snapshots: Arc::new(Mutex::new(SnapshotDir::open(&dir))),
+            takeover: Mutex::default(),
+            handoff_base: None,
+            boot_load_dir: dir.clone(),
+            dir,
+            handoff_cleanup_dir: None,
+            shards_pending_load: AtomicUsize::new(1),
             stats: Arc::new(ironcache_observe::PersistRuntime::new()),
-            save_id: AtomicU64::new(0),
             saving: std::sync::atomic::AtomicBool::new(false),
             // A base is OWED at boot: dirty tracking arms only at the first save's epoch cut, so the
             // first durable save must be a full base to capture the pre-tracking writes (#676).
             needs_base: std::sync::atomic::AtomicBool::new(true),
             handoff_staged: std::sync::atomic::AtomicBool::new(false),
-            final_save: crate::final_save::FinalSave::new(config),
-        }))
+            final_save: crate::final_save::FinalSave::default(),
+        }
     }
 
     /// The shared persistence-stats cell (last-save + dirty), for handing into `ServerContext` and
@@ -264,24 +282,11 @@ impl PersistState {
         self.saving.store(false, Ordering::Release);
     }
 
-    /// Record a COMMITTED save: stamp the last-save time, bump the save id, reset the dirty counter
+    /// Record a COMMITTED durable save, full or delta: stamp the last-save time, reset the dirty counter
     /// to 0, and mark the last-save outcome OK (relaxed). Called on the home core after the manifest
     /// is written. The OK stamp clears any prior `err` so INFO `rdb_last_bgsave_status` recovers to
     /// `ok` on the next successful save (#549).
     pub fn record_committed(&self, save_unix_secs: u64) {
-        self.stats.set_last_save_unix_secs(save_unix_secs);
-        self.save_id.fetch_add(1, Ordering::Relaxed);
-        self.stats.reset_dirty();
-        self.stats.set_last_bgsave_ok(true);
-    }
-
-    /// Record a COMMITTED durable DELTA save (#676): stamp the last-save time, reset the dirty
-    /// counter, and mark the outcome OK -- but do NOT bump `save_id`, because a delta STAYS on its
-    /// base generation (the invariant a delta's `base_epoch` equals the manifest `save_id`, which the
-    /// loader checks). `save_id` advances only when a fresh BASE is written ([`Self::record_committed`]
-    /// / compaction). Like a base save, a committed delta IS a save for `LASTSAVE` + resets the
-    /// changes-since-last-save counter (the delta persisted those changes).
-    pub fn record_committed_delta(&self, save_unix_secs: u64) {
         self.stats.set_last_save_unix_secs(save_unix_secs);
         self.stats.reset_dirty();
         self.stats.set_last_bgsave_ok(true);
@@ -306,6 +311,11 @@ impl PersistState {
         self.needs_base.store(true, Ordering::Relaxed);
     }
 
+    /// Another process has taken over the data of this one ([`SnapshotDir::hand_over`]).
+    pub fn hand_over(&self) {
+        lock(&self.snapshots).hand_over();
+    }
+
     /// Record a FAILED save (#549): mark the last-save outcome as `err` so INFO
     /// `rdb_last_bgsave_status` reports the failure (the canonical "last save failed" alert). The
     /// last-save TIME + dirty counter are left untouched (the prior committed snapshot stays valid).
@@ -315,7 +325,7 @@ impl PersistState {
     }
 
     /// Record a committed EPHEMERAL upgrade-handoff save on tmpfs (#390): stamp `LASTSAVE` (so the
-    /// upgrade's SAVE-first confirmation sees it ADVANCE) and bump the save id, but DO NOT reset the
+    /// upgrade's SAVE-first confirmation sees it ADVANCE), but DO NOT reset the
     /// durable dirty counter or the `rdb_last_bgsave_status`. The tmpfs handoff is ephemeral and does
     /// NOT touch the durable `data_dir`, so "changes since the last DURABLE save" and the durable-save
     /// health signal must stay honest: if the upgrade ABORTS and the process keeps running, the
@@ -323,7 +333,6 @@ impl PersistState {
     /// [`Self::record_committed`] instead, since that write IS durable.)
     pub fn record_handoff_committed(&self, save_unix_secs: u64) {
         self.stats.set_last_save_unix_secs(save_unix_secs);
-        self.save_id.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Remove the handoff snapshot that this process has staged, if there is one: a durable save has
@@ -371,11 +380,87 @@ impl PersistState {
         }
     }
 
-    /// The next monotone save id (the value the next save will record; read for the manifest).
-    #[must_use]
-    pub fn next_save_id(&self) -> u64 {
-        self.save_id.load(Ordering::Relaxed).saturating_add(1)
+    /// Save what `shard` has taken over from another process, before that one hears that it can stop.
+    /// Each of the `shards` shards writes its file, and the last one makes them the snapshot.
+    ///
+    /// A failure is logged and counts as a failed save. It is no reason to give up: the other process has
+    /// stopped serving, and the next save writes everything again.
+    pub fn save_takeover<E, A>(
+        self: &Arc<Self>,
+        store: &ironcache_store::ShardStore<E, A>,
+        shard: u32,
+        shards: usize,
+        now: ironcache_storage::UnixMillis,
+    ) where
+        E: ironcache_storage::EvictionHook,
+        A: ironcache_storage::AccountingHook,
+    {
+        let save_id = match lock(&self.takeover)
+            .begun
+            .get_or_insert_with(|| self.begin_takeover())
+        {
+            Ok((_, save_id)) => Ok(*save_id),
+            Err(e) => Err(e.clone()),
+        };
+        let written = save_id.clone().and_then(|save_id| {
+            ironcache_persist::save_shard_to_dir(store, shard, save_id, &self.dir, now)
+                .map_err(|e| format!("shard {shard}: {e}"))
+        });
+        let takeover = {
+            let mut takeover = lock(&self.takeover);
+            takeover.written.push(written);
+            if takeover.written.len() < shards {
+                return;
+            }
+            // The save latch is in here, and stays until the end.
+            std::mem::take(&mut *takeover)
+        };
+        let save_unix_secs = now.0 / 1_000;
+        let mut snapshots = lock(&self.snapshots);
+        let entries: Result<Vec<_>, String> = takeover.written.into_iter().collect();
+        let saved = entries.and_then(|entries| {
+            snapshots
+                .commit(save_id?, save_unix_secs, entries, Vec::new())
+                .map_err(|e| e.to_string())
+        });
+        if let Err(error) = saved {
+            snapshots.remove_leftovers();
+            self.record_save_failed();
+            tracing::error!(
+                %error,
+                "ironcache: could not save the data taken over from the old process; until the next \
+                 save it is only in memory"
+            );
+        } else {
+            self.record_committed(save_unix_secs);
+        }
     }
+
+    fn begin_takeover(self: &Arc<Self>) -> Result<(SaveGuard, u64), String> {
+        let guard = self.try_begin_save().ok_or("another save is running")?;
+        let mut snapshots = lock(&self.snapshots);
+        // The old process may have saved since this one has started.
+        *snapshots = SnapshotDir::open(&self.dir);
+        let plan = snapshots.begin(false).map_err(|e| e.to_string())?;
+        match plan.map(|plan| plan.mode) {
+            Some(SaveMode::Base { save_id }) => Ok((guard, save_id)),
+            _ => Err("not a full save".to_owned()),
+        }
+    }
+}
+
+/// The first save of a process that takes over from another one ([`PersistState::save_takeover`]).
+#[derive(Debug, Default)]
+struct Takeover {
+    /// The save latch and the id of the save, once the first shard has begun it.
+    begun: Option<Result<(SaveGuard, u64), String>>,
+    /// The files of the shards that are done.
+    written: Vec<Result<ironcache_persist::ShardManifestEntry, String>>,
+}
+
+/// A panic while it was locked has not left anything half done that matters here.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// An RAII guard for the save latch (H3): held for the duration of one save, it CLEARS the `saving`
@@ -400,16 +485,16 @@ impl Drop for SaveGuard {
 /// committed manifest -- base entries into `entries`, delta entries into the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveReply {
-    /// A base file: `dump-shard-<shard>.icss`.
+    /// A base file.
     Base(ironcache_persist::ShardManifestEntry),
-    /// A delta file appended to the shard's chain: `dump-shard-<shard>-delta-<delta_epoch>.icsd`.
+    /// A delta file appended to the shard's chain.
     Delta(ironcache_persist::DeltaManifestEntry),
 }
 
 /// Encode one shard's save result into the `__ICSAVE` reply Value, TAGGED so the home core knows
-/// whether the shard wrote a base or a delta (#676). Base: `*4 [:0 :shard :keys :crc]`. Delta: `*7
-/// [:1 :shard :puts :tombstones :crc :base_epoch :delta_epoch]`. Every field is a u32/u64 widened to
-/// an i64 RESP integer (lossless for realistic key counts / epochs). A shard that FAILED to write its
+/// whether the shard wrote a base or a delta (#676). Base: `*5 [:0 $file :shard :keys :crc]`. Delta: `*8
+/// [:1 $file :shard :puts :tombstones :crc :base_epoch :delta_epoch]`. Every number is a u32/u64 widened
+/// to an i64 RESP integer (lossless for realistic key counts / epochs). A shard that FAILED to write its
 /// file replies an `Error` instead, which the home core surfaces as a failed SAVE.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)]
@@ -417,12 +502,14 @@ pub fn encode_save_reply(reply: &SaveReply) -> Value {
     match reply {
         SaveReply::Base(e) => Value::Array(Some(vec![
             Value::Integer(0), // tag: base
+            Value::bulk_str(&e.file),
             Value::Integer(i64::from(e.shard)),
             Value::Integer(e.keys as i64),
             Value::Integer(i64::from(e.crc)),
         ])),
         SaveReply::Delta(d) => Value::Array(Some(vec![
             Value::Integer(1), // tag: delta
+            Value::bulk_str(&d.file),
             Value::Integer(i64::from(d.shard)),
             Value::Integer(d.puts as i64),
             Value::Integer(d.tombstones as i64),
@@ -435,76 +522,75 @@ pub fn encode_save_reply(reply: &SaveReply) -> Value {
 
 /// Decode one shard's `__ICSAVE` reply Value back into a [`SaveReply`] (the inverse of
 /// [`encode_save_reply`]), or `None` if the reply is not a recognized tagged shape (a shard error /
-/// shard-unavailable / malformed reply). The `file` name is recomputed from the shard index (+
-/// `delta_epoch` for a delta), matching what the shard wrote.
+/// shard-unavailable / malformed reply).
 #[must_use]
 pub fn decode_save_reply(value: &Value) -> Option<SaveReply> {
     let Value::Array(Some(items)) = value else {
         return None;
     };
-    match items.as_slice() {
-        [
-            Value::Integer(0),
-            Value::Integer(shard),
-            Value::Integer(keys),
-            Value::Integer(crc),
-        ] => {
-            let shard = u32::try_from(*shard).ok()?;
-            Some(SaveReply::Base(ironcache_persist::ShardManifestEntry {
-                shard,
-                file: ironcache_persist::shard_file_name(shard),
-                keys: u64::try_from(*keys).ok()?,
-                crc: u32::try_from(*crc).ok()?,
-            }))
-        }
-        [
-            Value::Integer(1),
-            Value::Integer(shard),
-            Value::Integer(puts),
-            Value::Integer(tombstones),
-            Value::Integer(crc),
-            Value::Integer(base_epoch),
-            Value::Integer(delta_epoch),
-        ] => {
-            let shard = u32::try_from(*shard).ok()?;
-            let delta_epoch = u64::try_from(*delta_epoch).ok()?;
-            Some(SaveReply::Delta(ironcache_persist::DeltaManifestEntry {
-                shard,
-                file: ironcache_persist::delta_file_name(shard, delta_epoch),
-                puts: u64::try_from(*puts).ok()?,
-                tombstones: u64::try_from(*tombstones).ok()?,
-                crc: u32::try_from(*crc).ok()?,
-                base_epoch: u64::try_from(*base_epoch).ok()?,
-                delta_epoch,
-            }))
-        }
+    let [
+        Value::Integer(tag),
+        Value::BulkString(Some(file)),
+        rest @ ..,
+    ] = items.as_slice()
+    else {
+        return None;
+    };
+    let file = std::str::from_utf8(file).ok()?.to_owned();
+    match (tag, rest) {
+        (
+            0,
+            [
+                Value::Integer(shard),
+                Value::Integer(keys),
+                Value::Integer(crc),
+            ],
+        ) => Some(SaveReply::Base(ironcache_persist::ShardManifestEntry {
+            shard: u32::try_from(*shard).ok()?,
+            file,
+            keys: u64::try_from(*keys).ok()?,
+            crc: u32::try_from(*crc).ok()?,
+        })),
+        (
+            1,
+            [
+                Value::Integer(shard),
+                Value::Integer(puts),
+                Value::Integer(tombstones),
+                Value::Integer(crc),
+                Value::Integer(base_epoch),
+                Value::Integer(delta_epoch),
+            ],
+        ) => Some(SaveReply::Delta(ironcache_persist::DeltaManifestEntry {
+            shard: u32::try_from(*shard).ok()?,
+            file,
+            puts: u64::try_from(*puts).ok()?,
+            tombstones: u64::try_from(*tombstones).ok()?,
+            crc: u32::try_from(*crc).ok()?,
+            base_epoch: u64::try_from(*base_epoch).ok()?,
+            delta_epoch: u64::try_from(*delta_epoch).ok()?,
+        })),
         _ => None,
     }
 }
 
-/// Build the `__ICSAVE <save_unix_secs> <shard_index> <dir> [base_epoch delta_epoch]` request for
-/// one shard (#676). A BASE save emits the 4-arg form (byte-identical to the pre-delta request, so
-/// the default path is unchanged); a DELTA save APPENDS `base_epoch` + `delta_epoch` (arg[4]/arg[5]),
-/// whose PRESENCE is how [`crate::coordinator::save_shard_local`] recognizes a delta save.
-fn icsave_request(
-    save_unix_secs: u64,
-    shard: usize,
-    dir: &std::path::Path,
-    mode: ironcache_persist::SaveMode,
-) -> Request {
+/// Build the `__ICSAVE <save_unix_secs> <shard_index> <dir> <save_id> [delta_epoch]` request for one
+/// shard (#676). For a DELTA save `save_id` is that of the base it applies onto, and the PRESENCE of
+/// `delta_epoch` is how [`crate::coordinator::save_shard_local`] recognizes it.
+fn icsave_request(save_unix_secs: u64, shard: usize, dir: &Path, mode: SaveMode) -> Request {
+    let number = |n: u64| bytes::Bytes::from(n.to_string());
     let mut args = vec![
         bytes::Bytes::from_static(ICSAVE),
-        bytes::Bytes::from(save_unix_secs.to_string()),
-        bytes::Bytes::from(shard.to_string()),
+        number(save_unix_secs),
+        number(shard as u64),
         bytes::Bytes::copy_from_slice(dir.to_string_lossy().as_bytes()),
     ];
-    if let ironcache_persist::SaveMode::Delta {
-        base_epoch,
-        delta_epoch,
-    } = mode
-    {
-        args.push(bytes::Bytes::from(base_epoch.to_string()));
-        args.push(bytes::Bytes::from(delta_epoch.to_string()));
+    match mode {
+        SaveMode::Base { save_id } => args.push(number(save_id)),
+        SaveMode::Delta {
+            base_epoch,
+            delta_epoch,
+        } => args.extend([number(base_epoch), number(delta_epoch)]),
     }
     Request { args }
 }
@@ -512,9 +598,9 @@ fn icsave_request(
 /// PERFORM a full cross-shard SAVE (#58): fan an `__ICSAVE` out to EVERY shard (each dumps its OWN
 /// partition to its file ON ITS OWN thread via the forkless `snapshot_chunk`), collect the per-shard
 /// manifest entries, and COMMIT the snapshot by writing the manifest LAST (atomic + fsync'd). On
-/// success records the committed save (stamps `LASTSAVE`, bumps the save id, resets the dirty
-/// counter) and returns `Ok(())`; on any shard error or the manifest write failing returns an
-/// `Err(message)` the caller surfaces.
+/// success records the committed save (stamps `LASTSAVE`, resets the dirty counter) and returns
+/// `Ok(())`; on any shard error or the manifest write failing returns an `Err(message)` the caller
+/// surfaces, and the snapshot is still the one from before.
 ///
 /// SERIALIZED: the caller must hold the save latch ([`PersistState::try_begin_save`]'s [`SaveGuard`])
 /// so two saves never race on the same files + manifest. The guard releases the latch on drop
@@ -559,29 +645,26 @@ async fn save_all_attempt(
     db: u32,
     save_unix_secs: u64,
 ) -> Result<(), String> {
-    let dir = persist.dir.clone();
-    save_all_to_dir(persist, inbox, ctx, home, db, save_unix_secs, &dir, true).await
+    let snapshots = &persist.snapshots;
+    save_all_to_dir(
+        persist,
+        inbox,
+        ctx,
+        home,
+        db,
+        save_unix_secs,
+        snapshots,
+        true,
+    )
+    .await
 }
 
-/// The dir-generic cross-shard SAVE: fan an `__ICSAVE` out to EVERY shard (each dumps its OWN
-/// partition to `<dir>/dump-shard-<n>.icss` ON ITS OWN thread), collect the manifest entries, and
-/// COMMIT by writing `<dir>/dump.manifest` LAST (atomic + fsync'd). `dir` is the DURABLE `data_dir`
-/// for a normal SAVE/BGSAVE/periodic save and the TMPFS staging dir for the #390 upgrade handoff --
-/// the write mechanics (per-shard atomic file, manifest-last commit, CRC fail-closed) are IDENTICAL
-/// on both, so the tmpfs handoff inherits the same torn/foreign safety as the durable path.
-///
-/// `durable` selects the post-commit accounting: `true` records a full committed DURABLE save
-/// ([`PersistState::record_committed`] -- stamps `LASTSAVE`, resets the dirty counter, marks
-/// bgsave-ok); `false` records an EPHEMERAL handoff ([`PersistState::record_handoff_committed`] --
-/// stamps `LASTSAVE` for the upgrade confirmation but leaves the durable dirty/health accounting
-/// untouched, since the tmpfs write is not durable).
-///
 /// Assemble the committed manifest contents for the decided [`ironcache_persist::SaveMode`] (#676):
 /// the base-generation `save_id`, the final base entries, and the final delta chain. PURE (no I/O),
 /// so the base/delta bookkeeping + the fail-loud chain-integrity guard are unit-testable.
 ///
-/// - BASE: `save_id` is a FRESH generation (`next_save_id`); the manifest is the shards' base entries
-///   with an empty chain. A stray delta reply under a base mode is a bug (`Err`).
+/// - BASE: `save_id` is a FRESH generation; the manifest is the shards' base entries with an empty
+///   chain. A stray delta reply under a base mode is a bug (`Err`).
 /// - DELTA: `save_id` STAYS the base generation (`base_epoch`); CARRY FORWARD the prior base entries
 ///   (their files are untouched on disk) + the prior delta chain, then append THIS round's deltas. A
 ///   stray base reply, a missing prior manifest, or ANY delta whose `base_epoch` != the base
@@ -589,8 +672,7 @@ async fn save_all_attempt(
 ///   check silently DROP the whole chain (data loss), so we refuse to commit it and leave the prior
 ///   snapshot current.
 fn assemble_commit(
-    mode: ironcache_persist::SaveMode,
-    next_save_id: u64,
+    mode: SaveMode,
     prior: Option<&ironcache_persist::Manifest>,
     base_entries: Vec<ironcache_persist::ShardManifestEntry>,
     delta_entries: Vec<ironcache_persist::DeltaManifestEntry>,
@@ -603,16 +685,16 @@ fn assemble_commit(
     String,
 > {
     match mode {
-        ironcache_persist::SaveMode::Base => {
+        SaveMode::Base { save_id } => {
             if !delta_entries.is_empty() {
                 return Err(format!(
                     "base save received {} unexpected delta replies",
                     delta_entries.len()
                 ));
             }
-            Ok((next_save_id, base_entries, Vec::new()))
+            Ok((save_id, base_entries, Vec::new()))
         }
-        ironcache_persist::SaveMode::Delta { base_epoch, .. } => {
+        SaveMode::Delta { base_epoch, .. } => {
             if !base_entries.is_empty() {
                 return Err(format!(
                     "delta save received {} unexpected base replies",
@@ -636,6 +718,42 @@ fn assemble_commit(
     }
 }
 
+/// Use a snapshot directory on a thread of its own: writing to a disk and deleting large files can take
+/// long, and the shard goes on serving meanwhile.
+async fn with_snapshots<T: Send + 'static>(
+    ctx: &ServerContext,
+    snapshots: &Arc<Mutex<SnapshotDir>>,
+    work: impl FnOnce(&mut SnapshotDir) -> io::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    let snapshots = Arc::clone(snapshots);
+    let persist_cpu = ctx.boot.persist_cpu.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("ic-persist-dir".to_owned())
+        .spawn(move || {
+            crate::affinity::apply_persist_pin(&persist_cpu);
+            let _ = done_tx.send(work(&mut lock(&snapshots)));
+        })
+        .map_err(|e| format!("cannot start a thread: {e}"))?;
+    match done_rx.await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err("the thread for it has panicked".to_owned()),
+    }
+}
+
+/// The dir-generic cross-shard SAVE: fan an `__ICSAVE` out to EVERY shard (each dumps its OWN
+/// partition to a new file ON ITS OWN thread), collect the manifest entries, and COMMIT by writing
+/// `dump.manifest` LAST (atomic + fsync'd). `snapshots` is the DURABLE `data_dir` for a normal
+/// SAVE/BGSAVE/periodic save and the TMPFS staging dir for the #390 upgrade handoff -- the write
+/// mechanics (per-shard atomic file, manifest-last commit, CRC fail-closed) are IDENTICAL on both, so
+/// the tmpfs handoff inherits the same torn/foreign safety as the durable path.
+///
+/// `durable` selects the post-commit accounting: `true` records a full committed DURABLE save
+/// ([`PersistState::record_committed`] -- stamps `LASTSAVE`, resets the dirty counter, marks
+/// bgsave-ok); `false` records an EPHEMERAL handoff ([`PersistState::record_handoff_committed`] --
+/// stamps `LASTSAVE` for the upgrade confirmation but leaves the durable dirty/health accounting
+/// untouched, since the tmpfs write is not durable).
+///
 /// SERIALIZED: the caller must hold the save latch. No `RefCell` borrow is held across any await.
 #[allow(clippy::too_many_arguments)]
 async fn save_all_to_dir(
@@ -645,35 +763,91 @@ async fn save_all_to_dir(
     home: ShardId,
     db: u32,
     save_unix_secs: u64,
-    dir: &Path,
+    snapshots: &Arc<Mutex<SnapshotDir>>,
     durable: bool,
 ) -> Result<(), String> {
-    let n_shards = inbox.len();
-    // Ensure the target directory exists (idempotent; a create failure fails the save cleanly).
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        return Err(format!("cannot create snapshot dir {}: {e}", dir.display()));
-    }
     // #676: decide whether THIS whole-snapshot save is a BASE or a DELTA, purely from the PRIOR
     // committed manifest. Deltas apply ONLY to DURABLE saves (an ephemeral handoff is always a
     // self-contained base -- simpler + faster for the receiver to reload), ONLY when `snapshot_deltas`
     // is configured, and NEVER when a base is owed (`needs_base`: post-boot/handoff, before dirty
     // tracking is re-armed with the base as the "since" point). `decide_snapshot_mode` additionally
     // forces a base on the first save (no prior) and on compaction (the chain reached the cap).
-    let prior = if durable {
-        ironcache_persist::read_manifest(dir)
-    } else {
-        None
+    let deltas = durable && ctx.boot.snapshot_deltas && !persist.needs_base();
+    let dir = lock(snapshots).path().to_path_buf();
+    let plan = with_snapshots(ctx, snapshots, move |snapshots| snapshots.begin(deltas))
+        .await
+        .map_err(|e| format!("cannot use the snapshot dir {}: {e}", dir.display()))?;
+    let Some(plan) = plan else {
+        tracing::info!("ironcache: the process that has taken over has already saved everything");
+        return Ok(());
     };
-    let deltas_enabled = durable && ctx.boot.snapshot_deltas && !persist.needs_base();
-    let mode = ironcache_persist::decide_snapshot_mode(
-        prior.as_ref(),
-        deltas_enabled,
-        ironcache_persist::MAX_DELTAS_PER_BASE,
-    );
+    let saved = async {
+        let (base_entries, delta_entries) = save_shards(
+            persist,
+            inbox,
+            ctx,
+            home,
+            db,
+            save_unix_secs,
+            &dir,
+            plan.mode,
+        )
+        .await?;
+        // Assemble the committed manifest contents (base-generation id + final base entries + final
+        // delta chain) for the decided mode, with the fail-loud chain-integrity guard (pure).
+        let (save_id, entries, deltas) =
+            assemble_commit(plan.mode, plan.prior.as_ref(), base_entries, delta_entries)?;
+        // COMMIT: write the manifest LAST (the atomic commit point).
+        with_snapshots(ctx, snapshots, move |snapshots| {
+            snapshots.commit(save_id, save_unix_secs, entries, deltas)
+        })
+        .await
+        .map_err(|e| format!("cannot commit the snapshot: {e}"))
+    }
+    .await;
+    if saved.is_err() {
+        // What it has written would only take up space.
+        let _ = with_snapshots(ctx, snapshots, |snapshots| {
+            snapshots.remove_leftovers();
+            Ok(())
+        })
+        .await;
+    } else if durable {
+        persist.record_committed(save_unix_secs);
+        // A committed DURABLE save (base OR delta) durably persists everything up to the drain, so it
+        // becomes the valid "since" point -> clear the base-owed flag (deltas may resume).
+        persist.clear_needs_base();
+        persist.remove_staged_handoff();
+    } else {
+        // A handoff commits only to tmpfs (the durable base is NOT advanced), so `needs_base` stays
+        // forced (set after the fan-out): the next durable save re-bases.
+        persist.record_handoff_committed(save_unix_secs);
+    }
+    saved
+}
 
+/// Let every shard write its file for a save, and collect their manifest entries. Under a BASE mode every
+/// shard replies Base; under a DELTA mode every shard replies Delta.
+#[allow(clippy::too_many_arguments)]
+async fn save_shards(
+    persist: &Arc<PersistState>,
+    inbox: &Inbox,
+    ctx: &ServerContext,
+    home: ShardId,
+    db: u32,
+    save_unix_secs: u64,
+    dir: &Path,
+    mode: SaveMode,
+) -> Result<
+    (
+        Vec<ironcache_persist::ShardManifestEntry>,
+        Vec<ironcache_persist::DeltaManifestEntry>,
+    ),
+    String,
+> {
     // One `__ICSAVE` sub-request per shard, each carrying its own shard index + the whole-save mode
-    // (a delta appends base_epoch/delta_epoch so every shard appends the SAME chain position).
-    let subreqs: Vec<(usize, Request)> = (0..n_shards)
+    // (a delta appends delta_epoch so every shard appends the SAME chain position).
+    let subreqs: Vec<(usize, Request)> = (0..inbox.len())
         .map(|shard| (shard, icsave_request(save_unix_secs, shard, dir, mode)))
         .collect();
     // Fan out via the SAVE-specific fan-out (#571): the home shard's own dump runs INLINE on the
@@ -686,16 +860,12 @@ async fn save_all_to_dir(
     // now OWED until THIS save DURABLY commits: if it fails, tears mid-fan-out, or is only an ephemeral
     // handoff, the drained writes live in NO durable snapshot, so the next durable save MUST re-base to
     // recapture them (else a later delta silently drops them and a warm-start resurrects stale state).
-    // Set the flag FAIL-SAFE here (the drain already happened); ONLY a committed durable save clears it
-    // (below). This covers every error return, a failed/aborted handoff, and a partial fan-out failure.
+    // Set the flag FAIL-SAFE here (the drain already happened); ONLY a committed durable save clears
+    // it. This covers every error return, a failed/aborted handoff, and a partial fan-out failure.
     if ctx.boot.snapshot_deltas {
         persist.force_needs_base();
     }
 
-    // Collect the per-shard replies; surface the FIRST shard error as a failed save (a partial set of
-    // files without a committed manifest is harmless -- the prior manifest stays committed, and load
-    // ignores files the manifest does not vouch for). Under a BASE mode every shard replies Base;
-    // under a DELTA mode every shard replies Delta.
     let mut base_entries = Vec::with_capacity(replies.len());
     let mut delta_entries: Vec<ironcache_persist::DeltaManifestEntry> = Vec::new();
     for (shard, reply) in replies {
@@ -711,58 +881,7 @@ async fn save_all_to_dir(
             }
         }
     }
-
-    // Assemble the committed manifest contents (base-generation id + final base entries + final delta
-    // chain) for the decided mode, with the fail-loud chain-integrity guard (pure; see below).
-    let (save_id, base_final, delta_final) = assemble_commit(
-        mode,
-        persist.next_save_id(),
-        prior.as_ref(),
-        base_entries,
-        delta_entries,
-    )?;
-
-    // COMMIT: write the manifest LAST (the atomic commit point).
-    match ironcache_persist::write_manifest_v2(
-        dir,
-        save_id,
-        save_unix_secs,
-        base_final,
-        delta_final,
-    ) {
-        Ok(manifest) => {
-            if durable {
-                match mode {
-                    // A durable base bumps the base generation; a durable delta stays on its base
-                    // generation (no save_id bump).
-                    ironcache_persist::SaveMode::Base => persist.record_committed(save_unix_secs),
-                    ironcache_persist::SaveMode::Delta { .. } => {
-                        persist.record_committed_delta(save_unix_secs);
-                    }
-                }
-                // A committed DURABLE save (base OR delta) durably persists everything up to the drain,
-                // so it becomes the valid "since" point -> clear the base-owed flag (deltas may resume).
-                persist.clear_needs_base();
-                persist.remove_staged_handoff();
-            } else {
-                // A handoff commits only to tmpfs (the durable base is NOT advanced), so `needs_base`
-                // stays forced (set after the fan-out): the next durable save re-bases.
-                persist.record_handoff_committed(save_unix_secs);
-            }
-            // Reclaim delta files the NEW manifest no longer references (#676 GC): a base compaction
-            // orphans the whole prior chain, and each new base generation orphans the previous base's
-            // deltas. Runs AFTER the manifest is committed (the sole commit point), so an unreferenced
-            // delta is provably dead. Best-effort: the save has already succeeded, so a GC failure is
-            // logged, never propagated.
-            match ironcache_persist::gc_orphan_deltas(dir, &manifest) {
-                Ok(n) if n > 0 => tracing::info!(reclaimed = n, "reclaimed orphan delta files"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("orphan delta GC failed (non-fatal): {e}"),
-            }
-            Ok(())
-        }
-        Err(e) => Err(format!("manifest write failed: {e}")),
-    }
+    Ok((base_entries, delta_entries))
 }
 
 /// PERFORM the `ironcache upgrade` HANDOFF save (#390): stage the snapshot on tmpfs (`/dev/shm`,
@@ -793,8 +912,18 @@ pub async fn do_handoff_save_all(
             // on load, but clearing it keeps /dev/shm tidy and bounds the RAM footprint).
             let _ = crate::handoff::remove_staging_dir(&dir);
             persist.handoff_staged.store(true, Ordering::Relaxed);
-            let outcome =
-                save_all_to_dir(persist, inbox, ctx, home, db, save_unix_secs, &dir, false).await;
+            let staging = Arc::new(Mutex::new(SnapshotDir::open(dir)));
+            let outcome = save_all_to_dir(
+                persist,
+                inbox,
+                ctx,
+                home,
+                db,
+                save_unix_secs,
+                &staging,
+                false,
+            )
+            .await;
             if outcome.is_err() {
                 persist.record_save_failed();
             }
@@ -943,23 +1072,21 @@ pub fn load_on_boot(
 mod tests {
     use super::*;
     use std::rc::Rc;
-    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn save_reply_base_and_delta_round_trip() {
-        // A base reply encodes + decodes back to the same ShardManifestEntry (file recomputed).
+        // A base reply encodes + decodes back to the same ShardManifestEntry.
         let base = SaveReply::Base(ironcache_persist::ShardManifestEntry {
             shard: 2,
-            file: ironcache_persist::shard_file_name(2),
+            file: ironcache_persist::shard_file_name(2, 9),
             keys: 100,
             crc: 0xDEAD,
         });
         assert_eq!(decode_save_reply(&encode_save_reply(&base)), Some(base));
-        // A delta reply encodes + decodes back to the same DeltaManifestEntry (file recomputed from
-        // shard + delta_epoch).
+        // A delta reply encodes + decodes back to the same DeltaManifestEntry.
         let delta = SaveReply::Delta(ironcache_persist::DeltaManifestEntry {
             shard: 2,
-            file: ironcache_persist::delta_file_name(2, 3),
+            file: ironcache_persist::delta_file_name(2, 9, 3),
             puts: 5,
             tombstones: 2,
             crc: 0xBEEF,
@@ -982,7 +1109,7 @@ mod tests {
     fn base_entry(shard: u32) -> ironcache_persist::ShardManifestEntry {
         ironcache_persist::ShardManifestEntry {
             shard,
-            file: ironcache_persist::shard_file_name(shard),
+            file: ironcache_persist::shard_file_name(shard, 1),
             keys: 10,
             crc: 1,
         }
@@ -995,7 +1122,7 @@ mod tests {
     ) -> ironcache_persist::DeltaManifestEntry {
         ironcache_persist::DeltaManifestEntry {
             shard,
-            file: ironcache_persist::delta_file_name(shard, delta_epoch),
+            file: ironcache_persist::delta_file_name(shard, base_epoch, delta_epoch),
             puts: 1,
             tombstones: 0,
             crc: 1,
@@ -1007,8 +1134,7 @@ mod tests {
     #[test]
     fn assemble_commit_base_uses_fresh_id_and_empty_chain() {
         let (save_id, base, deltas) = assemble_commit(
-            ironcache_persist::SaveMode::Base,
-            7,
+            SaveMode::Base { save_id: 7 },
             None,
             vec![base_entry(0), base_entry(1)],
             Vec::new(),
@@ -1032,11 +1158,10 @@ mod tests {
         };
         // This round appends delta_epoch 2 for each shard (the shards reply Delta -> no base entries).
         let (save_id, base, deltas) = assemble_commit(
-            ironcache_persist::SaveMode::Delta {
+            SaveMode::Delta {
                 base_epoch: 3,
                 delta_epoch: 2,
             },
-            99, // next_save_id is IGNORED for a delta (stays on base_epoch)
             Some(&prior),
             Vec::new(),
             vec![delta_entry(0, 3, 2), delta_entry(1, 3, 2)],
@@ -1060,11 +1185,10 @@ mod tests {
         // A delta reply carrying a base reply is a bug.
         assert!(
             assemble_commit(
-                ironcache_persist::SaveMode::Delta {
+                SaveMode::Delta {
                     base_epoch: 5,
                     delta_epoch: 1
                 },
-                6,
                 Some(&prior),
                 vec![base_entry(0)],
                 Vec::new(),
@@ -1075,11 +1199,10 @@ mod tests {
         // A delta whose base_epoch != the base generation would be silently dropped by the loader.
         assert!(
             assemble_commit(
-                ironcache_persist::SaveMode::Delta {
+                SaveMode::Delta {
                     base_epoch: 5,
                     delta_epoch: 1
                 },
-                6,
                 Some(&prior),
                 Vec::new(),
                 vec![delta_entry(0, 999, 1)],
@@ -1090,11 +1213,10 @@ mod tests {
         // A delta with no prior manifest is impossible-by-decision, rejected defensively.
         assert!(
             assemble_commit(
-                ironcache_persist::SaveMode::Delta {
+                SaveMode::Delta {
                     base_epoch: 5,
                     delta_epoch: 1
                 },
-                6,
                 None,
                 Vec::new(),
                 vec![delta_entry(0, 5, 1)],
@@ -1105,8 +1227,7 @@ mod tests {
         // A base mode that somehow got delta replies is a bug.
         assert!(
             assemble_commit(
-                ironcache_persist::SaveMode::Base,
-                6,
+                SaveMode::Base { save_id: 6 },
                 None,
                 Vec::new(),
                 vec![delta_entry(0, 5, 1)],
@@ -1118,19 +1239,7 @@ mod tests {
 
     /// A bare `PersistState` for latch tests (no real data dir / save fan-out needed).
     fn latch_state() -> Arc<PersistState> {
-        Arc::new(PersistState {
-            dir: PathBuf::from("/nonexistent-test-dir"),
-            handoff_base: None,
-            boot_load_dir: PathBuf::from("/nonexistent-test-dir"),
-            handoff_cleanup_dir: None,
-            shards_pending_load: AtomicUsize::new(1),
-            stats: Arc::new(ironcache_observe::PersistRuntime::new()),
-            save_id: AtomicU64::new(0),
-            saving: AtomicBool::new(false),
-            needs_base: AtomicBool::new(true),
-            handoff_staged: AtomicBool::new(false),
-            final_save: crate::final_save::FinalSave::default(),
-        })
+        Arc::new(PersistState::in_dir("/nonexistent-test-dir".into()))
     }
 
     /// Durability footgun fix #2: `seed_last_save_from_manifest` seeds `LASTSAVE` from a loaded
@@ -1143,19 +1252,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ic-seed-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let p = Arc::new(PersistState {
-            dir: dir.clone(),
-            handoff_base: None,
-            boot_load_dir: dir.clone(),
-            handoff_cleanup_dir: None,
-            shards_pending_load: AtomicUsize::new(1),
-            stats: Arc::new(ironcache_observe::PersistRuntime::new()),
-            save_id: AtomicU64::new(0),
-            saving: AtomicBool::new(false),
-            needs_base: AtomicBool::new(true),
-            handoff_staged: AtomicBool::new(false),
-            final_save: crate::final_save::FinalSave::default(),
-        });
+        let p = Arc::new(PersistState::in_dir(dir.clone()));
         // No manifest yet -> the seed leaves LASTSAVE at 0 (the pre-snapshot posture).
         p.seed_last_save_from_manifest();
         assert_eq!(p.last_save(), 0, "no manifest -> LASTSAVE stays 0");

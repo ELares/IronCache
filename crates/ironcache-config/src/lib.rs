@@ -729,7 +729,7 @@ pub struct Config {
     ///
     /// PERSISTENCE (#58): `data_dir` is ALSO the on-disk SNAPSHOT location and the SINGLE enable
     /// switch for durable persistence. When set, the serve layer LOADS any committed snapshot at
-    /// boot and WRITES `<data_dir>/dump-shard-<n>.icss` + `<data_dir>/dump.manifest` on `SAVE` /
+    /// boot and WRITES `<data_dir>/dump.manifest` and the `dump-shard-*` files it names on `SAVE` /
     /// `BGSAVE`, when the server is stopped (and on the periodic save policy below). When `None` (the default) persistence is
     /// OFF: no snapshot is loaded or written, boot starts empty, and the hot write path is
     /// byte-unchanged. (It is read by the PERSISTENCE path regardless of cluster mode; the Raft
