@@ -76,7 +76,7 @@ doc_markdown = "allow"              # Doc prose cites spec filenames (RUNTIME.md
 bytes = "1.11"
 # Async runtime. Used in current-thread mode only; the multi-thread work-stealing
 # scheduler is rejected by ADR-0002 (shared-nothing). See ironcache-runtime.
-tokio = { version = "1.47", default-features = false }
+tokio = { version = "1.54", default-features = false }
 # CLI dispatch, ADR-0020 clap subcommands. Only `derive` is used (no `env`/`string`
 # features are exercised by the CLI surface); add them back if a future flag needs
 # env-var fallback or runtime-built strings.

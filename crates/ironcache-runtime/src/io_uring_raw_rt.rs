@@ -1296,7 +1296,13 @@ pub fn raw_uring_start<F: Future>(fut: F) -> F::Output {
         DRIVER.with(|cell| *cell.borrow_mut() = Some(driver_for_shard));
 
         // The completion-drain task: park on the ring fd via tokio's epoll; on readable, reap CQEs.
-        let async_fd = AsyncFd::new(RingFd(ring_fd)).expect("register ring fd with tokio epoll");
+        // SAFETY: `ring_fd` belongs to the `IoUring` inside `driver`, which this function keeps alive
+        // until after it has dropped `local` (and with it the drain task that owns this `AsyncFd`),
+        // so the fd stays open and names the same ring for the `AsyncFd`'s whole life. On an unwind
+        // the locals drop in reverse order (`local`, `rt`, `driver`), which keeps the same order.
+        // `RingFd` returns that one fd from every `as_raw_fd` call.
+        let async_fd = unsafe { AsyncFd::register(RingFd(ring_fd)) }
+            .expect("register ring fd with tokio epoll");
         tokio::task::spawn_local(async move {
             loop {
                 let Ok(mut guard) = async_fd.readable().await else {
