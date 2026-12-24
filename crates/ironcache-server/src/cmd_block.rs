@@ -3,16 +3,16 @@
 //!
 //! The blocking commands (BLPOP / BRPOP / BLMOVE / BRPOPLPUSH / BLMPOP / BZPOPMIN /
 //! BZPOPMAX / BZMPOP) first try the non-blocking op; only when it would have returned
-//! nil/empty does the client PARK (the serve layer owns the parking, because it needs the
-//! per-connection waker + the runtime timer seam, which this runtime-agnostic crate does
-//! not depend on). This module is the SHARED, PURE half:
+//! nil/empty does the client WAIT (that is the business of the serve layer: it knows the
+//! connection, the other shards and the time, which this runtime-agnostic crate does not).
+//! This module is the SHARED, PURE half:
 //!
 //! - parse each blocking command's grammar (the SAME grammar as its non-blocking sibling
 //!   plus a leading/trailing `timeout`), returning a [`BlockSpec`] (the timeout, the keys,
 //!   the direction, the operation) or an [`ErrorReply`] for a malformed command;
 //! - [`try_block_op`]: ATTEMPT the non-blocking op against the store and return either a
 //!   ready [`Value`] reply (data present, an error, or a WRONGTYPE) to send immediately, or
-//!   `None` (every key empty/absent) to signal the serve layer to PARK.
+//!   `None` (every key empty/absent), so that the client has to wait.
 //!
 //! The pop bodies REUSE the exact reply shapes the non-blocking siblings build (the
 //! `[key, element]` BLPOP shape, the `[key, member, score]` BZPOPMIN shape, the BLMPOP /
@@ -26,11 +26,10 @@ use crate::cmd_util::{ascii_upper, parse_f64};
 use crate::cmd_zset::{finish_removal, pop_event};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
-use ironcache_storage::{ExpireWrite, RmwAction, RmwEntry, RmwStep, Store, UnixMillis};
+use ironcache_storage::{DataType, ExpireWrite, RmwAction, RmwEntry, RmwStep, Store, UnixMillis};
 
-/// The blocking commands, recognized by the serve-layer router so it can PARK the
-/// connection. A thin predicate (a single match) shared by the router's interception gate,
-/// the in-MULTI no-block path, and the registry cross-check contract.
+/// The commands that can make a connection wait. A thin predicate (a single match) shared by the
+/// router's interception gate, the in-MULTI no-block path, and the registry cross-check contract.
 #[must_use]
 pub fn is_blocking_command(cmd_upper: &[u8]) -> bool {
     is_blocking_pop(cmd_upper) || cmd_upper == b"WAIT"
@@ -52,43 +51,24 @@ pub fn is_blocking_pop(cmd_upper: &[u8]) -> bool {
     )
 }
 
-/// The maximum blocking `timeout` in MILLISECONDS we will arm a timer for. Redis caps the
-/// timeout at a large finite value; a `0` timeout means "block forever" (we represent that
-/// as `None`). A value past this (or a non-finite one) is rejected at parse time exactly
-/// like Redis's `LLONG_MAX`-style overflow guard, so a parked client always has a bounded
-/// timer or an honest forever-wait.
-const MAX_TIMEOUT_MS: u128 = 100_000_000 * 1000; // ~3.1 years in ms, Redis's practical ceiling.
-
-/// A parsed blocking timeout in MILLISECONDS. `None` is the Redis `0` "block forever"
-/// sentinel (the serve layer parks with NO timer arm); `Some(ms)` arms a timer for `ms`.
+/// A parsed blocking timeout in MILLISECONDS. `None` is the Redis `0` "block forever".
 pub type BlockTimeoutMs = Option<u64>;
 
-/// Parse a blocking SECONDS timeout (BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZ* families) into
-/// milliseconds. `0` -> `None` (block forever). A negative, non-numeric, NaN, or
-/// out-of-range timeout is the byte-exact Redis error. The seconds value may be fractional
-/// (Redis accepts `BLPOP k 0.1`).
+/// Parse the time-out of a blocking command: seconds, also a part of one (`BLPOP k 0.1`). `0` -> `None`
+/// (block forever). The limits and the texts of the errors are those of Redis.
 fn parse_timeout_secs(arg: &[u8]) -> Result<BlockTimeoutMs, ErrorReply> {
-    let secs = parse_f64(arg).ok_or_else(timeout_not_a_float)?;
-    if secs.is_nan() || secs < 0.0 {
-        // Redis: a negative timeout is "ERR timeout is negative".
-        if secs < 0.0 {
-            return Err(ErrorReply::err("timeout is negative"));
-        }
-        return Err(timeout_not_a_float());
+    let Some(seconds) = parse_f64(arg) else {
+        return Err(ErrorReply::err("timeout is not a float or out of range"));
+    };
+    // Rounded up: a very short time must not turn into the 0 that means forever.
+    let ms = (seconds * 1000.0).ceil();
+    if ms >= i64::MAX as f64 {
+        return Err(ErrorReply::err("timeout is out of range"));
     }
-    if secs == 0.0 {
-        return Ok(None);
+    if seconds < 0.0 {
+        return Err(ErrorReply::err("timeout is negative"));
     }
-    let ms = (secs * 1000.0).round();
-    if !ms.is_finite() || ms < 0.0 || ms as u128 > MAX_TIMEOUT_MS {
-        return Err(timeout_not_a_float());
-    }
-    Ok(Some(ms as u64))
-}
-
-/// The Redis "timeout is not a float or out of range" reply.
-fn timeout_not_a_float() -> ErrorReply {
-    ErrorReply::err("timeout is not a float or out of range")
+    Ok((ms > 0.0).then_some(ms as u64))
 }
 
 /// A no-write rmw step that returns `reply` (value untouched). The shared short-circuit for
@@ -111,36 +91,36 @@ fn bulk(bytes: Vec<u8>) -> Value {
 }
 
 /// The parsed, validated form of a blocking command: its timeout, the operation, and the
-/// keys the serve layer registers a waiter on. Built by [`parse_block`]; consumed by
-/// [`try_block_op`] (the attempt) and by the serve layer (the park keys + the timer arm).
+/// keys. Built by [`parse_block`]; consumed by [`try_block_op`] (the attempt) and by the serve
+/// layer (the wait).
 #[derive(Debug, Clone)]
 pub struct BlockSpec {
     /// The blocking timeout (ms), or `None` for "block forever".
     pub timeout_ms: BlockTimeoutMs,
-    /// The keys this command may block on, in PRIORITY order (Redis serves the first
-    /// non-empty key). The serve layer registers a waiter on each (co-located case) and
-    /// re-attempts [`try_block_op`] on a wake.
+    /// The keys of the command, in its own order: it takes from the first one that has something.
+    /// A move has two, the source and the destination.
     pub keys: Vec<Vec<u8>>,
     /// The concrete operation + its parsed parameters.
     pub op: BlockOp,
 }
 
 impl BlockSpec {
-    /// The keys the serve layer should register a blocking WAITER on (a subset of [`Self::keys`]).
-    /// For the pop families this is every key (any key gaining an element makes the command ready).
-    /// For BLMOVE / BRPOPLPUSH ([`BlockOp::Move`]) it is ONLY the SOURCE key (`keys[0]`): a Move
-    /// blocks waiting for the source to become non-empty, so a push to the DESTINATION must NOT wake
-    /// it (that would be a spurious re-park that also perturbs the destination key's waiter FIFO).
-    /// The full [`Self::keys`] is still used by [`try_block_op`] (the move needs both src and dst);
-    /// only the WAITER REGISTRATION is narrowed here. PROD-9 FIX3.
+    /// The keys that the command waits for: all of them, but of a move ([`BlockOp::Move`]) only the
+    /// source. What happens to its destination does not matter until there is something to move.
     #[must_use]
     pub fn wait_keys(&self) -> &[Vec<u8>] {
         match self.op {
-            // A Move blocks only on the source; register on `keys[0]` alone. (`keys` always holds
-            // [src, dst] for a Move, so the slice is non-empty; guard defensively all the same.)
             BlockOp::Move { .. } => &self.keys[..self.keys.len().min(1)],
-            // Pop families: every key can make the command ready.
             _ => &self.keys,
+        }
+    }
+
+    /// What it takes from: a list or a sorted set.
+    #[must_use]
+    pub fn takes_from(&self) -> DataType {
+        match self.op {
+            BlockOp::Pop { .. } | BlockOp::Move { .. } | BlockOp::LMPop { .. } => DataType::List,
+            BlockOp::ZPop { .. } | BlockOp::ZMPop { .. } => DataType::ZSet,
         }
     }
 }
@@ -158,17 +138,12 @@ pub enum BlockOp {
     ZPop { max: bool },
     /// BZMPOP: pop up to `count` extreme members from the first non-empty zset.
     ZMPop { max: bool, count: usize },
-    /// WAIT: block until `numreplicas` replicas have acknowledged. It touches NO keys (so a
-    /// [`BlockSpec`] carrying this op has empty `keys`); the serve layer polls the in-sync replica
-    /// count under the timer seam rather than calling [`try_block_op`]. Carried in the enum so the
-    /// serve layer can represent a WAIT park uniformly with the pop parks.
-    Wait { numreplicas: u64 },
 }
 
 /// Parse + validate a blocking command (NOT `WAIT`, which the serve layer handles directly:
 /// it touches no keys). Returns the [`BlockSpec`] on success, or the byte-exact error reply
 /// for a malformed command (wrong arity, a bad timeout, a bad direction/COUNT). The serve
-/// layer calls this ONCE; an `Err` is replied immediately and the client never parks.
+/// layer calls this ONCE; an `Err` is replied immediately and the client never waits.
 pub fn parse_block(cmd_upper: &[u8], req: &Request) -> Result<BlockSpec, ErrorReply> {
     match cmd_upper {
         b"BLPOP" | b"BRPOP" => parse_bpop(req, cmd_upper == b"BLPOP", cmd_name(cmd_upper)),
@@ -329,10 +304,8 @@ fn mpop_inner_request(req: &Request) -> Request {
 }
 
 /// ATTEMPT the non-blocking operation against `store`. Returns:
-/// - `Some(value)` -> a READY reply to send immediately (data found, OR a WRONGTYPE error):
-///   the client does NOT park.
-/// - `None` -> EVERY key was empty/absent: the serve layer PARKS the client (or, on the
-///   final timeout, replies the nil-array via [`block_timeout_reply`]).
+/// - `Some(value)` -> a READY reply to send immediately (data found, OR a WRONGTYPE error).
+/// - `None` -> EVERY key was empty/absent: the client has to wait.
 ///
 /// A WRONGTYPE on the first existing key is returned as a ready error (Redis: a blocking pop
 /// against a wrong-type key errors immediately, it does not block). The pop bodies REUSE the
@@ -352,9 +325,6 @@ pub fn try_block_op<S: Store>(
         BlockOp::LMPop { left, count } => try_blmpop(store, db, now, &spec.keys, *left, *count),
         BlockOp::ZPop { max } => try_bzpop(store, db, now, &spec.keys, *max),
         BlockOp::ZMPop { max, count } => try_bzmpop(store, db, now, &spec.keys, *max, *count),
-        // WAIT touches no keys: it is parked on the replica-ack count by the serve layer and never
-        // reaches this store-attempt path. Return `None` defensively (no pop result) if ever called.
-        BlockOp::Wait { .. } => None,
     }
 }
 
@@ -368,10 +338,10 @@ pub fn block_timeout_reply() -> Value {
 /// The NON-BLOCKING dispatch entry for a blocking command (the EXEC-replay / in-MULTI path):
 /// parse + ATTEMPT, replying the result if data is present (or a parse / WRONGTYPE error),
 /// else the NIL-ARRAY timeout reply IMMEDIATELY (Redis: a blocking command inside MULTI/EXEC
-/// behaves non-blocking and returns nil at once if empty). It NEVER parks -- the serve layer's
-/// live path intercepts the blocking command BEFORE dispatch and does the parking; this arm is
-/// reached ONLY via EXEC replay (and any direct dispatch with no serve-layer interception),
-/// where blocking is not allowed. A malformed command replies the byte-exact parse error.
+/// behaves non-blocking and returns nil at once if empty). It NEVER waits -- the serve layer's
+/// live path intercepts the blocking command BEFORE dispatch; this arm is reached ONLY via EXEC
+/// replay (and any direct dispatch with no serve-layer interception), where blocking is not
+/// allowed. A malformed command replies the byte-exact parse error.
 pub fn cmd_block_nonblocking<S: Store>(
     store: &mut S,
     db: u32,
@@ -392,7 +362,7 @@ pub fn cmd_block_nonblocking<S: Store>(
 }
 
 /// BLPOP/BRPOP attempt: pop one element from the FIRST non-empty list (in `keys` order),
-/// replying `[key, element]`. `None` if every key is empty/absent (park).
+/// replying `[key, element]`. `None` if every key is empty/absent.
 fn try_bpop<S: Store>(
     store: &mut S,
     db: u32,
@@ -443,7 +413,7 @@ fn try_bpop<S: Store>(
 }
 
 /// BLMOVE/BRPOPLPUSH attempt: move one element src->dst, replying the moved element. `None`
-/// if src is absent/empty (park). A WRONGTYPE on src or dst is a ready error. Reuses the
+/// if src is absent/empty. A WRONGTYPE on src or dst is a ready error. Reuses the
 /// non-blocking [`crate::cmd_list::cmd_lmove`] body shape via a synthesized LMOVE request so
 /// the SOURCE-FIRST ordering + the dst-restore-on-WRONGTYPE are byte-identical.
 fn try_bmove<S: Store>(
@@ -477,7 +447,7 @@ fn try_bmove<S: Store>(
     };
     let reply = crate::cmd_list::cmd_lmove(store, db, now, &lmove);
     match reply {
-        // src absent/empty -> nil from LMOVE -> park.
+        // src absent/empty -> nil from LMOVE -> the client waits.
         Value::Null => None,
         // The moved element, OR a WRONGTYPE error: ready.
         other => Some(other),
@@ -485,7 +455,7 @@ fn try_bmove<S: Store>(
 }
 
 /// BLMPOP attempt: the non-blocking LMPOP over `keys` at the chosen end, popping up to
-/// `count`. `None` if every key is empty/absent (park).
+/// `count`. `None` if every key is empty/absent.
 fn try_blmpop<S: Store>(
     store: &mut S,
     db: u32,
@@ -497,7 +467,7 @@ fn try_blmpop<S: Store>(
     let dir = if left { b"LEFT".as_slice() } else { b"RIGHT" };
     let lmpop = synth_mpop(b"LMPOP", keys, dir, count);
     match crate::cmd_list::cmd_lmpop(store, db, now, &lmpop) {
-        // Every key empty/absent -> the null array -> park.
+        // Every key empty/absent -> the null array -> the client waits.
         Value::Array(None) => None,
         other => Some(other),
     }
@@ -553,7 +523,7 @@ fn try_bzpop<S: Store>(
 }
 
 /// BZMPOP attempt: the non-blocking ZMPOP over `keys` at the chosen end, popping up to
-/// `count`. `None` if every key is empty/absent (park).
+/// `count`. `None` if every key is empty/absent.
 fn try_bzmpop<S: Store>(
     store: &mut S,
     db: u32,
@@ -584,69 +554,6 @@ fn synth_mpop(token: &'static [u8], keys: &[Vec<u8>], dir: &[u8], count: usize) 
     args.push(Bytes::from_static(b"COUNT"));
     args.push(Bytes::copy_from_slice(count.to_string().as_bytes()));
     Request { args }
-}
-
-/// Whether a successful WRITE command may make a blocked list/zset key READY (so the serve
-/// layer should wake a waiter on the command's destination key(s)). This is the WAKE-TRIGGER
-/// gate: it covers the push/move/add commands that ADD an element to a list or zset. A woken
-/// waiter RE-ATTEMPTS its pop and re-parks if still empty, so an over-broad wake is safe (it
-/// is at worst a spurious re-check); we keep the gate to the element-adding commands so the
-/// common path does not wake on every write. The returned keys are the DESTINATION key(s) a
-/// blocked client could be waiting on.
-#[must_use]
-pub fn wake_keys_for_write(cmd_upper: &[u8], req: &Request) -> Vec<Vec<u8>> {
-    match cmd_upper {
-        // List pushes: the key is args[1].
-        b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LINSERT" | b"LSET" => req
-            .args
-            .get(1)
-            .map(|k| vec![k.to_vec()])
-            .unwrap_or_default(),
-        // Moves: the DESTINATION (args[2]) is the key that gains an element. The blocking
-        // forms (BLMOVE/BRPOPLPUSH) push to dst too, so a chained blocked waiter wakes.
-        b"LMOVE" | b"RPOPLPUSH" => req
-            .args
-            .get(2)
-            .map(|k| vec![k.to_vec()])
-            .unwrap_or_default(),
-        b"BLMOVE" => req
-            .args
-            .get(2)
-            .map(|k| vec![k.to_vec()])
-            .unwrap_or_default(),
-        b"BRPOPLPUSH" => req
-            .args
-            .get(2)
-            .map(|k| vec![k.to_vec()])
-            .unwrap_or_default(),
-        // Zset adds: the key is args[1].
-        b"ZADD" | b"ZINCRBY" => req
-            .args
-            .get(1)
-            .map(|k| vec![k.to_vec()])
-            .unwrap_or_default(),
-        // Generic key-creating commands that can materialize a list/zset on the dest: the
-        // store-into commands. RENAME/COPY dest=args[2]; the *STORE dest=args[1].
-        b"RENAME" | b"RENAMENX" | b"COPY" | b"SMOVE" => req
-            .args
-            .get(2)
-            .map(|k| vec![k.to_vec()])
-            .unwrap_or_default(),
-        b"ZRANGESTORE" | b"ZUNIONSTORE" | b"ZINTERSTORE" | b"ZDIFFSTORE" | b"SORT" => {
-            // ZRANGESTORE/Z*STORE dest is args[1]; SORT's STORE dest is after a STORE token.
-            // For SORT we conservatively wake on args[1] is wrong (that is the source); skip
-            // SORT here (it rarely feeds a blocking list and the dest needs an option scan).
-            if cmd_upper == b"SORT" {
-                Vec::new()
-            } else {
-                req.args
-                    .get(1)
-                    .map(|k| vec![k.to_vec()])
-                    .unwrap_or_default()
-            }
-        }
-        _ => Vec::new(),
-    }
 }
 
 #[cfg(test)]
@@ -689,22 +596,44 @@ mod tests {
     fn timeout_fractional_seconds_to_ms() {
         assert_eq!(parse_timeout_secs(b"0.1").unwrap(), Some(100));
         assert_eq!(parse_timeout_secs(b"1").unwrap(), Some(1000));
+        // Rounded up: 0 would be forever.
+        assert_eq!(parse_timeout_secs(b"0.0001").unwrap(), Some(1));
+        assert_eq!(parse_timeout_secs(b"1.0001").unwrap(), Some(1001));
+    }
+
+    #[test]
+    fn a_very_long_timeout_is_accepted_and_a_longer_one_is_not() {
+        let ten_years = 10 * 365 * 24 * 60 * 60_u64;
+        assert_eq!(
+            parse_timeout_secs(ten_years.to_string().as_bytes()).unwrap(),
+            Some(ten_years * 1000)
+        );
+        for arg in [b"9223372036854776".as_slice(), b"1e300", b"inf"] {
+            assert_eq!(
+                parse_timeout_secs(arg).unwrap_err().line(),
+                "-ERR timeout is out of range"
+            );
+        }
     }
 
     #[test]
     fn timeout_negative_is_error() {
-        assert_eq!(
-            parse_timeout_secs(b"-1").unwrap_err().line(),
-            "-ERR timeout is negative"
-        );
+        for arg in [b"-1".as_slice(), b"-0.0001", b"-inf"] {
+            assert_eq!(
+                parse_timeout_secs(arg).unwrap_err().line(),
+                "-ERR timeout is negative"
+            );
+        }
     }
 
     #[test]
     fn timeout_non_float_is_error() {
-        assert_eq!(
-            parse_timeout_secs(b"xx").unwrap_err().line(),
-            "-ERR timeout is not a float or out of range"
-        );
+        for arg in [b"xx".as_slice(), b"", b"nan", b" 1"] {
+            assert_eq!(
+                parse_timeout_secs(arg).unwrap_err().line(),
+                "-ERR timeout is not a float or out of range"
+            );
+        }
     }
 
     #[test]
@@ -723,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn blpop_on_empty_returns_none_to_park() {
+    fn blpop_on_empty_returns_none() {
         let mut store = test_store();
         let spec = parse_block(b"BLPOP", &req(&[b"BLPOP", b"missing", b"0"])).unwrap();
         assert!(try_block_op(&mut store, 0, NOW, &spec).is_none());
@@ -812,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn blmove_present_moves_and_empty_parks() {
+    fn blmove_present_moves_and_empty_returns_none() {
         let mut store = test_store();
         rpush(&mut store, b"src", &[b"a"]);
         let spec = parse_block(
@@ -822,7 +751,7 @@ mod tests {
         .unwrap();
         let reply = try_block_op(&mut store, 0, NOW, &spec).unwrap();
         assert_eq!(reply, Value::bulk(Bytes::from_static(b"a")));
-        // src now empty -> a second attempt parks.
+        // src now empty.
         assert!(try_block_op(&mut store, 0, NOW, &spec).is_none());
     }
 
@@ -875,28 +804,9 @@ mod tests {
     }
 
     #[test]
-    fn wake_keys_cover_pushes_and_moves() {
-        assert_eq!(
-            wake_keys_for_write(b"LPUSH", &req(&[b"LPUSH", b"k", b"v"])),
-            vec![b"k".to_vec()]
-        );
-        assert_eq!(
-            wake_keys_for_write(b"LMOVE", &req(&[b"LMOVE", b"s", b"d", b"LEFT", b"RIGHT"])),
-            vec![b"d".to_vec()]
-        );
-        assert_eq!(
-            wake_keys_for_write(b"ZADD", &req(&[b"ZADD", b"z", b"1", b"m"])),
-            vec![b"z".to_vec()]
-        );
-        assert!(wake_keys_for_write(b"GET", &req(&[b"GET", b"k"])).is_empty());
-    }
-
-    #[test]
-    fn wait_keys_pop_registers_on_every_key_move_only_on_src() {
-        // BLPOP registers a waiter on EVERY key.
+    fn a_pop_waits_for_all_its_keys_and_a_move_for_its_source() {
         let bpop = parse_block(b"BLPOP", &req(&[b"BLPOP", b"k1", b"k2", b"0"])).unwrap();
         assert_eq!(bpop.wait_keys(), &[b"k1".to_vec(), b"k2".to_vec()]);
-        // BLMOVE registers a waiter ONLY on the SOURCE (keys[0]), not the destination (FIX3).
         let blmove = parse_block(
             b"BLMOVE",
             &req(&[b"BLMOVE", b"src", b"dst", b"LEFT", b"RIGHT", b"0"]),
@@ -904,10 +814,13 @@ mod tests {
         .unwrap();
         assert_eq!(blmove.keys, vec![b"src".to_vec(), b"dst".to_vec()]);
         assert_eq!(blmove.wait_keys(), &[b"src".to_vec()]);
-        // BRPOPLPUSH is a Move too: source-only waiter.
         let brpoplpush =
             parse_block(b"BRPOPLPUSH", &req(&[b"BRPOPLPUSH", b"src", b"dst", b"0"])).unwrap();
         assert_eq!(brpoplpush.wait_keys(), &[b"src".to_vec()]);
+        assert_eq!(brpoplpush.takes_from(), DataType::List);
+        let bzpop = parse_block(b"BZPOPMIN", &req(&[b"BZPOPMIN", b"z1", b"z2", b"0"])).unwrap();
+        assert_eq!(bzpop.wait_keys(), &[b"z1".to_vec(), b"z2".to_vec()]);
+        assert_eq!(bzpop.takes_from(), DataType::ZSet);
     }
 
     #[test]

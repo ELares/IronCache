@@ -21,7 +21,6 @@ fn timer_fixtures() -> TimerFixtures {
     let store = ShardStore::with_hooks(16, Policy::cache_default(), accounting).starting_at(boot);
     let store = Rc::new(RefCell::new(store));
     let state = Rc::new(RefCell::new(ShardState {
-        next_client_id: 1,
         counters: ShardCounters::new(),
         command_stats: ironcache_observe::CommandStats::default(),
         last_policy_generation: 0,

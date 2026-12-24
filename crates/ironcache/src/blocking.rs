@@ -1,317 +1,652 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The PER-SHARD blocking-command WAITER REGISTRY (PROD-9 HA polish).
+//! Clients that wait for an element of a list or a sorted set (BLOCKING_COMMANDS.md).
 //!
-//! A blocking list/zset pop (BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOPMIN/BZPOPMAX/BZMPOP)
-//! first ATTEMPTS its non-blocking op; only when every key is empty does the connection
-//! PARK. Parking registers a [`Waiter`] in this PER-SHARD registry, keyed by `(db, key)`, in
-//! an ORDERED queue (FIFO = Redis "serve the longest-waiting blocked client first"). A PUSH
-//! to a waited key WAKES the FIRST waiter on that key; the woken connection re-attempts its
-//! pop and either succeeds or re-parks.
+//! `BLPOP` and its relatives take an element if there is one. If not, the client waits until somebody
+//! brings one. It waits at the shard that has the key, wherever its connection is, and if its keys are on
+//! several shards it waits at each of them.
 //!
-//! ## Shared-nothing (ADR-0002): a per-shard, lock-free, core-local registry
+//! ## The lines
 //!
-//! A blocked client and the pusher that wakes it are on the SAME shard (the key's OWNER
-//! shard, since the common deployment is single-shard-per-connection and the serve layer
-//! keeps a blocking command on the home shard), so the registry is a serve-layer THREAD-
-//! LOCAL with NO lock, exactly like [`crate::pubsub::ShardPubSub`]. The one cross-core
-//! handle a [`Waiter`] holds is its [`tokio::sync::Notify`] (behind an `Arc`): the registry
-//! itself is touched only on the owning shard (register on park, wake on push, deregister on
-//! drop), so no cross-core synchronization is needed for the common case.
+//! For every key that somebody waits for, the shard of the key keeps a line ([`Lines`]). The store tells
+//! when such a key appears ([`ironcache_store::ready`]). As soon as the command that has brought it is
+//! over, the shard gives the elements to the clients in the line, first come first served
+//! ([`serve_waiting`]). It does that before any other command gets to see the key, also when the next one
+//! comes in the same pipeline. A client does not have to come and look: it gets the finished reply.
 //!
-//! ## RAII deregister (no leak, no waking a dead connection)
+//! ## One reply for each client
 //!
-//! Parking returns a [`WaiterGuard`]: while it lives, the [`Waiter`] is in the registry; on
-//! Drop (the pop succeeded, the timeout elapsed, OR the connection was closed/killed while
-//! parked) it removes the waiter from the queue, pruning an emptied key entry. So a closed/
-//! killed blocked connection cannot leak a registry entry and a push never wakes a gone
-//! connection.
-//!
-//! It also WAKES the next waiter in line. A push wakes one client, however many elements it adds,
-//! and the client it wakes may leave without taking any (it was killed, or its time was up). Passing
-//! the wake on is what serves the others.
-//!
-//! ## Spin-free wake (no busy-wait)
-//!
-//! A parked connection `select!`s on the waiter's `Notify` (the wake), the runtime timer
-//! seam (the timeout), and the connection's read (a peer close while parked). The `Notify`
-//! parks the task; there is NO poll loop. A wake is a single `notify_one`, which leaves a
-//! permit if the waiter has not parked yet (no lost wakeup).
+//! Two shards can have something for the same client at the same moment, and just then its time can be up.
+//! That is why they all share its [`Status`]. Only who manages to change it goes ahead.
 
+use crate::coordinator::{self, Inbox, ShardWork};
+use crate::locks::{self, Held, LockSet};
+use crate::serve::{Place, Spanning, add_parts, ascii_upper, is_shard_closed, shard_env};
+use crate::session::{Refusal, Session};
+use crate::shards::{Shards, count_expired};
 use bytes::Bytes;
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-use tokio::sync::Notify;
+use ironcache_config::notify::set_command_flags;
+use ironcache_env::{Clock, Monotonic};
+use ironcache_protocol::ErrorReply;
+use ironcache_runtime::bootstrap::ShardId;
+use ironcache_runtime::{Runtime, TokioRuntime};
+use ironcache_server::dispatch::ServerContext;
+use ironcache_server::{
+    AclResolution, BlockOp, BlockSpec, CommandClass, ConnState, Request, UnixMillis, User, Value,
+    acl_enforce, block_timeout_reply, owner_shard, room_needed, try_block_op, with_its_own_memory,
+};
+use ironcache_storage::{DataType, Store};
+use ironcache_store::ready::{self, Created};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Waker};
+use tokio::sync::oneshot;
 
-/// One parked connection's wake handle. The registry stores it in a per-key FIFO queue; a
-/// push `notify_one`s the FRONT waiter's [`Notify`]. Identified by the connection's `conn_id`
-/// so the RAII guard can remove THIS waiter (not another connection's) on drop.
-#[derive(Debug)]
-pub struct Waiter {
-    /// The connection that parked (so the guard removes the right entry).
-    pub conn_id: u64,
-    /// The spin-free wake. A push to the waited key calls `notify_one`; the parked serve
-    /// loop awaits `notified()`. `notify_one` leaves a permit if the waiter has not parked
-    /// yet, so a wake that races the park is not lost.
-    pub wake: Arc<Notify>,
-}
-
-/// The PER-SHARD blocking-waiter table: `(db, key)` -> an ORDERED queue of waiters (FIFO).
-///
-/// Core-local (a serve-layer thread-local), NO lock (ADR-0002 shared-nothing). The
-/// `VecDeque` preserves arrival order so [`Self::wake_one`] serves the LONGEST-waiting
-/// blocked client first (Redis fairness). A key with no waiters is absent (the last
-/// deregister prunes it), so an idle key holds no memory.
-/// One key's FIFO queue of parked waiters: `(conn_id, wake)` in arrival order (front =
-/// longest-waiting). A named alias keeps the [`ShardBlocking`] map type readable.
-type WaiterQueue = VecDeque<(u64, Arc<Notify>)>;
-
+/// Whether a client still waits. Its connection and the shards where it waits share this.
 #[derive(Debug, Default)]
-pub struct ShardBlocking {
-    /// `(db, key)` -> FIFO queue of `(conn_id, wake)`. The front is the longest-waiting.
-    queues: HashMap<(u32, Bytes), WaiterQueue>,
-}
+struct Status(AtomicU8);
 
-impl ShardBlocking {
-    /// Register `conn_id`'s `wake` as a waiter on `(db, key)`, appended to the BACK of the
-    /// key's FIFO queue (it is the newest, so it is served last). Idempotent per
-    /// (key, conn): a connection that parks on the SAME key twice (a multi-key BLPOP cannot,
-    /// but a re-park after a spurious wake can) appends a fresh entry; the stale one is
-    /// removed by its guard first, so the queue never holds two live entries for one conn.
-    fn register(&mut self, db: u32, key: &[u8], conn_id: u64, wake: Arc<Notify>) {
-        self.queues
-            .entry((db, Bytes::copy_from_slice(key)))
-            .or_default()
-            .push_back((conn_id, wake));
+impl Status {
+    const WAITS: u8 = 0;
+    /// A shard has the client. Nobody else may give it anything.
+    const TAKEN: u8 = 1;
+    /// A shard has the client, and its time is up. The shard has to answer, even if there is nothing.
+    const LAST: u8 = 2;
+    const GONE: u8 = 3;
+
+    /// For a shard that has something for the client. If it cannot have the client, it learns why.
+    fn take(&self) -> Result<(), u8> {
+        self.0
+            .compare_exchange(
+                Self::WAITS,
+                Self::TAKEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(drop)
     }
 
-    /// Deregister `conn_id` from `(db, key)`, pruning the key entry when its queue empties.
-    /// Removes EVERY entry for `conn_id` on this key (defensive; normally there is one). The
-    /// RAII [`WaiterGuard`] calls this on Drop, so a closed/killed parked connection leaks
-    /// nothing.
-    fn deregister(&mut self, db: u32, key: &[u8], conn_id: u64) {
-        // `get_mut` by a borrowed key needs the same `(u32, &[u8])` view the map is keyed by;
-        // build the lookup tuple once. We cannot key a HashMap<(u32, Bytes)> by `(u32, &[u8])`
-        // directly, so scan with a constructed Bytes (cold path: only on park exit).
-        let lookup = (db, Bytes::copy_from_slice(key));
-        if let Some(q) = self.queues.get_mut(&lookup) {
-            q.retain(|(id, _)| *id != conn_id);
-            if q.is_empty() {
-                self.queues.remove(&lookup);
-            }
+    /// For a shard that has the client, but nothing for it after all. Returns whether the client goes on
+    /// waiting. If it does not, it has to get an answer.
+    fn give_back(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::TAKEN,
+                Self::WAITS,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// For the client that does not want to wait any longer. Returns whether that is the end of it. If
+    /// not, a shard has the client, and the answer is on its way.
+    fn leave(&self) -> bool {
+        let left = |status| match status {
+            Self::WAITS => Some(Self::GONE),
+            Self::TAKEN => Some(Self::LAST),
+            _ => None,
+        };
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, left)
+            == Ok(Self::WAITS)
+    }
+}
+
+/// How a wait ends.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Outcome {
+    Reply(Value),
+    /// The connection has to be closed.
+    Disconnect,
+}
+
+impl Outcome {
+    /// There was nothing for the client.
+    pub(crate) fn nothing() -> Self {
+        Outcome::Reply(block_timeout_reply())
+    }
+}
+
+/// A client that waits, as the shards know it.
+#[derive(Debug)]
+pub(crate) struct Client {
+    status: Arc<Status>,
+    /// Where the answer goes. There is only one.
+    answer: Mutex<Option<oneshot::Sender<Outcome>>>,
+    /// Its command.
+    request: Request,
+    /// What it may do, and when that was looked up. It can change while the client waits.
+    user: Option<Arc<User>>,
+    user_name: String,
+    user_generation: u64,
+}
+
+impl Client {
+    /// The reply to a client that gets nothing after all, or why it is disconnected. This looks once more
+    /// at what may have changed since the client began to wait.
+    fn refused(&self, ctx: &ServerContext) -> Option<Outcome> {
+        let mut user = self.user.clone();
+        if ctx.acl.generation() != self.user_generation {
+            user = match ctx
+                .acl
+                .resolve_if_stale(&self.user_name, self.user_generation)
+            {
+                AclResolution::Refresh { user, .. } => user,
+                AclResolution::Deauth => return Some(Outcome::Disconnect),
+            };
+        }
+        let (cmd_upper, request) = (ascii_upper(self.request.command()), &self.request);
+        let refused = acl_enforce(user.as_deref(), &cmd_upper, request).or_else(|| {
+            crate::serve::write_guardrail(ctx, CommandClass::KeyedMulti, &cmd_upper, request)
+        });
+        refused.map(|error| Outcome::Reply(Value::error(error)))
+    }
+
+    fn answer(&self, outcome: Outcome) {
+        let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(answer) = answer.take() {
+            // The client may be gone.
+            let _ = answer.send(outcome);
+        }
+    }
+}
+
+/// A client that waits, from the side of its connection.
+#[derive(Debug)]
+pub(crate) struct Waiting {
+    status: Arc<Status>,
+    answered: oneshot::Receiver<Outcome>,
+    /// The shards where it waits, and its place at each of them.
+    places: Vec<(usize, u64)>,
+    /// How long it is willing to wait.
+    pub(crate) until: Option<Monotonic>,
+}
+
+impl Waiting {
+    /// Get ready to wait: the client of the connection `conn`, which has sent `request`.
+    pub(crate) fn new(
+        conn: &ConnState,
+        request: &Request,
+        until: Option<Monotonic>,
+    ) -> (Self, Arc<Client>) {
+        let status = Arc::new(Status::default());
+        let (answer, answered) = oneshot::channel();
+        let client = Client {
+            status: Arc::clone(&status),
+            answer: Mutex::new(Some(answer)),
+            request: with_its_own_memory(request),
+            user: conn.acl_user.clone(),
+            user_name: conn.acl_user_name.clone(),
+            user_generation: conn.acl_user_gen,
+        };
+        let waiting = Waiting {
+            status,
+            answered,
+            places: Vec::new(),
+            until,
+        };
+        (waiting, Arc::new(client))
+    }
+
+    /// The client has got a place at `shard`.
+    pub(crate) fn is_in_line(&mut self, shard: usize, place: u64) {
+        self.places.push((shard, place));
+    }
+
+    /// Wait for the answer. There is only one.
+    pub(crate) async fn answer(&mut self) -> Outcome {
+        // Without an answer, the shards where the client was in line are gone.
+        (&mut self.answered).await.unwrap_or(Outcome::Disconnect)
+    }
+
+    /// After the answer: give up the places at the other shards. The one that has answered has taken care
+    /// of its own.
+    pub(crate) async fn is_over(self, home: ShardId, inbox: &Inbox) {
+        if self.places.len() > 1 {
+            self.leave_all(home, inbox).await;
         }
     }
 
-    /// WAKE the FRONT (longest-waiting) waiter on `(db, key)`, if any, returning whether a
-    /// waiter was woken. The woken waiter's `notify_one` makes its parked serve loop re-attempt
-    /// the pop; the waiter is NOT removed here (its own RAII guard removes it once it actually
-    /// pops or re-parks), so a spurious failure to pop (another waiter raced it) leaves it in
-    /// the queue to be woken again. Called on a PUSH to a waited key.
-    ///
-    /// FAIRNESS: the front of the `VecDeque` is the longest-waiting client, so it is woken
-    /// first (Redis "serve in order"). If it cannot satisfy the pop (it lost the race), the
-    /// next push wakes the (now-front) next waiter.
-    pub fn wake_one(&mut self, db: u32, key: &[u8]) -> bool {
-        let lookup = (db, Bytes::copy_from_slice(key));
-        if let Some(q) = self.queues.get(&lookup) {
-            if let Some((_, wake)) = q.front() {
-                wake.notify_one();
-                return true;
+    /// Stop waiting, and give up all places. A shard may have something for the client at this very
+    /// moment. Then the answer is still coming, and this is it.
+    pub(crate) async fn stop(mut self, home: ShardId, inbox: &Inbox) -> Option<Outcome> {
+        let outcome = if self.status.leave() {
+            None
+        } else {
+            Some(self.answer().await)
+        };
+        self.leave_all(home, inbox).await;
+        outcome
+    }
+
+    async fn leave_all(&self, home: ShardId, inbox: &Inbox) {
+        for &(shard, place) in &self.places {
+            if shard == home.index {
+                leave(place);
+            } else {
+                // If the shard is gone, so is the place.
+                let _ = inbox[shard].send(ShardWork::StopWaiting(place)).await;
             }
         }
-        false
-    }
-
-    /// Whether nobody has waited for `(db, key)` longer than `conn_id`.
-    fn is_first(&self, db: u32, key: &[u8], conn_id: u64) -> bool {
-        self.queues
-            .get(&(db, Bytes::copy_from_slice(key)))
-            .and_then(VecDeque::front)
-            .is_some_and(|(id, _)| *id == conn_id)
-    }
-
-    /// Whether `(db, key)` has at least one parked waiter (test/introspection helper).
-    #[must_use]
-    pub fn has_waiter(&self, db: u32, key: &[u8]) -> bool {
-        self.queues
-            .get(&(db, Bytes::copy_from_slice(key)))
-            .is_some_and(|q| !q.is_empty())
-    }
-
-    /// The total number of parked waiters across all keys (test/introspection helper).
-    #[must_use]
-    pub fn total_waiters(&self) -> usize {
-        self.queues.values().map(VecDeque::len).sum()
     }
 }
 
-/// An RAII handle a parked connection holds for the duration of one BLOCK. While it lives,
-/// the connection's [`Waiter`]s are registered on EVERY key it waits on (a multi-key BLPOP
-/// registers on each key); on Drop -- the pop succeeded, the timeout fired, OR the serve loop
-/// is tearing the connection down -- it removes them ALL, so no key keeps a stale waiter and a
-/// push never wakes a gone connection.
-///
-/// The guard borrows the SHARED per-shard registry handle (`Rc<RefCell<ShardBlocking>>`) so it
-/// can deregister on the owning shard thread (single-threaded, ADR-0002). It is `!Send` by
-/// construction (the `Rc`), which is correct: a blocked connection never crosses cores.
-pub struct WaiterGuard {
-    registry: std::rc::Rc<std::cell::RefCell<ShardBlocking>>,
-    db: u32,
-    /// The keys this connection registered a waiter on (one per BLPOP key), so Drop removes
-    /// each. Owned so the guard does not borrow the request.
-    keys: Vec<Vec<u8>>,
-    conn_id: u64,
-}
-
-impl WaiterGuard {
-    /// PARK `conn_id` on every key in `keys` under `db`, sharing ONE `wake` `Notify` across
-    /// them (a wake on ANY waited key resumes the connection, which re-attempts the pop over
-    /// all its keys). Returns the guard (the keys stay registered until it drops) and the
-    /// `wake` the serve loop awaits.
-    ///
-    /// The connection registers on EVERY key (the co-located/single-shard case): all keys
-    /// live on this shard's store, so one registry holds them all and the first key to gain
-    /// an element wakes the connection. (Multi-SHARD-SPANNING blocking -- keys on different
-    /// owner shards -- is documented as a limitation: the serve layer keeps a blocking command
-    /// on the home shard, so a key on a sibling shard would not be reached by this registry.
-    /// The serve layer registers on the home shard and the woken re-attempt reads the home
-    /// store; a spanning key is not awaited cross-shard this pass.)
-    #[must_use]
-    pub fn park(
-        registry: &std::rc::Rc<std::cell::RefCell<ShardBlocking>>,
-        db: u32,
-        keys: &[Vec<u8>],
-        conn_id: u64,
-    ) -> (Self, Arc<Notify>) {
-        let wake = Arc::new(Notify::new());
-        {
-            let mut reg = registry.borrow_mut();
-            for key in keys {
-                reg.register(db, key, conn_id, Arc::clone(&wake));
-            }
-        }
-        (
-            WaiterGuard {
-                registry: std::rc::Rc::clone(registry),
-                db,
-                keys: keys.to_vec(),
-                conn_id,
-            },
-            wake,
-        )
-    }
-
-    /// Whether this connection is the next one to be served from `key`. A client that waits for
-    /// several keys is woken for one of them and must leave the others to those who came first.
-    #[must_use]
-    pub fn is_first(&self, key: &[u8]) -> bool {
-        self.registry.borrow().is_first(self.db, key, self.conn_id)
-    }
-}
-
-impl Drop for WaiterGuard {
+impl Drop for Waiting {
+    /// Whatever has happened, a shard must not take an element for somebody who does not listen.
     fn drop(&mut self) {
-        // RAII deregister on EVERY exit path (pop succeeded, timeout, connection close/kill,
-        // or a panic unwinding through the park). A single borrow of the per-shard registry on
-        // the owning shard thread; cold (only on park exit). After this the connection holds no
-        // registry entry, so a later push cannot wake the gone connection.
-        let mut reg = self.registry.borrow_mut();
-        for key in &self.keys {
-            reg.deregister(self.db, key, self.conn_id);
-            reg.wake_one(self.db, key);
+        self.status.leave();
+    }
+}
+
+/// Asks the shard that has all the keys of a blocking command to run it, or else to have the client wait.
+#[derive(Debug)]
+pub struct Wait {
+    pub(crate) db: u32,
+    pub(crate) spec: BlockSpec,
+    pub(crate) client: Arc<Client>,
+    pub(crate) reply: oneshot::Sender<Result<Tried, ErrorReply>>,
+}
+
+/// What comes of that.
+#[derive(Debug)]
+pub(crate) enum Tried {
+    Reply(Value),
+    /// There is nothing yet, and this is the client's place.
+    InLine(u64),
+}
+
+impl Wait {
+    pub(crate) fn touches(&self) -> LockSet {
+        LockSet::of_all([&self.client.request])
+    }
+
+    /// Do that on the shard `here`.
+    pub(crate) fn run(self, ctx: &ServerContext, here: ShardId) {
+        let Wait {
+            db,
+            spec,
+            client,
+            reply,
+        } = self;
+        let tried = if is_shard_closed() {
+            Err(ErrorReply::loading())
+        } else {
+            try_now(ctx, db, &client.request, &spec)
+        };
+        let tried = tried.map(|popped| match popped {
+            Some(popped) => Tried::Reply(popped),
+            None => Tried::InLine(line_up(here, db, &spec, client)),
+        });
+        if let Err(Ok(Tried::InLine(place))) = reply.send(tried) {
+            // The connection is gone.
+            leave(place);
         }
     }
+}
+
+/// Run a blocking command whose keys are all on this shard, without waiting. `None` if there is nothing
+/// to take.
+pub(crate) fn try_now(
+    ctx: &ServerContext,
+    db: u32,
+    request: &Request,
+    spec: &BlockSpec,
+) -> Result<Option<Value>, ErrorReply> {
+    let room = room_needed(&ascii_upper(request.command()), request);
+    if ctx.maxmemory() > 0 && !coordinator::make_room(ctx, room) {
+        return Err(ErrorReply::oom());
+    }
+    set_command_flags(ctx.runtime.notify_flags());
+    let now = UnixMillis(shard_env().borrow().now_unix_millis());
+    let store = coordinator::this_shards_store(ctx);
+    let mut store = store.borrow_mut();
+    let popped = try_block_op(&mut *store, db, now, spec);
+    count_expired(&mut store);
+    Ok(popped)
+}
+
+/// What a client waits for: a database, what the key has to be, and the key.
+type Name = (u32, DataType, Bytes);
+
+/// A client in line at this shard.
+struct Waiter {
+    /// The keys it waits for here.
+    names: Vec<Name>,
+    db: u32,
+    /// Its command. Of the keys there are only those of this shard, except for a move, which keeps both.
+    spec: BlockSpec,
+    /// What the command touches here.
+    touches: LockSet,
+    client: Arc<Client>,
+}
+
+impl Waiter {
+    fn moves(&self) -> bool {
+        matches!(self.spec.op, BlockOp::Move { .. })
+    }
+
+    /// Whether the element goes to another shard than `here`.
+    fn moves_away_from(&self, here: ShardId) -> bool {
+        self.moves() && owner_shard(&self.spec.keys[1], here.total) != here.index
+    }
+}
+
+/// The places of the clients that wait for one key.
+#[derive(Default)]
+struct Line {
+    places: BTreeSet<u64>,
+    /// Whether the key is in [`Lines::appeared`].
+    noted: bool,
+}
+
+/// The clients that wait on one shard.
+#[derive(Default)]
+struct Lines {
+    /// The latest place. They are counted up, so who has the smallest came first. A client has the same
+    /// place in all the lines of the shard.
+    latest: u64,
+    waiting: HashMap<u64, Rc<Waiter>>,
+    lines: HashMap<Name, Line>,
+    /// The keys that have appeared since they were last looked at, in that order.
+    appeared: VecDeque<Name>,
+}
+
+impl Lines {
+    fn join(&mut self, waiter: Waiter) -> u64 {
+        self.latest += 1;
+        for name in &waiter.names {
+            let line = self.lines.entry(name.clone()).or_default();
+            line.places.insert(self.latest);
+        }
+        self.waiting.insert(self.latest, Rc::new(waiter));
+        self.latest
+    }
+
+    fn leave(&mut self, place: u64) {
+        let Some(waiter) = self.waiting.remove(&place) else {
+            return;
+        };
+        for name in &waiter.names {
+            if let Some(line) = self.lines.get_mut(name) {
+                line.places.remove(&place);
+                if line.places.is_empty() {
+                    self.lines.remove(name);
+                }
+            }
+        }
+    }
+
+    /// This key has appeared, if anybody waits for it.
+    fn note(&mut self, name: Name) {
+        if let Some(line) = self.lines.get_mut(&name) {
+            if !line.noted {
+                line.noted = true;
+                self.appeared.push_back(name);
+                READY.set(true);
+            }
+        }
+    }
+
+    /// Any key of these two databases may have appeared. Who came first is looked at first.
+    fn note_databases(&mut self, first: u32, second: u32) {
+        let lines = self.lines.iter();
+        let mut names: Vec<_> = lines
+            .filter(|((db, ..), _)| *db == first || *db == second)
+            .map(|(name, line)| (line.places.first().copied(), name.clone()))
+            .collect();
+        names.sort_unstable_by_key(|(place, _)| *place);
+        for (_, name) in names {
+            self.note(name);
+        }
+    }
+
+    /// The next key to look at.
+    fn next(&mut self) -> Option<Name> {
+        while let Some(name) = self.appeared.pop_front() {
+            // Everybody may have left.
+            if let Some(line) = self.lines.get_mut(&name) {
+                line.noted = false;
+                return Some(name);
+            }
+        }
+        READY.set(false);
+        None
+    }
+
+    fn first(&self, name: &Name) -> Option<(u64, Rc<Waiter>)> {
+        let place = *self.lines.get(name)?.places.first()?;
+        Some((place, Rc::clone(self.waiting.get(&place)?)))
+    }
+}
+
+thread_local! {
+    /// Whether a key has appeared that somebody waits for. Every command has to ask that.
+    static READY: Cell<bool> = const { Cell::new(false) };
+    static LINES: RefCell<Lines> = RefCell::default();
+}
+
+/// Hears from the store what appears there ([`ironcache_store::ready`]).
+fn appeared(created: Created<'_>) {
+    LINES.with_borrow_mut(|lines| match created {
+        Created::Key(db, key, data_type) => {
+            lines.note((db, data_type, Bytes::copy_from_slice(key)));
+        }
+        Created::Databases(first, second) => lines.note_databases(first, second),
+    });
+}
+
+/// Put a client in line on the shard `here`, for those of its keys that are there. Returns its place.
+pub(crate) fn line_up(here: ShardId, db: u32, spec: &BlockSpec, client: Arc<Client>) -> u64 {
+    let is_here = |key: &[u8]| owner_shard(key, here.total) == here.index;
+    let mut touches = LockSet::default();
+    let cmd_upper = ascii_upper(client.request.command());
+    for (key, access) in locks::keys_of(&cmd_upper, &client.request) {
+        if is_here(key) {
+            touches.add_key(key.clone(), access);
+        }
+    }
+    let keys = spec.wait_keys().iter().filter(|key| is_here(key));
+    let names = keys.map(|key| (db, spec.takes_from(), Bytes::copy_from_slice(key)));
+    let names = names.collect();
+    let mut spec = spec.clone();
+    if !matches!(spec.op, BlockOp::Move { .. }) {
+        spec.keys.retain(|key| is_here(key));
+    }
+    let waiter = Waiter {
+        names,
+        db,
+        spec,
+        touches,
+        client,
+    };
+    ready::listen(Some(appeared));
+    LINES.with_borrow_mut(|lines| lines.join(waiter))
+}
+
+/// Take a client out of all the lines of this shard. It may have been taken out already.
+pub(crate) fn leave(place: u64) {
+    LINES.with_borrow_mut(|lines| {
+        lines.leave(place);
+        if lines.waiting.is_empty() {
+            ready::listen(None);
+        }
+    });
+}
+
+/// Give what has come in to the clients that wait for it. This has to follow everything that can bring
+/// something ([`coordinator::follow_up`]). `held` are the locks under which that has happened.
+///
+/// If nothing has come in that somebody waits for, this is one thread-local read.
+#[inline]
+pub(crate) fn serve_waiting(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    shard_index: usize,
+    held: Option<&Held>,
+) {
+    if READY.get() {
+        serve_lines(ctx, inbox, shard_index, held);
+    }
+}
+
+#[cold]
+fn serve_lines(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, held: Option<&Held>) {
+    // Taking an element is a write. When there are writes again, the next one gets here, or the shard's
+    // own timer.
+    if is_shard_closed()
+        || writes_are_paused(ctx)
+        || coordinator::this_shards_store(ctx).borrow().is_passive()
+    {
+        return;
+    }
+    let here = ShardId {
+        index: shard_index,
+        total: inbox.len(),
+    };
+    set_command_flags(ctx.runtime.notify_flags());
+    let mut later = Vec::new();
+    while let Some(name) = LINES.with_borrow_mut(Lines::next) {
+        if !serve_line(ctx, inbox, here, held, &name) {
+            later.push(name);
+        }
+    }
+    LINES.with_borrow_mut(|lines| later.into_iter().for_each(|name| lines.note(name)));
+}
+
+/// `CLIENT PAUSE`.
+fn writes_are_paused(ctx: &ServerContext) -> bool {
+    ctx.clients.is_pause_armed() && {
+        let now = shard_env().borrow().now().as_millis();
+        ctx.clients.pause_write_remaining_ms(now) > 0
+    }
+}
+
+/// Serve the clients in the line for `name`, one after the other, as long as there is something for them.
+/// Returns `false` if somebody else has to finish first.
+fn serve_line(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    here: ShardId,
+    held: Option<&Held>,
+    name: &Name,
+) -> bool {
+    let (db, data_type, key) = name;
+    let store = coordinator::this_shards_store(ctx);
+    while let Some((place, waiter)) = LINES.with_borrow(|lines| lines.first(name)) {
+        let now = UnixMillis(shard_env().borrow().now_unix_millis());
+        if store.borrow_mut().type_of(*db, key, now) != Some(*data_type) {
+            // It is used up, or it is something now that these clients do not wait for.
+            return true;
+        }
+        if locks::blocked_by_others(&waiter.touches, held) {
+            return false;
+        }
+        let client = &waiter.client;
+        match client.status.take() {
+            Ok(()) => {}
+            // This client's own move is under way.
+            Err(Status::TAKEN | Status::LAST) if waiter.moves() => return false,
+            // It got something from another shard, or it has left.
+            Err(_) => {
+                leave(place);
+                continue;
+            }
+        }
+        let outcome = match client.refused(ctx) {
+            Some(refused) => refused,
+            None if waiter.moves_away_from(here) => {
+                start_move(ctx, inbox, here, place, waiter);
+                return false;
+            }
+            None => match try_now(ctx, waiter.db, &client.request, &waiter.spec) {
+                Ok(Some(popped)) => Outcome::Reply(popped),
+                // To make room for a move, the very list was evicted.
+                Ok(None) if client.status.give_back() => return true,
+                Ok(None) => Outcome::nothing(),
+                Err(error) => Outcome::Reply(Value::error(error)),
+            },
+        };
+        leave(place);
+        client.answer(outcome);
+    }
+    true
+}
+
+/// Serve the client at `place`, whose element goes to a list on another shard. That takes a while, so it
+/// gets a task of its own.
+fn start_move(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    here: ShardId,
+    place: u64,
+    waiter: Rc<Waiter>,
+) {
+    let (ctx, inbox) = (ctx.clone(), inbox.clone());
+    let mut moving = Box::pin(async move {
+        move_away(&ctx, &inbox, here, place, &waiter).await;
+    });
+    // It begins right now, with the lock on the list. So nobody gets at the element in the meantime.
+    let mut context = Context::from_waker(Waker::noop());
+    if moving.as_mut().poll(&mut context).is_pending() {
+        TokioRuntime::new().spawn_on_shard(moving);
+    }
+}
+
+/// Such a move runs like an `LMOVE` that a client of this shard has sent.
+async fn move_away(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    here: ShardId,
+    place: u64,
+    waiter: &Waiter,
+) {
+    let request = &waiter.client.request;
+    let cmd_upper = ascii_upper(request.command());
+    let spanning = Place::Spanning(Spanning::MoveElement);
+    let mut parts = BTreeMap::new();
+    add_parts(&mut parts, ctx, here, spanning, &cmd_upper, request);
+    let session = match Session::open(ctx, here, inbox, parts).await {
+        Ok(session) => session,
+        Err(Refusal::OutOfMemory) => {
+            let error = Refusal::OutOfMemory.into_error();
+            finish(place, &waiter.client, Some(Value::error(error)));
+            return coordinator::follow_up(ctx, inbox, here.index, None);
+        }
+        // Writes are refused at the moment. The key is still among those to look at, so the shard's timer
+        // is going to try again.
+        Err(_) => return finish(place, &waiter.client, None),
+    };
+    let shards = Shards {
+        ctx,
+        home: here,
+        inbox: &session.inbox,
+        db: waiter.db,
+    };
+    let moved = crate::spanning_move::move_element(shards, &cmd_upper, request).await;
+    let moved = match moved.unwrap_or_else(Value::error) {
+        // Somebody else was faster.
+        Value::Null => None,
+        moved => Some(moved),
+    };
+    finish(place, &waiter.client, moved);
+    session.end(ctx, inbox, here);
+}
+
+/// The end of a move: the client gets its reply. If there was nothing to move, it goes on waiting and
+/// keeps its place, unless its time is up.
+fn finish(place: u64, client: &Client, reply: Option<Value>) {
+    let outcome = match reply {
+        Some(reply) => Outcome::Reply(reply),
+        None if client.status.give_back() => return,
+        None => Outcome::nothing(),
+    };
+    leave(place);
+    client.answer(outcome);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::pin::pin;
-    use std::rc::Rc;
-    use std::task::{Context, Waker};
-
-    fn registry() -> Rc<RefCell<ShardBlocking>> {
-        Rc::new(RefCell::new(ShardBlocking::default()))
-    }
-
-    #[test]
-    fn park_registers_and_guard_drop_deregisters() {
-        let reg = registry();
-        {
-            let (_guard, _wake) = WaiterGuard::park(&reg, 0, &[b"k".to_vec()], 1);
-            assert!(reg.borrow().has_waiter(0, b"k"));
-            assert_eq!(reg.borrow().total_waiters(), 1);
-        }
-        // Guard dropped -> deregistered, key pruned.
-        assert!(!reg.borrow().has_waiter(0, b"k"));
-        assert_eq!(reg.borrow().total_waiters(), 0);
-    }
-
-    #[test]
-    fn multi_key_park_registers_on_each_key() {
-        let reg = registry();
-        let (_guard, _wake) = WaiterGuard::park(&reg, 0, &[b"a".to_vec(), b"b".to_vec()], 1);
-        assert!(reg.borrow().has_waiter(0, b"a"));
-        assert!(reg.borrow().has_waiter(0, b"b"));
-        assert_eq!(reg.borrow().total_waiters(), 2);
-    }
-
-    #[tokio::test]
-    async fn wake_one_serves_the_front_waiter_fifo() {
-        let reg = registry();
-        // Two waiters on the same key: conn 1 parked first (front), conn 2 second.
-        let (_g1, wake1) = WaiterGuard::park(&reg, 0, &[b"k".to_vec()], 1);
-        let (_g2, wake2) = WaiterGuard::park(&reg, 0, &[b"k".to_vec()], 2);
-        // A wake notifies the FRONT (conn 1) only.
-        assert!(reg.borrow_mut().wake_one(0, b"k"));
-        // wake1 has a permit (notified); wake2 does not. `notified()` returns immediately when a
-        // permit is present, and would hang otherwise -- so assert via a zero-timeout race.
-        let w1 = wake1.notified();
-        tokio::select! {
-            () = w1 => {} // got the permit (the front waiter was woken)
-            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => panic!("front waiter (conn 1) was not woken"),
-        }
-        let w2 = wake2.notified();
-        tokio::select! {
-            () = w2 => panic!("the second waiter (conn 2) must NOT be woken before conn 1 leaves"),
-            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {} // correctly not woken
-        }
-    }
-
-    #[test]
-    fn deregister_of_front_lets_next_become_front() {
-        let reg = registry();
-        let g1 = {
-            let (g1, _w1) = WaiterGuard::park(&reg, 0, &[b"k".to_vec()], 1);
-            let (_g2, _w2) = WaiterGuard::park(&reg, 0, &[b"k".to_vec()], 2);
-            // _g2 drops here -> conn 2 removed; conn 1 still front.
-            g1
-        };
-        assert_eq!(reg.borrow().total_waiters(), 1);
-        assert!(reg.borrow().has_waiter(0, b"k"));
-        drop(g1);
-        assert_eq!(reg.borrow().total_waiters(), 0);
-    }
-
-    #[test]
-    fn a_waiter_that_leaves_wakes_the_next_one() {
-        let reg = registry();
-        let notified = |wake: &Notify| {
-            let mut context = Context::from_waker(Waker::noop());
-            pin!(wake.notified()).poll(&mut context).is_ready()
-        };
-        let (g1, _wake1) = WaiterGuard::park(&reg, 0, &[b"k".to_vec()], 1);
-        let (g2, wake2) = WaiterGuard::park(&reg, 0, &[b"other".to_vec(), b"k".to_vec()], 2);
-        let (_g3, wake3) = WaiterGuard::park(&reg, 0, &[b"k".to_vec()], 3);
-        drop(g1);
-        assert!(notified(&wake2) && !notified(&wake3));
-        drop(g2);
-        assert!(notified(&wake3));
-    }
-
-    #[test]
-    fn wake_on_an_unwaited_key_is_false() {
-        let reg = registry();
-        assert!(!reg.borrow_mut().wake_one(0, b"absent"));
-    }
-}
+#[path = "blocking_tests.rs"]
+mod tests;

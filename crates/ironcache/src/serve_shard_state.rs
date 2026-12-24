@@ -468,7 +468,6 @@ pub(crate) fn shard_state() -> Rc<RefCell<ShardState>> {
                 })
             });
             *b = Some(Rc::new(RefCell::new(ShardState {
-                next_client_id: 1,
                 counters,
                 command_stats: ironcache_observe::CommandStats::default(),
                 // Start at 0 (the RuntimeConfig generation also starts at 0): the first

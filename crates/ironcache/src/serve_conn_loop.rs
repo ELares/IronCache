@@ -160,13 +160,7 @@ pub(crate) async fn serve_connection(
         .map(|a| a.to_string())
         .unwrap_or_default();
 
-    let client_id = {
-        let mut s = state_rc.borrow_mut();
-        let id = s.next_client_id;
-        s.next_client_id += 1;
-        s.counters.on_connection_open();
-        id
-    };
+    state_rc.borrow_mut().counters.on_connection_open();
 
     // Register this connection in the node-level client registry (PROD-7) so CLIENT LIST sees it
     // and CLIENT KILL / CLIENT PAUSE can act on it. `client_handle` is THIS connection's record; the
@@ -175,7 +169,8 @@ pub(crate) async fn serve_connection(
     // never touched per command (except the post-batch kill/pause check, which is also cold).
     let client_handle = ctx
         .clients
-        .register(client_id, addr.clone(), laddr.clone(), 0);
+        .register(addr.clone(), laddr.clone(), 0);
+    let client_id = client_handle.id;
     let _client_registry_guard = ClientRegistryGuard {
         registry: Arc::clone(&ctx.clients),
         id: client_id,
@@ -863,16 +858,11 @@ async fn serve_connection_generic<R>(
     // backend-specific wrapper before this generic loop is entered -- they need a borrowed-fd
     // `unsafe` dance on the concrete stream type, which lives in the runtime crate.
 
-    let client_id = {
-        let mut s = state_rc.borrow_mut();
-        let id = s.next_client_id;
-        s.next_client_id += 1;
-        s.counters.on_connection_open();
-        id
-    };
+    state_rc.borrow_mut().counters.on_connection_open();
     let client_handle = ctx
         .clients
-        .register(client_id, addr.clone(), laddr.clone(), 0);
+        .register(addr.clone(), laddr.clone(), 0);
+    let client_id = client_handle.id;
     let _client_registry_guard = ClientRegistryGuard {
         registry: Arc::clone(&ctx.clients),
         id: client_id,

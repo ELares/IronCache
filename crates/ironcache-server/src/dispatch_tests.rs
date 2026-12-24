@@ -6210,10 +6210,10 @@ fn client_kill_pause_unpause_info() {
     // Register two peers in the registry so KILL has targets.
     let h1 = c
         .clients
-        .register(1, "1.1.1.1:1".into(), "0.0.0.0:6379".into(), 0);
+        .register("1.1.1.1:1".into(), "0.0.0.0:6379".into(), 0);
     let _h2 = c
         .clients
-        .register(2, "1.1.1.1:2".into(), "0.0.0.0:6379".into(), 0);
+        .register("1.1.1.1:2".into(), "0.0.0.0:6379".into(), 0);
     // CLIENT INFO renders this connection's line.
     match run(&c, &mut s, &[b"CLIENT", b"INFO"]) {
         Value::BulkString(Some(b)) => {

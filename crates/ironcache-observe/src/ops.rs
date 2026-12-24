@@ -26,8 +26,9 @@
 //! throughput are unaffected.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex; // lint-allow: shared-nothing -- the sanctioned node-level admin lock, off the per-command hot path (see module docs).
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard}; // lint-allow: shared-nothing -- the sanctioned node-level admin lock, off the per-command hot path (see module docs).
+use std::task::{Poll, Waker};
 
 /// The DEFAULT `slowlog-log-slower-than` threshold in MICROSECONDS (Redis default 10000us =
 /// 10ms). `-1` disables the SLOWLOG entirely; `0` logs every command.
@@ -413,6 +414,10 @@ pub struct ClientHandle {
     /// The KILL flag: set by CLIENT KILL; the connection's serve loop checks it after each command
     /// batch and closes itself. Lock-free.
     kill: AtomicBool,
+    /// Whether there has been a [`Self::nudge`] that the connection has not seen yet.
+    nudged: AtomicBool,
+    /// Wakes the connection's task while it waits for a nudge.
+    waker: Mutex<Option<Waker>>, // lint-allow: shared-nothing -- only used by a connection that waits in a blocking command, and by who nudges it.
 }
 
 impl ClientHandle {
@@ -422,9 +427,41 @@ impl ClientHandle {
         self.kill.load(Ordering::Relaxed)
     }
 
-    /// Mark this connection for KILL (the serve loop closes it after its current batch).
+    /// Mark this connection for KILL. The serve loop closes it after its current batch, or at once if it
+    /// waits in a blocking command.
     pub fn kill(&self) {
         self.kill.store(true, Ordering::Relaxed);
+        self.nudge();
+    }
+
+    /// Have the connection look whether it may go on, if it waits in a blocking command: it may have been
+    /// killed, its user may be gone, or the server may be about to stop.
+    pub fn nudge(&self) {
+        self.nudged.store(true, Ordering::Release);
+        let waker = self.waker().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Wait for a [`Self::nudge`]. One that came earlier counts as well, but only once.
+    pub async fn nudged(&self) {
+        std::future::poll_fn(|context| {
+            // First the waker, then the look: a nudge in between finds one or is found by the other.
+            *self.waker() = Some(context.waker().clone());
+            if self.nudged.swap(false, Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    fn waker(&self) -> MutexGuard<'_, Option<Waker>> {
+        self.waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The current client name (a clone of the locked string).
@@ -444,6 +481,8 @@ impl ClientHandle {
 #[derive(Debug, Default)]
 pub struct ClientRegistry {
     clients: Mutex<BTreeMap<u64, std::sync::Arc<ClientHandle>>>, // lint-allow: shared-nothing -- node-level admin state, off the hot path.
+    /// The id of the latest client, whichever shard it is on.
+    latest_id: AtomicU64,
     /// The CLIENT PAUSE deadline as a MONOTONIC-millis value (the Env clock's `now().as_millis`
     /// basis the serve layer supplies). `0` means not paused. Relaxed atomic; the serve loop reads
     /// it after each command batch.
@@ -461,14 +500,10 @@ impl ClientRegistry {
     }
 
     /// Register a new connection, returning the shared [`ClientHandle`] the connection keeps (to
-    /// observe its own KILL flag + publish SETNAME / SELECT). Called once on accept.
-    pub fn register(
-        &self,
-        id: u64,
-        addr: String,
-        laddr: String,
-        db: u64,
-    ) -> std::sync::Arc<ClientHandle> {
+    /// observe its own KILL flag + publish SETNAME / SELECT). It has the client's id, which no other
+    /// client of this node ever has. Called once on accept.
+    pub fn register(&self, addr: String, laddr: String, db: u64) -> std::sync::Arc<ClientHandle> {
+        let id = self.latest_id.fetch_add(1, Ordering::Relaxed) + 1;
         let handle = std::sync::Arc::new(ClientHandle {
             id,
             addr,
@@ -476,6 +511,8 @@ impl ClientRegistry {
             name: Mutex::new(String::new()),
             db: AtomicU64::new(db),
             kill: AtomicBool::new(false),
+            nudged: AtomicBool::new(false),
+            waker: Mutex::new(None),
         });
         self.clients
             .lock()
@@ -537,6 +574,13 @@ impl ClientRegistry {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// [`ClientHandle::nudge`] every connection.
+    pub fn nudge_all(&self) {
+        for client in self.snapshot() {
+            client.nudge();
+        }
     }
 
     /// CLIENT KILL ID <id>: mark the matching connection for KILL. Returns whether a connection
@@ -646,6 +690,7 @@ impl ClientRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::Context;
 
     fn raw(parts: &[&[u8]]) -> Vec<Vec<u8>> {
         parts.iter().map(|p| p.to_vec()).collect()
@@ -757,8 +802,9 @@ mod tests {
     #[test]
     fn client_registry_register_kill_and_list() {
         let reg = ClientRegistry::new();
-        let h1 = reg.register(1, "1.1.1.1:1".into(), "0.0.0.0:6379".into(), 0);
-        let _h2 = reg.register(2, "1.1.1.1:2".into(), "0.0.0.0:6379".into(), 0);
+        let h1 = reg.register("1.1.1.1:1".into(), "0.0.0.0:6379".into(), 0);
+        let h2 = reg.register("1.1.1.1:2".into(), "0.0.0.0:6379".into(), 0);
+        assert_eq!((h1.id, h2.id), (1, 2));
         assert_eq!(reg.len(), 2);
         // KILL by id marks the handle.
         assert!(reg.kill_id(1));
@@ -774,6 +820,45 @@ mod tests {
         let snap = reg.snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].id, 2);
+        // An id is not given out again.
+        let h3 = reg.register("1.1.1.1:3".into(), "0.0.0.0:6379".into(), 0);
+        assert_eq!(h3.id, 3);
+    }
+
+    /// Counts how often it is woken.
+    #[derive(Default)]
+    struct Woken(AtomicU64);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_nudge_wakes_a_connection_that_waits_and_is_kept_for_one_that_does_not() {
+        let registry = ClientRegistry::new();
+        let [first, second] =
+            ["1.1.1.1:1", "1.1.1.1:2"].map(|addr| registry.register(addr.into(), String::new(), 0));
+        let woken = std::sync::Arc::new(Woken::default());
+        let waker = Waker::from(std::sync::Arc::clone(&woken));
+        let mut context = Context::from_waker(&waker);
+
+        let mut waits = std::pin::pin!(first.nudged());
+        assert!(waits.as_mut().poll(&mut context).is_pending());
+        second.nudge();
+        assert_eq!(woken.0.load(Ordering::Relaxed), 0, "that was another one");
+        registry.nudge_all();
+        assert_eq!(woken.0.load(Ordering::Relaxed), 1);
+        assert!(waits.as_mut().poll(&mut context).is_ready());
+
+        // These came before anybody waited, and count once.
+        let nudged = |context: &mut Context<'_>| std::pin::pin!(second.nudged()).poll(context);
+        assert!(nudged(&mut context).is_ready());
+        assert!(nudged(&mut context).is_pending());
+        second.kill();
+        assert_eq!(woken.0.load(Ordering::Relaxed), 2, "a kill is one too");
+        assert!(nudged(&mut context).is_ready());
     }
 
     #[test]

@@ -1873,15 +1873,12 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             is_write: true,
         },
         // -- BLOCKING list pops (PROD-9). These are SERVE-LAYER routed (intercepted in
-        // `route_and_dispatch` like SUBSCRIBE): they need the per-connection waker + the runtime
-        // timer seam to PARK, which `dispatch_inner` cannot reach, so they have NO dispatch arm and
-        // are ABSENT from `dispatch_arm_names`. They are `AlwaysHome` (the serve layer attempts the
-        // pop on the home shard; the co-located/single-key case is fully supported, multi-shard-
-        // spanning blocking is documented), so they do NOT enter the keyed cluster cross-check. The
-        // registry entry gives them arity validation (queue-time + the serve-layer arity gate) and
-        // `classify` -> AlwaysHome. A WRITE (the pop removes an element); NOT denyoom (a pop frees
-        // memory). The arity mirrors src/commands.def (BLPOP/BRPOP -3, BLMOVE 6, BRPOPLPUSH 4,
-        // BLMPOP -5).
+        // `route_and_dispatch` like SUBSCRIBE), because their connection may have to wait. Only from
+        // a transaction, where they do not block, do they get to `dispatch_inner`. They are
+        // `AlwaysHome` because the serve layer finds the shards of their keys itself
+        // (BLOCKING_COMMANDS.md). A WRITE (the pop removes an element). A pop frees memory, so it is
+        // NOT denyoom; a move is, as in Redis. The arity mirrors src/commands.def (BLPOP/BRPOP -3,
+        // BLMOVE 6, BRPOPLPUSH 4, BLMPOP -5).
         b"BLPOP" => &CommandSpec {
             name: b"BLPOP",
             arity: Min(3),
@@ -1905,7 +1902,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             arity: Exact(6),
             class: AlwaysHome,
             key_spec: TwoKeysArg1Arg2,
-            denyoom: false,
+            denyoom: true,
             control: false,
             is_write: true,
         },
@@ -1914,7 +1911,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             arity: Exact(4),
             class: AlwaysHome,
             key_spec: TwoKeysArg1Arg2,
-            denyoom: false,
+            denyoom: true,
             control: false,
             is_write: true,
         },
@@ -2633,10 +2630,8 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             is_write: true,
         },
         // -- BLOCKING zset pops (PROD-9). SERVE-LAYER routed exactly like the blocking list pops
-        // above (AlwaysHome, no dispatch arm, absent from `dispatch_arm_names`): the serve layer
-        // attempts the pop on the home shard and PARKS on the per-shard FIFO waiter registry when
-        // every key is empty. A WRITE; NOT denyoom. Arity mirrors src/commands.def (BZPOPMIN/
-        // BZPOPMAX -3, BZMPOP -5).
+        // above. A WRITE; NOT denyoom. Arity mirrors src/commands.def (BZPOPMIN/BZPOPMAX -3,
+        // BZMPOP -5).
         b"BZPOPMIN" => &CommandSpec {
             name: b"BZPOPMIN",
             arity: Min(3),

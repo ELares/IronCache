@@ -287,7 +287,6 @@ pub(crate) type ShardStoreImpl = ShardStore<Policy, ShardAccounting>;
 /// `pub(crate)` so the [`crate::coordinator`] drain loop can fold a remote command's
 /// counter deltas into the OWNING shard's counters (the data lives there).
 pub(crate) struct ShardState {
-    pub(crate) next_client_id: u64,
     pub(crate) counters: ShardCounters,
     /// Per-shard command + error execution stats for INFO COMMANDSTATS / ERRORSTATS (#413).
     /// Home-shard-local (INFO reads the serving shard's table, the same scope the other INFO
