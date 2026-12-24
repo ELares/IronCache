@@ -70,9 +70,9 @@ pub(crate) async fn handle_persist_command(
         b"SAVE" => {
             // `SAVE` -> the normal DURABLE data_dir save (Redis parity). `SAVE HANDOFF` -> the #390
             // upgrade-handoff save, staged on tmpfs when the RAM-headroom guard admits it (else the
-            // durable data_dir); it is issued by `ironcache upgrade` to shrink the reload window and
-            // is client-reachable only over the auth-gated loopback the upgrade CLI uses. Any other
-            // argument shape is a syntax error.
+            // durable data_dir). Older versions of `ironcache upgrade` issue it to shrink the reload
+            // window; the present one needs a snapshot that is durable. Any other argument shape is a
+            // syntax error.
             let handoff = match request.args.len() {
                 1 => false,
                 2 if request.args[1].eq_ignore_ascii_case(b"HANDOFF") => true,
@@ -273,12 +273,11 @@ fn save_aclfile(path: &std::path::Path, acl: &ironcache_server::AclState) -> std
 ///        exit (Redis errors when it cannot honor a forced SAVE -- we surface the same fail rather
 ///        than exit-0 over unwritten data).
 ///      * `SHUTDOWN NOSAVE` -> exit 0 IMMEDIATELY without saving (even with a save policy).
-///      * bare `SHUTDOWN`   -> save IFF a save policy is configured (persistence on +
-///        `has_save_policy`), else exit without saving.
-/// 4. If saving was resolved, perform the SYNCHRONOUS cross-shard save reusing the SAME atomic
-///    persistence path SAVE uses ([`crate::persist::do_save_all`] -- forkless per-shard dump +
-///    manifest committed LAST via a tmp->rename, so there is never a half-written file). A save
-///    FAILURE replies `-ERR ...` and does NOT exit (fail-closed: an orchestrator must not record a
+///      * bare `SHUTDOWN`   -> save if persistence is configured (a `data_dir`), else exit without
+///        saving.
+/// 4. If saving was resolved, make the save before the end
+///    ([`crate::final_save::save_before_exit`], the same one that a signal leads to). If it FAILS or
+///    takes too long, reply `-ERR ...` and do NOT exit (fail-closed: an orchestrator must not record a
 ///    clean stop that lost data).
 /// 5. On a resolved clean stop the process exits with code 0 (the orchestrator contract): SHUTDOWN
 ///    does NOT reply on success (Redis: the process is gone). The committed manifest is durable
@@ -315,8 +314,7 @@ pub(crate) async fn handle_shutdown_command(
         }
     };
 
-    // 3. RESOLVE whether this stop saves. SAVE forces it (and errors if it cannot); NOSAVE never
-    // saves; the bare form saves iff a save policy is configured.
+    // 3. RESOLVE whether this stop saves: always, if there is somewhere to save to, but for NOSAVE.
     let want_save = match mode {
         ShutdownMode::NoSave => false,
         ShutdownMode::Save => {
@@ -334,69 +332,22 @@ pub(crate) async fn handle_shutdown_command(
             }
             true
         }
-        // Bare SHUTDOWN: save iff persistence is on AND a save policy (a periodic cadence) exists.
-        // The policy is the LIVE runtime one (`CONFIG SET save` may have changed it since boot).
-        ShutdownMode::Default => persist.is_some() && ctx.runtime.has_save_policy(),
+        ShutdownMode::Default => persist.is_some(),
     };
 
-    // 4. If saving was resolved, perform the SYNCHRONOUS atomic save reusing the SAVE path. A save
-    // FAILURE is fail-closed: reply the error and do NOT exit, so the connection keeps serving and
-    // the orchestrator does not see a clean stop over unwritten data.
-    if want_save {
-        // `want_save` is only ever true with persistence configured (the Save-with-no-data_dir case
-        // returned above, and Default gates on `persist.is_some()`), so this expect documents that
-        // invariant rather than guarding a reachable None.
-        let persist = persist.expect("want_save implies persistence is configured");
-        // The save timestamp from the home shard's Env clock (ADR-0003), in unix seconds.
-        let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
-        // H1 (data loss): the OLD code did `try_begin_save() else { /* covered */ }` and FELL THROUGH
-        // to exit(0) when the latch was busy. But a concurrent BGSAVE / periodic save may be mid-
-        // `do_save_all` with some `.icss` files written and the manifest (the atomic COMMIT point)
-        // NOT yet run, so exiting over it KILLS that save before it commits -- the committed manifest
-        // still points at the PRIOR snapshot and every write since is LOST despite this explicit
-        // SAVE-on-exit. The fix: BOUNDED-WAIT for the busy latch to free (the in-flight save commits
-        // + drops its guard; on a single-threaded executor the timer await yields to it), THEN run a
-        // FRESH save (the operator demanded a CURRENT save), THEN exit. No borrow is held across the
-        // wait (it only touches the `saving` atomic + the timer seam), so it cannot deadlock.
-        let Some(_guard) =
-            crate::persist::wait_to_begin_save(persist, crate::persist::SHUTDOWN_SAVE_WAIT).await
-        else {
-            // The wait TIMED OUT: a genuinely wedged save never freed the latch (the LOW case). Do
-            // NOT hang forever -- proceed to a BEST-EFFORT exit. The in-flight save MAY still commit
-            // its prior-or-partial state; we cannot do better without unbounded waiting.
-            tracing::warn!(
-                ?mode,
-                "ironcache: SHUTDOWN: a prior save did not finish within SHUTDOWN_SAVE_WAIT; \
-                 exiting best-effort (the in-flight save may still commit)"
+    // 4. Save. On a failure the server stays up and takes writes again.
+    if let Some(persist) = persist.filter(|_| want_save) {
+        let saved = crate::final_save::save_before_exit(persist, inbox, ctx, home, conn.db).await;
+        if let Err(msg) = saved {
+            tracing::error!(error = %msg, "ironcache: SHUTDOWN: could not save; staying up");
+            encode_into(
+                out,
+                &Value::error(ironcache_protocol::ErrorReply::err(format!(
+                    "Errors trying to SHUTDOWN. Check logs. ({msg})"
+                ))),
+                conn.proto,
             );
-            std::process::exit(0);
-        };
-        // We hold the freed latch: run a FRESH save, BOUNDED so a wedged sibling drain loop (alive
-        // but stuck) cannot hang the exit (L1). A failure (or fan-out timeout) is fail-closed: reply
-        // the error and do NOT exit, so the orchestrator does not record a clean stop over unwritten
-        // data and the connection keeps serving.
-        match crate::persist::do_save_all_bounded(
-            persist,
-            inbox,
-            ctx,
-            home,
-            conn.db,
-            now_secs,
-            crate::persist::SHUTDOWN_SAVE_WAIT,
-        )
-        .await
-        {
-            Ok(()) => {} // committed; fall through to the clean exit.
-            Err(msg) => {
-                encode_into(
-                    out,
-                    &Value::error(ironcache_protocol::ErrorReply::err(format!(
-                        "Errors trying to SHUTDOWN. Check logs. ({msg})"
-                    ))),
-                    conn.proto,
-                );
-                return;
-            }
+            return;
         }
     }
 

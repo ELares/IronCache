@@ -335,8 +335,7 @@ mod uring_bootstrap {
         for ((index, inbox), conn_rx) in inboxes.into_iter().enumerate().zip(conn_receivers) {
             let shutdown = Arc::clone(&shutdown);
             let drain_shutdown = Arc::clone(&shutdown);
-            let serve = serve.clone();
-            let drain = drain.clone();
+            let (serve, drain, cfg) = (serve.clone(), drain.clone(), cfg.clone());
             let shard = ShardId { index, total };
             let handle = std::thread::Builder::new()
                 .name(format!("ironcache-shard-uring-{index}"))
@@ -355,9 +354,8 @@ mod uring_bootstrap {
                             // Bounded graceful join of the drain task (SHUTDOWN.md): the drain
                             // loop returns promptly on a flagged stop; this is the same final
                             // backstop bound the tokio bootstrap applies (the SHORT cutover grace
-                            // on a committed streamed-cutover exit, else the full DRAIN_GRACE).
-                            let drain_grace =
-                                tokio::time::sleep(crate::bootstrap::active_drain_grace());
+                            // on a committed streamed-cutover exit, else `drain_task_grace`).
+                            let drain_grace = tokio::time::sleep(cfg.active_drain_task_grace());
                             tokio::pin!(drain_grace);
                             tokio::select! {
                                 _ = drain_task => {}

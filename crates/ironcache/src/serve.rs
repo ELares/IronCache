@@ -146,12 +146,12 @@ pub(crate) use serve_classify::{
 #[cfg(test)]
 pub(crate) use serve_shard_state::SERVING_GATE_TEST_LOCK;
 pub(crate) use serve_shard_state::{
-    STORE_SLOTS_PER_DB, TRACKING, adopt_metrics_cell, adopt_process_memory_gauge,
-    ensure_shard_ring, ensure_shard_started, fresh_shard_store, install_receiver_flip_barrier,
-    is_serving, is_shard_loading, quiesce_shard, report_receiver_shard_committed,
-    scan_reserved_bits, set_replica_passive, set_serving, shard_blocking, shard_env, shard_pubsub,
-    shard_started_at, shard_state, shard_store, shard_tracking, shard_wheel, stash_shard_ring,
-    unquiesce_shard,
+    STORE_SLOTS_PER_DB, TRACKING, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge,
+    begin_steps, ensure_shard_ring, ensure_shard_started, fresh_shard_store,
+    install_receiver_flip_barrier, is_serving, is_shard_loading, quiesce_shard,
+    refuses_passed_on_writes, report_receiver_shard_committed, scan_reserved_bits,
+    set_replica_passive, set_serving, shard_blocking, shard_env, shard_pubsub, shard_started_at,
+    shard_state, shard_store, shard_tracking, shard_wheel, stash_shard_ring, unquiesce_shard,
 };
 // These shard-state items are referenced ONLY by the shard-state unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal
@@ -170,7 +170,7 @@ pub(crate) use serve_util::{ascii_upper, encode_into};
 // `main.rs` calls `serve::wait_for_signal` and matches `serve::SignalOutcome`; `serve_tests.rs`
 // (via `use super::*`) references `resolve_signal` / `apply_signal_flag`. Re-export the whole module
 // so all of those paths resolve unchanged.
-pub use serve_signal::{SignalOutcome, wait_for_signal};
+pub use serve_signal::{SignalOutcome, Signals, wait_for_signal};
 // `apply_signal_flag` and `resolve_signal` are referenced ONLY by the (deterministic) signal-seam
 // unit tests in `serve_tests.rs` (which `use super::*`), so their re-exports are `#[cfg(test)]`;
 // `resolve_signal` is additionally `#[cfg(unix)]` (the SIGUSR1 arm) like its test.
@@ -460,6 +460,7 @@ pub fn run_server_observed(
         // SHARD-OWNER ENDPOINTS (#517): in shard-owners mode, bind one listener per shard (port + i)
         // so a cluster-aware client routes each key to its owner's port and skips the internal hop.
         shard_owner_ports: config.cluster_mode == ironcache_config::ClusterMode::ShardOwners,
+        drain_task_grace: crate::final_save::drain_task_grace(config),
     };
 
     // The BOOT eviction policy NAME is leaked to a 'static str so INFO/ServerInfo can
@@ -1039,7 +1040,7 @@ pub fn run_server_observed(
             let persist = persist.clone();
             let ready = ready.clone();
             // The shutdown flag (the SAME one the signal handler flips) lets shard 0's drain loop
-            // drive the SAVE-ON-EXIT (#139) when a SIGTERM/SIGINT-triggered stop begins. `ready`
+            // save (#139) when a SIGTERM/SIGINT-triggered stop begins, and the others help. `ready`
             // is the per-shard readiness countdown (#152): this shard decrements it once its
             // load-on-boot has finished, so `/readyz` flips to 200 only after EVERY shard loaded.
             coordinator::run_drain_loop(index, rx, cutover_rx, ctx, inbox, persist, shutdown, ready)

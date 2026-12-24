@@ -37,10 +37,12 @@ and the binary swap choreography of self-upgrade (#83).
   save point is configured and `SHUTDOWN NOSAVE` suppresses the save even when one
   is [redis-shutdown-save-nosave-default]. IronCache keeps this Redis-compatible
   surface (ADR-0009) but binds "a save point is configured" to its own durability
-  model: because IronCache is ephemeral by default (ADR-0014), the unconfigured
-  binary has no save point, so a bare `SHUTDOWN` on a default deployment exits
-  without writing anything, which is the correct cache behavior and matches the
-  Redis default-when-no-save-point branch exactly.
+  model: a `data_dir` counts as one, also without a periodic save. Whoever gives the
+  server a place for its data wants to find it there after a planned stop. Because
+  IronCache is ephemeral by default (ADR-0014), the unconfigured binary has no save
+  point, so a bare `SHUTDOWN` on a default deployment exits without writing anything,
+  which is the correct cache behavior and matches the Redis
+  default-when-no-save-point branch exactly.
 - `SAVE` and `NOSAVE` are the only two modifiers v1 honors. The Redis ABORT and
   FORCE/NOW spelling and the `SHUTDOWN` reply-or-no-reply edge are deferred to the
   admin command surface (#150); this spec fixes the save semantics and the drain
@@ -60,7 +62,9 @@ and the binary swap choreography of self-upgrade (#83).
 - The save decision a signal-triggered stop uses is the same default as a bare
   `SHUTDOWN`: save iff a save point is configured
   [redis-shutdown-save-nosave-default]. There is one stop sequence; the command
-  modifiers and the signals are just two doors into it.
+  modifiers and the signals are just two doors into it. They differ in one point: if
+  the save fails, `SHUTDOWN` answers with an error and the server stays up, whereas
+  after a signal the process always ends.
 
 ### In-flight completion, connection drain, and write refusal
 
@@ -70,13 +74,12 @@ there is no cross-core stop barrier:
 1. **Stop admitting.** The accept path stops taking new connections (it reuses the
    admission accounting in ADMISSION.md #137, just biased to zero), so the
    in-flight set can only shrink.
-2. **Refuse writes.** Newly arriving write commands are rejected with a defined
-   error rather than executed or silently dropped, reusing the same OOM-write
-   rejection surface ADMISSION.md (#137) already defines for at-capacity writes,
-   so a draining server looks like a server that refuses writes for a stated
-   reason, not one that stalls or half-applies. Reads continue so clients can
-   finish a read-mostly transaction and migrate. This write-refusal-during-drain
-   is an IronCache design choice layered on the Redis-compatible error surface.
+2. **Refuse writes.** With a `data_dir`, newly arriving write commands are rejected
+   with `-LOADING`, the error that a streamed cutover uses, because clients know that
+   they have to try again after it. So every write that a client got an `OK` for is in
+   the snapshot. After a signal this starts at once; for `SHUTDOWN` it starts right
+   before the snapshot and ends if the save fails. Reads continue. Without a
+   `data_dir` there is nothing to protect, and writes go on until the end.
 3. **Complete in flight.** Commands already accepted and executing are allowed to
    finish; the server does not abandon a half-run multi-key command.
 4. **Drain connections.** Idle and finished connections are closed and their
@@ -87,6 +90,14 @@ there is no cross-core stop barrier:
    same mechanism CONNECTION_LIFECYCLE.md uses for a dead-peer wake, not parked
    past the grace window.
 5. **Persist if asked, then exit** (next two sections).
+
+With a `data_dir` the save (5) does not wait for the connections (4), and the process
+ends as soon as the save is done: an idle connection must not eat up the time that the
+save may need.
+
+The save needs all shards, so none of them leaves before it is over. Shard 0 makes it
+and tells the others. They cannot tell by themselves that they are no longer needed:
+shard 0 may still be busy with a slow command when they have nothing left to do.
 
 ### Optional save-on-exit composed with the durability tiers
 
@@ -141,32 +152,30 @@ there is no cross-core stop barrier:
 
 ### Exit-code and grace-timeout contract for orchestrators
 
-- The process exits `0` only on a fully completed graceful stop (drained, and the
-  resolved save, if any, durable). Any failure that left the stop incomplete (save
-  error, drain still outstanding at hard deadline, replica floor unmet at the
-  deadline) exits non-zero, so a supervisor can distinguish a clean stop from a
-  degraded one. The exact non-zero code map is an open question; the contract is
-  the 0-iff-clean split.
-- The stop sequence is bounded by an internal grace timeout chosen to fit inside
-  the two supervisors IronCache is deployed under:
+- The process exits `0` only if the resolved save, if any, is durable. A save that
+  failed, ran out of time or was cut off by a second signal exits with `1` and an
+  error in the log, so a supervisor can distinguish a clean stop from one that lost
+  data. Whether an unmet replica floor gets a code of its own is an open question.
+- A stop during the boot, before every shard has loaded its part of the snapshot and
+  with nothing written since, has nothing to save: it exits `0` at once.
+- The save, together with the wait for a save that is already running, is bounded by
+  `shutdown_save_timeout_secs`, 45 seconds by default. That fits inside the
+  supervisors IronCache is deployed under:
   - **Kubernetes** sends SIGTERM, runs the optional preStop hook first, waits
     `terminationGracePeriodSeconds` (default 30 seconds), then SIGKILLs the
     container if it has not exited [k8s-termination-grace-period-default-30s-sigterm-sigkill].
-    IronCache's drain plus any exit save must therefore complete inside the
-    operator's configured grace period (and the documentation must tell operators
-    to raise `terminationGracePeriodSeconds` when they enable a large exit save),
-    or the SIGKILL truncates it.
+    The Helm chart and the manifests here set it to 60 seconds and use 10 of them for
+    the preStop hook, which leaves 50. Whoever needs longer for a large dataset has to
+    raise both values.
   - **systemd** sends the stop signal (SIGTERM by default) and, if the unit has
     not stopped within `TimeoutStopSec` (default 90 seconds, from
     `DefaultTimeoutStopSec`), escalates to SIGKILL
-    [systemd-timeoutstopsec-default-90s-sigterm-sigkill]. The same internal grace
-    budget applies; the documented unit file sets `TimeoutStopSec` to cover the
-    worst-case exit save.
-- IronCache's own grace timeout is set below the tighter of the two host budgets
-  so the process always exits on its own terms (a clean exit code) before the
-  supervisor's SIGKILL fires. On reaching its own grace deadline mid-drain it
-  performs the resolved save attempt (or skips it for NOSAVE), then exits non-zero
-  to signal the truncation, rather than blocking until SIGKILL.
+    [systemd-timeoutstopsec-default-90s-sigterm-sigkill]. Some distributions ship a
+    shorter default, so the unit file sets the 90 seconds itself.
+  - **Docker** waits only 10 seconds by default. The compose files set
+    `stop_grace_period` to 60 seconds.
+- So the process always ends on its own terms, with an exit code that says whether the
+  data is saved, before the supervisor's SIGKILL fires.
 
 ### Shutdown observability
 
@@ -178,15 +187,9 @@ there is no cross-core stop barrier:
 
 ## Open questions
 
-- The internal grace-timeout default and whether it is a single budget or split
-  per phase (drain vs exit-save vs replica-wait), tuned on the harness (#8).
-- The exact non-zero exit-code map (save-error vs drain-timeout vs unmet replica
-  floor) an orchestrator can branch on.
+- Whether a slow drain and an unmet replica floor get exit codes of their own.
 - Whether shutdown-WAIT shares the global grace timeout or has its own bound, and
   the default replica count it waits for (interacts with ADR-0026 and #147).
-- Whether write refusal during drain returns the literal OOM-write error byte
-  string (ADMISSION.md #137) or a distinct shutting-down error tier (interacts
-  with the error catalog ERRORS.md #18 and the differential oracle #97).
 - The full `SHUTDOWN` modifier grammar beyond SAVE/NOSAVE (ABORT, FORCE/NOW) and
   its reply edge, deferred to the admin command surface (#150).
 - Coordinating the stop sequence with the #83 binary swap so a self-upgrade reuses
@@ -195,28 +198,26 @@ there is no cross-core stop barrier:
 ## Acceptance and test hooks
 
 - On a default (ephemeral, no save point) deployment, a bare `SHUTDOWN` exits
-  without writing any artifact; `SHUTDOWN SAVE` writes a snapshot anyway and
-  `SHUTDOWN NOSAVE` never does, even with a save point configured
-  [redis-shutdown-save-nosave-default].
+  without writing any artifact, and `SHUTDOWN SAVE` is an error; with a `data_dir`
+  both write a snapshot, with or without a save interval, and `SHUTDOWN NOSAVE` never
+  does [redis-shutdown-save-nosave-default].
 - SIGTERM and SIGINT each drive the full graceful sequence (not an in-handler
   exit), resolve the same save default as a bare `SHUTDOWN`, and a second stop
   signal during an in-progress drain escalates to an immediate exit
   [redis-sigterm-sigint-graceful-shutdown].
 - During drain: new connections are refused, new writes get the defined refusal
-  error while reads still succeed, in-flight commands complete, and a blocked
+  error while reads still succeed, every write that was acknowledged is there after
+  the restart, in-flight commands complete, and a blocked
   BLPOP client is woken rather than parked past the grace window (reusing the
   #140 teardown and #137 surfaces).
 - A configured exit save drives the forkless snapshot path (no fork+COW), advances
   `durable_offset` to cover it, and an injected fsync failure makes the stop
   fail-closed (non-zero exit, no clean exit over unwritten data), per
   PERSISTENCE.md.
-- Exit code is 0 iff the stop completed cleanly (drained and any save durable);
-  a drain that hits the grace deadline exits non-zero.
-- The internal grace timeout completes drain plus exit save before the supervisor
-  SIGKILL under both a Kubernetes 30 s `terminationGracePeriodSeconds`
-  [k8s-termination-grace-period-default-30s-sigterm-sigkill] and a systemd 90 s
-  `TimeoutStopSec` [systemd-timeoutstopsec-default-90s-sigterm-sigkill]; a sample
-  Pod spec (with preStop) and a sample unit file are shipped and tested.
+- Exit code is 0 iff any save is durable; a save that fails, hits
+  `shutdown_save_timeout_secs` or is cut off by a second signal exits non-zero.
+- The default of that limit is below what the shipped Pod spec (with preStop), the
+  compose files and the unit file grant.
 - A replication source with shutdown-WAIT enabled holds exit until the replica
   floor or the grace timeout is reached, and advertises only the WAIT floor, not
   strong consistency (ADR-0026, JEPSEN_PLAN.md).

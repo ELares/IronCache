@@ -263,10 +263,11 @@ backups tagged with the IronCache version that produced them.
 - **Retention + immutability.** Keep enough history to survive a
   logical-corruption you notice late; object-lock / versioned buckets defend
   backups against the same credential compromise that could delete your cluster.
-- **Right-size the safety budgets.** `terminationGracePeriodSeconds` must cover the
-  save-on-exit and the `startupProbe` must cover the reload, or a large dataset
-  loses its shutdown save or CrashLoops on restore. See `deploy/values.yaml` and
-  `docs/UPGRADE.md`.
+- **Right-size the safety budgets.** `shutdown_save_timeout_secs` (default 45) limits the
+  save when the server stops, `terminationGracePeriodSeconds` must cover the preStop sleep
+  and that save, and the `startupProbe` must cover the reload, or a large dataset loses its
+  shutdown save or CrashLoops on restore. A stop that did not save exits with a non-zero
+  code. See `deploy/helm/ironcache/values.yaml` and `docs/UPGRADE.md`.
 
 Related: `deploy/SCALING.md` (resize safety), `docs/UPGRADE.md` (rolling upgrades),
 `deploy/K8S_READINESS_PLAN.md` (the broader operational picture and the planned

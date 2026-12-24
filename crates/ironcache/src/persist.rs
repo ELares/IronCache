@@ -87,16 +87,6 @@ use crate::coordinator::{self, Inbox};
 /// `spec_of` registry (like `__ICEXISTS`).
 pub const ICSAVE: &[u8] = b"__ICSAVE";
 
-/// The bound for the EXIT-path save wait (#139, H1/L1): the longest an exit path (a `SHUTDOWN SAVE`,
-/// a bare `SHUTDOWN` with a policy, or a SIGTERM save-on-exit) will (a) wait for a busy save latch to
-/// free before its own fresh save, and (b) let its OWN save fan-out run before giving up. It is sized
-/// like the drain grace (a few seconds): generous for a healthy save, far under any supervisor's
-/// hard-kill grace. On a genuinely wedged save the exit proceeds best-effort rather than hanging
-/// forever (the in-flight save MAY still commit its prior-or-partial state; we cannot do better
-/// without unbounded waiting). The wait is driven through the Runtime timer SEAM (ADR-0003), never
-/// wall-clock.
-pub const SHUTDOWN_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// The poll cadence the exit-path latch wait uses while it waits for a busy save to free the latch
 /// (#139, H1). On a single-threaded shard executor each timer await YIELDS to the in-flight save
 /// task so it can run to completion + drop its `SaveGuard`; this short tick keeps the wait responsive
@@ -163,6 +153,11 @@ pub struct PersistState {
     /// once a durable BASE save re-establishes the base as the dirty "since" point. Irrelevant (never
     /// read) when `snapshot_deltas` is off. Relaxed; node-level cold state.
     pub needs_base: std::sync::atomic::AtomicBool,
+    /// Whether this process has staged a handoff snapshot on tmpfs that no durable save has replaced
+    /// yet ([`Self::remove_staged_handoff`]).
+    pub handoff_staged: std::sync::atomic::AtomicBool,
+    /// How the save before the end of the process is going.
+    pub final_save: crate::final_save::FinalSave,
 }
 
 impl PersistState {
@@ -190,6 +185,8 @@ impl PersistState {
             // A base is OWED at boot: dirty tracking arms only at the first save's epoch cut, so the
             // first durable save must be a full base to capture the pre-tracking writes (#676).
             needs_base: std::sync::atomic::AtomicBool::new(true),
+            handoff_staged: std::sync::atomic::AtomicBool::new(false),
+            final_save: crate::final_save::FinalSave::new(config),
         }))
     }
 
@@ -329,6 +326,26 @@ impl PersistState {
         self.save_id.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Remove the handoff snapshot that this process has staged, if there is one: a durable save has
+    /// just replaced it. It would only take up memory, and the next boot would take it for the newer
+    /// one if both are from the same second. A staging dir that we have not written stays, because
+    /// it has the same name for every server on the host.
+    fn remove_staged_handoff(&self) {
+        let Some(base) = self.handoff_base.as_deref() else {
+            return;
+        };
+        if self.handoff_staged.swap(false, Ordering::Relaxed) {
+            let dir = crate::handoff::handoff_staging_dir(base);
+            if let Err(e) = crate::handoff::remove_staging_dir(&dir) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "ironcache: could not remove the handoff snapshot that the last save has replaced"
+                );
+            }
+        }
+    }
+
     /// Note that ONE shard has finished its load-on-boot; the shard that drives the countdown to
     /// zero cleans up the ephemeral tmpfs handoff (#390). Cleanup runs EXACTLY ONCE, AFTER the last
     /// shard has read the snapshot -- a per-shard load reads EVERY manifest file, so removing the
@@ -338,13 +355,11 @@ impl PersistState {
         // fetch_sub returns the PRE-decrement value; `== 1` means this call took it to 0 (last shard).
         if self.shards_pending_load.fetch_sub(1, Ordering::AcqRel) == 1 {
             if let Some(dir) = self.handoff_cleanup_dir.as_deref() {
-                match std::fs::remove_dir_all(dir) {
+                match crate::handoff::remove_staging_dir(dir) {
                     Ok(()) => tracing::info!(
                         dir = %dir.display(),
                         "ironcache upgrade: cleaned up the tmpfs handoff snapshot after load-on-boot"
                     ),
-                    // Already gone (a concurrent cleanup / never written): nothing to do.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => tracing::warn!(
                         dir = %dir.display(),
                         error = %e,
@@ -728,6 +743,7 @@ async fn save_all_to_dir(
                 // A committed DURABLE save (base OR delta) durably persists everything up to the drain,
                 // so it becomes the valid "since" point -> clear the base-owed flag (deltas may resume).
                 persist.clear_needs_base();
+                persist.remove_staged_handoff();
             } else {
                 // A handoff commits only to tmpfs (the durable base is NOT advanced), so `needs_base`
                 // stays forced (set after the fan-out): the next durable save re-bases.
@@ -775,7 +791,8 @@ pub async fn do_handoff_save_all(
             // Truncate any stale staging dir left by a crashed prior handoff so this handoff starts
             // from a clean tmpfs dir (a leftover file the new manifest does not reference is ignored
             // on load, but clearing it keeps /dev/shm tidy and bounds the RAM footprint).
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = crate::handoff::remove_staging_dir(&dir);
+            persist.handoff_staged.store(true, Ordering::Relaxed);
             let outcome =
                 save_all_to_dir(persist, inbox, ctx, home, db, save_unix_secs, &dir, false).await;
             if outcome.is_err() {
@@ -871,9 +888,7 @@ impl PersistState {
 /// snapshot and every write since was lost. Waiting for the latch to free guarantees that in-flight
 /// save commits (or that we then run a fresh one) before exit.
 ///
-/// A `None` return is the LOW-case wedged-save outcome: a genuinely stuck save never frees the latch,
-/// so the caller proceeds to a BEST-EFFORT exit (it logs + exits rather than hanging forever; the
-/// in-flight save may still commit its prior-or-partial state). This bounds the worst case.
+/// A `None` return means that the other save took too long, or is stuck: nothing is saved.
 ///
 /// Holds NO borrow across the await (it only touches the `saving` atomic + the timer), so it cannot
 /// deadlock the in-flight save it is waiting on.
@@ -900,39 +915,6 @@ pub async fn wait_to_begin_save(
         }
     }
     None
-}
-
-/// Run [`do_save_all`] on an EXIT path with a BOUNDED fan-out (#139, L1: a wedged sibling whose drain
-/// loop is ALIVE but stuck never answers + never drops its oneshot sender, so a bare `do_save_all`
-/// awaits FOREVER -- the signal path escapes via the second-signal force-exit watcher, but a pure
-/// `SHUTDOWN SAVE` command had no escape). This races the save against the Runtime timer SEAM
-/// (ADR-0003): on timeout it surfaces a failed/partial save (`Err`) so the EXIT path can proceed
-/// (reply an error and still exit, or best-effort exit) rather than hang.
-///
-/// The caller MUST hold the save latch (a [`SaveGuard`]) for the duration, exactly like
-/// [`do_save_all`]. The NORMAL SAVE / BGSAVE / periodic paths are UNCHANGED (they keep the plain
-/// `do_save_all`); only the exit paths use this bound, where a hang is the real hazard.
-pub async fn do_save_all_bounded(
-    persist: &Arc<PersistState>,
-    inbox: &Inbox,
-    ctx: &ServerContext,
-    home: ShardId,
-    db: u32,
-    save_unix_secs: u64,
-    timeout: std::time::Duration,
-) -> Result<(), String> {
-    use ironcache_runtime::Runtime;
-    let rt = ironcache_runtime::TokioRuntime::new();
-    tokio::select! {
-        biased;
-        result = do_save_all(persist, inbox, ctx, home, db, save_unix_secs) => result,
-        () = rt.timer(timeout) => {
-            // The timeout cancels the in-flight `do_save_all` (its own failure-recording never runs),
-            // so record the failed outcome here so INFO `rdb_last_bgsave_status` reports `err` (#549).
-            persist.record_save_failed();
-            Err("save fan-out timed out (a shard did not answer in time)".to_owned())
-        }
-    }
 }
 
 /// LOAD a committed snapshot into the per-shard stores at boot (#58 load-on-boot), RE-SHARDING every
@@ -1146,6 +1128,8 @@ mod tests {
             save_id: AtomicU64::new(0),
             saving: AtomicBool::new(false),
             needs_base: AtomicBool::new(true),
+            handoff_staged: AtomicBool::new(false),
+            final_save: crate::final_save::FinalSave::default(),
         })
     }
 
@@ -1169,6 +1153,8 @@ mod tests {
             save_id: AtomicU64::new(0),
             saving: AtomicBool::new(false),
             needs_base: AtomicBool::new(true),
+            handoff_staged: AtomicBool::new(false),
+            final_save: crate::final_save::FinalSave::default(),
         });
         // No manifest yet -> the seed leaves LASTSAVE at 0 (the pre-snapshot posture).
         p.seed_last_save_from_manifest();
@@ -1191,6 +1177,28 @@ mod tests {
             "the seed never overwrites a fresher in-process save"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A durable save removes the handoff snapshot that it replaces, but only if this process has
+    /// staged it: the dir may belong to another server on the host.
+    #[test]
+    fn only_our_own_staged_handoff_is_removed() {
+        let base = std::env::temp_dir().join(format!("ic-staged-test-{}", std::process::id()));
+        let staging = crate::handoff::handoff_staging_dir(&base);
+        std::fs::create_dir_all(&staging).expect("temp dir");
+        let mut p = latch_state();
+        Arc::get_mut(&mut p).unwrap().handoff_base = Some(base.clone());
+
+        p.remove_staged_handoff();
+        assert!(staging.exists(), "not ours");
+        p.handoff_staged.store(true, Ordering::Relaxed);
+        p.remove_staged_handoff();
+        assert!(!staging.exists(), "ours");
+
+        std::fs::create_dir_all(&staging).expect("temp dir");
+        p.remove_staged_handoff();
+        assert!(staging.exists(), "another one has come since");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The RAII guard serializes: while it is held a second `try_begin_save` is denied, and dropping

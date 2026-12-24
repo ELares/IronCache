@@ -47,6 +47,9 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
+    # The server saves when it is stopped, for up to 45s (shutdown_save_timeout_secs). Docker
+    # would kill it after 10s.
+    stop_grace_period: 60s
     restart: unless-stopped
 
 volumes:

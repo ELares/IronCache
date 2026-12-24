@@ -6,7 +6,7 @@
 //! publish post-dispatch hooks. Behavior-preserving relocation: the bodies are byte-identical.
 
 use super::{
-    BlockPark, ShardState, ShardStoreImpl, ascii_upper, deregister_all_subscriptions,
+    BlockPark, ShardState, ShardStoreImpl, ascii_upper, begin_steps, deregister_all_subscriptions,
     dispatch_spanning_combine, encode_into, handle_acl_command, handle_blocking_live,
     handle_persist_command, handle_request, handle_shutdown_command, info_reply_includes_keyspace,
     is_fan_out_multikey, is_fan_out_spanning_combine, is_fan_out_spanning_move,
@@ -20,6 +20,7 @@ use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, Request, TimingWheel, UnixMillis, route};
+use ironcache_storage::Watch as _;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -601,8 +602,8 @@ fn moved_if_unowned(
 /// `ASKING` itself just SETS the flag (handled in the router) and must NOT consume the flag it is
 /// about to set, so for the `ASKING` command this returns `false` WITHOUT touching `conn.asking`.
 /// For EVERY other command it reads the flag, CLEARS it, and returns its prior value. Calling this
-/// EXACTLY ONCE at the top of `route_and_dispatch` -- before any early return (pubsub / in_multi /
-/// WATCH) -- is what guarantees a set flag can never LEAK into a later command (the adversarial-
+/// EXACTLY ONCE at the top of `route_and_dispatch` -- before any early return (a refusal / pubsub /
+/// in_multi / WATCH) -- is what guarantees a set flag can never LEAK into a later command (the adversarial-
 /// review Finding 1 hole). It is a single bool read+write; a non-cluster / non-migrating connection
 /// never sets `asking`, so the value is always `false` and the static path is unaffected.
 pub(crate) fn consume_one_shot_asking(cmd_upper: &[u8], conn: &mut ConnState) -> bool {
@@ -831,6 +832,12 @@ pub(crate) async fn route_and_dispatch(
         remote_owner,
     } = plan;
 
+    // HA-6: every command uses the one-shot ASKING up, also one that is refused below (no login, no
+    // permission, `-LOADING`) or handled before the cluster redirect (pub/sub, a transaction, WATCH). If a
+    // command left the flag behind, the next one would run here on a slot that this node does not own: a
+    // SET would write a key that nobody finds again. Only the redirect looks at `asking`.
+    let asking = consume_one_shot_asking(&cmd_upper, conn);
+
     // -- THE HOISTED NOAUTH CHOKEPOINT (production security fix). This is the SINGLE earliest
     // point after the command name is known but BEFORE any interception, cross-shard fan-out,
     // CLUSTER-mutator proposal, persistence/shutdown handling, MULTI queueing, or local dispatch.
@@ -925,28 +932,18 @@ pub(crate) async fn route_and_dispatch(
         && ironcache_server::request_is_write_for_pause(&cmd_upper, conn.in_multi, &conn.queued)
     {
         state_rc.borrow_mut().counters.on_command();
-        encode_into(
-            out,
-            &ironcache_server::Value::error(ironcache_protocol::ErrorReply::loading()),
-            conn.proto,
-        );
+        let mut error = ironcache_protocol::ErrorReply::loading();
+        if cmd_upper == b"EXEC" {
+            // This ends the transaction like any other EXEC. The client thinks so too, and would get
+            // QUEUED for whatever it sends next.
+            store_rc.borrow_mut().unwatch(&conn.watch);
+            conn.clear_watch();
+            conn.clear_txn();
+            error = ironcache_protocol::ErrorReply::exec_abort_because(&error);
+        }
+        encode_into(out, &ironcache_server::Value::error(error), conn.proto);
         return false;
     }
-
-    // HA-6: consume the one-shot ASKING EXACTLY ONCE PER COMMAND, BEFORE any early return
-    // (pubsub interception / in_multi / WATCH cluster-redirect / WATCH cross-shard / the internal-
-    // verb gate), so a set flag can NEVER leak into a later command. Previously the flag was
-    // captured + cleared only inside the `ctx.cluster` block below, but the early returns above it
-    // left `conn.asking` still true: `ASKING` then `SUBSCRIBE ch` (pubsub early return) then `GET
-    // <key in an IMPORTING slot>` would see asking == true and serve LOCALLY on a node that does
-    // NOT own the slot (a following `SET` there writes an orphaned key -> divergence / lost write
-    // on a migration abort). `ASKING` itself (the command, handled below) must NOT clear the flag
-    // it is about to set, so it is excluded here. Capturing for every OTHER command -- including
-    // the early-returning ones -- means the flag is consumed once and the leak is closed; the
-    // captured `asking` local is read by the migration redirect in the cluster block. A non-cluster
-    // / non-migrating connection never sets `asking`, so this is a single bool read+write on the
-    // cold path and the default static path is byte-unchanged.
-    let asking = consume_one_shot_asking(&cmd_upper, conn);
 
     // HA-6 ASKING-IN-MULTI: carry the PRE-MULTI one-shot ASKING into the transaction it opens. The
     // one-shot is consumed PER COMMAND above (so it cannot LEAK past a command), which would
@@ -1563,6 +1560,29 @@ pub(crate) async fn route_and_dispatch(
         && ctx.info.cluster_enabled)
         .then(|| ironcache_server::parse_slot_scan(request))
         .flatten();
+
+    // A write that takes several steps on several shards is done as a whole before the save at the end of
+    // the process, or it does not begin.
+    let in_steps = multikey_fan_out
+        || spanning_set_fan_out
+        || spanning_move_fan_out
+        || spanning_msetnx
+        || matches!(route, route::CommandClass::WholeKeyspace);
+    let _steps = if in_steps && ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[])
+    {
+        let Ok(steps) = begin_steps() else {
+            state_rc.borrow_mut().counters.on_command();
+            encode_into(
+                out,
+                &ironcache_server::Value::error(ironcache_protocol::ErrorReply::loading()),
+                conn.proto,
+            );
+            return false;
+        };
+        steps
+    } else {
+        None
+    };
 
     let close = if matches!(route, route::CommandClass::WholeKeyspace) {
         // WHOLE-KEYSPACE dispatch. In Static/Raft the keyspace is ONE logical whole, so a

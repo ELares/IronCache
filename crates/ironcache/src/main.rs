@@ -381,8 +381,9 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // (SIGUSR1). A cutover runs the in-server host BEFORE any shutdown flag; on a COMMIT it sets the
     // flag so the normal graceful drain runs (shard 0 exits(0)); on a non-commit it resumes serving
     // and loops back to wait for the next signal (the OLD keeps full authority).
+    let mut signals = serve::Signals::new();
     loop {
-        match serve::wait_for_signal(&flag) {
+        match serve::wait_for_signal(signals.as_mut(), &flag, handles.persist.as_ref()) {
             serve::SignalOutcome::Shutdown => break,
             serve::SignalOutcome::Cutover => {
                 match drive_cutover(&cfg, &set, &handles.cutover_control) {
@@ -391,7 +392,7 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
                         // shutdown flag: the drain paths then use the SHORT `CUTOVER_DRAIN_GRACE` (the OLD
                         // closes its already-quiesced client connections promptly so a client retrying
                         // `-LOADING` reconnects to the NEW immediately -- sub-second stall), and shard 0
-                        // SKIPS the redundant save-on-exit (the NEW already durably promoted state@E). A
+                        // SKIPS the redundant save (the NEW already durably promoted state@E). A
                         // committed cutover is a handoff, not a leisurely shutdown; SIGINT/SIGTERM never
                         // sets this flag, so their full-`DRAIN_GRACE` graceful stop is byte-unchanged.
                         ironcache_runtime::bootstrap::mark_cutover_exit();
@@ -411,13 +412,25 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     tracing::info!("ironcache: shutting down");
 
     // GRACEFUL STOP (#139, SHUTDOWN.md). The shutdown flag is set (by `wait_for_signal` on
-    // SIGINT/SIGTERM, or above on a committed cutover). `shutdown_and_join` now drives the bounded
-    // per-shard drain AND the SIGNAL-DRIVEN SAVE-ON-EXIT: when a save policy is configured, shard 0's
-    // drain loop performs a final save (reusing the atomic SAVE path) then `exit(0)`s (the
-    // orchestrator contract); the bootstrap awaits each shard's drain task (bounded by the drain
-    // grace) before joining, so the join naturally waits for shard 0's save to commit rather than
-    // racing it. With NO save policy (the default / NOSAVE posture) no save runs and this is the
-    // unchanged clean stop -> the function returns Ok and `main` exits 0.
+    // SIGINT/SIGTERM, or above on a committed cutover). With persistence the server saves first, and
+    // the process ends as soon as that is over: it does not wait for connections that are still open.
+    // After a cutover the NEW has everything already. Without persistence there is nothing to save, and
+    // `shutdown_and_join` drives the bounded per-shard drain.
+    let persist = handles
+        .persist
+        .as_deref()
+        .filter(|_| !ironcache_runtime::bootstrap::is_cutover_exit());
+    if let Some(persist) = persist {
+        if let Err(reason) = ironcache::final_save::wait(persist) {
+            tracing::error!(
+                %reason,
+                "ironcache: STOPPED WITHOUT SAVING; everything written since the last good snapshot is lost"
+            );
+            anyhow::bail!("stopped without saving: {reason}");
+        }
+        tracing::info!("ironcache: everything is saved -> exit 0");
+        return Ok(());
+    }
     if set.shutdown_and_join().is_err() {
         // A shard thread panicked; surface it as a non-zero exit rather than
         // pretending shutdown was clean.
@@ -818,7 +831,7 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
     // #391 PR-6 STREAMED LIVE-CUTOVER SELECTION: when a `handoff_socket` is configured, the upgrade
     // takes the STREAMED live-cutover path (a sibling receiver + a live keyspace stream over a unix
     // socket to a committed serve-flip, with a bounded sub-second write pause and no acked-write loss)
-    // instead of the default #390 tmpfs SAVE -> swap -> restart. The gate is fail-SAFE toward the
+    // instead of the default SAVE -> swap -> restart. The gate is fail-SAFE toward the
     // default: a config that does not load, or one with NO `handoff_socket`, yields `None` and the
     // byte-unchanged default flow below runs -- the streamed path is entered ONLY when it is
     // explicitly configured, so a default deployment's upgrade is untouched.
@@ -847,16 +860,17 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
         resp_addr: args.resp_addr.clone(),
         auth,
         health_timeout: std::time::Duration::from_secs(args.health_timeout),
+        save_timeout: std::time::Duration::from_secs(args.save_timeout),
         no_rollback: args.no_rollback,
         yes: args.yes,
         allow_same: args.allow_same,
         no_freeze: args.no_freeze,
     };
 
-    // FETCHED sources (--from-url / --to) hand the orchestrator a DERIVED per-binary manifest whose
-    // AUTHENTICITY was already verified at fetch time when a key is pinned (fetch_release downloads
-    // + verifies the real SHA256SUMS.minisig fail-closed), so they run integrity-only downstream.
-    // The LOCAL --binary flow runs the full pinned-key selection (minisign over the operator's real
+    // A release archive (--from-url, --to, or a local one) hands the orchestrator a DERIVED per-binary
+    // manifest. Its AUTHENTICITY was already verified when it was unpacked, against the real
+    // SHA256SUMS.minisig (fail-closed), so it runs integrity-only downstream.
+    // A bare local --binary runs the full pinned-key selection (minisign over the operator's real
     // SHA256SUMS + .minisig when a key is committed).
     let outcome = if fetched.is_some() {
         upgrade::run_integrity_only(&resolved)
@@ -892,7 +906,7 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
 }
 
 /// `ironcache upgrade` STREAMED live-cutover path (#391 PR-6), selected when `handoff_socket` is
-/// configured. Unlike the default #390 path -- which SAVEs to tmpfs, swaps the binary, and RESTARTs
+/// configured. Unlike the default path -- which SAVEs, swaps the binary, and RESTARTs
 /// the unit (a short process restart) -- the streamed live cutover keeps the OLD process serving while
 /// it streams its live keyspace to a freshly-spawned sibling, then flips write authority to the NEW at
 /// a single committed linearization point with no acknowledged-write loss and no orphaned-backlog RST.
@@ -920,12 +934,12 @@ fn cmd_upgrade_streamed(
         socket = %plan.socket.display(),
         "ironcache upgrade: STREAMED live-cutover path selected (handoff_socket configured). The \
          live old->new cutover is driven by the running server via the upgrade orchestrator (sibling \
-         spawn + streamed handoff + committed serve-flip); the default tmpfs swap+restart is NOT run."
+         spawn + streamed handoff + committed serve-flip); the default swap + restart is NOT run."
     );
     println!(
         "streamed live-cutover selected: handoff socket {}. The running ironcache server drives the \
          sibling spawn + live keyspace stream to a committed serve-flip (no acked-write loss, no \
-         connection RST via the inherited listener). The default tmpfs swap+restart path is not used.",
+         connection RST via the inherited listener). The default swap + restart path is not used.",
         plan.socket.display()
     );
     Ok(())
@@ -1058,13 +1072,13 @@ fn describe_stall(step: ironcache_repl::UpgradeStep) -> String {
 
 /// Resolve the upgrade's binary source into a `(binary, sha256sums)` pair plus the optional fetch
 /// guard. EXACTLY ONE source must be given (#394):
-/// - LOCAL: `--binary <path>` + `--sha256sums <path>`.
+/// - LOCAL: `--binary <path>` + `--sha256sums <path>`, where the path is a release archive or a bare binary.
 /// - REMOTE explicit: `--from-url <url>` + `--sums-url <url>`.
 /// - REMOTE GitHub: `--to <version|latest>` (+ optional `--repo`), which resolves this platform's
 ///   asset URLs itself.
 ///
-/// The two remote paths download + verify the tarball, extract the binary, and return the
-/// [`fetch::Fetched`] guard (its temp dir must outlive the run).
+/// A release archive is verified (after the download, on the remote paths), its binary is extracted, and the
+/// [`fetch::Fetched`] guard returned (its temp dir must outlive the run).
 fn resolve_upgrade_source(
     args: &cli::UpgradeArgs,
 ) -> anyhow::Result<(
@@ -1073,6 +1087,11 @@ fn resolve_upgrade_source(
     Option<ironcache::upgrade::fetch::Fetched>,
 )> {
     use ironcache::upgrade::fetch;
+
+    let from_archive = |release: fetch::Fetched| {
+        let (binary, sums) = (release.binary.clone(), release.sha256sums.clone());
+        (binary, sums, Some(release))
+    };
 
     // Exactly one of the three source modes must be selected.
     let n_sources = [
@@ -1116,11 +1135,7 @@ fn resolve_upgrade_source(
         println!("upgrade: fetching {tarball_url}");
         let fetched = fetch::fetch_release(&tarball_url, &sums_url, bounds)
             .context("fetching the release from GitHub")?;
-        return Ok((
-            fetched.binary.clone(),
-            fetched.sha256sums.clone(),
-            Some(fetched),
-        ));
+        return Ok(from_archive(fetched));
     }
 
     // REMOTE explicit: `--from-url <url>` + `--sums-url <url>`.
@@ -1142,11 +1157,7 @@ fn resolve_upgrade_source(
             "upgrade: fetched + verified the tarball; installing the extracted binary {}",
             fetched.binary.display()
         );
-        return Ok((
-            fetched.binary.clone(),
-            fetched.sha256sums.clone(),
-            Some(fetched),
-        ));
+        return Ok(from_archive(fetched));
     }
 
     // LOCAL: `--binary <path>` + `--sha256sums <path>`.
@@ -1158,6 +1169,12 @@ fn resolve_upgrade_source(
         .sha256sums
         .clone()
         .ok_or_else(|| anyhow::anyhow!("--binary requires --sha256sums"))?;
+    if fetch::is_release_archive(&binary) {
+        println!("upgrade: unpacking {}", binary.display());
+        let release = fetch::unpack_release(&binary, &sums, fetch::FetchBounds::default())
+            .context("unpacking the release archive")?;
+        return Ok(from_archive(release));
+    }
     Ok((binary, sums, None))
 }
 
@@ -1189,6 +1206,15 @@ mod tests {
         assert_eq!(bin, std::path::PathBuf::from("/tmp/ic"));
         assert_eq!(sums, std::path::PathBuf::from("/tmp/SUMS"));
         assert!(fetched.is_none(), "local mode does not fetch");
+    }
+
+    #[test]
+    fn a_local_release_archive_is_unpacked() {
+        let archive = "/nowhere/ironcache-1.2.3-linux-amd64-musl.tar.gz";
+        let args = parse_upgrade(&["--binary", archive, "--sha256sums", "/nowhere/SHA256SUMS"]);
+        let err = resolve_upgrade_source(&args).expect_err("there is no such file");
+        let err = format!("{err:#}");
+        assert!(err.contains("unpacking") && err.contains(archive), "{err}");
     }
 
     #[test]

@@ -838,6 +838,16 @@ fn raft_mode_slot_migration_asks_serves_under_asking_and_flips_to_moved() {
             "the dirtied transaction (queue-time MOVED) must EXECABORT, got {exec_abort:?}"
         );
 
+        // ---- (5d) A command that is refused uses ASKING up as well: the GET after it is MOVED.
+        let ok = cmd(&mut clients[dest_idx], &["ACL", "SETUSER", "default", "-echo"]).await;
+        assert!(ok.starts_with("+OK"), "{ok:?}");
+        let ask_ok = cmd(&mut clients[dest_idx], &["ASKING"]).await;
+        assert!(ask_ok.starts_with("+OK"), "ASKING should reply +OK, got {ask_ok:?}");
+        let refused = cmd(&mut clients[dest_idx], &["ECHO", "x"]).await;
+        assert!(refused.starts_with("-NOPERM"), "{refused:?}");
+        let moved = cmd(&mut clients[dest_idx], &["GET", &key]).await;
+        assert!(moved.starts_with("-MOVED"), "{moved:?}");
+
         // ---- (6) THE FLIP: commit SETSLOT <slot> NODE <dest> (ownership transfer). On apply, DEST
         // owns and the migration clears on every node. SRC then serves MOVED (NOT ASK) to DEST.
         let r = cmd(

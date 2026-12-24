@@ -65,6 +65,22 @@ pub struct ShardConfig {
     /// round-robin. Uses DISTINCT PORTS (not `SO_REUSEPORT`), so it is portable and needs no kernel
     /// accept-balancing.
     pub shard_owner_ports: bool,
+    /// How long a stopping shard waits for its drain task once its connections are done, before it
+    /// leaves without it: [`DRAIN_GRACE`], or longer if the drain task has something to finish first.
+    /// After a committed cutover it is [`CUTOVER_DRAIN_GRACE`] in any case.
+    pub drain_task_grace: Duration,
+}
+
+impl ShardConfig {
+    /// The [`Self::drain_task_grace`] that this stop should use.
+    #[must_use]
+    pub(crate) fn active_drain_task_grace(&self) -> Duration {
+        if is_cutover_exit() {
+            CUTOVER_DRAIN_GRACE
+        } else {
+            self.drain_task_grace
+        }
+    }
 }
 
 /// A handle to a running set of shards, used to signal graceful shutdown and join.
@@ -102,14 +118,14 @@ pub const CUTOVER_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 /// Set once, by the binary, IMMEDIATELY before it flips the shutdown flag on a COMMITTED streamed
 /// cutover (#638). It selects the [`CUTOVER_DRAIN_GRACE`] fast drain (below) instead of
-/// [`DRAIN_GRACE`], and lets the save-on-exit host SKIP the redundant final save (the NEW already
+/// [`DRAIN_GRACE`], and lets shard 0 SKIP the redundant final save (the NEW already
 /// durably promoted state@E). A process-global because the process is exiting immediately after a
 /// commit and the flag is never cleared; the normal SIGINT/SIGTERM shutdown NEVER sets it, so that
 /// path keeps the full [`DRAIN_GRACE`] byte-for-byte.
 static CUTOVER_EXIT: AtomicBool = AtomicBool::new(false);
 
 /// Mark this shutdown as a COMMITTED streamed-cutover handoff (#638): the drain paths use the SHORT
-/// [`CUTOVER_DRAIN_GRACE`] and the save host skips the redundant final save. Called by the binary on
+/// [`CUTOVER_DRAIN_GRACE`] and shard 0 skips the redundant final save. Called by the binary on
 /// the committed-cutover branch ONLY, before it flips the shutdown flag.
 pub fn mark_cutover_exit() {
     CUTOVER_EXIT.store(true, Ordering::SeqCst);
@@ -286,9 +302,8 @@ mod tokio_bootstrap {
         // shutdown flag, so a per-shard background task (the cross-shard drain loop, and #58
         // persistence load/save) can name its own shard (e.g. its `dump-shard-<index>.icss`
         // snapshot file) AND observe a graceful stop. The shutdown flag is the SAME `Arc<AtomicBool>`
-        // [`ShardSet::shutdown_flag`] hands the signal handler, so shard 0's drain loop can drive the
-        // SAVE-ON-EXIT (#139, SHUTDOWN.md) when a signal flips it, before the shard threads join. The
-        // index is the same `ShardId.index` the serve closure sees, so the two agree.
+        // [`ShardSet::shutdown_flag`] hands the signal handler, so the drain loops can save (#139,
+        // SHUTDOWN.md) when a signal flips it, before the shard threads join. The index is the same `ShardId.index` the serve closure sees, so the two agree.
         D: Fn(usize, I, Arc<AtomicBool>) -> DFut + Clone + Send + 'static,
         DFut: Future<Output = ()> + 'static,
     {
@@ -376,11 +391,10 @@ mod tokio_bootstrap {
         // vec is consumed (into_iter) so each `I` is owned by exactly one shard thread.
         for ((index, inbox), conn_rx) in inboxes.into_iter().enumerate().zip(conn_receivers) {
             let shutdown = Arc::clone(&shutdown);
-            // A second clone of the same flag for the drain loop: shard 0's drain loop watches it to
-            // drive the SAVE-ON-EXIT (#139) on a graceful stop, alongside the serve loop's own watch.
+            // A second clone of the same flag for the drain loop, which saves (#139) on a graceful
+            // stop, alongside the serve loop's own watch.
             let drain_shutdown = Arc::clone(&shutdown);
-            let serve = serve.clone();
-            let drain = drain.clone();
+            let (serve, drain, cfg) = (serve.clone(), drain.clone(), cfg.clone());
             let shard = ShardId { index, total };
             let handle = std::thread::Builder::new()
                 .name(format!("ironcache-shard-{index}"))
@@ -418,15 +432,13 @@ mod tokio_bootstrap {
                             // `block_on` returns (which would otherwise DROP the fire-and-forget drain
                             // task the instant the serve loop ends, cancelling a half-run save-on-exit
                             // on shard 0). The drain loop now watches the shutdown flag and RETURNS
-                            // promptly on a graceful stop (shard 0 runs its save then `exit(0)`s, the
-                            // others finish a brief bounded post-flag drain), so this join adds no
-                            // steady-state shutdown latency. It is still BOUNDED by the active drain
-                            // grace as a final backstop: a wedged drain task can never trap shutdown --
-                            // on the deadline we proceed and the drop cancels whatever is left (the
-                            // prior committed snapshot stays valid). On a committed cutover exit (#638)
-                            // this is the SHORT `CUTOVER_DRAIN_GRACE` (the NEW already promoted
-                            // state@E); on a normal SIGINT/SIGTERM stop it is the full `DRAIN_GRACE`.
-                            let drain_grace = tokio::time::sleep(active_drain_grace());
+                            // promptly on a graceful stop: once the save is over, or after a brief
+                            // bounded drain if there is none. It is still BOUNDED by
+                            // `drain_task_grace` as a final backstop: a wedged drain task can never trap
+                            // shutdown -- on the deadline we proceed and the drop cancels whatever is
+                            // left. On a committed cutover exit (#638) this is the SHORT
+                            // `CUTOVER_DRAIN_GRACE` (the NEW already promoted state@E).
+                            let drain_grace = tokio::time::sleep(cfg.active_drain_task_grace());
                             tokio::pin!(drain_grace);
                             tokio::select! {
                                 _ = drain_task => {}
@@ -739,6 +751,7 @@ mod tests {
             shards: 1,
             bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             shard_owner_ports: false,
+            drain_task_grace: DRAIN_GRACE,
         };
         let serve = |_rt: TokioRuntime,
                      _s: tokio::net::TcpStream,

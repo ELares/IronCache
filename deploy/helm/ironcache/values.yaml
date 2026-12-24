@@ -52,7 +52,8 @@ cluster:
 persistence:
   # data_dir is the SINGLE enable switch for durable persistence AND the durable
   # Raft log. Strongly recommended for any cluster (the Raft log must survive a
-  # pod restart). When false the pod uses an emptyDir (data lost on reschedule).
+  # pod restart). When false the pod uses an emptyDir (data lost on reschedule). The server
+  # saves into that, too, when it stops, so the data survives a restart of the container.
   enabled: true
   # The PVC mount path == data_dir.
   mountPath: /var/lib/ironcache
@@ -68,10 +69,9 @@ persistence:
     - ReadWriteOnce
   # Periodic background save policy (#58): SAVE every `saveIntervalSecs` if at
   # least `saveMinChanges` keyspace writes happened since the last save. This bounds the RPO.
-  # 0 DISABLES the save policy: ONLY explicit SAVE/BGSAVE persist -- and with no save policy the
-  # SIGTERM save-on-exit is ALSO a no-op (Redis SHUTDOWN-save-iff-configured semantics), so a
-  # graceful pod stop exits WITHOUT writing. Keep > 0 for durability across rolling restarts; the
-  # default 900 is what makes the save-on-exit fire (see docs/UPGRADE.md, deploy/BACKUP.md).
+  # 0 DISABLES the periodic save: only an explicit SAVE/BGSAVE and a graceful stop (SIGTERM,
+  # SHUTDOWN) persist, so a crash loses everything written since then. See docs/UPGRADE.md and
+  # deploy/BACKUP.md.
   saveIntervalSecs: 900
   saveMinChanges: 1
 
@@ -319,11 +319,13 @@ containerSecurityContext:
       - ALL
 
 # StatefulSet rolling-update + termination tuning. terminationGracePeriodSeconds
-# must cover preStop.sleepSeconds + the connection drain + the save-on-exit; if it is
-# too small the kubelet SIGKILLs mid-save and truncates the snapshot. Size it (and the
-# startupProbe budget below) from your worst-case dataset: roughly
-# preStopSleep + drain(~5s) + (snapshot_bytes / save_throughput) + margin. Raise to
-# 120-180s for datasets over ~5GB or slow storage.
+# must cover preStop.sleepSeconds + the save that the server makes when it stops; if it is
+# too small the kubelet SIGKILLs mid-save. The server limits that save itself, to 45s by
+# default (`shutdown_save_timeout_secs`, or the env var IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS),
+# and exits with a non-zero code if it does not make it. Size both (and the startupProbe
+# budget below) from your worst-case dataset: roughly (snapshot_bytes / save_throughput) +
+# margin for the limit, and preStopSleep + limit + 5s here. Raise this one to 120-180s, and the
+# limit with it, for datasets over ~5GB or slow storage.
 terminationGracePeriodSeconds: 60
 
 # --- Graceful lifecycle (P0 hardening) ----------------------------------------

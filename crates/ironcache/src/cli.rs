@@ -139,14 +139,17 @@ pub enum Command {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, clap::Args)]
 pub struct UpgradeArgs {
-    /// Path to the NEW ironcache binary to install (the LOCAL source). Its sha256 must match its
-    /// entry in `--sha256sums`, and it must run + report a version. Mutually exclusive with the
-    /// remote `--from-url` fetch (#394); exactly one source must be given.
+    /// Path to the release archive to install, as it was published
+    /// (`ironcache-<version>-linux-<arch>-<libc>.tar.gz`; the LOCAL source). Its sha256 must match its
+    /// entry in `--sha256sums`. A bare binary works too, but the published `SHA256SUMS` only lists the
+    /// archives. The new binary must run + report a version. Mutually exclusive with the remote
+    /// `--from-url` fetch (#394); exactly one source must be given.
     #[arg(long, value_name = "PATH")]
     pub binary: Option<PathBuf>,
 
     /// Path to the release `SHA256SUMS` to verify `--binary` against (its sha256 must equal the
-    /// entry whose file name matches `--binary`'s basename). Required with `--binary`.
+    /// entry whose file name matches `--binary`'s basename). Its signature, `SHA256SUMS.minisig`, has
+    /// to be next to it. Required with `--binary`.
     #[arg(long, value_name = "PATH")]
     pub sha256sums: Option<PathBuf>,
 
@@ -205,6 +208,11 @@ pub struct UpgradeArgs {
     #[arg(long, value_name = "SECS", default_value_t = 30)]
     pub health_timeout: u64,
 
+    /// How long (seconds) the running server may take for its SAVE before the upgrade is called off.
+    /// Writes wait meanwhile. A large data set on a slow disk needs more.
+    #[arg(long, value_name = "SECS", default_value_t = 60)]
+    pub save_timeout: u64,
+
     /// Skip auto-rollback on a failed health gate: leave the new binary in place and report failure
     /// (for an operator who wants to debug the new binary in situ).
     #[arg(long)]
@@ -222,9 +230,10 @@ pub struct UpgradeArgs {
 
     /// Opt OUT of the lossless write-freeze (#388). By default `ironcache upgrade` issues a node-wide
     /// `CLIENT PAUSE WRITE` before the final SAVE so NO acknowledged write is lost across the upgrade.
-    /// `--no-freeze` skips that and behaves exactly as before (SAVE-first only), accepting the tiny
-    /// window where the old process can ack a write that is not in the snapshot -- for a read-mostly
-    /// or rebuildable cache where availability matters more than that window.
+    /// `--no-freeze` skips that (SAVE-first only). A server from a release that does not have
+    /// `shutdown_save_timeout_secs` then loses the writes that it still acknowledges after the SAVE,
+    /// which it can do for up to 5 seconds; a newer one saves them when it is stopped. For a
+    /// read-mostly or rebuildable cache where availability matters more than that.
     #[arg(long)]
     pub no_freeze: bool,
 

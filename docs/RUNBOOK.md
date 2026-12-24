@@ -162,7 +162,7 @@ Load-bearing fields per section:
   AOF), `persistence_enabled`, `save` (the active policy `"<secs> <changes>"`, empty when
   off), `rdb_last_bgsave_status:ok|err` (the explicit last-save outcome, added in #549).
   A failed save flips it to `err`; corroborate with `rdb_last_save_time` staleness and the
-  save-on-exit / BGSAVE log lines below.
+  log lines below.
 - `# Stats`: `total_connections_received`, `total_commands_processed`,
   `instantaneous_ops_per_sec` (coarse ops/sec), `rejected_connections` (refused by the
   `maxclients` gate), `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`.
@@ -235,7 +235,7 @@ owning shard -- use with care), `DEBUG SET-ACTIVE-EXPIRE <0|1>`,
 ### Persistence + lifecycle
 `SAVE` (blocking snapshot), `BGSAVE` (background snapshot), `LASTSAVE` (unix time of the
 last successful save -- an upgrade watches this advance), `DBSIZE`, `SHUTDOWN [SAVE|NOSAVE]`.
-`SHUTDOWN` with no modifier saves iff a save point is configured (see
+`SHUTDOWN` with no modifier saves iff a `data_dir` is configured (see
 [Hung or slow shutdown](#hung-or-slow-graceful-shutdown) and `docs/design/SHUTDOWN.md`).
 
 ### CLUSTER / ACL
@@ -351,18 +351,18 @@ indexed below with the file that emits them. Message text is verbatim.
   (fields `shard`, `budget_bytes`, `used_bytes`) -> raise `maxmemory` or the snapshot will
   not fully load; writes will hit `-OOM`.
 
-### Graceful shutdown / save-on-exit (#139/#543, `serve.rs` + `coordinator.rs`)
-- WARN `ironcache: second stop signal -> forcing immediate exit` -- a second SIGTERM/SIGINT
-  during an in-progress drain escalated to an immediate exit.
-- INFO `ironcache: save-on-exit complete -> exit 0` / `ironcache: SHUTDOWN -> exit 0`
+### Graceful shutdown and its save (#139/#543, `main.rs` + `final_save.rs`)
+- INFO `ironcache: everything is saved -> exit 0` / `ironcache: SHUTDOWN -> exit 0`
   (field `mode`) -- a clean stop.
-- WARN `ironcache: save-on-exit: a prior save did not finish within SHUTDOWN_SAVE_WAIT;
-  exiting best-effort (the in-flight save may still commit)` -- a save was already running
-  at stop.
-- ERROR `ironcache: save-on-exit failed (the prior committed snapshot stays valid)`
-  (field `error`) -> the exit save failed (e.g. full disk); the PREVIOUS committed snapshot
-  is still intact but this stop lost the newest writes. See
-  [Full-disk SAVE failure](#full-disk-save-failure).
+- ERROR `ironcache: STOPPED WITHOUT SAVING; everything written since the last good snapshot
+  is lost` (field `reason`), exit code 1 -> the save at the end failed (e.g. full disk, see
+  [Full-disk SAVE failure](#full-disk-save-failure)) or was not finished within
+  `shutdown_save_timeout_secs`.
+- ERROR `ironcache: SHUTDOWN: could not save; staying up` (field `error`) -- the client got
+  the same error. The server goes on; `SHUTDOWN NOSAVE` ends it without saving.
+- WARN `ironcache: second stop signal -> forcing immediate exit` -- a second SIGTERM/SIGINT
+  during a stop ended the process at once. With `unsaved=true` the save was not done, and
+  the exit code is 1.
 
 ### Raft / cluster (`crates/ironcache/src/raft_boot.rs`)
 - ERROR `persisted raft state at <log> uses an incompatible node-id scheme; this build
@@ -471,21 +471,22 @@ climbs.
 
 ### Hung or slow graceful shutdown
 Symptom: `systemctl restart` / a k8s rollout takes a long time, or the supervisor SIGKILLs
-the pod. Background: SIGTERM/SIGINT drive an ordered drain (stop admitting, refuse writes,
-complete in-flight, drain connections, optional save-on-exit) -- see
-`docs/design/SHUTDOWN.md`. #543 fixed a hang in this path.
+the pod. Background: SIGTERM/SIGINT drive an ordered stop (stop admitting, refuse writes,
+complete in-flight, drain connections, save) -- see `docs/design/SHUTDOWN.md`. #543 fixed a
+hang in this path.
 1. In the log, find the last shutdown line: `ironcache: shutting down` then either
-   `... -> exit 0` (clean) or the `second stop signal -> forcing immediate exit` WARN.
-2. A slow stop is almost always the exit SAVE: a bare `SHUTDOWN` (and a signal-driven stop)
-   saves iff a save point is configured. On a large keyspace the save can exceed the
-   supervisor grace window. Raise Kubernetes `terminationGracePeriodSeconds` / systemd
-   `TimeoutStopSec` to cover the worst-case save, or stop with `SHUTDOWN NOSAVE` when you do
-   not need the exit snapshot.
-3. If you must stop NOW, a second SIGTERM/SIGINT escalates to an immediate exit (the WARN
-   above); this can truncate an in-flight save (non-zero exit).
-4. `save-on-exit failed` ERROR at stop -> the save could not be written (see
-   [Full-disk SAVE failure](#full-disk-save-failure)); the previous committed snapshot is
-   still valid.
+   `... -> exit 0` (clean), `STOPPED WITHOUT SAVING`, or the `second stop signal -> forcing
+   immediate exit` WARN. Nothing after `shutting down` means that the supervisor killed it.
+2. A slow stop is almost always the SAVE that every stop makes if a `data_dir` is
+   configured. It may take `shutdown_save_timeout_secs` (default 45), with the wait for a
+   save that is already running. For a large keyspace raise that limit, and with it what the
+   supervisor grants: Kubernetes `terminationGracePeriodSeconds` (which also has to cover the
+   preStop sleep), systemd `TimeoutStopSec`, `docker stop -t`. Or stop with `SHUTDOWN NOSAVE`
+   when you do not need the snapshot.
+3. If you must stop NOW, a second SIGTERM/SIGINT ends the process at once (the WARN above),
+   with exit code 1 if that cut off the save.
+4. `STOPPED WITHOUT SAVING` -> its `reason` says why; for a write error see
+   [Full-disk SAVE failure](#full-disk-save-failure).
 
 ### Failed upgrade rollback / empty boot
 Symptom: after a downgrade or a rolled-back `ironcache upgrade`, a node boots with an empty
@@ -553,7 +554,7 @@ any <log>.snap) or migrate the persisted state.`
    the wiped raft state and must be re-applied.
 3. A fresh node (no persisted raft state) never hits this; it only fires when non-empty
    recovered state is fully disjoint from the topology-derived id set.
-Symptom: `SAVE`/`BGSAVE` errors, the exit save logs `save-on-exit failed`, or
+Symptom: `SAVE`/`BGSAVE` errors, a stop logs `STOPPED WITHOUT SAVING`, or
 `rdb_last_save_time` stops advancing while `rdb_changes_since_last_save` climbs.
 1. `df -h <data_dir mount>` -- a full or read-only volume is the usual cause.
 2. `INFO persistence` -- `rdb_last_save_time` (staleness) and `rdb_changes_since_last_save`
@@ -565,7 +566,7 @@ Symptom: `SAVE`/`BGSAVE` errors, the exit save logs `save-on-exit failed`, or
    then `BGSAVE` and confirm `LASTSAVE` advances.
 4. `rdb_last_bgsave_status:ok|err` (INFO `# Persistence`, #549) is the explicit signal: it
    flips to `err` on a failed save. Corroborate with `rdb_last_save_time` staleness and the
-   `save-on-exit failed` / BGSAVE log lines.
+   log line of the stop.
 
 ---
 

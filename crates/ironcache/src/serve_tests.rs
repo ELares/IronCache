@@ -916,6 +916,8 @@ fn a_failed_save_flips_rdb_last_bgsave_status_to_err() {
         save_id: AtomicU64::new(0),
         saving: AtomicBool::new(false),
         needs_base: AtomicBool::new(true),
+        handoff_staged: AtomicBool::new(false),
+        final_save: crate::final_save::FinalSave::default(),
     });
     // Before any save the status is ok (Redis parity).
     assert!(persist.stats.last_bgsave_ok(), "default status is ok");

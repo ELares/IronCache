@@ -102,7 +102,7 @@
         "saveIntervalSecs": {
           "type": "integer",
           "minimum": 0,
-          "description": "Periodic background save interval. 0 DISABLES the save policy AND the SIGTERM save-on-exit (a graceful stop then exits without writing). Keep > 0 for durability across rolling restarts."
+          "description": "Periodic background save interval. 0 switches the regular saves off; the server still saves when it is stopped. Keep > 0, so that a crash loses no more than the last interval."
         },
         "saveMinChanges": {
           "type": "integer",

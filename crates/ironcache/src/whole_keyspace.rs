@@ -46,25 +46,14 @@ use ironcache_env::{Env, Rng};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ProtoVersion, Request, ScanCursor, Value};
 
-/// MERGE the per-shard `DBSIZE` partials into one Integer: SUM the per-shard counts. A
-/// per-shard error reply (shard-unavailable) contributes 0 (that shard's count is unknown;
-/// summing 0 is the least-surprising degradation for a count under partial unavailability,
-/// and unavailability only happens during shutdown). A non-Integer non-Error reply cannot
-/// occur (the per-shard `cmd_dbsize` always returns an Integer or a wrong-arity Error).
+/// MERGE the per-shard `DBSIZE` partials into one Integer: SUM the per-shard counts, or the
+/// error of a shard (a wrong arity, or the shard is gone, because the server is shutting down).
+/// A non-Integer non-Error reply cannot occur (the per-shard `cmd_dbsize` always returns an
+/// Integer or a wrong-arity Error).
 #[must_use]
 pub fn merge_dbsize(replies: Vec<(usize, ShardReply)>) -> Value {
-    // A wrong-arity DBSIZE returns the SAME Error on every shard; surface it (not a sum).
-    if let Some((_, r)) = replies
-        .iter()
-        .find(|(_, r)| matches!(r.value, Value::Error(_)))
-    {
-        if let Value::Error(e) = &r.value {
-            // Only surface a genuine command Error (e.g. wrong arity), not the
-            // shard-unavailable degradation, which we treat as a 0 contribution below.
-            if !coordinator::is_shard_unavailable(e) {
-                return Value::error(e.clone());
-            }
-        }
+    if let Some(error) = coordinator::first_error(&replies) {
+        return Value::error(error);
     }
     let mut total: i64 = 0;
     for (_, r) in replies {
@@ -76,21 +65,16 @@ pub fn merge_dbsize(replies: Vec<(usize, ShardReply)>) -> Value {
 }
 
 /// MERGE the per-shard `KEYS pattern` partials: CONCATENATE the per-shard key arrays into
-/// one array. Order is irrelevant (Redis promises none). A per-shard Error that is NOT the
-/// shard-unavailable degradation (e.g. wrong arity, identical on every shard) is surfaced;
-/// shard-unavailable contributes no keys.
+/// one array, or the error of a shard. Order is irrelevant (Redis promises none).
 #[must_use]
 pub fn merge_keys(replies: Vec<(usize, ShardReply)>) -> Value {
+    if let Some(error) = coordinator::first_error(&replies) {
+        return Value::error(error);
+    }
     let mut out: Vec<Value> = Vec::new();
     for (_, r) in replies {
-        match r.value {
-            Value::Array(Some(keys)) => out.extend(keys),
-            Value::Error(e) if !coordinator::is_shard_unavailable(&e) => {
-                // A genuine command error (wrong arity) is identical on every shard: surface it.
-                return Value::error(e);
-            }
-            // shard-unavailable (or an empty array): contribute nothing.
-            _ => {}
+        if let Value::Array(Some(keys)) = r.value {
+            out.extend(keys);
         }
     }
     Value::Array(Some(out))
@@ -101,28 +85,16 @@ pub fn merge_keys(replies: Vec<(usize, ShardReply)>) -> Value {
 /// and TRUNCATE the union to `limit`, so the client never receives more than it asked for even though
 /// every shard could supply up to `limit`. Order across shards is irrelevant (Redis promises no
 /// `GETKEYSINSLOT` order); within a shard it is the stable scan order, so the result is deterministic.
-/// A genuine per-shard command Error is surfaced; shard-unavailable contributes no keys.
+/// The error of a shard is surfaced.
 #[must_use]
 pub fn merge_getkeysinslot(replies: Vec<(usize, ShardReply)>, limit: usize) -> Value {
-    let mut out: Vec<Value> = Vec::new();
-    for (_, r) in replies {
-        match r.value {
-            Value::Array(Some(keys)) => {
-                for k in keys {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    out.push(k);
-                }
-            }
-            Value::Error(e) if !coordinator::is_shard_unavailable(&e) => {
-                return Value::error(e);
-            }
-            _ => {}
+    match merge_keys(replies) {
+        Value::Array(Some(mut keys)) => {
+            keys.truncate(limit);
+            Value::Array(Some(keys))
         }
+        error => error,
     }
-    out.truncate(limit);
-    Value::Array(Some(out))
 }
 
 /// MERGE the per-shard `FLUSHDB`/`FLUSHALL` partials: `+OK` IFF EVERY shard succeeded; any
@@ -131,12 +103,7 @@ pub fn merge_getkeysinslot(replies: Vec<(usize, ShardReply)>, limit: usize) -> V
 /// believes the keyspace is empty when a shard failed to clear.
 #[must_use]
 pub fn merge_flush(replies: &[(usize, ShardReply)]) -> Value {
-    for (_, r) in replies {
-        if let Value::Error(e) = &r.value {
-            return Value::error(e.clone());
-        }
-    }
-    Value::ok()
+    coordinator::first_error(replies).map_or_else(Value::ok, Value::error)
 }
 
 /// MERGE the per-shard `RANDOMKEY` partials: collect the NON-nil per-shard keys and pick
@@ -145,25 +112,18 @@ pub fn merge_flush(replies: &[(usize, ShardReply)]) -> Value {
 /// ([`Value::Null`] degraded per proto by the encoder) if every shard's db was empty.
 ///
 /// The pick is UNIFORM OVER THE SHARDS-THAT-HAVE-A-KEY, NOT over all keys (a
-/// proportional-to-size pick is explicitly not required this pass; documented). A
-/// per-shard wrong-arity Error is surfaced; shard-unavailable contributes no candidate.
+/// proportional-to-size pick is explicitly not required this pass; documented). The
+/// error of a shard is surfaced.
 #[must_use]
 pub fn merge_randomkey(replies: Vec<(usize, ShardReply)>, pick: u64) -> Value {
-    let mut candidates: Vec<Value> = Vec::new();
-    for (_, r) in replies {
-        match r.value {
-            // A non-nil bulk-string key is a candidate.
-            Value::BulkString(Some(_)) => candidates.push(r.value),
-            // A genuine command error (e.g. wrong arity, identical on every shard) is
-            // surfaced; shard-unavailable is the degradation we ignore (no candidate).
-            Value::Error(e) if !coordinator::is_shard_unavailable(&e) => {
-                return Value::error(e);
-            }
-            // RESP-null variants (that shard's db is empty) + the ignored degradation:
-            // contribute no candidate.
-            _ => {}
-        }
+    if let Some(error) = coordinator::first_error(&replies) {
+        return Value::error(error);
     }
+    // A shard whose db is empty has a null for an answer, and no candidate.
+    let keys = replies.into_iter().map(|(_, r)| r.value);
+    let mut candidates: Vec<Value> = keys
+        .filter(|key| matches!(key, Value::BulkString(Some(_))))
+        .collect();
     if candidates.is_empty() {
         return Value::Null;
     }
@@ -176,9 +136,9 @@ pub fn merge_randomkey(replies: Vec<(usize, ShardReply)>, pick: u64) -> Value {
 /// (#531): each shard replied an Array of `databases` Integers (`[db_len(0), db_len(1), ...]`);
 /// fold them element-wise so `totals[db]` is the whole node's DBSIZE for `db` -- EXACTLY the sum
 /// the cross-shard DBSIZE merge ([`merge_dbsize`]) produces per db, since each shard reports the
-/// SAME `db_len` its DBSIZE partial does. A shard-unavailable / error reply contributes 0 (that
-/// shard's counts are unknown; 0 is the least-surprising degradation and unavailability only
-/// happens during shutdown), mirroring [`merge_dbsize`].
+/// SAME `db_len` its DBSIZE partial does. Unlike there, a shard that answers with an error (it is
+/// gone, because the server is shutting down) counts as empty: `INFO` still has a lot to say
+/// without these numbers.
 #[must_use]
 pub fn merge_keyspace_counts(replies: Vec<(usize, ShardReply)>, databases: usize) -> Vec<u64> {
     let mut totals = vec![0u64; databases];
@@ -589,43 +549,27 @@ mod tests {
     }
 
     #[test]
-    fn getkeysinslot_merge_surfaces_a_real_error_not_unavailable() {
-        // A genuine command error (identical on every shard) is surfaced.
+    fn an_answer_without_the_part_of_a_shard_is_an_error() {
+        let gone = || {
+            let error = ErrorReply::err(coordinator::SHARD_UNAVAILABLE_MSG);
+            (1, reply(Value::error(error)))
+        };
+        let missing = |merged: Value| assert_eq!(merged, gone().1.value);
+        missing(merge_dbsize(vec![(0, reply(Value::Integer(4))), gone()]));
+        let keys = || (0, reply(Value::Array(Some(vec![bulk("a")]))));
+        missing(merge_keys(vec![keys(), gone()]));
+        missing(merge_getkeysinslot(vec![keys(), gone()], 10));
+        missing(merge_randomkey(vec![(0, reply(bulk("a"))), gone()], 7));
+        missing(merge_flush(&[(0, reply(Value::ok())), gone()]));
+    }
+
+    #[test]
+    fn getkeysinslot_merge_surfaces_an_error() {
         let replies = vec![
             (0, reply(Value::Array(Some(vec![bulk("a")])))),
             (1, reply(Value::error(ErrorReply::err("Invalid slot")))),
         ];
         assert!(matches!(merge_getkeysinslot(replies, 10), Value::Error(_)));
-        // A shard-unavailable degradation contributes nothing (not surfaced).
-        let replies = vec![
-            (0, reply(Value::Array(Some(vec![bulk("a")])))),
-            (
-                1,
-                reply(Value::error(ErrorReply::err(
-                    coordinator::SHARD_UNAVAILABLE_MSG,
-                ))),
-            ),
-        ];
-        assert_eq!(
-            merge_getkeysinslot(replies, 10),
-            Value::Array(Some(vec![bulk("a")]))
-        );
-    }
-
-    #[test]
-    fn dbsize_merge_unavailable_shard_contributes_zero() {
-        let replies = vec![
-            (0, reply(Value::Integer(4))),
-            (
-                1,
-                // The shared wording (FIX 6) so this test stays coupled to the real
-                // shard-unavailable message the merge classifier recognizes.
-                reply(Value::error(ErrorReply::err(
-                    coordinator::SHARD_UNAVAILABLE_MSG,
-                ))),
-            ),
-        ];
-        assert_eq!(merge_dbsize(replies), Value::Integer(4));
     }
 
     #[test]

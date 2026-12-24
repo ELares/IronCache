@@ -44,6 +44,7 @@ fn shard_owners_rejects_systemd_socket_activation() {
         shards: 2,
         bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6390),
         shard_owner_ports: true,
+        drain_task_grace: ironcache_runtime::bootstrap::DRAIN_GRACE,
     };
     let serve = |_rt: TokioRuntime,
                  _s: tokio::net::TcpStream,

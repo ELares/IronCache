@@ -116,6 +116,8 @@ pub struct UpgradeArgs {
     pub auth: Option<String>,
     /// The health-gate budget (default [`DEFAULT_HEALTH_TIMEOUT`]).
     pub health_timeout: Duration,
+    /// How long the old server may take for the SAVE before the upgrade is called off.
+    pub save_timeout: Duration,
     /// Skip auto-rollback on a failed health gate (leave the new binary in place + report failure).
     pub no_rollback: bool,
     /// Skip the interactive confirm prompt (operator-asserted go-ahead). Also permits proceeding
@@ -168,9 +170,9 @@ pub enum UpgradeError {
         reason: String,
     },
     /// The SAVE-first step failed for a reason OTHER than "no persistence" (e.g. a connect/auth/IO
-    /// error, or the server reported the save did not advance). This is FATAL (we do not swap over
-    /// an unconfirmed save) regardless of `--yes`, because it means we cannot reason about data
-    /// safety at all (distinct from the honest "no persistence configured" case). When the
+    /// error, a save that failed, or the server reported the save did not advance). This is FATAL (we
+    /// do not swap over an unconfirmed save) regardless of `--yes`, because it means we cannot reason
+    /// about data safety at all (distinct from the honest "no persistence configured" case). When the
     /// write-freeze was already in place, the orchestrator UNPAUSEs the still-living old process
     /// before returning this, so an aborted upgrade never leaves production write-frozen.
     #[error("SAVE-first failed: {source}{unfreeze}")]
@@ -178,8 +180,9 @@ pub enum UpgradeError {
         /// The underlying SAVE-first error.
         #[source]
         source: SaveError,
-        /// A human-readable suffix describing the abort-time UNPAUSE outcome (empty when the freeze
-        /// was not in place, e.g. under `--no-freeze` or no persistence).
+        /// A human-readable suffix that says what became of the write-freeze and the save policy of
+        /// the old process, see [`release_on_abort`] (empty when there is nothing to say, e.g. under
+        /// `--no-freeze`).
         unfreeze: String,
     },
     /// The lossless write-freeze (#388) could not be established (connect/auth/protocol/timeout on
@@ -198,8 +201,7 @@ pub enum UpgradeError {
         /// The underlying filesystem error.
         #[source]
         source: SwapError,
-        /// A human-readable suffix describing the abort-time UNPAUSE outcome (empty when the freeze
-        /// was not in place, e.g. under `--no-freeze`).
+        /// As in [`Self::Save`].
         unfreeze: String,
     },
     /// Restarting the unit via the [`ServiceManager`] failed. The restart is the step that would have
@@ -211,8 +213,7 @@ pub enum UpgradeError {
         unit: String,
         /// The underlying service-manager error.
         source: service::ServiceError,
-        /// A human-readable suffix describing the abort-time UNPAUSE outcome (empty when the freeze
-        /// was not in place, e.g. under `--no-freeze`).
+        /// As in [`Self::Save`].
         unfreeze: String,
     },
     /// The health gate failed: the restarted server did not come back ready + on the expected
@@ -229,13 +230,16 @@ pub enum UpgradeError {
     /// Failed early (no on-disk change) rather than swapping then auto-rolling-back a healthy binary.
     #[error(
         "the unit does not expose /readyz at {addr}; the health gate cannot run -- add \
-         `--metrics-addr {addr}` to the unit's ExecStart (no on-disk change was made): {reason}"
+         `--metrics-addr {addr}` to the unit's ExecStart (no on-disk change was made): \
+         {reason}{unfreeze}"
     )]
     ReadyzPreflight {
         /// The readyz address that was unreachable.
         addr: String,
         /// The underlying probe reason.
         reason: String,
+        /// As in [`Self::Save`].
+        unfreeze: String,
     },
     /// The operator declined the confirm prompt.
     #[error("upgrade aborted by the operator at the confirm prompt")]
@@ -385,7 +389,9 @@ impl Confirm for StderrConfirm {
 ///    state after which no acknowledged write is lost. On ANY abort after this point and before the
 ///    restart, the old process is UNPAUSEd so production is never left frozen.
 /// 5. SAVE-FIRST: trigger a synchronous fsync'd `SAVE` and confirm `LASTSAVE` advanced, so the
-///    in-memory working set survives the restart. With NO persistence, require `--yes`.
+///    in-memory working set survives the restart. With NO persistence, require `--yes`. Then switch
+///    the old server's save policy off: the save that it would make when it is stopped can ruin the
+///    snapshot ([`save`]). On ANY abort after this point the policy is put back.
 /// 6. SWAP atomically (`target -> target.old`, `target.new -> target`), keeping one rollback slot.
 /// 7. RESTART the unit ([`ServiceManager`]): the old (frozen) process dies here, so the freeze needs
 ///    no explicit unpause; the new process boots UNPAUSED from the complete snapshot.
@@ -440,10 +446,10 @@ where
     // freeze must be lifted there as well. (When the SAVE then reports NO persistence, the freeze was
     // a harmless no-op write-pause -- it cannot help a non-persisted cache -- cleared by the abort
     // path or by the dying old process under `--yes`.)
-    // `freeze_state` carries whether the write-freeze is ACTIVE (it persists past this call, through
-    // the swap + restart, where the dying old process clears it) so the swap-failure / restart-failure
-    // paths below -- which also run with the old, still-frozen process alive -- can lift it.
-    let (save_confirmed, freeze_state) = freeze_save_preflight(&pauser, &saver, &probe, args)?;
+    // `held` says what the old process is kept from: writes, and saving on its own. That persists past
+    // this call, through the swap + restart, where the dying old process clears it, so the failure
+    // paths below -- which also run with the old process alive -- can give it back.
+    let (save_confirmed, held) = freeze_save_preflight(&pauser, &saver, &probe, args)?;
 
     // 4c. Capture the PRE-RESTART uptime baseline U0 (review fix #2): the gate requires the
     // post-restart uptime to be SMALL and STRICTLY BELOW this, so a no-op restart / stale process
@@ -458,12 +464,13 @@ where
     // 5. SWAP atomically (never-absent single-rename idiom): stage <target>.new, hard-link (or copy)
     // the current target to <target>.old, then ONE atomic rename(.new -> target). target is NEVER
     // absent; never opens the live executable for write (no ETXTBSY). A swap FAILURE returns while the
-    // old (frozen) process is still alive, so UNPAUSE it first -- a failed swap never leaves prod
-    // write-frozen.
+    // old (frozen) process is still alive, so RELEASE it first -- a failed swap never leaves prod
+    // write-frozen, or without its periodic saves.
     if let Err(source) = swap::swap(&resolved.path, &args.target) {
-        return Err(unfreeze_on_abort(
+        return Err(release_on_abort(
             &pauser,
-            &freeze_state,
+            &saver,
+            &held,
             UpgradeError::Swap {
                 source,
                 unfreeze: String::new(),
@@ -474,11 +481,12 @@ where
 
     // 6. RESTART the unit onto the new binary. This is the step that KILLS the old (frozen) process,
     // clearing the freeze on the happy path. A restart FAILURE may leave the old process alive AND
-    // frozen, so UNPAUSE it (best effort -- harmless if it actually did die) before returning.
+    // frozen, so RELEASE it (best effort -- harmless if it actually did die) before returning.
     if let Err(source) = service.restart(&args.unit) {
-        return Err(unfreeze_on_abort(
+        return Err(release_on_abort(
             &pauser,
-            &freeze_state,
+            &saver,
+            &held,
             UpgradeError::Restart {
                 unit: args.unit.clone(),
                 source,
@@ -514,15 +522,15 @@ where
             // 8. AUTO-ROLLBACK on any miss (unless --no-rollback).
             let reason = reason.to_string();
             tracing::error!(%reason, "upgrade: health gate FAILED");
-            if args.no_rollback {
-                Err(UpgradeError::HealthGate {
-                    reason,
-                    rollback: " (--no-rollback: the new binary is left in place)".to_owned(),
-                })
+            let rollback = if args.no_rollback {
+                " (--no-rollback: the new binary is left in place)".to_owned()
             } else {
-                let rollback = perform_rollback(&service, &probe, args, current_version.as_deref());
-                Err(UpgradeError::HealthGate { reason, rollback })
-            }
+                perform_rollback(&service, &probe, args, current_version.as_deref())
+            };
+            // If the restart has not done anything, the old process is still there. Release it only
+            // now: another restart, for the rollback, must not make it save on its way out.
+            release(&pauser, &saver, &held);
+            Err(UpgradeError::HealthGate { reason, rollback })
         }
     }
 }
@@ -610,8 +618,8 @@ fn verify_and_confirm<V: Verifier>(
 /// write can be acknowledged: the SAVE captures a state after which nothing acked exists outside it.
 /// On the happy path the old process later dies at the restart and the freeze evaporates with it (no
 /// explicit unpause). On ANY abort here (a failed SAVE, no persistence without `--yes`, or a failed
-/// pre-flight) the old process keeps running, so we issue a best-effort `CLIENT UNPAUSE` before
-/// returning the error -- production is never left write-frozen.
+/// pre-flight) the old process keeps running, so we put its save policy back and issue a best-effort
+/// `CLIENT UNPAUSE` before returning the error -- production is never left write-frozen.
 ///
 /// ## When the freeze applies
 ///
@@ -624,11 +632,11 @@ fn freeze_save_preflight<Pz: Pauser, Sv: Saver, P: HealthProbe>(
     saver: &Sv,
     probe: &P,
     args: &UpgradeArgs,
-) -> Result<(bool, FreezeState), UpgradeError> {
+) -> Result<(bool, Held), UpgradeError> {
     let ptarget = PauseTarget {
         resp_addr: args.resp_addr.clone(),
         auth: args.auth.clone(),
-        window_ms: pause::derive_pause_window(args.health_timeout),
+        window_ms: pause::derive_pause_window(args.save_timeout, args.health_timeout),
     };
 
     // 4a. FREEZE writes BEFORE the SAVE (unless opted out). A freeze failure is FATAL and made BEFORE
@@ -650,47 +658,69 @@ fn freeze_save_preflight<Pz: Pauser, Sv: Saver, P: HealthProbe>(
     // The freeze remains ACTIVE on Ok return: it must persist through the swap + restart (the old
     // process is killed by the restart, which clears it). The caller threads this state so the
     // swap-failure / restart-failure paths -- which also run with the old process still alive -- can
-    // lift the freeze too (see `unfreeze_on_abort`).
-    let state = FreezeState { frozen, ptarget };
+    // lift the freeze too (see `release_on_abort`).
+    let mut held = Held {
+        frozen,
+        ptarget,
+        starget: SaveTarget {
+            resp_addr: args.resp_addr.clone(),
+            auth: args.auth.clone(),
+            save_timeout: args.save_timeout,
+        },
+        save_policy: None,
+    };
 
-    // 4b. SAVE-FIRST, then 4c. PRE-FLIGHT -- both inside the freeze window. On any error, lift the
-    // freeze (if we set one) before surfacing the error, so an aborted upgrade never leaves prod
-    // write-frozen.
-    match save_then_preflight(saver, probe, args) {
-        Ok(save_confirmed) => Ok((save_confirmed, state)),
-        Err(err) => Err(unfreeze_on_abort(pauser, &state, err)),
+    // 4b. SAVE-FIRST, then 4c. PRE-FLIGHT -- both inside the freeze window. On any error, release the
+    // old process before surfacing the error, so an aborted upgrade never leaves prod write-frozen,
+    // or without its periodic saves.
+    match save_then_preflight(saver, probe, args, &mut held) {
+        Ok(save_confirmed) => Ok((save_confirmed, held)),
+        Err(err) => Err(release_on_abort(pauser, saver, &held, err)),
     }
 }
 
-/// The write-freeze state threaded out of [`freeze_save_preflight`] so the orchestrator can lift the
-/// freeze on a swap-failure / restart-failure too (both run with the old, still-frozen process alive).
-/// `frozen` is the SAME gate the freeze step used (`!--no-freeze` and the freeze actually went in);
-/// `ptarget` is the loopback target an abort-time `CLIENT UNPAUSE` connects to.
-struct FreezeState {
+/// What the old process is kept from until the restart ends it. Threaded out of
+/// [`freeze_save_preflight`] so that every abort while it is alive can give it back ([`release`]).
+struct Held {
     /// Whether a freeze is actually in place (false under `--no-freeze`).
     frozen: bool,
     /// The loopback pause target (resp addr / auth / window) for an abort-time unpause.
     ptarget: PauseTarget,
+    /// Where the save policy is switched off and put back.
+    starget: SaveTarget,
+    /// The save policy that was switched off, if there was one.
+    save_policy: Option<String>,
 }
 
 /// The SAVE-first + readyz pre-flight pair, factored so [`freeze_save_preflight`] can wrap it in the
-/// unfreeze-on-abort guard. Returns `save_confirmed`; any error is one the caller must unfreeze for.
+/// release-on-abort guard. Returns `save_confirmed`; any error is one the caller must release for.
 fn save_then_preflight<Sv: Saver, P: HealthProbe>(
     saver: &Sv,
     probe: &P,
     args: &UpgradeArgs,
+    held: &mut Held,
 ) -> Result<bool, UpgradeError> {
-    // SAVE-FIRST (data safety): make the in-memory working set durable BEFORE the restart.
-    let target = SaveTarget {
-        resp_addr: args.resp_addr.clone(),
-        auth: args.auth.clone(),
+    let save_failed = |source| UpgradeError::Save {
+        source,
+        unfreeze: String::new(),
     };
-    let save_confirmed = match saver.save_first(&target) {
+    // SAVE-FIRST (data safety): make the in-memory working set durable BEFORE the restart.
+    let save_confirmed = match saver.save_first(&held.starget) {
         Ok(save::SaveOutcome::Confirmed { last_save }) => {
             tracing::info!(
                 last_save,
                 "upgrade: SAVE-first confirmed (LASTSAVE advanced)"
             );
+            // Nothing may touch that snapshot any more, least of all the old server when it is
+            // stopped.
+            held.save_policy = saver.stop_saves(&held.starget).map_err(save_failed)?;
+            if let Some(policy) = &held.save_policy {
+                tracing::info!(
+                    %policy,
+                    "upgrade: switched off the old server's save policy, so that it does not save \
+                     again when it is stopped"
+                );
+            }
             true
         }
         Ok(save::SaveOutcome::NoPersistence { reason }) => {
@@ -705,12 +735,7 @@ fn save_then_preflight<Sv: Saver, P: HealthProbe>(
                 return Err(UpgradeError::NoPersistence { reason });
             }
         }
-        Err(source) => {
-            return Err(UpgradeError::Save {
-                source,
-                unfreeze: String::new(),
-            });
-        }
+        Err(source) => return Err(save_failed(source)),
     };
 
     // PRE-FLIGHT the health endpoint (review fix #3): if nothing is listening on the readyz addr, the
@@ -721,33 +746,50 @@ fn save_then_preflight<Sv: Saver, P: HealthProbe>(
         .map_err(|e| UpgradeError::ReadyzPreflight {
             addr: args.readyz_addr.clone(),
             reason: e.to_string(),
+            unfreeze: String::new(),
         })?;
 
     Ok(save_confirmed)
 }
 
-/// On an abort while the write-freeze is ACTIVE and the old process is still alive (a failed SAVE /
-/// pre-flight BEFORE the swap, OR a failed swap / restart AFTER it), lift the freeze on the old
-/// process (best-effort), then return the original abort `err` enriched with the unfreeze outcome.
-/// When `state.frozen` is `false` (no freeze was set -- `--no-freeze`) there is nothing to lift, so
-/// the error passes through unchanged. A failed unfreeze is logged loudly and folded into the
-/// message; the window will still self-expire (and the old process keeps serving READS throughout),
-/// so it is not promoted to a different error.
+/// Give the old process back what we [`Held`]: its save policy, and then its writes, so that the
+/// periodic save is on again before the first new write. Best effort. Returns what the operator has
+/// to know, to be appended to an error message, or an empty string.
 ///
-/// A best-effort unfreeze that fails because the old process already DIED (e.g. a partial restart
-/// then a failure -- connection refused) is harmless: the freeze died with it. So we attempt the
-/// unfreeze on every frozen abort path, including the restart-failure path where the process may be
-/// alive or dead.
-fn unfreeze_on_abort<Pz: Pauser>(
-    pauser: &Pz,
-    state: &FreezeState,
-    err: UpgradeError,
-) -> UpgradeError {
-    if !state.frozen {
-        return err;
+/// If this fails because the old process already DIED (e.g. a partial restart then a failure --
+/// connection refused) that is harmless: the freeze and the policy died with it. So we attempt it on
+/// every abort path, including those where the process may be alive or dead.
+fn release<Pz: Pauser, Sv: Saver>(pauser: &Pz, saver: &Sv, held: &Held) -> String {
+    let mut note = String::new();
+    if let Some(policy) = &held.save_policy {
+        match saver.resume_saves(&held.starget, policy) {
+            Ok(()) => tracing::info!(%policy, "upgrade: the save policy is back in force"),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    %policy,
+                    "upgrade: could not put the server's save policy back (the old process may have \
+                     already died, which is harmless); if it is still alive it does NOT save on its \
+                     own any more"
+                );
+                note = format!(
+                    " (WARNING: the save policy could not be put back: {e}; if the old process is \
+                     still alive, run CONFIG SET save \"{policy}\")"
+                );
+            }
+        }
     }
-    let ptarget = &state.ptarget;
-    let note = match pauser.unfreeze(ptarget) {
+    if held.frozen {
+        note.push_str(&unfreeze(pauser, &held.ptarget));
+    }
+    note
+}
+
+/// Lift the write-freeze, for [`release`]. A failure is logged loudly and folded into the message; the
+/// window will still self-expire (and the old process keeps serving READS throughout), so it is not
+/// promoted to a different error.
+fn unfreeze<Pz: Pauser>(pauser: &Pz, ptarget: &PauseTarget) -> String {
+    match pauser.unfreeze(ptarget) {
         Ok(()) => {
             tracing::info!(
                 "upgrade: aborted while the write-freeze was active; CLIENT UNPAUSE issued (writes \
@@ -769,10 +811,22 @@ fn unfreeze_on_abort<Pz: Pauser>(
                 ptarget.window_ms
             )
         }
-    };
-    // Enrich the abort error with the unfreeze outcome. Every variant that can be returned from a
-    // frozen abort path (SAVE-first, swap, restart) carries an `{unfreeze}` slot the message renders;
-    // any other variant already renders fully and passes through (the unfreeze was still logged).
+    }
+}
+
+/// On an abort while the old process is still alive (a failed SAVE / pre-flight BEFORE the swap, OR a
+/// failed swap / restart AFTER it), [`release`] it, then return the original abort `err` enriched with
+/// the outcome.
+fn release_on_abort<Pz: Pauser, Sv: Saver>(
+    pauser: &Pz,
+    saver: &Sv,
+    held: &Held,
+    err: UpgradeError,
+) -> UpgradeError {
+    let note = release(pauser, saver, held);
+    // Every variant that can be returned from an abort path after the SAVE carries an `{unfreeze}`
+    // slot the message renders; any other variant already renders fully and passes through (the
+    // outcome was still logged).
     match err {
         UpgradeError::Save { source, .. } => UpgradeError::Save {
             source,
@@ -785,6 +839,11 @@ fn unfreeze_on_abort<Pz: Pauser>(
         UpgradeError::Restart { unit, source, .. } => UpgradeError::Restart {
             unit,
             source,
+            unfreeze: note,
+        },
+        UpgradeError::ReadyzPreflight { addr, reason, .. } => UpgradeError::ReadyzPreflight {
+            addr,
+            reason,
             unfreeze: note,
         },
         other => other,
@@ -977,6 +1036,12 @@ mod tests {
         fn save_first(&self, _t: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
             Ok(self.outcome.clone())
         }
+        fn stop_saves(&self, _t: &SaveTarget) -> Result<Option<String>, SaveError> {
+            Ok(None)
+        }
+        fn resume_saves(&self, _t: &SaveTarget, _policy: &str) -> Result<(), SaveError> {
+            unreachable!("there was no policy")
+        }
     }
     /// A saver whose `SAVE` confirms a current snapshot (the persistence-on happy path).
     fn confirming_saver() -> MockSaver {
@@ -1036,7 +1101,8 @@ mod tests {
     }
 
     /// An order-recording saver: pushes `"save"` then returns `outcome` (or an error when
-    /// `err` is set, for the abort-after-pause test).
+    /// `err` is set, for the abort-after-pause test). Its server has the save policy `900 1`;
+    /// switching that off and putting it back push `"stop saves"` and `"resume saves"`.
     struct RecordingSaver {
         ev: Events,
         outcome: save::SaveOutcome,
@@ -1050,6 +1116,46 @@ mod tests {
             } else {
                 Ok(self.outcome.clone())
             }
+        }
+        fn stop_saves(&self, _t: &SaveTarget) -> Result<Option<String>, SaveError> {
+            record(&self.ev, "stop saves");
+            Ok(Some("900 1".to_owned()))
+        }
+        fn resume_saves(&self, _t: &SaveTarget, policy: &str) -> Result<(), SaveError> {
+            assert_eq!(policy, "900 1", "the policy that was switched off");
+            record(&self.ev, "resume saves");
+            Ok(())
+        }
+    }
+
+    /// A server that saves, but refuses to `"stop saves"` or to `"resume saves"`.
+    struct RefusingSaver {
+        ev: Events,
+        refuses: &'static str,
+    }
+    impl RefusingSaver {
+        fn answer(&self, step: &'static str) -> Result<(), SaveError> {
+            record(&self.ev, step);
+            if step == self.refuses {
+                Err(SaveError::PolicyRefused {
+                    command: "CONFIG SET save",
+                    detail: "forced refusal".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl Saver for RefusingSaver {
+        fn save_first(&self, _t: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
+            record(&self.ev, "save");
+            Ok(save::SaveOutcome::Confirmed { last_save: 1 })
+        }
+        fn stop_saves(&self, _t: &SaveTarget) -> Result<Option<String>, SaveError> {
+            self.answer("stop saves").map(|()| Some("900 1".to_owned()))
+        }
+        fn resume_saves(&self, _t: &SaveTarget, _policy: &str) -> Result<(), SaveError> {
+            self.answer("resume saves")
         }
     }
 
@@ -1114,6 +1220,7 @@ mod tests {
             resp_addr: "127.0.0.1:6379".to_owned(),
             auth: None,
             health_timeout: Duration::from_millis(50),
+            save_timeout: Duration::from_secs(20),
             no_rollback: false,
             yes: true,
             allow_same: false,
@@ -1575,6 +1682,12 @@ mod tests {
                     detail: "connection refused".to_owned(),
                 })
             }
+            fn stop_saves(&self, _t: &SaveTarget) -> Result<Option<String>, SaveError> {
+                unreachable!("nothing was saved")
+            }
+            fn resume_saves(&self, _t: &SaveTarget, _policy: &str) -> Result<(), SaveError> {
+                unreachable!("nothing was saved")
+            }
         }
         let dir = temp_dir("savefail");
         let target = dir.join("ironcache");
@@ -1644,8 +1757,9 @@ mod tests {
         let seq = ev.lock().unwrap().clone();
         assert_eq!(
             seq,
-            vec!["pause", "save", "restart"],
-            "the lossless order is freeze -> save -> restart (no unpause on the happy path)"
+            vec!["pause", "save", "stop saves", "restart"],
+            "the lossless order is freeze -> save -> no further save -> restart (nothing is given \
+             back on the happy path)"
         );
     }
 
@@ -1689,7 +1803,7 @@ mod tests {
         let seq = ev.lock().unwrap().clone();
         assert_eq!(
             seq,
-            vec!["save", "restart"],
+            vec!["save", "stop saves", "restart"],
             "--no-freeze: SAVE-first only, no pause, no unpause"
         );
     }
@@ -1893,8 +2007,9 @@ mod tests {
         let seq = ev.lock().unwrap().clone();
         assert_eq!(
             seq,
-            vec!["pause", "save", "unpause"],
-            "swap failure after the freeze: pause -> save -> (swap fails) -> unpause; NO restart"
+            vec!["pause", "save", "stop saves", "resume saves", "unpause"],
+            "swap failure after the freeze: the server gets its policy and its writes back; NO \
+             restart"
         );
     }
 
@@ -1944,13 +2059,20 @@ mod tests {
         let seq = ev.lock().unwrap().clone();
         assert_eq!(
             seq,
-            vec!["pause", "save", "restart", "unpause"],
-            "restart failure after the freeze: pause -> save -> restart (fails) -> unpause"
+            vec![
+                "pause",
+                "save",
+                "stop saves",
+                "restart",
+                "resume saves",
+                "unpause"
+            ],
+            "restart failure after the freeze: the server gets its policy and its writes back"
         );
     }
 
     /// Under `--no-freeze`, a swap failure does NOT unpause (no freeze was ever set). The recorded
-    /// sequence is just save (the swap fails, no pause, no unpause), and the error is a bare `Swap`.
+    /// sequence has no pause and no unpause, and the error is a bare `Swap`.
     #[cfg(unix)]
     #[test]
     fn swap_failure_with_no_freeze_does_not_unpause() {
@@ -1994,13 +2116,13 @@ mod tests {
         let seq = ev.lock().unwrap().clone();
         assert_eq!(
             seq,
-            vec!["save"],
-            "--no-freeze swap failure: SAVE only, no pause, no unpause"
+            vec!["save", "stop saves", "resume saves"],
+            "--no-freeze swap failure: no pause, no unpause"
         );
     }
 
-    /// Under `--no-freeze`, a restart failure does NOT unpause. The recorded sequence is save ->
-    /// restart (no pause, no unpause), and the error is a bare `Restart`.
+    /// Under `--no-freeze`, a restart failure does NOT unpause. The recorded sequence has no pause and
+    /// no unpause, and the error is a bare `Restart`.
     #[cfg(unix)]
     #[test]
     fn restart_failure_with_no_freeze_does_not_unpause() {
@@ -2044,9 +2166,176 @@ mod tests {
         let seq = ev.lock().unwrap().clone();
         assert_eq!(
             seq,
-            vec!["save", "restart"],
-            "--no-freeze restart failure: SAVE then restart, no pause, no unpause"
+            vec!["save", "stop saves", "restart", "resume saves"],
+            "--no-freeze restart failure: no pause, no unpause"
         );
+    }
+
+    /// Upgrade 1.0.0 to 2.0.0 with the given parts, which note their steps in `ev`. Also returns the
+    /// version that is installed afterwards.
+    #[cfg(unix)]
+    fn upgrade_with(
+        tag: &str,
+        ev: &Events,
+        saver: impl Saver,
+        probe: MockProbe,
+        no_rollback: bool,
+    ) -> (Result<UpgradeOutcome, UpgradeError>, String) {
+        let dir = temp_dir(tag);
+        let target = dir.join("ironcache");
+        let new_bin = dir.join("ironcache.new-src");
+        write_fake_binary(&target, "1.0.0");
+        write_fake_binary(&new_bin, "2.0.0");
+        let deps = UpgradeDeps {
+            source: FixedSource {
+                path: new_bin.clone(),
+                name: "ironcache".to_owned(),
+            },
+            verifier: PassVerifier,
+            service: RecordingService {
+                ev: Arc::clone(ev),
+                fail: false,
+            },
+            probe,
+            saver,
+            pauser: RecordingPauser {
+                ev: Arc::clone(ev),
+                freeze_err: false,
+            },
+        };
+        let mut args = args_in(&dir, &target, &new_bin);
+        args.no_rollback = no_rollback;
+        let result = run_with(&args, deps, &mut AlwaysYes);
+        let installed = verify::probe_binary_version(&target).unwrap();
+        (result, installed)
+    }
+
+    /// A saver whose steps all work.
+    fn recording_saver(ev: &Events) -> RecordingSaver {
+        RecordingSaver {
+            ev: Arc::clone(ev),
+            outcome: save::SaveOutcome::Confirmed { last_save: 1 },
+            err: false,
+        }
+    }
+
+    /// The pre-flight comes after the policy was switched off, and the server goes on when it fails.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_failure_puts_the_save_policy_back() {
+        let ev = events();
+        let mut probe = MockProbe::new(Vec::new());
+        probe.preflight_ok = false;
+        let (result, installed) =
+            upgrade_with("policypreflight", &ev, recording_saver(&ev), probe, false);
+        let err = result.expect_err("a preflight failure");
+        assert!(
+            matches!(&err, UpgradeError::ReadyzPreflight { unfreeze, .. }
+                if unfreeze.contains("CLIENT UNPAUSE")),
+            "{err:?}"
+        );
+        assert_eq!(installed, "1.0.0");
+        assert_eq!(
+            *ev.lock().unwrap(),
+            ["pause", "save", "stop saves", "resume saves", "unpause"]
+        );
+    }
+
+    /// When the health gate fails, the old server may still be the one that runs: the restart may have
+    /// done nothing. It gets its policy back after the rollback, whose restart could otherwise make it
+    /// save on its way out.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_health_gate_puts_the_save_policy_back() {
+        let unhealthy = || Err("restart not detected".to_owned());
+        let ev = events();
+        let probe = MockProbe::new(vec![unhealthy(), unhealthy()]);
+        let (result, installed) =
+            upgrade_with("policygate", &ev, recording_saver(&ev), probe, false);
+        let err = result.expect_err("a failed health gate");
+        assert!(matches!(err, UpgradeError::HealthGate { .. }), "{err:?}");
+        assert_eq!(installed, "1.0.0", "rolled back");
+        assert_eq!(
+            *ev.lock().unwrap(),
+            [
+                "pause",
+                "save",
+                "stop saves",
+                "restart",
+                "restart",
+                "resume saves",
+                "unpause"
+            ]
+        );
+
+        let ev = events();
+        let probe = MockProbe::new(vec![unhealthy()]);
+        let (result, installed) =
+            upgrade_with("policygatekeep", &ev, recording_saver(&ev), probe, true);
+        result.expect_err("a failed health gate");
+        assert_eq!(installed, "2.0.0", "--no-rollback");
+        assert_eq!(
+            *ev.lock().unwrap(),
+            [
+                "pause",
+                "save",
+                "stop saves",
+                "restart",
+                "resume saves",
+                "unpause"
+            ]
+        );
+    }
+
+    /// If the server would save again when it is stopped, it is not stopped, not even with `--yes`.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_keeps_its_save_policy_is_not_upgraded() {
+        let ev = events();
+        let saver = RefusingSaver {
+            ev: Arc::clone(&ev),
+            refuses: "stop saves",
+        };
+        let (result, installed) = upgrade_with(
+            "policyrefused",
+            &ev,
+            saver,
+            MockProbe::new(Vec::new()),
+            false,
+        );
+        let err = result.expect_err("refused");
+        assert!(
+            matches!(
+                &err,
+                UpgradeError::Save {
+                    source: SaveError::PolicyRefused { .. },
+                    unfreeze,
+                } if unfreeze.contains("CLIENT UNPAUSE")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(installed, "1.0.0");
+        assert_eq!(
+            *ev.lock().unwrap(),
+            ["pause", "save", "stop saves", "unpause"]
+        );
+    }
+
+    /// If the policy cannot be put back, the error says what to do. The writes are released anyway.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_policy_that_stays_off_is_reported() {
+        let ev = events();
+        let saver = RefusingSaver {
+            ev: Arc::clone(&ev),
+            refuses: "resume saves",
+        };
+        let mut probe = MockProbe::new(Vec::new());
+        probe.preflight_ok = false;
+        let (result, _) = upgrade_with("policylost", &ev, saver, probe, false);
+        let message = result.expect_err("a preflight failure").to_string();
+        assert!(message.contains("CONFIG SET save \"900 1\""), "{message}");
+        assert_eq!(ev.lock().unwrap().last(), Some(&"unpause"));
     }
 
     #[test]

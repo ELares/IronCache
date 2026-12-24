@@ -25,6 +25,8 @@ pub mod affinity;
 /// the registry (which need tokio's `Notify` + the runtime timer seam) live here.
 pub mod blocking;
 pub mod coordinator;
+/// The save that a server makes before it ends, after a signal or for `SHUTDOWN`.
+pub mod final_save;
 /// The out-of-band operations HTTP endpoint (OBSERVABILITY.md, #152): a bounded, hand-rolled
 /// tokio HTTP/1.1 responder on `--metrics-addr` serving Prometheus `/metrics`, `/livez`, and
 /// `/readyz`. Enabled by DEFAULT on a localhost bind (#555, `127.0.0.1:9091`); disable it with
