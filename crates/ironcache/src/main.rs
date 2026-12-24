@@ -382,7 +382,7 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // flag so the normal graceful drain runs (shard 0 exits(0)); on a non-commit it resumes serving
     // and loops back to wait for the next signal (the OLD keeps full authority).
     loop {
-        match serve::wait_for_signal(&flag) {
+        match serve::wait_for_signal(&flag, handles.persist.as_ref()) {
             serve::SignalOutcome::Shutdown => break,
             serve::SignalOutcome::Cutover => {
                 match drive_cutover(&cfg, &set, &handles.cutover_control) {
@@ -391,7 +391,7 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
                         // shutdown flag: the drain paths then use the SHORT `CUTOVER_DRAIN_GRACE` (the OLD
                         // closes its already-quiesced client connections promptly so a client retrying
                         // `-LOADING` reconnects to the NEW immediately -- sub-second stall), and shard 0
-                        // SKIPS the redundant save-on-exit (the NEW already durably promoted state@E). A
+                        // SKIPS the redundant save (the NEW already durably promoted state@E). A
                         // committed cutover is a handoff, not a leisurely shutdown; SIGINT/SIGTERM never
                         // sets this flag, so their full-`DRAIN_GRACE` graceful stop is byte-unchanged.
                         ironcache_runtime::bootstrap::mark_cutover_exit();
@@ -411,13 +411,25 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     tracing::info!("ironcache: shutting down");
 
     // GRACEFUL STOP (#139, SHUTDOWN.md). The shutdown flag is set (by `wait_for_signal` on
-    // SIGINT/SIGTERM, or above on a committed cutover). `shutdown_and_join` now drives the bounded
-    // per-shard drain AND the SIGNAL-DRIVEN SAVE-ON-EXIT: when a save policy is configured, shard 0's
-    // drain loop performs a final save (reusing the atomic SAVE path) then `exit(0)`s (the
-    // orchestrator contract); the bootstrap awaits each shard's drain task (bounded by the drain
-    // grace) before joining, so the join naturally waits for shard 0's save to commit rather than
-    // racing it. With NO save policy (the default / NOSAVE posture) no save runs and this is the
-    // unchanged clean stop -> the function returns Ok and `main` exits 0.
+    // SIGINT/SIGTERM, or above on a committed cutover). With persistence the server saves first, and
+    // the process ends as soon as that is over: it does not wait for connections that are still open.
+    // After a cutover the NEW has everything already. Without persistence there is nothing to save, and
+    // `shutdown_and_join` drives the bounded per-shard drain.
+    let persist = handles
+        .persist
+        .as_deref()
+        .filter(|_| !ironcache_runtime::bootstrap::is_cutover_exit());
+    if let Some(persist) = persist {
+        if let Err(reason) = ironcache::final_save::wait(persist) {
+            tracing::error!(
+                %reason,
+                "ironcache: STOPPED WITHOUT SAVING; everything written since the last good snapshot is lost"
+            );
+            anyhow::bail!("stopped without saving: {reason}");
+        }
+        tracing::info!("ironcache: everything is saved -> exit 0");
+        return Ok(());
+    }
     if set.shutdown_and_join().is_err() {
         // A shard thread panicked; surface it as a non-zero exit rather than
         // pretending shutdown was clean.

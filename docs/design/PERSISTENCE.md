@@ -107,8 +107,9 @@ into a false sense of durability:
   entirely off (the ephemeral default, ADR-0014): nothing is ever written and a crash
   loses the whole dataset. Even with a `data_dir` set, the **periodic** save policy
   (`save_interval_secs` / `save_min_changes`, also settable at runtime via
-  `CONFIG SET save "<seconds> <changes>"`) **defaults to disabled** -- so data persists
-  ONLY on an explicit `SAVE` / `BGSAVE` until an interval is configured.
+  `CONFIG SET save "<seconds> <changes>"`) **defaults to disabled** -- so until an interval
+  is configured, data persists ONLY on an explicit `SAVE` / `BGSAVE` and when the server is
+  stopped (`SHUTDOWN`, SIGTERM or SIGINT, see SHUTDOWN.md).
 - **The RPO (data-loss window) equals the save interval.** Because the only durable
   points are explicit saves and the periodic cadence, a crash loses every write since
   the last committed snapshot. With the periodic policy enabled the worst-case RPO is

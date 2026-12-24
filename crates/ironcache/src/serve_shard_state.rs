@@ -110,6 +110,10 @@ thread_local! {
     // (the abort/resume path). DEFAULTS `false`: the non-cutover hot path pays a single
     // predictable-not-taken bool load per command and is byte-unchanged.
     static LOADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The node's persistence state, so that [`is_shard_loading`] can ask it whether writes are refused
+    // because the process is about to end. Empty without a data_dir.
+    static PERSIST: std::cell::OnceCell<Arc<crate::persist::PersistState>> =
+        const { std::cell::OnceCell::new() };
     // The shard's PER-SHARD Pub/Sub subscription table (SERVER_PUSH.md #20, PR 91a): channel
     // -> {conn id -> push sender}. Core-local (per shard, shared-nothing ADR-0002) with NO
     // lock; held as Rc<RefCell<..>> exactly like STORE/WHEEL/ENV so a connection task, the
@@ -206,16 +210,27 @@ pub(crate) fn set_shard_loading(loading: bool) {
     LOADING.with(|c| c.set(loading));
 }
 
-/// Whether THIS shard is currently quiescing writes for a streamed-cutover final delta cut (#391).
+/// Let this shard know the node's persistence state. Done once, before it runs any command.
+pub(crate) fn adopt_persist(persist: &Arc<crate::persist::PersistState>) {
+    PERSIST.with(|cell| {
+        let _ = cell.set(Arc::clone(persist));
+    });
+}
+
+/// Whether THIS shard refuses writes at the moment: it is quiescing for a streamed-cutover final delta
+/// cut (#391), or the node makes the save before the end of the process
+/// ([`crate::final_save::FinalSave::refuses_writes`]).
 ///
 /// This is the HOT-PATH read the dispatch write gate ([`route_and_dispatch`]) and the cross-shard
-/// drain gate ([`crate::coordinator::run_remote`]) consult: a single core-local `Cell<bool>` load
-/// (shared-nothing ADR-0002), `false` on every non-cutover command, so the default path pays one
+/// drain gate ([`crate::coordinator::run_remote`]) consult: a core-local `Cell<bool>` load
+/// (shared-nothing ADR-0002) and, with a data_dir, one relaxed load of a value that changes only when
+/// the server stops. `false` on every normal command, so the default path pays one
 /// predictable-not-taken branch and never reaches the write classifier. `pub(crate)` so the
 /// coordinator drain loop reads the OWNING shard's flag on its own thread.
 #[must_use]
 pub(crate) fn is_shard_loading() -> bool {
     LOADING.with(std::cell::Cell::get)
+        || PERSIST.with(|cell| cell.get().is_some_and(|p| p.final_save.refuses_writes()))
 }
 
 /// QUIESCE THIS shard for a streamed live-cutover final delta cut and return the cut offset `E`

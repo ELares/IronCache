@@ -51,6 +51,12 @@ data_dir = "/var/lib/ironcache"
 save_interval_secs = 900
 save_min_changes = 1
 
+# How long that final save may take, in seconds (0 = no limit). When it fails or takes longer,
+# the server exits with a non-zero code. Keep it below the time after which your supervisor
+# kills the server (Kubernetes terminationGracePeriodSeconds, systemd TimeoutStopSec, docker
+# stop -t), and raise both for a large dataset.
+shutdown_save_timeout_secs = 45
+
 # --- Keyspace notifications --------------------------------------------------------
 # Redis `notify-keyspace-events` flags (e.g. "KEA" for all key + event classes).
 # Empty disables notifications and the write hot path pays nothing. Off by default.

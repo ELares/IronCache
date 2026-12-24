@@ -51,7 +51,8 @@ pub const DEFAULT_TMPFS_DIR: &str = "/dev/shm";
 
 /// The fixed staging SUBDIR name under the tmpfs base. NODE-LOCAL + well-known so the saving (old)
 /// and loading (new) process rendezvous on it across a handoff; it is truncated/recreated per
-/// handoff save and REMOVED after a successful load-on-boot (never leaked across upgrades).
+/// handoff save, and REMOVED after a successful load-on-boot or by the next durable save of the process
+/// that staged it (never leaked across upgrades).
 pub const HANDOFF_SUBDIR: &str = "ironcache-handoff";
 
 /// The staging directory the handoff snapshot files (`dump-shard-<n>.icss` + `dump.manifest`) are
@@ -60,6 +61,25 @@ pub const HANDOFF_SUBDIR: &str = "ironcache-handoff";
 #[must_use]
 pub fn handoff_staging_dir(base: &Path) -> PathBuf {
     base.join(HANDOFF_SUBDIR)
+}
+
+/// Remove a staging directory, which need not exist. Its manifest goes first: if this is interrupted,
+/// what is left must not look like a complete snapshot to the next boot.
+///
+/// # Errors
+///
+/// What kept the directory from being removed.
+pub fn remove_staging_dir(dir: &Path) -> std::io::Result<()> {
+    for removed in [
+        std::fs::remove_file(ironcache_persist::format::manifest_path(dir)),
+        std::fs::remove_dir_all(dir),
+    ] {
+        match removed {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The minimum RAM headroom floor (512 MiB): even for a tiny snapshot, keep this much RAM free so

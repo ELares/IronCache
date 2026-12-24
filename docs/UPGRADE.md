@@ -147,7 +147,7 @@ shows. Naming the fd future-proofs a second `[Socket]` (e.g. a replication liste
 ```sh
 # Enable durable snapshots so the restart reloads the working set (edit the config):
 #   data_dir = "/var/lib/ironcache"          # (or IRONCACHE_DATA_DIR)
-#   save_interval_secs = 900                  # a save point, so SHUTDOWN/upgrade saves
+#   save_interval_secs = 900                  # also save regularly, in case of a crash
 #   save_min_changes   = 1
 # then install both units and enable the socket FIRST:
 install -m0644 packaging/ironcache.socket  /etc/systemd/system/ironcache.socket
@@ -159,8 +159,9 @@ systemctl enable --now ironcache.service
 
 `save_interval_secs` / `save_min_changes` are config keys
 (`crates/ironcache-config/src/lib.rs`; TOML or `IRONCACHE_SAVE_INTERVAL_SECS` /
-`IRONCACHE_SAVE_MIN_CHANGES`). Without a save point, `SHUTDOWN` and the upgrade restart do
-NOT save (NOSAVE posture) and the restart comes back cold.
+`IRONCACHE_SAVE_MIN_CHANGES`). With a `data_dir`, `SHUTDOWN` and the upgrade restart save in
+any case; that may take up to `shutdown_save_timeout_secs` (default 45). Without a `data_dir`
+the restart comes back cold.
 
 ### The upgrade
 
@@ -560,15 +561,15 @@ Out of the box the chart's static topology assigns each of the `replicas` nodes 
 as its **sole owner, with no replica** (`cluster.minReplicasToWrite: 0`; replicas are a
 runtime-only, opt-in thing -- Case B). So there is **nothing to fail over to**: when the
 rollout deletes a primary pod, its slots are **unavailable for the duration of that pod's
-graceful restart** -- SIGTERM save-on-exit, pod recreated with the new image, snapshot +
+graceful restart** -- SIGTERM and a last save, pod recreated with the new image, snapshot +
 raft-log reload from the **retained** PVC, then `/readyz` passes.
 
-- **RPO = 0** -- *provided a save policy is active* (it is by default: `persistence.enabled:
-  true` + `saveIntervalSecs: 900`). On that policy SIGTERM runs the save-on-exit, which
-  persists the working set, and the PVC is retained across the pod recreate
-  (`persistentVolumeClaimRetentionPolicy`), so the node reloads exactly what it had. If you
-  disable persistence or set `saveIntervalSecs: 0`, save-on-exit does not fire and a rolled
-  pod comes back cold -- the restart is no longer RPO=0.
+- **RPO = 0** -- *provided persistence is on* (`persistence.enabled: true`, the default).
+  SIGTERM makes the node save its working set, and the PVC is retained across the pod
+  recreate (`persistentVolumeClaimRetentionPolicy`), so the node reloads exactly what it had.
+  If the save fails or takes longer than `shutdown_save_timeout_secs`, the container ends with
+  a non-zero code and the log says `STOPPED WITHOUT SAVING`. If you disable persistence, a
+  rolled pod comes back cold.
 - **Availability: a per-node gap.** Each node's slots are down for its restart window. The
   readiness gate + one-at-a-time ordinal serialization confine it to one node at a time; size
   `startupProbe.failureThreshold * periodSeconds` and `terminationGracePeriodSeconds` to your

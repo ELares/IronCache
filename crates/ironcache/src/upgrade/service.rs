@@ -17,9 +17,10 @@ use std::time::Duration;
 
 use super::proc::{BoundedError, run_bounded};
 
-/// The bound on a `systemctl` invocation: a restart should return promptly; a wedged systemctl /
-/// hung unit must not hang the upgrade forever (review fix #7). Generous, but bounded.
-const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The bound on a `systemctl` invocation: a wedged systemctl / hung unit must not hang the upgrade
+/// forever (review fix #7). A restart waits until the old process has saved and ended, for which systemd
+/// gives it 90 s by default (`TimeoutStopSec`), so this has to be longer.
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A typed service-manager failure.
 #[derive(Debug, thiserror::Error)]

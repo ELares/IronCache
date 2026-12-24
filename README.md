@@ -417,7 +417,7 @@ Point `IRONCACHE_ADDR` at a different `host:port` to run them against another se
 ### Run the container
 
 ```sh
-docker run -d --name ironcache \
+docker run -d --name ironcache --stop-timeout 60 \
   -p 6379:6379 -p 9121:9121 \
   -v ironcache-data:/var/lib/ironcache \
   -e IRONCACHE_DATA_DIR=/var/lib/ironcache \

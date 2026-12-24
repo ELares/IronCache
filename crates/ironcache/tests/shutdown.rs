@@ -205,6 +205,13 @@ async fn shutdown_is_bounded_with_active_subscribers() {
 /// Spawn the REAL compiled `ironcache` binary on `127.0.0.1:port`, optionally with persistence
 /// (`data_dir`) and a save policy (`interval_secs`). Returns the child handle.
 fn spawn_binary(port: u16, data_dir: Option<&std::path::Path>, interval_secs: u64) -> Child {
+    binary(port, data_dir, interval_secs)
+        .spawn()
+        .expect("failed to spawn ironcache binary")
+}
+
+/// The command that [`spawn_binary`] runs, for tests that want to change it first.
+fn binary(port: u16, data_dir: Option<&std::path::Path>, interval_secs: u64) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ironcache"));
     cmd.arg("server")
         .arg("--bind")
@@ -229,7 +236,7 @@ fn spawn_binary(port: u16, data_dir: Option<&std::path::Path>, interval_secs: u6
         // Save on every tick / exit regardless of dirty count, so the policy is unambiguous.
         cmd.env("IRONCACHE_SAVE_MIN_CHANGES", "0");
     }
-    cmd.spawn().expect("failed to spawn ironcache binary")
+    cmd
 }
 
 /// Connect to the subprocess with retries (it binds asynchronously after spawn).
@@ -513,4 +520,297 @@ fn sigterm_save_on_exit_preserves_remote_shard_partition() {
     let status2 = shutdown_and_wait(child2, &mut s2, &["SHUTDOWN", "NOSAVE"]);
     assert!(status2.success());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// The save before the end: nothing that was acknowledged is lost, or the exit code says so.
+// ---------------------------------------------------------------------------
+
+/// Send `signal` to our own child.
+#[cfg(unix)]
+fn send_signal(child: &Child, signal: i32) {
+    // SAFETY: kill(2) on a process that this test has started and not waited for yet.
+    unsafe {
+        libc::kill(child.id() as i32, signal);
+    }
+}
+
+/// Wait until the child has ended by itself, for a minute at the most.
+#[cfg(unix)]
+fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {
+    for _ in 0..2400 {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    panic!("the server did not end");
+}
+
+/// Start the server again on `dir`, ask for `args`, and end it without saving.
+#[cfg(unix)]
+fn ask_after_restart(dir: &std::path::Path, args: &[&str]) -> String {
+    let port = free_port();
+    let child = spawn_binary(port, Some(dir), 0);
+    let mut s = connect_blocking(port);
+    let reply = send_cmd(&mut s, args);
+    shutdown_and_wait(child, &mut s, &["SHUTDOWN", "NOSAVE"]);
+    String::from_utf8(reply).unwrap()
+}
+
+/// Send a command and do not wait for the reply.
+#[cfg(unix)]
+fn send_only(s: &mut StdTcpStream, line: &str) {
+    s.write_all(line.as_bytes()).unwrap();
+    s.write_all(b"\r\n").unwrap();
+}
+
+/// Shard 0 makes the save when the server stops, and it may be busy at that moment. The other shard has
+/// to wait for it.
+#[cfg(unix)]
+#[test]
+fn a_slow_command_on_shard_0_does_not_lose_the_save_at_sigterm() {
+    let dir = temp_data_dir("busy-host");
+    let port = free_port();
+    let mut child = spawn_binary(port, Some(&dir), 3600);
+    // Connections go to the shards in turn, so the first one is on shard 0.
+    let mut on_shard_0 = connect_blocking(port);
+    for i in 0..100 {
+        let key = format!("k{i}");
+        assert_eq!(send_cmd(&mut on_shard_0, &["SET", &key, "v"]), b"+OK\r\n");
+    }
+    send_only(&mut on_shard_0, "DEBUG SLEEP 1");
+    std::thread::sleep(Duration::from_millis(100));
+    send_signal(&child, libc::SIGTERM);
+    let status = wait_for_exit(&mut child);
+    assert!(status.success(), "{status:?}");
+    assert_eq!(ask_after_restart(&dir, &["DBSIZE"]), ":100\r\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A data_dir is all it takes for the save before the end, for a signal as well as for `SHUTDOWN`.
+#[cfg(unix)]
+#[test]
+fn a_data_dir_without_a_save_interval_is_saved_at_the_end() {
+    for sigterm in [true, false] {
+        let dir = temp_data_dir(&format!("no-interval-{sigterm}"));
+        let port = free_port();
+        let mut child = spawn_binary(port, Some(&dir), 0);
+        let mut s = connect_blocking(port);
+        assert_eq!(send_cmd(&mut s, &["SET", "kept", "yes"]), b"+OK\r\n");
+        let status = if sigterm {
+            send_signal(&child, libc::SIGTERM);
+            wait_for_exit(&mut child)
+        } else {
+            shutdown_and_wait(child, &mut s, &["SHUTDOWN"])
+        };
+        assert!(status.success(), "sigterm {sigterm}: {status:?}");
+        assert_eq!(
+            ask_after_restart(&dir, &["GET", "kept"]),
+            "$3\r\nyes\r\n",
+            "sigterm {sigterm}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// If the save fails, a signal still ends the server, but with an error in the log and in the exit code.
+/// `SHUTDOWN` answers with the error, and the server goes on as before.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_at_the_end_is_not_a_clean_exit() {
+    let dir = temp_data_dir("fails");
+    // The manifest cannot be written while there is a folder in the place of its temporary file.
+    std::fs::create_dir_all(dir.join("dump.manifest.tmp")).unwrap();
+    let port = free_port();
+    let child = binary(port, Some(&dir), 3600)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut s = connect_blocking(port);
+    assert_eq!(send_cmd(&mut s, &["SET", "k", "1"]), b"+OK\r\n");
+
+    let reply = String::from_utf8(send_cmd(&mut s, &["SHUTDOWN"])).unwrap();
+    assert!(
+        reply.starts_with("-ERR Errors trying to SHUTDOWN"),
+        "{reply:?}"
+    );
+    assert_eq!(send_cmd(&mut s, &["SET", "k", "2"]), b"+OK\r\n");
+
+    send_signal(&child, libc::SIGTERM);
+    let output = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{log}");
+    assert!(log.contains("STOPPED WITHOUT SAVING"), "{log}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Running out of time is a failure, too, whether another shard is stuck or shard 0 itself.
+#[cfg(unix)]
+#[test]
+fn a_save_at_the_end_that_takes_too_long_is_not_a_clean_exit() {
+    for stuck in [0, 1] {
+        let dir = temp_data_dir(&format!("too-long-{stuck}"));
+        let port = free_port();
+        let mut child = binary(port, Some(&dir), 3600)
+            .env("IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS", "1")
+            .spawn()
+            .unwrap();
+        // One connection on each of the two shards.
+        let mut conns = [connect_blocking(port), connect_blocking(port)];
+        assert_eq!(send_cmd(&mut conns[0], &["SET", "k", "v"]), b"+OK\r\n");
+        assert_eq!(send_cmd(&mut conns[1], &["PING"]), b"+PONG\r\n");
+        send_only(&mut conns[stuck], "DEBUG SLEEP 20");
+        std::thread::sleep(Duration::from_millis(100));
+        send_signal(&child, libc::SIGTERM);
+        let status = wait_for_exit(&mut child);
+        assert_eq!(status.code(), Some(1), "shard {stuck} is stuck");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// If a `SHUTDOWN` runs out of time, the server stays up and takes writes again. The save goes on like
+/// any other in the background.
+#[cfg(unix)]
+#[test]
+fn after_a_shutdown_that_takes_too_long_the_server_goes_on() {
+    let dir = temp_data_dir("stays-up");
+    let port = free_port();
+    let child = binary(port, Some(&dir), 0)
+        .env("IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS", "1")
+        .spawn()
+        .unwrap();
+    let mut on_shard_0 = connect_blocking(port);
+    let mut on_shard_1 = connect_blocking(port);
+    assert_eq!(send_cmd(&mut on_shard_0, &["SET", "k", "v"]), b"+OK\r\n");
+    assert_eq!(send_cmd(&mut on_shard_1, &["PING"]), b"+PONG\r\n");
+    send_only(&mut on_shard_1, "DEBUG SLEEP 2");
+    std::thread::sleep(Duration::from_millis(100));
+
+    let reply = String::from_utf8(send_cmd(&mut on_shard_0, &["SHUTDOWN"])).unwrap();
+    assert!(
+        reply.starts_with("-ERR Errors trying to SHUTDOWN"),
+        "{reply:?}"
+    );
+    assert_eq!(send_cmd(&mut on_shard_0, &["SET", "k2", "v"]), b"+OK\r\n");
+    while send_cmd(&mut on_shard_0, &["LASTSAVE"]) == b":0\r\n" {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    shutdown_and_wait(child, &mut on_shard_0, &["SHUTDOWN", "NOSAVE"]);
+    assert_eq!(ask_after_restart(&dir, &["GET", "k"]), "$1\r\nv\r\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A second signal ends the server at once. That is not a clean exit if it cuts off the save.
+#[cfg(unix)]
+#[test]
+fn a_second_signal_during_the_save_is_not_a_clean_exit() {
+    let dir = temp_data_dir("second-signal");
+    let port = free_port();
+    let mut child = spawn_binary(port, Some(&dir), 3600);
+    let mut on_shard_0 = connect_blocking(port);
+    let mut on_shard_1 = connect_blocking(port);
+    assert_eq!(send_cmd(&mut on_shard_0, &["SET", "k", "v"]), b"+OK\r\n");
+    assert_eq!(send_cmd(&mut on_shard_1, &["PING"]), b"+PONG\r\n");
+    send_only(&mut on_shard_1, "DEBUG SLEEP 20");
+    std::thread::sleep(Duration::from_millis(100));
+    send_signal(&child, libc::SIGTERM);
+    // The watcher for the second signal takes a moment to start.
+    std::thread::sleep(Duration::from_millis(500));
+    send_signal(&child, libc::SIGTERM);
+    let status = wait_for_exit(&mut child);
+    assert_eq!(status.code(), Some(1));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Write keys `<writer>:0`, `<writer>:1` and so on in pipelines until the server refuses or goes away.
+/// Returns how many were acknowledged.
+#[cfg(unix)]
+fn write_until_refused(port: u16, writer: usize, started: &std::sync::Barrier) -> usize {
+    use std::fmt::Write as _;
+    const PIPELINE: usize = 16;
+    let mut s = connect_blocking(port);
+    let mut acknowledged = 0;
+    let mut round = 0;
+    loop {
+        let mut commands = String::new();
+        for i in 0..PIPELINE {
+            write!(commands, "SET {writer}:{} v\r\n", round * PIPELINE + i).unwrap();
+        }
+        if s.write_all(commands.as_bytes()).is_err() {
+            return acknowledged;
+        }
+        let mut replies = Vec::new();
+        let mut buf = [0u8; 4096];
+        while replies.split(|b| *b == b'\n').count() <= PIPELINE {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => replies.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        let ok = String::from_utf8(replies)
+            .unwrap()
+            .split_inclusive("\r\n")
+            .take_while(|reply| *reply == "+OK\r\n")
+            .count();
+        acknowledged += ok;
+        if ok < PIPELINE {
+            return acknowledged;
+        }
+        round += 1;
+        if round == 20 {
+            started.wait();
+        }
+    }
+}
+
+/// Clients write while the server stops. Whatever they got an `OK` for is there after the restart, and
+/// steady traffic does not keep the server from stopping.
+#[cfg(unix)]
+#[test]
+fn writes_that_were_acknowledged_during_a_stop_are_saved() {
+    const WRITERS: usize = 6;
+    for sigterm in [true, false] {
+        let dir = temp_data_dir(&format!("traffic-{sigterm}"));
+        let port = free_port();
+        let mut child = spawn_binary(port, Some(&dir), 3600);
+        let mut admin = connect_blocking(port);
+        let started = std::sync::Barrier::new(WRITERS + 1);
+        let acknowledged: Vec<usize> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|writer| {
+                    let started = &started;
+                    scope.spawn(move || write_until_refused(port, writer, started))
+                })
+                .collect();
+            started.wait();
+            if sigterm {
+                send_signal(&child, libc::SIGTERM);
+            } else {
+                send_only(&mut admin, "SHUTDOWN");
+            }
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let status = wait_for_exit(&mut child);
+        assert!(status.success(), "sigterm {sigterm}: {status:?}");
+
+        let port = free_port();
+        let child = spawn_binary(port, Some(&dir), 0);
+        let mut s = connect_blocking(port);
+        let mut lost = 0;
+        for (writer, count) in acknowledged.iter().enumerate() {
+            let keys: Vec<String> = (0..*count).map(|i| format!("{writer}:{i}")).collect();
+            for keys in keys.chunks(500) {
+                let mut args = vec!["EXISTS"];
+                args.extend(keys.iter().map(String::as_str));
+                let reply = String::from_utf8(send_cmd(&mut s, &args)).unwrap();
+                let found: usize = reply[1..].trim().parse().unwrap();
+                lost += keys.len() - found;
+            }
+        }
+        assert_eq!(lost, 0, "sigterm {sigterm}, acknowledged: {acknowledged:?}");
+        shutdown_and_wait(child, &mut s, &["SHUTDOWN", "NOSAVE"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -263,6 +263,15 @@ pub async fn run_drain_loop(
     // The runtime TIMER seam (ADR-0003) the shutdown-flag poll below arms; imported at the top of
     // the fn (not mid-body) so clippy's items-after-statements stays happy.
     use ironcache_runtime::Runtime;
+    // Shard 0 makes the save when the server stops. The others and the main thread wait for it, so they
+    // have to hear from it even if this function returns early.
+    let shard_zero = persist
+        .as_ref()
+        .filter(|_| shard_index == 0)
+        .map(|persist| crate::final_save::ShardZero::new(Arc::clone(persist)));
+    if let Some(persist) = persist.as_ref() {
+        crate::serve::adopt_persist(persist);
+    }
     // Bring up THIS shard's background tasks AT SHARD BOOT (COORDINATOR.md #107): lazily
     // init the per-shard handles + spawn the active-expiry timer ONCE. The drain loop is
     // spawned on the shard's LocalSet, so this is the shard-boot hook a connectionless
@@ -326,11 +335,14 @@ pub async fn run_drain_loop(
         if shard_index == 0 {
             spawn_periodic_save(ctx.clone(), inbox.clone(), Arc::clone(persist));
         }
-        // TMPFS HANDOFF CLEANUP (#390): mark this shard's load-on-boot done. The shard that drives
-        // the node-wide countdown to zero removes the ephemeral tmpfs handoff staging dir (a no-op
-        // unless THIS boot loaded from tmpfs). Placed AFTER the shard-0 seed above, so the durable
-        // LASTSAVE seed reads the staging manifest BEFORE cleanup can remove it (shard 0's decrement
-        // is required for the count to reach zero, so the seed always precedes any cleanup).
+    }
+    // Mark this shard's load-on-boot done, also if it got its data from a stream: a stop before that has
+    // nothing to save. TMPFS HANDOFF CLEANUP (#390): the shard that drives the node-wide countdown to
+    // zero removes the ephemeral tmpfs handoff staging dir (a no-op unless THIS boot loads from tmpfs).
+    // Placed AFTER the shard-0 seed above, so the durable LASTSAVE seed reads the staging manifest
+    // BEFORE cleanup can remove it (shard 0's decrement is required for the count to reach zero, so the
+    // seed always precedes any cleanup).
+    if let Some(persist) = persist.as_ref() {
         persist.note_shard_loaded();
     }
     // READINESS SIGNAL (OBSERVABILITY.md, #152): this shard has now finished its load-on-boot --
@@ -386,34 +398,57 @@ pub async fn run_drain_loop(
             crate::turnkey_bootstrap::spawn_on_shard(cluster, raft, topology);
         }
     }
-    // SAVE-ON-EXIT WATCH (#139, SHUTDOWN.md): EVERY shard's drain loop watches the shared shutdown
-    // flag concurrently with the cross-shard work recv so a SIGTERM/SIGINT-triggered graceful stop is
-    // observed promptly and the drain loop RETURNS (the bootstrap awaits this task before the shard
-    // thread joins, so a returned drain loop lets shutdown proceed quickly -- no 5s park). The flag
-    // load is a single relaxed atomic on a cold timer tick, so the steady-state hot recv path is
-    // unaffected (the default persistence-off posture also takes this loop, but the post-flag SAVE is
-    // gated on a save policy below, so it is a pure no-op there).
-    //
-    // SHARD 0 with a SAVE POLICY is the SAVE host: when the flag is set it performs ONE final save
-    // (reusing the SAME atomic save path SAVE/the periodic timer use) BEFORE it returns, while the
-    // OTHER shards' drain loops are STILL servicing the fan-out (they observe the flag too but keep a
-    // brief post-flag drain so shard 0's `__ICSAVE` reaches them). It then `exit(0)`s -- the
-    // orchestrator contract -- so the committed manifest is durable before exit and the atomic
-    // tmp->rename leaves no torn file even as sibling tasks are torn down. With NO save policy shard 0
-    // simply returns like any other shard and the binary's `shutdown_and_join` drives the clean exit.
+    // THE STOP (#139, SHUTDOWN.md). Every shard looks at the shutdown flag on each turn of this loop, a
+    // single relaxed load, so that steady traffic cannot hide it. With persistence, shard 0 then starts
+    // the save before the end, and every shard goes on serving its inbox until that save is over,
+    // because the save needs all of them. Without persistence they stay for a moment, so that commands
+    // still under way get their answer.
     let rt = ironcache_runtime::TokioRuntime::new();
-    // Poll the flag on a short cadence through the runtime timer SEAM (NOT tokio::time, ADR-0003),
-    // racing it against the work recv so live cross-shard work is still serviced until the stop.
+    // The flag is looked at after this time at the latest (through the runtime timer SEAM, ADR-0003).
     let poll = std::time::Duration::from_millis(20);
+    // Without persistence: leave after ~120 ms without work, or ~1 s of such pauses in all.
+    let idle_gap_ticks: u32 = 6;
+    let hard_cap_ticks: u32 = 50;
+    let (mut idle_ticks, mut total_ticks): (u32, u32) = (0, 0);
+    let mut stopping = false;
     // The #638 slice-3 CUTOVER CONTROL arm is live until its channel closes. `cutover_open` gates the
     // 3rd select branch so a closed control channel (the host senders dropped at process teardown)
     // DISABLES the arm rather than busy-looping on `recv()` returning `None`.
     let mut cutover_open = true;
-    let stop_requested = loop {
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            // COMMITTED-CUTOVER FAST EXIT (#638): on a committed streamed cutover the NEW already durably
+            // promoted this shard's state@E (the receiver publishes `dump-shard-<n>.icss` BEFORE it sends
+            // Served), so another save would only DELAY the handoff exit (holding the quiesced client
+            // connections past the fast drain) for zero durability gain. Skip it and exit(0) immediately
+            // -- the handoff already succeeded, the exit is the last step. The normal SIGINT/SIGTERM stop
+            // does NOT set this flag.
+            let handed_over = ironcache_runtime::bootstrap::is_cutover_exit();
+            if handed_over && shard_index == 0 {
+                tracing::info!(
+                    "ironcache: committed-cutover fast exit (state@E already promoted by the NEW) -> exit 0"
+                );
+                std::process::exit(0);
+            }
+            let leave = match persist.as_ref().filter(|_| !handed_over) {
+                Some(persist) => {
+                    if let Some(shard_zero) = shard_zero.as_ref().filter(|_| !stopping) {
+                        shard_zero.start(&inbox, &ctx);
+                    }
+                    persist.final_save.is_over()
+                }
+                None => idle_ticks >= idle_gap_ticks || total_ticks >= hard_cap_ticks,
+            };
+            if leave {
+                return;
+            }
+            stopping = true;
+        }
         tokio::select! {
             maybe = rx.recv() => {
                 match maybe {
                     Some(work) => {
+                        idle_ticks = 0;
                         // Run the unit(s) + fire the per-request blocking-wake (PROD-9) + keyspace-
                         // publish (PROD-8) side effects. A `Batch` (#674) runs each request in order
                         // with the same per-request side effects, one reply Vec back. `spawn_save=true`:
@@ -421,9 +456,8 @@ pub async fn run_drain_loop(
                         // keeps draining cross-shard hops during the save.
                         process_shard_work(&ctx, &inbox, shard_index, work, true).await;
                     }
-                    // All senders dropped (the process is already tearing down): stop the loop. Not a
-                    // flag-driven stop, so no save is attempted here.
-                    None => break false,
+                    // All senders dropped (the process is already tearing down): stop the loop.
+                    None => return,
                 }
             }
             // THE #638 SLICE-3 CUTOVER CONTROL ARM (the 3rd branch): a `CutoverStart` delivered by the
@@ -438,73 +472,9 @@ pub async fn run_drain_loop(
                 }
             }
             () = rt.timer(poll) => {
-                if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                    break true;
-                }
-            }
-        }
-    };
-
-    if stop_requested {
-        // COMMITTED-CUTOVER FAST EXIT (#638): on a committed streamed cutover the NEW already durably
-        // promoted this shard's state@E (the receiver publishes `dump-shard-<n>.icss` BEFORE it sends
-        // Served), so a redundant OLD save-on-exit would only DELAY the handoff exit (holding the
-        // quiesced client connections past the fast drain) for zero durability gain. Skip it and
-        // exit(0) immediately -- the handoff already succeeded, the exit is the last step. The normal
-        // SIGINT/SIGTERM stop does NOT set this flag, so its save-on-exit below is byte-unchanged.
-        if shard_index == 0 && ironcache_runtime::bootstrap::is_cutover_exit() {
-            tracing::info!(
-                "ironcache: committed-cutover fast exit (state@E already promoted by the NEW) -> exit 0"
-            );
-            std::process::exit(0);
-        }
-        // A save policy is the LIVE runtime policy (a `CONFIG SET save` may have turned it on/off
-        // since boot), so read it from the runtime overlay, gated on persistence being enabled.
-        let is_save_host = shard_index == 0 && persist.is_some() && ctx.runtime.has_save_policy();
-        if is_save_host {
-            // SHARD 0 SAVE HOST: run the final save (fan-out to the still-alive sibling drain loops),
-            // then exit 0. A save FAILURE is logged inside the helper; we still exit 0 (the prior
-            // committed snapshot stays valid; the design's non-zero-on-truncation exit-code map is
-            // #139's open follow-up).
-            let _ = save_on_exit_if_configured(persist.as_ref(), &ctx, &inbox).await;
-            tracing::info!("ironcache: save-on-exit complete -> exit 0");
-            std::process::exit(0);
-        }
-        // A NON-save-host shard on a graceful stop: keep servicing the cross-shard fan-out (so shard
-        // 0's `__ICSAVE` is answered) for a BOUNDED post-flag window, then return. The window is
-        // bounded by an idle gap (return after a short stretch with no work) AND a hard tick cap, so
-        // it covers the fast save fan-out without ever parking shutdown. On a process the save host
-        // `exit(0)`s, this shard is simply torn down mid-window (harmless); on a no-save-policy stop
-        // it returns on the first idle gap, so non-persistence shutdown stays prompt.
-        let mut idle_ticks: u32 = 0;
-        // ~1s hard cap (50 * 20ms) -- generous for the save fan-out, far under any supervisor grace.
-        let hard_cap_ticks: u32 = 50;
-        // Return after ~120ms idle (6 * 20ms) with no fan-out work: the save has reached us already.
-        let idle_gap_ticks: u32 = 6;
-        let mut total_ticks: u32 = 0;
-        loop {
-            tokio::select! {
-                maybe = rx.recv() => {
-                    match maybe {
-                        Some(work) => {
-                            idle_ticks = 0;
-                            // Same processing as the steady-state arm (Single or #674 Batch): run +
-                            // reply + per-request side effects. The post-shutdown window still
-                            // services live cross-shard work (the save fan-out reaching this shard).
-                            // `spawn_save=false`: the save-on-exit `__ICSAVE` runs INLINE here so it
-                            // COMPLETES before this window returns and the shard tears down -- a detached
-                            // spawn would be cancelled at the idle gap, failing save-on-exit (review HIGH).
-                            process_shard_work(&ctx, &inbox, shard_index, work, false).await;
-                        }
-                        None => return,
-                    }
-                }
-                () = rt.timer(poll) => {
+                if stopping {
                     idle_ticks = idle_ticks.saturating_add(1);
                     total_ticks = total_ticks.saturating_add(1);
-                    if idle_ticks >= idle_gap_ticks || total_ticks >= hard_cap_ticks {
-                        return;
-                    }
                 }
             }
         }
@@ -630,13 +600,8 @@ async fn process_shard_work(
             // so a shard never has two saves in flight. A save produces no keyspace events and wakes no
             // blocking waiter, so those side effects are N/A on this path.
             //
-            // NOT on the graceful-SHUTDOWN drain window (`spawn_save == false`): there the save MUST run
-            // INLINE so it completes before the shard thread tears down. A detached spawn would be
-            // cancelled when the shutdown window returns at its ~120ms idle gap (the JoinHandle is
-            // dropped, the LocalSet torn down), SILENTLY FAILING save-on-exit for any per-shard dump
-            // over ~120ms and losing writes since the last snapshot (2-lens review HIGH). Shutdown is
-            // not latency-sensitive (the listener is closed; there are no live client hops to protect),
-            // so inlining there costs nothing and restores the full drain-grace protection.
+            // The drain loop always asks for this, also while the server stops: it stays until the save
+            // before the exit is over, so the task is not cut off.
             if spawn_save && crate::serve::ascii_upper(request.command()) == crate::persist::ICSAVE
             {
                 use ironcache_runtime::Runtime;
@@ -2226,6 +2191,10 @@ fn spawn_periodic_save(
         let mut window_start = shard_env().borrow().now_unix_millis() / 1_000;
         loop {
             rt.timer(PERIODIC_SAVE_POLL).await;
+            // The server is about to end, and the save it makes for that must not have to wait.
+            if persist.final_save.refuses_writes() {
+                continue;
+            }
             // Read the LIVE policy each tick so a `CONFIG SET save` is honored without a restart.
             let (interval_secs, min_changes) = ctx.runtime.save_policy();
             let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
@@ -2257,91 +2226,6 @@ fn spawn_periodic_save(
             let _ = crate::persist::do_save_all(&persist, &inbox, &ctx, home, 0, now_secs).await;
         }
     });
-}
-
-/// SAVE-ON-EXIT for the SIGNAL-driven graceful shutdown (#139, SHUTDOWN.md): perform a final
-/// synchronous cross-shard save IFF a save POLICY is configured, reusing the SAME atomic save path
-/// SAVE/BGSAVE/the periodic timer use ([`crate::persist::do_save_all`] -- forkless per-shard dump +
-/// the manifest committed LAST via a tmp->rename, so a killed task never leaves a torn file). This
-/// is the save decision a bare `SHUTDOWN` (and thus a SIGTERM/SIGINT stop) resolves: save iff a save
-/// point is configured [redis-shutdown-save-nosave-default]. With persistence OFF (`persist` is
-/// `None`) or with persistence on but NO periodic policy ([`has_save_policy`](crate::persist::PersistState::has_save_policy)
-/// false, i.e. explicit-SAVE-only), this is a NO-OP -- so a default deployment exits without writing
-/// anything.
-///
-/// MUST run on SHARD 0's executor (it owns `home == shard 0` + the inbox the fan-out needs); the
-/// drain loop is that executor. Returns `true` iff a save was attempted-and-committed, `false` if no
-/// save was warranted, the latch wait TIMED OUT (a wedged in-flight save, the LOW case -- proceed
-/// best-effort), or the save failed. If a save was ALREADY running this BOUNDED-WAITS for it to
-/// commit + free the latch (H1: bytes are NOT durable until `write_manifest`, so exiting OVER an
-/// in-flight save would lose every write since the prior commit), THEN runs a FRESH save before
-/// returning. A save FAILURE is logged (the signal path has no client to reply to) and returns
-/// `false`; the process still exits (the prior committed manifest stays valid).
-///
-/// ## Borrow / determinism discipline
-///
-/// Holds NO RefCell borrow across the `.await` (the per-shard `save_shard_local` is synchronous on
-/// each shard's own executor); the save timestamp comes from shard 0's Env Clock seam (ADR-0003).
-pub async fn save_on_exit_if_configured(
-    persist: Option<&Arc<crate::persist::PersistState>>,
-    ctx: &ServerContext,
-    inbox: &Inbox,
-) -> bool {
-    // Save iff persistence is on AND a save policy (a periodic cadence) is configured -- the bare
-    // SHUTDOWN / signal-stop decision [redis-shutdown-save-nosave-default]. The policy is the LIVE
-    // runtime one (`CONFIG SET save` may have changed it since boot), read from the runtime overlay.
-    let Some(persist) = persist.filter(|_| ctx.runtime.has_save_policy()) else {
-        return false;
-    };
-    // H1 (data loss): the OLD code did `try_begin_save() else { return false }` and then the caller
-    // exited(0). But a concurrent BGSAVE / periodic save may be mid-`do_save_all` with some `.icss`
-    // files written and the manifest (the atomic COMMIT point) NOT yet run, so exiting over it KILLS
-    // that save before it commits -- the committed manifest still points at the PRIOR snapshot and
-    // every write since is LOST despite this save-on-exit. The fix: BOUNDED-WAIT for the busy latch
-    // to free (the in-flight save commits + drops its guard; on a single-threaded executor the timer
-    // await yields to it), THEN run a FRESH save (guarantees CURRENT data), THEN return so the caller
-    // exits. No borrow is held across the wait, so it cannot deadlock the save it waits on.
-    let Some(_guard) =
-        crate::persist::wait_to_begin_save(persist, crate::persist::SHUTDOWN_SAVE_WAIT).await
-    else {
-        // The wait TIMED OUT: a genuinely wedged save never freed the latch (the LOW case). Do NOT
-        // hang the exit forever -- return false best-effort (the caller exits; the in-flight save MAY
-        // still commit its prior-or-partial state, and the prior committed manifest stays valid).
-        tracing::warn!(
-            "ironcache: save-on-exit: a prior save did not finish within SHUTDOWN_SAVE_WAIT; \
-             exiting best-effort (the in-flight save may still commit)"
-        );
-        return false;
-    };
-    let home = ShardId {
-        index: 0,
-        total: inbox.len(),
-    };
-    // The save timestamp from shard 0's Env clock (the determinism seam, ADR-0003).
-    let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
-    // BOUNDED so a wedged sibling drain loop (alive but stuck) cannot hang the exit save fan-out (L1)
-    // -- the signal path escapes via the second-signal force-exit watcher, but bounding here makes a
-    // single SIGTERM self-terminating too.
-    match crate::persist::do_save_all_bounded(
-        persist,
-        inbox,
-        ctx,
-        home,
-        0,
-        now_secs,
-        crate::persist::SHUTDOWN_SAVE_WAIT,
-    )
-    .await
-    {
-        Ok(()) => true,
-        Err(msg) => {
-            tracing::error!(
-                error = %msg,
-                "ironcache: save-on-exit failed (the prior committed snapshot stays valid)"
-            );
-            false
-        }
-    }
 }
 
 /// Fan a `PUBLISH <channel> <payload>` out to EVERY shard's LOCAL subscriber table and SUM the

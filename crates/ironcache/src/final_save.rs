@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The save that a server with a `data_dir` makes before it ends (#139, SHUTDOWN.md), after a signal
+//! as well as for the `SHUTDOWN` command.
+//!
+//! - Every write that a client got an answer for is in it: the shards refuse writes from before they
+//!   take their snapshots until the end ([`FinalSave::refuse_writes`]).
+//! - After a signal, shard 0 makes the save, and it needs all the others for it. They stay until shard 0
+//!   says that it is over ([`FinalSave::is_over`]). They cannot tell by themselves: shard 0 may be busy
+//!   with a slow command, and their own part may take a while to write.
+//! - Running out of time ends the waiting, never the save itself. A save that is dropped halfway leaves
+//!   threads behind that still write its files, while the next one already starts.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use ironcache_config::Config;
+use ironcache_env::{Clock as _, SystemEnv};
+use ironcache_runtime::bootstrap::{DRAIN_GRACE, ShardId};
+use ironcache_runtime::{Runtime as _, TokioRuntime};
+use ironcache_server::dispatch::ServerContext;
+use tokio::sync::oneshot;
+
+use crate::coordinator::Inbox;
+use crate::persist::{PersistState, do_save_all, wait_to_begin_save};
+
+/// What the shards and the main thread have to know about the save before the end. One per node, in
+/// its [`PersistState`].
+#[derive(Debug, Default)]
+pub struct FinalSave {
+    /// How long the save may take, with the wait for one that is already running. `None`: any time.
+    limit: Option<Duration>,
+    /// Shard 0 is at it, or the main thread has found out that there is nothing to save. Only the first
+    /// one gets to say what comes of it.
+    begun: AtomicBool,
+    /// What came of the save after a signal, once it is over.
+    outcome: OnceLock<Result<(), String>>,
+    /// How many there are who want writes to be refused.
+    refusals: AtomicUsize,
+}
+
+impl FinalSave {
+    /// The state at boot.
+    #[must_use]
+    pub fn new(config: &Config) -> Self {
+        FinalSave {
+            limit: limit(config),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the save after a signal is over, well or not, so that the shards may leave.
+    #[must_use]
+    pub fn is_over(&self) -> bool {
+        self.outcome.get().is_some()
+    }
+
+    /// Whether the save after a signal is over and has worked.
+    #[must_use]
+    pub fn is_saved(&self) -> bool {
+        matches!(self.outcome.get(), Some(Ok(())))
+    }
+
+    /// Refuse writes until the returned guard is dropped.
+    ///
+    /// This also stops the ones that a shard has already passed on to another: a shard learns about the
+    /// save from the same queue, so whatever comes behind that request sees the refusal, and whatever
+    /// came before it is part of the snapshot.
+    fn refuse_writes(&self) -> WritesRefused<'_> {
+        self.refusals.fetch_add(1, Ordering::SeqCst);
+        WritesRefused(self)
+    }
+
+    /// Whether writes are refused at the moment. Every command asks this.
+    #[must_use]
+    pub fn refuses_writes(&self) -> bool {
+        self.refusals.load(Ordering::Relaxed) > 0
+    }
+}
+
+/// Writes are refused as long as this exists.
+#[derive(Debug)]
+struct WritesRefused<'a>(&'a FinalSave);
+
+impl Drop for WritesRefused<'_> {
+    fn drop(&mut self) {
+        self.0.refusals.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn limit(config: &Config) -> Option<Duration> {
+    let secs = config.shutdown_save_timeout_secs;
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// How long a stopping shard has to wait for its drain loop, which stays until the save is over.
+#[must_use]
+pub fn drain_task_grace(config: &Config) -> Duration {
+    if config.data_dir.is_none() {
+        return DRAIN_GRACE;
+    }
+    limit(config).map_or(Duration::MAX, |limit| limit.saturating_add(DRAIN_GRACE))
+}
+
+/// How often the main thread looks whether the save is over. A write that was let through just before
+/// writes were refused is done after this time.
+const POLL: Duration = Duration::from_millis(20);
+
+/// Whether the disk has everything already, because the server is stopped while a shard still loads its
+/// data, and nothing was written since. To be asked [`POLL`] after writes were refused.
+fn nothing_to_save(persist: &PersistState) -> bool {
+    persist.shards_pending_load.load(Ordering::Acquire) > 0 && persist.dirty() == 0
+}
+
+/// Save everything because the process is about to end. Runs on the shard `home`; the drain loops of the
+/// others have to be running.
+///
+/// After `Ok` the caller has to end the process: writes stay refused, and no other save can start.
+///
+/// # Errors
+///
+/// Why the data is not saved: the save failed, or it was not finished within
+/// `shutdown_save_timeout_secs`. Writes are welcome again.
+pub async fn save_before_exit(
+    persist: &Arc<PersistState>,
+    inbox: &Inbox,
+    ctx: &ServerContext,
+    home: ShardId,
+    db: u32,
+) -> Result<(), String> {
+    let rt = TokioRuntime::new();
+    let limit = persist.final_save.limit;
+    let (mut done, outcome) = oneshot::channel();
+    {
+        let (persist, inbox, ctx) = (Arc::clone(persist), inbox.clone(), ctx.clone());
+        rt.spawn_on_shard(async move {
+            // A save that is already running has to finish first. It does not replace this one: it may
+            // have started before the last writes.
+            let wait = limit.unwrap_or(Duration::MAX);
+            let Some(latch) = wait_to_begin_save(&persist, wait).await else {
+                return;
+            };
+            if done.is_closed() {
+                return;
+            }
+            let refused = persist.final_save.refuse_writes();
+            let now_secs = crate::serve::shard_env().borrow().now_unix_millis() / 1_000;
+            let mut save = std::pin::pin!(do_save_all(&persist, &inbox, &ctx, home, db, now_secs));
+            let outcome = tokio::select! {
+                biased;
+                outcome = &mut save => outcome,
+                () = done.closed() => {
+                    // Out of time. Should the server stay up, this is a background save like any other.
+                    drop(refused);
+                    let _ = save.await;
+                    return;
+                }
+            };
+            let saved = outcome.is_ok();
+            if done.send(outcome).is_ok() && saved {
+                std::mem::forget((latch, refused));
+            }
+        });
+    }
+    let late = |limit: Duration| {
+        Err(format!(
+            "the save was not finished within {} s (shutdown_save_timeout_secs)",
+            limit.as_secs()
+        ))
+    };
+    let Some(limit) = limit else {
+        return outcome
+            .await
+            .unwrap_or_else(|_| Err("the save was cut off".to_owned()));
+    };
+    tokio::select! {
+        biased;
+        // No answer: the time went by with waiting for the other save.
+        outcome = outcome => outcome.unwrap_or_else(|_| late(limit)),
+        () = rt.timer(limit) => late(limit),
+    }
+}
+
+/// Shard 0's duty to say what came of the save after a signal. The other shards and the main thread wait
+/// for that, so they also have to hear about it when shard 0 leaves early.
+#[derive(Debug)]
+pub struct ShardZero(Arc<PersistState>);
+
+impl ShardZero {
+    /// For the drain loop of shard 0, before it does anything else.
+    #[must_use]
+    pub fn new(persist: Arc<PersistState>) -> Self {
+        ShardZero(persist)
+    }
+
+    /// The server stops: refuse writes for good, and save.
+    pub fn start(&self, inbox: &Inbox, ctx: &ServerContext) {
+        std::mem::forget(self.0.final_save.refuse_writes());
+        if self.0.final_save.begun.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let home = ShardId {
+            index: 0,
+            total: inbox.len(),
+        };
+        let (persist, inbox, ctx) = (Arc::clone(&self.0), inbox.clone(), ctx.clone());
+        let rt = TokioRuntime::new();
+        rt.spawn_on_shard(async move {
+            rt.timer(POLL).await;
+            let outcome = if nothing_to_save(&persist) {
+                Ok(())
+            } else {
+                save_before_exit(&persist, &inbox, &ctx, home, 0).await
+            };
+            let _ = persist.final_save.outcome.set(outcome);
+        });
+    }
+}
+
+impl Drop for ShardZero {
+    fn drop(&mut self) {
+        // This changes nothing if the save is over.
+        let gone = Err("shard 0, which makes the save, is not running".to_owned());
+        let _ = self.0.final_save.outcome.set(gone);
+    }
+}
+
+/// Wait, on the main thread, for the save that shard 0 makes after a signal.
+///
+/// # Errors
+///
+/// Why the data is not saved.
+pub fn wait(persist: &PersistState) -> Result<(), String> {
+    // Shard 0 looks after the limit itself, unless it is stuck in a slow command.
+    const MARGIN: Duration = Duration::from_secs(2);
+
+    let save = &persist.final_save;
+    std::mem::forget(save.refuse_writes());
+    std::thread::sleep(POLL);
+    // Shard 0 does not look at the stop flag before it has loaded its data.
+    if nothing_to_save(persist) && !save.begun.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let clock = SystemEnv::new();
+    let start = clock.now();
+    loop {
+        if let Some(outcome) = save.outcome.get() {
+            return outcome.clone();
+        }
+        if let Some(limit) = save.limit {
+            if clock.now().saturating_duration_since(start) > limit.saturating_add(MARGIN) {
+                return Err(format!(
+                    "shard 0 was too busy to save within {} s (shutdown_save_timeout_secs)",
+                    limit.as_secs()
+                ));
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The state of a node with one shard, which has loaded its data.
+    fn persist(shutdown_save_timeout_secs: u64) -> Arc<PersistState> {
+        let config = Config {
+            data_dir: Some(std::env::temp_dir().join("ic-final-save-unit")),
+            shards: 1,
+            shutdown_save_timeout_secs,
+            ..Config::default()
+        };
+        let persist = PersistState::from_config(&config).unwrap();
+        persist.shards_pending_load.store(0, Ordering::SeqCst);
+        persist
+    }
+
+    #[test]
+    fn writes_are_refused_until_nobody_wants_that_any_more() {
+        let save = FinalSave::default();
+        assert!(!save.refuses_writes());
+        let one = save.refuse_writes();
+        let two = save.refuse_writes();
+        drop(one);
+        assert!(save.refuses_writes());
+        drop(two);
+        assert!(!save.refuses_writes());
+    }
+
+    #[test]
+    fn a_stopping_shard_waits_for_as_long_as_the_save_may_take() {
+        let mut config = Config::default();
+        assert_eq!(drain_task_grace(&config), DRAIN_GRACE);
+        config.data_dir = Some("/data".into());
+        config.shutdown_save_timeout_secs = 30;
+        assert_eq!(
+            drain_task_grace(&config),
+            Duration::from_secs(30) + DRAIN_GRACE
+        );
+        config.shutdown_save_timeout_secs = 0;
+        assert_eq!(drain_task_grace(&config), Duration::MAX);
+    }
+
+    #[test]
+    fn if_shard_0_is_gone_nothing_is_saved() {
+        // Without a limit: if nobody told the main thread, it would wait forever.
+        let persist = persist(0);
+        drop(ShardZero::new(Arc::clone(&persist)));
+        assert!(persist.final_save.is_over());
+        assert!(!persist.final_save.is_saved());
+        wait(&persist).unwrap_err();
+    }
+
+    #[test]
+    fn a_stop_during_the_boot_has_nothing_to_save_unless_something_was_written() {
+        for (written, saved) in [(false, true), (true, false)] {
+            let persist = persist(0);
+            persist.shards_pending_load.store(1, Ordering::SeqCst);
+            if written {
+                persist.note_write();
+            }
+            // Shard 0 does not get to save.
+            let shard_0 = ShardZero::new(Arc::clone(&persist));
+            let stopped = std::thread::scope(|scope| {
+                let stopped = scope.spawn(|| wait(&persist).is_ok());
+                std::thread::sleep(POLL * 5);
+                drop(shard_0);
+                stopped.join().unwrap()
+            });
+            assert_eq!(stopped, saved, "written: {written}");
+        }
+    }
+}

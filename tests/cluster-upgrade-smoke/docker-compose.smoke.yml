@@ -21,6 +21,8 @@ x-node: &node
     timeout: 3s
     retries: 10
     start_period: 5s
+  # The server saves when it is stopped; Docker would kill it after 10s.
+  stop_grace_period: 60s
   restart: "no"
   command:
     - /usr/local/bin/ironcache

@@ -82,16 +82,16 @@ pub(crate) fn cmd_persist_lastsave_fallback(req: &Request) -> Value {
 }
 
 /// The resolved save decision a `SHUTDOWN [NOSAVE|SAVE]` carries (#139, SHUTDOWN.md). The serve
-/// layer resolves the modifier ONCE via [`parse_shutdown`], then drives the stop sequence: SAVE
-/// forces a save-on-exit even with no save policy, NOSAVE suppresses it even with one, and the bare
-/// form (`Default`) saves IFF a save policy is configured [redis-shutdown-save-nosave-default].
+/// layer resolves the modifier ONCE via [`parse_shutdown`], then drives the stop sequence. A
+/// `data_dir` counts as a save point here, with or without a save interval
+/// [redis-shutdown-save-nosave-default].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownMode {
-    /// Bare `SHUTDOWN`: save iff a save policy is configured, else exit without saving.
+    /// Bare `SHUTDOWN`: save iff a `data_dir` is configured, else exit without saving.
     Default,
-    /// `SHUTDOWN SAVE`: force a save-on-exit even when no save policy is configured.
+    /// `SHUTDOWN SAVE`: save, or refuse to exit if there is no `data_dir`.
     Save,
-    /// `SHUTDOWN NOSAVE`: suppress the save-on-exit even when a save policy is configured.
+    /// `SHUTDOWN NOSAVE`: exit without saving, even with a `data_dir`.
     NoSave,
 }
 

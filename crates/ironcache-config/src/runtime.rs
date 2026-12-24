@@ -394,14 +394,6 @@ impl RuntimeConfig {
         )
     }
 
-    /// Whether a periodic save CADENCE is currently configured (a non-zero interval). The analog
-    /// of a Redis `save <secs> <changes>` save point being set; read by the shutdown save-on-exit
-    /// decision and the INFO `# Persistence` `rdb_*` policy line.
-    #[must_use]
-    pub fn has_save_policy(&self) -> bool {
-        self.save_interval_secs.load(Ordering::Relaxed) > 0
-    }
-
     /// The current effective `maxclients` ceiling (PROD-SAFETY #3); `0` disables the cap. A
     /// single relaxed atomic load: the per-connection ACCEPT path reads it once when deciding
     /// whether to reject a new connection (a cold accept-path read, NOT per command).

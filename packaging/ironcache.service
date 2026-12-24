@@ -37,6 +37,9 @@ ExecStart=/usr/local/bin/ironcache server --metrics-addr 127.0.0.1:9121
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
+# With a data_dir the server saves when it is stopped, for up to `shutdown_save_timeout_secs`
+# (45 by default). This has to be longer; some distributions have a default of only 45s.
+TimeoutStopSec=90s
 
 # --- Crash ergonomics (#551). The release build is `panic = "abort"`; the boot-installed panic
 #     hook always logs the panic message + `file:line` location + build version + a report URL, and

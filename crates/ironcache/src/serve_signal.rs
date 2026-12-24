@@ -42,7 +42,7 @@ where
 }
 
 /// Apply the resolved [`SignalOutcome`]'s FLAG side effect: a `Shutdown` records the stop request on
-/// `flag` (so the shards drain + the save-on-exit watch fires); a `Cutover` leaves `flag` UNTOUCHED
+/// `flag` (so the shards drain + shard 0 saves); a `Cutover` leaves `flag` UNTOUCHED
 /// (the cutover runs before any shutdown). Split out (no watcher arming here) so the flag behavior is
 /// unit-tested without installing a real signal handler.
 pub(crate) fn apply_signal_flag(outcome: SignalOutcome, flag: &Arc<std::sync::atomic::AtomicBool>) {
@@ -53,10 +53,10 @@ pub(crate) fn apply_signal_flag(outcome: SignalOutcome, flag: &Arc<std::sync::at
 
 /// Block the calling (main) thread until a signal arrives, returning the [`SignalOutcome`] the caller
 /// acts on. SIGINT/SIGTERM behave EXACTLY as before (#139, SHUTDOWN.md): the FIRST such signal sets
-/// `flag` so the shard accept loops + the save-on-exit watch begin the GRACEFUL stop, and a SECOND
-/// arriving while that stop is in progress ESCALATES to an IMMEDIATE `exit(0)`; the function returns
-/// [`SignalOutcome::Shutdown`]. SIGUSR1 (#638) is the streamed live-cutover trigger: it returns
-/// [`SignalOutcome::Cutover`] WITHOUT setting `flag` or arming the force-exit watcher (the cutover
+/// `flag` so the shard accept loops + the drain loops begin the GRACEFUL stop, and a SECOND
+/// arriving while that stop is in progress ESCALATES to an IMMEDIATE exit, with a non-zero code if the
+/// save of `persist` is not done; the function returns [`SignalOutcome::Shutdown`]. SIGUSR1 (#638) is
+/// the streamed live-cutover trigger: it returns [`SignalOutcome::Cutover`] WITHOUT setting `flag` or arming the force-exit watcher (the cutover
 /// runs first; only a commit later sets the flag). The signal handler itself does NOT terminate from
 /// inside the handler (Redis-faithful: a stop signal becomes a controlled shutdown
 /// [redis-sigterm-sigint-graceful-shutdown]); it only records the request via `flag`, and the second
@@ -65,7 +65,10 @@ pub(crate) fn apply_signal_flag(outcome: SignalOutcome, flag: &Arc<std::sync::at
 /// Uses tokio's signal handling on a small dedicated current-thread runtime (signal handling lives
 /// in the binary only, CLI_BINARY.md, so the determinism boundary holds).
 #[must_use]
-pub fn wait_for_signal(flag: &Arc<std::sync::atomic::AtomicBool>) -> SignalOutcome {
+pub fn wait_for_signal(
+    flag: &Arc<std::sync::atomic::AtomicBool>,
+    persist: Option<&Arc<crate::persist::PersistState>>,
+) -> SignalOutcome {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -117,13 +120,15 @@ pub fn wait_for_signal(flag: &Arc<std::sync::atomic::AtomicBool>) -> SignalOutco
     // to the drain grace window), so it owns its OWN current-thread runtime on its OWN OS thread
     // rather than a task on the short-lived runtime above (which is dropped when this fn returns). A
     // second SIGINT/SIGTERM arriving while the graceful stop is in progress forces an immediate
-    // `exit(0)` so an operator can always force the issue. On unix only (the signal surface); a
-    // build-failure to install the watcher is non-fatal (the graceful path still completes).
+    // exit so an operator can always force the issue. The code is non-zero if that cuts off the save.
+    // On unix only (the signal surface); a build-failure to install the watcher is non-fatal (the
+    // graceful path still completes).
     #[cfg(unix)]
     {
+        let persist = persist.cloned();
         let _ = std::thread::Builder::new()
             .name("ironcache-force-stop".to_string())
-            .spawn(|| {
+            .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -142,8 +147,12 @@ pub fn wait_for_signal(flag: &Arc<std::sync::atomic::AtomicBool>) -> SignalOutco
                         _ = sigint.recv() => {}
                         _ = sigterm.recv() => {}
                     }
-                    tracing::warn!("ironcache: second stop signal -> forcing immediate exit");
-                    std::process::exit(0);
+                    let unsaved = persist.is_some_and(|persist| !persist.final_save.is_saved());
+                    tracing::warn!(
+                        unsaved,
+                        "ironcache: second stop signal -> forcing immediate exit"
+                    );
+                    std::process::exit(i32::from(unsaved));
                 });
             });
     }

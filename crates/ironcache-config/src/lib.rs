@@ -691,7 +691,7 @@ pub struct Config {
     /// PERSISTENCE (#58): `data_dir` is ALSO the on-disk SNAPSHOT location and the SINGLE enable
     /// switch for durable persistence. When set, the serve layer LOADS any committed snapshot at
     /// boot and WRITES `<data_dir>/dump-shard-<n>.icss` + `<data_dir>/dump.manifest` on `SAVE` /
-    /// `BGSAVE` (and on the periodic save policy below). When `None` (the default) persistence is
+    /// `BGSAVE`, when the server is stopped (and on the periodic save policy below). When `None` (the default) persistence is
     /// OFF: no snapshot is loaded or written, boot starts empty, and the hot write path is
     /// byte-unchanged. (It is read by the PERSISTENCE path regardless of cluster mode; the Raft
     /// log use of it is the separate raft-governance concern above.)
@@ -757,8 +757,8 @@ pub struct Config {
     /// [`Self::data_dir`] is set, the server triggers a background save every `save_interval_secs`
     /// seconds PROVIDED at least [`Self::save_min_changes`] keyspace writes have happened since the
     /// last save (the Redis `save <seconds> <changes>` cadence, expressed as two scalars). `0`
-    /// (the DEFAULT) DISABLES the periodic save: only an explicit `SAVE` / `BGSAVE` persists, so
-    /// the default posture adds no background timer. TOML (`save_interval_secs = 900`) + the
+    /// (the DEFAULT) DISABLES the periodic save: only an explicit `SAVE` / `BGSAVE` and a graceful
+    /// stop persist, so the default posture adds no background timer. TOML (`save_interval_secs = 900`) + the
     /// `IRONCACHE_SAVE_INTERVAL_SECS` env var.
     pub save_interval_secs: u64,
     /// The MINIMUM keyspace writes (since the last save) the periodic save policy requires before
@@ -768,6 +768,14 @@ pub struct Config {
     /// Meaningful only when [`Self::save_interval_secs`] is non-zero. TOML (`save_min_changes = 1`)
     /// + the `IRONCACHE_SAVE_MIN_CHANGES` env var.
     pub save_min_changes: u64,
+    /// How long, in seconds, the save that the server makes when it stops (SIGTERM, SIGINT or
+    /// `SHUTDOWN`, with a [`Self::data_dir`]) may take, including the wait for a save that is already
+    /// running. `0` means no limit. A signal then ends the process with a non-zero code; `SHUTDOWN`
+    /// answers with an error and the server stays up. Keep it below the time after which whatever
+    /// stops the server kills it (`terminationGracePeriodSeconds` minus the preStop hook,
+    /// `TimeoutStopSec`, `docker stop -t`). TOML (`shutdown_save_timeout_secs = 45`) + the
+    /// `IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS` env var.
+    pub shutdown_save_timeout_secs: u64,
     /// INCREMENTAL DELTA SNAPSHOTS (#676, the during-snapshot p99.9 tail lever). When `true`, each
     /// shard tracks the keys mutated since its last save (a per-shard dirty set) and a save writes a
     /// small DELTA (only those keys) instead of re-reading the whole keyspace, shrinking the
@@ -990,10 +998,13 @@ impl Default for Config {
             // `io_uring` is opt-in and Linux/feature-gated (and falls back here otherwise).
             runtime: RuntimeBackend::Tokio,
             // The PERIODIC SAVE policy is OFF by default (#58): 0 = no background save timer, so
-            // the default posture is unchanged (only an explicit SAVE/BGSAVE persists, and only
-            // when a data_dir is set). A non-zero interval + a data_dir enables the cadence.
+            // the default posture is unchanged (only an explicit SAVE/BGSAVE and a graceful stop
+            // persist, and only when a data_dir is set). A non-zero interval + a data_dir enables the cadence.
             save_interval_secs: 0,
             save_min_changes: 0,
+            // Fits the 60 s that the Helm chart and the k8s manifest give the pod, 10 s of which go to
+            // the preStop hook, and systemd's 90 s.
+            shutdown_save_timeout_secs: 45,
             // Incremental delta snapshots (#676) are OFF by default: the full-base save is
             // byte-unchanged and no per-write dirty tracking runs until an operator opts in.
             snapshot_deltas: false,
@@ -1941,6 +1952,10 @@ pub struct ConfigOverlay {
     /// (`save_min_changes = 1`) + the `IRONCACHE_SAVE_MIN_CHANGES` env var. `None` leaves the lower
     /// layer (default `0`).
     pub save_min_changes: Option<u64>,
+    /// The limit for the save when the server stops, in seconds. TOML
+    /// (`shutdown_save_timeout_secs = 45`) + the `IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS` env var.
+    /// `None` leaves the lower layer (default `45`).
+    pub shutdown_save_timeout_secs: Option<u64>,
     /// Incremental delta snapshots (#676). TOML (`snapshot_deltas = true`) + the
     /// `IRONCACHE_SNAPSHOT_DELTAS` env var. `None` leaves the lower layer (default `false`).
     pub snapshot_deltas: Option<bool>,
@@ -2046,6 +2061,7 @@ const KNOWN_TOML_KEYS: &[&str] = &[
     "runtime",
     "save_interval_secs",
     "save_min_changes",
+    "shutdown_save_timeout_secs",
     "snapshot_deltas",
     "persist_cpu",
     "notify_keyspace_events",
@@ -2522,6 +2538,12 @@ impl ConfigOverlay {
                 reason: format!("not a number: {v}"),
             })?);
         }
+        if let Ok(v) = env_var("IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS") {
+            o.shutdown_save_timeout_secs = Some(v.parse().map_err(|_| ConfigError::Invalid {
+                field: "shutdown-save-timeout-secs",
+                reason: format!("not a number: {v}"),
+            })?);
+        }
         // The dedicated persist core (#589): a string knob (`off`/`auto`/a cpu list). Validity is
         // checked once on the RESOLVED value in Config::validate (like notify-keyspace-events), so an
         // env override folds through and is validated together with any TOML/CLI layer.
@@ -2713,6 +2735,9 @@ impl ConfigOverlay {
         }
         if let Some(v) = self.save_min_changes {
             cfg.save_min_changes = v;
+        }
+        if let Some(v) = self.shutdown_save_timeout_secs {
+            cfg.shutdown_save_timeout_secs = v;
         }
         if let Some(v) = self.snapshot_deltas {
             cfg.snapshot_deltas = v;
@@ -3359,6 +3384,21 @@ mod tests {
             .unwrap();
         assert_eq!(o.save_interval_secs, Some(300));
         assert_eq!(o.save_min_changes, Some(10));
+    }
+
+    #[test]
+    fn the_time_for_the_save_at_the_end_has_a_default_and_can_be_set() {
+        let resolve = |toml: &str| {
+            let overlay = ConfigOverlay::from_toml_str(toml).unwrap();
+            Config::resolve(&[overlay]).unwrap()
+        };
+        assert_eq!(resolve("").shutdown_save_timeout_secs, 45);
+        let set = resolve("shutdown_save_timeout_secs = 600");
+        assert_eq!(set.shutdown_save_timeout_secs, 600);
+        // No limit.
+        let zero = resolve("shutdown_save_timeout_secs = 0");
+        assert_eq!(zero.shutdown_save_timeout_secs, 0);
+        zero.validate().unwrap();
     }
 
     #[test]

@@ -1705,8 +1705,7 @@ mod raw_uring_bootstrap {
         for ((index, inbox), conn_rx) in inboxes.into_iter().enumerate().zip(conn_receivers) {
             let shutdown = Arc::clone(&shutdown);
             let drain_shutdown = Arc::clone(&shutdown);
-            let serve = serve.clone();
-            let drain = drain.clone();
+            let (serve, drain, cfg) = (serve.clone(), drain.clone(), cfg.clone());
             let shard = ShardId { index, total };
             let handle = std::thread::Builder::new()
                 .name(format!("ironcache-shard-raw-uring-{index}"))
@@ -1718,8 +1717,7 @@ mod raw_uring_bootstrap {
                             let drain_task =
                                 tokio::task::spawn_local(drain(index, inbox, drain_shutdown));
                             serve_loop(conn_rx, &serve, shard, &shutdown).await;
-                            let drain_grace =
-                                tokio::time::sleep(crate::bootstrap::active_drain_grace());
+                            let drain_grace = tokio::time::sleep(cfg.active_drain_task_grace());
                             tokio::pin!(drain_grace);
                             tokio::select! {
                                 _ = drain_task => {}

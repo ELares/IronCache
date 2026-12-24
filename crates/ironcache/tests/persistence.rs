@@ -960,16 +960,34 @@ async fn config_save_appendonly_and_info_sections_over_the_wire() {
         "INFO keyspace db0 line: {keyspace_section}"
     );
 
-    // Disable the periodic policy again before teardown: with a save policy ACTIVE, the graceful
-    // shutdown performs a save-on-exit and the save-host shard calls `std::process::exit(0)` (the
-    // orchestrator contract), which would terminate the TEST process. Setting `save ""` returns the
-    // node to the explicit-save-only posture so `shutdown_and_join` is a clean in-process stop. This
-    // is itself a check that `CONFIG SET save ""` disables the runtime policy.
+    // `CONFIG SET save ""` disables the runtime policy again.
     assert_eq!(
         cmd(&mut c, &["CONFIG", "SET", "save", ""]).await,
         b"+OK\r\n"
     );
 
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Stopping the shards saves, too, and waits until that is done.
+#[tokio::test(flavor = "current_thread")]
+async fn stopping_the_shards_saves_without_a_save_command() {
+    let dir = temp_data_dir("stop-saves");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 3, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    for i in 0..30 {
+        set(&mut c, &format!("k{i}"), "v").await;
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 3, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    assert_eq!(cmd1(&mut c, "DBSIZE").await, b":30\r\n");
     drop(c);
     server.shutdown_and_join().unwrap();
     std::fs::remove_dir_all(&dir).ok();

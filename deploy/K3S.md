@@ -41,9 +41,10 @@ For real HA on k3s, use **>= 3 nodes** with `cluster.enabled: true` **and** a
 non-local-path StorageClass (Longhorn/CSI) so PVCs survive a node loss. See
 `deploy/SCALING.md` and `docs/UPGRADE.md`.
 
-On a single node, save-on-exit + adequate `terminationGracePeriodSeconds` is the only
-thing between a drain and data loss (no peer to re-replicate from) -- keep a save
-policy (`saveIntervalSecs > 0`, the default) and size the grace period to your dataset.
+On a single node, the save when the server stops + adequate `terminationGracePeriodSeconds`
+is the only thing between a drain and data loss (no peer to re-replicate from) -- size that
+and `shutdown_save_timeout_secs` to your dataset (see `values.yaml`), and keep a save policy
+(`saveIntervalSecs > 0`, the default) for crashes.
 
 ## Memory (the most important k3s setting)
 

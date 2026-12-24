@@ -4,7 +4,8 @@
 //! sockets, and assert:
 //!
 //! 1. when tmpfs is available, the handoff is STAGED ON TMPFS (not `data_dir`), a fresh boot LOADS
-//!    every key from it, and the tmpfs staging dir is CLEANED UP after load;
+//!    every key from it, and the tmpfs staging dir is CLEANED UP after load, or as soon as a durable
+//!    save has replaced it;
 //! 2. when tmpfs is unavailable (a non-tmpfs `upgrade_handoff_dir`), the handoff FALLS BACK to the
 //!    durable `data_dir` and still reloads;
 //! 3. the DURABLE periodic/manual `SAVE` path is UNCHANGED (writes `data_dir`, never tmpfs);
@@ -125,8 +126,19 @@ fn has_manifest(dir: &Path) -> bool {
     dir.join("dump.manifest").exists()
 }
 
+/// Copy the files in `from` to a new dir `to`: what a server would leave behind if it was killed now.
+/// One that is stopped saves first.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
 /// (1) The tmpfs handoff round-trip: `SAVE HANDOFF` STAGES ON TMPFS (not data_dir), a fresh boot
-/// LOADS every key from the tmpfs handoff, and the staging dir is CLEANED UP after load-on-boot.
+/// LOADS every key from the tmpfs handoff, and the staging dir is CLEANED UP after load-on-boot. The
+/// save when the server is stopped replaces the handoff.
 /// Skips cleanly where tmpfs is unavailable (non-Linux / no `/dev/shm`).
 #[tokio::test(flavor = "current_thread")]
 async fn handoff_stages_on_tmpfs_and_reloads_then_cleans_up() {
@@ -135,6 +147,8 @@ async fn handoff_stages_on_tmpfs_and_reloads_then_cleans_up() {
         return;
     };
     std::fs::remove_dir_all(&base).ok();
+    let killed = unique_tmpfs_base("roundtrip-killed").expect("on the same tmpfs");
+    std::fs::remove_dir_all(&killed).ok();
     let dir = temp_data_dir("roundtrip");
     let stage = staging(&base);
     let port = free_port();
@@ -159,26 +173,35 @@ async fn handoff_stages_on_tmpfs_and_reloads_then_cleans_up() {
             ls.starts_with(b":") && ls != b":0\r\n",
             "LASTSAVE advanced: {ls:?}"
         );
+        // The handoff was staged ON TMPFS, and the DURABLE data_dir was left UNTOUCHED (no manifest).
+        assert!(
+            has_manifest(&stage),
+            "the handoff manifest is on tmpfs at {}",
+            stage.display()
+        );
+        assert!(
+            !has_manifest(&dir),
+            "the durable data_dir is UNTOUCHED by the tmpfs handoff (no manifest at {})",
+            dir.display()
+        );
+        copy_dir(&stage, &staging(&killed));
         drop(c);
         server.shutdown_and_join().unwrap();
     }
-
-    // The handoff was staged ON TMPFS, and the DURABLE data_dir was left UNTOUCHED (no manifest).
+    // The stop has saved everything durably, so the handoff is of no more use.
     assert!(
-        has_manifest(&stage),
-        "the handoff manifest is on tmpfs at {}",
-        stage.display()
+        has_manifest(&dir),
+        "the save at the stop is in the data_dir"
     );
-    assert!(
-        !has_manifest(&dir),
-        "the durable data_dir is UNTOUCHED by the tmpfs handoff (no manifest at {})",
-        dir.display()
-    );
+    assert!(!stage.exists(), "and has replaced the handoff");
 
-    // -- Boot 2: a FRESH server LOADS the keyspace from the tmpfs handoff, then cleans it up. --
+    // -- Boot 2, after a server that did not get to save at the end: a FRESH server LOADS the keyspace
+    // from the tmpfs handoff, then cleans it up. --
+    let stage = staging(&killed);
+    let dir = temp_data_dir("roundtrip-killed");
     {
         let server =
-            run_persist_server_with_handoff_for_test(port, 4, dir.clone(), Some(base.clone()));
+            run_persist_server_with_handoff_for_test(port, 4, dir.clone(), Some(killed.clone()));
         let mut c = connect_retry(port).await;
         // LASTSAVE is seeded from the LOADED (tmpfs handoff) manifest on boot.
         let ls = cmd1(&mut c, "LASTSAVE").await;
@@ -218,8 +241,9 @@ async fn handoff_stages_on_tmpfs_and_reloads_then_cleans_up() {
         stage.display()
     );
 
-    std::fs::remove_dir_all(&base).ok();
-    std::fs::remove_dir_all(&dir).ok();
+    for dir in [base, killed, temp_data_dir("roundtrip"), dir] {
+        std::fs::remove_dir_all(dir).ok();
+    }
 }
 
 /// (2) FALLBACK: when the configured `upgrade_handoff_dir` is NOT a tmpfs mount, `SAVE HANDOFF`
@@ -336,6 +360,7 @@ async fn crash_mid_upgrade_recovers_from_the_durable_data_dir() {
     };
     std::fs::remove_dir_all(&base).ok();
     let dir = temp_data_dir("crash");
+    let killed = temp_data_dir("crash-killed");
     let stage = staging(&base);
     let port = free_port();
 
@@ -354,26 +379,20 @@ async fn crash_mid_upgrade_recovers_from_the_durable_data_dir() {
             set(&mut c, &format!("bk-{i}"), &format!("bv-{i}")).await;
         }
         assert_eq!(cmd(&mut c, &["SAVE", "HANDOFF"]).await, b"+OK\r\n");
+        // Both snapshots exist: the durable data_dir (A) and the tmpfs handoff (A + B).
+        assert!(has_manifest(&dir), "the durable data_dir snapshot exists");
+        assert!(has_manifest(&stage), "the tmpfs handoff snapshot exists");
+        // SIMULATE a mid-upgrade crash with power loss: only the data_dir, as it is now, is left.
+        copy_dir(&dir, &killed);
         drop(c);
         server.shutdown_and_join().unwrap();
     }
-
-    // Both snapshots exist: the durable data_dir (A) and the tmpfs handoff (A + B).
-    assert!(has_manifest(&dir), "the durable data_dir snapshot exists");
-    assert!(has_manifest(&stage), "the tmpfs handoff snapshot exists");
-
-    // SIMULATE a mid-upgrade crash with power loss: the ephemeral tmpfs handoff is GONE, but the
-    // durable data_dir snapshot is untouched.
-    std::fs::remove_dir_all(&base).unwrap();
-    assert!(
-        has_manifest(&dir),
-        "the durable snapshot survived the crash"
-    );
+    std::fs::remove_dir_all(&base).ok();
 
     // -- Boot 2: recovery falls back to the DURABLE data_dir snapshot (the A-keys). --
     {
         let server =
-            run_persist_server_with_handoff_for_test(port, 3, dir.clone(), Some(base.clone()));
+            run_persist_server_with_handoff_for_test(port, 3, killed.clone(), Some(base.clone()));
         let mut c = connect_retry(port).await;
         for i in 0..15 {
             assert_eq!(
@@ -392,8 +411,9 @@ async fn crash_mid_upgrade_recovers_from_the_durable_data_dir() {
         server.shutdown_and_join().unwrap();
     }
 
-    std::fs::remove_dir_all(&base).ok();
-    std::fs::remove_dir_all(&dir).ok();
+    for dir in [base, dir, killed] {
+        std::fs::remove_dir_all(dir).ok();
+    }
 }
 
 /// #676 regression: an ephemeral `SAVE HANDOFF` (tmpfs, durable=false) DRAINS every shard's dirty set

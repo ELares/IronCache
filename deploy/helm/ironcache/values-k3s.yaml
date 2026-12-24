@@ -27,8 +27,8 @@ persistence:
   # Smaller default for an edge box; raise for your dataset. It cannot be expanded
   # later on local-path, so size with headroom.
   size: 5Gi
-  # save-on-exit + adequate grace is the ONLY thing between a drain and data loss on a
-  # single node (no peer to re-replicate from), so keep a save policy on.
+  # The save when the server stops + adequate grace is the ONLY thing between a drain and data
+  # loss on a single node (no peer to re-replicate from). The periodic save is for crashes.
   saveIntervalSecs: 900
   saveMinChanges: 1
 
