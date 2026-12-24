@@ -49,7 +49,8 @@ lives in `cli::effective_metrics_addr`.
 
 ```yaml
 scrape_configs:
-  - job_name: ironcache        # the rules in ironcache-alerts.yml match job="ironcache"
+  - job_name: ironcache        # the rules in ironcache-alerts.yml match job="ironcache", and the
+                               # ServiceMonitor of the Helm chart uses that name, too
     static_configs:
       - targets: ["10.0.0.10:9121"]   # the --metrics-addr host:port of each node
 ```

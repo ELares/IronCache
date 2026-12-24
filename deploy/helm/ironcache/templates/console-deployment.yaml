@@ -1,13 +1,22 @@
 {{- /* SPDX-License-Identifier: MIT OR Apache-2.0 */ -}}
 {{- if .Values.console.enabled }}
 {{- $httpPort := int .Values.console.httpPort -}}
+{{- /* Without seeds the console belongs to the nodes of this release. */ -}}
+{{- $ownNodes := not .Values.console.seeds -}}
+{{- $nodeHttpUrl := .Values.console.nodeHttpUrl -}}
+{{- if and $ownNodes (not $nodeHttpUrl) -}}
+{{- $nodeHttpUrl = printf "http://%s.%s.svc.cluster.local:%d" (include "ironcache.headlessService" .) .Release.Namespace (int .Values.metrics.port) -}}
+{{- end -}}
+{{- $nodeTls := or .Values.console.nodeTls.enabled (and $ownNodes .Values.tls.enabled) -}}
+{{- $nodeCa := and $nodeTls (not .Values.console.nodeTls.insecureSkipVerify) -}}
+{{- $nodePassword := .Values.console.nodePasswordSecret.existingSecret -}}
 # The IronCache CONSOLE (epic #352, issue #363): a STATELESS monitoring/management
 # server, run as N identical replicas behind a load balancer (the client Service
 # below). Unlike the cache StatefulSet it holds no durable state: no PVC, no
 # per-pod identity, no headless Service. Auth is a Bearer header (no session), the
 # topology view is re-derived per replica, and readiness is per-replica, so any
-# replica serves any request. History must be a SHARED Prometheus for consistency
-# (see console.prometheusUrl), not the per-replica embedded buffer.
+# replica serves any request. For history that is the same in all of them it needs a
+# SHARED Prometheus (see console.prometheusUrl).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -82,19 +91,36 @@ spec:
               value: "0.0.0.0:{{ $httpPort }}"
             - name: IRONCACHE_CONSOLE_LOG_LEVEL
               value: {{ .Values.logLevel | quote }}
-            {{- with .Values.console.seeds }}
             - name: IRONCACHE_CONSOLE_SEEDS
-              value: {{ join "," . | quote }}
+              value: {{ include "ironcache.console.seeds" . | quote }}
+            {{- with $nodeHttpUrl }}
+            - name: IRONCACHE_CONSOLE_NODE_HTTP_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if $nodeTls }}
+            - name: IRONCACHE_CONSOLE_NODE_TLS
+              value: "true"
+            {{- if $nodeCa }}
+            - name: IRONCACHE_CONSOLE_NODE_TLS_CA
+              value: /run/console-ca/ca.crt
+            {{- else }}
+            - name: IRONCACHE_CONSOLE_NODE_TLS_INSECURE_SKIP_VERIFY
+              value: "true"
+            {{- end }}
             {{- end }}
             {{- with .Values.console.prometheusUrl }}
             - name: IRONCACHE_CONSOLE_PROMETHEUS_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with int .Values.console.historyEmbeddedHours }}
+            - name: IRONCACHE_CONSOLE_HISTORY_EMBEDDED_HOURS
               value: {{ . | quote }}
             {{- end }}
             {{- with .Values.console.nodeUser }}
             - name: IRONCACHE_CONSOLE_NODE_USER
               value: {{ . | quote }}
             {{- end }}
-            {{- if .Values.console.nodePasswordSecret.existingSecret }}
+            {{- if $nodePassword }}
             - name: IRONCACHE_CONSOLE_NODE_PASSWORD_FILE
               value: /run/console/node-password
             {{- end }}
@@ -111,6 +137,9 @@ spec:
                   name: {{ .Values.console.tokensSecret.existingSecret }}
                   key: {{ .Values.console.tokensSecret.adminTokenKey }}
                   optional: true
+            {{- end }}
+            {{- with .Values.console.extraEnv }}
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           ports:
             - name: http
@@ -131,21 +160,55 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 6
+          {{- if and (gt (int .Values.preStop.sleepSeconds) 0) (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) }}
+          # Go on answering until the Service has stopped sending requests here (see the same
+          # block in statefulset.yaml for the version).
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ int .Values.preStop.sleepSeconds }}
+          {{- end }}
           resources:
             {{- toYaml .Values.console.resources | nindent 12 }}
-          {{- if .Values.console.nodePasswordSecret.existingSecret }}
+          {{- if or $nodePassword $nodeCa }}
           volumeMounts:
+            {{- if $nodePassword }}
             - name: node-password
               mountPath: /run/console
               readOnly: true
+            {{- end }}
+            {{- if $nodeCa }}
+            - name: node-ca
+              mountPath: /run/console-ca
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if .Values.console.nodePasswordSecret.existingSecret }}
+      {{- if or $nodePassword $nodeCa }}
       volumes:
+        {{- if $nodePassword }}
         - name: node-password
           secret:
-            secretName: {{ .Values.console.nodePasswordSecret.existingSecret }}
+            secretName: {{ $nodePassword }}
             items:
               - key: {{ .Values.console.nodePasswordSecret.key }}
                 path: node-password
+        {{- end }}
+        {{- if $nodeCa }}
+        - name: node-ca
+          secret:
+            {{- if .Values.console.nodeTls.caSecret.existingSecret }}
+            secretName: {{ .Values.console.nodeTls.caSecret.existingSecret }}
+            items:
+              - key: {{ .Values.console.nodeTls.caSecret.key }}
+                path: ca.crt
+            {{- else if and $ownNodes .Values.tls.enabled }}
+            secretName: {{ .Values.tls.existingSecret | default (printf "%s-secret" (include "ironcache.fullname" .)) }}
+            items:
+              - key: tls.crt
+                path: ca.crt
+            {{- else }}
+            {{- fail "console.nodeTls.enabled requires console.nodeTls.caSecret.existingSecret or console.nodeTls.insecureSkipVerify" }}
+            {{- end }}
+        {{- end }}
       {{- end }}
 {{- end }}

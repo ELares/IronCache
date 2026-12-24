@@ -12,6 +12,8 @@
 #   2. Pin the image to an immutable tag (not :latest).
 #   3. Set persistence.storageClassName (storageClassName in the volumeClaimTemplate)
 #      to an SSD class.
+#   4. If you want the web console (ironcache-console.yaml): give the nodes the user that
+#      it logs in as. Switch on the four parts marked CONSOLE below, all of them.
 #
 # The cluster topology (peer list + slots) is TOML-only, rendered into the
 # ConfigMap. The per-pod cluster_announce_id is stamped by the init container from
@@ -40,6 +42,12 @@ stringData:
   # the client AUTH password (hashed at rest by the server).
   cluster_secret: "CHANGE_ME_shared_cluster_secret"
   requirepass: "CHANGE_ME_client_password"
+  # CONSOLE, 1 of 4: a user that can watch, but neither read a key nor change anything
+  # (see deploy/aclfile.console.example). Its password is the console_node_password of
+  # ironcache-console.yaml. `requirepass` stays the password of the `default` user.
+  # With an image newer than 0.1.0 add `+slowlog|get`, for the slowlog panel.
+  # aclfile: |
+  #   user console_monitor on >CHANGE_ME_console_node_password resetkeys resetchannels -@all +ping +info +client|list
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -256,6 +264,9 @@ spec:
                 secretKeyRef:
                   name: ironcache-secret
                   key: requirepass
+            # CONSOLE, 2 of 4
+            # - name: IRONCACHE_ACLFILE
+            #   value: /etc/ironcache/acl/aclfile
           ports:
             - name: client
               containerPort: 6379
@@ -310,7 +321,18 @@ spec:
               mountPath: /run/ironcache
             - name: data
               mountPath: /var/lib/ironcache
+            # CONSOLE, 3 of 4
+            # - name: acl
+            #   mountPath: /etc/ironcache/acl
+            #   readOnly: true
       volumes:
+        # CONSOLE, 4 of 4
+        # - name: acl
+        #   secret:
+        #     secretName: ironcache-secret
+        #     items:
+        #       - key: aclfile
+        #         path: aclfile
         - name: config
           configMap:
             name: ironcache-config

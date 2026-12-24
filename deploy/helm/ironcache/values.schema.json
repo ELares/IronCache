@@ -129,6 +129,21 @@
         }
       }
     },
+    "acl": {
+      "type": "object",
+      "description": "An ACL file with more users, from an existing Secret (mounted read-only).",
+      "properties": {
+        "existingSecret": {
+          "type": "string",
+          "description": "Existing Secret name holding the ACL file. Empty = none."
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Key within the Secret."
+        }
+      }
+    },
     "clusterSecret": {
       "type": "object",
       "description": "Shared intra-cluster secret (cluster_secret) presented in the peer handshake on the bus + replication links.",
@@ -344,6 +359,16 @@
     "extraConfig": {
       "type": "string",
       "description": "Extra IronCache TOML appended verbatim (maxmemory / maxmemory_policy / timeout etc). REAL TOML keys, underscore spelling; the parse is STRICT (a hyphen spelling like maxmemory-policy fails boot). Leave maxmemory unset for OOM-safe auto-derivation. Content is opaque to this schema (not enforceable here); a noeviction policy defeats the OOM guard (runtime warns)."
+    },
+    "extraEnv": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name"
+        ]
+      },
+      "description": "Extra environment variables for the cache container, as in a container spec ({name, value} or {name, valueFrom}). They win over extraConfig and over what the chart sets."
     },
     "logLevel": {
       "type": "string",
@@ -634,12 +659,50 @@
         },
         "seeds": {
           "type": "array",
-          "description": "Free-form list of host:port seed strings the console polls (point at the cache client Service DNS). When console.enabled, set this or /readyz never goes ready (optional in the template, so not required).",
+          "description": "Free-form list of host:port seed strings the console polls. Empty = the nodes of this release.",
           "items": {}
+        },
+        "nodeHttpUrl": {
+          "type": "string",
+          "description": "The metrics port of a node (http://host:port), for the view of the cluster. Empty = the nodes of this release, or no such view if seeds is set."
+        },
+        "nodeTls": {
+          "type": "object",
+          "description": "TLS to the nodes. On by itself for the nodes of this release if tls.enabled.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Use TLS for the nodes in seeds."
+            },
+            "caSecret": {
+              "type": "object",
+              "description": "The CA for the certificate of the nodes. Empty = the certificate of this release.",
+              "properties": {
+                "existingSecret": {
+                  "type": "string",
+                  "description": "Existing Secret name holding the CA."
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Key within the Secret."
+                }
+              }
+            },
+            "insecureSkipVerify": {
+              "type": "boolean",
+              "description": "Accept any certificate (encrypted, but not authenticated)."
+            }
+          }
         },
         "prometheusUrl": {
           "type": "string",
-          "description": "Shared Prometheus URL for the HA-consistent history backend. Empty falls back to per-replica embedded history (each replica shows a different trend window)."
+          "description": "Shared Prometheus URL for the HA-consistent history backend. Empty = no history, unless historyEmbeddedHours is set."
+        },
+        "historyEmbeddedHours": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Without Prometheus: hours of history that each replica keeps in memory, different in each. 0 = none."
         },
         "nodeUser": {
           "type": "string",
@@ -661,7 +724,7 @@
         },
         "tokensSecret": {
           "type": "object",
-          "description": "API RBAC tokens (read + admin). Configuring a token flips the console into enforce mode.",
+          "description": "API RBAC tokens (read + admin). Without them the console shows its health and a summary only.",
           "properties": {
             "existingSecret": {
               "type": "string",
@@ -676,6 +739,16 @@
               "description": "Key for the admin token."
             }
           }
+        },
+        "extraEnv": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ]
+          },
+          "description": "Extra environment variables for the console container, as in a container spec."
         },
         "resources": {
           "type": "object",

@@ -21,8 +21,8 @@ Artifacts referenced here:
 ## 1. Data-path isolation (the load-bearing guarantee)
 
 The console NEVER sits between a client and a shard. Clients talk RESP straight to
-the cache nodes; the console is a side-car observer that POLLS the nodes (as a
-scoped ACL user) and serves a dashboard. Removing, restarting, or overloading the
+the cache nodes; the console is a side-car observer that POLLS the nodes (as an ACL
+user of your choice) and serves a dashboard. Removing, restarting, or overloading the
 console cannot slow, drop, or corrupt a single cache request, because no cache
 traffic flows through it. Deploy it as its own workload (its own Deployment /
 compose services), never in the request path, and this holds by construction.
@@ -49,7 +49,9 @@ Run two or more replicas behind one load balancer:
   backend with `IRONCACHE_CONSOLE_PROMETHEUS_URL`. The alternative (the per-replica
   embedded trend buffer) makes each replica show a different history window behind
   the LB and drops that window on a replica loss; the console logs a boot WARNING if
-  the embedded buffer is used on a non-loopback bind for exactly this reason.
+  the embedded buffer is used on a non-loopback bind for exactly this reason. It is
+  off unless `IRONCACHE_CONSOLE_HISTORY_EMBEDDED_HOURS` is set; with neither of the two
+  there is no history.
 
 ## 3. Security posture
 
@@ -69,18 +71,30 @@ so it is hardened against the classic monitoring-console exposure and SSRF risks
   65532), and the manifests set `runAsNonRoot`, `readOnlyRootFilesystem: true`,
   `allowPrivilegeEscalation: false`, `capabilities: drop: [ALL]`, and the
   `RuntimeDefault` seccomp profile. The console needs no writable filesystem.
-- **Least-privilege node credential.** Each replica dials the nodes as the scoped
-  read-only `console_monitor` ACL user from `aclfile.console.example` (no key
-  access, no mutation: it can PING / INFO / read the slowlog + client list and
-  nothing else). A leaked poll credential cannot change or destroy anything.
-  Management actions belong on the separate scoped `console_admin` user, supplied
-  only when an operator performs an action -- never held by the poll loop.
+- **Least-privilege node credential.** The console has ONE login on the nodes, for the
+  poll loop and for every management action, so the rights of that user are the limit
+  for everything that can be done through the console. Choose it with
+  `IRONCACHE_CONSOLE_NODE_USER`:
+  - `console_monitor` from `aclfile.console.example`, to watch only: it has no key
+    access and changes nothing (PING, INFO, the slowlog, the client list). A leaked
+    password cannot destroy anything.
+  - `console_admin` from the same file, if the console is to manage the cache, too. Its
+    password is worth as much as one of an operator.
+  - No user, but a password file: the console logs in as `default`.
+  - No password file: the console does not log in. On a cache without a password it can do
+    everything then, on any other nothing.
+- **Management reaches one node.** Every action goes to the first seed, and the console
+  does not follow the redirects of a cluster. So on a cluster it can change only the
+  keys that this node owns.
+- **Tokens.** The API of the console has tokens of its own. A read token is needed to see
+  addresses, key names and clients, and an admin token to change something. On an address
+  that other machines can reach, a console without tokens serves only its health and a
+  summary. On a loopback address it serves everything, so set tokens, too, if a proxy on
+  the same machine makes that address public.
 - **Secrets, never literals.** The node password and the console API tokens are
   mounted from a Secret (the password as a file via
   `IRONCACHE_CONSOLE_NODE_PASSWORD_FILE`, the tokens as env from `secretKeyRef`),
-  never written as plaintext into a manifest. Setting a read token flips the
-  console's `/api/*` into ENFORCE mode, so ALWAYS set one for a behind-LB deploy or
-  the privileged API is open.
+  never written as plaintext into a manifest.
 
 ## 4. Two replicas behind an LB: docker-compose
 
@@ -91,11 +105,17 @@ compose file:
 
 ```sh
 cd deploy/compose
-# Optional: point at your cache node(s) and a shared metrics backend, and gate the
-# privileged API with a read token, via a .env file beside the compose files:
+# In a .env file beside the compose files. For the cluster, its nodes (the default is the
+# single node of docker-compose.yml):
 #   IRONCACHE_CONSOLE_SEEDS=ironcache-1:6379,ironcache-2:6379,ironcache-3:6379
-#   IRONCACHE_CONSOLE_PROMETHEUS_URL=http://prometheus:9090
+#   IRONCACHE_CONSOLE_NODE_HTTP_URL=http://ironcache-1:9121
+# To see more than a summary:
 #   IRONCACHE_CONSOLE_READ_TOKEN=<generate-a-token>
+# If the cache has a password: a file with it (deploy/compose/README.md has the commands):
+#   IRONCACHE_CONSOLE_NODE_PASSWORD_FILE=/run/secrets/console_node_password
+# That logs in as `default`. The README also has the way to a user with fewer rights.
+# For history, a Prometheus that the console can reach:
+#   IRONCACHE_CONSOLE_PROMETHEUS_URL=http://prometheus:9090
 
 docker compose -f docker-compose.cluster.yml -f docker-compose.console.yml up -d
 curl localhost:9180/readyz     # served by whichever replica the LB picks
@@ -119,8 +139,9 @@ services avoid that footgun.)
 
 ```sh
 kubectl create namespace ironcache      # if not already created for the cache
-# Edit the Secret placeholders (node password + console tokens), set the seeds +
-# the shared metrics backend URL, and pin the image to an immutable tag first.
+# First edit the Secret placeholders (node password + console tokens) and the shared
+# metrics backend URL, and give the nodes the user that the console logs in as: switch on
+# the parts marked CONSOLE in k8s/ironcache.yaml, and apply that file again.
 kubectl -n ironcache apply -f k8s/ironcache-console.yaml
 kubectl -n ironcache rollout status deploy/ironcache-console
 kubectl -n ironcache get pods -l app.kubernetes.io/component=console   # 2 replicas
@@ -130,26 +151,34 @@ This renders a Secret + a 2-replica Deployment + a `ClusterIP` Service + a PDB +
 NetworkPolicy. Front the Service with a VPN-locked Ingress for operator access;
 do not expose it publicly.
 
-**Helm.** Enable the console in the same release (it is off by default):
+**Helm.** Enable the console in the same release (it is off by default). The secrets are
+made out-of-band, so the credentials never land in values or the Helm release history:
 
 ```sh
-helm upgrade --install ironcache deploy/helm/ironcache \
-  --namespace ironcache --create-namespace \
+kubectl create namespace ironcache      # if it is not there yet
+# The users for the nodes: a copy of deploy/aclfile.console.example with your passwords,
+# and with a user for yourself. The console logs in as console_monitor.
+kubectl -n ironcache create secret generic ironcache-acl --from-file=aclfile=./aclfile
+kubectl -n ironcache create secret generic ironcache-console-secret \
+  --from-literal=console_node_password="$MONITOR_PASSWORD" \
+  --from-literal=console_read_token="$(openssl rand -hex 24)" \
+  --from-literal=console_admin_token="$(openssl rand -hex 24)"
+
+helm upgrade --install ironcache deploy/helm/ironcache --namespace ironcache \
+  --set acl.existingSecret=ironcache-acl \
   --set console.enabled=true \
   --set console.replicas=2 \
-  --set 'console.seeds={ironcache.ironcache.svc.cluster.local:6379}' \
   --set console.prometheusUrl=http://prometheus.monitoring.svc.cluster.local:9090 \
   --set console.nodePasswordSecret.existingSecret=ironcache-console-secret \
   --set console.tokensSecret.existingSecret=ironcache-console-secret
 ```
 
-Create the referenced Secret out-of-band (keys `console_node_password`,
-`console_read_token`, `console_admin_token`) so the credentials never land in
-values or the Helm release history. `console.replicas=2` renders the Deployment,
-the Service, a PDB, and the egress NetworkPolicy. Delete one console pod
-(`kubectl -n ironcache delete pod <console-pod>`) and the Service keeps serving from
-the survivor while the Deployment reschedules the replacement -- transparent replica
-loss.
+It polls the nodes of its own release, with TLS if they have it (`console.nodeTls`).
+`console.seeds` and `console.nodeHttpUrl` point it at another cache. `console.replicas=2`
+renders the Deployment, the Service, a PDB, and the egress NetworkPolicy. Delete one
+console pod (`kubectl -n ironcache delete pod <console-pod>`) and the Service keeps
+serving from the survivor while the Deployment reschedules the replacement --
+transparent replica loss.
 
 ## 6. The egress allowlist (NetworkPolicy)
 
@@ -173,10 +202,11 @@ posture, not the only egress control.
 
 - [ ] `console.replicas` >= 2 and the PDB is present.
 - [ ] Image pinned to an immutable tag (not `latest`).
-- [ ] `IRONCACHE_CONSOLE_SEEDS` points at the cache node(s) / client Service.
+- [ ] `IRONCACHE_CONSOLE_SEEDS` names the cache node(s), and
+      `IRONCACHE_CONSOLE_NODE_HTTP_URL` the metrics port of one, for the cluster view.
 - [ ] A SHARED `IRONCACHE_CONSOLE_PROMETHEUS_URL` (consistent history across replicas).
-- [ ] `aclfile.console.example` loaded on the nodes; the console dials as
-      `console_monitor` (read-only).
+- [ ] `aclfile.console.example` loaded on the nodes, with your passwords; the console
+      dials as `console_monitor` (read-only), unless it is to manage the cache.
 - [ ] Node password + console tokens come from a Secret; a read token is set
       (ENFORCE mode).
 - [ ] Service is `ClusterIP`; a VPN-locked Ingress with TLS at the edge fronts it

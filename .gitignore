@@ -23,6 +23,9 @@ tests/drivers/node/node_modules/
 bench-results/
 /rust_out
 
+# The settings of the Compose files, with the passwords in them.
+/deploy/compose/.env
+
 # Python bytecode cache (driver-matrix harness)
 __pycache__/
 *.pyc

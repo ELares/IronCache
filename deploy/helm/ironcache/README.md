@@ -26,20 +26,6 @@ chart-local summary.
 
 ## Install
 
-### From the GHCR OCI registry (published + cosign-signed)
-
-Each release is packaged and pushed to GHCR as an OCI artifact and keyless-signed
-with cosign (Sigstore/Fulcio via GitHub OIDC):
-
-```sh
-helm install ironcache oci://ghcr.io/elares/charts/ironcache --version 0.3.0
-
-# (optional) verify the signature before installing:
-cosign verify ghcr.io/elares/charts/ironcache:0.3.0 \
-  --certificate-identity-regexp 'https://github.com/ELares/IronCache/.*' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-```
-
 ### From a git checkout
 
 ```sh
@@ -48,8 +34,23 @@ cd IronCache
 helm install ironcache deploy/helm/ironcache
 ```
 
-Upgrades are `helm upgrade ironcache <chart-ref>` with a newer `--version` (OCI) or
-checkout. `NOTES.txt` prints the endpoints and loud warnings (auto-generated cluster
+### From the GHCR OCI registry (cosign-signed)
+
+A `v*` release packages the chart, pushes it to GHCR as an OCI artifact and keyless-signs
+it with cosign (Sigstore/Fulcio via GitHub OIDC). `v0.1.0` is older than that, so there
+is no chart in the registry before the next one:
+
+```sh
+helm install ironcache oci://ghcr.io/elares/charts/ironcache --version <chart-version>
+
+# (optional) verify the signature before installing:
+cosign verify ghcr.io/elares/charts/ironcache:<chart-version> \
+  --certificate-identity-regexp 'https://github.com/ELares/IronCache/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Upgrades are `helm upgrade ironcache <chart-ref>` with a newer checkout or `--version`
+(OCI). `NOTES.txt` prints the endpoints and loud warnings (auto-generated cluster
 secret, auth off, cleartext bus without `clusterTls`) after install.
 
 ## Key values
@@ -64,12 +65,14 @@ See `values.yaml` for the full commented surface. The ones that matter first:
 | `persistence.enabled` | `true` | `data_dir` on a PVC (`persistence.size`, `persistence.storageClassName`); the Raft log must survive a pod restart. `false` = emptyDir, data lost on reschedule. |
 | `persistence.saveIntervalSecs` / `saveMinChanges` | `900` / `1` | The background-save cadence that bounds the RPO. |
 | `auth.enabled` | `false` | Client AUTH (`requirepass`) via a chart Secret (`auth.password`) or `auth.existingSecret` (key `requirepass`). STRONGLY recommended. |
+| `acl.existingSecret` | `""` | A Secret with an ACL file (key `aclfile`), for more users than the one with the password: the console, for example. |
 | `clusterSecret.value` / `existingSecret` | `""` | The shared bus/replication handshake secret. Auto-generated on first install and PRESERVED across `helm upgrade` (#747). Under GitOps / `helm template` / `--dry-run` the lookup is blind and it WOULD regenerate, so set an explicit value there. |
 | `clusterTls.enabled` | `false` | Encrypts the node-to-node bus + replication links. Without it the cluster secret travels in cleartext on the pod network. |
 | `clusterTls.ca` | `""` | Optional since #660: when empty the chart writes `cluster.ca` = the cert, so a self-signed cluster cert acts as its own CA. Set it only for a distinct external-PKI trust chain. |
 | `tls.enabled` | `false` | TLS on the PUBLIC client RESP listener (separate from `clusterTls`). |
-| `metrics.port` | `9121` | The chart passes `--metrics-addr 0.0.0.0:<port>`; probes and Prometheus scrape here. `metrics.serviceMonitor.enabled` renders a ServiceMonitor (needs the Prometheus Operator CRD). |
-| `console.enabled` | `false` | The stateless monitoring/management console; see `deploy/CONSOLE_DEPLOY.md` for the HA + security walkthrough. |
+| `metrics.port` | `9121` | The chart passes `--metrics-addr 0.0.0.0:<port>`; probes and Prometheus scrape here. `metrics.serviceMonitor.enabled` renders a ServiceMonitor (needs the Prometheus Operator CRD). Its job is called `ironcache`, as the alert rules expect. |
+| `extraConfig` / `extraEnv` | | More settings of the cache, as TOML or as environment variables. |
+| `console.enabled` | `false` | The stateless monitoring/management console for the nodes of this release. It needs a login for the nodes if they have one, and tokens of its own; see `deploy/CONSOLE_DEPLOY.md` for the HA + security walkthrough. |
 
 ## Observability
 

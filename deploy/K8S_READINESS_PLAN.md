@@ -14,7 +14,7 @@ IronCache's Kubernetes scaffolding is **genuinely mature and, in several dimensi
 
 **Headline gaps** (concentrated, not pervasive):
 
-1. **`maxmemory` is not derived from the pod memory limit**  -- `maxmemory` defaults to `0` (unlimited) and nothing wires `resources.limits.memory` to it. On a limited pod this OOMKills (exit 137, data loss) instead of evicting. **This is the single biggest correctness gap**  -- and it is only a real guard if `maxmemory-policy` is simultaneously set to a non-`noeviction` value (default `noeviction` returns OOM errors to clients rather than evicting).
+1. **`maxmemory` is not derived from the pod memory limit**  -- `maxmemory` defaults to `0` (unlimited) and nothing wires `resources.limits.memory` to it. On a limited pod this OOMKills (exit 137, data loss) instead of evicting. **This is the single biggest correctness gap**  -- and it is only a real guard if `maxmemory-policy` is simultaneously set to a non-`noeviction` value (`noeviction` returns OOM errors to clients rather than evicting; the default is `allkeys-lru`).
 2. **No `startupProbe`**  -- a large snapshot reload can exceed the implicit ~65s liveness budget and CrashLoopBackOff exactly the persistence-heavy deployments that need warm restart most.
 3. **No `preStop` lame-duck hook**  -- the endpoint-deprogramming race causes client-visible resets on every rolling update; and because the image is **distroless/shell-free**, the obvious `exec: sleep` hook would silently fail  -- the native `SleepAction` is the only correct form.
 4. **Scaling is not `kubectl scale`-safe**  -- a static topology is rendered at install time; changing replicas does not reslot. Naive scale-out/in orphans slots (data loss / `cluster_state:fail`). Worse, `kubectl scale`-in deletes the highest-ordinal pod *first, immediately*, making a "drain-then-remove" sequence impossible to interleave  -- scale-in cannot use `kubectl scale` at all on a sharded cluster.
@@ -54,7 +54,8 @@ not stale text). The chart is production-safe for **fixed-size** clusters.
   drain a node.
 - **P2 packaging polish (partially shipped -- see Section 3 for the P2-1..P2-8 list):**
   P2-1 Grafana dashboard auto-provisioned as a sidecar ConfigMap (#758); P2-2 `values.schema.json`
-  (#756); P2-4 OCI chart publish + keyless cosign signing (#760); P2-5 `appVersion`/`image.tag`
+  (#756); P2-4 the workflow for the OCI chart publish + keyless cosign signing (#760; it publishes
+  with the first `v*` release after `v0.1.0`, so there is no chart yet); P2-5 `appVersion`/`image.tag`
   pinned off `latest` (#755). Plus the Section 4 k3s work: the `values-k3s.yaml` overlay + `K3S.md`
   (#757). **P2-3 is PARTIAL** -- the `helm test` hook + a kind **install** e2e landed (#759), and
   on its first run it caught + fixed a real shipped preStop-gate bug (SleepAction is
@@ -63,6 +64,8 @@ not stale text). The chart is production-safe for **fixed-size** clusters.
 - **P2 is now COMPLETE (P2-1..P2-8)**: P2-3 finished with the upgrade-path e2e (#763), P2-6 the
   ServiceMonitor scrape knobs + the alert rules as a PrometheusRule (#764), P2-7 the console-UI
   Ingress (#765), P2-8 the doc clarifications + the opt-in busybox digest pin.
+- The P0 parts inside the server (the maxmemory guard, `/readyz` during a drain) are newer than the
+  image 0.1.0 that the chart installs. They take effect with the first image after it.
 - **Genuinely remaining** (also flagged in the Section 2 table):
   1. **The day-2 scaling Operator** (Section 5) -- a deliberate non-goal for now; the chart + the
      #392 upgrade driver cover fixed-size clusters.

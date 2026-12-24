@@ -19,8 +19,11 @@
 #   1. Replace both CHANGE_ME_* passwords with real secrets (or feed hashed
 #      digests with `#<sha256hex>` instead of `>plaintext`).
 #   2. Decide what to do with the `default` user below. It is `off` here so
-#      there is NO anonymous access; add your OWN operator/admin user (or set
-#      `requirepass` on default) so YOU can still administer the node.
+#      there is NO anonymous access; add your OWN operator/admin user (or take
+#      the line out, and `requirepass` counts) so YOU can still administer the node.
+#   3. For version 0.1.0, take out both `+slowlog|get`. It does not know that rule,
+#      and does not start with a file that it cannot read. The slowlog panel stays
+#      empty then.
 #
 # The rule grammar (see docs/design/ACL.md): rules apply left to right,
 # last-match-wins. `-@all` then `+cmd` yields "only these commands". `~pattern`

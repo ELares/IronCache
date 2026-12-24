@@ -74,6 +74,18 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
 
+{{/* The nodes that the console polls: console.seeds, or else every pod of this release. */}}
+{{- define "ironcache.console.seeds" -}}
+{{- $seeds := .Values.console.seeds -}}
+{{- if not $seeds -}}
+{{- $seeds = list -}}
+{{- range $i := until (int .Values.replicas) -}}
+{{- $seeds = append $seeds (printf "%s-%d.%s.%s.svc.cluster.local:%d" (include "ironcache.fullname" $) $i (include "ironcache.headlessService" $) $.Release.Namespace (int $.Values.service.clientPort)) -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $seeds -}}
+{{- end -}}
+
 {{/*
 The AUTO-GENERATED cluster_secret, made STABLE across `helm upgrade`: reuse the value already
 stored in THIS release's Secret (via `lookup`) instead of minting a fresh random on every render,

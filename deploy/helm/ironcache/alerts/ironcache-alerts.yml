@@ -1,7 +1,7 @@
 # IronCache Prometheus alerting rules (issue #555).
 #
 # Load with `rule_files:` in prometheus.yml and validate with:
-#   promtool check rules deploy/prometheus/ironcache-alerts.yml
+#   promtool check rules deploy/helm/ironcache/alerts/ironcache-alerts.yml
 #
 # Every ACTIVE rule references a series IronCache actually emits on /metrics
 # (cross-checked against crates/ironcache-observe/src/lib.rs) or the Prometheus
@@ -10,10 +10,10 @@
 # native /metrics series) are documented in the commented block at the end, with
 # the redis_exporter series to use if you also scrape INFO.
 #
-# Scrape assumption: the IronCache job is named `ironcache` (adjust the `job=`
-# matchers below if yours differs), and /metrics is scraped from the endpoint
-# configured via --metrics-addr (default 127.0.0.1:9091; deployments override it
-# to 0.0.0.0:9121 behind a network policy).
+# Scrape assumption: the IronCache job is named `ironcache` (the ServiceMonitor of the
+# chart does that; adjust the `job=` matchers below if yours differs), and /metrics is
+# scraped from the endpoint configured via --metrics-addr (default 127.0.0.1:9091;
+# deployments override it to 0.0.0.0:9121 behind a network policy).
 
 groups:
   - name: ironcache.availability
@@ -28,6 +28,16 @@ groups:
         annotations:
           summary: "IronCache node down ({{ $labels.instance }})"
           description: "Prometheus cannot scrape {{ $labels.instance }} (up == 0) for over 1m. The process is down or the ops endpoint is unreachable."
+
+      - alert: IronCacheNotScraped
+        # Without a target there is no `up`, and the alert above stays silent.
+        expr: absent(up{job="ironcache"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No IronCache node is scraped"
+          description: "The Prometheus job `ironcache` has had no target for over 5m. No node is running, or the job has another name, and IronCacheNodeDown cannot fire."
 
   - name: ironcache.latency
     rules:

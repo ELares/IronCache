@@ -13,7 +13,10 @@ type: application
 #        lifecycle, StatefulSet hardening, cluster-secret guard, cache NetworkPolicy,
 #        console SA-token parity) + pins appVersion off "latest" (the image tag now
 #        defaults to appVersion; see image.tag in values.yaml).
-version: 0.3.0
+# 0.4.0: ACL users from a Secret (acl.*) and extraEnv. The console finds the nodes of its own
+#        release, also with TLS, shows the cluster, and can keep history without Prometheus. The
+#        ServiceMonitor names the scrape job `ironcache`, which is what the alert rules look for.
+version: 0.4.0
 # The IronCache app version this chart targets. Drives the default image tag: the
 # StatefulSet/console templates pull `<repo>:<appVersion>` unless image.tag overrides
 # it, so this is the single place to bump for a new release. Must be an IMMUTABLE

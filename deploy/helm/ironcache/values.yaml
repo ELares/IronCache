@@ -88,6 +88,15 @@ auth:
   # Reference an existing Secret instead of creating one. The key must be `requirepass`.
   existingSecret: ""
 
+# More users than the one with the password above, for example the one for the console: an ACL
+# file (deploy/aclfile.console.example is one) in an existing Secret. If it has a line for the
+# user `default`, that line counts, and not auth.*. The pods mount the file read-only, so
+# ACL SAVE fails. To change it, update the Secret, give the pods a minute to see that, and run
+# ACL LOAD on each of them.
+acl:
+  existingSecret: ""
+  key: aclfile
+
 # --- Intra-cluster transport security (bus + replication) ---------------------
 clusterSecret:
   # The shared cluster secret (cluster_secret): every node presents it in a
@@ -157,6 +166,8 @@ metrics:
     # relabel_configs (applied to the TARGET) and metric_relabel_configs (applied to each
     # SAMPLE) -- passed through verbatim. metricRelabelings is the lever for dropping
     # high-cardinality series before they reach storage, e.g. undersampling per-shard series.
+    # The chart itself names the job `ironcache`, because the alert rules look for that. A
+    # relabeling here comes after it and can change it.
     relabelings: []
     metricRelabelings: []
   # Ship the IronCache alerting rules as a Prometheus Operator PrometheusRule (requires the
@@ -257,6 +268,12 @@ resources:
 #     maxmemory = 1610612736
 #     maxmemory_policy = "allkeys-lru"
 extraConfig: ""
+
+# More environment variables for the cache, as in a container spec, e.g.
+#   extraEnv:
+#     - { name: IRONCACHE_MAXMEMORY_AUTO_FRACTION, value: "0.6" }
+# They win over extraConfig, and over what the chart sets.
+extraEnv: []
 
 # Log level passed as --log-level (error|warn|info|debug|trace).
 logLevel: info
@@ -441,17 +458,36 @@ console:
     tls: []
   service:
     type: ClusterIP
-  # Seed nodes the console polls. Point at the cache client Service DNS, e.g.
-  #   - "ironcache.<namespace>.svc.cluster.local:6379"
-  # Empty leaves the poll loop idle (and /readyz never ready), so set this.
+  # The nodes that the console polls, as host:port. Empty = the nodes of this release. It shows
+  # what the first one that answers says, and sends every change to the first one in the list.
+  # For another cache, let networkPolicy.extraEgress below allow the way there, too.
   seeds: []
-  # A SHARED Prometheus URL is the HA-consistent history backend (every replica
-  # queries the same store). Leave empty only for a single replica; with multiple
-  # replicas an unset URL falls back to per-replica embedded history, which the
-  # console WARNS about on a non-loopback bind (each replica shows a different
-  # trend window). e.g. "http://prometheus.monitoring.svc.cluster.local:9090".
+  # Where the view of the cluster comes from: the metrics port of a node, as http://host:port.
+  # Empty = the nodes of this release, or no such view if `seeds` names others.
+  nodeHttpUrl: ""
+  # TLS to the nodes. For the nodes of this release it is on if they have it (tls.enabled); set
+  # `enabled` for others.
+  nodeTls:
+    enabled: false
+    # The CA to check their certificate against, in an existing Secret. Empty = the certificate
+    # of this release, which is right if that is self-signed or brings its CA along. It has to be
+    # valid for the names of the nodes:
+    #   *.<fullname>-headless.<namespace>.svc.cluster.local
+    caSecret:
+      existingSecret: ""
+      key: ca.crt
+    # Encrypt, but accept any certificate.
+    insecureSkipVerify: false
+  # History comes from a SHARED Prometheus, so that every replica shows the same, e.g.
+  # "http://prometheus.monitoring.svc.cluster.local:9090". networkPolicy.prometheusEgress below
+  # has to allow the way there.
   prometheusUrl: ""
-  # The least-privilege ACL user the console dials nodes as (deploy/aclfile.console.example).
+  # Without Prometheus: keep this many hours of history in the memory of each replica. They
+  # differ from each other, and start again when a replica does. 0 = no history.
+  historyEmbeddedHours: 0
+  # The least-privilege ACL user the console dials nodes as (deploy/aclfile.console.example, for
+  # acl.existingSecret above). For a cache with only the password in auth.* it is `default`.
+  # It is not used without a password below: the console does not log in then.
   nodeUser: console_monitor
   # The node password: reference an existing Secret; the chart mounts its `key` as
   # a file and points IRONCACHE_CONSOLE_NODE_PASSWORD_FILE at it (never inline).
@@ -459,13 +495,15 @@ console:
     existingSecret: ""
     key: console_node_password
   # The API RBAC tokens (read + admin). Reference an existing Secret; the keys are
-  # injected as env (optional, so an absent key is fine). Configuring a token flips
-  # the console into ENFORCE mode -- set at least the read token for a non-loopback
-  # (behind-LB) deployment, or privileged routes return 401.
+  # injected as env (optional, so an absent key is fine). Without a token the console shows
+  # its health and a summary, and answers everything else with a 401. Nothing can be changed
+  # without the admin token.
   tokensSecret:
     existingSecret: ""
     readTokenKey: console_read_token
     adminTokenKey: console_admin_token
+  # More environment variables for the console, as in a container spec.
+  extraEnv: []
   # Per-replica resource envelope (smaller than a cache node: the console is I/O,
   # not memory, bound).
   resources:
@@ -477,7 +515,7 @@ console:
   pdb:
     maxUnavailable: 1
   # Egress allowlist (the SSRF-containment control, #369). When enabled the chart
-  # renders a NetworkPolicy that lets the console reach ONLY DNS, the cache pods
+  # renders a NetworkPolicy that lets the console reach ONLY DNS, the cache pods of this release
   # (RESP + metrics ports), and the history backend you list in prometheusEgress;
   # every other destination is denied. Ingress is limited to the HTTP port. Needs
   # a NetworkPolicy-aware CNI to take effect (inert / fails-open otherwise).

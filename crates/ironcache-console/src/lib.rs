@@ -31,11 +31,12 @@
 //!
 //! ## Credential blast radius
 //!
-//! The console holds ONE secret: the node password (a least-privilege ACL user),
-//! read from `node_password_file` at connect time and never logged (and held in a
-//! `zeroize`-backed buffer). It is read-only/observability-scoped, NOT the cache's
-//! data-plane credential, so a console compromise does not yield write access to
-//! the cache. The Prometheus URL is server-config, not a credential. What the
+//! The console holds ONE secret for the nodes: the password of `node_user`, read from
+//! `node_password_file` at connect time and never logged (and held in a
+//! `zeroize`-backed buffer). Polling and management share it, so what that user may do
+//! on the nodes is the limit for a compromised console: `console_monitor` of
+//! `deploy/aclfile.console.example` can change nothing, `console_admin` can. The
+//! Prometheus URL is server-config, not a credential. What the
 //! `/api/*` surface DISCLOSES is the real sensitivity: node addresses, the SLOWLOG
 //! argv (which contains KEY NAMES), and connected client IPs. Treat the API output,
 //! not just the secret, as the asset to protect.
@@ -50,7 +51,8 @@
 //! * `PrivilegedRead`: anything exposing addresses, key names, or client IPs.
 //!   Requires the read (or admin) token when a token is configured; on a
 //!   non-loopback bind with no token it is refused (401).
-//! * `Admin`: reserved for phase-2 management verbs (none today).
+//! * `Admin`: everything that changes the cache ([`crate::manage`]). Requires the admin
+//!   token, on a loopback bind only if a token is configured.
 //!
 //! ## The SSRF boundary (the history/Prometheus path)
 //!
