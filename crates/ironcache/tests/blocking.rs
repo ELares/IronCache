@@ -12,7 +12,7 @@
 //! They run with `shards == 1` so a parking connection and the pushing connection share the one
 //! shard's store + waiter registry (the co-located/single-key case the deliverable fully covers).
 
-use ironcache::test_support::run_server_for_test;
+use ironcache::test_support::{run_server_for_test, run_server_with_query_buffer_limit_for_test};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -400,6 +400,136 @@ fn wait_for_replicas_times_out_to_the_current_count() {
             .await
             .expect("WAIT must return the count after the timeout");
         assert_eq!(r, Resp::Integer(0));
+    });
+}
+
+// ===========================================================================
+// AFTER THE REPLY: a command that had to wait is answered exactly once, and the
+// connection goes on as usual. One extra reply would shift every later answer by
+// one, so the client would take each reply for the wrong command.
+// ===========================================================================
+
+/// Assert that the next thing `client` gets is the answer to a `PING` sent now.
+async fn assert_next_reply_is_pong(client: &mut TcpStream, buf: &mut Vec<u8>, after: &str) {
+    send_cmd(client, &[b"PING", b"still in step"]).await;
+    assert_eq!(
+        read_with_timeout(client, buf, 2000).await,
+        Some(bulk(b"still in step")),
+        "the reply after {after} must belong to the next command"
+    );
+}
+
+#[test]
+fn a_command_that_waited_is_answered_exactly_once() {
+    run(|| async {
+        let (_set, port) = boot(1);
+        let mut c = connect_retry(port).await;
+        let mut buf = Vec::new();
+
+        // Every kind of blocking command, waiting until its time is up.
+        let timing_out: &[(&[&[u8]], Resp)] = &[
+            (&[b"BLPOP", b"none", b"0.05"], Resp::Array(None)),
+            (&[b"BRPOP", b"none", b"0.05"], Resp::Array(None)),
+            (
+                &[b"BLMOVE", b"none", b"dst", b"LEFT", b"LEFT", b"0.05"],
+                Resp::Array(None),
+            ),
+            (
+                &[b"BLMPOP", b"0.05", b"1", b"none", b"LEFT"],
+                Resp::Array(None),
+            ),
+            (&[b"BZPOPMIN", b"none", b"0.05"], Resp::Array(None)),
+            (
+                &[b"BZMPOP", b"0.05", b"1", b"none", b"MIN"],
+                Resp::Array(None),
+            ),
+            (&[b"WAIT", b"1", b"50"], Resp::Integer(0)),
+        ];
+        for (command, expected) in timing_out {
+            let name = String::from_utf8_lossy(command[0]).into_owned();
+            send_cmd(&mut c, command).await;
+            assert_eq!(
+                read_with_timeout(&mut c, &mut buf, 2000).await.as_ref(),
+                Some(expected),
+                "{name} that ran out of time"
+            );
+            assert_next_reply_is_pong(&mut c, &mut buf, &name).await;
+        }
+
+        // And one that waited and then got its element.
+        send_cmd(&mut c, &[b"BLPOP", b"q", b"0"]).await;
+        assert!(read_with_timeout(&mut c, &mut buf, 100).await.is_none());
+        let mut pusher = connect_retry(port).await;
+        send_and_read(&mut pusher, &mut Vec::new(), &[b"RPUSH", b"q", b"v"]).await;
+        assert_eq!(
+            read_with_timeout(&mut c, &mut buf, 2000).await,
+            Some(Resp::Array(Some(vec![bulk(b"q"), bulk(b"v")])))
+        );
+        assert_next_reply_is_pong(&mut c, &mut buf, "BLPOP that got its element").await;
+    });
+}
+
+#[test]
+fn commands_that_arrive_during_a_wait_run_after_it() {
+    run(|| async {
+        let (_set, port) = boot(1);
+        let mut c = connect_retry(port).await;
+        let mut buf = Vec::new();
+        for (command, expected) in [
+            (&[b"WAIT".as_slice(), b"1", b"300"][..], Resp::Integer(0)),
+            (
+                &[b"BLPOP".as_slice(), b"none", b"0.3"][..],
+                Resp::Array(None),
+            ),
+        ] {
+            let name = String::from_utf8_lossy(command[0]).into_owned();
+            send_cmd(&mut c, command).await;
+            // Wait until the command is parked, so the next ones arrive during the wait.
+            assert!(read_with_timeout(&mut c, &mut buf, 100).await.is_none());
+            send_cmd(&mut c, &[b"SET", b"k", name.as_bytes()]).await;
+            send_cmd(&mut c, &[b"GET", b"k"]).await;
+            for reply in [
+                expected,
+                Resp::Simple(b"OK".to_vec()),
+                bulk(name.as_bytes()),
+            ] {
+                assert_eq!(
+                    read_with_timeout(&mut c, &mut buf, 2000).await,
+                    Some(reply),
+                    "replies to {name}, SET, GET in the order they were sent"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn a_waiting_client_cannot_make_the_server_buffer_without_limit() {
+    run(|| async {
+        const LIMIT: usize = 16 * 1024;
+        for command in [
+            &[b"BLPOP".as_slice(), b"none", b"0"][..],
+            &[b"WAIT".as_slice(), b"1", b"0"][..],
+        ] {
+            let port = free_port();
+            let _set = run_server_with_query_buffer_limit_for_test(port, 1, LIMIT as u64);
+            let mut c = connect_retry(port).await;
+            send_cmd(&mut c, command).await;
+            assert!(
+                read_with_timeout(&mut c, &mut Vec::new(), 100)
+                    .await
+                    .is_none()
+            );
+
+            // Four times the limit. The server may close halfway through, so a failed write is fine.
+            let _ = c.write_all(&vec![b'x'; 4 * LIMIT]).await;
+            let closed = tokio::time::timeout(Duration::from_secs(2), c.read(&mut [0u8; 64])).await;
+            assert!(
+                matches!(closed, Ok(Ok(0) | Err(_))),
+                "{} over the query buffer limit must be disconnected, got {closed:?}",
+                String::from_utf8_lossy(command[0])
+            );
+        }
     });
 }
 

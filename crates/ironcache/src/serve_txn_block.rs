@@ -427,6 +427,7 @@ pub(crate) async fn run_block_park(
             conn,
             client_handle,
             env,
+            read_buf,
             out,
             numreplicas,
             deadline,
@@ -524,14 +525,11 @@ pub(crate) async fn run_block_park(
             () = wake.notified() => WakeOutcome::Wake,
             () = timer_rt.timer(timer_dur) => WakeOutcome::Timer,
             res = stream.recv(Vec::new()) => match res {
-                Ok(r) if r.n == 0 => return true, // peer closed while parked
-                Ok(r) => {
-                    read_buf.extend_from_slice(&r.buf[..r.n]);
-                    // #527: net input for pipelined bytes read while parked on a blocking command.
-                    shard_state().borrow().counters.on_net_input(r.n as u64);
+                Ok(r) if r.n > 0 && keep_for_later(ctx, &r.buf[..r.n], read_buf) => {
                     WakeOutcome::Bytes
                 }
-                Err(_) => return true,
+                // The peer closed while parked, or sent more than a connection may buffer.
+                Ok(_) | Err(_) => return true,
             },
         };
 
@@ -570,6 +568,7 @@ async fn wait_park(
     conn: &ConnState,
     client_handle: &std::sync::Arc<ironcache_observe::ClientHandle>,
     env: &Rc<RefCell<SystemEnv>>,
+    read_buf: &mut Vec<u8>,
     out: &mut Vec<u8>,
     numreplicas: u64,
     deadline: Option<ironcache_env::Monotonic>,
@@ -610,19 +609,28 @@ async fn wait_park(
         // Race a short poll quantum against a peer close (so a disconnect ends the wait promptly).
         tokio::select! {
             () = timer_rt.timer(wait) => {}
-            res = stream.recv(Vec::new()) => {
-                match res {
-                    Ok(r) if r.n == 0 => return true, // peer closed
-                    // Bytes while parked in WAIT: Redis would not process a new command until WAIT
-                    // returns; we drop them (a rare edge -- a client pipelining behind WAIT). The
-                    // poll loop continues. (Buffering them safely is a documented follow-up.) They
-                    // WERE read off the socket, so #527 still counts them as net input.
-                    Ok(r) => shard_state().borrow().counters.on_net_input(r.n as u64),
-                    Err(_) => return true,
-                }
+            res = stream.recv(Vec::new()) => match res {
+                // The next commands, sent without waiting for this reply: they run after it.
+                Ok(r) if r.n > 0 && keep_for_later(ctx, &r.buf[..r.n], read_buf) => {}
+                // The peer closed while parked, or sent more than a connection may buffer.
+                Ok(_) | Err(_) => return true,
             }
         }
     }
+}
+
+/// Keep bytes that arrived while the connection was parked: they are the client's next commands, and
+/// the serve loop runs them once the blocking command has been answered. Returns `false` when the
+/// connection is over the query buffer limit, which closes it, as it does for one that is not parked.
+fn keep_for_later(ctx: &ServerContext, bytes: &[u8], read_buf: &mut Vec<u8>) -> bool {
+    // #527: these were read off the socket, so they count as net input.
+    shard_state()
+        .borrow()
+        .counters
+        .on_net_input(bytes.len() as u64);
+    read_buf.extend_from_slice(bytes);
+    let limit = ctx.runtime.query_buffer_limit();
+    limit == 0 || read_buf.len() as u64 <= limit
 }
 
 /// Encode `reply` into a FRESH `out` and flush it over the stream, returning the connection-CLOSE

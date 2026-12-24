@@ -365,19 +365,22 @@ impl ClientStream {
         Ok(RecvResult { buf, n })
     }
 
-    /// Write all of `buf`, then RETURN the buffer so the caller (or a pool) can reclaim
-    /// it (owned-buffer model, symmetric with [`Self::recv`]). The plaintext arm is the
-    /// SAME code as [`crate::TokioRuntime::send`]; the TLS arm encrypts into rustls
-    /// records.
+    /// Write all of `buf`, then hand the buffer back EMPTY, so the caller can fill it again
+    /// without a new allocation. It must come back empty: whatever is still in the caller's
+    /// buffer goes out with the next send, and the client would get the same reply twice.
+    ///
+    /// The plaintext arm is the SAME code as [`crate::TokioRuntime::send`]; the TLS arm encrypts
+    /// into rustls records.
     ///
     /// # Errors
     ///
     /// Propagates the underlying write error.
-    pub async fn send(&mut self, buf: Vec<u8>) -> io::Result<Vec<u8>> {
+    pub async fn send(&mut self, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {
         match self {
             ClientStream::Plain(s) => s.write_all(buf.as_ref()).await?,
             ClientStream::Tls(s) => s.write_all(buf.as_ref()).await?,
         }
+        buf.clear();
         Ok(buf)
     }
 }
