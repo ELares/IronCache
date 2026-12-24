@@ -76,7 +76,7 @@ pub(crate) use serve_conn_loop::{serve_connection, subscriber_gate_blocks};
 // pause_stall), the coordinator drain loop (wake_blocking_waiters_for_shard), and sibling modules
 // (replica_read_in_sync / MigrationCtx used by serve_txn_block) resolve them unchanged.
 pub(crate) use serve_routing::{
-    MigrationCtx, cluster_redirect, pause_stall, publish_pending_keyspace_events,
+    MigrationCtx, RoutePlan, cluster_redirect, pause_stall, publish_pending_keyspace_events,
     replica_read_in_sync, route_and_dispatch, shard_owner_announce_host, shard_owner_home,
     wake_blocking_waiters_for_shard,
 };

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-shard hop overlap (#8): the [`DeferredHop`] parked-reply state and the
-//! [`drain_deferred_hops`] FIFO drain. Extracted verbatim from `serve.rs` as a cohesive group; both
-//! serve loops (tokio + io_uring) call [`drain_deferred_hops`] at every barrier and end of batch.
+//! [`drain_deferred_hops`] FIFO drain. Both serve loops (tokio + io_uring) call
+//! [`drain_deferred_hops`] before every command that is not a hop itself, and at the end of a batch.
 //! The per-command hooks it fans out to (`record_command_stats`, `record_hotkeys`,
 //! `apply_client_tracking`, `consume_caching_flag`, `record_slow_command`) stay in `serve` and are
 //! reached here as `pub(crate)` (crate-internal, no wider exposure).
@@ -20,23 +20,12 @@ use ironcache_server::{ConnState, ProtoVersion, Request, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// One DEFERRED cross-shard hop (#8 overlap): a remote single-key command whose `ShardWork` was
-/// enqueued but whose reply is not yet awaited, so the next command's hop can be issued while this
-/// owner is still working. The serve loop parks a RUN of these and drains them together (in order)
-/// at the next barrier / end of batch, encoding each reply into `out` and running its per-command
-/// hooks then -- because those hooks read the reply bytes (`record_command_stats`/`record_hotkeys`),
-/// they cannot run until the reply is materialized. Every field is the per-command state the hooks
-/// need, captured at defer time.
-///
-/// KNOWN BEST-EFFORT EDGE (client tracking): the drain-time hooks read the deferred command's own
-/// snapshotted `was_tracking`/`was_bcast`, but the CLIENT-TRACKING / CLIENT-CACHING hooks
-/// (`apply_client_tracking`, `consume_caching_flag`) also read LIVE `conn` tracking state. If a
-/// tracking-CONTROL command (`CLIENT CACHING`/`TRACKING`) is pipelined BETWEEN deferred remote hops
-/// in the same batch, a hop's tracking hook can observe that control command's mutation (it runs as
-/// a barrier before the drain). This only affects CLIENT-side tracking of REMOTE keys, which is
-/// ALREADY documented single-shard-only / best-effort (see `apply_client_tracking`); it never
-/// affects the data reply bytes or their wire order. Snapshotting the full tracking sub-state into
-/// this struct is a clean follow-up; deferred here to keep the overlap focused on the FIFO property.
+/// One PARKED cross-shard hop (#8 overlap): a command whose keys all belong to one other shard, routed
+/// but neither sent nor answered yet. The serve loop parks a RUN of these and drains them together,
+/// in order, before the next command that is not a hop itself and at the end of the batch. Each reply
+/// is encoded into `out` then, and the per-command hooks run then too, because they read the reply
+/// bytes (`record_command_stats`/`record_hotkeys`). Every field is the per-command state the hooks
+/// need, captured when the hop was parked.
 pub(crate) struct DeferredHop {
     /// The OWNING shard for this hop (#674): recorded at defer time; the send is deferred to
     /// [`drain_deferred_hops`], which groups a run's hops per shard + coalesces same-shard ones.
@@ -119,11 +108,12 @@ fn encode_and_run_hooks(
     }
 }
 
-/// Drain a run of [`DeferredHop`]s (in FIFO order) into `out`: for each, await + encode its reply,
+/// Drain a run of [`DeferredHop`]s (in FIFO order) into `out`: send them, await + encode each reply,
 /// then run its per-command hooks (commandstats, hotkeys, client-tracking, caching, slowlog) exactly
 /// as the inline path does -- so a deferred remote command is observably identical to a
-/// non-deferred one, only its reply is assembled later (still in order). Called at every barrier and
-/// at end of batch, so `out` stays strictly append-in-command-order (FIFO on the wire).
+/// non-deferred one, only its reply is assembled later (still in order). Called before every command
+/// that is not a hop itself and at end of batch, so such a command sees the whole run applied and
+/// `out` stays strictly append-in-command-order (FIFO on the wire).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn drain_deferred_hops(
     pending: &mut Vec<DeferredHop>,

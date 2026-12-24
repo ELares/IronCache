@@ -625,6 +625,69 @@ pub(crate) fn request_is_client_unpause(request: &Request) -> bool {
         && request.args[1].eq_ignore_ascii_case(b"UNPAUSE")
 }
 
+/// Where one decoded command runs, worked out ONCE, before any of it executes. The serve loop reads
+/// it first, to decide whether the command joins the run of parked hops or must wait for it
+/// ([`RoutePlan::joins_hop_run`]); [`route_and_dispatch`] then routes by the same answer.
+pub(crate) struct RoutePlan {
+    /// The uppercased command token (stack-backed for every real command).
+    cmd_upper: ironcache_server::cmd_util::UpperToken,
+    /// How the command registry says it is routed.
+    class: route::CommandClass,
+    /// The client has to log in before it may run this command, so it will be refused.
+    pub(crate) needs_login: bool,
+    /// The one OTHER shard that owns every key of the command, if there is one. Not worked out for a
+    /// command that will be refused.
+    pub(crate) remote_owner: Option<usize>,
+}
+
+impl RoutePlan {
+    /// Classify `request` and find its owner. The single-key case is one hash + compare with no
+    /// allocation; only the genuinely multi-key commands pay the `command_keys` walk.
+    pub(crate) fn new(
+        ctx: &ServerContext,
+        conn: &ConnState,
+        request: &Request,
+        home: ShardId,
+    ) -> Self {
+        let cmd_upper = ascii_upper(request.command());
+        // Without a password to ask for this is one relaxed load.
+        let needs_login = ctx.requires_auth()
+            && !conn.authenticated
+            && !ironcache_server::command_allowed_pre_auth(&cmd_upper);
+        let class = route::classify(&cmd_upper);
+        let owner = match class {
+            _ if needs_login => None,
+            route::CommandClass::KeyedSingle => {
+                route::single_key(request).map(|key| route::owner_shard(key, home.total))
+            }
+            route::CommandClass::KeyedMulti => {
+                let spec = route::command_keys(&cmd_upper, request);
+                route::owner_shard_set(&spec, home.total)
+            }
+            // A whole-keyspace command is not a single-target hop: it fans out in its own branch.
+            route::CommandClass::AlwaysHome | route::CommandClass::WholeKeyspace => None,
+        };
+        RoutePlan {
+            cmd_upper,
+            class,
+            needs_login,
+            remote_owner: owner.filter(|&owner| owner != home.index),
+        }
+    }
+
+    /// Whether this command will itself be parked as a cross-shard hop, so it can follow the parked
+    /// run without waiting for it: every hop to one shard is applied there in the order it was sent.
+    ///
+    /// Any other command runs on this shard or on several at once, where the parked hops have not
+    /// even been sent yet. It has to wait until they are answered, or it would overtake them: an
+    /// `MGET` would miss the `SET` just before it, a `FLUSHALL` would leave that key behind.
+    pub(crate) fn joins_hop_run(&self, conn: &ConnState) -> bool {
+        self.remote_owner.is_some()
+            && !conn.in_multi
+            && !ironcache_server::is_blocking_command(&self.cmd_upper)
+    }
+}
+
 /// The PER-COMMAND `CLIENT PAUSE` gate (#388, write-aware). Called in the serve loop's decode loop
 /// for EACH decoded command, right BEFORE it is dispatched, so the command is HELD while a pause
 /// that applies to it is active and released the instant the window clears or `CLIENT UNPAUSE` runs.
@@ -720,6 +783,8 @@ pub(crate) async fn route_and_dispatch(
     state_rc: &Rc<RefCell<ShardState>>,
     persist: Option<&Arc<crate::persist::PersistState>>,
     request: &Request,
+    // Where `request` runs, already worked out by the serve loop.
+    plan: RoutePlan,
     out: &mut Vec<u8>,
     block_request: &mut Option<BlockPark>,
     // CROSS-SHARD HOP OVERLAP (#8): when `defer_hops` is true (the tokio serve loop opts in), a
@@ -754,8 +819,12 @@ pub(crate) async fn route_and_dispatch(
         return false;
     }
 
-    let cmd_upper = ascii_upper(request.command());
-    let route = route::classify(&cmd_upper);
+    let RoutePlan {
+        cmd_upper,
+        class: route,
+        needs_login,
+        remote_owner,
+    } = plan;
 
     // -- THE HOISTED NOAUTH CHOKEPOINT (production security fix). This is the SINGLE earliest
     // point after the command name is known but BEFORE any interception, cross-shard fan-out,
@@ -775,15 +844,9 @@ pub(crate) async fn route_and_dispatch(
     // downstream `dispatch_with_cmd` gate uses (AUTH/HELLO/QUIT/RESET), so the two can never
     // diverge and AUTH / HELLO AUTH still work pre-auth unchanged.
     //
-    // DEFAULT (no requirepass) is BYTE-UNCHANGED + adds no cost: `ctx.requires_auth()` reads the
-    // runtime requirepass overlay (the same load the connection's `authenticated` init + the
-    // dispatch gate already do) and short-circuits the `&&` immediately, so an authed or
-    // no-auth-configured connection pays at most this single bool check before falling through to
-    // the identical routing below. The reply is the IDENTICAL `-NOAUTH` the dispatch gate emits.
-    if ctx.requires_auth()
-        && !conn.authenticated
-        && !ironcache_server::command_allowed_pre_auth(&cmd_upper)
-    {
+    // The plan has already checked it, before it looked at any key. The reply is the IDENTICAL
+    // `-NOAUTH` the dispatch gate emits.
+    if needs_login {
         state_rc.borrow_mut().counters.on_command();
         encode_into(
             out,
@@ -1405,9 +1468,8 @@ pub(crate) async fn route_and_dispatch(
     // is None) that is one of the SIX fan-out-supported commands routes to the multi-key
     // SCATTER-GATHER (COORDINATOR.md #107, Stage 2a). Co-located KeyedMulti (Some(shard))
     // routes via Stage 1 below; any OTHER spanning multi-key command stays on the home sync
-    // fall-through (the documented Stage 2b/2c gap), unchanged. We compute this BEFORE the
-    // single-target `target` so the two are mutually exclusive (a spanning command has no
-    // single owner, so `target` would be None anyway).
+    // fall-through (the documented Stage 2b/2c gap), unchanged. This and the single-target
+    // `remote_owner` hop are mutually exclusive: a spanning command has no single owner.
     let multikey_fan_out =
         matches!(route, route::CommandClass::KeyedMulti) && is_fan_out_multikey(&cmd_upper) && {
             let spec = route::command_keys(&cmd_upper, request);
@@ -1491,22 +1553,6 @@ pub(crate) async fn route_and_dispatch(
         && ctx.info.cluster_enabled)
         .then(|| ironcache_server::parse_slot_scan(request))
         .flatten();
-
-    // The routing TARGET shard, if a KEYED command routes to exactly one NON-home shard
-    // (else `None` -> the home path). The single-key case keeps the zero-alloc fast path
-    // (one hash + compare); only the genuinely multi-key commands pay the `command_keys`
-    // walk. WholeKeyspace is NOT a single-target hop (it fans out in its own branch).
-    let target = match route {
-        route::CommandClass::KeyedSingle => route::single_key(request).and_then(|key| {
-            let owner = route::owner_shard(key, home.total);
-            (owner != home.index).then_some(owner)
-        }),
-        route::CommandClass::KeyedMulti => {
-            let spec = route::command_keys(&cmd_upper, request);
-            route::owner_shard_set(&spec, home.total).filter(|&owner| owner != home.index)
-        }
-        route::CommandClass::AlwaysHome | route::CommandClass::WholeKeyspace => None,
-    };
 
     let close = if matches!(route, route::CommandClass::WholeKeyspace) {
         // WHOLE-KEYSPACE dispatch. In Static/Raft the keyspace is ONE logical whole, so a
@@ -1650,7 +1696,7 @@ pub(crate) async fn route_and_dispatch(
         )
         .await;
         false
-    } else if let Some(target) = target {
+    } else if let Some(target) = remote_owner {
         // REMOTE keyed hop: enqueue to the owning shard, encode its reply here. The owning shard
         // folded the data counters; here we only attribute commands_processed.
         // KEYSPACE NOTIFICATIONS (PROD-8): the MUTATION runs on the OWNER shard, so it records its
