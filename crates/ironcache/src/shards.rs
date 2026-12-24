@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! How a command gets at keys that are on several shards (COORDINATOR.md #107).
+//!
+//! Such a command is run from the shard of the client's connection. It is taken apart into commands that
+//! are about one shard each ([`Shards::run_all`]) and, where no command does what is needed, into other
+//! work on the data of a shard ([`Shards::on_each`]). Either kind runs on the shard that has the keys:
+//! right here if that is the client's own, else by way of its inbox. What goes to the same shard at the
+//! same time runs there in one go, with nothing in between.
+//!
+//! Between two of these rounds the shards serve other clients. A command that must not be disturbed holds
+//! locks ([`crate::session`]) and uses the inbox of its session, which leads past them. Nothing here has
+//! to know about that.
+
+use crate::coordinator::{self, Inbox, ShardWork, shard_unavailable_error};
+use crate::locks::{Access, LockSet};
+use crate::serve::{ShardStoreImpl, shard_blocking, shard_env, shard_state};
+use crate::session::Refusal;
+use bytes::Bytes;
+use ironcache_env::Clock;
+use ironcache_protocol::ErrorReply;
+use ironcache_runtime::bootstrap::ShardId;
+use ironcache_server::dispatch::ServerContext;
+use ironcache_server::{CounterDeltas, Request, UnixMillis, Value, owner_shard};
+use ironcache_storage::{DataType, Store};
+use std::collections::BTreeMap;
+use std::fmt;
+use tokio::sync::oneshot;
+
+/// The shards of this server, the way a command of one client gets at them.
+#[derive(Clone, Copy)]
+pub(crate) struct Shards<'a> {
+    pub(crate) ctx: &'a ServerContext,
+    /// The shard of the client's connection. The command is run from here.
+    pub(crate) home: ShardId,
+    /// Leads to the other shards.
+    pub(crate) inbox: &'a Inbox,
+    /// The database the client has selected.
+    pub(crate) db: u32,
+}
+
+/// What a shard has to work with.
+pub(crate) struct Here<'a> {
+    pub(crate) store: &'a mut ShardStoreImpl,
+    /// The database the client has selected.
+    pub(crate) db: u32,
+    pub(crate) now: UnixMillis,
+}
+
+/// Work for a shard that is not a command: part of a command that needs several shards.
+pub struct Step {
+    /// What it touches there.
+    pub(crate) touches: LockSet,
+    db: u32,
+    work: Box<dyn FnOnce(&mut Here<'_>) + Send>,
+}
+
+impl Step {
+    /// Do the work on this shard. What expires on the way is counted and told like everywhere else.
+    /// Publishing the keyspace events is up to the caller.
+    pub(crate) fn run(self, ctx: &ServerContext) {
+        ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
+        let now = UnixMillis(shard_env().borrow().now_unix_millis());
+        let store = coordinator::this_shards_store(ctx);
+        let mut store = store.borrow_mut();
+        (self.work)(&mut Here {
+            store: &mut store,
+            db: self.db,
+            now,
+        });
+        let expired = store.take_lazy_expired();
+        if expired > 0 {
+            shard_state().borrow_mut().counters.apply(CounterDeltas {
+                expired,
+                ..CounterDeltas::default()
+            });
+        }
+    }
+}
+
+impl fmt::Debug for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Step")
+            .field("touches", &self.touches)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The commands for one shard, and their places in the whole.
+#[derive(Default)]
+struct Batch {
+    commands: Vec<Request>,
+    places: Vec<usize>,
+}
+
+impl Shards<'_> {
+    /// The shard that has `key`.
+    pub(crate) fn owner(self, key: &[u8]) -> usize {
+        owner_shard(key, self.home.total)
+    }
+
+    /// Run `request` on the shard that has `key`, and with it every other key the request names.
+    pub(crate) async fn run(self, key: &[u8], request: &Request) -> Result<Value, ErrorReply> {
+        let owner = self.owner(key);
+        let reply =
+            coordinator::run_on_owner(self.inbox, self.ctx, self.home, owner, request, self.db);
+        no_error(reply.await)
+    }
+
+    /// Run a few commands at the same time, each on the shard of the key given with it. If any of them
+    /// fails, the first error is the result.
+    pub(crate) async fn run_few<const N: usize>(
+        self,
+        commands: [(&Bytes, Request); N],
+    ) -> Result<[Value; N], ErrorReply> {
+        let commands = commands.map(|(key, command)| (self.owner(key), command));
+        let replies = self.run_all(commands.into()).await.into_iter();
+        let replies: Vec<Value> = replies.map(no_error).collect::<Result<_, _>>()?;
+        Ok(replies.try_into().expect("one reply for each command"))
+    }
+
+    /// Run each command on the shard given with it. The shards work at the same time, and each runs its
+    /// commands in the order they have here. The replies come in that order too.
+    ///
+    /// What the commands for this shard have to tell others (keyspace events) is left to be published.
+    pub(crate) async fn run_all(self, commands: Vec<(usize, Request)>) -> Vec<Value> {
+        let mut replies = vec![Value::Null; commands.len()];
+        let mut batches: BTreeMap<usize, Batch> = BTreeMap::new();
+        for (place, (shard, command)) in commands.into_iter().enumerate() {
+            let batch = batches.entry(shard).or_default();
+            batch.commands.push(command);
+            batch.places.push(place);
+        }
+        let mut take_in = |places: Vec<usize>, done: Result<Vec<Value>, ErrorReply>| match done {
+            Ok(values) => {
+                for (place, value) in places.into_iter().zip(values) {
+                    replies[place] = value;
+                }
+            }
+            Err(error) => {
+                for place in places {
+                    replies[place] = Value::error(error.clone());
+                }
+            }
+        };
+        let here = batches.remove(&self.home.index);
+        let mut asked = Vec::with_capacity(batches.len());
+        for (shard, Batch { commands, places }) in batches {
+            let (reply, done) = oneshot::channel();
+            let work = ShardWork::Transaction {
+                watched: Vec::new(),
+                db: self.db,
+                commands,
+                reply,
+            };
+            // If the shard is gone, so is the sending end of the reply.
+            let _ = self.inbox[shard].send(work).await;
+            asked.push((places, done));
+        }
+        if let Some(Batch { commands, places }) = here {
+            let done = match self.inbox.turn_for(|| LockSet::of_all(&commands)).await {
+                Ok(_turn) => {
+                    let let_in = self.inbox.in_session();
+                    coordinator::run_transaction(self.ctx, &[], self.db, &commands, let_in)
+                        .map_err(Refusal::into_error)
+                }
+                Err(error) => Err(error),
+            };
+            take_in(places, done);
+        }
+        for (places, done) in asked {
+            let done = done.await.unwrap_or(Err(Refusal::Unavailable));
+            take_in(places, done.map_err(Refusal::into_error));
+        }
+        replies
+    }
+
+    /// Read `key` on the shard that has it.
+    pub(crate) async fn read<T: Send + 'static>(
+        self,
+        key: &Bytes,
+        read: impl FnOnce(&mut Here<'_>, &Bytes) -> T + Send + 'static,
+    ) -> Result<T, ErrorReply> {
+        self.on_key(key, Access::Read, read).await
+    }
+
+    /// Read each of `keys` on the shard that has it. All shards do that at the same time, and each of
+    /// them at one moment. With a key comes what else there is to know about it. The results have the
+    /// order of the keys.
+    pub(crate) async fn read_each<K: Send + 'static, T: Send + 'static>(
+        self,
+        keys: Vec<(Bytes, K)>,
+        read: impl Fn(&mut Here<'_>, &Bytes, &K) -> T + Clone + Send + 'static,
+    ) -> Result<Vec<T>, ErrorReply> {
+        let mut results: Vec<Option<T>> = keys.iter().map(|_| None).collect();
+        let mut by_shard: BTreeMap<usize, Vec<(usize, Bytes, K)>> = BTreeMap::new();
+        for (place, (key, known)) in keys.into_iter().enumerate() {
+            let shard = self.owner(&key);
+            by_shard.entry(shard).or_default().push((place, key, known));
+        }
+        let work = by_shard.into_iter().map(|(shard, keys)| {
+            let touches = LockSet::of_keys(keys.iter().map(|(_, key, _)| key), Access::Read);
+            let read = read.clone();
+            let work = move |here: &mut Here<'_>| {
+                keys.iter()
+                    .map(|(place, key, known)| (*place, read(here, key, known)))
+                    .collect::<Vec<_>>()
+            };
+            (shard, touches, work)
+        });
+        for (place, result) in self.on_each(work).await?.into_iter().flatten() {
+            results[place] = Some(result);
+        }
+        results
+            .into_iter()
+            .map(|result| result.ok_or_else(shard_unavailable_error))
+            .collect()
+    }
+
+    /// Ask for each of `keys` whether it exists.
+    pub(crate) async fn exist(
+        self,
+        keys: impl Iterator<Item = &Bytes>,
+    ) -> Result<Vec<bool>, ErrorReply> {
+        let keys = keys.map(|key| (key.clone(), ())).collect();
+        self.read_each(keys, |here, key, ()| {
+            here.store.contains(here.db, key, here.now)
+        })
+        .await
+    }
+
+    /// Write to `key` on the shard that has it. If that leaves something there that can be popped, whoever
+    /// has waited longest for it gets to try.
+    pub(crate) async fn write<T: Send + 'static>(
+        self,
+        key: &Bytes,
+        write: impl FnOnce(&mut Here<'_>, &Bytes) -> T + Send + 'static,
+    ) -> Result<T, ErrorReply> {
+        let write = move |here: &mut Here<'_>, key: &Bytes| {
+            let done = write(here, key);
+            if let Some(DataType::List | DataType::ZSet) =
+                here.store.type_of(here.db, key, here.now)
+            {
+                shard_blocking().borrow_mut().wake_one(here.db, key);
+            }
+            done
+        };
+        self.on_key(key, Access::Write, write).await
+    }
+
+    async fn on_key<T: Send + 'static>(
+        self,
+        key: &Bytes,
+        access: Access,
+        work: impl FnOnce(&mut Here<'_>, &Bytes) -> T + Send + 'static,
+    ) -> Result<T, ErrorReply> {
+        let (owner, touches) = (self.owner(key), LockSet::of_keys([key], access));
+        let key = key.clone();
+        let work = move |here: &mut Here<'_>| work(here, &key);
+        let mut done = self.on_each([(owner, touches, work)]).await?;
+        done.pop().ok_or_else(shard_unavailable_error)
+    }
+
+    /// Have several shards do something, all at the same time. For each of them there is what the work
+    /// touches there, and the work. The results have the order of `work`.
+    pub(crate) async fn on_each<T: Send + 'static>(
+        self,
+        work: impl IntoIterator<
+            Item = (
+                usize,
+                LockSet,
+                impl FnOnce(&mut Here<'_>) -> T + Send + 'static,
+            ),
+        >,
+    ) -> Result<Vec<T>, ErrorReply> {
+        let mut here = Vec::new();
+        let mut results = Vec::new();
+        for (shard, touches, work) in work {
+            let (reply, result) = oneshot::channel();
+            results.push(result);
+            let step = Step {
+                touches,
+                db: self.db,
+                work: Box::new(move |here| {
+                    // Nobody waits for it if the client is gone.
+                    let _ = reply.send(work(here));
+                }),
+            };
+            if shard == self.home.index {
+                here.push(step);
+            } else {
+                // If the shard is gone, so is the sending end of the reply.
+                let _ = self.inbox[shard].send(ShardWork::Step(step)).await;
+            }
+        }
+        for step in here {
+            let turn = self.inbox.turn_for(|| step.touches.clone()).await?;
+            step.run(self.ctx);
+            drop(turn);
+        }
+        let mut done = Vec::with_capacity(results.len());
+        for result in results {
+            done.push(result.await.map_err(|_| shard_unavailable_error())?);
+        }
+        Ok(done)
+    }
+}
+
+fn no_error(reply: Value) -> Result<Value, ErrorReply> {
+    match reply {
+        Value::Error(error) => Err(error),
+        reply => Ok(reply),
+    }
+}
+
+/// The command `name` with `args`.
+pub(crate) fn command<'a>(
+    name: impl Into<Bytes>,
+    args: impl IntoIterator<Item = &'a Bytes>,
+) -> Request {
+    Request {
+        args: std::iter::once(name.into())
+            .chain(args.into_iter().cloned())
+            .collect(),
+    }
+}

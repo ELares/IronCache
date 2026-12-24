@@ -9,9 +9,8 @@
 //! handshake/connection tier; data commands (GET/SET/...) arrive with the store
 //! in PR-2.
 
-use crate::admission::is_denyoom;
 use crate::conn::ConnState;
-use crate::memory::{MemoryLimit, admit};
+use crate::memory::{MemoryLimit, admit, room_needed};
 use crate::{
     cmd_bitmap, cmd_cluster, cmd_config, cmd_dump, cmd_expire, cmd_hash, cmd_hll, cmd_introspect,
     cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_txn, cmd_zset,
@@ -416,11 +415,9 @@ fn max_bulk_len(ctx: &ServerContext) -> usize {
 /// 3. removing a few expired keys (EXPIRATION.md #51);
 /// 4. the auth gate (NOAUTH before authenticating);
 /// 5. THE QUEUE GATE (PR-10a): when inside `MULTI`, validate + stage the command and
-///    reply `+QUEUED`, OR reply a queue-time error now and dirty the transaction.
-///
-/// The per-command `maxmemory` admission gate is INSIDE `dispatch_inner` instead,
-/// because Redis evaluates `denyoom` per command at EXEC time (a queued over-budget
-/// write becomes an `-OOM` element in the array, no rollback).
+///    reply `+QUEUED`, OR reply a queue-time error now and dirty the transaction;
+/// 6. the `maxmemory` admission gate. `EXEC` has one for all queued commands together, and
+///    is refused as a whole, as in Redis.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwap + Watch>(
     ctx: &ServerContext,
@@ -596,9 +593,12 @@ pub fn dispatch_with_cmd<
         };
     }
 
-    let reply = dispatch_inner(
-        ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, req, cmd,
-    );
+    let reply = match admit_command(ctx, store, now, deltas, req, cmd) {
+        Ok(()) => dispatch_inner(
+            ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, req, cmd,
+        ),
+        Err(oom) => Value::error(oom),
+    };
 
     // KEYSPACE NOTIFICATIONS (PROD-8): map this just-executed command + its reply to the Redis
     // keyspace/keyevent event(s) and RECORD them into the per-shard pending buffer (the serve loop
@@ -613,10 +613,35 @@ pub fn dispatch_with_cmd<
     reply
 }
 
-/// The command body: the per-command `maxmemory` admission gate followed by the big
-/// command-routing match. Split out from [`dispatch`] so `EXEC` can re-run each queued
-/// command here against the ALREADY-BORROWED store/env (PR-10a re-entrancy, see
-/// `dispatch`'s doc). The caller passes the uppercased command token `cmd` so this
+/// maxmemory admission (ADMISSION.md #128, ADR-0007, ADR-0034). Before a `denyoom` write, if the
+/// node is OVER its limit, this shard evicts its part of the excess (cache mode), or the write is
+/// refused with `-OOM` (noeviction, or a policy that finds nothing to evict). The comparison is
+/// strict `>` to match Redis's getMaxmemoryState (evict.c): a write at EXACTLY
+/// used==maxmemory is served, and only used>maxmemory triggers eviction/-OOM (the -OOM
+/// string itself reads "used memory > 'maxmemory'"). Non-denyoom commands (reads,
+/// DEL, Tier-0) are ALWAYS served, even over the limit, so a client can read and free
+/// under pressure.
+///
+/// This is for a command on its own. A transaction asks once for all its commands before the first
+/// one runs, and so does a command that needs several shards, on each shard that it writes on. So
+/// neither ends halfway.
+fn admit_command<S: Store + Admit>(
+    ctx: &ServerContext,
+    store: &mut S,
+    now: UnixMillis,
+    deltas: &mut CounterDeltas,
+    req: &Request,
+    cmd: &[u8],
+) -> Result<(), ErrorReply> {
+    if ctx.maxmemory() == 0 {
+        return Ok(());
+    }
+    admit(ctx, store, now, room_needed(cmd, req), deltas)
+}
+
+/// The command body: the big command-routing match. Split out from [`dispatch`] so `EXEC`
+/// can re-run each queued command here against the ALREADY-BORROWED store/env (PR-10a
+/// re-entrancy, see `dispatch`'s doc). The caller passes the uppercased command token `cmd` so this
 /// fn does not re-uppercase per queued command.
 ///
 /// The dispatcher is one large command-routing match (the command table); its arms grow
@@ -815,13 +840,12 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // only store/db/now (+ env for the RNG-drawing members), NO ConnState. The
         // bodies live in [`dispatch_keyed_data`], the SINGLE keyed-arm definition that
         // BOTH this home path and the cross-shard [`dispatch_remote_keyed`] path call, so
-        // the two cannot diverge (COORDINATOR.md #107). The maxmemory admission gate runs
-        // INSIDE that helper (it is per-command, owned by the shard holding the key).
+        // the two cannot diverge (COORDINATOR.md #107).
         _ => dispatch_keyed_data(ctx, env, store, db, now, deltas, req, cmd),
     }
 }
 
-/// The KEYED-DATA command bodies + the per-command `maxmemory` admission gate: the
+/// The KEYED-DATA command bodies: the
 /// SINGLE definition shared by the home path ([`dispatch_inner`]'s default arm) and the
 /// cross-shard remote path ([`dispatch_remote_keyed`]), so a keyed command's behavior is
 /// byte-identical whether it runs on its home shard or after a cross-thread hop
@@ -848,29 +872,6 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
     req: &Request,
     cmd: &[u8],
 ) -> Value {
-    // maxmemory admission (ADMISSION.md #128, ADR-0007, ADR-0034). Before a `denyoom` write, if the
-    // node is OVER its limit, this shard evicts its part of the excess (cache mode), or the write is
-    // refused with `-OOM` (noeviction, or a policy that finds nothing to evict). The comparison is
-    // strict `>` to match Redis's getMaxmemoryState (evict.c): a write at EXACTLY
-    // used==maxmemory is served, and only used>maxmemory triggers eviction/-OOM (the -OOM
-    // string itself reads "used memory > 'maxmemory'"). Non-denyoom commands (reads,
-    // DEL, Tier-0) are ALWAYS served, even over the limit, so a client can read and free
-    // under pressure.
-    //
-    // It runs PER QUEUED COMMAND in the EXEC loop (this helper is the dispatch_inner
-    // default arm, which EXEC re-enters per queued command), matching Redis (denyoom is
-    // evaluated per command at EXEC). A queued denyoom write that is refused becomes
-    // an `-OOM` error ELEMENT in the EXEC array; the batch continues (no rollback). On the
-    // cross-shard remote path the gate runs on the OWNING shard, which is the one that can evict.
-    if ctx.maxmemory() > 0 && is_denyoom(cmd) {
-        // About what the arguments will take once they are stored: their bytes, and what goes with
-        // each element of a collection.
-        let incoming = req.args.iter().map(|arg| arg.len() as u64 + 64).sum();
-        if let Err(oom) = admit(ctx, store, now, incoming, deltas) {
-            return Value::error(oom);
-        }
-    }
-
     match cmd {
         // -- Data commands (PR-2a) over the storage waist. The two pure reads (GET,
         // STRLEN) feed the keyspace hit/miss counters (PR-3b): a found live key is a
@@ -880,7 +881,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // single-key invocation runs here directly; a SHARD-SPANNING invocation is
         // fanned out by the coordinator (crate::multikey) which runs per-shard sub-MGET/
         // sub-MSET requests through this same arm on each owning shard (COORDINATOR.md
-        // #107, Stage 2a). MGET is read-only; MSET is a denyoom write (admission above).
+        // #107). MGET is read-only; MSET is a denyoom write.
         b"MGET" => cmd_string::cmd_mget(store, db, now, req),
         b"MSET" => cmd_string::cmd_mset(store, db, now, req),
         // MSETEX: atomic multi-key set with a shared expiration (Redis 8.4, #412).
@@ -909,9 +910,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"SUBSTR" => cmd_string::cmd_substr(store, db, now, req),
         b"SETRANGE" => cmd_string::cmd_setrange(store, db, now, req, max_bulk_len(ctx)),
         b"GETDEL" => keyspace_counted(deltas, cmd_string::cmd_getdel(store, db, now, req)),
-        // MSETNX is a multi-key all-or-nothing set; like MSET it runs here on co-located /
-        // single-key invocations (a spanning MSETNX is kept home by the serve loop so the
-        // atomic all-or-nothing holds; cross-shard atomic MSETNX is the Stage-3 follow-up).
+        // MSETNX sets all its keys or none. Like for MSET, they are all on this shard here.
         b"MSETNX" => cmd_string::cmd_msetnx(store, db, now, req),
         // DELIFEQ: compare-and-delete a string (Valkey 9.0, #412). NOT keyspace-counted (its
         // 0/1 reply conflates a missing key with a value mismatch, so it is no hit/miss signal).
@@ -939,12 +938,8 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"GETEX" => keyspace_counted(deltas, cmd_expire::cmd_getex(store, db, now, req)),
         b"SETEX" => cmd_expire::cmd_setex(store, db, now, req),
         b"PSETEX" => cmd_expire::cmd_psetex(store, db, now, req),
-        // -- Generic keyspace commands (PR-4a) over the additive Keyspace seam. These
-        // are SINGLE-SHARD-PER-CONNECTION (the store IS this connection's whole
-        // keyspace; no cross-shard routing exists yet, so SCAN/KEYS/DBSIZE/RANDOMKEY/
-        // FLUSHDB cover the connection's entire keyspace). True cross-shard fan-out is
-        // deferred to the coordinator (KEYSPACE.md); the cursor's reserved slot bits
-        // are shaped for it. --
+        // -- Generic keyspace commands (PR-4a) over the additive Keyspace seam. Here they cover
+        // the data of one shard; with several, the coordinator runs them on each and merges. --
         b"KEYS" => cmd_keyspace::cmd_keys(store, db, now, req),
         b"SCAN" => cmd_keyspace::cmd_scan(store, db, now, req),
         b"DBSIZE" => cmd_keyspace::cmd_dbsize(store, db, req),
@@ -1000,9 +995,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"RPOPLPUSH" => cmd_list::cmd_rpoplpush(store, db, now, req),
         b"LPOS" => cmd_list::cmd_lpos(store, db, now, req),
         // LMPOP: pop from the FIRST non-empty list among the named keys (the non-blocking
-        // multi-key pop). Multi-key, but runs here on co-located / single-key invocations (a
-        // spanning LMPOP is kept home by the serve loop so the "first non-empty wins" order
-        // holds across the named keys on the one store).
+        // multi-key pop), which are all on this shard here.
         b"LMPOP" => cmd_list::cmd_lmpop(store, db, now, req),
         // -- Hash commands (PR-6) over the in-place-mutation RMW extension. Mutating
         // commands route through `rmw_mut` (OccupiedMut/Mutated) or Insert (create) /
@@ -1052,8 +1045,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // SPOP/SRANDMEMBER randomness enters through the Env RNG seam (the caller draws the
         // seed here, like HRANDFIELD/RANDOMKEY). SSCAN reuses the SCAN hash-ordered cursor
         // over the set's own member table. The multi-key reads (SINTER/...) and the *STORE
-        // writes operate on this connection's accept shard (single-shard-per-connection,
-        // like the keyspace commands); no cross-shard fan-out. --
+        // writes get here when all their keys are on this shard. --
         b"SADD" => cmd_set::cmd_sadd(store, db, now, req),
         b"SREM" => cmd_set::cmd_srem(store, db, now, req),
         b"SMEMBERS" => cmd_set::cmd_smembers(store, db, now, req),
@@ -1121,17 +1113,15 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"ZDIFFSTORE" => cmd_zset::cmd_zdiffstore(store, db, now, req),
         b"ZINTERCARD" => cmd_zset::cmd_zintercard(store, db, now, req),
         // ZMPOP: pop min/max from the FIRST non-empty zset among the named keys (the
-        // non-blocking multi-key pop). Multi-key, runs here on co-located / single-key
-        // invocations (a spanning ZMPOP is kept home by the serve loop).
+        // non-blocking multi-key pop).
         b"ZMPOP" => cmd_zset::cmd_zmpop(store, db, now, req),
         // -- Bitmap commands (PR-9, BITMAPS.md) over the STRING type. A bitmap is the
         // string value addressed at bit granularity (TYPE=string, OBJECT ENCODING a
         // string encoding); these need no new type. Mutations (SETBIT, BITOP-dest,
         // BITFIELD with SET/INCRBY) route through the string `rmw` rebuild-Replace path;
         // reads (GETBIT/BITCOUNT/BITPOS/BITFIELD-all-GET/BITFIELD_RO) through `read`.
-        // WRONGTYPE on a non-string. BITOP is multi-key (reads sources + writes dest on
-        // this connection's accept shard, single-shard-per-connection like the other
-        // multi-key commands; an empty result deletes dest). --
+        // WRONGTYPE on a non-string. BITOP is multi-key (reads sources + writes dest, all of
+        // them on this shard here; an empty result deletes dest). --
         b"SETBIT" => cmd_bitmap::cmd_setbit(store, db, now, req, max_bulk_len(ctx)),
         b"GETBIT" => cmd_bitmap::cmd_getbit(store, db, now, req, max_bulk_len(ctx)),
         b"BITCOUNT" => cmd_bitmap::cmd_bitcount(store, db, now, req),
@@ -1146,8 +1136,8 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // PFADD does not dirty a watched key); PFCOUNT is read-only (always recomputes the
         // cardinality, never writes back a cache); PFMERGE reads all sources + writes the
         // union to dest. WRONGTYPE on a non-string, or the HLL-invalid error on a string
-        // that is not a valid dense HLL. The multi-key PFCOUNT/PFMERGE operate on this
-        // connection's accept shard (single-shard-per-connection, like BITOP). --
+        // that is not a valid dense HLL. The keys of PFCOUNT and PFMERGE are all on this shard
+        // here, like those of BITOP. --
         b"PFADD" => cmd_hll::cmd_pfadd(store, db, now, req),
         b"PFCOUNT" => cmd_hll::cmd_pfcount(store, db, now, req),
         b"PFMERGE" => cmd_hll::cmd_pfmerge(store, db, now, req),
@@ -1156,36 +1146,11 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"PFDEBUG" => cmd_hll::cmd_pfdebug(store, db, now, req),
         // -- Generic SORT / SORT_RO (cmd_sort). SORT sorts the elements of a list/set/zset
         // (numeric or ALPHA) with LIMIT/ASC/DESC/BY/GET/STORE; SORT_RO is the read-only form
-        // (no STORE). The BY/GET/STORE keys are dereferenced on this connection's accept shard
-        // (single-shard-per-connection, like the other multi-key commands). --
-        b"SORT" => cmd_sort::cmd_sort(store, db, now, req),
-        b"SORT_RO" => cmd_sort::cmd_sort_ro(store, db, now, req),
+        // (no STORE). The keys that the BY and GET patterns lead to are all on this shard here. --
+        b"SORT" => cmd_sort::cmd_sort(store, db, now, req, ctx.info.cluster_enabled),
+        b"SORT_RO" => cmd_sort::cmd_sort_ro(store, db, now, req, ctx.info.cluster_enabled),
         // -- Introspection: OBJECT ENCODING/REFCOUNT/IDLETIME/FREQ/HELP (PR-4a, #40). --
         b"OBJECT" => cmd_introspect::cmd_object(store, db, now, req),
-        // -- INTERNAL cross-shard *STORE dest-write verb (COORDINATOR.md #107, Stage 2b).
-        // `__ICSTORESET dest m...` writes a spanning set-*STORE result to the dest owner with
-        // the EXACT blind-overwrite-clearing-TTL semantics the single-shard *STORE uses. This
-        // arm is reached ONLY via the coordinator's internal dispatch (`dispatch_remote_keyed`
-        // / `run_local_keyed`); a CLIENT sending `__ICSTORESET` is rejected before routing (the
-        // serve-loop router + queue-time validator gate it), so it gets unknown-command and
-        // never reaches here. --
-        b"__ICSTORESET" => cmd_set::cmd_icstoreset(store, db, now, req),
-        // -- INTERNAL cross-shard zset *STORE / ZRANGESTORE dest-write verb (COORDINATOR.md
-        // #107, Stage 2b-2). `__ICSTOREZSET dest m1 s1 ...` writes a spanning zset *STORE /
-        // ZRANGESTORE result to the dest owner with the EXACT blind-overwrite-clearing-TTL
-        // semantics the single-shard *STORE / ZRANGESTORE uses. Reached ONLY via the
-        // coordinator's internal dispatch (`dispatch_remote_keyed` / `run_local_keyed`); a
-        // CLIENT sending `__ICSTOREZSET` is rejected before routing (the serve-loop router +
-        // queue-time validator gate it), so it gets unknown-command and never reaches here. --
-        b"__ICSTOREZSET" => cmd_zset::cmd_icstorezset(store, db, now, req),
-        // -- INTERNAL cross-shard PFMERGE dest-write verb (COORDINATOR.md #107, Stage 2b-3).
-        // `__ICSTOREHLL dest <dense-hll-bytes>` writes a spanning-PFMERGE merged HLL to the
-        // dest owner with the EXACT TTL-PRESERVING semantics the single-shard PFMERGE uses
-        // (so an existing dest TTL survives). Reached ONLY via the coordinator's internal
-        // dispatch (`dispatch_remote_keyed` / `run_local_keyed`); a CLIENT sending
-        // `__ICSTOREHLL` is rejected before routing (the serve-loop router gates it), so it
-        // gets unknown-command and never reaches here. --
-        b"__ICSTOREHLL" => cmd_hll::cmd_icstorehll(store, db, now, req),
         _ => {
             let name = String::from_utf8_lossy(req.command()).into_owned();
             let rest: Vec<&[u8]> = req.args[1..].iter().map(bytes::Bytes::as_ref).collect();
@@ -1196,22 +1161,21 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
 
 /// Run ONE keyed data command (a [`route::CommandClass::KeyedSingle`](crate::route) OR a
 /// [`route::CommandClass::KeyedMulti`](crate::route) whose keys all co-locate on one shard)
-/// on the shard that OWNS its key(s), after a cross-thread hop (COORDINATOR.md #107, Stage
-/// 1). This is the REMOTE counterpart of the home [`dispatch`] fast path: the coordinator's
+/// on the shard that OWNS its key(s), after a cross-thread hop (COORDINATOR.md
+/// #107). This is the REMOTE counterpart of the home [`dispatch`] fast path: the coordinator's
 /// per-shard drain loop calls it on the OWNING shard with that shard's OWN store/env,
 /// so a `SET k v` issued on a connection homed on shard 0 lands in shard `owner_shard(k)`'s
 /// partition and a later `GET k` (or `DEL k`) on any connection finds it.
 ///
 /// It runs the SAME keyed-arm bodies the home path does (via the shared
-/// [`dispatch_keyed_data`], so the two cannot diverge), preceded by the two per-command
+/// [`dispatch_keyed_data`], so the two cannot diverge), preceded by the three per-command
 /// shard-owned steps the home `dispatch` also runs and the owning shard still owns:
 ///   1. the `maxmemory-policy` hot-swap generation check (CONFIG.md, PR-4b) against THIS
 ///      shard's `shard_generation` (so a `CONFIG SET maxmemory-policy` reaches the owning
 ///      shard on its next remote command too);
-///   2. removing a few expired keys (EXPIRATION.md #51) from THIS shard's store.
-///
-/// The maxmemory admission gate runs INSIDE `dispatch_keyed_data` against THIS shard's
-/// budget (the owning shard owns its share of the ceiling).
+///   2. removing a few expired keys (EXPIRATION.md #51) from THIS shard's store;
+///   3. the maxmemory admission gate, since only THIS shard can evict what it holds. It is
+///      left out if the command is `let_in` already, with the transaction it is part of.
 ///
 /// It has NO [`ConnState`]: it is only ever called for a keyed data command (the serve loop
 /// classifies + extracts keys before hopping), which by construction touches no connection
@@ -1234,6 +1198,7 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     shard_generation: &mut u64,
     deltas: &mut CounterDeltas,
     req: &Request,
+    let_in: bool,
 ) -> Value {
     *deltas = CounterDeltas::default();
     let cmd = ascii_upper(req.command());
@@ -1245,9 +1210,8 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     // the shared `dispatch_keyed_data` arms below), so it executes correctly after the hop.
     // A control/conn/txn (AlwaysHome) or whole-keyspace command reaching this path is a
     // classification bug; refuse it rather than run it without the ConnState / fan-out it
-    // needs. (A key-SPANNING multi-key command is kept HOME by the serve loop and never
-    // reaches here -- the Stage 2 fan-out gap.) A blocking pop comes here from a transaction, where
-    // it does not block.
+    // needs. (A multi-key command whose keys SPAN shards is taken apart by the coordinator, and
+    // only its parts get here.) A blocking pop comes here from a transaction, where it does not block.
     if !matches!(
         crate::route::classify(&cmd),
         crate::route::CommandClass::KeyedSingle | crate::route::CommandClass::KeyedMulti
@@ -1277,9 +1241,17 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
         deltas.expired += store.expire_due(now, MAX_RECLAIM_PER_CALL);
     }
 
-    // (3) The keyed command body + the per-command admission gate, via the SINGLE shared
-    // keyed-arm definition (so home and remote cannot diverge).
-    let reply = dispatch_keyed_data(ctx, env, store, db, now, deltas, req, &cmd);
+    // (3) The admission gate, and then the keyed command body via the SINGLE shared keyed-arm
+    // definition (so home and remote cannot diverge).
+    let room = if let_in {
+        Ok(())
+    } else {
+        admit_command(ctx, store, now, deltas, req, &cmd)
+    };
+    let reply = match room {
+        Ok(()) => dispatch_keyed_data(ctx, env, store, db, now, deltas, req, &cmd),
+        Err(oom) => Value::error(oom),
+    };
 
     // KEYSPACE NOTIFICATIONS (PROD-8): map the just-executed cross-shard keyed command + its reply
     // to the keyspace event(s) and RECORD them on THIS owner shard (the home `dispatch_with_cmd`

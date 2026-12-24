@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Blocking-command (BLPOP-family / WAIT park) handling split out of `serve.rs` (#625), plus the
-//! shard-spanning gather-combine dispatch. These own the block-park request shape and the park loop the
-//! OWNING serve loop drives.
+//! Blocking-command (BLPOP-family / WAIT park) handling split out of `serve.rs` (#625): the block-park
+//! request shape and the park loop the OWNING serve loop drives.
 
 use super::{
-    ShardState, ShardStoreImpl, ascii_upper, encode_into, is_fan_out_spanning_zset,
-    publish_pending_keyspace_events, shard_blocking, shard_state,
+    ShardState, ShardStoreImpl, ascii_upper, encode_into, publish_pending_keyspace_events,
+    shard_blocking, shard_state,
 };
 use crate::coordinator;
 use ironcache_env::{Clock, SystemEnv};
@@ -30,59 +29,6 @@ pub(crate) struct BlockPark {
     pub(crate) db: u32,
     /// The command as it was sent. The client may lose the right to run it while it waits.
     pub(crate) request: Request,
-}
-/// Dispatch ONE shard-spanning gather-combine command to its per-command fan-out
-/// (COORDINATOR.md #107, Stage 2b), split out of [`route_and_dispatch`] so the router stays
-/// small. The caller has already established the command is a supported gather-combine token
-/// whose keys SPAN shards (the `spanning_set_fan_out` gate) and bumped `commands_processed`.
-///
-/// BITOP / PFCOUNT / PFMERGE (Stage 2b-3) each have their OWN parse + combine, so each gets a
-/// dedicated fan-out; the eight zset tokens (Stage 2b-2) share `fan_out_zset`; the seven set
-/// tokens (Stage 2b-1) share `fan_out_set`. The fan-out gathers each source from its owner
-/// (the home subset LOCALLY + sync, the rest via their drain loops), combines with the PURE
-/// combiner shared with the single-shard handler, and for the write forms writes the result
-/// to the dest owner, encoding the reply into `out`.
-pub(crate) async fn dispatch_spanning_combine(
-    ctx: &ServerContext,
-    conn: &ConnState,
-    home: ShardId,
-    inbox: &coordinator::Inbox,
-    cmd_upper: &[u8],
-    request: &Request,
-    out: &mut Vec<u8>,
-) {
-    match cmd_upper {
-        b"BITOP" => {
-            crate::spanning_combine::fan_out_bitop(
-                inbox, ctx, request, conn.db, home, out, conn.proto,
-            )
-            .await;
-        }
-        b"PFCOUNT" => {
-            crate::spanning_combine::fan_out_pfcount(
-                inbox, ctx, request, conn.db, home, out, conn.proto,
-            )
-            .await;
-        }
-        b"PFMERGE" => {
-            crate::spanning_combine::fan_out_pfmerge(
-                inbox, ctx, request, conn.db, home, out, conn.proto,
-            )
-            .await;
-        }
-        _ if is_fan_out_spanning_zset(cmd_upper) => {
-            crate::spanning_combine::fan_out_zset(
-                inbox, ctx, cmd_upper, request, conn.db, home, out, conn.proto,
-            )
-            .await;
-        }
-        _ => {
-            crate::spanning_combine::fan_out_set(
-                inbox, ctx, cmd_upper, request, conn.db, home, out, conn.proto,
-            )
-            .await;
-        }
-    }
 }
 
 /// The LIVE (non-MULTI) blocking-command handler (PROD-9): the FIRST attempt + the park

@@ -93,8 +93,8 @@ them. `EXEC` takes the cheapest way that is enough:
   single-key commands takes two round trips, one for the locks and one for the commands. The
   replies are in the order of the commands.
 
-A command that is refused outside of a transaction because its keys are on several shards
-(`RENAME`, `LMPOP`) is also refused when it is queued.
+A single command that needs all this, like `RENAME` with its keys on two shards, takes the same
+way without a `MULTI` (COORDINATOR.md, "Commands with several keys").
 
 ### When EXEC refuses
 
@@ -105,26 +105,27 @@ A command that is refused outside of a transaction because its keys are on sever
   the `MOVED` or `ASK` a single command would get. For the others it is
   `EXECABORT Transaction discarded because of: ` and the reason. Every shard has to agree before
   the first command runs, so nothing is left half done.
+- Over the memory limit, a transaction with a command that adds data (`OOM`), as in Redis. The
+  shards that it adds data to first evict what the policy lets them. Once it runs it is not
+  refused any more, however much it adds.
 - A shard that does not answer, which happens only while the server shuts down, refuses too.
 - The rights of the user are checked again as well. A command they no longer allow gets
   `NOPERM` as its reply, and the others run.
 
 ### What atomicity does not cover
 
-- A command about keys on several shards that is not in a `MULTI` runs on each shard on its own,
-  at slightly different moments (COORDINATOR.md, "MGET/MSET atomicity"). `MGET`, `EXISTS`,
-  `SUNION`, `KEYS`, `DBSIZE` and the like can see one shard as it was before a transaction and
-  another as it is after it. `MSET`, `DEL` or `FLUSHALL` can come before the transaction on one
-  shard and after it on another. In a `MULTI` of its own, the same command takes its turn on all
-  the shards at once.
+- Outside of a `MULTI`, a command that only reads, or for which every key is a matter of its own,
+  runs on each shard on its own, at slightly different moments (COORDINATOR.md, "MGET/MSET
+  atomicity"). `MGET`, `EXISTS`, `SUNION`, `KEYS`, `DBSIZE` and the like can see one shard as it
+  was before a transaction and another as it is after it. `MSET`, `DEL` or `FLUSHALL` can come
+  before the transaction on one shard and after it on another. In a `MULTI` of its own, the same
+  command takes its turn on all the shards at once.
 - Every shard writes its own part of a snapshot and has its own replication stream, and neither
   says where a transaction begins or ends. A crash, a failover or a snapshot at the very moment
   that a transaction runs can keep a part of it. The save at a graceful stop does not: it waits
   for the transactions that have begun (SHUTDOWN.md).
 - Time goes on. A key can expire while a transaction has it locked, also a watched one, after it
   was checked. Eviction may take a locked key too.
-- Over the memory limit, a write of the transaction gets an `OOM` error as its own reply and the
-  other commands run. Redis refuses the whole transaction.
 
 ### Limits on the queue
 
@@ -140,7 +141,6 @@ A command that is refused outside of a transaction because its keys are on sever
 
 - WATCH version granularity: a per-key counter vs a per-shard epoch (precision vs
   memory per key).
-- Whether to refuse a whole transaction over the memory limit, like Redis.
 - Marks in the snapshots and replication streams, so that they never hold a part of a
   transaction.
 

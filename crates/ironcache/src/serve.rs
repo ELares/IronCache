@@ -92,16 +92,14 @@ pub(crate) use serve_routing::{
     request_is_client_unpause, write_guardrail_decision, xshard_presence_keys,
 };
 // Where a command runs, and how it runs on several shards.
-pub(crate) use serve_spanning::{Place, Spanning, run_spanning, shards_are_nodes};
+pub(crate) use serve_spanning::{Place, Spanning, add_parts, run_by_itself, run_spanning};
 // MULTI, EXEC and WATCH.
 pub(crate) use serve_txn::{
     HomeShard, discard, end_watches, release_watches, route_in_multi, watch_across_shards,
 };
-// #625: blocking/WAIT park + spanning-combine dispatch. `pub(crate)` re-export of the entrypoints so
-// route_and_dispatch + the serve loops resolve them unchanged.
-pub(crate) use serve_txn_block::{
-    BlockPark, dispatch_spanning_combine, handle_blocking_live, run_block_park,
-};
+// #625: blocking/WAIT park. `pub(crate)` re-export of the entrypoints so route_and_dispatch + the serve
+// loops resolve them unchanged.
+pub(crate) use serve_txn_block::{BlockPark, handle_blocking_live, run_block_park};
 // `block_timeout_value` is used ONLY by the io_uring serve loop's FIX1 immediate-reply path (the
 // tokio loop truly parks), so its re-export is cfg-gated to the io_uring datapath.
 #[cfg(all(
@@ -147,14 +145,9 @@ pub(crate) use serve_hooks::{
     apply_client_tracking, consume_caching_flag, purge_conn_tracking, record_command_stats,
     record_hotkeys, record_slow_command,
 };
-// #625: the routing/dispatch classification predicates + the internal-verb/spanning-move replies.
-// `pub(crate)` re-export so the spine still in `serve` (route_and_dispatch, handle_request) resolves
-// them unchanged.
-pub(crate) use serve_classify::{
-    is_fan_out_multikey, is_fan_out_spanning_combine, is_fan_out_spanning_move,
-    is_fan_out_spanning_zset, is_spanning_move_reject, is_subscribe_command, reject_internal_verb,
-    unsupported_across_shards,
-};
+// #625: which commands are handled apart from the others + the internal-verb reply. `pub(crate)`
+// re-export so the spine still in `serve` (route_and_dispatch, handle_request) resolves them unchanged.
+pub(crate) use serve_classify::{is_subscribe_command, reject_internal_verb};
 // #625: the per-shard core-local state accessors + lifecycle flags. `pub(crate)` re-export so the
 // spine still in `serve` (serve loops, routing), every sibling submodule, and external callers
 // (`crate::coordinator`, `crate::replica_attach`, `crate::upgrade`, INFO) resolve them unchanged.

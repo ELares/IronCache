@@ -116,9 +116,9 @@ subcommand home.
    merge code paths and keeps the per-shard partial in the same `cmd_keyspace` family as
    `DBSIZE`/`KEYS`.
 2. Synthesize internal whole-keyspace verbs (e.g. an internal `__ICCOUNTSLOT` /
-   `__ICGETSLOT` the way spanning *STORE results use `__ICSTORE*`) that ARE classified
-   `WholeKeyspace`, and have the `CLUSTER` handler delegate to them. Avoids special-casing
-   the serve loop's `CLUSTER` routing, at the cost of two internal verbs.
+   `__ICGETSLOT`, like the `__ICSAVE` of a snapshot) that ARE classified `WholeKeyspace`, and
+   have the `CLUSTER` handler delegate to them. Avoids special-casing the serve loop's
+   `CLUSTER` routing, at the cost of two internal verbs.
 
 Either keeps the change narrow and the per-shard partial identical. The choice is an
 implementation detail settled in the first implementation PR; both preserve the contract.

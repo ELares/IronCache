@@ -5,6 +5,7 @@
 
 use super::{ServerContext, acl_enforce, acl_resolve_if_stale, ascii_upper, dispatch_inner};
 use crate::conn::ConnState;
+use crate::memory::{admit, room_needed};
 use crate::{CmdStatsFn, KeyspaceFn, RollupFn};
 use ironcache_env::Env;
 use ironcache_observe::{CounterDeltas, MemoryInfo};
@@ -103,8 +104,11 @@ pub fn exec_denies(
 ///   queue, exit MULTI, apply nothing;
 /// - otherwise -> run every queued command in order, collect each reply into an array
 ///   element, and return the array (an empty MULTI;EXEC is an empty array `*0`). There
-///   is NO rollback: a per-command runtime error (WRONGTYPE, not-an-integer, `-OOM`
-///   over budget) is an Error element and the batch continues.
+///   is NO rollback: a per-command runtime error (WRONGTYPE, not-an-integer) is an Error
+///   element and the batch continues.
+///
+/// Over `maxmemory`, a transaction with a command that adds data is refused as a whole
+/// ([`admit`]). Once it is let in, none of its commands is refused for lack of memory.
 ///
 /// Every key is on this connection's accept shard: a transaction that needs other shards is run by the
 /// serve loop. So nothing gets in between, and no lock is needed.
@@ -150,6 +154,17 @@ pub(crate) fn exec_transaction<
         state.clear_watch();
         state.clear_txn();
         return Value::error(ErrorReply::exec_abort());
+    }
+    // This comes before the check of the watched keys, as in Redis: they may be evicted here.
+    if ctx.maxmemory() > 0 {
+        let queued = state.queued.iter();
+        let room = queued.map(|q| room_needed(&ascii_upper(q.command()), q));
+        if let Err(oom) = admit(ctx, store, now, room.sum(), deltas) {
+            store.unwatch(&state.watch);
+            state.clear_watch();
+            state.clear_txn();
+            return Value::error(ErrorReply::exec_abort_because(&oom));
+        }
     }
     // WATCH dirty-CAS check (TRANSACTIONS.md per-key dirty-CAS, PR-10b), BEFORE running
     // the batch. If ANY watched key was modified between WATCH and now (its version moved,

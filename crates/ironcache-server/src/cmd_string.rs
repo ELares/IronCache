@@ -205,49 +205,147 @@ pub fn cmd_getdel<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 
 /// `MSETNX key value [key value ...]` -> 1 if EVERY key was set, 0 if NONE were set
 /// (Redis `msetnxCommand`: the set is all-or-nothing -- if ANY key already exists, NOTHING
-/// is written and the reply is 0). Every value clears any TTL on create (a created key has
-/// no TTL).
+/// is written and the reply is 0). A created key has no TTL.
 ///
 /// Arity is -3 (the token + >= 1 key/value pair) AND `argc - 1` must be EVEN; an odd count
 /// is the wrong-arity error (matching Redis `msetnxCommand`, which shares the MSET arity
 /// check). A DUPLICATE key listed twice in the same MSETNX does NOT by itself fail (Redis
 /// checks existence in the keyspace, not within the arg list; the second write wins), but if
 /// that key already exists the whole command is a no-op 0.
-///
-/// SINGLE-SHARD handler: this runs the all-or-nothing check + write against the connection's
-/// accept shard. A cross-shard SPANNING MSETNX needs a coordinator pre-check + write (the
-/// atomic all-or-nothing across shards is the documented Stage-3 follow-up, like cross-shard
-/// MULTI/EXEC); when the keys span shards the serve loop keeps the command HOME (the keys all
-/// live on the one store there), preserving the atomic semantics.
 pub fn cmd_msetnx<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    // Arity -3 (token + >= 1 pair) AND an EVEN number of key/value args.
-    if req.args.len() < 3 || (req.args.len() - 1) % 2 != 0 {
-        return Value::error(ErrorReply::wrong_arity("msetnx"));
+    match SetAll::parse_msetnx(req) {
+        Ok(all) => all.run(store, db, now),
+        Err(error) => Value::error(error),
     }
-    // PASS 1: if ANY target key already exists (live), the whole command is a no-op 0.
-    // (Redis `msetnxCommand` first scans every key with lookupKeyWrite and aborts before
-    // writing anything if one is present.)
-    let mut i = 1;
-    while i + 1 < req.args.len() {
-        if store.contains(db, &req.args[i], now) {
-            return Value::Integer(0);
+}
+
+/// A parsed `MSETNX` or `MSETEX`: set several keys, all of them or none.
+///
+/// When the keys are on several shards, the coordinator asks each of them which of its keys exist, and if
+/// that is as it should be, has each of them set its own.
+#[derive(Debug, Clone)]
+pub struct SetAll<'a> {
+    /// The keys and their values, in turn.
+    pub pairs: &'a [Bytes],
+    pub only_if: OnlyIf,
+    /// The deadline is the same for all of them.
+    pub expire: ExpireWrite,
+}
+
+/// What has to be true of the keys of a [`SetAll`], or none of them is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnlyIf {
+    /// Nothing.
+    Anyway,
+    /// `NX`: none of them exists yet.
+    NoneExists,
+    /// `XX`: all of them exist.
+    AllExist,
+}
+
+impl OnlyIf {
+    /// Whether the keys may be set. `exist` tells for each of them whether it exists.
+    pub fn allows(self, mut exist: impl Iterator<Item = bool>) -> bool {
+        match self {
+            OnlyIf::Anyway => true,
+            OnlyIf::NoneExists => !exist.any(|exists| exists),
+            OnlyIf::AllExist => exist.all(|exists| exists),
         }
-        i += 2;
     }
-    // PASS 2: none exist -> write them all (blind upsert per pair; a created key has no TTL).
-    // A key listed twice in the args is written twice (last wins), matching Redis.
-    let mut i = 1;
-    while i + 1 < req.args.len() {
-        store.upsert(
-            db,
-            &req.args[i],
-            NewValue::Bytes(&req.args[i + 1]),
-            ExpireWrite::Clear,
-            now,
-        );
-        i += 2;
+}
+
+impl<'a> SetAll<'a> {
+    /// Parse `MSETNX key value [key value ...]`.
+    pub fn parse_msetnx(req: &'a Request) -> Result<Self, ErrorReply> {
+        if req.args.len() < 3 || req.args.len() % 2 == 0 {
+            return Err(ErrorReply::wrong_arity("msetnx"));
+        }
+        Ok(SetAll {
+            pairs: &req.args[1..],
+            only_if: OnlyIf::NoneExists,
+            expire: ExpireWrite::Clear,
+        })
     }
-    Value::Integer(1)
+
+    /// Parse `MSETEX numkeys key value [key value ...] [NX | XX] [EX s | PX ms | EXAT ts | PXAT tms |
+    /// KEEPTTL]`. A time to live is resolved against `now`.
+    pub fn parse_msetex(req: &'a Request, now: UnixMillis) -> Result<Self, ErrorReply> {
+        // At least the token + numkeys + one pair.
+        if req.args.len() < 4 {
+            return Err(ErrorReply::wrong_arity("msetex"));
+        }
+        // numkeys: a positive integer (the count of key/value pairs).
+        let numkeys = parse_i64(&req.args[1]).ok_or_else(ErrorReply::not_an_integer)?;
+        if numkeys <= 0 {
+            return Err(ErrorReply::numkeys_should_be_positive());
+        }
+        // Too few arguments for that many pairs are a wrong number of arguments.
+        let Some((pairs, mut options)) = usize::try_from(numkeys)
+            .ok()
+            .and_then(|numkeys| numkeys.checked_mul(2))
+            .and_then(|end| req.args[2..].split_at_checked(end))
+        else {
+            return Err(ErrorReply::wrong_arity("msetex"));
+        };
+        // NX|XX (mutually exclusive) and at most one expiration option. GET is NOT an MSETEX option
+        // (unlike SET).
+        let mut only_if = OnlyIf::Anyway;
+        let mut expire = None;
+        while let [option, rest @ ..] = options {
+            options = rest;
+            match ascii_upper(option).as_slice() {
+                b"NX" if only_if == OnlyIf::Anyway => only_if = OnlyIf::NoneExists,
+                b"XX" if only_if == OnlyIf::Anyway => only_if = OnlyIf::AllExist,
+                b"KEEPTTL" if expire.is_none() => expire = Some(ExpireWrite::Keep),
+                unit @ (b"EX" | b"PX" | b"EXAT" | b"PXAT") if expire.is_none() => {
+                    let [number, rest @ ..] = options else {
+                        return Err(ErrorReply::syntax_error());
+                    };
+                    options = rest;
+                    let number = parse_i64(number).ok_or_else(ErrorReply::not_an_integer)?;
+                    let at = resolve_ttl(unit, number, now)
+                        .map_err(|_| ErrorReply::invalid_expire_time("msetex"))?;
+                    expire = Some(ExpireWrite::Set(at));
+                }
+                _ => return Err(ErrorReply::syntax_error()),
+            }
+        }
+        Ok(SetAll {
+            pairs,
+            only_if,
+            expire: expire.unwrap_or(ExpireWrite::Clear),
+        })
+    }
+
+    /// The keys, in their order.
+    pub fn keys(&self) -> impl Iterator<Item = &'a Bytes> {
+        self.pairs.iter().step_by(2)
+    }
+
+    /// Run it with all the keys on this shard.
+    fn run<S: Store>(&self, store: &mut S, db: u32, now: UnixMillis) -> Value {
+        // A look at every key comes before the first write. An expired key does not exist.
+        let exist = self.keys().map(|key| store.contains(db, key, now));
+        let allowed = self.only_if.allows(exist);
+        if allowed {
+            set_pairs(store, db, now, self.pairs, self.expire);
+        }
+        Value::Integer(i64::from(allowed))
+    }
+}
+
+/// Set each key of `pairs` to the value that follows it, whatever is there now. A key that is in there
+/// twice ends up with the last value.
+pub fn set_pairs<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    pairs: &[Bytes],
+    expire: ExpireWrite,
+) {
+    for pair in pairs.chunks_exact(2) {
+        store.upsert(db, &pair[0], NewValue::Bytes(&pair[1]), expire, now);
+    }
 }
 
 /// `GET key` -> bulk value or null; WRONGTYPE if the key holds a non-string.
@@ -627,6 +725,20 @@ pub fn cmd_setnx<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     })
 }
 
+/// Read the string at `key`, or `None` if there is nothing. Anything but a string is an error.
+pub fn read_string<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, ErrorReply> {
+    match store.read(db, key, now) {
+        Some(value) if value.data_type() == DataType::String => Ok(Some(value.as_bytes().to_vec())),
+        Some(_) => Err(ErrorReply::wrong_type()),
+        None => Ok(None),
+    }
+}
+
 /// `GETSET key value` -> the old value (or null), sets the new value, clears any
 /// TTL (Redis semantics). WRONGTYPE if the old value is a non-string (no write).
 pub fn cmd_getset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
@@ -743,114 +855,12 @@ pub fn cmd_delifeq<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 ///
 /// `numkeys` is the COUNT of key/value PAIRS; the keys sit at `args[2]`, `args[4]`, ... (the
 /// strided `MsetexNumkeysStrided` key spec extracts exactly these for the ACL key-pattern
-/// check, so no key bypasses it). This is the SINGLE-SHARD handler (all keys on the accept
-/// shard, like MSETNX); a cross-shard spanning form is deferred to the coordinator.
-#[allow(clippy::too_many_lines)]
+/// check, so no key bypasses it).
 pub fn cmd_msetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    // MSETEX numkeys key value [...] [options]: at least the token + numkeys + one pair.
-    if req.args.len() < 4 {
-        return Value::error(ErrorReply::wrong_arity("msetex"));
+    match SetAll::parse_msetex(req, now) {
+        Ok(all) => all.run(store, db, now),
+        Err(error) => Value::error(error),
     }
-    // numkeys: a positive integer (the count of key/value pairs).
-    let Some(numkeys) = parse_i64(&req.args[1]) else {
-        return Value::error(ErrorReply::not_an_integer());
-    };
-    if numkeys <= 0 {
-        return Value::error(ErrorReply::numkeys_should_be_positive());
-    }
-    let numkeys = numkeys as usize;
-    // The pairs occupy args[2 .. pairs_end]; reject an overflow or too-few-args-for-numkeys.
-    let Some(pairs_end) = numkeys.checked_mul(2).and_then(|n| n.checked_add(2)) else {
-        return Value::error(ErrorReply::wrong_arity("msetex"));
-    };
-    if pairs_end > req.args.len() {
-        return Value::error(ErrorReply::wrong_arity("msetex"));
-    }
-
-    // Parse the option tail (after the pairs): NX|XX (mutually exclusive) and at most one
-    // expiration option. GET is NOT an MSETEX option (unlike SET).
-    let mut nx = false;
-    let mut xx = false;
-    let mut ttl = TtlOption::None;
-    let mut ttl_seen = false;
-    let mut i = pairs_end;
-    while i < req.args.len() {
-        let up = ascii_upper(&req.args[i]);
-        match up.as_slice() {
-            b"NX" => {
-                if nx || xx {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                nx = true;
-                i += 1;
-            }
-            b"XX" => {
-                if nx || xx {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                xx = true;
-                i += 1;
-            }
-            b"KEEPTTL" => {
-                if ttl_seen {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                ttl_seen = true;
-                ttl = TtlOption::Keep;
-                i += 1;
-            }
-            kw @ (b"EX" | b"PX" | b"EXAT" | b"PXAT") => {
-                if ttl_seen || i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                ttl_seen = true;
-                let Some(n) = parse_i64(&req.args[i + 1]) else {
-                    return Value::error(ErrorReply::not_an_integer());
-                };
-                match resolve_ttl(kw, n, now) {
-                    Ok(at) => ttl = TtlOption::Set(at),
-                    Err(_) => return Value::error(ErrorReply::invalid_expire_time("msetex")),
-                }
-                i += 2;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    }
-
-    let expire = match ttl {
-        TtlOption::None => ExpireWrite::Clear,
-        TtlOption::Keep => ExpireWrite::Keep,
-        TtlOption::Set(at) => ExpireWrite::Set(at),
-    };
-
-    // The NX/XX gate over EVERY key first (atomic all-or-nothing): NX requires every key
-    // absent, XX requires every key present. An expired key counts as absent (lazy expiry via
-    // `contains(now)`). On a miss, nothing is written and the reply is 0. There is no
-    // concurrency within this single-shard handler, so the gather-then-write is atomic.
-    if nx || xx {
-        let mut j = 2;
-        while j < pairs_end {
-            let exists = store.contains(db, &req.args[j], now);
-            if (nx && exists) || (xx && !exists) {
-                return Value::Integer(0);
-            }
-            j += 2;
-        }
-    }
-
-    // Gate passed (or unconditional): blind-upsert every pair with the shared expire effect.
-    let mut j = 2;
-    while j < pairs_end {
-        store.upsert(
-            db,
-            &req.args[j],
-            NewValue::Bytes(&req.args[j + 1]),
-            expire,
-            now,
-        );
-        j += 2;
-    }
-    Value::Integer(1)
 }
 
 // ---------------------------------------------------------------------------

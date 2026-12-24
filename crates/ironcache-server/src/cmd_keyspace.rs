@@ -11,16 +11,12 @@
 //! expiry-on-read applies inside each primitive, so an expired key counts as
 //! not-existing (Redis semantics).
 //!
-//! ## Cross-shard scope (single-shard-per-connection)
+//! ## Several shards
 //!
-//! KEYS / SCAN / DBSIZE / RANDOMKEY / FLUSHDB operate on the connection's accept
-//! shard's DB, which IS that connection's whole keyspace today: no cross-shard key
-//! routing exists yet (ADR-0011 single-node-first), so a single-shard scan covers the
-//! whole keyspace. A true cross-shard SCAN/KEYS (fan out to every node and merge, with
-//! the cursor's reserved slot bits driving a MOVED-style redirection for a migrating
-//! slot) is DEFERRED to the coordinator/clustering work (#29/#75). RENAME/COPY/MOVE
-//! are same-shard only for the same reason (a cross-shard form routes through the
-//! coordinator later, KEYSPACE.md).
+//! A handler here works on the data of ONE shard. KEYS / SCAN / DBSIZE / RANDOMKEY / FLUSHDB are run
+//! on every shard by the coordinator (COORDINATOR.md), which merges the replies. RENAME / COPY between
+//! keys on two shards and SWAPDB are taken apart there too: one shard hands out a whole value and the
+//! other takes it in, and every shard swaps its own part of the two databases.
 
 use crate::cmd_util::parse_i64;
 use crate::dispatch::ServerContext;
@@ -435,40 +431,10 @@ pub fn cmd_copy<S: Store + Keyspace>(
     now: UnixMillis,
     req: &Request,
 ) -> Value {
-    if req.args.len() < 3 {
-        return Value::error(ErrorReply::wrong_arity("copy"));
-    }
-    let mut dst_db = db;
-    let mut replace = false;
-    let mut i = 3;
-    while i < req.args.len() {
-        let opt = crate::cmd_util::ascii_upper(&req.args[i]);
-        match opt.as_slice() {
-            b"DB" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                match parse_i64(&req.args[i + 1]) {
-                    Some(n) if n >= 0 && n < i64::from(ctx.databases) => dst_db = n as u32,
-                    _ => return Value::error(ErrorReply::select_out_of_range()),
-                }
-                i += 2;
-            }
-            b"REPLACE" => {
-                replace = true;
-                i += 1;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    }
-    // COPY src dst with src == dst in the SAME db is an error in Redis ("source and
-    // destination objects are the same"); treat same-(db,key) as DestExists -> 0 here
-    // when not replacing. The store maps src==dst to Copied, so guard it explicitly.
-    if dst_db == db && req.args[1] == req.args[2] {
-        return Value::error(ErrorReply::err(
-            "source and destination objects are the same",
-        ));
-    }
+    let (dst_db, replace) = match parse_copy(ctx, db, req) {
+        Ok(parsed) => parsed,
+        Err(error) => return Value::error(error),
+    };
     let outcome = store.move_object(
         db,
         &req.args[1],
@@ -483,6 +449,36 @@ pub fn cmd_copy<S: Store + Keyspace>(
         MoveOutcome::Copied | MoveOutcome::Moved => Value::Integer(1),
         MoveOutcome::DestExists | MoveOutcome::NoSource => Value::Integer(0),
     }
+}
+
+/// Parse `COPY src dst [DB destination-db] [REPLACE]`, sent by a client in the database `db`: the database
+/// of the destination, and whether to overwrite what is there.
+pub fn parse_copy(ctx: &ServerContext, db: u32, req: &Request) -> Result<(u32, bool), ErrorReply> {
+    let [_, src, dst, options @ ..] = req.args.as_slice() else {
+        return Err(ErrorReply::wrong_arity("copy"));
+    };
+    let mut dst_db = db;
+    let mut replace = false;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match crate::cmd_util::ascii_upper(option).as_slice() {
+            b"DB" => {
+                let number = options.next().ok_or_else(ErrorReply::syntax_error)?;
+                dst_db = match parse_i64(number) {
+                    Some(n) if n >= 0 && n < i64::from(ctx.databases) => n as u32,
+                    _ => return Err(ErrorReply::select_out_of_range()),
+                };
+            }
+            b"REPLACE" => replace = true,
+            _ => return Err(ErrorReply::syntax_error()),
+        }
+    }
+    if dst_db == db && src == dst {
+        return Err(ErrorReply::err(
+            "source and destination objects are the same",
+        ));
+    }
+    Ok((dst_db, replace))
 }
 
 /// `MOVE key db` -> `:1` if moved, `:0` if `key` is absent in the source db or already
@@ -532,28 +528,40 @@ pub fn cmd_move<S: Store + Keyspace>(
 
 /// `SWAPDB index1 index2` -> `+OK`. Swaps the entire contents of two logical DBs in
 /// O(1) ([`Keyspace::swap_db`]).
+///
+/// Every shard has a part of each database. When there are several, the coordinator has all of them swap
+/// theirs.
 pub fn cmd_swapdb<S: Store + Keyspace>(store: &mut S, ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("swapdb"));
+    match parse_swapdb(ctx, req) {
+        Ok((a, b)) => {
+            store.swap_db(a, b);
+            Value::ok()
+        }
+        Err(error) => Value::error(error),
+    }
+}
+
+/// Parse `SWAPDB index1 index2`.
+pub fn parse_swapdb(ctx: &ServerContext, req: &Request) -> Result<(u32, u32), ErrorReply> {
+    let [_, first, second] = req.args.as_slice() else {
+        return Err(ErrorReply::wrong_arity("swapdb"));
+    };
+    if ctx.info.cluster_enabled {
+        return Err(ErrorReply::err("SWAPDB is not allowed in cluster mode"));
     }
     // `invalid first DB index` / `invalid second DB index` are ONLY for a non-integer
     // PARSE failure (Redis getIntFromObjectOrReply with the per-position message).
-    let Some(a) = parse_i64(&req.args[1]) else {
-        return Value::error(ErrorReply::err("invalid first DB index"));
-    };
-    let Some(b) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::err("invalid second DB index"));
-    };
+    let first = parse_i64(first).ok_or_else(|| ErrorReply::err("invalid first DB index"))?;
+    let second = parse_i64(second).ok_or_else(|| ErrorReply::err("invalid second DB index"))?;
     // An out-of-range (but integer) index returns `DB index is out of range` (Redis
     // dbSwapDatabases -> C_ERR), NOT the per-position parse message.
-    if a < 0 || a >= i64::from(ctx.databases) {
-        return Value::error(ErrorReply::select_out_of_range());
-    }
-    if b < 0 || b >= i64::from(ctx.databases) {
-        return Value::error(ErrorReply::select_out_of_range());
-    }
-    store.swap_db(a as u32, b as u32);
-    Value::ok()
+    let in_range = |index: i64| {
+        u32::try_from(index)
+            .ok()
+            .filter(|&index| index < ctx.databases)
+            .ok_or_else(ErrorReply::select_out_of_range)
+    };
+    Ok((in_range(first)?, in_range(second)?))
 }
 
 /// `FLUSHDB [ASYNC|SYNC]` -> `+OK`. Empties the current DB. ASYNC/SYNC are accepted

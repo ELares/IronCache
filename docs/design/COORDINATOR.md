@@ -48,6 +48,32 @@ transaction command surface itself (TRANSACTIONS.md #19), blocking-command parki
 - `GET` and `SET` read one thread-local number to learn that no lock is in use, and nothing
   else.
 
+### Commands with several keys
+
+A command whose keys are all on one shard runs there, whichever shard that is. Otherwise the home
+core has every shard do a part of it, and puts the parts together with the same code that the
+command uses when it runs on one shard. What it does must not depend on where the keys are. The
+test `spanning_commands.rs` holds a server with several shards against one with a single shard, and
+`differential.rs` against a real Redis.
+
+| what the command does | examples | locks |
+| --- | --- | --- |
+| Every key is a matter of its own | `MGET` `MSET` `DEL` `EXISTS` `UNLINK` `TOUCH` | none |
+| It only reads | `SINTER` `ZUNION` `PFCOUNT` `SORT` | none |
+| It writes, depending on what it has read | `SINTERSTORE` `BITOP` `RENAME` `COPY` `SMOVE` `LMOVE` `MSETNX` `LMPOP` `SORT ... STORE` | its keys |
+| It changes all shards | `SWAPDB` | all shards |
+
+- With locks, the command is a transaction of its own (ADR-0033, TRANSACTIONS.md "Transactions
+  across shards"): other clients see it done or not at all. Whatever can make it fail is checked
+  before anything is written. What it moves arrives at its new key before it leaves the old one, so
+  it is not lost if it cannot get there. (A snapshot is another matter: every shard makes its own.
+  See TRANSACTIONS.md, "What atomicity does not cover".)
+- Without locks, each shard does its part at one moment, but not all of them at the same one. So
+  `SINTER` can see one set before a change and another after it. In a `MULTI` it cannot.
+- The patterns of a `SORT` can lead to any key, on any shard. With `STORE` it locks all shards for
+  reading. Like Redis, it takes no such pattern in cluster mode, unless that has the slot of the
+  sorted key.
+
 ### MGET/MSET atomicity
 
 - MGET and MSET execute per shard atomically: each participating shard runs its

@@ -103,20 +103,19 @@ pub fn owner_shard(key: &[u8], n_shards: usize) -> usize {
 // here so this module's legacy `route::CommandClass` path (and every external `use
 // ironcache_server::route::CommandClass`) keeps working unchanged.
 //
-// STAGE 1 routes any KEYED command (single- or multi-key) whose keys ALL resolve to ONE
-// shard to that shard (via [`command_keys`]); a key-SPANNING multi-key command, and the
-// whole-keyspace commands, stay on the home shard (the documented Stage 2 gap), and
-// `CommandClass::AlwaysHome` commands (no key / control / conn / txn) stay home always. See
-// the variant docs in [`crate::command_spec::CommandClass`] for the per-variant semantics.
+// Any KEYED command (single- or multi-key) whose keys ALL resolve to ONE shard goes to that shard (via
+// [`command_keys`]). A multi-key command whose keys SPAN shards, and the whole-keyspace commands, are
+// run on all the shards that they need, from the home shard. See the variant docs in
+// [`crate::command_spec::CommandClass`] for the per-variant semantics.
 pub use crate::command_spec::CommandClass;
 
 /// The key(s) a command operates on, extracted by [`command_keys`] for routing.
 ///
 /// The serve loop turns this into an OWNER-SHARD SET: if every key resolves to one shard
 /// the whole command routes there (local fast path if that shard is home, else a remote
-/// hop), and if the keys span more than one shard the command stays home (the Stage 2
-/// fan-out gap). [`KeySpec::None`] (no routable key, or a command we conservatively do not
-/// route) and a malformed/short request both keep the command home.
+/// hop), and if the keys span more than one shard the coordinator runs it on all of those.
+/// [`KeySpec::None`] (no routable key, or a command we conservatively do not route) and a
+/// malformed/short request both keep the command home.
 ///
 /// The borrowed `&[u8]` keys point into the [`Request`]'s `Bytes` args, so a [`KeySpec`]
 /// borrows the request and never copies key bytes (the single-key fast path stays alloc
@@ -176,8 +175,8 @@ pub fn single_key(req: &Request) -> Option<&[u8]> {
 /// It returns the key positions Redis's command table defines, so the serve loop can
 /// compute the command's owner-shard SET and route the WHOLE command to one shard when
 /// every key co-locates (the local fast path if that shard is home, else a single remote
-/// hop), or keep it home when the keys SPAN shards (the documented Stage 2 fan-out gap). It
-/// is a PURE function of the bytes (no I/O, no state).
+/// hop), or run it on several when the keys SPAN shards. It is a PURE function of the bytes (no
+/// I/O, no state).
 ///
 /// CONSERVATIVE BY DESIGN (preserved): a malformed/short request (an index past the end, an
 /// unparseable `numkeys`) returns [`KeySpec::None`] so the home handler emits the proper
@@ -201,11 +200,11 @@ pub fn command_keys<'a>(cmd_upper: &[u8], req: &'a Request) -> KeySpec<'a> {
 ///
 /// - [`KeySpec::None`] -> `None` (no routable key: keep home).
 /// - [`KeySpec::One`] -> `Some(owner_shard(key))`.
-/// - [`KeySpec::Many`] -> `Some(s)` IFF every key maps to the SAME shard `s`, else `None`
-///   (the keys SPAN >1 shard: keep home, the documented Stage 2 fan-out gap).
+/// - [`KeySpec::Many`] -> `Some(s)` IFF every key maps to the SAME shard `s`, else `None`.
 ///
 /// The serve loop routes the WHOLE command to the returned shard (local fast path if it is
-/// home, else one remote hop); a `None` keeps the command home.
+/// home, else one remote hop). With a `None` it is either a matter for the coordinator, or a
+/// command without keys, which stays home.
 #[must_use]
 pub fn owner_shard_set(spec: &KeySpec<'_>, n_shards: usize) -> Option<usize> {
     match spec {
@@ -215,9 +214,6 @@ pub fn owner_shard_set(spec: &KeySpec<'_>, n_shards: usize) -> Option<usize> {
             // Empty cannot occur (keys_at collapses 0 -> None, 1 -> One), but treat it as
             // "no single owner" defensively rather than indexing.
             let first = owner_shard(keys.first()?, n_shards);
-            // SHARD-SPANNING multi-key DATA commands are DEFERRED to Stage 2 (the next PR):
-            // true multi-shard fan-out / reassembly is NOT done here. When the keys span
-            // more than one shard we return None and the serve loop keeps the command HOME.
             if keys.iter().all(|k| owner_shard(k, n_shards) == first) {
                 Some(first)
             } else {
@@ -432,8 +428,8 @@ mod tests {
             b"COMMAND",
             b"INFO",
             b"CONFIG",
-            // SWAPDB takes no key (it swaps two whole logical DBs by index): a HOME-only
-            // control op this stage, so AlwaysHome (NOT KeyedMulti).
+            // SWAPDB names no key (it swaps two whole logical DBs by index). It is run from the
+            // home shard, which has all the others swap too.
             b"SWAPDB",
             b"FROBNICATE", // unknown command -> home (handler emits the proper error)
         ] {
@@ -534,6 +530,10 @@ mod tests {
             ),
             KeySpec::Many(vec![b"dest", b"s1", b"s2"])
         );
+    }
+
+    #[test]
+    fn command_keys_of_the_common_commands() {
         // MGET: all of args[1..] are keys (like DEL).
         assert_eq!(
             command_keys(b"MGET", &req(&[b"MGET", b"a", b"b", b"c"])),
@@ -568,9 +568,11 @@ mod tests {
             command_keys(b"GET", &req(&[b"GET", b"k"])),
             KeySpec::One(b"k")
         );
-        // SWAPDB takes no key -> the fallback arm reads args[1] (the DB index) but that is a
-        // numeric, not a key; SWAPDB is AlwaysHome so the serve loop never calls command_keys
-        // for it. command_keys is total, so document its raw output is NOT used for routing.
+        // SWAPDB names two databases, and no key.
+        assert_eq!(
+            command_keys(b"SWAPDB", &req(&[b"SWAPDB", b"0", b"1"])),
+            KeySpec::None
+        );
         // A malformed (1-element) keyed command -> None (home).
         assert_eq!(command_keys(b"DEL", &req(&[b"DEL"])), KeySpec::None);
         assert_eq!(command_keys(b"GET", &req(&[b"GET"])), KeySpec::None);
@@ -617,7 +619,7 @@ mod tests {
         assert_eq!(
             owner_shard_set(&spec, n),
             None,
-            "shard-spanning multi-key stays home (the Stage 2 fan-out gap)"
+            "keys on several shards have no single owner"
         );
     }
 

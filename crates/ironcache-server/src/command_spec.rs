@@ -40,9 +40,9 @@ use ironcache_protocol::Request;
 
 /// The INTERNAL token the cross-shard coordinator uses to fan a PUBLISH out to every shard's
 /// LOCAL subscriber table (SERVER_PUSH.md #20 / COORDINATOR.md #107, PR 91a). NOT a client
-/// command: the serve-loop router gates it (like the `__ICSTORE*` dest-write verbs) so a
-/// client sending it gets `unknown command`; only the coordinator issues it (broadcasting
-/// `__ICPUBLISH <channel> <payload>` to peer shards, each of which delivers to its local
+/// command: the serve-loop router gates it so a client sending it gets `unknown command`; only
+/// the coordinator issues it (broadcasting `__ICPUBLISH <channel> <payload>` to peer shards, each
+/// of which delivers to its local
 /// subscribers and returns the local receiver count). It is in the [`spec_of`] registry so
 /// the registry-vs-dispatch cross-check stays exact and `classify` returns `AlwaysHome` (it
 /// has no routable key; the coordinator dispatches it directly, never through the router's
@@ -60,8 +60,8 @@ pub const ICSPUBLISH: &[u8] = b"__ICSPUBLISH";
 
 /// The INTERNAL token the cross-shard coordinator uses to gather PUBSUB introspection from every
 /// shard's LOCAL subscription table (SERVER_PUSH.md #20 / COORDINATOR.md #107, PR 91b). NOT a
-/// client command: the serve-loop router gates it (like `__ICPUBLISH` / the `__ICSTORE*` verbs)
-/// so a client sending it gets `unknown command`; only the coordinator issues it (broadcasting
+/// client command: the serve-loop router gates it (like `__ICPUBLISH`) so a client sending it
+/// gets `unknown command`; only the coordinator issues it (broadcasting
 /// `__ICPUBSUB <subcommand> [args]` to peer shards, each of which returns its LOCAL partial --
 /// channel names / per-channel counts / pattern names -- which the home core merges per
 /// subcommand). It is in the [`spec_of`] registry so the registry-vs-dispatch cross-check stays
@@ -71,9 +71,9 @@ pub const ICPUBSUB: &[u8] = b"__ICPUBSUB";
 
 /// The INTERNAL token the cross-shard coordinator uses to ask the shard that OWNS a key whether
 /// that key is PRESENT and LIVE (HA-6 online slot migration on a MULTI-SHARD node, COORDINATOR.md
-/// #107). NOT a client command: the serve-loop router gates it (like `__ICPUBLISH` / the
-/// `__ICSTORE*` verbs) so a client sending it gets `unknown command`; only the coordinator issues
-/// it (`__ICEXISTS <key>` to the key's owner shard, which replies `:1` / `:0` from a pure
+/// #107). NOT a client command: the serve-loop router gates it (like `__ICPUBLISH`) so a client
+/// sending it gets `unknown command`; only the coordinator issues it (`__ICEXISTS <key>` to the
+/// key's owner shard, which replies `:1` / `:0` from a pure
 /// [`crate::route`]-routed `contains_live` read -- never reaping, never folding a counter).
 ///
 /// Unlike `__ICPUBLISH` / `__ICPUBSUB`, this verb is DELIBERATELY ABSENT from the [`spec_of`]
@@ -141,7 +141,8 @@ impl Arity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandClass {
     /// Control / connection / transaction commands (and PING/ECHO/INFO/CONFIG/...): no
-    /// single owned key, so they ALWAYS run on the home shard.
+    /// single owned key, so they ALWAYS run on the home shard. If one of them needs the other
+    /// shards too (EXEC, SWAPDB, SAVE), the home shard sees to that.
     AlwaysHome,
     /// A single-key data command whose key is `args[1]` and whose handler touches only
     /// the store/db/now/env-rng (no [`crate::ConnState`]).
@@ -1527,7 +1528,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             arity: Exact(3),
             class: KeyedMulti,
             key_spec: TwoKeysArg1Arg2,
-            denyoom: true,
+            denyoom: false,
             control: false,
             is_write: true,
         },
@@ -1536,7 +1537,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             arity: Exact(3),
             class: KeyedMulti,
             key_spec: TwoKeysArg1Arg2,
-            denyoom: true,
+            denyoom: false,
             control: false,
             is_write: true,
         },
@@ -2806,7 +2807,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         b"SORT_RO" => &CommandSpec {
             name: b"SORT_RO",
             arity: Min(2),
-            class: KeyedSingle,
+            class: KeyedMulti,
             key_spec: Arg1,
             denyoom: false,
             control: false,
@@ -2821,56 +2822,6 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             denyoom: false,
             control: false,
             is_write: false,
-        },
-        // -- INTERNAL cross-shard verb (cmd_set::cmd_icstoreset), COORDINATOR.md #107 Stage
-        // 2b. `__ICSTORESET dest m...` writes a spanning set-*STORE result to the dest owner
-        // (a single-key denyoom write keyed on args[1]). It is in the registry so it routes /
-        // admits like any keyed write AND so the registry-vs-dispatch cross-check stays exact,
-        // but it is CLIENT-UNREACHABLE: the serve-loop router and the queue-time validator
-        // reject it before routing, so a client `__ICSTORESET` gets unknown-command; only the
-        // coordinator issues it internally. Arity Min(2) (token + dest; members optional). --
-        b"__ICSTORESET" => &CommandSpec {
-            name: b"__ICSTORESET",
-            arity: Min(2),
-            class: KeyedSingle,
-            key_spec: Arg1,
-            denyoom: true,
-            control: false,
-            is_write: true,
-        },
-        // -- INTERNAL cross-shard verb (cmd_zset::cmd_icstorezset), COORDINATOR.md #107 Stage
-        // 2b-2. `__ICSTOREZSET dest m1 s1 ...` writes a spanning zset *STORE / ZRANGESTORE
-        // result to the dest owner (a single-key denyoom write keyed on args[1]). It is in the
-        // registry so it routes / admits like any keyed write AND so the registry-vs-dispatch
-        // cross-check stays exact, but it is CLIENT-UNREACHABLE: the serve-loop router and the
-        // queue-time validator reject it before routing, so a client `__ICSTOREZSET` gets
-        // unknown-command; only the coordinator issues it internally. Arity Min(2) (token +
-        // dest; member/score pairs optional). --
-        b"__ICSTOREZSET" => &CommandSpec {
-            name: b"__ICSTOREZSET",
-            arity: Min(2),
-            class: KeyedSingle,
-            key_spec: Arg1,
-            denyoom: true,
-            control: false,
-            is_write: true,
-        },
-        // -- INTERNAL cross-shard verb (cmd_hll::cmd_icstorehll), COORDINATOR.md #107 Stage
-        // 2b-3. `__ICSTOREHLL dest <dense-hll-bytes>` writes a spanning-PFMERGE merged HLL to
-        // the dest owner (a single-key denyoom write keyed on args[1]) with the dest TTL
-        // PRESERVED (unlike the set/zset *STORE verbs, which clear it). It is in the registry
-        // so it routes / admits like any keyed write AND so the registry-vs-dispatch
-        // cross-check stays exact, but it is CLIENT-UNREACHABLE: the serve-loop router rejects
-        // it before routing, so a client `__ICSTOREHLL` gets unknown-command; only the
-        // coordinator issues it internally. Arity Min(2) (token + dest; the object follows). --
-        b"__ICSTOREHLL" => &CommandSpec {
-            name: b"__ICSTOREHLL",
-            arity: Min(2),
-            class: KeyedSingle,
-            key_spec: Arg1,
-            denyoom: true,
-            control: false,
-            is_write: true,
         },
         // -- Pub/Sub (SERVER_PUSH.md #20, PR 91a; handled in the SERVE layer, NOT
         // `dispatch_inner`). SUBSCRIBE/UNSUBSCRIBE/PUBLISH are AlwaysHome (no routable key:
@@ -2995,10 +2946,10 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         // #107, PR 91a). `__ICPUBLISH <channel> <payload>` delivers to a shard's LOCAL
         // subscribers and returns the local receiver count. AlwaysHome (no routable key); in
         // the registry so the cross-check stays exact, but CLIENT-UNREACHABLE: the serve-loop
-        // router rejects a client `__ICPUBLISH` with unknown-command (the same gate as the
-        // `__ICSTORE*` verbs); only the coordinator issues it. Arity Exact(3) (token + channel
-        // + payload). It is handled by the coordinator's run_remote pub/sub branch, NOT a
-        // `dispatch_inner` arm, so it too is absent from `dispatch_arm_names`. --
+        // router rejects a client `__ICPUBLISH` with unknown-command; only the coordinator
+        // issues it. Arity Exact(3) (token + channel + payload). It is handled by the
+        // coordinator's run_remote pub/sub branch, NOT a `dispatch_inner` arm, so it is absent
+        // from `dispatch_arm_names`. --
         b"__ICPUBLISH" => &CommandSpec {
             name: b"__ICPUBLISH",
             arity: Exact(3),
@@ -3040,7 +2991,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
 /// and refuse to route ANY keyed op. Surfacing the real table from this single-source registry
 /// fixes that without touching the data path.
 ///
-/// The internal cross-shard verbs (`__ICSTORE*`, `__ICPUBLISH`, `__ICPUBSUB`) are EXCLUDED: they
+/// The internal cross-shard verbs (`__ICPUBLISH`, `__ICSPUBLISH`, `__ICPUBSUB`) are EXCLUDED: they
 /// are client-unreachable (the serve-loop router rejects a client that sends them), so they must
 /// not appear in the public command table a client builds its routing from. Every other registry
 /// entry is included. The list is asserted to match the registry (minus the internal verbs) by
@@ -3674,8 +3625,6 @@ pub(crate) mod tests {
         // The EXACT sorted set of keyed (KeyedSingle + KeyedMulti) commands. To add a keyed
         // command: add it here AND verify its `KeySpecKind` extracts the right keys so the
         // cluster slot check (CROSSSLOT / MOVED) is correct for it.
-        // NOTE: byte (ASCII) order, NOT lexical-case order: `_` (0x5F) sorts AFTER `Z` (0x5A),
-        // so the `__ICSTORE*` internal store verbs come LAST.
         let expected: &[&[u8]] = &[
             b"APPEND",
             b"BITCOUNT",
@@ -3828,9 +3777,6 @@ pub(crate) mod tests {
             b"ZSCORE",
             b"ZUNION",
             b"ZUNIONSTORE",
-            b"__ICSTOREHLL",
-            b"__ICSTORESET",
-            b"__ICSTOREZSET",
         ];
         assert_eq!(
             keyed, expected,

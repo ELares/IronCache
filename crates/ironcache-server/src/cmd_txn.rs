@@ -384,10 +384,6 @@ pub(crate) mod tests {
             b"SORT_RO",
             // Introspection
             b"OBJECT",
-            // Internal cross-shard verbs (client-unreachable; only the coordinator issues them)
-            b"__ICSTORESET",
-            b"__ICSTOREZSET",
-            b"__ICSTOREHLL",
         ]
     }
 
@@ -556,19 +552,16 @@ pub(crate) mod tests {
     /// SAFETY-NET COUNT GUARD: the single hand-list [`dispatch_arm_names`] still has the
     /// canonical 155-command CLIENT surface (PR-1..PR-11 + the 6 txn control verbs + CLUSTER,
     /// CLUSTER_CONTRACT.md #70 slice 1, + READONLY/READWRITE, REPLICA_READ.md #147 HA-7d, +
-    /// SAVE/BGSAVE/LASTSAVE, #58 persistence, + SHUTDOWN, #139 graceful shutdown) PLUS the 3
-    /// INTERNAL cross-shard verbs (`__ICSTORESET` + `__ICSTOREZSET` + `__ICSTOREHLL`,
-    /// COORDINATOR.md #107 Stage 2b -- real dispatch arms + registry entries, but client-
-    /// unreachable), so 158 dispatch arms total. This asserts a COUNT only (not values --
-    /// the value-level cover is the set-equality in `table_covers_every_dispatch_arm`), so it is
-    /// NOT a second source of truth. A drift here flags that a dispatch arm was added or removed;
-    /// update the registry + the hand-list.
+    /// SAVE/BGSAVE/LASTSAVE, #58 persistence, + SHUTDOWN, #139 graceful shutdown). This asserts a
+    /// COUNT only (not values -- the value-level cover is the set-equality in
+    /// `table_covers_every_dispatch_arm`), so it is NOT a second source of truth. A drift here
+    /// flags that a dispatch arm was added or removed; update the registry + the hand-list.
     #[test]
     fn dispatch_arm_list_has_the_expected_count() {
         assert_eq!(
             dispatch_arm_names().len(),
-            198,
-            "the dispatch-arm hand-list drifted from the 186 client commands (incl. DUMP/RESTORE, \
+            195,
+            "the dispatch-arm hand-list drifted from the 195 client commands (incl. DUMP/RESTORE, \
              #129 serialization, + PFDEBUG, \
              #242 part 3 HLL introspection, + LOLWUT, \
              #414 command-surface completeness, + the 12 hash-field-TTL commands HEXPIRE/\
@@ -581,7 +574,7 @@ pub(crate) mod tests {
              compatibility set GETRANGE/SUBSTR/SETRANGE/GETDEL/MSETNX/LMPOP/ZMPOP/SORT/SORT_RO, \
              + the PROD-7 operability trio SLOWLOG/MEMORY/LATENCY, + the PROD-9 blocking family \
              BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOPMIN/BZPOPMAX/BZMPOP/WAIT, 9 non-blocking \
-             EXEC-replay arms) + 3 internal verbs"
+             EXEC-replay arms)"
         );
     }
 

@@ -58,9 +58,13 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   of its changes ([TRANSACTIONS.md](design/TRANSACTIONS.md)). In cluster mode the node has to own all
   their slots, otherwise the reply is `-MOVED`. `SUBSCRIBE` and its relatives are refused in a
   transaction.
-- **Other commands about keys on several shards are atomic per shard.** Another client may see some
-  keys of an `MSET` before the others, and an `MGET` or a `SUNION` may see some of the changes of a
-  transaction without the others. Send the command in a `MULTI` where that matters.
+- **Commands take any keys of a node.** The keys of one command may be on any shard, and those that a
+  `SORT` finds with its `BY` and `GET` patterns too. Commands that write somewhere what they have read
+  elsewhere (`RENAME`, `SMOVE`, `LMOVE`, `SINTERSTORE`, `MSETNX`, `LMPOP`, ...) are atomic.
+- **`MGET`, `MSET`, `DEL` and commands that only read are atomic per shard.** Another client may see
+  some keys of an `MSET` before the others, and `SINTER` may see one set before a change or a
+  transaction and another one after it. Send them in a `MULTI` where that matters
+  ([COORDINATOR.md](design/COORDINATOR.md)).
 - **Cluster routing.** In cluster mode, keyed commands hash to one of 16384 CRC16 slots and route
   with `-MOVED` / `-ASK` exactly like Redis Cluster; a multi-key command that spans slots is
   rejected with `CROSSSLOT`.

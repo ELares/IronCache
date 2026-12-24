@@ -15,6 +15,12 @@
 //! RNG), so a divergence is reproducible and points at one command. A fuzzer would find the same
 //! classes of difference non-deterministically and could not be a stable CI gate.
 //!
+//! The commands with several keys are also tried in many made-up combinations
+//! (`common/made_up.rs`), since there are too many ways to combine them for a list. With the same seed
+//! they are the same every time, so that is reproducible too.
+//!
+//! Both run against a server with one shard, and against one with several.
+//!
 //! NORMALIZATION / ALLOWLIST: some differences are correct-by-design, not bugs. Each is encoded as
 //! the step's [`Cmp`] policy (see the variants) and DOCUMENTED at the call site. The classes:
 //!   * server-identity replies (INFO/CLIENT/version/run_id/pid/port) -- never compared by value.
@@ -34,6 +40,9 @@
 
 #![allow(clippy::print_stderr)] // The report is meant for the terminal.
 
+mod common;
+
+use common::made_up::{Like, compare as compare_made_up};
 use ironcache::test_support::run_server_for_test;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -1498,31 +1507,39 @@ fn list_dump_restore_interop(
 }
 
 // ===========================================================================
-// The single differential test. Boots both servers, replays the corpus, compares
-// every reply, prints the divergence report, and asserts zero policy-violating
-// divergences (so the allowlist is what keeps it green).
+// The differential tests. Each boots both servers and compares every reply.
 // ===========================================================================
 
-#[test]
-fn differential_corpus_against_real_redis() {
+/// A `redis-server`, or `None` (with a notice) if there is none on PATH.
+fn redis_or_skip(test: &str) -> Option<RedisServer> {
     if !redis_available() {
         eprintln!(
-            "SKIP differential_corpus_against_real_redis: `redis-server` not on PATH. \
-             Install redis (e.g. `brew install redis` / `apt-get install redis-server`) to run \
-             this wire-compatibility gate. CI installs it, so it runs there."
+            "SKIP {test}: `redis-server` not on PATH. Install redis (e.g. `brew install redis` / \
+             `apt-get install redis-server`) to run this wire-compatibility gate. CI installs it, so \
+             it runs there."
         );
-        return;
+        return None;
     }
+    let redis = RedisServer::spawn(free_port());
+    Some(redis.expect("redis-server is on PATH (checked above) but failed to spawn"))
+}
 
-    // Boot IronCache (single shard so every key is home-owned and the reply bytes are clean and
-    // deterministic, matching the other compat tests). Kept alive for the whole run.
+/// Replays the corpus, prints the divergence report, and asserts zero policy-violating divergences (so
+/// the allowlist is what keeps it green).
+#[test]
+fn differential_corpus_against_real_redis() {
+    let Some(redis) = redis_or_skip("differential_corpus_against_real_redis") else {
+        return;
+    };
+    // With one shard every key is on the shard of the connection. With several most are not.
+    for shards in [1, 4] {
+        compare_corpus(&redis, shards);
+    }
+}
+
+fn compare_corpus(redis: &RedisServer, shards: usize) {
     let iron_port = free_port();
-    let iron_set = run_server_for_test(iron_port, 1);
-
-    // Spawn redis-server on its own ephemeral port; reaped on drop.
-    let redis_port = free_port();
-    let redis = RedisServer::spawn(redis_port)
-        .expect("redis-server is on PATH (checked above) but failed to spawn");
+    let iron_set = run_server_for_test(iron_port, shards);
 
     let mut iron = Client::connect(iron_port);
     let mut rds = Client::connect(redis.port);
@@ -1531,8 +1548,7 @@ fn differential_corpus_against_real_redis() {
     assert_eq!(iron.cmd(&[b"PING"]), Resp::Simple(b"PONG".to_vec()));
     assert_eq!(rds.cmd(&[b"PING"]), Resp::Simple(b"PONG".to_vec()));
 
-    // Start from a clean keyspace on both (redis-server has none; IronCache likewise, but be
-    // explicit so a re-run inside one process is also clean).
+    // Start from a clean keyspace on both.
     iron.cmd(&[b"FLUSHALL"]);
     rds.cmd(&[b"FLUSHALL"]);
 
@@ -1556,7 +1572,7 @@ fn differential_corpus_against_real_redis() {
 
     // Always print the run summary, so a developer sees the coverage + any divergences.
     eprintln!(
-        "differential: compared {compared} commands against redis-server on port {}",
+        "differential: compared {compared} commands against redis-server on port {}, {shards} shard(s)",
         redis.port
     );
     if divergences.is_empty() {
@@ -1576,12 +1592,32 @@ fn differential_corpus_against_real_redis() {
         }
     }
 
-    // Clean shutdown of IronCache (redis is reaped by the RedisServer Drop guard).
+    // Clean shutdown of IronCache (redis is reaped by the RedisServer Drop guard). It would wait for
+    // the client.
+    drop(iron);
     iron_set.shutdown_and_join().expect("ironcache shutdown");
 
     assert!(
         divergences.is_empty(),
-        "{} differential divergence(s) violated the comparison policy; see the report above",
+        "{} differential divergence(s) with {shards} shard(s) violated the comparison policy; see the report above",
         divergences.len()
     );
+}
+
+/// The commands with several keys, in many combinations.
+#[test]
+fn made_up_commands_do_what_they_do_in_redis() {
+    let Some(redis) = redis_or_skip("made_up_commands_do_what_they_do_in_redis") else {
+        return;
+    };
+    common::run(async {
+        for (shards, seed) in [(1, 101), (4, 102)] {
+            let mut expected = common::Client::connect(redis.port).await;
+            expected.ask("FLUSHALL").await;
+            let (iron, port) = common::boot(shards);
+            let connections = 2 * shards;
+            compare_made_up(Like::Redis, &mut expected, port, connections, seed, 10_000).await;
+            iron.shutdown_and_join().expect("ironcache shutdown");
+        }
+    });
 }

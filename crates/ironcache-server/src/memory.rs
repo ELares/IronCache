@@ -8,6 +8,8 @@
 //! ([`admit`]), and in the background cycle of each shard, so that a shard without traffic gives
 //! way too.
 
+use crate::Request;
+use crate::admission::is_denyoom;
 use crate::dispatch::ServerContext;
 use ironcache_observe::{CounterDeltas, ProcessMemoryGauge};
 use ironcache_protocol::ErrorReply;
@@ -170,13 +172,25 @@ pub enum Room {
     NothingToEvict,
 }
 
-/// The check before something is added to a shard: by a command, or as a value that another shard
-/// hands over. A node that is over `maxmemory` first evicts this shard's part of the excess, which
-/// is counted in `deltas`. As in Redis, a node exactly at its limit is within it, and what is
-/// about to be added does not matter for that.
+/// About how many bytes `request` is going to add to the data: what its arguments take once they
+/// are stored, that is their bytes, and what goes with each element of a collection. It is 0 for a
+/// command that is never refused for lack of memory.
+#[must_use]
+pub fn room_needed(cmd_upper: &[u8], request: &Request) -> u64 {
+    if is_denyoom(cmd_upper) {
+        request.args.iter().map(|arg| arg.len() as u64 + 64).sum()
+    } else {
+        0
+    }
+}
+
+/// The check before something is added to a shard: by a command, by a whole transaction, or by the
+/// part that this shard has in a command. A node that is over `maxmemory` first evicts this shard's
+/// part of the excess, which is counted in `deltas`. As in Redis, a node exactly at its limit is
+/// within it, and what is about to be added does not matter for that.
 ///
-/// `incoming` is about how many bytes that is. It only decides how much work this one call does
-/// when there is a lot to evict.
+/// `incoming` is about how many bytes that is ([`room_needed`]). If it is 0 there is nothing to
+/// check. Otherwise it only decides how much work this one call does when there is a lot to evict.
 ///
 /// # Errors
 ///
@@ -188,6 +202,9 @@ pub fn admit<S: Store + Admit>(
     incoming: u64,
     deltas: &mut CounterDeltas,
 ) -> Result<(), ErrorReply> {
+    if incoming == 0 {
+        return Ok(());
+    }
     let Some(limit) = ctx.memory_limit() else {
         return Ok(());
     };

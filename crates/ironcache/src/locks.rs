@@ -30,6 +30,7 @@
 //! by waiting in ascending shard order.
 
 use bytes::Bytes;
+use ironcache_server::cmd_util::ascii_upper;
 use ironcache_server::{CommandClass, KeySpec, Request, classify, command_keys, is_write};
 use ironcache_storage::WatchEntry;
 use std::cell::{Cell, RefCell};
@@ -47,13 +48,20 @@ pub enum Access {
 }
 
 impl Access {
-    /// What the command `cmd_upper` does with its keys.
-    pub(crate) fn of(cmd_upper: &[u8]) -> Self {
-        if is_write(cmd_upper) {
-            Access::Write
-        } else {
-            Access::Read
-        }
+    fn to_write(writes: bool) -> Self {
+        if writes { Access::Write } else { Access::Read }
+    }
+
+    /// What the command `cmd_upper` does with the key that comes `at` among those it names, counted from
+    /// 0. Most commands do the same with all of them. The others write to one and only read the rest.
+    fn to_key(cmd_upper: &[u8], at: usize) -> Self {
+        Access::to_write(match cmd_upper {
+            b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE" | b"ZINTERSTORE" | b"ZUNIONSTORE"
+            | b"ZDIFFSTORE" | b"ZRANGESTORE" | b"BITOP" | b"PFMERGE" => at == 0,
+            // SORT only names a second key when it stores its result there.
+            b"COPY" | b"SORT" => at == 1,
+            _ => is_write(cmd_upper),
+        })
     }
 }
 
@@ -75,21 +83,27 @@ impl LockSet {
         }
     }
 
-    /// Everything `request` touches on a shard that owns all its keys.
-    pub(crate) fn of(cmd_upper: &[u8], request: &Request) -> Self {
-        let mut set = LockSet::default();
-        set.add_command(cmd_upper, request);
-        set
+    /// Locks on `keys`, all of them for the same use.
+    pub(crate) fn of_keys<'a>(keys: impl IntoIterator<Item = &'a Bytes>, access: Access) -> Self {
+        LockSet {
+            whole: None,
+            keys: keys.into_iter().map(|key| (key.clone(), access)).collect(),
+        }
     }
 
-    /// Add everything `request` touches, on a shard that owns all its keys.
-    pub(crate) fn add_command(&mut self, cmd_upper: &[u8], request: &Request) {
-        let access = Access::of(cmd_upper);
-        self.keys
-            .extend(keys_of(cmd_upper, request).map(|key| (key.clone(), access)));
-        if let Some(access) = whole_shard(cmd_upper, request) {
-            self.add_whole(access);
+    /// Everything that `requests` touch on a shard that owns all their keys.
+    pub(crate) fn of_all<'a>(requests: impl IntoIterator<Item = &'a Request>) -> Self {
+        let mut set = LockSet::default();
+        for request in requests {
+            let cmd_upper = ascii_upper(request.command());
+            for (key, access) in keys_of(&cmd_upper, request) {
+                set.add_key(key.clone(), access);
+            }
+            if let Some(access) = whole_shard(&cmd_upper, request) {
+                set.add_whole(access);
+            }
         }
+        set
     }
 
     /// Add one key.
@@ -152,11 +166,11 @@ impl LockSet {
     }
 }
 
-/// The keys `request` names, wherever they are.
+/// The keys `request` names, wherever they are, and what it does with them.
 pub(crate) fn keys_of<'a>(
     cmd_upper: &[u8],
     request: &'a Request,
-) -> impl Iterator<Item = &'a Bytes> {
+) -> impl Iterator<Item = (&'a Bytes, Access)> {
     let keys = match command_keys(cmd_upper, request) {
         KeySpec::None => Vec::new(),
         KeySpec::One(key) => vec![key],
@@ -166,19 +180,21 @@ pub(crate) fn keys_of<'a>(
     // instead of copying it. The keys come in the order of the arguments, so this is one pass.
     let args = &request.args;
     let mut from = 0;
-    keys.into_iter().filter_map(move |key| {
-        let at = (from..args.len()).chain(0..from).find(|&at| {
-            std::ptr::eq(args[at].as_ptr(), key.as_ptr()) && args[at].len() == key.len()
-        })?;
-        from = at + 1;
-        Some(&args[at])
-    })
+    keys.into_iter()
+        .enumerate()
+        .filter_map(move |(place, key)| {
+            let at = (from..args.len()).chain(0..from).find(|&at| {
+                std::ptr::eq(args[at].as_ptr(), key.as_ptr()) && args[at].len() == key.len()
+            })?;
+            from = at + 1;
+            Some((&args[at], Access::to_key(cmd_upper, place)))
+        })
 }
 
 /// How a command that touches keys it does not name uses the shard, or `None` for any other command.
 pub(crate) fn whole_shard(cmd_upper: &[u8], request: &Request) -> Option<Access> {
     if classify(cmd_upper) == CommandClass::WholeKeyspace || cmd_upper == b"SWAPDB" {
-        Some(Access::of(cmd_upper))
+        Some(Access::to_write(is_write(cmd_upper)))
     } else if matches!(cmd_upper, b"SORT" | b"SORT_RO")
         && ironcache_server::sort_reads_unnamed_keys(request)
     {

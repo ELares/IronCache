@@ -77,3 +77,11 @@ TRANSACTIONS.md has the details. The surface stays as ADR-0010 set it.
   replication stream (TRANSACTIONS.md, "What atomicity does not cover").
 - Commands that change keys on several shards and are not atomic yet, or are refused
   (`RENAME`, `COPY`, `LMPOP`, `SMOVE`), can use the same locks.
+
+## Amendment (2026-12-24): commands outside of a transaction
+
+They do now. A single command that writes to one shard what it has read on another runs like
+a transaction with one command. So `RENAME`, `COPY`, `LMPOP` and the others work with any keys
+of a node, and nobody sees them half done. Commands that only read, and those for which every
+key is a matter of its own (`MGET`, `MSET`, `DEL`), take no locks (COORDINATOR.md, "Commands
+with several keys").

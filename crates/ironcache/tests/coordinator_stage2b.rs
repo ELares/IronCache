@@ -5,15 +5,13 @@
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
 //! SO_REUSEPORT thread-per-core topology) and drive it over real sockets, so they exercise
-//! the whole spanning path: classify -> command_keys -> owner_shard_set==None ->
-//! is_fan_out_spanning_combine -> spanning_combine::fan_out_set (gather each source via
-//! SMEMBERS on its owner -> shared set_combine -> for *STORE write the result to the dest
-//! owner via the internal __ICSTORESET / DEL) -> home-core encode.
+//! the whole spanning path: `Place::of` -> `spanning_combine::combine` (each source read by its
+//! owner -> the combine of the single-shard handler -> for *STORE the result written by the dest
+//! owner) -> home-core encode.
 //!
 //! The headline guards: cross-shard == single-shard PARITY (byte-identical replies on N
 //! shards vs 1), the *STORE dest write + TTL clear, the empty-result dest-delete, the
-//! WRONGTYPE-source ABORT leaving dest untouched, SINTERCARD LIMIT, and that the internal
-//! `__ICSTORESET` verb is NOT client-reachable.
+//! WRONGTYPE-source ABORT leaving dest untouched, and SINTERCARD LIMIT.
 
 use ironcache::test_support::run_server_for_test;
 use std::time::Duration;
@@ -525,62 +523,6 @@ fn spanning_sintercard_limit_caps_and_zero_is_unlimited() {
             )
             .await;
             assert_eq!(r, Resp::Integer(4), "LIMIT > card = card (shards={shards})");
-
-            drop(c);
-            server.shutdown_and_join().unwrap();
-        }
-    });
-}
-
-#[test]
-fn internal_icstoreset_verb_is_not_client_reachable() {
-    // The internal __ICSTORESET verb (the coordinator's dest-write) MUST be unreachable from
-    // a client: a client sending it gets the standard unknown-command error, NOT a successful
-    // store. Tested on BOTH a multi-shard and a single-shard server (the client gate is at the
-    // serve-loop router, which both topologies share).
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        for &shards in &[5usize, 1usize] {
-            let (server, port) = boot(shards);
-            let mut c = connect_retry(port).await;
-            let mut buf = Vec::new();
-
-            let r = roundtrip(
-                &mut c,
-                &mut buf,
-                &[b"__ICSTORESET", b"k", b"a", b"b"],
-            )
-            .await;
-            let Resp::Error(line) = r else {
-                panic!("__ICSTORESET must be rejected, got {r:?} (shards={shards})");
-            };
-            assert!(
-                String::from_utf8_lossy(&line).starts_with("ERR unknown command"),
-                "client __ICSTORESET must be unknown-command, got {:?} (shards={shards})",
-                String::from_utf8_lossy(&line)
-            );
-            // And it did NOT create the key (the write never happened).
-            assert_eq!(
-                roundtrip(&mut c, &mut buf, &[b"EXISTS", b"k"]).await,
-                Resp::Integer(0),
-                "rejected __ICSTORESET must not have written the key (shards={shards})"
-            );
-
-            // Lowercase form too (commands are case-insensitive): also unknown-command.
-            let r = roundtrip(
-                &mut c,
-                &mut buf,
-                &[b"__icstoreset", b"k2", b"x"],
-            )
-            .await;
-            assert!(
-                matches!(&r, Resp::Error(l) if String::from_utf8_lossy(l).starts_with("ERR unknown command")),
-                "lowercase __icstoreset must be unknown-command too, got {r:?}"
-            );
 
             drop(c);
             server.shutdown_and_join().unwrap();
@@ -1274,57 +1216,13 @@ fn spanning_zintercard_limit_caps_and_zero_is_unlimited() {
     });
 }
 
-#[test]
-fn internal_icstorezset_verb_is_not_client_reachable() {
-    // The internal __ICSTOREZSET verb MUST be unreachable from a client: a client sending it
-    // gets the standard unknown-command error, NOT a successful store. Both topologies.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        for &shards in &[5usize, 1usize] {
-            let (server, port) = boot(shards);
-            let mut c = connect_retry(port).await;
-            let mut buf = Vec::new();
-
-            let r = roundtrip(&mut c, &mut buf, &[b"__ICSTOREZSET", b"zk", b"m", b"1"]).await;
-            let Resp::Error(line) = r else {
-                panic!("__ICSTOREZSET must be rejected, got {r:?} (shards={shards})");
-            };
-            assert!(
-                String::from_utf8_lossy(&line).starts_with("ERR unknown command"),
-                "client __ICSTOREZSET must be unknown-command, got {:?} (shards={shards})",
-                String::from_utf8_lossy(&line)
-            );
-            assert_eq!(
-                roundtrip(&mut c, &mut buf, &[b"EXISTS", b"zk"]).await,
-                Resp::Integer(0),
-                "rejected __ICSTOREZSET must not have written the key (shards={shards})"
-            );
-
-            // Lowercase form too (case-insensitive).
-            let r = roundtrip(&mut c, &mut buf, &[b"__icstorezset", b"zk2", b"m", b"1"]).await;
-            assert!(
-                matches!(&r, Resp::Error(l) if String::from_utf8_lossy(l).starts_with("ERR unknown command")),
-                "lowercase __icstorezset must be unknown-command too, got {r:?}"
-            );
-
-            drop(c);
-            server.shutdown_and_join().unwrap();
-        }
-    });
-}
-
 // ===========================================================================
 // BITOP + HyperLogLog (PFCOUNT / PFMERGE) cross-shard acceptance (Stage 2b-3).
 //
 // The same headline guards as the set/zset sections: cross-shard == single-shard PARITY,
-// the write-form dest write (BITOP clears the dest TTL via a routed SET; PFMERGE PRESERVES
-// it via the internal __ICSTOREHLL verb), the BITOP empty-result dest-delete, the
-// WRONGTYPE-source ABORT leaving dest untouched, and that __ICSTOREHLL is NOT client
-// -reachable. The keys are chosen so they SPAN shards with N>1 and co-locate with N==1.
+// the write-form dest write (BITOP clears the dest TTL; PFMERGE PRESERVES it), the BITOP
+// empty-result dest-delete, and the WRONGTYPE-source ABORT leaving dest untouched. The keys
+// are chosen so they SPAN shards with N>1 and co-locate with N==1.
 // ===========================================================================
 
 /// `SET key value` (a raw string), asserting `+OK`.
@@ -1999,50 +1897,6 @@ fn spanning_pfmerge_wrongtype_source_aborts_before_any_write() {
                 roundtrip(&mut c, &mut buf, &[b"EXISTS", b"pa:dst"]).await,
                 Resp::Integer(0),
                 "PFMERGE dest untouched on WRONGTYPE abort (shards={shards})"
-            );
-
-            drop(c);
-            server.shutdown_and_join().unwrap();
-        }
-    });
-}
-
-#[test]
-fn internal_icstorehll_verb_is_not_client_reachable() {
-    // The internal __ICSTOREHLL verb (the coordinator's PFMERGE dest-write) MUST be
-    // unreachable from a client: a client sending it gets the standard unknown-command error,
-    // NOT a successful store. Both topologies.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        for &shards in &[5usize, 1usize] {
-            let (server, port) = boot(shards);
-            let mut c = connect_retry(port).await;
-            let mut buf = Vec::new();
-
-            let r = roundtrip(&mut c, &mut buf, &[b"__ICSTOREHLL", b"hk", b"obj"]).await;
-            let Resp::Error(line) = r else {
-                panic!("__ICSTOREHLL must be rejected, got {r:?} (shards={shards})");
-            };
-            assert!(
-                String::from_utf8_lossy(&line).starts_with("ERR unknown command"),
-                "client __ICSTOREHLL must be unknown-command, got {:?} (shards={shards})",
-                String::from_utf8_lossy(&line)
-            );
-            assert_eq!(
-                roundtrip(&mut c, &mut buf, &[b"EXISTS", b"hk"]).await,
-                Resp::Integer(0),
-                "rejected __ICSTOREHLL must not have written the key (shards={shards})"
-            );
-
-            // Lowercase form too (case-insensitive).
-            let r = roundtrip(&mut c, &mut buf, &[b"__icstorehll", b"hk2", b"obj"]).await;
-            assert!(
-                matches!(&r, Resp::Error(l) if String::from_utf8_lossy(l).starts_with("ERR unknown command")),
-                "lowercase __icstorehll must be unknown-command too, got {r:?}"
             );
 
             drop(c);

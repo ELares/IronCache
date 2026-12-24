@@ -2119,10 +2119,12 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
         }
         // A RENAME/COPY/MOVE onto its own identical (db,key) is a special case: RENAME
         // of a key to itself is a no-op success in Redis; treat src==dst as a move that
-        // leaves the value where it is.
+        // leaves the value where it is. For RENAMENX the destination is taken, namely by
+        // the source itself.
         let same_slot = src_idx == dst_idx && src == dst;
         if same_slot {
             return match mode {
+                MoveMode::Rename if !replace => MoveOutcome::DestExists,
                 MoveMode::Rename => MoveOutcome::Moved,
                 MoveMode::Copy => MoveOutcome::Copied,
             };
@@ -2425,6 +2427,20 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     #[must_use]
     pub fn encoding_thresholds(&self) -> EncodingThresholds {
         self.encoding_thresholds
+    }
+
+    /// A copy of the value at `key`, with its encoding and its deadline, or `None` if there is nothing.
+    /// [`Self::insert_object`] puts it into another store: that is how `RENAME` and `COPY` get a value
+    /// from one shard to another.
+    pub fn copy_object(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<KvObj> {
+        let db_idx = self.db_index(db);
+        if !self.expire_if_due(db, db_idx, key, now) {
+            return None;
+        }
+        let hash = self.key_hash(key);
+        self.slot_table(db_idx, key)?
+            .find(hash, |entry| entry.key() == key)
+            .map(Entry::to_kvobj)
     }
 
     /// Insert a fully-formed [`KvObj`] under `db`: an object from a snapshot, a primary or

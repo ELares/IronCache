@@ -43,14 +43,11 @@
 //! set, SSCAN returns the WHOLE set in ONE reply with next-cursor `0`, IGNORING COUNT
 //! (Redis small-collection SCAN). The handler distinguishes via [`SetValue::is_listpack`].
 //!
-//! ## Multi-key scope (single-shard-per-connection)
+//! ## Commands with several keys
 //!
-//! The multi-key reads (SINTER/SUNION/SDIFF/SINTERCARD/SMISMEMBER's single key) and the
-//! *STORE writes (SINTERSTORE/SUNIONSTORE/SDIFFSTORE) and SMOVE operate on the
-//! connection's accept shard: the store IS this connection's whole keyspace (no
-//! cross-shard fan-out exists yet, ADR-0011 single-node-first), so all the named keys
-//! live on the one store. A true cross-shard set-algebra fan-out is deferred to the
-//! coordinator (KEYSPACE.md), the same posture as the keyspace commands.
+//! The handlers here are for keys that are all on one shard. When they are not, the coordinator
+//! (COORDINATOR.md) has each shard read or write its own keys with the parts the handlers are made of:
+//! [`read_members`], [`set_combine`], [`store_set`].
 //!
 //! [`SetValue::is_listpack`]: ironcache_storage::SetValue::is_listpack
 //! [`OccupiedEntryMut::as_set_mut`]: ironcache_storage::OccupiedEntryMut::as_set_mut
@@ -441,15 +438,15 @@ fn srandmember_reply(members: &[Vec<u8>], count: Option<i64>, seed: u64) -> Valu
 }
 
 // ---------------------------------------------------------------------------
-// SMOVE: move a member from src to dst (same-shard). Removing the last member deletes
-// src; creates dst. WRONGTYPE if either is a non-set.
+// SMOVE: move a member from src to dst. Removing the last member deletes src; creates dst.
+// WRONGTYPE if either is a non-set.
 // ---------------------------------------------------------------------------
 
 /// `SMOVE source destination member` -> 1 if the member was moved, 0 if it was not a
 /// member of source. WRONGTYPE if either key holds a non-set. Removing the last member
 /// from source deletes source; the member is added to destination (created if absent). If
 /// the member is already in destination, it is just removed from source (Redis parity).
-/// SAME-SHARD only.
+/// This is for two keys on one shard; otherwise the coordinator takes the two halves apart.
 pub fn cmd_smove<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("smove"));
@@ -609,22 +606,22 @@ fn keep_bool(reply: bool) -> RmwStep<bool> {
 // (numkeys key... [LIMIT n]). A missing source = empty set.
 // ---------------------------------------------------------------------------
 
-/// Read the members of `key` as a snapshot, or signal a WRONGTYPE. Returns `Ok(members)`
-/// for a set or a missing key (an empty Vec for missing), `Err(())` for a non-set. Routes
-/// through `rmw_mut` + Keep (no write). The single source-read used by the set-algebra and
-/// *STORE commands.
-fn read_members<S: Store>(
+/// Read the members of the set at `key`, one source of a set-algebra command. A key that does not exist
+/// is an empty set, anything but a set is an error. Routes through `rmw_mut` + Keep (no write).
+///
+/// When the sources are on several shards, each of them reads its own with this too.
+pub fn read_members<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     key: &[u8],
-) -> Result<Vec<Vec<u8>>, ()> {
+) -> Result<Vec<Vec<u8>>, ErrorReply> {
     store.rmw_mut(db, key, now, |entry| {
-        let r: Result<Vec<Vec<u8>>, ()> = match entry {
+        let r = match entry {
             RmwEntry::Vacant => Ok(Vec::new()),
             RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
                 Some(set) => Ok(set.members()),
-                None => Err(()),
+                None => Err(ErrorReply::wrong_type()),
             },
             RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
         };
@@ -636,9 +633,7 @@ fn read_members<S: Store>(
     })
 }
 
-/// The set-algebra operation requested. PUBLIC so the cross-shard coordinator (which
-/// gathers the source member lists itself, then combines via the SHARED [`set_combine`])
-/// names the same operation the single-shard handlers do; re-exported from the crate root.
+/// The set-algebra operation requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetOp {
     /// SINTER / SINTERSTORE / SINTERCARD: the intersection of all sources.
@@ -654,8 +649,8 @@ pub enum SetOp {
 /// key is an EMPTY `Vec`), return the sorted result members. This is the ONE SOURCE OF
 /// TRUTH for SINTER/SUNION/SDIFF semantics: BOTH the single-shard handler
 /// ([`compute_algebra`], which reads each key's members from the local store) AND the
-/// cross-shard coordinator (which gathers each key's members from its owner shard) call
-/// this, so the two CANNOT drift (COORDINATOR.md #107, Stage 2b: gather + shared combine).
+/// cross-shard coordinator (which has each key read by its owner shard) call this, so the two
+/// CANNOT drift (COORDINATOR.md #107).
 ///
 /// The semantics, preserved EXACTLY from the prior in-line `compute_algebra`:
 /// - **Inter**: any empty source short-circuits to the empty result; otherwise intersect
@@ -717,7 +712,7 @@ pub fn set_combine(op: SetOp, sources: &[Vec<Vec<u8>>]) -> Vec<Vec<u8>> {
 }
 
 /// Compute the result of a set-algebra op over the source keys, in a DETERMINISTIC order:
-/// `Ok(members)` (the sorted result) or `Err(())` if any source is a non-set. A missing
+/// `Ok(members)` (the sorted result) or WRONGTYPE if any source is a non-set. A missing
 /// source key is an EMPTY set. This is the SINGLE-SHARD path: it READS each key's members
 /// from the local store (surfacing a WRONGTYPE on any non-set source), then delegates the
 /// PURE combine to the SHARED [`set_combine`] (the one source of truth the cross-shard
@@ -729,7 +724,7 @@ fn compute_algebra<S: Store>(
     now: UnixMillis,
     keys: &[Bytes],
     op: SetOp,
-) -> Result<Vec<Vec<u8>>, ()> {
+) -> Result<Vec<Vec<u8>>, ErrorReply> {
     // Gather each source key's members in ORIGINAL KEY ORDER (a missing key -> empty set);
     // any non-set source aborts with WRONGTYPE BEFORE the combine, exactly as before.
     let mut sources: Vec<Vec<Vec<u8>>> = Vec::with_capacity(keys.len());
@@ -757,7 +752,7 @@ fn algebra_generic<S: Store>(
     let keys: Vec<Bytes> = req.args[1..].to_vec();
     match compute_algebra(store, db, now, &keys, op) {
         Ok(members) => Value::Set(members.into_iter().map(bulk).collect()),
-        Err(()) => Value::error(ErrorReply::wrong_type()),
+        Err(error) => Value::error(error),
     }
 }
 
@@ -780,56 +775,49 @@ pub fn cmd_sdiff<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 /// intersection, capped at `limit` (0 = no limit). WRONGTYPE if any key is a non-set. A
 /// missing source key = empty set (so any missing key -> 0). Redis 7.
 pub fn cmd_sintercard<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    // SINTERCARD numkeys key [key ...] [LIMIT n]: at least numkeys + 1 key.
-    if req.args.len() < 3 {
-        return Value::error(ErrorReply::wrong_arity("sintercard"));
-    }
-    let Some(numkeys) = parse_i64(&req.args[1]) else {
-        return Value::error(ErrorReply::not_an_integer());
+    let (keys, limit) = match parse_sintercard(req) {
+        Ok(parsed) => parsed,
+        Err(error) => return Value::error(error),
     };
-    if numkeys <= 0 {
-        return Value::error(ErrorReply::numkeys_should_be_positive());
+    match compute_algebra(store, db, now, keys, SetOp::Inter) {
+        Ok(members) => Value::Integer(members.len().min(limit) as i64),
+        Err(error) => Value::error(error),
     }
-    let numkeys = numkeys as usize;
-    // The keys occupy args[2 .. 2+numkeys]; a LIMIT tail may follow.
-    if 2 + numkeys > req.args.len() {
-        return Value::error(ErrorReply::numkeys_greater_than_args());
-    }
-    let keys: Vec<Bytes> = req.args[2..2 + numkeys].to_vec();
-    // Parse the optional LIMIT tail.
-    let mut limit: usize = 0; // 0 = no limit
-    let mut i = 2 + numkeys;
-    while i < req.args.len() {
-        let opt = ascii_upper(&req.args[i]);
-        match opt.as_slice() {
-            b"LIMIT" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                match parse_i64(&req.args[i + 1]) {
-                    Some(n) if n < 0 => {
-                        return Value::error(ErrorReply::limit_cant_be_negative());
-                    }
-                    Some(n) => limit = n as usize,
-                    None => return Value::error(ErrorReply::not_an_integer()),
-                }
-                i += 2;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    }
+}
 
-    match compute_algebra(store, db, now, &keys, SetOp::Inter) {
-        Ok(members) => {
-            let card = if limit == 0 {
-                members.len()
-            } else {
-                members.len().min(limit)
-            };
-            Value::Integer(card as i64)
-        }
-        Err(()) => Value::error(ErrorReply::wrong_type()),
+/// Parse `numkeys key [key ...] [LIMIT limit]`, the arguments of SINTERCARD: the keys, and the number at
+/// which to stop counting.
+pub fn parse_sintercard(req: &Request) -> Result<(&[Bytes], usize), ErrorReply> {
+    // At least numkeys + 1 key.
+    if req.args.len() < 3 {
+        return Err(ErrorReply::wrong_arity("sintercard"));
     }
+    let numkeys = parse_i64(&req.args[1])
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(ErrorReply::numkeys_should_be_positive)?;
+    let (keys, options) = req.args[2..]
+        .split_at_checked(numkeys)
+        .ok_or_else(ErrorReply::numkeys_greater_than_args)?;
+    Ok((keys, parse_limit(options)?))
+}
+
+/// Parse the `[LIMIT limit]` of SINTERCARD and ZINTERCARD: the number at which to stop counting. It is
+/// `usize::MAX` without a limit, or with a limit of 0.
+pub(crate) fn parse_limit(mut options: &[Bytes]) -> Result<usize, ErrorReply> {
+    let mut limit = usize::MAX;
+    while let [option, rest @ ..] = options {
+        let (b"LIMIT", [number, rest @ ..]) = (ascii_upper(option).as_slice(), rest) else {
+            return Err(ErrorReply::syntax_error());
+        };
+        limit = match parse_i64(number).and_then(|n| usize::try_from(n).ok()) {
+            Some(0) => usize::MAX,
+            Some(n) => n,
+            None => return Err(ErrorReply::limit_cant_be_negative()),
+        };
+        options = rest;
+    }
+    Ok(limit)
 }
 
 // ---------------------------------------------------------------------------
@@ -842,7 +830,7 @@ pub fn cmd_sintercard<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &R
 /// deletes dest on an empty result), returning the cardinality. WRONGTYPE if any source is
 /// a non-set (checked BEFORE the dest write, so a WRONGTYPE leaves dest untouched). dest is
 /// OVERWRITTEN on a non-empty result (even if it was a non-set, matching Redis: the
-/// destination type is not checked). SAME-SHARD only.
+/// destination type is not checked).
 fn store_generic<S: Store>(
     store: &mut S,
     db: u32,
@@ -857,18 +845,30 @@ fn store_generic<S: Store>(
     let dest = req.args[1].clone();
     let keys: Vec<Bytes> = req.args[2..].to_vec();
     // A WRONGTYPE on any source leaves dest untouched (checked before the write).
-    let Ok(members) = compute_algebra(store, db, now, &keys, op) else {
-        return Value::error(ErrorReply::wrong_type());
+    let members = match compute_algebra(store, db, now, &keys, op) {
+        Ok(members) => members,
+        Err(error) => return Value::error(error),
     };
+    store_set(store, db, now, &dest, members)
+}
+
+/// Store the result of a set-algebra command at `dest`, whatever is there now, and reply how many members
+/// it has. Without any, nothing is there afterwards.
+pub fn store_set<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    dest: &[u8],
+    members: Vec<Vec<u8>>,
+) -> Value {
     let card = members.len() as i64;
     if members.is_empty() {
-        // Redis deletes the destination key on an empty result.
-        store.delete(db, &dest, now);
+        store.delete(db, dest, now);
     } else {
         // Overwrite dest with the result set (build fresh via the create path, which
         // applies the encoding ladder). A blind upsert replaces any existing value /
         // type.
-        store.rmw_mut(db, &dest, now, move |_entry| RmwStep {
+        store.rmw_mut(db, dest, now, move |_entry| RmwStep {
             action: RmwAction::Insert(new_set(members)),
             // The destination of a *STORE has no TTL (Redis: STORE clears the dest TTL).
             expire: ExpireWrite::Clear,
@@ -891,57 +891,6 @@ pub fn cmd_sunionstore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &
 /// `SDIFFSTORE destination key [key ...]` -> the cardinality stored at destination.
 pub fn cmd_sdiffstore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     store_generic(store, db, now, req, SetOp::Diff, "sdiffstore")
-}
-
-/// The internal token the cross-shard coordinator uses to write a *STORE result set to the
-/// dest owner shard (COORDINATOR.md #107, Stage 2b). NOT a client command: the decoder /
-/// router gate it so a client sending it gets `unknown command`; only the coordinator
-/// issues it (via `dispatch_one_value` / `run_local_keyed`) after it has GATHERED the
-/// sources cross-shard and COMBINED them with the shared [`set_combine`]. See
-/// [`cmd_icstoreset`].
-pub const ICSTORESET: &[u8] = b"__ICSTORESET";
-
-/// INTERNAL: `__ICSTORESET dest m1 m2 ...` -> the dest cardinality. The dest-write half of
-/// the cross-shard set *STORE (COORDINATOR.md #107, Stage 2b): write the supplied NON-EMPTY
-/// member list to `dest` on its OWNER shard with the EXACT blind-overwrite-clearing-TTL
-/// semantics the single-shard [`store_generic`] uses (`RmwAction::Insert(new_set)` +
-/// `ExpireWrite::Clear`), so a spanning SINTERSTORE/SUNIONSTORE/SDIFFSTORE is byte-identical
-/// to the single-shard write. The coordinator gathers + combines the sources itself (the
-/// shared [`set_combine`]) and routes the EMPTY-result case as a `DEL dest` (Redis deletes
-/// dest on an empty result), so this verb is only ever issued with a non-empty member list;
-/// it defensively DELETES dest on an empty arg list too (so the empty case stays correct
-/// even if a future caller routes it here). It is a single-key write keyed on `dest`
-/// (`args[1]`), so it routes + admits like any keyed write through the existing substrate.
-///
-/// CLIENT-UNREACHABLE: this is gated out of the client command path (the serve-loop router
-/// and the queue-time validator reject [`ICSTORESET`] before routing), so a client sending
-/// `__ICSTORESET` gets the standard unknown-command error; only the coordinator reaches this
-/// arm, via the internal `dispatch_remote_keyed` / `run_local_keyed` path.
-pub fn cmd_icstoreset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    // `__ICSTORESET dest [m ...]`: at least the dest key. (Arity Min(2) in the registry.)
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("__icstoreset"));
-    }
-    let dest = req.args[1].clone();
-    let members: Vec<Vec<u8>> = req.args[2..].iter().map(|b| b.to_vec()).collect();
-    let card = count_distinct(members.iter().map(Vec::as_slice));
-    if members.is_empty() {
-        // Defensive: an empty member list deletes dest (Redis deletes dest on an empty
-        // *STORE result). The coordinator normally routes the empty case as `DEL dest` and
-        // only issues this verb with members, but keep the semantics correct here too.
-        store.delete(db, &dest, now);
-        return Value::Integer(0);
-    }
-    // Blind OVERWRITE of dest with the result set, CLEARING any prior type/TTL -- the EXACT
-    // single-shard *STORE write (`store_generic`): build fresh via the create path (the
-    // encoding ladder), Insert replaces any existing value/type, ExpireWrite::Clear drops
-    // any prior TTL.
-    store.rmw_mut(db, &dest, now, move |_entry| RmwStep {
-        action: RmwAction::Insert(new_set(members)),
-        expire: ExpireWrite::Clear,
-        reply: (),
-    });
-    Value::Integer(card)
 }
 
 // ---------------------------------------------------------------------------
@@ -1766,15 +1715,26 @@ mod tests {
             )),
             "-ERR Number of keys can't be greater than number of args"
         );
-        // negative LIMIT.
+        // A LIMIT that is negative, or no number at all: the same words for both.
+        for limit in [b"-1", b"no"] {
+            assert_eq!(
+                err_line(&cmd_sintercard(
+                    &mut s,
+                    0,
+                    NOW,
+                    &req(&[b"SINTERCARD", b"2", b"a", b"b", b"LIMIT", limit])
+                )),
+                "-ERR LIMIT can't be negative"
+            );
+        }
         assert_eq!(
             err_line(&cmd_sintercard(
                 &mut s,
                 0,
                 NOW,
-                &req(&[b"SINTERCARD", b"2", b"a", b"b", b"LIMIT", b"-1"])
+                &req(&[b"SINTERCARD", b"no", b"a", b"b"])
             )),
-            "-ERR LIMIT can't be negative"
+            "-ERR numkeys should be greater than 0"
         );
     }
 

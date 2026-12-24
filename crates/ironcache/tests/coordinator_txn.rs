@@ -4,144 +4,18 @@
 //! A client cannot tell which shard its connection is on, nor which one has a key, so nothing may depend
 //! on it. The tests use a key of every shard, and enough connections to be on all of them.
 
-use ironcache::test_support::run_server_for_test;
-use ironcache_runtime::bootstrap::ShardSet;
-use ironcache_server::route::owner_shard;
-use std::fmt::Write as _;
-use std::future::Future;
+mod common;
+
+use common::{Client, boot, keys_of_each_shard, run};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::task::{JoinSet, LocalSet};
+use tokio::task::JoinSet;
 
 // jemalloc as this test binary's global allocator, mirroring the server binary.
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// How long a reply may take. A transaction that waits for a lock it never gets would hang the test.
-const DEADLINE: Duration = Duration::from_secs(20);
-
 const EXECABORT: &str = "-EXECABORT Transaction discarded because of previous errors.";
-
-fn run(test: impl Future<Output = ()>) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    LocalSet::new().block_on(&runtime, test);
-}
-
-fn boot(shards: usize) -> (ShardSet, u16) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    (run_server_for_test(port, shards), port)
-}
-
-/// `count` keys on each shard, those of shard 0 first.
-fn keys_of_each_shard(shards: usize, count: usize) -> Vec<String> {
-    let of_shard = |shard| {
-        let names = (0..u32::MAX).map(|n| format!("key:{n}"));
-        names.filter(move |key| owner_shard(key.as_bytes(), shards) == shard)
-    };
-    (0..shards)
-        .flat_map(|shard| of_shard(shard).take(count))
-        .collect()
-}
-
-struct Client {
-    stream: TcpStream,
-    unread: Vec<u8>,
-}
-
-impl Client {
-    async fn connect(port: u16) -> Self {
-        for _ in 0..50 {
-            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
-                stream.set_nodelay(true).unwrap();
-                let unread = Vec::new();
-                return Client { stream, unread };
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("the server never came up on port {port}");
-    }
-
-    /// Send commands all at once, each written like `SET key value`.
-    async fn send(&mut self, commands: impl IntoIterator<Item = impl AsRef<str>>) {
-        let mut bytes = String::new();
-        for command in commands {
-            let args: Vec<&str> = command.as_ref().split(' ').collect();
-            write!(bytes, "*{}\r\n", args.len()).unwrap();
-            for arg in args {
-                write!(bytes, "${}\r\n{arg}\r\n", arg.len()).unwrap();
-            }
-        }
-        self.stream.write_all(bytes.as_bytes()).await.unwrap();
-    }
-
-    /// The next reply, in the form that [`parse`] describes.
-    async fn reply(&mut self) -> String {
-        loop {
-            if let Some((reply, length)) = parse(&self.unread) {
-                self.unread.drain(..length);
-                return reply;
-            }
-            let read = self.stream.read_buf(&mut self.unread);
-            let read = tokio::time::timeout(DEADLINE, read).await;
-            assert_ne!(read.expect("no reply").unwrap(), 0, "connection closed");
-        }
-    }
-
-    async fn ask(&mut self, command: impl AsRef<str>) -> String {
-        self.send([command]).await;
-        self.reply().await
-    }
-
-    /// Run `commands` in a `MULTI`, and return the reply to the `EXEC`.
-    async fn transaction(&mut self, commands: &[impl AsRef<str>]) -> String {
-        let commands = commands.iter().map(AsRef::as_ref);
-        let sent = commands.len();
-        self.send(std::iter::once("MULTI").chain(commands).chain(["EXEC"]))
-            .await;
-        assert_eq!(self.reply().await, "+OK");
-        for _ in 0..sent {
-            assert_eq!(self.reply().await, "+QUEUED");
-        }
-        self.reply().await
-    }
-}
-
-/// Read one reply from the start of `bytes`. Returns it with its length, or `None` if it is not all there
-/// yet. It is written like the protocol does, `+OK`, `:1`, `$value`, `$-1`, but an array like `[+OK :1]`.
-fn parse(bytes: &[u8]) -> Option<(String, usize)> {
-    let line_end = bytes.windows(2).position(|pair| pair == b"\r\n")?;
-    let line = std::str::from_utf8(&bytes[..line_end]).unwrap();
-    let mut length = line_end + 2;
-    let reply = match line.split_at(1) {
-        ("+" | "-" | ":" | "_", _) | (_, "-1") => line.to_owned(),
-        ("$", size) => {
-            let from = length;
-            length = from + size.parse::<usize>().unwrap() + 2;
-            let value = bytes.get(from..length)?;
-            format!("${}", std::str::from_utf8(value).unwrap().trim_end())
-        }
-        (kind @ ("*" | "%"), size) => {
-            let mut items = Vec::new();
-            for _ in 0..size.parse::<usize>().unwrap() * if kind == "%" { 2 } else { 1 } {
-                let (item, item_length) = parse(&bytes[length..])?;
-                items.push(item);
-                length += item_length;
-            }
-            format!("[{}]", items.join(" "))
-        }
-        _ => panic!("what is {line:?}?"),
-    };
-    Some((reply, length))
-}
 
 /// The items of an array of simple replies.
 fn items(array: &str) -> Vec<&str> {
@@ -695,7 +569,7 @@ fn a_refused_command_dooms_the_transaction() {
                 "-ERR SUBSCRIBE is not allowed in transactions",
             ),
             ("GET", "-ERR wrong number of arguments for 'get' command"),
-            ("__ICSTORESET a 0", "-ERR unknown command"),
+            ("__ICEXISTS a", "-ERR unknown command"),
         ] {
             client.ask("MULTI").await;
             assert_eq!(client.ask(format!("SET {} 1", keys[0])).await, "+QUEUED");

@@ -12,15 +12,16 @@
 //!   ([`HomeShard::run_in_session`]).
 
 use super::{
-    Place, ShardState, ShardStoreImpl, Spanning, ascii_upper, dispatch_at_home, encode_into,
-    handle_acl_command, handle_persist_command, handle_publish, handle_pubsub, handle_request,
-    handle_spublish, info_reply_includes_keyspace, node_keyspace, publish_pending_keyspace_events,
-    redirect_elsewhere, run_spanning, shard_blocking, shards_are_nodes, try_raft_cluster_mutator,
-    unsupported_across_shards, wake_blocking_waiters_home, write_guardrail,
+    Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, dispatch_at_home,
+    encode_into, handle_acl_command, handle_persist_command, handle_publish, handle_pubsub,
+    handle_request, handle_spublish, info_reply_includes_keyspace, node_keyspace,
+    publish_pending_keyspace_events, redirect_elsewhere, run_spanning, shard_blocking,
+    try_raft_cluster_mutator, wake_blocking_waiters_home, write_guardrail,
 };
-use crate::coordinator::{self, Inbox, ShardWork, Transacted, shard_unavailable_error};
+use crate::coordinator::{self, Inbox, ShardWork, shard_unavailable_error};
 use crate::locks::{self, Access, LockSet};
 use crate::session::{Part, Refusal, Session};
+use crate::shards::Shards;
 use bytes::Bytes;
 use ironcache_env::SystemEnv;
 use ironcache_protocol::ErrorReply;
@@ -78,10 +79,6 @@ pub(crate) async fn route_in_multi(
     } else {
         None
     };
-    let refused = refused.or_else(|| {
-        (place == Place::Spanning(Spanning::Unsupported))
-            .then(|| unsupported_across_shards(cmd_upper))
-    });
     if let Some(error) = refused {
         home.state_rc.borrow_mut().counters.on_command();
         conn.dirty_exec = true;
@@ -182,8 +179,7 @@ impl From<Refusal> for Refused {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Changed => Refused::Changed,
-            Refusal::Loading => Refused::Because(ErrorReply::loading()),
-            Refusal::Unavailable => Refused::Because(shard_unavailable_error()),
+            refusal => Refused::Because(refusal.into_error()),
         }
     }
 }
@@ -214,10 +210,10 @@ fn is_about_keys(cmd_upper: &[u8]) -> bool {
     ) || is_blocking_pop(cmd_upper)
 }
 
-/// The commands that wait to be sent to one shard, and their places in the transaction.
+/// The commands that wait to be sent to their shards, and their places in the transaction.
 #[derive(Default)]
 struct Collected {
-    commands: Vec<Request>,
+    commands: Vec<(usize, Request)>,
     places: Vec<usize>,
 }
 
@@ -400,10 +396,7 @@ impl HomeShard<'_> {
         out: &mut Vec<u8>,
     ) -> Result<(), Refused> {
         let touches = || {
-            let mut set = LockSet::default();
-            for request in &conn.queued {
-                set.add_command(&ascii_upper(request.command()), request);
-            }
+            let mut set = LockSet::of_all(&conn.queued);
             set.add_watched(&conn.watch);
             set
         };
@@ -453,12 +446,8 @@ impl HomeShard<'_> {
         };
         // If the shard is gone, so is the sending end of the reply.
         let _ = self.inbox[shard].send(work).await;
-        let mut replies = match transacted.await {
-            Ok(Transacted::Done(replies)) => replies.into_iter(),
-            Ok(Transacted::Changed) => return Err(Refused::Changed),
-            Ok(Transacted::Loading) => return Err(Refusal::Loading.into()),
-            Err(_) => return Err(Refusal::Unavailable.into()),
-        };
+        let replies = transacted.await.unwrap_or(Err(Refusal::Unavailable));
+        let mut replies = replies?.into_iter();
         end_watches(self.store_rc, conn);
         let replies = denied.into_iter().filter_map(|denied| match denied {
             Some(error) => Some(Value::error(error)),
@@ -485,7 +474,7 @@ impl HomeShard<'_> {
         end_watches(self.store_rc, conn);
         let user_is_gone = !acl_resolve_if_stale(self.ctx, conn);
         let mut replies = Replies::new(queued.len());
-        let mut collected: BTreeMap<usize, Collected> = BTreeMap::new();
+        let mut collected = Collected::default();
         for (place, command) in queued.into_iter().enumerate() {
             let shard = command.shard(self.id);
             let Queued {
@@ -498,12 +487,11 @@ impl HomeShard<'_> {
                 continue;
             }
             if let Some(shard) = shard {
-                let batch = collected.entry(shard).or_default();
-                batch.commands.push(request);
-                batch.places.push(place);
+                collected.commands.push((shard, request));
+                collected.places.push(place);
                 continue;
             }
-            self.send_collected(&session, conn, &mut collected, &mut replies)
+            self.run_collected(&session, conn, &mut collected, &mut replies)
                 .await;
             let from = replies.encoded.len();
             let to = &mut replies.encoded;
@@ -514,10 +502,7 @@ impl HomeShard<'_> {
                     Spanning::Slot(_) => self.inbox,
                     _ => &session.inbox,
                 };
-                run_spanning(
-                    self.ctx, conn, self.id, inbox, spanning, &cmd_upper, &request, to,
-                )
-                .await;
+                run_spanning(self, inbox, conn, spanning, &cmd_upper, &request, to).await;
                 wake_blocking_waiters_home(conn.db, &cmd_upper, &request);
                 publish_pending_keyspace_events(self.inbox, self.id.index);
             } else {
@@ -525,7 +510,7 @@ impl HomeShard<'_> {
             }
             replies.added(place, from);
         }
-        self.send_collected(&session, conn, &mut collected, &mut replies)
+        self.run_collected(&session, conn, &mut collected, &mut replies)
             .await;
         drop(session);
         replies.write(out);
@@ -535,23 +520,13 @@ impl HomeShard<'_> {
     /// What a transaction needs from each shard: the keys of its commands, and the watched ones.
     fn parts(self, conn: &ConnState, queued: &[Queued]) -> BTreeMap<usize, Part> {
         let mut parts: BTreeMap<usize, Part> = BTreeMap::new();
-        for command in queued {
-            let access = Access::of(&command.cmd_upper);
-            for key in locks::keys_of(&command.cmd_upper, &command.request) {
-                let owner = route::owner_shard(key, self.id.total);
-                let part = parts.entry(owner).or_default();
-                part.locks.add_key(key.clone(), access);
-            }
-            if let Some(access) = locks::whole_shard(&command.cmd_upper, &command.request) {
-                let shards = match command.place {
-                    Place::Shard(shard) => shard..shard + 1,
-                    Place::Spanning(_) if !shards_are_nodes(self.ctx) => 0..self.id.total,
-                    Place::Home | Place::Spanning(_) => self.id.index..self.id.index + 1,
-                };
-                for shard in shards {
-                    parts.entry(shard).or_default().locks.add_whole(access);
-                }
-            }
+        for Queued {
+            cmd_upper,
+            request,
+            place,
+        } in queued
+        {
+            add_parts(&mut parts, self.ctx, self.id, *place, cmd_upper, request);
         }
         for entry in &conn.watch {
             let part = parts.entry(self.id.index).or_default();
@@ -567,51 +542,25 @@ impl HomeShard<'_> {
     }
 
     /// Run the commands that were put aside, all shards at the same time, and take in their replies.
-    async fn send_collected(
+    async fn run_collected(
         self,
         session: &Session,
         conn: &ConnState,
-        collected: &mut BTreeMap<usize, Collected>,
+        collected: &mut Collected,
         replies: &mut Replies,
     ) {
-        let mut here = None;
-        let mut asked = Vec::with_capacity(collected.len());
-        for (shard, Collected { commands, places }) in std::mem::take(collected) {
-            if shard == self.id.index {
-                here = Some((commands, places));
-                continue;
-            }
-            let (reply, transacted) = oneshot::channel();
-            let work = ShardWork::Transaction {
-                watched: Vec::new(),
-                db: conn.db,
-                commands,
-                reply,
-            };
-            // If the shard is gone, so is the sending end of the reply.
-            let _ = session.inbox[shard].send(work).await;
-            asked.push((places, transacted));
-        }
-        let mut take_in = |places: Vec<usize>, transacted| {
-            let mut values = match transacted {
-                Some(Transacted::Done(values)) => values.into_iter(),
-                // It said it was ready, so it can only have gone away since.
-                _ => Vec::new().into_iter(),
-            };
-            for place in places {
-                let gone = || Value::error(shard_unavailable_error());
-                let value = values.next().unwrap_or_else(gone);
-                replies.add(place, &value, conn.proto);
-            }
+        let Collected { commands, places } = std::mem::take(collected);
+        let shards = Shards {
+            ctx: self.ctx,
+            home: self.id,
+            inbox: &session.inbox,
+            db: conn.db,
         };
-        if let Some((commands, places)) = here {
-            let values =
-                coordinator::run_commands(self.ctx, self.inbox, self.id.index, conn.db, &commands);
-            take_in(places, Some(Transacted::Done(values)));
+        let values = shards.run_all(commands).await;
+        for (place, value) in places.into_iter().zip(&values) {
+            replies.add(place, value, conn.proto);
         }
-        for (places, transacted) in asked {
-            take_in(places, transacted.await.ok());
-        }
+        publish_pending_keyspace_events(self.inbox, self.id.index);
     }
 
     /// Run a command of a transaction that is not about keys. Most of them the shard's own dispatch can

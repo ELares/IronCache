@@ -68,33 +68,7 @@ pub use cmd_block::{
     BlockOp, BlockSpec, BlockTimeoutMs, block_timeout_reply, cmd_block_nonblocking,
     is_blocking_command, is_blocking_pop, parse_block, try_block_op, wake_keys_for_write,
 };
-// The PURE set-algebra combiner + its op enum (the single source of truth shared by the
-// single-shard set handlers and the cross-shard coordinator's gather-combine, COORDINATOR.md
-// #107, Stage 2b), and the INTERNAL `__ICSTORESET` dest-write verb token (client-unreachable;
-// only the coordinator issues it to write a spanning *STORE result to the dest owner).
-pub use cmd_set::{ICSTORESET, SetOp, set_combine};
-pub use cmd_sort::sort_reads_unnamed_keys;
-// The PURE zset-algebra combiner + its op / aggregate enums (the single source of truth
-// shared by the single-shard zset handlers and the cross-shard coordinator's gather-combine,
-// COORDINATOR.md #107, Stage 2b-2), and the INTERNAL `__ICSTOREZSET` dest-write verb token
-// (client-unreachable; only the coordinator issues it to write a spanning zset *STORE /
-// ZRANGESTORE result to the dest owner).
-pub use cmd_zset::{AggOp, Aggregate, ICSTOREZSET, ScoredMember, WeightedSource, zset_combine};
-// The PURE BITOP combiner (the single source of truth shared by the single-shard BITOP
-// handler and the cross-shard coordinator's gather-combine, COORDINATOR.md #107, Stage
-// 2b-3). The cross-shard BITOP reuses a plain routed `SET dest <bytes>` for its dest write
-// (SET clears the dest TTL by default, matching BITOP's blind-overwrite-clear-TTL), so
-// there is NO internal BITOP write verb.
-pub use cmd_bitmap::{bitop_compute, bitop_validate_op};
-// The PURE HyperLogLog union + estimator primitives (the single source of truth shared by
-// the single-shard PFCOUNT/PFMERGE handlers and the cross-shard coordinator's
-// gather-union-estimate, COORDINATOR.md #107, Stage 2b-3), plus the INTERNAL `__ICSTOREHLL`
-// dest-write verb token (client-unreachable; only the coordinator issues it to write a
-// merged HLL to the PFMERGE dest owner with the dest TTL PRESERVED).
-pub use cmd_hll::{
-    HLL_REGISTERS, ICSTOREHLL, estimate_reply, hll_from_regs, is_valid_dense, is_valid_hll,
-    merge_into, regs_reghisto,
-};
+pub use cmd_sort::{sort_patterns_stay, sort_reads_unnamed_keys};
 // The #89 single-source-of-truth command registry. `CommandClass` is also re-exported via
 // `route` (its legacy path) below; `Arity` is re-exported via `cmd_txn` (its legacy path).
 pub use command_spec::{
@@ -109,7 +83,7 @@ pub use dispatch::{
     command_allowed_pre_auth, dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace,
     dispatch_with_cmd, exec_denies, in_sync_replica_count, maybe_hot_swap_policy, parse_shutdown,
 };
-pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room};
+pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room, room_needed};
 pub use route::{
     CommandClass, KeySpec, classify, command_keys, owner_shard, owner_shard_set, single_key,
 };

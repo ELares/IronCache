@@ -30,6 +30,7 @@
 
 use crate::locks::{self, Held, LockSet};
 use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_state, shard_store};
+use crate::session::Refusal;
 use ironcache_env::Clock;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::Runtime;
@@ -38,8 +39,8 @@ use ironcache_server::dispatch::ServerContext;
 // `Admit` (evict_to_fit) + `Store` (used_memory) are brought into scope for the load-on-boot
 // maxmemory enforcement (durability fix #4); the concrete shard store implements both.
 use ironcache_server::{
-    CommandClass, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, classify,
-    dispatch_remote_keyed, dispatch_remote_whole_keyspace,
+    CommandClass, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, admit, classify,
+    dispatch_remote_keyed, dispatch_remote_whole_keyspace, maybe_hot_swap_policy, room_needed,
 };
 use ironcache_storage::{Admit, Store, Watch, WatchEntry};
 use std::cell::RefCell;
@@ -119,11 +120,13 @@ pub enum ShardWork {
         db: u32,
         /// The commands, in order.
         commands: Vec<Request>,
-        /// Where to send what came of it.
-        reply: oneshot::Sender<Transacted>,
+        /// Where to send their replies, in order, or why none of them has run.
+        reply: oneshot::Sender<Result<Vec<Value>, Refusal>>,
     },
     /// Hold locks here for a transaction that needs several shards, and run what it sends.
     Session(Box<crate::session::Join>),
+    /// Do a part of a command that needs several shards.
+    Step(crate::shards::Step),
     /// Watch keys of this shard for a client of another one.
     Watch {
         /// The database the client is in.
@@ -142,16 +145,13 @@ impl ShardWork {
     /// not in here: it asks for its locks itself.
     fn touches(&self) -> LockSet {
         let mut set = LockSet::default();
-        let mut add = |request: &Request| {
-            set.add_command(&crate::serve::ascii_upper(request.command()), request);
-        };
         match self {
-            ShardWork::Single { request, .. } => add(request),
-            ShardWork::Batch { requests, .. } => requests.iter().for_each(add),
+            ShardWork::Single { request, .. } => return LockSet::of_all([request]),
+            ShardWork::Batch { requests, .. } => return LockSet::of_all(requests),
             ShardWork::Transaction {
                 watched, commands, ..
             } => {
-                commands.iter().for_each(add);
+                set = LockSet::of_all(commands);
                 set.add_watched(watched);
             }
             ShardWork::Watch { keys, .. } => {
@@ -159,21 +159,11 @@ impl ShardWork {
                     set.add_key(key.clone(), locks::Access::Read);
                 }
             }
+            ShardWork::Step(step) => set = step.touches.clone(),
             ShardWork::Session(_) | ShardWork::Unwatch(_) => {}
         }
         set
     }
-}
-
-/// What came of a [`ShardWork::Transaction`].
-#[derive(Debug)]
-pub enum Transacted {
-    /// Every command ran. Their replies, in order.
-    Done(Vec<Value>),
-    /// A watched key has changed, so nothing ran.
-    Changed,
-    /// The shard takes no writes at the moment, so nothing ran.
-    Loading,
 }
 
 /// The reply for one [`ShardWork`]: the command's [`Value`] plus the counter deltas it
@@ -245,12 +235,25 @@ impl Inbox {
         }
     }
 
-    /// [`turn`] for `request`. A session has the locks already, so it never waits.
+    /// Whether this leads to a session. What comes by it has been let in already ([`let_in`]).
+    pub(crate) fn in_session(&self) -> bool {
+        self.in_session
+    }
+
+    /// [`turn`] for `request`.
     pub(crate) async fn turn(&self, request: &Request) -> Result<Option<Held>, ErrorReply> {
+        self.turn_for(|| LockSet::of_all([request])).await
+    }
+
+    /// [`turn`] for a command on this inbox. A session has the locks already, so it never waits.
+    pub(crate) async fn turn_for(
+        &self,
+        touches: impl Fn() -> LockSet,
+    ) -> Result<Option<Held>, ErrorReply> {
         if self.in_session {
             return Ok(None);
         }
-        turn(|| LockSet::of(&crate::serve::ascii_upper(request.command()), request)).await
+        turn(touches).await
     }
 }
 
@@ -798,14 +801,17 @@ pub(crate) fn run_shard_work(
             commands,
             reply,
         } => {
-            let done = if in_session {
-                Transacted::Done(run_commands(ctx, inbox, shard_index, db, &commands))
-            } else {
-                run_transaction(ctx, inbox, shard_index, &watched, db, &commands)
-            };
+            let done = run_transaction(ctx, &watched, db, &commands, in_session);
             let _ = reply.send(done);
+            publish_pending_keyspace_events(inbox, shard_index);
         }
         ShardWork::Session(join) => crate::session::join(ctx, inbox, shard_index, *join),
+        ShardWork::Step(step) => {
+            // Only a session sends one that writes, so it needs no check either.
+            debug_assert!(in_session || !step.touches.writes());
+            step.run(ctx);
+            publish_pending_keyspace_events(inbox, shard_index);
+        }
         ShardWork::Watch { db, keys, reply } => {
             if let Err(entries) = reply.send(watch_here(ctx, db, &keys)) {
                 // The client is gone.
@@ -846,48 +852,84 @@ pub(crate) fn has_changed(ctx: &ServerContext, watched: &[WatchEntry]) -> bool {
     watched.iter().any(|entry| store.watch_is_dirty(entry, now))
 }
 
-/// Run a transaction that this shard has all the keys of, unless it is not to run.
+/// Whether this shard can run a transaction now, or its part of one, or of a command that needs several
+/// shards. That is asked once, before any of it runs. What is let in runs to its end: it is not refused
+/// halfway, whatever happens to the shard in the meantime.
+///
+/// `writes` tells whether it writes here, and `room` about how many bytes of data it adds.
+pub(crate) fn let_in(
+    ctx: &ServerContext,
+    writes: impl FnOnce() -> bool,
+    room: impl FnOnce() -> u64,
+    watched: &[WatchEntry],
+) -> Result<(), Refusal> {
+    if crate::serve::is_shard_closed() && writes() {
+        return Err(Refusal::Loading);
+    }
+    // This comes before the watched keys, as in Redis: they may be evicted here.
+    if ctx.maxmemory() > 0 && !make_room(ctx, room()) {
+        return Err(Refusal::OutOfMemory);
+    }
+    if has_changed(ctx, watched) {
+        return Err(Refusal::Changed);
+    }
+    Ok(())
+}
+
+/// Make room on this shard for about `room` bytes of data. Returns whether they may be added.
+fn make_room(ctx: &ServerContext, room: u64) -> bool {
+    if room == 0 {
+        return true;
+    }
+    ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
+    let env = shard_env();
+    let mut env = env.borrow_mut();
+    let now = UnixMillis(env.now_unix_millis());
+    let store = this_shards_store(ctx);
+    let mut store = store.borrow_mut();
+    let state = shard_state();
+    let mut state = state.borrow_mut();
+    let generation = &mut state.last_policy_generation;
+    maybe_hot_swap_policy(&ctx.runtime, &mut *env, &mut *store, generation);
+    let mut deltas = CounterDeltas::default();
+    let made = admit(ctx, &mut *store, now, room, &mut deltas);
+    state.counters.apply(deltas);
+    made.is_ok()
+}
+
+/// Run `commands`, a transaction or a part of one, on this shard, which owns all their keys, with nothing
+/// in between. They all see the same time, like the commands of a transaction that stays on the client's
+/// own shard. They run if they are [`let_in`], and in a session (`in_session`) they have been already.
+///
+/// Publishing the keyspace events this causes is up to the caller.
 pub(crate) fn run_transaction(
     ctx: &ServerContext,
-    inbox: &Inbox,
-    shard_index: usize,
     watched: &[WatchEntry],
     db: u32,
     commands: &[Request],
-) -> Transacted {
-    if crate::serve::is_shard_closed()
-        && commands.iter().any(|request| {
-            ironcache_server::is_write(&crate::serve::ascii_upper(request.command()))
-        })
-    {
-        return Transacted::Loading;
+    in_session: bool,
+) -> Result<Vec<Value>, Refusal> {
+    if !in_session {
+        let names = || {
+            commands
+                .iter()
+                .map(|request| (crate::serve::ascii_upper(request.command()), request))
+        };
+        let writes = || names().any(|(cmd_upper, _)| ironcache_server::is_write(&cmd_upper));
+        let room = || {
+            names()
+                .map(|(cmd_upper, request)| room_needed(&cmd_upper, request))
+                .sum()
+        };
+        let_in(ctx, writes, room, watched)?;
     }
-    if has_changed(ctx, watched) {
-        return Transacted::Changed;
-    }
-    Transacted::Done(run_commands(ctx, inbox, shard_index, db, commands))
-}
-
-/// Run `commands` on this shard, which owns all their keys, with nothing in between. They all see the
-/// same time, like the commands of a transaction that stays on the client's own shard.
-pub(crate) fn run_commands(
-    ctx: &ServerContext,
-    inbox: &Inbox,
-    shard_index: usize,
-    db: u32,
-    commands: &[Request],
-) -> Vec<Value> {
     let now = UnixMillis(shard_env().borrow().now_unix_millis());
-    let replies = commands
-        .iter()
-        .map(|request| {
-            let reply = run_keyed_at(ctx, request, db, now);
-            crate::serve::wake_blocking_waiters_for_shard(db, request);
-            reply.value
-        })
-        .collect();
-    publish_pending_keyspace_events(inbox, shard_index);
-    replies
+    let replies = commands.iter().map(|request| {
+        let reply = run_keyed_at(ctx, request, db, now, true);
+        crate::serve::wake_blocking_waiters_for_shard(db, request);
+        reply.value
+    });
+    Ok(replies.collect())
 }
 
 /// Run ONE unit of remote keyed work against THIS shard's thread-local state, returning
@@ -1060,6 +1102,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
                 &mut shard_generation,
                 &mut deltas,
                 request,
+                in_session,
             )
         };
         drop(env_ref);
@@ -1314,7 +1357,7 @@ pub async fn run_on_owner(
 ) -> Value {
     if owner == home.index {
         match inbox.turn(request).await {
-            Ok(_turn) => run_local_keyed(ctx, request, db).value,
+            Ok(_turn) => run_local_keyed(inbox, ctx, request, db).value,
             Err(error) => Value::error(error),
         }
     } else {
@@ -1609,13 +1652,25 @@ pub async fn fan_out_save(
 /// them, like every other home-core path). Every per-shard borrow is taken + released
 /// inside this synchronous call (the no-borrow-across-await contract).
 #[must_use]
-pub fn run_local_keyed(ctx: &ServerContext, request: &Request, db: u32) -> ShardReply {
+pub fn run_local_keyed(
+    inbox: &Inbox,
+    ctx: &ServerContext,
+    request: &Request,
+    db: u32,
+) -> ShardReply {
     let now = UnixMillis(shard_env().borrow().now_unix_millis());
-    run_keyed_at(ctx, request, db, now)
+    run_keyed_at(ctx, request, db, now, inbox.in_session)
 }
 
-/// [`run_local_keyed`] at a time the caller has read, for several commands that belong together.
-fn run_keyed_at(ctx: &ServerContext, request: &Request, db: u32, now: UnixMillis) -> ShardReply {
+/// [`run_local_keyed`] at a time the caller has read, for several commands that belong together, and that
+/// may have been [`let_in`] together.
+fn run_keyed_at(
+    ctx: &ServerContext,
+    request: &Request,
+    db: u32,
+    now: UnixMillis,
+    let_in: bool,
+) -> ShardReply {
     let env = shard_env();
     let store_rc = this_shards_store(ctx);
     let state_rc = shard_state();
@@ -1635,6 +1690,7 @@ fn run_keyed_at(ctx: &ServerContext, request: &Request, db: u32, now: UnixMillis
             &mut shard_generation,
             &mut deltas,
             request,
+            let_in,
         );
         drop(env_ref);
         lazy_expired = store.take_lazy_expired();

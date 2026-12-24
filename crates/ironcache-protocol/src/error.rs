@@ -739,9 +739,9 @@ impl ErrorReply {
     }
 
     /// `ERR numkeys should be greater than 0` - the reply Redis emits (src/t_set.c
-    /// `sintercardCommand` -> `addReplyError(c, "numkeys should be greater than 0")`) when
-    /// SINTERCARD's `numkeys` argument is <= 0. Byte-exact. A NON-integer numkeys is the
-    /// separate not-an-integer error; this is specifically the non-positive case.
+    /// `sintercardCommand`, src/t_list.c `lmpopGenericCommand`, src/t_zset.c
+    /// `zmpopGenericCommand`) when the `numkeys` argument of SINTERCARD, LMPOP or ZMPOP is
+    /// <= 0, or no integer. Byte-exact.
     #[must_use]
     pub fn numkeys_should_be_positive() -> Self {
         ErrorReply::new(ErrorCode::Err, "numkeys should be greater than 0")
@@ -758,10 +758,20 @@ impl ErrorReply {
         )
     }
 
+    /// `ERR at least 1 input key is needed for '<cmd>' command` - the reply Redis emits
+    /// (src/t_zset.c `zunionInterDiffGenericCommand`) when the `numkeys` argument of ZUNION,
+    /// ZINTERSTORE, ZINTERCARD and the like is <= 0. Byte-exact.
+    #[must_use]
+    pub fn no_input_keys(cmd: &str) -> Self {
+        ErrorReply::new(
+            ErrorCode::Err,
+            format!("at least 1 input key is needed for '{cmd}' command"),
+        )
+    }
+
     /// `ERR LIMIT can't be negative` - the reply Redis emits (src/t_set.c
-    /// `sintercardCommand`) when SINTERCARD's optional `LIMIT` argument is negative.
-    /// Byte-exact. A NON-integer LIMIT is the separate not-an-integer error; this is
-    /// specifically the negative case.
+    /// `sintercardCommand`) when the optional `LIMIT` argument of SINTERCARD or ZINTERCARD is
+    /// negative, or no integer. Byte-exact.
     #[must_use]
     pub fn limit_cant_be_negative() -> Self {
         ErrorReply::new(ErrorCode::Err, "LIMIT can't be negative")
@@ -862,15 +872,22 @@ impl ErrorReply {
         ErrorReply::new(ErrorCode::Err, "resulting score is not a number (NaN)")
     }
 
-    /// `ERR One or more scalars selected for the SORT operation are not numbers.` - the
-    /// reply Redis emits (src/sort.c `sortCommand`) when a NUMERIC (non-ALPHA) SORT
-    /// encounters an element (or BY weight) that does not parse as a double. Byte-exact.
+    /// `ERR One or more scores can't be converted into double` - the reply Redis emits (src/sort.c
+    /// `sortCommand`) when a SORT without ALPHA comes across an element, or a BY weight, that is not a
+    /// number. Byte-exact.
     #[must_use]
     pub fn sort_not_numbers() -> Self {
-        ErrorReply::new(
-            ErrorCode::Err,
-            "One or more scalars selected for the SORT operation are not numbers.",
-        )
+        ErrorReply::err("One or more scores can't be converted into double")
+    }
+
+    /// The reply of Redis in cluster mode to a SORT whose `option`, `BY` or `GET`, has a pattern that can
+    /// lead to keys in another slot than that of the source. Byte-exact.
+    #[must_use]
+    pub fn sort_pattern_leaves_slot(option: &str) -> Self {
+        ErrorReply::err(format!(
+            "{option} option of SORT denied in Cluster mode when keys formed by the pattern may be in \
+             different slots."
+        ))
     }
 
     /// `ERR bit offset is not an integer or out of range` - the reply Redis emits

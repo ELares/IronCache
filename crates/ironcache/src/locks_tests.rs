@@ -293,17 +293,21 @@ fn commands_lock_what_they_touch() {
                 .map(|arg| Bytes::copy_from_slice(arg.as_bytes()))
                 .collect(),
         };
-        let name = request.args[0].clone();
-        LockSet::of(&name, &request)
+        LockSet::of_all([&request])
     };
     assert_eq!(of("GET k"), reads(&["k"]));
     assert_eq!(of("SET k v"), writes(&["k"]));
     assert_eq!(of("SET k k"), writes(&["k"]));
     assert_eq!(of("MGET a b"), reads(&["a", "b"]));
     assert_eq!(of("MSET a 1 b 2"), writes(&["a", "b"]));
-    assert_eq!(of("BITOP AND to a b"), writes(&["to", "a", "b"]));
+    assert_eq!(of("MSETNX a 1 b 2"), writes(&["a", "b"]));
+    assert_eq!(of("RENAME a b"), writes(&["a", "b"]));
+    assert_eq!(of("SMOVE a b m"), writes(&["a", "b"]));
+    assert_eq!(of("BLMOVE a b LEFT RIGHT 0"), writes(&["a", "b"]));
+    assert_eq!(of("LMPOP 2 a b LEFT"), writes(&["a", "b"]));
     assert_eq!(of("WATCH a b"), reads(&["a", "b"]));
     assert_eq!(of("BLPOP a b 0"), writes(&["a", "b"]));
+    assert_eq!(of("PFCOUNT a b"), reads(&["a", "b"]));
     assert_eq!(of("PING"), LockSet::default());
     assert_eq!(of("SELECT 1"), LockSet::default());
     assert_eq!(of("NOSUCHCOMMAND k"), LockSet::default());
@@ -312,8 +316,42 @@ fn commands_lock_what_they_touch() {
     assert_eq!(of("FLUSHALL"), LockSet::whole(Access::Write));
     assert_eq!(of("SWAPDB 0 1"), LockSet::whole(Access::Write));
 
+    // These write to one of their keys, and read the others.
+    let to = |write: &'static str, read: &[&'static str]| set(read, &[write]);
+    assert_eq!(of("COPY from to"), to("to", &["from"]));
+    assert_eq!(of("BITOP AND to a b"), {
+        let mut set = writes(&["to"]);
+        set.add_key(Bytes::from_static(b"a"), Access::Read);
+        set.add_key(Bytes::from_static(b"b"), Access::Read);
+        set
+    });
+    for command in [
+        "SINTERSTORE to a b",
+        "SUNIONSTORE to a b",
+        "SDIFFSTORE to a b",
+        "ZINTERSTORE to 2 a b",
+        "ZUNIONSTORE to 2 a b",
+        "ZDIFFSTORE to 2 a b",
+        "ZRANGESTORE to a 0 -1",
+        "PFMERGE to a b",
+    ] {
+        let set = of(command);
+        assert_eq!(
+            set.keys[0],
+            (Bytes::from_static(b"to"), Access::Write),
+            "{command}"
+        );
+        assert!(
+            set.keys[1..]
+                .iter()
+                .all(|(_, access)| *access == Access::Read),
+            "{command}"
+        );
+    }
+
     // The patterns lead to keys that the command does not name.
-    let mut sort = writes(&["list", "to"]);
+    assert_eq!(of("SORT list"), reads(&["list"]));
+    let mut sort = to("to", &["list"]);
     assert_eq!(of("SORT list STORE to"), sort);
     sort.add_whole(Access::Read);
     assert_eq!(of("SORT list BY w_* STORE to"), sort);
