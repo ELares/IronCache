@@ -84,7 +84,8 @@ ENCODING) have one blob format to target, validated against the oracle
 > always valid and Redis-loadable at any cardinality (the compact intset/listpack/skiplist/quicklist
 > encodings are a size optimization, not a correctness requirement), so a set, hash, zset, or list
 > `DUMP`ed here `RESTORE`s on a real Redis with identical members/fields/scores/order (+inf/-inf
-> preserved). `RESTORE` (decode) accepts the **STRING type, the SET type in all three RDB encodings**
+> preserved). A hash with field TTLs is emitted as `RDB_TYPE_HASH_METADATA`, so it keeps them; Redis can
+> read that from 7.4 on. `RESTORE` (decode) accepts the **STRING type, the SET type in all three RDB encodings**
 > (intset, listpack, and the plain length-prefixed set), **the HASH type in ALL of its encodings** (the
 > non-field-TTL listpack and plain length-prefixed hash, AND the four Redis 7.4+ field-TTL forms
 > `RDB_TYPE_HASH_METADATA` / `RDB_TYPE_HASH_LISTPACK_EX` plus their pre-GA variants, decoded WITH each

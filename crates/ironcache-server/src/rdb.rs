@@ -94,6 +94,10 @@ pub(crate) const QUICKLIST_NODE_CONTAINER_PACKED: u64 = 2;
 /// while the type-0 string encoding is version-independent.
 pub(crate) const DUMP_RDB_VERSION: u16 = 9;
 
+/// The RDB version of Redis 7.4, the first one with field deadlines ([`RDB_TYPE_HASH_METADATA`]). An
+/// older redis refuses a DUMP that carries it because of its version, and not as damaged.
+pub(crate) const HASH_METADATA_RDB_VERSION: u16 = 12;
+
 /// The highest RDB footer version RESTORE accepts (matching Redis 8.x `RDB_VERSION`). A newer version
 /// is refused as [`ErrorReply::restore_bad_payload`], exactly as redis refuses a too-new payload.
 ///

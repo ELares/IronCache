@@ -14,7 +14,9 @@
 //! DUMP (encode) emits the STRING type (`RDB_TYPE_STRING = 0`), and the SET, HASH, ZSET, and LIST
 //! aggregate types in their PLAIN RDB forms -- `RDB_TYPE_SET` (2), `RDB_TYPE_HASH` (4), `RDB_TYPE_ZSET_2`
 //! (5, 8-byte little-endian binary-double scores), and `RDB_TYPE_LIST` (1, the element count then each
-//! element as a raw RDB string in head-to-tail order). Because a HyperLogLog is stored AS a string (`cmd_hll`),
+//! element as a raw RDB string in head-to-tail order). A hash some of whose fields have a deadline is
+//! emitted as `RDB_TYPE_HASH_METADATA` (24) instead, the form that Redis 7.4 has for it, so the deadlines
+//! are not lost. Because a HyperLogLog is stored AS a string (`cmd_hll`),
 //! the string path also gives HLL DUMP/RESTORE byte-interop for free (#242 part 2: an HLL DUMPed here
 //! RESTOREs + PFCOUNTs identically on redis).
 //!
@@ -23,7 +25,8 @@
 //! compact encodings are a SIZE optimization, not a correctness requirement -- so a plain-form blob is
 //! ALWAYS valid and always redis-loadable, regardless of the value's internal encoding on our side. Our
 //! footer stamps the conservative [`DUMP_RDB_VERSION`] and RESTORE compatibility is dump-low/accept-high
-//! (a modern redis is a higher RDB version >= 9), so a real redis accepts our blobs. (A future PR could
+//! (a modern redis is a higher RDB version >= 9), so a real redis accepts our blobs. (Only a hash with
+//! field deadlines carries [`HASH_METADATA_RDB_VERSION`], since no older redis can read it. A future PR could
 //! emit the compact forms as a size optimization; out of scope here.) DUMP of a LIST likewise emits its
 //! PLAIN `RDB_TYPE_LIST` form, and this needs NO listpack writer: redis's RESTORE fully loads the plain
 //! list (reading the length as an element count, pushing each RDB string to the tail, then
@@ -73,11 +76,12 @@ use ironcache_storage::{
     DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
 
+use crate::cmd_hash::{HashView, read_hash};
 use crate::rdb::{
-    DECODE_PREALLOC_CAP, DUMP_RDB_VERSION, LpElem, QUICKLIST_NODE_CONTAINER_PACKED,
-    QUICKLIST_NODE_CONTAINER_PLAIN, RDB_TYPE_HASH, RDB_TYPE_HASH_LISTPACK,
-    RDB_TYPE_HASH_LISTPACK_EX, RDB_TYPE_HASH_LISTPACK_EX_PRE_GA, RDB_TYPE_HASH_METADATA,
-    RDB_TYPE_HASH_METADATA_PRE_GA, RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST,
+    DECODE_PREALLOC_CAP, DUMP_RDB_VERSION, HASH_METADATA_RDB_VERSION, LpElem,
+    QUICKLIST_NODE_CONTAINER_PACKED, QUICKLIST_NODE_CONTAINER_PLAIN, RDB_TYPE_HASH,
+    RDB_TYPE_HASH_LISTPACK, RDB_TYPE_HASH_LISTPACK_EX, RDB_TYPE_HASH_LISTPACK_EX_PRE_GA,
+    RDB_TYPE_HASH_METADATA, RDB_TYPE_HASH_METADATA_PRE_GA, RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST,
     RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_LIST_ZIPLIST, RDB_TYPE_SET, RDB_TYPE_SET_INTSET,
     RDB_TYPE_SET_LISTPACK, RDB_TYPE_STRING, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2, RDB_TYPE_ZSET_LISTPACK,
     RestoreParseError, crc64, intset_iter, listpack_iter, parse_ascii_double,
@@ -109,7 +113,12 @@ type ZSetPairs = Vec<(Vec<u8>, f64)>;
 /// and then the little-endian CRC-64 (which covers the body AND the version), exactly as redis's DUMP
 /// does. Shared by every `serialize_*` so the footer is written in ONE place.
 fn push_dump_footer(payload: &mut Vec<u8>) {
-    payload.extend_from_slice(&DUMP_RDB_VERSION.to_le_bytes());
+    push_footer(payload, DUMP_RDB_VERSION);
+}
+
+/// [`push_dump_footer`] for a payload that needs another RDB version.
+fn push_footer(payload: &mut Vec<u8>, version: u16) {
+    payload.extend_from_slice(&version.to_le_bytes());
     let crc = crc64(0, payload);
     payload.extend_from_slice(&crc.to_le_bytes());
 }
@@ -144,18 +153,41 @@ pub fn serialize_set(members: &[Vec<u8>]) -> Vec<u8> {
 
 /// Serialize a HASH as a full DUMP blob in the PLAIN `RDB_TYPE_HASH` form: the type byte, the
 /// field/value PAIR count (an RDB length), then each pair as TWO raw RDB strings (field then value),
-/// then the version + CRC-64 footer. Plain-form rationale as for [`serialize_set`]; a plain hash
-/// carries NO field TTLs (the field-TTL encodings are a separate tracked follow-up). `pairs` is the
+/// then the version + CRC-64 footer. Plain-form rationale as for [`serialize_set`]. `pairs` is the
 /// [`ironcache_storage::HashValue::pairs`] snapshot, borrowed to avoid a clone.
+///
+/// The plain form has no room for deadlines. If `deadline` has one for any of the fields, the blob is
+/// of the type `RDB_TYPE_HASH_METADATA` instead: the earliest of the deadlines (8 bytes, little-endian,
+/// milliseconds) comes before the count, and before each pair how much later its own is, plus 1, as an
+/// RDB length (0: it has none). [`deserialize_hash_metadata`] is the other direction.
 #[must_use]
-pub fn serialize_hash(pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let mut payload = vec![RDB_TYPE_HASH];
+pub fn serialize_hash(
+    pairs: &[(Vec<u8>, Vec<u8>)],
+    deadline: impl Fn(&[u8]) -> Option<UnixMillis>,
+) -> Vec<u8> {
+    let earliest = pairs.iter().filter_map(|(field, _)| deadline(field)).min();
+    let mut payload = Vec::new();
+    if let Some(earliest) = earliest {
+        payload.push(RDB_TYPE_HASH_METADATA);
+        payload.extend_from_slice(&earliest.0.to_le_bytes());
+    } else {
+        payload.push(RDB_TYPE_HASH);
+    }
     write_rdb_len(&mut payload, pairs.len() as u64);
     for (field, value) in pairs {
+        if let Some(earliest) = earliest {
+            let later = |at: UnixMillis| (at.0 - earliest.0).saturating_add(1);
+            write_rdb_len(&mut payload, deadline(field).map_or(0, later));
+        }
         write_rdb_string(&mut payload, field);
         write_rdb_string(&mut payload, value);
     }
-    push_dump_footer(&mut payload);
+    let version = if earliest.is_some() {
+        HASH_METADATA_RDB_VERSION
+    } else {
+        DUMP_RDB_VERSION
+    };
+    push_footer(&mut payload, version);
     payload
 }
 
@@ -841,11 +873,12 @@ fn deserialize_list(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
 
 /// `DUMP key` -> the serialized value as a bulk string, or the null bulk string for a missing key.
 /// Serializes the STRING type (an HLL is a string, so it works too) and the SET / HASH / ZSET / LIST
-/// aggregate types in their plain RDB forms; DUMP of a STREAM is still a typed "unsupported" error
-/// rather than a wrong blob (a tracked follow-up). DUMP has no WRONGTYPE (it serializes whatever type
-/// is present). READ-ONLY: a STRING serializes straight from the read view, and a collection is read
+/// aggregate types in their plain RDB forms (a hash with its field deadlines); DUMP of a STREAM is still
+/// a typed "unsupported" error rather than a wrong blob (a tracked follow-up). DUMP has no WRONGTYPE (it
+/// serializes whatever type is present). READ-ONLY: a STRING serializes straight from the read view, and a collection is read
 /// through the typed mutable view with [`RmwAction::Keep`] (the established read-via-`rmw_mut`
-/// pattern), so no write / dirty / replication happens.
+/// pattern), so no write / dirty / replication happens. A hash is read like by HGETALL: fields whose time
+/// is up are removed and not in the blob, and if there is nothing else, there is no such key.
 pub fn cmd_dump<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("dump"));
@@ -855,12 +888,15 @@ pub fn cmd_dump<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     // original string-only path; a missing key is the null bulk. The collection accessors live only on
     // the typed MUTABLE view (`OccupiedEntryMut` carries no string-bytes accessor), so a NON-string
     // value falls through to the `rmw_mut` read below. The read borrow ends before that call.
-    match store.read(db, key, now) {
+    let data_type = match store.read(db, key, now) {
         None => return Value::Null,
         Some(v) if v.data_type() == DataType::String => {
             return Value::BulkString(Some(Bytes::from(serialize_string(v.as_bytes()))));
         }
-        Some(_) => {}
+        Some(v) => v.data_type(),
+    };
+    if data_type == DataType::Hash {
+        return read_hash(store, db, now, key, dump_hash);
     }
     // A collection: read its contents through the typed mutable view and encode the matching plain RDB
     // form. `Keep` means no mutation, so this is a pure read despite using `rmw_mut`.
@@ -874,9 +910,6 @@ pub fn cmd_dump<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                 DataType::Set => o.as_set_mut().map_or(Value::Null, |s| {
                     Value::BulkString(Some(Bytes::from(serialize_set(&s.members()))))
                 }),
-                DataType::Hash => o.as_hash_mut().map_or(Value::Null, |h| {
-                    Value::BulkString(Some(Bytes::from(serialize_hash(&h.pairs()))))
-                }),
                 DataType::ZSet => o.as_zset_mut().map_or(Value::Null, |z| {
                     Value::BulkString(Some(Bytes::from(serialize_zset(&z.members_with_scores()))))
                 }),
@@ -886,10 +919,11 @@ pub fn cmd_dump<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                 DataType::List => o.as_list_mut().map_or(Value::Null, |l| {
                     Value::BulkString(Some(Bytes::from(serialize_list(&l.range(0, -1)))))
                 }),
-                // STREAM DUMP is not emitted yet. A STRING here would be the impossible race noted above.
-                DataType::Stream | DataType::String => Value::error(ErrorReply::err(
-                    "DUMP of this value type is not yet supported",
-                )),
+                // STREAM DUMP is not emitted yet. A STRING or a HASH here would be the impossible race
+                // noted above.
+                DataType::Stream | DataType::String | DataType::Hash => Value::error(
+                    ErrorReply::err("DUMP of this value type is not yet supported"),
+                ),
             },
             RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
         };
@@ -899,6 +933,16 @@ pub fn cmd_dump<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
             reply,
         }
     })
+}
+
+/// The DUMP reply for a hash: the null bulk string if it has no fields any more.
+fn dump_hash(hash: &HashView<'_>) -> Value {
+    let pairs = hash.pairs();
+    if pairs.is_empty() {
+        return Value::Null;
+    }
+    let blob = serialize_hash(&pairs, |field| hash.deadline(field));
+    Value::BulkString(Some(Bytes::from(blob)))
 }
 
 /// `RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ freq]` -> `+OK`.
@@ -1855,6 +1899,41 @@ mod tests {
     // A realistic absolute unix-ms deadline base (well after NOW), so a restored deadline is in the
     // future and its high bit is clear (a valid i64 timestamp for HPEXPIRETIME).
     const BASE_DEADLINE_MS: u64 = 2_000_000_000_000;
+
+    #[test]
+    fn a_hash_with_deadlines_is_written_in_the_form_of_redis_7_4() {
+        let pairs = [
+            (b"a".to_vec(), b"1".to_vec()),
+            (b"b".to_vec(), b"2".to_vec()),
+            (b"c".to_vec(), b"3".to_vec()),
+        ];
+        let blob = serialize_hash(&pairs, |field| match field {
+            b"a" => Some(UnixMillis(BASE_DEADLINE_MS + 1_000)),
+            b"b" => Some(UnixMillis(BASE_DEADLINE_MS)),
+            _ => None,
+        });
+        let mut expected = vec![24];
+        // The earliest deadline, and the number of fields.
+        expected.extend_from_slice(&BASE_DEADLINE_MS.to_le_bytes());
+        expected.push(3);
+        // How much later the deadline of the field is, plus 1 (1001, in two bytes), and the pair.
+        expected.extend_from_slice(b"\x43\xe9\x01a\x011");
+        expected.extend_from_slice(b"\x01\x01b\x012");
+        expected.extend_from_slice(b"\x00\x01c\x013");
+        // The version of the format.
+        expected.extend_from_slice(&[12, 0]);
+        assert_eq!(blob[..blob.len() - 8], expected);
+
+        let (fields, deadlines) = deserialize_hash(&blob).unwrap();
+        assert_eq!(fields, pairs);
+        assert_eq!(
+            deadlines,
+            [
+                (b"a".to_vec(), UnixMillis(BASE_DEADLINE_MS + 1_000)),
+                (b"b".to_vec(), UnixMillis(BASE_DEADLINE_MS)),
+            ]
+        );
+    }
 
     #[test]
     fn restore_metadata_ga_hash_decodes_delta_ttls() {
@@ -3041,7 +3120,7 @@ mod tests {
     #[test]
     fn serialize_hash_golden_byte_layout() {
         // A one-pair hash {"f":"vv"}: type(4), PAIR count(1), field string then value string.
-        let blob = serialize_hash(&[(b"f".to_vec(), b"vv".to_vec())]);
+        let blob = serialize_hash(&[(b"f".to_vec(), b"vv".to_vec())], |_| None);
         let mut expect = vec![RDB_TYPE_HASH, 1, 1, b'f', 2, b'v', b'v'];
         let body_len = expect.len();
         expect.extend_from_slice(&DUMP_RDB_VERSION.to_le_bytes());

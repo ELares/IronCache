@@ -9,6 +9,8 @@ use ironcache_store::ShardStore;
 
 #[path = "extreme_arguments_tests.rs"]
 mod extreme_arguments;
+#[path = "hash_deadline_tests.rs"]
+mod hash_deadlines;
 
 /// The store type the dispatch tests drive: the concrete per-shard store wired
 /// with a real eviction policy (so it satisfies the `Admit` bound dispatch now
