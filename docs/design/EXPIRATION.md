@@ -1,16 +1,16 @@
-# Design: TTL expiration (per-shard timing wheel, lazy backstop, background reclamation)
+# Design: TTL expiration (per-shard timing wheel, lazy backstop)
 
 Issue: #51. Decisions: ADR-0002/0005 (shared-nothing per-shard), ADR-0003
-(determinism), ADR-0014 (no fork). Related: #34 (storage hooks), #111 (TTL bits),
-#48 (volatile-* eviction), #60 (replica DEL propagation).
+(determinism), ADR-0014 (no fork), ADR-0034 (what counts towards `maxmemory`).
+Related: #34 (storage hooks), #111 (TTL bits), #48 (volatile-* eviction), #60
+(replica DEL propagation).
 
 ## Goal and scope
 
 The TTL subsystem must bound the memory held by expired-but-not-reclaimed keys,
-expire deterministically (so a seeded replay and a replica agree), support native
-per-element TTLs, and never block the hot path while freeing large values. This
-specifies a per-shard hierarchical timing wheel with a lazy-on-access backstop and
-a background reclamation queue.
+expire deterministically (so a seeded replay and a replica agree), and never hold
+up commands for long, however many keys expire at once. This specifies a per-shard
+hierarchical timing wheel with a lazy-on-access backstop.
 
 ## Why not Redis's model
 
@@ -24,57 +24,81 @@ expiries exactly per shard instead.
 
 ## Design
 
+### Lazy backstop
+
+- On `Read`/`RMW` (the storage hooks, #34), a key whose deadline has passed is
+  removed and treated as absent, even if the wheel has not come to it yet. This is
+  the correctness backstop that guarantees an expired key is never observed. The
+  wheel is only there to free the memory of keys that nobody asks for.
+
 ### Per-shard hierarchical timing wheel
 
-- Each shard owns a hierarchical timing wheel keyed by deadline; a command that
-  sets a TTL registers a copy of the key in the wheel slot for its expiry. The
-  owning core advances the wheel on its own clock (through the Env seam, ADR-0003,
-  so a seeded replay fires the same expiries). Advancing a slot yields exactly the
-  keys due, with no random sampling and no CPU scan of unrelated keys: O(due keys),
-  not O(keyspace).
-- The object has no link to its entry in the wheel, so the entry stays when the key
-  is deleted or gets another deadline. It can do no harm, because the deadline in
-  the object decides, but it takes memory. When the wheel has more than one and a
-  half times as many entries as there are keys with a deadline, and 64 more, the
-  shard goes through it, a few entries with each command and up to 2,000 every 100
-  ms, and drops the old ones. What the wheel takes counts towards `maxmemory`
-  (ADR-0034).
+- The store of each shard owns a timing wheel, and starts a timer for every deadline
+  that a key gets, wherever the deadline comes from: a command, `RENAME`, `COPY` and
+  `RESTORE`, a snapshot, a primary that this node replicates, another node that hands
+  over a slot. Only two functions of the store give a key a deadline, and both of
+  them start the timer. No command has to think of it.
+- The wheel has four levels of 64 slots each. A slot of the first level is for 100
+  ms, and a slot of every other level for as long as the whole level below it. A
+  timer goes into the lowest level that reaches its deadline, and moves down when the
+  time of its slot comes. Beyond 19 days it goes round the last level until it is near
+  enough. So there is no random sampling, nothing is sorted, and no other keys are
+  looked at: O(due keys), not O(keyspace).
+- The owning core advances the wheel on its own clock (through the Env seam, ADR-0003,
+  so a seeded replay fires the same expiries). It goes from one filled slot to the
+  next, so an idle shard has nothing to do.
+- A timer takes 16 bytes, however long the key is: it names the key by its table and
+  its hash, by which the store finds it as fast as any key. What the wheel takes
+  counts towards `maxmemory` (ADR-0034).
 - The wheel is shard-local (no cross-core sharing, ADR-0005); there is no global
   expiry structure and no lock.
 
-### Lazy backstop
+### Old timers
 
-- On `Read`/`RMW` (the storage hooks, #34), if a key's deadline has passed it is
-  treated as absent and queued for reclamation, even if the wheel has not yet
-  advanced to it. This is the correctness backstop that guarantees an expired key
-  is never observed, independent of wheel granularity.
+- The object does not know where in the wheel its timer is, so a timer stays when its
+  key is deleted or gets another deadline. It can do no harm, because the store looks
+  at the key before it removes it, but it takes memory. When there are more than one
+  and a half times as many timers as keys with a deadline, and 64 more, the shard goes
+  through the wheel and drops the old ones: four looks for each timer that it starts,
+  and up to 2,000 every 100 ms.
+- Every timer has a number, one byte, and the object keeps the number of its own
+  (OBJECT_LAYOUT #111). So the shard can tell which timer is the current one also when
+  a key is written again all day and always ends at midnight.
 
-### Background reclamation (no hot-path stall, no fork)
+### A little at a time
 
-- Freeing a large value can be expensive, so expiry enqueues the value on a
-  per-shard background reclamation queue rather than freeing inline; the owning
-  core drains it in bounded batches between commands. This keeps a single expiry
-  of a multi-megabyte value off the command's latency, and uses background work,
-  never `fork()` (invariant 4, ADR-0014). The queue is bounded; if it backs up,
-  reclamation pressure feeds admission (#137).
+- Millions of keys can get the same deadline, for example when a cache is filled at
+  once. A command removes 20 expired keys at most before it runs, and the background
+  task of the shard 100 at a time. While there are more, that task comes back after a
+  millisecond, and clients get their turn in between.
+- The same goes for the timers that move down a level. The clock of the wheel stands
+  still until all of them have arrived. With 5 million keys that have the same TTL, the
+  longest single step took 7 ms. It was 428 ms when a slot moved down in one go.
+- When the clock of the computer is set back, or ahead by years, all timers have to
+  find their slots again. They do so in the same way. If it is set back by less than a
+  minute, the wheel just waits for it.
 
-### Determinism and replicas
+### Who removes keys, and who does not
 
-- Because the wheel advances through the Env clock (ADR-0003), expiry decisions
-  are byte-identical on a seeded replay and reproducible in DST (#95/#160). On a
-  replica, expiry follows the propagated effect rather than firing independently
+- With `notify-keyspace-events`, each removal makes an `expired` event, whether a
+  command found the key or nobody asked for it.
+- On a replica, expiry follows the propagated effect rather than firing independently
   (the master is authoritative for the expiry `DEL`, #60), so a replica never
-  expires a key the master still holds, avoiding the master/replica logical-memory
-  drift Redis has.
+  removes a key the master still holds, avoiding the master/replica logical-memory
+  drift Redis has. It does not show an expired key to its clients.
+- A shard that is being handed over to a new process removes nothing either: its data
+  must not change any more.
+- After `DEBUG SET-ACTIVE-EXPIRE 0`, for tests, only the lazy backstop works.
 
-### Native per-element TTLs
+## Not built
 
-- The wheel registers a (key, optional element) deadline, so per-element TTLs
-  (hash-field expiry and similar) reuse the same mechanism rather than a bespoke
-  side structure; it reuses the wheel for the per-element expiry KeyDB ships via
-  EXPIREMEMBER/EXPIREMEMBERAT [keydb-subkey-expire], providing the same capability
-  natively. Whether per-element TTL ships in v1 is gated by the command-surface
-  tiering (#128); the wheel supports it.
+- A large value is freed at once when its key expires, as in Redis without
+  `lazyfree-lazy-expire`, and other commands wait for that. The idea is a bounded queue
+  for each shard that the owning core works off between commands, never `fork()`
+  (invariant 4, ADR-0014).
+- The wheel has no timers for the fields of a hash (`HEXPIRE`; the same idea as
+  `EXPIREMEMBER` in KeyDB [keydb-subkey-expire]). A field that has expired is removed
+  when the hash is used the next time.
 
 ## Open questions
 
@@ -88,15 +112,16 @@ expiries exactly per shard instead.
 - An expired key is never observed by a client (lazy backstop), and resident
   memory for expired keys stays bounded under a heavy-expiry workload (a memory
   test), unlike Redis's sampled cycle [redis-active-expire-slow-cpu].
+- After any sequence of commands, each key with a deadline has a timer, and all of
+  them go when nobody asks for them (a random test on the store and one on the
+  commands).
 - A seeded replay fires identical expiries (DST #160); a replica never expires a
   key the master still holds (#60).
-- Expiring a large value does not spike the latency of the triggering command
-  (background reclamation), with no `fork()` anywhere (invariant 4 lint).
 
 ## References
 
 - ADR-0002, ADR-0003, ADR-0005, ADR-0006, ADR-0014, ADR-0034; issues #34, #111,
-  #48, #60, #137, #128, #8, #95, #160.
+  #48, #60, #8, #95, #160.
 - Claims: [redis-hz-default], [redis-active-expire-keys-per-loop],
   [redis-active-expire-fast-duration], [redis-active-expire-slow-cpu],
   [keydb-subkey-expire].

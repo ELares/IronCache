@@ -57,6 +57,14 @@ breaking changes until `1.0.0`).
   larger it is. `HGET` took 3 ms with a million fields. It now takes 1 us.
 - Keys whose TTL is renewed again and again no longer fill up the memory with copies of their names,
   one for each renewal, that were kept until the old TTL would have run out.
+- **Every key goes when it expires, also if nobody asks for it.** A key that came from a snapshot or
+  from another node, or had its TTL from `RENAME`, `COPY`, `MOVE` or `RESTORE`, stayed in memory until a
+  client used it. The shards now note each deadline, wherever it comes from.
+- Many keys with the same deadline no longer hold up other commands. With 5 million of them on a shard, a
+  single command could take 0.4 seconds, and a server without traffic needed over an hour to remove them.
+  It now removes 100 keys per millisecond.
+- `expired` and `evicted` events are sent at once. A server without other traffic used to keep them until
+  the next command.
 - `used_memory` no longer includes free memory that the allocator keeps at hand for each thread, as in
   Redis. An idle node with 8 shards reports about 1 MB instead of 9.
 - `MEMORY USAGE` returns what a key adds to the count that `maxmemory` limits, for every type of value,
@@ -64,6 +72,7 @@ breaking changes until `1.0.0`).
 
 ### Changed
 
+- `databases` times `slots_per_db` can be 16,777,216 at most. With more, the server does not start.
 - Socket activation now follows the `sd_listen_fds(3)` `unset_environment` convention (issue #389):
   the server captures the `LISTEN_PID` / `LISTEN_FDS` / `LISTEN_FDNAMES` environment ONCE at the very
   top of boot and then UNSETS it, so a later-exec'd child cannot re-adopt fds meant for this pid. The

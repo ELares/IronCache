@@ -623,7 +623,7 @@ mod tests {
 
     /// AUDIT (the cross-check the task asks for): every command this module classifies as
     /// [`CommandClass::KeyedSingle`] is a command whose `dispatch_inner` arm runs WITHOUT
-    /// touching `ConnState` (it takes only `store`/`wheel`/`db`/`now`, plus `env` for the
+    /// touching `ConnState` (it takes only `store`/`db`/`now`, plus `env` for the
     /// RNG-drawing members), so `dispatch_remote_keyed` (which has NO ConnState) can run
     /// the identical arm body remotely. This list is the literal audit of the dispatch
     /// arms (dispatch.rs): each KeyedSingle command below was read in the match and

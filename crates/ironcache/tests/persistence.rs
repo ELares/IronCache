@@ -233,6 +233,55 @@ async fn save_restart_reloads_keyspace() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A key that comes from a snapshot goes when its deadline passes, although nobody asks for it.
+#[tokio::test(flavor = "current_thread")]
+async fn keys_from_a_snapshot_expire_without_being_asked_for() {
+    let dir = temp_data_dir("expire");
+    // The keys have to outlive the restart. On a slow machine it takes a second attempt.
+    for ttl in ["2000", "10000", "40000"] {
+        let port = free_port();
+        let server = run_persist_server_for_test(port, 4, dir.clone(), 0, 0);
+        let mut c = connect_retry(port).await;
+        assert_eq!(cmd1(&mut c, "FLUSHALL").await, b"+OK\r\n");
+        for i in 0..50 {
+            let key = format!("key-{i}");
+            if i < 10 {
+                set(&mut c, &key, "stays").await;
+            } else {
+                assert_eq!(
+                    cmd(&mut c, &["SET", &key, "v", "PX", ttl]).await,
+                    b"+OK\r\n"
+                );
+            }
+        }
+        assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+        drop(c);
+        server.shutdown_and_join().unwrap();
+
+        let server = run_persist_server_for_test(port, 4, dir.clone(), 0, 0);
+        let mut c = connect_retry(port).await;
+        let loaded = cmd1(&mut c, "DBSIZE").await;
+        if loaded == b":50\r\n" {
+            let mut left = loaded;
+            for _ in 0..1_200 {
+                left = cmd1(&mut c, "DBSIZE").await;
+                if left == b":10\r\n" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(left, b":10\r\n");
+            drop(c);
+            server.shutdown_and_join().unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        drop(c);
+        server.shutdown_and_join().unwrap();
+    }
+    panic!("the keys never outlived the restart");
+}
+
 /// BGSAVE replies `+Background saving started` immediately and eventually persists (a restart
 /// reloads the data). LASTSAVE advances after the background save commits.
 #[tokio::test(flavor = "current_thread")]

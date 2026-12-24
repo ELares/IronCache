@@ -70,9 +70,8 @@
 //! the entry. The lazy expiry-on-read backstop lives inside `read`/`rmw`/
 //! `contains`/`type_of`: an entry whose deadline has strictly passed (`now >
 //! expire_at`, the Valkey boundary) reads as absent and is removed; a key is alive
-//! at `now == expire_at`. The active per-shard timing wheel and the EXPIRE/TTL/PERSIST commands
-//! are PR-3 and attach as a side structure keyed off this same field, with NO
-//! signature change here.
+//! at `now == expire_at`. The EXPIRE/TTL/PERSIST commands go by this same field. The keys that
+//! nobody asks for any more are removed through [`ActiveExpiry`].
 //!
 //! ## maxmemory admission / OOM (architecture decision)
 //!
@@ -810,8 +809,8 @@ pub trait HashValue {
         false
     }
 
-    /// The nearest field deadline across the hash, or `None` if no field has a TTL. Drives the
-    /// per-shard timing-wheel registration for proactive field reaping.
+    /// The nearest field deadline across the hash, or `None` if no field has a TTL. (Nothing needs
+    /// it yet: a field that has expired is removed when the hash is used.)
     fn min_field_ttl(&self) -> Option<UnixMillis> {
         None
     }
@@ -1659,13 +1658,6 @@ impl AccountingHook for CountingAccounting {
 // used_memory. The trait is concrete (the impl is generic over the hooks).
 // ---------------------------------------------------------------------------
 
-/// What a blind write replaced (see [`Store::upsert`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Replaced {
-    /// The deadline the key had until then.
-    pub expire_at: Option<UnixMillis>,
-}
-
 /// The storage waist (STORAGE_API.md). The command layer is generic over `S: Store`
 /// and names only this trait and the types above; the concrete per-shard
 /// implementation lives in `ironcache-store`.
@@ -1691,9 +1683,9 @@ pub trait Store {
     }
 
     /// Blind set: store `value` for `key` with the `expire` TTL effect, replacing
-    /// any existing value. Returns what was replaced, or `None` if no LIVE key existed
-    /// before the write (so a caller can distinguish create from overwrite; a
-    /// lazily-expired prior value counts as not-existing).
+    /// any existing value. Returns whether a LIVE key existed before the write (so a
+    /// caller can distinguish create from overwrite; a lazily-expired prior value
+    /// counts as not-existing).
     fn upsert(
         &mut self,
         db: u32,
@@ -1701,7 +1693,7 @@ pub trait Store {
         value: NewValue<'_>,
         expire: ExpireWrite,
         now: UnixMillis,
-    ) -> Option<Replaced>;
+    ) -> bool;
 
     /// Remove `key`. Returns whether it existed AND was live (a lazily-expired key
     /// is removed but reported as not-existing, matching Redis DEL semantics).
@@ -1759,13 +1751,13 @@ pub trait Store {
     fn type_of(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<DataType>;
 
     /// What this shard's data costs the allocator, in bytes (ADR-0034): the keys and values, the
-    /// tables they are in, and the timing wheel ([`ActiveExpiry::set_wheel_bytes`]). The shard keeps
+    /// tables they are in, and the timers for their deadlines ([`ActiveExpiry`]). The shard keeps
     /// this up to date with every write, so asking takes no time.
     fn used_memory(&self) -> u64;
 
     /// What `key` costs of that, or `None` if it is absent or has expired (MEMORY USAGE). The space
-    /// the tables and the timing wheel take is shared by all keys and not part of it. This is not a
-    /// use of the key.
+    /// the tables and the timers take is shared by all keys and not part of it. This is not a use of
+    /// the key.
     fn memory_of(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<u64>;
 }
 
@@ -1815,38 +1807,43 @@ pub trait Admit {
 
 // ---------------------------------------------------------------------------
 // Active-expiry surface (EXPIRATION.md #51). A SEPARATE trait from the frozen four
-// primitives (like Admit): it lets the dispatch layer drive the per-shard timing
-// wheel's active drain WITHOUT naming the concrete store. The lazy expiry-on-read
-// backstop inside the four primitives remains the correctness guarantee; this surface
-// is the BOUNDED active reclamation that keeps resident memory for expired keys low.
+// primitives (like Admit): it lets the dispatch layer decide when a shard frees the
+// memory of expired keys, and how much of that it does at once. That no client sees an
+// expired key is up to the four primitives, which check the deadline on every access.
 // ---------------------------------------------------------------------------
 
-/// The active-expiry reaping surface the dispatch layer drives from the timing wheel
-/// (EXPIRATION.md). NOT one of the frozen four primitives; an additive waist trait
-/// (the per-entry `expire_at` deadline it acts on was always part of the waist). The
-/// concrete per-shard store implements it; dispatch bounds on `S: Store + ActiveExpiry`
-/// so the bounded active drain runs generically over the same `now` basis.
+/// Removing keys whose deadline has passed without waiting for someone to ask for them
+/// (EXPIRATION.md). NOT one of the frozen four primitives; an additive waist trait.
+///
+/// The store notes each deadline that a key gets, whatever gives it one, and finds the keys that
+/// are due without looking at the others.
 pub trait ActiveExpiry {
-    /// Reap `key` ONLY if it is present and its stored deadline has STRICTLY passed at
-    /// `now` (`now > expire_at`, the Valkey boundary). Returns whether a key was
-    /// actually reaped (firing the remove hooks). The timing wheel may offer a STALE
-    /// entry (a re-TTL'd / PERSISTed / overwritten key), so the implementation
-    /// RE-CHECKS the real `expire_at` and reaps only a genuinely-expired key; a live
-    /// key is left untouched and reported `false`. This is why a wheel registration
-    /// need not be kept consistent with the store (the drain self-corrects).
-    fn reap_if_expired(&mut self, db: u32, key: &[u8], now: UnixMillis) -> bool;
+    /// Remove up to `max` keys whose deadline has passed at `now`, and return how many it were. Each
+    /// removal is a write like any other: replicas are told of it, for example. A replica itself
+    /// ([`Store::is_passive`]) removes nothing here, since its primary decides when a key goes.
+    ///
+    /// The work that one call does is in proportion to `max`. As long as [`Self::has_overdue`]
+    /// says so, there may be more to do, even if this has returned less than `max`.
+    ///
+    /// A key can stay for a tenth of a second after its deadline.
+    fn expire_due(&mut self, now: UnixMillis, max: usize) -> u64;
 
-    /// How many keys have a deadline. The wheel needs no more registrations than that.
+    /// Whether another call of [`Self::expire_due`] at `now` has something to do.
+    fn has_overdue(&self, now: UnixMillis) -> bool;
+
+    /// How many keys have a deadline.
     fn keys_with_deadline(&self) -> usize;
 
-    /// The deadline of `key`, whether or not it has passed. `None` if the key is absent or has none.
-    /// This is not a use of the key.
-    fn deadline_of(&self, db: u32, key: &[u8]) -> Option<UnixMillis>;
-
-    /// Count the timing wheel's memory, now `bytes`, as part of [`Store::used_memory`]. It exists
-    /// for the store's keys, but the store does not own it.
-    fn set_wheel_bytes(&mut self, bytes: usize);
+    /// What the store has noted about a deadline stays for a while when the key is deleted or gets
+    /// another one. If there is a lot of that, look at up to `looks` notes and drop the old ones.
+    ///
+    /// The store does this by itself when it notes a deadline or evicts keys. The shard calls it
+    /// from time to time, for keys that are deleted and never come back.
+    fn trim_timers(&mut self, looks: usize);
 }
+
+/// The most tables that a shard may have: databases times tables per database.
+pub const MAX_TABLES: usize = 1 << 24;
 
 // ---------------------------------------------------------------------------
 // Runtime policy-swap surface (CONFIG.md maxmemory-policy hot-swap, #50/#85, PR-4b).

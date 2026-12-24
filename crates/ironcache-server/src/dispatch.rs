@@ -18,7 +18,6 @@ use crate::{
 };
 use ironcache_config::{ClusterMode, Config, RuntimeConfig};
 use ironcache_env::{Env, Rng};
-use ironcache_expiry::TimingWheel;
 use ironcache_observe::{CounterDeltas, CounterSnapshot, KeyspaceDbLine, MemoryInfo, ServerInfo};
 use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
 use ironcache_storage::{ActiveExpiry, Admit, Keyspace, PolicySwap, Store, UnixMillis, Watch};
@@ -51,18 +50,12 @@ use dispatch_txn::{cmd_unwatch, cmd_watch, exec_transaction};
 mod dispatch_acl;
 pub use dispatch_acl::{acl_enforce, acl_resolve_if_stale, command_allowed_pre_auth};
 
-/// The bounded number of expired keys the active timing-wheel drain reclaims per
-/// command (EXPIRATION.md "bounded reclamation"). A small cap keeps the drain off the
-/// command path's critical section: a flood of co-expiring keys is reclaimed across
-/// several commands rather than stalling one. The lazy backstop still prevents
-/// OBSERVING an expired key, so this bound only governs how fast resident memory for
-/// expired keys returns, never correctness.
-///
-/// This is the cap for the OPPORTUNISTIC (per-command) drain. The PR-3c background
-/// timer task for IDLE shards calls the SAME [`drain_due_keys`] helper with its own
-/// per-cycle cap ([`crate::MAX_RECLAIM_PER_CYCLE`]); both paths share the one bounded
-/// drain so there is no duplicate reclamation logic (EXPIRATION.md idle-shard memory
-/// boundedness).
+/// The number of expired keys that a command removes at most before it runs
+/// ([`ActiveExpiry::expire_due`], EXPIRATION.md "bounded reclamation"). A small cap keeps
+/// that work off the command path's critical section: a flood of co-expiring keys is
+/// reclaimed across several commands rather than stalling one. No client ever sees an
+/// expired key, so this bound only governs how fast resident memory for expired keys
+/// returns, never correctness.
 pub const MAX_RECLAIM_PER_CALL: usize = 20;
 
 /// The bounded number of expired keys the PR-3c per-shard BACKGROUND timer task
@@ -72,97 +65,24 @@ pub const MAX_RECLAIM_PER_CALL: usize = 20;
 /// would otherwise accumulate expired-but-not-reclaimed values until the next command.
 /// The per-cycle cap is larger than [`MAX_RECLAIM_PER_CALL`] (the background task is
 /// off the command critical section, so it may reclaim more aggressively per cycle),
-/// but still bounded so one cycle never monopolizes the shard's single thread. It is a
-/// #8-tunable internal default, not a wire-exposed knob.
+/// but still bounded so one cycle never monopolizes the shard's single thread. When
+/// more keys are due, the next cycle follows after a millisecond. It is a #8-tunable
+/// internal default, not a wire-exposed knob.
 pub const MAX_RECLAIM_PER_CYCLE: usize = 100;
+
+/// The number of timers that the background task looks at per cycle while the shard has
+/// too many old ones ([`ActiveExpiry::trim_timers`]): well under a millisecond of work.
+pub const TIMERS_PER_CYCLE: usize = 2_000;
 
 /// The interval between background active-expiry cycles on each shard (the Redis `hz`
 /// analog, EXPIRATION.md). The PR-3c timer task awaits `Runtime::timer(EXPIRE_CYCLE_INTERVAL)`
 /// then drains a bounded batch, so an idle shard reclaims expired memory roughly every
-/// interval even with no traffic. 100ms matches the timing-wheel bottom-level
-/// resolution ([`ironcache_expiry::TICK_MS`]), so the active drain keeps pace with the
-/// finest deadline bucket. A #8-tunable internal default, not a wire knob; the timer
-/// FIRING schedule is wall-clock and does NOT affect observable behavior (the lazy
-/// backstop guarantees no expired key is ever observed regardless of when cleanup runs).
+/// interval even with no traffic. The store finds out about a deadline in steps of 100ms
+/// too, so shorter intervals would find nothing more. A #8-tunable internal default, not a
+/// wire knob; the timer FIRING schedule is wall-clock and does NOT affect observable
+/// behavior (the lazy backstop guarantees no expired key is ever observed regardless of
+/// when cleanup runs).
 pub const EXPIRE_CYCLE_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
-
-/// Drain a BOUNDED batch of due keys from the timing `wheel` at `now` and reap the
-/// ones whose stored deadline has actually passed (EXPIRATION.md active reclamation).
-/// Returns the number of keys ACTUALLY reaped (the `expired_keys` contribution).
-///
-/// This is the SINGLE bounded-drain helper SHARED by both active-reclamation paths
-/// (EXPIRATION.md "runs on the owning core"):
-/// - the OPPORTUNISTIC per-command drain in [`dispatch`] (cap [`MAX_RECLAIM_PER_CALL`]),
-/// - the PR-3c per-shard BACKGROUND timer task for idle shards (its own per-cycle cap),
-///
-/// so the advance-and-reap logic lives in one place. The wheel may offer a STALE entry
-/// (a re-TTL'd / PERSISTed / overwritten key); [`ActiveExpiry::reap_if_expired`]
-/// re-checks the store's real `expire_at`, so only a genuinely-expired key is reaped
-/// and counted. `max` caps the work so neither path stalls. The lazy backstop in the
-/// store remains the correctness guarantee; this is purely the memory optimization.
-///
-/// Determinism (ADR-0003): the WORK (which keys are due) is decided entirely by the
-/// `now` the caller reads from the Env clock; the helper itself reads no clock. So a
-/// background timer firing on wall-clock time does not change observable behavior, but
-/// the keys it reaps for a given `now` are byte-identical on a seeded replay.
-pub fn drain_due_keys<S: Store + ActiveExpiry>(
-    wheel: &mut TimingWheel,
-    store: &mut S,
-    now: UnixMillis,
-    max: usize,
-) -> u64 {
-    let mut reaped = 0u64;
-    for (db, key) in wheel.advance(now, max) {
-        if store.reap_if_expired(db, &key, now) {
-            reaped += 1;
-            // KEYSPACE NOTIFICATION (PROD-8): an ACTIVE TTL reap fires the `expired` event (class
-            // `x`, Redis `NOTIFY_EXPIRED`). `notify::record` short-circuits on the disabled default before touching the
-            // key, so this is zero-cost when notifications are off. The key is the wheel entry's,
-            // exactly the reaped key.
-            ironcache_config::notify::record(
-                ironcache_config::EventClass::Expired,
-                "expired",
-                &key,
-                db,
-            );
-        }
-    }
-    reaped
-}
-
-/// The number of wheel entries one command looks at while the wheel is too long
-/// ([`trim_wheel`]).
-const SWEEP_PER_CALL: usize = 4;
-
-/// The number of wheel entries the background cycle of a shard looks at while the wheel is too
-/// long ([`trim_wheel`]): well under a millisecond of work.
-pub const SWEEP_PER_CYCLE: usize = 2_000;
-
-/// Keep the timing wheel in proportion to the keys that have a deadline, and tell the store what
-/// the wheel takes, so that it counts against `maxmemory`.
-///
-/// A key that gets another deadline, or is deleted, leaves its old entry in the wheel until that
-/// deadline is reached. While the wheel holds more than one and a half entries for each key with a
-/// deadline, and a few on top ([`WHEEL_SLACK`]), this looks at up to `looks` of them and drops the
-/// stale ones. It is not part of active expiry, and goes on when that is switched off (`DEBUG
-/// SET-ACTIVE-EXPIRE 0`).
-pub fn trim_wheel<S: ActiveExpiry>(wheel: &mut TimingWheel, store: &mut S, looks: usize) {
-    let keys = store.keys_with_deadline();
-    if wheel.len() > keys + keys / 2 + WHEEL_SLACK {
-        if keys == 0 {
-            // All of them are stale. After a FLUSHALL, for example.
-            wheel.clear();
-        } else {
-            wheel.sweep(looks, |db, key| store.deadline_of(db, key));
-        }
-    }
-    store.set_wheel_bytes(wheel.bytes());
-}
-
-/// What the wheel may hold on top, so that a shard with a handful of keys does not sweep for a few
-/// hundred bytes. With a single lock that clients take and release all the time, for example, that
-/// would be work for every command.
-const WHEEL_SLACK: usize = 64;
 
 /// Immutable, server-wide context a handler may read. It is cloned cheaply onto
 /// each shard; the dynamic per-rollup counters are passed in separately.
@@ -418,11 +338,7 @@ pub type CmdStatsFn<'a> = &'a dyn Fn() -> (String, String);
 /// AFTER dispatch returns. It is a `&mut` out-parameter rather than a counter handle so
 /// dispatch does not alias the `rollup` closure's borrow of the same per-shard counters.
 ///
-/// `wheel` is the per-shard timing wheel (#51): dispatch drains a BOUNDED batch of due
-/// keys from it BEFORE the command body (the active reclamation), and the TTL-setting
-/// commands register their new deadline into it.
-///
-/// The arguments are each a distinct, orthogonal seam (ctx/state/clock/store/wheel/now/
+/// The arguments are each a distinct, orthogonal seam (ctx/state/clock/store/now/
 /// rollup/mem/deltas/req) the dispatcher fans out to handlers; bundling them into a
 /// struct would just move the same fields behind one name and obscure the per-command
 /// borrows (the lifetime-parameterized `rollup` closure in particular). The over-7-args
@@ -486,10 +402,10 @@ fn max_bulk_len(ctx: &ServerContext) -> usize {
 ///
 /// ## Why this is split from [`dispatch_inner`] (PR-10a re-entrancy)
 ///
-/// `EXEC` must re-run each queued command WITHOUT re-borrowing the store/wheel/env
+/// `EXEC` must re-run each queued command WITHOUT re-borrowing the store/env
 /// RefCells (the serve loop already holds them borrowed across the whole `dispatch`
 /// call). So the command body lives in [`dispatch_inner`], which takes the
-/// already-borrowed `&mut store` / `&mut wheel` / `&mut env`: `EXEC`'s loop calls
+/// already-borrowed `&mut store` / `&mut env`: `EXEC`'s loop calls
 /// `dispatch_inner` per queued command, reusing the SAME refs, with NO re-borrow of
 /// the thread-locals and NO double-borrow panic.
 ///
@@ -497,7 +413,7 @@ fn max_bulk_len(ctx: &ServerContext) -> usize {
 /// arriving from the client and NOT per queued command at EXEC time:
 /// 1. reset `deltas` (a fresh per-command accumulator);
 /// 2. the `maxmemory-policy` hot-swap generation check (CONFIG.md, PR-4b);
-/// 3. the active-expiry wheel drain (EXPIRATION.md #51);
+/// 3. removing a few expired keys (EXPIRATION.md #51);
 /// 4. the auth gate (NOAUTH before authenticating);
 /// 5. THE QUEUE GATE (PR-10a): when inside `MULTI`, validate + stage the command and
 ///    reply `+QUEUED`, OR reply a queue-time error now and dirty the transaction.
@@ -511,7 +427,6 @@ pub fn dispatch<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwap 
     state: &mut ConnState,
     env: &mut E,
     store: &mut S,
-    wheel: &mut TimingWheel,
     now: UnixMillis,
     shard_generation: &mut u64,
     rollup: RollupFn<'_>,
@@ -531,7 +446,6 @@ pub fn dispatch<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwap 
         state,
         env,
         store,
-        wheel,
         now,
         shard_generation,
         rollup,
@@ -560,7 +474,6 @@ pub fn dispatch_with_cmd<
     state: &mut ConnState,
     env: &mut E,
     store: &mut S,
-    wheel: &mut TimingWheel,
     now: UnixMillis,
     shard_generation: &mut u64,
     rollup: RollupFn<'_>,
@@ -586,23 +499,20 @@ pub fn dispatch_with_cmd<
     // + compare; the swap (rare) is factored into a helper to keep this fn small.
     maybe_hot_swap_policy(&ctx.runtime, env, store, shard_generation);
 
-    // Active TTL reclamation (EXPIRATION.md #51), BEFORE the command body: drain a
-    // BOUNDED batch of due keys from the timing wheel and reap the ones whose stored
-    // deadline has actually passed (the wheel may offer a stale entry; the store
-    // re-checks). This bounds resident memory for expired keys under traffic; the lazy
-    // backstop in the store still prevents OBSERVING an expired key, so this is purely
-    // a memory optimization. MAX_RECLAIM_PER_CALL caps the work per command so the
-    // drain never stalls the command path. The SAME [`drain_due_keys`] helper backs the
-    // PR-3c background timer task for idle shards (no duplicate drain logic). It runs
-    // ONCE per client command (here), not per queued command at EXEC time.
+    // Active TTL reclamation (EXPIRATION.md #51), BEFORE the command body: remove a
+    // BOUNDED number of keys whose deadline has passed. This bounds resident memory for
+    // expired keys under traffic; the lazy backstop in the store still prevents OBSERVING
+    // an expired key, so this is purely a memory optimization. MAX_RECLAIM_PER_CALL caps
+    // the work per command so it never stalls the command path. The PR-3c background timer
+    // task does the same for idle shards. It runs ONCE per client command (here), not per
+    // queued command at EXEC time.
     //
     // GATED on the runtime active-expire flag (`DEBUG SET-ACTIVE-EXPIRE`, #411): when disabled
     // the active reaper is inert (one relaxed load, default-true so the common path is
     // unchanged) and only LAZY reap-on-access removes a key -- the conformance contract.
     if ctx.runtime.active_expire_enabled() {
-        deltas.expired += drain_due_keys(wheel, store, now, MAX_RECLAIM_PER_CALL);
+        deltas.expired += store.expire_due(now, MAX_RECLAIM_PER_CALL);
     }
-    trim_wheel(wheel, store, SWEEP_PER_CALL);
 
     // Auth gate (DEFENSE IN DEPTH): before authenticating, only the pre-auth allow-list
     // (Redis: HELLO, AUTH, QUIT, RESET) is allowed; everything else is NOAUTH. The PRIMARY
@@ -687,7 +597,7 @@ pub fn dispatch_with_cmd<
     }
 
     let reply = dispatch_inner(
-        ctx, state, env, store, wheel, now, rollup, cmdstats, keyspace, mem, deltas, req, cmd,
+        ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, req, cmd,
     );
 
     // KEYSPACE NOTIFICATIONS (PROD-8): map this just-executed command + its reply to the Redis
@@ -705,7 +615,7 @@ pub fn dispatch_with_cmd<
 
 /// The command body: the per-command `maxmemory` admission gate followed by the big
 /// command-routing match. Split out from [`dispatch`] so `EXEC` can re-run each queued
-/// command here against the ALREADY-BORROWED store/wheel/env (PR-10a re-entrancy, see
+/// command here against the ALREADY-BORROWED store/env (PR-10a re-entrancy, see
 /// `dispatch`'s doc). The caller passes the uppercased command token `cmd` so this
 /// fn does not re-uppercase per queued command.
 ///
@@ -718,7 +628,6 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
     state: &mut ConnState,
     env: &mut E,
     store: &mut S,
-    wheel: &mut TimingWheel,
     now: UnixMillis,
     rollup: RollupFn<'_>,
     cmdstats: CmdStatsFn<'_>,
@@ -836,7 +745,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         b"WATCH" => cmd_watch(state, store, now, req),
         b"UNWATCH" => cmd_unwatch(state, store, req),
         b"EXEC" => exec_transaction(
-            ctx, state, env, store, wheel, now, rollup, cmdstats, keyspace, mem, deltas, req,
+            ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, req,
         ),
         b"CLIENT" => cmd_client(ctx, state, env, req),
         b"COMMAND" => cmd_command(req),
@@ -871,7 +780,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // CLUSTER (cluster-disabled-but-introspectable, CLUSTER_CONTRACT.md #70, slice 1):
         // the read-only CLUSTER surface (KEYSLOT/MYID/INFO/SLOTS/SHARDS/NODES/...) plus the
         // cluster-disabled reject for mutating subcommands. AlwaysHome, never key-routed; it
-        // reads only ctx.info (node id, listen addr, cluster_enabled). No store/wheel/state.
+        // reads only ctx.info (node id, listen addr, cluster_enabled). No store/state.
         b"CLUSTER" => cmd_cluster::cmd_cluster(ctx, req),
         // PERSISTENCE (#58): SAVE / BGSAVE / LASTSAVE. The REAL cross-shard save (dump every
         // shard's partition + commit the manifest) + the LASTSAVE timestamp live in the binary's
@@ -903,12 +812,12 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // live path for every non-MULTI WAIT.
         b"WAIT" => cmd_wait_fallback(ctx, req),
         // Every OTHER command is a KEYED-DATA command (or an unknown token): it touches
-        // only store/wheel/db/now (+ env for the RNG-drawing members), NO ConnState. The
+        // only store/db/now (+ env for the RNG-drawing members), NO ConnState. The
         // bodies live in [`dispatch_keyed_data`], the SINGLE keyed-arm definition that
         // BOTH this home path and the cross-shard [`dispatch_remote_keyed`] path call, so
         // the two cannot diverge (COORDINATOR.md #107). The maxmemory admission gate runs
         // INSIDE that helper (it is per-command, owned by the shard holding the key).
-        _ => dispatch_keyed_data(ctx, env, store, wheel, db, now, deltas, req, cmd),
+        _ => dispatch_keyed_data(ctx, env, store, db, now, deltas, req, cmd),
     }
 }
 
@@ -920,7 +829,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
 /// drift.
 ///
 /// It takes NO [`ConnState`]: every arm here keys on `args[1]` (or is an unknown token)
-/// and touches only `store`/`wheel`/`db`/`now`/`deltas`, plus `env` for the RNG-drawing
+/// and touches only `store`/`db`/`now`/`deltas`, plus `env` for the RNG-drawing
 /// members (RANDOMKEY is whole-keyspace and stays in `dispatch_inner`'s control set, but
 /// SPOP/SRANDMEMBER/HRANDFIELD/ZRANDMEMBER draw a per-command seed through the Env RNG
 /// seam, ADR-0003). `db` is supplied by the caller (`state.db` on the home path, the
@@ -933,7 +842,6 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
     ctx: &ServerContext,
     env: &mut E,
     store: &mut S,
-    wheel: &mut TimingWheel,
     db: u32,
     now: UnixMillis,
     deltas: &mut CounterDeltas,
@@ -958,7 +866,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // About what the arguments will take once they are stored: their bytes, and what goes with
         // each element of a collection.
         let incoming = req.args.iter().map(|arg| arg.len() as u64 + 64).sum();
-        if let Err(oom) = admit(ctx, store, wheel, now, incoming, deltas) {
+        if let Err(oom) = admit(ctx, store, now, incoming, deltas) {
             return Value::error(oom);
         }
     }
@@ -974,11 +882,10 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // sub-MSET requests through this same arm on each owning shard (COORDINATOR.md
         // #107, Stage 2a). MGET is read-only; MSET is a denyoom write (admission above).
         b"MGET" => cmd_string::cmd_mget(store, db, now, req),
-        b"MSET" => cmd_string::cmd_mset(store, wheel, db, now, req),
-        // MSETEX: atomic multi-key set with a shared expiration (Redis 8.4, #412). Takes the
-        // wheel like MSET/SET (it registers each key's deadline when an expire is set).
-        b"MSETEX" => cmd_string::cmd_msetex(store, wheel, db, now, req),
-        b"SET" => cmd_string::cmd_set(store, wheel, db, now, req),
+        b"MSET" => cmd_string::cmd_mset(store, db, now, req),
+        // MSETEX: atomic multi-key set with a shared expiration (Redis 8.4, #412).
+        b"MSETEX" => cmd_string::cmd_msetex(store, db, now, req),
+        b"SET" => cmd_string::cmd_set(store, db, now, req),
         b"SETNX" => cmd_string::cmd_setnx(store, db, now, req),
         b"GETSET" => cmd_string::cmd_getset(store, db, now, req),
         // STRLEN is intentionally NOT keyspace-counted: its absent reply Integer(0) is
@@ -1015,12 +922,11 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // -- DUMP / RESTORE (#129): the Redis-compatible serialization blob (string type). --
         b"DUMP" => cmd_dump::cmd_dump(store, db, now, req),
         b"RESTORE" => cmd_dump::cmd_restore(store, db, now, req),
-        // -- TTL / EXPIRE family (PR-3b) over the frozen waist. TTL-setting commands
-        // also register their new deadline in the per-shard timing wheel. --
-        b"EXPIRE" => cmd_expire::cmd_expire(store, wheel, db, now, req),
-        b"PEXPIRE" => cmd_expire::cmd_pexpire(store, wheel, db, now, req),
-        b"EXPIREAT" => cmd_expire::cmd_expireat(store, wheel, db, now, req),
-        b"PEXPIREAT" => cmd_expire::cmd_pexpireat(store, wheel, db, now, req),
+        // -- TTL / EXPIRE family (PR-3b) over the frozen waist. --
+        b"EXPIRE" => cmd_expire::cmd_expire(store, db, now, req),
+        b"PEXPIRE" => cmd_expire::cmd_pexpire(store, db, now, req),
+        b"EXPIREAT" => cmd_expire::cmd_expireat(store, db, now, req),
+        b"PEXPIREAT" => cmd_expire::cmd_pexpireat(store, db, now, req),
         // TTL / PTTL / EXPIRETIME / PEXPIRETIME are TTL-family INTROSPECTION and use
         // LOOKUP_NOTOUCH in Redis: they do NOT update keyspace_hits/keyspace_misses
         // (src/expire.c ttlGenericCommand / expiretimeGenericCommand). Only GET/GETEX
@@ -1030,9 +936,9 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"EXPIRETIME" => cmd_expire::cmd_expiretime(store, db, now, req),
         b"PEXPIRETIME" => cmd_expire::cmd_pexpiretime(store, db, now, req),
         b"PERSIST" => cmd_expire::cmd_persist(store, db, now, req),
-        b"GETEX" => keyspace_counted(deltas, cmd_expire::cmd_getex(store, wheel, db, now, req)),
-        b"SETEX" => cmd_expire::cmd_setex(store, wheel, db, now, req),
-        b"PSETEX" => cmd_expire::cmd_psetex(store, wheel, db, now, req),
+        b"GETEX" => keyspace_counted(deltas, cmd_expire::cmd_getex(store, db, now, req)),
+        b"SETEX" => cmd_expire::cmd_setex(store, db, now, req),
+        b"PSETEX" => cmd_expire::cmd_psetex(store, db, now, req),
         // -- Generic keyspace commands (PR-4a) over the additive Keyspace seam. These
         // are SINGLE-SHARD-PER-CONNECTION (the store IS this connection's whole
         // keyspace; no cross-shard routing exists yet, so SCAN/KEYS/DBSIZE/RANDOMKEY/
@@ -1292,7 +1198,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
 /// [`route::CommandClass::KeyedMulti`](crate::route) whose keys all co-locate on one shard)
 /// on the shard that OWNS its key(s), after a cross-thread hop (COORDINATOR.md #107, Stage
 /// 1). This is the REMOTE counterpart of the home [`dispatch`] fast path: the coordinator's
-/// per-shard drain loop calls it on the OWNING shard with that shard's OWN store/wheel/env,
+/// per-shard drain loop calls it on the OWNING shard with that shard's OWN store/env,
 /// so a `SET k v` issued on a connection homed on shard 0 lands in shard `owner_shard(k)`'s
 /// partition and a later `GET k` (or `DEL k`) on any connection finds it.
 ///
@@ -1302,7 +1208,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
 ///   1. the `maxmemory-policy` hot-swap generation check (CONFIG.md, PR-4b) against THIS
 ///      shard's `shard_generation` (so a `CONFIG SET maxmemory-policy` reaches the owning
 ///      shard on its next remote command too);
-///   2. the active-expiry wheel drain (EXPIRATION.md #51) on THIS shard's wheel/store.
+///   2. removing a few expired keys (EXPIRATION.md #51) from THIS shard's store.
 ///
 /// The maxmemory admission gate runs INSIDE `dispatch_keyed_data` against THIS shard's
 /// budget (the owning shard owns its share of the ceiling).
@@ -1323,7 +1229,6 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     ctx: &ServerContext,
     env: &mut E,
     store: &mut S,
-    wheel: &mut TimingWheel,
     db: u32,
     now: UnixMillis,
     shard_generation: &mut u64,
@@ -1364,20 +1269,17 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     maybe_hot_swap_policy(&ctx.runtime, env, store, shard_generation);
 
     // (2) Active TTL reclamation on the owning shard (EXPIRATION.md #51), BEFORE the
-    // command body, exactly like the home `dispatch`: drain a BOUNDED batch of due keys
-    // from THIS shard's wheel and reap the genuinely-expired ones (the SAME
-    // `drain_due_keys` helper). Bounds resident memory for expired keys under traffic.
-    // `drain_due_keys` records an `expired` keyspace notification per reaped key (gated off
-    // by default). GATED on the runtime active-expire flag (`DEBUG SET-ACTIVE-EXPIRE`, #411)
+    // command body, exactly like the home `dispatch`: remove a BOUNDED number of keys whose
+    // deadline has passed from THIS shard. Bounds resident memory for expired keys under
+    // traffic. GATED on the runtime active-expire flag (`DEBUG SET-ACTIVE-EXPIRE`, #411)
     // exactly like the home `dispatch`, so a node-wide toggle reaches the owner shard too.
     if ctx.runtime.active_expire_enabled() {
-        deltas.expired += drain_due_keys(wheel, store, now, MAX_RECLAIM_PER_CALL);
+        deltas.expired += store.expire_due(now, MAX_RECLAIM_PER_CALL);
     }
-    trim_wheel(wheel, store, SWEEP_PER_CALL);
 
     // (3) The keyed command body + the per-command admission gate, via the SINGLE shared
     // keyed-arm definition (so home and remote cannot diverge).
-    let reply = dispatch_keyed_data(ctx, env, store, wheel, db, now, deltas, req, &cmd);
+    let reply = dispatch_keyed_data(ctx, env, store, db, now, deltas, req, &cmd);
 
     // KEYSPACE NOTIFICATIONS (PROD-8): map the just-executed cross-shard keyed command + its reply
     // to the keyspace event(s) and RECORD them on THIS owner shard (the home `dispatch_with_cmd`

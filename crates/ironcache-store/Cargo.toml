@@ -34,6 +34,8 @@ ironcache-config = { workspace = true }
 # the concrete `Policy`, as in the binary. The store still implements the waist
 # generically over `E: EvictionHook`, so this edge is not a change to the frozen waist.
 ironcache-eviction = { workspace = true }
+# The timing wheel that says which keys have expired (EXPIRATION.md, src/expire.rs).
+ironcache-expiry = { workspace = true }
 # Bytes for value buffers (matches the waist's borrow/write byte type).
 bytes = { workspace = true }
 # The per-shard SwissTable (ADR-0005: stock hashbrown, unsynchronized, owned by

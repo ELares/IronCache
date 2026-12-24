@@ -4,52 +4,43 @@ use super::*;
 use ironcache_env::{Clock, Env, Rng};
 use ironcache_storage::{ExpireWrite, NewValue, Store};
 
-/// The per-shard handles the timer-task tests drive (the same Rc<RefCell<..>> set
-/// `spawn_expire_task` / `expire_cycle_tick` consume).
+/// The per-shard handles that the steps of the background task work on.
 type TimerFixtures = (
     Rc<RefCell<SystemEnv>>,
     Rc<RefCell<ShardStoreImpl>>,
-    Rc<RefCell<TimingWheel>>,
     Rc<RefCell<ShardState>>,
 );
 
-/// Build a fresh per-shard store + wheel + env + state for the timer-task tests, but
+/// Build a per-shard store + env + state for the timer-task tests, but
 /// independent of the shard thread-locals so a test can plant entries directly.
+/// The store has been there for a minute.
 fn timer_fixtures() -> TimerFixtures {
     let env = Rc::new(RefCell::new(SystemEnv::new()));
-    let store = Rc::new(RefCell::new(ShardStore::with_hooks(
-        16,
-        Policy::cache_default(),
-        ShardAccounting::new(Arc::default()),
-    )));
-    let wheel = Rc::new(RefCell::new(TimingWheel::new()));
+    let boot = UnixMillis(env.borrow().now_unix_millis() - 60_000);
+    let accounting = ShardAccounting::new(Arc::default());
+    let store = ShardStore::with_hooks(16, Policy::cache_default(), accounting).starting_at(boot);
+    let store = Rc::new(RefCell::new(store));
     let state = Rc::new(RefCell::new(ShardState {
         next_client_id: 1,
         counters: ShardCounters::new(),
         command_stats: ironcache_observe::CommandStats::default(),
         last_policy_generation: 0,
     }));
-    (env, store, wheel, state)
+    (env, store, state)
 }
 
 /// Plant a key with a deadline already in the PAST relative to the real wall clock
-/// (deadline 1ms after the Unix epoch), and register it in the wheel, so the next
-/// active-expiry cycle finds it due regardless of the precise SystemEnv `now`.
-fn plant_expired(
-    store: &Rc<RefCell<ShardStoreImpl>>,
-    wheel: &Rc<RefCell<TimingWheel>>,
-    key: &[u8],
-) {
-    let deadline = UnixMillis(1);
+/// (deadline 1ms after the Unix epoch), so the next active-expiry cycle finds it due
+/// regardless of the precise SystemEnv `now`.
+fn plant_expired(store: &Rc<RefCell<ShardStoreImpl>>, key: &[u8]) {
     // now=0 so the upsert itself does not lazily reap it before the cycle runs.
     store.borrow_mut().upsert(
         0,
         key,
         NewValue::Bytes(b"v"),
-        ExpireWrite::Set(deadline),
+        ExpireWrite::Set(UnixMillis(1)),
         UnixMillis(0),
     );
-    wheel.borrow_mut().register(0, key, deadline);
 }
 
 #[test]
@@ -295,108 +286,85 @@ fn apply_signal_flag_sets_only_on_shutdown() {
 }
 
 #[test]
-fn expire_cycle_tick_reaps_expired_and_bumps_counter() {
-    // The background cycle FUNCTION (driven directly, deterministically): a key whose
-    // deadline is in the past is reaped and folded into the shard's expired_keys
-    // counter, with NO command issued (the idle-shard boundedness guarantee).
-    let (env, store, wheel, state) = timer_fixtures();
-    // Establish the wheel origin in the past so the elapsed-to-now walk retires the
-    // entry (the first advance only sets the base).
-    wheel.borrow_mut().advance(UnixMillis(0), 0);
-    plant_expired(&store, &wheel, b"k1");
-    plant_expired(&store, &wheel, b"k2");
-    assert_eq!(store.borrow().len(), 2);
-
-    let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
-    let reaped = expire_cycle_tick(&env, &store, &wheel, &state, &rt_cfg);
-    assert_eq!(
-        reaped, 2,
-        "the cycle reaped both expired keys with no command"
-    );
-    assert_eq!(store.borrow().len(), 0, "resident memory bounded when idle");
-    assert_eq!(
-        state.borrow().counters.snapshot().expired_keys,
-        2,
-        "the cycle folds reclamation into the shard expired_keys counter"
-    );
-}
-
-#[test]
-fn expire_cycle_tick_is_inert_when_active_expire_disabled() {
-    // DEBUG SET-ACTIVE-EXPIRE 0 (#411): with the runtime active-expire flag off, the
-    // background reaper does NOTHING (the expired keys stay resident for inspection); the
-    // SAME fixture reaps them once the flag is re-enabled.
-    let (env, store, wheel, state) = timer_fixtures();
-    wheel.borrow_mut().advance(UnixMillis(0), 0);
-    plant_expired(&store, &wheel, b"k1");
-    plant_expired(&store, &wheel, b"k2");
-    let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
-    rt_cfg.set_active_expire(false);
-    assert_eq!(
-        expire_cycle_tick(&env, &store, &wheel, &state, &rt_cfg),
-        0,
-        "active-expire disabled -> the cycle reaps nothing"
-    );
-    assert_eq!(
-        store.borrow().len(),
-        2,
-        "expired keys stay resident when disabled"
-    );
-    // Re-enable -> the same cycle now reaps them.
-    rt_cfg.set_active_expire(true);
-    assert_eq!(expire_cycle_tick(&env, &store, &wheel, &state, &rt_cfg), 2);
-    assert_eq!(store.borrow().len(), 0);
-}
-
-#[test]
-fn expire_cycle_tick_is_a_noop_when_nothing_due() {
-    // A cycle with nothing due reaps nothing and leaves the counter untouched (the
-    // common idle case: an empty wheel fast-forwards in O(1)).
-    let (env, store, wheel, state) = timer_fixtures();
-    wheel.borrow_mut().advance(UnixMillis(0), 0);
-    let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
-    let reaped = expire_cycle_tick(&env, &store, &wheel, &state, &rt_cfg);
-    assert_eq!(reaped, 0);
-    assert_eq!(state.borrow().counters.snapshot().expired_keys, 0);
-}
-
-#[test]
-fn expire_cycle_tick_clears_the_wheel_of_old_timers() {
-    // Every new TTL leaves the timer of the old one in the wheel until that is due, here in a day.
-    // The cycle takes them out, so that they do not fill the memory, and also while DEBUG
-    // SET-ACTIVE-EXPIRE keeps it from expiring keys.
-    for active in [true, false] {
-        let (env, store, wheel, state) = timer_fixtures();
-        let rt_cfg =
-            ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
-        rt_cfg.set_active_expire(active);
-        let now = env.borrow().now_unix_millis();
-        wheel.borrow_mut().advance(UnixMillis(now), 0);
-        for round in 1..=10 {
-            for i in 0..500 {
-                let key = format!("k{i}").into_bytes();
-                let at = UnixMillis(now + 86_400_000 + round * 1_000);
-                let value = NewValue::Bytes(b"v");
-                let mut store = store.borrow_mut();
-                store.upsert(0, &key, value, ExpireWrite::Set(at), UnixMillis(now));
-                wheel.borrow_mut().register(0, &key, at);
-            }
-        }
-        assert_eq!(wheel.borrow().len(), 5_000);
-        for _ in 0..10 {
-            expire_cycle_tick(&env, &store, &wheel, &state, &rt_cfg);
-        }
-        let left = wheel.borrow().len();
-        assert!((500..=850).contains(&left), "{left} timers for 500 keys");
-        assert_eq!(store.borrow().len(), 500);
+fn an_idle_shard_removes_expired_keys_in_short_turns() {
+    // Without any command.
+    let (env, store, state) = timer_fixtures();
+    for i in 0..250 {
+        plant_expired(&store, format!("k{i}").as_bytes());
     }
+    let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
+    let tick = || expire_cycle_tick(&env, &store, &state, &rt_cfg);
+    assert!(tick(), "it has to come back soon");
+    assert_eq!(store.borrow().len(), 250 - MAX_RECLAIM_PER_CYCLE);
+    while tick() {}
+    assert_eq!(store.borrow().len(), 0);
+    assert_eq!(state.borrow().counters.snapshot().expired_keys, 250);
+}
+
+#[test]
+fn an_idle_shard_leaves_expired_keys_alone_when_it_is_told_to() {
+    let (env, store, state) = timer_fixtures();
+    plant_expired(&store, b"k1");
+    plant_expired(&store, b"k2");
+    let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
+    // It does not come back soon either: that would keep the core busy with nothing.
+    let nothing = || {
+        assert!(!expire_cycle_tick(&env, &store, &state, &rt_cfg));
+        assert_eq!(store.borrow().len(), 2);
+    };
+    // DEBUG SET-ACTIVE-EXPIRE 0 (#411).
+    rt_cfg.set_active_expire(false);
+    nothing();
+    rt_cfg.set_active_expire(true);
+    // While the shard is handed over.
+    set_shard_loading(true);
+    nothing();
+    set_shard_loading(false);
+    // A replica waits for its primary.
+    store.borrow_mut().set_passive(true);
+    nothing();
+    store.borrow_mut().set_passive(false);
+
+    assert!(!expire_cycle_tick(&env, &store, &state, &rt_cfg));
+    assert_eq!(store.borrow().len(), 0);
+    assert_eq!(state.borrow().counters.snapshot().expired_keys, 2);
+}
+
+#[test]
+fn an_idle_shard_clears_away_the_timers_of_deleted_keys() {
+    // The keys would have stayed for a day, and nobody starts another timer.
+    let (env, store, _) = timer_fixtures();
+    let now = env.borrow().now_unix_millis();
+    let at = ExpireWrite::Set(UnixMillis(now + 86_400_000));
+    let key = |i: usize| format!("k{i}").into_bytes();
+    for i in 0..5_000 {
+        let value = NewValue::Bytes(b"v");
+        store
+            .borrow_mut()
+            .upsert(0, &key(i), value, at, UnixMillis(now));
+    }
+    for i in 100..5_000 {
+        store.borrow_mut().delete(0, &key(i), UnixMillis(now));
+    }
+    // A replica has the same to do.
+    store.borrow_mut().set_passive(true);
+    let before = store.borrow().timers();
+    housekeeping_tick(&store);
+    let looked_at = before - store.borrow().timers();
+    assert!(looked_at <= TIMERS_PER_CYCLE, "{looked_at} in one turn");
+    for _ in 0..5 {
+        housekeeping_tick(&store);
+    }
+    let left = store.borrow().timers();
+    assert!((100..=220).contains(&left), "{left} timers for 100 keys");
+    assert!(store.borrow().all_deadlines_have_timers());
 }
 
 #[test]
 fn evict_cycle_tick_makes_room_on_an_idle_shard() {
     let gauge = Arc::new(ironcache_observe::ProcessMemoryGauge::new());
     adopt_process_memory_gauge(&gauge);
-    let (env, _, wheel, state) = timer_fixtures();
+    let (env, _, state) = timer_fixtures();
     let store = Rc::new(RefCell::new(fresh_shard_store(16, "noeviction", 0)));
     let now = UnixMillis(env.borrow().now_unix_millis());
     for i in 0..20_000 {
@@ -407,7 +375,7 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
     }
     let used = store.borrow().used_memory();
     let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
-    let tick = || evict_cycle_tick(&env, &store, &wheel, &state, &rt_cfg);
+    let tick = || evict_cycle_tick(&env, &store, &state, &rt_cfg);
     let evicted = || state.borrow().counters.snapshot().evicted_keys;
 
     // No limit, a limit that is not reached, a policy that keeps everything.
@@ -421,9 +389,9 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
     assert!(!tick());
     // A replica leaves it to its primary to evict.
     rt_cfg.set_policy_name("allkeys-lru");
-    set_replica_passive(true);
+    store.borrow_mut().set_passive(true);
     assert!(!tick());
-    set_replica_passive(false);
+    store.borrow_mut().set_passive(false);
     assert_eq!((store.borrow().len(), evicted()), (20_000, 0));
 
     // The shard has seen no command since the policy was changed. It evicts in short turns.
@@ -449,7 +417,7 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
 #[test]
 fn spawn_expire_task_drains_an_idle_shard_via_the_timer_seam() {
     // Wiring smoke for the SPAWNED async task: run it on a current-thread LocalSet
-    // (as a shard does), plant an expired key, and assert the timer task reclaims it
+    // (as a shard does), plant expired keys, and assert the timer task reclaims them
     // with NO command ever issued. This exercises spawn_on_shard + Runtime::timer +
     // the borrow discipline (a held RefCell borrow across the await would panic here
     // because the test thread reborrows the same cells between ticks).
@@ -459,22 +427,25 @@ fn spawn_expire_task_drains_an_idle_shard_via_the_timer_seam() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let (env, store, wheel, state) = timer_fixtures();
-        wheel.borrow_mut().advance(UnixMillis(0), 0);
-        plant_expired(&store, &wheel, b"idle");
-        assert_eq!(store.borrow().len(), 1);
+        let (env, store, state) = timer_fixtures();
+        // One turn of the task for every EXPIRE_CYCLE_INTERVAL would take ten seconds for these.
+        for i in 0..10_000 {
+            plant_expired(&store, format!("idle-{i}").as_bytes());
+        }
 
         let runtime = TokioRuntime::new();
         let rt_cfg =
             ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
+        let (to_itself, _inbox) = tokio::sync::mpsc::channel(1);
         // EXPIRE_TASK_SPAWNED is thread-local; this test thread spawns exactly once.
         spawn_expire_task(
             runtime,
             Rc::clone(&env),
             Rc::clone(&store),
-            Rc::clone(&wheel),
             Rc::clone(&state),
             rt_cfg,
+            coordinator::Inbox::from(vec![to_itself]),
+            0,
         );
 
         // Drive the LocalSet: the timer task awaits EXPIRE_CYCLE_INTERVAL (100ms) then
@@ -492,10 +463,11 @@ fn spawn_expire_task_drains_an_idle_shard_via_the_timer_seam() {
         }
         assert!(
             store.borrow().is_empty(),
-            "the background timer task reclaimed the idle shard's expired key"
+            "the background timer task reclaimed the idle shard's expired keys"
         );
-        assert!(
-            state.borrow().counters.snapshot().expired_keys >= 1,
+        assert_eq!(
+            state.borrow().counters.snapshot().expired_keys,
+            10_000,
             "idle reclamation folded into expired_keys"
         );
     });

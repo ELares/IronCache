@@ -23,7 +23,9 @@ use crate::kvobj::Entry;
 use crate::{ShardStore, may_count, scan_hash};
 use ironcache_config::{EventClass, notify};
 use ironcache_eviction::{Policy, map_policy_name};
-use ironcache_storage::{AccountingHook, Admit, EncodingThresholds, PolicySwap, UnixMillis};
+use ironcache_storage::{
+    AccountingHook, ActiveExpiry, Admit, EncodingThresholds, PolicySwap, UnixMillis,
+};
 use std::cmp::Reverse;
 
 /// The hand stops at the end of a table once it has this many candidates.
@@ -95,6 +97,8 @@ impl<A: AccountingHook> Admit for ShardStore<Policy, A> {
                 break;
             }
         }
+        // The timers of those keys are old now. Four looks for each key find at least as many.
+        self.trim_timers(4 * evicted as usize);
         evicted
     }
 

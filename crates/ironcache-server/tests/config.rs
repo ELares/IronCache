@@ -7,7 +7,7 @@
 //!
 //! ## The two-shard harness (the cross-shard reach test)
 //!
-//! Two independent "shards" are modeled: each owns its OWN [`ShardStore`], timing wheel,
+//! Two independent "shards" are modeled: each owns its OWN [`ShardStore`],
 //! env, and per-shard last-seen generation (shared-nothing, ADR-0002), but they SHARE
 //! one `Arc<RuntimeConfig>` cloned into each shard's [`ServerContext`] (the one new
 //! cross-shard cell, like the shutdown flag). A `CONFIG SET maxmemory-policy` issued on
@@ -22,7 +22,7 @@ use ironcache_observe::{CounterDeltas, CounterSnapshot, MemoryInfo, ServerInfo, 
 use ironcache_protocol::{DecodeOutcome, Limits, ProtoVersion, Value, decode, encode_to_vec};
 use ironcache_runtime::tokio_rt::bind_reuseport;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, TimingWheel, UnixMillis, dispatch};
+use ironcache_server::{ConnState, UnixMillis, dispatch};
 use ironcache_storage::CountingAccounting;
 use ironcache_store::{ShardStore, process_memory};
 use std::cell::RefCell;
@@ -82,7 +82,6 @@ async fn serve_one(
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut env = SystemEnv::new();
-    let mut wheel = TimingWheel::new();
     // A real per-shard counter set so INFO/RESETSTAT see accumulated stats (the binary
     // serve loop folds the per-command deltas into ShardCounters; we mirror that here).
     let counters = RefCell::new(ShardCounters::new());
@@ -124,7 +123,6 @@ async fn serve_one(
                         &mut conn,
                         &mut env,
                         &mut store,
-                        &mut wheel,
                         now,
                         &mut shard_gen,
                         rollup,

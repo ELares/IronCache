@@ -15,18 +15,14 @@
 //! - SETEX / PSETEX -> `upsert` with [`ExpireWrite::Set`] (SET with a mandatory TTL).
 //!
 //! Time enters only as the `now` deadline basis (ADR-0003); the handlers convert
-//! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores, and
-//! after any SUCCESSFUL TTL set they register the deadline in the per-shard timing
-//! wheel ([`ironcache_expiry::TimingWheel`]) so the active drain can reclaim it. The
-//! wheel is an optimization; the store's lazy backstop is the correctness guarantee,
-//! so a stale registration (a re-TTL'd or PERSISTed key) is harmless.
+//! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores. What
+//! happens when the deadline comes is up to the store ([`ironcache_storage::ActiveExpiry`]).
 
 use crate::cmd_util::{ascii_upper, parse_i64};
 use bytes::Bytes;
-use ironcache_expiry::TimingWheel;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
-    ActiveExpiry, DataType, ExpireWrite, NewValue, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+    DataType, ExpireWrite, NewValue, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
 
 // ---------------------------------------------------------------------------
@@ -137,40 +133,15 @@ pub(crate) fn resolve_expire_at(kind: ExpireKind, n: i64, now: UnixMillis) -> Re
     }
 }
 
-/// Enter the deadline that a command has just given `key` into the wheel. `before` is the
-/// deadline the key had until then.
-///
-/// When both are in the same tick, the wheel has an entry for the key already and a second one
-/// would only take space. The usual case is a counter that ends at midnight: it gets the same
-/// EXPIREAT after every INCR, and each call would leave an entry behind until then. But a key may
-/// also have its deadline from a snapshot, a primary or RESTORE, and those do not go into the
-/// wheel. That is possible only while the wheel has fewer entries than there are keys with a
-/// deadline, and then the entry is made in any case.
-pub(crate) fn register_deadline<S: ActiveExpiry>(
-    store: &S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    key: &[u8],
-    before: Option<UnixMillis>,
-    at: UnixMillis,
-) {
-    let same = before.is_some_and(|before| TimingWheel::same_tick(before, at));
-    if !same || wheel.len() < store.keys_with_deadline() {
-        wheel.register(db, key, at);
-    }
-}
-
 /// The shared body of EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT.
 ///
 /// Reply: `1` if the timeout was set/updated (or the past-deadline delete fired), `0`
 /// if not (key missing or condition not met). One atomic `rmw` over the frozen waist:
 /// the closure observes the current `expire_at`, applies the NX/XX/GT/LT condition,
 /// and returns `RmwAction::Keep` + `ExpireWrite::Set` (or `RmwAction::Delete` for a
-/// past deadline). After a successful SET (not a delete) the deadline is registered in
-/// the wheel.
-fn expire_generic<S: Store + ActiveExpiry>(
+/// past deadline).
+fn expire_generic<S: Store>(
     store: &mut S,
-    wheel: &mut TimingWheel,
     db: u32,
     now: UnixMillis,
     req: &Request,
@@ -198,9 +169,7 @@ fn expire_generic<S: Store + ActiveExpiry>(
         return Value::error(ErrorReply::invalid_expire_time(cmd_name));
     };
 
-    let key = req.args[1].clone();
-    let mut before = None;
-    let reply = store.rmw(db, &key, now, |entry| {
+    store.rmw(db, &req.args[1], now, |entry| {
         let current = match &entry {
             RmwEntry::Vacant => {
                 // Missing key: reply 0, no write (Redis EXPIRE on a missing key).
@@ -210,7 +179,6 @@ fn expire_generic<S: Store + ActiveExpiry>(
             // Unreachable: the EXPIRE family uses the read-only `rmw`, not `rmw_mut`.
             RmwEntry::OccupiedMut(_) => unreachable!("expire uses rmw, not rmw_mut"),
         };
-        before = current;
 
         // Apply the NX/XX/GT/LT condition. Redis (src/expire.c) evaluates the
         // existence gate (NX/XX) and the ordering gate (GT/LT) INDEPENDENTLY: BOTH must
@@ -235,8 +203,7 @@ fn expire_generic<S: Store + ActiveExpiry>(
         // src/expire.c `checkAlreadyExpired`: `when <= now`). This COMMAND-TIME boundary
         // is `<=`, distinct from the store's lazy-read backstop (`now > deadline`, alive
         // at now==deadline): a deadline EQUAL to now is treated as already past HERE and
-        // the key is deleted immediately. Only a strictly-FUTURE deadline is set (and
-        // registered in the wheel below).
+        // the key is deleted immediately. Only a strictly-FUTURE deadline is set.
         if deadline_ms <= now.0 as i64 {
             return RmwStep {
                 action: RmwAction::Delete,
@@ -251,77 +218,27 @@ fn expire_generic<S: Store + ActiveExpiry>(
             expire: ExpireWrite::Set(at),
             reply: Value::Integer(1),
         }
-    });
-
-    // Register the deadline in the wheel only when a SET (not a delete / no-op) fired.
-    // A SET fired iff the reply is 1 AND the deadline is strictly in the FUTURE
-    // (`deadline_ms > now`): a deadline at or before now took the past-deadline delete
-    // branch above, so only a strictly-future deadline is a live registration.
-    if matches!(reply, Value::Integer(1)) && deadline_ms > now.0 as i64 {
-        let at = UnixMillis(deadline_ms as u64);
-        register_deadline(store, wheel, db, &key, before, at);
-    }
-    reply
+    })
 }
 
 /// `EXPIRE key seconds [NX|XX|GT|LT]`.
-pub fn cmd_expire<S: Store + ActiveExpiry>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
-    expire_generic(store, wheel, db, now, req, ExpireKind::Seconds, "expire")
+pub fn cmd_expire<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    expire_generic(store, db, now, req, ExpireKind::Seconds, "expire")
 }
 
 /// `PEXPIRE key milliseconds [NX|XX|GT|LT]`.
-pub fn cmd_pexpire<S: Store + ActiveExpiry>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
-    expire_generic(store, wheel, db, now, req, ExpireKind::Millis, "pexpire")
+pub fn cmd_pexpire<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    expire_generic(store, db, now, req, ExpireKind::Millis, "pexpire")
 }
 
 /// `EXPIREAT key unix-time-seconds [NX|XX|GT|LT]`.
-pub fn cmd_expireat<S: Store + ActiveExpiry>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
-    expire_generic(
-        store,
-        wheel,
-        db,
-        now,
-        req,
-        ExpireKind::SecondsAt,
-        "expireat",
-    )
+pub fn cmd_expireat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    expire_generic(store, db, now, req, ExpireKind::SecondsAt, "expireat")
 }
 
 /// `PEXPIREAT key unix-time-milliseconds [NX|XX|GT|LT]`.
-pub fn cmd_pexpireat<S: Store + ActiveExpiry>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
-    expire_generic(
-        store,
-        wheel,
-        db,
-        now,
-        req,
-        ExpireKind::MillisAt,
-        "pexpireat",
-    )
+pub fn cmd_pexpireat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    expire_generic(store, db, now, req, ExpireKind::MillisAt, "pexpireat")
 }
 
 // ---------------------------------------------------------------------------
@@ -431,13 +348,7 @@ enum GetexTtl {
 /// change the TTL. EX/PX/EXAT/PXAT set the TTL; PERSIST clears it. An invalid expire
 /// (<= 0 / overflow) is `-ERR invalid expire time in 'getex' command`; conflicting
 /// options are a syntax error. GETEX is NOT denyoom (it never grows memory).
-pub fn cmd_getex<S: Store + ActiveExpiry>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
+pub fn cmd_getex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("getex"));
     }
@@ -450,15 +361,12 @@ pub fn cmd_getex<S: Store + ActiveExpiry>(
         }
     };
 
-    let key = req.args[1].clone();
-    let mut before = None;
-    let reply = store.rmw(db, &key, now, |entry| match entry {
+    store.rmw(db, &req.args[1], now, |entry| match entry {
         RmwEntry::Vacant => keep_value(Value::Null),
         RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
             keep_value(Value::error(ErrorReply::wrong_type()))
         }
         RmwEntry::Occupied(o) => {
-            before = o.expire_at();
             let value = Value::BulkString(Some(Bytes::copy_from_slice(o.as_bytes())));
             // A past absolute deadline (EXAT/PXAT with `deadline <= now`) returns the
             // value and DELETES the key (Redis checkAlreadyExpired command-time
@@ -477,16 +385,7 @@ pub fn cmd_getex<S: Store + ActiveExpiry>(
         }
         // Unreachable: GETEX uses the read-only `rmw`, never `rmw_mut`.
         RmwEntry::OccupiedMut(_) => unreachable!("getex uses rmw, not rmw_mut"),
-    });
-
-    // Register the deadline only when GETEX actually set one on a live string (the
-    // reply is the value bulk, not nil / WRONGTYPE).
-    if let GetexTtl::Set(at) = ttl {
-        if matches!(reply, Value::BulkString(Some(_))) {
-            register_deadline(store, wheel, db, &key, before, at);
-        }
-    }
-    reply
+    })
 }
 
 /// Why parsing the GETEX option tail failed (the three Redis error classes, as for
@@ -556,10 +455,9 @@ fn parse_getex_ttl(args: &[Bytes], now: UnixMillis) -> Result<GetexTtl, GetexPar
 /// SET with a mandatory TTL. A non-positive seconds/ms is
 /// `-ERR invalid expire time in '<setex|psetex>' command` and nothing is written.
 /// Reply `+OK`. Implemented as `upsert` with [`ExpireWrite::Set`] (a blind set with a
-/// deadline), then a wheel registration.
-fn setex_generic<S: Store + ActiveExpiry>(
+/// deadline).
+fn setex_generic<S: Store>(
     store: &mut S,
-    wheel: &mut TimingWheel,
     db: u32,
     now: UnixMillis,
     req: &Request,
@@ -590,38 +488,24 @@ fn setex_generic<S: Store + ActiveExpiry>(
         return Value::error(ErrorReply::invalid_expire_time(cmd_name));
     }
     let at = UnixMillis(deadline_ms as u64);
-    let old = store.upsert(
+    store.upsert(
         db,
         &req.args[1],
         NewValue::Bytes(&req.args[3]),
         ExpireWrite::Set(at),
         now,
     );
-    let before = old.and_then(|old| old.expire_at);
-    register_deadline(store, wheel, db, &req.args[1], before, at);
     Value::ok()
 }
 
 /// `SETEX key seconds value`.
-pub fn cmd_setex<S: Store + ActiveExpiry>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
-    setex_generic(store, wheel, db, now, req, false, "setex")
+pub fn cmd_setex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    setex_generic(store, db, now, req, false, "setex")
 }
 
 /// `PSETEX key milliseconds value`.
-pub fn cmd_psetex<S: Store + ActiveExpiry>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
-    setex_generic(store, wheel, db, now, req, true, "psetex")
+pub fn cmd_psetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    setex_generic(store, db, now, req, true, "psetex")
 }
 
 // ---------------------------------------------------------------------------

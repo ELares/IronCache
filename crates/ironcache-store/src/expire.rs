@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Removing keys whose deadline has passed (EXPIRATION.md).
+//!
+//! That no client sees such a key is up to [`ShardStore::expire_if_due`], which every access goes
+//! through. This module frees the memory of the keys that nobody asks for. It goes by a timing
+//! wheel. Whatever gives a key a deadline (a command, a snapshot, a primary, another node), it goes
+//! through one of two functions, [`ShardStore::put_object`] and [`ShardStore::set_entry_expire`],
+//! and they start a timer for it.
+//!
+//! A timer names its key by the table that the key is in and by its hash, so it takes 16 bytes,
+//! however long the key is. The wheel cannot look a timer up, so it stays when its key is deleted or
+//! gets another deadline. An object therefore knows the number of its timer, one byte
+//! ([`Entry::timer`]), and a timer with another number is an old one. Two timers of a key can have
+//! the same number by chance. If they are for the same deadline as well, the older one stays until
+//! then, which does no harm.
+
+use crate::hash::TableHash;
+use crate::kvobj::Entry;
+use crate::{HashTable, ShardStore};
+use ironcache_config::{EventClass, notify};
+use ironcache_expiry::{Timer, TimingWheel};
+use ironcache_storage::{AccountingHook, ActiveExpiry, EvictionHook, MAX_TABLES, UnixMillis};
+use std::hash::BuildHasher;
+use std::sync::Arc;
+
+/// The number of timers that starting one looks at when there are too many.
+const LOOKS: usize = 4;
+
+/// The number of timers that a shard may have on top of one and a half for each key with a
+/// deadline. Otherwise one with a single lock, which clients take and release all the time, would
+/// clean up a few hundred bytes with every command.
+const SLACK: usize = 64;
+
+/// The bits of [`Timer::tag`] that are the number of the timer. The others are the table.
+const NUMBER_BITS: u32 = 8;
+
+const _: () = assert!(MAX_TABLES <= 1 << (u32::BITS - NUMBER_BITS));
+
+/// What a shard has to remember about deadlines, apart from what is in the objects.
+#[derive(Debug)]
+pub(crate) struct Timers {
+    wheel: TimingWheel,
+    keyspaces: Keyspaces,
+    /// Where the number of the next timer comes from.
+    sequence: u64,
+    /// What the shard counts for the wheel ([`ShardStore::used`]).
+    counted: usize,
+}
+
+impl Timers {
+    pub(crate) fn new(now: UnixMillis) -> Self {
+        Timers {
+            wheel: TimingWheel::new(now),
+            keyspaces: Keyspaces::default(),
+            sequence: 0,
+            counted: 0,
+        }
+    }
+
+    /// The number for a new timer, never 0. It must not follow the order of the keys: if they were
+    /// counted, a client that goes round 255 keys would give each of them the same number every
+    /// time.
+    #[inline]
+    pub(crate) fn next_number(&mut self) -> u8 {
+        self.sequence = self
+            .sequence
+            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+            .wrapping_add(1);
+        ((self.sequence >> 56) as u8).max(1)
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.wheel.bytes()
+    }
+
+    pub(crate) fn swap_dbs(&mut self, a: usize, b: usize) {
+        self.keyspaces.swap(a as u32, b as u32);
+    }
+}
+
+/// Which keyspace each database shows. SWAPDB exchanges two of them, and the timers for their keys,
+/// which may be millions, should not have to be changed for that. So a timer names the keyspace.
+/// Until the first swap, each database shows the keyspace with its own number.
+#[derive(Debug, Default)]
+struct Keyspaces {
+    /// `(of_db[db], db_of[keyspace])` at the same index. Empty until the first swap, and only as
+    /// long as the highest database that took part in one.
+    maps: Vec<(u32, u32)>,
+}
+
+impl Keyspaces {
+    fn of_db(&self, db: u32) -> u32 {
+        let map = self.maps.get(db as usize);
+        map.map_or(db, |&(keyspace, _)| keyspace)
+    }
+
+    fn db_of(&self, keyspace: u32) -> u32 {
+        let map = self.maps.get(keyspace as usize);
+        map.map_or(keyspace, |&(_, db)| db)
+    }
+
+    fn swap(&mut self, a: u32, b: u32) {
+        for new in self.maps.len() as u32..=a.max(b) {
+            self.maps.push((new, new));
+        }
+        let (in_a, in_b) = (self.of_db(a), self.of_db(b));
+        self.maps[a as usize].0 = in_b;
+        self.maps[b as usize].0 = in_a;
+        self.maps[in_a as usize].1 = b;
+        self.maps[in_b as usize].1 = a;
+    }
+}
+
+/// The database and the table that `timer` is for.
+fn place(timer: Timer, keyspaces: &Keyspaces, slots: usize) -> (usize, usize) {
+    let table = (timer.tag >> NUMBER_BITS) as usize;
+    let db = keyspaces.db_of((table / slots) as u32);
+    (db as usize, table % slots)
+}
+
+/// Whether `entry` is the object that `timer` was started for, and has had no other one since.
+fn is_for(timer: Timer, entry: &Entry, hasher: &TableHash) -> bool {
+    u32::from(entry.timer()) == timer.tag % (1 << NUMBER_BITS)
+        && hasher.hash_one(entry.key()) == timer.hash
+}
+
+/// The deadline that `timer` is for, or `None` if it is an old one. This is not a use of the key.
+fn deadline_of(
+    timer: Timer,
+    dbs: &[Vec<Arc<HashTable<Entry>>>],
+    keyspaces: &Keyspaces,
+    slots: usize,
+    hasher: &TableHash,
+) -> Option<UnixMillis> {
+    let (db_idx, slot) = place(timer, keyspaces, slots);
+    let table = dbs.get(db_idx)?.get(slot)?;
+    let entry = table.find(timer.hash, |entry| is_for(timer, entry, hasher))?;
+    entry.expire_at()
+}
+
+impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
+    /// Tell the store what time it is, before it holds any keys. (A consuming builder.)
+    ///
+    /// A store that is not told finds out with the first [`ActiveExpiry::expire_due`]. It then has
+    /// to go through all timers that were started until then.
+    #[must_use]
+    pub fn starting_at(mut self, now: UnixMillis) -> Self {
+        debug_assert!(self.timers.wheel.is_empty());
+        self.timers = Timers::new(now);
+        self
+    }
+
+    /// Start a timer for the new deadline of the key with this `hash` in the table `slot`. The
+    /// object must have its `number` ([`Entry::set_timer`]) already.
+    #[inline]
+    pub(crate) fn start_timer(
+        &mut self,
+        (db_idx, slot): (usize, usize),
+        hash: u64,
+        number: u8,
+        deadline: UnixMillis,
+    ) {
+        let keyspace = self.timers.keyspaces.of_db(db_idx as u32) as usize;
+        let table = keyspace * self.slots + slot;
+        debug_assert!(table < MAX_TABLES);
+        let tag = (table as u32) << NUMBER_BITS | u32::from(number);
+        self.timers.wheel.register(deadline, Timer { hash, tag });
+        self.trim_timers(LOOKS);
+    }
+
+    /// [`ActiveExpiry::expire_due`] when there is something to do.
+    fn remove_due(&mut self, now: UnixMillis, max: usize) -> u64 {
+        let mut removed = 0;
+        for timer in self.timers.wheel.advance(now, max) {
+            let (keyspaces, slots) = (&self.timers.keyspaces, self.slots);
+            let deadline = deadline_of(timer, &self.dbs, keyspaces, slots, &self.hasher);
+            // Nothing to do for an old timer.
+            let Some(deadline) = deadline else { continue };
+            if now <= deadline {
+                // It has come out too early, as the wheel may let it.
+                self.timers.wheel.register(deadline, timer);
+                continue;
+            }
+            let place = place(timer, keyspaces, slots);
+            let hasher = self.hasher.clone();
+            let is_it = |entry: &Entry| is_for(timer, entry, &hasher);
+            if let Some(entry) = self.remove_entry(place, timer.hash, is_it) {
+                removed += 1;
+                // Costs one flag test unless keyspace notifications are on (PROD-8).
+                notify::record(EventClass::Expired, "expired", entry.key(), place.0 as u32);
+            }
+        }
+        self.count_timers();
+        removed
+    }
+
+    /// Keep the count of what this shard's data costs up to date after a change of the wheel.
+    #[inline]
+    fn count_timers(&mut self) {
+        let (was, is) = (self.timers.counted, self.timers.wheel.bytes());
+        if is != was {
+            self.account_change(was, is);
+            self.timers.counted = is;
+        }
+    }
+
+    /// Whether each key with a deadline has a timer for it. For tests: it must always have one.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn all_deadlines_have_timers(&self) -> bool {
+        let mut found: Vec<*const u8> = Vec::new();
+        for timer in self.timers.wheel.iter() {
+            let (db_idx, slot) = place(timer, &self.timers.keyspaces, self.slots);
+            let table = self.dbs.get(db_idx).and_then(|db| db.get(slot));
+            let is_it = |entry: &Entry| is_for(timer, entry, &self.hasher);
+            found.extend(
+                table
+                    .and_then(|t| t.find(timer.hash, is_it))
+                    .map(|e| e.key().as_ptr()),
+            );
+        }
+        found.sort_unstable();
+        let entries = self.dbs.iter().flatten().flat_map(|table| table.iter());
+        entries
+            .filter(|entry| entry.expire_at().is_some())
+            .all(|entry| found.binary_search(&entry.key().as_ptr()).is_ok())
+    }
+
+    /// The number of timers, old ones included. For tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn timers(&self) -> usize {
+        self.timers.wheel.len()
+    }
+}
+
+impl<E: EvictionHook, A: AccountingHook> ActiveExpiry for ShardStore<E, A> {
+    #[inline]
+    fn expire_due(&mut self, now: UnixMillis, max: usize) -> u64 {
+        if self.has_overdue(now) {
+            self.remove_due(now, max)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn has_overdue(&self, now: UnixMillis) -> bool {
+        // On a replica a key goes when the primary says so.
+        !self.passive && self.timers.wheel.is_behind(now)
+    }
+
+    fn keys_with_deadline(&self) -> usize {
+        self.deadlines
+    }
+
+    #[inline]
+    fn trim_timers(&mut self, looks: usize) {
+        let keys = self.deadlines;
+        if keys == 0 {
+            // All of them are old. After a FLUSHALL, for example.
+            self.timers.wheel.clear();
+        } else if self.timers.wheel.len() > keys + keys / 2 + SLACK {
+            let Timers {
+                wheel, keyspaces, ..
+            } = &mut self.timers;
+            let (dbs, slots, hasher) = (&self.dbs, self.slots, &self.hasher);
+            wheel.sweep(looks, |timer| {
+                deadline_of(timer, dbs, keyspaces, slots, hasher)
+            });
+        }
+        self.count_timers();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_keyspace_is_where_the_swaps_have_brought_it() {
+        let mut keyspaces = Keyspaces::default();
+        let mut model: Vec<u32> = (0..20).collect();
+        let mut state = 1u32;
+        let mut number = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % 20
+        };
+        for _ in 0..1_000 {
+            let (a, b) = (number(), number());
+            keyspaces.swap(a, b);
+            model.swap(a as usize, b as usize);
+            for (db, &keyspace) in (0..).zip(&model) {
+                assert_eq!(keyspaces.of_db(db), keyspace);
+                assert_eq!(keyspaces.db_of(keyspace), db);
+            }
+        }
+        assert_eq!((keyspaces.of_db(20), keyspaces.db_of(20)), (20, 20));
+    }
+
+    #[test]
+    fn the_numbers_of_timers_do_not_repeat_in_a_pattern() {
+        let mut timers = Timers::new(UnixMillis(0));
+        // Whatever the number of keys that get their timers in turn, a new timer rarely has the
+        // number of the one before it.
+        for keys in 1..=1_024 {
+            let mut last = vec![0; keys];
+            let mut same = 0;
+            for turn in 0..20 * keys {
+                let number = timers.next_number();
+                assert!(number > 0);
+                same += u32::from(last[turn % keys] == number);
+                last[turn % keys] = number;
+            }
+            assert!(same as usize <= 2 + keys / 2, "{same} for {keys} keys");
+        }
+    }
+}

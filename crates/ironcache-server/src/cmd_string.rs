@@ -12,14 +12,11 @@
 //! enters only as the `now` deadline basis (ADR-0003); the command layer converts
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores.
 
-use crate::cmd_expire::register_deadline;
 use crate::cmd_util::{ascii_upper, parse_f64, parse_i64, parse_i64_strict};
 use bytes::Bytes;
-use ironcache_expiry::TimingWheel;
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
-    ActiveExpiry, DataType, ExpireWrite, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep,
-    Store, UnixMillis,
+    DataType, ExpireWrite, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
 
 /// Normalize a Redis-style signed range `[start, end]` against a string of `len` bytes
@@ -527,17 +524,7 @@ fn write_condition(opts: &SetOptions, old: Option<&[u8]>, occupied: bool) -> boo
 /// IFEQ/IFNE are the Redis 8.4 native compare-and-set options (#412): the write fires only
 /// when the current string value equals (IFEQ) or differs from (IFNE) the comparison value,
 /// collapsing the WATCH/MULTI/EXEC CAS round trip into one server-side step.
-///
-/// `wheel` registers the resolved deadline after a SET that actually wrote a TTL
-/// (EX/PX/EXAT/PXAT), so the active drain can reclaim it; the lazy backstop in the
-/// store remains the correctness guarantee, so this registration is best-effort.
-pub fn cmd_set<S: Store + ActiveExpiry>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
+pub fn cmd_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("set"));
     }
@@ -555,36 +542,18 @@ pub fn cmd_set<S: Store + ActiveExpiry>(
         TtlOption::Keep => ExpireWrite::Keep,
         TtlOption::Set(at) => ExpireWrite::Set(at),
     };
-    // The absolute deadline an EX/PX/EXAT/PXAT SET sets (for the wheel registration).
-    let set_deadline = if let TtlOption::Set(at) = opts.ttl {
-        Some(at)
-    } else {
-        None
-    };
 
     // The fast path: plain SET with no NX/XX/IFEQ/IFNE/GET is a blind upsert.
     if !opts.has_condition() && !opts.get {
-        let old = store.upsert(db, &req.args[1], NewValue::Bytes(&req.args[2]), expire, now);
-        if let Some(at) = set_deadline {
-            let before = old.and_then(|old| old.expire_at);
-            register_deadline(store, wheel, db, &req.args[1], before, at);
-        }
+        store.upsert(db, &req.args[1], NewValue::Bytes(&req.args[2]), expire, now);
         return Value::ok();
     }
 
     // The conditional / observing path: one atomic rmw observes the old value,
     // applies the write condition (NX/XX/IFEQ/IFNE), captures GET's old value, and writes.
-    let key = req.args[1].clone();
     let new_val = req.args[2].clone();
-    // Tracks whether the rmw actually performed the write (so the deadline is
-    // registered only when a TTL was really set, not on a condition no-op or WRONGTYPE).
-    let mut wrote = false;
-    let mut before = None;
-    let reply = store.rmw(db, &key, now, |entry| {
+    store.rmw(db, &req.args[1], now, |entry| {
         let occupied = matches!(entry, RmwEntry::Occupied(_));
-        if let RmwEntry::Occupied(o) = &entry {
-            before = o.expire_at();
-        }
         // We must observe the old value only when GET returns it or IFEQ/IFNE compares it.
         // A plain NX/XX SET skips the read (presence alone gates it).
         let need_old = opts.get || opts.ifeq.is_some() || opts.ifne.is_some();
@@ -626,21 +595,13 @@ pub fn cmd_set<S: Store + ActiveExpiry>(
         }
 
         // Write the new value with the resolved TTL effect.
-        wrote = true;
         let reply = get_reply.unwrap_or_else(Value::ok);
         RmwStep {
             action: RmwAction::Replace(NewValueOwned::Bytes(new_val)),
             expire,
             reply,
         }
-    });
-
-    if wrote {
-        if let Some(at) = set_deadline {
-            register_deadline(store, wheel, db, &key, before, at);
-        }
-    }
-    reply
+    })
 }
 
 /// `SETNX key value` -> 1 if set (key was absent), 0 otherwise. An rmw insert-if
@@ -710,25 +671,13 @@ pub fn cmd_getset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 /// wrong-arity reply). The Min(3) table arity catches the empty case; the even-pairs
 /// check is enforced HERE (the command table has no "even" rule).
 ///
-/// `wheel` mirrors [`cmd_set`]'s signature (SET takes the wheel to register TTLs); MSET
-/// never sets a TTL (it CLEARS), so no wheel registration is needed, but the parameter
-/// is kept so the dispatch arm threads it uniformly and a future MSET-with-TTL variant
-/// has the seam. This is the SINGLE-SHARD handler; [`crate::multikey`] reassembles the
-/// cross-shard SPANNING case from per-shard sub-MSETs (each calling this).
-pub fn cmd_mset<S: Store>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
+/// This is the SINGLE-SHARD handler; [`crate::multikey`] reassembles the cross-shard SPANNING
+/// case from per-shard sub-MSETs (each calling this).
+pub fn cmd_mset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     // Arity -3 (token + >= 1 pair) AND an EVEN number of key/value args.
     if req.args.len() < 3 || (req.args.len() - 1) % 2 != 0 {
         return Value::error(ErrorReply::wrong_arity("mset"));
     }
-    // The wheel is unused (MSET clears TTLs, registering none); name it so the unused
-    // -parameter lint stays quiet while keeping cmd_set's signature shape.
-    let _ = &wheel;
     let mut i = 1;
     while i + 1 < req.args.len() {
         // Blind upsert per pair: overwrite any existing value/type, clear any TTL.
@@ -797,13 +746,7 @@ pub fn cmd_delifeq<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 /// check, so no key bypasses it). This is the SINGLE-SHARD handler (all keys on the accept
 /// shard, like MSETNX); a cross-shard spanning form is deferred to the coordinator.
 #[allow(clippy::too_many_lines)]
-pub fn cmd_msetex<S: Store + ActiveExpiry>(
-    store: &mut S,
-    wheel: &mut TimingWheel,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
+pub fn cmd_msetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     // MSETEX numkeys key value [...] [options]: at least the token + numkeys + one pair.
     if req.args.len() < 4 {
         return Value::error(ErrorReply::wrong_arity("msetex"));
@@ -879,11 +822,6 @@ pub fn cmd_msetex<S: Store + ActiveExpiry>(
         TtlOption::Keep => ExpireWrite::Keep,
         TtlOption::Set(at) => ExpireWrite::Set(at),
     };
-    let set_deadline = if let TtlOption::Set(at) = ttl {
-        Some(at)
-    } else {
-        None
-    };
 
     // The NX/XX gate over EVERY key first (atomic all-or-nothing): NX requires every key
     // absent, XX requires every key present. An expired key counts as absent (lazy expiry via
@@ -900,21 +838,16 @@ pub fn cmd_msetex<S: Store + ActiveExpiry>(
         }
     }
 
-    // Gate passed (or unconditional): blind-upsert every pair with the shared expire effect,
-    // registering each key's deadline in the wheel when a TTL was set.
+    // Gate passed (or unconditional): blind-upsert every pair with the shared expire effect.
     let mut j = 2;
     while j < pairs_end {
-        let old = store.upsert(
+        store.upsert(
             db,
             &req.args[j],
             NewValue::Bytes(&req.args[j + 1]),
             expire,
             now,
         );
-        if let Some(at) = set_deadline {
-            let before = old.and_then(|old| old.expire_at);
-            register_deadline(store, wheel, db, &req.args[j], before, at);
-        }
         j += 2;
     }
     Value::Integer(1)
@@ -1275,12 +1208,10 @@ mod tests {
         // error. (IFEQ/IFNE consume their comparison value POSITIONALLY, so `IFEQ hello`
         // reads `hello` as the value and a trailing `NX` is the illegal second condition.)
         let mut store = test_store();
-        let mut wheel = TimingWheel::new();
 
         // Each of these combines two write conditions and must be `-ERR syntax error`.
         let bad_ifeq_then_nx = cmd_set(
             &mut store,
-            &mut wheel,
             0,
             NOW,
             &req(&[b"SET", b"k", b"v", b"IFEQ", b"hello", b"NX"]),
@@ -1288,7 +1219,6 @@ mod tests {
         assert_eq!(err_line(&bad_ifeq_then_nx), "-ERR syntax error");
         let bad_nx_xx = cmd_set(
             &mut store,
-            &mut wheel,
             0,
             NOW,
             &req(&[b"SET", b"k", b"v", b"NX", b"XX"]),
@@ -1296,7 +1226,6 @@ mod tests {
         assert_eq!(err_line(&bad_nx_xx), "-ERR syntax error");
         let bad_ifeq_ifne = cmd_set(
             &mut store,
-            &mut wheel,
             0,
             NOW,
             &req(&[b"SET", b"k", b"v", b"IFEQ", b"a", b"IFNE", b"b"]),
@@ -1310,13 +1239,7 @@ mod tests {
 
         // A SINGLE condition still parses and applies. NX on an absent key writes.
         assert_eq!(
-            cmd_set(
-                &mut store,
-                &mut wheel,
-                0,
-                NOW,
-                &req(&[b"SET", b"a", b"1", b"NX"])
-            ),
+            cmd_set(&mut store, 0, NOW, &req(&[b"SET", b"a", b"1", b"NX"])),
             Value::ok()
         );
         assert_eq!(
@@ -1324,17 +1247,10 @@ mod tests {
             Value::BulkString(Some(Bytes::from_static(b"1")))
         );
         // IFEQ against the real current value applies (compare-and-set).
-        cmd_set(
-            &mut store,
-            &mut wheel,
-            0,
-            NOW,
-            &req(&[b"SET", b"b", b"old"]),
-        );
+        cmd_set(&mut store, 0, NOW, &req(&[b"SET", b"b", b"old"]));
         assert_eq!(
             cmd_set(
                 &mut store,
-                &mut wheel,
                 0,
                 NOW,
                 &req(&[b"SET", b"b", b"new", b"IFEQ", b"old"])

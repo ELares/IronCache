@@ -25,7 +25,7 @@ Claim citations in these docs are validated in CI by
 - [EVICTION.md](EVICTION.md): the eviction policies, how the keys to evict are
   found, and the Redis maxmemory-policy-name mapping (#48, #50).
 - [EXPIRATION.md](EXPIRATION.md): per-shard timing-wheel TTL with lazy backstop
-  and background reclamation (#51).
+  (#51).
 - [COMMANDS.md](COMMANDS.md): per-data-type command semantics for strings,
   lists, hashes, sets, sorted sets (arity, flags, *STORE, error edges) (#128).
 - [KEYSPACE.md](KEYSPACE.md): generic keyspace commands and the SCAN

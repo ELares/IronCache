@@ -12,7 +12,7 @@ use ironcache_observe::{CounterSnapshot, MemoryInfo, ServerInfo};
 use ironcache_protocol::{DecodeOutcome, Limits, ProtoVersion, decode, encode_to_vec};
 use ironcache_runtime::tokio_rt::bind_reuseport;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, CounterDeltas, TimingWheel, UnixMillis, dispatch};
+use ironcache_server::{ConnState, CounterDeltas, UnixMillis, dispatch};
 use ironcache_storage::CountingAccounting;
 use ironcache_store::{ShardStore, process_memory};
 use std::cell::RefCell;
@@ -93,8 +93,6 @@ async fn serve_one(mut stream: tokio::net::TcpStream, ctx: ServerContext) {
         Policy::cache_default(),
         CountingAccounting::new(),
     );
-    // The per-shard timing wheel (#51), owned alongside the store as the binary does.
-    let mut wheel = TimingWheel::new();
     let counters = RefCell::new(CounterSnapshot::default());
     let mut conn = ConnState::new(
         1,
@@ -133,7 +131,6 @@ async fn serve_one(mut stream: tokio::net::TcpStream, ctx: ServerContext) {
                         &mut conn,
                         &mut env,
                         &mut store,
-                        &mut wheel,
                         now,
                         &mut shard_gen,
                         &rollup,
@@ -1394,7 +1391,6 @@ async fn serve_one_shared(
     use ironcache_storage::Watch;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut env = SystemEnv::new();
-    let mut wheel = TimingWheel::new();
     let counters = RefCell::new(CounterSnapshot::default());
     let mut conn = ConnState::new(
         1,
@@ -1420,7 +1416,6 @@ async fn serve_one_shared(
                             &mut conn,
                             &mut env,
                             &mut *st,
-                            &mut wheel,
                             now,
                             &mut shard_gen,
                             &rollup,

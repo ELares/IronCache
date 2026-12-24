@@ -486,7 +486,8 @@ pub struct Config {
     /// insert stall shrinks, at a small fixed per-touched-DB `Vec` cost. Default 256 (the
     /// store's [`DEFAULT_SLOTS_PER_DB`](../ironcache_store) safe default, which keeps the
     /// perf-gate bytes-per-key green). Structural, so restart-required (immutable at
-    /// runtime like `databases`); the store rounds it UP to a power of two. `0` is rejected.
+    /// runtime like `databases`); the store rounds it UP to a power of two. `0` is rejected, and so
+    /// are more than [`ironcache_storage::MAX_TABLES`] tables for all databases together.
     pub slots_per_db: u32,
     /// The default protocol for a new connection before `HELLO 3` (always RESP2
     /// per PROTOCOL.md; exposed for completeness/testing).
@@ -1259,6 +1260,37 @@ impl Config {
         self.maxmemory = derived;
     }
 
+    /// The databases, and the tables in each of them.
+    fn validate_tables(&self) -> Result<(), ConfigError> {
+        if self.databases == 0 {
+            return Err(ConfigError::Invalid {
+                field: "databases",
+                reason: "must be at least 1".to_owned(),
+            });
+        }
+        if self.slots_per_db == 0 {
+            return Err(ConfigError::Invalid {
+                field: "slots_per_db",
+                reason: "must be at least 1".to_owned(),
+            });
+        }
+        // As many as the store can tell apart (EXPIRATION.md). It rounds up to a power of two.
+        let slots = u64::from(self.slots_per_db).next_power_of_two();
+        let tables = u64::from(self.databases) * slots;
+        if tables > ironcache_storage::MAX_TABLES as u64 {
+            return Err(ConfigError::Invalid {
+                field: "slots_per_db",
+                reason: format!(
+                    "{} databases with {slots} tables each are {tables} tables, and a shard can \
+                     have {} at most: lower `databases` or `slots_per_db`",
+                    self.databases,
+                    ironcache_storage::MAX_TABLES,
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Validate cross-field invariants after resolution.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.shards == 0 {
@@ -1290,18 +1322,7 @@ impl Config {
                 ),
             });
         }
-        if self.databases == 0 {
-            return Err(ConfigError::Invalid {
-                field: "databases",
-                reason: "must be at least 1".to_owned(),
-            });
-        }
-        if self.slots_per_db == 0 {
-            return Err(ConfigError::Invalid {
-                field: "slots_per_db",
-                reason: "must be at least 1".to_owned(),
-            });
-        }
+        self.validate_tables()?;
         // The inbound bulk-string ceiling (Redis `proto-max-bulk-len`, #527) must be NON-ZERO at
         // boot. A `0` ceiling makes the decoder reject EVERY bulk string (`invalid bulk length` on
         // the first `$`-prefixed argument -- the whole RESP array form), a self-inflicted DoS from a
@@ -4271,6 +4292,33 @@ mod tests {
             ..Config::default()
         };
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn more_tables_than_a_shard_can_tell_apart_are_a_boot_error() {
+        let with = |databases, slots_per_db| {
+            let config = Config {
+                databases,
+                slots_per_db,
+                ..Config::default()
+            };
+            config.validate()
+        };
+        let max = u32::try_from(ironcache_storage::MAX_TABLES).unwrap();
+        assert!(with(max / 256, 256).is_ok());
+        assert!(with(1, max).is_ok());
+        for (databases, slots_per_db) in [
+            (max / 256 + 1, 256),
+            // The store would round this up to 256.
+            (max / 256 + 1, 129),
+            (2, max),
+            (1, max + 1),
+            (u32::MAX, u32::MAX),
+        ] {
+            let error = with(databases, slots_per_db).unwrap_err().to_string();
+            assert!(error.contains("slots_per_db"), "{error}");
+            assert!(error.contains("16777216"), "{error}");
+        }
     }
 
     #[test]

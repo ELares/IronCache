@@ -382,6 +382,46 @@ fn ttl_expiry_fires_expired_event() {
 }
 
 #[test]
+fn an_idle_server_tells_which_keys_have_expired() {
+    // Nobody asks for these keys, and no other command comes after them either. The events are only
+    // switched on when all the keys are there, so no shard has heard of that from a command.
+    for shards in [1, 4] {
+        let runtime = rt();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (server, port) = boot(shards);
+            let mut m = connect_retry(port).await;
+            let mut mb = Vec::new();
+            let mut ev = connect_retry(port).await;
+            let mut evb = Vec::new();
+            let channel = b"__keyevent@0__:expired";
+            let _ = send_and_read(&mut ev, &mut evb, &[b"SUBSCRIBE", channel]).await;
+
+            let mut waiting: Vec<Vec<u8>> = (0..20).map(|i| format!("k{i}").into()).collect();
+            for key in &waiting {
+                let set: [&[u8]; 5] = [b"SET", key, b"v", b"PX", b"1500"];
+                let ok = send_and_read(&mut m, &mut mb, &set).await;
+                assert_eq!(ok, Resp::Simple(b"OK".to_vec()));
+            }
+            set_notify(&mut m, &mut mb, b"Ex").await;
+            while !waiting.is_empty() {
+                let event = read_with_timeout(&mut ev, &mut evb, 10_000).await;
+                let event = event.unwrap_or_else(|| panic!("nothing about {waiting:?}"));
+                let Resp::Agg { items, .. } = &event else {
+                    panic!("{event:?}");
+                };
+                let is_it = |key: &Vec<u8>| items.last() == Some(&Resp::Bulk(Some(key.clone())));
+                let at = waiting.iter().position(is_it).expect("each key once");
+                assert_message(&event, channel, &waiting.swap_remove(at));
+            }
+            // The server waits for its clients before it stops.
+            drop((m, ev));
+            server.shutdown_and_join().unwrap();
+        });
+    }
+}
+
+#[test]
 fn class_filtering_keyspace_string_only() {
     // With only `K$` (keyspace channel + STRING class): a SET fires a keyspace event but a LIST
     // op (LPUSH) fires NOTHING (the list class `l` is not selected). is_enabled() requires K + a

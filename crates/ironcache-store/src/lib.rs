@@ -50,6 +50,7 @@
 
 pub mod encoding;
 mod evict;
+mod expire;
 mod hash;
 pub mod kvobj;
 
@@ -95,10 +96,10 @@ use hashbrown::{HashTable, hash_table::Entry as TableEntry};
 #[cfg(not(feature = "hashbrown-index"))]
 use ironcache_dashtable::index::{DashIndex as HashTable, Entry as TableEntry};
 use ironcache_storage::{
-    AccountingHook, CountingAccounting, DataType, EncodingThresholds, EvictionHook, ExpireWrite,
-    Keyspace, MoveMode, MoveOutcome, NewValue, NullEviction, OccupiedEntry, OccupiedEntryMut,
-    Replaced, RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis, ValueRef, WatchEntry,
-    allocated_size,
+    AccountingHook, ActiveExpiry, CountingAccounting, DataType, EncodingThresholds, EvictionHook,
+    ExpireWrite, Keyspace, MAX_TABLES, MoveMode, MoveOutcome, NewValue, NullEviction,
+    OccupiedEntry, OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis,
+    ValueRef, WatchEntry, allocated_size,
 };
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -396,17 +397,17 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     accounting: A,
     /// What this shard's data costs the allocator, which is what `used_memory()` returns
     /// (ADR-0034): every entry ([`Entry::accounted_bytes`]), every table ([`table_bytes`]) and the
-    /// timing wheel ([`Self::wheel`]). Each write adds what it changes, so this is always up to
-    /// date, and [`Self::recounted_memory`] is what it must be.
+    /// timers. Each write adds what it changes, so this is always up to date, and
+    /// [`Self::recounted_memory`] is what it must be.
     ///
     /// A few things are left out, because evicting keys would not free them: the arrays of
     /// [`Self::dbs`], a fixed 22 KB or so for a database that was ever written to, and the state
     /// for WATCH, for replication and for a running save ([`Self::held`]).
     used: u64,
-    /// The part of [`Self::used`] that is the server's timing wheel.
-    wheel: usize,
     /// How many keys have a deadline.
     deadlines: usize,
+    /// The timers for these deadlines ([`expire`]).
+    timers: expire::Timers,
     /// While a save is on, what the tables cost that it still reads and that this shard has
     /// replaced by a copy of its own since ([`Self::fork_table`]). They go when the save is done and
     /// not before, so they are not part of [`Self::used`]: evicting keys to make up for them would
@@ -416,7 +417,7 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// drain (PR-3b INFO `expired_keys`, the lazy-path signal). The serve loop drains
     /// it with [`Self::take_lazy_expired`] after each command and folds it into the
     /// shard's `expired_keys` counter, so the lazy path contributes to `expired_keys`
-    /// alongside the active timing-wheel drain. Not a waist concept (it is an
+    /// alongside [`ActiveExpiry::expire_due`]. Not a waist concept (it is an
     /// introspection accumulator on the concrete store), so it adds no primitive
     /// signature.
     lazy_expired: u64,
@@ -683,8 +684,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             eviction,
             accounting,
             used: 0,
-            wheel: 0,
             deadlines: 0,
+            timers: expire::Timers::new(UnixMillis(0)),
             held: 0,
             lazy_expired: 0,
             watch_versions: HashMap::new(),
@@ -760,7 +761,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// after a write would re-route existing keys to different slots, making them silently
     /// unreachable; a hard fail at this cold construction-time seam is strictly safer than that
     /// silent data loss (a `debug_assert` here would be a release-mode footgun). The builder is
-    /// called immediately after construction, so this never fires on the nominal path.
+    /// called immediately after construction, so this never fires on the nominal path. It also
+    /// panics if all databases together would have more than [`MAX_TABLES`], which the check of
+    /// the configuration does not let through.
     #[must_use]
     pub fn with_slots_per_db(mut self, slots: usize) -> Self {
         assert!(
@@ -768,6 +771,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             "slot count must be set before any DB is touched (routing must stay stable)"
         );
         self.slots = slots.max(1).next_power_of_two();
+        assert!(self.dbs.len() * self.slots <= MAX_TABLES, "too many tables");
         self
     }
 
@@ -914,16 +918,21 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         result
     }
 
-    /// Take the entry for `key` out of its table and off the count, if there is one.
+    /// Take the entry with this `hash` that `is_it` is true for out of the table `slot` and off the
+    /// count, if there is one.
     ///
     /// The caller drops it. That can take a millisecond for a large collection, and the other
     /// shards should not make room for the same bytes meanwhile, so the count comes first.
-    fn take_entry(&mut self, db_idx: usize, key: &[u8]) -> Option<Entry> {
-        let h = self.key_hash(key);
+    fn take_entry(
+        &mut self,
+        (db_idx, slot): (usize, usize),
+        hash: u64,
+        is_it: impl FnMut(&Entry) -> bool,
+    ) -> Option<Entry> {
         #[cfg(feature = "hashbrown-index")]
         let hasher = self.hasher.clone();
-        let entry = self.edit_table(db_idx, slot_index(key, self.slots), |table| {
-            let (entry, _) = table.find_entry(h, |e| e.key() == key).ok()?.remove();
+        let entry = self.edit_table(db_idx, slot, |table| {
+            let (entry, _) = table.find_entry(hash, is_it).ok()?.remove();
             #[cfg(feature = "hashbrown-index")]
             shrink_table(table, &hasher);
             Some(entry)
@@ -1157,7 +1166,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         let bytes: usize = tables
             .map(|t| table_bytes(t) + t.iter().map(Entry::recounted_bytes).sum::<usize>())
             .sum();
-        (bytes + self.wheel) as u64
+        (bytes + self.timers.bytes()) as u64
     }
 
     /// The number of logical databases.
@@ -1239,8 +1248,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             if self.remove_object(db, db_idx, key) {
                 // Count the lazy-backstop reclamation for INFO `expired_keys` (PR-3b).
                 // The serve loop drains this with `take_lazy_expired` after each
-                // command. This is the lazy-path signal that complements the active
-                // timing-wheel drain's count.
+                // command. This is the lazy-path signal that complements the count of
+                // `ActiveExpiry::expire_due`.
                 self.lazy_expired = self.lazy_expired.saturating_add(1);
                 // KEYSPACE NOTIFICATION (PROD-8): a LAZY TTL reap fires the `expired` event (class
                 // `x`), exactly like the active drain. `record` short-circuits on the disabled
@@ -1272,7 +1281,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     ///
     /// `db` is the validated logical DB id passed to the hooks; `db_idx` is the
     /// (possibly clamped) Vec index for the map (see [`Self::db_index`]).
-    fn put_object(&mut self, db: u32, db_idx: usize, key: &[u8], obj: Entry) -> bool {
+    fn put_object(&mut self, db: u32, db_idx: usize, key: &[u8], mut obj: Entry) -> bool {
         // #515 P2 fence: an OVERWRITE (the Occupied arm below) frees the old value pointee; reap any
         // in-flight zero-copy send that pins it first. INERT until P4 (a single `== 0` compare here).
         self.drain_barrier();
@@ -1283,7 +1292,14 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // bytes (any write touches the version, matching Redis).
         self.touch_watch(db, key);
         let new_bytes = obj.accounted_bytes();
-        let has_deadline = obj.expire_at().is_some();
+        let deadline = obj.expire_at();
+        // The number of the timer for it.
+        let mut number = None;
+        if deadline.is_some() {
+            let new = self.timers.next_number();
+            obj.set_timer(new);
+            number = Some(new);
+        }
         let h = self.key_hash(key);
         let slot = slot_index(key, self.slots);
         let hasher = self.hasher.clone();
@@ -1296,6 +1312,11 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                 TableEntry::Occupied(mut e) => {
                     // The usage counter belongs to the key, so the new value takes it over.
                     obj.set_freq(e.get().freq());
+                    if deadline.is_some() && deadline == e.get().expire_at() {
+                        // There is a timer for this key and this deadline already.
+                        obj.set_timer(e.get().timer());
+                        number = None;
+                    }
                     Some(std::mem::replace(e.get_mut(), obj))
                 }
                 TableEntry::Vacant(e) => {
@@ -1307,12 +1328,15 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // The old entry is dropped at the end, after it was taken off the count, as in `take_entry`.
         let old_bytes = old.as_ref().map_or(0, Entry::accounted_bytes);
         self.account_change(old_bytes, new_bytes);
-        if has_deadline {
+        if deadline.is_some() {
             self.deadlines += 1;
             self.may_expire[db_idx][slot] = true;
         }
         if old.as_ref().is_some_and(|e| e.expire_at().is_some()) {
             self.deadlines -= 1;
+        }
+        if let (Some(deadline), Some(number)) = (deadline, number) {
+            self.start_timer((db_idx, slot), h, number, deadline);
         }
         // Write observer (HA-5a): a create or overwrite of `key` is an applied write. Fire
         // the post-image AFTER the table mutation + accounting (so the entry the observer
@@ -1328,33 +1352,46 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// Returns whether it existed. Used both for an explicit delete (the `rmw` Delete
     /// arm, where the caller guarantees any due expiry already ran, so an existing entry
     /// is live) AND for an expiry removal: BOTH the lazy backstop ([`Self::expire_if_due`])
-    /// and the active reaper ([`Self::reap_if_expired`]) route the actual removal through
+    /// and the removal of due keys ([`ActiveExpiry::expire_due`]) route the actual removal through
     /// here, so account_sub + the WATCH notify fire on every removal path.
     ///
     /// `db` is the validated logical DB id passed to the hooks; `db_idx` is the
     /// (possibly clamped) Vec index for the map (see [`Self::db_index`]).
     fn remove_object(&mut self, db: u32, db_idx: usize, key: &[u8]) -> bool {
+        debug_assert_eq!(db as usize, db_idx);
+        let place = (db_idx, slot_index(key, self.slots));
+        self.remove_entry(place, self.key_hash(key), |e| e.key() == key)
+            .is_some()
+    }
+
+    /// [`Self::remove_object`] for the key in the table `slot` that has this `hash` and that `is_it`
+    /// is true for. Returns what was removed.
+    fn remove_entry(
+        &mut self,
+        place: (usize, usize),
+        hash: u64,
+        is_it: impl FnMut(&Entry) -> bool,
+    ) -> Option<Entry> {
         // #515 P2 fence: a REMOVAL frees the value pointee; reap any in-flight zero-copy send that
         // pins it first. INERT until P4 (a single `== 0` compare here). This funnel covers DELETE,
         // lazy+active expiry, FLUSHDB/FLUSHALL, eviction, and a RENAME's source removal.
         self.drain_barrier();
+        let entry = self.take_entry(place, hash, is_it)?;
+        let db = place.0 as u32;
         // WATCH notify (PR-10b): a delete or expiry of a watched key bumps its version.
-        // Because the lazy/active expiry paths reach here (expire_if_due / reap_if_expired
-        // both call remove_object), a watched key that expires is dirtied too, and
+        // Because the lazy/active expiry paths reach here (expire_if_due / remove_due),
+        // a watched key that expires is dirtied too, and
         // FLUSHDB/FLUSHALL (which loop remove_object) dirty every watched key they remove.
         // A watched-but-ABSENT key flush is handled in flush_db (it iterates the watch
-        // slots), since remove_object only fires for a key that was actually resident.
-        self.touch_watch(db, key);
-        let removed = self.take_entry(db_idx, key).is_some();
-        if removed {
-            // Write observer (HA-5a): a removal is an applied write. Fire AFTER the entry has
-            // left the table, gated behind `repl_active`. Because EVERY removal path funnels
-            // through here (explicit delete, the rmw Delete arm, the lazy expiry backstop and
-            // the active reaper, FLUSHDB/FLUSHALL, eviction, and a RENAME's source removal),
-            // this one fire covers them all.
-            self.observe_remove(db, key);
-        }
-        removed
+        // slots), since this only fires for a key that was actually resident.
+        self.touch_watch(db, entry.key());
+        // Write observer (HA-5a): a removal is an applied write. Fire AFTER the entry has
+        // left the table, gated behind `repl_active`. Because EVERY removal path funnels
+        // through here (explicit delete, the rmw Delete arm, the lazy expiry backstop and
+        // the active reaper, FLUSHDB/FLUSHALL, eviction, and a RENAME's source removal),
+        // this one fire covers them all.
+        self.observe_remove(db, entry.key());
+        Some(entry)
     }
 
     /// Set the TTL deadline of the entry for `key` in table `db_idx` (the TTL-only
@@ -1367,6 +1404,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.drain_barrier();
         let h = self.key_hash(key);
         let slot = slot_index(key, self.slots);
+        let number = self.timers.next_number();
         // A TTL write is a MUTATION: during a save this copies a still-frozen slot before patching
         // the deadline (so the dump reflects the pre-freeze TTL); outside a save it is an
         // uncontended in-place `&mut`.
@@ -1374,15 +1412,22 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             .slot_table_mut(db_idx, slot)
             .find_mut(h, |e| e.key() == key)
         {
-            let had_deadline = obj.expire_at().is_some();
+            let old = obj.expire_at();
+            if old == deadline {
+                return;
+            }
             let was = obj.accounted_bytes();
             obj.set_expire_at(deadline);
+            if deadline.is_some() {
+                obj.set_timer(number);
+            }
             let is = obj.accounted_bytes();
             self.account_change(was, is);
-            self.deadlines -= usize::from(had_deadline);
-            if deadline.is_some() {
+            self.deadlines -= usize::from(old.is_some());
+            if let Some(deadline) = deadline {
                 self.deadlines += 1;
                 self.may_expire[db_idx][slot] = true;
+                self.start_timer((db_idx, slot), h, number, deadline);
             }
         }
     }
@@ -1564,10 +1609,10 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         value: NewValue<'_>,
         expire: ExpireWrite,
         now: UnixMillis,
-    ) -> Option<Replaced> {
+    ) -> bool {
         let db_idx = self.db_index(db);
-        // Whether a live key existed before this blind set, and its old deadline (for
-        // ExpireWrite::Keep): the return value.
+        // Whether a live key existed before this blind set (the return value), and
+        // its old deadline (for ExpireWrite::Keep).
         let existed = self.expire_if_due(db, db_idx, key, now);
         let old_deadline = if existed {
             self.touch(db_idx, key).and_then(Entry::expire_at)
@@ -1580,9 +1625,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             NewValue::Int(n) => Entry::str_from_int(key, n, new_deadline),
         };
         self.put_object(db, db_idx, key, obj);
-        existed.then_some(Replaced {
-            expire_at: old_deadline,
-        })
+        existed
     }
 
     fn delete(&mut self, db: u32, key: &[u8], now: UnixMillis) -> bool {
@@ -1897,49 +1940,6 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
     }
 }
 
-impl<E: EvictionHook, A: AccountingHook> ironcache_storage::ActiveExpiry for ShardStore<E, A> {
-    /// Reap `key` ONLY if it is present and its stored deadline has STRICTLY passed at
-    /// `now` (the active-drain re-check, EXPIRATION.md). The timing wheel may offer a
-    /// STALE entry (a re-TTL'd / PERSISTed / overwritten key), so this re-checks the
-    /// real `expire_at` and reaps only a genuinely-expired key (firing the
-    /// accounting hook). A live key is left untouched and reported
-    /// `false`. The lazy-expired accumulator is NOT bumped here (the serve loop counts
-    /// active-drain reclamations separately into `expired_keys`), avoiding a double
-    /// count.
-    fn reap_if_expired(&mut self, db: u32, key: &[u8], now: UnixMillis) -> bool {
-        let db_idx = self.db_index(db);
-        let h = self.key_hash(key);
-        let expired = self
-            .slot_table(db_idx, key)
-            .and_then(|t| t.find(h, |e| e.key() == key))
-            .is_some_and(|o| o.is_expired(now));
-        if !expired {
-            return false;
-        }
-        // remove_object frees the bytes through the accounting hook.
-        self.remove_object(db, db_idx, key)
-    }
-
-    fn keys_with_deadline(&self) -> usize {
-        self.deadlines
-    }
-
-    fn deadline_of(&self, db: u32, key: &[u8]) -> Option<UnixMillis> {
-        let h = self.key_hash(key);
-        self.slot_table(self.db_index(db), key)?
-            .find(h, |e| e.key() == key)?
-            .expire_at()
-    }
-
-    #[inline]
-    fn set_wheel_bytes(&mut self, bytes: usize) {
-        if bytes != self.wheel {
-            self.account_change(self.wheel, bytes);
-            self.wheel = bytes;
-        }
-    }
-}
-
 impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
     /// One bounded SCAN batch in ascending [`scan_hash`] order (KEYSPACE.md). See the
     /// trait method docs for the contract; the resume predicate matches KEYSPACE.md
@@ -2087,6 +2087,8 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
         // (a watched-absent key), matching Redis touchAllWatchedKeysOnDb -- a FLUSHDB
         // signals all of the db's watched keys, not only the ones that held a value.
         self.touch_all_watches_in_db(db);
+        // Often there are no deadlines left now, and then this frees all timers.
+        self.trim_timers(0);
         removed
     }
 
@@ -2171,6 +2173,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             // unchanged (the same entries are still resident, just under different db ids).
             self.dbs.swap(ai, bi);
             self.may_expire.swap(ai, bi);
+            self.timers.swap_dbs(ai, bi);
             // WATCH (PR-10b): the contents under db `a` and db `b` both changed wholesale,
             // so every key watched in EITHER db is dirtied. Redis treats SWAPDB like a
             // flush of both dbs for watch purposes (the watched (db,key) now maps to a
@@ -2327,9 +2330,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// Take (and reset) the count of keys reaped by the LAZY expiry-on-read backstop
     /// since the last call (PR-3b INFO `expired_keys`, the lazy-path signal). The
     /// serve loop calls this after each command and folds the result into the shard's
-    /// `expired_keys` counter, so both the lazy backstop and the active timing-wheel
-    /// drain contribute to `expired_keys`. Not a waist method; an introspection
-    /// accumulator on the concrete store.
+    /// `expired_keys` counter, so both the lazy backstop and
+    /// [`ActiveExpiry::expire_due`] contribute to `expired_keys`. Not a waist method; an
+    /// introspection accumulator on the concrete store.
     pub fn take_lazy_expired(&mut self) -> u64 {
         std::mem::take(&mut self.lazy_expired)
     }
@@ -2424,12 +2427,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.encoding_thresholds
     }
 
-    /// Insert a fully-formed [`KvObj`] under `db`, bypassing the string-only
-    /// command path. This is the only way in PR-2a to plant a NON-string value
-    /// (PR-2a commands produce only Strings), so the WRONGTYPE path of GET/GETSET/
-    /// STRLEN can be exercised before collections land. The accounting
-    /// hook fires as for any insert. Reserved for tests and the future collection
-    /// commands; documented as a seam, not a fifth primitive.
+    /// Insert a fully-formed [`KvObj`] under `db`: an object from a snapshot, a primary or
+    /// another node. The accounting hook fires as for any insert. Documented as a seam, not a
+    /// fifth primitive.
     pub fn insert_object(&mut self, db: u32, obj: KvObj) {
         let db_idx = self.db_index(db);
         let key = obj.key.clone();
@@ -2476,7 +2476,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             for key in victims {
                 let db = db_idx as u32;
                 self.touch_watch(db, &key);
-                if self.take_entry(db_idx, &key).is_some() {
+                let place = (db_idx, slot_index(&key, self.slots));
+                let hash = self.key_hash(&key);
+                if self.take_entry(place, hash, |e| e.key() == &*key).is_some() {
                     // DIRTY-track the removal (#676), independent of the write-observer skip above:
                     // dirty tracking is a LOCAL persistence concern (an incremental delta must
                     // TOMBSTONE this purge, exactly like `observe_remove`, so a warm-start does not

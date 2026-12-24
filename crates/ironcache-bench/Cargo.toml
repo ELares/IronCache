@@ -15,14 +15,13 @@ workspace = true
 
 [dependencies]
 # The hot paths under measurement: the RESP codec, the storage waist (types), and
-# the concrete per-shard store. The eviction/expiry crates are pulled in so a future
-# micro-bench (deferred in A1, see benches/) can name their concrete types without a
+# the concrete per-shard store. The eviction crate is pulled in so a future
+# micro-bench (deferred in A1, see benches/) can name its concrete types without a
 # Cargo.toml churn.
 ironcache-protocol = { workspace = true }
 ironcache-store = { workspace = true }
 ironcache-storage = { workspace = true }
 ironcache-eviction = { workspace = true }
-ironcache-expiry = { workspace = true }
 # The determinism seam (ADR-0003, invariant 2). The load generator MUST route the
 # monotonic clock (latency stamps, the open-loop schedule base) and the workload
 # RNG (seeded zipf + op-mix draws) through this crate; the invariant lint forbids a

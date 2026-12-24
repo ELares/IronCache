@@ -4,8 +4,8 @@
 use ironcache_storage::allocated_size;
 use std::collections::VecDeque;
 
-/// The number of entries in a block: 4 KiB of the wheel's 32-byte entries.
-const BLOCK: usize = 128;
+/// The number of entries in a block: 4 KiB of the wheel's 16-byte entries.
+const BLOCK: usize = 256;
 
 /// A first-in, first-out queue that grows by a block at a time.
 ///
@@ -111,9 +111,13 @@ impl<T> Queue<T> {
     }
 
     /// The entries from the front to the back.
-    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
         self.head.iter().chain(self.rest.iter().flatten())
+    }
+
+    /// The same, to change them.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.head.iter_mut().chain(self.rest.iter_mut().flatten())
     }
 
     /// Move the entry at the front to the back.
@@ -129,27 +133,12 @@ impl<T> Queue<T> {
     }
 }
 
-impl<T> IntoIterator for Queue<T> {
-    type Item = T;
-    type IntoIter = std::iter::Flatten<std::iter::Chain<Blocks<T>, Blocks<T>>>;
-
-    /// The entries from the front to the back. Each block is freed when its entries are through.
-    fn into_iter(self) -> Self::IntoIter {
-        VecDeque::from([self.head])
-            .into_iter()
-            .chain(self.rest)
-            .flatten()
-    }
-}
-
-type Blocks<T> = std::collections::vec_deque::IntoIter<VecDeque<T>>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The bytes, counted from scratch.
-    fn recount(q: &Queue<[u64; 4]>) -> usize {
+    fn recount(q: &Queue<[u64; 2]>) -> usize {
         space(&q.head) + space(&q.rest) + q.rest.iter().map(space).sum::<usize>()
     }
 
@@ -171,8 +160,8 @@ mod tests {
                 match kind {
                     0 | 1 => {
                         next += 1;
-                        q.push_back([next; 4]);
-                        model.push_back([next; 4]);
+                        q.push_back([next; 2]);
+                        model.push_back([next; 2]);
                     }
                     2 | 3 => assert_eq!(q.pop_front(), model.pop_front()),
                     _ => {
@@ -187,22 +176,27 @@ mod tests {
                 assert_eq!(q.bytes(), recount(&q));
                 // Nearly full blocks: half a block to spare at each end, and the list of blocks.
                 assert!(
-                    q.bytes() <= q.len() * 40 + 2 * BLOCK * 32 + 256,
+                    q.bytes() <= q.len() * 20 + 2 * BLOCK * 16 + 256,
                     "{} bytes for {} entries",
                     q.bytes(),
                     q.len()
                 );
             }
         }
-        assert!(q.into_iter().eq(model), "all entries, in their order");
+        assert!(q.iter_mut().eq(model.iter_mut()));
+        assert!(q.iter().eq(&model), "all entries, in their order");
     }
 
     #[test]
-    fn a_queue_without_entries_takes_no_space() {
+    fn a_queue_that_has_become_short_takes_little_space() {
         let mut q = Queue::default();
-        for i in 0..1_000u64 {
-            q.push_back([i; 4]);
+        for i in 0..100_000u64 {
+            q.push_back([i; 2]);
         }
+        while q.len() > 3 {
+            q.pop_front();
+        }
+        assert!(q.bytes() <= 256, "{} bytes for 3 entries", q.bytes());
         while q.pop_front().is_some() {}
         assert_eq!((q.bytes(), recount(&q)), (0, 0));
     }

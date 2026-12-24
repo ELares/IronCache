@@ -3,7 +3,7 @@
 //!
 //! The server is shared-nothing thread-per-core (ADR-0002): each shard owns a
 //! PARTITION of the keyspace (by [`ironcache_server::owner_shard`]) and per-shard state
-//! (STORE/WHEEL/ENV/ShardState) lives in thread-local `Rc<RefCell<..>>` on that shard's
+//! (STORE/ENV/ShardState) lives in thread-local `Rc<RefCell<..>>` on that shard's
 //! single thread. A connection is pinned for life to the random "home" shard the kernel
 //! SO_REUSEPORT-routed it to. So a single-key command whose key is NOT home-owned must
 //! HOP to the owning shard, run there against that shard's partition, and return its
@@ -29,7 +29,7 @@
 //! drain loop, exactly the contract the expiry timer task already follows.
 
 use crate::locks::{self, Held, LockSet};
-use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_state, shard_store, shard_wheel};
+use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_state, shard_store};
 use ironcache_env::Clock;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::Runtime;
@@ -425,12 +425,7 @@ pub async fn run_drain_loop(
     // key-owning shard's expiry tick publishes the live jemalloc figure even if it never accepts a
     // connection. A no-op once adopted; the figure feeds the maxmemory admission gate.
     crate::serve::adopt_process_memory_gauge(&ctx.process_memory);
-    crate::serve::ensure_shard_started(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        crate::serve::scan_reserved_bits(ctx.shards),
-        ctx.runtime.clone(),
-    );
+    crate::serve::ensure_shard_started(&ctx, &inbox, shard_index);
 
     // #391 PR-2 RECEIVER-ROLE BOOT SUBSTITUTION (see [`resolve_receive_role`]): when this process was
     // booted as the streamed-handoff receiver, THIS shard PULLS + INSTALLS its store over the socket
@@ -899,7 +894,7 @@ pub(crate) fn run_commands(
 /// the reply + the deltas it produced (already folded into this shard's counters).
 ///
 /// This is the synchronous heart of the drain loop: it lazily inits + BRIEFLY borrows
-/// this shard's thread-local ENV / STORE / WHEEL / ShardState (the SAME accessors
+/// this shard's thread-local ENV / STORE / ShardState (the SAME accessors
 /// `handle_request` uses, so the per-shard lazy-init is shared), reads `now` from THIS
 /// shard's Env clock (the determinism seam, ADR-0003 -- NOT a home-supplied now), runs
 /// [`dispatch_remote_keyed`], folds the resulting [`CounterDeltas`] into THIS shard's
@@ -910,7 +905,7 @@ pub(crate) fn run_commands(
 /// across the caller's `.await` (the no-borrow-across-await contract).
 fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool) -> ShardReply {
     // INTERNAL `__ICPUBLISH <channel> <payload>` (SERVER_PUSH.md #20, PR 91a): the cross-shard
-    // PUBLISH fan-out. It touches the per-shard SUBSCRIPTION table, NOT the store/wheel/env, so
+    // PUBLISH fan-out. It touches the per-shard SUBSCRIPTION table, NOT the store/env, so
     // it is handled BEFORE any store borrow and produces NO counter deltas (a PUBLISH is not a
     // keyed write). Delivery is synchronous non-blocking `try_send` (see `run_local_publish`),
     // so no RefCell borrow is held across an `.await` (the drain loop's no-borrow-across-await
@@ -987,23 +982,22 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
 
     // Lazily init + clone the per-shard handles (Rc clones, cheap), exactly as
     // serve_connection / handle_request do. These accessors are the shared per-shard
-    // lazy-init, so the drain loop and the connection tasks see the SAME store/wheel/env.
+    // lazy-init, so the drain loop and the connection tasks see the SAME store/env.
     let env = shard_env();
     let store_rc = shard_store(
         ctx.databases,
         ctx.info.maxmemory_policy,
         crate::serve::scan_reserved_bits(ctx.shards),
     );
-    let wheel_rc = shard_wheel();
     let state_rc = shard_state();
 
     // Read `now` once from THIS shard's wall clock (ADR-0003: the determinism seam is the
     // owning shard's Env, not a home-supplied timestamp), via a SHORT shared borrow that
-    // drops before the mutable store/wheel borrows below (distinct RefCells, no alias).
+    // drops before the mutable store borrow below (distinct RefCells, no alias).
     let now = UnixMillis(env.borrow().now_unix_millis());
 
     // Copy the shard's last-seen policy generation OUT into a local so dispatch can take
-    // `&mut` it without holding a state_rc borrow across the store/wheel borrows (mirrors
+    // `&mut` it without holding a state_rc borrow across the store borrow (mirrors
     // handle_request's discipline; the rollup closure does not exist here, but the
     // separate-borrow discipline is identical).
     let mut shard_generation = state_rc.borrow().last_policy_generation;
@@ -1048,13 +1042,12 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     let lazy_expired;
     let value = {
         let mut store = store_rc.borrow_mut();
-        let mut wheel = wheel_rc.borrow_mut();
-        // The Env is a SEPARATE RefCell from store/wheel; the mutable borrow here (for the
+        // The Env is a SEPARATE RefCell from the store; the mutable borrow here (for the
         // RNG-drawing members + the policy hot-swap seed) does not alias the held
-        // store/wheel borrows. `now` was read above from a distinct, now-dropped borrow.
+        // store borrow. `now` was read above from a distinct, now-dropped borrow.
         let mut env_ref = env.borrow_mut();
         let v = if is_whole_keyspace {
-            // The whole-keyspace partial reads no wheel / generation; it runs the SAME
+            // The whole-keyspace partial reads no generation; it runs the SAME
             // cmd_keyspace::* handlers against THIS shard's partition.
             dispatch_remote_whole_keyspace(&mut *env_ref, &mut *store, db, now, request)
         } else {
@@ -1062,7 +1055,6 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
                 ctx,
                 &mut *env_ref,
                 &mut *store,
-                &mut wheel,
                 db,
                 now,
                 &mut shard_generation,
@@ -1076,7 +1068,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
         // exactly like handle_request.
         lazy_expired = store.take_lazy_expired();
         v
-        // store + wheel borrows DROP here, before the state borrow below.
+        // The store borrow DROPS here, before the state borrow below.
     };
 
     // Fold this command's deltas into THIS shard's counters (the data lives here) and
@@ -1626,7 +1618,6 @@ pub fn run_local_keyed(ctx: &ServerContext, request: &Request, db: u32) -> Shard
 fn run_keyed_at(ctx: &ServerContext, request: &Request, db: u32, now: UnixMillis) -> ShardReply {
     let env = shard_env();
     let store_rc = this_shards_store(ctx);
-    let wheel_rc = shard_wheel();
     let state_rc = shard_state();
     let mut shard_generation = state_rc.borrow().last_policy_generation;
 
@@ -1634,13 +1625,11 @@ fn run_keyed_at(ctx: &ServerContext, request: &Request, db: u32, now: UnixMillis
     let lazy_expired;
     let value = {
         let mut store = store_rc.borrow_mut();
-        let mut wheel = wheel_rc.borrow_mut();
         let mut env_ref = env.borrow_mut();
         let v = dispatch_remote_keyed(
             ctx,
             &mut *env_ref,
             &mut *store,
-            &mut wheel,
             db,
             now,
             &mut shard_generation,
@@ -1650,7 +1639,7 @@ fn run_keyed_at(ctx: &ServerContext, request: &Request, db: u32, now: UnixMillis
         drop(env_ref);
         lazy_expired = store.take_lazy_expired();
         v
-        // store + wheel borrows DROP here, before the state borrow below.
+        // The store borrow DROPS here, before the state borrow below.
     };
 
     {

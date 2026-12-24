@@ -33,7 +33,7 @@ The header folds, in a few bytes:
 - type and encoding (so `OBJECT ENCODING` is answerable, ADR-0009),
 - the usage counter that eviction goes by (7 bits, ADR-0032), packed like Redis's
   24-bit LRU/LFU field [redis-lru-bits],
-- a TTL-present bit and handle into the timing wheel (#51),
+- a TTL-present bit, and the number of the timer for the deadline (1 byte, #51),
 - a version stamp for the forkless-snapshot cut (#60),
 - the key length and the inline-value length.
 
@@ -42,15 +42,14 @@ overhead low and is the reason the index needs no parallel metadata structures
 (#35).
 
 Budget: the fixed header (type+encoding, the 7-bit usage counter, the
-TTL-present bit, the version stamp, the key length, the inline-value length)
-targets at most 8 bytes excluding the variable key/value length encodings. The
-TTL expiry handle (a timing-wheel slot index, #51) and a snapshot version wide
-enough not to wrap during a cut (#60) are each up to about 4 bytes; if both plus
-the rest exceed the budget, the TTL handle becomes an out-of-header index into
-the shard's timing wheel rather than bloating every object. So type/encoding,
-eviction rank, TTL-present, and version are always in-header with no side lookup;
-only the (optional) TTL expiry handle may be an indexed lookup. Exact widths are
-tuned in #8/#51/#60.
+TTL-present bit, the number of the timer, the version stamp, the key
+length, the inline-value length) targets at most 8 bytes excluding the variable
+key/value length encodings. The object holds no place in the timing wheel (#51),
+which would have to be kept in step with it: one byte is enough to tell the
+current timer from older ones (EXPIRATION.md). A snapshot version wide enough not
+to wrap during a cut (#60) takes up to about 4 bytes. So type/encoding, eviction
+rank, TTL-present, and version are always in-header with no side lookup. Exact
+widths are tuned in #8/#60.
 
 ### Inline-key / SSO threshold
 

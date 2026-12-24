@@ -28,8 +28,8 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_util::UpperToken;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    ConnState, ProtoVersion, Request, TimingWheel, Value, acl_resolve_if_stale, exec_denies,
-    is_blocking_pop, route,
+    ConnState, ProtoVersion, Request, Value, acl_resolve_if_stale, exec_denies, is_blocking_pop,
+    route,
 };
 use ironcache_storage::{Watch, WatchEntry};
 use std::cell::RefCell;
@@ -47,7 +47,6 @@ pub(crate) struct HomeShard<'a> {
     pub(crate) inbox: &'a Inbox,
     pub(crate) env: &'a Rc<RefCell<SystemEnv>>,
     pub(crate) store_rc: &'a Rc<RefCell<ShardStoreImpl>>,
-    pub(crate) wheel_rc: &'a Rc<RefCell<TimingWheel>>,
     pub(crate) state_rc: &'a Rc<RefCell<ShardState>>,
     pub(crate) persist: Option<&'a Arc<crate::persist::PersistState>>,
 }
@@ -271,7 +270,6 @@ impl HomeShard<'_> {
             conn,
             self.env,
             self.store_rc,
-            self.wheel_rc,
             self.state_rc,
             request,
             cmd_upper,
@@ -653,7 +651,6 @@ impl HomeShard<'_> {
             conn,
             self.env,
             self.store_rc,
-            self.wheel_rc,
             self.state_rc,
             request,
             cmd_upper,

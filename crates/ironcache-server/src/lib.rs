@@ -105,10 +105,9 @@ pub use command_spec::{
 pub use conn::ConnState;
 pub use dispatch::{
     CmdStatsFn, EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE,
-    RollupFn, SWEEP_PER_CYCLE, ServerContext, ShutdownMode, acl_enforce, acl_resolve_if_stale,
+    RollupFn, ServerContext, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce, acl_resolve_if_stale,
     command_allowed_pre_auth, dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace,
-    dispatch_with_cmd, drain_due_keys, exec_denies, in_sync_replica_count, maybe_hot_swap_policy,
-    parse_shutdown, trim_wheel,
+    dispatch_with_cmd, exec_denies, in_sync_replica_count, maybe_hot_swap_policy, parse_shutdown,
 };
 pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room};
 pub use route::{
@@ -139,10 +138,6 @@ pub use ironcache_repl::{
 // serve loop folds into the shard counters after dispatch returns).
 pub use ironcache_observe::{CounterDeltas, MemoryInfo};
 
-// Re-export the per-shard timing wheel the binary owns (Rc<RefCell<>>) and passes to
-// dispatch for the active TTL drain + deadline registration (#51).
-pub use ironcache_expiry::TimingWheel;
-
 // Re-export the protocol types callers need so the binary depends on one crate
 // for the server surface.
 pub use ironcache_protocol::{
@@ -153,7 +148,7 @@ pub use ironcache_protocol::{
 // the `now` basis. The binary depends on ironcache-storage transitively through
 // here for the trait, and on ironcache-store directly for the concrete impl. `Admit`
 // is the PR-3a admission surface dispatch bounds on (evict-to-fit + policy queries);
-// `ActiveExpiry` is the PR-3b active-drain surface (reap_if_expired). `Watch` is the
+// `ActiveExpiry` is the PR-3b active-drain surface (expire_due). `Watch` is the
 // PR-10b WATCH optimistic-lock surface (watch_snapshot/watch_is_dirty/unwatch) dispatch
 // bounds on; `WatchEntry` is the per-key snapshot the connection holds.
 pub use ironcache_storage::{

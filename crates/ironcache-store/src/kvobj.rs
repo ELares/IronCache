@@ -2364,8 +2364,11 @@ impl KvObj {
 /// The byte offset of the key-length field is computed from the header + optional
 /// TTL; these constants name the fixed-size pieces of the [`Entry::Str`] blob.
 mod blob {
-    /// Header: `[data_type:u8][encoding:u8][flags:u8]`.
+    /// Header: `[timer:u8][encoding:u8][flags:u8]`. It needs no data type: a blob is always a
+    /// string.
     pub const HEADER_LEN: usize = 3;
+    /// The byte offset of [`Entry::timer`](super::Entry::timer) within the blob.
+    pub const TIMER_OFFSET: usize = 0;
     /// The TTL deadline (u64 little-endian milliseconds), present iff the
     /// [`FLAG_HAS_TTL`] bit is set in the flags byte.
     pub const TTL_LEN: usize = 8;
@@ -2374,35 +2377,10 @@ mod blob {
     /// The flags byte bit: a TTL deadline u64 follows the header.
     pub const FLAG_HAS_TTL: u8 = 0b0000_0001;
     /// The byte offset of the flags byte WITHIN the blob (the third header byte, after
-    /// `data_type` and `encoding`).
+    /// `timer` and `encoding`).
     pub const FLAGS_OFFSET: usize = 2;
     /// The usage counter takes the other 7 bits of the flags byte, above [`FLAG_HAS_TTL`].
     pub const FREQ_SHIFT: u8 = 1;
-}
-
-/// Encode a [`DataType`] as the blob header's first byte.
-fn data_type_to_u8(t: DataType) -> u8 {
-    match t {
-        DataType::String => 0,
-        DataType::List => 1,
-        DataType::Set => 2,
-        DataType::Hash => 3,
-        DataType::ZSet => 4,
-        DataType::Stream => 5,
-    }
-}
-
-/// Decode the blob header's first byte back into a [`DataType`].
-fn data_type_from_u8(b: u8) -> DataType {
-    match b {
-        1 => DataType::List,
-        2 => DataType::Set,
-        3 => DataType::Hash,
-        4 => DataType::ZSet,
-        5 => DataType::Stream,
-        // 0 (and any unexpected byte, defensively) is String.
-        _ => DataType::String,
-    }
 }
 
 /// Encode an [`Encoding`] as the blob header's second byte.
@@ -2526,6 +2504,8 @@ impl CollVal {
 pub struct CollEntry {
     /// The usage counter that decides which keys are evicted ([`Entry::freq`]).
     pub eviction_rank: u8,
+    /// The number of the timer for the deadline ([`Entry::timer`]).
+    pub timer: u8,
     /// The forkless-snapshot version stamp (#60; RESERVED, mirrors the old
     /// `Header::snapshot_version`).
     pub snapshot_version: u32,
@@ -2551,7 +2531,7 @@ pub struct CollEntry {
 ///   the length is moved INTO the allocation as a fixed `u32` prefix, leaving a THIN
 ///   one-word pointer. The blob is allocated with alignment 8 (>= 2), so the pointer is
 ///   always even and the low bit is free to tag. Layout:
-///   `[u32 total_len][the Round-3 blob: type|enc|flags|ttl?|key_len|key|value]`.
+///   `[u32 total_len][the Round-3 blob: timer|enc|flags|ttl?|key_len|key|value]`.
 ///   `total_len` is the WHOLE allocation size (prefix included) so `Drop` can recover
 ///   the exact `Layout` to `dealloc`. All the existing blob parsing is preserved,
 ///   relocated behind this thin pointer at the fixed [`STR_BLOB_OFFSET`] (just past the
@@ -2809,7 +2789,6 @@ impl Entry {
     /// The thin-pointer allocation (length prefix + this) happens in
     /// [`Self::alloc_str_blob`]; this is just the byte layout.
     fn build_str_blob_bytes(
-        data_type: DataType,
         encoding: Encoding,
         expire_at: Option<UnixMillis>,
         key: &[u8],
@@ -2819,8 +2798,8 @@ impl Entry {
         let ttl_len = if has_ttl { blob::TTL_LEN } else { 0 };
         let total = blob::HEADER_LEN + ttl_len + blob::KEYLEN_LEN + key.len() + value_bytes.len();
         let mut buf = Vec::with_capacity(total);
-        // Header: type, encoding, flags.
-        buf.push(data_type_to_u8(data_type));
+        // Header: timer, encoding, flags. A new entry has no timer yet.
+        buf.push(0);
         buf.push(encoding_to_u8(encoding));
         buf.push(if has_ttl { blob::FLAG_HAS_TTL } else { 0 });
         // Optional TTL deadline (u64 LE).
@@ -2843,13 +2822,12 @@ impl Entry {
     /// layout). `value_bytes` are the bytes stored after the key: for int the canonical
     /// decimal digits, for embstr/raw the string bytes.
     fn build_str_blob(
-        data_type: DataType,
         encoding: Encoding,
         expire_at: Option<UnixMillis>,
         key: &[u8],
         value_bytes: &[u8],
     ) -> Self {
-        let bytes = Entry::build_str_blob_bytes(data_type, encoding, expire_at, key, value_bytes);
+        let bytes = Entry::build_str_blob_bytes(encoding, expire_at, key, value_bytes);
         Entry::str_from_blob_bytes(&bytes)
     }
 
@@ -2863,12 +2841,8 @@ impl Entry {
     ) -> Self {
         match classified {
             Classified::Int(n) => Entry::str_from_int(key, n, expire_at),
-            Classified::EmbStr => {
-                Entry::build_str_blob(DataType::String, Encoding::EmbStr, expire_at, key, bytes)
-            }
-            Classified::Raw => {
-                Entry::build_str_blob(DataType::String, Encoding::Raw, expire_at, key, bytes)
-            }
+            Classified::EmbStr => Entry::build_str_blob(Encoding::EmbStr, expire_at, key, bytes),
+            Classified::Raw => Entry::build_str_blob(Encoding::Raw, expire_at, key, bytes),
         }
     }
 
@@ -2884,7 +2858,7 @@ impl Entry {
     pub fn str_from_int(key: &[u8], n: i64, expire_at: Option<UnixMillis>) -> Self {
         let mut buf = [0u8; 20];
         let digits = format_i64(n, &mut buf);
-        Entry::build_str_blob(DataType::String, Encoding::Int, expire_at, key, digits)
+        Entry::build_str_blob(Encoding::Int, expire_at, key, digits)
     }
 
     /// Build a COLLECTION entry from a key and a [`CollVal`].
@@ -2892,6 +2866,7 @@ impl Entry {
     pub fn coll(key: &[u8], value: CollVal, expire_at: Option<UnixMillis>) -> Self {
         Entry::coll_from_box(Box::new(CollEntry {
             eviction_rank: 0,
+            timer: 0,
             snapshot_version: 0,
             expire_at,
             key: key.to_vec().into_boxed_slice(),
@@ -2970,7 +2945,7 @@ impl Entry {
             // The embstr-vs-raw distinction lives in the HEADER encoding, not the
             // variant, so honor `header.encoding` when laying down the blob.
             ValueRepr::Inline(b) | ValueRepr::Raw(b) => {
-                Entry::build_str_blob(header.data_type, header.encoding, expire_at, &key, &b)
+                Entry::build_str_blob(header.encoding, expire_at, &key, &b)
             }
             ValueRepr::List(l) => Entry::coll(&key, CollVal::List(*l), expire_at),
             ValueRepr::Hash(h) => Entry::coll(&key, CollVal::Hash(*h), expire_at),
@@ -3099,12 +3074,8 @@ impl Entry {
     /// The logical data type (for TYPE / WRONGTYPE / the SCAN type filter).
     #[must_use]
     pub fn data_type(&self) -> DataType {
-        if let Some(blob) = self.str_blob() {
-            data_type_from_u8(blob.first().copied().unwrap_or(0))
-        } else {
-            self.coll_ref()
-                .map_or(DataType::String, |c| c.value.data_type())
-        }
+        self.coll_ref()
+            .map_or(DataType::String, |c| c.value.data_type())
     }
 
     /// The internal encoding (for `OBJECT ENCODING`). For a Str entry it is read
@@ -3140,7 +3111,10 @@ impl Entry {
     /// LENGTH (the 8-byte deadline field appears/disappears), so the blob is rebuilt;
     /// a deadline-only change to an already-TTL'd blob is patched in place. For a
     /// Coll entry it is a plain field write.
+    ///
+    /// There is no timer for the new deadline yet, so [`Self::timer`] is 0 after this.
     pub fn set_expire_at(&mut self, expire_at: Option<UnixMillis>) {
+        self.set_timer(0);
         if let Some(c) = self.coll_mut() {
             c.expire_at = expire_at;
             return;
@@ -3165,16 +3139,41 @@ impl Entry {
             // Add or remove the TTL field: the blob length changes, so rebuild (the old
             // allocation is freed when the old `self` is dropped by the assignment).
             _ => {
-                let data_type = self.data_type();
                 let encoding = self.encoding();
                 // Carry the usage counter across the rebuild: it is the same key and value.
                 let freq = self.freq();
                 // Re-extract key + value from the OLD blob before rebuilding.
                 let key = self.key().to_vec();
                 let value = self.str_value_bytes().to_vec();
-                *self = Entry::build_str_blob(data_type, encoding, expire_at, &key, &value);
+                *self = Entry::build_str_blob(encoding, expire_at, &key, &value);
                 self.set_freq(freq);
             }
+        }
+    }
+
+    /// The number of the timer for the deadline that this object has now (`expire.rs`). 0 if there
+    /// is none: the object has no deadline, or it is not in a store.
+    ///
+    /// A timer is for one key and one deadline, so the number does not go with the object to
+    /// another key ([`Self::rekey`]) and ends with the deadline ([`Self::set_expire_at`]). It is of
+    /// no use outside this shard and not part of a [`KvObj`].
+    #[must_use]
+    pub fn timer(&self) -> u8 {
+        match self.str_blob() {
+            Some(blob) => blob.get(blob::TIMER_OFFSET).copied().unwrap_or(0),
+            None => self.coll_ref().map_or(0, |c| c.timer),
+        }
+    }
+
+    /// Set the number of the timer, see [`Self::timer`].
+    pub fn set_timer(&mut self, number: u8) {
+        if let Some(c) = self.coll_mut() {
+            c.timer = number;
+        } else if let Some(byte) = self
+            .str_blob_mut()
+            .and_then(|blob| blob.get_mut(blob::TIMER_OFFSET))
+        {
+            *byte = number;
         }
     }
 
@@ -3352,20 +3351,20 @@ impl Entry {
     /// Re-key this entry to `new_key` (the RENAME/MOVE/COPY relocation; the value
     /// object is preserved INTACT with its encoding + remaining TTL). For a Str entry
     /// the key is INSIDE the blob, so the blob is rebuilt with the new key; for a Coll
-    /// entry it is a field write.
+    /// entry it is a field write. There is no timer for the new key yet ([`Self::timer`]).
     pub fn rekey(&mut self, new_key: &[u8]) {
         if let Some(c) = self.coll_mut() {
             c.key = new_key.to_vec().into_boxed_slice();
+            c.timer = 0;
             return;
         }
-        let data_type = self.data_type();
         let encoding = self.encoding();
         let expire_at = self.expire_at();
         // The value object is preserved INTACT (encoding + remaining TTL), and its usage
         // counter goes with it.
         let freq = self.freq();
         let value = self.str_value_bytes().to_vec();
-        *self = Entry::build_str_blob(data_type, encoding, expire_at, new_key, &value);
+        *self = Entry::build_str_blob(encoding, expire_at, new_key, &value);
         self.set_freq(freq);
     }
 }
@@ -3487,7 +3486,6 @@ mod tests {
         assert_eq!(h.field_ttl(b"a"), Some(UnixMillis(100)));
         assert_eq!(h.field_ttl(b"b"), Some(UnixMillis(50)));
         assert_eq!(h.field_ttl(b"c"), None);
-        // The nearest deadline drives the wheel registration.
         assert_eq!(h.min_field_ttl(), Some(UnixMillis(50)));
 
         // PERSIST removes one deadline; the field stays.
@@ -3648,6 +3646,40 @@ mod tests {
         assert_eq!(e.freq(), 100, "freq survives a rekey");
         assert_eq!(e.key(), b"newkey");
         assert_eq!(e.str_value_bytes(), b"v");
+    }
+
+    #[test]
+    fn the_timer_ends_with_the_deadline_and_with_the_key() {
+        let deadline = Some(UnixMillis(12_345));
+        let mut list = ListVal::new();
+        list.push_back(b"a", TH);
+        for fresh in [
+            Entry::str_from_bytes(b"k", b"value", deadline),
+            Entry::str_from_int(b"k", 7, deadline),
+            Entry::coll(b"k", CollVal::List(list), deadline),
+        ] {
+            assert_eq!(fresh.timer(), 0, "a new object has no timer yet");
+            let mut e = fresh.clone();
+            e.set_freq(MAX_FREQ);
+            e.set_timer(255);
+            assert_eq!((e.timer(), e.freq()), (255, MAX_FREQ));
+            assert_eq!((e.key(), e.expire_at()), (&b"k"[..], deadline));
+            assert_eq!(e.data_type(), fresh.data_type());
+            assert_eq!(e.encoding(), fresh.encoding());
+            assert_eq!(e.str_value_bytes(), fresh.str_value_bytes());
+            assert_eq!(
+                e.clone().timer(),
+                255,
+                "a save makes the shard copy a table"
+            );
+            for other in [Some(UnixMillis(12_346)), None] {
+                let mut e = e.clone();
+                e.set_expire_at(other);
+                assert_eq!((e.timer(), e.freq()), (0, MAX_FREQ));
+            }
+            e.rekey(b"other");
+            assert_eq!((e.timer(), e.expire_at()), (0, deadline));
+        }
     }
 
     #[test]
