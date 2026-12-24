@@ -51,10 +51,16 @@ impl BlockPark {
             BlockPark::Replicas { .. } => Some(Value::Integer(in_sync_replica_count(home.ctx))),
             BlockPark::Element(waiting) => {
                 let outcome = waiting.stop(home.id, home.inbox).await;
+                it_is_over(home);
                 outcome.unwrap_or_else(Outcome::nothing).into_reply()
             }
         }
     }
+}
+
+/// A client of this shard does not wait any longer. Others may have been held up behind it.
+fn it_is_over(home: HomeShard<'_>) {
+    coordinator::follow_up(home.ctx, home.inbox, home.id.index, None);
 }
 
 /// Run a blocking command up to the point where it has to wait. `place` is where its keys are.
@@ -239,7 +245,8 @@ impl Parked<'_> {
     }
 
     async fn for_element(mut self, mut waiting: Waiting) -> Option<Value> {
-        let HomeShard { id, inbox, env, .. } = self.home;
+        let home = self.home;
+        let HomeShard { id, inbox, env, .. } = home;
         let until = waiting.until;
         let mut time_is_up = std::pin::pin!(async move {
             let Some(until) = until else {
@@ -248,33 +255,36 @@ impl Parked<'_> {
             let left = until.saturating_duration_since(env.borrow().now());
             TokioRuntime::new().timer(left).await;
         });
-        loop {
+        // An answer always counts, also if the connection has to be closed: the element is out of its list.
+        // And the places are given up before the reply is sent, which can take its time.
+        let outcome = loop {
             if self.has_to_close() {
-                waiting.stop(id, inbox).await;
-                return None;
+                let outcome = waiting.stop(id, inbox).await;
+                break outcome.unwrap_or(Outcome::Disconnect);
             }
-            // They are looked at in this order. An answer always counts: the element is out of its list.
-            // And a client that sends without a pause must not keep us from looking at the others.
+            // They are looked at in this order. A client that sends without a pause must not keep us from
+            // looking at the others.
             tokio::select! {
                 biased;
                 outcome = waiting.answer() => {
                     waiting.is_over(id, inbox).await;
-                    return outcome.into_reply();
+                    break outcome;
                 }
                 () = self.client.nudged() => {}
                 () = &mut time_is_up => {
-                    // The places are given up before the reply is sent, which can take its time.
                     let outcome = waiting.stop(id, inbox).await;
-                    return outcome.unwrap_or_else(Outcome::nothing).into_reply();
+                    break outcome.unwrap_or_else(Outcome::nothing);
                 }
                 received = self.stream.recv(Vec::new()) => {
                     if !self.keep_for_later(received) {
-                        waiting.stop(id, inbox).await;
-                        return None;
+                        let outcome = waiting.stop(id, inbox).await;
+                        break outcome.unwrap_or(Outcome::Disconnect);
                     }
                 }
             }
-        }
+        };
+        it_is_over(home);
+        outcome.into_reply()
     }
 
     async fn for_replicas(mut self, enough: i64, until: Option<Monotonic>) -> Option<Value> {
