@@ -48,8 +48,8 @@ the two; only the reply framing differs (RESP3 adds map, set, and push reply typ
 
 `*` = an IronCache operational extension beyond the Redis command set (`HOTKEYS` reports the
 hottest keys; `MSETEX` is a multi-set with a shared expiry; `DELIFEQ` is a compare-and-delete).
-The hash-field TTL family (`HEXPIRE` and friends) and `HGETEX` / `HGETDEL` / `HSETEX` are the
-standard Redis 7.4+ commands.
+The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 commands, and `HGETEX` /
+`HGETDEL` / `HSETEX` those of Redis 8.
 
 ## Notable behavior notes
 
@@ -62,6 +62,11 @@ standard Redis 7.4+ commands.
   rejected with `CROSSSLOT`.
 - **Keyspace notifications.** `notify-keyspace-events` drives keyspace / keyevent Pub/Sub messages
   (including `expired` / `evicted`); disabled by default so the write hot path pays nothing.
+- **Hash fields with a TTL.** A field whose time is up is gone for every command from that moment on.
+  (Redis 7.4 still counts it in `HLEN`, `HDEL` and `HSET` until its background task has removed it.) A
+  replica hides it until the primary has removed it. There is no background task for fields here yet: the
+  field is removed when the hash is used the next time, and until then it takes up memory, and a hash with
+  nothing but such fields still shows up in `EXISTS`, `DBSIZE` and `SCAN`.
 - **DUMP emits STRING + SET + HASH + ZSET + LIST; RESTORE accepts all of them.** `DUMP` (encode) emits
   the **STRING type** (a HyperLogLog counts, since an HLL is stored as a string) and the **SET, HASH,
   ZSET, and LIST types in their plain RDB forms** (`RDB_TYPE_SET`, `RDB_TYPE_HASH`, `RDB_TYPE_ZSET_2`
@@ -69,7 +74,9 @@ standard Redis 7.4+ commands.
   string in head-to-tail order). The plain forms are always valid and always Redis-loadable at any
   cardinality (the compact `intset` / `listpack` / `skiplist` / `quicklist` encodings are a size
   optimization, not a correctness requirement), so a set, hash, zset, or list `DUMP`ed here `RESTORE`s
-  on a real Redis with identical members/fields/scores/order (+inf/-inf preserved). `RESTORE` (decode)
+  on a real Redis with identical members/fields/scores/order (+inf/-inf preserved). A hash with field
+  TTLs is emitted as `RDB_TYPE_HASH_METADATA`, so it keeps them; Redis can read that from 7.4 on.
+  `RESTORE` (decode)
   accepts the **STRING type, the SET type in all three RDB encodings** (`intset`, `listpack`, and the
   plain length-prefixed set), **the HASH type in ALL of its encodings** (the non-field-TTL `listpack`
   and plain length-prefixed hash, AND the four Redis 7.4+ field-TTL forms `RDB_TYPE_HASH_METADATA` /

@@ -15,6 +15,9 @@
 //! write, no accounting change): the typed view is the only way to read hash contents
 //! through the waist, and `Keep` leaves the value untouched.
 //!
+//! Every command gets at the hash through [`read_hash`] or [`edit_hash`]. These two make sure that
+//! no command uses or shows a field whose time is up.
+//!
 //! WRONGTYPE is checked before any mutation: a hash command on a non-hash key returns
 //! `-WRONGTYPE` with no write (the typed [`OccupiedEntryMut::as_hash_mut`] returns
 //! `None` for a non-hash, and the handler maps that to WRONGTYPE + `Keep`).
@@ -53,8 +56,8 @@ use crate::cmd_util::{
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
-    ExpireWrite, HashValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor, Store,
-    UnixMillis,
+    EncodingThresholds, ExpireWrite, HashValue, NewValueOwned, RmwAction, RmwEntry, RmwStep,
+    ScanCursor, Store, UnixMillis,
 };
 
 /// One owned `(field, value)` byte pair, the shape [`HashValue::pairs`] returns and the
@@ -79,36 +82,155 @@ fn wrong_type() -> RmwStep<Value> {
     keep(Value::error(ErrorReply::wrong_type()))
 }
 
-/// The rmw step for a hash READ that lazily reaped expired fields first (#408). When the reap
-/// removed a field the value CHANGED, so the step must be `Mutated` (the store re-measures the
-/// size, recomputes the encoding, and deletes the key if the reap emptied the hash); with no
-/// reap it is a pure `Keep`. `reply` is computed by the caller AFTER the reap, so it never
-/// observes an expired field.
-fn reaped_read(changed: bool, reply: Value) -> RmwStep<Value> {
-    RmwStep {
-        action: if changed {
-            RmwAction::Mutated
-        } else {
-            RmwAction::Keep
-        },
-        expire: ExpireWrite::Unchanged,
-        reply,
+/// What there is to read of a hash: all its fields, except those whose time is up.
+///
+/// Normally those are removed before a command looks at the hash. On a replica they stay until the primary
+/// has removed them, and a read there must not show them either.
+pub(crate) struct HashView<'a> {
+    /// `None`: there is no such key. That is the same as a hash without fields.
+    hash: Option<&'a dyn HashValue>,
+    /// The time, if there may be fields to leave out.
+    leave_out: Option<UnixMillis>,
+}
+
+impl HashView<'_> {
+    fn is_over(&self, field: &[u8]) -> bool {
+        let (Some(hash), Some(now)) = (self.hash, self.leave_out) else {
+            return false;
+        };
+        hash.field_ttl(field).is_some_and(|at| at <= now)
+    }
+
+    fn get(&self, field: &[u8]) -> Option<&[u8]> {
+        self.hash?.get(field).filter(|_| !self.is_over(field))
+    }
+
+    fn contains(&self, field: &[u8]) -> bool {
+        self.get(field).is_some()
+    }
+
+    fn len(&self) -> usize {
+        let Some(hash) = self.hash else { return 0 };
+        let Some(now) = self.leave_out else {
+            return hash.len();
+        };
+        let deadlines = hash.field_ttl_pairs();
+        let over = deadlines.iter().filter(|(_, at)| *at <= now).count();
+        hash.len().saturating_sub(over)
+    }
+
+    /// All fields with their values, in the order of [`HashValue::pairs`].
+    pub(crate) fn pairs(&self) -> Vec<FieldValue> {
+        let Some(hash) = self.hash else {
+            return Vec::new();
+        };
+        let mut pairs = hash.pairs();
+        if self.leave_out.is_some() {
+            pairs.retain(|(field, _)| !self.is_over(field));
+        }
+        pairs
+    }
+
+    /// When the time of `field` is up, if it does not stay for good.
+    pub(crate) fn deadline(&self, field: &[u8]) -> Option<UnixMillis> {
+        self.hash?.field_ttl(field)
+    }
+
+    fn is_listpack(&self) -> bool {
+        self.hash.is_none_or(HashValue::is_listpack)
     }
 }
 
-/// Lazily reap fields expired at `now`, UNLESS the store is a PASSIVE replica (HA-7d). A
-/// passive replica must NEVER expire on its own (key- or field-level): the authoritative
-/// removal arrives only through the replication stream, so a replica that reaped here would
-/// pre-empt the primary's expiry and diverge its local accounting (exactly what the key-level
-/// `expire_if_due` guards against). On a passive replica this is a no-op returning `false` (no
-/// physical removal, no change); on a primary/standalone it removes the expired fields and
-/// returns whether any were removed. `passive` is read from [`Store::is_passive`] before the
-/// `rmw` (the store is borrowed by the closure) and captured in. (#408)
-fn reap_on_read(hash: &mut dyn HashValue, now: UnixMillis, passive: bool) -> bool {
-    if passive {
-        return false;
-    }
-    !hash.reap_expired_fields(now).is_empty()
+/// Answer something about the hash at `key`; WRONGTYPE if it is not one.
+///
+/// This removes the fields whose time is up, unless the store is a PASSIVE replica (HA-7d): there the removal
+/// arrives through the replication stream, and a replica that did it by itself would diverge. (#408)
+pub(crate) fn read_hash<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    answer: impl FnOnce(&HashView<'_>) -> Value,
+) -> Value {
+    let passive = store.is_passive();
+    store.rmw_mut(db, key, now, |entry| {
+        let RmwEntry::OccupiedMut(mut value) = entry else {
+            return keep(answer(&HashView {
+                hash: None,
+                leave_out: None,
+            }));
+        };
+        let Some(hash) = value.as_hash_mut() else {
+            return wrong_type();
+        };
+        let removed = !passive && !hash.reap_expired_fields(now).is_empty();
+        let reply = answer(&HashView {
+            hash: Some(&*hash),
+            leave_out: (passive && hash.has_field_ttls()).then_some(now),
+        });
+        RmwStep {
+            // If that was the last field, the store deletes the key.
+            action: if removed {
+                RmwAction::Mutated
+            } else {
+                RmwAction::Keep
+            },
+            expire: ExpireWrite::Unchanged,
+            reply,
+        }
+    })
+}
+
+/// Change the hash at `key`; WRONGTYPE if it is not one. The fields whose time is up are removed first, so
+/// nothing is computed from their values.
+///
+/// `edit` changes the hash, and says what to reply and whether there was a change. `create` says what to do
+/// if there is no such key. That is also the case if nothing is left of the hash without those fields: then
+/// the key is deleted first, and one that `create` makes inherits nothing from it.
+fn edit_hash<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    create: impl FnOnce() -> RmwStep<Value>,
+    edit: impl FnOnce(&mut dyn HashValue, &EncodingThresholds) -> (Value, bool),
+) -> Value {
+    let done = |step: RmwStep<Value>| RmwStep {
+        action: step.action,
+        expire: step.expire,
+        reply: Ok(step.reply),
+    };
+    let edited = store.rmw_mut(db, key, now, |entry| {
+        let RmwEntry::OccupiedMut(mut value) = entry else {
+            return done(create());
+        };
+        let thresholds = value.thresholds();
+        let Some(hash) = value.as_hash_mut() else {
+            return done(wrong_type());
+        };
+        let removed = !hash.reap_expired_fields(now).is_empty();
+        if hash.is_empty() {
+            return RmwStep {
+                action: RmwAction::Delete,
+                expire: ExpireWrite::Unchanged,
+                reply: Err(create),
+            };
+        }
+        let (reply, changed) = edit(hash, &thresholds);
+        let action = if hash.is_empty() {
+            RmwAction::Delete
+        } else if removed || changed {
+            RmwAction::Mutated
+        } else {
+            RmwAction::Keep
+        };
+        done(RmwStep {
+            action,
+            expire: ExpireWrite::Unchanged,
+            reply,
+        })
+    });
+    edited.unwrap_or_else(|create| store.rmw_mut(db, key, now, |_| create()))
 }
 
 /// A bulk reply from owned bytes.
@@ -116,10 +238,26 @@ fn bulk(bytes: Vec<u8>) -> Value {
     Value::BulkString(Some(Bytes::from(bytes)))
 }
 
-/// Build a CREATE-path hash value from `(field, value)` pairs (HSET/HSETNX/HINCRBY on a
-/// missing key). The store builds the concrete hash via [`NewValueOwned::Hash`].
-fn new_hash(pairs: Vec<(Vec<u8>, Vec<u8>)>) -> NewValueOwned {
-    NewValueOwned::hash(pairs)
+/// A bulk reply, or nil.
+fn bulk_or_nil(bytes: Option<&[u8]>) -> Value {
+    bytes.map_or(Value::Null, |bytes| bulk(bytes.to_vec()))
+}
+
+/// The step that creates a hash with these fields. The key has no TTL (Redis: a created key has none).
+fn create_with(pairs: Vec<FieldValue>, reply: Value) -> RmwStep<Value> {
+    RmwStep {
+        action: RmwAction::Insert(NewValueOwned::hash(pairs)),
+        expire: ExpireWrite::Clear,
+        reply,
+    }
+}
+
+/// The `field value [field value ...]` of a command.
+fn owned(pairs: &[Bytes]) -> Vec<FieldValue> {
+    pairs
+        .chunks_exact(2)
+        .map(|pair| (pair[0].to_vec(), pair[1].to_vec()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -142,66 +280,39 @@ fn hset_generic<S: Store>(
     if req.args.len() < 4 || (req.args.len() - 2) % 2 != 0 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    // The (field, value) pairs in argument order.
-    let pairs: Vec<(Vec<u8>, Vec<u8>)> = req.args[2..]
-        .chunks_exact(2)
-        .map(|c| (c[0].to_vec(), c[1].to_vec()))
-        .collect();
-    let ok_reply = if is_hmset {
-        Value::ok()
-    } else {
-        // Placeholder; the real integer is computed below.
-        Value::Integer(0)
-    };
-
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => {
-            // Create the hash from the pairs. Count the DISTINCT new fields (a repeated
-            // field in one HSET counts once and keeps the LAST value, like Redis).
-            let added = if is_hmset {
-                0
-            } else {
-                count_distinct(pairs.iter().map(|(field, _)| field.as_slice()))
-            };
-            RmwStep {
-                action: RmwAction::Insert(new_hash(pairs)),
-                // A freshly created hash has no TTL (Redis: a created key has no TTL).
-                expire: ExpireWrite::Clear,
-                reply: if is_hmset {
-                    ok_reply
-                } else {
-                    Value::Integer(added)
-                },
-            }
+    let pairs = &req.args[2..];
+    let reply = |added: i64| {
+        if is_hmset {
+            Value::ok()
+        } else {
+            Value::Integer(added)
         }
-        RmwEntry::OccupiedMut(mut o) => {
-            let th = o.thresholds();
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
-            };
-            let mut added: i64 = 0;
-            for (f, v) in &pairs {
-                if hash.set(f, v, &th) {
-                    added += 1;
-                }
+    };
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || {
+            // Count the DISTINCT new fields (a repeated field in one HSET counts once and keeps
+            // the LAST value, like Redis).
+            let fields = pairs.iter().step_by(2).map(|field| &field[..]);
+            let added = if is_hmset { 0 } else { count_distinct(fields) };
+            create_with(owned(pairs), reply(added))
+        },
+        |hash, thresholds| {
+            let mut added = 0;
+            for pair in pairs.chunks_exact(2) {
+                added += i64::from(hash.set(&pair[0], &pair[1], thresholds));
                 // A plain HSET/HMSET write removes the field's TTL (Redis hashTypeSet without
                 // HASH_SET_KEEP_TTL): an overwritten field becomes persistent. A no-op on a
                 // field that had no TTL (incl. every newly created field). HSETNX (only-if-
                 // absent) and HINCRBY/HINCRBYFLOAT (which keep the TTL) do not go through here.
-                hash.persist_field(f);
+                hash.persist_field(&pair[0]);
             }
-            RmwStep {
-                action: RmwAction::Mutated,
-                expire: ExpireWrite::Unchanged,
-                reply: if is_hmset {
-                    ok_reply
-                } else {
-                    Value::Integer(added)
-                },
-            }
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+            (reply(added), true)
+        },
+    )
 }
 
 /// `HSET key field value [field value ...]` -> the number of new fields added.
@@ -220,37 +331,22 @@ pub fn cmd_hsetnx<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("hsetnx"));
     }
-    let field = req.args[2].to_vec();
-    let value = req.args[3].to_vec();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => RmwStep {
-            action: RmwAction::Insert(new_hash(vec![(field, value)])),
-            expire: ExpireWrite::Clear,
-            reply: Value::Integer(1),
+    let (field, value) = (&req.args[2], &req.args[3]);
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || create_with(vec![(field.to_vec(), value.to_vec())], Value::Integer(1)),
+        |hash, thresholds| {
+            let set = hash.set_nx(field, value, thresholds);
+            (Value::Integer(i64::from(set)), set)
         },
-        RmwEntry::OccupiedMut(mut o) => {
-            let th = o.thresholds();
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
-            };
-            if hash.set_nx(&field, &value, &th) {
-                RmwStep {
-                    action: RmwAction::Mutated,
-                    expire: ExpireWrite::Unchanged,
-                    reply: Value::Integer(1),
-                }
-            } else {
-                // Field already present: no write, reply 0.
-                keep(Value::Integer(0))
-            }
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Read commands: HGET / HMGET / HGETALL / HKEYS / HVALS / HLEN / HEXISTS / HSTRLEN.
-// They use rmw_mut with Keep (no write): the typed hash view reads through the waist.
 // ---------------------------------------------------------------------------
 
 /// `HGET key field` -> the field's value, or nil if the field/key is absent; WRONGTYPE
@@ -259,19 +355,8 @@ pub fn cmd_hget<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("hget"));
     }
-    let passive = store.is_passive();
-    let field = req.args[2].clone();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Null),
-        RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-            Some(hash) => {
-                let changed = reap_on_read(hash, now, passive);
-                let reply = hash.get(&field).map_or(Value::Null, |v| bulk(v.to_vec()));
-                reaped_read(changed, reply)
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    read_hash(store, db, now, &req.args[1], |hash| {
+        bulk_or_nil(hash.get(&req.args[2]))
     })
 }
 
@@ -282,25 +367,11 @@ pub fn cmd_hmget<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("hmget"));
     }
-    let passive = store.is_passive();
-    let fields: Vec<Bytes> = req.args[2..].to_vec();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        // Missing key: a nil per requested field (Redis HMGET on a missing key).
-        RmwEntry::Vacant => keep(Value::Array(Some(
-            fields.iter().map(|_| Value::Null).collect(),
-        ))),
-        RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-            Some(hash) => {
-                let changed = reap_on_read(hash, now, passive);
-                let out: Vec<Value> = fields
-                    .iter()
-                    .map(|f| hash.get(f).map_or(Value::Null, |v| bulk(v.to_vec())))
-                    .collect();
-                reaped_read(changed, Value::Array(Some(out)))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    read_hash(store, db, now, &req.args[1], |hash| {
+        let values = req.args[2..]
+            .iter()
+            .map(|field| bulk_or_nil(hash.get(field)));
+        Value::Array(Some(values.collect()))
     })
 }
 
@@ -311,22 +382,13 @@ pub fn cmd_hgetall<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("hgetall"));
     }
-    let passive = store.is_passive();
-    store.rmw_mut(db, &req.args[1], now, |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Map(Vec::new())),
-        RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-            Some(hash) => {
-                let changed = reap_on_read(hash, now, passive);
-                let pairs: Vec<(Value, Value)> = hash
-                    .pairs()
-                    .into_iter()
-                    .map(|(f, v)| (bulk(f), bulk(v)))
-                    .collect();
-                reaped_read(changed, Value::Map(pairs))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    read_hash(store, db, now, &req.args[1], |hash| {
+        let pairs = hash.pairs().into_iter();
+        Value::Map(
+            pairs
+                .map(|(field, value)| (bulk(field), bulk(value)))
+                .collect(),
+        )
     })
 }
 
@@ -335,18 +397,9 @@ pub fn cmd_hkeys<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("hkeys"));
     }
-    let passive = store.is_passive();
-    store.rmw_mut(db, &req.args[1], now, |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Array(Some(Vec::new()))),
-        RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-            Some(hash) => {
-                let changed = reap_on_read(hash, now, passive);
-                let out = hash.fields().into_iter().map(bulk).collect();
-                reaped_read(changed, Value::Array(Some(out)))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    read_hash(store, db, now, &req.args[1], |hash| {
+        let fields = hash.pairs().into_iter().map(|(field, _)| bulk(field));
+        Value::Array(Some(fields.collect()))
     })
 }
 
@@ -355,18 +408,9 @@ pub fn cmd_hvals<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("hvals"));
     }
-    let passive = store.is_passive();
-    store.rmw_mut(db, &req.args[1], now, |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Array(Some(Vec::new()))),
-        RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-            Some(hash) => {
-                let changed = reap_on_read(hash, now, passive);
-                let out = hash.values().into_iter().map(bulk).collect();
-                reaped_read(changed, Value::Array(Some(out)))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    read_hash(store, db, now, &req.args[1], |hash| {
+        let values = hash.pairs().into_iter().map(|(_, value)| bulk(value));
+        Value::Array(Some(values.collect()))
     })
 }
 
@@ -375,17 +419,8 @@ pub fn cmd_hlen<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("hlen"));
     }
-    let passive = store.is_passive();
-    store.rmw_mut(db, &req.args[1], now, |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-            Some(hash) => {
-                let changed = reap_on_read(hash, now, passive);
-                reaped_read(changed, Value::Integer(hash.len() as i64))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    read_hash(store, db, now, &req.args[1], |hash| {
+        Value::Integer(hash.len() as i64)
     })
 }
 
@@ -395,18 +430,8 @@ pub fn cmd_hexists<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("hexists"));
     }
-    let passive = store.is_passive();
-    let field = req.args[2].clone();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-            Some(hash) => {
-                let changed = reap_on_read(hash, now, passive);
-                reaped_read(changed, Value::Integer(i64::from(hash.contains(&field))))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    read_hash(store, db, now, &req.args[1], |hash| {
+        Value::Integer(i64::from(hash.contains(&req.args[2])))
     })
 }
 
@@ -416,19 +441,23 @@ pub fn cmd_hstrlen<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("hstrlen"));
     }
-    let passive = store.is_passive();
-    let field = req.args[2].clone();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-            Some(hash) => {
-                let changed = reap_on_read(hash, now, passive);
-                reaped_read(changed, Value::Integer(hash.strlen(&field) as i64))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    read_hash(store, db, now, &req.args[1], |hash| {
+        Value::Integer(hash.get(&req.args[2]).map_or(0, <[u8]>::len) as i64)
     })
+}
+
+/// The value of one field, for a `SORT` that leads to `key->field`. A key that is not a hash has none either.
+pub(crate) fn value_of_field<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    field: &[u8],
+) -> Option<Vec<u8>> {
+    match read_hash(store, db, now, key, |hash| bulk_or_nil(hash.get(field))) {
+        Value::BulkString(Some(value)) => Some(value.into()),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -442,35 +471,20 @@ pub fn cmd_hdel<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("hdel"));
     }
-    let fields: Vec<Bytes> = req.args[2..].to_vec();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => {
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
-            };
-            let mut removed: i64 = 0;
-            for f in &fields {
-                if hash.del(f) {
-                    removed += 1;
-                }
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || keep(Value::Integer(0)),
+        |hash, _| {
+            let mut removed = 0;
+            for field in &req.args[2..] {
+                removed += i64::from(hash.del(field));
             }
-            // If the removals emptied the hash, delete the key explicitly; else Mutated
-            // (the store measures the delta). A no-op removal is still a Mutated with a
-            // zero delta, which the store accounts as no change.
-            let action = if hash.is_empty() {
-                RmwAction::Delete
-            } else {
-                RmwAction::Mutated
-            };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Integer(removed),
-            }
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+            (Value::Integer(removed), removed > 0)
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -486,52 +500,36 @@ pub fn cmd_hincrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("hincrby"));
     }
-    let field = req.args[2].to_vec();
+    let field = &req.args[2];
     // Redis parses the increment argument FIRST (getLongLongFromObjectOrReply); a
     // non-integer argument is the generic not-an-integer error, before any lookup.
     let Some(incr) = parse_i64_strict(&req.args[3]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| {
-        match entry {
-            RmwEntry::Vacant => {
-                // Absent key/field: current is 0, result is the increment. Create the
-                // hash with the single field set to the decimal result.
-                let result = incr;
-                let pairs = vec![(field, result.to_string().into_bytes())];
-                RmwStep {
-                    action: RmwAction::Insert(new_hash(pairs)),
-                    expire: ExpireWrite::Clear,
-                    reply: Value::Integer(result),
-                }
-            }
-            RmwEntry::OccupiedMut(mut o) => {
-                let th = o.thresholds();
-                let Some(hash) = o.as_hash_mut() else {
-                    return wrong_type();
-                };
-                // The field's current value as i64 (absent field -> 0). A non-canonical
-                // -integer stored value is the hash-value-not-an-integer error.
-                let current: i64 = match hash.get(&field) {
-                    None => 0,
-                    Some(v) => match parse_i64_strict(v) {
-                        Some(n) => n,
-                        None => return keep(Value::error(ErrorReply::hash_value_not_an_integer())),
-                    },
-                };
-                let Some(next) = current.checked_add(incr) else {
-                    return keep(Value::error(ErrorReply::increment_overflow()));
-                };
-                hash.set(&field, next.to_string().as_bytes(), &th);
-                RmwStep {
-                    action: RmwAction::Mutated,
-                    expire: ExpireWrite::Unchanged,
-                    reply: Value::Integer(next),
-                }
-            }
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        }
-    })
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || {
+            // Absent key/field: current is 0, result is the increment.
+            let pairs = vec![(field.to_vec(), incr.to_string().into_bytes())];
+            create_with(pairs, Value::Integer(incr))
+        },
+        |hash, thresholds| {
+            // The field's current value as i64 (absent field -> 0). A non-canonical
+            // -integer stored value is the hash-value-not-an-integer error.
+            let Some(current) = hash.get(field).map_or(Some(0), parse_i64_strict) else {
+                let error = ErrorReply::hash_value_not_an_integer();
+                return (Value::error(error), false);
+            };
+            let Some(next) = current.checked_add(incr) else {
+                return (Value::error(ErrorReply::increment_overflow()), false);
+            };
+            hash.set(field, next.to_string().as_bytes(), thresholds);
+            (Value::Integer(next), true)
+        },
+    )
 }
 
 /// `HINCRBYFLOAT key field increment` -> the new value as a bulk string (the
@@ -544,52 +542,42 @@ pub fn cmd_hincrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: 
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("hincrbyfloat"));
     }
-    let field = req.args[2].to_vec();
+    let field = &req.args[2];
     // Redis parses the increment argument FIRST (getLongDoubleFromObjectOrReply); a
     // non-float argument is the generic not-a-valid-float error, before any lookup.
     let Some(incr) = parse_f64(&req.args[3]) else {
         return Value::error(ErrorReply::not_a_valid_float());
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => {
-            let result = 0.0 + incr;
-            if result.is_nan() || result.is_infinite() {
-                return keep(Value::error(ErrorReply::increment_nan_or_inf()));
-            }
-            let formatted = format_human_double(result);
-            let pairs = vec![(field, formatted.clone().into_bytes())];
-            RmwStep {
-                action: RmwAction::Insert(new_hash(pairs)),
-                expire: ExpireWrite::Clear,
-                reply: bulk(formatted.into_bytes()),
-            }
+    let add_to = |current: f64| {
+        let result = current + incr;
+        if result.is_nan() || result.is_infinite() {
+            return Err(Value::error(ErrorReply::increment_nan_or_inf()));
         }
-        RmwEntry::OccupiedMut(mut o) => {
-            let th = o.thresholds();
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
+        Ok(format_human_double(result).into_bytes())
+    };
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || match add_to(0.0) {
+            Ok(result) => create_with(vec![(field.to_vec(), result.clone())], bulk(result)),
+            Err(error) => keep(error),
+        },
+        |hash, thresholds| {
+            let Some(current) = hash.get(field).map_or(Some(0.0), parse_f64) else {
+                let error = ErrorReply::hash_value_not_a_float();
+                return (Value::error(error), false);
             };
-            let current: f64 = match hash.get(&field) {
-                None => 0.0,
-                Some(v) => match parse_f64(v) {
-                    Some(n) => n,
-                    None => return keep(Value::error(ErrorReply::hash_value_not_a_float())),
-                },
-            };
-            let result = current + incr;
-            if result.is_nan() || result.is_infinite() {
-                return keep(Value::error(ErrorReply::increment_nan_or_inf()));
+            match add_to(current) {
+                Ok(result) => {
+                    hash.set(field, &result, thresholds);
+                    (bulk(result), true)
+                }
+                Err(error) => (error, false),
             }
-            let formatted = format_human_double(result);
-            hash.set(&field, formatted.as_bytes(), &th);
-            RmwStep {
-                action: RmwAction::Mutated,
-                expire: ExpireWrite::Unchanged,
-                reply: bulk(formatted.into_bytes()),
-            }
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -613,7 +601,6 @@ pub fn cmd_hrandfield<S: Store>(
     if req.args.len() < 2 || req.args.len() > 4 {
         return Value::error(ErrorReply::wrong_arity("hrandfield"));
     }
-    let passive = store.is_passive();
     // Parse the optional count + WITHVALUES.
     let count: Option<i64> = if req.args.len() >= 3 {
         match parse_i64(&req.args[2]) {
@@ -636,29 +623,8 @@ pub fn cmd_hrandfield<S: Store>(
     // syntax error; the count form is required). The arity check above already requires
     // 4 args for WITHVALUES, so a count is always present here.
 
-    store.rmw_mut(db, &req.args[1], now, move |entry| {
-        let (changed, hash) = match entry {
-            RmwEntry::Vacant => {
-                // Missing key: nil (no count) or empty array (with count).
-                let reply = match count {
-                    None => Value::Null,
-                    Some(_) => Value::Array(Some(Vec::new())),
-                };
-                return keep(reply);
-            }
-            RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-                // Reap expired fields first, then take the deterministic (field, value) order
-                // out of the view so the selection logic below can index it (the borrow of `o`
-                // ends here).
-                Some(hash) => {
-                    let changed = reap_on_read(hash, now, passive);
-                    (changed, hash.pairs())
-                }
-                None => return wrong_type(),
-            },
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        reaped_read(changed, hrandfield_reply(&hash, count, with_values, seed))
+    read_hash(store, db, now, &req.args[1], |hash| {
+        hrandfield_reply(&hash.pairs(), count, with_values, seed)
     })
 }
 
@@ -674,7 +640,7 @@ fn hrandfield_reply(
     seed: u64,
 ) -> Value {
     let n = pairs.len();
-    // n == 0 cannot happen (an empty hash is never stored), but be defensive.
+    // There is no such key, or the time of all its fields is up: nil without a count, else empty.
     if n == 0 {
         return match count {
             None => Value::Null,
@@ -779,7 +745,6 @@ pub fn cmd_hscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("hscan"));
     }
-    let passive = store.is_passive();
     let Some(cursor) = ScanCursor::from_token(&req.args[2]) else {
         return Value::error(ErrorReply::invalid_cursor());
     };
@@ -816,23 +781,10 @@ pub fn cmd_hscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
         }
     }
 
-    store.rmw_mut(db, &req.args[1], now, move |entry| {
-        let (changed, pairs, is_listpack) = match entry {
-            // Missing key: complete (cursor 0) with an empty field list.
-            RmwEntry::Vacant => {
-                return keep(hscan_reply(ScanCursor::START, Vec::new(), novalues));
-            }
-            RmwEntry::OccupiedMut(mut o) => match o.as_hash_mut() {
-                Some(hash) => {
-                    let changed = reap_on_read(hash, now, passive);
-                    (changed, hash.pairs(), hash.is_listpack())
-                }
-                None => return wrong_type(),
-            },
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        let (next, batch) = hscan_step(&pairs, cursor, count, pattern.as_deref(), is_listpack);
-        reaped_read(changed, hscan_reply(next, batch, novalues))
+    read_hash(store, db, now, &req.args[1], |hash| {
+        let pattern = pattern.as_deref();
+        let (next, batch) = hscan_step(&hash.pairs(), cursor, count, pattern, hash.is_listpack());
+        hscan_reply(next, batch, novalues)
     })
 }
 
@@ -988,41 +940,84 @@ struct HCond {
     lt: bool,
 }
 
-/// Parse the trailing `FIELDS numfields field [field ...]` block (the slice STARTING at the
-/// FIELDS keyword) shared by every HEXPIRE-family command, returning the field arguments.
-/// The error strings are byte-faithful to Redis (src/t_hash.c).
-fn parse_hash_fields_block(tail: &[Bytes]) -> Result<&[Bytes], ErrorReply> {
-    if tail
+impl HCond {
+    /// Whether a field with the deadline `current` may get the deadline `new`.
+    fn allows(self, current: Option<UnixMillis>, new: UnixMillis) -> bool {
+        match current {
+            None => !self.xx && !self.gt,
+            Some(current) => !self.nx && (!self.gt || new > current) && (!self.lt || new < current),
+        }
+    }
+}
+
+/// The latest deadline that a command can give a field, in the year 4199 (Redis: `HFE_MAX_ABS_TIME_MSEC`).
+const LATEST_DEADLINE: UnixMillis = UnixMillis((1 << 46) - 1);
+
+/// What Redis says if the number after `FIELDS` is none, or not positive.
+const NOT_A_NUMBER_OF_FIELDS: &str = "Number of fields must be a positive integer";
+
+/// What Redis says instead in HEXPIRE, HPEXPIRE, HEXPIREAT and HPEXPIREAT.
+const NOT_A_NUMFIELDS: &str = "Parameter `numFields` should be greater than 0";
+
+/// Parse the `FIELDS numfields field [field ...]` at the end of a command, and return what comes after the
+/// number: `parts` arguments for each field. The texts are those of Redis (src/t_hash.c); `not_a_number` is
+/// the one for the number.
+fn parse_fields<'a>(
+    block: &'a [Bytes],
+    parts: usize,
+    not_a_number: &str,
+) -> Result<&'a [Bytes], ErrorReply> {
+    if block
         .first()
-        .is_none_or(|t| !t.eq_ignore_ascii_case(b"FIELDS"))
+        .is_none_or(|word| !word.eq_ignore_ascii_case(b"FIELDS"))
     {
         return Err(ErrorReply::err(
-            "Mandatory keyword FIELDS is missing or not at the right position",
+            "Mandatory argument FIELDS is missing or not at the right position",
         ));
     }
-    let Some(n) = tail.get(1).and_then(|a| parse_i64(a)) else {
-        return Err(ErrorReply::err(
-            "Parameter `numFields` should be greater than 0",
-        ));
+    let number = block.get(1).and_then(|number| parse_i64(number));
+    let Some(number) = number.filter(|&number| number > 0) else {
+        return Err(ErrorReply::err(not_a_number));
     };
-    if n <= 0 {
+    let fields = &block[2..];
+    let expected = usize::try_from(number)
+        .ok()
+        .and_then(|number| number.checked_mul(parts));
+    if expected != Some(fields.len()) {
         return Err(ErrorReply::err(
-            "Parameter `numFields` should be greater than 0",
-        ));
-    }
-    let fields = &tail[2..];
-    if (n as usize) != fields.len() {
-        return Err(ErrorReply::err(
-            "Parameter `numFields` is more than number of arguments",
+            "The `numfields` parameter must match the number of arguments",
         ));
     }
     Ok(fields)
 }
 
+/// The deadline that a command gives its fields. Unlike the one of a key it cannot be negative.
+fn parse_deadline(
+    time: &[u8],
+    kind: ExpireKind,
+    now: UnixMillis,
+    cmd_name: &str,
+) -> Result<UnixMillis, ErrorReply> {
+    let time = parse_i64(time).ok_or_else(ErrorReply::not_an_integer)?;
+    if time < 0 {
+        return Err(ErrorReply::err("invalid expire time, must be >= 0"));
+    }
+    resolve_expire_at(kind, time, now)
+        .ok()
+        .and_then(|at| u64::try_from(at).ok())
+        .map(UnixMillis)
+        .filter(|&at| at <= LATEST_DEADLINE)
+        .ok_or_else(|| ErrorReply::invalid_expire_time(cmd_name))
+}
+
+/// The answer of a command that gives a number for each field, if there is no such key.
+fn no_such_fields(fields: &[Bytes]) -> Value {
+    Value::Array(Some(vec![Value::Integer(-2); fields.len()]))
+}
+
 /// The shared body of HEXPIRE / HPEXPIRE / HEXPIREAT / HPEXPIREAT. Returns a per-field array
-/// of codes (-2 no field, 0 condition not met, 1 set, 2 field deleted because the deadline is
-/// in the past), or an empty array if the key is missing (Redis returns an empty array, not an
-/// error). One atomic rmw_mut over the hash.
+/// of codes: -2 no such field (or no such key), 0 condition not met, 1 set, 2 field deleted
+/// because the deadline is not in the future.
 fn hexpire_generic<S: Store>(
     store: &mut S,
     db: u32,
@@ -1035,8 +1030,9 @@ fn hexpire_generic<S: Store>(
     if req.args.len() < 6 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    let Some(ttl) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::not_an_integer());
+    let deadline = match parse_deadline(&req.args[2], kind, now, cmd_name) {
+        Ok(deadline) => deadline,
+        Err(error) => return Value::error(error),
     };
     // An OPTIONAL single condition token precedes the FIELDS block.
     let mut idx = 3;
@@ -1061,73 +1057,37 @@ fn hexpire_generic<S: Store>(
         // No condition: the FIELDS-block parser validates the next token.
         _ => {}
     }
-    let fields: Vec<Bytes> = match parse_hash_fields_block(&req.args[idx..]) {
-        Ok(f) => f.to_vec(),
-        Err(e) => return Value::error(e),
+    let fields = match parse_fields(&req.args[idx..], 1, NOT_A_NUMFIELDS) {
+        Ok(fields) => fields,
+        Err(error) => return Value::error(error),
     };
-    let Ok(deadline_ms) = resolve_expire_at(kind, ttl, now) else {
-        return Value::error(ErrorReply::invalid_expire_time(cmd_name));
-    };
-
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        // Missing key: Redis replies an empty array (NOT an error).
-        RmwEntry::Vacant => keep(Value::Array(Some(Vec::new()))),
-        RmwEntry::OccupiedMut(mut o) => {
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
-            };
-            // Lazy reap first so an already-expired field reads as absent (code -2). HEXPIRE is
-            // a write (primary-only), so it always reaps; `changed` tracks whether anything was
-            // actually set/deleted/reaped, so a pure no-op (e.g. an XX miss) stays a Keep and
-            // does not dirty a WATCH or emit a replication post-image.
-            let mut changed = !hash.reap_expired_fields(now).is_empty();
-            let mut out: Vec<Value> = Vec::with_capacity(fields.len());
-            for f in &fields {
-                if !hash.contains(f) {
-                    out.push(Value::Integer(-2));
-                    continue;
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || keep(no_such_fields(fields)),
+        |hash, _| {
+            let mut changed = false;
+            let codes = fields.iter().map(|field| {
+                if !hash.contains(field) {
+                    return -2;
                 }
-                let cur = hash.field_ttl(f);
-                // Existence (NX/XX) and ordering (GT/LT) gates are independent; both must
-                // pass (Redis src/expire.c). A field with no current TTL is +infinity.
-                let existence_ok = (!cond.nx || cur.is_none()) && (!cond.xx || cur.is_some());
-                let ordering_ok = match cur {
-                    None => !cond.gt,
-                    Some(c) => {
-                        (!cond.gt || deadline_ms > c.0 as i64)
-                            && (!cond.lt || deadline_ms < c.0 as i64)
-                    }
-                };
-                if !(existence_ok && ordering_ok) {
-                    out.push(Value::Integer(0));
-                    continue;
+                if !cond.allows(hash.field_ttl(field), deadline) {
+                    return 0;
                 }
-                if deadline_ms <= now.0 as i64 {
-                    // A deadline at or before now deletes the field (Redis code 2).
-                    hash.del(f);
-                    out.push(Value::Integer(2));
-                    changed = true;
-                } else {
-                    hash.set_field_ttl(f, UnixMillis(deadline_ms as u64));
-                    out.push(Value::Integer(1));
-                    changed = true;
+                changed = true;
+                if deadline <= now {
+                    hash.del(field);
+                    return 2;
                 }
-            }
-            let action = if hash.is_empty() {
-                RmwAction::Delete
-            } else if changed {
-                RmwAction::Mutated
-            } else {
-                RmwAction::Keep
-            };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Array(Some(out)),
-            }
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+                hash.set_field_ttl(field, deadline);
+                1
+            });
+            let codes = codes.map(Value::Integer).collect();
+            (Value::Array(Some(codes)), changed)
+        },
+    )
 }
 
 /// `HEXPIRE key seconds [NX|XX|GT|LT] FIELDS numfields field [field ...]`.
@@ -1165,8 +1125,7 @@ enum HTtlKind {
 }
 
 /// The shared body of HTTL / HPTTL / HEXPIRETIME / HPEXPIRETIME. Returns a per-field array:
-/// -2 (no such field), -1 (field has no TTL), or the TTL/timestamp value. Empty array if the
-/// key is missing.
+/// -2 (no such field, or no such key), -1 (field has no TTL), or the TTL/timestamp value.
 fn httl_generic<S: Store>(
     store: &mut S,
     db: u32,
@@ -1179,55 +1138,28 @@ fn httl_generic<S: Store>(
     if req.args.len() < 5 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    let fields: Vec<Bytes> = match parse_hash_fields_block(&req.args[2..]) {
-        Ok(f) => f.to_vec(),
-        Err(e) => return Value::error(e),
+    let fields = match parse_fields(&req.args[2..], 1, NOT_A_NUMBER_OF_FIELDS) {
+        Ok(fields) => fields,
+        Err(error) => return Value::error(error),
     };
-    let passive = store.is_passive();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Array(Some(Vec::new()))),
-        RmwEntry::OccupiedMut(mut o) => {
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
-            };
-            let changed = reap_on_read(hash, now, passive);
-            let mut out: Vec<Value> = Vec::with_capacity(fields.len());
-            for f in &fields {
-                if !hash.contains(f) {
-                    out.push(Value::Integer(-2));
-                    continue;
-                }
-                match hash.field_ttl(f) {
-                    None => out.push(Value::Integer(-1)),
-                    Some(at) => {
-                        let v = match kind {
-                            HTtlKind::TtlSeconds => {
-                                at.0.saturating_sub(now.0).div_ceil(1_000) as i64
-                            }
-                            HTtlKind::TtlMillis => at.0.saturating_sub(now.0) as i64,
-                            HTtlKind::ExpireSeconds => at.0.div_ceil(1_000) as i64,
-                            HTtlKind::ExpireMillis => at.0 as i64,
-                        };
-                        out.push(Value::Integer(v));
-                    }
-                }
+    read_hash(store, db, now, &req.args[1], |hash| {
+        let times = fields.iter().map(|field| {
+            if !hash.contains(field) {
+                return -2;
             }
-            // A reader only mutates if the lazy reap removed a field; otherwise it is a pure
-            // read (Keep), so it does not dirty the change counter.
-            let action = if hash.is_empty() {
-                RmwAction::Delete
-            } else if changed {
-                RmwAction::Mutated
-            } else {
-                RmwAction::Keep
+            let Some(at) = hash.deadline(field) else {
+                return -1;
             };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Array(Some(out)),
-            }
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+            let left = at.0.saturating_sub(now.0);
+            let time = match kind {
+                HTtlKind::TtlSeconds => left.div_ceil(1_000),
+                HTtlKind::TtlMillis => left,
+                HTtlKind::ExpireSeconds => at.0.div_ceil(1_000),
+                HTtlKind::ExpireMillis => at.0,
+            };
+            time as i64
+        });
+        Value::Array(Some(times.map(Value::Integer).collect()))
     })
 }
 
@@ -1251,55 +1183,48 @@ pub fn cmd_hpexpiretime<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: 
     httl_generic(store, db, now, req, HTtlKind::ExpireMillis, "hpexpiretime")
 }
 
-/// `HPERSIST key FIELDS numfields field [field ...]` -> per-field: -2 (no field), -1 (no TTL
-/// to remove), 1 (TTL removed).
+/// `HPERSIST key FIELDS numfields field [field ...]` -> per-field: -2 (no such field, or no
+/// such key), -1 (no TTL to remove), 1 (TTL removed).
 pub fn cmd_hpersist<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 5 {
         return Value::error(ErrorReply::wrong_arity("hpersist"));
     }
-    let fields: Vec<Bytes> = match parse_hash_fields_block(&req.args[2..]) {
-        Ok(f) => f.to_vec(),
-        Err(e) => return Value::error(e),
+    let fields = match parse_fields(&req.args[2..], 1, NOT_A_NUMBER_OF_FIELDS) {
+        Ok(fields) => fields,
+        Err(error) => return Value::error(error),
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Array(Some(Vec::new()))),
-        RmwEntry::OccupiedMut(mut o) => {
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
-            };
-            let reaped = hash.reap_expired_fields(now);
-            let mut changed = !reaped.is_empty();
-            let mut out: Vec<Value> = Vec::with_capacity(fields.len());
-            for f in &fields {
-                if !hash.contains(f) {
-                    out.push(Value::Integer(-2));
-                } else if hash.persist_field(f) {
-                    changed = true;
-                    out.push(Value::Integer(1));
-                } else {
-                    out.push(Value::Integer(-1));
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || keep(no_such_fields(fields)),
+        |hash, _| {
+            let mut changed = false;
+            let codes = fields.iter().map(|field| {
+                if !hash.contains(field) {
+                    return -2;
                 }
-            }
-            let action = if hash.is_empty() {
-                RmwAction::Delete
-            } else if changed {
-                RmwAction::Mutated
-            } else {
-                RmwAction::Keep
-            };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Array(Some(out)),
-            }
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+                if !hash.persist_field(field) {
+                    return -1;
+                }
+                changed = true;
+                1
+            });
+            let codes = codes.map(Value::Integer).collect();
+            (Value::Array(Some(codes)), changed)
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Hash field-TTL accessors (Redis 8.0, #408): HGETEX / HGETDEL / HSETEX.
 // ---------------------------------------------------------------------------
+
+/// The answer of a command that gives the value of each field, if there is no such key.
+fn no_values(fields: &[Bytes]) -> Value {
+    Value::Array(Some(vec![Value::Null; fields.len()]))
+}
 
 /// `HGETDEL key FIELDS numfields field [field ...]` -> an array with each field's value (nil
 /// if absent), DELETING the present fields (an atomic get-and-delete). A missing key replies
@@ -1308,58 +1233,69 @@ pub fn cmd_hgetdel<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     if req.args.len() < 5 {
         return Value::error(ErrorReply::wrong_arity("hgetdel"));
     }
-    let fields: Vec<Bytes> = match parse_hash_fields_block(&req.args[2..]) {
-        Ok(f) => f.to_vec(),
-        Err(e) => return Value::error(e),
+    let fields = match parse_fields(&req.args[2..], 1, NOT_A_NUMBER_OF_FIELDS) {
+        Ok(fields) => fields,
+        Err(error) => return Value::error(error),
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Array(Some(
-            fields.iter().map(|_| Value::Null).collect(),
-        ))),
-        RmwEntry::OccupiedMut(mut o) => {
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
-            };
-            // HGETDEL is a write (primary-only via the replica gate), so it reaps directly.
-            let mut changed = !hash.reap_expired_fields(now).is_empty();
-            let mut out: Vec<Value> = Vec::with_capacity(fields.len());
-            for f in &fields {
-                // Clone the value out first so the immutable borrow ends before the delete.
-                match hash.get(f).map(<[u8]>::to_vec) {
-                    Some(v) => {
-                        out.push(bulk(v));
-                        hash.del(f);
-                        changed = true;
-                    }
-                    None => out.push(Value::Null),
-                }
-            }
-            let action = if hash.is_empty() {
-                RmwAction::Delete
-            } else if changed {
-                RmwAction::Mutated
-            } else {
-                RmwAction::Keep
-            };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Array(Some(out)),
-            }
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || keep(no_values(fields)),
+        |hash, _| {
+            let mut changed = false;
+            let values = fields.iter().map(|field| {
+                let value = bulk_or_nil(hash.get(field));
+                changed |= hash.del(field);
+                value
+            });
+            let values = values.collect();
+            (Value::Array(Some(values)), changed)
+        },
+    )
 }
 
-/// The optional TTL directive an HGETEX carries before its FIELDS block.
-enum HGetexTtl {
-    /// No TTL option: a pure read (HMGET-shaped), leaving each field's TTL untouched.
-    Leave,
-    /// EX/PX/EXAT/PXAT: set each returned field's deadline (a deadline at or before now
-    /// deletes the field, after its value is returned).
-    SetAt(i64),
-    /// PERSIST: clear each returned field's TTL.
-    Persist,
+/// What HGETEX and HSETEX do about the deadline of a field.
+#[derive(Clone, Copy)]
+enum FieldTtl {
+    /// Leave it as it is.
+    Keep,
+    /// Set it. If it is not in the future, the field goes.
+    Set(UnixMillis),
+    /// Take it away.
+    Remove,
+}
+
+impl FieldTtl {
+    /// Do it. Returns whether that changed anything.
+    fn apply(self, hash: &mut dyn HashValue, field: &[u8], now: UnixMillis) -> bool {
+        match self {
+            FieldTtl::Keep => false,
+            FieldTtl::Set(at) if at <= now => hash.del(field),
+            FieldTtl::Set(at) => {
+                hash.set_field_ttl(field, at);
+                true
+            }
+            FieldTtl::Remove => hash.persist_field(field),
+        }
+    }
+}
+
+/// The deadline of an `EX`, `PX`, `EXAT` or `PXAT` with its time, if `args` starts with one.
+fn parse_time_option(
+    args: &[Bytes],
+    now: UnixMillis,
+    cmd_name: &str,
+) -> Result<Option<UnixMillis>, ErrorReply> {
+    let kind = match ascii_upper(&args[0]).as_slice() {
+        b"EX" => ExpireKind::Seconds,
+        b"PX" => ExpireKind::Millis,
+        b"EXAT" => ExpireKind::SecondsAt,
+        b"PXAT" => ExpireKind::MillisAt,
+        _ => return Ok(None),
+    };
+    parse_deadline(&args[1], kind, now, cmd_name).map(Some)
 }
 
 /// `HGETEX key [EX sec | PX ms | EXAT unix-sec | PXAT unix-ms | PERSIST] FIELDS numfields
@@ -1370,83 +1306,38 @@ pub fn cmd_hgetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() < 5 {
         return Value::error(ErrorReply::wrong_arity("hgetex"));
     }
-    // Parse the OPTIONAL TTL directive that precedes the FIELDS block.
-    let mut idx = 2;
-    let kind = match ascii_upper(&req.args[idx]).as_slice() {
-        b"EX" => Some(ExpireKind::Seconds),
-        b"PX" => Some(ExpireKind::Millis),
-        b"EXAT" => Some(ExpireKind::SecondsAt),
-        b"PXAT" => Some(ExpireKind::MillisAt),
-        _ => None,
-    };
-    let ttl = if let Some(kind) = kind {
-        let Some(n) = req.args.get(idx + 1).and_then(|a| parse_i64(a)) else {
-            return Value::error(ErrorReply::not_an_integer());
-        };
-        idx += 2;
-        let Ok(deadline_ms) = resolve_expire_at(kind, n, now) else {
-            return Value::error(ErrorReply::invalid_expire_time("hgetex"));
-        };
-        HGetexTtl::SetAt(deadline_ms)
-    } else if req.args[idx].eq_ignore_ascii_case(b"PERSIST") {
-        idx += 1;
-        HGetexTtl::Persist
-    } else {
-        HGetexTtl::Leave
-    };
-    let fields: Vec<Bytes> = match parse_hash_fields_block(&req.args[idx..]) {
-        Ok(f) => f.to_vec(),
-        Err(e) => return Value::error(e),
-    };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Array(Some(
-            fields.iter().map(|_| Value::Null).collect(),
-        ))),
-        RmwEntry::OccupiedMut(mut o) => {
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
-            };
-            // HGETEX is flagged a write (it can mutate TTL), so it is primary-only and reaps.
-            let mut changed = !hash.reap_expired_fields(now).is_empty();
-            let mut out: Vec<Value> = Vec::with_capacity(fields.len());
-            for f in &fields {
-                let Some(v) = hash.get(f).map(<[u8]>::to_vec) else {
-                    out.push(Value::Null);
-                    continue;
-                };
-                out.push(bulk(v));
-                match ttl {
-                    HGetexTtl::Leave => {}
-                    HGetexTtl::SetAt(deadline_ms) => {
-                        if deadline_ms <= now.0 as i64 {
-                            hash.del(f);
-                        } else {
-                            hash.set_field_ttl(f, UnixMillis(deadline_ms as u64));
-                        }
-                        changed = true;
-                    }
-                    HGetexTtl::Persist => {
-                        if hash.persist_field(f) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            let action = if hash.is_empty() {
-                RmwAction::Delete
-            } else if changed {
-                RmwAction::Mutated
-            } else {
-                RmwAction::Keep
-            };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Array(Some(out)),
-            }
+    let options = &req.args[2..];
+    let (ttl, block) = match parse_time_option(options, now, "hgetex") {
+        Ok(Some(at)) => (FieldTtl::Set(at), &options[2..]),
+        Ok(None) if options[0].eq_ignore_ascii_case(b"PERSIST") => {
+            (FieldTtl::Remove, &options[1..])
         }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+        Ok(None) => (FieldTtl::Keep, options),
+        Err(error) => return Value::error(error),
+    };
+    let fields = match parse_fields(block, 1, NOT_A_NUMBER_OF_FIELDS) {
+        Ok(fields) => fields,
+        Err(error) => return Value::error(error),
+    };
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || keep(no_values(fields)),
+        |hash, _| {
+            let mut changed = false;
+            let values = fields.iter().map(|field| {
+                let value = bulk_or_nil(hash.get(field));
+                if value != Value::Null {
+                    changed |= ttl.apply(hash, field, now);
+                }
+                value
+            });
+            let values = values.collect();
+            (Value::Array(Some(values)), changed)
+        },
+    )
 }
 
 /// `HSETEX key [FNX|FXX] [EX sec | PX ms | EXAT unix-sec | PXAT unix-ms | KEEPTTL] FIELDS
@@ -1455,153 +1346,61 @@ pub fn cmd_hgetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 /// already exists. The TTL option sets the new fields' deadline (a deadline at or before now
 /// creates-then-expires, persisting nothing); KEEPTTL preserves each field's existing TTL; with
 /// no option the fields are written WITHOUT a TTL, like HSET.
-#[allow(clippy::too_many_lines)] // one cohesive command: parse, the FNX/FXX gate, and the set.
 pub fn cmd_hsetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 6 {
         return Value::error(ErrorReply::wrong_arity("hsetex"));
     }
-    let mut idx = 2;
     // Optional FNX/FXX existence condition over the whole field set.
-    let (fnx, fxx) = match ascii_upper(&req.args[idx]).as_slice() {
-        b"FNX" => {
-            idx += 1;
-            (true, false)
-        }
-        b"FXX" => {
-            idx += 1;
-            (false, true)
-        }
-        _ => (false, false),
-    };
-    // Optional TTL directive: EX/PX/EXAT/PXAT <value>, or KEEPTTL, or none.
-    let kind = match ascii_upper(&req.args[idx]).as_slice() {
-        b"EX" => Some(ExpireKind::Seconds),
-        b"PX" => Some(ExpireKind::Millis),
-        b"EXAT" => Some(ExpireKind::SecondsAt),
-        b"PXAT" => Some(ExpireKind::MillisAt),
-        _ => None,
-    };
-    let mut keep_ttl = false;
-    let deadline_ms: Option<i64> = if let Some(kind) = kind {
-        let Some(n) = req.args.get(idx + 1).and_then(|a| parse_i64(a)) else {
-            return Value::error(ErrorReply::not_an_integer());
-        };
-        idx += 2;
-        let Ok(d) = resolve_expire_at(kind, n, now) else {
-            return Value::error(ErrorReply::invalid_expire_time("hsetex"));
-        };
-        Some(d)
-    } else if req.args[idx].eq_ignore_ascii_case(b"KEEPTTL") {
-        idx += 1;
-        keep_ttl = true;
-        None
-    } else {
-        None
+    let fnx = req.args[2].eq_ignore_ascii_case(b"FNX");
+    let fxx = req.args[2].eq_ignore_ascii_case(b"FXX");
+    let options = &req.args[2 + usize::from(fnx || fxx)..];
+    let (ttl, block) = match parse_time_option(options, now, "hsetex") {
+        Ok(Some(at)) => (FieldTtl::Set(at), &options[2..]),
+        Ok(None) if options[0].eq_ignore_ascii_case(b"KEEPTTL") => (FieldTtl::Keep, &options[1..]),
+        Ok(None) => (FieldTtl::Remove, options),
+        Err(error) => return Value::error(error),
     };
     // The FIELDS block for HSETEX carries field-VALUE pairs (2*numfields args).
-    if idx >= req.args.len() || !req.args[idx].eq_ignore_ascii_case(b"FIELDS") {
-        return Value::error(ErrorReply::err(
-            "Mandatory keyword FIELDS is missing or not at the right position",
-        ));
-    }
-    let Some(n) = req.args.get(idx + 1).and_then(|a| parse_i64(a)) else {
-        return Value::error(ErrorReply::err(
-            "Parameter `numFields` should be greater than 0",
-        ));
+    let pairs = match parse_fields(block, 2, NOT_A_NUMBER_OF_FIELDS) {
+        Ok(pairs) => pairs,
+        Err(error) => return Value::error(error),
     };
-    if n <= 0 {
-        return Value::error(ErrorReply::err(
-            "Parameter `numFields` should be greater than 0",
-        ));
-    }
-    let rest = &req.args[idx + 2..];
-    if rest.len() != (n as usize) * 2 {
-        return Value::error(ErrorReply::err(
-            "Parameter `numFields` is more than number of arguments",
-        ));
-    }
-    let pairs: Vec<(Bytes, Bytes)> = rest
-        .chunks_exact(2)
-        .map(|c| (c[0].clone(), c[1].clone()))
-        .collect();
-
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => {
-            // FXX over a missing key: no field exists, so set nothing -> 0.
-            if fxx {
-                return keep(Value::Integer(0));
-            }
-            let owned: Vec<(Vec<u8>, Vec<u8>)> = pairs
-                .iter()
-                .map(|(f, v)| (f.to_vec(), v.to_vec()))
-                .collect();
-            match deadline_ms {
-                // A deadline at or before now would create-then-immediately-expire every field,
-                // so nothing persists: reply 1 (set), create no key.
-                Some(d) if d <= now.0 as i64 => keep(Value::Integer(1)),
-                // Create the hash WITH each field's future deadline (the in-place TTL path
-                // cannot run on a vacant key, so the deadlines ride the create value).
-                Some(d) => {
-                    let ttls: Vec<(Vec<u8>, UnixMillis)> = owned
-                        .iter()
-                        .map(|(f, _)| (f.clone(), UnixMillis(d as u64)))
-                        .collect();
-                    RmwStep {
-                        action: RmwAction::Insert(NewValueOwned::hash_ex(owned, ttls)),
-                        expire: ExpireWrite::Clear,
-                        reply: Value::Integer(1),
-                    }
-                }
-                // No TTL or KEEPTTL: a brand-new field carries no TTL either way.
-                None => RmwStep {
-                    action: RmwAction::Insert(new_hash(owned)),
+    edit_hash(
+        store,
+        db,
+        now,
+        &req.args[1],
+        || match ttl {
+            // There is no field that FXX could find.
+            _ if fxx => keep(Value::Integer(0)),
+            // Created, they would be gone at once.
+            FieldTtl::Set(at) if at <= now => keep(Value::Integer(1)),
+            FieldTtl::Set(at) => {
+                let pairs = owned(pairs);
+                let deadlines = pairs.iter().map(|(field, _)| (field.clone(), at)).collect();
+                RmwStep {
+                    action: RmwAction::Insert(NewValueOwned::hash_ex(pairs, deadlines)),
                     expire: ExpireWrite::Clear,
                     reply: Value::Integer(1),
-                },
-            }
-        }
-        RmwEntry::OccupiedMut(mut o) => {
-            let th = o.thresholds();
-            let Some(hash) = o.as_hash_mut() else {
-                return wrong_type();
-            };
-            hash.reap_expired_fields(now);
-            // Evaluate the FNX/FXX gate over ALL fields BEFORE any write.
-            if fnx && pairs.iter().any(|(f, _)| hash.contains(f)) {
-                return keep(Value::Integer(0));
-            }
-            if fxx && !pairs.iter().all(|(f, _)| hash.contains(f)) {
-                return keep(Value::Integer(0));
-            }
-            for (f, v) in &pairs {
-                hash.set(f, v, &th);
-                match deadline_ms {
-                    Some(d) if d <= now.0 as i64 => {
-                        hash.del(f);
-                    }
-                    Some(d) => hash.set_field_ttl(f, UnixMillis(d as u64)),
-                    // KEEPTTL leaves the field's existing TTL (set() does not touch it); with no
-                    // option HSETEX clears it, like HSET.
-                    None => {
-                        if !keep_ttl {
-                            hash.persist_field(f);
-                        }
-                    }
                 }
             }
-            let action = if hash.is_empty() {
-                RmwAction::Delete
-            } else {
-                RmwAction::Mutated
-            };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Integer(1),
+            FieldTtl::Keep | FieldTtl::Remove => create_with(owned(pairs), Value::Integer(1)),
+        },
+        |hash, thresholds| {
+            // The FNX/FXX condition is about ALL fields, BEFORE any is written.
+            let mut fields = pairs.iter().step_by(2);
+            if (fnx && fields.any(|field| hash.contains(field)))
+                || (fxx && !fields.all(|field| hash.contains(field)))
+            {
+                return (Value::Integer(0), false);
             }
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+            for pair in pairs.chunks_exact(2) {
+                hash.set(&pair[0], &pair[1], thresholds);
+                ttl.apply(hash, &pair[0], now);
+            }
+            (Value::Integer(1), true)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1686,8 +1485,7 @@ mod tests {
         assert_eq!(ask(1_000), (1, 1));
         assert_eq!(ask(1_001), (2, 2));
         // The last moment there is.
-        let last = i64::MAX / 1_000 + 1;
-        assert_eq!(ask(i64::MAX as u64), (last, last));
+        assert_eq!(ask(LATEST_DEADLINE.0), (70_368_744_178, 70_368_744_178));
     }
 
     #[test]
@@ -1779,7 +1577,7 @@ mod tests {
             )),
             vec![-2]
         );
-        // Missing key -> empty array (NOT an error).
+        // Missing key -> no such field.
         assert_eq!(
             ints(&cmd_hexpire(
                 &mut s,
@@ -1787,7 +1585,7 @@ mod tests {
                 NOW,
                 &req(&[b"HEXPIRE", b"nope", b"100", b"FIELDS", b"1", b"a"]),
             )),
-            Vec::<i64>::new()
+            vec![-2]
         );
         // A bare 4-arg form fails arity first (HEXPIRE is -6, like Redis).
         assert_eq!(
@@ -1807,7 +1605,7 @@ mod tests {
                 NOW,
                 &req(&[b"HEXPIRE", b"h", b"100", b"NOPE", b"x", b"y"]),
             )),
-            "-ERR Mandatory keyword FIELDS is missing or not at the right position"
+            "-ERR Mandatory argument FIELDS is missing or not at the right position"
         );
         // numFields that does not match the provided field count -> the Redis-faithful error.
         assert_eq!(
@@ -1817,7 +1615,7 @@ mod tests {
                 NOW,
                 &req(&[b"HEXPIRE", b"h", b"100", b"FIELDS", b"2", b"a"]),
             )),
-            "-ERR Parameter `numFields` is more than number of arguments"
+            "-ERR The `numfields` parameter must match the number of arguments"
         );
     }
 
@@ -1928,9 +1726,10 @@ mod tests {
         // Mark the store a PASSIVE replica (HA-7d): it must never expire on its own, since the
         // authoritative removal arrives only via the replication stream. So a read at a later
         // time must NOT physically drop the expired field (no independent expiry, no divergence).
+        // It must not show it either.
         s.set_passive(true);
         let later = UnixMillis(20_000);
-        assert_eq!(int(&cmd_hlen(&mut s, 0, later, &req(&[b"HLEN", b"h"]))), 2);
+        assert_eq!(int(&cmd_hlen(&mut s, 0, later, &req(&[b"HLEN", b"h"]))), 1);
         assert_eq!(
             int(&cmd_hexists(
                 &mut s,
@@ -1938,11 +1737,14 @@ mod tests {
                 later,
                 &req(&[b"HEXISTS", b"h", b"a"])
             )),
-            1
+            0
         );
-        // Back as a primary, a read reaps the expired field (HLEN drops to 1).
+        // It is still in the hash, and was there to be seen before its time was up.
+        assert_eq!(int(&cmd_hlen(&mut s, 0, NOW, &req(&[b"HLEN", b"h"]))), 2);
+        // Back as a primary, a read reaps the expired field: now it is gone at any time.
         s.set_passive(false);
         assert_eq!(int(&cmd_hlen(&mut s, 0, later, &req(&[b"HLEN", b"h"]))), 1);
+        assert_eq!(int(&cmd_hlen(&mut s, 0, NOW, &req(&[b"HLEN", b"h"]))), 1);
     }
 
     #[test]

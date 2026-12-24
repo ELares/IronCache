@@ -35,6 +35,7 @@
 //!   source key only); in the single-shard-per-connection model every key co-locates, so
 //!   this is not observable yet.
 
+use crate::cmd_hash::value_of_field;
 use crate::cmd_util::{ascii_upper, parse_f64};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
@@ -274,38 +275,6 @@ fn read_string<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) ->
     }
 }
 
-/// Read a HASH FIELD's bytes on this shard (for BY/GET `pattern->field` dereferencing).
-/// Returns `None` for a missing key, a non-hash value, or a missing field.
-fn read_hash_field<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    key: &[u8],
-    field: &[u8],
-) -> Option<Vec<u8>> {
-    let key = Bytes::copy_from_slice(key);
-    store.rmw_mut(db, &key, now, |entry| match entry {
-        RmwEntry::Vacant => RmwStep {
-            action: RmwAction::Keep,
-            expire: ExpireWrite::Unchanged,
-            reply: None,
-        },
-        RmwEntry::OccupiedMut(mut o) => {
-            let val = o
-                .as_hash_mut()
-                .and_then(|h| h.get(field).map(<[u8]>::to_vec));
-            RmwStep {
-                action: RmwAction::Keep,
-                expire: ExpireWrite::Unchanged,
-                reply: val,
-            }
-        }
-        RmwEntry::Occupied(_) => {
-            unreachable!("read_hash_field uses rmw_mut, not rmw_mut->Occupied")
-        }
-    })
-}
-
 /// Resolve the BY weight bytes for one element (`None` -> Redis treats a missing BY value as
 /// nil, which sorts as 0 numerically / empty alphabetically).
 fn by_weight<S: Store>(
@@ -327,7 +296,7 @@ fn by_weight<S: Store>(
             field,
         } => {
             let key = subst_key(prefix, suffix, elem);
-            read_hash_field(store, db, now, &key, field)
+            value_of_field(store, db, now, &key, field)
         }
     }
 }
@@ -353,7 +322,7 @@ fn project_get<S: Store>(
             field,
         } => {
             let key = subst_key(prefix, suffix, elem);
-            read_hash_field(store, db, now, &key, field)
+            value_of_field(store, db, now, &key, field)
                 .map_or(Value::Null, |b| Value::bulk(Bytes::from(b)))
         }
     }
