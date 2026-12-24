@@ -5,7 +5,7 @@
 //! self-remove a key the primary still holds (which would pre-empt the primary's expiry and
 //! double-count `expired_keys`). The default (non-passive) path is unchanged.
 
-use ironcache_storage::{ExpireWrite, NewValue, Store, UnixMillis};
+use ironcache_storage::{ActiveExpiry, ExpireWrite, NewValue, Store, UnixMillis};
 use ironcache_store::ShardStore;
 
 #[test]
@@ -46,6 +46,23 @@ fn passive_replica_read_reports_due_key_absent_without_removing_it() {
         1,
         "after clearing passive, the still-resident due key is reaped on read"
     );
+}
+
+/// The primary removes a key once its time is up, so its replicas hear of that after the deadline.
+#[test]
+fn passive_replica_removes_a_due_key_when_the_primary_has_removed_it() {
+    let mut s = ShardStore::new(16);
+    let empty = s.used_memory();
+    let deadline = ExpireWrite::Set(UnixMillis(10));
+    s.upsert(0, b"k", NewValue::Bytes(b"v"), deadline, UnixMillis(0));
+    s.set_passive(true);
+
+    assert!(s.delete(0, b"k", UnixMillis(100)));
+    assert_eq!(s.len(), 0);
+    s.trim_timers(0); // The background cycle does this, and the timer of the key goes, too.
+    assert_eq!(s.used_memory(), empty);
+    assert_eq!(s.take_lazy_expired(), 0, "the primary has counted it");
+    assert!(!s.delete(0, b"k", UnixMillis(100)), "it is gone");
 }
 
 #[test]

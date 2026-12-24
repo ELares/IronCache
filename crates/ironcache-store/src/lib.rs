@@ -1676,8 +1676,9 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
 
     fn delete(&mut self, db: u32, key: &[u8], now: UnixMillis) -> bool {
         let db_idx = self.db_index(db);
-        // A lazily-expired key counts as not-existing: run the backstop first.
-        if !self.expire_if_due(db, db_idx, key, now) {
+        // A lazily-expired key counts as not-existing: run the backstop first. On a passive replica that
+        // only hides the key. It is still there, and goes now: this is how the primary has it removed.
+        if !self.expire_if_due(db, db_idx, key, now) && !self.passive {
             return false;
         }
         self.remove_object(db, db_idx, key)
