@@ -1225,6 +1225,11 @@ pub(crate) async fn route_and_dispatch(
         // events on a successful wake. The drain short-circuits on an empty buffer, so this is a
         // single thread-local `is_empty` check when notifications are off.
         publish_pending_keyspace_events(inbox, home.index);
+        // BLMOVE and BRPOPLPUSH that found an element at once have filled a list others may wait for.
+        // (The park loop does the same for those that had to wait.)
+        if block_request.is_none() {
+            wake_blocking_waiters_home(conn.db, &cmd_upper, request);
+        }
         return close;
     }
 

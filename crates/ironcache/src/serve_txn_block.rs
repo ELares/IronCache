@@ -385,10 +385,11 @@ const KILL_POLL_QUANTUM: core::time::Duration = core::time::Duration::from_milli
 ///    gone connection).
 /// 2. `select!` on (the waiter's `Notify` wake / the runtime timer to the deadline / a stream read,
 ///    which detects a PEER CLOSE while parked). NO busy-wait: the wake arm parks on the `Notify`.
-/// 3. On a WAKE re-attempt the pop. Success -> encode + flush the reply, drop the guard, return.
-///    Still empty (another waiter raced it, or a spurious wake) -> loop and re-park on the SAME
-///    `Notify` (the guard is held the whole time, so the waiter keeps its FIFO position).
-/// 4. On TIMEOUT -> encode + flush the nil-array reply, drop the guard, return.
+/// 3. On a WAKE re-attempt the pop, from the keys for which this connection is next in line. Success ->
+///    drop the guard, encode + flush the reply, return. Still empty (another waiter raced it, or a
+///    spurious wake) -> loop and re-park on the SAME `Notify` (the guard is held the whole time, so the
+///    waiter keeps its FIFO position).
+/// 4. On TIMEOUT -> drop the guard, encode + flush the nil-array reply, return.
 ///
 /// WAIT PARK: no waiter (it touches no keys); POLL the in-sync replica count vs `numreplicas` under
 /// a short timer quantum until the quorum is met or the timeout elapses, then reply the count.
@@ -476,9 +477,26 @@ pub(crate) async fn run_block_park(
         // behavior is unchanged (the guard is held the whole time).
         if attempt_pop {
             let now = UnixMillis(env.borrow().now_unix_millis());
-            let attempt = {
+            // Only from the keys for which this client is next. It may have been woken for one key while
+            // an element of another one is meant for a client that has waited longer. Nothing is left
+            // behind: whoever is first for a key with an element has been woken for it.
+            let mut turn = park.spec.clone();
+            if let ironcache_server::BlockOp::Move { .. } = turn.op {
+                if !turn
+                    .keys
+                    .first()
+                    .is_some_and(|source| guard.is_first(source))
+                {
+                    turn.keys.clear();
+                }
+            } else {
+                turn.keys.retain(|key| guard.is_first(key));
+            }
+            let attempt = if turn.keys.is_empty() {
+                None
+            } else {
                 let mut store = store_rc.borrow_mut();
-                ironcache_server::try_block_op(&mut *store, park.db, now, &park.spec)
+                ironcache_server::try_block_op(&mut *store, park.db, now, &turn)
             };
             if let Some(reply) = attempt {
                 // Let others go on before the reply is sent, which may take its time: the next client
@@ -505,7 +523,9 @@ pub(crate) async fn run_block_park(
             Some(dl) => {
                 let now = env.borrow().now();
                 if now >= dl {
-                    // Timed out: reply the nil-array and finish.
+                    // Timed out: reply the nil-array and finish. The place in line is given up first: a
+                    // client that does not read could hold this reply, and with it everyone behind it.
+                    drop(guard);
                     return flush_block_reply(stream, out, conn.proto, block_timeout_value()).await;
                 }
                 Some(dl.saturating_duration_since(now))
@@ -537,7 +557,13 @@ pub(crate) async fn run_block_park(
             res = stream.recv(Vec::new()) => match res {
                 // Commands that were sent behind the blocking one. The decode loop runs them once the
                 // wait is over.
-                Ok(r) if r.n > 0 && keep_for_later(ctx, &r.buf[..r.n], read_buf) => false,
+                // Look for the wake here too, without waiting for it: a client that sends without pause
+                // would never get to the next arm, and everyone behind it would wait as well.
+                Ok(r) if r.n > 0 && keep_for_later(ctx, &r.buf[..r.n], read_buf) => tokio::select! {
+                    biased;
+                    () = wake.notified() => true,
+                    () = std::future::ready(()) => false,
+                },
                 // The peer closed while parked, or sent more than a connection may buffer.
                 Ok(_) | Err(_) => return true,
             },

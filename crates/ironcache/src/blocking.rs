@@ -121,6 +121,14 @@ impl ShardBlocking {
         false
     }
 
+    /// Whether nobody has waited for `(db, key)` longer than `conn_id`.
+    fn is_first(&self, db: u32, key: &[u8], conn_id: u64) -> bool {
+        self.queues
+            .get(&(db, Bytes::copy_from_slice(key)))
+            .and_then(VecDeque::front)
+            .is_some_and(|(id, _)| *id == conn_id)
+    }
+
     /// Whether `(db, key)` has at least one parked waiter (test/introspection helper).
     #[must_use]
     pub fn has_waiter(&self, db: u32, key: &[u8]) -> bool {
@@ -190,6 +198,13 @@ impl WaiterGuard {
             },
             wake,
         )
+    }
+
+    /// Whether this connection is the next one to be served from `key`. A client that waits for
+    /// several keys is woken for one of them and must leave the others to those who came first.
+    #[must_use]
+    pub fn is_first(&self, key: &[u8]) -> bool {
+        self.registry.borrow().is_first(self.db, key, self.conn_id)
     }
 }
 

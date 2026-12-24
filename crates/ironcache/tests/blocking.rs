@@ -13,6 +13,7 @@
 //! shard's store + waiter registry (the co-located/single-key case the deliverable fully covers).
 
 use ironcache::test_support::{run_server_for_test, run_server_with_query_buffer_limit_for_test};
+use std::io::{Read, Write};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -379,18 +380,134 @@ fn a_list_that_a_move_or_a_rename_fills_wakes_its_waiting_client() {
         let mut buf = Vec::new();
         assert_eq!(read_with_timeout(&mut last, &mut buf, 2000).await, popped);
 
-        for rename in [b"RENAME".as_slice(), b"RENAMENX"] {
+        // The same when the element is already there, so that nobody but the last client has to wait.
+        for command in [
+            &[b"RENAME".as_slice(), b"a", b"b"][..],
+            &[b"RENAMENX", b"a", b"b"],
+            &[b"BLMOVE", b"a", b"b", b"LEFT", b"LEFT", b"0"],
+            &[b"BRPOPLPUSH", b"a", b"b", b"0"],
+        ] {
             send_cmd(&mut last, &[b"BLPOP", b"b", b"0"]).await;
             until_waiting(&mut pusher, &mut pbuf, 1).await;
             send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"a", b"v"]).await;
-            send_and_read(&mut pusher, &mut pbuf, &[rename, b"a", b"b"]).await;
+            send_and_read(&mut pusher, &mut pbuf, command).await;
             assert_eq!(
                 read_with_timeout(&mut last, &mut buf, 2000).await,
                 popped,
                 "after {}",
-                String::from_utf8_lossy(rename)
+                String::from_utf8_lossy(command[0])
             );
         }
+    });
+}
+
+#[test]
+fn a_client_that_does_not_read_its_element_holds_nobody_up() {
+    run(|| async {
+        let (_set, port) = boot(1);
+        let mut pusher = connect_retry(port).await;
+        let mut pbuf = Vec::new();
+        // The first client gets more than the sockets take, and never reads any of it.
+        let mut first = connect_retry(port).await;
+        let sixteen = &[
+            b"BLMPOP".as_slice(),
+            b"0",
+            b"1",
+            b"q",
+            b"LEFT",
+            b"COUNT",
+            b"16",
+        ];
+        send_cmd(&mut first, sixteen).await;
+        until_waiting(&mut pusher, &mut pbuf, 1).await;
+        let mut second = connect_retry(port).await;
+        send_cmd(&mut second, &[b"BLPOP", b"q", b"0"]).await;
+        until_waiting(&mut pusher, &mut pbuf, 2).await;
+
+        let megabyte = vec![b'x'; 1 << 20];
+        for _ in 0..16 {
+            send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"ready", &megabyte]).await;
+        }
+        send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"ready", b"v"]).await;
+        send_and_read(&mut pusher, &mut pbuf, &[b"RENAME", b"ready", b"q"]).await;
+        assert_eq!(
+            read_with_timeout(&mut second, &mut Vec::new(), 2000).await,
+            Some(Resp::Array(Some(vec![bulk(b"q"), bulk(b"v")])))
+        );
+    });
+}
+
+#[test]
+fn a_waiting_client_that_sends_without_pause_is_served() {
+    run(|| async {
+        let (_set, port) = boot(1);
+        let mut pusher = connect_retry(port).await;
+        let mut pbuf = Vec::new();
+        let mut client = connect_retry(port).await;
+        send_cmd(&mut client, &[b"BLPOP", b"q", b"0"]).await;
+        until_waiting(&mut pusher, &mut pbuf, 1).await;
+
+        // From a thread of its own, so that the server always finds something to read.
+        let mut client = client.into_std().unwrap();
+        client.set_nonblocking(false).unwrap();
+        let mut sender = client.try_clone().unwrap();
+        let sending = std::thread::spawn(move || {
+            let value = "x".repeat(60_000);
+            let commands = format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$60000\r\n{value}\r\n").repeat(4);
+            while sender.write_all(commands.as_bytes()).is_ok() {}
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"q", b"v"]).await;
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let expected = b"*2\r\n$1\r\nq\r\n$1\r\nv\r\n";
+        let mut reply = [0; 18];
+        client
+            .read_exact(&mut reply)
+            .expect("served while it is still sending");
+        assert_eq!(&reply, expected);
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        sending.join().unwrap();
+    });
+}
+
+#[test]
+fn a_client_that_waits_for_two_lists_does_not_jump_the_queue_of_either() {
+    run(|| async {
+        let (_set, port) = boot(1);
+        let mut pusher = connect_retry(port).await;
+        let mut pbuf = Vec::new();
+        let mut clients = Vec::new();
+        for (waiting, command) in [
+            &[b"BLPOP".as_slice(), b"other", b"q", b"0"][..],
+            &[b"BLPOP", b"q", b"0"],
+            &[b"BLPOP", b"other", b"q", b"0"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut client = connect_retry(port).await;
+            send_cmd(&mut client, command).await;
+            until_waiting(&mut pusher, &mut pbuf, waiting + 1).await;
+            clients.push(client);
+        }
+        // The first client is served and makes room in both lines. The third one is now first for
+        // `other`, but `2` belongs to the second one, which has waited for `q` longer.
+        send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"q", b"1", b"2"]).await;
+        for (client, element) in clients.iter_mut().zip([b"1", b"2"]) {
+            assert_eq!(
+                read_with_timeout(client, &mut Vec::new(), 2000).await,
+                Some(Resp::Array(Some(vec![bulk(b"q"), bulk(element)])))
+            );
+        }
+        // And the third one is next in both.
+        send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"q", b"3"]).await;
+        assert_eq!(
+            read_with_timeout(&mut clients[2], &mut Vec::new(), 2000).await,
+            Some(Resp::Array(Some(vec![bulk(b"q"), bulk(b"3")])))
+        );
     });
 }
 
