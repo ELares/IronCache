@@ -6,7 +6,7 @@
 //! [`run_spanning`], and give it the inbox of a session if it needs to have the keys to itself.
 
 use super::{HomeShard, begin_steps, encode_into};
-use crate::coordinator::{Inbox, publish_pending_keyspace_events};
+use crate::coordinator::{Inbox, follow_up};
 use crate::locks::{self, Access};
 use crate::session::{Part, Refusal, Session};
 use crate::shards::{Shards, command};
@@ -222,8 +222,7 @@ pub(crate) async fn run_by_itself(
             Ok(session) => {
                 let inbox = &session.inbox;
                 run_spanning(home, inbox, conn, spanning, cmd_upper, request, out).await;
-                // Subscribers get to know about it before anybody else can go on with the keys.
-                return publish_pending_keyspace_events(home.inbox, home.id.index);
+                return session.end(home.ctx, home.inbox, home.id);
             }
             Err(refusal) => refusal,
         }
@@ -238,7 +237,8 @@ pub(crate) async fn run_by_itself(
         match steps {
             Ok(_until_it_is_done) => {
                 let inbox = home.inbox;
-                return run_spanning(home, inbox, conn, spanning, cmd_upper, request, out).await;
+                run_spanning(home, inbox, conn, spanning, cmd_upper, request, out).await;
+                return follow_up(home.ctx, inbox, home.id.index, None);
             }
             Err(()) => Refusal::Loading,
         }

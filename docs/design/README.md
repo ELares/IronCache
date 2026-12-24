@@ -142,8 +142,8 @@ Specs added as the M1 milestone progresses.
 - [TRANSACTIONS.md](TRANSACTIONS.md): MULTI/EXEC/DISCARD/WATCH with optimistic
   locking, queue-then-apply, dirty-CAS, key locks across shards, and no rollback (#19).
 - [BLOCKING_COMMANDS.md](BLOCKING_COMMANDS.md): blocking commands (BLPOP family,
-  WAIT, XREAD BLOCK) under shared-nothing: per-shard FIFO wait queues, cross-shard
-  wakeup, no-block-in-EXEC (#130).
+  WAIT, XREAD BLOCK) under shared-nothing: clients wait at the shard of their key, first
+  come first served, no-block-in-EXEC (#130).
 - [SERVER_PUSH.md](SERVER_PUSH.md): the unified server-push channel (Pub/Sub,
   sharded Pub/Sub, keyspace notifications, client-side-caching) and its fan-out
   topology under shared-nothing (#20, #108).

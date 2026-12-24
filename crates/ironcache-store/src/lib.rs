@@ -53,6 +53,7 @@ mod evict;
 mod expire;
 mod hash;
 pub mod kvobj;
+pub mod ready;
 
 /// Re-export the per-shard table value type at the crate root so the store-public
 /// [`WriteObserver`] trait (HA-5a) can name its `on_put` post-image argument with a
@@ -1296,6 +1297,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // bytes (any write touches the version, matching Redis).
         self.touch_watch(db, key);
         let new_bytes = obj.accounted_bytes();
+        let data_type = obj.data_type();
         let deadline = obj.expire_at();
         // The number of the timer for it.
         let mut number = None;
@@ -1349,6 +1351,12 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // every put-funnel caller: blind upsert, the rmw/rmw_mut Insert/Replace arms, a
         // RENAME/COPY destination write, and the test/collection `insert_object` seam.
         self.observe_put(db, db_idx, key);
+        // Clients that are blocked wait for a list or a sorted set to appear.
+        if matches!(data_type, DataType::List | DataType::ZSet)
+            && old.as_ref().is_none_or(|old| old.data_type() != data_type)
+        {
+            ready::tell(ready::Created::Key(db, key, data_type));
+        }
         old.is_some()
     }
 
@@ -2145,6 +2153,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             self.may_expire.swap(ai, bi);
             self.timers.swap_dbs(ai, bi);
             self.touch_watches_of_swap(a, b);
+            ready::tell(ready::Created::Databases(a, b));
             // SNAPSHOT DIRTY-TRACKING (#676): SWAPDB creates/destroys no entry, so the write
             // funnel fires no `observe_*` hook, yet both dbs' contents changed wholesale. When a
             // delta is tracking, dirty (a, k) AND (b, k) for every key now resident in EITHER db:

@@ -12,7 +12,6 @@ use common::made_up::{Like, compare};
 use common::{Client, boot, keys_of_each_shard, run};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
 use tokio::task::JoinSet;
 
 // jemalloc as this test binary's global allocator, mirroring the server binary.
@@ -315,60 +314,6 @@ fn a_key_may_expire_on_the_way() {
             });
         }
         at_work.join_all().await;
-        server.shutdown_and_join().unwrap();
-    });
-}
-
-/// Whichever command brings something that somebody waits for: one of them gets it.
-#[test]
-fn a_waiting_client_gets_what_such_a_command_brings() {
-    run(async {
-        let (server, port) = boot(SHARDS);
-        let keys = keys_of_each_shard(SHARDS, 1);
-        let (from, to) = (&keys[0], &keys[2]);
-        let mut client = Client::connect(port).await;
-        let (list, sorted_set) = (format!("RPUSH {from} 1"), format!("ZADD {from} 1 1"));
-        for (kind, prepare, command) in [
-            ("BLPOP", &list, format!("RENAME {from} {to}")),
-            ("BLPOP", &list, format!("RENAMENX {from} {to}")),
-            ("BLPOP", &list, format!("COPY {from} {to}")),
-            ("BLPOP", &list, format!("RPOPLPUSH {from} {to}")),
-            ("BLPOP", &list, format!("LMOVE {from} {to} LEFT LEFT")),
-            ("BLPOP", &list, format!("SORT {from} STORE {to}")),
-            ("BZPOPMIN", &sorted_set, format!("RENAME {from} {to}")),
-            (
-                "BZPOPMIN",
-                &sorted_set,
-                format!("ZUNIONSTORE {to} 1 {from}"),
-            ),
-            (
-                "BZPOPMIN",
-                &sorted_set,
-                format!("ZRANGESTORE {to} {from} 0 -1"),
-            ),
-        ] {
-            client.ask("FLUSHALL").await;
-            // Some of them are connected to the shard of the key, some to others.
-            let mut waiting = JoinSet::new();
-            for _ in 0..4 * SHARDS {
-                let mut client = Client::connect(port).await;
-                let wait = format!("{kind} {to} 5");
-                client.send([&wait]).await;
-                waiting.spawn_local(async move { client.reply().await });
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            client.ask(prepare).await;
-            let reply = client.ask(&command).await;
-            assert!(!reply.starts_with('-'), "{command}: {reply}");
-            let first = waiting.join_next().await.unwrap().unwrap();
-            assert!(
-                first.starts_with(&format!("[${to} $1")),
-                "{command}: {first}"
-            );
-            assert_eq!(client.ask(format!("EXISTS {to}")).await, ":0", "{command}");
-            waiting.abort_all();
-        }
-        drop(client);
         server.shutdown_and_join().unwrap();
     });
 }

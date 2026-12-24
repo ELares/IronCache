@@ -7,12 +7,12 @@
 //! the bodies are byte-identical to their former in-`serve.rs` definitions.
 
 use super::{
-    BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, MAX_PARKED_HOPS, RoutePlan,
-    ShardState, adopt_metrics_cell, adopt_process_memory_gauge, apply_client_tracking,
+    BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, HomeShard, MAX_PARKED_HOPS, Parked,
+    RoutePlan, ShardState, adopt_metrics_cell, adopt_process_memory_gauge, apply_client_tracking,
     consume_caching_flag, deregister_all_subscriptions, drain_deferred_hops, encode_into,
     end_watches, ensure_shard_started, pause_stall, record_command_stats, record_hotkeys,
-    record_slow_command, release_watches, route_and_dispatch, run_block_park, scan_reserved_bits,
-    shard_env, shard_started_at, shard_state, shard_store,
+    record_slow_command, release_watches, route_and_dispatch, scan_reserved_bits, shard_env,
+    shard_started_at, shard_state, shard_store,
 };
 use crate::coordinator;
 use bytes::{Buf, Bytes};
@@ -24,13 +24,13 @@ use ironcache_server::{ConnState, DecodeOutcome, Limits, ProtoVersion, decode_sh
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-// The io_uring serve loop installs/drains the #515 zero-copy GET sink and writes the FIX1 immediate
-// blocking reply; those items exist ONLY on the io_uring datapath, so this import is cfg-gated.
+// The io_uring serve loop installs/drains the #515 zero-copy GET sink, which exists ONLY on the io_uring
+// datapath, so this import is cfg-gated.
 #[cfg(all(
     target_os = "linux",
     any(feature = "io_uring", feature = "io_uring_raw")
 ))]
-use super::{ZC_SINK, ZcSink, block_timeout_value, drain_zc_sink};
+use super::{ZC_SINK, ZcSink, drain_zc_sink};
 
 // `too_many_lines` is allowed: this is the per-connection WIRING + read/dispatch/write loop --
 // the shard-handle lazy-inits, the per-connection push channel + shed signal (FIX D), the
@@ -52,8 +52,8 @@ pub(crate) async fn serve_connection(
     // in `subscriber_idle_wait` (a pub/sub subscriber blocked on its push channel, or a CLIENT
     // TRACKING client) observes a graceful stop within one poll interval and CLOSES -- instead of
     // sitting on the `select!` forever and blocking the shard-thread join until the DRAIN_GRACE
-    // backstop expires. The non-subscriber hot path never reads it (it closes when the acceptor drops
-    // the connection channel on shutdown, exactly as before).
+    // backstop expires. One that waits in a blocking command looks at it when it is nudged. The hot path
+    // never reads it (it closes when the acceptor drops the connection channel on shutdown).
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
     // TLS HANDSHAKE (or plaintext passthrough), #105. When TLS is enabled the accepted TCP
@@ -160,22 +160,15 @@ pub(crate) async fn serve_connection(
         .map(|a| a.to_string())
         .unwrap_or_default();
 
-    let client_id = {
-        let mut s = state_rc.borrow_mut();
-        let id = s.next_client_id;
-        s.next_client_id += 1;
-        s.counters.on_connection_open();
-        id
-    };
+    state_rc.borrow_mut().counters.on_connection_open();
 
     // Register this connection in the node-level client registry (PROD-7) so CLIENT LIST sees it
     // and CLIENT KILL / CLIENT PAUSE can act on it. `client_handle` is THIS connection's record; the
     // serve loop checks its `is_killed()` flag after each command batch (a cold relaxed load) and
     // closes if set. The RAII guard deregisters on every exit path. A cold accept-path registration,
     // never touched per command (except the post-batch kill/pause check, which is also cold).
-    let client_handle = ctx
-        .clients
-        .register(client_id, addr.clone(), laddr.clone(), 0);
+    let client_handle = ctx.clients.register(addr.clone(), laddr.clone(), 0);
+    let client_id = client_handle.id;
     let _client_registry_guard = ClientRegistryGuard {
         registry: Arc::clone(&ctx.clients),
         id: client_id,
@@ -307,9 +300,8 @@ pub(crate) async fn serve_connection(
                     // Route + dispatch one decoded request (COORDINATOR.md #107, Stage 1),
                     // appending its encoded reply to `out`; returns whether to close (QUIT).
                     // Factored out of the serve loop so the connection loop stays small.
-                    // `block_request` (PROD-9) is set by the blocking-command interception when the
-                    // command must PARK; it stays `None` for every non-blocking command (the hot
-                    // path), so this is a single stack `Option` write per command.
+                    // `block_request` is set by a blocking command that has to wait; it stays `None` for
+                    // every other one (the hot path), so this is a single stack write per command.
                     let mut block_request: Option<BlockPark> = None;
                     // CROSS-SHARD HOP OVERLAP (#8): route_and_dispatch sets this (the tokio loop opts
                     // IN below) when the command is a single-key REMOTE hop it ENQUEUED but did not
@@ -432,66 +424,51 @@ pub(crate) async fn serve_connection(
                         release_watches(&inbox, &mut conn).await;
                     }
                     batch.advance(consumed);
-                    // -- BLOCKING PARK (PROD-9). The blocking-command interception in
-                    // `route_and_dispatch` set `block_request`: the command's non-blocking attempt
-                    // found every key empty (or WAIT's quorum not yet met), so PARK this connection
-                    // here, where the serve loop owns the stream (to observe a peer close), the
-                    // runtime timer (the timeout), and the read buffer (to keep pipelined bytes). The
-                    // park loop FLUSHES any pending pipelined replies in `out` FIRST (FIFO), then
-                    // registers a per-shard FIFO waiter and `select!`s on (the wake / the timeout /
-                    // a peer close), re-attempting the pop on a wake. It returns the close flag.
-                    // `block_request == None` on the hot path (every non-blocking command), so this
-                    // is a single `is_some` check then skipped.
+                    // BLOCKING COMMANDS (BLOCKING_COMMANDS.md): this one has to wait. That happens here,
+                    // where the stream is, so that it is noticed when the client goes away.
                     if let Some(park) = block_request {
-                        // #510: `batch` was already advanced past the blocking command (above), so it
-                        // now holds exactly the UNprocessed tail. Move that tail into `read_buf` so
-                        // `run_block_park` -- which owns `read_buf` during the park and re-decodes
-                        // bytes that arrive -- starts at the next unprocessed byte. `read_buf` was
-                        // emptied when `batch` was formed, so this restores it. (`batch` itself is
-                        // re-formed from `read_buf` after the park returns, below.)
+                        // The commands behind this one run after it. (#510: `batch` has nothing else any
+                        // more.) Together with what the client sends in the meantime they are kept in
+                        // `read_buf`, and nothing keeps the large buffer they came in.
                         read_buf.extend_from_slice(&batch);
-                        // Flush the pipelined replies that preceded the blocking command, so a
-                        // blocked client still receives the earlier commands' replies before it
-                        // parks (FIFO, never a blocking command holding up prior replies).
+                        drop(std::mem::take(&mut batch));
+                        drop(request);
+                        let here = HomeShard {
+                            ctx: &ctx,
+                            id: home,
+                            inbox: &inbox,
+                            env: &env,
+                            store_rc: &store_rc,
+                            state_rc: &state_rc,
+                            persist: persist.as_ref(),
+                        };
+                        // The replies to the commands before it must not wait.
                         if !out.is_empty() {
                             let sent = out.len();
-                            match stream.send(std::mem::take(&mut out)).await {
-                                Ok(returned) => {
-                                    out = returned;
-                                    // #527: net output for the pre-park pipelined flush.
-                                    state_rc.borrow().counters.on_net_output(sent as u64);
-                                }
-                                Err(_) => break 'conn,
-                            }
+                            let Ok(returned) = stream.send(std::mem::take(&mut out)).await else {
+                                park.give_up(here).await;
+                                break 'conn;
+                            };
+                            out = returned;
+                            // #527: net output for the pre-park pipelined flush.
+                            state_rc.borrow().counters.on_net_output(sent as u64);
                         }
-                        // #661: count this connection in the node-wide `blocked_clients` gauge for
-                        // the ENTIRE park. The guard clones the shard counters cell (no borrow held
-                        // across the await) and decrements on Drop, so a wake, a timeout, or a peer
-                        // close all clear the count -- INFO `blocked_clients` reflects the live
-                        // parked set leak-free, on BOTH the pop-park and WAIT-park paths inside.
+                        // #661: count this connection in the node-wide `blocked_clients` gauge for as
+                        // long as it waits. The guard clones the shard counters cell (no borrow held
+                        // across the await) and decrements on Drop, however the wait ends.
                         let _blocked = state_rc.borrow().counters.block_guard();
-                        let park_close = run_block_park(
-                            &mut stream,
-                            &timer_rt,
-                            &ctx,
-                            &mut conn,
-                            &client_handle,
-                            &env,
-                            &store_rc,
-                            &inbox,
-                            home,
-                            &mut read_buf,
-                            &mut out,
-                            park,
-                        )
-                        .await;
-                        if park_close {
+                        let parked = Parked {
+                            home: here,
+                            stream: &mut stream,
+                            conn: &mut conn,
+                            client: &client_handle,
+                            shutdown: &shutdown,
+                            read_buf: &mut read_buf,
+                        };
+                        let Some(reply) = parked.wait(park).await else {
                             break 'conn;
-                        }
-                        // The park completed (a pop succeeded, or the timeout / quorum reply was
-                        // sent). `out` was flushed inside the park loop. `run_block_park` owned
-                        // `read_buf` and left the still-unprocessed bytes in it, so re-form `batch`
-                        // from it (#510) and continue the decode loop to process whatever arrived.
+                        };
+                        encode_into(&mut out, &reply, conn.proto);
                         batch = Bytes::from(std::mem::take(&mut read_buf));
                         continue;
                     }
@@ -777,16 +754,11 @@ pub(crate) async fn serve_connection(
 ///     deferred to the next command). Queued pushes coalesce into one write; the SHED kill-signal
 ///     is observed in the select! AND re-checked at the post-batch top of the loop, so a flooded
 ///     subscriber is CLOSED rather than accumulating forever.
-///   * BLOCKING (PROD-9, BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOPMIN/BZPOPMAX/BZMPOP/WAIT) --
-///     IMMEDIATE-REPLY (NOT a true park). The non-blocking attempt runs in `route_and_dispatch`; if
-///     it would PARK (every key empty / WAIT quorum not yet met), the io_uring loop writes the
-///     command's IMMEDIATE non-blocking reply instead of leaving `out` empty: the BLPOP-family pops
-///     reply the nil-array (the zero-timeout result), WAIT replies the CURRENT in-sync replica
-///     count. So a blocking command on this path RETURNS AT ONCE and never hangs. LIMITATION: true
-///     block-until-data (parking past the first attempt) is NOT yet supported on the io_uring path
-///     (it needs a `select!` over the io_uring `recv` future whose cancel-on-drop semantics are
-///     unvalidated here); that is a documented Linux follow-up. The tokio path's `run_block_park`
-///     remains the full implementation.
+///   * BLOCKING COMMANDS (BLPOP and its relatives, and WAIT) -- they do NOT block. One that would have to
+///     wait gets the reply for a wait that has timed out, at once: a null array, or from WAIT the CURRENT
+///     in-sync replica count. LIMITATION: to wait like the tokio path does ([`super::Parked`]) needs a
+///     `select!` over the io_uring `recv` future, whose cancel-on-drop semantics are unvalidated here;
+///     that is a documented Linux follow-up.
 ///   * The IDLE-TIMEOUT (PROD-SAFETY #4) timer race is deferred; the `maxclients` cap + peer-close
 ///     detection still bound connections.
 ///
@@ -863,16 +835,9 @@ async fn serve_connection_generic<R>(
     // backend-specific wrapper before this generic loop is entered -- they need a borrowed-fd
     // `unsafe` dance on the concrete stream type, which lives in the runtime crate.
 
-    let client_id = {
-        let mut s = state_rc.borrow_mut();
-        let id = s.next_client_id;
-        s.next_client_id += 1;
-        s.counters.on_connection_open();
-        id
-    };
-    let client_handle = ctx
-        .clients
-        .register(client_id, addr.clone(), laddr.clone(), 0);
+    state_rc.borrow_mut().counters.on_connection_open();
+    let client_handle = ctx.clients.register(addr.clone(), laddr.clone(), 0);
+    let client_id = client_handle.id;
     let _client_registry_guard = ClientRegistryGuard {
         registry: Arc::clone(&ctx.clients),
         id: client_id,
@@ -984,14 +949,7 @@ async fn serve_connection_generic<R>(
                     // BCAST enter/leave transitions (purge or register prefixes accordingly).
                     let was_tracking = conn.tracking_on;
                     let was_bcast = conn.tracking_bcast;
-                    // PROD-9 blocking-park (FIX1): a blocking command (BLPOP/.../WAIT) whose
-                    // non-blocking attempt found no data sets `block_request` and leaves `out`
-                    // EMPTY, expecting the OWNING serve loop to PARK (the tokio loop runs
-                    // `run_block_park`). The io_uring loop does NOT support a true park yet, so we
-                    // write the IMMEDIATE non-blocking reply below instead of leaving `out` empty
-                    // (which would HANG the client and desync later replies). See the fn doc: true
-                    // blocking is a documented io_uring-path limitation; the reply is the same one
-                    // the command would have produced on a zero timeout.
+                    // Set by a blocking command that would have to wait, see below.
                     let mut block_request: Option<BlockPark> = None;
                     // #8 / #514: the io_uring loop opts IN to hop deferral, mirroring the tokio serve
                     // loop -- route_and_dispatch ENQUEUES a single-key remote hop and sets this to
@@ -1028,8 +986,8 @@ async fn serve_connection_generic<R>(
                     // #8 / #514 OVERLAP: a DEFERRED remote hop -- park it and keep decoding, so the next
                     // command's hop is issued while this owner works. `out` is UNTOUCHED (the reply is
                     // encoded later, in order), so FIFO on the wire is preserved. A hop is never a
-                    // blocking command and never closes the connection, so we skip the hooks + FIX1 +
-                    // close handling and go straight to the next command; its hooks run at drain time.
+                    // blocking command and never closes the connection, so we skip the hooks + the rest
+                    // and go straight to the next command; its hooks run at drain time.
                     if let coordinator::HopOutcome::Deferred(target) = deferred_hop {
                         pending.push(DeferredHop {
                             target,
@@ -1113,21 +1071,20 @@ async fn serve_connection_generic<R>(
                         release_watches(&inbox, &mut conn).await;
                     }
                     batch.advance(consumed);
-                    // FIX1: the blocking command parked (`out` is empty). Write its IMMEDIATE
-                    // non-blocking reply so it returns at once rather than hanging: the BLPOP-family
-                    // pops get the nil-array timeout reply; WAIT gets the CURRENT in-sync replica
-                    // count. The command counter was already bumped inside `handle_blocking_live` /
-                    // `handle_wait_live` when the park was set up, so we ONLY encode here (no double
-                    // count). `block_request == None` for every non-blocking command (the hot path),
-                    // so this is a single `is_some` check then skipped.
+                    // This loop cannot wait. A blocking command that would have to gets the same reply
+                    // at once as if its time was up already.
                     if let Some(park) = block_request {
-                        let reply = match park.spec.op {
-                            ironcache_server::BlockOp::Wait { .. } => {
-                                ironcache_server::Value::Integer(
-                                    ironcache_server::in_sync_replica_count(&ctx),
-                                )
-                            }
-                            _ => block_timeout_value(),
+                        let here = HomeShard {
+                            ctx: &ctx,
+                            id: home,
+                            inbox: &inbox,
+                            env: &env,
+                            store_rc: &store_rc,
+                            state_rc: &state_rc,
+                            persist: persist.as_ref(),
+                        };
+                        let Some(reply) = park.give_up(here).await else {
+                            break 'conn;
                         };
                         encode_into(&mut out, &reply, conn.proto);
                     }

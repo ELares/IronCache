@@ -244,7 +244,7 @@ impl From<Access> for Mode {
 }
 
 /// How many places there are of each [`Mode`].
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Tally([u32; Mode::ALL.len()]);
 
 impl Tally {
@@ -323,6 +323,19 @@ impl Queue {
             ahead.add(place.mode);
         }
     }
+
+    /// The granted places, except that of `request`.
+    fn granted_to_others(&self, request: Option<u64>) -> Tally {
+        let mut granted = self.granted;
+        let own = request.and_then(|request| {
+            let at = self.places.binary_search_by_key(&request, |p| p.request);
+            at.ok().map(|at| &self.places[at])
+        });
+        if let Some(own) = own.filter(|own| own.granted) {
+            granted.remove(own.mode);
+        }
+        granted
+    }
 }
 
 /// A request that does not have all its locks yet.
@@ -346,7 +359,7 @@ struct Table {
 
 impl Table {
     /// Whether a place asked for by `set` is excluded by one of `places`: all of them, or the granted.
-    fn excludes(&self, set: &LockSet, places: impl Fn(&Queue) -> &Tally) -> bool {
+    fn excludes(&self, set: &LockSet, places: impl Fn(&Queue) -> Tally) -> bool {
         places(&self.shard).excludes(set.shard_mode())
             || set.keys.iter().any(|(key, access)| {
                 self.keys
@@ -448,9 +461,15 @@ pub(crate) fn in_use() -> bool {
 /// Whether a command that touches `set` has to wait: somebody HOLDS a lock that excludes it. Those who
 /// are still waiting do not count. The command is over before they could notice.
 pub(crate) fn blocked(set: &LockSet) -> bool {
+    blocked_by_others(set, None)
+}
+
+/// The same for something that happens under the locks `held`: those are not in its way.
+pub(crate) fn blocked_by_others(set: &LockSet, held: Option<&Held>) -> bool {
     in_use() && !set.is_empty() && {
+        let request = held.map(|held| held.request);
         // Under a whole-shard lock the keys do not matter, and a key named twice does no harm here.
-        TABLE.with_borrow(|table| table.excludes(set, |queue| &queue.granted))
+        TABLE.with_borrow(|table| table.excludes(set, |queue| queue.granted_to_others(request)))
     }
 }
 
@@ -458,7 +477,7 @@ pub(crate) fn blocked(set: &LockSet) -> bool {
 pub(crate) fn try_take(set: LockSet) -> Option<Held> {
     let set = set.settle();
     TABLE.with_borrow_mut(|table| {
-        if table.excludes(&set, |queue| &queue.all) {
+        if table.excludes(&set, |queue| queue.all) {
             return None;
         }
         let (request, _) = table.join(&set);

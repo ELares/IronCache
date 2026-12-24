@@ -65,9 +65,11 @@ scope: the per-frame parser limits (#138) and the maxclients cap itself (#137).
 
 - Because a connection lives its whole life on one core (ADR-0002, RUNTIME.md
   #25), closing it is a local operation: the per-connection read/write buffers,
-  any subscription/registration in that core's pub/sub or blocking-key tables, and
+  any subscription in that core's pub/sub tables, and
   the connection's slot in the per-core accounting (the `maxclients` cell, #137)
-  are released on the owning core with no cross-core coordination. A reaped
+  are released on the owning core with no cross-core coordination. The exceptions are
+  watched keys and the places of a blocked client: other shards may have them, and get
+  a message. A reaped
   connection decrements the same relaxed admission counter a clean close does, so
   the global cap stays accurate.
 

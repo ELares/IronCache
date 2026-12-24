@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod made_up;
+pub mod made_up_waits;
 
 use ironcache::test_support::run_server_for_test;
 use ironcache_runtime::bootstrap::ShardSet;
@@ -104,6 +105,42 @@ impl Client {
     pub async fn ask(&mut self, command: impl AsRef<str>) -> String {
         self.send([command]).await;
         self.reply().await
+    }
+
+    /// Send a command that must not be refused. Returns the reply.
+    pub async fn ask_well(&mut self, command: impl AsRef<str>) -> String {
+        let reply = self.ask(&command).await;
+        assert!(!reply.starts_with('-'), "{}: {reply}", command.as_ref());
+        reply
+    }
+
+    /// How many clients of the server are waiting in a blocking command. One that has got its reply does
+    /// not count any more.
+    pub async fn waiting(&mut self) -> usize {
+        let info = self.ask("INFO clients").await;
+        let (_, count) = info.split_once("blocked_clients:").expect("it is there");
+        let digits = count.split(|c: char| !c.is_ascii_digit()).next();
+        digits.unwrap().parse().unwrap()
+    }
+
+    /// Return once `count` clients are waiting.
+    pub async fn until_waiting(&mut self, count: usize) {
+        let mut found = self.waiting().await;
+        let looking = async {
+            while found != count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                found = self.waiting().await;
+            }
+        };
+        let in_time = tokio::time::timeout(DEADLINE, looking).await.is_ok();
+        assert!(in_time, "{found} clients are waiting, not {count}");
+    }
+
+    /// Whether the server closes this connection, without another reply.
+    pub async fn is_closed(&mut self) -> bool {
+        let read = self.stream.read_buf(&mut self.unread);
+        let read = tokio::time::timeout(DEADLINE, read).await;
+        self.unread.is_empty() && matches!(read, Ok(Ok(0) | Err(_)))
     }
 
     /// Run `commands` in a `MULTI`, and return the reply to the `EXEC`.

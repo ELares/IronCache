@@ -3,11 +3,11 @@
 //! read/dispatch/write loop (CLI_BINARY.md "zero-config boot", RUNTIME.md).
 //!
 //! Each shard runs on its own OS thread with its own current-thread tokio runtime
-//! (ADR-0002, shared-nothing). Per-shard state (the client-id counter and the
-//! observability counters) is core-local: it lives in `Rc<RefCell<..>>` owned by
-//! the shard's tasks, never shared across cores, so there is no cross-core
-//! synchronization. The connection loop decodes RESP, dispatches Tier-0 commands,
-//! and writes the encoded reply.
+//! (ADR-0002, shared-nothing). Per-shard state (such as the observability
+//! counters) is core-local: it lives in `Rc<RefCell<..>>` owned by the shard's
+//! tasks, never shared across cores, so there is no cross-core synchronization.
+//! The connection loop decodes RESP, dispatches Tier-0 commands, and writes the
+//! encoded reply.
 
 use crate::coordinator;
 use ironcache_config::{Config, RuntimeConfig};
@@ -39,6 +39,8 @@ use std::rc::Rc;
 // `serve::SignalOutcome`) resolving exactly as before.
 #[path = "serve_admin_cmd.rs"]
 mod serve_admin_cmd;
+#[path = "serve_blocking.rs"]
+mod serve_blocking;
 #[path = "serve_classify.rs"]
 mod serve_classify;
 #[path = "serve_cluster_cmd.rs"]
@@ -63,8 +65,6 @@ mod serve_signal;
 mod serve_spanning;
 #[path = "serve_txn.rs"]
 mod serve_txn;
-#[path = "serve_txn_block.rs"]
-mod serve_txn_block;
 #[path = "serve_util.rs"]
 mod serve_util;
 
@@ -77,12 +77,11 @@ pub(crate) use serve_conn_loop::serve_connection_raw_uring;
 pub(crate) use serve_conn_loop::serve_connection_uring;
 pub(crate) use serve_conn_loop::{serve_connection, subscriber_gate_blocks};
 // #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch +
-// pause_stall), the coordinator drain loop (wake_blocking_waiters_for_shard), and the transactions
-// (redirect_elsewhere, write_guardrail) resolve them unchanged.
+// pause_stall), the transactions and the clients that wait (redirect_elsewhere, write_guardrail)
+// resolve them unchanged.
 pub(crate) use serve_routing::{
     RoutePlan, pause_stall, redirect_elsewhere, replica_read_in_sync, route_and_dispatch,
-    shard_owner_announce_host, wake_blocking_waiters_for_shard, wake_blocking_waiters_home,
-    write_guardrail,
+    shard_owner_announce_host, write_guardrail,
 };
 // These router helpers are referenced ONLY by the routing unit tests in `serve_tests.rs` (via
 // `use super::*`), so their re-exports are `#[cfg(test)]`.
@@ -97,16 +96,8 @@ pub(crate) use serve_spanning::{Place, Spanning, add_parts, run_by_itself, run_s
 pub(crate) use serve_txn::{
     HomeShard, discard, end_watches, release_watches, route_in_multi, watch_across_shards,
 };
-// #625: blocking/WAIT park. `pub(crate)` re-export of the entrypoints so route_and_dispatch + the serve
-// loops resolve them unchanged.
-pub(crate) use serve_txn_block::{BlockPark, handle_blocking_live, run_block_park};
-// `block_timeout_value` is used ONLY by the io_uring serve loop's FIX1 immediate-reply path (the
-// tokio loop truly parks), so its re-export is cfg-gated to the io_uring datapath.
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-))]
-pub(crate) use serve_txn_block::block_timeout_value;
+// Blocking commands.
+pub(crate) use serve_blocking::{BlockPark, First, Parked, begin_blocking};
 // #625: the home-shard command dispatch (handle_request + get_home_by_ref + the #515 zero-copy sink).
 // `handle_request` + the INFO-keyspace gate re-export to the router; the zero-copy sink type/
 // thread-local/drain are used ONLY by the io_uring serve loop, so those re-exports are cfg-gated.
@@ -157,9 +148,8 @@ pub(crate) use serve_shard_state::{
     STORE_SLOTS_PER_DB, TRACKING, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge,
     begin_steps, ensure_shard_ring, ensure_shard_started, fresh_shard_store,
     install_receiver_flip_barrier, is_serving, is_shard_closed, is_shard_loading, quiesce_shard,
-    report_receiver_shard_committed, scan_reserved_bits, set_serving, shard_blocking, shard_env,
-    shard_pubsub, shard_started_at, shard_state, shard_store, shard_tracking, stash_shard_ring,
-    unquiesce_shard,
+    report_receiver_shard_committed, scan_reserved_bits, set_serving, shard_env, shard_pubsub,
+    shard_started_at, shard_state, shard_store, shard_tracking, stash_shard_ring, unquiesce_shard,
 };
 // These shard-state items are referenced ONLY by the shard-state unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal
@@ -287,7 +277,6 @@ pub(crate) type ShardStoreImpl = ShardStore<Policy, ShardAccounting>;
 /// `pub(crate)` so the [`crate::coordinator`] drain loop can fold a remote command's
 /// counter deltas into the OWNING shard's counters (the data lives there).
 pub(crate) struct ShardState {
-    pub(crate) next_client_id: u64,
     pub(crate) counters: ShardCounters,
     /// Per-shard command + error execution stats for INFO COMMANDSTATS / ERRORSTATS (#413).
     /// Home-shard-local (INFO reads the serving shard's table, the same scope the other INFO

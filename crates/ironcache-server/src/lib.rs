@@ -59,13 +59,12 @@ pub use cmd_cluster::{LeaderHint, SlotScan, parse_slot_scan, resolve_leader_hint
 pub use admission::is_denyoom;
 // The BLOCKING command family (PROD-9): the serve layer parses a blocking command into a
 // [`cmd_block::BlockSpec`] (timeout + keys + op), ATTEMPTS the non-blocking op via
-// [`cmd_block::try_block_op`], and PARKS the connection on a per-shard FIFO waiter registry
-// when every key is empty. `is_blocking_command` is the router's interception gate;
-// `wake_keys_for_write` tells the serve layer which destination key(s) a write may have made
-// ready (so it wakes a parked waiter); `block_timeout_reply` is the nil-array timeout reply.
+// [`cmd_block::try_block_op`], and has the client wait when every key is empty.
+// `is_blocking_command` is the router's interception gate; `block_timeout_reply` is the
+// nil-array timeout reply.
 pub use cmd_block::{
     BlockOp, BlockSpec, BlockTimeoutMs, block_timeout_reply, cmd_block_nonblocking,
-    is_blocking_command, is_blocking_pop, parse_block, try_block_op, wake_keys_for_write,
+    is_blocking_command, is_blocking_pop, parse_block, parse_wait, try_block_op,
 };
 pub use cmd_sort::{sort_patterns_stay, sort_reads_unnamed_keys};
 // The #89 single-source-of-truth command registry. `CommandClass` is also re-exported via
@@ -75,7 +74,7 @@ pub use command_spec::{
     ICPUBSUB, ICSPUBLISH, KeySpecKind, command_stat_index, is_write, render_commandstats_agg,
     request_is_write_for_pause, spec_of,
 };
-pub use conn::ConnState;
+pub use conn::{ConnState, with_its_own_memory};
 pub use dispatch::{
     CmdStatsFn, EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE,
     RollupFn, ServerContext, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce, acl_resolve_if_stale,

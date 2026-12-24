@@ -4,13 +4,11 @@
 //! thread-per-core topology + cross-shard coordinator).
 //!
 //! These exercise the whole PROD-9 path end to end: the serve-layer blocking interception, the
-//! non-blocking FAST path (data present), the PARK on an empty key, the per-shard FIFO waiter
-//! registry woken on a push (FIFO fairness), the runtime-timer-seam timeout (nil-array reply), the
-//! in-MULTI no-block behavior, the RAII deregister on a closed parked connection, and WAIT on a
-//! single node.
+//! non-blocking FAST path (data present), the PARK on an empty key, who is served by a push (whoever
+//! has waited longest), the runtime-timer-seam timeout (nil-array reply), the in-MULTI no-block
+//! behavior, a parked connection that closes, and WAIT on a single node.
 //!
-//! They run with `shards == 1` so a parking connection and the pushing connection share the one
-//! shard's store + waiter registry (the co-located/single-key case the deliverable fully covers).
+//! They run with `shards == 1`. `waiting_clients.rs` has clients and keys on several shards.
 
 use ironcache::test_support::{run_server_for_test, run_server_with_query_buffer_limit_for_test};
 use std::io::{Read, Write};
@@ -798,7 +796,7 @@ fn blpop_inside_multi_does_not_block() {
 }
 
 // ===========================================================================
-// RAII deregister: a parked connection that CLOSES leaves no leak; a later push
+// A parked connection that CLOSES gives up its place; a later push
 // does not panic / hang and a fresh blocker still works.
 // ===========================================================================
 
@@ -819,11 +817,10 @@ fn a_closed_parked_connection_deregisters_cleanly() {
                     .await
                     .is_none()
             );
-            // Drop the blocker socket: the serve loop observes the peer close while parked and the
-            // RAII guard deregisters the waiter (no leak, no waking a dead connection).
+            // Drop the blocker socket: the serve loop observes the peer close while parked.
             drop(blocker);
         }
-        // Give the server a moment to observe the close + deregister.
+        // Give the server a moment to observe the close.
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         // A push to the same key must NOT panic / hang (the dead waiter is gone). The element stays
@@ -835,10 +832,10 @@ fn a_closed_parked_connection_deregisters_cleanly() {
         assert_eq!(
             send_and_read(&mut pusher, &mut pbuf, &[b"LRANGE", b"k", b"0", b"-1"]).await,
             Resp::Array(Some(vec![bulk(b"v1")])),
-            "the pushed element stays (the closed waiter was deregistered, not delivered to)"
+            "the pushed element stays (it is not taken for the closed connection)"
         );
 
-        // A FRESH blocker on a NEW key still parks + wakes correctly (the registry is healthy).
+        // A FRESH blocker on a NEW key still parks + wakes correctly.
         let mut blocker2 = connect_retry(port).await;
         let mut b2buf = Vec::new();
         send_cmd(&mut blocker2, &[b"BLPOP", b"k2", b"0"]).await;
@@ -859,19 +856,14 @@ fn a_closed_parked_connection_deregisters_cleanly() {
 }
 
 // ===========================================================================
-// PIPELINED BLOCKING (PROD-9 FIX1, lost-wakeup): one connection sends `SET x 1`
+// PIPELINED BLOCKING (lost wakeup): one connection sends `SET x 1`
 // IMMEDIATELY followed by `BLPOP k 0` (k empty) in the SAME write; another
 // connection pushes to k. The BLPOP must return [k, v] (it must NOT hang).
 //
-// The bug this guards: the serve loop FLUSHES the SET's +OK (an `await`) BEFORE
-// `run_block_park` registers the waiter. A push during that flush window called
-// `wake_one` and found no waiter -> woke nobody; the park then went straight into
-// its first select! without re-checking -> the element was never observed and the
-// BLPOP hung until timeout (FOREVER for timeout 0). The register-then-recheck
-// re-attempts the pop ONCE after registering, before the first select!, so the
-// element is observed. We cannot deterministically pause the flush mid-yield, but
-// this asserts the pipelined SET+BLPOP path returns the element under a concurrent
-// push, which exercises the register-then-recheck end to end.
+// Before it waits, the serve loop FLUSHES the SET's +OK (an `await`). The client
+// once got in line only after that, and nobody told it of a push in between, so
+// it hung until its timeout (FOREVER for timeout 0). Now the shard of the key
+// puts it in line in one go with finding the list empty.
 // ===========================================================================
 
 #[test]
@@ -884,8 +876,7 @@ fn pipelined_set_then_blpop_does_not_hang_under_concurrent_push() {
         let mut pbuf = Vec::new();
 
         // ONE write carrying BOTH a reply-producing command (SET x 1 -> +OK) and a blocking command
-        // (BLPOP k 0, k empty). The serve loop appends +OK to `out`, then BLPOP parks, then the loop
-        // flushes +OK BEFORE the park registers its waiter -- the lost-wakeup window FIX1 closes.
+        // (BLPOP k 0, k empty). The serve loop flushes +OK before it waits.
         let mut frame = Vec::new();
         for parts in [
             &[b"SET".as_slice(), b"x", b"1"][..],
@@ -907,8 +898,7 @@ fn pipelined_set_then_blpop_does_not_hang_under_concurrent_push() {
             "the pipelined SET reply must arrive before the BLPOP parks (FIFO)"
         );
 
-        // The other connection pushes to k. Even if this raced the BLPOP's pre-registration flush,
-        // the register-then-recheck observes the element; the BLPOP must return [k, v], not hang.
+        // The other connection pushes to k, maybe during that flush. The BLPOP must return [k, v].
         assert_eq!(
             send_and_read(&mut pusher, &mut pbuf, &[b"RPUSH", b"k", b"v"]).await,
             Resp::Integer(1)
@@ -956,7 +946,7 @@ fn multi_key_blpop_parks_then_wakes_on_the_second_key() {
         let mut pusher = connect_retry(port).await;
         let mut pbuf = Vec::new();
 
-        // Both keys empty: BLPOP k1 k2 parks (a waiter on EACH key).
+        // Both keys empty: BLPOP k1 k2 parks.
         send_cmd(&mut blocker, &[b"BLPOP", b"k1", b"k2", b"0"]).await;
         assert!(
             read_with_timeout(&mut blocker, &mut bbuf, 200)
@@ -977,11 +967,10 @@ fn multi_key_blpop_parks_then_wakes_on_the_second_key() {
 }
 
 // ===========================================================================
-// CLIENT KILL of a FOREVER-parked blocker (PROD-9 FIX2): connection A parks on
+// CLIENT KILL of a FOREVER-parked blocker: connection A parks on
 // BLPOP k 0 (no timeout, idle key); connection B issues CLIENT KILL ID <A>;
-// A must be torn down (its socket EOFs) within a BOUNDED time -- not hung
-// until a push / pipelined bytes / peer close. The bounded kill-poll quantum
-// (~50ms) makes the parked loop re-check `is_killed()` and close.
+// A must be torn down (its socket EOFs) at once -- not hung
+// until a push / pipelined bytes / peer close.
 // ===========================================================================
 
 #[test]
@@ -1033,7 +1022,7 @@ fn client_kill_unblocks_a_forever_parked_blocker() {
         assert_eq!(
             eofed,
             Ok(true),
-            "a forever-parked BLPOP must be torn down within the bounded kill-poll window after CLIENT KILL, not hang"
+            "a forever-parked BLPOP must be torn down after CLIENT KILL, not hang"
         );
     });
 }

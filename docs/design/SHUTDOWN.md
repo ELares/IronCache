@@ -89,9 +89,8 @@ there is no cross-core stop barrier:
    per-core resources reclaimed exactly as CONNECTION_LIFECYCLE.md (#140) reclaims
    a reaped connection (read/write buffers, pub/sub and blocking-key registrations,
    the maxclients accounting cell), so drain reuses the existing teardown rather
-   than a second code path. Blocked clients (BLPOP/BRPOP/WAIT) are woken with the
-   same mechanism CONNECTION_LIFECYCLE.md uses for a dead-peer wake, not parked
-   past the grace window.
+   than a second code path. Blocked clients (BLPOP/BRPOP/WAIT) are told right away
+   (BLOCKING_COMMANDS.md). Their wait is over and their connections are closed.
 5. **Persist if asked, then exit** (next two sections).
 
 With a `data_dir` the save (5) does not wait for the connections (4), and the process
@@ -210,9 +209,8 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
   [redis-sigterm-sigint-graceful-shutdown].
 - During drain: new connections are refused, new writes get the defined refusal
   error while reads still succeed, every write that was acknowledged is there after
-  the restart, in-flight commands complete, and a blocked
-  BLPOP client is woken rather than parked past the grace window (reusing the
-  #140 teardown and #137 surfaces).
+  the restart, in-flight commands complete, and a client that is blocked in a BLPOP
+  is disconnected at once rather than parked past the grace window.
 - A configured exit save drives the forkless snapshot path (no fork+COW), advances
   `durable_offset` to cover it, and an injected fsync failure makes the stop
   fail-closed (non-zero exit, no clean exit over unwritten data), per

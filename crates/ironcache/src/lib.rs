@@ -17,12 +17,8 @@
 /// the `sched_setaffinity` `unsafe` lives in the `ironcache-runtime` seam, keeping this binary
 /// `#![forbid(unsafe_code)]`. A graceful no-op when unset (default), on non-Linux, or on a bad core.
 pub mod affinity;
-/// BLOCKING-command parking (PROD-9): the per-shard FIFO WAITER REGISTRY a connection parks on
-/// when a blocking list/zset pop (BLPOP/BRPOP/BLMOVE/BLMPOP/BZPOPMIN/BZPOPMAX/BZMPOP) finds every
-/// key empty. A push to a waited key WAKES the longest-waiting waiter (Redis fairness); the woken
-/// connection re-attempts the pop and either succeeds or re-parks. The parse + the non-blocking
-/// ATTEMPT live in `ironcache-server::cmd_block` (runtime-agnostic); the parking + the timer arm +
-/// the registry (which need tokio's `Notify` + the runtime timer seam) live here.
+/// The lines of clients that wait at a shard for an element of a list or a sorted set (`BLPOP` and its
+/// relatives), and how they get it.
 pub mod blocking;
 pub mod coordinator;
 /// The save that a server makes before it ends, after a signal or for `SHUTDOWN`.

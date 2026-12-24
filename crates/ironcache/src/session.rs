@@ -104,7 +104,7 @@ pub(crate) struct Session {
     /// answer as if they were shut down.
     pub(crate) inbox: Inbox,
     /// The locks on the client's own shard.
-    _here: Option<Held>,
+    here: Option<Held>,
     /// The save at the end of the process waits for a session that writes.
     _steps: Option<Steps>,
 }
@@ -112,6 +112,20 @@ pub(crate) struct Session {
 impl Session {
     /// Take the locks for `parts`, and check the watched keys once they are taken.
     pub(crate) async fn open(
+        ctx: &ServerContext,
+        home: ShardId,
+        inbox: &Inbox,
+        parts: BTreeMap<usize, Part>,
+    ) -> Result<Session, Refusal> {
+        let session = Self::try_open(ctx, home, inbox, parts).await;
+        if session.is_err() {
+            // There is something to tell if keys were evicted to make room for it.
+            coordinator::follow_up(ctx, inbox, home.index, None);
+        }
+        session
+    }
+
+    async fn try_open(
         ctx: &ServerContext,
         home: ShardId,
         inbox: &Inbox,
@@ -163,6 +177,14 @@ impl Session {
         }
         Ok(session.into_session(steps))
     }
+
+    /// The session has done its work. Before anybody else gets at the keys, that work is followed up
+    /// ([`coordinator::follow_up`]): here, and by [`join`] on the other shards.
+    ///
+    /// `inbox` is the ordinary one, not that of the session.
+    pub(crate) fn end(self, ctx: &ServerContext, inbox: &Inbox, home: ShardId) {
+        coordinator::follow_up(ctx, inbox, home.index, self.here.as_ref());
+    }
 }
 
 /// Wait until every command that has begun on any shard is done, also if it still waits for locks. It
@@ -175,7 +197,9 @@ pub(crate) async fn wait_for_all(ctx: &ServerContext, home: ShardId, inbox: &Inb
     for _ in 0..2 {
         let parts = (0..home.total).map(|shard| (shard, part.clone()));
         // It cannot be refused: it writes nothing. If a shard is gone, so are its commands.
-        let _ = Session::open(ctx, home, inbox, parts.collect()).await;
+        if let Ok(session) = Session::open(ctx, home, inbox, parts.collect()).await {
+            session.end(ctx, inbox, home);
+        }
     }
 }
 
@@ -236,7 +260,7 @@ impl Seats {
                     .map(|queue| queue.unwrap_or_else(|| closed.clone()))
                     .collect(),
             ),
-            _here: self.here,
+            here: self.here,
             _steps: steps,
         }
     }
@@ -282,9 +306,10 @@ pub(crate) fn join(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, join:
         let ready = check(&ctx, &held, &part.watched, part.room);
         if answer.send(ready).is_ok() && ready == Answer::Ready {
             while let Some(work) = work.recv().await {
-                coordinator::run_shard_work(&ctx, &inbox, shard_index, work, true);
+                coordinator::run_shard_work(&ctx, &inbox, shard_index, work, None, true);
             }
         }
+        coordinator::follow_up(&ctx, &inbox, shard_index, Some(&held));
         drop(held);
     });
 }

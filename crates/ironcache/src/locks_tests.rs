@@ -173,6 +173,27 @@ fn a_command_only_waits_for_locks_that_are_held() {
 }
 
 #[test]
+fn what_happens_under_a_lock_is_only_stopped_by_the_locks_of_others() {
+    let held = try_take(set(&["r"], &["k"])).unwrap();
+    let reader = try_take(reads(&["r"])).expect("both only read");
+    assert!(blocked(&writes(&["k"])));
+    assert!(!blocked_by_others(&writes(&["k", "other"]), Some(&held)));
+    assert!(blocked_by_others(&writes(&["k"]), Some(&reader)));
+    assert!(blocked_by_others(&writes(&["r"]), Some(&held)));
+    drop(reader);
+    assert!(!blocked_by_others(&writes(&["r"]), Some(&held)));
+
+    // Who waits for the key does not have it yet.
+    let mut next = Box::pin(take(writes(&["k"])));
+    assert!(poll(next.as_mut()).is_none());
+    assert!(!blocked_by_others(&writes(&["k"]), Some(&held)));
+    drop(held);
+    assert!(blocked(&writes(&["k"])));
+    drop(next);
+    assert_unused();
+}
+
+#[test]
 fn a_key_that_is_read_and_written_is_locked_once_for_writing() {
     let both = try_take(set(&["k", "k"], &["k"])).unwrap();
     assert!(try_take(reads(&["k"])).is_none());

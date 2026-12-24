@@ -99,9 +99,6 @@ pub struct ConnState {
     /// Whether the open transaction has a command that needs more than this connection's own shard.
     /// Then the serve loop runs its `EXEC`. The serve loop sets it.
     pub txn_leaves_home: bool,
-    /// The keys that the last `EXEC` here may have given something to pop, each with its database. The
-    /// serve loop takes them from here, to wake the clients that wait for them.
-    pub ready_keys: Vec<(u32, Vec<u8>)>,
     /// The exact channels this connection is SUBSCRIBEd to (classic Pub/Sub, SERVER_PUSH.md
     /// #20, PR 91a). Holds only the channel NAMES (the per-shard subscription table in the
     /// serve layer holds the `Send` push sender); a connection is "in subscribe mode" when
@@ -233,7 +230,6 @@ impl ConnState {
             watch_elsewhere: Vec::new(),
             unwatch_elsewhere: Vec::new(),
             txn_leaves_home: false,
-            ready_keys: Vec::new(),
             sub_channels: HashSet::new(),
             sub_patterns: HashSet::new(),
             sub_shard_channels: HashSet::new(),
@@ -412,7 +408,8 @@ impl ConnState {
 
 /// A copy of `request` that shares no memory with it. The arguments of a request are parts of the input
 /// they arrived in, and any part keeps all of it alive, up to a gigabyte of other commands.
-fn with_its_own_memory(request: &Request) -> Request {
+#[must_use]
+pub fn with_its_own_memory(request: &Request) -> Request {
     let mut copy = Vec::with_capacity(request.args.iter().map(Bytes::len).sum());
     for arg in &request.args {
         copy.extend_from_slice(arg);

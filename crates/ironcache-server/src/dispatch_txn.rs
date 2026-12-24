@@ -210,7 +210,6 @@ pub(crate) fn exec_transaction<
         // no re-borrow of the thread-locals, no double-borrow. Counter deltas
         // ACCUMULATE across the batch (eviction / keyspace hits-misses use `+=`).
         let qcmd = ascii_upper(q.command());
-        let db = state.db;
         // F1: per-queued-command ACL re-check at EXEC. When the user was DELUSER'd mid-txn, deny
         // every command (NOPERM on the now-nonexistent identity); otherwise run the same
         // `acl_enforce` the router runs for a live command, so a permission revoked between MULTI
@@ -218,14 +217,9 @@ pub(crate) fn exec_transaction<
         let reply = if let Some(deny) = exec_denies(state, deauthed, &qcmd, q) {
             Value::error(deny)
         } else {
-            let reply = dispatch_inner(
+            dispatch_inner(
                 ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, q, &qcmd,
-            );
-            let ready = crate::cmd_block::wake_keys_for_write(&qcmd, q);
-            state
-                .ready_keys
-                .extend(ready.into_iter().map(|key| (db, key)));
-            reply
+            )
         };
         replies.push(reply);
     }

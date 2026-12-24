@@ -60,7 +60,7 @@ test `spanning_commands.rs` holds a server with several shards against one with 
 | --- | --- | --- |
 | Every key is a matter of its own | `MGET` `MSET` `DEL` `EXISTS` `UNLINK` `TOUCH` | none |
 | It only reads | `SINTER` `ZUNION` `PFCOUNT` `SORT` | none |
-| It writes, depending on what it has read | `SINTERSTORE` `BITOP` `RENAME` `COPY` `SMOVE` `LMOVE` `MSETNX` `LMPOP` `SORT ... STORE` | its keys |
+| It writes, depending on what it has read | `SINTERSTORE` `BITOP` `RENAME` `COPY` `SMOVE` `LMOVE` `MSETNX` `LMPOP` `BLPOP` `SORT ... STORE` | its keys |
 | It changes all shards | `SWAPDB` | all shards |
 
 - With locks, the command is a transaction of its own (ADR-0033, TRANSACTIONS.md "Transactions

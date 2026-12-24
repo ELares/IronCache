@@ -138,6 +138,11 @@ pub enum ShardWork {
     },
     /// Stop watching keys of this shard.
     Unwatch(Vec<WatchEntry>),
+    /// Run a blocking command, or have the client wait here if there is nothing for it yet
+    /// ([`crate::blocking`]).
+    Wait(Box<crate::blocking::Wait>),
+    /// The client with this place does not wait here any longer.
+    StopWaiting(u64),
 }
 
 impl ShardWork {
@@ -160,7 +165,8 @@ impl ShardWork {
                 }
             }
             ShardWork::Step(step) => set = step.touches.clone(),
-            ShardWork::Session(_) | ShardWork::Unwatch(_) => {}
+            ShardWork::Wait(wait) => set = wait.touches(),
+            ShardWork::Session(_) | ShardWork::Unwatch(_) | ShardWork::StopWaiting(_) => {}
         }
         set
     }
@@ -567,6 +573,10 @@ pub async fn run_drain_loop(
                 );
                 std::process::exit(0);
             }
+            if shard_index == 0 && !stopping {
+                // Clients that wait in a blocking command would hold up the stop.
+                ctx.clients.nudge_all();
+            }
             let leave = match persist.as_ref().filter(|_| !handed_over) {
                 Some(persist) => {
                     if let Some(shard_zero) = shard_zero.as_ref().filter(|_| !stopping) {
@@ -586,11 +596,9 @@ pub async fn run_drain_loop(
                 match maybe {
                     Some(work) => {
                         idle_ticks = 0;
-                        // Run the unit(s) + fire the per-request blocking-wake (PROD-9) + keyspace-
-                        // publish (PROD-8) side effects. A `Batch` (#674) runs each request in order
-                        // with the same per-request side effects, one reply Vec back. An `__ICSAVE` runs
-                        // OFF the drain loop (the #676 HOL-block fix) so this loop keeps draining
-                        // cross-shard hops during the save.
+                        // A `Batch` (#674) runs its requests in order, each followed up on its own, and
+                        // sends one reply Vec back. An `__ICSAVE` runs OFF the drain loop (the #676
+                        // HOL-block fix) so this loop keeps draining cross-shard hops during the save.
                         process_shard_work(&ctx, &inbox, shard_index, work);
                     }
                     // All senders dropped (the process is already tearing down): stop the loop.
@@ -703,16 +711,9 @@ fn spawn_shard_cutover(
 }
 
 /// Process ONE received [`ShardWork`] on the owning shard's drain loop: run its request(s), send the
-/// reply, and fire the per-request side effects (blocking-wake + keyspace-publish). A `Batch` (#674)
-/// runs each request IN ORDER, folds the per-request side effects for each (identical to the `Single`
-/// path), collects one [`ShardReply`] per request, and sends the `Vec` back once. The final DATA
-/// STATE, the wire bytes, and every counter/keyspace event are identical to N `Single`s; the one
-/// nuance is WAKE-INTERLEAVE TIMING: the shard is single-threaded and nothing here yields, so a batch
-/// runs to COMPLETION before any
-/// woken blocking waiter is scheduled -- whereas N Singles have a yield point between each. A woken
-/// waiter re-attempts against LIVE state (it snapshots nothing), so this changes only WHEN it observes
-/// the data, not the result, and Redis anyway serves a client's whole input buffer before blocked
-/// clients -- so if anything this is closer to Redis, not a divergence.
+/// reply, and follow up ([`follow_up`]). A `Batch` (#674) runs each request IN ORDER and follows it up
+/// before the next one, collects one [`ShardReply`] per request, and sends the `Vec` back once. The final
+/// DATA STATE, the wire bytes, and every counter/keyspace event are identical to N `Single`s.
 ///
 /// Work that has to wait for a transaction's locks does so in a task of its own. The loop itself must
 /// never wait for a lock: everything behind it would be stuck, down to the requests of other
@@ -724,25 +725,29 @@ fn process_shard_work(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, wo
         if locks::blocked(&touches) {
             let (ctx, inbox) = (ctx.clone(), inbox.clone());
             ironcache_runtime::TokioRuntime::new().spawn_on_shard(async move {
-                let _held = locks::take(touches).await;
-                run_shard_work(&ctx, &inbox, shard_index, work, false);
+                let held = locks::take(touches).await;
+                run_shard_work(&ctx, &inbox, shard_index, work, Some(&held), false);
             });
             return;
         }
     }
-    run_shard_work(ctx, inbox, shard_index, work, false);
+    run_shard_work(ctx, inbox, shard_index, work, None, false);
 }
 
-/// Run a piece of work whose turn it is.
+/// Run a piece of work whose turn it is. `held` are the locks it has waited for.
 ///
 /// What a session sends (`in_session`) runs even if the shard has stopped to take writes in the
 /// meantime. The session was let in before that, and it must not end halfway. Whoever stops the writes
 /// has to wait for it.
+///
+/// A session has locks too, but it does not say so here (`held` is `None`). So they keep off the clients
+/// that wait for what it brings, until it is over.
 pub(crate) fn run_shard_work(
     ctx: &ServerContext,
     inbox: &Inbox,
     shard_index: usize,
     work: ShardWork,
+    held: Option<&Held>,
     in_session: bool,
 ) {
     match work {
@@ -759,8 +764,8 @@ pub(crate) fn run_shard_work(
             // so the home core's gather still receives this shard's manifest entry. SaveGuard
             // serialization + the manifest-last commit are unaffected: the home awaits EVERY per-shard
             // reply before committing, and the next save cannot start until this reply frees the guard,
-            // so a shard never has two saves in flight. A save produces no keyspace events and wakes no
-            // blocking waiter, so those side effects are N/A on this path.
+            // so a shard never has two saves in flight. A save changes nothing, so there is nothing to
+            // follow up on this path.
             //
             // This also goes for the save before the exit: the drain loop stays until it is over, so the
             // task is not cut off.
@@ -774,11 +779,6 @@ pub(crate) fn run_shard_work(
             }
             let r = run_remote(ctx, &request, db, in_session);
             let _ = reply.send(r);
-            // BLOCKING WAKE (PROD-9) + KEYSPACE NOTIFICATIONS (PROD-8): a cross-shard write that ran
-            // here may wake a blocking waiter parked on THIS shard and recorded keyspace events; both
-            // short-circuit on the empty common case (a read / no waiter / notifications off).
-            crate::serve::wake_blocking_waiters_for_shard(db, &request);
-            publish_pending_keyspace_events(inbox, shard_index);
         }
         ShardWork::Batch {
             requests,
@@ -787,11 +787,9 @@ pub(crate) fn run_shard_work(
         } => {
             let mut replies = Vec::with_capacity(requests.len());
             for request in &requests {
-                let r = run_remote(ctx, request, db, in_session);
-                replies.push(r);
-                // Per-request side effects, IN ORDER -- identical to the Single path per command.
-                crate::serve::wake_blocking_waiters_for_shard(db, request);
-                publish_pending_keyspace_events(inbox, shard_index);
+                replies.push(run_remote(ctx, request, db, in_session));
+                // The next one must not get what a client is waiting for.
+                follow_up(ctx, inbox, shard_index, held);
             }
             let _ = reply.send(replies);
         }
@@ -803,14 +801,12 @@ pub(crate) fn run_shard_work(
         } => {
             let done = run_transaction(ctx, &watched, db, &commands, in_session);
             let _ = reply.send(done);
-            publish_pending_keyspace_events(inbox, shard_index);
         }
         ShardWork::Session(join) => crate::session::join(ctx, inbox, shard_index, *join),
         ShardWork::Step(step) => {
             // Only a session sends one that writes, so it needs no check either.
             debug_assert!(in_session || !step.touches.writes());
             step.run(ctx);
-            publish_pending_keyspace_events(inbox, shard_index);
         }
         ShardWork::Watch { db, keys, reply } => {
             if let Err(entries) = reply.send(watch_here(ctx, db, &keys)) {
@@ -819,7 +815,31 @@ pub(crate) fn run_shard_work(
             }
         }
         ShardWork::Unwatch(entries) => this_shards_store(ctx).borrow_mut().unwatch(&entries),
+        ShardWork::Wait(wait) => {
+            let total = inbox.len();
+            let index = shard_index;
+            wait.run(ctx, ShardId { index, total });
+        }
+        ShardWork::StopWaiting(place) => crate::blocking::leave(place),
     }
+    follow_up(ctx, inbox, shard_index, held);
+}
+
+/// Do on this shard what follows from a command or whatever else has changed its data: clients that wait
+/// for an element get it, and those who listen to the keyspace hear what has happened.
+///
+/// Everything that can change data calls this when it is done, before another command gets its turn, and
+/// before it gives back the locks it has (`held`). Then nobody is faster than a client that has waited.
+///
+/// Mostly there is nothing to do, and this is two thread-local reads.
+pub(crate) fn follow_up(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    shard_index: usize,
+    held: Option<&Held>,
+) {
+    crate::blocking::serve_waiting(ctx, inbox, shard_index, held);
+    publish_pending_keyspace_events(inbox, shard_index);
 }
 
 /// The store of the shard this runs on.
@@ -877,7 +897,7 @@ pub(crate) fn let_in(
 }
 
 /// Make room on this shard for about `room` bytes of data. Returns whether they may be added.
-fn make_room(ctx: &ServerContext, room: u64) -> bool {
+pub(crate) fn make_room(ctx: &ServerContext, room: u64) -> bool {
     if room == 0 {
         return true;
     }
@@ -901,7 +921,7 @@ fn make_room(ctx: &ServerContext, room: u64) -> bool {
 /// in between. They all see the same time, like the commands of a transaction that stays on the client's
 /// own shard. They run if they are [`let_in`], and in a session (`in_session`) they have been already.
 ///
-/// Publishing the keyspace events this causes is up to the caller.
+/// The caller has to follow this up ([`follow_up`]).
 pub(crate) fn run_transaction(
     ctx: &ServerContext,
     watched: &[WatchEntry],
@@ -924,11 +944,9 @@ pub(crate) fn run_transaction(
         let_in(ctx, writes, room, watched)?;
     }
     let now = UnixMillis(shard_env().borrow().now_unix_millis());
-    let replies = commands.iter().map(|request| {
-        let reply = run_keyed_at(ctx, request, db, now, true);
-        crate::serve::wake_blocking_waiters_for_shard(db, request);
-        reply.value
-    });
+    let replies = commands
+        .iter()
+        .map(|request| run_keyed_at(ctx, request, db, now, true).value);
     Ok(replies.collect())
 }
 
@@ -2720,10 +2738,9 @@ pub async fn fan_out_spublish(
 /// patterns, on whichever shard their connection is) receive them exactly like a client's PUBLISH.
 /// `home` is THIS shard's index.
 ///
-/// Whoever runs something on a shard that can record events calls this afterwards: the serve loop after a
-/// command, the drain loop after a piece of work, a transaction after each part, and the timer that
-/// removes expired keys. A client that is subscribed itself still gets the reply first: pushes go through
-/// a channel of their own, which its connection looks at when the replies have been sent.
+/// This is part of what follows everything that can record events ([`follow_up`]). A transaction calls it
+/// after each of its parts as well. A client that is subscribed itself still gets the reply first: pushes
+/// go through a channel of their own, which its connection looks at when the replies have been sent.
 ///
 /// FAST PATH: the drain returns an empty Vec when nothing was recorded (a read, a command that changed
 /// nothing, or notifications disabled -- the common case), so this costs a single thread-local `is_empty`

@@ -16,8 +16,9 @@
 //! classes of difference non-deterministically and could not be a stable CI gate.
 //!
 //! The commands with several keys are also tried in many made-up combinations
-//! (`common/made_up.rs`), since there are too many ways to combine them for a list. With the same seed
-//! they are the same every time, so that is reproducible too.
+//! (`common/made_up.rs`), since there are too many ways to combine them for a list, and so are the
+//! blocking commands (`common/made_up_waits.rs`). With the same seed they are the same every time, so that
+//! is reproducible too.
 //!
 //! Both run against a server with one shard, and against one with several.
 //!
@@ -43,6 +44,7 @@
 mod common;
 
 use common::made_up::{Like, compare as compare_made_up};
+use common::made_up_waits::compare as compare_waits;
 use ironcache::test_support::run_server_for_test;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -1615,6 +1617,21 @@ fn made_up_commands_do_what_they_do_in_redis() {
             let (iron, port) = common::boot(shards);
             let connections = 2 * shards;
             compare_made_up(Like::Redis, redis.port, port, connections, seed, 10_000).await;
+            iron.shutdown_and_join().expect("ironcache shutdown");
+        }
+    });
+}
+
+/// Clients that wait in blocking commands: who is served, and with what.
+#[test]
+fn waiting_clients_get_what_they_get_in_redis() {
+    let Some(redis) = redis_or_skip("waiting_clients_get_what_they_get_in_redis") else {
+        return;
+    };
+    common::run(async {
+        for (shards, seed) in [(1, 201), (4, 202)] {
+            let (iron, port) = common::boot(shards);
+            compare_waits(Like::Redis, redis.port, port, 10, seed, 3_000).await;
             iron.shutdown_and_join().expect("ironcache shutdown");
         }
     });

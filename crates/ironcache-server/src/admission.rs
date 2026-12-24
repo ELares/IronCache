@@ -29,7 +29,7 @@
 /// - COPY -- duplicates a value. RENAME, RENAMENX, MOVE and SMOVE are NOT denyoom: they move
 ///   what is there already.
 /// - Collection writes that allocate value bytes: list (LPUSH/RPUSH/LPUSHX/RPUSHX/LSET/
-///   LINSERT/LMOVE/RPOPLPUSH), hash (HSET/HMSET/HSETNX/HINCRBY/HINCRBYFLOAT), set
+///   LINSERT/LMOVE/RPOPLPUSH/BLMOVE/BRPOPLPUSH), hash (HSET/HMSET/HSETNX/HINCRBY/HINCRBYFLOAT), set
 ///   (SADD/SINTERSTORE/SUNIONSTORE/SDIFFSTORE), zset (ZADD/ZINCRBY/ZRANGESTORE/
 ///   ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE), bitmap (SETBIT/BITOP/BITFIELD -- Redis flags the
 ///   whole BITFIELD denyoom even all-GET), and HLL (PFADD/PFMERGE).
@@ -72,6 +72,8 @@ mod tests {
             b"LINSERT",
             b"LMOVE",
             b"RPOPLPUSH",
+            b"BLMOVE",
+            b"BRPOPLPUSH",
             // Hash writes (PR-6).
             b"HSET",
             b"HMSET",

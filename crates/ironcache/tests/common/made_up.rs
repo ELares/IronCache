@@ -29,7 +29,7 @@ pub async fn compare(
     seed: u64,
     rounds: usize,
 ) {
-    let mut script = Script { state: seed, like };
+    let mut script = Script::new(seed, like);
     let mut other = Side::connect(other_port, 1).await;
     let mut ours = Side::connect(port, connections).await;
     let mut latest = VecDeque::new();
@@ -89,21 +89,21 @@ pub async fn compare(
 }
 
 /// One of the two servers.
-struct Side {
+pub(super) struct Side {
     /// They send the commands.
-    clients: Vec<Client>,
-    /// This one watches a key meanwhile.
-    watcher: Client,
+    pub(super) clients: Vec<Client>,
+    /// This one looks at the server meanwhile: it watches a key, for example.
+    pub(super) watcher: Client,
     /// And this one is told what happens to all the keys.
     subscriber: Client,
 }
 
 /// A channel and a message.
-type Event = (String, String);
+pub(super) type Event = (String, String);
 
 impl Side {
     /// The server at `port`. It has to be empty in the beginning.
-    async fn connect(port: u16, connections: usize) -> Self {
+    pub(super) async fn connect(port: u16, connections: usize) -> Self {
         let mut clients = Vec::new();
         for _ in 0..connections {
             clients.push(Client::connect(port).await);
@@ -133,8 +133,8 @@ impl Side {
     }
 
     /// The events so far. (On a server with several shards, this can miss the latest ones.)
-    async fn events(&mut self) -> Vec<Event> {
-        self.clients[0].ask("PUBLISH __keyspace@end x").await;
+    pub(super) async fn events(&mut self) -> Vec<Event> {
+        self.watcher.ask("PUBLISH __keyspace@end x").await;
         let mut events = Vec::new();
         loop {
             let next = self.next_events(1).await.pop().expect("the end");
@@ -146,7 +146,7 @@ impl Side {
     }
 
     /// The next events. There are fewer than `count` if no more come.
-    async fn next_events(&mut self, count: usize) -> Vec<Event> {
+    pub(super) async fn next_events(&mut self, count: usize) -> Vec<Event> {
         let mut events = Vec::new();
         while events.len() < count {
             match self.subscriber.value_in_time().await {
@@ -163,7 +163,7 @@ impl Side {
 
 /// What has happened to each key, one after the other. What happens to different keys can be told in another
 /// order.
-fn by_key(events: Vec<Event>) -> BTreeMap<String, Vec<String>> {
+pub(super) fn by_key(events: Vec<Event>) -> BTreeMap<String, Vec<String>> {
     let mut keys = BTreeMap::<_, Vec<_>>::new();
     for (channel, event) in events {
         keys.entry(channel).or_default().push(event);
@@ -183,7 +183,11 @@ fn keys_of(commands: &[String]) -> Vec<&str> {
 }
 
 /// The replies to `commands`, each with its command. Those of a transaction follow its `+QUEUED`s.
-async fn replies(client: &mut Client, commands: &[String], like: Like) -> Vec<(String, Reply)> {
+pub(super) async fn replies(
+    client: &mut Client,
+    commands: &[String],
+    like: Like,
+) -> Vec<(String, Reply)> {
     let mut replies = Vec::new();
     for command in commands {
         match client.value().await {
@@ -200,7 +204,7 @@ async fn replies(client: &mut Client, commands: &[String], like: Like) -> Vec<(S
     replies
 }
 
-fn leave_out_what_may_differ(command: &str, reply: &mut Reply, like: Like) {
+pub(super) fn leave_out_what_may_differ(command: &str, reply: &mut Reply, like: Like) {
     let is_one_of = |names: &[&str]| names.contains(&command.split(' ').next().unwrap());
     match reply {
         // After the error code come words for people. Not all of ours are those of Redis.
@@ -347,14 +351,24 @@ const FORMS_IN_MULTI: &[&str] = &[
 const KINDS: [&str; 6] = ["list", "set", "zset", "string", "hll", "hash"];
 
 /// Makes up commands. With the same seed it makes up the same ones.
-struct Script {
+pub(super) struct Script {
     state: u64,
     like: Like,
+    /// Whether a key is one of another kind now and then.
+    pub(super) mixes_kinds: bool,
 }
 
 impl Script {
+    pub(super) fn new(seed: u64, like: Like) -> Self {
+        Script {
+            state: seed,
+            like,
+            mixes_kinds: true,
+        }
+    }
+
     /// The next number, below `limit`.
-    fn below(&mut self, limit: usize) -> usize {
+    pub(super) fn below(&mut self, limit: usize) -> usize {
         // SplitMix64.
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut mixed = self.state;
@@ -363,7 +377,7 @@ impl Script {
         usize::try_from((mixed ^ (mixed >> 31)) % limit as u64).unwrap()
     }
 
-    fn one_of<T: Copy>(&mut self, items: &[T]) -> T {
+    pub(super) fn one_of<T: Copy>(&mut self, items: &[T]) -> T {
         items[self.below(items.len())]
     }
 
@@ -378,8 +392,7 @@ impl Script {
                 let kind = self.one_of(&KINDS);
                 self.word(kind)
             }
-            // Now and then it is a key of another kind.
-            kind if self.below(40) > 0 => format!("{kind}:{}", self.below(5)),
+            kind if !self.mixes_kinds || self.below(40) > 0 => format!("{kind}:{}", self.below(5)),
             _ => self.word("any"),
         }
     }
@@ -409,7 +422,7 @@ impl Script {
     }
 
     /// A command that has one of `forms`.
-    fn command(&mut self, forms: &[&str]) -> String {
+    pub(super) fn command(&mut self, forms: &[&str]) -> String {
         loop {
             let form = self.one_of(forms);
             let command = self.fill(form);
@@ -440,7 +453,7 @@ impl Script {
 }
 
 /// Everything that is in the two databases: what is at each key, how it is stored, and until when.
-async fn everything(client: &mut Client, like: Like) -> Vec<(String, Reply)> {
+pub(super) async fn everything(client: &mut Client, like: Like) -> Vec<(String, Reply)> {
     let keys = KINDS
         .iter()
         .flat_map(|kind| (0..12).map(move |n| format!("{kind}:{n}")));

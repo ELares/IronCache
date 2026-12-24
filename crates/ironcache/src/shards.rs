@@ -13,7 +13,7 @@
 
 use crate::coordinator::{self, Inbox, ShardWork, shard_unavailable_error};
 use crate::locks::{Access, LockSet};
-use crate::serve::{ShardStoreImpl, shard_blocking, shard_env, shard_state};
+use crate::serve::{ShardStoreImpl, shard_env, shard_state};
 use crate::session::Refusal;
 use bytes::Bytes;
 use ironcache_env::Clock;
@@ -21,7 +21,7 @@ use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{CounterDeltas, Request, UnixMillis, Value, owner_shard};
-use ironcache_storage::{DataType, Store};
+use ironcache_storage::Store;
 use std::collections::BTreeMap;
 use std::fmt;
 use tokio::sync::oneshot;
@@ -67,13 +67,19 @@ impl Step {
             db: self.db,
             now,
         });
-        let expired = store.take_lazy_expired();
-        if expired > 0 {
-            shard_state().borrow_mut().counters.apply(CounterDeltas {
-                expired,
-                ..CounterDeltas::default()
-            });
-        }
+        count_expired(&mut store);
+    }
+}
+
+/// Count what has turned out to be expired while something else was done with `store`, the store of this
+/// shard.
+pub(crate) fn count_expired(store: &mut ShardStoreImpl) {
+    let expired = store.take_lazy_expired();
+    if expired > 0 {
+        shard_state().borrow_mut().counters.apply(CounterDeltas {
+            expired,
+            ..CounterDeltas::default()
+        });
     }
 }
 
@@ -228,22 +234,12 @@ impl Shards<'_> {
         .await
     }
 
-    /// Write to `key` on the shard that has it. If that leaves something there that can be popped, whoever
-    /// has waited longest for it gets to try.
+    /// Write to `key` on the shard that has it.
     pub(crate) async fn write<T: Send + 'static>(
         self,
         key: &Bytes,
         write: impl FnOnce(&mut Here<'_>, &Bytes) -> T + Send + 'static,
     ) -> Result<T, ErrorReply> {
-        let write = move |here: &mut Here<'_>, key: &Bytes| {
-            let done = write(here, key);
-            if let Some(DataType::List | DataType::ZSet) =
-                here.store.type_of(here.db, key, here.now)
-            {
-                shard_blocking().borrow_mut().wake_one(here.db, key);
-            }
-            done
-        };
         self.on_key(key, Access::Write, write).await
     }
 
