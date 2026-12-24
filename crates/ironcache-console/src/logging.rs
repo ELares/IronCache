@@ -13,6 +13,9 @@ pub fn install_tracing(log_level: &str) {
     let subscriber = fmt()
         .with_max_level(level)
         .with_writer(std::io::stderr)
+        // A line that cannot be written is dropped, as in Redis. By default the library reports that with
+        // `eprintln!`, which panics for the same reason, and a panic ends the process.
+        .log_internal_errors(false)
         .with_target(true)
         .finish();
     if tracing::subscriber::set_global_default(subscriber).is_ok() && unknown {

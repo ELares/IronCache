@@ -392,8 +392,8 @@ cargo run -p ironcache -- cli -p 6379   # -> +PONG
 cargo run -p ironcache -- check         # preflight: validate config + self-check
 cargo run -p ironcache -- config        # print the effective configuration
 cargo run -p ironcache -- upgrade --to v1.2.3   # install a signed release from GitHub
-# `bench` is a stub (tracked by #8); `upgrade` is the verified data-safe
-# self-update (see "Seamless upgrades" and docs/UPGRADE.md)
+# `bench` is not built yet and ends with an error (tracked by #8); `upgrade` is the
+# verified data-safe self-update (see "Seamless upgrades" and docs/UPGRADE.md)
 ```
 
 ### Runnable examples

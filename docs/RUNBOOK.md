@@ -60,7 +60,7 @@ three fixed routes. Semantics are in `crates/ironcache/src/metrics_http.rs`.
 
 | Route | Code + body | Meaning |
 |-------|-------------|---------|
-| `GET /livez` | `200` `OK` | Process is up and serving. Set once at end of boot; never flips back. |
+| `GET /livez` | `200` `OK` | Process is up and serving, with all its shards. Set once at end of boot; never flips back. |
 | `GET /livez` | `503` `starting` | Process is still booting (has not reached "ready" in `main`). |
 | `GET /readyz` | `200` `OK` | Load-on-boot is complete for EVERY shard AND (raft mode) a leader is recognized. |
 | `GET /readyz` | `503` `not ready: load-on-boot incomplete` | At least one shard has not finished restoring its snapshot. |
@@ -68,8 +68,10 @@ three fixed routes. Semantics are in `crates/ironcache/src/metrics_http.rs`.
 | `GET /metrics` | `200` | Prometheus exposition (see [Key metrics](#key-metrics-to-watch)). |
 | `GET /topology` | `200` (JSON) | Structured membership/slots/epoch/raft state (read-only). |
 
-`/livez` is the Kubernetes **liveness** probe (restart a hung pod). `/readyz` is the
-**readiness** probe (hold traffic + the rolling update until genuinely ready).
+`/livez` is the Kubernetes **liveness** probe. It tells whether the process is there, and
+nothing about how fast it answers: a shard that is busy with one long command is no reason
+to restart the node and lose what is in memory. `/readyz` is the **readiness** probe (hold
+traffic + the rolling update until genuinely ready).
 
 ### A `/readyz` stuck at `not ready: load-on-boot incomplete`
 
@@ -83,8 +85,7 @@ means a shard has not finished restoring its on-disk snapshot.
 - Check stderr for the version-mismatch error (below): a snapshot this binary cannot
   read is discarded, and depending on config either logged or refused (fail-closed).
 - With persistence OFF every shard's load is an immediate no-op, so readiness should
-  flip almost instantly; a stuck readiness with no `data_dir` points at a wedged shard
-  thread (check for a panic in the log).
+  flip almost instantly.
 
 ### A `/readyz` stuck at `not ready: raft: no leader recognized`
 
@@ -302,7 +303,7 @@ leading token, so the spelling is fixed. The catalog lives in
 
 | Wire line | Means | Check / fix |
 |-----------|-------|-------------|
-| `-ERR cross-shard target unavailable` | A cross-shard hop found the owning shard's drain loop / receiver gone -- only during shutdown or a shard-thread panic (`crates/ironcache/src/coordinator.rs`). | If seen outside a graceful stop, a shard thread panicked: check stderr for a panic and the exit path. The node returns a well-formed error rather than hanging, but a panicked shard means data on that shard is unavailable -- restart the node. |
+| `-ERR cross-shard target unavailable` | The shard that owns the key has stopped already, because the server is shutting down (`crates/ironcache/src/coordinator.rs`). Outside of that it cannot happen: a panic ends the whole process. | Connect again after the restart. |
 | `-EXECABORT Transaction discarded because of previous errors.` | A queued command inside `MULTI` errored, so `EXEC` applied nothing. | Client-side; the reply to that command says what was wrong with it. |
 | `-EXECABORT Transaction discarded because of: <error>` | Every command was queued, but at `EXEC` the server could not take them (`NOREPLICAS`, `LOADING`, a shard that is shutting down). Nothing was applied. | See the row of the error it names. The client can send the transaction again. |
 | `-NOPROTO unsupported protocol version` | `HELLO <n>` asked for a protocol version the server does not support. | Client should request RESP2 or RESP3 only. |
@@ -329,7 +330,9 @@ indexed below with the file that emits them. Message text is verbatim.
   `requested_maxclients`, `soft_limit`, `hard_limit`, `reserved_fds`, `clamped_maxclients`.
   -> Your effective `maxclients` is LOWER than configured. Raise `ulimit -n` /
   `LimitNOFILE=` and restart. This is why `INFO clients` `maxclients` can be below what you
-  set. (Reserved headroom is 64 fds.)
+  set. (The server keeps 64 fds for itself, and 8 for each shard.)
+- ERROR `this process may open N files, but a server with S shards needs R for itself` and
+  exit code 1 -> The limit is too low to start at all. Same remedy, or fewer `--shards`.
 - WARN `could not raise the open-file soft limit; clamping maxclients to the current limit`
   (fields `error`, `target`, `hard_limit`) -- `setrlimit` was denied; same remedy.
 - INFO `raised the open-file soft limit (RLIMIT_NOFILE) to fit maxclients plus reserved fds`

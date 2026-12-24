@@ -8,7 +8,8 @@
 //! kernel lets us (so the requested `maxclients` fits), and otherwise CLAMP the
 //! effective `maxclients` down to what the fd budget allows, with a LOUD warning that
 //! names the requested ceiling, the limit, and the clamped value (the operator then
-//! knows to raise `ulimit -n` / `LimitNOFILE=` to restore the requested ceiling).
+//! knows to raise `ulimit -n` / `LimitNOFILE=` to restore the requested ceiling). If the
+//! limit does not even cover what the server needs for itself, it does not start, as Redis.
 //!
 //! This is boot / OS-seam code OUTSIDE the determinism boundary (ADR-0003): it runs
 //! once in the binary before any shard is wired, so the libc `getrlimit`/`setrlimit`
@@ -19,15 +20,24 @@
 use ironcache_config::Config;
 
 /// The file descriptors reserved for the process itself, on TOP of the client
-/// connections: the per-shard SO_REUSEPORT RESP listeners, the optional TLS +
-/// metrics-HTTP + unix-socket listeners, the persistence snapshot/manifest temp
-/// files, and the cluster-bus + raft-net inter-node connections. Mirrors Redis's
-/// fixed `CONFIG_MIN_RESERVED_FDS` headroom (32) with extra slack for our additional
-/// listeners; a static baseline, tunable later if the seam ever needs it (#532).
+/// connections: the RESP listener, the metrics-HTTP listener, the persistence
+/// snapshot/manifest temp files, and the cluster-bus + raft-net inter-node connections.
+/// Mirrors Redis's fixed `CONFIG_MIN_RESERVED_FDS` headroom (32) with extra slack (#532).
+#[cfg_attr(not(unix), allow(dead_code))]
+const RESERVED_FDS: u64 = 64;
+
+/// What each shard needs on top of [`RESERVED_FDS`]: 4 for its event loop, and the others for a
+/// listener of its own (shard-owners mode), its snapshot file, and its replication link.
+#[cfg_attr(not(unix), allow(dead_code))]
+const FDS_PER_SHARD: u64 = 8;
+
+/// The file descriptors that a server with this many shards needs for itself.
 // Reachable from `apply_fd_budget` only under `#[cfg(unix)]`; on a non-unix build the
 // pure math is exercised only by the unit tests, so allow it to be otherwise unused.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) const RESERVED_FDS: u64 = 64;
+fn reserved_fds(shards: usize) -> u64 {
+    RESERVED_FDS + FDS_PER_SHARD * shards as u64
+}
 
 /// The decision produced by [`compute_fd_budget`]: the effective `maxclients` after
 /// budgeting, plus the soft limit to raise `RLIMIT_NOFILE` to (if any).
@@ -58,6 +68,9 @@ pub(crate) struct FdBudget {
 ///   that, do nothing. If the HARD limit covers it, ask to raise the soft limit to
 ///   exactly that. If not even the hard limit covers it, ask to raise the soft limit
 ///   as far as it goes (the hard limit) and CLAMP `maxclients` to `hard - reserved`.
+///
+/// If the hard limit does not cover more than `reserved`, the clamped value is `0`. The
+/// caller must not go on with that, since it would mean no cap at all.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn compute_fd_budget(soft: u64, hard: u64, requested: u64, reserved: u64) -> FdBudget {
     // Unlimited: nothing to clamp. Raise the soft limit toward the hard limit where
@@ -102,16 +115,22 @@ pub(crate) fn compute_fd_budget(soft: u64, hard: u64, requested: u64, reserved: 
 /// open-file limits, raises the soft limit where the kernel allows, and CLAMPS
 /// `cfg.maxclients` down (with a LOUD warning) when the fd budget cannot cover the
 /// requested ceiling. A no-op (debug-logged) on non-unix targets.
-pub(crate) fn apply_fd_budget(cfg: &mut Config) {
+///
+/// # Errors
+///
+/// If the limit is too low for the server itself, before any client connects.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+pub(crate) fn apply_fd_budget(cfg: &mut Config) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let requested = cfg.maxclients;
+        let reserved = reserved_fds(cfg.shards);
         let Some((soft, hard)) = current_nofile_limits() else {
             tracing::warn!("could not read RLIMIT_NOFILE; leaving maxclients unchanged");
-            return;
+            return Ok(());
         };
 
-        let budget = compute_fd_budget(soft, hard, requested, RESERVED_FDS);
+        let budget = compute_fd_budget(soft, hard, requested, reserved);
 
         // Raise the soft limit if asked; track the limit we actually end up with so a
         // failed `setrlimit` still clamps to the truth rather than the wished-for value.
@@ -138,17 +157,26 @@ pub(crate) fn apply_fd_budget(cfg: &mut Config) {
             }
         }
 
+        if soft_now <= reserved {
+            anyhow::bail!(
+                "this process may open {soft_now} files, but a server with {} shards needs {reserved} \
+                 for itself and one more for each client: raise the limit (`ulimit -n`, or \
+                 `LimitNOFILE=` with systemd), or start fewer shards",
+                cfg.shards
+            );
+        }
+
         // Recompute the effective ceiling against the soft limit we ACTUALLY achieved
         // (pass it as both soft and hard so no further raise is assumed). This yields
         // the requested value when it now fits, or the clamped value otherwise.
         let effective =
-            compute_fd_budget(soft_now, soft_now, requested, RESERVED_FDS).effective_maxclients;
+            compute_fd_budget(soft_now, soft_now, requested, reserved).effective_maxclients;
         if effective < requested {
             tracing::warn!(
                 requested_maxclients = requested,
                 soft_limit = soft_now,
                 hard_limit = hard,
-                reserved_fds = RESERVED_FDS,
+                reserved_fds = reserved,
                 clamped_maxclients = effective,
                 "maxclients clamped to fit the open-file limit (RLIMIT_NOFILE): the requested \
                  maxclients plus reserved fds exceeds the file-descriptor budget; raise 'ulimit -n' \
@@ -162,6 +190,7 @@ pub(crate) fn apply_fd_budget(cfg: &mut Config) {
         let _ = cfg;
         tracing::debug!("RLIMIT_NOFILE budgeting is a no-op on this platform");
     }
+    Ok(())
 }
 
 /// Read the current `RLIMIT_NOFILE` soft/hard limits, or `None` if `getrlimit` fails.
@@ -277,7 +306,7 @@ mod tests {
     #[test]
     fn hard_limit_below_reserved_headroom_clamps_to_zero() {
         // Pathological: fewer fds than the reserved headroom. Clamp saturates to 0
-        // (no client capacity) rather than underflowing.
+        // (no client capacity) rather than underflowing. The server does not start then.
         let b = compute_fd_budget(16, 16, 100, RESERVED_FDS);
         assert_eq!(b.effective_maxclients, 0);
     }

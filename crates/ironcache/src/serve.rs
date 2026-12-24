@@ -370,10 +370,9 @@ pub struct BootHandles {
     /// can reach every shard; empty of traffic on any non-cutover boot.
     pub cutover_control:
         Vec<tokio::sync::mpsc::Sender<crate::upgrade::cutover_coord::CutoverStart>>,
-    /// The hot TLS cert-reload handle (#563), `Some` only when `tls = on`. The binary installs a
-    /// SIGHUP handler ([`spawn_tls_reload_on_sighup`]) over it so the configured cert/key can be
-    /// re-read and atomically swapped WITHOUT a restart. `None` (TLS off / every plaintext boot)
-    /// arms no handler.
+    /// The hot TLS cert-reload handle (#563), `Some` only when `tls = on`. On SIGHUP the binary calls
+    /// [`reload_on_sighup`] with it so the configured cert/key can be re-read and atomically swapped
+    /// WITHOUT a restart.
     pub tls_reload: Option<TlsReloadHandle>,
 }
 
@@ -964,7 +963,7 @@ pub fn run_server_observed(
     // rotating a soon-to-expire cert needs no restart. The boot build runs the SAME PEM-parse +
     // rustls-acceptance validation as before; a failure here is still a hard boot error. `tls_reload`
     // carries the SAME shared swap cell plus the configured cert/key paths out to the binary, which
-    // installs the SIGHUP handler that re-reads those paths and swaps.
+    // re-reads those paths and swaps on SIGHUP.
     let (tls_acceptor, tls_reload): (
         Option<ironcache_runtime::ReloadableAcceptor>,
         Option<TlsReloadHandle>,
@@ -1261,8 +1260,8 @@ pub fn install_shutdown(set: &ShardSet) -> Arc<std::sync::atomic::AtomicBool> {
 }
 
 /// Re-read the configured cert/key PEM and, if VALID, atomically swap it into the live client
-/// listener (#563 hot TLS cert reload). The SIGHUP handler calls this; a test can call it DIRECTLY
-/// (the signal handler is a thin wrapper over it) to exercise the reload hermetically.
+/// listener (#563 hot TLS cert reload). [`reload_on_sighup`] calls this; a test can call it DIRECTLY
+/// to exercise the reload hermetically.
 ///
 /// This is the FAIL-SAFE point: on a bad/missing/mismatched replacement the error is returned and
 /// the PREVIOUS good config stays live (the listener is never torn down). Only the CLIENT listener
@@ -1280,69 +1279,34 @@ pub fn reload_client_tls(
         .reload_from_paths(&handle.cert_path, &handle.key_path)
 }
 
-/// Install the SIGHUP hot cert-reload handler (#563) over the client-listener [`TlsReloadHandle`].
-///
-/// On each SIGHUP the handler re-reads the SAME configured cert/key paths and, via
-/// [`reload_client_tls`], atomically swaps the new material in so SUBSEQUENT handshakes present the
+/// What the server does when it gets a SIGHUP: re-read the SAME configured cert/key paths and, via
+/// [`reload_client_tls`], atomically swap the new material in, so SUBSEQUENT handshakes present the
 /// fresh cert -- with no restart and no dropped existing connections (rustls config is per-handshake,
 /// so in-flight connections keep theirs). A bad replacement is LOGGED and REJECTED, keeping the
-/// previous good cert live. SIGHUP is the conventional cert/config-reload signal (nginx/haproxy),
-/// and the handler LOOPS so repeated rotations each take effect.
+/// previous good cert live. SIGHUP is the conventional cert/config-reload signal (nginx/haproxy).
 ///
-/// Runs on a DEDICATED thread with its own current-thread runtime (mirroring the force-stop watcher)
-/// so it handles SIGHUP CONCURRENTLY while the main thread blocks in [`wait_for_signal`] awaiting
-/// SIGINT/SIGTERM. Signal handling lives in the binary only (CLI_BINARY.md), and the reload is a
-/// boot/ops-path file read + atomic pointer swap, outside the determinism boundary (ADR-0003).
-/// A no-op off unix (SIGHUP is a unix signal).
-pub fn spawn_tls_reload_on_sighup(handle: TlsReloadHandle) {
-    #[cfg(unix)]
-    {
-        let _ = std::thread::Builder::new()
-            .name("ironcache-tls-reload".to_string())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(async move {
-                    use tokio::signal::unix::{SignalKind, signal};
-                    let Ok(mut sighup) = signal(SignalKind::hangup()) else {
-                        tracing::warn!(
-                            "ironcache: could not install the SIGHUP TLS-reload handler; \
-                             cert rotation still requires a restart"
-                        );
-                        return;
-                    };
-                    tracing::info!(
-                        cert = %handle.cert_path,
-                        key = %handle.key_path,
-                        "ironcache: SIGHUP TLS cert reload armed (send SIGHUP after replacing the cert/key)"
-                    );
-                    // Loop so repeated SIGHUPs each rotate the cert. `recv` returns `None` only when
-                    // the signal stream is torn down (process exit); stop watching then.
-                    while sighup.recv().await.is_some() {
-                        match reload_client_tls(&handle) {
-                            Ok(()) => tracing::info!(
-                                cert = %handle.cert_path,
-                                key = %handle.key_path,
-                                "ironcache: TLS certificate reloaded on SIGHUP; new handshakes present the new cert (existing connections undisturbed)"
-                            ),
-                            Err(e) => tracing::error!(
-                                error = %e,
-                                cert = %handle.cert_path,
-                                key = %handle.key_path,
-                                "ironcache: TLS cert reload FAILED on SIGHUP; keeping the previous certificate"
-                            ),
-                        }
-                    }
-                });
-            });
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = handle;
+/// Without TLS there is nothing to read again. The configuration file is not read, either: what can be
+/// changed while the server runs is changed with `CONFIG SET`.
+///
+/// The main thread calls this between two signals ([`wait_for_signal`]). It is a boot/ops-path file read +
+/// atomic pointer swap, outside the determinism boundary (ADR-0003).
+pub fn reload_on_sighup(tls: Option<&TlsReloadHandle>) {
+    let Some(handle) = tls else {
+        tracing::info!("ironcache: SIGHUP received, but there is no TLS certificate to read again");
+        return;
+    };
+    match reload_client_tls(handle) {
+        Ok(()) => tracing::info!(
+            cert = %handle.cert_path,
+            key = %handle.key_path,
+            "ironcache: TLS certificate reloaded on SIGHUP; new handshakes present the new cert (existing connections undisturbed)"
+        ),
+        Err(e) => tracing::error!(
+            error = %e,
+            cert = %handle.cert_path,
+            key = %handle.key_path,
+            "ironcache: TLS cert reload FAILED on SIGHUP; keeping the previous certificate"
+        ),
     }
 }
 

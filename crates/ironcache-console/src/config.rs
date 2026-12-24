@@ -103,12 +103,19 @@ impl ConsoleConfigOverlay {
         Ok(toml::from_str(s)?)
     }
 
-    /// Parse an overlay from a TOML file. A MISSING file is allowed and yields
-    /// an empty overlay (defaults plus the other layers still apply); a present
-    /// but unreadable file is an error.
+    /// Parse an overlay from the TOML file that somebody has named (`--config`). It has to exist: with a
+    /// typo in the path the console would otherwise start without its tokens.
     pub fn from_toml_file(path: &Path) -> Result<Self, ConsoleConfigError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ConsoleConfigError::Io(format!("{}: {e}", path.display())))?;
+        Self::from_toml_str(&text)
+    }
+
+    /// Like [`Self::from_toml_file`], for the conventional path: the overlay is empty (defaults plus the
+    /// other layers still apply) if there is no file.
+    pub fn from_optional_toml_file(path: &Path) -> Result<Self, ConsoleConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(s) => Self::from_toml_str(&s),
+            Ok(text) => Self::from_toml_str(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(ConsoleConfigError::Io(format!("{}: {e}", path.display()))),
         }
@@ -116,68 +123,36 @@ impl ConsoleConfigOverlay {
 
     /// Build an overlay from the `IRONCACHE_CONSOLE_*` environment.
     pub fn from_env() -> Result<Self, ConsoleConfigError> {
-        let mut overlay = Self::default();
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_HTTP_ADDR") {
-            overlay.http_addr = Some(v);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_SEEDS") {
-            overlay.seeds = Some(parse_seed_list(&v));
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_NODE_HTTP_URL") {
-            overlay.node_http_url = Some(v);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_PROMETHEUS_URL") {
-            overlay.prometheus_url = Some(v);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_HISTORY_EMBEDDED_HOURS") {
-            if let Ok(h) = v.parse::<u64>() {
-                overlay.history_embedded_hours = Some(h);
-            }
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_NODE_USER") {
-            overlay.node_user = Some(v);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_NODE_PASSWORD_FILE") {
-            overlay.node_password_file = Some(PathBuf::from(v));
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_NODE_TLS") {
-            overlay.node_tls = Some(parse_bool("IRONCACHE_CONSOLE_NODE_TLS", &v)?);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_NODE_TLS_CA") {
-            overlay.node_tls_ca = Some(PathBuf::from(v));
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_NODE_TLS_INSECURE_SKIP_VERIFY") {
-            overlay.node_tls_insecure_skip_verify = Some(parse_bool(
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::from_env`] for any set of variables. One that is blank counts as not set, because that is
+    /// how deployment files hand on a setting that nobody has made: `${NAME:-}` in a Compose file,
+    /// `value: ""` in a Kubernetes manifest.
+    fn from_vars(var: impl Fn(&'static str) -> Option<String>) -> Result<Self, ConsoleConfigError> {
+        let text = |name| var(name).filter(|value| !value.trim().is_empty());
+        let number = |name| text(name).map(|v| parse_u64(name, &v)).transpose();
+        let switch = |name| text(name).map(|v| parse_bool(name, &v)).transpose();
+        Ok(Self {
+            http_addr: text("IRONCACHE_CONSOLE_HTTP_ADDR"),
+            seeds: text("IRONCACHE_CONSOLE_SEEDS").map(|v| parse_seed_list(&v)),
+            node_http_url: text("IRONCACHE_CONSOLE_NODE_HTTP_URL"),
+            prometheus_url: text("IRONCACHE_CONSOLE_PROMETHEUS_URL"),
+            history_embedded_hours: number("IRONCACHE_CONSOLE_HISTORY_EMBEDDED_HOURS")?,
+            node_user: text("IRONCACHE_CONSOLE_NODE_USER"),
+            node_password_file: text("IRONCACHE_CONSOLE_NODE_PASSWORD_FILE").map(PathBuf::from),
+            node_tls: switch("IRONCACHE_CONSOLE_NODE_TLS")?,
+            node_tls_ca: text("IRONCACHE_CONSOLE_NODE_TLS_CA").map(PathBuf::from),
+            node_tls_insecure_skip_verify: switch(
                 "IRONCACHE_CONSOLE_NODE_TLS_INSECURE_SKIP_VERIFY",
-                &v,
-            )?);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_POLL_INTERVAL_SECS") {
-            let n = v
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| ConsoleConfigError::Invalid {
-                    field: "poll_interval_secs",
-                    reason: format!("not a valid non-negative integer: {e}"),
-                })?;
-            overlay.poll_interval_secs = Some(n);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_CONNECT_TIMEOUT_SECS") {
-            overlay.connect_timeout_secs = Some(parse_u64("connect_timeout_secs", &v)?);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_OP_TIMEOUT_SECS") {
-            overlay.op_timeout_secs = Some(parse_u64("op_timeout_secs", &v)?);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_LOG_LEVEL") {
-            overlay.log_level = Some(v);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_READ_TOKEN") {
-            overlay.read_token = Some(v);
-        }
-        if let Ok(v) = std::env::var("IRONCACHE_CONSOLE_ADMIN_TOKEN") {
-            overlay.admin_token = Some(v);
-        }
-        Ok(overlay)
+            )?,
+            poll_interval_secs: number("IRONCACHE_CONSOLE_POLL_INTERVAL_SECS")?,
+            connect_timeout_secs: number("IRONCACHE_CONSOLE_CONNECT_TIMEOUT_SECS")?,
+            op_timeout_secs: number("IRONCACHE_CONSOLE_OP_TIMEOUT_SECS")?,
+            log_level: text("IRONCACHE_CONSOLE_LOG_LEVEL"),
+            read_token: text("IRONCACHE_CONSOLE_READ_TOKEN"),
+            admin_token: text("IRONCACHE_CONSOLE_ADMIN_TOKEN"),
+        })
     }
 }
 
@@ -411,6 +386,9 @@ impl ConsoleConfig {
     #[must_use]
     pub fn describe(&self) -> String {
         let opt = |o: &Option<String>| o.clone().unwrap_or_else(|| "(none)".to_owned());
+        let hours = self
+            .history_embedded_hours
+            .map_or_else(|| "(none)".to_owned(), |hours| hours.to_string());
         let optp = |o: &Option<PathBuf>| {
             o.as_ref()
                 .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string())
@@ -432,7 +410,9 @@ impl ConsoleConfig {
         format!(
             "http_addr          = {}\n\
              seeds              = {}\n\
+             node_http_url      = {}\n\
              prometheus_url     = {}\n\
+             history_embedded_hours = {hours}\n\
              node_user          = {}\n\
              node_password_file = {}\n\
              node_tls           = {}\n\
@@ -446,6 +426,7 @@ impl ConsoleConfig {
              admin_token        = {}\n",
             self.http_addr,
             seeds,
+            opt(&self.node_http_url),
             opt(&self.prometheus_url),
             opt(&self.node_user),
             optp(&self.node_password_file),
@@ -591,6 +572,87 @@ mod tests {
         ));
     }
 
+    /// The environment that `deploy/compose/docker-compose.console.yml` makes when nobody has set
+    /// anything, as `docker compose` hands it on.
+    #[test]
+    fn a_blank_variable_counts_as_not_set() {
+        let vars = |name: &str| {
+            Some(
+                match name {
+                    "IRONCACHE_CONSOLE_HTTP_ADDR" => "0.0.0.0:9180",
+                    "IRONCACHE_CONSOLE_SEEDS" => "ironcache:6379",
+                    "IRONCACHE_CONSOLE_OP_TIMEOUT_SECS" => " ",
+                    _ => "",
+                }
+                .to_owned(),
+            )
+        };
+        let env = ConsoleConfigOverlay::from_vars(vars).unwrap();
+        let file = ConsoleConfigOverlay::from_toml_str(
+            r#"
+            prometheus_url = "http://prom:9090"
+            seeds = ["10.0.0.1:6379"]
+            node_tls = true
+            node_tls_ca = "/etc/ssl/ca.pem"
+            read_token = "secret"
+        "#,
+        )
+        .unwrap();
+        // On its own the environment is a complete configuration ...
+        let cfg = ConsoleConfig::resolve(std::slice::from_ref(&env));
+        cfg.validate().unwrap();
+        assert_eq!(cfg.prometheus_url, None);
+        assert_eq!(cfg.node_password_file, None);
+        assert_eq!(cfg.op_timeout_secs, DEFAULT_OP_TIMEOUT_SECS);
+        // ... and what is blank in it does not hide what the file says.
+        let cfg = ConsoleConfig::resolve(&[file, env]);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.http_addr, "0.0.0.0:9180");
+        assert_eq!(cfg.seeds, vec!["ironcache:6379"]);
+        assert_eq!(cfg.prometheus_url.as_deref(), Some("http://prom:9090"));
+        assert!(cfg.node_tls);
+        assert_eq!(cfg.read_token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn a_variable_that_is_not_a_number_is_an_error() {
+        for bad in [
+            "IRONCACHE_CONSOLE_HISTORY_EMBEDDED_HOURS",
+            "IRONCACHE_CONSOLE_POLL_INTERVAL_SECS",
+            "IRONCACHE_CONSOLE_CONNECT_TIMEOUT_SECS",
+            "IRONCACHE_CONSOLE_OP_TIMEOUT_SECS",
+            "IRONCACHE_CONSOLE_NODE_TLS",
+            "IRONCACHE_CONSOLE_NODE_TLS_INSECURE_SKIP_VERIFY",
+        ] {
+            let vars = |name: &str| (name == bad).then(|| "24h".to_owned());
+            let error = ConsoleConfigOverlay::from_vars(vars).unwrap_err();
+            assert!(error.to_string().contains(bad), "{error}");
+        }
+        let vars = |name: &str| {
+            (name == "IRONCACHE_CONSOLE_HISTORY_EMBEDDED_HOURS").then(|| " 24 ".to_owned())
+        };
+        let overlay = ConsoleConfigOverlay::from_vars(vars).unwrap();
+        assert_eq!(overlay.history_embedded_hours, Some(24));
+    }
+
+    #[test]
+    fn only_the_conventional_config_file_may_be_missing() {
+        let path =
+            std::env::temp_dir().join(format!("ironcache-console-cfg-{}.toml", std::process::id()));
+        std::fs::write(&path, "poll_interval_secs = 3").unwrap();
+        for load in [
+            ConsoleConfigOverlay::from_toml_file,
+            ConsoleConfigOverlay::from_optional_toml_file,
+        ] {
+            assert_eq!(load(&path).unwrap().poll_interval_secs, Some(3));
+        }
+        std::fs::remove_file(&path).unwrap();
+        let named = ConsoleConfigOverlay::from_toml_file(&path);
+        assert!(matches!(named, Err(ConsoleConfigError::Io(_))), "{named:?}");
+        let conventional = ConsoleConfigOverlay::from_optional_toml_file(&path).unwrap();
+        assert_eq!(conventional.poll_interval_secs, None);
+    }
+
     #[test]
     fn unknown_toml_field_is_rejected() {
         let err = ConsoleConfigOverlay::from_toml_str("bogus = 1").unwrap_err();
@@ -716,6 +778,8 @@ mod tests {
         let text = cfg.describe();
         assert!(text.contains("http_addr"));
         assert!(text.contains("seeds              = (none)"));
+        assert!(text.contains("node_http_url      = (none)"));
+        assert!(text.contains("history_embedded_hours = (none)"));
         assert!(text.contains("node_tls           = false"));
         assert!(text.contains("node_tls_insecure_skip_verify = false"));
     }

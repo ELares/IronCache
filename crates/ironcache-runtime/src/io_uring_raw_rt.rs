@@ -1722,7 +1722,7 @@ mod raw_uring_bootstrap {
                             tokio::select! {
                                 _ = drain_task => {}
                                 () = &mut drain_grace => {
-                                    eprintln!(
+                                    tracing::warn!(
                                         "shard {index} (raw io_uring): drain task did not finish \
                                          within the grace window; proceeding with shutdown"
                                     );
@@ -1732,7 +1732,7 @@ mod raw_uring_bootstrap {
                     }));
                     if let Err(panic) = result {
                         let shard_died: u64 = 1;
-                        eprintln!(
+                        tracing::error!(
                             "shard {index} (raw io_uring): serve loop panicked \
                              (shard_died={shard_died}); shard thread exiting"
                         );
@@ -1753,7 +1753,7 @@ mod raw_uring_bootstrap {
         shutdown: &Arc<AtomicBool>,
     ) {
         if let Err(e) = listener.set_nonblocking(true) {
-            eprintln!(
+            tracing::warn!(
                 "acceptor (raw io_uring): set_nonblocking failed: {e}; shutdown may be delayed"
             );
         }
@@ -1767,14 +1767,16 @@ mod raw_uring_bootstrap {
                     let target = next % n;
                     next = next.wrapping_add(1);
                     if let Err(e) = conn_senders[target].send(stream) {
-                        eprintln!("acceptor (raw io_uring): shard {target} channel closed: {e}");
+                        tracing::warn!(
+                            "acceptor (raw io_uring): shard {target} channel closed: {e}"
+                        );
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(poll);
                 }
                 Err(e) => {
-                    eprintln!("acceptor (raw io_uring): accept error: {e}");
+                    tracing::warn!("acceptor (raw io_uring): accept error: {e}");
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
@@ -1842,7 +1844,7 @@ mod raw_uring_bootstrap {
         let tick = Duration::from_millis(20);
         while live.get() > 0 {
             if tokio::time::Instant::now() >= deadline {
-                eprintln!(
+                tracing::warn!(
                     "shard {} (raw io_uring): drain grace elapsed with {} connection task(s) still \
                      live; proceeding with shutdown",
                     shard.index,

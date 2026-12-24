@@ -44,6 +44,8 @@ io_uring_raw = ["tokio", "dep:io-uring", "dep:slab"]
 
 [dependencies]
 ironcache-env = { workspace = true }
+# For the few lines that the acceptor and the shard threads log.
+tracing = { workspace = true }
 tokio = { workspace = true, optional = true, features = [
     "rt",
     "net",

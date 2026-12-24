@@ -67,7 +67,9 @@ pub struct MetricsState {
     /// The per-shard counter registry; `aggregate()` sums every shard's cell across threads.
     registry: MetricsRegistry,
     /// Liveness: set `true` at the END of boot (the process is serving). `/livez` returns 200
-    /// once this is set; it never flips back (a liveness probe answers "is the process up").
+    /// once this is set; it never flips back (a liveness probe answers "is the process up"). No
+    /// shard can be missing from a process that is up: the start fails if one of them cannot be
+    /// started, and a panic ends the process.
     live: Arc<AtomicBool>,
     /// Readiness: set `true` when load-on-boot has finished AND (raft-mode) a leader is known.
     /// `/readyz` returns 200 when set, 503 otherwise. Distinct from `live` so a booted-but-not

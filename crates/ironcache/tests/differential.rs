@@ -32,6 +32,8 @@
 //! returns) rather than failing, so a developer without Redis is not blocked. The CI job installs
 //! Redis, so there the test always RUNS.
 
+#![allow(clippy::print_stderr)] // The report is meant for the terminal.
+
 use ironcache::test_support::run_server_for_test;
 use std::io::{Read, Write};
 use std::net::TcpStream;

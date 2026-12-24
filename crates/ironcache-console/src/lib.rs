@@ -121,7 +121,7 @@ fn has_token(cfg: &ConsoleConfig) -> bool {
 }
 
 /// The conventional config path checked when `--config` is not given. An absent
-/// file is fine (defaults plus env apply), matching the engine's posture.
+/// file is fine there (defaults plus env apply), matching the engine's posture.
 const DEFAULT_CONFIG_PATH: &str = "/etc/ironcache/console.toml";
 
 /// Parse-free entry point: dispatch an already-parsed [`cli::Cli`]. `main.rs`
@@ -158,7 +158,7 @@ fn resolve_config(cli: &cli::Cli) -> anyhow::Result<ConsoleConfig> {
         ConsoleConfigOverlay::from_toml_file(path)
             .with_context(|| format!("loading config file {}", path.display()))?
     } else {
-        ConsoleConfigOverlay::from_toml_file(Path::new(DEFAULT_CONFIG_PATH))?
+        ConsoleConfigOverlay::from_optional_toml_file(Path::new(DEFAULT_CONFIG_PATH))?
     };
     let env_overlay =
         ConsoleConfigOverlay::from_env().context("reading IRONCACHE_CONSOLE_* env vars")?;
@@ -217,6 +217,7 @@ fn serve(cfg: &ConsoleConfig) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(&cfg.http_addr)
             .await
             .with_context(|| format!("binding the console HTTP address {}", cfg.http_addr))?;
+        let stop = stop_requested().context("catching the signals to stop")?;
         // The process is up: liveness flips and never flips back. Readiness is
         // NOT set here: the poll loop flips it on the FIRST successful node poll
         // (#355/#366), so `/readyz` is 503 until the console has real data.
@@ -238,21 +239,39 @@ fn serve(cfg: &ConsoleConfig) -> anyhow::Result<()> {
             embedded_store,
         ));
 
-        let result = tokio::select! {
-            () = http::accept_loop(listener, state.clone()) => {
-                // The accept loop only returns on an unrecoverable listener error.
-                Ok(())
-            }
-            r = tokio::signal::ctrl_c() => {
-                r.context("waiting for the shutdown signal")?;
-                tracing::info!("console: shutdown signal received; exiting");
-                Ok(())
-            }
-        };
+        tokio::select! {
+            // The accept loop only returns on an unrecoverable listener error.
+            () = http::accept_loop(listener, state.clone()) => {}
+            () = stop => tracing::info!("console: shutdown signal received; exiting"),
+        }
         // Stop the poll loop on the way out.
         poller.abort();
-        result
+        Ok(())
     })
+}
+
+/// From now on a request to stop ends the returned future, and no longer the process: Ctrl-C, or SIGTERM,
+/// which is what Docker, Kubernetes and systemd send. The console is process 1 in its container, and for
+/// that one the system ignores a SIGTERM that nobody catches, so it was killed after the grace period.
+fn stop_requested() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+    }
 }
 
 /// Build the history source (#356/#370) from config, returning `(source, embedded_store)`:

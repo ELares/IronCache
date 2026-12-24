@@ -127,10 +127,7 @@ fn main() -> anyhow::Result<()> {
     match command {
         None | Some(Command::Server) => cmd_server(&cli),
         Some(Command::Cli { host, port, .. }) => cmd_cli(host, *port),
-        Some(Command::Bench) => {
-            cmd_bench();
-            Ok(())
-        }
+        Some(Command::Bench) => cmd_bench(),
         Some(Command::Check) => cmd_check(&cli),
         Some(Command::Config) => cmd_config(&cli),
         Some(Command::Upgrade(args)) => cmd_upgrade(&cli, args),
@@ -153,6 +150,9 @@ fn install_tracing(log_level: &str) {
     let subscriber = fmt()
         .with_max_level(level)
         .with_writer(std::io::stderr)
+        // A line that cannot be written is dropped, as in Redis. By default the library reports that with
+        // `eprintln!`, which panics for the same reason, and a panic ends the process.
+        .log_internal_errors(false)
         // Compact, timestamp-free lines keep the orchestrator log clean (the platform adds its
         // own timestamps); the target is the module path, which is plenty for ops triage.
         .with_target(true)
@@ -191,17 +191,18 @@ fn load_config(cli: &Cli) -> anyhow::Result<Config> {
     // CLI flag, must be resolved BEFORE the config FILE is parsed -- the hatch decides whether an
     // unknown FILE key is a loud WARN (a rollback past a forward-incompatible key) or a hard boot
     // failure (the strict default). The file's OWN `ignore_unknown_config_keys = true` also enables
-    // it; from_toml_file_lenient ORs the two, so the switch works set at ANY layer.
+    // it; from_toml_file ORs the two, so the switch works set at ANY layer.
     let env_overlay = ConfigOverlay::from_env().context("reading IRONCACHE_* env vars")?;
     let bootstrap_ignore_unknown =
         cli.ignore_unknown_config_keys || env_overlay.ignore_unknown_config_keys == Some(true);
     let file_overlay = if let Some(path) = &cli.config {
-        ConfigOverlay::from_toml_file_lenient(path, bootstrap_ignore_unknown)
+        ConfigOverlay::from_toml_file(path, bootstrap_ignore_unknown)
             .with_context(|| format!("loading config file {}", path.display()))?
     } else {
         // A conventional default path is checked but optional.
         let default_path = Path::new("/etc/ironcache/ironcache.toml");
-        ConfigOverlay::from_toml_file_lenient(default_path, bootstrap_ignore_unknown)?
+        ConfigOverlay::from_optional_toml_file(default_path, bootstrap_ignore_unknown)
+            .with_context(|| format!("loading config file {}", default_path.display()))?
     };
 
     // CLI flags overlay (highest of the startup layers).
@@ -255,7 +256,7 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // allows, else CLAMP `maxclients` down to fit the file-descriptor budget with a
     // LOUD warning. This makes a low `ulimit -n` a clean bounded ceiling at boot
     // rather than an `EMFILE` mid-traffic. Boot / OS-seam code, outside ADR-0003.
-    fd_budget::apply_fd_budget(&mut cfg);
+    fd_budget::apply_fd_budget(&mut cfg)?;
     // K8s/k3s OOMKill GUARD (P0-1): if `maxmemory` was left unset and this process runs under a
     // finite cgroup MEMORY limit, cap it at a fraction of the limit so the cache EVICTS under
     // pressure instead of being OOMKilled (exit 137 -> data loss). No-op when `maxmemory` is set
@@ -357,14 +358,8 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
             .context("starting the metrics endpoint")?;
     }
 
-    // HOT TLS CERT RELOAD (#563): when TLS is on, arm the SIGHUP handler over the client-listener
-    // reload handle so an operator can rotate a soon-to-expire cert by replacing the configured
-    // cert/key files and sending SIGHUP -- no restart, no dropped connections. A bad replacement is
-    // logged and rejected (the previous cert stays live). `None` on a plaintext boot (no handler).
-    if let Some(tls_reload) = handles.tls_reload {
-        serve::spawn_tls_reload_on_sighup(tls_reload);
-    }
-
+    // From here on a signal does what it is meant to do, instead of ending the process at once.
+    let mut signals = serve::Signals::new();
     let flag = serve::install_shutdown(&set);
     // Boot is complete: the process is SERVING (liveness). Readiness is NOT flipped here: the
     // synchronous boot wiring only SPAWNS the shards, whose load-on-boot runs async afterward, so
@@ -375,16 +370,20 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
         "ironcache: ready (PING -> +PONG). Ctrl-C to stop. SIGUSR1 -> streamed cutover."
     );
 
-    // THE SIGNAL LOOP (#139 shutdown + #638 SIGUSR1 streamed live cutover). `wait_for_signal` blocks
-    // until a signal arrives and reports whether it was a SHUTDOWN (SIGINT/SIGTERM: it has ALREADY set
-    // the flag + armed the second-signal force-exit watcher, byte-identical to before) or a CUTOVER
-    // (SIGUSR1). A cutover runs the in-server host BEFORE any shutdown flag; on a COMMIT it sets the
-    // flag so the normal graceful drain runs (shard 0 exits(0)); on a non-commit it resumes serving
-    // and loops back to wait for the next signal (the OLD keeps full authority).
-    let mut signals = serve::Signals::new();
+    // THE SIGNAL LOOP (#139 shutdown + #638 SIGUSR1 streamed live cutover + #563 SIGHUP).
+    // `wait_for_signal` blocks until a signal arrives and reports whether it was a SHUTDOWN
+    // (SIGINT/SIGTERM: it has ALREADY set the flag + armed the second-signal force-exit watcher,
+    // byte-identical to before), a CUTOVER (SIGUSR1) or a RELOAD (SIGHUP). A cutover runs the in-server
+    // host BEFORE any shutdown flag; on a COMMIT it sets the flag so the normal graceful drain runs
+    // (shard 0 exits(0)); on a non-commit it resumes serving and loops back to wait for the next signal
+    // (the OLD keeps full authority). A reload rotates a soon-to-expire cert after the operator has
+    // replaced the configured cert/key files: no restart, no dropped connections.
     loop {
         match serve::wait_for_signal(signals.as_mut(), &flag, handles.persist.as_ref()) {
             serve::SignalOutcome::Shutdown => break,
+            serve::SignalOutcome::Reload => {
+                serve::reload_on_sighup(handles.tls_reload.as_ref());
+            }
             serve::SignalOutcome::Cutover => {
                 match drive_cutover(&cfg, &set, &handles.cutover_control) {
                     CutoverAction::SetShutdownFlag => {
@@ -599,7 +598,7 @@ fn cmd_cli(host: &str, port: u16) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async {
+    let answer = rt.block_on(async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect((host, port))
             .await
@@ -607,9 +606,14 @@ fn cmd_cli(host: &str, port: u16) -> anyhow::Result<()> {
         stream.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
         let mut buf = [0u8; 64];
         let n = stream.read(&mut buf).await?;
-        print!("{}", String::from_utf8_lossy(&buf[..n]));
-        anyhow::Ok(())
+        anyhow::Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
     })?;
+    // Health checks go by the exit code. An error is an answer, too: the server may want a login, or still
+    // be loading its data, and that is no reason to restart it.
+    if !answer.starts_with(['+', '-']) {
+        anyhow::bail!("{host}:{port} did not answer the PING (this client cannot use TLS)");
+    }
+    print!("{answer}");
     Ok(())
 }
 
@@ -639,9 +643,13 @@ fn run_cli_alias() -> anyhow::Result<()> {
     cmd_cli(&host, port)
 }
 
-fn cmd_bench() {
-    // Stub (CLI_BINARY.md): the benchmark harness is #8, a later PR.
-    tracing::warn!("ironcache bench: not yet implemented (tracked by #8)");
+fn cmd_bench() -> anyhow::Result<()> {
+    // CLI_BINARY.md: the benchmark harness is #8. Until then a script must not take this for a run
+    // that went well.
+    anyhow::bail!(
+        "`ironcache bench` is not built yet (#8); to measure a running server, use `redis-benchmark`, \
+         or `loadgen` from the `ironcache-bench` package in the source code"
+    )
 }
 
 fn cmd_check(cli: &Cli) -> anyhow::Result<()> {

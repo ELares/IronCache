@@ -491,8 +491,8 @@ pub fn build_cluster_client_config(
             // The EXPLICIT insecure opt-out only: encrypted but the peer cert is NOT verified, so an
             // active MITM can capture the cluster secret. Warn loudly so an operator running this in
             // production sees it.
-            eprintln!(
-                "WARNING: cluster TLS peer cert verification DISABLED \
+            tracing::warn!(
+                "cluster TLS peer cert verification DISABLED \
                  (cluster_tls_insecure_skip_verify); the cluster_secret is exposed to an active MITM"
             );
             ClientConfig::builder()

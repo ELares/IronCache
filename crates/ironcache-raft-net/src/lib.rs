@@ -1476,13 +1476,13 @@ where
                 Err(ironcache_clusterbus::BusError::Resolve(e)) => {
                     // LOUD, never silent: a peer whose DNS does not (yet) resolve is reported so an
                     // operator can diagnose it, then skipped this round (Raft re-sends next heartbeat).
-                    eprintln!("raft cluster-bus: cannot resolve peer {}: {e}", to.0);
+                    tracing::warn!("raft cluster-bus: cannot resolve peer {}: {e}", to.0);
                     return;
                 }
                 Err(ironcache_clusterbus::BusError::Secure(e)) => {
                     // A peer that failed the TLS / secret handshake is not a trusted cluster member
                     // (or is misconfigured): logged loudly, skipped this round.
-                    eprintln!(
+                    tracing::warn!(
                         "raft cluster-bus: peer {} failed secure handshake: {e}",
                         to.0
                     );
@@ -1625,7 +1625,7 @@ pub async fn run_listener_secure<R>(
                     Err(e) => {
                         // A failed TLS / secret handshake: drop the connection. Logged loudly so an
                         // operator sees a rejected (possibly hostile, or misconfigured) peer.
-                        eprintln!(
+                        tracing::warn!(
                             "raft cluster-bus: rejected inbound peer (secure handshake): {e}"
                         );
                         return;

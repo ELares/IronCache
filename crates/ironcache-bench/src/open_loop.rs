@@ -329,7 +329,6 @@ mod tests {
             let elapsed_us = env.now().saturating_duration_since(t0).as_micros() as i64;
             best_err_us = best_err_us.min((elapsed_us - 300).abs());
         }
-        eprintln!("wait_until(300us) best-of-{ATTEMPTS} error={best_err_us}us");
         assert!(
             best_err_us < 250,
             "wait_until(300us) best-of-{ATTEMPTS} error was {best_err_us}us; expected well under \

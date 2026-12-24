@@ -237,30 +237,36 @@ fn ensure_shard_ring_reuses_preinstalled_raft_ring_without_clobber() {
 }
 
 /// #638 SIGNAL SEAM (arm selection, deterministic): [`resolve_signal`] maps SIGINT and SIGTERM to
-/// `Shutdown` and SIGUSR1 to `Cutover`, whichever fires. Driven with plain futures (a `ready` for
-/// the arm under test, `pending` for the others) so it is hermetic -- no real signals reach the
-/// test process.
+/// `Shutdown`, SIGUSR1 to `Cutover` and SIGHUP to `Reload`, whichever fires. Driven with plain futures (a
+/// `ready` for the arm under test, `pending` for the others) so it is hermetic -- no real signals reach
+/// the test process.
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn resolve_signal_maps_each_arm() {
     use std::future::{pending, ready};
     // SIGINT -> Shutdown.
     assert_eq!(
-        resolve_signal(ready(()), pending::<()>(), pending::<()>()).await,
+        resolve_signal(ready(()), pending::<()>(), pending::<()>(), pending::<()>()).await,
         SignalOutcome::Shutdown,
         "SIGINT initiates the graceful shutdown"
     );
     // SIGTERM -> Shutdown.
     assert_eq!(
-        resolve_signal(pending::<()>(), ready(()), pending::<()>()).await,
+        resolve_signal(pending::<()>(), ready(()), pending::<()>(), pending::<()>()).await,
         SignalOutcome::Shutdown,
         "SIGTERM initiates the graceful shutdown"
     );
     // SIGUSR1 -> Cutover (the #638 streamed live-cutover trigger).
     assert_eq!(
-        resolve_signal(pending::<()>(), pending::<()>(), ready(())).await,
+        resolve_signal(pending::<()>(), pending::<()>(), ready(()), pending::<()>()).await,
         SignalOutcome::Cutover,
         "SIGUSR1 initiates a streamed live cutover"
+    );
+    // SIGHUP -> Reload (#563).
+    assert_eq!(
+        resolve_signal(pending::<()>(), pending::<()>(), pending::<()>(), ready(())).await,
+        SignalOutcome::Reload,
+        "SIGHUP reads the TLS certificate again"
     );
 }
 
@@ -276,6 +282,12 @@ fn apply_signal_flag_sets_only_on_shutdown() {
     assert!(
         !flag.load(Ordering::SeqCst),
         "a Cutover (SIGUSR1) does NOT set the shutdown flag"
+    );
+
+    apply_signal_flag(SignalOutcome::Reload, &flag);
+    assert!(
+        !flag.load(Ordering::SeqCst),
+        "a Reload (SIGHUP) does NOT set the shutdown flag"
     );
 
     apply_signal_flag(SignalOutcome::Shutdown, &flag);

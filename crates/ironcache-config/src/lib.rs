@@ -2196,21 +2196,26 @@ impl ConfigOverlay {
             .map_err(ConfigError::from)
     }
 
-    /// Load an overlay from a TOML file path, STRICT (the default). A missing file yields an empty
-    /// overlay (an absent config file is allowed, CONFIG.md / Redis parity).
-    pub fn from_toml_file(path: &std::path::Path) -> Result<ConfigOverlay, ConfigError> {
-        ConfigOverlay::from_toml_file_lenient(path, false)
+    /// Load an overlay from the TOML file that somebody has named (`--config`). It has to exist, as in
+    /// Redis: with a typo in the path the server would otherwise start with the defaults, so without a
+    /// password and without its data. `ignore_unknown` is the #527 escape hatch from the env/CLI
+    /// bootstrap layer; the file's own `ignore_unknown_config_keys = true` also enables it. See
+    /// [`Self::from_toml_str_lenient`].
+    pub fn from_toml_file(
+        path: &std::path::Path,
+        ignore_unknown: bool,
+    ) -> Result<ConfigOverlay, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Io(e.to_string()))?;
+        ConfigOverlay::from_toml_str_lenient(&text, ignore_unknown)
     }
 
-    /// Load an overlay from a TOML file path with the #527 escape hatch (`ignore_unknown` comes from
-    /// the env/CLI bootstrap layer; the file's own `ignore_unknown_config_keys = true` also enables
-    /// it). A missing file yields an empty overlay. See [`Self::from_toml_str_lenient`].
-    pub fn from_toml_file_lenient(
+    /// Like [`Self::from_toml_file`], for the conventional path: the overlay is empty if there is no file.
+    pub fn from_optional_toml_file(
         path: &std::path::Path,
         ignore_unknown: bool,
     ) -> Result<ConfigOverlay, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(s) => ConfigOverlay::from_toml_str_lenient(&s, ignore_unknown),
+            Ok(text) => ConfigOverlay::from_toml_str_lenient(&text, ignore_unknown),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ConfigOverlay::default()),
             Err(e) => Err(ConfigError::Io(e.to_string())),
         }
@@ -3294,6 +3299,30 @@ mod tests {
         ));
         std::fs::write(&path, contents).expect("write temp file");
         path
+    }
+
+    #[test]
+    fn only_the_conventional_config_file_may_be_missing() {
+        let path = temp_file("config", "port = 7001\n");
+        for load in [
+            ConfigOverlay::from_toml_file,
+            ConfigOverlay::from_optional_toml_file,
+        ] {
+            assert_eq!(load(&path, false).unwrap().port, Some(7001));
+        }
+        std::fs::remove_file(&path).unwrap();
+        let named = ConfigOverlay::from_toml_file(&path, false);
+        assert!(matches!(named, Err(ConfigError::Io(_))), "{named:?}");
+        let conventional = ConfigOverlay::from_optional_toml_file(&path, false).unwrap();
+        assert_eq!(conventional.port, None);
+        // Something that is there but cannot be read is never taken for a missing file.
+        for load in [
+            ConfigOverlay::from_toml_file,
+            ConfigOverlay::from_optional_toml_file,
+        ] {
+            let folder = load(&std::env::temp_dir(), false);
+            assert!(matches!(folder, Err(ConfigError::Io(_))), "{folder:?}");
+        }
     }
 
     #[test]

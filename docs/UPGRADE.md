@@ -58,6 +58,16 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    #   allocator   = jemalloc (background_thread=true, dirty_decay_ms=5000)
    ```
 
+   Give it the options and the environment of the server. It is stricter than 0.1.0 and the
+   rolling builds before 2026.1224, which ignored these things:
+
+   - A file named with `--config` has to exist. They ran with the defaults if it did not.
+   - `proto_max_bulk_len` can be 1 GiB at most.
+   - `databases` times `slots_per_db` can be 16,777,216 at most.
+   - The limit on open files has to cover what the server needs for itself: 64, and 8 for
+     each shard. The check does not look at this one, because the limit is that of the
+     service (`LimitNOFILE=`, `ulimit -n`).
+
 2. **The last snapshot committed cleanly.** In a persisted deployment, confirm the most
    recent background save succeeded before you swap, so a warm restart reloads a good
    dump. `INFO persistence` reports `rdb_last_bgsave_status:ok` (`err` after a failed
