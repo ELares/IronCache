@@ -164,9 +164,12 @@ NOT shipped by the chart):
       data=/var/lib/ironcache
       links=$data/backup-links
       while true; do
-        # 1. Save. SAVE answers when the snapshot is complete. Any answer but OK
-        #    means that the files are older than you think: alert on it.
-        reply=$(redis-cli -h 127.0.0.1 -p 6379 SAVE)
+        # 1. Save. SAVE answers when the snapshot is complete, and only one save runs
+        #    at a time. Any other answer but OK means that the files are older than
+        #    you think: alert on it.
+        while reply=$(redis-cli -h 127.0.0.1 -p 6379 SAVE)
+          echo "$reply" | grep -q "already in progress"
+        do sleep 1; done
         [ "$reply" = OK ] || echo "backup: SAVE failed: $reply" >&2
         # 2. The next save deletes these files, maybe before they are copied, so
         #    hold on to them with hard links. That takes no space and no time. If

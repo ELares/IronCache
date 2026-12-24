@@ -16,7 +16,7 @@
 //! - The regression guard: under `CLIENT PAUSE <bigms> ALL`, even a GET is HELD (the ALL pause still
 //!   stalls everything), and `CLIENT UNPAUSE` releases it.
 
-use ironcache::test_support::run_server_for_test;
+use ironcache::test_support::{run_persist_server_for_test, run_server_for_test};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -98,7 +98,9 @@ fn write_pause_allows_reads_and_save_but_holds_writes() {
     let (r, local) = rt();
     local.block_on(&r, async {
         let port = free_port();
-        let server = run_server_for_test(port, 1);
+        let dir = std::env::temp_dir().join(format!("ic-client-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = run_persist_server_for_test(port, 1, dir.clone(), 0, 0);
 
         // The PAUSER connection issues the node-wide CLIENT PAUSE. A SECOND connection (the worker)
         // runs the reads/admin/writes, so the test is not just serializing on one socket.
@@ -179,6 +181,7 @@ fn write_pause_allows_reads_and_save_but_holds_writes() {
         drop(pauser);
         drop(worker);
         server.shutdown_and_join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     });
 }
 

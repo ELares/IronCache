@@ -143,6 +143,17 @@ groups:
           summary: "IronCache last save is stale with unsaved changes ({{ $labels.instance }})"
           description: "The last successful save on {{ $labels.instance }} is over 1h old and there are {{ with query \"ironcache_persistence_rdb_changes_since_save\" }}{{ . | first | value }}{{ end }} unsaved changes. Data written since the last save is at risk on a crash."
 
+      - alert: IronCacheSaveFailed
+        # Goes on until a save succeeds. The reason is in the log (docs/RUNBOOK.md,
+        # "Full-disk SAVE failure").
+        expr: ironcache_persistence_last_save_ok == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "IronCache cannot save ({{ $labels.instance }})"
+          description: "The last save on {{ $labels.instance }} has failed. What was written since the save before it is only in memory."
+
       - alert: IronCacheSnapshotSetAside
         # A start could not load all of its snapshot, and has kept the files. This
         # goes on until somebody deletes the folder (docs/RUNBOOK.md, "Damaged
@@ -157,19 +168,11 @@ groups:
 # ---------------------------------------------------------------------------
 # INFO-only signals (NOT native /metrics series).
 #
-# rdb_last_bgsave_status (save success/err) and cluster_state (ok/fail) are
-# reported by IronCache via INFO / CLUSTER INFO, but are NOT exposed as native
-# ironcache_* /metrics series today, so no ACTIVE rule above references them (that
-# would reference a series that does not exist). If you ALSO scrape INFO with the
-# Redis exporter (github.com/oliver006/redis_exporter, which parses IronCache's
-# Redis-compatible INFO), enable these rules against its series:
-#
-#   - alert: IronCacheBgsaveFailed
-#     expr: redis_rdb_last_bgsave_status == 0   # exporter maps "err" -> 0, "ok" -> 1
-#     for: 1m
-#     labels: { severity: critical }
-#     annotations:
-#       summary: "IronCache last background save FAILED ({{ $labels.instance }})"
+# cluster_state (ok/fail) is reported by IronCache via CLUSTER INFO, but is NOT
+# exposed as a native ironcache_* /metrics series today, so no ACTIVE rule above
+# references it (that would reference a series that does not exist). If you ALSO
+# scrape INFO with the Redis exporter (github.com/oliver006/redis_exporter, which
+# parses IronCache's Redis-compatible INFO), enable this rule against its series:
 #
 #   - alert: IronCacheClusterStateNotOk
 #     expr: redis_cluster_state != 1            # exporter maps "ok" -> 1

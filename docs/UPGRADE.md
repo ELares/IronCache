@@ -76,7 +76,7 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    fresh, known-good snapshot immediately before the swap:
 
    ```sh
-   redis-cli SAVE        # blocking; or BGSAVE for background
+   redis-cli SAVE        # has to say OK; repeat it if another save is in progress
    redis-cli LASTSAVE    # watch this unix time advance
    redis-cli INFO persistence | grep -E 'rdb_last_bgsave_status|rdb_last_save_time'
    ```
@@ -299,7 +299,8 @@ a replica, and then copies everything from its primary again.
 ```sh
 redis-cli CONFIG GET save             # note it, in case the old server has to go on
 redis-cli CLIENT PAUSE 60000 WRITE    # writes wait for up to 60 s; the SAVE and the stop have to fit in
-redis-cli SAVE                        # has to say OK, and LASTSAVE has to advance
+redis-cli SAVE                        # has to say OK (repeat it if another save is in progress), and
+                                      # LASTSAVE has to advance
 redis-cli CONFIG SET save ""          # the old server must not save again
 systemctl stop ironcache              # then replace the binary and start it
 ```

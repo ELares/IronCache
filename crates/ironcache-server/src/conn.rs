@@ -121,6 +121,9 @@ pub struct ConnState {
     /// Whether the open transaction has a command that needs more than this connection's own shard.
     /// Then the serve loop runs its `EXEC`. The serve loop sets it.
     pub txn_leaves_home: bool,
+    /// A `BGSAVE` in the transaction that is running has asked for a save. The serve loop looks here when
+    /// the transaction is over.
+    pub save_wanted: bool,
     /// The exact channels this connection is SUBSCRIBEd to (classic Pub/Sub, SERVER_PUSH.md
     /// #20, PR 91a). Holds only the channel NAMES (the per-shard subscription table in the
     /// serve layer holds the `Send` push sender); a connection is "in subscribe mode" when
@@ -229,6 +232,7 @@ impl ConnState {
             watch_elsewhere: Vec::new(),
             unwatch_elsewhere: Vec::new(),
             txn_leaves_home: false,
+            save_wanted: false,
             sub_channels: HashSet::new(),
             sub_patterns: HashSet::new(),
             sub_shard_channels: HashSet::new(),

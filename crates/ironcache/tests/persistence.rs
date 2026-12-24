@@ -123,6 +123,48 @@ async fn cmd_line(client: &mut TcpStream, args: &[&str]) -> Vec<u8> {
     out
 }
 
+/// Send all `commands` in one go and return the replies.
+async fn all_at_once(client: &mut TcpStream, commands: &[&[&str]]) -> String {
+    use std::fmt::Write as _;
+    let mut frames = String::new();
+    // Long replies can come in several parts. That of PING is the end.
+    for args in commands.iter().chain(&[&["PING"][..]]) {
+        write!(frames, "*{}\r\n", args.len()).unwrap();
+        for arg in *args {
+            write!(frames, "${}\r\n{arg}\r\n", arg.len()).unwrap();
+        }
+    }
+    client.write_all(frames.as_bytes()).await.unwrap();
+    let mut replies = String::new();
+    while !replies.ends_with("+PONG\r\n") {
+        let part = read_one(client).await;
+        assert!(!part.is_empty(), "closed after {replies}");
+        replies.push_str(std::str::from_utf8(&part).unwrap());
+    }
+    replies
+}
+
+/// A field of `INFO persistence`.
+async fn info_field(client: &mut TcpStream, name: &str) -> String {
+    let info = all_at_once(client, &[&["INFO", "persistence"]]).await;
+    let mut lines = info.lines();
+    let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+    value
+        .unwrap_or_else(|| panic!("no {name} in {info}"))
+        .to_owned()
+}
+
+/// Wait until the field `name` of `INFO persistence` is 0.
+async fn until_zero(client: &mut TcpStream, name: &str) {
+    for tries in 0.. {
+        if info_field(client, name).await == "0" {
+            return;
+        }
+        assert!(tries < 500, "{name} stays above 0");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The expected bulk-string reply for `val`.
 fn bulk(val: &str) -> Vec<u8> {
     format!("${}\r\n{}\r\n", val.len(), val).into_bytes()
@@ -763,26 +805,118 @@ async fn bgsave_cow_serves_inplace_writes_and_reloads_consistently() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// With NO data_dir, persistence is OFF: SAVE/BGSAVE are the persistence-disabled no-op success
-/// fallbacks, LASTSAVE is 0, and no files are written. This is the default byte-unchanged posture.
+/// Without a data_dir nothing can be saved, and SAVE and BGSAVE say so. LASTSAVE is 0.
 #[tokio::test(flavor = "current_thread")]
-async fn persistence_off_is_noop_and_writes_no_files() {
+async fn without_a_data_dir_a_save_is_an_error() {
     use ironcache::test_support::run_server_for_test;
     let port = free_port();
     let server = run_server_for_test(port, 2);
     let mut c = connect_retry(port).await;
     set(&mut c, "k", "v").await;
-    // The persistence-disabled fallbacks: SAVE -> +OK, BGSAVE -> ack, LASTSAVE -> :0.
-    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
-    assert_eq!(
-        cmd1(&mut c, "BGSAVE").await,
-        b"+Background saving started\r\n"
-    );
+    let refused = b"-ERR nothing was saved: this server has no data_dir, so persistence is off\r\n";
+    for save in [&["SAVE"][..], &["BGSAVE"], &["SAVE", "HANDOFF"]] {
+        assert_eq!(cmd(&mut c, save).await, refused, "{save:?}");
+    }
     assert_eq!(cmd1(&mut c, "LASTSAVE").await, b":0\r\n");
-    // The data is still served (in-memory), but nothing is persisted (no data_dir).
+    // The data is still served (in-memory).
     assert_eq!(get_raw(&mut c, "k").await, bulk("v"));
     drop(c);
     server.shutdown_and_join().unwrap();
+}
+
+/// SAVE and BGSAVE while another save runs are an error, because the running one may have begun before the
+/// client's last writes. INFO shows that a save runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_save_during_another_one_is_an_error() {
+    let dir = temp_data_dir("busy");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    set(&mut c, "k", "v").await;
+    for second in [&["SAVE"][..], &["BGSAVE"], &["BGSAVE", "SCHEDULE"]] {
+        // All in one go, so that they come while the first save is still busy with its files.
+        let answers = all_at_once(&mut c, &[&["BGSAVE"], second, &["INFO", "persistence"]]).await;
+        let first_two =
+            "+Background saving started\r\n-ERR Background save already in progress\r\n";
+        assert!(answers.starts_with(first_two), "{second:?}: {answers}");
+        assert!(
+            answers.contains("rdb_bgsave_in_progress:1\r\n"),
+            "{answers}"
+        );
+        for tries in 0.. {
+            if info_field(&mut c, "rdb_bgsave_in_progress").await == "0" {
+                break;
+            }
+            assert!(tries < 500, "the save does not end");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(info_field(&mut c, "rdb_last_bgsave_status").await, "ok");
+    }
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    for wrong in [&["BGSAVE", "NOW"][..], &["BGSAVE", "SCHEDULE", "NOW"]] {
+        assert_eq!(cmd(&mut c, wrong).await, b"-ERR syntax error\r\n");
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// SAVE cannot be in a transaction. For a BGSAVE, the save begins when the transaction is over. LASTSAVE is
+/// like any other command.
+#[tokio::test(flavor = "current_thread")]
+async fn a_save_in_a_transaction_does_what_it_says() {
+    let dir = temp_data_dir("multi");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    assert_eq!(cmd1(&mut c, "MULTI").await, b"+OK\r\n");
+    let refused = b"-ERR Command not allowed inside a transaction\r\n";
+    assert_eq!(cmd1(&mut c, "SAVE").await, refused);
+    assert!(cmd1(&mut c, "EXEC").await.starts_with(b"-EXECABORT "));
+
+    assert_eq!(cmd1(&mut c, "MULTI").await, b"+OK\r\n");
+    assert_eq!(cmd1(&mut c, "BGSAVE").await, b"+QUEUED\r\n");
+    assert_eq!(cmd(&mut c, &["BGSAVE", "NOW"]).await, b"+QUEUED\r\n");
+    assert!(!dir.join("dump.manifest").exists());
+    assert_eq!(
+        cmd1(&mut c, "EXEC").await,
+        b"*2\r\n+Background saving scheduled\r\n-ERR syntax error\r\n"
+    );
+    for tries in 0.. {
+        if cmd1(&mut c, "LASTSAVE").await != b":0\r\n" {
+            break;
+        }
+        assert!(tries < 500, "it has not saved");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(dir.join("dump.manifest").exists());
+    let last_save = cmd1(&mut c, "LASTSAVE").await;
+    assert_ne!(last_save, b":0\r\n");
+    assert_eq!(cmd1(&mut c, "MULTI").await, b"+OK\r\n");
+    assert_eq!(cmd1(&mut c, "LASTSAVE").await, b"+QUEUED\r\n");
+    assert_eq!(
+        cmd1(&mut c, "EXEC").await,
+        [b"*1\r\n", &last_save[..]].concat()
+    );
+
+    // The two keys are on different shards. The save comes after both writes.
+    until_zero(&mut c, "rdb_bgsave_in_progress").await;
+    let transaction: [&[&str]; 5] = [
+        &["MULTI"],
+        &["SET", "a", "1"],
+        &["BGSAVE"],
+        &["SET", "b", "2"],
+        &["EXEC"],
+    ];
+    let replies = all_at_once(&mut c, &transaction).await;
+    let results = "*3\r\n+OK\r\n+Background saving scheduled\r\n+OK\r\n+PONG\r\n";
+    assert!(replies.ends_with(results), "{replies}");
+    until_zero(&mut c, "rdb_changes_since_last_save").await;
+    let saved = ironcache_persist::read_manifest(&dir).unwrap().entries;
+    assert_eq!(saved.iter().map(|shard| shard.keys).sum::<u64>(), 2);
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// H2 REGRESSION: with `requirepass` set, the persistence-command interception is AUTH-GATED. An
@@ -1234,23 +1368,9 @@ async fn a_snapshot_of_an_older_version_loads_and_is_replaced() {
 
 /// What INFO says about loading: `snapshot_load_status` and `snapshots_set_aside`.
 async fn load_status(client: &mut TcpStream) -> (String, String) {
-    // The reply of INFO can come in several parts, that of PING is its end.
-    client
-        .write_all(b"*2\r\n$4\r\nINFO\r\n$11\r\npersistence\r\n*1\r\n$4\r\nPING\r\n")
-        .await
-        .unwrap();
-    let mut info = String::new();
-    while !info.ends_with("+PONG\r\n") {
-        info.push_str(&String::from_utf8(read_one(client).await).unwrap());
-    }
-    let field = |name: &str| {
-        let line = info.lines().find_map(|line| line.strip_prefix(name));
-        line.unwrap_or_else(|| panic!("no {name} in {info}"))
-            .to_owned()
-    };
     (
-        field("snapshot_load_status:"),
-        field("snapshots_set_aside:"),
+        info_field(client, "snapshot_load_status").await,
+        info_field(client, "snapshots_set_aside").await,
     )
 }
 

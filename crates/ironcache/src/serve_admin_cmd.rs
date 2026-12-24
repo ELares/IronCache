@@ -27,10 +27,10 @@ use std::sync::Arc;
 ///   warm-start point rather than a strict per-shard point-in-time; see `crate::persist`.)
 /// - `LASTSAVE`: replies `:<unix_secs>` of the last committed save (`:0` until the first save).
 ///
-/// Concurrent saves are serialized by [`crate::persist::PersistState::try_begin_save`]: a SAVE /
-/// BGSAVE / periodic tick that finds a save already in progress is a no-op success (BGSAVE) or
-/// proceeds once the latch is free. The save TIMESTAMP is read from the home shard's Env Clock seam
-/// (the determinism boundary, ADR-0003).
+/// Only one save runs at a time ([`crate::persist::PersistState::try_begin_save`]). A SAVE or BGSAVE
+/// during another one gets an error, as in Redis: the running one may have begun before the client's
+/// last writes. The save TIMESTAMP is read from the home shard's Env Clock seam (the determinism
+/// boundary, ADR-0003).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_persist_command(
     persist: &Arc<crate::persist::PersistState>,
@@ -67,13 +67,10 @@ pub(crate) async fn handle_persist_command(
             let handoff = request.args.len() > 1;
             // The save timestamp from the home shard's Env clock (ADR-0003), in unix seconds.
             let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
-            // Serialize against a concurrent save. If one is already running, wait for the latch by
-            // proceeding once free is overkill here; a SAVE that races a BGSAVE simply runs after the
-            // latch frees on the next attempt. Acquire-or-bail: if busy, report the in-progress save
-            // as a success (its data is being written), matching the "save is happening" intent.
             // The RAII guard releases the latch on completion AND on a panic unwinding the save (H3).
             let Some(_guard) = persist.try_begin_save() else {
-                encode_into(out, &Value::ok(), conn.proto);
+                let error = ironcache_protocol::ErrorReply::save_in_progress();
+                encode_into(out, &Value::error(error), conn.proto);
                 return;
             };
             let result = if handoff {
@@ -93,28 +90,34 @@ pub(crate) async fn handle_persist_command(
         }
         // BGSAVE [SCHEDULE]: kick the save off the request path and reply immediately.
         _ => {
+            if let Err(error) = ironcache_server::parse_bgsave(request) {
+                encode_into(out, &Value::error(error), conn.proto);
+                return;
+            }
             // The save timestamp captured NOW (on the request path) so the background save records
             // a faithful start time; the dump runs after, but LASTSAVE reporting the request time is
             // Redis-faithful enough (Redis stamps lastsave at fork time).
             let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
-            if let Some(guard) = persist.try_begin_save() {
-                // Spawn the save on THIS (home) shard's executor; it owns the borrow-free fan-out.
-                // The RAII guard is MOVED into the task so the latch releases when the task finishes
-                // OR when it is CANCELLED at shutdown (the bare release_save() before could be
-                // skipped on cancel, wedging the latch forever -- H3).
-                let persist = Arc::clone(persist);
-                let inbox = inbox.clone();
-                let ctx = ctx.clone();
-                let db = conn.db;
-                let rt = ironcache_runtime::TokioRuntime::new();
-                rt.spawn_on_shard(async move {
-                    let _guard = guard; // dropped on task completion or cancellation -> releases.
-                    let _ = crate::persist::do_save_all(&persist, &inbox, &ctx, home, db, now_secs)
-                        .await;
-                });
-            }
-            // Whether we won the latch or a save was already running, the Redis-faithful reply is
-            // the same acknowledgement (a save is in progress).
+            let Some(guard) = persist.try_begin_save() else {
+                let error = ironcache_protocol::ErrorReply::save_in_progress();
+                encode_into(out, &Value::error(error), conn.proto);
+                return;
+            };
+            // Spawn the save on THIS (home) shard's executor; it owns the borrow-free fan-out.
+            // The RAII guard is MOVED into the task so the latch releases when the task finishes
+            // OR when it is CANCELLED at shutdown (the bare release_save() before could be
+            // skipped on cancel, wedging the latch forever -- H3).
+            let persist = Arc::clone(persist);
+            let inbox = inbox.clone();
+            let ctx = ctx.clone();
+            let db = conn.db;
+            let rt = ironcache_runtime::TokioRuntime::new();
+            rt.spawn_on_shard(async move {
+                let _guard = guard; // dropped on task completion or cancellation -> releases.
+                // A failure is in the log and in INFO.
+                let _ =
+                    crate::persist::do_save_all(&persist, &inbox, &ctx, home, db, now_secs).await;
+            });
             encode_into(
                 out,
                 &Value::SimpleString("Background saving started".to_owned()),

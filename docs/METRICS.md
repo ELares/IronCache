@@ -97,6 +97,7 @@ monotonic; graph them with `rate()`.
 | `ironcache_used_memory_rss_bytes`                | gauge | (none) | Resident set size in bytes (jemalloc `stats.resident`). |
 | `ironcache_maxmemory_bytes`                      | gauge | (none) | Effective `maxmemory` ceiling in bytes (`0` means unlimited). |
 | `ironcache_persistence_last_save_unixtime`       | gauge | (none) | Unix seconds of the last successful save (`0` when persistence is off / no save yet). |
+| `ironcache_persistence_last_save_ok`             | gauge | (none) | `0` when the last save failed, `1` when it was committed or there was none yet. |
 | `ironcache_persistence_rdb_changes_since_save`   | gauge | (none) | Changes since the last save (the dirty counter; `0` when persistence is off). |
 | `ironcache_persistence_snapshots_set_aside`      | gauge | (none) | Damaged snapshots that are kept in the data dir until somebody deletes them (as of the start or the last save). |
 | `ironcache_replication_link_up`                  | gauge | (none) | `1` when this node's replication link is up (a replica's link to its master; a master/standalone is `1`). |
@@ -195,9 +196,9 @@ IronCache actually emits are listed.
 | `# Memory`       | `maxmemory` / `maxmemory_policy` | Ceiling bytes and the eviction policy. |
 | `# Memory`       | `mem_fragmentation_ratio` | RSS over allocated. High on a node with little data, where most of the RSS is memory that the allocator keeps at hand. |
 | `# Persistence`  | `rdb_changes_since_last_save` | Dirty counter (matches `ironcache_persistence_rdb_changes_since_save`). |
-| `# Persistence`  | `rdb_bgsave_in_progress` | `1` while a background save runs. |
+| `# Persistence`  | `rdb_bgsave_in_progress` | `1` while a save runs, also for `SAVE` and the save policy. |
 | `# Persistence`  | `rdb_last_save_time` | Unix seconds of the last save (matches `ironcache_persistence_last_save_unixtime`). |
-| `# Persistence`  | `rdb_last_bgsave_status` | `ok` / `err` of the last background save (NOT a `/metrics` series; see the commented rule in the alerts file). |
+| `# Persistence`  | `rdb_last_bgsave_status` | `ok` / `err` of the last save (matches `ironcache_persistence_last_save_ok`). |
 | `# Persistence`  | `snapshot_load_status` | `ok`, or `incomplete` if this start could not load all of the snapshot. |
 | `# Persistence`  | `snapshots_set_aside` | Damaged snapshots in the data dir (matches `ironcache_persistence_snapshots_set_aside`). |
 | `# Stats`        | `total_connections_received` / `total_commands_processed` | Since-start totals (match the `*_total` counters). |

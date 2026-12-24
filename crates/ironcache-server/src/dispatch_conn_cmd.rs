@@ -45,40 +45,58 @@ pub(crate) fn cmd_lolwut(req: &Request) -> Value {
     Value::bulk(banner)
 }
 
-/// `SAVE` PERSISTENCE-DISABLED fallback (#58): reached only when the serve layer did NOT
-/// intercept the command (no data_dir configured / a path that reaches dispatch directly), so
-/// there is nothing to dump through the storage waist. Redis replies `+OK` to a successful SAVE;
-/// with persistence off a SAVE is a no-op success (there is no on-disk target). The cross-shard
-/// dump + manifest commit is the binary serve layer's job (it holds the concrete stores).
+/// `SAVE` without a `data_dir` (#58). With one, the serve layer has intercepted it, since it holds the
+/// concrete stores. Nothing is saved here, and the answer has to say so.
+pub(crate) fn cmd_save_fallback() -> Value {
+    Value::error(ErrorReply::nothing_saved())
+}
+
+/// `BGSAVE [SCHEDULE]` when the serve layer did NOT intercept it (#58): in a transaction, or without a
+/// `data_dir`. The save for a transaction begins when that is over ([`ConnState::save_wanted`]), as in
+/// Redis.
+pub(crate) fn cmd_bgsave_fallback(
+    ctx: &ServerContext,
+    state: &mut ConnState,
+    req: &Request,
+) -> Value {
+    if let Err(error) = parse_bgsave(req) {
+        return Value::error(error);
+    }
+    match &ctx.persist_stats {
+        None => Value::error(ErrorReply::nothing_saved()),
+        Some(saves) if saves.save_in_progress() => Value::error(ErrorReply::save_in_progress()),
+        Some(_) => {
+            state.save_wanted = true;
+            Value::simple("Background saving scheduled")
+        }
+    }
+}
+
+/// Check the words of a `BGSAVE [SCHEDULE]`. `SCHEDULE` is for a rewrite of the append-only file, which this
+/// server does not have, so it changes nothing.
 ///
-/// `SAVE HANDOFF` is an error here: whoever sends it waits for a snapshot.
-pub(crate) fn cmd_persist_save_fallback(req: &Request) -> Value {
-    if req.args.len() != 1 {
-        return Value::error(ErrorReply::wrong_arity("save"));
+/// # Errors
+///
+/// There is anything else.
+pub fn parse_bgsave(req: &Request) -> Result<(), ErrorReply> {
+    match &req.args[1..] {
+        [] => Ok(()),
+        [arg] if arg.eq_ignore_ascii_case(b"SCHEDULE") => Ok(()),
+        _ => Err(ErrorReply::syntax_error()),
     }
-    Value::ok()
 }
 
-/// `BGSAVE [SCHEDULE]` PERSISTENCE-DISABLED fallback (#58): the serve-layer non-intercept path.
-/// Redis replies `+Background saving started`; with persistence off there is no background save
-/// to start, but the reply is the Redis-faithful acknowledgement (a no-op success). Accepts the
-/// bare form and an optional trailing arg (Redis BGSAVE SCHEDULE), which is ignored here.
-pub(crate) fn cmd_persist_bgsave_fallback(req: &Request) -> Value {
-    if req.args.is_empty() {
-        return Value::error(ErrorReply::wrong_arity("bgsave"));
-    }
-    Value::SimpleString("Background saving started".to_owned())
-}
-
-/// `LASTSAVE` PERSISTENCE-DISABLED fallback (#58): the serve-layer non-intercept path. Redis
-/// returns the unix time of the last successful save as an integer; with no committed save (or
-/// persistence off) that is `0`. The real value (the committed manifest's `save_unix_secs`) is
-/// reported by the serve layer when persistence is configured.
-pub(crate) fn cmd_persist_lastsave_fallback(req: &Request) -> Value {
+/// `LASTSAVE` when the serve layer did NOT intercept it (#58): the unix time of the last successful save, or
+/// `0` if there was none.
+pub(crate) fn cmd_persist_lastsave_fallback(ctx: &ServerContext, req: &Request) -> Value {
     if req.args.len() != 1 {
         return Value::error(ErrorReply::wrong_arity("lastsave"));
     }
-    Value::Integer(0)
+    let secs = ctx
+        .persist_stats
+        .as_ref()
+        .map_or(0, |stats| stats.last_save_unix_secs());
+    Value::Integer(i64::try_from(secs).unwrap_or(i64::MAX))
 }
 
 /// The resolved save decision a `SHUTDOWN [NOSAVE|SAVE]` carries (#139, SHUTDOWN.md). The serve

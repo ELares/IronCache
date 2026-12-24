@@ -121,6 +121,13 @@ into a false sense of durability:
   INFO `rdb_changes_since_last_save` reports how many writes are currently at risk -- so
   the live loss window is observable rather than guessed. The zero-RPO strict tier
   (Tier 2 above) is still roadmap.
+- **A save that did not happen is never reported as done.** `SAVE` and `BGSAVE` are an
+  error without a `data_dir` and while another save runs (which may have begun before the
+  client's last writes). For a `BGSAVE` in a transaction, the save begins when that is over
+  (`Background saving scheduled`, as in Redis). A failed save of any kind is an `ERROR` in the
+  log, and shows in INFO `rdb_last_bgsave_status` and `ironcache_persistence_last_save_ok`
+  until the next good one. Writes that come during a save stay in
+  `rdb_changes_since_last_save` after it.
 
 ### Yielding snapshot: a bounded save tail, and the fuzzy-consistency decision (#571)
 

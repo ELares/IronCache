@@ -119,6 +119,7 @@ Node-wide series (from `render_prometheus`):
 | `ironcache_used_memory_bytes` / `ironcache_used_memory_rss_bytes` | gauge | Memory + RSS. |
 | `ironcache_maxmemory_bytes` | gauge | The effective ceiling. |
 | `ironcache_persistence_last_save_unixtime` | gauge | Last successful save (staleness). |
+| `ironcache_persistence_last_save_ok` | gauge | `0`: [the last save has failed](#full-disk-save-failure). |
 | `ironcache_persistence_rdb_changes_since_save` | gauge | Dirty keys since last save (RPO exposure). |
 | `ironcache_persistence_snapshots_set_aside` | gauge | Above 0: [a damaged snapshot](#damaged-snapshot) is kept in the data dir. |
 | `ironcache_uptime_seconds` | gauge | Process uptime (a reset proves a real restart). |
@@ -164,9 +165,10 @@ Load-bearing fields per section:
   is larger: with 64 MB in use we have seen 68 to 95 MB. A save needs more on top.
 - `# Persistence`: `loading:0` (always 0 -- the readiness gate holds traffic until load
   completes, so `INFO` is only served post-load), `rdb_changes_since_last_save`,
-  `rdb_bgsave_in_progress:0`, `rdb_last_save_time`, `aof_enabled:0` (snapshots only, no
-  AOF), `persistence_enabled`, `save` (the active policy `"<secs> <changes>"`, empty when
-  off), `rdb_last_bgsave_status:ok|err` (the explicit last-save outcome, added in #549).
+  `rdb_bgsave_in_progress` (`1` while any save runs), `rdb_last_save_time`, `aof_enabled:0`
+  (snapshots only, no AOF), `persistence_enabled`, `save` (the active policy
+  `"<secs> <changes>"`, empty when off), `rdb_last_bgsave_status:ok|err` (the explicit
+  last-save outcome, added in #549).
   A failed save flips it to `err`; corroborate with `rdb_last_save_time` staleness and the
   log lines below. `snapshot_load_status:ok|incomplete` says whether this start could load the
   whole snapshot, `snapshots_set_aside` how many [damaged ones](#damaged-snapshot) are kept.
@@ -268,6 +270,7 @@ owning shard -- use with care), `DEBUG SET-ACTIVE-EXPIRE <0|1>`,
 ### Persistence + lifecycle
 `SAVE` (blocking snapshot), `BGSAVE` (background snapshot), `LASTSAVE` (unix time of the
 last successful save -- an upgrade watches this advance), `DBSIZE`, `SHUTDOWN [SAVE|NOSAVE]`.
+`SAVE` and `BGSAVE` are an error without a `data_dir` and while another save runs.
 `SHUTDOWN` with no modifier saves iff a `data_dir` is configured (see
 [Hung or slow shutdown](#hung-or-slow-graceful-shutdown) and `docs/design/SHUTDOWN.md`).
 
@@ -333,6 +336,8 @@ leading token, so the spelling is fixed. The catalog lives in
 | Wire line | Means | Check / fix |
 |-----------|-------|-------------|
 | `-ERR cross-shard target unavailable` | The shard that owns the key has stopped already, because the server is shutting down (`crates/ironcache/src/coordinator.rs`). Outside of that it cannot happen: a panic ends the whole process. | Connect again after the restart. |
+| `-ERR nothing was saved: this server has no data_dir, so persistence is off` | `SAVE` or `BGSAVE` on a server that has nowhere to save to. | Set `data_dir` if the data has to survive a restart. |
+| `-ERR Background save already in progress` | `SAVE` or `BGSAVE` while another save runs, maybe that of the save policy. It may have begun before your last writes. | Send it again when `INFO persistence` says `rdb_bgsave_in_progress:0`. |
 | `-EXECABORT Transaction discarded because of previous errors.` | A queued command inside `MULTI` errored, so `EXEC` applied nothing. | Client-side; the reply to that command says what was wrong with it. |
 | `-EXECABORT Transaction discarded because of: <error>` | Every command was queued, but at `EXEC` the server could not take them (`NOREPLICAS`, `LOADING`, a shard that is shutting down). Nothing was applied. | See the row of the error it names. The client can send the transaction again. |
 | `-NOPROTO unsupported protocol version` | `HELLO <n>` asked for a protocol version the server does not support. | Client should request RESP2 or RESP3 only. |
@@ -387,6 +392,11 @@ indexed below with the file that emits them. Message text is verbatim.
   ceiling and the eviction policy could not free enough); the node is over budget`
   (fields `shard`, `budget_bytes`, `used_bytes`) -> raise `maxmemory` or the snapshot will
   not fully load; writes will hit `-OOM`.
+
+### Saves (`crates/ironcache/src/persist.rs`)
+- ERROR `ironcache: A SAVE HAS FAILED. The snapshot before it is still there; what was written
+  since then is only in memory` (field `error`) -- for every failed save, also those of `BGSAVE`
+  and the save policy. See [Full-disk SAVE failure](#full-disk-save-failure).
 
 ### Graceful shutdown and its save (#139/#543, `main.rs` + `final_save.rs`)
 - INFO `ironcache: everything is saved -> exit 0` / `ironcache: SHUTDOWN -> exit 0`
@@ -624,7 +634,10 @@ any <log>.snap) or migrate the persisted state.`
    the wiped raft state and must be re-applied.
 3. A fresh node (no persisted raft state) never hits this; it only fires when non-empty
    recovered state is fully disjoint from the topology-derived id set.
-Symptom: `SAVE`/`BGSAVE` errors, a stop logs `STOPPED WITHOUT SAVING`, or
+
+### Full-disk SAVE failure
+Symptom: `SAVE` answers with an error, the log says `A SAVE HAS FAILED` with the reason (for
+`BGSAVE` and the save policy that is the only place), a stop logs `STOPPED WITHOUT SAVING`, or
 `rdb_last_save_time` stops advancing while `rdb_changes_since_last_save` climbs.
 1. `df -h <data_dir mount>` -- a full or read-only volume is the usual cause. A save needs room for a
    second snapshot, and each `snapshot-set-aside-*` folder ([Damaged snapshot](#damaged-snapshot))
@@ -636,9 +649,11 @@ Symptom: `SAVE`/`BGSAVE` errors, a stop logs `STOPPED WITHOUT SAVING`, or
 3. The PREVIOUS committed snapshot stays valid on a failed save (fail-closed), so you do not
    lose the last good dump -- but new writes are not yet durable. Free space / fix the mount,
    then `BGSAVE` and confirm `LASTSAVE` advances.
-4. `rdb_last_bgsave_status:ok|err` (INFO `# Persistence`, #549) is the explicit signal: it
-   flips to `err` on a failed save. Corroborate with `rdb_last_save_time` staleness and the
-   log line of the stop.
+4. `rdb_last_bgsave_status:ok|err` (INFO `# Persistence`, #549) and
+   `ironcache_persistence_last_save_ok` are the explicit signals: `err` and `0` from a failed
+   save until the next good one. The chart has the alert `IronCacheSaveFailed`.
+5. `/readyz` stays `200`. The server still has all the data, and a full volume often hits all
+   nodes at the same time: taking them out of service would make an outage of it.
 
 ---
 

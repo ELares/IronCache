@@ -225,10 +225,13 @@ pub async fn save_before_exit(
         });
     }
     let late = |limit: Duration| {
-        Err(format!(
+        let error = format!(
             "the save was not finished within {} s (shutdown_save_timeout_secs)",
             limit.as_secs()
-        ))
+        );
+        // Should it be finished later after all, it counts as a good one again.
+        persist.record_save_failed(&error);
+        Err(error)
     };
     let Some(limit) = limit else {
         return outcome

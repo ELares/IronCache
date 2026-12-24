@@ -2507,23 +2507,19 @@ fn spawn_periodic_save(
             // Read the LIVE policy each tick so a `CONFIG SET save` is honored without a restart.
             let (interval_secs, min_changes) = ctx.runtime.save_policy();
             let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
-            if interval_secs == 0 {
-                // The periodic save is OFF: keep the window anchored at now so turning the policy
-                // ON later starts a fresh interval rather than firing immediately on stale elapsed.
+            let is_off = interval_secs == 0;
+            let has_elapsed = !is_off && now_secs.saturating_sub(window_start) >= interval_secs;
+            // OFF: keep the window anchored at now so turning the policy ON later starts a fresh interval
+            // rather than firing immediately on stale elapsed. ELAPSED: open a fresh window regardless of
+            // whether we save below, so a skipped (too-few-changes) tick does not re-fire every poll.
+            if is_off || has_elapsed {
                 window_start = now_secs;
-                continue;
             }
-            // Not enough wall-clock has elapsed for this interval yet.
-            if now_secs.saturating_sub(window_start) < interval_secs {
-                continue;
-            }
-            // The interval elapsed: open a fresh window regardless of whether we save below, so a
-            // skipped (too-few-changes) tick does not re-fire every poll.
-            window_start = now_secs;
             // Skip if too few writes happened since the last save (the `changes` half of the Redis
             // `save <seconds> <changes>` policy). `min_changes == 0` always fires.
-            let dirty = persist.dirty();
-            if dirty < min_changes {
+            let is_due = has_elapsed && persist.dirty() >= min_changes;
+            // A BGSAVE that came in a transaction asks for one, too.
+            if !is_due && !persist.stats.save_scheduled() {
                 continue;
             }
             // Serialize against a concurrent SAVE/BGSAVE; if one is already running, skip this tick.
@@ -2531,6 +2527,7 @@ fn spawn_periodic_save(
             let Some(_guard) = persist.try_begin_save() else {
                 continue;
             };
+            persist.stats.schedule_save(false);
             // The save timestamp from shard 0's Env clock (the determinism seam, ADR-0003).
             let _ = crate::persist::do_save_all(&persist, &inbox, &ctx, home, 0, now_secs).await;
         }

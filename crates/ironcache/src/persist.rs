@@ -61,8 +61,8 @@
 //!
 //! [`PersistState::from_config`] returns `None` when no `data_dir` is configured. The serve router
 //! only intercepts the persistence commands when `Some`; with `None` they fall through to the
-//! generic persistence-disabled dispatch fallback, no files are ever written, and the hot path +
-//! boot path are byte-unchanged.
+//! generic persistence-disabled dispatch fallback (`SAVE` and `BGSAVE` get an error), no files are ever
+//! written, and the hot path + boot path are byte-unchanged.
 //!
 //! ## Determinism (ADR-0003)
 //!
@@ -132,15 +132,14 @@ pub struct PersistState {
     /// `ServerContext` (the INFO `# Persistence` path) and the `/metrics` gauges so all three read
     /// the SAME atomics. The last-save time is SEEDED ON BOOT from the loaded snapshot's
     /// `dump.manifest` ([`seed_last_save_from_manifest`], durability fix #2) and stamped on every
-    /// committed save; the dirty counter is bumped per write while persistence is enabled and reset
-    /// on a committed save. Lives in `ironcache-observe` (below this binary) so the server crate's
-    /// `ServerContext` can hold it without an upward dependency.
+    /// committed save; the dirty counter is bumped per write while persistence is enabled, and a
+    /// committed save takes off what was dirty when it began. Lives in `ironcache-observe` (below this
+    /// binary) so the server crate's `ServerContext` can hold it without an upward dependency.
     pub stats: Arc<ironcache_observe::PersistRuntime>,
     /// SERIALIZE concurrent saves: a save sets this `true` (compare-exchange) for its duration so a
     /// second concurrent SAVE/BGSAVE/periodic-tick does not race on the same files + manifest. A
-    /// would-be concurrent save observes `true` and is a no-op (BGSAVE already running -> reply
-    /// success; SAVE waits via the coordinator anyway, but the latch keeps the manifest write
-    /// single-writer). Relaxed CAS; node-level cold state.
+    /// would-be concurrent save observes `true` and does nothing: SAVE and BGSAVE reply with an error,
+    /// and the periodic save has its next turn. Node-level cold state.
     pub saving: std::sync::atomic::AtomicBool,
     /// Force the NEXT durable save to be a BASE, not a delta (#676). Set TRUE at boot -- per-shard
     /// dirty tracking is not armed until the FIRST save's epoch cut, so writes between boot/load and
@@ -288,6 +287,7 @@ impl PersistState {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            self.stats.set_save_in_progress(true);
             Some(SaveGuard {
                 persist: Arc::clone(self),
             })
@@ -299,16 +299,17 @@ impl PersistState {
     /// Release the save latch (the low-level primitive [`SaveGuard`] calls on drop). Prefer
     /// [`Self::try_begin_save`]'s guard; this is exposed only for the guard's `Drop`.
     pub fn release_save(&self) {
+        self.stats.set_save_in_progress(false);
         self.saving.store(false, Ordering::Release);
     }
 
-    /// Record a COMMITTED durable save, full or delta: stamp the last-save time, reset the dirty counter
-    /// to 0, and mark the last-save outcome OK (relaxed). Called on the home core after the manifest
-    /// is written. The OK stamp clears any prior `err` so INFO `rdb_last_bgsave_status` recovers to
-    /// `ok` on the next successful save (#549).
-    pub fn record_committed(&self, save_unix_secs: u64) {
+    /// Record a COMMITTED durable save, full or delta: stamp the last-save time, take the `writes` that
+    /// were dirty before it began off the dirty counter, and mark the last-save outcome OK (relaxed).
+    /// Called on the home core after the manifest is written. The OK stamp clears any prior `err` so INFO
+    /// `rdb_last_bgsave_status` recovers to `ok` on the next successful save (#549).
+    pub fn record_committed(&self, save_unix_secs: u64, writes: u64) {
         self.stats.set_last_save_unix_secs(save_unix_secs);
-        self.stats.reset_dirty();
+        self.stats.note_saved(writes);
         self.stats.set_last_bgsave_ok(true);
     }
 
@@ -336,12 +337,17 @@ impl PersistState {
         lock(&self.snapshots).hand_over();
     }
 
-    /// Record a FAILED save (#549): mark the last-save outcome as `err` so INFO
+    /// Record a FAILED save (#549): log it, and mark the last-save outcome as `err` so INFO
     /// `rdb_last_bgsave_status` reports the failure (the canonical "last save failed" alert). The
     /// last-save TIME + dirty counter are left untouched (the prior committed snapshot stays valid).
     /// Called by the save fan-out on any failure arm.
-    pub fn record_save_failed(&self) {
+    pub fn record_save_failed(&self, error: &str) {
         self.stats.set_last_bgsave_ok(false);
+        tracing::error!(
+            error,
+            "ironcache: A SAVE HAS FAILED. The snapshot before it is still there; what was written since \
+             then is only in memory"
+        );
     }
 
     /// Record a committed EPHEMERAL upgrade-handoff save on tmpfs (#390): stamp `LASTSAVE` (so the
@@ -465,14 +471,12 @@ impl PersistState {
         });
         if let Err(error) = saved {
             snapshots.remove_leftovers();
-            self.record_save_failed();
-            tracing::error!(
-                %error,
-                "ironcache: could not save the data taken over from the old process; until the next \
-                 save it is only in memory"
-            );
+            self.record_save_failed(&format!(
+                "could not save the data taken over from the old process: {error}"
+            ));
         } else {
-            self.record_committed(save_unix_secs);
+            // Clients could not write yet.
+            self.record_committed(save_unix_secs, self.dirty());
         }
     }
 
@@ -638,7 +642,7 @@ fn icsave_request(save_unix_secs: u64, shard: usize, dir: &Path, mode: SaveMode)
 /// PERFORM a full cross-shard SAVE (#58): fan an `__ICSAVE` out to EVERY shard (each dumps its OWN
 /// partition to its file ON ITS OWN thread via the forkless `snapshot_chunk`), collect the per-shard
 /// manifest entries, and COMMIT the snapshot by writing the manifest LAST (atomic + fsync'd). On
-/// success records the committed save (stamps `LASTSAVE`, resets the dirty counter) and returns
+/// success records the committed save (stamps `LASTSAVE`, updates the dirty counter) and returns
 /// `Ok(())`; on any shard error or the manifest write failing returns an `Err(message)` the caller
 /// surfaces, and the snapshot is still the one from before.
 ///
@@ -668,8 +672,8 @@ pub async fn do_save_all(
     // failed save flips the status to `err` regardless of which arm failed (dir create, a shard
     // error, or the manifest write).
     let outcome = save_all_attempt(persist, inbox, ctx, home, db, save_unix_secs).await;
-    if outcome.is_err() {
-        persist.record_save_failed();
+    if let Err(error) = &outcome {
+        persist.record_save_failed(error);
     }
     outcome
 }
@@ -789,7 +793,7 @@ async fn with_snapshots<T: Send + 'static>(
 /// the tmpfs handoff inherits the same torn/foreign safety as the durable path.
 ///
 /// `durable` selects the post-commit accounting: `true` records a full committed DURABLE save
-/// ([`PersistState::record_committed`] -- stamps `LASTSAVE`, resets the dirty counter, marks
+/// ([`PersistState::record_committed`] -- stamps `LASTSAVE`, updates the dirty counter, marks
 /// bgsave-ok); `false` records an EPHEMERAL handoff ([`PersistState::record_handoff_committed`] --
 /// stamps `LASTSAVE` for the upgrade confirmation but leaves the durable dirty/health accounting
 /// untouched, since the tmpfs write is not durable).
@@ -813,6 +817,9 @@ async fn save_all_to_dir(
     // tracking is re-armed with the base as the "since" point). `decide_snapshot_mode` additionally
     // forces a base on the first save (no prior) and on compaction (the chain reached the cap).
     let deltas = durable && ctx.boot.snapshot_deltas && !persist.needs_base();
+    // A write is counted just before it is made. These have the time of the next step for it, so they are
+    // in the snapshot. Later ones may not be, and stay unsaved for the save policy.
+    let writes = persist.dirty();
     let dir = lock(snapshots).path().to_path_buf();
     let stats = Arc::clone(&persist.stats);
     let plan = with_snapshots(ctx, snapshots, move |snapshots| {
@@ -860,7 +867,7 @@ async fn save_all_to_dir(
         })
         .await;
     } else if durable {
-        persist.record_committed(save_unix_secs);
+        persist.record_committed(save_unix_secs, writes);
         // A committed DURABLE save (base OR delta) durably persists everything up to the drain, so it
         // becomes the valid "since" point -> clear the base-owed flag (deltas may resume).
         persist.clear_needs_base();
@@ -971,8 +978,8 @@ pub async fn do_handoff_save_all(
                 false,
             )
             .await;
-            if outcome.is_err() {
-                persist.record_save_failed();
+            if let Err(error) = &outcome {
+                persist.record_save_failed(error);
             }
             outcome
         }
@@ -1283,7 +1290,7 @@ mod tests {
             "the seed reflects the loaded snapshot's manifest save time"
         );
         // A fresher in-process save value is NOT clobbered by a (re-)seed.
-        p.record_committed(1_700_009_999);
+        p.record_committed(1_700_009_999, 0);
         p.seed_last_save_from_manifest();
         assert_eq!(
             p.last_save(),

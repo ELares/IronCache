@@ -725,8 +725,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         },
         b"BGSAVE" => &CommandSpec {
             name: b"BGSAVE",
-            // Redis BGSAVE accepts an optional SCHEDULE arg (arity -1); we accept the bare form
-            // and ignore a trailing arg, so Min(1).
+            // Redis BGSAVE accepts an optional SCHEDULE arg (arity -1), which the serve layer checks.
             arity: Min(1),
             class: AlwaysHome,
             key_spec: NoKeys,

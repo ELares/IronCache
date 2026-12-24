@@ -552,6 +552,7 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
                 rdb_changes_since_last_save: stats.dirty(),
                 // #549: the last-save OUTCOME the persistence subsystem recorded (ok before any save).
                 last_bgsave_ok: stats.last_bgsave_ok(),
+                save_in_progress: stats.save_in_progress(),
                 load_incomplete: stats.load_incomplete(),
                 snapshots_set_aside: stats.snapshots_set_aside(),
                 save_interval_secs: interval_secs,

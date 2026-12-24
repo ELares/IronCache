@@ -346,6 +346,23 @@ impl ErrorReply {
         )
     }
 
+    /// `SAVE` or `BGSAVE` on a server without persistence. There is no Redis equivalent: Redis always has
+    /// somewhere to save to.
+    #[must_use]
+    pub fn nothing_saved() -> Self {
+        ErrorReply::new(
+            ErrorCode::Err,
+            "nothing was saved: this server has no data_dir, so persistence is off",
+        )
+    }
+
+    /// `ERR Background save already in progress` - the reply Redis emits (src/rdb.c) to a `SAVE` or
+    /// `BGSAVE` while another save runs.
+    #[must_use]
+    pub fn save_in_progress() -> Self {
+        ErrorReply::new(ErrorCode::Err, "Background save already in progress")
+    }
+
     /// `ERR Command not allowed inside a transaction` - the reply Redis emits (src/server.c
     /// `processCommand`) to a command that cannot be queued in a `MULTI`, such as `SAVE`.
     #[must_use]
