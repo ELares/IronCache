@@ -83,7 +83,7 @@ pass `--metrics-addr off`.
 | `shutdown_save_timeout_secs` | `IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS` | how long the save on a graceful stop may take (default 45; 0 = no limit), see section 8 |
 | `persist_cpu` | `IRONCACHE_PERSIST_CPU` | dedicate a core to the persist thread: `off` (default) / `auto` / a cpu list (`8`, `6-7`); Linux-only, see below |
 | `handoff_socket` | `IRONCACHE_HANDOFF_SOCKET` | opt-in streamed live-cutover socket for upgrades (see `docs/UPGRADE.md`) |
-| `refuse_empty_start_on_version_mismatch` | `IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH` | fail closed (refuse to boot) on a newer-format snapshot instead of a loud empty start |
+| `refuse_empty_start_on_version_mismatch` | `IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH` | refuse to boot if nothing of the snapshot can be loaded (too new, damaged), instead of a loud empty start |
 | `cluster_enabled` | `IRONCACHE_CLUSTER_ENABLED` | turn on cluster mode (boot-only) |
 | `cluster_mode` | `IRONCACHE_CLUSTER_MODE` | `static` (default), `raft`, or `shard-owners` (see note below) |
 | `cluster_announce_id` | `IRONCACHE_CLUSTER_ANNOUNCE_ID` | this node's stable 40-hex id |
@@ -696,20 +696,18 @@ millisecond-class snapshot tails. Confirm the pin is live: the server logs
 ### Dump-format compatibility policy
 
 The on-disk snapshot (`dump.manifest` + the `dump-shard-*` files) carries an integer
-FORMAT VERSION, bumped only on a breaking layout change. A binary reads ONLY its own
-format version: a genuinely absent, torn, or foreign dump degrades safely to an empty
-start (the ephemeral-cache posture), but a WELL-FORMED dump written by a DIFFERENT
-version is NOT silently discarded. On boot the node classifies such a mismatch (almost
-always an older binary loading a NEWER dump -- a downgrade or a failed-upgrade rollback)
-and emits a LOUD `ERROR` log; it never boots silently empty on a version it cannot read.
-The default posture then starts with an empty keyspace (loud, not silent), which is
-recoverable ONLY if you have not yet let a save overwrite the newer dump -- so set
-`refuse_empty_start_on_version_mismatch = true`
-(`IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH=true`) to FAIL CLOSED: the node
-refuses to boot on an unreadable dump, giving you the chance to roll the correct binary
-forward again before any data is lost. Practical rule: upgrade format versions forward
-only, and when you must roll a binary back, restore a snapshot the older binary can read
-(or wipe the `data_dir`) rather than pointing it at a newer dump.
+FORMAT VERSION, bumped only on a breaking layout change. A binary reads the versions up to
+its own. A start with a NEWER dump (a downgrade or a failed-upgrade rollback) emits a LOUD
+`ERROR` log, sets the dump aside in a folder in the `data_dir`, where no save overwrites it, and
+starts with an empty keyspace. Set `refuse_empty_start_on_version_mismatch = true`
+(`IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH=true`) to FAIL CLOSED: the node refuses to
+boot instead, so you can roll the correct binary forward again before clients see an empty
+cache. Practical rule: upgrade format versions forward only, and when you must roll a binary
+back, restore a snapshot the older binary can read (or wipe the `data_dir`) rather than pointing
+it at a newer dump.
+
+The same happens with a dump that is damaged, except that the node starts with every file that is
+still good (`docs/RUNBOOK.md`, "Damaged snapshot").
 
 A downgrade has a second boot hazard: the config FILE. If a newer build wrote a config
 key the older binary does not recognize, the old binary hard-fails at boot (the config

@@ -120,6 +120,7 @@ Node-wide series (from `render_prometheus`):
 | `ironcache_maxmemory_bytes` | gauge | The effective ceiling. |
 | `ironcache_persistence_last_save_unixtime` | gauge | Last successful save (staleness). |
 | `ironcache_persistence_rdb_changes_since_save` | gauge | Dirty keys since last save (RPO exposure). |
+| `ironcache_persistence_snapshots_set_aside` | gauge | Above 0: [a damaged snapshot](#damaged-snapshot) is kept in the data dir. |
 | `ironcache_uptime_seconds` | gauge | Process uptime (a reset proves a real restart). |
 | `ironcache_shards` | gauge | Configured shard count. |
 | `ironcache_raft_is_leader` / `ironcache_raft_current_term` / `ironcache_raft_commit_index` / `ironcache_raft_voters` | gauge | Raft state (raft mode only). |
@@ -167,7 +168,8 @@ Load-bearing fields per section:
   AOF), `persistence_enabled`, `save` (the active policy `"<secs> <changes>"`, empty when
   off), `rdb_last_bgsave_status:ok|err` (the explicit last-save outcome, added in #549).
   A failed save flips it to `err`; corroborate with `rdb_last_save_time` staleness and the
-  log lines below.
+  log lines below. `snapshot_load_status:ok|incomplete` says whether this start could load the
+  whole snapshot, `snapshots_set_aside` how many [damaged ones](#damaged-snapshot) are kept.
 - `# Stats`: `total_connections_received`, `total_commands_processed`,
   `instantaneous_ops_per_sec` (coarse ops/sec), `rejected_connections` (refused by the
   `maxclients` gate), `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`,
@@ -365,16 +367,17 @@ indexed below with the file that emits them. Message text is verbatim.
 - INFO `raised the open-file soft limit (RLIMIT_NOFILE) to fit maxclients plus reserved fds`
   -- benign; the requested ceiling was preserved by raising the soft limit.
 
-### Snapshot version mismatch / empty-boot risk (#530, `crates/ironcache-persist/src/lib.rs`)
-- ERROR `ironcache: the on-disk snapshot has an unsupported format version and will NOT be
-  loaded; the node would start with an EMPTY keyspace (set
-  refuse_empty_start_on_version_mismatch = true to fail closed and refuse to boot instead
-  of discarding the on-disk data)` (fields `error`, `dir`). -> A dump written by a NEWER
-  binary is being loaded by an OLDER one (a downgrade / failed-upgrade rollback). See
-  [Failed upgrade rollback / empty boot](#failed-upgrade-rollback--empty-boot). If
-  `refuse_empty_start_on_version_mismatch` is set, boot ALSO fails closed with `refusing to
-  boot: the on-disk snapshot has an unsupported format version ...` (`main.rs`) instead of
-  starting empty.
+### Snapshot that cannot be loaded (`crates/ironcache-persist/src/check.rs`, `crates/ironcache/src/boot_snapshot.rs`)
+- ERROR `ironcache: THE SNAPSHOT CANNOT BE LOADED AS A WHOLE` (fields `dir`, `problem`), one line for
+  each file. -> A file is damaged or missing, or a newer version has written the snapshot. The node
+  starts with the rest. See [Damaged snapshot](#damaged-snapshot).
+- ERROR `ironcache: the damaged snapshot is kept here, where no save touches it` (field `folder`).
+- ERROR `ironcache: until that works, no save replaces the snapshot` (field `error`) -- the folder
+  could not be made. Every save fails until it can. Look at the disk and the permissions.
+- WARN `ironcache: a damaged snapshot from an earlier start is still kept here; ...` (field `folder`),
+  at every start. -> Delete the folder when you do not need it any more.
+- `refusing to boot: nothing of the snapshot in <data_dir> can be loaded (...)` -- the node does not
+  start, since `refuse_empty_start_on_version_mismatch` is set. Nothing has changed on disk.
 
 ### Load-on-boot / maxmemory (`crates/ironcache/src/coordinator.rs`)
 - WARN `ironcache: load-on-boot snapshot exceeded maxmemory; evicted to fit the ceiling`
@@ -529,20 +532,46 @@ hang in this path.
 4. `STOPPED WITHOUT SAVING` -> its `reason` says why; for a write error see
    [Full-disk SAVE failure](#full-disk-save-failure).
 
+### Damaged snapshot
+Symptom: ERROR `THE SNAPSHOT CANNOT BE LOADED AS A WHOLE` at the start, INFO
+`snapshot_load_status:incomplete`, the alert `IronCacheSnapshotSetAside`, or fewer keys after a
+restart than before.
+1. The log names each file, what is wrong with it, and how many keys it has. The node serves the rest,
+   and `/readyz` is 200: without traffic it would not get its data back either, and the rest of the
+   data would be gone, too. If you prefer to load the data from its source again, `FLUSHALL` first.
+2. The snapshot as it was is in `<data_dir>/snapshot-set-aside-<id>/`, with the list of its problems in
+   `README.txt`. No save touches this folder. From the next save on it takes as much space as the
+   snapshot.
+3. Find what is needed to load it:
+   - `is damaged` / `is missing` -> the same file from a backup. Files of different snapshots do not fit
+     together: take the file only if the `dump.manifest` of the backup is the same, or else the whole
+     backup (`deploy/BACKUP.md`).
+   - `a newer version of IronCache has written it` -> that version, see
+     [below](#failed-upgrade-rollback--empty-boot).
+   - `has keys in databases that this server does not have` -> set `databases` to what it was.
+   - `cannot be read` -> the error of the operating system says why.
+4. To load it, stop the node with `SHUTDOWN NOSAVE`, delete `dump.manifest` and `dump-shard-*` in the
+   data dir, copy those of the folder and the good files there, and start. What clients have written
+   since the damaged start is not in it. If you need both, start a second node on a copy and move the
+   missing keys (`SCAN`, `DUMP`, `RESTORE`).
+5. A file that has changed on its own points to a failing disk. A missing or shorter one is more often
+   a copy that was not finished.
+6. Delete the folder when you do not need it any more. The alert ends after the next save.
+
 ### Failed upgrade rollback / empty boot
 Symptom: after a downgrade or a rolled-back `ironcache upgrade`, a node boots with an empty
 keyspace, or refuses to boot.
-1. Look for the ERROR `the on-disk snapshot has an unsupported format version and will NOT
-   be loaded ...`. The on-disk dump was written by a NEWER binary than the one now booting.
-2. The node started EMPTY (not corrupt) -- the newer dump is still on disk. Do NOT let it
-   save over the dump: stop the node before the next save policy fires.
-3. Roll FORWARD to the binary version that wrote the dump (the safe path), OR intentionally
-   discard the newer dump if you accept the data loss.
+1. Look for the ERROR `THE SNAPSHOT CANNOT BE LOADED AS A WHOLE` with the problem `a newer version of
+   IronCache has written it ...`.
+2. The node started EMPTY, and keeps the newer snapshot in `<data_dir>/snapshot-set-aside-<id>/`, so
+   no save overwrites it.
+3. Roll FORWARD to the version that wrote it, with the files from the folder back in the data dir
+   ([Damaged snapshot](#damaged-snapshot), step 4). Or delete the folder if you accept the loss.
 4. To make this fail-closed in future, set `refuse_empty_start_on_version_mismatch = true`
-   so the node refuses to boot (`refusing to boot: the on-disk snapshot has an unsupported
-   format version ...`) instead of silently starting empty. `ironcache upgrade` itself is
-   health-gated and auto-rolls-back (it watches `/readyz`, an `ironcache_uptime_seconds`
-   reset, and a version match), so prefer it over a manual binary swap.
+   so the node refuses to boot (`refusing to boot: nothing of the snapshot in ...`) instead of
+   starting empty. `ironcache upgrade` itself is health-gated and auto-rolls-back (it watches
+   `/readyz`, an `ironcache_uptime_seconds` reset, and a version match), so prefer it over a manual
+   binary swap.
 
 ### NOAUTH loop
 Symptom: a client's every command returns `-NOAUTH Authentication required.`.
@@ -597,7 +626,9 @@ any <log>.snap) or migrate the persisted state.`
    recovered state is fully disjoint from the topology-derived id set.
 Symptom: `SAVE`/`BGSAVE` errors, a stop logs `STOPPED WITHOUT SAVING`, or
 `rdb_last_save_time` stops advancing while `rdb_changes_since_last_save` climbs.
-1. `df -h <data_dir mount>` -- a full or read-only volume is the usual cause.
+1. `df -h <data_dir mount>` -- a full or read-only volume is the usual cause. A save needs room for a
+   second snapshot, and each `snapshot-set-aside-*` folder ([Damaged snapshot](#damaged-snapshot))
+   takes as much again.
 2. `INFO persistence` -- `rdb_last_save_time` (staleness) and `rdb_changes_since_last_save`
    (unsaved dirty keys = your RPO exposure). On Prometheus,
    `ironcache_persistence_last_save_unixtime` and

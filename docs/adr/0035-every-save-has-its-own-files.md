@@ -18,6 +18,11 @@ other, and the manifest last. Each file was replaced atomically, but not the set
 The snapshot that a save is there to protect against the loss of was the first
 thing that a failing save destroyed.
 
+A snapshot can also be damaged by something else: a failing disk, a copy that
+was not finished, a downgrade. A start skipped what it could not read, without a
+word, and the next save replaced the rest: a file with one wrong byte, or a
+missing one, could not be put back any more.
+
 ## Decision
 
 **A save never touches the files of the one before it.** It takes a new id, and
@@ -36,6 +41,11 @@ deleted.
 - The format is the same, and load takes all names from the manifest. Older
   versions can load the new files, and this one loads theirs.
 
+**A snapshot that cannot be loaded as a whole is set aside.** A start reads all
+files before it loads them. If there is a problem, it is logged and shown in INFO
+and the metrics, the files get a folder of their own, and the server starts with
+the rest. No save replaces such a snapshot before it is safe there.
+
 PERSISTENCE.md has the details.
 
 ## Rejected Alternatives
@@ -48,6 +58,11 @@ PERSISTENCE.md has the details.
 - **Keeping the last few snapshots.** A backup needs another disk anyway
   (deploy/BACKUP.md), and each one takes the space of the whole data.
 - **One file for all shards.** The shards would have to take turns writing.
+- **Not starting with a damaged snapshot**, as Redis does. For a cache, most of
+  the data is better than none. Whoever sees it differently can have it for the
+  case that nothing can be loaded (`refuse_empty_start_on_version_mismatch`).
+- **Failing `/readyz`.** It would not bring the missing data back, and the rest
+  would be gone, too.
 
 ## Consequences
 
@@ -60,3 +75,7 @@ PERSISTENCE.md has the details.
   deploy/BACKUP.md has a recipe.
 - An older version that loads such a snapshot and then saves leaves these files
   behind. They are deleted when a newer one saves again.
+- A start reads the snapshot once more than before, on all cores. As every shard
+  reads all files anyway, that is a small part of the time, and a faster checksum
+  saves more than it takes.
+- A snapshot that was set aside takes its space until somebody deletes it.

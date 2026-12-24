@@ -700,6 +700,29 @@ fn a_data_dir_without_a_save_interval_is_saved_at_the_end() {
     }
 }
 
+/// With this setting the server does not start if nothing of its snapshot can be loaded. The files stay as
+/// they are.
+#[cfg(unix)]
+#[test]
+fn a_server_that_must_not_start_empty_ends_with_an_error() {
+    let dir = temp_data_dir("not-empty");
+    let manifest = dir.join("dump.manifest");
+    std::fs::write(&manifest, b"damaged").unwrap();
+    let mut child = binary(free_port(), Some(&dir), 0)
+        .env("IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH", "1")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child);
+    let mut log = String::new();
+    child.stderr.unwrap().read_to_string(&mut log).unwrap();
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(log.contains("refusing to boot: "), "{log}");
+    assert_eq!(std::fs::read(&manifest).unwrap(), b"damaged");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// If the save fails, a signal still ends the server, but with an error in the log and in the exit code.
 /// `SHUTDOWN` answers with the error, and the server goes on as before.
 #[cfg(unix)]

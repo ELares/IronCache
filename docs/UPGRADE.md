@@ -791,40 +791,35 @@ ironcache upgrade --binary /path/to/OLD-ironcache --sha256sums /path/to/SHA256SU
 or restore the `ironcache.old` slot beside the target and `systemctl restart ironcache`.
 For a persisted node, the working set reloads from the last committed snapshot.
 
-### Downgrade / snapshot-version mismatch (#530, fail-closed)
+### Downgrade / snapshot-version mismatch (#530)
 
 A downgrade (or a rollback to a binary older than the one that wrote the on-disk dump) can
 hit a snapshot whose FORMAT version this binary does not understand
-(`FORMAT_VERSION` in `crates/ironcache-persist/src/format.rs`, currently `1`). IronCache
-does NOT silently discard it. At boot, before binding any port,
-`check_snapshot_loadable` inspects the committed dump and, on an unsupported version,
-emits a LOUD error naming the risk (`crates/ironcache-persist/src/lib.rs`, verbatim):
+(`FORMAT_VERSION` in `crates/ironcache-persist/src/format.rs`, currently `1`; the manifest has
+`2` with `snapshot_deltas`). The start finds out before it loads anything, and logs:
 
 ```
-ERROR ironcache: the on-disk snapshot has an unsupported format version and will NOT be
-loaded; the node would start with an EMPTY keyspace (set
-refuse_empty_start_on_version_mismatch = true to fail closed and refuse to boot instead of
-discarding the on-disk data)
+ERROR ironcache: THE SNAPSHOT CANNOT BE LOADED AS A WHOLE dir=/var/lib/ironcache problem=a newer
+version of IronCache has written it: this version reads formats up to 2, and it has format 3
 ```
 
 **What the operator sees, and does:**
 
-- **Default (`refuse_empty_start_on_version_mismatch` unset / `false`):** the node LOGS
-  the error above and boots with an EMPTY keyspace. This is the danger window: the next
-  save could OVERWRITE the newer dump and lose it. If you see this after a downgrade, STOP
-  writes and do not let a save run; either roll BACK UP to the newer binary (which can
-  read its own dump), or restore a compatible snapshot for the older binary.
+- **Default (`refuse_empty_start_on_version_mismatch` unset / `false`):** the node boots with an
+  EMPTY keyspace. It first puts the newer snapshot into a folder of its own,
+  `snapshot-set-aside-<id>` in the data dir, so no save can overwrite it. To get the data back, go
+  BACK UP to the newer binary, with the files from the folder in the data dir again
+  (`docs/RUNBOOK.md`, "Damaged snapshot").
 - **Fail-closed (`refuse_empty_start_on_version_mismatch = true`):** the node REFUSES to
   boot instead of starting empty, with
-  `refusing to boot: the on-disk snapshot has an unsupported format version and
-  refuse_empty_start_on_version_mismatch is set (fail closed rather than start with an
-  empty keyspace)` (`cmd_server` in `crates/ironcache/src/main.rs`). The dump is untouched;
-  boot the NEWER binary (or point `data_dir` at a compatible snapshot) and try again. Set
+  `refusing to boot: nothing of the snapshot in <data_dir> can be loaded (...)`. Nothing has changed
+  on disk; boot the NEWER binary (or point `data_dir` at a compatible snapshot) and try again. Set
   this key (TOML `refuse_empty_start_on_version_mismatch = true` or
   `IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH=1`;
   `Config::refuse_empty_start_on_version_mismatch` in `crates/ironcache-config/src/lib.rs`)
   on any node where a downgrade wiping the keyspace is worse than a refused boot -- which
-  is almost always.
+  is almost always. It also refuses if the manifest is damaged or missing, or if no file of the
+  snapshot can be loaded.
 
 There is no CLI flag for this key; it is TOML/env only.
 
@@ -860,8 +855,8 @@ rot as the code moves; symbols are greppable.
 | `CLUSTER REPLICATE` -> `AssignReplica` | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve.rs` |
 | `CLUSTER FAILOVER` -> `PromoteReplica` + refusals | `try_raft_cluster_mutator` / `build_failover` in `crates/ironcache/src/serve.rs` |
 | `failover_timeout_secs` (5), `replica_max_lag` (256), `min_replicas_to_write` (0), `min_replicas_max_lag` (10) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
-| #530 `check_snapshot_loadable` error text | `check_snapshot_loadable` in `crates/ironcache-persist/src/lib.rs` |
-| #530 fail-closed at boot | `cmd_server` in `crates/ironcache/src/main.rs` |
+| #530 error text | `Problem::TooNew` and `Checked::log` in `crates/ironcache-persist/src/check.rs` |
+| #530 fail-closed at boot | `BootSnapshot::choose` in `crates/ironcache/src/boot_snapshot.rs` |
 | #530 `refuse_empty_start_on_version_mismatch` key | `Config::refuse_empty_start_on_version_mismatch` in `crates/ironcache-config/src/lib.rs` |
 | `FORMAT_VERSION` | `FORMAT_VERSION` in `crates/ironcache-persist/src/format.rs` |
 | `cluster_mode`, `data_dir`, `handoff_socket`, save points | `Config::cluster_mode` / `Config::data_dir` / `Config::handoff_socket` in `crates/ironcache-config/src/lib.rs` |

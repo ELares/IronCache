@@ -34,7 +34,7 @@
 //! Every save writes files of its own (tmp -> fsync -> rename), and the COMMIT MANIFEST, which names
 //! them, is written + fsync'd LAST. Only then are the files of the snapshot before deleted. So a save
 //! that fails or is interrupted leaves the PRIOR snapshot complete. A torn file is caught by its CRC
-//! and treated as no-snapshot (start empty), never as corrupt-load.
+//! and never loaded. A start reports it and keeps the whole snapshot aside (see [`check`]).
 //!
 //! ## Snapshot consistency: FUZZY (approximate warm-start restore point), by DECISION (#571)
 //!
@@ -84,14 +84,16 @@
 // No unsafe anywhere: this crate is pure file I/O + the reused safe codec/store APIs.
 #![forbid(unsafe_code)]
 
+pub mod check;
 pub mod delta;
 pub mod dir;
 pub mod format;
 
+pub use check::{Checked, FileProblem, Problem, check_snapshot, set_aside};
 pub use dir::{SavePlan, SnapshotDir};
 pub use format::{
-    DeltaManifestEntry, MANIFEST_VERSION_BASE, MANIFEST_VERSION_DELTA, Manifest,
-    ShardManifestEntry, SnapshotLoadError, crc32, delta_file_name, manifest_path, shard_file_name,
+    DeltaManifestEntry, MANIFEST_VERSION_BASE, MANIFEST_VERSION_DELTA, Manifest, ManifestError,
+    ShardManifestEntry, crc32, delta_file_name, manifest_path, shard_file_name,
 };
 
 use std::io;
@@ -529,71 +531,7 @@ pub fn decide_snapshot_mode(
 /// NEVER an error the caller must handle.
 #[must_use]
 pub fn read_manifest(dir: &Path) -> Option<Manifest> {
-    let bytes = format::read_file(&format::manifest_path(dir))?;
-    Manifest::decode(&bytes)
-}
-
-/// CHECK, ONCE at node boot, whether the committed snapshot in `dir` is one THIS binary can load,
-/// surfacing a version it CANNOT read LOUDLY (a `tracing::error!` + a classified
-/// [`SnapshotLoadError`]) instead of the pre-#530 behavior of silently starting with an EMPTY
-/// keyspace. Call this BEFORE the per-shard [`load_shard_resharded`] so the loud signal fires exactly
-/// ONCE per node (the per-shard load stays silent-on-mismatch, which is correct because this node-level
-/// gate has already reported it).
-///
-/// Returns:
-/// - `Ok(())` -- there is no committed manifest (a fresh / empty data dir), the manifest is unreadable
-///   / torn / foreign (all "start empty" degradations, unchanged), OR it is a manifest at the version
-///   this binary reads. The per-shard load then proceeds normally.
-/// - `Err(`[`SnapshotLoadError::UnknownVersion`]`)` -- the committed manifest records a format version
-///   this binary does not support (almost always a NEWER dump an OLDER binary is loading: a downgrade
-///   or a failed-upgrade rollback). The boot path decides POLICY: log-and-continue (start empty, but
-///   no longer SILENTLY) or FAIL CLOSED (refuse to boot, `refuse_empty_start_on_version_mismatch`).
-///   Either way this function has ALREADY emitted the `tracing::error!`, so the discard is never
-///   silent.
-///
-/// The loud log lives HERE (co-located with detection) rather than only at the call site, so ANY
-/// caller of the boot check inherits the never-silent guarantee STRUCTURALLY, not by remembering to
-/// log. `tracing` is a log facade, not a clock / RNG, so this does not touch the ADR-0003 seam.
-///
-/// # Errors
-///
-/// [`SnapshotLoadError::UnknownVersion`] when the committed manifest's format version is unsupported.
-pub fn check_snapshot_loadable(dir: &Path) -> Result<(), SnapshotLoadError> {
-    let Some(bytes) = format::read_file(&format::manifest_path(dir)) else {
-        return Ok(()); // no committed manifest: a genuinely empty / first boot, nothing to load.
-    };
-    match format::classify_manifest_version(&bytes) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            tracing::error!(
-                error = %err,
-                dir = %dir.display(),
-                "ironcache: the on-disk snapshot has an unsupported format version and will NOT be \
-                 loaded; the node would start with an EMPTY keyspace (set \
-                 refuse_empty_start_on_version_mismatch = true to fail closed and refuse to boot \
-                 instead of discarding the on-disk data)"
-            );
-            Err(err)
-        }
-    }
-}
-
-/// Read + CRC-validate one shard's committed snapshot file, returning its RECORD BODY bytes, or
-/// `None` when there is nothing loadable for that shard (a referenced-but-missing file, a foreign /
-/// wrong-version / wrong-shard header, or a CRC mismatch = a TORN file).
-///
-/// CRASH-SAFETY: a CRC mismatch means the file is torn (a half-written file the manifest does not
-/// vouch for, or bit-rot); the caller treats `None` as no-snapshot for that file (load nothing)
-/// rather than feeding corrupt bytes to the decoder.
-fn read_validated_shard_file(dir: &Path, entry: &ShardManifestEntry) -> Option<Vec<u8>> {
-    let path = dir.join(&entry.file);
-    let bytes = format::read_file(&path)?; // a referenced-but-missing file: load nothing.
-    // split_shard_header borrows `bytes`; recompute the body range so we can return an OWNED body.
-    let body = format::split_shard_header(&bytes, entry.shard)?; // foreign / wrong-version / shard.
-    if format::crc32(body) != entry.crc {
-        return None; // a torn file: never corrupt-load.
-    }
-    Some(bytes[format::SHARD_HEADER_LEN..].to_vec())
+    check::open_manifest(dir).ok().flatten()
 }
 
 /// LOAD one shard's committed snapshot file into `store` (the load-on-boot path), replaying each
@@ -620,7 +558,7 @@ pub fn load_shard_from_dir<E: EvictionHook, A: AccountingHook>(
     entry: &ShardManifestEntry,
     now: UnixMillis,
 ) -> u64 {
-    let Some(body) = read_validated_shard_file(dir, entry) else {
+    let Ok(body) = check::read_shard_file(dir, entry) else {
         return 0;
     };
     // No re-shard filter: accept every record (the caller is the single-store, same-layout path).
@@ -648,8 +586,8 @@ pub fn load_shard_from_dir<E: EvictionHook, A: AccountingHook>(
 /// `route` MUST be the router's owner-shard function (`ironcache_server::owner_shard`); passing a
 /// different hash would scatter keys to the wrong shards.
 ///
-/// A torn / CRC-bad / missing shard file is skipped (its keys are absent), never corrupt-loaded.
-/// `now` drops an already-expired key on load.
+/// A torn / CRC-bad / missing shard file is skipped (its keys are absent), never corrupt-loaded, and is in
+/// [`Loaded::problems`]. `now` drops an already-expired key on load.
 pub fn load_shard_resharded<E: EvictionHook, A: AccountingHook, R: Fn(&[u8], usize) -> usize>(
     store: &mut ShardStore<E, A>,
     dir: &Path,
@@ -657,76 +595,50 @@ pub fn load_shard_resharded<E: EvictionHook, A: AccountingHook, R: Fn(&[u8], usi
     shard_count: usize,
     now: UnixMillis,
     route: R,
-) -> u64 {
-    let Some(manifest) = read_manifest(dir) else {
-        return 0;
+) -> Loaded {
+    let mut loaded = Loaded::default();
+    let manifest = match check::open_manifest(dir) {
+        Ok(Some(manifest)) if shard_count > 0 => manifest,
+        Ok(_) => return loaded,
+        Err(problem) => {
+            loaded.problems.push(problem);
+            return loaded;
+        }
     };
-    if shard_count == 0 {
-        return 0;
-    }
-    let mut total = 0u64;
     // Read EVERY manifest shard file once (boot-time read amplification, accepted) and keep only the
     // keys this shard now owns under the CURRENT shard count.
     for entry in &manifest.entries {
-        let Some(body) = read_validated_shard_file(dir, entry) else {
-            continue; // a torn / missing file: its keys are absent (never corrupt-load).
-        };
-        total += load_records_into(store, &body, now, |key| {
-            route(key, shard_count) == this_shard
-        });
+        match check::read_shard_file(dir, entry) {
+            Ok(body) => {
+                loaded.keys += load_records_into(store, &body, now, |key| {
+                    route(key, shard_count) == this_shard
+                });
+            }
+            Err(what) => loaded.problems.push(Problem::shard_file(entry, what)),
+        }
     }
     // v2 DELTA CHAIN (#676): apply the deltas ON TOP of the base, re-sharded by the SAME route.
     // Distinct save-time shards cover disjoint keysets, so folding all the good bodies together is
-    // safe; the load-time reshard filter then keeps only the keys THIS shard now owns. Walk the chain
-    // per save-time shard, TRUNCATING a shard to its good CONTIGUOUS PREFIX on the first bad link
-    // (never fold a suffix across a hole -- the reviewer-flagged invariant). Two hardenings so a buggy
-    // future save-path fails safe rather than silently corrupting a warm-start:
-    //   * `truncated` holds EVERY truncated shard (not just one), so an interleaved / out-of-order
-    //     manifest cannot un-truncate an earlier shard by clobbering a single slot.
-    //   * a shard's links must have STRICTLY INCREASING delta_epoch; a non-increase (a reorder or a
-    //     repeat) truncates the shard there. (Detecting a missing MIDDLE delta additionally needs the
-    //     save-path to emit dense per-shard epochs -- a producer contract; this catches reorder/dup.)
-    if !manifest.deltas.is_empty() {
-        let mut delta_bodies: Vec<Vec<u8>> = Vec::new();
-        let mut truncated: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut last_epoch: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
-        for d in &manifest.deltas {
-            if truncated.contains(&d.shard) {
-                continue; // the rest of a shard's chain after its first bad link.
-            }
-            // base_epoch binds a delta to its base generation (== this manifest's save_id); a mismatch
-            // means the delta applies onto a DIFFERENT base.
-            if d.base_epoch != manifest.save_id {
-                truncated.insert(d.shard);
-                continue;
-            }
-            // delta_epoch must strictly increase within a shard's chain (else a reorder / a repeat).
-            if last_epoch
-                .get(&d.shard)
-                .is_some_and(|&prev| d.delta_epoch <= prev)
-            {
-                truncated.insert(d.shard);
-                continue;
-            }
-            match read_validated_delta_file(dir, d) {
-                Some(body) => {
-                    last_epoch.insert(d.shard, d.delta_epoch);
-                    delta_bodies.push(body);
-                }
-                None => {
-                    truncated.insert(d.shard);
-                }
-            }
-        }
-        if !delta_bodies.is_empty() {
-            let refs: Vec<&[u8]> = delta_bodies.iter().map(Vec::as_slice).collect();
-            let net = apply_delta_chain(store, &refs, now, |key| {
-                route(key, shard_count) == this_shard
-            });
-            total = total.saturating_add_signed(net);
-        }
+    // safe; the load-time reshard filter then keeps only the keys THIS shard now owns.
+    let (deltas, problems) = check::read_deltas(dir, &manifest);
+    loaded.problems.extend(problems);
+    if !deltas.is_empty() {
+        let bodies: Vec<&[u8]> = deltas.iter().map(|(_, body)| body.as_slice()).collect();
+        let net = apply_delta_chain(store, &bodies, now, |key| {
+            route(key, shard_count) == this_shard
+        });
+        loaded.keys = loaded.keys.saturating_add_signed(net);
     }
-    total
+    loaded
+}
+
+/// What [`load_shard_resharded`] has done.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    /// How many keys the shard has now from the snapshot.
+    pub keys: u64,
+    /// The files that it could not use, so that keys are missing.
+    pub problems: Vec<Problem>,
 }
 
 /// LOAD the WHOLE committed snapshot in `dir` into `stores` (one mutable store per shard, in
@@ -749,7 +661,7 @@ pub fn load_all<E: EvictionHook, A: AccountingHook, R: Fn(&[u8], usize) -> usize
     }
     let mut total = 0u64;
     for (shard, store) in stores.iter_mut().enumerate() {
-        total += load_shard_resharded(store, dir, shard, n, now, route);
+        total += load_shard_resharded(store, dir, shard, n, now, route).keys;
     }
     total
 }
@@ -787,21 +699,6 @@ fn load_records_into<E: EvictionHook, A: AccountingHook, K: Fn(&[u8]) -> bool>(
         loaded += 1;
     }
     loaded
-}
-
-/// Read + validate one delta file referenced by a v2 manifest entry (#676 loader): the delta header
-/// must match (magic / delta-version / shard) and the body CRC must match `entry.crc`, else `None`
-/// (a torn / missing / foreign delta -- the caller truncates THAT shard's chain to its good prefix).
-/// Returns the OWNED record body (the bytes after the delta header), mirroring
-/// [`read_validated_shard_file`] for base files.
-fn read_validated_delta_file(dir: &Path, entry: &format::DeltaManifestEntry) -> Option<Vec<u8>> {
-    let path = dir.join(&entry.file);
-    let bytes = format::read_file(&path)?; // a referenced-but-missing delta: apply nothing.
-    let (_base_epoch, _delta_epoch, body) = delta::split_delta_header(&bytes, entry.shard)?;
-    if format::crc32(body) != entry.crc {
-        return None; // a torn delta: never corrupt-apply.
-    }
-    Some(bytes[delta::DELTA_HEADER_LEN..].to_vec())
 }
 
 /// Apply a delta CHAIN onto an already-base-loaded store (#676 loader replay): fold the chain into
@@ -1152,7 +1049,7 @@ mod tests {
         // manifest CRC: load must reject it as torn and load NOTHING (never corrupt-load, never
         // panic).
         let path = dir.join(&entry.file);
-        let mut bytes = format::read_file(&path).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
         let body_start = format::SHARD_HEADER_LEN;
         bytes[body_start] ^= 0xFF;
         format::write_file_atomic(&path, &bytes).unwrap();
@@ -1326,7 +1223,7 @@ mod tests {
 
         // LOAD into a fresh single-shard store (route always 0).
         let mut dst: TestStore = ShardStore::new(1);
-        let loaded = load_shard_resharded(&mut dst, &dir, 0, 1, now, |_k, _n| 0);
+        let loaded = load_shard_resharded(&mut dst, &dir, 0, 1, now, |_k, _n| 0).keys;
         assert_eq!(loaded, 2, "base 2 + delta (new +1, del -1) = 2 live keys");
         assert!(dst.contains_live(0, b"keep", now));
         assert!(dst.contains_live(0, b"new", now));
@@ -1438,7 +1335,7 @@ mod tests {
         format::write_file_atomic(&format::manifest_path(&dir), &manifest.encode()).unwrap();
 
         let mut dst: TestStore = ShardStore::new(1);
-        let loaded = load_shard_resharded(&mut dst, &dir, 0, 1, now, |_k, _n| 0);
+        let loaded = load_shard_resharded(&mut dst, &dir, 0, 1, now, |_k, _n| 0).keys;
         assert_eq!(
             loaded, 2,
             "base a+b = 2; d1 overwrote a (0), d2 truncated (0)"
@@ -1607,8 +1504,10 @@ mod tests {
         assert_eq!(entry.crc, dump.crc);
 
         // The written file validates against the entry (magic/version/shard + body CRC) and folds.
-        let body = read_validated_delta_file(&dir, &entry).expect("delta file validates on read");
-        let net = delta::fold_deltas([body.as_slice()]);
+        let manifest = Manifest::new(5, 0, Vec::new(), vec![entry]);
+        let (deltas, problems) = check::read_deltas(&dir, &manifest);
+        assert_eq!(problems, []);
+        let net = delta::fold_deltas([deltas[0].1.as_slice()]);
         assert!(matches!(
             net.get(&(0, b"new".to_vec())),
             Some(delta::DeltaEffect::Put(_))
@@ -1798,122 +1697,6 @@ mod tests {
         let files = std::fs::read_dir(&path).unwrap().count();
         assert_eq!(files, SHARDS + 1, "nothing of the old one is left");
         std::fs::remove_dir_all(&path).ok();
-    }
-
-    /// A `tracing_subscriber::fmt` WRITER that appends every formatted event to a shared buffer, so a
-    /// test can assert an expected log event actually FIRED (in-process, no global logger installed).
-    #[derive(Clone)]
-    struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CaptureWriter {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .expect("capture buffer lock")
-                .extend_from_slice(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
-        type Writer = CaptureWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// THE #530 ACCEPTANCE TEST: a committed manifest at `FORMAT_VERSION + 1` (a downgrade / a
-    /// failed-upgrade rollback -- an older binary asked to load a newer dump) makes the boot check
-    /// (1) return a CLASSIFIED [`SnapshotLoadError::UnknownVersion`] rather than the old SILENT
-    /// no-snapshot, and (2) emit a LOUD `tracing::error!`, so the all-data discard is never silent.
-    #[test]
-    fn newer_version_snapshot_fails_loud_not_silent_empty() {
-        let dir = temp_dir("version-mismatch");
-        // Write a committed manifest at a version NEWER than any this binary reads
-        // (MANIFEST_VERSION_DELTA + 1 -- v2 is now a supported delta manifest, so the "unknown" bar
-        // moved up one), encoded exactly as a real save would (magic + trailing CRC VALID -- a
-        // well-formed dump this binary just cannot read).
-        let manifest = Manifest {
-            version: format::MANIFEST_VERSION_DELTA + 1,
-            shards: 1,
-            save_id: 1,
-            save_unix_secs: 1_700_000_000,
-            entries: vec![ShardManifestEntry {
-                shard: 0,
-                file: shard_file_name(0, 1),
-                keys: 5,
-                crc: 0x1234_5678,
-            }],
-            deltas: Vec::new(),
-        };
-        format::write_file_atomic(&format::manifest_path(&dir), &manifest.encode())
-            .expect("write the newer-version manifest");
-
-        // Capture tracing output on THIS thread while the boot check runs (no global logger).
-        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::ERROR)
-            .with_ansi(false)
-            .with_writer(CaptureWriter(std::sync::Arc::clone(&buf)))
-            .finish();
-        let result =
-            tracing::subscriber::with_default(subscriber, || check_snapshot_loadable(&dir));
-
-        // (1) The load path returns a CLASSIFIED error -- NOT a silent empty start.
-        assert_eq!(
-            result,
-            Err(SnapshotLoadError::UnknownVersion {
-                found: format::MANIFEST_VERSION_DELTA + 1,
-                supported: format::MANIFEST_VERSION_DELTA,
-            }),
-            "a newer-version dump is a classified error, not silent empty"
-        );
-
-        // (2) The LOUD error log FIRED: an ERROR-level event naming the unsupported version.
-        let logged = String::from_utf8(buf.lock().expect("capture buffer lock").clone())
-            .expect("captured log is utf8");
-        assert!(
-            logged.contains("ERROR"),
-            "an ERROR-level event was emitted (never silent): {logged:?}"
-        );
-        assert!(
-            logged.contains("unsupported format version"),
-            "the version-mismatch log fired: {logged:?}"
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A clean data dir (no manifest) and a manifest at the SUPPORTED version both pass the boot check
-    /// (`Ok`): the loud path is reserved strictly for a well-formed UNKNOWN version, so a normal boot
-    /// is byte-unchanged.
-    #[test]
-    fn loadable_snapshot_and_empty_dir_pass_the_boot_check() {
-        let dir = temp_dir("version-ok");
-        // No manifest yet -> Ok (a fresh / empty data dir).
-        assert_eq!(check_snapshot_loadable(&dir), Ok(()));
-
-        // A committed manifest at the CURRENT version -> Ok (the per-shard load handles it normally).
-        let manifest = Manifest {
-            version: format::MANIFEST_VERSION_BASE,
-            shards: 1,
-            save_id: 1,
-            save_unix_secs: 1,
-            entries: vec![ShardManifestEntry {
-                shard: 0,
-                file: shard_file_name(0, 1),
-                keys: 1,
-                crc: 0,
-            }],
-            deltas: Vec::new(),
-        };
-        format::write_file_atomic(&format::manifest_path(&dir), &manifest.encode())
-            .expect("write a current-version manifest");
-        assert_eq!(check_snapshot_loadable(&dir), Ok(()));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #571 CURSOR STABILITY (the correctness crux): the CHUNKED dump ([`ShardDumpBuilder`] driving

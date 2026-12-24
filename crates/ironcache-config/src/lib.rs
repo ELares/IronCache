@@ -902,15 +902,12 @@ pub struct Config {
     /// (`cluster_tls_insecure_skip_verify = true`) + the `IRONCACHE_CLUSTER_TLS_INSECURE_SKIP_VERIFY`
     /// env var.
     pub cluster_tls_insecure_skip_verify: bool,
-    /// FAIL CLOSED when the on-disk snapshot ([`Self::data_dir`]) has a format version this binary
-    /// CANNOT read (#530). By default (`false`) a version-mismatched dump -- almost always a NEWER
-    /// dump an OLDER binary is asked to load (a downgrade / a failed-upgrade rollback) -- is NOT
-    /// loaded and the node starts with an EMPTY keyspace, but the mismatch is now surfaced with a
-    /// LOUD boot-time `tracing::error!` (it is never silent). With this `true` the node REFUSES TO
-    /// BOOT on such a dump instead, so an operator who would rather halt than silently serve an empty
-    /// keyspace (and risk overwriting the newer dump on the next save) can fail closed. Inert with no
-    /// `data_dir` or when the dump is loadable / genuinely absent. TOML
-    /// (`refuse_empty_start_on_version_mismatch = true`) + the
+    /// REFUSE TO BOOT if there is a snapshot in [`Self::data_dir`], but nothing of it can be loaded:
+    /// a newer version has written it (a downgrade / a failed-upgrade rollback, #530), its manifest is
+    /// damaged or missing, or all of its files are. By default (`false`) the node logs that as an
+    /// error, sets the snapshot aside, where no save touches it, and starts with an EMPTY keyspace. A
+    /// snapshot of which only a part cannot be loaded does not stop a start. Inert with no `data_dir`.
+    /// TOML (`refuse_empty_start_on_version_mismatch = true`) + the
     /// `IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH` env var.
     pub refuse_empty_start_on_version_mismatch: bool,
 }
@@ -2053,7 +2050,7 @@ pub struct ConfigOverlay {
     /// (`cluster_tls_insecure_skip_verify = true`) + the `IRONCACHE_CLUSTER_TLS_INSECURE_SKIP_VERIFY`
     /// env var. `None` leaves the lower layer (default `false`, peer cert is verified against the CA).
     pub cluster_tls_insecure_skip_verify: Option<bool>,
-    /// Fail closed on a format-version-mismatched on-disk snapshot (#530). TOML
+    /// Refuse to boot with a snapshot of which nothing can be loaded (#530). TOML
     /// (`refuse_empty_start_on_version_mismatch = true`) + the
     /// `IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH` env var. `None` leaves the lower layer
     /// (default `false`, log loudly + start empty rather than refusing to boot).

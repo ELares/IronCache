@@ -29,7 +29,7 @@
 //! disk ([`crate::SnapshotDir`]).
 //!
 //! A file whose CRC is not the one in the manifest is damaged. Load skips it and never reads corrupt
-//! data from it.
+//! data from it. What a start does then is in [`crate::check`].
 //!
 //! ## Determinism (ADR-0003)
 //!
@@ -37,7 +37,7 @@
 //! caller (sourced from the `ironcache-env` Clock seam at the serve layer). The CRC and the
 //! byte layout are pure functions of the input.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// The magic at the head of EVERY snapshot file and the manifest: the ASCII `ICSS` (IronCache
@@ -45,9 +45,8 @@ use std::path::{Path, PathBuf};
 pub const MAGIC: [u8; 4] = *b"ICSS";
 
 /// The on-disk FORMAT VERSION. Bumped only on a breaking layout change; the decode helpers reject an
-/// unknown version rather than mis-parsing it, and the boot check ([`crate::check_snapshot_loadable`])
-/// CLASSIFIES a well-formed-but-unknown version as [`SnapshotLoadError::UnknownVersion`] so a mismatch
-/// fails LOUDLY instead of silently starting empty (#530).
+/// unknown version rather than mis-parsing it, and [`Manifest::read`] tells it from a damaged file, so a
+/// mismatch fails LOUDLY instead of silently starting empty (#530).
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The MANIFEST layout version written for a BASE-ONLY snapshot (no delta chain): byte-identical to
@@ -56,34 +55,23 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const MANIFEST_VERSION_BASE: u32 = 1;
 
 /// The MANIFEST layout version written when the snapshot carries a per-shard DELTA CHAIN (#676).
-/// An older binary that does not understand deltas CLASSIFIES this as
-/// [`SnapshotLoadError::UnknownVersion`] (fail-closed, #530) rather than loading the bases ALONE and
-/// silently serving STALE data (it cannot apply the deltas). This binary reads BOTH versions; a
-/// base-only save still writes [`MANIFEST_VERSION_BASE`] so nothing regresses until a delta is
-/// actually produced.
+/// An older binary that does not understand deltas reports this as [`ManifestError::TooNew`] (#530)
+/// rather than loading the bases ALONE and silently serving STALE data (it cannot apply the deltas).
+/// This binary reads BOTH versions; a base-only save still writes [`MANIFEST_VERSION_BASE`] so nothing
+/// regresses until a delta is actually produced.
 pub const MANIFEST_VERSION_DELTA: u32 = 2;
 
-/// A committed on-disk snapshot this binary CANNOT load, CLASSIFIED so the boot path can react
-/// (surface it LOUDLY, and optionally FAIL CLOSED) instead of the pre-#530 behavior of silently
-/// starting with an EMPTY keyspace. This is DISTINCT from a genuinely MISSING / TORN / FOREIGN file,
-/// which stays the safe "start empty" degradation ([`Manifest::decode`] returns `None`); this error
-/// is reserved for a WELL-FORMED snapshot whose FORMAT VERSION this binary does not understand.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SnapshotLoadError {
-    /// The committed manifest is well-formed (magic + trailing CRC valid) but records a format
-    /// version this binary does NOT support -- almost always a NEWER dump an OLDER binary is being
-    /// asked to load (a DOWNGRADE, or a failed-upgrade ROLLBACK). Silently loading it would DISCARD
-    /// the entire on-disk keyspace, so it is surfaced as this classified error instead.
-    #[error(
-        "on-disk snapshot format version {found} is not supported by this binary (it reads version \
-         {supported}); refusing to silently start with an empty keyspace -- this is almost always \
-         an older binary loading a newer dump (a downgrade or a failed-upgrade rollback)"
-    )]
-    UnknownVersion {
-        /// The format version recorded in the committed manifest on disk.
+/// Why a manifest cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestError {
+    /// It is cut off or changed, or it is not a manifest.
+    Damaged,
+    /// It is whole, but in a format that this version does not know. Almost always a newer version has
+    /// written it: a downgrade, or an upgrade that was rolled back (#530).
+    TooNew {
+        /// Its format.
         found: u32,
-        /// The NEWEST manifest version THIS binary understands ([`MANIFEST_VERSION_DELTA`]; it reads
-        /// every version up through it).
+        /// The newest format that this version reads ([`MANIFEST_VERSION_DELTA`]).
         supported: u32,
     },
 }
@@ -143,43 +131,66 @@ pub fn manifest_path(dir: &Path) -> PathBuf {
     dir.join(MANIFEST_NAME)
 }
 
-/// A pure CRC-32 (IEEE 802.3 / zlib polynomial `0xEDB88320`, reflected) over `data`, computed
-/// with a const-built 256-entry table. Hand-rolled (no third-party dep) and deterministic; it
-/// detects a TORN shard file (a partial write a crash left, or bit-rot) so load rejects it as
-/// no-snapshot rather than feeding corrupt bytes to the decoder. NOT a cryptographic checksum
-/// (an adversary is out of scope for a local on-disk dump); it is an integrity check.
+/// A pure CRC-32 (IEEE 802.3 / zlib polynomial `0xEDB88320`, reflected) over `data`. Hand-rolled (no
+/// third-party dep) and deterministic; it detects a TORN shard file (a partial write a crash left, or
+/// bit-rot) so load rejects it as no-snapshot rather than feeding corrupt bytes to the decoder. NOT a
+/// cryptographic checksum (an adversary is out of scope for a local on-disk dump); it is an integrity
+/// check.
+///
+/// It takes 8 bytes at a time ("slicing-by-8"), since a start computes it for all files in every shard. It is
+/// written without iterators because those are 20 times as slow in a debug build.
 #[must_use]
-pub fn crc32(data: &[u8]) -> u32 {
-    // The reflected CRC-32 table, built once at compile time so the hot loop is a table lookup.
-    const TABLE: [u32; 256] = build_crc_table();
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ TABLE[idx];
+pub fn crc32(mut data: &[u8]) -> u32 {
+    static TABLES: [[u32; 256]; 8] = build_crc_tables();
+    let mut crc = u32::MAX;
+    while let &[b0, b1, b2, b3, b4, b5, b6, b7, ref rest @ ..] = data {
+        let [c0, c1, c2, c3] = crc.to_le_bytes();
+        crc = TABLES[7][(b0 ^ c0) as usize]
+            ^ TABLES[6][(b1 ^ c1) as usize]
+            ^ TABLES[5][(b2 ^ c2) as usize]
+            ^ TABLES[4][(b3 ^ c3) as usize]
+            ^ TABLES[3][b4 as usize]
+            ^ TABLES[2][b5 as usize]
+            ^ TABLES[1][b6 as usize]
+            ^ TABLES[0][b7 as usize];
+        data = rest;
     }
-    crc ^ 0xFFFF_FFFF
+    for byte in data {
+        crc = (crc >> 8) ^ TABLES[0][(byte ^ crc.to_le_bytes()[0]) as usize];
+    }
+    !crc
 }
 
-/// Build the reflected CRC-32 lookup table at compile time (a `const fn`, so it is evaluated
-/// once during compilation and the runtime hot loop is a pure table lookup).
-const fn build_crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if crc & 1 == 1 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
+/// The lookup tables, built at compile time. `[k][b]` is what the byte `b` does to the CRC if `k` more
+/// bytes follow it.
+const fn build_crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut b = 0;
+    while b < 256 {
+        let mut crc = b as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
             } else {
-                crc >>= 1;
-            }
-            j += 1;
+                crc >> 1
+            };
+            bit += 1;
         }
-        table[i] = crc;
-        i += 1;
+        tables[0][b] = crc;
+        b += 1;
     }
-    table
+    let mut k = 1;
+    while k < 8 {
+        let mut b = 0;
+        while b < 256 {
+            let shorter = tables[k - 1][b];
+            tables[k][b] = (shorter >> 8) ^ tables[0][(shorter & 0xFF) as usize];
+            b += 1;
+        }
+        k += 1;
+    }
+    tables
 }
 
 /// One shard's entry in the manifest: which file holds the shard, how many live keys it
@@ -358,29 +369,40 @@ impl Manifest {
         out
     }
 
-    /// Decode a manifest from the bytes [`Self::encode`] produced, or `None` if the input is
-    /// truncated, carries a wrong magic / unknown version, or its trailing CRC does not match
-    /// (a torn manifest). TOTAL: never panics. A `None` is treated by load as NO-SNAPSHOT
-    /// (start empty), the safe degradation.
+    /// [`Self::read`] for callers that do not need to know why a manifest cannot be used.
     #[must_use]
     pub fn decode(buf: &[u8]) -> Option<Manifest> {
-        // The trailing 4 bytes are the CRC over everything before them; validate it first.
-        if buf.len() < 4 {
-            return None;
-        }
-        let (body, crc_bytes) = buf.split_at(buf.len() - 4);
-        let stored_crc = u32::from_le_bytes(crc_bytes.try_into().ok()?);
-        if crc32(body) != stored_crc {
-            return None;
+        Self::read(buf).ok()
+    }
+
+    /// Decode a manifest from the bytes that [`Self::encode`] has produced. TOTAL: never panics.
+    ///
+    /// # Errors
+    ///
+    /// The CRC is looked at first, so [`ManifestError::TooNew`] means that the version is really in there.
+    pub fn read(buf: &[u8]) -> Result<Manifest, ManifestError> {
+        let (body, crc) = buf.split_last_chunk().ok_or(ManifestError::Damaged)?;
+        if crc32(body) != u32::from_le_bytes(*crc) {
+            return Err(ManifestError::Damaged);
         }
         let mut r = Reader::new(body);
-        if r.take(4)? != MAGIC {
-            return None;
+        if r.take(4) != Some(&MAGIC) {
+            return Err(ManifestError::Damaged);
         }
-        let version = r.u32()?;
-        if version != MANIFEST_VERSION_BASE && version != MANIFEST_VERSION_DELTA {
-            return None; // an unknown version: do not guess at its layout.
+        match r.u32().ok_or(ManifestError::Damaged)? {
+            version @ (MANIFEST_VERSION_BASE | MANIFEST_VERSION_DELTA) => {
+                Self::read_layout(version, r).ok_or(ManifestError::Damaged)
+            }
+            // Do not guess at its layout.
+            found => Err(ManifestError::TooNew {
+                found,
+                supported: MANIFEST_VERSION_DELTA,
+            }),
         }
+    }
+
+    /// Read everything after the version.
+    fn read_layout(version: u32, mut r: Reader<'_>) -> Option<Manifest> {
         let shards = r.u32()?;
         let save_id = r.u64()?;
         let save_unix_secs = r.u64()?;
@@ -441,49 +463,6 @@ impl Manifest {
             deltas,
         })
     }
-}
-
-/// CLASSIFY a committed manifest's on-disk bytes as loadable-or-not WITHOUT a full decode (#530), so
-/// the boot path can tell a snapshot it CANNOT read (a WELL-FORMED but UNKNOWN format version) apart
-/// from a genuinely missing / torn / foreign file. Returns:
-///
-/// - `Ok(())` when `buf` is NOT a well-formed manifest (too short / wrong magic / a broken trailing
-///   CRC -- all "start empty" degradations, unchanged from [`Manifest::decode`] returning `None`), OR
-///   it IS a well-formed manifest recording a version this binary reads
-///   ([`MANIFEST_VERSION_BASE`] or [`MANIFEST_VERSION_DELTA`]).
-/// - `Err(`[`SnapshotLoadError::UnknownVersion`]`)` when `buf` IS a well-formed manifest (magic +
-///   trailing CRC valid) whose recorded version is NEWER than any this binary reads (above
-///   [`MANIFEST_VERSION_DELTA`]): a dump this binary must not silently discard.
-///
-/// The trailing CRC is validated FIRST so a torn manifest (whose version bytes are untrustworthy) is
-/// treated as no-snapshot, never mis-classified as a version error. TOTAL: never panics.
-pub fn classify_manifest_version(buf: &[u8]) -> Result<(), SnapshotLoadError> {
-    // A torn / truncated manifest carries no trustworthy version: treat as no-snapshot (start empty).
-    if buf.len() < 4 {
-        return Ok(());
-    }
-    let (body, crc_bytes) = buf.split_at(buf.len() - 4);
-    let Ok(crc_arr) = <[u8; 4]>::try_from(crc_bytes) else {
-        return Ok(());
-    };
-    if crc32(body) != u32::from_le_bytes(crc_arr) {
-        return Ok(()); // a torn manifest: the version bytes are not trustworthy.
-    }
-    // The magic + version are the first 8 bytes of the CRC-validated body.
-    if body.len() < 8 || body[0..4] != MAGIC {
-        return Ok(()); // foreign / too short: not our manifest, the safe start-empty path.
-    }
-    let Ok(ver_arr) = <[u8; 4]>::try_from(&body[4..8]) else {
-        return Ok(());
-    };
-    let version = u32::from_le_bytes(ver_arr);
-    if version == MANIFEST_VERSION_BASE || version == MANIFEST_VERSION_DELTA {
-        return Ok(()); // a version this binary reads (base v1 or delta v2); the decode path handles it.
-    }
-    Err(SnapshotLoadError::UnknownVersion {
-        found: version,
-        supported: MANIFEST_VERSION_DELTA,
-    })
 }
 
 /// The fixed header at the head of EACH per-shard snapshot file: `MAGIC`, the format version,
@@ -624,17 +603,6 @@ pub(crate) fn fsync_dir_of(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Read an entire file into a `Vec<u8>`, or `None` if it does not exist / cannot be read. The
-/// load path treats a missing / unreadable file as no-snapshot (start empty), so this collapses
-/// every read error to `None` rather than propagating it.
-#[must_use]
-pub fn read_file(path: &Path) -> Option<Vec<u8>> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
-}
-
 /// A forward-only bounds-checked byte reader for the manifest decode (mirrors the kvcodec's
 /// `Reader`: every read is bounds-checked and a short read returns `None`, never a panic).
 struct Reader<'a> {
@@ -679,6 +647,18 @@ mod tests {
         assert_eq!(crc32(b""), 0);
         // A single bit flip changes the CRC (torn-file detection).
         assert_ne!(crc32(b"hello"), crc32(b"hellp"));
+        // The same as bit by bit, for every length.
+        let data: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(151) ^ 0x5A).collect();
+        for length in 0..data.len() {
+            let mut slow = u32::MAX;
+            for byte in &data[..length] {
+                slow ^= u32::from(*byte);
+                for _ in 0..8 {
+                    slow = (slow >> 1) ^ (0xEDB8_8320 * (slow & 1));
+                }
+            }
+            assert_eq!(crc32(&data[..length]), !slow, "{length}");
+        }
     }
 
     #[test]
@@ -754,11 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_manifest_version_flags_only_a_well_formed_unknown_version() {
-        // A manifest at a version NEWER than any this binary reads (MANIFEST_VERSION_DELTA + 1 -- v2
-        // is a supported delta manifest now, so the unknown bar moved up) is a downgrade / rollback:
-        // well-formed (magic + trailing CRC valid) but unreadable, so it CLASSIFIES as UnknownVersion
-        // rather than the silent no-snapshot `None` the old decode returned (#530).
+    fn a_manifest_that_is_too_new_is_not_a_damaged_one() {
         let newer = Manifest {
             version: MANIFEST_VERSION_DELTA + 1,
             shards: 1,
@@ -772,31 +748,18 @@ mod tests {
             }],
             deltas: Vec::new(),
         };
-        assert_eq!(
-            classify_manifest_version(&newer.encode()),
-            Err(SnapshotLoadError::UnknownVersion {
-                found: MANIFEST_VERSION_DELTA + 1,
-                supported: MANIFEST_VERSION_DELTA,
-            }),
-            "a well-formed newer-version manifest is a classified error, not silent empty"
-        );
-
-        // The CURRENT base version is loadable -> Ok (the normal decode path handles it).
-        let current = Manifest {
-            version: MANIFEST_VERSION_BASE,
-            ..newer.clone()
+        let too_new = ManifestError::TooNew {
+            found: MANIFEST_VERSION_DELTA + 1,
+            supported: MANIFEST_VERSION_DELTA,
         };
-        assert_eq!(classify_manifest_version(&current.encode()), Ok(()));
+        assert_eq!(Manifest::read(&newer.encode()), Err(too_new));
 
-        // A TORN manifest (its version bytes are untrustworthy) stays the safe start-empty path (Ok),
-        // NOT mis-classified as a version error: the CRC is checked before the version is read.
+        // If anything in it has changed, the version may be wrong, too.
         let mut torn = newer.encode();
-        torn[10] ^= 0xFF; // corrupt a body byte so the trailing CRC no longer matches.
-        assert_eq!(classify_manifest_version(&torn), Ok(()));
-
-        // Foreign / too-short / empty buffers are likewise Ok (start empty, unchanged).
-        assert_eq!(classify_manifest_version(b""), Ok(()));
-        assert_eq!(classify_manifest_version(b"IC"), Ok(()));
+        torn[10] ^= 0xFF;
+        for not_a_manifest in [&torn[..], b"", b"IC"] {
+            assert_eq!(Manifest::read(not_a_manifest), Err(ManifestError::Damaged));
+        }
     }
 
     #[test]
@@ -834,12 +797,11 @@ mod tests {
             ],
         };
         let bytes = m.encode();
-        // The wire version is the delta version, and this binary classifies it as loadable.
+        // The wire version is the delta version.
         assert_eq!(
             u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             MANIFEST_VERSION_DELTA
         );
-        assert_eq!(classify_manifest_version(&bytes), Ok(()));
         let decoded = Manifest::decode(&bytes).expect("a v2 delta manifest decodes");
         assert_eq!(decoded, m);
         assert_eq!(decoded.deltas.len(), 2);
@@ -967,7 +929,7 @@ mod tests {
         let path = dir.join("atomic.bin");
         let payload = b"durable bytes".to_vec();
         write_file_atomic(&path, &payload).expect("atomic write succeeds");
-        assert_eq!(read_file(&path).as_deref(), Some(payload.as_slice()));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
         // No stray .tmp remains after a successful rename.
         assert!(!tmp_path(&path).exists());
         // Nor after a failure, which may be due to a full disk.

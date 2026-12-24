@@ -72,14 +72,15 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ironcache_config::Config;
-use ironcache_persist::{SaveMode, SnapshotDir};
+use ironcache_persist::{Problem, SaveMode, SnapshotDir};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{Request, Value};
 
+use crate::boot_snapshot::BootSnapshot;
 use crate::coordinator::{self, Inbox};
 
 /// The INTERNAL cross-shard SAVE verb (mirrors `__ICEXISTS` / `__ICPUBLISH`): the home core
@@ -120,20 +121,11 @@ pub struct PersistState {
     /// handoff save + boot load use the durable `data_dir`. Resolved ONCE at boot from
     /// `config.upgrade_handoff_dir`.
     pub handoff_base: Option<PathBuf>,
-    /// The directory THIS boot LOADS its snapshot from: the tmpfs handoff staging dir when a valid,
-    /// committed handoff manifest is present AND at least as fresh as the durable `data_dir`
-    /// snapshot (the just-completed-upgrade case), else the durable `data_dir`. Resolved ONCE at
-    /// construction (a cheap two-manifest read) so EVERY shard loads from the SAME source and the
-    /// choice cannot flap mid-boot as shards load at different instants.
-    pub boot_load_dir: PathBuf,
-    /// The tmpfs handoff staging dir to REMOVE once every shard has finished load-on-boot -- `Some`
-    /// ONLY when this boot loaded from tmpfs (`boot_load_dir` IS the staging dir). The ephemeral
-    /// handoff must not leak across upgrades; cleanup is coordinated by `shards_pending_load` so it
-    /// runs exactly once, AFTER the last shard has read the snapshot (never mid-load).
-    pub handoff_cleanup_dir: Option<PathBuf>,
+    /// The snapshot that this start loads, as soon as one is chosen ([`Self::boot_snapshot`]).
+    boot: OnceLock<BootSnapshot>,
     /// Countdown of shards that have NOT yet finished load-on-boot, initialized to the shard count.
     /// Each shard decrements it after its load ([`Self::note_shard_loaded`]); the shard that drives
-    /// it to zero removes `handoff_cleanup_dir`. This makes tmpfs cleanup safe under the
+    /// it to zero removes [`BootSnapshot::delete_after_load`]. This makes tmpfs cleanup safe under the
     /// shared-nothing per-shard load (a slower shard is never raced into an empty keyspace).
     pub shards_pending_load: AtomicUsize,
     /// The LIVE node-level persistence stats (last-save time + dirty counter), shared by `Arc` with
@@ -175,17 +167,14 @@ impl PersistState {
         // built-in `/dev/shm` on Linux, but ONLY when it is a real RAM-backed tmpfs mount. `None`
         // (non-Linux / no tmpfs / a disk dir) self-binds every handoff to the durable `data_dir`.
         let handoff_base = crate::handoff::usable_tmpfs_base(config.upgrade_handoff_dir.as_deref());
-        // Resolve, ONCE, which snapshot THIS boot loads from (tmpfs handoff vs durable data_dir).
-        let (boot_load_dir, handoff_cleanup_dir) =
-            resolve_boot_load_dir(&dir, handoff_base.as_deref());
-        Some(Arc::new(PersistState {
+        let state = PersistState {
             handoff_base,
-            boot_load_dir,
-            handoff_cleanup_dir,
             shards_pending_load: AtomicUsize::new(config.shards.max(1)),
             final_save: crate::final_save::FinalSave::new(config),
             ..PersistState::in_dir(dir)
-        }))
+        };
+        state.count_set_aside(&lock(&state.snapshots));
+        Some(Arc::new(state))
     }
 
     /// The state of a server with one shard that saves to `dir`, and with defaults for the rest.
@@ -194,9 +183,8 @@ impl PersistState {
             snapshots: Arc::new(Mutex::new(SnapshotDir::open(&dir))),
             takeover: Mutex::default(),
             handoff_base: None,
-            boot_load_dir: dir.clone(),
+            boot: OnceLock::new(),
             dir,
-            handoff_cleanup_dir: None,
             shards_pending_load: AtomicUsize::new(1),
             stats: Arc::new(ironcache_observe::PersistRuntime::new()),
             saving: std::sync::atomic::AtomicBool::new(false),
@@ -206,6 +194,37 @@ impl PersistState {
             handoff_staged: std::sync::atomic::AtomicBool::new(false),
             final_save: crate::final_save::FinalSave::default(),
         }
+    }
+
+    /// The snapshot that this start loads. The first shard that asks finds out what can be loaded
+    /// ([`BootSnapshot::choose`]). The others wait for it, so that all of them load the same one. That is
+    /// not done before the shards start, because it can take a while, and `/livez` has to answer meanwhile.
+    ///
+    /// If the server must not start with this snapshot, the process ends here.
+    pub fn boot_snapshot(&self, config: &Config) -> &BootSnapshot {
+        self.boot.get_or_init(|| {
+            let staging = self
+                .handoff_base
+                .as_deref()
+                .map(crate::handoff::handoff_staging_dir);
+            let mut snapshots = lock(&self.snapshots);
+            let boot =
+                BootSnapshot::choose(config, &mut snapshots, staging).unwrap_or_else(|refusal| {
+                    tracing::error!("ironcache: {refusal}");
+                    std::process::exit(1)
+                });
+            if !boot.problems.is_empty() {
+                self.stats.set_load_incomplete();
+            }
+            self.count_set_aside(&snapshots);
+            boot
+        })
+    }
+
+    /// Show in INFO and `/metrics` how many damaged snapshots are kept in the data dir.
+    fn count_set_aside(&self, snapshots: &SnapshotDir) {
+        let folders = snapshots.set_aside().len();
+        self.stats.set_snapshots_set_aside(folders as u64);
     }
 
     /// The shared persistence-stats cell (last-save + dirty), for handing into `ServerContext` and
@@ -239,10 +258,11 @@ impl PersistState {
         if self.stats.last_save_unix_secs() != 0 {
             return;
         }
-        // Read the manifest of the snapshot THIS boot actually loaded (`boot_load_dir`): the tmpfs
-        // handoff when the node booted from it (#390), else the durable `data_dir`. So `LASTSAVE`
-        // reflects the loaded snapshot's save time regardless of which source won the boot.
-        if let Some(manifest) = ironcache_persist::read_manifest(&self.boot_load_dir) {
+        // Read the manifest of the snapshot THIS boot actually loaded: the tmpfs handoff when the node
+        // booted from it (#390), else the durable `data_dir`. So `LASTSAVE` reflects the loaded
+        // snapshot's save time regardless of which source won the boot.
+        let dir = self.boot.get().map_or(&self.dir, |boot| &boot.dir);
+        if let Some(manifest) = ironcache_persist::read_manifest(dir) {
             self.stats.set_last_save_unix_secs(manifest.save_unix_secs);
         }
     }
@@ -355,15 +375,35 @@ impl PersistState {
         }
     }
 
+    /// A shard could not load a part of the snapshot `boot`. If the check has not found that, log it, and
+    /// have the next save set the snapshot aside first.
+    pub fn note_load_problem(&self, boot: &BootSnapshot, shard: usize, problem: Problem) {
+        if boot.problems.contains(&problem) {
+            return;
+        }
+        self.stats.set_load_incomplete();
+        tracing::error!(
+            shard,
+            dir = %boot.dir.display(),
+            %problem,
+            "ironcache: a part of the snapshot could be read a moment ago, but not any more; does another \
+             server use the same directory?"
+        );
+        if boot.dir == self.dir {
+            lock(&self.snapshots).add_problem(problem);
+        }
+    }
+
     /// Note that ONE shard has finished its load-on-boot; the shard that drives the countdown to
     /// zero cleans up the ephemeral tmpfs handoff (#390). Cleanup runs EXACTLY ONCE, AFTER the last
     /// shard has read the snapshot -- a per-shard load reads EVERY manifest file, so removing the
-    /// staging dir mid-load would race a slower shard into an empty keyspace. `handoff_cleanup_dir`
-    /// is `Some` only when this boot loaded FROM tmpfs, so a data_dir boot decrements harmlessly.
+    /// staging dir mid-load would race a slower shard into an empty keyspace. Without a handoff there is
+    /// nothing to delete.
     pub fn note_shard_loaded(&self) {
         // fetch_sub returns the PRE-decrement value; `== 1` means this call took it to 0 (last shard).
         if self.shards_pending_load.fetch_sub(1, Ordering::AcqRel) == 1 {
-            if let Some(dir) = self.handoff_cleanup_dir.as_deref() {
+            let boot = self.boot.get();
+            if let Some(dir) = boot.and_then(|boot| boot.delete_after_load.as_deref()) {
                 match crate::handoff::remove_staging_dir(dir) {
                     Ok(()) => tracing::info!(
                         dir = %dir.display(),
@@ -774,9 +814,16 @@ async fn save_all_to_dir(
     // forces a base on the first save (no prior) and on compaction (the chain reached the cap).
     let deltas = durable && ctx.boot.snapshot_deltas && !persist.needs_base();
     let dir = lock(snapshots).path().to_path_buf();
-    let plan = with_snapshots(ctx, snapshots, move |snapshots| snapshots.begin(deltas))
-        .await
-        .map_err(|e| format!("cannot use the snapshot dir {}: {e}", dir.display()))?;
+    let stats = Arc::clone(&persist.stats);
+    let plan = with_snapshots(ctx, snapshots, move |snapshots| {
+        let plan = snapshots.begin(deltas);
+        if durable {
+            stats.set_snapshots_set_aside(snapshots.set_aside().len() as u64);
+        }
+        plan
+    })
+    .await
+    .map_err(|e| format!("cannot use the snapshot dir {}: {e}", dir.display()))?;
     let Some(plan) = plan else {
         tracing::info!("ironcache: the process that has taken over has already saved everything");
         return Ok(());
@@ -938,36 +985,6 @@ pub async fn do_handoff_save_all(
             // The durable fallback IS a normal committed data_dir save.
             do_save_all(persist, inbox, ctx, home, db, save_unix_secs).await
         }
-    }
-}
-
-/// Resolve, ONCE, which snapshot dir THIS boot loads from and whether a tmpfs handoff must be cleaned
-/// up afterward (#390). Prefers the tmpfs handoff staging dir when its manifest reads CLEANLY
-/// (`read_manifest` enforces magic/version/CRC -- #530 fail-closed on a foreign/torn handoff) AND it
-/// is at least as fresh as the durable `data_dir` manifest (a stale leftover from a crashed
-/// upgrade must never shadow a newer durable save). Otherwise the durable `data_dir`, and no cleanup.
-///
-/// Returns `(load_dir, cleanup_dir)`: `cleanup_dir` is `Some(staging)` ONLY when the tmpfs handoff
-/// won, so a data_dir boot never removes a staging dir it did not load from (which could be another
-/// instance's, given the node-local well-known path).
-fn resolve_boot_load_dir(
-    data_dir: &Path,
-    handoff_base: Option<&Path>,
-) -> (PathBuf, Option<PathBuf>) {
-    let Some(base) = handoff_base else {
-        return (data_dir.to_path_buf(), None);
-    };
-    let staging = crate::handoff::handoff_staging_dir(base);
-    let handoff_time = ironcache_persist::read_manifest(&staging).map(|m| m.save_unix_secs);
-    let durable_time = ironcache_persist::read_manifest(data_dir).map(|m| m.save_unix_secs);
-    match (handoff_time, durable_time) {
-        // A valid handoff manifest at least as fresh as the durable one -> load from tmpfs + clean up
-        // (the just-completed-upgrade case, and the crashed-mid-upgrade case where tmpfs is newer).
-        (Some(h), Some(d)) if h >= d => (staging.clone(), Some(staging)),
-        // A valid handoff with no durable snapshot at all -> load from tmpfs + clean up.
-        (Some(_), None) => (staging.clone(), Some(staging)),
-        // No handoff / a stale-or-foreign handoff -> the durable data_dir, no cleanup.
-        _ => (data_dir.to_path_buf(), None),
     }
 }
 
@@ -1296,6 +1313,38 @@ mod tests {
         p.remove_staged_handoff();
         assert!(staging.exists(), "another one has come since");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A start checks the files, but that does not mean that a shard can read them a moment later.
+    #[test]
+    fn a_snapshot_that_a_shard_could_not_load_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("ic-load-problem-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let missing = |file: &str| Problem::File {
+            file: file.to_owned(),
+            what: ironcache_persist::FileProblem::Missing,
+            records: 1,
+        };
+        let set_aside = |state: &PersistState| {
+            let mut snapshots = lock(&state.snapshots);
+            snapshots.begin(false).unwrap().unwrap();
+            snapshots.set_aside().len()
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        ironcache_persist::write_manifest(&dir, 1, 1, Vec::new()).unwrap();
+        let state = PersistState::in_dir(dir.clone());
+        let boot = BootSnapshot {
+            dir: dir.clone(),
+            problems: vec![missing("known")],
+            delete_after_load: None,
+        };
+        state.note_load_problem(&boot, 0, missing("known"));
+        assert!(!state.stats.load_incomplete());
+        assert_eq!(set_aside(&state), 0);
+        state.note_load_problem(&boot, 0, missing("new"));
+        assert!(state.stats.load_incomplete());
+        assert_eq!(set_aside(&state), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The RAII guard serializes: while it is held a second `try_begin_save` is denied, and dropping

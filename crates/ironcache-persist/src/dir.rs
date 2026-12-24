@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The directory with the snapshot of a server, and what a save does there besides writing the data of
 //! the shards: it finds file names that are free, makes the new files the snapshot, and deletes those
-//! that they replace.
+//! that they replace. A snapshot that cannot be loaded as a whole is set aside first ([`crate::check`]).
 
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::check::{self, Checked, Problem};
 use crate::format::{self, DeltaManifestEntry, Manifest, ShardManifestEntry};
 use crate::{MAX_DELTAS_PER_BASE, SaveMode, decide_snapshot_mode};
 
@@ -23,6 +24,8 @@ pub struct SnapshotDir {
     last_id: u64,
     /// Another process has taken over our data and saves here, too.
     handed_over: bool,
+    /// Why the snapshot has to be set aside before it may be replaced.
+    problems: Vec<Problem>,
 }
 
 /// What [`SnapshotDir::begin`] has decided.
@@ -44,7 +47,54 @@ impl SnapshotDir {
             path,
             last_id: 0,
             handed_over: false,
+            problems: Vec::new(),
         }
+    }
+
+    /// Read every file of the snapshot, for a server with `databases` databases, and log what cannot be
+    /// loaded.
+    pub fn check(&mut self, databases: u32) -> Checked {
+        let checked = check::check_snapshot(&self.path, databases);
+        checked.log(&self.path);
+        self.problems.clone_from(&checked.problems);
+        checked
+    }
+
+    /// The snapshot has a problem that [`Self::check`] did not find.
+    pub fn add_problem(&mut self, problem: Problem) {
+        if !self.problems.contains(&problem) {
+            self.problems.push(problem);
+        }
+    }
+
+    /// If there is a problem with the snapshot, keep the files in a folder of their own
+    /// ([`check::set_aside`]). Every save does this first if it has not been done before.
+    ///
+    /// # Errors
+    ///
+    /// The files are not safe there. Nothing has happened to them.
+    pub fn set_aside_if_damaged(&mut self) -> io::Result<()> {
+        if self.problems.is_empty() {
+            return Ok(());
+        }
+        let folder = check::set_aside(&self.path, &self.path, &self.problems).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot set the damaged snapshot aside: {e}"),
+            )
+        })?;
+        tracing::error!(
+            folder = %folder.display(),
+            "ironcache: the damaged snapshot is kept here, where no save touches it"
+        );
+        self.problems.clear();
+        Ok(())
+    }
+
+    /// The folders with damaged snapshots that are kept in this directory.
+    #[must_use]
+    pub fn set_aside(&self) -> Vec<PathBuf> {
+        check::snapshots_set_aside(&self.path)
     }
 
     /// Where it is.
@@ -64,18 +114,30 @@ impl SnapshotDir {
     ///
     /// # Errors
     ///
-    /// The directory cannot be used.
+    /// The directory cannot be used, or it has a damaged snapshot that cannot be set aside.
     pub fn begin(&mut self, deltas: bool) -> io::Result<Option<SavePlan>> {
         std::fs::create_dir_all(&self.path)?;
-        if read_manifest_bytes(&self.path)?.is_none() {
+        if self.handed_over && read_manifest_bytes(&self.path)? != self.manifest {
+            return Ok(None);
+        }
+        let start_over = match check::open_manifest(&self.path) {
+            Ok(manifest) => manifest.is_none(),
+            // It may still be a good one, and there may be another time when it can be read.
+            Err(problem @ Problem::UnreadableManifest(_)) => return Err(io::Error::other(problem)),
+            Err(problem) => {
+                if self.problems.is_empty() {
+                    self.problems.push(problem);
+                }
+                true
+            }
+        };
+        self.set_aside_if_damaged()?;
+        if start_over {
             // This way, files without a manifest always mean that it was lost, and never that the very
             // first save was interrupted.
             self.write_manifest(&Manifest::new(0, 0, Vec::new(), Vec::new()))?;
         }
         let ours = read_manifest_bytes(&self.path)? == self.manifest;
-        if self.handed_over && !ours {
-            return Ok(None);
-        }
         let mut prior = None;
         if ours {
             // A full disk may be the reason why the last save has not come to its end.
@@ -296,6 +358,7 @@ mod tests {
     #[test]
     fn a_save_deletes_what_older_ones_have_left_and_nothing_else() {
         let path = temp_dir("leftovers");
+        write_manifest(&path, 0, 0, Vec::new()).unwrap();
         let other = [
             "delta-shard-0.icd",
             "dump-shard-0-3.icss.bak",

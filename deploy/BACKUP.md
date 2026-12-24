@@ -258,16 +258,24 @@ IronCache snapshot manifest version.
 
 The manifest carries a format version. A base-only snapshot is v1; enabling
 `snapshot_deltas` writes a v2 manifest that a pre-delta binary does **not**
-understand. It always logs this **loudly**, but what happens next is a setting: by
-DEFAULT (`refuse_empty_start_on_version_mismatch = false`, which the chart does not
-override) the older binary boots with an **empty keyspace** -- and a subsequent
-save can then **overwrite your newer dump, losing everything**. Set
+understand. Such a binary logs this **loudly** and, by DEFAULT
+(`refuse_empty_start_on_version_mismatch = false`, which the chart does not
+override), boots with an **empty keyspace**. It first moves your newer dump out of the
+way of its own saves, into a folder in the `data_dir` (versions before that was added
+**overwrite it with their next save**). Set
 `refuse_empty_start_on_version_mismatch = true` (via `extraConfig`) to make it
 fail-CLOSED (refuse to boot) instead -- strongly recommended for any node whose
 data you care about. Either way: **restore onto a binary version >= the one that
 took the backup.** If you must move data to an older version, use the logical
 `DUMP`/`RESTORE` path (section 5), which is manifest-version independent. Keep your
 backups tagged with the IronCache version that produced them.
+
+### A backup that does not load as a whole
+
+The start says so in the log and in INFO (`snapshot_load_status:incomplete`), and serves what it could
+load. Most often a file was not copied, or was cut off. Nothing is lost by this: what you have restored is
+kept in a folder in the `data_dir`. Stop the server with `SHUTDOWN NOSAVE`, delete `dump.manifest` and
+`dump-shard-*`, and restore again.
 
 ---
 

@@ -188,6 +188,24 @@ needs room for two snapshots.
   snapshot of the new one.
 - `SnapshotDir` (`ironcache-persist`) is the only code that picks names, writes the manifest and deletes.
 
+### A damaged snapshot is set aside (ADR-0035)
+
+Load skips a file that is damaged or missing, so the server has less than the snapshot had, and its next
+save would replace what is left of it. Therefore a start reads all files once before the shards load them
+(`check_snapshot`, on all cores):
+
+- Each **problem** is an error in the log: the manifest is damaged, missing, or of a newer version, a file is
+  damaged or missing or cannot be read, or it has keys in databases that the server does not have. The start
+  goes on with the rest, or not at all if there is no rest and `refuse_empty_start_on_version_mismatch` is
+  set. INFO has `snapshot_load_status:incomplete`. `/readyz` does not fail: that would not bring the data
+  back, and would take the rest away, too.
+- **Before a save may replace such a snapshot**, all its files are in `snapshot-set-aside-<id>/`, as hard links,
+  or as copies where the file system has none. If that is not possible, the save fails. The start does it,
+  and if it could not, the next save does. A save also looks at the manifest first, in case it has been
+  damaged while the server was running.
+- The id comes from the names, sizes and times of the files, so further starts use the same folder. Nobody
+  deletes the folder but the operator.
+
 ### Save-backpressure throttle: the concurrent-snapshot p99.9 stopgap (#577)
 
 Yielding between chunks (#571) does NOT bound the save tail: the `c7g` tail bench measured a

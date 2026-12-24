@@ -506,8 +506,8 @@ pub async fn run_drain_loop(
 
     // PERSISTENCE LOAD-ON-BOOT (#58): when a data_dir is configured, THIS shard loads ITS OWN keys
     // from the committed snapshot into its store BEFORE the drain loop services any remote work and
-    // before the shard accepts connections (the drain loop is spawned ahead of the serve loop). A missing / torn / wrong-version file loads NOTHING (the
-    // shard starts empty, today's behavior). With persistence OFF (`None`) this whole block is
+    // before the shard accepts connections (the drain loop is spawned ahead of the serve loop). A
+    // missing / torn / wrong-version file loads NOTHING. With persistence OFF (`None`) this whole block is
     // skipped, so the boot path is byte-unchanged. The store borrow is taken + released inside the
     // synchronous load (no `.await` held across it). SKIPPED in the receiver role (`received`): the
     // store was already installed from the stream above, so a disk load would clobber it.
@@ -2116,9 +2116,10 @@ pub async fn run_local_save(ctx: &ServerContext, request: &Request) -> ShardRepl
 /// snapshot saved with N shards loads CORRECTLY into a node with M != N shards: with fewer shards
 /// no key is lost (every file is read), with more shards no GET misroutes (each key lands on its
 /// real owner). A missing manifest / a missing or torn shard file loads NOTHING for that file (the
-/// shard's keys from it are absent, never corrupt-loaded). Synchronous: the store borrow is taken +
-/// released here (no `.await` held across it), and `now` is read from THIS shard's Env clock (the
-/// determinism seam, ADR-0003: an already-expired key is dropped on load).
+/// shard's keys from it are absent, never corrupt-loaded); [`crate::boot_snapshot`] reports that.
+/// Synchronous: the store borrow is taken + released here (no `.await` held across it), and `now` is read
+/// from THIS shard's Env clock (the determinism seam, ADR-0003: an already-expired key is dropped on
+/// load).
 fn load_shard_on_boot(
     ctx: &ServerContext,
     persist: &Arc<crate::persist::PersistState>,
@@ -2135,12 +2136,13 @@ fn load_shard_on_boot(
     // the SAME count + hash the live serve loop routes with.
     let shard_count = ctx.shards.max(1);
     // Load from the dir THIS boot resolved (#390): the tmpfs upgrade-handoff staging dir when a
-    // valid, fresher-or-equal handoff is present, else the durable `data_dir`. Resolved ONCE at
-    // `PersistState::from_config`, so every shard loads from the SAME source (no mid-boot flap).
-    let load_dir = &persist.boot_load_dir;
-    let (loaded, evicted, over_budget) = {
+    // valid, fresher-or-equal handoff is present, else the durable `data_dir`. Resolved ONCE, by the
+    // first shard that comes here, so every shard loads from the SAME source (no mid-boot flap).
+    let boot = persist.boot_snapshot(&ctx.boot);
+    let load_dir = &boot.dir;
+    let (snapshot, evicted, over_budget) = {
         let mut store = store_rc.borrow_mut();
-        let loaded = ironcache_persist::load_shard_resharded(
+        let snapshot = ironcache_persist::load_shard_resharded(
             &mut store,
             load_dir,
             shard_index,
@@ -2165,8 +2167,12 @@ fn load_shard_on_boot(
         } else {
             (0, false)
         };
-        (loaded, evicted, over_budget)
+        (snapshot, evicted, over_budget)
     };
+    let loaded = snapshot.keys;
+    for problem in snapshot.problems {
+        persist.note_load_problem(boot, shard_index, problem);
+    }
     if loaded > 0 {
         tracing::info!(
             shard = shard_index,

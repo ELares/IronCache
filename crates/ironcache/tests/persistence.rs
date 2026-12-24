@@ -1232,6 +1232,89 @@ async fn a_snapshot_of_an_older_version_loads_and_is_replaced() {
     assert_loads(dir, 3, KEYS, "v").await;
 }
 
+/// What INFO says about loading: `snapshot_load_status` and `snapshots_set_aside`.
+async fn load_status(client: &mut TcpStream) -> (String, String) {
+    // The reply of INFO can come in several parts, that of PING is its end.
+    client
+        .write_all(b"*2\r\n$4\r\nINFO\r\n$11\r\npersistence\r\n*1\r\n$4\r\nPING\r\n")
+        .await
+        .unwrap();
+    let mut info = String::new();
+    while !info.ends_with("+PONG\r\n") {
+        info.push_str(&String::from_utf8(read_one(client).await).unwrap());
+    }
+    let field = |name: &str| {
+        let line = info.lines().find_map(|line| line.strip_prefix(name));
+        line.unwrap_or_else(|| panic!("no {name} in {info}"))
+            .to_owned()
+    };
+    (
+        field("snapshot_load_status:"),
+        field("snapshots_set_aside:"),
+    )
+}
+
+fn status(load: &str, set_aside: &str) -> (String, String) {
+    (load.to_owned(), set_aside.to_owned())
+}
+
+/// The server starts with what is left of a damaged snapshot, and says so. Its saves do not touch the files
+/// of the damaged one. With the good file, everything in it is back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_damaged_snapshot_is_reported_and_kept() {
+    const KEYS: usize = 60;
+    let dir = temp_data_dir("damaged");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 3, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    for i in 0..KEYS {
+        set(&mut c, &format!("k{i}"), "v").await;
+    }
+    assert_eq!(load_status(&mut c).await, status("ok", "0"));
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    let damaged = ironcache_persist::read_manifest(&dir).unwrap().entries[1].clone();
+    let good = std::fs::read(dir.join(&damaged.file)).unwrap();
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 0xFF;
+    std::fs::write(dir.join(&damaged.file), &bad).unwrap();
+    let mut files = files_in(&dir);
+
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    let left = format!(":{}\r\n", KEYS as u64 - damaged.keys);
+    assert_eq!(cmd1(&mut c, "DBSIZE").await, left.into_bytes());
+    assert_eq!(load_status(&mut c).await, status("incomplete", "1"));
+    set(&mut c, "new", "v").await;
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    assert_eq!(load_status(&mut c).await, status("incomplete", "1"));
+    drop(c);
+    server.shutdown_and_join().unwrap();
+
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    assert_eq!(get_raw(&mut c, "new").await, bulk("v"));
+    assert_eq!(load_status(&mut c).await, status("ok", "1"));
+    let kept = files_in(&dir).pop().unwrap();
+    let kept = dir.join(kept);
+    files.insert(0, "README.txt".to_owned());
+    assert_eq!(files_in(&kept), files);
+    assert_eq!(std::fs::read(kept.join(&damaged.file)).unwrap(), bad);
+
+    let repaired = temp_data_dir("repaired");
+    std::fs::remove_dir(&repaired).unwrap();
+    std::fs::rename(&kept, &repaired).unwrap();
+    std::fs::write(repaired.join(&damaged.file), good).unwrap();
+    assert_loads(repaired, 2, KEYS, "v").await;
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    assert_eq!(load_status(&mut c).await, status("ok", "0"));
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Count the committed delta files (`dump-shard-<n>-<base>-delta-<epoch>.icsd`) present in `dir`.
 fn count_delta_files(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir)

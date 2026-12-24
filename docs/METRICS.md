@@ -98,6 +98,7 @@ monotonic; graph them with `rate()`.
 | `ironcache_maxmemory_bytes`                      | gauge | (none) | Effective `maxmemory` ceiling in bytes (`0` means unlimited). |
 | `ironcache_persistence_last_save_unixtime`       | gauge | (none) | Unix seconds of the last successful save (`0` when persistence is off / no save yet). |
 | `ironcache_persistence_rdb_changes_since_save`   | gauge | (none) | Changes since the last save (the dirty counter; `0` when persistence is off). |
+| `ironcache_persistence_snapshots_set_aside`      | gauge | (none) | Damaged snapshots that are kept in the data dir until somebody deletes them (as of the start or the last save). |
 | `ironcache_replication_link_up`                  | gauge | (none) | `1` when this node's replication link is up (a replica's link to its master; a master/standalone is `1`). |
 | `ironcache_replication_lag_offset`               | gauge | (none) | Replication lag in LOGICAL WRITE OFFSETS (a replica's own lag; a master's worst replica; `0` when caught up / standalone / link down). |
 
@@ -197,6 +198,8 @@ IronCache actually emits are listed.
 | `# Persistence`  | `rdb_bgsave_in_progress` | `1` while a background save runs. |
 | `# Persistence`  | `rdb_last_save_time` | Unix seconds of the last save (matches `ironcache_persistence_last_save_unixtime`). |
 | `# Persistence`  | `rdb_last_bgsave_status` | `ok` / `err` of the last background save (NOT a `/metrics` series; see the commented rule in the alerts file). |
+| `# Persistence`  | `snapshot_load_status` | `ok`, or `incomplete` if this start could not load all of the snapshot. |
+| `# Persistence`  | `snapshots_set_aside` | Damaged snapshots in the data dir (matches `ironcache_persistence_snapshots_set_aside`). |
 | `# Stats`        | `total_connections_received` / `total_commands_processed` | Since-start totals (match the `*_total` counters). |
 | `# Stats`        | `instantaneous_ops_per_sec` | Recent commands-per-second rate (#549). |
 | `# Stats`        | `expired_keys` / `evicted_keys` | Match the `*_keys_total` counters. |

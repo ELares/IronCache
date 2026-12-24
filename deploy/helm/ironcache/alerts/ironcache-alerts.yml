@@ -143,6 +143,17 @@ groups:
           summary: "IronCache last save is stale with unsaved changes ({{ $labels.instance }})"
           description: "The last successful save on {{ $labels.instance }} is over 1h old and there are {{ with query \"ironcache_persistence_rdb_changes_since_save\" }}{{ . | first | value }}{{ end }} unsaved changes. Data written since the last save is at risk on a crash."
 
+      - alert: IronCacheSnapshotSetAside
+        # A start could not load all of its snapshot, and has kept the files. This
+        # goes on until somebody deletes the folder (docs/RUNBOOK.md, "Damaged
+        # snapshot").
+        expr: ironcache_persistence_snapshots_set_aside > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "IronCache could not load all of a snapshot ({{ $labels.instance }})"
+          description: "{{ $labels.instance }} has started without a part of its data, because its snapshot is damaged or too new. The files are in snapshot-set-aside-* in the data dir."
+
 # ---------------------------------------------------------------------------
 # INFO-only signals (NOT native /metrics series).
 #
