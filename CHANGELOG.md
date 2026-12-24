@@ -31,6 +31,22 @@ breaking changes until `1.0.0`).
   the first inherited fd (fd 3, unchanged for the single-socket default) -- a `resp_listener_fd`
   selector guarding a future multi-socket unit from binding the RESP listener to the wrong socket.
 
+### Fixed
+
+- **A full cache follows its clients to other keys again.** Under the default policy
+  (`allkeys-lru`), once every stored key had been read, each new key was evicted to make room for the
+  next one, for as long as the server ran. Popularity now fades when a key is no longer used, and an
+  eviction costs the same however many keys a shard holds; it used to scan the whole shard for every
+  64 of them. ADR-0032 describes the design and supersedes ADR-0008; docs/design/EVICTION.md now says
+  what exists and what does not.
+- `allkeys-random`, `volatile-random`, `allkeys-lfu` and `volatile-lfu` no longer search a list of all
+  keys for each key that is added or removed, nor keep a second copy of every key.
+- `volatile-ttl` evicts the keys nearest to their deadline first. It used to ignore the deadline.
+- `OBJECT FREQ` returns the number that the `*-lfu` policies go by (0 to 127, exact up to 16).
+  Overwriting a key counts as a use, like reading it, and so does `TOUCH`.
+- Changing `maxmemory-policy` or an encoding threshold with `CONFIG SET` no longer stalls a server
+  that holds many keys. Each such change used to set the policy up again from all of them.
+
 ### Changed
 
 - Socket activation now follows the `sd_listen_fds(3)` `unset_environment` convention (issue #389):

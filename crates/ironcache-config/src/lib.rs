@@ -889,8 +889,8 @@ impl Default for Config {
             default_resp3: false,
             maxmemory: 0,
             // ADR-0007: cache mode default is eviction-ON with a Redis-recognized
-            // name, NOT noeviction. allkeys-lru is the typical cache default; the
-            // FIFO-class engine (ADR-0008) serves it.
+            // name, NOT noeviction. allkeys-lru is the typical cache default (how it
+            // is served: ADR-0032).
             maxmemory_policy: "allkeys-lru".to_owned(),
             requirepass: None,
             timeout_secs: 0,

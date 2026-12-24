@@ -49,6 +49,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod encoding;
+mod evict;
 pub mod kvobj;
 
 /// Re-export the per-shard table value type at the crate root so the store-public
@@ -79,7 +80,7 @@ use hashbrown::{DefaultHashBuilder, HashMap, HashSet};
 // growth with NO power-of-two doubling trough. The flip was decided on the full measured
 // record (see #285): a UNIFORM memory win (never worse than hashbrown; 3.5-4.8% of total
 // bytes better at hashbrown's trough keycounts), 2.2x faster full-table iteration (the
-// eviction-refill / snapshot / flush walks), and throughput PARITY across five
+// eviction / snapshot / flush walks), and throughput PARITY across five
 // independent paired rounds -- with an accepted, documented ~5% CPU-cycles premium
 // (instruction count from the wider fingerprint scan; NOT TLB, per the hugepages A/B)
 // that no realistic bottleneck profile surfaced as qps. With `--features
@@ -89,14 +90,14 @@ use hashbrown::{DefaultHashBuilder, HashMap, HashSet};
 use hashbrown::{HashTable, hash_table::Entry as TableEntry};
 #[cfg(not(feature = "hashbrown-index"))]
 use ironcache_dashtable::index::{DashIndex as HashTable, Entry as TableEntry};
-use ironcache_eviction::{EvictionPolicy, Policy, VictimStrategy, map_policy_name};
 use ironcache_storage::{
     AccountingHook, CountingAccounting, DataType, EncodingThresholds, EvictionHook, ExpireWrite,
     Keyspace, MoveMode, MoveOutcome, NewValue, NullEviction, OccupiedEntry, OccupiedEntryMut,
-    RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis, ValueRef, VictimFreq, WatchEntry,
+    RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis, ValueRef, WatchEntry,
 };
 use std::hash::BuildHasher;
 use std::sync::Arc;
+use std::sync::atomic::{Ordering, fence};
 
 /// The FIXED-SEED stable key hash that the SCAN cursor iterates in ascending order
 /// (KEYSPACE.md "the full hash recomputed from the embedded key"). It is a small
@@ -277,9 +278,9 @@ fn scan_plan<'a>(
 /// The per-shard store: one `hashbrown::HashMap` per logical database, plus the
 /// eviction and accounting hooks fired from inside the primitives.
 ///
-/// Generic over the hook types so PR-3 can swap in the real S3-FIFO eviction and
-/// the jemalloc accounting without touching the waist; PR-2a defaults to
-/// [`NullEviction`] and [`CountingAccounting`].
+/// Generic over the hook types so that the eviction policy and the accounting can be
+/// swapped without touching the waist. The server plugs in `ironcache_eviction::Policy`; the
+/// defaults are [`NullEviction`] and [`CountingAccounting`].
 /// A boxed ring-drain callback for the #515 zero-copy fence, wrapped so it satisfies the
 /// `#[derive(Debug)]` on [`ShardStore`] (a closure is not `Debug`, unlike the `WriteObserver: Debug`
 /// bound the observer uses). Prints opaquely.
@@ -354,10 +355,10 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// tables to a dedicated persist thread that reads them OFF the serving core, with NO
     /// O(N) serving-side copy. The datapath stays uncontended:
     /// - GET reads through the `Arc` as a SHARED deref ([`Self::slot_table`]) -- no
-    ///   `Arc::get_mut`, no atomic on the read path (the freq bump goes through the
-    ///   interior-mutable [`Entry::bump_freq_shared`], gated OFF while a save holds a
-    ///   frozen clone, see [`Self::saving`], so no datapath thread ever mutates a shared
-    ///   frozen pointee -- the soundness crux).
+    ///   `Arc::get_mut`, no atomic on the read path. The usage counter is written through the
+    ///   interior-mutable [`Entry::set_freq`], but never on a table that a save still shares
+    ///   ([`may_count`]), so no datapath thread ever mutates a shared frozen pointee -- the
+    ///   soundness crux.
     /// - A write takes `Arc::make_mut` ([`Self::slot_table_mut`]): the COMMON (not-saving)
     ///   case is `strong_count == 1`, an uncontended in-place mutate; while a save holds a
     ///   frozen clone of this slot (`strong_count > 1`) the FIRST write DEEP-CLONES the
@@ -383,7 +384,8 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// SCAN order hash ([`scan_hash`], a fixed-seed stable hash); this one only needs to
     /// be a good table hash and may vary run-to-run.
     hasher: DefaultHashBuilder,
-    /// The eviction policy hook (no-op in PR-2a).
+    /// The eviction policy (ADR-0032). It holds nothing per key, so it has to be told of uses
+    /// only, not of keys that come and go.
     eviction: E,
     /// The accounting hook (logical-byte counter in PR-2a). It is fed the same
     /// add/sub deltas as [`Self::used`] so a PR-3 hook (jemalloc) sees every
@@ -428,17 +430,16 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// [`ScanCursor::SHARD_BITS`] when more than one shard is configured. Set ONCE at
     /// construction from the boot shard count; the store reads no shard topology otherwise.
     scan_band_bits: u32,
-    /// The cache-mode AMORTIZED-EVICTION POOL: a small BOUNDED, TRANSIENT staging buffer
-    /// of victim candidates harvested by ONE table scan ([`Self::refill_evict_pool`]) and
-    /// consumed across MANY eviction episodes ([`Self::evict_to_fit_pooled`]), so the O(N)
-    /// scan is amortized over up to [`EVICT_POOL_CAP`] evictions (EVICTION.md, Redis
-    /// evict.c eviction pool). It is BOUNDED by `EVICT_POOL_CAP` and so is NOT per-key
-    /// state: it never grows with the keyspace, preserving the zero-per-key-state memory
-    /// property of the cache-mode policy. It is stored HOTTEST-LAST (sorted so the COLDEST
-    /// victim is at the BACK), so an eviction episode takes the coldest with an O(1)
-    /// `pop` (never `remove(0)`). Empty at rest and between refills; only the cache-mode
-    /// (`TableScanLowestFreq`) path ever touches it (the roster path is unchanged).
-    evict_pool: Vec<PoolCandidate>,
+    /// The table where the search for keys to evict goes on (see [`evict`]): table
+    /// `hand % slots` of database `hand / slots`.
+    hand: usize,
+    /// Keys found by that search and not needed yet, the next one to go last. There are at most
+    /// as many as the largest table holds, and each is checked again when its turn comes.
+    victims: Vec<evict::Victim>,
+    /// For each of [`Self::dbs`]' tables, whether it may hold a key with a deadline. It is set when
+    /// one goes in and cleared when the hand finds none, so that a `volatile-*` policy does not
+    /// search a large keyspace again and again for keys that are not there.
+    may_expire: Vec<Vec<bool>>,
     /// The OPTIONAL data-plane WRITE OBSERVER (HA-5a): a background sink that observes
     /// EVERY applied write to this shard (create/overwrite/in-place edit/TTL change ->
     /// [`WriteObserver::on_put`]; delete/expiry/flush/eviction -> [`WriteObserver::on_remove`]).
@@ -525,17 +526,15 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// SAVE-IN-PROGRESS flag (#576 per-slot Arc-COW): `true` for exactly the window a
     /// [`Self::begin_save`] freeze is outstanding (a persist thread holds `Arc` clones of
     /// this shard's slot tables), cleared by [`Self::end_save`] once that thread has
-    /// finished reading + dropped its frozen clones. It gates ONE thing on the datapath:
-    /// the interior-mutable S3-FIFO freq bump ([`Entry::bump_freq_shared`]) on the GET /
-    /// rmw READ path, which is the ONLY datapath write that reaches a stored pointee
-    /// through a SHARED `&Entry` (every other write funnels through `Arc::make_mut`, which
-    /// COW-copies a frozen slot first). While a save holds a frozen clone, a freq bump on
-    /// a not-yet-COW'd slot would mutate a byte the persist thread is concurrently reading
-    /// (a data race), so it is SKIPPED for the save window -- a tiny, bounded S3-FIFO
-    /// fidelity loss (the freq stays put; eviction is unaffected outside the short save)
-    /// traded for snapshot-read soundness. A plain `bool` (NOT an atomic): the shard is
-    /// single-threaded (ADR-0002/0005), set/cleared through `&mut self` on the owning core
-    /// and read through the same core's read path; the persist thread NEVER touches it.
+    /// finished reading + dropped its frozen clones. It gates ONE thing on the datapath: the
+    /// usage counter on the entries ([`Entry::set_freq`]), which is the ONLY datapath write
+    /// that reaches a stored pointee through a SHARED `&Entry` (every other write funnels
+    /// through `Arc::make_mut`, which COW-copies a frozen slot first). Writing it on a
+    /// not-yet-COW'd slot would mutate a byte the persist thread is concurrently reading (a
+    /// data race). So while this is set, the counters in a slot stay as they are until the
+    /// slot is no longer shared ([`may_count`]). A plain `bool` (NOT an atomic): the shard is
+    /// single-threaded (ADR-0002/0005), set/cleared through `&mut self` on the owning core and
+    /// read through the same core's read path; the persist thread NEVER touches it.
     saving: bool,
 }
 
@@ -581,97 +580,6 @@ pub trait WriteObserver: std::fmt::Debug {
     fn on_remove(&mut self, db: u32, key: &[u8]);
 }
 
-/// The store-side [`VictimFreq`] the eviction policy reads through during
-/// `select_victim` (freq-in-object). It borrows the store's per-DB tables + the table
-/// hasher so it can look up the live entry for a candidate `(db, key)` and read or
-/// decrement its 2-bit S3-FIFO promote frequency (which now lives ON the entry).
-///
-/// `evict_to_fit` SPLITS the `ShardStore` borrow (`&mut self.eviction` plus this over
-/// `&mut self.dbs`) so the policy can read the freq out of the tables WITHOUT a
-/// double-borrow of `self`. It mirrors `db_index`'s clamp (the command layer validates
-/// the db range upstream; the clamp is the same defensive backstop).
-struct TableVictimFreq<'a> {
-    dbs: &'a mut [Vec<Arc<HashTable<Entry>>>],
-    hasher: &'a DefaultHashBuilder,
-    /// The per-DB slot count (a copy of [`ShardStore::slots`]) so this can route a probe
-    /// key to its slot table exactly as the store does.
-    slots: usize,
-}
-
-impl TableVictimFreq<'_> {
-    /// The clamped map index for `db` (same backstop as [`ShardStore::db_index`]).
-    fn db_index(&self, db: u32) -> usize {
-        (db as usize).min(self.dbs.len().saturating_sub(1))
-    }
-}
-
-impl VictimFreq for TableVictimFreq<'_> {
-    fn get(&self, db: u32, key: &[u8]) -> Option<u8> {
-        let db_idx = self.db_index(db);
-        let h = self.hasher.hash_one(key);
-        // Route to the key's slot table; an untouched DB (empty slot `Vec`) yields None.
-        self.dbs
-            .get(db_idx)?
-            .get(slot_index(key, self.slots))?
-            .find(h, |e| e.key() == key)
-            .map(Entry::freq)
-    }
-
-    fn dec(&mut self, db: u32, key: &[u8]) {
-        let db_idx = self.db_index(db);
-        let h = self.hasher.hash_one(key);
-        let slot = slot_index(key, self.slots);
-        // A second-chance freq decrement is a MUTATION, so it takes `Arc::make_mut` (COW):
-        // during a save this deep-clones a still-frozen slot before writing (so the persist
-        // thread's frozen view is untouched), then decrements the fresh copy; outside a save
-        // it is an uncontended in-place `&mut` (strong_count == 1).
-        if let Some(obj) = self
-            .dbs
-            .get_mut(db_idx)
-            .and_then(|d| d.get_mut(slot))
-            .map(Arc::make_mut)
-            .and_then(|t| t.find_mut(h, |e| e.key() == key))
-        {
-            obj.dec_freq();
-        }
-    }
-}
-
-/// The cache-mode eviction-pool size: the small BOUNDED set of victim candidates one
-/// table scan harvests, then consumes across many eviction episodes (EVICTION.md
-/// amortized cache-mode eviction). It is the SCAN AMORTIZATION FACTOR: one O(N) refill
-/// scan is amortized over up to `EVICT_POOL_CAP` evictions, so a cache pinned at
-/// capacity pays the O(N) scan once per `EVICT_POOL_CAP` evictions instead of once per
-/// eviction episode. This is Redis's eviction-pool idea (evict.c `EVPOOL_SIZE`); 64 is
-/// large enough to amortize the scan well while staying tiny relative to any real
-/// keyspace (so the pool is never per-key state, see [`PoolCandidate`]).
-const EVICT_POOL_CAP: usize = 64;
-
-/// One harvested cache-mode eviction candidate, held in the BOUNDED, TRANSIENT
-/// [`ShardStore::evict_pool`]. This is NOT per-key state: the pool holds at most
-/// [`EVICT_POOL_CAP`] entries no matter how large the keyspace grows, so it does not
-/// scale with N and preserves the zero-per-key-state memory property of the cache-mode
-/// policy (the eviction policy itself still holds nothing per key; the 2-bit access
-/// `freq` lives ON the stored object). The pool is a short-lived staging buffer for
-/// the coldest victims a refill scan found, drained as eviction episodes consume it and
-/// re-validated against the live table on every pop (a pooled key may have been
-/// deleted / overwritten / expired / persisted since the refill).
-///
-/// The fields are exactly the cache-mode total-order keys (EVICTION.md, ADR-0003):
-/// `freq` (the LFU primary key), the `scan_hash` of `key`, the raw `key` bytes, and the
-/// `db` final tie-break, so the pool can be ordered by the SAME deterministic total
-/// order the full-scan path used.
-#[derive(Debug)]
-struct PoolCandidate {
-    /// The candidate's logical db (the final, total-order tie-break).
-    db: u32,
-    /// The candidate key bytes (owned: the table entry it was read from may be gone or
-    /// moved by a resize by the time the pool is consumed).
-    key: Box<[u8]>,
-    /// The in-object 2-bit access frequency at refill time (the LFU sort primary key).
-    freq: u8,
-}
-
 /// One WATCH per-key version slot (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Held in
 /// [`ShardStore::watch_versions`] only while the key is watched.
 #[derive(Debug, Clone, Copy)]
@@ -685,16 +593,36 @@ struct WatchSlot {
 }
 
 impl ShardStore<NullEviction, CountingAccounting> {
-    /// A store with `databases` logical DBs and the PR-2a default hooks (no-op
-    /// eviction, logical-byte accounting).
+    /// A store with `databases` logical DBs and the default hooks (it never evicts, and
+    /// accounts in logical bytes).
     #[must_use]
     pub fn new(databases: u32) -> Self {
         ShardStore::with_hooks(databases, NullEviction, CountingAccounting::new())
     }
 }
 
+/// Whether the usage counters of the entries in `slot` may be written now.
+///
+/// SOUNDNESS (#576): they are written through a SHARED `&Entry` ([`Entry::set_freq`]), and while a
+/// save is on, the persist thread may be reading the very same entries through its clone of `slot`.
+/// Only a holder can make a clone. So once this shard is the only holder, as it is of a slot that was
+/// copied because it was written to, it stays the only one until it makes a clone itself. The fence
+/// pairs with the drop of the last other clone, as in `Arc::get_mut`, which would need a `&mut`.
+/// Outside a save there is only the flag to test, with no atomic on the read path.
+#[inline]
+fn may_count(slot: &Arc<HashTable<Entry>>, saving: bool) -> bool {
+    if !saving {
+        return true;
+    }
+    let ours = Arc::strong_count(slot) == 1;
+    if ours {
+        fence(Ordering::Acquire);
+    }
+    ours
+}
+
 impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
-    /// A store with explicit hooks (PR-3 supplies the real S3-FIFO/jemalloc hooks).
+    /// A store with explicit hooks.
     pub fn with_hooks(databases: u32, eviction: E, accounting: A) -> Self {
         let n = databases.max(1) as usize;
         // One EMPTY slot `Vec` per DB: the `slots` per-slot tables (#570) are filled
@@ -716,10 +644,10 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             // pre-coordinator byte-identical SCAN behavior. The boot path sets the real
             // reserved-band width via [`Self::with_scan_band_bits`] when shards > 1.
             scan_band_bits: 0,
-            // Empty at boot: the cache-mode eviction pool is filled lazily by the first
-            // over-budget refill scan and drained as eviction episodes consume it. It is
-            // BOUNDED by EVICT_POOL_CAP, never per-key state.
-            evict_pool: Vec::new(),
+            hand: 0,
+            victims: Vec::new(),
+            // Filled in step with `dbs`, on each DB's first write.
+            may_expire: vec![Vec::new(); n],
             // No write observer at boot (HA-5a): the static datastore path and the raft
             // control plane never observe. The fast-path gate `repl_active` is `false`, so
             // every write funnel site does a single bool test and proceeds (the same cost
@@ -741,8 +669,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             // store built without an explicit snapshot is byte-identical to the pre-runtime-threshold
             // behavior. The boot/serve path installs the live snapshot via `set_encoding_thresholds`.
             encoding_thresholds: EncodingThresholds::defaults(),
-            // No save in flight at boot (#576): the datapath bumps the S3-FIFO freq
-            // normally; only a live `begin_save` freeze flips this on for its window.
+            // No save in flight at boot (#576).
             saving: false,
         }
     }
@@ -830,6 +757,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             // `FrozenSlot` soundness doc for why sending the frozen `Arc` is sound.
             #[allow(clippy::arc_with_non_send_sync)]
             dbv.resize_with(slots, || Arc::new(HashTable::new()));
+            self.may_expire[db as usize].resize(slots, false);
         }
         let per_slot = additional.div_ceil(slots);
         for table in dbv.iter_mut() {
@@ -892,8 +820,30 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             // deliberate for the #576 cross-thread freeze/COW; the `!Send`/`!Sync` inner is expected.
             #[allow(clippy::arc_with_non_send_sync)]
             dbv.resize_with(slots, || Arc::new(HashTable::new()));
+            self.may_expire[db_idx].resize(slots, false);
         }
         Arc::make_mut(&mut dbv[slot])
+    }
+
+    /// The stored entry for `key`, after counting this use of it in its usage counter, which the
+    /// eviction policy goes by. Every use of a live key comes through here once: a read, a
+    /// read-modify-write or an overwrite.
+    ///
+    /// A use is not counted while a save shares the slot ([`may_count`]).
+    #[inline]
+    fn touch(&mut self, db_idx: usize, key: &[u8]) -> Option<&Entry> {
+        let h = self.key_hash(key);
+        let slot = self.dbs.get(db_idx)?.get(slot_index(key, self.slots))?;
+        let entry = slot.find(h, |e| e.key() == key)?;
+        if may_count(slot, self.saving) {
+            let freq = entry.freq();
+            let next = self.eviction.on_access(freq);
+            // Most uses of a popular key leave the counter as it is. Do not dirty its cache line.
+            if next != freq {
+                entry.set_freq(next);
+            }
+        }
+        Some(entry)
     }
 
     /// The WATCH write-funnel NOTIFY (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Called
@@ -1119,7 +1069,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
 
     /// The lazy expiry-on-read backstop (EXPIRATION.md). If `key` in `db` is
     /// present but its deadline has passed at `now`, remove it (firing the
-    /// eviction/accounting remove hooks) and report it gone. Returns whether a
+    /// accounting hook) and report it gone. Returns whether a
     /// LIVE entry remains for the key afterwards.
     ///
     /// `db` is the validated logical DB id passed to the hooks; `db_idx` is the
@@ -1141,14 +1091,14 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             // logically expired (absent) but does NOT physically remove it. Removal comes
             // ONLY from the replication stream (the primary's StreamDel), so the replica
             // never pre-empts the primary's own expiry, never double-counts `expired_keys`,
-            // and never fires on_remove/account_sub for an expiry the primary owns. A
+            // and never fires account_sub for an expiry the primary owns. A
             // re-SET on the primary before its reaper fires arrives as a StreamPut and
             // overwrites the still-resident entry; the eventual StreamDel removes it.
             if self.passive {
                 return false;
             }
             // Route the removal through the WRITE FUNNEL (`remove_object`): it fires
-            // on_remove + account_sub AND `touch_watch`, so a watched key that lazily
+            // account_sub AND `touch_watch`, so a watched key that lazily
             // expires between WATCH and EXEC is dirtied (the lazy-expiry dirty signal).
             // Inlining the remove here would skip that notify and rest the dirty signal
             // ONLY on the present/absent fallback. The lazy-backstop counter is bumped
@@ -1177,7 +1127,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             .is_some_and(|t| t.find(h, |e| e.key() == key).is_some())
     }
 
-    /// Insert or replace `key`'s object, adjusting the accounting/eviction hooks for
+    /// Insert or replace `key`'s object, adjusting the accounting hook for
     /// the byte delta. Returns whether a live entry existed before (overwrite vs
     /// create). Caller guarantees any due expiry already ran.
     ///
@@ -1200,6 +1150,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // bytes (any write touches the version, matching Redis).
         self.touch_watch(db, key);
         let new_bytes = obj.accounted_bytes();
+        let has_deadline = obj.expire_at().is_some();
         let h = self.key_hash(key);
         let hasher = self.hasher.clone();
         // Replace inside the entry scope, capturing any old weight, then update the
@@ -1213,15 +1164,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         ) {
             TableEntry::Occupied(mut e) => {
                 let old = e.get().accounted_bytes();
-                // freq-in-object: a reused key KEEPS its S3-FIFO promote frequency
-                // (the policy semantic "a replaced key carries its frequency"). The
-                // freq now lives ON the entry, so an upsert that swaps the value
-                // would reset it to 0 unless we carry the old entry's freq onto the
-                // new entry here. (The policy's on_remove/on_insert below only moves
-                // the KEY between queues; the freq is the store's to preserve.)
-                let old_freq = e.get().freq();
-                let mut obj = obj;
-                obj.set_freq(old_freq);
+                // The usage counter belongs to the key, so the new value takes it over.
+                obj.set_freq(e.get().freq());
                 *e.get_mut() = obj;
                 Some(old)
             }
@@ -1230,24 +1174,12 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                 None
             }
         };
-        // A value REPLACE does NOT change the key's eviction-policy membership: the key
-        // stays tracked, at its current FIFO position, with its carried freq (set above).
-        // S3-FIFO is insertion-ordered (a write is an access that bumps freq, never a
-        // reposition), so the policy needs NO notification - only the accounting byte
-        // delta. Firing on_remove + on_insert here was both a fidelity wart (it moved the
-        // key to the back of its queue) AND, with the freq-in-object policy's O(N)
-        // on_remove queue splice, an O(N) cost on EVERY replace (catastrophic on a large
-        // keyspace: it halved the head-to-head throughput). Only a TRUE insert (a new key,
-        // the Vacant arm) enters the policy; a true delete/eviction fires on_remove via
-        // `remove_object`.
         if let Some(old) = old_bytes {
-            // Replace: accounting only, no policy churn (the key stays tracked in place).
             self.account_sub(old);
-            self.account_add(new_bytes);
-        } else {
-            // Fresh insert: the new key enters the eviction policy's queues.
-            self.account_add(new_bytes);
-            self.eviction.on_insert(db, key, new_bytes);
+        }
+        self.account_add(new_bytes);
+        if has_deadline {
+            self.may_expire[db_idx][slot_index(key, self.slots)] = true;
         }
         // Write observer (HA-5a): a create or overwrite of `key` is an applied write. Fire
         // the post-image AFTER the table mutation + accounting (so the entry the observer
@@ -1264,7 +1196,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// arm, where the caller guarantees any due expiry already ran, so an existing entry
     /// is live) AND for an expiry removal: BOTH the lazy backstop ([`Self::expire_if_due`])
     /// and the active reaper ([`Self::reap_if_expired`]) route the actual removal through
-    /// here, so on_remove + account_sub + the WATCH notify fire on every removal path.
+    /// here, so account_sub + the WATCH notify fire on every removal path.
     ///
     /// `db` is the validated logical DB id passed to the hooks; `db_idx` is the
     /// (possibly clamped) Vec index for the map (see [`Self::db_index`]).
@@ -1293,7 +1225,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         };
         if let Some(bytes) = removed {
             self.account_sub(bytes);
-            self.eviction.on_remove(db, key, bytes);
             // Write observer (HA-5a): a removal is an applied write. Fire AFTER the entry has
             // left the table, gated behind `repl_active`. Because EVERY removal path funnels
             // through here (explicit delete, the rmw Delete arm, the lazy expiry backstop and
@@ -1340,7 +1271,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         };
         if existed {
             self.account_sub(bytes);
-            self.eviction.on_remove(db, key, bytes);
             // Write observer (HA-5a): the in-place Delete / emptied-collection path also
             // removes the key, so it is an applied removal. Fire AFTER the entry has left the
             // table, gated behind `repl_active`.
@@ -1372,6 +1302,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             .and_then(|t| t.find_mut(h, |e| e.key() == key))
         {
             obj.set_expire_at(deadline);
+            if deadline.is_some() {
+                self.may_expire[db_idx][slot] = true;
+            }
         }
     }
 
@@ -1464,8 +1397,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// through [`Arc::make_mut`] on the slot, which -- with the pin holding a second strong ref -- deep-
     /// clones the slot into a fresh table and leaves THIS pin sole-owning the ORIGINAL blob (the #576
     /// COW). The rest of the blob is NOT part of this promise: a CONCURRENT read of the still-shared
-    /// (pre-COW) entry may interior-mutably bump the S3-FIFO freq bits in the FLAGS byte (`blob[2]`,
-    /// via [`Entry::bump_freq_shared`]). That is SOUND for the send precisely because the flags byte
+    /// (pre-COW) entry may interior-mutably write the usage counter in the FLAGS byte (`blob[2]`,
+    /// via [`Entry::set_freq`]). That is SOUND for the send precisely because the flags byte
     /// sits BEFORE the key and the value range sits AFTER it (`2 < val_off`; see
     /// [`Entry::str_value_bytes`]), so the freq write and the kernel's value read touch STRICTLY
     /// DISJOINT bytes -- no torn value, no data race on any shared location. INVARIANT: the pinned
@@ -1533,40 +1466,10 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         if !self.expire_if_due(db, db_idx, key, now) {
             return None;
         }
-        // freq-in-object: the S3-FIFO 2-bit promote frequency lives ON the stored entry,
-        // and the store bumps the just-accessed entry INLINE here (it already holds the
-        // entry, so this is O(1) with NO policy lookup). The eviction policy no longer
-        // owns a per-key index, and the per-access `on_access` policy call is GONE from
-        // the hot path (the no-op policies do nothing with it, and the FIFO-class engine
-        // reads the freq off the object at `select_victim` time via `VictimFreq`).
-        let h = self.key_hash(key);
-        // SHARED READ (#576 prerequisite): the GET hot path looks the entry up with the
-        // SHARED `find` (not `find_mut`) and bumps the S3-FIFO freq through the entry's
-        // INTERIOR-MUTABLE `bump_freq_shared` accessor, so a hit needs NO `&mut` on the
-        // table or the entry -- the whole read path is a shared borrow. This decouples the
-        // freq bump from `&mut` so a later per-slot Arc-COW value never triggers
-        // `Arc::get_mut`'s refcount check on a plain GET (the measured driver of the Arc
-        // regression). The bump is BYTE-IDENTICAL to the old `find_mut(..).bump_freq()`, so
-        // eviction picks the same victims. Still a SINGLE probe (#511): one `find` both
-        // bumps (via the shared accessor) and yields the view. `expire_if_due` above
-        // returned true, so the key's slot table exists (the DB is touched, #570), hence
-        // `slot_table(..)` is `Some`.
-        //
-        // #576 SOUNDNESS GATE: `bump_freq_shared` is the ONLY datapath write reaching a
-        // stored pointee through a SHARED `&Entry`. While a save holds a frozen `Arc` clone
-        // of this slot the SAME pointee may be READ by the persist thread, so the bump is
-        // SKIPPED for the save window (a bounded, correctness-neutral S3-FIFO fidelity loss)
-        // to avoid a read/write data race on the freq byte. The flag is a `Copy` bool read
-        // before the shared table borrow.
-        let bump = !self.saving;
-        self.slot_table(db_idx, key)
-            .and_then(|t| t.find(h, |e| e.key() == key))
-            .map(|obj| {
-                if bump {
-                    obj.bump_freq_shared();
-                }
-                Self::view_of(obj)
-            })
+        // SHARED READ (#576): the lookup and the usage counter need no `&mut` on the table or
+        // the entry, so a GET never pays for `Arc::get_mut` outside a save. A SINGLE probe
+        // (#511) both counts the use and yields the view.
+        self.touch(db_idx, key).map(Self::view_of)
     }
 
     // The Store-trait view of the passive-replica flag (HA-7d), so generic command handlers
@@ -1588,10 +1491,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         // its old deadline (for ExpireWrite::Keep).
         let existed = self.expire_if_due(db, db_idx, key, now);
         let old_deadline = if existed {
-            let h = self.key_hash(key);
-            self.slot_table(db_idx, key)
-                .and_then(|t| t.find(h, |e| e.key() == key))
-                .and_then(Entry::expire_at)
+            self.touch(db_idx, key).and_then(Entry::expire_at)
         } else {
             None
         };
@@ -1625,25 +1525,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
 
         // Observe (atomically with the write that follows, on the owning core).
         let step = if live {
-            // freq-in-object: bump the just-accessed entry's S3-FIFO freq INLINE through the
-            // SHARED interior-mutable accessor (O(1), no policy lookup, no `&mut` on the
-            // table). One `find` both bumps the freq AND yields the read-only view, instead
-            // of a `find_mut` (bump) followed by a second `find` (view). The per-access
-            // `on_access` policy call is gone from the hot path; the policy reads the freq
-            // off the object at `select_victim` time via `VictimFreq`. `live` is true, so the
-            // key's slot table exists (the DB is touched, #570), hence `slot_table` is `Some`.
-            let h = self.key_hash(key);
-            // #576 SOUNDNESS GATE (see `read`): skip the shared-`&Entry` freq bump while a
-            // save holds a frozen clone, so the persist thread's concurrent read of this
-            // pointee never races the bump. A `Copy` bool read before the table borrow.
-            let bump = !self.saving;
-            let obj = self
-                .slot_table(db_idx, key)
-                .and_then(|t| t.find(h, |e| e.key() == key))
-                .expect("live entry present");
-            if bump {
-                obj.bump_freq_shared();
-            }
+            let obj = self.touch(db_idx, key).expect("live entry present");
             let entry = RmwEntry::Occupied(Self::occupied_of(obj));
             f(entry)
         } else {
@@ -1745,16 +1627,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         // mutable handle, run the closure, then measure the post-edit weight.
         let key_h = self.key_hash(key);
         let old_bytes = if live {
-            // freq-in-object: bump the accessed entry's S3-FIFO freq INLINE (O(1), no
-            // policy lookup) and read its pre-edit weight in the SAME mutable borrow.
-            // The per-access `on_access` policy call is gone from the hot path. `live` is
-            // true, so the key's slot table exists (#570).
-            self.slot_table_mut(db_idx, key)
-                .find_mut(key_h, |e| e.key() == key)
-                .map_or(0, |obj| {
-                    obj.bump_freq();
-                    obj.accounted_bytes()
-                })
+            self.touch(db_idx, key).map_or(0, Entry::accounted_bytes)
         } else {
             0
         };
@@ -1870,9 +1743,9 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             // The in-place collection edit already happened on the borrowed handle.
             // The store now: (1) if the edit EMPTIED the collection, removes the key
             // (empty-collection-deletes-key backstop); else (2) measures the byte
-            // delta, charges account_add/sub and re-fires on_remove(old)/on_insert(new)
-            // (the same re-account pattern put_object uses), recomputes the encoding
-            // from the post-edit repr, and applies any TTL effect.
+            // delta, charges account_add/sub (the same re-account pattern put_object
+            // uses), recomputes the encoding from the post-edit repr, and applies any TTL
+            // effect.
             RmwAction::Mutated => {
                 if live {
                     let emptied = self
@@ -1900,13 +1773,10 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                             .slot_table(db_idx, key)
                             .and_then(|t| t.find(key_h, |e| e.key() == key))
                             .map_or(0, Entry::accounted_bytes);
-                        // Re-account the signed delta and re-fire the eviction sizing
-                        // so the policy's per-key byte estimate tracks the edit.
+                        // Re-account the signed delta.
                         if new_bytes != old_bytes {
-                            self.eviction.on_remove(db, key, old_bytes);
                             self.account_sub(old_bytes);
                             self.account_add(new_bytes);
-                            self.eviction.on_insert(db, key, new_bytes);
                         }
                         // Recompute the encoding (listpack <-> quicklist) and apply the
                         // TTL effect.
@@ -1919,9 +1789,9 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                             .find_mut(key_h, |e| e.key() == key)
                         {
                             obj.recompute_encoding();
-                            if new_deadline != old_deadline {
-                                obj.set_expire_at(new_deadline);
-                            }
+                        }
+                        if new_deadline != old_deadline {
+                            self.set_entry_expire(db_idx, key, new_deadline);
                         }
                         // Write observer (HA-5a): a non-emptying in-place collection edit
                         // (LPUSH/SADD/HSET/ZADD...) is an applied write that NEVER funnels
@@ -1964,584 +1834,12 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
     }
 }
 
-impl<E: EvictionPolicy, A: AccountingHook> ironcache_storage::Admit for ShardStore<E, A> {
-    /// Whether the configured policy evicts at the ceiling (cache mode) vs rejects
-    /// the write (strict datastore mode / `noeviction`). Dispatch reads this to
-    /// choose evict-to-fit vs an immediate `-OOM` (ADMISSION.md).
-    fn policy_evicts(&self) -> bool {
-        self.eviction.evicts()
-    }
-
-    /// Whether the configured policy restricts victims to TTL-bearing keys (the
-    /// `volatile-*` family). Exposed for INFO/introspection; [`Self::evict_to_fit`]
-    /// already enforces it internally.
-    fn policy_volatile_only(&self) -> bool {
-        self.eviction.volatile_only()
-    }
-
-    /// The CONFIGURED `maxmemory-policy` name the policy echoes VERBATIM (for INFO
-    /// `maxmemory_policy` and CONFIG GET); the exact configured spelling, not an
-    /// engine-family substitution (ADR-0009).
-    fn policy_name(&self) -> String {
-        self.eviction.policy_name()
-    }
-
-    /// Evict entries until `used_memory()` is at or below `budget_bytes` (`used <=
-    /// budget`), or until the policy can free no more (or a per-call iteration cap is
-    /// hit). Returns the number of entries evicted (ADMISSION.md evict-to-fit;
-    /// ADR-0007 cache mode).
-    ///
-    /// The over-budget test is strict `>` to match Redis's getMaxmemoryState (evict.c):
-    /// memory is "under limit" at `used <= maxmemory`, so eviction frees down to
-    /// `used <= budget` (NOT strictly below it). When already at or under budget this is
-    /// a NO-OP that frees nothing (preserved across both victim strategies).
-    ///
-    /// ## Two victim strategies (the zero-per-key-state cache-mode refactor)
-    ///
-    /// The store branches on [`EvictionPolicy::victim_strategy`]:
-    ///
-    /// - [`VictimStrategy::None`] (`noeviction`): free nothing, return 0. The caller then
-    ///   replies `-OOM`.
-    /// - [`VictimStrategy::TableScanLowestFreq`] (the cache-mode default): the policy
-    ///   holds NO per-key state, so the store scans its own table for the lowest-frequency
-    ///   live entries and evicts those first (exact LFU over the in-object 2-bit freq).
-    ///   The scan is AMORTIZED through a bounded eviction pool: one scan harvests the
-    ///   coldest [`EVICT_POOL_CAP`] candidates, then many eviction episodes drain that
-    ///   pool before the next scan. See [`Self::evict_to_fit_pooled`].
-    /// - [`VictimStrategy::Roster`] (`Random` / `WTinyLfu`): the policy keeps its own
-    ///   candidate roster, driven round-by-round through [`EvictionHook::select_victim`].
-    ///   See [`Self::evict_to_fit_roster`].
-    fn evict_to_fit(&mut self, budget_bytes: u64, now: UnixMillis) -> u64 {
-        // NO-OP when already under budget, for EVERY strategy (preserved): the strict `>`
-        // test means a single under-budget call frees nothing and does not even scan.
-        if self.used_memory() <= budget_bytes {
-            return 0;
-        }
-        match self.eviction.victim_strategy() {
-            VictimStrategy::None => 0,
-            VictimStrategy::TableScanLowestFreq => self.evict_to_fit_pooled(budget_bytes, now),
-            VictimStrategy::Roster => self.evict_to_fit_roster(budget_bytes, now),
-        }
-    }
-
-    /// The access-frequency estimate for OBJECT FREQ, delegated to the configured
-    /// policy (only the W-TinyLFU LFU engine returns `Some`; non-LFU policies return
-    /// `None`, which dispatch maps to the OBJECT FREQ LFU-gating error). Read-only.
-    fn access_freq(&self, db: u32, key: &[u8]) -> Option<u8> {
-        self.eviction.access_freq(db, key)
-    }
-}
-
-impl<E: EvictionPolicy, A: AccountingHook> ShardStore<E, A> {
-    /// Evict the lowest-frequency live entries through an AMORTIZED EVICTION POOL (the
-    /// [`VictimStrategy::TableScanLowestFreq`] cache-mode path). The eviction policy holds
-    /// NO per-key state: the 2-bit access frequency lives ON each stored object (bumped by
-    /// the store inline on read). Returns the count evicted.
-    ///
-    /// ## The amortized-pool design (why this is not an O(N) scan per eviction)
-    ///
-    /// The previous design did one O(N) table scan per eviction EPISODE; under SUSTAINED
-    /// eviction (a cache pinned at capacity where most SETs insert a non-resident key) an
-    /// episode is essentially every insert, so the scan degraded to O(N) PER INSERT. This
-    /// design replaces the per-episode scan with a small BOUNDED, TRANSIENT pool of victim
-    /// candidates ([`ShardStore::evict_pool`], at most [`EVICT_POOL_CAP`]): ONE scan
-    /// ([`Self::refill_evict_pool`]) harvests the coldest `EVICT_POOL_CAP` candidates, and
-    /// then up to `EVICT_POOL_CAP` eviction episodes drain that pool with NO scan, so the
-    /// O(N) scan is amortized over `EVICT_POOL_CAP` evictions (Redis's evict.c eviction
-    /// pool). The pool is BOUNDED, so it is NOT per-key state: it never grows with the
-    /// keyspace, preserving the cache-mode policy's zero-per-key-state memory property.
-    ///
-    /// ## Determinism (ADR-0003)
-    ///
-    /// Victims are taken in ascending `(freq, scan_hash, key, db)` order, the SAME total
-    /// order the prior full scan used: frequency is the primary key (the LFU signal),
-    /// `scan_hash` then the raw key bytes break a 64-bit hash collision, and `db` is the
-    /// FINAL tie-break so the order is TOTAL (the same key bytes can be resident in two dbs
-    /// at the same freq, differing only in db). The pool is filled by the same order, so
-    /// two shards with identical keyspaces and access history evict identical keys. No RNG,
-    /// no wall-clock (only the passed `now`).
-    ///
-    /// ## Volatile-only (preserved)
-    ///
-    /// Under a `volatile_only` policy ONLY TTL-bearing live entries are collected into the
-    /// pool (a live non-TTL entry is never collected, so it is spared), exactly as before.
-    /// A pooled key that LOST its TTL (a PERSIST between refill and pop) is re-validated and
-    /// SKIPPED at pop time. If no TTL-bearing key exists nothing is collected and the
-    /// episode frees nothing (the -OOM path), matching Redis volatile-* with no expirable key.
-    ///
-    /// ## Progress / termination
-    ///
-    /// The loop terminates when `used <= budget` OR a refill yields an EMPTY pool (nothing
-    /// evictable -> return what was freed; the caller replies `-OOM`). A pool entry that is
-    /// stale at pop time (the key was deleted / overwritten away / persisted / already
-    /// expired since the refill) is skipped, which SHRINKS the pool; an empty pool triggers
-    /// exactly ONE refill, and a refill that finds no eligible live candidate returns an
-    /// empty pool -> break. So a run of stale skips cannot loop forever.
-    ///
-    /// ## Evict EXACTLY to fit (Redis maxmemory semantics)
-    ///
-    /// Victims are evicted coldest-first until `used <= budget`, then the loop STOPS: it
-    /// never sheds live data that already fits (Redis's evict loop). Any candidates left in
-    /// the pool are simply carried to the NEXT call (still valid victims to re-validate);
-    /// they are bounded, so carrying them keeps no per-key state. This carry-across-calls is
-    /// the whole point: a cache pinned at capacity calls `evict_to_fit` once per SET, each
-    /// needing ~1 eviction, and ONE refill scan serves up to `EVICT_POOL_CAP` of those.
-    ///
-    /// ## Coldest-first across a carried (possibly stale) pool
-    ///
-    /// A carried pool was ordered coldest-first AT ITS REFILL; later SETs insert FRESH cold
-    /// (freq-0) keys that are NOT in the carried pool. So a pooled candidate that is WARM
-    /// (live freq > 0) might be popped while a colder fresh key exists outside the pool.
-    /// Before evicting a warm candidate the loop therefore does ONE fresh refill (picking up
-    /// the fresh cold keys) and retries; the `refreshed_since_progress` latch caps this at
-    /// one extra scan between evictions, so if the freshly-refilled pool's coldest is STILL
-    /// warm (no colder key exists anywhere) the warm key is then evicted -- progress is
-    /// guaranteed and the hottest keys are always the last to go.
-    fn evict_to_fit_pooled(&mut self, budget_bytes: u64, now: UnixMillis) -> u64 {
-        let volatile_only = self.eviction.volatile_only();
-        let mut evicted: u64 = 0;
-        // Whether the pool has been (re)scanned at all THIS call. Gates the one-shot
-        // "refill-before-evicting-a-warm-candidate" quality retry to AT MOST ONCE per call,
-        // NOT once per eviction. The retry only exists to refresh a STALE pool CARRIED from a
-        // prior call (whose coldest leftovers may be warmer than keys inserted since); once
-        // we have rescanned this call the pool reflects the current keyspace (no inserts
-        // happen DURING an evict_to_fit call), so every later refill is already fresh and no
-        // further retry is needed. Capping it per-call (rather than resetting after each
-        // eviction) is what keeps eviction AMORTIZED at O(N/CAP): in the common case (a large
-        // freq-0 cold tail >> CAP) the carried pool's first pop is cold, the retry never
-        // fires, and the pool drains CAP victims per scan. (An all-warm keyspace - no freq-0
-        // key - is inherently O(N)/episode for an EXACT-LFU scan with no random sampling;
-        // that is the floor here, not a regression.)
-        let mut refilled_this_call = false;
-        loop {
-            if self.used_memory() <= budget_bytes {
-                break;
-            }
-            if self.evict_pool.is_empty() {
-                // ONE bounded scan: reap expired entries (free budget) and harvest the
-                // coldest live eligible candidates into the pool.
-                self.refill_evict_pool(now);
-                refilled_this_call = true;
-                // The expired-reap inside refill may already have freed enough.
-                if self.used_memory() <= budget_bytes {
-                    break;
-                }
-                // Nothing evictable (e.g. volatile-only with no live TTL key): the caller
-                // then replies -OOM. This is the termination guard for a no-progress refill.
-                if self.evict_pool.is_empty() {
-                    break;
-                }
-            }
-            // Take the COLDEST candidate. The pool is stored HOTTEST-LAST (the coldest at
-            // the back), so `pop` is the coldest victim in O(1) (never `remove(0)`).
-            let Some(cand) = self.evict_pool.pop() else {
-                // Defensive: the is_empty()/refill guard above means the pool is non-empty
-                // here, but a pop guard keeps the loop total without an unwrap.
-                break;
-            };
-            let db_idx = self.db_index(cand.db);
-            let h = self.key_hash(&cand.key);
-            // Re-validate against the live table: the pool can be STALE (the key may have
-            // been deleted, overwritten away, persisted, expired, or WARMED UP since the
-            // refill). Read only the fields we need under the immutable borrow, then drop it
-            // before any mutating funnel call.
-            let Some((lost_ttl, is_expired, live_freq)) = self
-                .slot_table(db_idx, &cand.key)
-                .and_then(|t| t.find(h, |e| e.key() == &cand.key[..]))
-                .map(|obj| (obj.expire_at().is_none(), obj.is_expired(now), obj.freq()))
-            else {
-                // The key is gone since the refill: skip it (no progress; the pool shrank
-                // by this pop, so an emptied pool triggers a fresh refill on the next turn).
-                continue;
-            };
-            if is_expired {
-                // Already expired since the refill: reap it (the lazy backstop). This frees
-                // budget but is NOT counted as an eviction, exactly as the full-scan path
-                // treated an expired candidate. It is forward progress.
-                self.expire_if_due(cand.db, db_idx, &cand.key, now);
-                continue;
-            }
-            if volatile_only && lost_ttl {
-                // The pooled key LOST its TTL (a PERSIST between refill and pop): it is no
-                // longer eligible under volatile-only, so skip it (it was spared). The pool
-                // shrinks toward the next refill, which re-harvests only eligible keys.
-                continue;
-            }
-            // The candidate's cold-ness is the MAX of the freq it was POOLED at
-            // (`cand.freq`, the pool's ordering key) and its LIVE freq (`live_freq`): a key
-            // never gets colder on its own, so `live_freq >= cand.freq`, but reading both
-            // keeps the warm-check honest about a candidate that was already warm at harvest
-            // AND one that warmed up since (a read between refill and pop).
-            let cand_freq = cand.freq.max(live_freq);
-            // COLDEST-FIRST across a CARRIED (stale) pool: a WARM candidate (freq > 0) from a
-            // pool carried over from a PRIOR call might be popped while a colder key inserted
-            // since that pool's scan exists (not yet pooled). If we have NOT rescanned this
-            // call yet, do ONE fresh refill to surface the current coldest, then retry. This
-            // fires AT MOST ONCE per call (gated by `refilled_this_call`, never reset): after
-            // it, the pool reflects the current keyspace (no inserts happen DURING this call),
-            // so every later pop - warm or cold - is genuinely the coldest available and is
-            // evicted directly. This preserves O(N/CAP) amortization (the retry never fires on
-            // the common freq-0-cold-tail pool) while sparing a hot key over a fresh cold one
-            // in the carried-pool case. A genuinely warm-only keyspace still evicts (the
-            // refill's coldest is also warm), and the loop terminates.
-            if cand_freq > 0 && !refilled_this_call {
-                self.evict_pool.clear();
-                self.refill_evict_pool(now);
-                refilled_this_call = true;
-                continue;
-            }
-            if self.remove_object(cand.db, db_idx, &cand.key) {
-                evicted += 1;
-                // KEYSPACE NOTIFICATION (PROD-8): a maxmemory EVICTION fires the `evicted` event
-                // (class `e`) on the victim key. `record` short-circuits on the disabled default,
-                // so the eviction hot path is byte-identical when notifications are off.
-                ironcache_config::notify::record(
-                    ironcache_config::EventClass::Evicted,
-                    "evicted",
-                    &cand.key,
-                    cand.db,
-                );
-            }
-        }
-        evicted
-    }
-
-    /// Refill the cache-mode eviction pool with one BOUNDED scan (the amortized-scan core
-    /// of [`Self::evict_to_fit_pooled`]). It (a) reaps already-expired entries inline (the free
-    /// lazy backstop, NOT an eviction) and (b) FILLS [`ShardStore::evict_pool`] with the
-    /// coldest [`EVICT_POOL_CAP`] live eligible candidates, in the deterministic
-    /// `(freq, scan_hash, key, db)` total order (ADR-0003).
-    ///
-    /// The coldest-CAP selection is a BOUNDED MAX-HEAP, not a clone-all + full sort: it is
-    /// O(N log CAP) time and O(CAP) memory, and a candidate warmer than the warmest kept is
-    /// skipped without allocating its key. So the per-refill cost no longer scales its
-    /// allocations with the resident count N (the #285 follow-up), which is what makes eviction
-    /// feasible at large resident sets; the selected victim set is byte-identical to the prior
-    /// full sort.
-    ///
-    /// The pool is left sorted HOTTEST-LAST (coldest at the back) so the consumer takes the
-    /// coldest with an O(1) `pop`. It holds at most `EVICT_POOL_CAP` entries, so it is
-    /// BOUNDED and never per-key state.
-    fn refill_evict_pool(&mut self, now: UnixMillis) {
-        use std::collections::BinaryHeap;
-        // A live eviction candidate, ordered COLDEST-FIRST by the deterministic total order
-        // (freq, scan_hash, key, db) (ADR-0003). Declared before any statement to satisfy
-        // clippy::items_after_statements. The DERIVED `Ord` compares the fields top-to-bottom,
-        // which IS that exact order, so a max-heap of these keeps the WARMEST of the kept set on
-        // top -- the candidate to drop when a colder one arrives. `db` is the FINAL tie-break so
-        // the order is TOTAL: the same key bytes can be resident in two dbs at the same freq (each
-        // db is its own table; `scan_hash` is key-only), and without `db` those two would compare
-        // Equal and two shards with identical state could evict different keys.
-        #[derive(PartialEq, Eq, PartialOrd, Ord)]
-        struct ColdEntry {
-            freq: u8,
-            scan_h: u64,
-            key: Box<[u8]>,
-            db: u32,
-        }
-        let volatile_only = self.eviction.volatile_only();
-        // ONE pass over every db's table. Rather than clone EVERY resident key into a Vec and
-        // sort all N (the prior O(N) allocations + O(N log N) sort), keep ONLY the coldest
-        // EVICT_POOL_CAP candidates in a bounded max-heap: O(N log CAP) comparisons, O(CAP)
-        // memory, and -- the real win at large resident counts -- a candidate strictly WARMER than
-        // the warmest kept is skipped WITHOUT cloning its key (only the coldest CAP, plus the
-        // heap's transient pushes, ever allocate a key). The selected victim SET is byte-identical
-        // to the prior full sort (same total order, exact key tie-break). Already-expired entries
-        // are stashed (db, key) to reap AFTER the scan, since reaping mutates the table this loop
-        // borrows immutably. The 2-bit freq is read straight off the object (no policy lookup).
-        let mut heap: BinaryHeap<ColdEntry> = BinaryHeap::with_capacity(EVICT_POOL_CAP + 1);
-        let mut expired: Vec<(u32, Box<[u8]>)> = Vec::new();
-        for (db_idx, slots) in self.dbs.iter().enumerate() {
-            let db = db_idx as u32;
-            // Every slot table of this DB (#570): an untouched DB has an empty slot `Vec`.
-            for obj in slots.iter().flat_map(|t| t.iter()) {
-                if obj.is_expired(now) {
-                    // Collected only to reap it for free below (NOT an eviction candidate).
-                    expired.push((db, obj.key().to_vec().into_boxed_slice()));
-                    continue;
-                }
-                if volatile_only && obj.expire_at().is_none() {
-                    // Volatile-only spares a live non-TTL entry: it is NOT a candidate.
-                    continue;
-                }
-                let freq = obj.freq();
-                let scan_h = scan_hash(obj.key());
-                // Bounded selection: once the heap holds CAP, a candidate that is NOT strictly
-                // colder than the warmest kept (the heap top) cannot be among the coldest CAP, so
-                // skip it with NO key clone. (Two distinct keys never compare Equal, so the only
-                // keep case is strictly colder.)
-                if heap.len() >= EVICT_POOL_CAP {
-                    let top = heap
-                        .peek()
-                        .expect("len >= CAP (> 0) so the heap is non-empty");
-                    let colder = freq
-                        .cmp(&top.freq)
-                        .then_with(|| scan_h.cmp(&top.scan_h))
-                        .then_with(|| obj.key().cmp(top.key.as_ref()))
-                        .then_with(|| db.cmp(&top.db))
-                        == core::cmp::Ordering::Less;
-                    if !colder {
-                        continue;
-                    }
-                }
-                heap.push(ColdEntry {
-                    freq,
-                    scan_h,
-                    key: obj.key().to_vec().into_boxed_slice(),
-                    db,
-                });
-                if heap.len() > EVICT_POOL_CAP {
-                    heap.pop(); // drop the warmest, keeping the coldest CAP
-                }
-            }
-        }
-        // Reap already-expired candidates: dead weight the lazy/active backstops would reap
-        // anyway, so freeing them is free budget and counts as forward progress (NOT an eviction).
-        // May by itself bring `used` under budget (the caller re-checks after this returns).
-        for (db, key) in &expired {
-            let db_idx = self.db_index(*db);
-            self.expire_if_due(*db, db_idx, key, now);
-        }
-        // The heap holds the coldest EVICT_POOL_CAP. `into_sorted_vec` yields them COLDEST-FIRST;
-        // the pool is stored HOTTEST-FIRST / COLDEST-LAST so the consumer `pop`s the coldest in
-        // O(1), so reverse once (O(CAP)).
-        let mut coldest = heap.into_sorted_vec();
-        coldest.reverse();
-        self.evict_pool = coldest
-            .into_iter()
-            .map(|c| PoolCandidate {
-                db: c.db,
-                key: c.key,
-                freq: c.freq,
-            })
-            .collect();
-    }
-
-    /// Evict by driving the policy's OWN candidate roster round-by-round through
-    /// [`EvictionHook::select_victim`] (the [`VictimStrategy::Roster`] path for `Random`
-    /// and `WTinyLfu`). Each round asks for a `(db, key)` and deletes it (firing
-    /// `on_remove` + freeing its bytes through the accounting hook), stopping as soon as
-    /// the budget is met. If `select_victim` returns `None` the policy can free no more, so
-    /// we return what we freed so far; the caller then decides whether to reply `-OOM`.
-    ///
-    /// ## Volatile-only enforcement (the #46 re-eligibility fix)
-    ///
-    /// For a `volatile_only` policy (the `volatile-*` family) only TTL-bearing keys
-    /// are eligible. The frozen hooks do not pass TTL to the policy, so the FILTER
-    /// lives here, where the store can read `expire_at`: a victim with NO TTL is
-    /// RE-REGISTERED into the policy (NON-DESTRUCTIVELY, via
-    /// [`EvictionPolicy::re_register`]) rather than dropped, and the loop asks for the
-    /// next victim. Re-registering (instead of an `on_remove` drop) is the #46 fix: a
-    /// non-TTL key the store declines to evict STAYS an eviction candidate, so once a later
-    /// EXPIRE attaches a TTL it becomes eligible. The scan is bounded by tracking the
-    /// distinct keys examined-and-skipped this call: once that set covers the whole live
-    /// keyspace with no eligible TTL-bearing victim found, the loop returns what it freed
-    /// so far (zero, here), leaving the over-budget write to be rejected `-OOM` (matching
-    /// Redis volatile-* with no expirable keys).
-    ///
-    /// `now` is consulted only to skip an ALREADY-expired victim (it will be reaped
-    /// lazily anyway). The iteration cap is a defensive secondary bound.
-    fn evict_to_fit_roster(&mut self, budget_bytes: u64, now: UnixMillis) -> u64 {
-        let volatile_only = self.eviction.volatile_only();
-        let mut evicted: u64 = 0;
-        // The bounded-scan guard for the #46 re-eligibility fix, as a DISTINCT-KEY set.
-        // Under a volatile-* policy a non-TTL victim is RE-REGISTERED (kept as a
-        // candidate) rather than dropped, so the policy can keep offering the same
-        // non-TTL keys forever. We bound the scan by recording each DISTINCT (db, key)
-        // we have examined-and-skipped this call: the loop dispatches no-progress (lets
-        // the caller reply -OOM) ONLY once that set covers the WHOLE live keyspace
-        // (`skipped.len() >= self.len()`), i.e. every live key has been offered and none
-        // was an eligible TTL-bearing victim (matching Redis volatile-*
-        // OOM-when-no-evictable-volatile-key).
-        //
-        // Why a DISTINCT set, not the old CONSECUTIVE-skip counter: `re_register` feeds
-        // a skipped key back so `select_victim` can re-offer it, and the policy may
-        // re-offer the SAME non-TTL key several times before it reaches an eligible
-        // TTL victim parked deeper in its queues. A consecutive-skip counter trips on
-        // those repeats and falsely reports OOM while an evictable volatile key still
-        // exists; counting DISTINCT keys does not trip until genuinely every live key
-        // has been offered, so a reachable TTL victim is always found first.
-        //
-        // Any actual eviction (or an expired-reap) shrinks the live keyspace and frees
-        // budget, so we CLEAR the set on that forward progress: the bound is then
-        // re-measured against the new (smaller) keyspace.
-        let mut skipped: HashSet<(u32, Box<[u8]>)> = HashSet::new();
-        // A defensive secondary cap: even if a policy mis-behaves (e.g. re-offers a key
-        // the set already holds without ever offering the rest), the loop ends. With the
-        // distinct-set bound above this should never be the binding limit.
-        let max_rounds = self.len().saturating_mul(4).saturating_add(64);
-        let mut rounds = 0usize;
-        // Strict `>`: free down to `used <= budget`, matching Redis getMaxmemoryState
-        // (under-limit at `used <= maxmemory`). At used==budget the loop does not run.
-        while self.used_memory() > budget_bytes {
-            if rounds >= max_rounds {
-                break;
-            }
-            rounds += 1;
-            // freq-in-object: the policy reads each candidate's S3-FIFO freq through a
-            // `VictimFreq` backed by the store's own tables. `self.eviction` and
-            // `self.dbs` are SEPARATE fields, so we split the borrow: bind each as its
-            // own `&mut` rather than going through `&mut self` (which would double-borrow
-            // when the closure over `dbs` is handed to `eviction.select_victim`).
-            let evict = &mut self.eviction;
-            let mut freq = TableVictimFreq {
-                dbs: &mut self.dbs,
-                hasher: &self.hasher,
-                slots: self.slots,
-            };
-            let Some((db, key)) = evict.select_victim(&mut freq) else {
-                break;
-            };
-            let db_idx = self.db_index(db);
-            // Inspect the candidate (immutable borrow), extract the state, then drop
-            // the borrow before any mutating call (the hooks borrow self mut).
-            let kh = self.key_hash(&key);
-            let (present, is_expired, lacks_ttl) = match self
-                .slot_table(db_idx, &key)
-                .and_then(|t| t.find(kh, |e| e.key() == &key[..]))
-            {
-                Some(obj) => (true, obj.is_expired(now), obj.expire_at().is_none()),
-                None => (false, false, true),
-            };
-            // A STALE victim (the policy offered a key the store no longer holds, e.g.
-            // a Random roster entry the store did not actually delete on a prior skip):
-            // prune it from the policy so it is not re-offered, then ask for the next.
-            if !present {
-                self.eviction.on_remove(db, &key, 0);
-                continue;
-            }
-            // An already-expired victim is reaped by the lazy backstop rather than
-            // counted as an eviction (it would have read as absent anyway); this also
-            // drops it from the policy queue via expire_if_due's on_remove. This is
-            // forward progress, so clear the distinct-skip set.
-            if is_expired {
-                self.expire_if_due(db, db_idx, &key, now);
-                skipped.clear();
-                continue;
-            }
-            if volatile_only && lacks_ttl {
-                // Only TTL-bearing keys are eligible. A non-TTL victim is NOT deleted
-                // and NOT dropped from the policy: it is RE-REGISTERED so it remains a
-                // candidate (the #46 re-eligibility fix). Record it as a DISTINCT skip
-                // and re-register it. Stop ONLY once the distinct-skip set covers the
-                // whole live keyspace (every live key offered, none an eligible TTL
-                // victim), so an eligible main-resident TTL victim is always reached
-                // before the bound trips. The membership check is BEFORE the insert so a
-                // re-offered key does not grow the set.
-                self.eviction.re_register(db, &key);
-                skipped.insert((db, key));
-                if skipped.len() >= self.len() {
-                    break;
-                }
-                continue;
-            }
-            if self.remove_object(db, db_idx, &key) {
-                evicted += 1;
-                // KEYSPACE NOTIFICATION (PROD-8): the roster eviction path (Random / volatile-*)
-                // fires the same `evicted` event (class `e`) on the victim as the pooled path.
-                // Zero-cost when notifications are disabled.
-                ironcache_config::notify::record(
-                    ironcache_config::EventClass::Evicted,
-                    "evicted",
-                    &key,
-                    db,
-                );
-                // Forward progress: the keyspace shrank and budget was freed, so clear
-                // the skip set; a subsequent stretch of non-TTL skips is measured afresh
-                // against the (now smaller) keyspace.
-                skipped.clear();
-            }
-            // If the victim was already gone (a stale queue entry), the loop simply
-            // asks for the next victim; it does not count as an eviction.
-        }
-        evicted
-    }
-}
-
-impl<A: AccountingHook> ironcache_storage::PolicySwap for ShardStore<Policy, A> {
-    /// Rebuild this shard's eviction policy from `name` (CONFIG.md `maxmemory-policy`
-    /// hot-swap), seeded from `rng_seed` (the caller drew it through the Env RNG seam,
-    /// ADR-0003: no std rand in the library). Implemented ONLY for the concrete
-    /// [`Policy`] hook (the swap installs a fresh `Policy`), not for the generic `E`.
-    ///
-    /// The previous policy's RANKING HISTORY (S3-FIFO queue positions / W-TinyLFU sketch
-    /// counts / LRU recency) is DISCARDED: the new policy starts with empty eviction
-    /// ordering. CONFIG.md and Redis both document this ("the policy switch takes time to
-    /// adjust"). The KEYSPACE and the byte accounting are UNTOUCHED, so no resident data
-    /// is lost.
-    ///
-    /// IC-1 fix: the new policy is RE-SEEDED from the live keyspace BEFORE returning, so
-    /// it has eviction candidates immediately. Without this, the fresh policy has an
-    /// EMPTY roster while the keyspace is populated, so [`EvictionHook::select_victim`]
-    /// returns `None` and a populated, over-budget shard would reply a spurious `-OOM`
-    /// (eviction cannot find a victim) until every key happens to be re-observed by a
-    /// later access/insert. We iterate every live entry in every db and call
-    /// [`EvictionHook::on_insert`] with the SAME logical-byte accounting the normal
-    /// insert path uses ([`KvObj::accounted_bytes`]), skipping any entry already past its
-    /// deadline at `now` (a lazily-expired key must not be re-seeded as a candidate; the
-    /// lazy/active backstops will reap it). This is O(live keys), once per (rare) swap,
-    /// off the hot path. Returns `false` for an unrecognized `name` (leaving the existing
-    /// policy in place); the dispatch layer validates the name first, so that is the
-    /// defensive path.
-    fn set_policy_by_name(&mut self, name: &str, rng_seed: u64, now: UnixMillis) -> bool {
-        let Some(policy) = map_policy_name(name, rng_seed) else {
-            return false;
-        };
-        self.eviction = policy;
-        // Re-seed the fresh policy's candidate roster from the live keyspace so
-        // select_victim works immediately (IC-1). Collect (db, key, bytes) first so the
-        // immutable db borrow ends before the mutable eviction-hook calls; skip entries
-        // whose deadline has strictly passed at `now` (lazily-expired, must not seed).
-        let mut seed_set: Vec<(u32, Box<[u8]>, usize)> = self
-            .dbs
-            .iter()
-            .enumerate()
-            .flat_map(|(db_idx, slots)| {
-                let db = db_idx as u32;
-                // Every slot table of this DB (#570).
-                slots.iter().flat_map(|t| t.iter()).filter_map(move |obj| {
-                    if obj.is_expired(now) {
-                        None
-                    } else {
-                        Some((
-                            db,
-                            obj.key().to_vec().into_boxed_slice(),
-                            obj.accounted_bytes(),
-                        ))
-                    }
-                })
-            })
-            .collect();
-        // Re-seed in a DETERMINISTIC order (ADR-0003): the `hashbrown` map iteration
-        // order varies per instance (a per-table RandomState), so feeding `on_insert` in
-        // raw iteration order would make a *-random policy's re-seeded roster (and thus
-        // its seeded victim choice) differ run-to-run. Sort by (db, scan_hash, key bytes)
-        // -- the same stable, resize-invariant order SCAN/RANDOMKEY use -- so two shards
-        // with identical keyspaces and the same RNG seed re-seed identically.
-        seed_set.sort_unstable_by(|(da, ka, _), (db, kb, _)| {
-            da.cmp(db)
-                .then_with(|| scan_hash(ka).cmp(&scan_hash(kb)))
-                .then_with(|| ka.cmp(kb))
-        });
-        for (db, key, bytes) in seed_set {
-            self.eviction.on_insert(db, &key, bytes);
-        }
-        true
-    }
-
-    fn apply_encoding_thresholds(&mut self, thresholds: EncodingThresholds) {
-        // Refresh the cached snapshot the encoding-transition decision reads (#40). A plain field
-        // write; existing keys keep their encoding (this only changes WHEN a future insert converts).
-        self.set_encoding_thresholds(thresholds);
-    }
-}
-
 impl<E: EvictionHook, A: AccountingHook> ironcache_storage::ActiveExpiry for ShardStore<E, A> {
     /// Reap `key` ONLY if it is present and its stored deadline has STRICTLY passed at
     /// `now` (the active-drain re-check, EXPIRATION.md). The timing wheel may offer a
     /// STALE entry (a re-TTL'd / PERSISTed / overwritten key), so this re-checks the
     /// real `expire_at` and reaps only a genuinely-expired key (firing the
-    /// eviction/accounting remove hooks). A live key is left untouched and reported
+    /// accounting hook). A live key is left untouched and reported
     /// `false`. The lazy-expired accumulator is NOT bumped here (the serve loop counts
     /// active-drain reclamations separately into `expired_keys`), avoiding a double
     /// count.
@@ -2555,7 +1853,7 @@ impl<E: EvictionHook, A: AccountingHook> ironcache_storage::ActiveExpiry for Sha
         if !expired {
             return false;
         }
-        // remove_object fires on_remove + frees the bytes through the accounting hook.
+        // remove_object frees the bytes through the accounting hook.
         self.remove_object(db, db_idx, key)
     }
 }
@@ -2697,7 +1995,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
         };
         let mut removed = 0u64;
         for key in &keys {
-            // remove_object fires the eviction/accounting remove hooks and frees bytes
+            // remove_object fires the accounting hook and frees bytes
             // (and notifies the WATCH version of each resident watched key, PR-10b).
             if self.remove_object(db, db_idx, key) {
                 removed += 1;
@@ -2790,6 +2088,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             // entry is created or destroyed, so no hook fires and the accounting total is
             // unchanged (the same entries are still resident, just under different db ids).
             self.dbs.swap(ai, bi);
+            self.may_expire.swap(ai, bi);
             // WATCH (PR-10b): the contents under db `a` and db `b` both changed wholesale,
             // so every key watched in EITHER db is dirtied. Redis treats SWAPDB like a
             // flush of both dbs for watch purposes (the watched (db,key) now maps to a
@@ -3046,8 +2345,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// Insert a fully-formed [`KvObj`] under `db`, bypassing the string-only
     /// command path. This is the only way in PR-2a to plant a NON-string value
     /// (PR-2a commands produce only Strings), so the WRONGTYPE path of GET/GETSET/
-    /// STRLEN can be exercised before collections land. The accounting/eviction
-    /// hooks fire as for any insert. Reserved for tests and the future collection
+    /// STRLEN can be exercised before collections land. The accounting
+    /// hook fires as for any insert. Reserved for tests and the future collection
     /// commands; documented as a seam, not a fifth primitive.
     pub fn insert_object(&mut self, db: u32, obj: KvObj) {
         let db_idx = self.db_index(db);
@@ -3068,7 +2367,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     ///
     /// Unlike [`Store::delete`] this does NOT fire the write observer: the purged keys belong to a
     /// slot this node never OWNED and never replicated out, so a downstream HA-7 replica must NOT be
-    /// told to delete them (it correctly never had them). Accounting + the eviction hook ARE
+    /// told to delete them (it correctly never had them). Accounting IS
     /// credited (the bytes really leave the store) and a watched key's version IS bumped (a removal
     /// is a modification), keeping every other invariant intact.
     ///
@@ -3090,7 +2389,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                 .filter(|e| pred(e.key()))
                 .map(|e| e.key().to_vec().into_boxed_slice())
                 .collect();
-            // Phase 2: remove each, crediting accounting + the eviction hook + the watch version,
+            // Phase 2: remove each, crediting accounting + the watch version,
             // WITHOUT firing the write observer (this is local cleanup, not a replicated write).
             for key in victims {
                 let db = db_idx as u32;
@@ -3103,7 +2402,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                     let (obj, _) = occ.remove();
                     let bytes = obj.accounted_bytes();
                     self.account_sub(bytes);
-                    self.eviction.on_remove(db, &key, bytes);
                     // DIRTY-track the removal (#676), independent of the write-observer skip above:
                     // dirty tracking is a LOCAL persistence concern (an incremental delta must
                     // TOMBSTONE this purge, exactly like `observe_remove`, so a warm-start does not
@@ -3352,8 +2650,10 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
 ///    entries. So a write never forms `&mut` to, nor frees, a pointee this `FrozenSlot`
 ///    reads.
 /// 2. The one datapath write that reaches a pointee through a SHARED `&Entry` -- the
-///    S3-FIFO freq bump ([`Entry::bump_freq_shared`]) -- is GATED OFF for the save window
-///    ([`ShardStore::saving`]), so no freq byte is mutated under the persist thread's read.
+///    usage counter ([`Entry::set_freq`]) -- does not happen on a slot this `FrozenSlot`
+///    shares: during the save window ([`ShardStore::saving`]) it is written only when the live
+///    slot has no other holder ([`may_count`]). So no counter is mutated under the persist
+///    thread's read.
 ///
 /// Thus the persist thread has exclusive, read-only access to immutable data: no `&mut` and
 /// no free of those pointees occurs until it DROPS the `FrozenSlot` (after all its reads and
@@ -3379,8 +2679,8 @@ pub struct FrozenSlot {
 
 // SAFETY: see the `FrozenSlot` type doc. A `FrozenSlot` is created ONLY for a slot that is
 // FROZEN for the duration of a save; the datapath never mutates a frozen slot's table or its
-// entries' pointees (every write COWs via `Arc::make_mut` first, and the shared freq bump is
-// gated off while `saving`), so handing the `Arc` to the persist thread grants exclusive
+// entries' pointees (every write COWs via `Arc::make_mut` first, and the usage counter is not
+// written on a slot that is still shared), so handing the `Arc` to the persist thread grants exclusive
 // de-facto-immutable READ access. No `&mut` and no free of those pointees races the persist
 // thread's reads. The `Arc` refcount is atomic, so the cross-thread move + drop is sound.
 unsafe impl Send for FrozenSlot {}
@@ -3419,8 +2719,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// NOT an O(N-keys) copy) and return them as [`FrozenSlot`]s for a dedicated persist
     /// thread to encode + fsync OFF the serving core. Also sets the [`Self::saving`] flag so
     /// the datapath (a) COWs a frozen slot on its first write ([`Self::slot_table_mut`] via
-    /// `Arc::make_mut`) instead of mutating the frozen entries, and (b) skips the shared
-    /// S3-FIFO freq bump for the save window (the soundness gate).
+    /// `Arc::make_mut`) instead of mutating the frozen entries, and (b) leaves the usage
+    /// counters in a frozen slot alone (the soundness gate, [`may_count`]).
     ///
     /// EMPTY slots are skipped: they hold nothing to dump, and a key INSERTED into an empty
     /// slot during the save is a brand-new key that the snapshot may legitimately omit
@@ -3442,7 +2742,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     ///
     /// The caller MUST pair this with [`Self::end_save`] once the persist thread has finished
     /// reading and dropped its [`FrozenSlot`]s, so the flag does not stay set (which would
-    /// keep the datapath COWing + skipping freq bumps).
+    /// keep reads from being counted).
     #[must_use]
     pub fn begin_save(&mut self) -> Vec<FrozenSlot> {
         self.saving = true;
@@ -3470,7 +2770,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
 
     /// END an off-thread SAVE (#576): clear the [`Self::saving`] flag. MUST be called only
     /// AFTER the persist thread has finished reading its [`FrozenSlot`]s (i.e. once the save's
-    /// result has been received), so a datapath freq bump resuming here can never race the
+    /// result has been received), so counting resumed here can never race the
     /// persist thread's reads. Idempotent (a plain `false` store).
     pub fn end_save(&mut self) {
         self.saving = false;
@@ -3902,76 +3202,18 @@ mod scan_core_tests {
 mod policy_swap_tests {
     //! The additive [`PolicySwap`](ironcache_storage::PolicySwap) hot-swap on the
     //! concrete [`ShardStore`] (CONFIG.md `maxmemory-policy` hot-swap, PR-4b). Proves
-    //! the swap installs a fresh policy, leaves the keyspace intact, resets the
-    //! eviction history, and is deterministic from a fixed seed.
+    //! the swap installs the new policy, leaves the keyspace intact, evicts at once, and
+    //! is deterministic from a fixed seed.
 
     use super::*;
-    use ironcache_eviction::EvictionPolicy;
-    use ironcache_storage::{Admit, CountingAccounting, NewValue, PolicySwap, Store, VictimFreq};
+    use ironcache_eviction::{Policy, map_policy_name};
+    use ironcache_storage::{Admit, CountingAccounting, NewValue, PolicySwap, Store};
 
     type TestStore = ShardStore<Policy, CountingAccounting>;
-
-    /// A no-op [`VictimFreq`] for the policy-direct tests: the Random policy ignores
-    /// freq entirely (it has no recency/frequency notion), so `select_victim` is fed a
-    /// `VictimFreq` that reports no key present. (The S3-FIFO freq path is exercised by
-    /// the integration tests in `tests/eviction.rs`, which drive a real store.)
-    struct NoFreq;
-    impl VictimFreq for NoFreq {
-        fn get(&self, _db: u32, _key: &[u8]) -> Option<u8> {
-            None
-        }
-        fn dec(&mut self, _db: u32, _key: &[u8]) {}
-    }
 
     fn store_with(name: &str) -> TestStore {
         let policy = map_policy_name(name, 1).expect("known policy name");
         ShardStore::with_hooks(4, policy, CountingAccounting::new())
-    }
-
-    #[test]
-    fn refill_pool_selects_the_globally_coldest_cap_in_deterministic_order() {
-        // N >> CAP exercises the bounded-heap selection (the #285 follow-up): inserting 200
-        // identical-freq keys and refilling must harvest EXACTLY the coldest EVICT_POOL_CAP under
-        // the deterministic (freq, scan_hash, key, db) order, byte-identical to a reference full
-        // sort. "allkeys-lru" is the S3-FIFO engine, which uses the TableScanLowestFreq pooled
-        // path (refill_evict_pool).
-        let mut store = store_with("allkeys-lru");
-        let n = 200usize;
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        for i in 0..n {
-            let key = format!("key{i:04}").into_bytes();
-            store.upsert(
-                0,
-                &key,
-                NewValue::Bytes(b"v"),
-                ExpireWrite::Clear,
-                UnixMillis(0),
-            );
-            keys.push(key);
-        }
-        assert_eq!(store.len(), n);
-
-        store.refill_evict_pool(UnixMillis(0));
-        assert_eq!(
-            store.evict_pool.len(),
-            EVICT_POOL_CAP,
-            "the pool holds exactly the coldest CAP when N > CAP"
-        );
-
-        // Reference: all keys share one freq (identical inserts, no reads), so the deterministic
-        // order reduces to (scan_hash, key). Sort ascending = coldest-first; the pool stores the
-        // coldest CAP COLDEST-LAST (the consumer pops the coldest), so it equals the coldest CAP
-        // reversed.
-        let mut by_order: Vec<&Vec<u8>> = keys.iter().collect();
-        by_order.sort_by(|a, b| scan_hash(a).cmp(&scan_hash(b)).then_with(|| a.cmp(b)));
-        let mut expected: Vec<Vec<u8>> =
-            by_order.into_iter().take(EVICT_POOL_CAP).cloned().collect();
-        expected.reverse();
-        let pool_keys: Vec<Vec<u8>> = store.evict_pool.iter().map(|c| c.key.to_vec()).collect();
-        assert_eq!(
-            pool_keys, expected,
-            "bounded-heap selection must match the full-sort coldest CAP, coldest-last"
-        );
     }
 
     #[test]
@@ -3993,40 +3235,34 @@ mod policy_swap_tests {
             UnixMillis(0),
         );
         assert_eq!(store.len(), 2);
-        assert_eq!(store.eviction.policy_name(), "allkeys-lru");
+        assert_eq!(store.policy_name(), "allkeys-lru");
         // OBJECT-FREQ-style accessor returns None under a non-LFU policy.
         assert!(store.access_freq(0, b"k1").is_none());
 
-        // Swap to allkeys-lfu (the real W-TinyLFU engine).
-        assert!(store.set_policy_by_name("allkeys-lfu", 7, UnixMillis(0)));
-        assert_eq!(store.eviction.policy_name(), "allkeys-lfu");
-        // The keyspace is INTACT across the swap (only eviction metadata reset).
+        // Swap to allkeys-lfu.
+        assert!(store.set_policy_by_name("allkeys-lfu", 7));
+        assert_eq!(store.policy_name(), "allkeys-lfu");
+        // The keyspace is INTACT across the swap.
         assert_eq!(store.len(), 2);
-        // A read under the new LFU policy now tracks frequency (Some), where it was None.
+        // The counter is there from the start, and counts.
+        assert_eq!(store.access_freq(0, b"k1"), Some(0));
         let _ = store.read(0, b"k1", UnixMillis(0));
-        assert!(
-            store.access_freq(0, b"k1").is_some(),
-            "LFU policy now tracks access frequency after the swap"
-        );
+        assert_eq!(store.access_freq(0, b"k1"), Some(1));
     }
 
     #[test]
     fn swap_rejects_unknown_name_and_keeps_policy() {
         let mut store = store_with("allkeys-lru");
-        assert!(!store.set_policy_by_name("allkeys-ttl", 1, UnixMillis(0)));
+        assert!(!store.set_policy_by_name("allkeys-ttl", 1));
         // The existing policy is unchanged on a rejected swap.
-        assert_eq!(store.eviction.policy_name(), "allkeys-lru");
+        assert_eq!(store.policy_name(), "allkeys-lru");
     }
 
     #[test]
-    fn swap_reseeds_policy_so_eviction_works_immediately_no_spurious_oom() {
+    fn eviction_works_immediately_after_a_swap_no_spurious_oom() {
         // IC-1: a populated, over-budget shard must still EVICT right after a policy
-        // swap. Before the fix the fresh policy had an EMPTY roster, so select_victim
-        // returned None and evict_to_fit freed nothing (the caller would then reply a
-        // spurious -OOM). After the fix the swap re-seeds the new policy from the live
-        // keyspace, so eviction finds a victim on the very next call.
+        // swap, although the new policy has not been told about any of its keys.
         let mut store = store_with("allkeys-lru");
-        // Plant several live keys with NO read/insert touching the NEW policy yet.
         for i in 0..8u8 {
             let key = [b'k', i];
             store.upsert(
@@ -4042,19 +3278,15 @@ mod policy_swap_tests {
         let used = store.used_memory();
         assert!(used > 0);
 
-        // Swap to allkeys-lfu (a DIFFERENT engine: a fresh, empty W-TinyLFU policy).
-        assert!(store.set_policy_by_name("allkeys-lfu", 7, UnixMillis(0)));
-        assert_eq!(store.eviction.policy_name(), "allkeys-lfu");
+        assert!(store.set_policy_by_name("allkeys-lfu", 7));
+        assert_eq!(store.policy_name(), "allkeys-lfu");
 
-        // A denyoom write over a TINY budget must EVICT (no spurious -OOM): evict_to_fit
-        // frees down to the budget. With the re-seed it can select victims immediately;
-        // without it (the bug) it would free ZERO and the caller would -OOM.
+        // A denyoom write over a TINY budget must EVICT (no spurious -OOM).
         let tiny_budget = used / 4;
         let evicted = store.evict_to_fit(tiny_budget, UnixMillis(0));
         assert!(
             evicted > 0,
-            "post-swap eviction freed nothing (spurious -OOM): the new policy was not \
-             re-seeded from the live keyspace"
+            "post-swap eviction freed nothing (spurious -OOM)"
         );
         assert!(
             store.used_memory() <= tiny_budget,
@@ -4062,8 +3294,7 @@ mod policy_swap_tests {
         );
         assert!(store.len() < before, "no keys were actually evicted");
 
-        // OBJECT FREQ works under the new LFU policy for a surviving key (access_freq is
-        // Some), proving the swap installed a functioning LFU engine.
+        // OBJECT FREQ works under the new LFU policy for a surviving key.
         let survivor = (0..8u8)
             .map(|i| [b'k', i])
             .find(|k| store.contains(0, k, UnixMillis(0)))
@@ -4075,14 +3306,10 @@ mod policy_swap_tests {
     }
 
     #[test]
-    fn swap_does_not_reseed_lazily_expired_entries() {
-        // A key already past its deadline at the swap `now` must NOT be re-seeded as an
-        // eviction candidate (it is lazily-expired; the backstop reaps it on the next
-        // observe). With one expired and one live key, the swap re-seeds ONLY the live
-        // key into the new policy, so evict_to_fit over a zero budget evicts the live key
-        // (a real eviction) and never offers the expired key as a victim.
+    fn an_expired_key_does_not_count_as_evicted() {
+        // With one expired and one live key, evicting everything is ONE eviction: the
+        // expired key is reaped, and counted as such.
         let mut store = store_with("allkeys-lru");
-        // A live key (no TTL) and a key whose deadline is in the past at now=100.
         store.upsert(
             0,
             b"live",
@@ -4097,56 +3324,35 @@ mod policy_swap_tests {
             ExpireWrite::Set(UnixMillis(10)),
             UnixMillis(0),
         );
-        assert_eq!(store.len(), 2);
-
-        // Swap at now=100, after `dead`'s deadline (10) but the keyspace still holds it
-        // (not yet reaped). The re-seed must skip `dead`.
-        assert!(store.set_policy_by_name("allkeys-lfu", 1, UnixMillis(100)));
-
-        // Evicting to zero budget at now=100: `live` is the only re-seeded candidate and
-        // is evicted (a real eviction). `dead` was never re-seeded, so the policy never
-        // offers it; it stays resident-but-stale until a read/active-drain reaps it.
-        let evicted = store.evict_to_fit(0, UnixMillis(100));
-        assert_eq!(evicted, 1, "exactly the live key is evicted post-swap");
-        // `live` is gone.
-        assert!(!store.contains(0, b"live", UnixMillis(100)));
-        // `dead` was not re-seeded as a candidate; observing it now lazily reaps it
-        // (the backstop), confirming it was treated as expired, not as an eviction
-        // candidate.
-        assert!(
-            !store.contains(0, b"dead", UnixMillis(100)),
-            "the expired key reads as absent (lazy backstop), never an eviction victim"
-        );
-        assert_eq!(store.len(), 0, "live evicted, dead reaped on observe");
+        assert_eq!(store.evict_to_fit(0, UnixMillis(100)), 1);
+        assert_eq!(store.take_lazy_expired(), 1);
+        assert_eq!(store.len(), 0);
     }
 
     #[test]
     fn swap_seed_is_deterministic() {
-        // Two stores swapped to a *-random policy with the SAME seed select the same
-        // victim sequence (ADR-0003: the swap seeds the RNG from the determinism seam).
-        let mut a = store_with("allkeys-lru");
-        let mut b = store_with("allkeys-lru");
-        for s in [&mut a, &mut b] {
-            for i in 0..8u8 {
-                let key = [b'k', i];
-                s.upsert(
+        // Two stores swapped to a *-random policy with the SAME seed evict the same keys
+        // (ADR-0003: the swap seeds the RNG from the determinism seam), and another seed
+        // evicts others.
+        let survivors = |seed| {
+            let mut st = store_with("allkeys-lru");
+            for i in 0..200u8 {
+                st.upsert(
                     0,
-                    &key,
+                    &[b'k', i],
                     NewValue::Bytes(b"v"),
                     ExpireWrite::Clear,
                     UnixMillis(0),
                 );
             }
-        }
-        // The swap RE-SEEDS the Random roster from the live keyspace (IC-1), so both
-        // stores have an identical, populated roster immediately after the swap.
-        assert!(a.set_policy_by_name("allkeys-random", 12345, UnixMillis(0)));
-        assert!(b.set_policy_by_name("allkeys-random", 12345, UnixMillis(0)));
-        // The same seed over the same re-seeded roster yields the same victim choice.
-        assert_eq!(
-            a.eviction.select_victim(&mut NoFreq),
-            b.eviction.select_victim(&mut NoFreq)
-        );
+            assert!(st.set_policy_by_name("allkeys-random", seed));
+            assert_eq!(st.evict_to_fit(st.used_memory() / 2, UnixMillis(0)), 100);
+            (0..200u8)
+                .filter(|&i| st.contains(0, &[b'k', i], UnixMillis(0)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(survivors(12345), survivors(12345));
+        assert_ne!(survivors(12345), survivors(54321));
     }
 
     /// M2 (the abort-purge primitive): `remove_keys_where` removes EVERY matching key across all
@@ -4465,13 +3671,12 @@ mod arc_cow_tests {
     //! the `FrozenSlot`s across the live mutations + drop).
 
     use super::*;
-    use ironcache_storage::{ExpireWrite, NewValue, Store};
+    use ironcache_eviction::Policy;
+    use ironcache_storage::{Admit, ExpireWrite, NewValue, Store};
 
     const NOW: UnixMillis = UnixMillis(0);
 
-    /// The LIVE S3-FIFO freq of `(db, key)`, read straight off the stored entry via the
-    /// crate-internal accessors (so this works for a `NullEviction` store, which does not get the
-    /// `Admit` trait's `access_freq`).
+    /// The usage counter of the LIVE entry for `(db, key)`.
     fn live_freq<E: EvictionHook, A: AccountingHook>(
         store: &ShardStore<E, A>,
         db: u32,
@@ -4612,37 +3817,62 @@ mod arc_cow_tests {
         );
     }
 
-    /// The SOUNDNESS GATE: while a save holds a frozen clone, a GET must NOT bump the S3-FIFO
-    /// freq (a shared interior-mutable write to a frozen pointee the persist thread reads would
-    /// be a data race). The bump resumes after `end_save`.
+    /// The SOUNDNESS GATE: while a save shares a slot, nothing may write the usage counters in it
+    /// (a shared interior-mutable write to a pointee the persist thread reads would be a data
+    /// race). Reads count again on a slot that has been copied, and everywhere after `end_save`.
     #[test]
-    fn freq_bump_skipped_while_saving_then_resumes() {
-        let mut store = ShardStore::new(1);
-        store.upsert(0, b"hot", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
-        let f0 = live_freq(&store, 0, b"hot").expect("present");
-        store.read(0, b"hot", NOW);
-        let f1 = live_freq(&store, 0, b"hot").expect("present");
-        assert!(f1 > f0, "a read bumps the S3-FIFO freq when not saving");
-
-        // FREEZE: reads during the save leave the freq UNCHANGED (the gate).
-        let frozen = store.begin_save();
-        let before = live_freq(&store, 0, b"hot").expect("present");
-        for _ in 0..5 {
-            store.read(0, b"hot", NOW);
+    fn a_read_is_not_counted_on_a_slot_that_a_save_shares() {
+        let mut store =
+            ShardStore::with_hooks(1, Policy::cache_default(), CountingAccounting::new());
+        for key in [b"kept", b"redo"] {
+            store.upsert(0, key, NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
         }
-        let during = live_freq(&store, 0, b"hot").expect("present");
-        assert_eq!(
-            during, before,
-            "the freq bump is SKIPPED while a save holds a frozen clone (soundness gate)"
-        );
+        store.read(0, b"kept", NOW);
+        assert_eq!(live_freq(&store, 0, b"kept"), Some(1));
+
+        let frozen = store.begin_save();
+        store.upsert(0, b"redo", NewValue::Bytes(b"w"), ExpireWrite::Clear, NOW);
+        for key in [b"kept", b"redo"] {
+            store.read(0, key, NOW);
+        }
+        assert_eq!(live_freq(&store, 0, b"kept"), Some(1), "still shared");
+        assert_eq!(live_freq(&store, 0, b"redo"), Some(1), "a copy of our own");
+        let frozen_freqs: Vec<u8> = frozen
+            .iter()
+            .flat_map(|s| s.entries().map(Entry::freq))
+            .collect();
+        assert_eq!(frozen_freqs.iter().sum::<u8>(), 1);
+
+        drop(frozen);
+        store.read(0, b"kept", NOW);
+        assert_eq!(live_freq(&store, 0, b"kept"), Some(2), "no longer shared");
+        store.end_save();
+        store.read(0, b"kept", NOW);
+        assert_eq!(live_freq(&store, 0, b"kept"), Some(3));
+    }
+
+    /// Eviction goes on during a save. The search for victims must leave the counters in shared
+    /// slots alone too, and evicting must not free what the save still has to write.
+    #[test]
+    fn evicting_during_a_save_leaves_the_frozen_view_alone() {
+        let mut store =
+            ShardStore::with_hooks(1, Policy::cache_default(), CountingAccounting::new());
+        for i in 0..100u8 {
+            store.upsert(0, &[i], NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
+            store.read(0, &[i], NOW);
+            store.read(0, &[i], NOW);
+        }
+        let frozen = store.begin_save();
+        assert_eq!(store.evict_to_fit(store.used_memory() / 2, NOW), 50);
+        for i in 0..100u8 {
+            assert_eq!(frozen_value(&frozen, 0, &[i]).as_deref(), Some(&b"v"[..]));
+        }
+        let entries = frozen.iter().flat_map(FrozenSlot::entries);
+        assert!(entries.map(Entry::freq).all(|freq| freq == 2));
         drop(frozen);
         store.end_save();
-
-        // After the save the bump resumes.
-        let resume0 = live_freq(&store, 0, b"hot").expect("present");
-        store.read(0, b"hot", NOW);
-        let resume1 = live_freq(&store, 0, b"hot").expect("present");
-        assert!(resume1 > resume0, "the freq bump resumes after end_save");
+        assert_eq!(store.evict_to_fit(0, NOW), 50);
+        assert!(store.is_empty());
     }
 
     /// At SCALE (200k keys): a freeze is a stable per-shard point-in-time even as a large

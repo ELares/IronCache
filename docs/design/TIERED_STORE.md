@@ -41,10 +41,10 @@ recency clock. Conflicts resolve Compatible over Efficient over Simple.
 
 - Migration is driven by the cache eviction signal at a documented spill
   threshold, not a parallel background recency sweeper [extstore-defaults]. The
-  same eviction order the cache layer already computes (the EvictionPolicy trait,
-  #48: S3-FIFO default, W-TinyLFU and others selectable per EVICTION.md) is the
-  cold-tier migration trigger, so the tier adds no parallel recency bookkeeping
-  and inherits its correctness from the eviction order (ADR-0023). A key crossing
+  same eviction order the cache layer already computes (the policy in use, #48,
+  EVICTION.md) is the cold-tier migration trigger, so the tier adds no parallel
+  recency bookkeeping and inherits its correctness from the eviction order
+  (ADR-0023). A key crossing
   the eviction boundary spills its value to flash and leaves the pointer in RAM. A
   size-watermark background sweeper is the rejected alternative: simpler but
   coarser, and it would keep cold values resident past the eviction boundary. The

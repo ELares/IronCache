@@ -37,16 +37,19 @@
 //!   access time yet, so for a present key it reports 0 (a fresh-access approximation)
 //!   under a non-LFU policy, and ERRORS under an LFU policy (Redis: idle time is not
 //!   tracked under LFU). The exact-idle-seconds tracking is a later follow-up.
-//! - FREQ: the logarithmic access-frequency counter, read from the W-TinyLFU sketch
-//!   estimate via the additive `Admit::access_freq` accessor. For a present key it ERRORS
-//!   unless an LFU policy is selected (Redis gates FREQ on an `*-lfu` maxmemory-policy).
+//! - FREQ: the usage counter the LFU policies evict by, read via the additive
+//!   `Admit::access_freq` accessor. For a present key it ERRORS unless an LFU policy is
+//!   selected (Redis gates FREQ on an `*-lfu` maxmemory-policy). As in Redis it is a
+//!   logarithmic count that fades while the key is not used, but the scale is our own
+//!   (EVICTION.md): it starts at 0, is exact up to 16 and ends at 127. It fades as the search
+//!   for keys to evict comes by, not with the clock.
 
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{Admit, Encoding, Store, UnixMillis};
 
 /// `OBJECT <subcommand> [args]` (OBJECT_ENCODING_MAPPING.md #40). The store must
-/// implement [`Admit`] too (for the FREQ sketch estimate + the LFU-policy gate).
+/// implement [`Admit`] too (for the FREQ counter + the LFU-policy gate).
 pub fn cmd_object<S: Store + Admit>(
     store: &mut S,
     db: u32,
@@ -154,7 +157,7 @@ fn object_idletime<S: Store + Admit>(
     Value::Integer(0)
 }
 
-/// `OBJECT FREQ key` -> the integer access-frequency estimate, or null if absent.
+/// `OBJECT FREQ key` -> the key's usage counter, or null if absent.
 /// ERRORS unless an LFU policy is selected (Redis gates FREQ on `*-lfu`).
 fn object_freq<S: Store + Admit>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() != 3 {
@@ -175,19 +178,12 @@ fn object_freq<S: Store + Admit>(store: &mut S, db: u32, now: UnixMillis, req: &
     if !is_lfu_policy(store) {
         return Value::error(ErrorReply::object_freq_requires_lfu());
     }
-    // The key exists under an LFU policy; read the sketch estimate via the additive
-    // accessor.
-    match store.access_freq(db, &req.args[2]) {
-        Some(freq) => Value::Integer(i64::from(freq)),
-        // Under an LFU policy the accessor always returns Some; if a tracked key is not
-        // in the sketch its estimate is 0. A None here would mean the policy is not LFU
-        // (already gated above), so this is defensive.
-        None => Value::Integer(0),
-    }
+    // The key exists and the policy is an LFU one, so there is a counter.
+    Value::Integer(store.access_freq(db, &req.args[2]).map_or(0, i64::from))
 }
 
-/// Whether the configured maxmemory policy is an LFU-family policy (`*-lfu`). The LFU
-/// engine is the only one that tracks access frequency, so OBJECT FREQ succeeds and
+/// Whether the configured maxmemory policy is an LFU-family policy (`*-lfu`). The counter
+/// measures frequency only under one of those, so OBJECT FREQ succeeds and
 /// OBJECT IDLETIME errors exactly under it. We read this off the configured policy name
 /// (which round-trips verbatim, ADR-0009) so it tracks the exact configured spelling.
 fn is_lfu_policy<S: Admit>(store: &S) -> bool {

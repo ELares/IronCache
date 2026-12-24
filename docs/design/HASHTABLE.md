@@ -60,7 +60,7 @@ metadata [dashtable-populate-memory]. Per-key overhead must be designed in.
 
 ### Per-entry metadata
 
-- The eviction rank (S3-FIFO 2-bit counter, ADR-0008), the TTL presence/handle
+- The usage counter for eviction (7 bits, ADR-0032), the TTL presence/handle
   (#51), and a version stamp for the forkless snapshot cut (#60) are folded into
   the kvobj's metadata bits (#111), not stored in separate maps, mirroring how
   Redis packs LRU/LFU into the 24-bit object field [redis-lru-bits]
@@ -170,7 +170,7 @@ width.
 
 ## References
 
-- ADR-0005, ADR-0006, ADR-0008, ADR-0009, ADR-0011, ADR-0018; issues #111, #112,
+- ADR-0005, ADR-0006, ADR-0009, ADR-0011, ADR-0018, ADR-0032; issues #111, #112,
   #113, #134, #135, #34, #51, #60, #8, #97, #98.
 - Claims: [redis-robj-header-16-bytes-classic], [redis-dictentry-size],
   [dashtable-populate-memory], [valkey-hashtable-replaces-dict],

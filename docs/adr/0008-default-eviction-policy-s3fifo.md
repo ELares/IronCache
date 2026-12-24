@@ -1,7 +1,8 @@
 # ADR-0008: Default eviction policy is S3-FIFO
 
-Status: Accepted
+Status: Superseded
 Issue: #46
+Superseded-by: ADR-0032
 
 ## Context
 

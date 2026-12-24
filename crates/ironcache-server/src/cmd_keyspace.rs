@@ -77,15 +77,16 @@ pub fn cmd_type<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     }
 }
 
-/// `TOUCH key [key ...]` -> the count of keys that EXIST and are live (alters no LRU
-/// here; like EXISTS it counts repeats). Composes `contains` per key.
+/// `TOUCH key [key ...]` -> the count of keys that EXIST and are live (like EXISTS it
+/// counts repeats). Unlike EXISTS it is a use of each key, as far as eviction goes, so it
+/// composes `read` per key.
 pub fn cmd_touch<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("touch"));
     }
     let mut count: i64 = 0;
     for key in &req.args[1..] {
-        if store.contains(db, key, now) {
+        if store.read(db, key, now).is_some() {
             count += 1;
         }
     }

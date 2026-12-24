@@ -1,7 +1,7 @@
 # Design: Advisor safety guardrails (bounds, hysteresis, rollback, kill-switch)
 
-Issue: #91. Decisions: ADR-0013 (advisor off/shadow default posture), ADR-0008
-(S3-FIFO default eviction). Related: #126 (advisor mechanism, ADVISOR.md), #85
+Issue: #91. Decisions: ADR-0013 (advisor off/shadow default posture), ADR-0032
+(eviction by a clock hand). Related: #126 (advisor mechanism, ADVISOR.md), #85
 (config sources, CONFIG.md), #48 (EvictionPolicy trait, EVICTION.md), #154
 (promotion gate), #88 (parent, decomposed).
 
@@ -100,7 +100,7 @@ posture (ADR-0013).
 
 ## References
 
-- ADR-0013, ADR-0008; issues #126, #85, #48, #154, #88; specs ADVISOR.md,
+- ADR-0013, ADR-0032; issues #126, #85, #48, #154, #88; specs ADVISOR.md,
   CONFIG.md, EVICTION.md, WTINYLFU.md.
 - Claims: [hit-ratio-can-hurt-throughput], [s3fifo-small-main-split],
   [sieve-algorithm], [wtinylfu-caffeine-sketch], [sieve-simpler-than-lru-nsdi24],

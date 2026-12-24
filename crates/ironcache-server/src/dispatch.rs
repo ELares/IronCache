@@ -483,10 +483,12 @@ pub type CmdStatsFn<'a> = &'a dyn Fn() -> (String, String);
 /// to see it, with the ordering carried by the atomic itself (not just the strings Mutex).
 ///
 /// On an actual change (a `CONFIG SET maxmemory-policy` happened on SOME shard), this
-/// shard rebuilds its OWN eviction policy from the new name and catches up. Only here
+/// shard changes its OWN eviction policy to the new name and catches up. Only here
 /// (rare) do we take the overlay lock to read the new name and draw an RNG seed through
-/// the Env seam (ADR-0003: the `*-random` policy is seeded deterministically, never std
-/// rand). The swap reaches all shards eventually-consistently: each shard notices on its
+/// the Env seam (ADR-0003: a policy that needs random numbers is seeded deterministically,
+/// never from std rand). The swap itself takes constant time, and none at all when the name
+/// is the same, as after a `CONFIG SET` of an encoding threshold.
+/// It reaches all shards eventually-consistently: each shard notices on its
 /// next command (at most one command of lag), so a connection on a DIFFERENT shard sees
 /// the new policy on its next command too. `set_policy_by_name` validated the name at
 /// `CONFIG SET` time; a `false` return (defensive) leaves the existing policy in place.
@@ -495,16 +497,12 @@ fn maybe_hot_swap_policy<E: Env, S: PolicySwap>(
     env: &mut E,
     store: &mut S,
     shard_generation: &mut u64,
-    now: UnixMillis,
 ) {
     let current_generation = ctx.runtime.generation();
     if current_generation != *shard_generation {
         let new_name = ctx.runtime.policy_name();
         let seed = env.rng().next_u64();
-        // `now` lets the swap skip re-seeding lazily-expired entries into the new policy
-        // (IC-1: the new policy is re-seeded from the live keyspace so eviction works
-        // immediately after the swap).
-        let _ = store.set_policy_by_name(&new_name, seed, now);
+        let _ = store.set_policy_by_name(&new_name, seed);
         // The generation also rises on a `CONFIG SET *-max-listpack-*` (#40): refresh this shard's
         // cached encoding-threshold snapshot on the SAME generation-change check, so a threshold
         // change reaches the encoding-transition decision for FUTURE inserts (existing keys keep
@@ -629,8 +627,8 @@ pub fn dispatch_with_cmd<
     ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
 
     // maxmemory-policy HOT-SWAP reach (CONFIG.md, PR-4b): a single relaxed atomic load
-    // + compare; the rebuild (rare) is factored into a helper to keep this fn small.
-    maybe_hot_swap_policy(ctx, env, store, shard_generation, now);
+    // + compare; the swap (rare) is factored into a helper to keep this fn small.
+    maybe_hot_swap_policy(ctx, env, store, shard_generation);
 
     // Active TTL reclamation (EXPIRATION.md #51), BEFORE the command body: drain a
     // BOUNDED batch of due keys from the timing wheel and reap the ones whose stored
@@ -1439,8 +1437,8 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
 
     // (1) maxmemory-policy HOT-SWAP reach on the owning shard (CONFIG.md, PR-4b): one
-    // relaxed atomic load + compare; the rebuild (rare) is the shared helper.
-    maybe_hot_swap_policy(ctx, env, store, shard_generation, now);
+    // relaxed atomic load + compare; the swap (rare) is the shared helper.
+    maybe_hot_swap_policy(ctx, env, store, shard_generation);
 
     // (2) Active TTL reclamation on the owning shard (EXPIRATION.md #51), BEFORE the
     // command body, exactly like the home `dispatch`: drain a BOUNDED batch of due keys

@@ -1,7 +1,7 @@
 # Design: One-allocation per-key object layout
 
 Issue: #111 (split from #35). Decisions: ADR-0005 (per-shard map), ADR-0006
-(allocator/accounting), ADR-0008 (eviction metadata). Related: #35 (index), #112
+(allocator/accounting), ADR-0032 (usage counter). Related: #35 (index), #112
 (scalar encodings), #51 (TTL), #60 (snapshot version).
 
 ## Goal and scope
@@ -31,7 +31,7 @@ hash tag; there is no other per-entry allocation.
 The header folds, in a few bytes:
 
 - type and encoding (so `OBJECT ENCODING` is answerable, ADR-0009),
-- the eviction rank (the S3-FIFO 2-bit counter, ADR-0008), packed like Redis's
+- the usage counter that eviction goes by (7 bits, ADR-0032), packed like Redis's
   24-bit LRU/LFU field [redis-lru-bits],
 - a TTL-present bit and handle into the timing wheel (#51),
 - a version stamp for the forkless-snapshot cut (#60),
@@ -41,7 +41,7 @@ Folding these into the header (rather than side maps) is what keeps per-key
 overhead low and is the reason the index needs no parallel metadata structures
 (#35).
 
-Budget: the fixed header (type+encoding, the 2-bit eviction rank, the
+Budget: the fixed header (type+encoding, the 7-bit usage counter, the
 TTL-present bit, the version stamp, the key length, the inline-value length)
 targets at most 8 bytes excluding the variable key/value length encodings. The
 TTL expiry handle (a timing-wheel slot index, #51) and a snapshot version wide
@@ -93,7 +93,7 @@ slack) is tuned against write-heavy workloads on the harness.
 
 ## References
 
-- ADR-0004, ADR-0005, ADR-0006, ADR-0008, ADR-0009; issues #35, #112, #51, #60,
+- ADR-0004, ADR-0005, ADR-0006, ADR-0009, ADR-0032; issues #35, #112, #51, #60,
   #8, #98.
 - Claims: [redis-robj-header-16-bytes-classic], [redis-dictentry-size],
   [redis-kvobj-header-redesign-8x], [valkey-embedded-key-8b], [redis-lru-bits],

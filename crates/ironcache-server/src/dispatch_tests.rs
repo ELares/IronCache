@@ -9,7 +9,7 @@ use ironcache_store::ShardStore;
 
 /// The store type the dispatch tests drive: the concrete per-shard store wired
 /// with a real eviction policy (so it satisfies the `Admit` bound dispatch now
-/// requires). Defaults to the cache-mode S3-FIFO policy.
+/// requires). Defaults to the cache-mode policy.
 type TestStore = ShardStore<Policy, CountingAccounting>;
 
 /// A test store with `databases` DBs and the given policy.
@@ -17,7 +17,7 @@ fn store_with(databases: u32, policy: Policy) -> TestStore {
     ShardStore::with_hooks(databases, policy, CountingAccounting::new())
 }
 
-/// The default test store (cache-mode S3-FIFO, ceiling off).
+/// The default test store (cache mode, ceiling off).
 fn test_store(databases: u32) -> TestStore {
     store_with(databases, Policy::cache_default())
 }
@@ -2097,36 +2097,24 @@ fn noeviction_global_rss_gauge_is_the_hard_ceiling() {
 }
 
 #[test]
-fn wtinylfu_eviction_preserves_a_hot_key_under_the_ceiling() {
-    // End-to-end W-TinyLFU through the real evict_to_fit flow, demonstrating the
-    // ACTUAL #57 mechanism (the candidate-admission door): a hot resident survives
-    // under memory pressure NOT because it was GET'd (on_access is now a no-op under
-    // #57, so GETs build no frequency), but because each cold SET candidate LOSES the
-    // admission door and self-evicts (stored-then-evicted), sparing the hot key.
-    // Frequency is built on the DECISION PATH only; here the hot key is warmed via
-    // REPEATED SETs (each on_insert is a decision-path bump), not GETs.
+fn lfu_eviction_preserves_a_hot_key_under_the_ceiling() {
+    // End-to-end LFU through the real evict_to_fit flow: a key that has been written often
+    // survives a stream of keys that are written once. An overwrite is a use, like a read.
     let c = ctx_with_budget(400);
     let mut s = state(&c);
     let mut st = store_with(
         c.databases,
         map_policy_name("allkeys-lfu", 1).expect("allkeys-lfu maps"),
     );
-    // Sanity: it is genuinely the W-TinyLFU engine, not a stand-in.
     assert_eq!(st.policy_name(), "allkeys-lfu");
     let t = UnixMillis(0);
     let val = vec![b'v'; 100];
 
-    // Warm the hot key via REPEATED SETs: each SET is a decision-path bump
-    // (on_insert min-increments the candidate), so the sketch records a high
-    // frequency for "hot". (A GET loop would be INERT here under #57.) These early
-    // SETs are under the budget, so no eviction yet.
+    // These early SETs are under the budget, so no eviction yet.
     for _ in 0..20 {
         run_admit(&c, &mut s, &mut st, t, &[b"SET", b"hot", &val]);
     }
-    // Now stream many cold keys, each written once. Each cold SET becomes the pending
-    // admission candidate; when the write pushes the shard over budget, evict_to_fit
-    // runs the door: the cold candidate (estimate ~1) does NOT strictly beat the hot
-    // incumbent, so the COLD candidate self-evicts. The hot key is never the victim.
+    // Now stream many cold keys, each written once.
     let mut total_evicted = 0u64;
     for i in 0u32..15 {
         let (_r, ev) = run_admit(
@@ -2138,25 +2126,16 @@ fn wtinylfu_eviction_preserves_a_hot_key_under_the_ceiling() {
         );
         total_evicted += ev;
     }
-    // The hot key must still be present: it survived because the cold SET candidates
-    // lost the admission door, NOT because it was read. This is the #57 door
-    // mechanism (the SELECTABLE W-TinyLFU variant's scan resistance).
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"GET", b"hot"]),
         Value::BulkString(Some(Bytes::copy_from_slice(&val))),
-        "the hot resident survives: cold SET candidates lose the door and self-evict"
+        "the hot key survives"
     );
-    // Eviction actually happened (the budget is small, so the cold flood forced the
-    // door to fire). Every victim was a COLD candidate, never the hot incumbent.
-    assert!(
-        total_evicted > 0,
-        "the cold-candidate flood must have driven W-TinyLFU door evictions"
-    );
-    // The keyspace stayed small (bounded by the budget): far fewer than the 16 keys
-    // written, since rejected cold candidates were continually self-evicted.
+    assert!(total_evicted > 0, "the cold keys must have been evicted");
+    // The keyspace stayed small (bounded by the budget): far fewer than the 16 keys written.
     assert!(
         st.len() < 8,
-        "W-TinyLFU kept the resident set bounded under the ceiling ({} keys)",
+        "the ceiling must bound the resident set ({} keys)",
         st.len()
     );
 }
@@ -4096,6 +4075,38 @@ fn object_refcount_shared_int_vs_one() {
 }
 
 #[test]
+fn object_freq_counts_the_commands_that_use_a_key() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = lfu_store(c.databases);
+    let t = UnixMillis(0);
+    let mut run = |parts: &[&[u8]]| run_on(&c, &mut s, &mut st, t, parts);
+    run(&[b"SET", b"n", b"1"]);
+    run(&[b"RPUSH", b"l", b"a"]);
+    let uses: [&[&[u8]]; 6] = [
+        &[b"GET", b"n"],
+        &[b"INCR", b"n"],
+        &[b"SET", b"n", b"5"],
+        &[b"TOUCH", b"n", b"l"],
+        &[b"RPUSH", b"l", b"b"],
+        &[b"LLEN", b"l"],
+    ];
+    for command in uses {
+        run(command);
+    }
+    let looks: [&[&[u8]]; 3] = [
+        &[b"EXISTS", b"n", b"l"],
+        &[b"TYPE", b"n"],
+        &[b"OBJECT", b"FREQ", b"n"],
+    ];
+    for command in looks {
+        run(command);
+    }
+    assert_eq!(run(&[b"OBJECT", b"FREQ", b"n"]), Value::Integer(4));
+    assert_eq!(run(&[b"OBJECT", b"FREQ", b"l"]), Value::Integer(3));
+}
+
+#[test]
 fn object_idletime_zero_under_non_lfu_and_errors_under_lfu() {
     let c = ctx(None);
     let mut s = state(&c);
@@ -4138,15 +4149,14 @@ fn object_freq_under_lfu_and_errors_under_non_lfu() {
         ),
         other => panic!("expected LFU freq error, got {other:?}"),
     }
-    // LFU: FREQ returns an integer estimate (>= 0).
+    // LFU: FREQ returns the counter.
     let mut lfu = lfu_store(c.databases);
     run_on(&c, &mut s, &mut lfu, t, &[b"SET", b"k", b"v"]);
-    // Access it a few times so the sketch estimate is non-trivial.
     for _ in 0..5 {
         run_on(&c, &mut s, &mut lfu, t, &[b"GET", b"k"]);
     }
     match run_on(&c, &mut s, &mut lfu, t, &[b"OBJECT", b"FREQ", b"k"]) {
-        Value::Integer(n) => assert!((0..=15).contains(&n), "FREQ estimate in 0..=15, got {n}"),
+        Value::Integer(n) => assert_eq!(n, 5, "one per read"),
         other => panic!("expected integer freq, got {other:?}"),
     }
     // FREQ of a missing key (under LFU) -> null.
@@ -4235,7 +4245,7 @@ fn run_swap(
 #[test]
 fn dispatch_hot_swaps_policy_on_generation_change() {
     // A CONFIG SET maxmemory-policy bumps the shared generation; the NEXT command on
-    // a shard whose last-seen generation is behind rebuilds that shard's policy from
+    // a shard whose last-seen generation is behind changes that shard's policy to
     // the new name (the per-command atomic load + compare at the top of dispatch).
     let c = ctx_full(None, 0, "allkeys-lru");
     let mut s = state(&c);
@@ -4304,7 +4314,7 @@ fn dispatch_swap_seed_is_deterministic() {
             seed,
             &[b"CONFIG", b"SET", b"maxmemory-policy", b"allkeys-random"],
         );
-        // The next command triggers the swap (and re-tracks the keys via reads).
+        // The next command triggers the swap.
         for i in 0..8u8 {
             let key = [b'k', i];
             let _ = run_swap(&c, &mut s, &mut st, &mut shard_gen, seed, &[b"GET", &key]);

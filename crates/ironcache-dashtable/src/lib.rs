@@ -14,16 +14,12 @@
 //! grows the table, the datastore behavior), it EVICTS the coldest slot IN THAT SEGMENT and places
 //! the new key, so memory stays bounded and eviction touches O(`SEGMENT_CAP`) = O(1) slots with no
 //! table-wide scan and no per-key side state. The victim is the slot minimizing the total order
-//! `(freq, scan_hash, key)`, the SAME SHAPE the store's `refill_evict_pool` `ColdEntry` uses
-//! (`freq, scan_h, key[, db]`; EVICTION.md, ADR-0003). Both the 2-bit frequency and the `scan_hash`
-//! are supplied by the CALLER (`freq_of` reads the freq out of the value = freq-in-object; `scan_hash`
-//! is the caller's scan-order hash over the key), so when the store wires this table it passes its
-//! OWN `freq` + `scan_hash` and the victim is then byte-identical to `refill_evict_pool`'s choice by
-//! construction; two shards with identical state evict identically. Passing the scan hash in (rather
-//! than hashing the key with this crate's internal directory hash, which is a DIFFERENT function)
-//! is what makes that parity real rather than merely same-shaped. [`Dashtable::with_directory_bits`]
-//! pre-sizes the segment array for a known working set (a cache is sized up front; growth is by
-//! eviction, not splits).
+//! `(freq, scan_hash, key)`. Both the frequency and the `scan_hash` are supplied by the CALLER
+//! (`freq_of` reads the freq out of the value = freq-in-object; `scan_hash` is the caller's scan-order
+//! hash over the key), so two shards with identical state evict identically (ADR-0003). THE STORE DOES
+//! NOT USE THIS: it evicts by a hand that goes round its tables (EVICTION.md, ADR-0032), which breaks
+//! ties by its `scan_hash` as well. [`Dashtable::with_directory_bits`] pre-sizes the segment array for
+//! a known working set (a cache is sized up front; growth is by eviction, not splits).
 //!
 //! ## What is deliberately deferred (later stages of DASHTABLE.md)
 //!
@@ -371,9 +367,8 @@ where
 {
     /// CACHE-mode insert: `key` -> `value`, EVICTING the coldest slot in the routed segment instead of
     /// splitting when that segment is full (the (b) lever of #285, DASHTABLE.md). An existing key is
-    /// overwritten in place. `freq_of` reads the 2-bit frequency out of the value (freq-in-object,
-    /// EVICTION.md); `scan_hash_of` is the caller's scan-order hash over the key (the store passes its
-    /// own `scan_hash`, so the tie-break matches `refill_evict_pool` exactly). The evicted victim is
+    /// overwritten in place. `freq_of` reads the frequency out of the value (freq-in-object,
+    /// EVICTION.md); `scan_hash_of` is the caller's scan-order hash over the key. The evicted victim is
     /// the slot minimizing the deterministic total order `(freq, scan_hash, key)`, so the selection is
     /// O(`SEGMENT_CAP`) = O(1) and reproducible across shards (ADR-0003).
     pub fn insert_cache<F, H>(
@@ -550,10 +545,9 @@ mod tests {
     }
 
     /// A BYTE-EXACT port of `ironcache_store::scan_hash` (store/src/lib.rs), the store's real
-    /// SCAN-order hash. The eviction tie-break must use THIS (not the crate's internal directory hash)
-    /// for the victim to match `refill_evict_pool`; the standalone crate does not depend on the store,
-    /// so the test replicates the function and feeds it in as the `scan_hash_of` accessor, exactly as
-    /// the store would at stage-3 wiring. Kept in lockstep with the store definition.
+    /// SCAN-order hash, which the store breaks eviction ties by as well. The standalone crate does not
+    /// depend on the store, so the test replicates the function and feeds it in as the `scan_hash_of`
+    /// accessor. Kept in lockstep with the store definition.
     fn store_scan_hash(key: &[u8]) -> u64 {
         const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
         const SECRET: u64 = 0xA076_1D64_78BD_642F;
@@ -576,10 +570,9 @@ mod tests {
         store_scan_hash(&k.to_be_bytes())
     }
 
-    /// The store's `refill_evict_pool` victim order: COLDEST by `(freq, scan_hash, key)`, using the
-    /// STORE's real `scan_hash`. This is the independent ORACLE the dashtable's eviction must agree
-    /// with (DASHTABLE.md stage 2: "the same victim as the current freq-in-object selection"), and it
-    /// now validates parity with the ACTUAL store hash, not the crate's internal one.
+    /// The victim order: COLDEST by `(freq, scan_hash, key)`, using the STORE's real `scan_hash`, not
+    /// the crate's internal one. This is the independent ORACLE the dashtable's eviction must agree
+    /// with.
     fn oracle_victim(entries: &[(u64, u8)]) -> u64 {
         entries
             .iter()
@@ -596,7 +589,7 @@ mod tests {
     #[test]
     fn cache_evicts_the_freq_in_object_victim() {
         // Fill ONE segment to capacity, each value carrying a deterministic 2-bit freq. The next
-        // insert must evict exactly the slot the store's freq-in-object order would pick.
+        // insert must evict exactly the slot that is lowest in the victim order.
         let mut dt: Dashtable<u64, Freqd> = Dashtable::with_directory_bits(0);
         let entries: Vec<(u64, u8)> = (0..SEGMENT_CAP as u64)
             .map(|i| (i, (i % 4) as u8))

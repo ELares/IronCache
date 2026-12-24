@@ -8,13 +8,13 @@ The keyspace is partitioned into N shards by `k = HASH(KEY) % N`, N at most the 
 
 ## Why this is harness-blocked
 
-The pinned decisions rest on a paper argument from #32: that under shared-nothing, per-shard eviction plus routing/migration beats shared global state. The open empirical question is the crossover point: at what Zipfian theta and key-cardinality does per-shard eviction's hit-rate loss exceed the cost of remapping or splitting a hot shard, and whether cross-shard detection needs a shared sketch at all. That crossover is a function of skew, cardinality, cache-to-working-set ratio, and the running eviction policy (S3-FIFO, ADR-0008). It cannot be read off the literature because no published trace fixes our shard count, our hash function, and our policy together. It requires the benchmark harness (#8) to drive a sharded build under controlled skew and observe per-shard versus global behavior. No harness, no measurement.
+The pinned decisions rest on a paper argument from #32: that under shared-nothing, per-shard eviction plus routing/migration beats shared global state. The open empirical question is the crossover point: at what Zipfian theta and key-cardinality does per-shard eviction's hit-rate loss exceed the cost of remapping or splitting a hot shard, and whether cross-shard detection needs a shared sketch at all. That crossover is a function of skew, cardinality, cache-to-working-set ratio, and the running eviction policy (ADR-0032). It cannot be read off the literature because no published trace fixes our shard count, our hash function, and our policy together. It requires the benchmark harness (#8) to drive a sharded build under controlled skew and observe per-shard versus global behavior. No harness, no measurement.
 
 ## Experiment to run
 
 Corpus and workload: synthetic key streams generated at controlled Zipfian theta, cross-checked against at least one real cache trace from the #47 shared corpus. Use a generator with verified Zipf support (memtier `--key-zipf-exp`, or a YCSB-style Zipfian) so the skew parameter is exact and reproducible.
 
-Fixed parameters: shard count N pinned to the host core count; hash function and S3-FIFO policy (ADR-0008) held at defaults; value size fixed; total offered load held constant across runs so only distribution shape varies; warm-up discarded before measurement.
+Fixed parameters: shard count N pinned to the host core count; hash function and eviction policy (ADR-0032) held at defaults; value size fixed; total offered load held constant across runs so only distribution shape varies; warm-up discarded before measurement.
 
 Varied parameters: Zipfian theta swept across a range from near-uniform to heavily skewed; key-cardinality swept across several decades; cache-size-to-working-set ratio swept across a small set of points (over-provisioned, matched, under-provisioned). Detection mechanism swept as a third axis: (a) per-shard local frequency counters only, (b) a shared cross-shard frequency sketch reclaimed via `crossbeam-epoch` per ADR-0004, (c) key-splitting of the identified hot key across shards.
 
@@ -32,6 +32,6 @@ ADR-0002 and ADR-0005 are amended only if the data contradicts the shard-per-cor
 - ADR-0002 shared-nothing thread-per-core (#24): names hot-shard saturation and assigns mitigation to the hot-shard research (#32) and routing/migration design.
 - ADR-0004 memory-reclamation backbone (#33): `crossbeam-epoch` for an off-hot-path cross-shard frequency sketch; no SMR on the hot path.
 - ADR-0005 per-shard unsynchronized map (#36): the per-shard store under test.
-- ADR-0008 default eviction policy S3-FIFO (#46): the policy held fixed in this sweep.
+- ADR-0032 eviction by a clock hand (#46): the policy held fixed in this sweep.
 - Benchmark harness #8 (blocking); shared-corpus benchmark #47.
 - Zipf workload generation: [memtier-supports-zipfian], [ycsb-default-zipfian-constant].

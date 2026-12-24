@@ -64,7 +64,7 @@ Terminology: `F` = freeze floor offset, `E` = end/cut offset.
   buffer. Because the `-LOADING` check, the offset assign, and the ring append are one
   critical section on the single shard thread, `acked implies offset <= E` with zero
   in-flight tail. The gate covers ALL mutators: normal writes, MULTI/EXEC, Lua, active
-  TTL sweeps, S3-FIFO eviction removals, replication-apply.
+  TTL sweeps, eviction removals, replication-apply.
 - **Phase 3 FINAL-DELTA.** OLD ships `ring[F+1 .. E]`. If the always-on ring ever
   wrapped (overflow) during Phases 1-2 that is FAIL-CLOSED -> ABORT, never a silent
   drop. The receiver applies each op offset-gated (`apply iff offset > F`), asserts

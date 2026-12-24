@@ -22,8 +22,8 @@ Claim citations in these docs are validated in CI by
   inline small value, folded metadata bits) (#111).
 - [ENCODINGS.md](ENCODINGS.md): compact scalar value encodings (SSO, tagged
   int/float, variable-width header) (#112).
-- [EVICTION.md](EVICTION.md): the pluggable EvictionPolicy trait, ghost queue,
-  and Redis maxmemory-policy-name mapping (#48, #50).
+- [EVICTION.md](EVICTION.md): the eviction policies, how the keys to evict are
+  found, and the Redis maxmemory-policy-name mapping (#48, #50).
 - [EXPIRATION.md](EXPIRATION.md): per-shard timing-wheel TTL with lazy backstop
   and background reclamation (#51).
 - [COMMANDS.md](COMMANDS.md): per-data-type command semantics for strings,
@@ -54,7 +54,7 @@ Specs added as the M1 milestone progresses.
   list/hash/set/zset, plus the intset-style sorted-array analog (#113). The
   per-shard bucket geometry and rehash policy are an addendum in HASHTABLE.md
   (#110).
-- [WTINYLFU.md](WTINYLFU.md): the selectable W-TinyLFU frequency-admission filter
+- [WTINYLFU.md](WTINYLFU.md) (not implemented): the W-TinyLFU frequency-admission filter
   (4-bit CM-sketch, halving aging, optional doorkeeper off by default,
   admission/eviction-only decision path, incumbent-wins tie-break) as the non-ML
   admission floor (#49).

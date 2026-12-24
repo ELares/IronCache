@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "ironcache-eviction"
-description = "Pluggable eviction policies behind the EvictionPolicy trait: S3-FIFO (default), Random, NoEviction, plus the Redis maxmemory-policy name mapping (EVICTION.md #48/#50, ADR-0007/0008)."
+description = "The eviction policies behind the Redis maxmemory-policy names, as functions of the usage counter and deadline each stored entry carries (EVICTION.md #48/#50, ADR-0007/0032)."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -14,15 +14,9 @@ publish = false
 workspace = true
 
 [dependencies]
-# The frozen storage waist: this crate implements the reserved EvictionHook and
-# extends it with EvictionPolicy. No concrete map/kvobj type crosses this edge.
+# The storage waist, for the EvictionHook this crate implements. No concrete map/kvobj type
+# crosses this edge.
 ironcache-storage = { workspace = true }
-# The determinism seam (ADR-0003): the Random policy draws its victim through the
-# Env Rng, never std rand. Held as a small seeded RNG snapshot the binary feeds in.
+# The determinism seam (ADR-0003): the policies that need random numbers draw them from a small
+# seeded generator the binary feeds in, never std rand.
 ironcache-env = { workspace = true }
-# The low-level explicit-hash SwissTable powering the S3-FIFO O(1) key->slot index
-# (the same crate the store uses for its per-DB keyspace). The index stores ONLY the
-# u32 slab index (no key duplication); it is a POINT-LOOKUP index, never iterated for
-# any client-visible order, so it is driven with a FIXED-SEED hasher (ADR-0003
-# determinism). Stock hashbrown, unsynchronized, owned by one core.
-hashbrown = { workspace = true }

@@ -39,9 +39,9 @@ ironcache-store = { workspace = true }
 # the boot + hot path are byte-unchanged. A leaf above the store (reuses the KvObj codec from
 # ironcache-repl), so it adds no third-party deps.
 ironcache-persist = { workspace = true }
-# The concrete eviction policy: the binary constructs the configured `Policy`
-# (S3-FIFO/Random/NoEviction via map_policy_name) and wires it into the per-shard
-# store as the E hook. The library names only the EvictionPolicy/Admit traits.
+# The eviction policy: the binary constructs the configured `Policy` (via
+# map_policy_name) and wires it into the per-shard store as the E hook. The library
+# names only the Admit/PolicySwap traits.
 ironcache-eviction = { workspace = true }
 ironcache-server = { workspace = true }
 # The static slot-ownership map (CLUSTER_CONTRACT.md #70, slice 2). The binary builds the

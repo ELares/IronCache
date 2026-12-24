@@ -138,8 +138,8 @@ fn bench_fill(c: &mut Criterion) {
     g.finish();
 }
 
-/// Full iteration (the store's refill_evict_pool / snapshot / flush walks): sum a field
-/// across every record.
+/// Full iteration (the store's eviction / snapshot / flush walks): sum a field across every
+/// record.
 fn bench_iter(c: &mut Criterion) {
     let dash = dash_filled(N);
     let oracle = oracle_filled(N);

@@ -1,118 +1,152 @@
-# Design: Pluggable EvictionPolicy trait and Redis policy-name mapping
+# Design: Eviction policies and Redis policy-name mapping
 
-Issues: #48 (trait + ghost queue), #50 (Redis maxmemory-policy mapping).
-Decisions: ADR-0007 (cache mode default), ADR-0008 (S3-FIFO default), ADR-0005
-(per-shard map). Related: #46 (parent decision), #49 (W-TinyLFU admission), #51
-(TTL), #34 (storage hooks), #88 (advisor).
+Issues: #48 (eviction policies), #50 (Redis maxmemory-policy mapping).
+Decisions: ADR-0032 (clock hand, supersedes ADR-0008), ADR-0007 (cache mode
+default), ADR-0005 (per-shard map), ADR-0003 (determinism). Related: #46 (parent
+decision), #47 (bake-off), #51 (TTL), #34 (storage hooks).
+
+This describes the code as it is. What was planned but does not exist is under
+[Not implemented](#not-implemented).
 
 ## Goal and scope
 
-IronCache ships more than one eviction algorithm (S3-FIFO default, SIEVE and a
-W-TinyLFU-fronted variant selectable) and lets the advisor tune per tenant, so
-the engine needs a pluggable `EvictionPolicy` behind one interface that operates
-over the same index data, swaps at runtime, and stays off the lock path. It must
-also accept the ten Redis `maxmemory-policy` names and echo a Redis-recognized
-value from `CONFIG GET`, mapping that vocabulary onto the internal FIFO-class
-engine. Scope: the trait and its hot-path contract, the ghost queue, the
-monomorphization strategy, runtime selection, and the Redis alias layer.
+A write to a shard that is over its share of `maxmemory` first has to make room
+(ADMISSION.md). This document covers which keys go. The choice has to follow what
+clients ask for now, cost the same however many keys the shard holds, need no
+memory per key beyond bits the object has to spare, and be the same on every run
+(ADR-0003).
+
+The policies are in `crates/ironcache-eviction`. The search for keys to evict is
+in `crates/ironcache-store/src/evict.rs`.
 
 ## Design
 
-### The EvictionPolicy trait
+### The usage counter
 
-- One trait with a small surface: `on_access(entry)`, `on_insert(entry)`,
-  `evict_victim() -> key` (called only at the memory budget), and ghost-queue
-  hooks. The FIFO-class policies fold their state into the kvobj (OBJECT_LAYOUT
-  #111), the S3-FIFO 2-bit counter [s3fifo-freq-counter-2bit-cap3] or a SIEVE
-  visited bit [sieve-algorithm], so they need no parallel per-key structure. The
-  W-TinyLFU-fronted variant is the exception: its frequency lives in a per-shard
-  4-bit Count-Min sketch [wtinylfu-cmsketch-4bit] (about 8 bytes per entry, out of
-  the object, not the 2-bit field). It carries NO SLRU window; Caffeine's
-  window/main split [wtinylfu-window-main-split] is deliberately not adopted, and
-  the full filter design (sketch, aging, doorkeeper, decision-path contract) is
-  WTINYLFU.md (#49).
-- Hot-path contract: `on_access` is a single in-place metadata write on the owning
-  core (a flag/counter bump), never a list relink, so it adds no lock and no
-  allocation, which is exactly why FIFO-class policies beat LRU here
-  [hit-ratio-can-hurt-throughput] and why locks are unnecessary
-  [glommio-locks-never-necessary] (ADR-0005). The W-TinyLFU-fronted variant keeps
-  this same single-write read path: its CM-sketch is consulted and updated only at
-  the admission/eviction decision, not per read (WTINYLFU.md, #49), and it has no
-  window to relink. Eviction selection runs only when the shard hits its budget
-  (ADR-0007), off the read path.
+Every key has a 7-bit usage counter in its object (OBJECT_LAYOUT.md). It starts
+at 0 when the key is created and goes up when the key is used: read, overwritten
+or modified. It stays with the key when `EXPIRE` or `RENAME` rebuilds the object.
+It is not saved to disk or sent to replicas.
 
-### Ghost queue
+Under the `*-lfu` policies every use counts up to 16. From there on, each
+8 further steps stand for twice as many uses, so the maximum of 127 is reached
+after about 250,000. Under every other policy the counter stops at 3. Policies
+that ignore it still count, so after a change of policy the server knows which
+keys are in use.
 
-- Policies that need a ghost (S3-FIFO's recently-evicted key set
-  [s3fifo-small-main-split]) get an optional fixed-size ghost queue of key
-  fingerprints (not values), per shard, sized as a fraction of the main capacity.
-  SIEVE needs none; the trait makes the ghost optional so a policy pays for it
-  only if it uses it.
+### The hand
 
-### Monomorphization and runtime selection
+A shard keeps each database in a number of tables (`slots_per_db`, 256 by
+default). One hand goes round all tables of all databases and stays where it
+stopped. When room is needed, the hand moves on from table to table. For each key
+it passes, the policy gives
 
-- The default build monomorphizes the chosen policy (a generic over the
-  `EvictionPolicy` trait, or an enum dispatch) so there is no vtable indirection
-  on the hot path for the default. Runtime selection (the advisor #88 or
-  `CONFIG SET maxmemory-policy`) switches policy per shard via the alias layer
-  below; switching rebinds the policy without moving the values. Because the
-  per-entry 2-bit field means different things per policy (an S3-FIFO freq counter
-  [s3fifo-freq-counter-2bit-cap3] vs a SIEVE visited bit [sieve-algorithm]), the
-  post-switch metadata is approximate until warmed, or the switch runs the
-  quiescent reindex step #48 proposes; switching to or from W-TinyLFU
-  additionally builds or drops its sketch.
+- the key's **rank**: the lower, the sooner it goes, and
+- the **counter** the key is left with, which is how popularity fades.
 
-### Redis policy-name mapping (#50)
+It stops at the end of a table that had keys of rank 0. All of those go. If there
+are none, it stops at the end of the table in which it has seen 64 keys that may
+go, and the lowest 16th of them go. Either way, at least one key goes for every
+256 that it looked at. Keys of equal rank go in the order of a hash of their
+names. Where a key sits in its table must not matter, because that differs from
+run to run.
 
-- IronCache accepts all ten names Redis 8.8 defines
-  [redis-maxmemory-policies-list] and `CONFIG GET maxmemory-policy` echoes a
-  Redis-recognized value, defaulting in cache mode to a name that reflects
-  eviction-on (not Redis's `noeviction` default [redis-maxmemory-policy-default-rc];
-  the default-posture divergence is ADR-0007, documented in the compat tiering).
-- Mapping: `noeviction` selects strict datastore mode (errors on write at the
-  budget). The `allkeys-*` family maps onto the internal FIFO-class engine
-  (S3-FIFO by default) over all keys; the `volatile-*` family restricts the
-  victim set to keys with a TTL (#51). `*-lru`/`*-lfu` are served by the
-  FIFO-class engine rather than Redis's sampled approximation
-  [redis-lru-lfu-sampling] [redis-maxmemory-samples-5] (a documented
-  default-behavior divergence per ADR-0009: the named family is honored as the
-  eviction posture, but the exact victim ordering differs from Redis's sampling;
-  the name is accepted and `CONFIG GET` echoes it). `*-random` maps to a random
-  victim; `volatile-ttl` evicts nearest-expiry-first using the #51 timing wheel
-  (there is no `allkeys-ttl`); the newer `*-lrm` (least-recently-modified)
-  [redis-lrm-policy-new] evicts by last-modification time over the eligible set.
-  `maxmemory-samples` is accepted and is a documented no-op under the FIFO-class
-  engine (it tunes Redis sampling, which IronCache does not use).
+The keys found are evicted one by one, only as far as needed; the rest are kept
+for the next time. Before a key goes it is looked at again: if it has been used
+since, it stays. Expired keys that the hand comes across are removed, and do not
+count as evicted.
+
+Under a `volatile-*` policy, tables without any key that has a deadline are
+skipped. If such keys are rare, the hand settles for fewer than 64 of them after
+it has looked at 1,024 keys.
+
+### Cost
+
+For each key that it finds, the hand looks at 256 at most, and usually at fewer
+than 20, whatever the number of keys in the shard. It can take more under a
+`volatile-*` policy when fewer than one key in 256 has a deadline. Storing and
+deleting keys costs the same under all policies. Changing the policy does not
+touch the keys.
+
+A single search is less even, because it always finishes the table it is in: with
+10 million keys in a shard, that is about 40,000 keys. The names of the keys that
+were found and not yet evicted take memory, at most for one table.
+
+### During a save
+
+The save thread reads the tables as they were when the save began. The shard may
+not write to a table while they share it, not even a counter, so it first copies a
+table that it has to change. Until then the counters in that table stay as they
+are: uses do not count, and the hand lowers nothing. Storing and evicting keys are
+changes, so a shard that is short of memory soon has its own copy of most tables.
+
+### Redis policy names (#50)
+
+`maxmemory-policy` takes these eight names, in any case, in the configuration
+and in `CONFIG SET`. `CONFIG GET` and `INFO` return the name that was set.
+
+| Name | Keys that may go | Which go first | Counter after the hand |
+| --- | --- | --- | --- |
+| `noeviction` | none: the write gets `-OOM` | | |
+| `allkeys-lru` (default) | all | counter at 0, or else lowest | 1 less |
+| `volatile-lru` | with a deadline | the same | 1 less |
+| `allkeys-lfu` | all | lowest counter | half as many uses |
+| `volatile-lfu` | with a deadline | the same | half as many uses |
+| `allkeys-random` | all | drawn by lot | unchanged |
+| `volatile-random` | with a deadline | the same | unchanged |
+| `volatile-ttl` | with a deadline | nearest deadline of those seen | unchanged |
+
+Under a `volatile-*` policy a write gets `-OOM` when no key has a deadline, as in
+Redis.
+
+### Differences from Redis
+
+- `*-lru` does not compare times of last use, which Redis does for 5 keys at a
+  time [redis-lru-lfu-sampling] [redis-maxmemory-samples-5]. A key that is no
+  longer used goes when the hand comes by for the fourth time, at the latest. New
+  keys that have not been read go in no particular order. `OBJECT IDLETIME` always
+  returns 0.
+- `OBJECT FREQ` is on our own scale: 0 to 127, starting at 0, against 0 to 255
+  starting at 5 [redis-lfu-counter-encoding]. It goes down as the hand passes,
+  not with time [redis-lfu-decay-time]. A server that is not short of memory
+  never lowers it.
+- `TTL` and its variants, `OBJECT ENCODING`, `OBJECT REFCOUNT` and `MEMORY USAGE`
+  count as a use of the key. In Redis they do not. `EXISTS` and `TYPE` count in
+  neither.
+- `allkeys-lrm` and `volatile-lrm`, new in Redis 8.6 [redis-lrm-policy-new], are
+  refused, as are `lfu-log-factor` and `lfu-decay-time`. `maxmemory-samples`,
+  `CLIENT NO-TOUCH`, and `IDLETIME` and `FREQ` in a `RESTORE` are accepted and
+  have no effect.
+
+## Not implemented
+
+- **S3-FIFO** (ADR-0008) with its queues and ghost list, **SIEVE**, and the
+  **W-TinyLFU** admission filter (WTINYLFU.md).
+- **An `EvictionPolicy` trait** to plug in other algorithms. `Policy` is an enum.
+- **Eviction inside an index segment** (DASHTABLE.md).
+- **The advisor** that was to choose and tune policies. ADVISOR.md and its
+  companions, TIERED_STORE.md and EVICTION_ORACLE.md are plans, and they still
+  assume the algorithms above.
 
 ## Open questions
 
-- enum-dispatch vs generic monomorphization for the multi-policy build (binary
-  size vs per-shard policy heterogeneity for the advisor), measured in #8.
-- Whether `volatile-*` over a TTL-only victim set needs a separate index of
-  TTL-bearing keys or can scan the shard's wheel (#51).
+- How this compares on public traces: #47 has not been run.
+- Whether a search should be able to stop inside a table, to bound the time of a
+  single write in very large shards. It would have to do so without depending on
+  the position of keys.
 
 ## Acceptance and test hooks
 
-- `on_access` is a single in-place metadata write, no lock, no alloc, for the
-  FIFO-class policies AND the W-TinyLFU-fronted variant; the variant's sketch is
-  touched only at the admission/eviction decision, never per read, with no window
-  relink (a hot-path lint asserts no per-read sketch mutation, WTINYLFU.md #49).
-  (DEFERRED: the PR-3c W-TinyLFU first cut bumps the sketch per read with a bounded
-  O(depth) min-increment; the decision-path-only sampling and the lint are tracked
-  follow-ups, see WTINYLFU.md.)
-- All ten Redis policy names are accepted, `CONFIG GET maxmemory-policy` echoes a
-  Redis-recognized value, and the eviction effect matches the named family
-  (conformance #95/#97).
-- The eviction benchmark (#47, M1) validates the default and the alternatives on
-  the cachemon corpus.
+- `crates/ironcache-store/tests/eviction_policies.rs`: what each policy keeps and
+  drops, and that a run can be repeated exactly.
+- `crates/ironcache-store/src/evict.rs`: the bound on the number of keys looked at
+  per eviction, whatever the size of the shard.
+- `crates/ironcache/tests/eviction_multi_shard.rs`: the same over a socket, with
+  several shards and with the policy changed while the server runs.
 
 ## References
 
-- ADR-0005, ADR-0007, ADR-0008; issues #46, #49, #51, #34, #88, #8, #47, #95,
-  #97, #111.
-- Claims: [s3fifo-freq-counter-2bit-cap3], [s3fifo-small-main-split],
-  [sieve-algorithm], [wtinylfu-window-main-split], [wtinylfu-cmsketch-4bit],
-  [hit-ratio-can-hurt-throughput],
-  [glommio-locks-never-necessary], [redis-maxmemory-policies-list],
-  [redis-maxmemory-policy-default-rc], [redis-lru-lfu-sampling],
-  [redis-maxmemory-samples-5], [redis-lrm-policy-new].
+- ADR-0003, ADR-0005, ADR-0007, ADR-0008, ADR-0032; issues #34, #46, #47, #48,
+  #50, #51.
+- Claims: [redis-lru-lfu-sampling], [redis-maxmemory-samples-5],
+  [redis-lfu-counter-encoding], [redis-lfu-decay-time], [redis-lrm-policy-new].
