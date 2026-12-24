@@ -85,14 +85,19 @@ impl Client {
 
     /// The next reply.
     pub async fn value(&mut self) -> Reply {
+        self.value_in_time().await.expect("no reply")
+    }
+
+    /// The next reply, or `None` if it does not come within the [`DEADLINE`].
+    pub async fn value_in_time(&mut self) -> Option<Reply> {
         loop {
             if let Some((reply, length)) = parse(&self.unread) {
                 self.unread.drain(..length);
-                return reply;
+                return Some(reply);
             }
             let read = self.stream.read_buf(&mut self.unread);
-            let read = tokio::time::timeout(DEADLINE, read).await;
-            assert_ne!(read.expect("no reply").unwrap(), 0, "connection closed");
+            let read = tokio::time::timeout(DEADLINE, read).await.ok()?;
+            assert_ne!(read.unwrap(), 0, "connection closed");
         }
     }
 

@@ -62,6 +62,7 @@
 //! without rework.
 
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
@@ -724,6 +725,7 @@ pub fn cmd_pfadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
             apply_sparse_adds(&mut map, &elements);
             let nonzero: Vec<(u16, u8)> = map.into_iter().collect();
             let obj = hll_from_nonzero(&nonzero);
+            record(EventClass::String, "pfadd", &req.args[1], db);
             RmwStep {
                 action: RmwAction::Insert(NewValueOwned::Bytes(Bytes::from(obj))),
                 expire: ExpireWrite::Unchanged,
@@ -753,6 +755,7 @@ pub fn cmd_pfadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
                 }
                 let nonzero: Vec<(u16, u8)> = map.into_iter().collect();
                 let obj = hll_from_nonzero(&nonzero);
+                record(EventClass::String, "pfadd", &req.args[1], db);
                 RmwStep {
                     action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(obj))),
                     expire: ExpireWrite::Unchanged,
@@ -772,6 +775,7 @@ pub fn cmd_pfadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
                     // valid dense object whose cache we never populate). Re-assert invalid
                     // defensively, then write back.
                     mark_cache_invalid(&mut obj);
+                    record(EventClass::String, "pfadd", &req.args[1], db);
                     RmwStep {
                         action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(obj))),
                         expire: ExpireWrite::Unchanged,
@@ -926,10 +930,14 @@ pub fn store_merged<S: Store>(
     dest: &[u8],
     merged: Vec<u8>,
 ) -> Value {
-    store.rmw(db, dest, now, move |_entry| RmwStep {
-        action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(merged))),
-        expire: ExpireWrite::Unchanged,
-        reply: Value::ok(),
+    store.rmw(db, dest, now, move |_entry| {
+        // In Redis it has this name too: it is as if the elements of the sources were added.
+        record(EventClass::String, "pfadd", dest, db);
+        RmwStep {
+            action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(merged))),
+            expire: ExpireWrite::Unchanged,
+            reply: Value::ok(),
+        }
     })
 }
 

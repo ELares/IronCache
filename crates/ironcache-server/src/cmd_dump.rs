@@ -71,6 +71,7 @@
 //! oracle (differential.rs).
 
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
@@ -945,6 +946,44 @@ fn dump_hash(hash: &HashView<'_>) -> Value {
     Value::BulkString(Some(Bytes::from(blob)))
 }
 
+/// The value in a DUMP `blob`.
+///
+/// Route on the RDB type byte, which is `blob[0]` (the first payload byte, before the footer)
+/// and is CRC-covered, so `verify_footer` inside the chosen decoder still authenticates it: a
+/// SET type reconstructs a `NewValueOwned::Set`, a HASH type a `NewValueOwned::Hash` (or a
+/// `NewValueOwned::HashEx` when the field-TTL encodings carry per-field deadlines), a ZSET
+/// type a `NewValueOwned::ZSet`, and a LIST type a `NewValueOwned::List` (the store dedups
+/// where applicable + applies the encoding ladder), everything else falls to the STRING decoder
+/// (which rejects a non-STRING type as `BadData`). The four field-TTL hash type bytes route to
+/// `deserialize_hash` too (decoded WITH their per-field TTLs), while the two ziplist-based list
+/// type bytes route to `deserialize_list`, which cleanly refuses them as `BadData` (a tracked
+/// follow-up), so no key is created.
+fn deserialize(blob: &[u8]) -> Result<NewValueOwned, RestoreParseError> {
+    match blob.first() {
+        Some(&RDB_TYPE_SET | &RDB_TYPE_SET_INTSET | &RDB_TYPE_SET_LISTPACK) => {
+            deserialize_set(blob).map(NewValueOwned::Set)
+        }
+        Some(
+            &RDB_TYPE_HASH
+            | &RDB_TYPE_HASH_LISTPACK
+            | &RDB_TYPE_HASH_LISTPACK_EX
+            | &RDB_TYPE_HASH_METADATA
+            | &RDB_TYPE_HASH_METADATA_PRE_GA
+            | &RDB_TYPE_HASH_LISTPACK_EX_PRE_GA,
+        ) => deserialize_hash(blob).map(hash_new_value),
+        Some(&RDB_TYPE_ZSET_2 | &RDB_TYPE_ZSET | &RDB_TYPE_ZSET_LISTPACK) => {
+            deserialize_zset(blob).map(NewValueOwned::ZSet)
+        }
+        Some(
+            &RDB_TYPE_LIST
+            | &RDB_TYPE_LIST_QUICKLIST_2
+            | &RDB_TYPE_LIST_QUICKLIST
+            | &RDB_TYPE_LIST_ZIPLIST,
+        ) => deserialize_list(blob).map(NewValueOwned::List),
+        _ => deserialize_string(blob).map(|v| NewValueOwned::Bytes(Bytes::from(v))),
+    }
+}
+
 /// `RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ freq]` -> `+OK`.
 /// Recreates the value from a DUMP blob. `ttl` is milliseconds (0 = no expiry; `ABSTTL` = an absolute
 /// unix-ms deadline). Without `REPLACE`, an existing key is a `BUSYKEY` error. `IDLETIME`/`FREQ` are
@@ -1020,48 +1059,23 @@ pub fn cmd_restore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
                 reply: Value::error(ErrorReply::busykey_target_exists()),
             };
         }
-        // Route on the RDB type byte, which is `blob[0]` (the first payload byte, before the footer)
-        // and is CRC-covered, so `verify_footer` inside the chosen decoder still authenticates it: a
-        // SET type reconstructs a `NewValueOwned::Set`, a HASH type a `NewValueOwned::Hash` (or a
-        // `NewValueOwned::HashEx` when the field-TTL encodings carry per-field deadlines), a ZSET
-        // type a `NewValueOwned::ZSet`, and a LIST type a `NewValueOwned::List` (the store dedups
-        // where applicable + applies the encoding ladder), everything else falls to the STRING decoder
-        // (which rejects a non-STRING type as BadData). The four field-TTL hash type bytes route to
-        // `deserialize_hash` too (decoded WITH their per-field TTLs), while the two ziplist-based list
-        // type bytes route to `deserialize_list`, which cleanly refuses them as BadData (a tracked
-        // follow-up), so no key is created. All paths install through the same `RmwAction::Replace`
-        // used by the string RESTORE -- only the value construction differs, so REPLACE / ttl / ABSTTL
-        // / IDLETIME / FREQ all hold.
-        let decoded = match blob.first() {
-            Some(&RDB_TYPE_SET | &RDB_TYPE_SET_INTSET | &RDB_TYPE_SET_LISTPACK) => {
-                deserialize_set(blob).map(NewValueOwned::Set)
-            }
-            Some(
-                &RDB_TYPE_HASH
-                | &RDB_TYPE_HASH_LISTPACK
-                | &RDB_TYPE_HASH_LISTPACK_EX
-                | &RDB_TYPE_HASH_METADATA
-                | &RDB_TYPE_HASH_METADATA_PRE_GA
-                | &RDB_TYPE_HASH_LISTPACK_EX_PRE_GA,
-            ) => deserialize_hash(blob).map(hash_new_value),
-            Some(&RDB_TYPE_ZSET_2 | &RDB_TYPE_ZSET | &RDB_TYPE_ZSET_LISTPACK) => {
-                deserialize_zset(blob).map(NewValueOwned::ZSet)
-            }
-            Some(
-                &RDB_TYPE_LIST
-                | &RDB_TYPE_LIST_QUICKLIST_2
-                | &RDB_TYPE_LIST_QUICKLIST
-                | &RDB_TYPE_LIST_ZIPLIST,
-            ) => deserialize_list(blob).map(NewValueOwned::List),
-            _ => deserialize_string(blob).map(|v| NewValueOwned::Bytes(Bytes::from(v))),
-        };
-        match decoded {
-            // Vacant, or Occupied with REPLACE: write the value (Replace on a vacant entry inserts).
-            Ok(value) => RmwStep {
-                action: RmwAction::Replace(value),
-                expire,
+        match deserialize(blob) {
+            // Vacant, or Occupied with REPLACE. With a deadline that is not in the future (ABSTTL), the
+            // value is gone before it is there, and so is what it should replace.
+            Ok(_) if matches!(expire, ExpireWrite::Set(at) if at <= now) => RmwStep {
+                action: RmwAction::Delete,
+                expire: ExpireWrite::Unchanged,
                 reply: Value::ok(),
             },
+            // Write the value (Replace on a vacant entry inserts).
+            Ok(value) => {
+                record(EventClass::Generic, "restore", &req.args[1], db);
+                RmwStep {
+                    action: RmwAction::Replace(value),
+                    expire,
+                    reply: Value::ok(),
+                }
+            }
             Err(e) => RmwStep {
                 action: RmwAction::Keep,
                 expire: ExpireWrite::Unchanged,

@@ -62,15 +62,17 @@
 //! [`OccupiedEntryMut::as_zset_mut`]: ironcache_storage::OccupiedEntryMut::as_zset_mut
 //! [`format_human_double`]: ironcache_protocol::format_human_double
 
+use crate::cmd_keyspace::remove_key;
 use crate::cmd_set::parse_limit;
 use crate::cmd_util::{
     ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_with_repeats,
 };
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
     ExpireWrite, IncrOutcome, LexBound, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor,
-    ScoreBound, Store, UnixMillis, ZAddFlags,
+    ScoreBound, Store, UnixMillis, ZAddFlags, ZSetValue,
 };
 use std::collections::BTreeMap;
 
@@ -214,7 +216,8 @@ pub fn cmd_zadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         p += 2;
     }
 
-    store.rmw_mut(db, &req.args[1], now, move |entry| {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| {
         match entry {
             RmwEntry::Vacant => {
                 // INCR on a missing key with XX is suppressed -> nil + no create.
@@ -228,6 +231,7 @@ pub fn cmd_zadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                     if score.is_nan() {
                         return keep(Value::error(ErrorReply::zadd_score_is_nan()));
                     }
+                    record(EventClass::Zset, "zincr", key, db);
                     // GT/LT on a missing member still ADD (they only gate UPDATES); NX adds.
                     return RmwStep {
                         action: RmwAction::Insert(NewValueOwned::zset(vec![(
@@ -256,6 +260,7 @@ pub fn cmd_zadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                     // that themselves never landed): nothing to create.
                     return keep(Value::Integer(if ch { changed } else { added }));
                 }
+                record(EventClass::Zset, "zadd", key, db);
                 RmwStep {
                     action: RmwAction::Insert(NewValueOwned::zset(created)),
                     expire: ExpireWrite::Clear,
@@ -269,22 +274,7 @@ pub fn cmd_zadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                 };
                 if incr {
                     let (delta, member) = &pairs[0];
-                    // A NaN RESULT (existing +inf incremented by -inf) returns the
-                    // resulting-score-is-NaN error WITHOUT mutating (RmwAction::Keep, so the
-                    // store records no delta and the member keeps its prior score).
-                    return match zset.incr(member, *delta, flags, &th) {
-                        IncrOutcome::Updated(new) => RmwStep {
-                            action: RmwAction::Mutated,
-                            expire: ExpireWrite::Unchanged,
-                            reply: score_double(new),
-                        },
-                        IncrOutcome::Suppressed => RmwStep {
-                            action: RmwAction::Mutated,
-                            expire: ExpireWrite::Unchanged,
-                            reply: Value::Null,
-                        },
-                        IncrOutcome::Nan => keep(Value::error(ErrorReply::zadd_score_is_nan())),
-                    };
+                    return finish_incr(zset.incr(member, *delta, flags, &th), key, db);
                 }
                 let mut added: i64 = 0;
                 let mut changed: i64 = 0;
@@ -297,6 +287,11 @@ pub fn cmd_zadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                         changed += 1;
                     }
                 }
+                // A member that was added counts as changed too.
+                if changed == 0 {
+                    return keep(Value::Integer(0));
+                }
+                record(EventClass::Zset, "zadd", key, db);
                 RmwStep {
                     action: RmwAction::Mutated,
                     expire: ExpireWrite::Unchanged,
@@ -306,6 +301,26 @@ pub fn cmd_zadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
             RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
         }
     })
+}
+
+/// The step after an attempt to add to a score of the sorted set at `key` (ZINCRBY / ZADD
+/// INCR): reply the score, or nil if a flag has kept the increment out. A NaN RESULT (an
+/// existing +inf incremented by -inf) is an error, and the member keeps its prior score. Only
+/// a score that is another one now is a change.
+fn finish_incr(outcome: IncrOutcome, key: &[u8], db: u32) -> RmwStep<Value> {
+    match outcome {
+        IncrOutcome::Updated(score) => {
+            record(EventClass::Zset, "zincr", key, db);
+            RmwStep {
+                action: RmwAction::Mutated,
+                expire: ExpireWrite::Unchanged,
+                reply: score_double(score),
+            }
+        }
+        IncrOutcome::Same(score) => keep(score_double(score)),
+        IncrOutcome::Suppressed => keep(Value::Null),
+        IncrOutcome::Nan => keep(Value::error(ErrorReply::zadd_score_is_nan())),
+    }
 }
 
 /// Whether a score UPDATE from `cur` to `new` passes the GT/LT gate. Mirrors the store's
@@ -384,33 +399,26 @@ pub fn cmd_zincrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
         return Value::error(ErrorReply::not_a_valid_float());
     };
     let member = req.args[3].to_vec();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         // A missing key/member starts from 0; the parse already rejected a NaN delta, so the
         // create score is never NaN. The new score replies as a Double (RESP3 `,`; RESP2 bulk).
-        RmwEntry::Vacant => RmwStep {
-            action: RmwAction::Insert(NewValueOwned::zset(vec![(member.clone(), delta)])),
-            expire: ExpireWrite::Clear,
-            reply: score_double(delta),
-        },
+        RmwEntry::Vacant => {
+            record(EventClass::Zset, "zincr", key, db);
+            RmwStep {
+                action: RmwAction::Insert(NewValueOwned::zset(vec![(member, delta)])),
+                expire: ExpireWrite::Clear,
+                reply: score_double(delta),
+            }
+        }
         RmwEntry::OccupiedMut(mut o) => {
             let th = o.thresholds();
             let Some(zset) = o.as_zset_mut() else {
                 return wrong_type();
             };
-            // ZINCRBY has no NX/XX/GT/LT, so it never suppresses; a NaN RESULT (an existing
-            // +inf incremented by -inf) returns the resulting-score-is-NaN error WITHOUT
-            // mutating (Keep, no accounting delta, member keeps its prior score).
-            match zset.incr(&member, delta, ZAddFlags::default(), &th) {
-                IncrOutcome::Updated(new) => RmwStep {
-                    action: RmwAction::Mutated,
-                    expire: ExpireWrite::Unchanged,
-                    reply: score_double(new),
-                },
-                IncrOutcome::Nan => keep(Value::error(ErrorReply::zadd_score_is_nan())),
-                IncrOutcome::Suppressed => {
-                    unreachable!("default-flag incr never suppresses")
-                }
-            }
+            // ZINCRBY has no NX/XX/GT/LT, so nothing keeps the increment out.
+            let outcome = zset.incr(&member, delta, ZAddFlags::default(), &th);
+            finish_incr(outcome, key, db)
         }
         RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
@@ -548,7 +556,8 @@ pub fn cmd_zrem<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         return Value::error(ErrorReply::wrong_arity("zrem"));
     }
     let members: Vec<Bytes> = req.args[2..].to_vec();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         RmwEntry::Vacant => keep(Value::Integer(0)),
         RmwEntry::OccupiedMut(mut o) => {
             let Some(zset) = o.as_zset_mut() else {
@@ -560,19 +569,34 @@ pub fn cmd_zrem<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                     removed += 1;
                 }
             }
-            let action = if zset.is_empty() {
-                RmwAction::Delete
-            } else {
-                RmwAction::Mutated
-            };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Integer(removed),
+            if removed == 0 {
+                return keep(Value::Integer(0));
             }
+            finish_removal(zset, "zrem", key, db, Value::Integer(removed))
         }
         RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
+}
+
+/// After at least one member has been removed from the sorted set at `key`: record `event`,
+/// and choose the action, which is `Delete` if that was the last one.
+pub(crate) fn finish_removal(
+    zset: &dyn ZSetValue,
+    event: &'static str,
+    key: &[u8],
+    db: u32,
+    reply: Value,
+) -> RmwStep<Value> {
+    record(EventClass::Zset, event, key, db);
+    RmwStep {
+        action: if zset.is_empty() {
+            RmwAction::Delete
+        } else {
+            RmwAction::Mutated
+        },
+        expire: ExpireWrite::Unchanged,
+        reply,
+    }
 }
 
 /// The kind of ZREMRANGEBY* range.
@@ -597,21 +621,17 @@ fn remrange_generic<S: Store>(
             let Some(zset) = o.as_zset_mut() else {
                 return wrong_type();
             };
-            let removed = match &range {
-                RemRange::Rank(s, e) => zset.remove_range_by_rank(*s, *e),
-                RemRange::Score(min, max) => zset.remove_range_by_score(*min, *max),
-                RemRange::Lex(min, max) => zset.remove_range_by_lex(min, max),
+            let (event, removed) = match &range {
+                RemRange::Rank(s, e) => ("zremrangebyrank", zset.remove_range_by_rank(*s, *e)),
+                RemRange::Score(min, max) => {
+                    ("zremrangebyscore", zset.remove_range_by_score(*min, *max))
+                }
+                RemRange::Lex(min, max) => ("zremrangebylex", zset.remove_range_by_lex(min, max)),
             };
-            let action = if zset.is_empty() {
-                RmwAction::Delete
-            } else {
-                RmwAction::Mutated
-            };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Integer(removed as i64),
+            if removed == 0 {
+                return keep(Value::Integer(0));
             }
+            finish_removal(zset, event, key, db, Value::Integer(removed as i64))
         }
         RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
@@ -1053,6 +1073,12 @@ pub fn cmd_zrevrangebylex<S: Store>(
 // ZPOPMIN / ZPOPMAX.
 // ===========================================================================
 
+/// The event of a pop of the members with the highest or the lowest scores, whichever
+/// command has done it.
+pub(crate) fn pop_event(max: bool) -> &'static str {
+    if max { "zpopmax" } else { "zpopmin" }
+}
+
 /// Shared body for ZPOPMIN/ZPOPMAX: pop up to `count` (default 1) extreme members and
 /// reply with the member+score pairs (always WITHSCORES-shaped). Emptying deletes the key.
 fn pop_generic<S: Store>(
@@ -1061,10 +1087,9 @@ fn pop_generic<S: Store>(
     now: UnixMillis,
     req: &Request,
     max: bool,
-    cmd_name: &str,
 ) -> Value {
     if req.args.len() < 2 || req.args.len() > 3 {
-        return Value::error(ErrorReply::wrong_arity(cmd_name));
+        return Value::error(ErrorReply::wrong_arity(pop_event(max)));
     }
     // The optional count (a negative count is a value-out-of-range error in Redis 7).
     let count: Option<i64> = if req.args.len() == 3 {
@@ -1079,7 +1104,8 @@ fn pop_generic<S: Store>(
         None
     };
     let want = count.unwrap_or(1).max(0) as usize;
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         // Missing key: an empty array (Redis ZPOPMIN on a missing key is an empty array,
         // both with and without count).
         RmwEntry::Vacant => keep(Value::Array(Some(Vec::new()))),
@@ -1087,6 +1113,9 @@ fn pop_generic<S: Store>(
             let Some(zset) = o.as_zset_mut() else {
                 return wrong_type();
             };
+            if want == 0 {
+                return keep(Value::Array(Some(Vec::new())));
+            }
             let popped = if max {
                 zset.pop_max(want)
             } else {
@@ -1094,17 +1123,7 @@ fn pop_generic<S: Store>(
             };
             // WITHSCORES-shaped: a Value::Pairs (member, ,double) -> RESP3 nests, RESP2
             // flattens to [member, score, ...].
-            let reply = members_reply(popped, true);
-            let action = if zset.is_empty() {
-                RmwAction::Delete
-            } else {
-                RmwAction::Mutated
-            };
-            RmwStep {
-                action,
-                expire: ExpireWrite::Unchanged,
-                reply,
-            }
+            finish_removal(zset, pop_event(max), key, db, members_reply(popped, true))
         }
         RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
@@ -1112,12 +1131,12 @@ fn pop_generic<S: Store>(
 
 /// `ZPOPMIN key [count]` -> the popped lowest-score member+score pairs.
 pub fn cmd_zpopmin<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    pop_generic(store, db, now, req, false, "zpopmin")
+    pop_generic(store, db, now, req, false)
 }
 
 /// `ZPOPMAX key [count]` -> the popped highest-score member+score pairs.
 pub fn cmd_zpopmax<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    pop_generic(store, db, now, req, true, "zpopmax")
+    pop_generic(store, db, now, req, true)
 }
 
 // ===========================================================================
@@ -1170,16 +1189,7 @@ pub fn cmd_zmpop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
                     zset.pop_min(parsed.count)
                 };
                 let reply = Value::Array(Some(vec![bulk(key.to_vec()), zmpop_members(popped)]));
-                let action = if zset.is_empty() {
-                    RmwAction::Delete
-                } else {
-                    RmwAction::Mutated
-                };
-                RmwStep {
-                    action,
-                    expire: ExpireWrite::Unchanged,
-                    reply,
-                }
+                finish_removal(zset, pop_event(max), &key, db, reply)
             }
             RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
         });
@@ -1474,26 +1484,31 @@ pub fn cmd_zrangestore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &
         Ok(pairs) => pairs,
         Err(error) => return Value::error(error),
     };
-    store_zset(store, db, now, &req.args[1], pairs)
+    store_zset(store, db, now, &req.args[1], "zrangestore", pairs)
 }
 
 /// Store the result of a `ZRANGESTORE` or an aggregation at `dest`, whatever is there now, and reply how
-/// many members it has. Without any, nothing is there afterwards.
+/// many members it has. Without any, nothing is there afterwards. `command` is the name of the command,
+/// which is the one of the event too.
 pub fn store_zset<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     dest: &[u8],
+    command: &'static str,
     pairs: Vec<ScoredMember>,
 ) -> Value {
     let card = pairs.len() as i64;
     if pairs.is_empty() {
-        store.delete(db, dest, now);
+        remove_key(store, db, now, dest);
     } else {
-        store.rmw_mut(db, dest, now, move |_entry| RmwStep {
-            action: RmwAction::Insert(NewValueOwned::zset(pairs)),
-            expire: ExpireWrite::Clear,
-            reply: (),
+        store.rmw_mut(db, dest, now, move |_entry| {
+            record(EventClass::Zset, command, dest, db);
+            RmwStep {
+                action: RmwAction::Insert(NewValueOwned::zset(pairs)),
+                expire: ExpireWrite::Clear,
+                reply: (),
+            }
         });
     }
     Value::Integer(card)
@@ -1657,6 +1672,18 @@ pub enum AggOp {
     Inter,
     /// ZDIFF / ZDIFFSTORE: the first source minus all the rest (scores from the first).
     Diff,
+}
+
+impl AggOp {
+    /// The command that stores the result.
+    #[must_use]
+    pub fn store_command(self) -> &'static str {
+        match self {
+            AggOp::Union => "zunionstore",
+            AggOp::Inter => "zinterstore",
+            AggOp::Diff => "zdiffstore",
+        }
+    }
 }
 
 /// Read the source at `key` of an aggregation as `(member, score)` pairs. A set counts as a sorted set
@@ -1912,7 +1939,7 @@ fn agg_store_generic<S: Store>(
         Ok(args.combine(sources))
     });
     match pairs {
-        Ok(pairs) => store_zset(store, db, now, &req.args[1], pairs),
+        Ok(pairs) => store_zset(store, db, now, &req.args[1], op.store_command(), pairs),
         Err(error) => Value::error(error),
     }
 }

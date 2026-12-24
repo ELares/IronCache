@@ -52,8 +52,10 @@
 //! [`SetValue::is_listpack`]: ironcache_storage::SetValue::is_listpack
 //! [`OccupiedEntryMut::as_set_mut`]: ironcache_storage::OccupiedEntryMut::as_set_mut
 
+use crate::cmd_keyspace::remove_key;
 use crate::cmd_util::{ascii_upper, count_distinct, parse_i64, pick_with_repeats};
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
     ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis,
@@ -113,17 +115,20 @@ impl SeedRng {
 // ---------------------------------------------------------------------------
 
 /// `SADD key member [member ...]` -> the number of NEW members added (already-present
-/// members do NOT count). Creates the set on a missing key. WRONGTYPE on a non-set.
+/// members do NOT count; without a new one nothing has changed). Creates the set on a
+/// missing key. WRONGTYPE on a non-set.
 pub fn cmd_sadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("sadd"));
     }
     let members: Vec<Vec<u8>> = req.args[2..].iter().map(|b| b.to_vec()).collect();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         RmwEntry::Vacant => {
             // Create the set from the members. Count DISTINCT new members (a repeated
             // member in one SADD counts once, like Redis).
             let added = count_distinct(members.iter().map(Vec::as_slice));
+            record(EventClass::Set, "sadd", key, db);
             RmwStep {
                 action: RmwAction::Insert(new_set(members)),
                 // A freshly created set has no TTL (Redis: a created key has no TTL).
@@ -142,6 +147,10 @@ pub fn cmd_sadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                     added += 1;
                 }
             }
+            if added == 0 {
+                return keep(Value::Integer(0));
+            }
+            record(EventClass::Set, "sadd", key, db);
             RmwStep {
                 action: RmwAction::Mutated,
                 expire: ExpireWrite::Unchanged,
@@ -160,7 +169,8 @@ pub fn cmd_srem<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         return Value::error(ErrorReply::wrong_arity("srem"));
     }
     let members: Vec<Bytes> = req.args[2..].to_vec();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         RmwEntry::Vacant => keep(Value::Integer(0)),
         RmwEntry::OccupiedMut(mut o) => {
             let Some(set) = o.as_set_mut() else {
@@ -172,6 +182,10 @@ pub fn cmd_srem<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                     removed += 1;
                 }
             }
+            if removed == 0 {
+                return keep(Value::Integer(0));
+            }
+            record(EventClass::Set, "srem", key, db);
             let action = if set.is_empty() {
                 RmwAction::Delete
             } else {
@@ -303,7 +317,8 @@ pub fn cmd_spop<S: Store>(
         None
     };
 
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         RmwEntry::Vacant => {
             // Missing key: nil (no count) or empty array (with count).
             keep(match count {
@@ -315,6 +330,10 @@ pub fn cmd_spop<S: Store>(
             let Some(set) = o.as_set_mut() else {
                 return wrong_type();
             };
+            if count == Some(0) {
+                return keep(Value::Array(Some(Vec::new())));
+            }
+            record(EventClass::Set, "spop", key, db);
             // Snapshot the deterministic member order, choose the members to pop, then
             // remove them through the same typed view.
             let members = set.members();
@@ -483,15 +502,14 @@ pub fn cmd_smove<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     // (2) Remove the member from src (src is a set, probed above). If the member was not in
     // src, reply 0 WITHOUT touching dst. (The Vacant/non-set arms cannot fire after the
     // probe above, but remain as defensive no-ops returning 0 / WRONGTYPE.)
-    let m = member.clone();
-    let removed = store.rmw_mut(db, &src, now, move |entry| match entry {
+    let removed = store.rmw_mut(db, &src, now, |entry| match entry {
         RmwEntry::Vacant => keep(Value::Integer(0)),
         RmwEntry::OccupiedMut(mut o) => {
             let Some(set) = o.as_set_mut() else {
                 return wrong_type();
             };
-            let was = set.remove(&m);
-            if was {
+            if set.remove(&member) {
+                record(EventClass::Set, "srem", &src, db);
                 let action = if set.is_empty() {
                     RmwAction::Delete
                 } else {
@@ -515,25 +533,29 @@ pub fn cmd_smove<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     }
 
     // (3) Add the member to dst (create if absent). dst's type was validated above.
-    let m2 = member.to_vec();
-    store.rmw_mut(db, &dst, now, move |entry| match entry {
-        RmwEntry::Vacant => RmwStep {
-            action: RmwAction::Insert(new_set(vec![m2])),
-            expire: ExpireWrite::Clear,
-            reply: (),
-        },
-        RmwEntry::OccupiedMut(mut o) => {
-            let th = o.thresholds();
-            if let Some(set) = o.as_set_mut() {
-                set.add(&m2, &th);
+    store.rmw_mut(db, &dst, now, |entry| {
+        let action = match entry {
+            RmwEntry::Vacant => RmwAction::Insert(new_set(vec![member.to_vec()])),
+            RmwEntry::OccupiedMut(mut o) => {
+                let th = o.thresholds();
+                if o.as_set_mut().is_some_and(|set| set.add(&member, &th)) {
+                    RmwAction::Mutated
+                } else {
+                    // It was there already.
+                    RmwAction::Keep
+                }
             }
-            RmwStep {
-                action: RmwAction::Mutated,
-                expire: ExpireWrite::Unchanged,
-                reply: (),
-            }
+            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+        };
+        if !matches!(action, RmwAction::Keep) {
+            record(EventClass::Set, "sadd", &dst, db);
         }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+        RmwStep {
+            action,
+            // A created set has no TTL, and one that was there keeps what it has.
+            expire: ExpireWrite::Unchanged,
+            reply: (),
+        }
     });
     Value::Integer(1)
 }
@@ -642,6 +664,17 @@ pub enum SetOp {
     Union,
     /// SDIFF / SDIFFSTORE: the first source minus all the rest.
     Diff,
+}
+
+impl SetOp {
+    /// The command that stores the result, which gives its name to the event too.
+    fn store_command(self) -> &'static str {
+        match self {
+            SetOp::Inter => "sinterstore",
+            SetOp::Union => "sunionstore",
+            SetOp::Diff => "sdiffstore",
+        }
+    }
 }
 
 /// The PURE set-algebra combiner: given the already-gathered member lists of the source
@@ -837,10 +870,9 @@ fn store_generic<S: Store>(
     now: UnixMillis,
     req: &Request,
     op: SetOp,
-    cmd_name: &str,
 ) -> Value {
     if req.args.len() < 3 {
-        return Value::error(ErrorReply::wrong_arity(cmd_name));
+        return Value::error(ErrorReply::wrong_arity(op.store_command()));
     }
     let dest = req.args[1].clone();
     let keys: Vec<Bytes> = req.args[2..].to_vec();
@@ -849,30 +881,34 @@ fn store_generic<S: Store>(
         Ok(members) => members,
         Err(error) => return Value::error(error),
     };
-    store_set(store, db, now, &dest, members)
+    store_set(store, db, now, &dest, op, members)
 }
 
-/// Store the result of a set-algebra command at `dest`, whatever is there now, and reply how many members
-/// it has. Without any, nothing is there afterwards.
+/// Store the result of `op` at `dest`, whatever is there now, and reply how many members it has. Without
+/// any, nothing is there afterwards.
 pub fn store_set<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     dest: &[u8],
+    op: SetOp,
     members: Vec<Vec<u8>>,
 ) -> Value {
     let card = members.len() as i64;
     if members.is_empty() {
-        store.delete(db, dest, now);
+        remove_key(store, db, now, dest);
     } else {
         // Overwrite dest with the result set (build fresh via the create path, which
         // applies the encoding ladder). A blind upsert replaces any existing value /
         // type.
-        store.rmw_mut(db, dest, now, move |_entry| RmwStep {
-            action: RmwAction::Insert(new_set(members)),
-            // The destination of a *STORE has no TTL (Redis: STORE clears the dest TTL).
-            expire: ExpireWrite::Clear,
-            reply: (),
+        store.rmw_mut(db, dest, now, move |_entry| {
+            record(EventClass::Set, op.store_command(), dest, db);
+            RmwStep {
+                action: RmwAction::Insert(new_set(members)),
+                // The destination of a *STORE has no TTL (Redis: STORE clears the dest TTL).
+                expire: ExpireWrite::Clear,
+                reply: (),
+            }
         });
     }
     Value::Integer(card)
@@ -880,17 +916,17 @@ pub fn store_set<S: Store>(
 
 /// `SINTERSTORE destination key [key ...]` -> the cardinality stored at destination.
 pub fn cmd_sinterstore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    store_generic(store, db, now, req, SetOp::Inter, "sinterstore")
+    store_generic(store, db, now, req, SetOp::Inter)
 }
 
 /// `SUNIONSTORE destination key [key ...]` -> the cardinality stored at destination.
 pub fn cmd_sunionstore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    store_generic(store, db, now, req, SetOp::Union, "sunionstore")
+    store_generic(store, db, now, req, SetOp::Union)
 }
 
 /// `SDIFFSTORE destination key [key ...]` -> the cardinality stored at destination.
 pub fn cmd_sdiffstore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    store_generic(store, db, now, req, SetOp::Diff, "sdiffstore")
+    store_generic(store, db, now, req, SetOp::Diff)
 }
 
 // ---------------------------------------------------------------------------

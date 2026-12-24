@@ -80,9 +80,9 @@ pub(crate) use serve_conn_loop::{serve_connection, subscriber_gate_blocks};
 // pause_stall), the coordinator drain loop (wake_blocking_waiters_for_shard), and the transactions
 // (redirect_elsewhere, write_guardrail) resolve them unchanged.
 pub(crate) use serve_routing::{
-    RoutePlan, pause_stall, publish_pending_keyspace_events, redirect_elsewhere,
-    replica_read_in_sync, route_and_dispatch, shard_owner_announce_host,
-    wake_blocking_waiters_for_shard, wake_blocking_waiters_home, write_guardrail,
+    RoutePlan, pause_stall, redirect_elsewhere, replica_read_in_sync, route_and_dispatch,
+    shard_owner_announce_host, wake_blocking_waiters_for_shard, wake_blocking_waiters_home,
+    write_guardrail,
 };
 // These router helpers are referenced ONLY by the routing unit tests in `serve_tests.rs` (via
 // `use super::*`), so their re-exports are `#[cfg(test)]`.

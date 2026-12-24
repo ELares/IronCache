@@ -15,10 +15,12 @@ use super::{
     Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, dispatch_at_home,
     encode_into, handle_acl_command, handle_persist_command, handle_publish, handle_pubsub,
     handle_request, handle_spublish, info_reply_includes_keyspace, node_keyspace,
-    publish_pending_keyspace_events, redirect_elsewhere, run_spanning, shard_blocking,
-    try_raft_cluster_mutator, wake_blocking_waiters_home, write_guardrail,
+    redirect_elsewhere, run_spanning, shard_blocking, try_raft_cluster_mutator,
+    wake_blocking_waiters_home, write_guardrail,
 };
-use crate::coordinator::{self, Inbox, ShardWork, shard_unavailable_error};
+use crate::coordinator::{
+    self, Inbox, ShardWork, publish_pending_keyspace_events, shard_unavailable_error,
+};
 use crate::locks::{self, Access, LockSet};
 use crate::session::{Part, Refusal, Session};
 use crate::shards::Shards;

@@ -340,7 +340,7 @@ pub(crate) fn spawn_expire_task(
             let more_to_expire = expire_cycle_tick(&env, &store_rc, &state_rc, &runtime);
             let more_to_evict = evict_cycle_tick(&env, &store_rc, &state_rc, &runtime);
             // Otherwise they would wait for the next command on this shard.
-            crate::serve::publish_pending_keyspace_events(&inbox, shard);
+            crate::coordinator::publish_pending_keyspace_events(&inbox, shard);
             wait = if more_to_expire || more_to_evict {
                 SHORT_PAUSE
             } else {

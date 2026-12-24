@@ -593,24 +593,12 @@ pub fn dispatch_with_cmd<
         };
     }
 
-    let reply = match admit_command(ctx, store, now, deltas, req, cmd) {
+    match admit_command(ctx, store, now, deltas, req, cmd) {
         Ok(()) => dispatch_inner(
             ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, req, cmd,
         ),
         Err(oom) => Value::error(oom),
-    };
-
-    // KEYSPACE NOTIFICATIONS (PROD-8): map this just-executed command + its reply to the Redis
-    // keyspace/keyevent event(s) and RECORD them into the per-shard pending buffer (the serve loop
-    // drains + publishes them after the reply). The mapping helper's first action per recorded
-    // event is the disabled-flags short-circuit (the flags snapshot we set at the top of this fn),
-    // so on the default deployment this is a single `Cell` read for the few commands in the table
-    // and nothing for the rest -- byte-identical. DEL/UNLINK record their own per-deleted-key
-    // events inside the handler (the reply is a count, not which keys), so they are NOT in the
-    // table here; the active TTL drain above already recorded `expired` for reaped keys.
-    crate::notify::notify_for_command(cmd, req, &reply, state.db);
-
-    reply
+    }
 }
 
 /// maxmemory admission (ADMISSION.md #128, ADR-0007, ADR-0034). Before a `denyoom` write, if the
@@ -1248,18 +1236,10 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     } else {
         admit_command(ctx, store, now, deltas, req, &cmd)
     };
-    let reply = match room {
+    match room {
         Ok(()) => dispatch_keyed_data(ctx, env, store, db, now, deltas, req, &cmd),
         Err(oom) => Value::error(oom),
-    };
-
-    // KEYSPACE NOTIFICATIONS (PROD-8): map the just-executed cross-shard keyed command + its reply
-    // to the keyspace event(s) and RECORD them on THIS owner shard (the home `dispatch_with_cmd`
-    // does the same after `dispatch_inner`). DEL/UNLINK record their own per-key events inside the
-    // handler. The owner shard's drain loop drains + publishes the recorded events.
-    crate::notify::notify_for_command(&cmd, req, &reply, db);
-
-    reply
+    }
 }
 
 /// Run ONE shard's PARTIAL of a [`route::CommandClass::WholeKeyspace`](crate::route)

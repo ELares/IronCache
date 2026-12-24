@@ -25,19 +25,9 @@ fn it_makes_no_difference_where_the_keys_are() {
     run(async {
         let (alone, alone_port) = boot(1);
         for (shards, seed) in [(2, 1), (3, 2), (4, 3), (8, 4)] {
-            let mut expected = Client::connect(alone_port).await;
-            expected.ask("FLUSHALL").await;
             let (server, port) = boot(shards);
             let connections = 2 * shards;
-            compare(
-                Like::OneShard,
-                &mut expected,
-                port,
-                connections,
-                seed,
-                3_000,
-            )
-            .await;
+            compare(Like::OneShard, alone_port, port, connections, seed, 3_000).await;
             server.shutdown_and_join().unwrap();
         }
         alone.shutdown_and_join().unwrap();

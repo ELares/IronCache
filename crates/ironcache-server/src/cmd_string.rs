@@ -14,10 +14,19 @@
 
 use crate::cmd_util::{ascii_upper, parse_f64, parse_i64, parse_i64_strict};
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
+
+/// Record the events of a key that was set to a string: `set`, and `expire` if it got a deadline.
+pub(crate) fn record_set(key: &[u8], db: u32, expire: ExpireWrite) {
+    record(EventClass::String, "set", key, db);
+    if matches!(expire, ExpireWrite::Set(_)) {
+        record(EventClass::Generic, "expire", key, db);
+    }
+}
 
 /// Normalize a Redis-style signed range `[start, end]` against a string of `len` bytes
 /// into a HALF-OPEN `[lo, hi)` byte range (GETRANGE / SUBSTR semantics, src/t_string.c
@@ -163,6 +172,7 @@ pub fn cmd_setrange<S: Store>(
         let mut buf = vec![0u8; new_len];
         buf[..current.len()].copy_from_slice(current);
         buf[offset..end].copy_from_slice(&value);
+        record(EventClass::String, "setrange", &req.args[1], db);
         RmwStep {
             // The TTL is PRESERVED (Redis SETRANGE keeps the existing expire); a created
             // key has no TTL, which Unchanged also yields on the Vacant path.
@@ -345,6 +355,7 @@ pub fn set_pairs<S: Store>(
 ) {
     for pair in pairs.chunks_exact(2) {
         store.upsert(db, &pair[0], NewValue::Bytes(&pair[1]), expire, now);
+        record_set(&pair[0], db, expire);
     }
 }
 
@@ -644,6 +655,7 @@ pub fn cmd_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request)
     // The fast path: plain SET with no NX/XX/IFEQ/IFNE/GET is a blind upsert.
     if !opts.has_condition() && !opts.get {
         store.upsert(db, &req.args[1], NewValue::Bytes(&req.args[2]), expire, now);
+        record_set(&req.args[1], db, expire);
         return Value::ok();
     }
 
@@ -693,6 +705,7 @@ pub fn cmd_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request)
         }
 
         // Write the new value with the resolved TTL effect.
+        record_set(&req.args[1], db, expire);
         let reply = get_reply.unwrap_or_else(Value::ok);
         RmwStep {
             action: RmwAction::Replace(NewValueOwned::Bytes(new_val)),
@@ -710,16 +723,15 @@ pub fn cmd_setnx<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     }
     let new_val = req.args[2].clone();
     store.rmw(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => RmwStep {
-            action: RmwAction::Insert(NewValueOwned::Bytes(new_val)),
-            expire: ExpireWrite::Clear,
-            reply: Value::Integer(1),
-        },
-        RmwEntry::Occupied(_) => RmwStep {
-            action: RmwAction::Keep,
-            expire: ExpireWrite::Unchanged,
-            reply: Value::Integer(0),
-        },
+        RmwEntry::Vacant => {
+            record_set(&req.args[1], db, ExpireWrite::Clear);
+            RmwStep {
+                action: RmwAction::Insert(NewValueOwned::Bytes(new_val)),
+                expire: ExpireWrite::Clear,
+                reply: Value::Integer(1),
+            }
+        }
+        RmwEntry::Occupied(_) => keep_reply(Value::Integer(0)),
         // Unreachable: SETNX uses the read-only `rmw`, never `rmw_mut`.
         RmwEntry::OccupiedMut(_) => unreachable!("cmd_setnx uses rmw, not rmw_mut"),
     })
@@ -746,27 +758,22 @@ pub fn cmd_getset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
         return Value::error(ErrorReply::wrong_arity("getset"));
     }
     let new_val = req.args[2].clone();
-    store.rmw(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Occupied(o) if o.data_type() != DataType::String => RmwStep {
-            action: RmwAction::Keep,
-            expire: ExpireWrite::Unchanged,
-            reply: Value::error(ErrorReply::wrong_type()),
-        },
-        RmwEntry::Occupied(o) => {
-            let old = Value::BulkString(Some(Bytes::copy_from_slice(o.as_bytes())));
-            RmwStep {
-                action: RmwAction::Replace(NewValueOwned::Bytes(new_val)),
-                expire: ExpireWrite::Clear,
-                reply: old,
+    store.rmw(db, &req.args[1], now, move |entry| {
+        let old = match entry {
+            RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
+                return keep_err(ErrorReply::wrong_type());
             }
-        }
-        RmwEntry::Vacant => RmwStep {
-            action: RmwAction::Insert(NewValueOwned::Bytes(new_val)),
+            RmwEntry::Occupied(o) => Value::bulk(Bytes::copy_from_slice(o.as_bytes())),
+            RmwEntry::Vacant => Value::Null,
+            // Unreachable: GETSET uses the read-only `rmw`, never `rmw_mut`.
+            RmwEntry::OccupiedMut(_) => unreachable!("cmd_getset uses rmw, not rmw_mut"),
+        };
+        record_set(&req.args[1], db, ExpireWrite::Clear);
+        RmwStep {
+            action: RmwAction::Replace(NewValueOwned::Bytes(new_val)),
             expire: ExpireWrite::Clear,
-            reply: Value::Null,
-        },
-        // Unreachable: GETSET uses the read-only `rmw`, never `rmw_mut`.
-        RmwEntry::OccupiedMut(_) => unreachable!("cmd_getset uses rmw, not rmw_mut"),
+            reply: old,
+        }
     })
 }
 
@@ -790,18 +797,7 @@ pub fn cmd_mset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() < 3 || (req.args.len() - 1) % 2 != 0 {
         return Value::error(ErrorReply::wrong_arity("mset"));
     }
-    let mut i = 1;
-    while i + 1 < req.args.len() {
-        // Blind upsert per pair: overwrite any existing value/type, clear any TTL.
-        store.upsert(
-            db,
-            &req.args[i],
-            NewValue::Bytes(&req.args[i + 1]),
-            ExpireWrite::Clear,
-            now,
-        );
-        i += 2;
-    }
+    set_pairs(store, db, now, &req.args[1..], ExpireWrite::Clear);
     Value::ok()
 }
 
@@ -878,8 +874,7 @@ pub fn cmd_msetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 /// matching Redis error (no write). `incr` is already parsed (the caller validated
 /// the argument form, including the DECRBY `i64::MIN` negation edge).
 fn incr_by<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8], incr: i64) -> Value {
-    let key = Bytes::copy_from_slice(key);
-    store.rmw(db, &key, now, move |entry| {
+    store.rmw(db, key, now, move |entry| {
         // The current value as i64 (absent -> 0). A non-string is WRONGTYPE; a
         // non-canonical-integer string is the not-an-integer error.
         let current: i64 = match &entry {
@@ -898,6 +893,8 @@ fn incr_by<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8], incr: 
         let Some(next) = current.checked_add(incr) else {
             return keep_err(ErrorReply::increment_overflow());
         };
+        // The event has this name for all four commands, as in Redis.
+        record(EventClass::String, "incrby", key, db);
         // Store the result int-encoded (NewValueOwned::Int, no value allocation).
         // INCR does NOT touch the TTL (Redis keeps the existing expire).
         RmwStep {
@@ -994,9 +991,8 @@ pub fn cmd_incrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &
     // is WRONGTYPE even with a malformed increment (e.g. `INCRBYFLOAT <list> abc`).
     // (This differs from INCR/INCRBY/DECRBY, where Redis parses the integer increment
     // argument BEFORE checkType, so those keep their parse-first order.)
-    let key = req.args[1].clone();
     let incr_arg = req.args[2].clone();
-    store.rmw(db, &key, now, move |entry| {
+    store.rmw(db, &req.args[1], now, move |entry| {
         let current: f64 = match &entry {
             RmwEntry::Vacant => 0.0,
             RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
@@ -1025,6 +1021,7 @@ pub fn cmd_incrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &
         // where INCRBYFLOAT then INCR round-trips for integer-valued results).
         let formatted = format_human_double(result);
         let bytes = Bytes::from(formatted.into_bytes());
+        record(EventClass::String, "incrbyfloat", &req.args[1], db);
         RmwStep {
             action: RmwAction::Replace(NewValueOwned::Bytes(bytes.clone())),
             expire: ExpireWrite::Unchanged,
@@ -1105,6 +1102,7 @@ pub fn cmd_append<S: Store>(
         // limit (proto-max-bulk-len), so no ceiling check is needed on create.
         RmwEntry::Vacant => {
             let len = suffix.len() as i64;
+            record(EventClass::String, "append", &req.args[1], db);
             RmwStep {
                 action: RmwAction::Insert(NewValueOwned::Bytes(suffix)),
                 expire: ExpireWrite::Clear,
@@ -1130,6 +1128,7 @@ pub fn cmd_append<S: Store>(
             combined.extend_from_slice(old);
             combined.extend_from_slice(&suffix);
             let len = combined.len() as i64;
+            record(EventClass::String, "append", &req.args[1], db);
             RmwStep {
                 action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(combined))),
                 expire: ExpireWrite::Unchanged,

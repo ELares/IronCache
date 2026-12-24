@@ -1612,11 +1612,9 @@ fn made_up_commands_do_what_they_do_in_redis() {
     };
     common::run(async {
         for (shards, seed) in [(1, 101), (4, 102)] {
-            let mut expected = common::Client::connect(redis.port).await;
-            expected.ask("FLUSHALL").await;
             let (iron, port) = common::boot(shards);
             let connections = 2 * shards;
-            compare_made_up(Like::Redis, &mut expected, port, connections, seed, 10_000).await;
+            compare_made_up(Like::Redis, redis.port, port, connections, seed, 10_000).await;
             iron.shutdown_and_join().expect("ironcache shutdown");
         }
     });

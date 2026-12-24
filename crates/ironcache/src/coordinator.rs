@@ -2626,10 +2626,11 @@ pub async fn fan_out_publish(
 /// never flushes. Enqueue-and-return breaks the cycle: no drain loop ever blocks on a sibling's
 /// reply, so every inbox keeps draining.
 ///
-/// ORDERING is preserved where it is observable: the `__ICPUBLISH`s a single source shard enqueues
-/// go into each target shard's inbox in event order, and the target drain loop delivers its inbox
-/// FIFO, so a subscriber sees a given source's events in order. The HOME shard's own subset is still
-/// delivered LOCALLY + SYNCHRONOUSLY (no self-channel hop).
+/// ORDERING: a subscriber gets the events in the order in which they happened, as far as one of them
+/// came before the other (those about the same key do). Each target drain loop delivers its inbox FIFO.
+/// This shard delivers to its own subscribers at once, but only if nothing waits in its inbox. That can
+/// be an earlier event of another shard, and even one about the same key: the two events of a `RENAME`
+/// come from the shard of the client. Then this one has to wait behind it.
 ///
 /// BEST-EFFORT enqueue (`try_send`, NOT `send().await`): a keyspace/pub-sub notification is delivered
 /// on a best-effort basis (Redis keyspace events are explicitly lossy under subscriber pressure), so
@@ -2640,8 +2641,7 @@ pub async fn fan_out_publish(
 /// returns to servicing its inbox; back-pressure is bounded by the inbox depth (a flood is dropped,
 /// never queued unboundedly). A closed inbox (a shard tearing down) is likewise a silent miss, as the
 /// awaited path already tolerated. Because it never awaits, this is a plain synchronous function.
-pub fn fan_out_publish_notify(inbox: &Inbox, channel: &[u8], payload: &[u8], db: u32, home: usize) {
-    let n_shards = inbox.len();
+fn fan_out_publish_notify(inbox: &Inbox, channel: &[u8], payload: &[u8], db: u32, home: usize) {
     let request = Request {
         args: vec![
             bytes::Bytes::from_static(ironcache_server::ICPUBLISH),
@@ -2649,26 +2649,23 @@ pub fn fan_out_publish_notify(inbox: &Inbox, channel: &[u8], payload: &[u8], db:
             bytes::Bytes::copy_from_slice(payload),
         ],
     };
-    // Enqueue to every NON-home shard, non-blocking. The reply oneshot is created (ShardWork requires
-    // one) but its receiver is DROPPED immediately: the count is ignored, so the target's `reply.send`
-    // fails harmlessly into a dropped receiver (the drain loop already does `let _ = reply.send(..)`).
-    // A `try_send` Err (Full = best-effort drop, or Closed = shard tearing down) simply misses this
-    // delivery.
-    for target in 0..n_shards {
-        if target == home {
-            continue;
-        }
-        let (tx, _rx) = oneshot::channel::<ShardReply>();
-        let work = ShardWork::Single {
-            request: request.clone(),
-            db,
-            reply: tx,
-        };
-        let _ = inbox[target].try_send(work);
+    let enqueue = |shard: usize| {
+        // ShardWork requires a reply channel, but the count is ignored: the receiver is dropped at
+        // once, and the target's `reply.send` fails harmlessly.
+        let (reply, _) = oneshot::channel::<ShardReply>();
+        let request = request.clone();
+        inbox[shard].try_send(ShardWork::Single { request, db, reply })
+    };
+    for shard in (0..inbox.len()).filter(|shard| *shard != home) {
+        // An Err (Full = best-effort drop, or Closed = shard tearing down) simply misses this delivery.
+        let _ = enqueue(shard);
     }
-    // The HOME shard's delivery: LOCAL + SYNCHRONOUS (no self-channel hop), exactly like
-    // `fan_out_publish`.
-    let _ = run_local_publish(&request);
+    let own = &inbox[home];
+    let nothing_waits = own.capacity() == own.max_capacity();
+    // If there is no room to wait, better too early than not at all.
+    if nothing_waits || enqueue(home).is_err() {
+        let _ = run_local_publish(&request);
+    }
 }
 
 /// Fan a SHARDED publish (`SPUBLISH channel payload`) out to every shard's LOCAL shard-channel
@@ -2718,34 +2715,29 @@ pub async fn fan_out_spublish(
     total
 }
 
-/// DRAIN this (owner) shard's pending keyspace events (PROD-8) and PUBLISH each through the
-/// existing Pub/Sub fan-out, from the SHARD's drain loop after a CROSS-SHARD keyed write recorded
-/// them (the home-path analog lives in `crate::serve::publish_pending_keyspace_events`). `home` is
-/// THIS shard's index, so `fan_out_publish` runs this shard's delivery LOCALLY (no self-channel
-/// hop) and fans out to the others -- no re-entrant send to our own inbox.
+/// DRAIN this shard's pending keyspace events (PROD-8) and PUBLISH each through the existing Pub/Sub
+/// fan-out, so subscribers of `__keyspace@<db>__:<key>` and `__keyevent@<db>__:<event>` (and PSUBSCRIBE
+/// patterns, on whichever shard their connection is) receive them exactly like a client's PUBLISH.
+/// `home` is THIS shard's index.
 ///
-/// FAST PATH: the drain returns an empty Vec when nothing was recorded (a read, a cross-shard
-/// command that mutated nothing, or notifications disabled), so the common drain-loop turn pays a
-/// single thread-local `is_empty` check. Only an actually-recorded event builds a channel + fans
-/// out. The `__ICPUBLISH` delivery a fan-out enqueues to THIS shard later is handled BEFORE any
-/// store borrow + does NOT go through dispatch, so it records nothing -- no notification loop.
-fn publish_pending_keyspace_events(inbox: &Inbox, home: usize) {
-    let events = ironcache_config::notify::drain();
-    if events.is_empty() {
-        return;
-    }
-    for ev in events {
-        // FIRE-AND-FORGET (#543): a synchronous, reply-awaiting fan-out FROM the drain loop deadlocks
-        // (two drain loops each block awaiting the other's `__ICPUBLISH` reply). The delivery count is
-        // ignored for notifications, so `fan_out_publish_notify` enqueues + returns, keeping per
-        // source->target FIFO order while never blocking this drain loop's inbox recv.
-        if ev.keyspace {
-            let channel = ev.keyspace_channel();
-            fan_out_publish_notify(inbox, &channel, ev.event.as_bytes(), ev.db, home);
+/// Whoever runs something on a shard that can record events calls this afterwards: the serve loop after a
+/// command, the drain loop after a piece of work, a transaction after each part, and the timer that
+/// removes expired keys. A client that is subscribed itself still gets the reply first: pushes go through
+/// a channel of their own, which its connection looks at when the replies have been sent.
+///
+/// FAST PATH: the drain returns an empty Vec when nothing was recorded (a read, a command that changed
+/// nothing, or notifications disabled -- the common case), so this costs a single thread-local `is_empty`
+/// check. The `__ICPUBLISH` that a fan-out enqueues does NOT go through dispatch, so it records nothing
+/// -- no notification loop.
+pub(crate) fn publish_pending_keyspace_events(inbox: &Inbox, home: usize) {
+    for event in ironcache_config::notify::drain() {
+        if event.keyspace {
+            let (channel, payload) = (event.keyspace_channel(), event.event.as_bytes());
+            fan_out_publish_notify(inbox, &channel, payload, event.db, home);
         }
-        if ev.keyevent {
-            let channel = ev.keyevent_channel();
-            fan_out_publish_notify(inbox, &channel, &ev.key, ev.db, home);
+        if event.keyevent {
+            let (channel, payload) = (event.keyevent_channel(), &event.key);
+            fan_out_publish_notify(inbox, &channel, payload, event.db, home);
         }
     }
 }

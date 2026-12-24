@@ -11,6 +11,8 @@ use ironcache_store::ShardStore;
 mod extreme_arguments;
 #[path = "hash_deadline_tests.rs"]
 mod hash_deadlines;
+#[path = "keyspace_event_tests.rs"]
+mod keyspace_events;
 
 /// The store type the dispatch tests drive: the concrete per-shard store wired
 /// with a real eviction policy (so it satisfies the `Admit` bound dispatch now
@@ -4967,25 +4969,32 @@ fn unwatch_inside_multi_queues_and_runs_at_exec() {
 }
 
 #[test]
-fn no_op_write_dirties_the_watch_through_dispatch() {
-    // SADD s a; WATCH s; SADD s a (already a member -> no value change); MULTI; INCR x;
-    // EXEC -> Null (the no-op write still bumped the version through dispatch).
+fn a_write_of_the_same_value_dirties_the_watch_through_dispatch() {
+    // HSET h f v; WATCH h; HSET h f v (the value it has); MULTI; INCR x; EXEC -> Null. But
+    // SADD of a member that is there already writes nothing, so EXEC runs. (What each command
+    // does is in `keyspace_event_tests.rs`.)
     let c = ctx(None);
-    let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
-    let _ = run_on(&c, &mut s, &mut st, t, &[b"SADD", b"s", b"a"]);
-    assert_eq!(
-        run_on(&c, &mut s, &mut st, t, &[b"WATCH", b"s"]),
-        Value::ok()
-    );
-    let _ = run_on(&c, &mut s, &mut st, t, &[b"SADD", b"s", b"a"]); // no-op
-    assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"MULTI"]), Value::ok());
-    let _ = run_on(&c, &mut s, &mut st, t, &[b"INCR", b"x"]);
-    assert_eq!(
-        run_on(&c, &mut s, &mut st, t, &[b"EXEC"]),
-        Value::Array(None)
-    );
+    let written: [(&[&[u8]], Value); 2] = [
+        (&[b"HSET", b"h", b"f", b"v"], Value::Array(None)),
+        (
+            &[b"SADD", b"s", b"a"],
+            Value::Array(Some(vec![Value::Integer(1)])),
+        ),
+    ];
+    for (write, answer) in written {
+        let mut s = state(&c);
+        let _ = run_on(&c, &mut s, &mut st, t, write);
+        assert_eq!(
+            run_on(&c, &mut s, &mut st, t, &[b"WATCH", write[1]]),
+            Value::ok()
+        );
+        assert_eq!(run_on(&c, &mut s, &mut st, t, write), Value::Integer(0));
+        assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"MULTI"]), Value::ok());
+        let _ = run_on(&c, &mut s, &mut st, t, &[b"INCR", b"x"]);
+        assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"EXEC"]), answer);
+    }
 }
 
 #[test]

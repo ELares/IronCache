@@ -53,9 +53,20 @@ client-visible cluster contract (#70, the slot-math reference here).
 
 - Keyspace notifications are off by default and activate only via the `notify-keyspace-events`
   config flag string [keyspace-notifications-off-by-default], publishing to `__keyspace@db__`
-  and `__keyevent@db__`. Off preserves the hot-path CPU budget: the write hook that emits a
-  notification is compiled out of the fast path until a non-empty flag is set. When enabled, the
-  notification enters the same per-shard broker as classic Pub/Sub.
+  and `__keyevent@db__`. Off preserves the hot-path CPU budget: all that a write pays is one look
+  at a flag of its shard. When enabled, the notification enters the same per-shard broker as
+  classic Pub/Sub.
+- A command records its event at the place where it changes the key, and only if it does change
+  it: `SADD` of a member that is in the set already is no event. The names are those of Redis 7.4,
+  which are not always the name of the command (`INCR` is an `incrby`, `BLPOP` an `lpop`). When a
+  command takes the last element, the `del` of the key comes after its own event.
+- The same places decide what a transaction that watches the key notices. (It also notices
+  `FLUSHDB`, `FLUSHALL` and `SWAPDB`, for which there are no events, as in Redis.)
+- The shard that has a key tells about it, so the events of one key come in the order in which
+  they happened. If a command changes keys on several shards, their events can come in another
+  order than in Redis: `SMOVE` adds the member before it removes it, so `sadd` can come before
+  `srem`. A shard delivers to its own subscribers at once, unless a message of another shard is
+  still waiting: that one can be about the same key, and older.
 
 ### CSC invalidation delivery
 

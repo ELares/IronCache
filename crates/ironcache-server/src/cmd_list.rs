@@ -22,15 +22,17 @@
 //! backstop, plus the explicit `Delete` action where the handler can tell). So an
 //! empty list is never observable, matching Redis.
 //!
-//! The NON-blocking multi-key pop LMPOP IS implemented (it pops from the first
-//! non-empty list among the named keys). The BLOCKING variants (BLPOP/BRPOP/BLMOVE/
-//! BLMPOP) are DEFERRED (they need blocking infrastructure) and are NOT implemented here.
+//! The NON-blocking multi-key pop LMPOP is here (it pops from the first non-empty list
+//! among the named keys). The BLOCKING variants (BLPOP/BRPOP/BLMOVE/BLMPOP) are in
+//! `cmd_block`.
 
 use crate::cmd_util::{ascii_upper, parse_i64_strict};
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
-    DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+    DataType, ExpireWrite, ListValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store,
+    UnixMillis,
 };
 
 /// A no-write rmw step that returns `reply` (value untouched, TTL untouched). The
@@ -60,6 +62,26 @@ fn new_list(elems: Vec<Vec<u8>>) -> NewValueOwned {
     NewValueOwned::list(elems)
 }
 
+/// Record the event of a push to the left or the right end of the list at `key`.
+fn record_push(key: &[u8], db: u32, left: bool) {
+    record(
+        EventClass::List,
+        if left { "lpush" } else { "rpush" },
+        key,
+        db,
+    );
+}
+
+/// Record the event of a pop from the left or the right end of the list at `key`.
+pub(crate) fn record_pop(key: &[u8], db: u32, left: bool) {
+    record(
+        EventClass::List,
+        if left { "lpop" } else { "rpop" },
+        key,
+        db,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Push commands: LPUSH / RPUSH (create-on-missing) and LPUSHX / RPUSHX (only if the
 // key already holds a list). Variadic; return the new length.
@@ -83,7 +105,8 @@ fn push_generic<S: Store>(
     }
     // The elements to push, in argument order.
     let elems: Vec<Vec<u8>> = req.args[2..].iter().map(|b| b.to_vec()).collect();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         RmwEntry::Vacant => {
             if only_existing {
                 // LPUSHX/RPUSHX on a missing key: no-op, reply 0.
@@ -101,6 +124,7 @@ fn push_generic<S: Store>(
                 ordered.extend(elems.iter().cloned());
             }
             let len = ordered.len() as i64;
+            record_push(key, db, front);
             RmwStep {
                 action: RmwAction::Insert(new_list(ordered)),
                 // A freshly created list has no TTL (Redis: a created key has no TTL).
@@ -120,6 +144,7 @@ fn push_generic<S: Store>(
                     list.push_back(e, &th);
                 }
             }
+            record_push(key, db, front);
             let len = list.len() as i64;
             RmwStep {
                 action: RmwAction::Mutated,
@@ -160,8 +185,9 @@ pub fn cmd_rpushx<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 /// Shared body for LPOP/RPOP. `front` selects the end. Without a count, returns the
 /// single popped element as a bulk (or nil if absent). With a count, returns an array
 /// of up to `count` popped elements (or nil array if the key is absent); a count of 0
-/// returns an empty array on a present key. When the pop drains the list, the key is
-/// deleted (RmwAction::Delete, or the store's empty backstop on the Mutated path).
+/// returns an empty array on a present key, and changes nothing. When the pop drains the
+/// list, the key is deleted (RmwAction::Delete, or the store's empty backstop on the
+/// Mutated path).
 fn pop_generic<S: Store>(
     store: &mut S,
     db: u32,
@@ -188,7 +214,8 @@ fn pop_generic<S: Store>(
         None
     };
 
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         RmwEntry::Vacant => {
             // Absent key: nil for the single form, the NULL ARRAY for the count form
             // (Redis LPOP/RPOP with count on a missing key returns a nil array).
@@ -213,8 +240,9 @@ fn pop_generic<S: Store>(
                         list.pop_back()
                     };
                     let reply = popped.map_or(Value::Null, bulk);
-                    finish_pop(list, reply)
+                    finish_pop(list, key, db, front, reply)
                 }
+                Some(0) => keep(Value::Array(Some(Vec::new()))),
                 Some(n) => {
                     let n = n as usize;
                     let mut out: Vec<Value> = Vec::with_capacity(n.min(list.len()));
@@ -229,7 +257,7 @@ fn pop_generic<S: Store>(
                             None => break,
                         }
                     }
-                    finish_pop(list, Value::Array(Some(out)))
+                    finish_pop(list, key, db, front, Value::Array(Some(out)))
                 }
             }
         }
@@ -237,11 +265,18 @@ fn pop_generic<S: Store>(
     })
 }
 
-/// After a pop edit, choose the action: `Delete` if the list is now empty (the
-/// handler knows the post-edit count is zero), else `Mutated` (the store measures the
-/// delta). Both honor the empty-collection-deletes-key contract; `Delete` is the
-/// explicit form the task says to support alongside the store backstop.
-fn finish_pop(list: &mut dyn ironcache_storage::ListValue, reply: Value) -> RmwStep<Value> {
+/// After the pop of at least one element from the list at `key`: record the event, and
+/// choose the action. That is `Delete` if the list is now empty (the handler knows the
+/// post-edit count is zero), else `Mutated` (the store measures the delta). Both honor the
+/// empty-collection-deletes-key contract.
+fn finish_pop(
+    list: &dyn ListValue,
+    key: &[u8],
+    db: u32,
+    left: bool,
+    reply: Value,
+) -> RmwStep<Value> {
+    record_pop(key, db, left);
     let action = if list.is_empty() {
         RmwAction::Delete
     } else {
@@ -438,7 +473,8 @@ pub fn cmd_lset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         return Value::error(ErrorReply::not_an_integer());
     };
     let element = req.args[3].clone();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         // LSET on a missing key is `-ERR no such key` (NOT a create).
         RmwEntry::Vacant => keep(Value::error(ErrorReply::no_such_key())),
         RmwEntry::OccupiedMut(mut o) => {
@@ -447,6 +483,7 @@ pub fn cmd_lset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                 return wrong_type();
             };
             if list.set(index, &element, &th) {
+                record(EventClass::List, "lset", key, db);
                 RmwStep {
                     action: RmwAction::Mutated,
                     expire: ExpireWrite::Unchanged,
@@ -474,7 +511,8 @@ pub fn cmd_linsert<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     };
     let pivot = req.args[3].clone();
     let element = req.args[4].clone();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         // LINSERT on a missing key returns 0 (no create).
         RmwEntry::Vacant => keep(Value::Integer(0)),
         RmwEntry::OccupiedMut(mut o) => {
@@ -488,11 +526,14 @@ pub fn cmd_linsert<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
                 list.insert_after(&pivot, &element, &th)
             };
             match result {
-                Some(len) => RmwStep {
-                    action: RmwAction::Mutated,
-                    expire: ExpireWrite::Unchanged,
-                    reply: Value::Integer(len as i64),
-                },
+                Some(len) => {
+                    record(EventClass::List, "linsert", key, db);
+                    RmwStep {
+                        action: RmwAction::Mutated,
+                        expire: ExpireWrite::Unchanged,
+                        reply: Value::Integer(len as i64),
+                    }
+                }
                 // Pivot not found: -1, no edit (Keep, no accounting change).
                 None => keep(Value::Integer(-1)),
             }
@@ -512,16 +553,20 @@ pub fn cmd_lrem<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         return Value::error(ErrorReply::not_an_integer());
     };
     let element = req.args[3].clone();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         RmwEntry::Vacant => keep(Value::Integer(0)),
         RmwEntry::OccupiedMut(mut o) => {
             let Some(list) = o.as_list_mut() else {
                 return wrong_type();
             };
             let removed = list.remove_matching(count, &element);
+            if removed == 0 {
+                return keep(Value::Integer(0));
+            }
+            record(EventClass::List, "lrem", key, db);
             // If the removals emptied the list, delete the key explicitly; else Mutated
-            // (the store measures the delta). A no-op removal (removed == 0) is still a
-            // Mutated with a zero delta, which the store accounts as no change.
+            // (the store measures the delta).
             let action = if list.is_empty() {
                 RmwAction::Delete
             } else {
@@ -549,7 +594,8 @@ pub fn cmd_ltrim<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     ) else {
         return Value::error(ErrorReply::not_an_integer());
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+    let key = &req.args[1];
+    store.rmw_mut(db, key, now, move |entry| match entry {
         // LTRIM on a missing key is +OK (no-op).
         RmwEntry::Vacant => keep(Value::ok()),
         RmwEntry::OccupiedMut(mut o) => {
@@ -557,6 +603,8 @@ pub fn cmd_ltrim<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
                 return wrong_type();
             };
             list.trim(start, stop);
+            // Also when nothing had to go, as in Redis.
+            record(EventClass::List, "ltrim", key, db);
             let action = if list.is_empty() {
                 RmwAction::Delete
             } else {
@@ -615,7 +663,9 @@ fn move_generic<S: Store>(
             } else {
                 list.pop_back()
             };
-            finish_pop(list, popped.map_or(Value::Null, bulk))
+            // Redis pushes before it says that it has popped, so its events come in this order.
+            record_push(dst, db, to_left);
+            finish_pop(list, src, db, from_left, popped.map_or(Value::Null, bulk))
         }
         RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     });
@@ -657,6 +707,8 @@ fn rotate_in_place<S: Store>(
             } else {
                 list.push_back(&elem, &th);
             }
+            record_push(key, db, to_left);
+            record_pop(key, db, from_left);
             RmwStep {
                 action: RmwAction::Mutated,
                 expire: ExpireWrite::Unchanged,
@@ -668,8 +720,9 @@ fn rotate_in_place<S: Store>(
 }
 
 /// Push one `elem` to `key` at the `to_left` end, creating the list if the key is
-/// absent: the second half of a move. The caller has already validated that `key` is a
-/// list or absent, so the OccupiedMut non-list arm is defensive.
+/// absent: the second half of a move, whose events the first half has recorded. The caller
+/// has already validated that `key` is a list or absent, so the OccupiedMut non-list arm is
+/// defensive.
 fn push_one_to_end<S: Store>(
     store: &mut S,
     db: u32,
@@ -800,7 +853,7 @@ pub fn cmd_lmpop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
                 }
                 // A two-element [key, [elements]] reply.
                 let reply = Value::Array(Some(vec![bulk(key.to_vec()), Value::Array(Some(out))]));
-                finish_pop(list, reply)
+                finish_pop(list, &key, db, left, reply)
             }
             RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
         });

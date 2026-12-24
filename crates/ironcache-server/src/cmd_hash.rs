@@ -54,6 +54,7 @@ use crate::cmd_util::{
     ascii_upper, count_distinct, parse_f64, parse_i64, parse_i64_strict, pick_with_repeats,
 };
 use bytes::Bytes;
+use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
     EncodingThresholds, ExpireWrite, HashValue, NewValueOwned, RmwAction, RmwEntry, RmwStep,
@@ -141,6 +142,17 @@ impl HashView<'_> {
     }
 }
 
+/// Remove the fields whose time is up, and record the event for it. Returns whether there were any.
+///
+/// If nothing is left of the hash then, its key has to go too.
+fn remove_expired_fields(hash: &mut dyn HashValue, now: UnixMillis, key: &[u8], db: u32) -> bool {
+    let removed = !hash.reap_expired_fields(now).is_empty();
+    if removed {
+        record(EventClass::Hash, "hexpired", key, db);
+    }
+    removed
+}
+
 /// Answer something about the hash at `key`; WRONGTYPE if it is not one.
 ///
 /// This removes the fields whose time is up, unless the store is a PASSIVE replica (HA-7d): there the removal
@@ -163,7 +175,7 @@ pub(crate) fn read_hash<S: Store>(
         let Some(hash) = value.as_hash_mut() else {
             return wrong_type();
         };
-        let removed = !passive && !hash.reap_expired_fields(now).is_empty();
+        let removed = !passive && remove_expired_fields(hash, now, key, db);
         let reply = answer(&HashView {
             hash: Some(&*hash),
             leave_out: (passive && hash.has_field_ttls()).then_some(now),
@@ -187,14 +199,29 @@ pub(crate) fn read_hash<S: Store>(
 /// `edit` changes the hash, and says what to reply and whether there was a change. `create` says what to do
 /// if there is no such key. That is also the case if nothing is left of the hash without those fields: then
 /// the key is deleted first, and one that `create` makes inherits nothing from it.
+///
+/// `events` are the names of what subscribers are told if there was a change, or a new hash.
 fn edit_hash<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     key: &[u8],
+    events: &[&'static str],
     create: impl FnOnce() -> RmwStep<Value>,
     edit: impl FnOnce(&mut dyn HashValue, &EncodingThresholds) -> (Value, bool),
 ) -> Value {
+    let tell = || {
+        for &event in events {
+            record(EventClass::Hash, event, key, db);
+        }
+    };
+    let create = || {
+        let step = create();
+        if matches!(step.action, RmwAction::Insert(_)) {
+            tell();
+        }
+        step
+    };
     let done = |step: RmwStep<Value>| RmwStep {
         action: step.action,
         expire: step.expire,
@@ -208,7 +235,7 @@ fn edit_hash<S: Store>(
         let Some(hash) = value.as_hash_mut() else {
             return done(wrong_type());
         };
-        let removed = !hash.reap_expired_fields(now).is_empty();
+        let removed = remove_expired_fields(hash, now, key, db);
         if hash.is_empty() {
             return RmwStep {
                 action: RmwAction::Delete,
@@ -217,6 +244,9 @@ fn edit_hash<S: Store>(
             };
         }
         let (reply, changed) = edit(hash, &thresholds);
+        if changed {
+            tell();
+        }
         let action = if hash.is_empty() {
             RmwAction::Delete
         } else if removed || changed {
@@ -293,6 +323,7 @@ fn hset_generic<S: Store>(
         db,
         now,
         &req.args[1],
+        &["hset"],
         || {
             // Count the DISTINCT new fields (a repeated field in one HSET counts once and keeps
             // the LAST value, like Redis).
@@ -337,6 +368,7 @@ pub fn cmd_hsetnx<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
         db,
         now,
         &req.args[1],
+        &["hset"],
         || create_with(vec![(field.to_vec(), value.to_vec())], Value::Integer(1)),
         |hash, thresholds| {
             let set = hash.set_nx(field, value, thresholds);
@@ -476,6 +508,7 @@ pub fn cmd_hdel<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         db,
         now,
         &req.args[1],
+        &["hdel"],
         || keep(Value::Integer(0)),
         |hash, _| {
             let mut removed = 0;
@@ -511,6 +544,7 @@ pub fn cmd_hincrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
         db,
         now,
         &req.args[1],
+        &["hincrby"],
         || {
             // Absent key/field: current is 0, result is the increment.
             let pairs = vec![(field.to_vec(), incr.to_string().into_bytes())];
@@ -560,6 +594,7 @@ pub fn cmd_hincrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: 
         db,
         now,
         &req.args[1],
+        &["hincrbyfloat"],
         || match add_to(0.0) {
             Ok(result) => create_with(vec![(field.to_vec(), result.clone())], bulk(result)),
             Err(error) => keep(error),
@@ -1010,6 +1045,11 @@ fn parse_deadline(
         .ok_or_else(|| ErrorReply::invalid_expire_time(cmd_name))
 }
 
+/// The event if fields get this deadline. If it is not in the future, they go instead.
+fn event_of(deadline: UnixMillis, now: UnixMillis) -> &'static str {
+    if deadline <= now { "hdel" } else { "hexpire" }
+}
+
 /// The answer of a command that gives a number for each field, if there is no such key.
 fn no_such_fields(fields: &[Bytes]) -> Value {
     Value::Array(Some(vec![Value::Integer(-2); fields.len()]))
@@ -1066,6 +1106,7 @@ fn hexpire_generic<S: Store>(
         db,
         now,
         &req.args[1],
+        &[event_of(deadline, now)],
         || keep(no_such_fields(fields)),
         |hash, _| {
             let mut changed = false;
@@ -1198,6 +1239,7 @@ pub fn cmd_hpersist<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Req
         db,
         now,
         &req.args[1],
+        &["hpersist"],
         || keep(no_such_fields(fields)),
         |hash, _| {
             let mut changed = false;
@@ -1242,6 +1284,7 @@ pub fn cmd_hgetdel<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
         db,
         now,
         &req.args[1],
+        &["hdel"],
         || keep(no_values(fields)),
         |hash, _| {
             let mut changed = false;
@@ -1268,6 +1311,14 @@ enum FieldTtl {
 }
 
 impl FieldTtl {
+    /// What it is called if it changes anything.
+    fn event(self, now: UnixMillis) -> &'static str {
+        match self {
+            FieldTtl::Set(at) => event_of(at, now),
+            FieldTtl::Keep | FieldTtl::Remove => "hpersist",
+        }
+    }
+
     /// Do it. Returns whether that changed anything.
     fn apply(self, hash: &mut dyn HashValue, field: &[u8], now: UnixMillis) -> bool {
         match self {
@@ -1324,6 +1375,7 @@ pub fn cmd_hgetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
         db,
         now,
         &req.args[1],
+        &[ttl.event(now)],
         || keep(no_values(fields)),
         |hash, _| {
             let mut changed = false;
@@ -1365,11 +1417,18 @@ pub fn cmd_hsetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
         Ok(pairs) => pairs,
         Err(error) => return Value::error(error),
     };
+    let events = ["hset", ttl.event(now)];
+    // That a field has no TTL any more is part of setting it.
+    let events = match ttl {
+        FieldTtl::Set(_) => &events[..],
+        FieldTtl::Keep | FieldTtl::Remove => &events[..1],
+    };
     edit_hash(
         store,
         db,
         now,
         &req.args[1],
+        events,
         || match ttl {
             // There is no field that FXX could find.
             _ if fxx => keep(Value::Integer(0)),

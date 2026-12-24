@@ -2,11 +2,8 @@
 //! Blocking-command (BLPOP-family / WAIT park) handling split out of `serve.rs` (#625): the block-park
 //! request shape and the park loop the OWNING serve loop drives.
 
-use super::{
-    ShardState, ShardStoreImpl, ascii_upper, encode_into, publish_pending_keyspace_events,
-    shard_blocking, shard_state,
-};
-use crate::coordinator;
+use super::{ShardState, ShardStoreImpl, ascii_upper, encode_into, shard_blocking, shard_state};
+use crate::coordinator::{self, publish_pending_keyspace_events};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::{Runtime, TokioRuntime};
@@ -72,13 +69,15 @@ pub(crate) fn handle_blocking_live(
         }
     };
     state_rc.borrow_mut().counters.on_command();
+    // This does not go through dispatch, which looks for the keyspace events that are wanted.
+    ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
     let now = UnixMillis(env.borrow().now_unix_millis());
     let attempt = {
         let mut store = store_rc.borrow_mut();
         ironcache_server::try_block_op(&mut *store, conn.db, now, &spec)
     };
-    // Data present (or a WRONGTYPE error): reply immediately. The store mutation recorded any
-    // keyspace event(s); the caller (`route_and_dispatch`) drains + publishes them right after this
+    // Data present (or a WRONGTYPE error): reply immediately. The pop has recorded its keyspace
+    // event(s); the caller (`route_and_dispatch`) drains + publishes them right after this
     // returns (via `publish_pending_keyspace_events`), so a blocking pop fires the same lpop/rpop/
     // zpopmin notification as the non-blocking pop. Every key empty/absent (`None`): PARK -- leave
     // `out` empty and set `block_request`; the serve loop runs the park loop (re-attempt on a wake,
@@ -328,9 +327,13 @@ pub(crate) async fn run_block_park(
             let attempt = if mine.keys.is_empty() {
                 None
             } else {
+                ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
                 let mut store = store_rc.borrow_mut();
                 ironcache_server::try_block_op(&mut *store, park.db, now, &mine)
             };
+            // A successful blocked pop fires the SAME lpop/rpop/zpopmin keyspace event as a non-blocking
+            // pop. Subscribers get it now: sending the reply may take its time.
+            publish_pending_keyspace_events(inbox, home.index);
             drop(turn);
             if let Some(reply) = attempt {
                 // Let others go on before the reply is sent, which may take its time: the next client
@@ -341,11 +344,7 @@ pub(crate) async fn run_block_park(
                         registry.borrow_mut().wake_one(park.db, destination);
                     }
                 }
-                // A successful blocked pop fires the SAME lpop/rpop/zpopmin keyspace event as a
-                // non-blocking pop; publish it AFTER the reply is flushed (per-connection FIFO).
-                let closed = flush_block_reply(stream, out, conn.proto, reply).await;
-                publish_pending_keyspace_events(inbox, home.index);
-                return closed;
+                return flush_block_reply(stream, out, conn.proto, reply).await;
             }
         }
 
