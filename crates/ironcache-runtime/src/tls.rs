@@ -959,7 +959,8 @@ mod tests {
                 let res = s.recv(Vec::with_capacity(16)).await.unwrap();
                 assert_eq!(&res.buf[..res.n], b"PING\r\n");
                 let returned = s.send(b"+PONG\r\n".to_vec()).await.unwrap();
-                assert_eq!(returned, b"+PONG\r\n");
+                // The allocation comes back for the next reply, the sent bytes do not.
+                assert!(returned.is_empty() && returned.capacity() >= 7);
             });
             let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
             client.write_all(b"PING\r\n").await.unwrap();
