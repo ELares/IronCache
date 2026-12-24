@@ -682,6 +682,38 @@ fn rreq(parts: &[&[u8]]) -> Request {
 /// stall must never hold; everything else (incl. other CLIENT subcommands and a malformed UNPAUSE
 /// with extra args) is NOT exempt and is gated normally.
 #[test]
+fn only_a_command_that_becomes_a_hop_may_follow_parked_hops() {
+    let (total, index) = (4, 0);
+    let home = ShardId { index, total };
+    let key_on = |shard: usize, tag: &str| {
+        (0..u32::MAX)
+            .map(|i| format!("{tag}{i}"))
+            .find(|k| route::owner_shard(k.as_bytes(), total) == shard)
+            .unwrap()
+    };
+    let (mine, theirs, other) = (key_on(0, "a"), key_on(1, "b"), key_on(2, "c"));
+    let (mine, theirs, other) = (mine.as_bytes(), theirs.as_bytes(), other.as_bytes());
+    let mut conn = ConnState::new(1, ProtoVersion::Resp2, false, String::new(), String::new());
+    let joins =
+        |conn: &ConnState, parts: &[&[u8]]| RoutePlan::new(&rreq(parts), home).joins_hop_run(conn);
+
+    // Every key on ONE other shard: parked as a hop, so it is applied after the hops ahead of it.
+    assert!(joins(&conn, &[b"get", theirs]));
+    assert!(joins(&conn, &[b"DEL", theirs, theirs]));
+    // Runs on this shard, or on several at once, or registers here to block: it has to wait.
+    assert!(!joins(&conn, &[b"GET", mine]));
+    assert!(!joins(&conn, &[b"MGET", theirs, other]));
+    assert!(!joins(&conn, &[b"RENAME", mine, theirs]));
+    assert!(!joins(&conn, &[b"BLPOP", theirs, b"0"]));
+    assert!(!joins(&conn, &[b"FLUSHALL"]));
+    assert!(!joins(&conn, &[b"PING"]));
+    assert!(!joins(&conn, &[b"GET"]));
+    // Inside MULTI the command is queued here, not sent.
+    conn.in_multi = true;
+    assert!(!joins(&conn, &[b"GET", theirs]));
+}
+
+#[test]
 fn client_unpause_is_recognized_for_the_pause_exemption() {
     assert!(request_is_client_unpause(&rreq(&[b"CLIENT", b"UNPAUSE"])));
     assert!(request_is_client_unpause(&rreq(&[b"client", b"unpause"])));

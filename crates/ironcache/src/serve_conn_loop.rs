@@ -7,8 +7,8 @@
 //! the bodies are byte-identical to their former in-`serve.rs` definitions.
 
 use super::{
-    BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, ShardState, adopt_metrics_cell,
-    adopt_process_memory_gauge, apply_client_tracking, consume_caching_flag,
+    BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, RoutePlan, ShardState,
+    adopt_metrics_cell, adopt_process_memory_gauge, apply_client_tracking, consume_caching_flag,
     deregister_all_subscriptions, drain_deferred_hops, encode_into, ensure_shard_started,
     pause_stall, record_command_stats, record_hotkeys, record_slow_command, route_and_dispatch,
     run_block_park, scan_reserved_bits, shard_env, shard_started_at, shard_state, shard_store,
@@ -267,6 +267,25 @@ pub(crate) async fn serve_connection(
         loop {
             match decode_shared(&batch, &limits) {
                 DecodeOutcome::Complete { request, consumed } => {
+                    // BARRIER (#8): a command that will not itself be parked as a hop must see every
+                    // parked hop ahead of it APPLIED, so send and answer them before it starts. The
+                    // parked hops have not been sent yet at this point, and even a command on this
+                    // connection's own shard would otherwise overtake them.
+                    let plan = RoutePlan::new(&request, home);
+                    if !pending.is_empty() && !plan.joins_hop_run(&conn) {
+                        drain_deferred_hops(
+                            &mut pending,
+                            &mut out,
+                            &ctx,
+                            &mut conn,
+                            &env,
+                            &state_rc,
+                            &push_tx,
+                            &shed_flag,
+                            &inbox,
+                        )
+                        .await;
+                    }
                     // SLOWLOG TIMING HOOK (PROD-7). When the SLOWLOG is ENABLED (threshold >= 0) read
                     // the monotonic clock ONCE before dispatch; when DISABLED (-1, the default) this
                     // is a single relaxed atomic load + branch and NOTHING else runs (no clock read,
@@ -280,8 +299,8 @@ pub(crate) async fn serve_connection(
                     let cmd_start = env.borrow().now();
                     // The offset where THIS command's reply will be appended, so the commandstats
                     // hook can tell an error reply (leading `-`) from a success without re-parsing.
-                    // `mut`: the cross-shard-hop overlap (#8) may re-base this when a run of pending
-                    // hop replies is spliced in ahead of a barrier command's output (see below).
+                    // `mut`: re-based when parked hop replies are spliced in ahead of a hop that was
+                    // refused before it was sent (see below).
                     let mut out_before = out.len();
                     // CLIENT TRACKING (#409): snapshot whether this connection was tracking / in
                     // BCAST mode BEFORE dispatch, so the hook can detect the ON->OFF / RESET and the
@@ -297,9 +316,9 @@ pub(crate) async fn serve_connection(
                     let mut block_request: Option<BlockPark> = None;
                     // CROSS-SHARD HOP OVERLAP (#8): route_and_dispatch sets this (the tokio loop opts
                     // IN below) when the command is a single-key REMOTE hop it ENQUEUED but did not
-                    // await -- we park it in `pending` and drain the run at the next barrier / end of
-                    // batch, instead of blocking here on the cross-thread round-trip (which serialized
-                    // N pipelined hops into 2N wakeups and made 2 shards slower than 1).
+                    // await -- we park it in `pending` and drain the run before the next barrier or at the
+                    // end of the batch, instead of blocking here on the cross-thread round-trip (which
+                    // serialized N pipelined hops into 2N wakeups and made 2 shards slower than 1).
                     let mut deferred_hop = coordinator::HopOutcome::NotHop;
                     // CLIENT PAUSE (#388, write-aware): hold this command HERE while a pause that
                     // applies to it is active -- an ALL pause holds every command, a WRITE pause
@@ -323,6 +342,7 @@ pub(crate) async fn serve_connection(
                         &state_rc,
                         persist.as_ref(),
                         &request,
+                        plan,
                         &mut out,
                         &mut block_request,
                         // #8: opt IN to hop deferral -- this is the default tokio serve loop.
@@ -349,13 +369,12 @@ pub(crate) async fn serve_connection(
                         batch.advance(consumed);
                         continue;
                     }
-                    // BARRIER (any synchronous / control / home / fan-out command): if a run of hops is
-                    // pending, splice their replies into `out` BEFORE this command's already-encoded
-                    // output (FIFO), running each hop's deferred hooks in order. `split_off` lifts this
-                    // command's bytes aside; after draining the run we re-append them and re-base
-                    // `out_before` so this command's own hooks read the right reply slice.
+                    // REFUSED HOP: hops are still parked, so this command was planned as one of them but
+                    // got an error at a gate (no permission, moved slot, ...) and changed nothing. Lift
+                    // its error reply aside, answer the hops ahead of it, then put the error behind them
+                    // (FIFO), re-basing `out_before` so its own hooks read the right reply slice.
                     if !pending.is_empty() {
-                        let barrier_bytes = out.split_off(out_before);
+                        let refusal = out.split_off(out_before);
                         drain_deferred_hops(
                             &mut pending,
                             &mut out,
@@ -369,7 +388,7 @@ pub(crate) async fn serve_connection(
                         )
                         .await;
                         out_before = out.len();
-                        out.extend_from_slice(&barrier_bytes);
+                        out.extend_from_slice(&refusal);
                     }
                     // SLOWLOG record (PROD-7): only reached when the SLOWLOG was enabled at the start
                     // of this command. Measure elapsed micros through the SAME Env clock seam
@@ -931,6 +950,25 @@ async fn serve_connection_generic<R>(
         loop {
             match decode_shared(&batch, &limits) {
                 DecodeOutcome::Complete { request, consumed } => {
+                    // BARRIER (#8): a command that will not itself be parked as a hop must see every
+                    // parked hop ahead of it APPLIED, so send and answer them before it starts. The
+                    // parked hops have not been sent yet at this point, and even a command on this
+                    // connection's own shard would otherwise overtake them.
+                    let plan = RoutePlan::new(&request, home);
+                    if !pending.is_empty() && !plan.joins_hop_run(&conn) {
+                        drain_deferred_hops(
+                            &mut pending,
+                            &mut out,
+                            &ctx,
+                            &mut conn,
+                            &env,
+                            &state_rc,
+                            &push_tx,
+                            &shed_flag,
+                            &inbox,
+                        )
+                        .await;
+                    }
                     let slow_threshold = ctx.slowlog.log_slower_than_micros();
                     // COMMANDSTATS timing (#413): capture the monotonic start ALWAYS (one read),
                     // SHARED with the SLOWLOG hook below so the slowlog-enabled path adds no start
@@ -938,8 +976,8 @@ async fn serve_connection_generic<R>(
                     let cmd_start = env.borrow().now();
                     // The offset where THIS command's reply will be appended, so the commandstats
                     // hook can tell an error reply (leading `-`) from a success without re-parsing.
-                    // `mut`: the cross-shard-hop overlap (#8 / #514) re-bases this when a run of pending
-                    // hop replies is spliced in ahead of a barrier command's output (see below).
+                    // `mut`: re-based when parked hop replies are spliced in ahead of a hop that was
+                    // refused before it was sent (see below).
                     let mut out_before = out.len();
                     // CLIENT TRACKING (#409): snapshot whether this connection was tracking / in
                     // BCAST mode BEFORE dispatch, so the hook can detect the ON->OFF / RESET and the
@@ -980,6 +1018,7 @@ async fn serve_connection_generic<R>(
                         &state_rc,
                         persist.as_ref(),
                         &request,
+                        plan,
                         &mut out,
                         &mut block_request,
                         // #8 / #514: io_uring loop opts IN to hop deferral (mirrors the tokio loop).
@@ -1006,22 +1045,13 @@ async fn serve_connection_generic<R>(
                         batch.advance(consumed);
                         continue;
                     }
-                    // #515 P4c: DRAIN this command's zero-copy splices (a large home-GET hit may have
-                    // pinned its value + pushed a splice) into the flush lists. This runs with NO
-                    // `.await` since `route_and_dispatch` returned, so the sink holds exactly THIS
-                    // command's splices and no other multiplexed connection can have raced it. Capture
-                    // the pre-drain length so the barrier below can re-base only this command's offsets.
-                    let zc_added_from = zc_inserts.len();
-                    drain_zc_sink(&mut zc_inserts, &mut zc_pins);
-                    // BARRIER (any synchronous / control / home / fan-out / blocking command): if a run of
-                    // hops is pending, splice their replies into `out` BEFORE this command's already-
-                    // encoded output (FIFO), running each hop's deferred hooks in order. `split_off` lifts
-                    // this command's bytes aside; after draining the run we re-append them and re-base
-                    // `out_before` so this command's own hooks read the right reply slice. A blocking
-                    // command left `out` empty here (FIX1 writes its immediate reply below, AFTER this
-                    // drain), so the drained hop replies still precede it on the wire.
+                    // REFUSED HOP, identical to the tokio loop: hops are still parked, so this command was
+                    // planned as one of them but got an error at a gate and changed nothing. Lift its
+                    // error reply aside, answer the hops ahead of it, then put the error behind them
+                    // (FIFO), re-basing `out_before`. It has no zero-copy splices to move: only a GET
+                    // that hit on THIS shard makes one, and that waits for the parked hops up front.
                     if !pending.is_empty() {
-                        let barrier_bytes = out.split_off(out_before);
+                        let refusal = out.split_off(out_before);
                         drain_deferred_hops(
                             &mut pending,
                             &mut out,
@@ -1034,18 +1064,15 @@ async fn serve_connection_generic<R>(
                             &inbox,
                         )
                         .await;
-                        // #515 P4c: the hop replies were spliced BEFORE this command's bytes, shifting
-                        // this command's region forward by exactly the bytes inserted ahead of it. Its
-                        // zero-copy splice offsets (`ZcInsert::at`, absolute into `out`) must move by the
-                        // same delta; offsets from EARLIER commands sit before `out_before` and are
-                        // untouched by the `split_off`, so only `[zc_added_from..]` is re-based.
-                        let zc_shift = out.len() - out_before;
                         out_before = out.len();
-                        out.extend_from_slice(&barrier_bytes);
-                        for zi in &mut zc_inserts[zc_added_from..] {
-                            zi.at += zc_shift;
-                        }
+                        out.extend_from_slice(&refusal);
                     }
+                    // #515 P4c: DRAIN this command's zero-copy splices (a large home-GET hit may have
+                    // pinned its value + pushed a splice) into the flush lists. A command that made one
+                    // reaches here with NO `.await` since `route_and_dispatch` returned (no hop was
+                    // parked), so the sink holds exactly THIS command's splices and no other multiplexed
+                    // connection can have raced it.
+                    drain_zc_sink(&mut zc_inserts, &mut zc_pins);
                     // COMMANDSTATS / ERRORSTATS (#413): record this command's elapsed micros +
                     // outcome on the serving shard (ALWAYS, the call/usec/failed tally INFO reads).
                     // The end clock read is shared with the slowlog hook (same `cmd_start`).

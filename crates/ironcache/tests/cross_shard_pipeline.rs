@@ -8,6 +8,7 @@
 
 use ironcache::test_support::run_server_for_test;
 use std::net::TcpListener;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -58,15 +59,7 @@ fn bulk(val: &str) -> Vec<u8> {
 /// they match -- so both the reply CONTENT and the reply ORDER (FIFO) are verified in one shot.
 async fn pipeline_expect(client: &mut TcpStream, frame: &str, expected: &[u8]) {
     client.write_all(frame.as_bytes()).await.unwrap();
-    let mut got = vec![0u8; expected.len()];
-    client.read_exact(&mut got).await.unwrap();
-    assert_eq!(
-        got,
-        expected,
-        "\n got: {:?}\nwant: {:?}",
-        String::from_utf8_lossy(&got),
-        String::from_utf8_lossy(expected)
-    );
+    expect_exact(client, expected).await;
 }
 
 /// TEST 1 + 5 (parametrised): a pipeline of 20 SETs then 20 GETs over distinct keys, in ONE batch.
@@ -214,6 +207,83 @@ async fn pipelined_select_barrier_takes_effect_before_next_command() {
     pipeline_expect(&mut c, &frame, &expected).await;
 }
 
+/// The first of `{tag}0`, `{tag}1`, ... that shard `shard` of `shards` owns.
+fn key_on(tag: &str, shard: usize, shards: usize) -> String {
+    (0..u32::MAX)
+        .map(|i| format!("{tag}{i}"))
+        .find(|k| ironcache_server::route::owner_shard(k.as_bytes(), shards) == shard)
+        .unwrap()
+}
+
+/// A write parked as a hop must take effect BEFORE a later command in the same pipeline that does
+/// not join the run: one that spans shards, covers the whole keyspace, or runs on the connection's
+/// own shard. Each case pipelines a SET per shard (at most one of them is home-owned, so most are
+/// parked) followed directly by the command under test, and repeats it on fresh keys because the
+/// broken order used to win only most of the time.
+async fn a_parked_write_is_applied_first(port: u16, shards: usize) {
+    let mut c = connect_retry(port).await;
+    for round in 0..25 {
+        let keys: Vec<String> = (0..shards)
+            .map(|s| key_on(&format!("r{round}s{s}:"), s, shards))
+            .collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let sets: String = keys.iter().map(|k| cmd(&["SET", k, "new"])).collect();
+        let oks = b"+OK\r\n".repeat(shards);
+
+        // MGET over every shard sees the four writes.
+        let frame = sets.clone() + &cmd(&[&["MGET"], &keys[..]].concat());
+        let mut want = oks.clone();
+        want.extend_from_slice(format!("*{shards}\r\n").as_bytes());
+        want.extend_from_slice(&bulk("new").repeat(shards));
+        pipeline_expect(&mut c, &frame, &want).await;
+
+        // DBSIZE counts them, and FLUSHALL removes them: nothing is written after it.
+        let frame =
+            sets.clone() + &cmd(&["DBSIZE"]) + &sets + &cmd(&["FLUSHALL"]) + &cmd(&["DBSIZE"]);
+        let count = format!(":{shards}\r\n").into_bytes();
+        let mut want = [oks.clone(), count.clone(), oks.clone()].concat();
+        want.extend_from_slice(b"+OK\r\n:0\r\n");
+        pipeline_expect(&mut c, &frame, &want).await;
+
+        // DEL over every shard finds and removes them.
+        let frame = sets.clone() + &cmd(&[&["DEL"], &keys[..]].concat()) + &cmd(&["DBSIZE"]);
+        let mut want = [oks.clone(), count].concat();
+        want.extend_from_slice(b":0\r\n");
+        pipeline_expect(&mut c, &frame, &want).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pipelined_parked_write_is_applied_before_the_command_after_it() {
+    let (_set, port) = boot(4);
+    a_parked_write_is_applied_first(port, 4).await;
+}
+
+/// A hop that is REFUSED before it is sent (here by an ACL key pattern) answers at once, while the
+/// hops ahead of it are still parked. Its error must still land in its own place.
+#[tokio::test(flavor = "current_thread")]
+async fn pipelined_refused_hop_keeps_its_place() {
+    const SHARDS: usize = 4;
+    let (_set, port) = boot(SHARDS);
+    let mut c = connect_retry(port).await;
+    let user = ["ACL", "SETUSER", "u", "on", ">p", "~ok*", "+@all"];
+    pipeline_expect(
+        &mut c,
+        &(cmd(&user) + &cmd(&["AUTH", "u", "p"])),
+        b"+OK\r\n+OK\r\n",
+    )
+    .await;
+    for shard in 0..SHARDS {
+        let (ok, no) = (key_on("ok", shard, SHARDS), key_on("no", shard, SHARDS));
+        let frame = cmd(&["SET", &ok, "v"]) + &cmd(&["SET", &no, "v"]) + &cmd(&["GET", &ok]);
+        client_write(&mut c, &frame).await;
+        expect_exact(&mut c, b"+OK\r\n").await;
+        let refusal = String::from_utf8(read_line(&mut c).await).unwrap();
+        assert!(refusal.starts_with("-NOPERM"), "shard {shard}: {refusal:?}");
+        expect_exact(&mut c, &bulk("v")).await;
+    }
+}
+
 /// TEST (review #1 regression): a valid deferred remote hop followed by a MALFORMED frame in the
 /// same batch. The protocol-error close path must FIRST drain the pending hop so the valid command's
 /// reply still goes out (in order) before the error + close -- the overlap must not silently drop it.
@@ -245,10 +315,26 @@ async fn client_write(client: &mut TcpStream, frame: &str) {
     client.write_all(frame.as_bytes()).await.unwrap();
 }
 
+/// Read EXACTLY `expected.len()` bytes and compare them. A reply that is too short is reported after
+/// a few seconds, with what did arrive, instead of hanging the suite.
 async fn expect_exact(client: &mut TcpStream, expected: &[u8]) {
-    let mut got = vec![0u8; expected.len()];
-    client.read_exact(&mut got).await.unwrap();
-    assert_eq!(got, expected, "got {:?}", String::from_utf8_lossy(&got));
+    let mut got = Vec::with_capacity(expected.len());
+    let read = async {
+        while got.len() < expected.len() {
+            let want = (expected.len() - got.len()) as u64;
+            if client.take(want).read_buf(&mut got).await.unwrap() == 0 {
+                break;
+            }
+        }
+    };
+    let timed_out = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .is_err();
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(expected),
+        "timed out: {timed_out}"
+    );
 }
 
 /// Read one CRLF-terminated line (the leading type byte through `\r\n`), returning it WITH the CRLF.
@@ -285,7 +371,6 @@ async fn read_line(client: &mut TcpStream) -> Vec<u8> {
 mod io_uring_twins {
     use super::*;
     use ironcache::test_support::run_server_io_uring_for_test;
-    use std::time::Duration;
 
     /// Boot the server on the io_uring datapath (the tokio-loop `boot`'s io_uring counterpart).
     fn boot_uring(shards: usize) -> (ironcache_runtime::bootstrap::ShardSet, u16) {
@@ -402,6 +487,14 @@ mod io_uring_twins {
         expected.extend_from_slice(b"+PONG\r\n+OK\r\n");
         expected.extend_from_slice(&bulk("2"));
         pipeline_expect(&mut c, &frame, &expected).await;
+    }
+
+    /// The io_uring twin of `pipelined_parked_write_is_applied_before_the_command_after_it`: the
+    /// io_uring loop parks hops the same way, so it needs the same rule.
+    #[tokio::test(flavor = "current_thread")]
+    async fn io_uring_parked_write_is_applied_before_the_command_after_it() {
+        let (_set, port) = boot_uring(4);
+        a_parked_write_is_applied_first(port, 4).await;
     }
 
     /// The io_uring twin of `pipelined_100_keys_no_reply_crosstalk`: 100 distinct keys SET then GET,
