@@ -112,6 +112,9 @@ socket2 = { version = "0.6", features = ["all"] }
 # ironcache-runtime (the sanctioned I/O seam): the determinism grep-lint excludes that crate, and
 # rustls' own handshake RNG (ring -> getrandom) is TRANSPORT entropy, not the DST-verified
 # engine's clock/RNG (ADR-0003), so it does not cross the determinism boundary.
+# Cargo.lock holds `rustls` itself at 0.23.47 on purpose: 0.23.48 deprecates the `ring` provider used
+# here (it has no post-quantum key exchange), so a plain `cargo update` fails the lint gate. Moving to
+# another provider changes the static musl build and is a decision of its own.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pki-types = { version = "1.12", features = ["std"] }
 # Lock-free atomic Arc publish for the hot TLS certificate reload (#563, docs/TLS.md
