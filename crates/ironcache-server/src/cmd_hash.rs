@@ -922,7 +922,7 @@ fn field_scan_hash(field: &[u8]) -> u64 {
 // deadlines live in an optional side-map on the hash value (zero cost for a hash with no
 // field TTLs). Expiry is LAZY: every access reaps fields whose deadline is at or before now
 // (matching Redis hashTypeIsExpired); when reaping empties the hash the key is deleted, as
-// Redis does. Proactive (timing-wheel) reaping is the tracked fast-follow.
+// Redis does. A field that nobody asks for stays until then: there are no timers for fields yet.
 // ---------------------------------------------------------------------------
 
 /// The Redis 7 per-field conditional flags (NX/XX/GT/LT), applied against each field's

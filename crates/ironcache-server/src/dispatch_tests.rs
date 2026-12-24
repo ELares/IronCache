@@ -102,7 +102,6 @@ fn req(parts: &[&[u8]]) -> Request {
 fn run(ctx: &ServerContext, st: &mut ConnState, parts: &[&[u8]]) -> Value {
     let mut env = TestEnv::new(1);
     let mut store = test_store(ctx.databases);
-    let mut wheel = TimingWheel::new();
     let zero = || CounterSnapshot::default();
     let mut deltas = CounterDeltas::default();
     let mut shard_gen = ctx.runtime.generation();
@@ -111,7 +110,6 @@ fn run(ctx: &ServerContext, st: &mut ConnState, parts: &[&[u8]]) -> Value {
         st,
         &mut env,
         &mut store,
-        &mut wheel,
         UnixMillis(0),
         &mut shard_gen,
         &zero,
@@ -133,32 +131,16 @@ fn run_on(
     now: UnixMillis,
     parts: &[&[u8]],
 ) -> Value {
-    let mut wheel = TimingWheel::new();
-    run_on_wheel(ctx, st, store, &mut wheel, now, parts)
-}
-
-/// Like [`run_on`] but threads a caller-owned [`TimingWheel`] (and surfaces the
-/// counter deltas), for the EXPIRE / active-drain tests that need the wheel to
-/// persist across calls (register on one command, drain on a later one).
-fn run_on_wheel(
-    ctx: &ServerContext,
-    st: &mut ConnState,
-    store: &mut TestStore,
-    wheel: &mut TimingWheel,
-    now: UnixMillis,
-    parts: &[&[u8]],
-) -> Value {
-    let (reply, _deltas) = run_on_wheel_deltas(ctx, st, store, wheel, now, parts);
+    let (reply, _deltas) = run_on_deltas(ctx, st, store, now, parts);
     reply
 }
 
-/// Like [`run_on_wheel`] but also returns the [`CounterDeltas`] dispatch produced
+/// Like [`run_on`] but also returns the [`CounterDeltas`] dispatch produced
 /// (the active-drain expiry count and keyspace hit/miss), for the counter tests.
-fn run_on_wheel_deltas(
+fn run_on_deltas(
     ctx: &ServerContext,
     st: &mut ConnState,
     store: &mut TestStore,
-    wheel: &mut TimingWheel,
     now: UnixMillis,
     parts: &[&[u8]],
 ) -> (Value, CounterDeltas) {
@@ -171,7 +153,6 @@ fn run_on_wheel_deltas(
         st,
         &mut env,
         store,
-        wheel,
         now,
         &mut shard_gen,
         &zero,
@@ -1107,27 +1088,12 @@ fn type_and_strlen() {
 
 #[test]
 fn wrongtype_on_get_against_non_string() {
-    use ironcache_storage::{DataType, Encoding};
-    use ironcache_store::kvobj::{Header, KvObj, ValueRepr};
-
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
 
-    // Plant a non-String value directly (PR-2a commands only ever produce
-    // Strings, so this is the only way to reach the WRONGTYPE branch before
-    // collections land). A List-typed kvobj under key "lst".
-    let mut obj = KvObj::from_bytes(b"lst", b"x", None);
-    obj.header = Header {
-        data_type: DataType::List,
-        encoding: Encoding::ListPack,
-        eviction_rank: 0,
-        ttl_present: false,
-        snapshot_version: 0,
-    };
-    obj.value = ValueRepr::Inline(Box::from(&b"x"[..]));
-    st.insert_object(0, obj);
+    run_on(&c, &mut s, &mut st, t, &[b"RPUSH", b"lst", b"x"]);
 
     // GET / STRLEN / GETSET against the non-string -> WRONGTYPE.
     match run_on(&c, &mut s, &mut st, t, &[b"GET", b"lst"]) {
@@ -1154,9 +1120,6 @@ fn wrongtype_on_get_against_non_string() {
 
 #[test]
 fn mget_returns_null_for_missing_and_non_string_never_wrongtype() {
-    use ironcache_storage::{DataType, Encoding};
-    use ironcache_store::kvobj::{Header, KvObj, ValueRepr};
-
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
@@ -1167,16 +1130,7 @@ fn mget_returns_null_for_missing_and_non_string_never_wrongtype() {
         run_on(&c, &mut s, &mut st, t, &[b"SET", b"str", b"hi"]),
         Value::ok()
     );
-    let mut obj = KvObj::from_bytes(b"lst", b"x", None);
-    obj.header = Header {
-        data_type: DataType::List,
-        encoding: Encoding::ListPack,
-        eviction_rank: 0,
-        ttl_present: false,
-        snapshot_version: 0,
-    };
-    obj.value = ValueRepr::Inline(Box::from(&b"x"[..]));
-    st.insert_object(0, obj);
+    run_on(&c, &mut s, &mut st, t, &[b"RPUSH", b"lst", b"x"]);
 
     // MGET str missing lst -> [bulk("hi"), Null, Null]. The non-string yields Null,
     // NOT a WRONGTYPE error (MGET never errors on a wrong-type element, matching Redis).
@@ -1466,22 +1420,11 @@ fn incr_overflow_and_decr_underflow_and_decrby_min_edge() {
 
 #[test]
 fn incr_wrongtype_against_non_string() {
-    use ironcache_storage::{DataType, Encoding};
-    use ironcache_store::kvobj::{Header, KvObj, ValueRepr};
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
-    let mut obj = KvObj::from_bytes(b"lst", b"x", None);
-    obj.header = Header {
-        data_type: DataType::List,
-        encoding: Encoding::ListPack,
-        eviction_rank: 0,
-        ttl_present: false,
-        snapshot_version: 0,
-    };
-    obj.value = ValueRepr::Inline(Box::from(&b"x"[..]));
-    st.insert_object(0, obj);
+    run_on(&c, &mut s, &mut st, t, &[b"RPUSH", b"lst", b"x"]);
     assert_eq!(
         err_line(run_on(&c, &mut s, &mut st, t, &[b"INCR", b"lst"])),
         "-WRONGTYPE Operation against a key holding the wrong kind of value"
@@ -1507,24 +1450,12 @@ fn incrbyfloat_wrongtype_beats_invalid_increment() {
     // Redis `incrbyfloatCommand` checks the TYPE before parsing the increment
     // argument, so `INCRBYFLOAT <list-key> abc` is WRONGTYPE, NOT
     // "value is not a valid float" (the malformed increment is irrelevant once
-    // the key is the wrong type). Plant a non-string via the store seam as the
-    // other WRONGTYPE tests do.
-    use ironcache_storage::{DataType, Encoding};
-    use ironcache_store::kvobj::{Header, KvObj, ValueRepr};
+    // the key is the wrong type).
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
-    let mut obj = KvObj::from_bytes(b"lst", b"x", None);
-    obj.header = Header {
-        data_type: DataType::List,
-        encoding: Encoding::ListPack,
-        eviction_rank: 0,
-        ttl_present: false,
-        snapshot_version: 0,
-    };
-    obj.value = ValueRepr::Inline(Box::from(&b"x"[..]));
-    st.insert_object(0, obj);
+    run_on(&c, &mut s, &mut st, t, &[b"RPUSH", b"lst", b"x"]);
     assert_eq!(
         err_line(run_on(
             &c,
@@ -1721,7 +1652,6 @@ fn run_admit(
     parts: &[&[u8]],
 ) -> (Value, u64) {
     let mut env = TestEnv::new(1);
-    let mut wheel = TimingWheel::new();
     let zero = || CounterSnapshot::default();
     let mut deltas = CounterDeltas::default();
     let mut shard_gen = ctx.runtime.generation();
@@ -1730,7 +1660,6 @@ fn run_admit(
         st,
         &mut env,
         store,
-        &mut wheel,
         now,
         &mut shard_gen,
         &zero,
@@ -2119,22 +2048,13 @@ fn expire_sets_ttl_and_ttl_pttl_reflect_it_then_lazy_expires() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     // SET then EXPIRE 10 at t=0 -> deadline 10000ms.
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        UnixMillis(0),
-        &[b"SET", b"k", b"v"],
-    );
+    run_on(&c, &mut s, &mut st, UnixMillis(0), &[b"SET", b"k", b"v"]);
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             UnixMillis(0),
             &[b"EXPIRE", b"k", b"10"]
         )),
@@ -2142,49 +2062,21 @@ fn expire_sets_ttl_and_ttl_pttl_reflect_it_then_lazy_expires() {
     );
     // TTL ~10s, PTTL ~10000ms.
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            UnixMillis(0),
-            &[b"TTL", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, UnixMillis(0), &[b"TTL", b"k"])),
         10
     );
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            UnixMillis(0),
-            &[b"PTTL", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, UnixMillis(0), &[b"PTTL", b"k"])),
         10_000
     );
     // Alive AT the deadline (Valkey boundary now > deadline).
     assert_eq!(
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            UnixMillis(10_000),
-            &[b"GET", b"k"]
-        ),
+        run_on(&c, &mut s, &mut st, UnixMillis(10_000), &[b"GET", b"k"]),
         bulk(b"v")
     );
     // Expired one ms past the deadline.
     assert_eq!(
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            UnixMillis(10_001),
-            &[b"GET", b"k"]
-        ),
+        run_on(&c, &mut s, &mut st, UnixMillis(10_001), &[b"GET", b"k"]),
         Value::Null
     );
 }
@@ -2194,78 +2086,38 @@ fn pexpire_expireat_pexpireat_set_ttl() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"a", b"v"]);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"b", b"v"]);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"d", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"a", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"b", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"d", b"v"]);
     // PEXPIRE a 5000 -> 5000ms.
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PEXPIRE", b"a", b"5000"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"PEXPIRE", b"a", b"5000"])),
         1
     );
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PTTL", b"a"]
-        )),
-        5_000
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"PTTL", b"a"])), 5_000);
     // EXPIREAT b 100 (absolute seconds) -> 100000ms.
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"EXPIREAT", b"b", b"100"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"EXPIREAT", b"b", b"100"])),
         1
     );
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PEXPIRETIME", b"b"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"PEXPIRETIME", b"b"])),
         100_000
     );
     // PEXPIREAT d 250000 (absolute ms).
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"PEXPIREAT", b"d", b"250000"]
         )),
         1
     );
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PEXPIRETIME", b"d"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"PEXPIRETIME", b"d"])),
         250_000
     );
 }
@@ -2275,17 +2127,9 @@ fn expire_on_missing_key_replies_zero() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"EXPIRE", b"nope", b"10"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"EXPIRE", b"nope", b"10"])),
         0
     );
 }
@@ -2296,27 +2140,16 @@ fn expire_past_deadline_deletes_the_key_and_replies_one() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     // now = 100000ms.
     let t = UnixMillis(100_000);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
     // EXPIREAT in the past (unix second 1 -> 1000ms, well before now): reply 1,
     // key deleted.
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"EXPIREAT", b"k", b"1"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"EXPIREAT", b"k", b"1"])),
         1
     );
-    assert_eq!(
-        run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"GET", b"k"]),
-        Value::Null
-    );
+    assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"GET", b"k"]), Value::Null);
 }
 
 #[test]
@@ -2324,17 +2157,15 @@ fn expire_nx_xx_gt_lt_accept_and_reject() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
 
     // NX on a key with NO TTL: applies (reply 1). Sets deadline 10000.
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"10", b"NX"]
         )),
@@ -2342,11 +2173,10 @@ fn expire_nx_xx_gt_lt_accept_and_reject() {
     );
     // NX again now that a TTL exists: rejected (reply 0).
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"20", b"NX"]
         )),
@@ -2354,11 +2184,10 @@ fn expire_nx_xx_gt_lt_accept_and_reject() {
     );
     // XX with a TTL present: applies (reply 1). Set to 20000.
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"20", b"XX"]
         )),
@@ -2366,11 +2195,10 @@ fn expire_nx_xx_gt_lt_accept_and_reject() {
     );
     // GT with a GREATER new expiry (30 > 20): applies.
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"30", b"GT"]
         )),
@@ -2378,11 +2206,10 @@ fn expire_nx_xx_gt_lt_accept_and_reject() {
     );
     // GT with a LESSER new expiry (5 < 30): rejected.
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"5", b"GT"]
         )),
@@ -2390,11 +2217,10 @@ fn expire_nx_xx_gt_lt_accept_and_reject() {
     );
     // LT with a LESSER new expiry (5 < 30): applies.
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"5", b"LT"]
         )),
@@ -2402,11 +2228,10 @@ fn expire_nx_xx_gt_lt_accept_and_reject() {
     );
     // LT with a GREATER new expiry (100 > 5): rejected.
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"100", b"LT"]
         )),
@@ -2419,42 +2244,29 @@ fn expire_gt_lt_treat_no_ttl_as_infinite() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
     // A key with NO TTL is treated as +infinity.
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"g", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"g", b"v"]);
     // GT against a no-TTL key NEVER applies (nothing is greater than infinity).
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"g", b"10", b"GT"]
         )),
         0
     );
     // Still no TTL.
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"g"]
-        )),
-        -1
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"g"])), -1);
     // LT against a no-TTL key ALWAYS applies (anything is less than infinity).
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"l", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"l", b"v"]);
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"l", b"10", b"LT"]
         )),
@@ -2470,9 +2282,8 @@ fn expire_conflicting_options_are_specific_errors() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
     let cases: &[(&[&[u8]], &str)] = &[
         (
             &[b"EXPIRE", b"k", b"10", b"NX", b"XX"],
@@ -2497,26 +2308,18 @@ fn expire_conflicting_options_are_specific_errors() {
         ),
     ];
     for (opts, want) in cases {
-        match run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, opts) {
+        match run_on(&c, &mut s, &mut st, t, opts) {
             Value::Error(e) => assert_eq!(&e.line(), want, "{opts:?}"),
             other => panic!("expected {want} for {opts:?}, got {other:?}"),
         }
     }
     // GT+XX and LT+XX are LEGAL (no error). With a TTL present XX is satisfied.
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"EXPIRE", b"k", b"10"],
-    );
+    run_on(&c, &mut s, &mut st, t, &[b"EXPIRE", b"k", b"10"]);
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"20", b"GT", b"XX"]
         )),
@@ -2534,16 +2337,14 @@ fn expire_lt_xx_independent_gates_drop_xx_on_no_ttl() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
     // LT XX on a no-TTL key -> reply 0, nothing set.
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"10", b"LT", b"XX"]
         )),
@@ -2552,50 +2353,25 @@ fn expire_lt_xx_independent_gates_drop_xx_on_no_ttl() {
     );
     // TTL is still -1 (no TTL was set).
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"k"])),
         -1,
         "no TTL was set"
     );
     // Now give it a TTL, then LT XX with a SMALLER deadline applies (both gates
     // pass: XX has a TTL, LT is strictly less).
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"EXPIRE", b"k", b"100"],
-    );
+    run_on(&c, &mut s, &mut st, t, &[b"EXPIRE", b"k", b"100"]);
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             t,
             &[b"EXPIRE", b"k", b"50", b"LT", b"XX"]
         )),
         1,
         "LT XX applies when a TTL exists and the new deadline is smaller"
     );
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"k"]
-        )),
-        50
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"k"])), 50);
 }
 
 #[test]
@@ -2603,76 +2379,27 @@ fn ttl_pttl_minus_two_minus_one_conventions() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
     // Missing key -> -2.
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"missing"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"missing"])),
         -2
     );
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PTTL", b"missing"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"PTTL", b"missing"])),
         -2
     );
     // Present, no TTL -> -1.
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"k"]
-        )),
-        -1
-    );
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PTTL", b"k"]
-        )),
-        -1
-    );
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"k"])), -1);
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"PTTL", b"k"])), -1);
     // EXPIRETIME/PEXPIRETIME conventions too.
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"EXPIRETIME", b"missing"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"EXPIRETIME", b"missing"])),
         -2
     );
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"EXPIRETIME", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"EXPIRETIME", b"k"])),
         -1
     );
 }
@@ -2682,38 +2409,16 @@ fn expiretime_pexpiretime_are_absolute() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
     // PEXPIREAT to an absolute ms; EXPIRETIME is that / 1000, PEXPIRETIME is it.
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"PEXPIREAT", b"k", b"123456"],
-    );
+    run_on(&c, &mut s, &mut st, t, &[b"PEXPIREAT", b"k", b"123456"]);
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PEXPIRETIME", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"PEXPIRETIME", b"k"])),
         123_456
     );
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"EXPIRETIME", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"EXPIRETIME", b"k"])),
         123 // (123456 + 500) / 1000 = 123 (ms component < 500 rounds down)
     );
 }
@@ -2726,40 +2431,18 @@ fn expiretime_rounds_to_nearest_second() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
     // 123556ms: ms component 556 >= 500 -> EXPIRETIME rounds up to 124.
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"PEXPIREAT", b"k", b"123556"],
-    );
+    run_on(&c, &mut s, &mut st, t, &[b"PEXPIREAT", b"k", b"123556"]);
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"EXPIRETIME", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"EXPIRETIME", b"k"])),
         124,
         "(123556 + 500) / 1000 = 124"
     );
     // PEXPIRETIME is the exact ms, unrounded.
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PEXPIRETIME", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"PEXPIRETIME", b"k"])),
         123_556
     );
 }
@@ -2774,16 +2457,14 @@ fn expire_deadline_equal_to_now_deletes_immediately() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let now = UnixMillis(100_000);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, now, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, now, &[b"SET", b"k", b"v"]);
     // PEXPIREAT to exactly `now` -> reply 1, key deleted immediately.
     assert_eq!(
-        int(run_on_wheel(
+        int(run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             now,
             &[b"PEXPIREAT", b"k", b"100000"]
         )),
@@ -2791,19 +2472,12 @@ fn expire_deadline_equal_to_now_deletes_immediately() {
         "deadline == now deletes and replies 1 (checkAlreadyExpired <= now)"
     );
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            now,
-            &[b"EXISTS", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, now, &[b"EXISTS", b"k"])),
         0,
         "key is gone same-tick"
     );
     assert_eq!(
-        run_on_wheel(&c, &mut s, &mut st, &mut wheel, now, &[b"GET", b"k"]),
+        run_on(&c, &mut s, &mut st, now, &[b"GET", b"k"]),
         Value::Null
     );
 }
@@ -2816,16 +2490,14 @@ fn getex_exat_in_the_past_returns_value_then_deletes() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let now = UnixMillis(100_000);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, now, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, now, &[b"SET", b"k", b"v"]);
     // PXAT exactly at now (100000ms): value returned, key deleted.
     assert_eq!(
-        run_on_wheel(
+        run_on(
             &c,
             &mut s,
             &mut st,
-            &mut wheel,
             now,
             &[b"GETEX", b"k", b"PXAT", b"100000"]
         ),
@@ -2833,14 +2505,7 @@ fn getex_exat_in_the_past_returns_value_then_deletes() {
         "GETEX returns the value even when the absolute deadline is past"
     );
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            now,
-            &[b"EXISTS", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, now, &[b"EXISTS", b"k"])),
         0,
         "the key is deleted after the read (past absolute deadline)"
     );
@@ -2851,74 +2516,22 @@ fn persist_removes_ttl_and_stops_expiring() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"SET", b"k", b"v", b"EX", b"10"],
-    );
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v", b"EX", b"10"]);
     // PERSIST removes the TTL -> reply 1.
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PERSIST", b"k"]
-        )),
-        1
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"PERSIST", b"k"])), 1);
     // TTL now -1 (no TTL).
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"k"]
-        )),
-        -1
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"k"])), -1);
     // PERSIST again (no TTL) -> reply 0.
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PERSIST", b"k"]
-        )),
-        0
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"PERSIST", b"k"])), 0);
     // PERSIST on a missing key -> 0.
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PERSIST", b"gone"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"PERSIST", b"gone"])),
         0
     );
     // The key no longer expires at the old deadline.
     assert_eq!(
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            UnixMillis(20_000),
-            &[b"GET", b"k"]
-        ),
+        run_on(&c, &mut s, &mut st, UnixMillis(20_000), &[b"GET", b"k"]),
         bulk(b"v")
     );
 }
@@ -2928,126 +2541,48 @@ fn getex_matrix() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"SET", b"k", b"v", b"EX", b"100"],
-    );
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v", b"EX", b"100"]);
     // Bare GETEX returns the value and does NOT change the TTL.
     assert_eq!(
-        run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"GETEX", b"k"]),
+        run_on(&c, &mut s, &mut st, t, &[b"GETEX", b"k"]),
         bulk(b"v")
     );
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"k"]
-        )),
-        100
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"k"])), 100);
     // GETEX EX 5 sets a new TTL.
     assert_eq!(
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"GETEX", b"k", b"EX", b"5"]
-        ),
+        run_on(&c, &mut s, &mut st, t, &[b"GETEX", b"k", b"EX", b"5"]),
         bulk(b"v")
     );
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"k"]
-        )),
-        5
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"k"])), 5);
     // GETEX PERSIST clears the TTL.
     assert_eq!(
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"GETEX", b"k", b"PERSIST"]
-        ),
+        run_on(&c, &mut s, &mut st, t, &[b"GETEX", b"k", b"PERSIST"]),
         bulk(b"v")
     );
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"k"]
-        )),
-        -1
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"k"])), -1);
     // GETEX on an absent key -> nil.
     assert_eq!(
-        run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"GETEX", b"absent"]),
+        run_on(&c, &mut s, &mut st, t, &[b"GETEX", b"absent"]),
         Value::Null
     );
     // GETEX PXAT (absolute ms).
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"GETEX", b"k", b"PXAT", b"50000"],
-    );
+    run_on(&c, &mut s, &mut st, t, &[b"GETEX", b"k", b"PXAT", b"50000"]);
     assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PEXPIRETIME", b"k"]
-        )),
+        int(run_on(&c, &mut s, &mut st, t, &[b"PEXPIRETIME", b"k"])),
         50_000
     );
 }
 
 #[test]
 fn getex_wrongtype_and_invalid_expire() {
-    use ironcache_storage::{DataType, Encoding};
-    use ironcache_store::kvobj::{Header, KvObj, ValueRepr};
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
     // GETEX against a non-string -> WRONGTYPE.
-    let mut obj = KvObj::from_bytes(b"lst", b"x", None);
-    obj.header = Header {
-        data_type: DataType::List,
-        encoding: Encoding::ListPack,
-        eviction_rank: 0,
-        ttl_present: false,
-        snapshot_version: 0,
-    };
-    obj.value = ValueRepr::Inline(Box::from(&b"x"[..]));
-    st.insert_object(0, obj);
-    match run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"GETEX", b"lst"]) {
+    run_on(&c, &mut s, &mut st, t, &[b"RPUSH", b"lst", b"x"]);
+    match run_on(&c, &mut s, &mut st, t, &[b"GETEX", b"lst"]) {
         Value::Error(e) => assert_eq!(
             e.line(),
             "-WRONGTYPE Operation against a key holding the wrong kind of value"
@@ -3055,26 +2590,18 @@ fn getex_wrongtype_and_invalid_expire() {
         other => panic!("expected WRONGTYPE, got {other:?}"),
     }
     // GETEX with an invalid (<= 0) expire -> invalid expire time in 'getex'.
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
-    match run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"GETEX", b"k", b"EX", b"0"],
-    ) {
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
+    match run_on(&c, &mut s, &mut st, t, &[b"GETEX", b"k", b"EX", b"0"]) {
         Value::Error(e) => {
             assert_eq!(e.line(), "-ERR invalid expire time in 'getex' command");
         }
         other => panic!("expected invalid expire time, got {other:?}"),
     }
     // GETEX with conflicting options -> syntax error.
-    match run_on_wheel(
+    match run_on(
         &c,
         &mut s,
         &mut st,
-        &mut wheel,
         t,
         &[b"GETEX", b"k", b"EX", b"5", b"PERSIST"],
     ) {
@@ -3088,58 +2615,20 @@ fn setex_psetex_set_value_and_ttl() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
     // SETEX k 10 v -> +OK, value set, TTL 10s.
     assert_eq!(
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"SETEX", b"k", b"10", b"v"]
-        ),
+        run_on(&c, &mut s, &mut st, t, &[b"SETEX", b"k", b"10", b"v"]),
         Value::ok()
     );
-    assert_eq!(
-        run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"GET", b"k"]),
-        bulk(b"v")
-    );
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"TTL", b"k"]
-        )),
-        10
-    );
+    assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"GET", b"k"]), bulk(b"v"));
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"TTL", b"k"])), 10);
     // PSETEX p 5000 v -> TTL 5000ms.
     assert_eq!(
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PSETEX", b"p", b"5000", b"v"]
-        ),
+        run_on(&c, &mut s, &mut st, t, &[b"PSETEX", b"p", b"5000", b"v"]),
         Value::ok()
     );
-    assert_eq!(
-        int(run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            t,
-            &[b"PTTL", b"p"]
-        )),
-        5_000
-    );
+    assert_eq!(int(run_on(&c, &mut s, &mut st, t, &[b"PTTL", b"p"])), 5_000);
 }
 
 #[test]
@@ -3147,35 +2636,17 @@ fn setex_psetex_non_positive_is_invalid_expire_and_writes_nothing() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    match run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"SETEX", b"k", b"0", b"v"],
-    ) {
+    match run_on(&c, &mut s, &mut st, t, &[b"SETEX", b"k", b"0", b"v"]) {
         Value::Error(e) => assert_eq!(e.line(), "-ERR invalid expire time in 'setex' command"),
         other => panic!("expected invalid expire time, got {other:?}"),
     }
-    match run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t,
-        &[b"PSETEX", b"k", b"-1", b"v"],
-    ) {
+    match run_on(&c, &mut s, &mut st, t, &[b"PSETEX", b"k", b"-1", b"v"]) {
         Value::Error(e) => assert_eq!(e.line(), "-ERR invalid expire time in 'psetex' command"),
         other => panic!("expected invalid expire time, got {other:?}"),
     }
     // Nothing was written.
-    assert_eq!(
-        run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"GET", b"k"]),
-        Value::Null
-    );
+    assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"GET", b"k"]), Value::Null);
 }
 
 #[test]
@@ -3183,7 +2654,6 @@ fn expire_family_arity_errors() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
     for cmd in [
         vec![b"EXPIRE".as_slice(), b"k"],
@@ -3197,10 +2667,7 @@ fn expire_family_arity_errors() {
         vec![b"PSETEX", b"k", b"10"],
     ] {
         assert!(
-            matches!(
-                run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &cmd),
-                Value::Error(_)
-            ),
+            matches!(run_on(&c, &mut s, &mut st, t, &cmd), Value::Error(_)),
             "expected arity error for {cmd:?}"
         );
     }
@@ -3209,249 +2676,80 @@ fn expire_family_arity_errors() {
 // -- Active drain + counters (PR-3b). --
 
 #[test]
-fn active_drain_reclaims_expired_keys_and_bumps_expired_counter() {
-    // Set short TTLs, advance now via the dispatch `now`, then issue a command:
-    // the active drain pops the due keys from the wheel and reaps them, bumping the
-    // expired delta.
+fn a_command_first_removes_a_few_keys_that_have_expired() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
-    // Establish the wheel origin at t=0 (the first advance only sets the base).
-    let _ = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, UnixMillis(0), &[b"PING"]);
-    // Three keys each with a 1s TTL (deadline 1000ms), registered in the wheel.
-    for k in [b"a".as_slice(), b"b", b"c"] {
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            UnixMillis(0),
-            &[b"SET", k, b"v", b"EX", b"1"],
-        );
+    for i in 0..50 {
+        let key = format!("k{i}").into_bytes();
+        let set: [&[u8]; 5] = [b"SET", &key, b"v", b"EX", b"1"];
+        run_on(&c, &mut s, &mut st, UnixMillis(0), &set);
     }
-    assert_eq!(st.len(), 3);
-    // Advance well past the deadline and issue a command: the active drain reaps
-    // all three before the command body. The drain count is in the expired delta.
-    let (_r, deltas) = run_on_wheel_deltas(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        UnixMillis(5_000),
-        &[b"PING"],
-    );
-    assert_eq!(
-        deltas.expired, 3,
-        "active drain reaped the three expired keys"
-    );
-    // The store no longer holds them (the drain deleted them, not just the lazy
-    // backstop on a read).
-    assert_eq!(
-        st.len(),
-        0,
-        "expired keys are resident-evicted by the drain"
-    );
+    assert_eq!(st.len(), 50);
+    // Nobody asks for these keys any more. The commands take turns with them, so that none of them
+    // has to wait for all of it.
+    let mut turns = Vec::new();
+    for _ in 0..4 {
+        let (_, deltas) = run_on_deltas(&c, &mut s, &mut st, UnixMillis(5_000), &[b"PING"]);
+        turns.push(deltas.expired);
+    }
+    assert_eq!(turns, [20, 20, 10, 0]);
+    assert_eq!(st.len(), 0);
 }
 
 #[test]
-fn active_drain_skips_re_ttld_key_via_store_recheck() {
-    // A stale wheel entry (a key whose TTL was extended) must NOT be reaped early:
-    // the store re-checks the real expire_at, so the drain skips it.
+fn a_key_whose_ttl_was_extended_stays() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
-    let _ = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, UnixMillis(0), &[b"PING"]);
-    // SET with a 1s TTL (deadline 1000), then EXTEND to 100s (deadline 100000).
-    // The wheel still holds the OLD 1000ms registration (a stale entry).
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        UnixMillis(0),
-        &[b"SET", b"k", b"v", b"EX", b"1"],
-    );
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        UnixMillis(0),
-        &[b"EXPIRE", b"k", b"100"],
-    );
-    // Advance past the OLD deadline (2000ms) but not the new one: the drain offers
-    // the stale entry, but the store re-check finds the key NOT expired and skips.
-    let (_r, deltas) = run_on_wheel_deltas(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        UnixMillis(2_000),
-        &[b"PING"],
-    );
-    assert_eq!(
-        deltas.expired, 0,
-        "stale wheel entry must not reap a re-TTL'd key"
-    );
-    assert_eq!(
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            UnixMillis(2_000),
-            &[b"GET", b"k"]
-        ),
-        bulk(b"v"),
-        "the re-TTL'd key is still alive"
-    );
+    let t = UnixMillis(0);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v", b"EX", b"1"]);
+    run_on(&c, &mut s, &mut st, t, &[b"EXPIRE", b"k", b"100"]);
+    // Past the first deadline, for which there is still a timer, but not past the second one.
+    let later = UnixMillis(2_000);
+    let (_, deltas) = run_on_deltas(&c, &mut s, &mut st, later, &[b"PING"]);
+    assert_eq!(deltas.expired, 0);
+    let get = run_on(&c, &mut s, &mut st, later, &[b"GET", b"k"]);
+    assert_eq!(get, bulk(b"v"));
 }
 
-#[test]
-fn drain_due_keys_helper_reaps_bounded_batch_deterministically() {
-    // The SHARED bounded-drain helper (PR-3c) both the opportunistic per-command
-    // path and the background timer task call. Drive it directly: register keys with
-    // deadlines, advance the TestEnv-equivalent `now` past them, and assert it reaps
-    // exactly the due keys, bumps the count, and respects the `max` bound.
-    let c = ctx(None);
-    let mut s = state(&c);
-    let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
-    // Establish the wheel origin at t=0.
-    let _ = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, UnixMillis(0), &[b"PING"]);
-    // 5 keys each with a 1s TTL (deadline 1000ms), registered in the wheel via SET EX.
-    for k in [b"a".as_slice(), b"b", b"c", b"d", b"e"] {
-        run_on_wheel(
-            &c,
-            &mut s,
-            &mut st,
-            &mut wheel,
-            UnixMillis(0),
-            &[b"SET", k, b"v", b"EX", b"1"],
-        );
-    }
-    assert_eq!(st.len(), 5);
-    // Drain with a small bound (max=2): the helper reaps at most 2 per call.
-    let now = UnixMillis(5_000);
-    let first = drain_due_keys(&mut wheel, &mut st, now, 2);
-    assert!(first <= 2, "the helper respects the max bound");
-    // Keep draining until nothing more is due; total reaped is exactly the 5 keys.
-    let mut total = first;
-    loop {
-        let n = drain_due_keys(&mut wheel, &mut st, now, 2);
-        if n == 0 {
-            break;
-        }
-        assert!(n <= 2, "every call respects the max bound");
-        total += n;
-    }
-    assert_eq!(total, 5, "the helper reaps exactly the due keys");
-    assert_eq!(st.len(), 0, "all expired keys are resident-evicted");
-
-    // Determinism (ADR-0003): a fresh replay against the same registrations + the
-    // same `now` reaps the identical count (the helper reads time only via `now`).
-    let mut st2 = test_store(c.databases);
-    let mut wheel2 = TimingWheel::new();
-    let mut s2 = state(&c);
-    let _ = run_on_wheel_deltas(
-        &c,
-        &mut s2,
-        &mut st2,
-        &mut wheel2,
-        UnixMillis(0),
-        &[b"PING"],
-    );
-    for k in [b"a".as_slice(), b"b", b"c", b"d", b"e"] {
-        run_on_wheel(
-            &c,
-            &mut s2,
-            &mut st2,
-            &mut wheel2,
-            UnixMillis(0),
-            &[b"SET", k, b"v", b"EX", b"1"],
-        );
-    }
-    let replay = drain_due_keys(&mut wheel2, &mut st2, now, 100);
-    assert_eq!(
-        replay, 5,
-        "same now + same registrations => same reclamation"
-    );
-}
-
-#[test]
-fn drain_due_keys_helper_skips_stale_re_ttld_entry() {
-    // The helper reaps ONLY genuinely-expired keys: a re-TTL'd key whose stale wheel
-    // entry is offered is re-checked by the store and skipped (no false reap).
-    let c = ctx(None);
-    let mut s = state(&c);
-    let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
-    let _ = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, UnixMillis(0), &[b"PING"]);
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        UnixMillis(0),
-        &[b"SET", b"k", b"v", b"EX", b"1"],
-    );
-    run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        UnixMillis(0),
-        &[b"EXPIRE", b"k", b"100"],
-    );
-    // Past the OLD deadline (2000ms) but not the new one: the stale entry is offered,
-    // the store re-check finds it live, the helper reaps nothing.
-    let reaped = drain_due_keys(&mut wheel, &mut st, UnixMillis(2_000), 100);
-    assert_eq!(reaped, 0, "stale wheel entry must not reap a re-TTL'd key");
-    assert_eq!(st.len(), 1, "the re-TTL'd key survives");
-}
-
-/// A store with a wheel, driven through dispatch at a time that moves on.
+/// A store that is driven through dispatch at a time that moves on.
 struct TtlShard {
     c: ServerContext,
     s: ConnState,
     st: TestStore,
-    wheel: TimingWheel,
     now: u64,
 }
 
 impl TtlShard {
     fn new() -> Self {
         let c = ctx(None);
-        let mut shard = TtlShard {
+        TtlShard {
             s: state(&c),
-            st: test_store(c.databases),
+            st: test_store(c.databases).starting_at(UnixMillis(1_000_000)),
             c,
-            wheel: TimingWheel::new(),
             now: 1_000_000,
-        };
-        shard.run(&[b"PING"]);
-        shard
+        }
     }
 
     fn run(&mut self, parts: &[&[u8]]) -> Value {
         let now = UnixMillis(self.now);
-        run_on_wheel(
-            &self.c,
-            &mut self.s,
-            &mut self.st,
-            &mut self.wheel,
-            now,
-            parts,
-        )
+        run_on(&self.c, &mut self.s, &mut self.st, now, parts)
+    }
+
+    /// Let time go by until `now`, and then run commands that ask for no key until the shard has
+    /// removed all that is due.
+    fn pass(&mut self, now: u64) {
+        self.now = now;
+        while self.st.has_overdue(UnixMillis(now)) {
+            self.run(&[b"PING"]);
+        }
     }
 }
 
 #[test]
-fn keys_whose_ttl_is_renewed_all_the_time_do_not_fill_the_wheel() {
-    // Each renewal leaves the entry for the old deadline in the wheel, a copy of the key with it.
-    // They must not pile up until those deadlines are reached, an hour from now.
+fn keys_whose_ttl_is_renewed_all_the_time_do_not_fill_the_memory() {
+    // Each renewal starts a new timer, and the old one runs on for an hour.
     const KEYS: usize = 500;
     for active_expiry in [true, false] {
         let mut shard = TtlShard::new();
@@ -3471,66 +2769,126 @@ fn keys_whose_ttl_is_renewed_all_the_time_do_not_fill_the_wheel() {
         let keys = shard.st.keys_with_deadline();
         assert!(keys > KEYS / 2);
         assert!(
-            shard.wheel.len() <= keys * 2,
-            "{} entries for {keys} keys, active expiry {active_expiry}",
-            shard.wheel.len()
+            shard.st.timers() <= keys * 2,
+            "{} timers for {keys} keys, active expiry {active_expiry}",
+            shard.st.timers()
         );
-        // What the wheel takes is part of what the shard counts.
-        shard.run(&[b"PING"]);
-        let with_wheel = shard.st.used_memory();
-        shard.st.set_wheel_bytes(0);
-        assert_eq!(
-            with_wheel - shard.st.used_memory(),
-            shard.wheel.bytes() as u64
-        );
-        assert!(shard.wheel.bytes() > keys * 48);
         // Without a key that has a deadline there is nothing to keep.
         shard.run(&[b"FLUSHALL"]);
-        shard.run(&[b"PING"]);
-        assert_eq!((shard.wheel.len(), shard.st.used_memory()), (0, 0));
+        assert_eq!((shard.st.timers(), shard.st.used_memory()), (0, 0));
     }
 }
 
 #[test]
-fn the_same_deadline_again_does_not_need_another_entry_in_the_wheel() {
-    let mut shard = TtlShard::new();
+fn keys_that_get_the_same_deadline_all_the_time_do_not_fill_the_memory() {
+    // They are written anew and end at midnight each time. All the timers of a key are for the right
+    // moment then.
     let midnight = 80_000_000u64;
     let at = midnight.to_string().into_bytes();
+    for way in 0..3 {
+        let mut shard = TtlShard::new();
+        for _ in 0..100 {
+            for i in 0..100 {
+                let key = format!("daily:{i}").into_bytes();
+                match way {
+                    0 => shard.run(&[b"SET", &key, b"value"]),
+                    1 => {
+                        shard.run(&[b"DEL", &key]);
+                        shard.run(&[b"HSET", &key, b"field", b"value"])
+                    }
+                    _ => {
+                        shard.run(&[b"RENAME", &key, b"yesterday"]);
+                        shard.run(&[b"RPUSH", &key, b"value"])
+                    }
+                };
+                assert_eq!(shard.run(&[b"PEXPIREAT", &key, &at]), iv(1));
+            }
+        }
+        let timers = shard.st.timers();
+        assert!((100..=230).contains(&timers), "way {way}: {timers}");
+        // Those that are left are the right ones.
+        assert!(shard.st.all_deadlines_have_timers());
+        shard.pass(midnight + 200);
+        assert_eq!(shard.st.len(), 0, "way {way}");
+    }
+}
+
+#[test]
+fn a_key_expires_whatever_has_happened_to_it() {
+    let mut rng = TestEnv::new(9);
+    let mut below = |n: u64| (rng.rng().next_u64() >> 16) % n;
+    let mut shard = TtlShard::new();
+    let (mut db, mut expired) = (0, 0);
+    for round in 0..40 {
+        // Few keys and few moments, so that a key often gets a deadline that it or another key at
+        // its place had before.
+        let start = shard.now;
+        for _ in 0..500 {
+            shard.now += below(20);
+            let key = format!("k{}", below(12)).into_bytes();
+            let other = format!("k{}", below(12)).into_bytes();
+            let number = below(50).to_string().into_bytes();
+            let at = (start + 20_000 + 7_000 * below(4)).to_string().into_bytes();
+            let (key, other): (&[u8], &[u8]) = (&key, &other);
+            let _ = match below(26) {
+                0 => shard.run(&[b"SET", key, &number]),
+                1 => shard.run(&[b"SET", key, &number, b"KEEPTTL"]),
+                2 => shard.run(&[b"SET", key, &number, b"PXAT", &at]),
+                3 => shard.run(&[b"SET", key, &number, b"XX", b"GET", b"PXAT", &at]),
+                4 => shard.run(&[b"PSETEX", key, b"15000", &number]),
+                5 => shard.run(&[b"MSETEX", b"2", key, b"a", other, b"b", b"PXAT", &at]),
+                6 => shard.run(&[b"GETEX", key, b"PXAT", &at]),
+                7..=9 => shard.run(&[b"PEXPIREAT", key, &at]),
+                10 => shard.run(&[b"PERSIST", key]),
+                11 => shard.run(&[b"INCR", key]),
+                12 => shard.run(&[b"APPEND", key, &number]),
+                13 => shard.run(&[b"RPUSH", key, &number]),
+                14 => shard.run(&[b"LPOP", key]),
+                15 => shard.run(&[b"HSET", key, b"f", &number]),
+                16 => shard.run(&[b"DEL", key]),
+                17 => shard.run(&[b"RENAME", key, other]),
+                18 => shard.run(&[b"COPY", key, other, b"REPLACE"]),
+                19 => shard.run(&[b"MOVE", key, if db == 0 { b"1" } else { b"0" }]),
+                20 => shard.run(&[b"COPY", key, other, b"DB", b"2", b"REPLACE"]),
+                21 => shard.run(&[b"SWAPDB", b"0", if below(2) == 0 { b"1" } else { b"2" }]),
+                22 if below(20) == 0 => shard.run(&[b"FLUSHDB"]),
+                23 | 24 => match shard.run(&[b"DUMP", other]) {
+                    Value::BulkString(Some(dump)) => {
+                        shard.run(&[b"RESTORE", key, &at, &dump, b"REPLACE", b"ABSTTL"])
+                    }
+                    none => none,
+                },
+                _ => {
+                    db = below(3);
+                    shard.run(&[b"SELECT", db.to_string().as_bytes()])
+                }
+            };
+            assert!(shard.st.all_deadlines_have_timers(), "round {round}");
+        }
+        // Now nobody asks for the keys any more.
+        let (keys, waiting) = (shard.st.len(), shard.st.keys_with_deadline());
+        shard.pass(shard.now + 60_000);
+        assert_eq!(shard.st.keys_with_deadline(), 0, "round {round}");
+        assert_eq!(shard.st.len(), keys - waiting, "round {round}");
+        expired += waiting;
+    }
+    assert!(expired > 300, "{expired}");
+}
+
+#[test]
+fn the_same_deadline_again_does_not_need_another_timer() {
+    let mut shard = TtlShard::new();
+    let at = b"80000000";
     for _ in 0..200 {
         shard.now += 10;
         for key in [b"hits:a", b"hits:b", b"hits:c"] {
             shard.run(&[b"INCR", key]);
-            shard.run(&[b"PEXPIREAT", key, &at]);
+            shard.run(&[b"PEXPIREAT", key, at]);
         }
-        shard.run(&[b"SET", b"page", b"x", b"PXAT", &at]);
-        shard.run(&[b"MSETEX", b"1", b"part", b"x", b"PXAT", &at]);
+        shard.run(&[b"SET", b"page", b"x", b"PXAT", at]);
+        shard.run(&[b"MSETEX", b"1", b"part", b"x", b"PXAT", at]);
     }
-    assert_eq!(shard.wheel.len(), 5, "one entry for each key");
-
-    // Keys that did not come in through a command with a TTL are not in the wheel. When they get
-    // the same deadline again, they must not be taken for registered.
-    let mut shard = TtlShard::new();
-    for i in 0..10u32 {
-        shard.st.upsert(
-            0,
-            format!("loaded{i}").as_bytes(),
-            ironcache_storage::NewValue::Bytes(b"1"),
-            ironcache_storage::ExpireWrite::Set(UnixMillis(midnight)),
-            UnixMillis(shard.now),
-        );
-    }
-    for i in 0..10u32 {
-        let key = format!("loaded{i}").into_bytes();
-        assert_eq!(shard.run(&[b"PEXPIREAT", &key, &at]), iv(1));
-    }
-    assert_eq!(shard.wheel.len(), 10);
-    // Past the deadline all of them go, without being asked for. (The wheel turns by at most 256
-    // ticks with each command.)
-    shard.now = midnight + 200;
-    for _ in 0..5_000 {
-        shard.run(&[b"PING"]);
-    }
-    assert_eq!(shard.st.len(), 0);
+    assert_eq!(shard.st.timers(), 5, "one for each key");
 }
 
 #[test]
@@ -3538,19 +2896,18 @@ fn keyspace_hits_and_misses_are_counted_for_reads() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
     // GET hit.
-    let (_r, d) = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, t, &[b"GET", b"k"]);
+    let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &[b"GET", b"k"]);
     assert_eq!((d.keyspace_hits, d.keyspace_misses), (1, 0));
     // GET miss.
-    let (_r, d) = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, t, &[b"GET", b"absent"]);
+    let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &[b"GET", b"absent"]);
     assert_eq!((d.keyspace_hits, d.keyspace_misses), (0, 1));
     // GETEX is also counted (a real keyspace lookup): a hit on a present key.
-    let (_r, d) = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, t, &[b"GETEX", b"k"]);
+    let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &[b"GETEX", b"k"]);
     assert_eq!((d.keyspace_hits, d.keyspace_misses), (1, 0));
-    let (_r, d) = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, t, &[b"GETEX", b"absent"]);
+    let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &[b"GETEX", b"absent"]);
     assert_eq!((d.keyspace_hits, d.keyspace_misses), (0, 1));
 }
 
@@ -3561,9 +2918,8 @@ fn ttl_family_does_not_count_keyspace_hits_or_misses() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
-    run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &[b"SET", b"k", b"v"]);
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
     for cmd in [
         vec![b"TTL".as_slice(), b"k"],
         vec![b"TTL", b"absent"],
@@ -3574,7 +2930,7 @@ fn ttl_family_does_not_count_keyspace_hits_or_misses() {
         vec![b"PEXPIRETIME", b"k"],
         vec![b"PEXPIRETIME", b"absent"],
     ] {
-        let (_r, d) = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, t, &cmd);
+        let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &cmd);
         assert_eq!(
             (d.keyspace_hits, d.keyspace_misses),
             (0, 0),
@@ -3586,33 +2942,24 @@ fn ttl_family_does_not_count_keyspace_hits_or_misses() {
 #[test]
 fn determinism_replay_drives_identical_expiry_sets() {
     // The same command + now sequence replays the identical expiry outcome (the
-    // determinism contract, ADR-0003: the wheel + store read time only via `now`).
+    // determinism contract, ADR-0003: the store reads time only via `now`).
     let run = || -> (usize, u64) {
         let c = ctx(None);
         let mut s = state(&c);
         let mut st = test_store(c.databases);
-        let mut wheel = TimingWheel::new();
-        let _ = run_on_wheel_deltas(&c, &mut s, &mut st, &mut wheel, UnixMillis(0), &[b"PING"]);
+        let _ = run_on_deltas(&c, &mut s, &mut st, UnixMillis(0), &[b"PING"]);
         for i in 0..10u32 {
-            run_on_wheel(
+            run_on(
                 &c,
                 &mut s,
                 &mut st,
-                &mut wheel,
                 UnixMillis(0),
                 &[b"SET", format!("k{i}").as_bytes(), b"v", b"PX", b"500"],
             );
         }
         let mut total_expired = 0u64;
         for step in [200u64, 600, 1_000, 5_000] {
-            let (_r, d) = run_on_wheel_deltas(
-                &c,
-                &mut s,
-                &mut st,
-                &mut wheel,
-                UnixMillis(step),
-                &[b"PING"],
-            );
+            let (_r, d) = run_on_deltas(&c, &mut s, &mut st, UnixMillis(step), &[b"PING"]);
             total_expired += d.expired;
         }
         (st.len(), total_expired)
@@ -4286,7 +3633,6 @@ fn run_swap(
     parts: &[&[u8]],
 ) -> Value {
     let mut env = TestEnv::new(seed);
-    let mut wheel = TimingWheel::new();
     let zero = || CounterSnapshot::default();
     let mut deltas = CounterDeltas::default();
     dispatch(
@@ -4294,7 +3640,6 @@ fn run_swap(
         st,
         &mut env,
         store,
-        &mut wheel,
         UnixMillis(0),
         shard_gen,
         &zero,
@@ -5619,31 +4964,20 @@ fn watched_key_expiry_dirties_through_dispatch() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t0 = UnixMillis(0);
-    let _ = run_on_wheel(&c, &mut s, &mut st, &mut wheel, t0, &[b"SET", b"k", b"1"]);
+    let _ = run_on(&c, &mut s, &mut st, t0, &[b"SET", b"k", b"1"]);
     // Set a deadline at t=10 (PEXPIRE 10 against now=0).
-    let _ = run_on_wheel(
-        &c,
-        &mut s,
-        &mut st,
-        &mut wheel,
-        t0,
-        &[b"PEXPIRE", b"k", b"10"],
-    );
+    let _ = run_on(&c, &mut s, &mut st, t0, &[b"PEXPIRE", b"k", b"10"]);
     assert_eq!(
-        run_on_wheel(&c, &mut s, &mut st, &mut wheel, t0, &[b"WATCH", b"k"]),
+        run_on(&c, &mut s, &mut st, t0, &[b"WATCH", b"k"]),
         Value::ok()
     );
-    assert_eq!(
-        run_on_wheel(&c, &mut s, &mut st, &mut wheel, t0, &[b"MULTI"]),
-        Value::ok()
-    );
-    let _ = run_on_wheel(&c, &mut s, &mut st, &mut wheel, t0, &[b"INCR", b"k"]);
+    assert_eq!(run_on(&c, &mut s, &mut st, t0, &[b"MULTI"]), Value::ok());
+    let _ = run_on(&c, &mut s, &mut st, t0, &[b"INCR", b"k"]);
     // EXEC at t=100 (past the deadline): the watched key has expired -> Null.
     let t_late = UnixMillis(100);
     assert_eq!(
-        run_on_wheel(&c, &mut s, &mut st, &mut wheel, t_late, &[b"EXEC"]),
+        run_on(&c, &mut s, &mut st, t_late, &[b"EXEC"]),
         Value::Array(None),
         "an expiry of the watched key aborts EXEC"
     );
@@ -6678,7 +6012,6 @@ fn one_element_takes_as_long_in_a_large_collection_as_in_a_small_one() {
     let c = ctx(None);
     let mut s = state(&c);
     let mut st = test_store(c.databases);
-    let mut wheel = TimingWheel::new();
     let t = UnixMillis(0);
     let clock = ironcache_env::SystemEnv::new();
     for (key, n) in [(&b"small"[..], 1_000), (b"large", 100_000)] {
@@ -6694,7 +6027,7 @@ fn one_element_takes_as_long_in_a_large_collection_as_in_a_small_one() {
                         args.push(member);
                     }
                 }
-                run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &args);
+                run_on(&c, &mut s, &mut st, t, &args);
             }
         }
     }
@@ -6713,7 +6046,7 @@ fn one_element_takes_as_long_in_a_large_collection_as_in_a_small_one() {
             let round = |_| {
                 let start = clock.now();
                 for _ in 0..50 {
-                    let reply = run_on_wheel(&c, &mut s, &mut st, &mut wheel, t, &args);
+                    let reply = run_on(&c, &mut s, &mut st, t, &args);
                     assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
                 }
                 clock.now().saturating_duration_since(start)

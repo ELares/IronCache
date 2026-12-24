@@ -8,11 +8,10 @@
 //! ([`admit`]), and in the background cycle of each shard, so that a shard without traffic gives
 //! way too.
 
-use crate::dispatch::{ServerContext, trim_wheel};
-use ironcache_expiry::TimingWheel;
+use crate::dispatch::ServerContext;
 use ironcache_observe::{CounterDeltas, ProcessMemoryGauge};
 use ironcache_protocol::ErrorReply;
-use ironcache_storage::{AccountingHook, ActiveExpiry, Admit, Store, UnixMillis};
+use ironcache_storage::{AccountingHook, Admit, Store, UnixMillis};
 use std::sync::Arc;
 
 /// A shard passes a change of its count on when it has come to this many bytes. That keeps the
@@ -182,10 +181,9 @@ pub enum Room {
 /// # Errors
 ///
 /// `-OOM` if the node is over its limit and the policy finds nothing to evict on this shard.
-pub fn admit<S: Store + Admit + ActiveExpiry>(
+pub fn admit<S: Store + Admit>(
     ctx: &ServerContext,
     store: &mut S,
-    wheel: &mut TimingWheel,
     now: UnixMillis,
     incoming: u64,
     deltas: &mut CounterDeltas,
@@ -199,7 +197,7 @@ pub fn admit<S: Store + Admit + ActiveExpiry>(
     if !store.policy_evicts() {
         return Err(ErrorReply::oom());
     }
-    let (evicted, room) = make_room(limit, store, wheel, now, incoming);
+    let (evicted, room) = make_room(limit, store, now, incoming);
     deltas.evicted += evicted;
     match room {
         Room::Made | Room::MoreToDo => Ok(()),
@@ -209,10 +207,9 @@ pub fn admit<S: Store + Admit + ActiveExpiry>(
 
 /// Let one shard evict its part of what the node is over its limit. `incoming` is about how much
 /// is going to be added. Returns the number of evicted keys and what has come of it.
-pub fn make_room<S: Store + Admit + ActiveExpiry>(
+pub fn make_room<S: Store + Admit>(
     limit: MemoryLimit,
     store: &mut S,
-    wheel: &mut TimingWheel,
     now: UnixMillis,
     incoming: u64,
 ) -> (u64, Room) {
@@ -234,9 +231,6 @@ pub fn make_room<S: Store + Admit + ActiveExpiry>(
             return (evicted, Room::NothingToEvict);
         }
         evicted += keys;
-        // The keys were in the wheel as well if they had a deadline, and what they took there is
-        // part of the count. Four looks for each key find at least as many stale entries.
-        trim_wheel(wheel, store, 4 * keys as usize);
     }
 }
 
@@ -252,49 +246,45 @@ mod tests {
 
     type TestStore = ShardStore<ironcache_eviction::Policy, ShardAccounting>;
 
-    fn shard(gauge: &Arc<ProcessMemoryGauge>, policy: &str) -> (TestStore, TimingWheel) {
+    fn shard(gauge: &Arc<ProcessMemoryGauge>, policy: &str) -> TestStore {
         let policy = map_policy_name(policy, 1).unwrap();
-        let store = ShardStore::with_hooks(1, policy, ShardAccounting::new(Arc::clone(gauge)));
-        (store, TimingWheel::new())
+        ShardStore::with_hooks(1, policy, ShardAccounting::new(Arc::clone(gauge)))
     }
 
-    /// Write `n` keys of 100 bytes. With a `ttl`, they are in the wheel too.
-    fn fill(st: &mut TestStore, wheel: &mut TimingWheel, prefix: &str, n: usize, ttl: bool) {
+    /// Write `n` keys of 100 bytes, with a deadline or without.
+    fn fill(st: &mut TestStore, prefix: &str, n: usize, ttl: bool) {
         for i in 0..n {
             let key = format!("{prefix}{i}").into_bytes();
             let mut expire = ExpireWrite::Clear;
             if ttl {
                 let at = UnixMillis(NOW.0 + 1_000_000 + i as u64);
                 expire = ExpireWrite::Set(at);
-                wheel.register(0, &key, at);
             }
             st.upsert(0, &key, NewValue::Bytes(&[b'x'; 100]), expire, NOW);
         }
-        st.set_wheel_bytes(wheel.bytes());
     }
 
-    fn room(limit: MemoryLimit, st: &mut TestStore, wheel: &mut TimingWheel) -> (u64, Room) {
-        make_room(limit, st, wheel, NOW, 0)
+    fn room(limit: MemoryLimit, st: &mut TestStore) -> (u64, Room) {
+        make_room(limit, st, NOW, 0)
     }
 
     #[test]
     fn the_shared_sum_is_what_the_shards_count() {
         let gauge = Arc::new(ProcessMemoryGauge::with_shards(2));
-        let (mut a, mut wheel) = shard(&gauge, "allkeys-lru");
-        let (mut b, mut b_wheel) = shard(&gauge, "allkeys-lru");
-        fill(&mut a, &mut wheel, "a", 5_000, true);
-        fill(&mut b, &mut b_wheel, "b", 3_000, false);
+        let mut a = shard(&gauge, "allkeys-lru");
+        let mut b = shard(&gauge, "allkeys-lru");
+        fill(&mut a, "a", 5_000, true);
+        fill(&mut b, "b", 3_000, false);
         let sum = a.used_memory() + b.used_memory();
         assert!(gauge.counted().abs_diff(sum) < 2 * REPORT_AT as u64);
         // Each knows its own part to the byte.
         assert!(a.node_memory().abs_diff(sum) < REPORT_AT as u64);
         a.flush_all();
-        a.set_wheel_bytes(0);
         assert!(b.node_memory().abs_diff(b.used_memory()) < REPORT_AT as u64);
         // What a save holds on to is told, and it is not part of the sum.
         let saved = b.used_memory();
         let frozen = b.begin_save();
-        fill(&mut b, &mut b_wheel, "b", 3_000, false);
+        fill(&mut b, "b", 3_000, false);
         gauge.publish(saved + b.used_memory(), 0);
         assert!(gauge.overhead() < 2 * REPORT_AT as u64);
         drop(frozen);
@@ -307,21 +297,21 @@ mod tests {
     #[test]
     fn the_shard_above_its_share_gives_way() {
         let gauge = Arc::new(ProcessMemoryGauge::with_shards(2));
-        let (mut big, mut big_wheel) = shard(&gauge, "allkeys-lru");
-        let (mut small, mut small_wheel) = shard(&gauge, "allkeys-lru");
-        fill(&mut big, &mut big_wheel, "a", 12_000, false);
-        fill(&mut small, &mut small_wheel, "b", 2_000, false);
+        let mut big = shard(&gauge, "allkeys-lru");
+        let mut small = shard(&gauge, "allkeys-lru");
+        fill(&mut big, "a", 12_000, false);
+        fill(&mut small, "b", 2_000, false);
         let sum = big.used_memory() + small.used_memory();
 
         // At the limit nothing has to go.
         let limit = MemoryLimit::new(sum + REPORT_AT as u64, 0, 2).unwrap();
-        assert_eq!(room(limit, &mut big, &mut big_wheel), (0, Room::Made));
+        assert_eq!(room(limit, &mut big), (0, Room::Made));
 
         // Just over it, the shard with more than its half evicts the difference.
         let limit = MemoryLimit::new(sum - 20_000, 0, 2).unwrap();
-        assert_eq!(room(limit, &mut small, &mut small_wheel), (0, Room::Made));
+        assert_eq!(room(limit, &mut small), (0, Room::Made));
         let before = big.used_memory();
-        let (_, room_made) = room(limit, &mut big, &mut big_wheel);
+        let (_, room_made) = room(limit, &mut big);
         assert_eq!(room_made, Room::Made);
         assert_eq!(limit.excess(big.node_memory()), 0);
         // Give or take what the other shard has not reported yet, and a key.
@@ -331,15 +321,15 @@ mod tests {
         // The overhead counts too, and it leaves less for each share.
         let limit = MemoryLimit::new(sum - 20_000, 30_000, 2).unwrap();
         assert!(limit.excess(big.node_memory()) > 0);
-        room(limit, &mut big, &mut big_wheel);
+        room(limit, &mut big);
         assert_eq!(limit.excess(big.node_memory()), 0);
     }
 
     #[test]
     fn far_over_the_limit_every_shard_gives_way_but_keeps_a_part() {
         let gauge = Arc::new(ProcessMemoryGauge::with_shards(2));
-        let (mut st, mut wheel) = shard(&gauge, "allkeys-lru");
-        fill(&mut st, &mut wheel, "a", 5_000, true);
+        let mut st = shard(&gauge, "allkeys-lru");
+        fill(&mut st, "a", 5_000, true);
         let own = st.used_memory();
         // This shard holds less than its half. The other one, or some buffer, holds the rest.
         gauge.count_more(3 * own);
@@ -348,7 +338,7 @@ mod tests {
         let mut calls = 0;
         loop {
             calls += 1;
-            match room(limit, &mut st, &mut wheel) {
+            match room(limit, &mut st) {
                 (evicted, Room::MoreToDo) => {
                     assert!(
                         (500..1_000).contains(&evicted),
@@ -363,15 +353,15 @@ mod tests {
         let left = st.used_memory();
         assert!(left <= limit.floor(), "{left}");
         assert!(left > limit.floor() * 9 / 10, "{left}");
-        // The wheel has given way with the keys.
-        assert!(wheel.len() <= st.len() * 3 / 2 + 100, "{}", wheel.len());
+        // The timers have given way with the keys.
+        assert!(st.timers() <= st.len() * 3 / 2 + 100, "{}", st.timers());
 
         // One command that needs much room gets it.
         gauge.count_less(3 * own);
-        fill(&mut st, &mut wheel, "b", 5_000, false);
+        fill(&mut st, "b", 5_000, false);
         let before = st.used_memory();
         let limit = MemoryLimit::new(before / 2, 0, 1).unwrap();
-        let (evicted, _) = make_room(limit, &mut st, &mut wheel, NOW, before / 3);
+        let (evicted, _) = make_room(limit, &mut st, NOW, before / 3);
         assert!(evicted > 1_000, "{evicted}");
         assert!(before - st.used_memory() >= before / 3);
     }
@@ -379,14 +369,14 @@ mod tests {
     #[test]
     fn a_policy_that_finds_nothing_says_so() {
         let gauge = Arc::new(ProcessMemoryGauge::new());
-        let (mut st, mut wheel) = shard(&gauge, "volatile-lru");
-        fill(&mut st, &mut wheel, "a", 1_000, false);
+        let mut st = shard(&gauge, "volatile-lru");
+        fill(&mut st, "a", 1_000, false);
         let limit = MemoryLimit::new(st.used_memory() - 1, 0, 1).unwrap();
-        assert_eq!(room(limit, &mut st, &mut wheel), (0, Room::NothingToEvict));
+        assert_eq!(room(limit, &mut st), (0, Room::NothingToEvict));
         // One key with a deadline is enough for this byte.
-        fill(&mut st, &mut wheel, "b", 1, true);
+        fill(&mut st, "b", 1, true);
         let limit = MemoryLimit::new(st.used_memory() - 1, 0, 1).unwrap();
-        assert_eq!(room(limit, &mut st, &mut wheel), (1, Room::Made));
+        assert_eq!(room(limit, &mut st), (1, Room::Made));
     }
 
     #[test]

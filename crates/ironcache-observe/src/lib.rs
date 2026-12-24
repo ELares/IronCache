@@ -737,7 +737,7 @@ impl ShardCounters {
     }
 
     /// Record `n` keys reclaimed due to TTL expiry (PR-3b; INFO `expired_keys`).
-    /// Called by the serve loop after the active timing-wheel drain.
+    /// Called by the serve loop after a command, and by the shard's background task.
     pub fn on_expired(&mut self, n: u64) {
         self.cell.expired_keys.fetch_add(n, Ordering::Relaxed);
     }
@@ -1530,7 +1530,7 @@ pub struct CounterSnapshot {
     /// `evicted_keys`, PR-3a).
     pub evicted_keys: u64,
     /// Total keys reclaimed by this shard due to TTL expiry (INFO `expired_keys`,
-    /// PR-3b: the active wheel drain plus the lazy backstop).
+    /// PR-3b: in the background, and when somebody asked for them).
     pub expired_keys: u64,
     /// Total read hits on a live key (INFO `keyspace_hits`, PR-3b).
     pub keyspace_hits: u64,
@@ -2284,8 +2284,8 @@ pub fn build_info<C: Clock>(
             "rejected_connections:{}\r\n",
             runtime_stats.rejected_connections
         );
-        // PR-3b: expired_keys is the rolled-up TTL-reclamation total (active wheel
-        // drain + lazy backstop). PR-3a: evicted_keys is the maxmemory-eviction total.
+        // PR-3b: expired_keys is the rolled-up TTL-reclamation total (active expiry
+        // + lazy backstop). PR-3a: evicted_keys is the maxmemory-eviction total.
         let _ = write!(out, "expired_keys:{}\r\n", rolled.expired_keys);
         let _ = write!(out, "evicted_keys:{}\r\n", rolled.evicted_keys);
         // PR-3b: keyspace hit/miss totals from read commands.

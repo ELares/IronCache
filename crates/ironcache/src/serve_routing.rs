@@ -18,7 +18,7 @@ use ironcache_env::{Clock, SystemEnv};
 use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, Request, TimingWheel, UnixMillis, route};
+use ironcache_server::{ConnState, Request, UnixMillis, route};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -847,7 +847,6 @@ pub(crate) async fn route_and_dispatch(
     shed_flag: &mut std::sync::Arc<crate::pubsub::ShedSignal>,
     env: &Rc<RefCell<SystemEnv>>,
     store_rc: &Rc<RefCell<ShardStoreImpl>>,
-    wheel_rc: &Rc<RefCell<TimingWheel>>,
     state_rc: &Rc<RefCell<ShardState>>,
     persist: Option<&Arc<crate::persist::PersistState>>,
     request: &Request,
@@ -1248,7 +1247,6 @@ pub(crate) async fn route_and_dispatch(
         inbox,
         env,
         store_rc,
-        wheel_rc,
         state_rc,
         persist,
     };
@@ -1490,7 +1488,6 @@ pub(crate) async fn route_and_dispatch(
                 conn,
                 env,
                 store_rc,
-                wheel_rc,
                 state_rc,
                 request,
                 &cmd_upper,

@@ -9,11 +9,11 @@
 //! hashes, which a black-box test cannot construct without inverting `scan_hash`).
 
 use ironcache_storage::{
-    DataType, Encoding, ExpireWrite, Keyspace, MoveMode, MoveOutcome, NewValue, ScanCursor, Store,
-    UnixMillis,
+    DataType, Encoding, EncodingThresholds, ExpireWrite, Keyspace, ListValue, MoveMode,
+    MoveOutcome, NewValue, ScanCursor, Store, UnixMillis,
 };
 use ironcache_store::ShardStore;
-use ironcache_store::kvobj::{Header, KvObj, ValueRepr};
+use ironcache_store::kvobj::{KvObj, ListVal};
 use std::collections::HashSet;
 
 const NOW: UnixMillis = UnixMillis(1_000);
@@ -242,22 +242,14 @@ fn scan_match_filter_applies_before_clone() {
 
 #[test]
 fn scan_type_filter_selects_by_data_type() {
-    // Plant a non-string (List) value via insert_object, plus several strings, and TYPE
-    // -filter to the List type.
+    // A list and several strings, and TYPE-filter to the List type.
     let mut s = store();
     for i in 0..10 {
         set(&mut s, format!("str:{i}").as_bytes());
     }
-    let mut lst = KvObj::from_bytes(b"mylist", b"x", None);
-    lst.header = Header {
-        data_type: DataType::List,
-        encoding: Encoding::ListPack,
-        eviction_rank: 0,
-        ttl_present: false,
-        snapshot_version: 0,
-    };
-    lst.value = ValueRepr::Inline(Box::from(&b"x"[..]));
-    s.insert_object(0, lst);
+    let mut list = ListVal::new();
+    list.push_back(b"x", &EncodingThresholds::defaults());
+    s.insert_object(0, KvObj::from_list(b"mylist", list, None));
 
     let mut out = Vec::new();
     let mut cursor = ScanCursor::START;

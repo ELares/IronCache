@@ -1426,10 +1426,10 @@ async fn attach_once(
         if let Some(persist) = persist {
             persist.force_needs_base();
         }
-        // CARRY-FORWARD 2: the replica store is now passive (the reaper-stop flag + the store-level
-        // lazy-expiry-passive flag), so a READONLY read never self-removes a key the primary holds.
+        // CARRY-FORWARD 2: the replica store is now passive. It removes no key by itself, neither when
+        // a client reads one that has expired, nor in the background, nor to make room: the primary
+        // still holds it, and says when it goes.
         store_rc.borrow_mut().set_passive(true);
-        crate::serve::set_replica_passive(true);
 
         // Publish the REPLICA-side status (HA-7e): role replica, link UP, the snapshot cut as the
         // initial applied + observed-master offset.
@@ -1460,7 +1460,6 @@ async fn attach_once(
         // (it was never un-marked), but set it again defensively (idempotent) so a resume after any
         // path leaves the replica removal-passive. ----
         store_rc.borrow_mut().set_passive(true);
-        crate::serve::set_replica_passive(true);
         status.set_replica_attached(owner_host, owner_client_port, resume_from);
         // Continue the tail from `resume_from`: the first applied stream frame must be
         // `resume_from.next()`. A Gap (the primary could not actually serve a contiguous tail) tears

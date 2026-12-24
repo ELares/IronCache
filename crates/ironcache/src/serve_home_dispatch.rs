@@ -11,9 +11,7 @@ use ironcache_env::{Clock, SystemEnv};
 use ironcache_observe::{CounterSnapshot, KeyspaceDbLine, MemoryInfo};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{
-    ConnState, CounterDeltas, Request, TimingWheel, UnixMillis, dispatch_with_cmd,
-};
+use ironcache_server::{ConnState, CounterDeltas, Request, UnixMillis, dispatch_with_cmd};
 use ironcache_store::process_memory;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -65,7 +63,6 @@ pub(crate) fn handle_request(
     conn: &mut ConnState,
     env: &Rc<RefCell<SystemEnv>>,
     store_rc: &Rc<RefCell<ShardStoreImpl>>,
-    wheel_rc: &Rc<RefCell<TimingWheel>>,
     state_rc: &Rc<RefCell<ShardState>>,
     request: &Request,
     cmd_upper: &[u8],
@@ -101,7 +98,6 @@ pub(crate) fn handle_request(
         conn,
         env,
         store_rc,
-        wheel_rc,
         state_rc,
         request,
         cmd_upper,
@@ -119,7 +115,6 @@ pub(crate) fn dispatch_at_home(
     conn: &mut ConnState,
     env: &Rc<RefCell<SystemEnv>>,
     store_rc: &Rc<RefCell<ShardStoreImpl>>,
-    wheel_rc: &Rc<RefCell<TimingWheel>>,
     state_rc: &Rc<RefCell<ShardState>>,
     request: &Request,
     cmd_upper: &[u8],
@@ -203,11 +198,10 @@ pub(crate) fn dispatch_at_home(
     let lazy_expired;
     let reply = {
         let mut store = store_rc.borrow_mut();
-        let mut wheel = wheel_rc.borrow_mut();
         // dispatch now takes `env: &mut E` (clock + RNG, ADR-0003): RANDOMKEY draws a
         // random index through the RNG half, so the env handle must be MUTABLE. `env`
-        // is a SEPARATE RefCell from store/wheel, so `env.borrow_mut()` here does not
-        // alias the held store/wheel borrows. `now` was already read above from a
+        // is a SEPARATE RefCell from the store, so `env.borrow_mut()` here does not
+        // alias the held store borrow. `now` was already read above from a
         // distinct, now-dropped `env.borrow()`.
         let mut env_ref = env.borrow_mut();
         // Use the cross-shard serve loop's already-computed uppercased command (FIX 5):
@@ -217,7 +211,6 @@ pub(crate) fn dispatch_at_home(
             conn,
             &mut *env_ref,
             &mut *store,
-            &mut wheel,
             now,
             &mut shard_generation,
             rollup,
@@ -231,7 +224,7 @@ pub(crate) fn dispatch_at_home(
         drop(env_ref);
         lazy_expired = store.take_lazy_expired();
         r
-        // The store/wheel borrows end here, BEFORE the counter apply below borrows
+        // The store borrow ends here, BEFORE the counter apply below borrows
         // `state_rc` mutably (the rollup closure captured `state_rc` too, so the two
         // borrows must not overlap; they do not, the dispatch call has returned).
     };
@@ -421,7 +414,7 @@ pub(crate) fn drain_zc_sink(
 /// CURRENT flags), and the lazy-expiry `expired_keys` drain are all reproduced so INFO + keyspace
 /// notifications stay identical. The WRONGTYPE and NULL replies reuse the EXACT `Value`s `cmd_get`
 /// returns (byte-identical). The router's post-dispatch wake + keyspace-event publish still run on
-/// the returned `close` flag, exactly as for the general path. The active timing-wheel drain and
+/// the returned `close` flag, exactly as for the general path. Removing other keys that are due and
 /// the rare maxmemory-policy hot-swap check are deliberately NOT reproduced here: neither affects a
 /// GET's reply bytes (they reap OTHER keys / swap the eviction policy), both are still driven by
 /// every non-GET command and the background reap timer, and skipping them on a read matches Redis's

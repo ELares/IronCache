@@ -117,8 +117,9 @@ may assume a single backend.
   not the four.
 - An `RMW` mutator observes and writes atomically with no lock on the owning core.
 - The eviction and accounting hooks fire through the four primitives, and
-  expiration is enforced through the per-entry deadline on every read path (lazy
-  backstop now, active timing wheel in PR-3); these are verified by the conformance
+  expiration is enforced through the per-entry deadline on every read path; the store
+  itself starts a timer for each deadline, for the keys that nobody reads
+  (EXPIRATION.md). These are verified by the conformance
   and property suites (#95/#98). The snapshot OnWrite pre-image hook attaches at the
   store-internal write funnel (`put_object`/`remove_object`/`rmw`), NOT the frozen
   `Store` trait, and lands with the Wave-3 snapshot feature (#60) without reopening

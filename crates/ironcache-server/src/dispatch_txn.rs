@@ -7,7 +7,6 @@ use super::{ServerContext, acl_enforce, acl_resolve_if_stale, ascii_upper, dispa
 use crate::conn::ConnState;
 use crate::{CmdStatsFn, KeyspaceFn, RollupFn};
 use ironcache_env::Env;
-use ironcache_expiry::TimingWheel;
 use ironcache_observe::{CounterDeltas, MemoryInfo};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{ActiveExpiry, Admit, Keyspace, PolicySwap, Store, UnixMillis, Watch};
@@ -97,7 +96,7 @@ pub fn exec_denies(
 
 /// Run `EXEC` (TRANSACTIONS.md "queue then apply", PR-10a). Decides the three Redis
 /// outcomes and, on the apply path, REPLAYS each queued command against the SAME
-/// already-borrowed store/wheel/env by calling [`dispatch_inner`] per command (the
+/// already-borrowed store/env by calling [`dispatch_inner`] per command (the
 /// re-entrancy the dispatch split exists for):
 /// - NOT in a transaction -> `-ERR EXEC without MULTI`;
 /// - in a transaction but DIRTIED (a queue-time error) -> `-EXECABORT ...`, drop the
@@ -122,7 +121,6 @@ pub(crate) fn exec_transaction<
     state: &mut ConnState,
     env: &mut E,
     store: &mut S,
-    wheel: &mut TimingWheel,
     now: UnixMillis,
     rollup: RollupFn<'_>,
     cmdstats: CmdStatsFn<'_>,
@@ -193,7 +191,7 @@ pub(crate) fn exec_transaction<
     let mut replies = Vec::with_capacity(queued.len());
     for q in &queued {
         // Re-derive the uppercased token per queued command (cheap; the request was
-        // validated at queue time). Reuse the SAME borrowed store/wheel/env + `now`:
+        // validated at queue time). Reuse the SAME borrowed store/env + `now`:
         // no re-borrow of the thread-locals, no double-borrow. Counter deltas
         // ACCUMULATE across the batch (eviction / keyspace hits-misses use `+=`).
         let qcmd = ascii_upper(q.command());
@@ -206,8 +204,7 @@ pub(crate) fn exec_transaction<
             Value::error(deny)
         } else {
             let reply = dispatch_inner(
-                ctx, state, env, store, wheel, now, rollup, cmdstats, keyspace, mem, deltas, q,
-                &qcmd,
+                ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, q, &qcmd,
             );
             // What follows a command that runs on its own, follows one in a transaction too.
             crate::notify::notify_for_command(&qcmd, q, &reply, db);

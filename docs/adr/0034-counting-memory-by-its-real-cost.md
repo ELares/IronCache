@@ -109,3 +109,14 @@ table grows, so they have a say in when a key is evicted.
 - The block sizes of jemalloc are now written down in the code. A test compares
   the count with what the allocator says. If they ever differ, the overhead makes
   up for it, and only the shares are a little off.
+
+## Amendment (2026-12-24): what a timer costs
+
+The decision stands: the timing wheel counts. But it no longer has copies of the
+keys. A timer names its key by table and hash and takes 16 bytes, however long the
+key is (`docs/design/EXPIRATION.md`).
+
+`DEL` no longer looks for old timers, so for a key with a TTL it now takes 2% more
+instructions than before this decision, not a fifth. The timers of deleted keys
+stay until the shard clears them away. It begins with that when there are more than
+one and a half times as many timers as keys with a deadline.

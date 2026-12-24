@@ -12,7 +12,7 @@ use super::{
     consume_caching_flag, deregister_all_subscriptions, drain_deferred_hops, encode_into,
     end_watches, ensure_shard_started, pause_stall, record_command_stats, record_hotkeys,
     record_slow_command, release_watches, route_and_dispatch, run_block_park, scan_reserved_bits,
-    shard_env, shard_started_at, shard_state, shard_store, shard_wheel,
+    shard_env, shard_started_at, shard_state, shard_store,
 };
 use crate::coordinator;
 use bytes::{Buf, Bytes};
@@ -114,19 +114,13 @@ pub(crate) async fn serve_connection(
     store_rc
         .borrow_mut()
         .set_encoding_thresholds(ctx.runtime.encoding_thresholds());
-    let wheel_rc = shard_wheel();
     // Ensure this shard's background active-expiry timer is up (PR-3c, idempotent). The
     // canonical spawn point is now SHARD BOOT (the coordinator drain loop calls
     // `ensure_shard_started` before its recv loop, COORDINATOR.md #107: a key-owning shard
     // must reclaim even with no connection). This call is the same idempotent helper, so a
     // connection arriving before the drain loop's first poll still gets the timer started;
     // the EXPIRE_TASK_SPAWNED guard makes the duplicate call a no-op.
-    ensure_shard_started(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        reserved_bits,
-        ctx.runtime.clone(),
-    );
+    ensure_shard_started(&ctx, &inbox, home.index);
     // Correct the context's started_at to this shard's boot instant.
     ctx.info.started_at = shard_started_at();
 
@@ -341,7 +335,6 @@ pub(crate) async fn serve_connection(
                         &mut shed_flag,
                         &env,
                         &store_rc,
-                        &wheel_rc,
                         &state_rc,
                         persist.as_ref(),
                         &request,
@@ -765,7 +758,7 @@ pub(crate) async fn serve_connection(
 /// It drives the SAME engine the tokio path does: it REUSES [`route_and_dispatch`] (the route +
 /// dispatch core is stream-agnostic -- it works on a decoded `Request` and an output `Vec<u8>`),
 /// the same per-shard setup helpers ([`shard_env`] / [`shard_state`] / [`shard_store`] /
-/// [`shard_wheel`] / [`ensure_shard_started`]), the same `maxclients` admission gate + RAII
+/// [`ensure_shard_started`]), the same `maxclients` admission gate + RAII
 /// guards, the same client-registry registration, and the same RESP `decode`. The ONLY difference
 /// is the transport: bytes flow through the io_uring [`ironcache_runtime::Runtime`] owned-buffer
 /// `recv`/`send` (one ring per shard) instead of a tokio `TcpStream` / `ClientStream`. The pure
@@ -844,13 +837,7 @@ async fn serve_connection_generic<R>(
     store_rc
         .borrow_mut()
         .set_encoding_thresholds(ctx.runtime.encoding_thresholds());
-    let wheel_rc = shard_wheel();
-    ensure_shard_started(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        reserved_bits,
-        ctx.runtime.clone(),
-    );
+    ensure_shard_started(&ctx, &inbox, home.index);
     ctx.info.started_at = shard_started_at();
 
     // MAXCLIENTS gate (PROD-SAFETY #3), identical to the tokio path: admit against the global
@@ -1027,7 +1014,6 @@ async fn serve_connection_generic<R>(
                         &mut shed_flag,
                         &env,
                         &store_rc,
-                        &wheel_rc,
                         &state_rc,
                         persist.as_ref(),
                         &request,

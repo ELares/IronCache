@@ -19,7 +19,7 @@
 //! ## What stays a match arm (NOT data)
 //!
 //! The dispatch HANDLER (cmd -> the function that runs the command) cannot be const
-//! data: the handlers have varied signatures (some take `wheel`, some draw an RNG seed,
+//! data: the handlers have varied signatures (some take the clock, some draw an RNG seed,
 //! some take `ctx`), so the dispatch match arms in `dispatch.rs` STAY as match arms.
 //! This registry is the source for every command's DATA attributes; the dispatch
 //! handler match is the ONE remaining hand-sync, and it is cross-checked against this
@@ -144,7 +144,7 @@ pub enum CommandClass {
     /// single owned key, so they ALWAYS run on the home shard.
     AlwaysHome,
     /// A single-key data command whose key is `args[1]` and whose handler touches only
-    /// the store/wheel/db/now/env-rng (no [`crate::ConnState`]).
+    /// the store/db/now/env-rng (no [`crate::ConnState`]).
     KeyedSingle,
     /// A multi-key (or non-`args[1]`-keyed) data command; its keys are extracted by
     /// [`crate::route::command_keys`] for owner-set routing.

@@ -5,6 +5,9 @@
 //! its elements cost. So these tests make random writes of every kind and hold the sum against a
 //! full recount, and against what jemalloc has handed to this thread. jemalloc is the global
 //! allocator of this test binary, as it is the server's.
+//!
+//! The same writes also show whether each key with a deadline has a timer that is for it, however it
+//! came by the key and the deadline.
 
 // There is no jemalloc for MSVC, and miri cannot run it.
 #![cfg(not(any(target_env = "msvc", miri)))]
@@ -108,19 +111,34 @@ impl Bench {
     fn new(policy: &str, seed: u64) -> Self {
         let policy = map_policy_name(policy, seed).unwrap();
         let told = Told::default();
+        let mut now = UnixMillis(1_000);
         // Few enough tables that each has to grow and shrink.
-        let mut store =
-            ShardStore::with_hooks(DATABASES, policy, told.clone()).with_slots_per_db(4);
+        let mut store = ShardStore::with_hooks(DATABASES, policy, told.clone())
+            .with_slots_per_db(4)
+            .starting_at(now);
         for db in 0..DATABASES {
             store.reserve(db, 0);
         }
+        // The first SWAPDB and the first timers that move down a level make room for that, once and
+        // for all.
+        store.swap_db(0, 1);
+        store.swap_db(0, 1);
+        for after in [10_000, 20_000] {
+            let at = ExpireWrite::Set(UnixMillis(now.0 + after));
+            store.upsert(0, b"first", NewValue::Int(1), at, now);
+        }
+        while store.has_overdue(UnixMillis(30_000)) {
+            store.expire_due(UnixMillis(30_000), 1);
+        }
+        now.0 = 30_000;
+        store.flush_all();
         assert_eq!(store.used_memory(), 0);
         Bench {
             store,
             told,
             empty: live(),
             save: Vec::new(),
-            now: UnixMillis(1_000),
+            now,
             rng: Rng(seed),
         }
     }
@@ -148,37 +166,36 @@ impl Bench {
     /// Make one random write and return what it was.
     #[allow(clippy::too_many_lines)] // One arm for each kind of write.
     fn write(&mut self) -> &'static str {
-        let db = self.rng.below(u64::from(DATABASES)) as u32;
-        let key = self.key();
-        let now = self.now;
+        let (db, key) = (self.rng.below(u64::from(DATABASES)) as u32, self.key());
+        let (key, now) = (key.as_slice(), self.now);
         match self.rng.below(100) {
             0..=9 => {
                 let value = self.rng.text();
                 let expire = self.expire();
                 self.store
-                    .upsert(db, &key, NewValue::Bytes(&value), expire, now);
+                    .upsert(db, key, NewValue::Bytes(&value), expire, now);
                 "SET"
             }
             10..=12 => {
                 let n = self.rng.next() as i64 >> self.rng.below(64);
                 let expire = self.expire();
-                self.store.upsert(db, &key, NewValue::Int(n), expire, now);
+                self.store.upsert(db, key, NewValue::Int(n), expire, now);
                 "SET to an integer"
             }
             13..=17 => {
-                self.store.delete(db, &key, now);
+                self.store.delete(db, key, now);
                 "DEL"
             }
             18..=23 => {
                 let expire = self.expire();
-                self.store.rmw(db, &key, now, |_| RmwStep {
+                self.store.rmw(db, key, now, |_| RmwStep {
                     action: RmwAction::Keep,
                     expire,
                     reply: (),
                 });
                 "EXPIRE or PERSIST"
             }
-            24..=71 => self.edit_collection(db, &key),
+            24..=71 => self.edit_collection(db, key),
             72..=77 => {
                 let (dst_db, dst) = (self.rng.below(u64::from(DATABASES)) as u32, self.key());
                 let mode = if self.rng.below(2) == 0 {
@@ -187,7 +204,7 @@ impl Bench {
                     MoveMode::Copy
                 };
                 self.store
-                    .move_object(db, &key, dst_db, &dst, mode, true, now);
+                    .move_object(db, key, dst_db, &dst, mode, true, now);
                 "RENAME, MOVE or COPY"
             }
             78..=82 => {
@@ -197,7 +214,7 @@ impl Bench {
                 if !chunk.is_empty() {
                     let at = self.rng.below(chunk.len() as u64) as usize;
                     let (_, _, mut object) = chunk.into_iter().nth(at).unwrap();
-                    object.key = key.into_boxed_slice();
+                    object.key = key.into();
                     self.store.insert_object(db, object);
                 }
                 "a loaded object"
@@ -214,7 +231,7 @@ impl Bench {
                 "nothing but time"
             }
             90..=93 => {
-                self.store.read(db, &key, now);
+                self.store.read(db, key, now);
                 "GET"
             }
             94 => {
@@ -238,8 +255,10 @@ impl Bench {
                 "FLUSHDB"
             }
             98 => {
-                self.store.set_wheel_bytes(self.rng.below(5_000) as usize);
-                "the timing wheel"
+                let some = self.rng.below(30) as usize;
+                self.store.expire_due(now, some);
+                self.store.trim_timers(some);
+                "what a shard does without being asked"
             }
             _ => {
                 // Low ones, so that small collections change their encoding too.
@@ -303,17 +322,10 @@ impl Bench {
 
     /// How many keys have a deadline, looking at each.
     fn deadlines(&mut self) -> usize {
-        let store = &mut self.store;
-        let mut n = 0;
-        for db in 0..DATABASES {
-            let (_, keys) =
-                store.scan_step(db, ScanCursor::START, 1_000, UnixMillis(0), |_, _| true);
-            n += keys
-                .iter()
-                .filter(|k| store.deadline_of(db, k).is_some())
-                .count();
-        }
-        n
+        let (from, all) = (SnapshotCursor::START, UnixMillis(0));
+        let (keys, _) = self.store.snapshot_chunk(from, 1_000, all);
+        let with_deadline = keys.iter().filter(|(_, _, key)| key.expire_at.is_some());
+        with_deadline.count()
     }
 }
 
@@ -426,15 +438,20 @@ fn the_count_is_what_a_recount_says_after_every_kind_of_write() {
         (3, "allkeys-random"),
     ] {
         let mut bench = Bench::new(policy, seed);
+        let mut with_deadline = 0;
         for i in 0..6_000 {
             let what = bench.write();
             bench.check(what);
+            assert!(bench.store.all_deadlines_have_timers(), "after {what}");
             if i % 50 == 0 {
-                assert_eq!(bench.store.keys_with_deadline(), bench.deadlines());
+                let deadlines = bench.deadlines();
+                assert_eq!(bench.store.keys_with_deadline(), deadlines);
+                with_deadline += deadlines;
                 bench.toggle_save();
                 bench.check("the start or the end of a save");
             }
         }
+        assert!(with_deadline > 1_000, "{with_deadline}");
         bench.store.flush_all();
         bench.check("FLUSHALL");
         assert_eq!(bench.store.keys_with_deadline(), 0);
@@ -475,7 +492,6 @@ fn the_count_is_what_the_allocator_has_handed_out() {
     let mut bench = Bench::new("noeviction", 4);
     for i in 0..20_000 {
         bench.write();
-        bench.store.set_wheel_bytes(0);
         let thresholds = bench.store.encoding_thresholds();
         bench.store.set_encoding_thresholds(EncodingThresholds {
             zset_max_listpack_entries: usize::MAX,
@@ -628,7 +644,7 @@ fn many_keys_are_counted_exactly_as_the_tables_grow_and_shrink() {
         let expire = if i % 2 == 0 {
             ExpireWrite::Clear
         } else {
-            ExpireWrite::Set(UnixMillis(5_000))
+            ExpireWrite::Set(UnixMillis(now.0 + 5_000))
         };
         let key = i.to_be_bytes();
         bench
@@ -647,6 +663,8 @@ fn many_keys_are_counted_exactly_as_the_tables_grow_and_shrink() {
             check(&bench, "emptying");
         }
     }
+    // The timers of the keys that are gone.
+    bench.store.trim_timers(n as usize);
     let left = bench.store.used_memory();
     assert!(left < full / 5, "{left} bytes for a tenth of {full}");
     bench.check("emptying");

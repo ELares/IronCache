@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-shard core-local state split out of `serve.rs` (#625): the `thread_local!` shard-state block
-//! (store / replication ring / timing wheel / env / pub-sub + tracking + blocking registries /
+//! (store / replication ring / env / pub-sub + tracking + blocking registries /
 //! metrics cells / lifecycle flags) and every `shard_*` accessor + the passive/loading/serving/
 //! quiesce flags + the lazy background-expiry task + the metrics-cell adoption helpers. Shared-nothing
-//! (ADR-0002): each item is core-local and never crosses threads. Behavior-preserving relocation:
-//! the item bodies are byte-identical to their former in-`serve.rs` definitions.
+//! (ADR-0002): each item is core-local and never crosses threads.
 
 use super::{ShardState, ShardStoreImpl};
 use ironcache_env::{Clock, Env, Rng, SystemEnv};
@@ -13,11 +12,10 @@ use ironcache_observe::ShardCounters;
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, MemoryLimit, Room,
-    SWEEP_PER_CYCLE, ScanCursor, ShardAccounting, TimingWheel, UnixMillis, drain_due_keys,
-    make_room, maybe_hot_swap_policy, trim_wheel,
+    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, MemoryLimit, Room, ScanCursor,
+    ShardAccounting, TIMERS_PER_CYCLE, UnixMillis, make_room, maybe_hot_swap_policy,
 };
-use ironcache_storage::Admit;
+use ironcache_storage::{ActiveExpiry, Admit};
 use ironcache_store::{ShardStore, process_memory};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -25,9 +23,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// How long a shard that has more to evict waits before it goes on ([`evict_cycle_tick`]). The
-/// clients of the shard get their turn in between.
-const EVICT_PAUSE: Duration = Duration::from_millis(1);
+/// How long a shard that has more keys to expire or to evict waits before it goes on. The clients of
+/// the shard get their turn in between.
+const SHORT_PAUSE: Duration = Duration::from_millis(1);
 
 thread_local! {
     // The shard's core-local state. Created lazily on first use on each shard
@@ -67,11 +65,6 @@ thread_local! {
     // ring instead of clobbering the live observer.
     static RING: RefCell<Option<Rc<RefCell<ironcache_repl::ReplRing>>>> =
         const { RefCell::new(None) };
-    // The shard's per-shard TTL timing wheel (#51), held as Rc<RefCell<..>> exactly
-    // like STORE/ENV so it is core-local and unsynchronized (ADR-0002/0005). The
-    // active drain pops due keys from it before each command; TTL-setting commands
-    // register deadlines into it. Created lazily per shard thread.
-    static WHEEL: RefCell<Option<Rc<RefCell<TimingWheel>>>> = const { RefCell::new(None) };
     // One SystemEnv per shard thread (the sanctioned real-time boundary). It is
     // wrapped in a RefCell so the determinism seam's RNG half is REACHABLE: the
     // shard is single-threaded (current-thread runtime, !Send tasks), so clock
@@ -88,27 +81,12 @@ thread_local! {
     // expired memory with no further commands. A plain Cell suffices (single-threaded
     // per shard; shared-nothing ADR-0002).
     static EXPIRE_TASK_SPAWNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    // Whether THIS shard is a PASSIVE REPLICA (HA-7d, CARRY-FORWARD 2). A replica's store is
-    // a faithful mirror of the slot OWNER's: it must apply key removals ONLY from the
-    // replication stream (via `ReplicaApplier`), NEVER from its OWN active-expiry reaper or
-    // capacity eviction -- else it would independently drop keys the primary still holds and
-    // DIVERGE from the primary. Set `true` by [`crate::replica_attach`] when this shard
-    // becomes a committed replica (the atomic store swap point), and checked at the TOP of
-    // [`expire_cycle_tick`] (the background reaper) which returns 0 immediately when passive.
-    // A plain `Cell` suffices (single-threaded per shard; shared-nothing ADR-0002). DEFAULTS
-    // `false`, so the non-replica path is byte-unchanged: the reaper runs exactly as before
-    // and this Cell is only ever read (one bool load) on a path that already borrows the
-    // shard state. The eviction/admission removal path is unreachable on a replica for a
-    // separate reason (documented on `set_replica_passive`): a replica never serves the
-    // owner's WRITE path, so no admission/evict runs there; removals arrive only via the
-    // stream. This guard closes the one remaining self-removal source (the timer reaper).
-    static REPLICA_PASSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Whether THIS shard is mid-QUIESCE for a streamed live-cutover final delta cut (#391,
     // Decision 2 Option C). While `true`, the dispatch write gate rejects every client MUTATOR with
     // `-LOADING` BEFORE the write is assigned a ring offset / appended to the ring, so the final cut
     // ships a consistent tail: no mutation is acked at an offset above the latched cut offset E.
     // Reads are still served during the quiesce. Core-local (per shard, shared-nothing ADR-0002), a
-    // plain `Cell<bool>` exactly like REPLICA_PASSIVE above -- deliberately NOT a shared atomic: a
+    // plain `Cell<bool>` -- deliberately NOT a shared atomic: a
     // cross-thread atomic would RACE the E-latch (the on-thread quiesce sets this flag and reads
     // `ring.head()` in ONE uninterrupted critical section, which a shared flag cannot guarantee). Set
     // by [`quiesce_shard`] (with the E-latch, one on-thread step), cleared by [`unquiesce_shard`]
@@ -121,7 +99,7 @@ thread_local! {
         const { std::cell::OnceCell::new() };
     // The shard's PER-SHARD Pub/Sub subscription table (SERVER_PUSH.md #20, PR 91a): channel
     // -> {conn id -> push sender}. Core-local (per shard, shared-nothing ADR-0002) with NO
-    // lock; held as Rc<RefCell<..>> exactly like STORE/WHEEL/ENV so a connection task, the
+    // lock; held as Rc<RefCell<..>> exactly like STORE/ENV so a connection task, the
     // coordinator drain loop's `__ICPUBLISH` delivery, and the disconnect cleanup all reach
     // the SAME table on this shard. Created lazily per shard thread. The only cross-core
     // handle it stores is the `Send` mpsc push sender of each subscriber (a PUBLISH fans out
@@ -138,7 +116,7 @@ thread_local! {
         const { RefCell::new(None) };
     // The shard's PER-SHARD BLOCKING-WAITER registry (PROD-9): `(db, key)` -> a FIFO queue of
     // parked connections. Core-local (per shard, shared-nothing ADR-0002) with NO lock; held as
-    // Rc<RefCell<..>> exactly like PUBSUB/STORE/WHEEL so a connection that PARKS, a pusher that
+    // Rc<RefCell<..>> exactly like PUBSUB/STORE so a connection that PARKS, a pusher that
     // WAKES a waiter, and the RAII deregister all reach the SAME table on this shard. Created
     // lazily per shard thread. The only cross-core handle it stores is a `Send` `Arc<Notify>` per
     // waiter (the connection lives on this shard; the notify is shared so a wake from this shard's
@@ -161,44 +139,6 @@ pub(crate) fn shard_blocking() -> Rc<RefCell<crate::blocking::ShardBlocking>> {
         }
         Rc::clone(b.as_ref().unwrap())
     })
-}
-
-/// Mark THIS shard as a PASSIVE REPLICA (HA-7d, CARRY-FORWARD 2), or clear the mark.
-///
-/// `pub(crate)` so [`crate::replica_attach`] sets it `true` at the ATOMIC STORE SWAP point
-/// (when this shard adopts the owner's full-sync) and clears it back to `false` if the shard
-/// ever stops being a replica (a future role change / teardown). Once set, the background
-/// active-expiry reaper ([`expire_cycle_tick`]) is INERT on this shard (returns 0 without
-/// touching the store), so the replica never independently reaps a key the owner still holds.
-///
-/// ## Why this is the only self-removal source to gate
-///
-/// A passive replica must remove keys ONLY from the replication stream (via
-/// `ironcache_repl::ReplicaApplier`), so its keyspace stays byte-identical to the owner's.
-/// There are exactly THREE places the store removes a key on its OWN initiative:
-/// 1. the BACKGROUND active-expiry timer ([`spawn_expire_task`] -> [`expire_cycle_tick`]) --
-///    gated HERE (the reaper returns 0 when passive);
-/// 2. the OPPORTUNISTIC per-command active-expiry drain + lazy-expiry probe -- reached only on
-///    the COMMAND path, which a replica connection never drives for its replicated slots (a
-///    READONLY read returns the value; a write returns `-MOVED` to the owner before any store
-///    borrow), and the cross-shard drain loop only runs work the coordinator routes to an
-///    OWNED slot, never a replicated one;
-/// 3. capacity EVICTION on the ADMISSION path -- reached only on the owner's WRITE path, which
-///    a replica never serves (a write to a replicated slot is `-MOVED` to the owner).
-///
-/// So gating the timer reaper here, plus the structural fact that a replica never serves the
-/// write/admission path, makes the replica store removal-passive end to end. The applier's
-/// own `delete` (from a `StreamDel`) is the SANCTIONED removal and is unaffected.
-pub(crate) fn set_replica_passive(passive: bool) {
-    REPLICA_PASSIVE.with(|c| c.set(passive));
-}
-
-/// Whether THIS shard is currently a passive replica (HA-7d, CARRY-FORWARD 2). Defaults
-/// `false` (the non-replica path), a single `Cell` bool load. `pub(crate)` for
-/// [`crate::replica_attach`] to read its own attach state and for the reaper guard.
-#[must_use]
-pub(crate) fn is_replica_passive() -> bool {
-    REPLICA_PASSIVE.with(std::cell::Cell::get)
 }
 
 /// Set THIS shard's core-local `-LOADING` write-quiesce flag (#391, Decision 2 Option C).
@@ -325,65 +265,57 @@ pub(crate) fn shard_tracking() -> Rc<RefCell<crate::pubsub::ShardTracking>> {
     })
 }
 
-/// Spawn the per-shard BACKGROUND active-expiry timer task ONCE on this shard's
-/// executor (EXPIRATION.md idle-shard memory boundedness, PR-3c). Idempotent per shard:
-/// guarded by [`EXPIRE_TASK_SPAWNED`] so repeated connections do not spawn duplicates.
-///
-/// The task loops: `rt.timer(EXPIRE_CYCLE_INTERVAL).await` (the Runtime timer SEAM, NOT
-/// `tokio::time` directly, ADR-0003), then reads `now` from the shard's Env clock (NOT
-/// std time) and drains a BOUNDED batch from the wheel via the SAME [`drain_due_keys`]
-/// helper the opportunistic per-command path uses. The reclaimed count folds into the
-/// shard's `expired_keys` counter so idle reclamation shows up in INFO alongside the
-/// command-path drain.
-///
-/// ## Borrow discipline (critical, ADR-0002/0005)
-///
-/// Each tick borrows the per-shard ENV / STORE / WHEEL / STATE RefCells ONLY briefly
-/// and DROPS every borrow BEFORE the next `.await`. A RefCell borrow held across an
-/// await would double-borrow-panic when a concurrently-scheduled command handler runs
-/// on the same single thread between the timer firing and resuming. The tick body is a
-/// single non-async block (`expire_cycle_tick`) that takes and releases all borrows and
-/// returns a plain `u64`, so no `Ref`/`RefMut` is alive when the loop awaits the timer.
 /// Bring up THIS shard's background tasks at shard boot: lazily init the per-shard
-/// store/wheel/env/state handles and spawn the active-expiry timer task ONCE.
+/// store/env/state handles and spawn the background task ([`spawn_expire_task`]) ONCE.
 ///
 /// Called from the coordinator's per-shard drain-loop setup at SHARD BOOT (not on the
 /// first connection), because a shard can now OWN keys (and so need active expiry) even
 /// if it never accepts a connection (COORDINATOR.md #107 partitions the keyspace across
 /// shards). It is idempotent (the spawn is guarded by [`EXPIRE_TASK_SPAWNED`]) and runs
 /// on the shard's LocalSet (the drain loop is spawned there), which is exactly what
-/// `spawn_on_shard` needs. `databases`/`policy_name` are the boot facts the store
-/// lazy-init needs (the same values `serve_connection` passes).
+/// `spawn_on_shard` needs. `shard` is the number of this shard, and `inbox` leads to all of them.
 ///
 /// The [`TokioRuntime`] backend is zero-sized (it carries no state; the shard's tasks
 /// live on the LocalSet), so it is constructed here rather than threaded in.
 pub(crate) fn ensure_shard_started(
-    databases: u32,
-    policy_name: &str,
-    reserved_bits: u32,
-    runtime: Arc<ironcache_config::RuntimeConfig>,
+    ctx: &ServerContext,
+    inbox: &crate::coordinator::Inbox,
+    shard: usize,
 ) {
     let env = shard_env();
-    let store_rc = shard_store(databases, policy_name, reserved_bits);
-    let wheel_rc = shard_wheel();
+    let reserved_bits = scan_reserved_bits(ctx.shards);
+    let store_rc = shard_store(ctx.databases, ctx.info.maxmemory_policy, reserved_bits);
     let state_rc = shard_state();
-    spawn_expire_task(
-        TokioRuntime::new(),
-        env,
-        store_rc,
-        wheel_rc,
-        state_rc,
-        runtime,
-    );
+    let runtime = Arc::clone(&ctx.runtime);
+    let rt = TokioRuntime::new();
+    spawn_expire_task(rt, env, store_rc, state_rc, runtime, inbox.clone(), shard);
 }
 
+/// Spawn the task that does what a shard has to do also when no command comes (PR-3c, ADR-0034): it
+/// removes expired keys, it evicts keys when the node is over `maxmemory`, it tells those who listen
+/// for that, and it keeps the figures up to date that others go by. Only the first call on a shard
+/// does anything ([`EXPIRE_TASK_SPAWNED`]).
+///
+/// The task sleeps for [`EXPIRE_CYCLE_INTERVAL`], or for [`SHORT_PAUSE`] while there is more to
+/// remove, through the Runtime timer SEAM (NOT `tokio::time` directly, ADR-0003). What it does then
+/// depends on the shard's Env clock (NOT std time).
+///
+/// ## Borrow discipline (critical, ADR-0002/0005)
+///
+/// Each step borrows the per-shard ENV / STORE / STATE RefCells ONLY briefly
+/// and DROPS every borrow BEFORE the next `.await`. A RefCell borrow held across an
+/// await would double-borrow-panic when a concurrently-scheduled command handler runs
+/// on the same single thread between the timer firing and resuming. The steps are
+/// non-async functions that return plain values, so no `Ref`/`RefMut` is alive when the
+/// loop awaits the timer.
 pub(crate) fn spawn_expire_task(
     rt: TokioRuntime,
     env: Rc<RefCell<SystemEnv>>,
     store_rc: Rc<RefCell<ShardStoreImpl>>,
-    wheel_rc: Rc<RefCell<TimingWheel>>,
     state_rc: Rc<RefCell<ShardState>>,
     runtime: Arc<ironcache_config::RuntimeConfig>,
+    inbox: crate::coordinator::Inbox,
+    shard: usize,
 ) {
     if EXPIRE_TASK_SPAWNED.with(std::cell::Cell::get) {
         return;
@@ -401,20 +333,40 @@ pub(crate) fn spawn_expire_task(
             waited += wait;
             if waited >= EXPIRE_CYCLE_INTERVAL {
                 waited = Duration::ZERO;
-                // One tick: take + release all borrows inside this call, returning a u64.
-                // Nothing borrowed survives to the next await iteration. The runtime `Arc` is
-                // read for the DEBUG SET-ACTIVE-EXPIRE gate (#411); the clone is one shard-local
-                // owned handle, never re-cloned per tick.
-                expire_cycle_tick(&env, &store_rc, &wheel_rc, &state_rc, &runtime);
+                housekeeping_tick(&store_rc);
             }
-            let more_to_evict = evict_cycle_tick(&env, &store_rc, &wheel_rc, &state_rc, &runtime);
-            wait = if more_to_evict {
-                EVICT_PAUSE
+            // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
+            ironcache_config::notify::set_command_flags(runtime.notify_flags());
+            let more_to_expire = expire_cycle_tick(&env, &store_rc, &state_rc, &runtime);
+            let more_to_evict = evict_cycle_tick(&env, &store_rc, &state_rc, &runtime);
+            // Otherwise they would wait for the next command on this shard.
+            crate::serve::publish_pending_keyspace_events(&inbox, shard);
+            wait = if more_to_expire || more_to_evict {
+                SHORT_PAUSE
             } else {
                 EXPIRE_CYCLE_INTERVAL.saturating_sub(waited)
             };
         }
     });
+}
+
+/// The part of the background cycle that has nothing to do with time or with limits. Every shard does
+/// it, also a replica, and also while it is handed over: the data stays as it is.
+///
+/// This is SYNCHRONOUS, like the other steps of [`spawn_expire_task`], and releases every borrow
+/// before it returns.
+pub(crate) fn housekeeping_tick(store_rc: &Rc<RefCell<ShardStoreImpl>>) {
+    // What is known of the process's memory comes from here, OFF the command hot path: read the
+    // jemalloc `(allocated, resident)` pair once and publish it, so that the `maxmemory` gate knows
+    // what the node uses beyond what the shards count. A no-op when the gauge is unadopted.
+    refresh_process_memory_gauge();
+    let mut store = store_rc.borrow_mut();
+    store.trim_timers(TIMERS_PER_CYCLE);
+    // THIS shard's live key count for its metrics cell (OBSERVABILITY.md, #152), a GAUGE store OFF
+    // the command hot path. A no-op when `/metrics` is disabled (no adopted cell); when enabled the
+    // `/metrics` keyspace gauge is refreshed every cycle (eventually-consistent, zero per-command
+    // cost).
+    publish_keyspace_keys(store.len() as u64);
 }
 
 /// Evict this shard's part when the node is over `maxmemory`. The write gate does the same before
@@ -426,13 +378,11 @@ pub(crate) fn spawn_expire_task(
 pub(crate) fn evict_cycle_tick(
     env: &Rc<RefCell<SystemEnv>>,
     store_rc: &Rc<RefCell<ShardStoreImpl>>,
-    wheel_rc: &Rc<RefCell<TimingWheel>>,
     state_rc: &Rc<RefCell<ShardState>>,
     runtime: &ironcache_config::RuntimeConfig,
 ) -> bool {
-    // A passive replica holds what its primary holds. A shard that is being handed over must not
-    // change any more. Both as in `expire_cycle_tick`.
-    if is_replica_passive() || is_shard_loading() {
+    // A shard that is being handed over must not change any more, as in `expire_cycle_tick`.
+    if is_shard_loading() {
         return false;
     }
     let limit = PROCESS_MEMORY_GAUGE.with(|c| {
@@ -442,7 +392,8 @@ pub(crate) fn evict_cycle_tick(
     });
     let Some(limit) = limit else { return false };
     let mut store = store_rc.borrow_mut();
-    if limit.excess(store.node_memory()) == 0 {
+    // A passive replica holds what its primary holds.
+    if store.is_passive() || limit.excess(store.node_memory()) == 0 {
         return false;
     }
     let mut state = state_rc.borrow_mut();
@@ -453,10 +404,7 @@ pub(crate) fn evict_cycle_tick(
         return false;
     }
     let now = UnixMillis(env.now_unix_millis());
-    let mut wheel = wheel_rc.borrow_mut();
-    // The deref is load-bearing, as in `expire_cycle_tick`.
-    #[allow(clippy::explicit_auto_deref)]
-    let (evicted, room) = make_room(limit, &mut *store, &mut *wheel, now, 0);
+    let (evicted, room) = make_room(limit, &mut *store, now, 0);
     state.counters.apply(CounterDeltas {
         evicted,
         ..CounterDeltas::default()
@@ -464,91 +412,47 @@ pub(crate) fn evict_cycle_tick(
     room == Room::MoreToDo
 }
 
-/// Run ONE background active-expiry cycle: read `now` from the Env clock, drain a
-/// bounded batch from the wheel (reusing [`drain_due_keys`]), and fold the reclaimed
-/// count into the shard's `expired_keys` counter. Returns the number of keys reaped
-/// (for the wiring smoke test).
+/// Remove keys whose deadline has passed although nobody has asked for them. Returns whether there may
+/// be more to do, so that the caller comes back soon.
 ///
-/// This is a SYNCHRONOUS function: it acquires every RefCell borrow and releases it
-/// before returning, so the async caller never holds a borrow across an `.await` (the
-/// borrow-discipline contract above). The clock read (`env.borrow()`) and the
-/// store/wheel mutation (separate RefCells) do not alias.
+/// Like [`evict_cycle_tick`] this is SYNCHRONOUS and releases every borrow before it returns.
 pub(crate) fn expire_cycle_tick(
     env: &Rc<RefCell<SystemEnv>>,
     store_rc: &Rc<RefCell<ShardStoreImpl>>,
-    wheel_rc: &Rc<RefCell<TimingWheel>>,
     state_rc: &Rc<RefCell<ShardState>>,
     runtime: &ironcache_config::RuntimeConfig,
-) -> u64 {
-    // Refresh what is known of the process's memory OFF the command hot path: read the jemalloc
-    // `(allocated, resident)` pair once and publish it, so that the `maxmemory` gate knows what the
-    // node uses beyond what the shards count. A no-op when the gauge is unadopted. EVERY shard's
-    // tick does this, also on a replica or while a shard is handed over, because the figure is one
-    // for the whole node.
-    refresh_process_memory_gauge();
-    // CARRY-FORWARD 2 (PASSIVE replica, HA-7d): a replica shard must NOT run its own active
-    // expiry -- it would independently reap keys the slot OWNER still holds and DIVERGE. When
-    // this shard is a passive replica, the reaper is INERT: return 0 BEFORE taking any store /
-    // wheel borrow (a single `Cell` bool load). Removals on a replica arrive ONLY from the
-    // replication stream (`ReplicaApplier`). DEFAULTS `false`, so the non-replica path is
-    // byte-unchanged (one bool test, then the identical reap below). See `set_replica_passive`.
-    if is_replica_passive() {
-        return 0;
-    }
+) -> bool {
     // #391 PR-4 (W5, internal-mutator suspension): while THIS shard is QUIESCING for a streamed
-    // live-cutover final delta cut, the background active-expiry reaper is INERT (return 0 before any
-    // store/wheel borrow). A reap during the outage would route a removal through the write funnel
-    // and append a StreamDel at a ring offset ABOVE the latched cut `E`; the bounded delta ship stops
-    // at `E`, so that removal would be MISSED by the receiver and the OLD would diverge from the
-    // E-consistent cut the receiver committed. Suspending it here -- together with the store's
-    // passive lazy-expiry the cutover driver sets alongside the quiesce (so a read during the outage
-    // reports a due key as absent WITHOUT physically removing it) -- means NO internal mutation is
-    // acked above `E`, so `bulk UNION delta(F, E]` stays EXACTLY the acked keyspace as of `E`. One
-    // core-local bool load, default `false`: the non-cutover path is byte-unchanged.
+    // live-cutover final delta cut, nothing is removed here. A removal during the outage would go
+    // through the write funnel and append a StreamDel at a ring offset ABOVE the latched cut `E`; the
+    // bounded delta ship stops at `E`, so that removal would be MISSED by the receiver and the OLD
+    // would diverge from the E-consistent cut the receiver committed. Suspending it here -- together
+    // with the store's passive lazy-expiry the cutover driver sets alongside the quiesce (so a read
+    // during the outage reports a due key as absent WITHOUT physically removing it) -- means NO
+    // internal mutation is acked above `E`, so `bulk UNION delta(F, E]` stays EXACTLY the acked
+    // keyspace as of `E`.
     if is_shard_loading() {
-        return 0;
+        return false;
+    }
+    // With DEBUG SET-ACTIVE-EXPIRE 0 (#411) an expired key stays until somebody asks for it. The flag
+    // lives in the per-node runtime `Arc`, so a toggle on any connection reaches every shard.
+    if !runtime.active_expire_enabled() {
+        return false;
     }
     // The WORK (which keys are due) is decided by the Env clock (ADR-0003), so a DST
-    // replay reaps the identical keys; only the FIRING schedule is wall-clock.
+    // replay removes the identical keys; only the FIRING schedule is wall-clock.
     let now = UnixMillis(env.borrow().now_unix_millis());
-    let reaped = {
-        let mut store = store_rc.borrow_mut();
-        let mut wheel = wheel_rc.borrow_mut();
-        // The `&mut *` derefs THROUGH the RefMut to the concrete ShardStore/TimingWheel
-        // the generic `drain_due_keys` bound needs (a bare `&mut wheel` would be
-        // `&mut RefMut<..>`, which does not satisfy `S: Store + ActiveExpiry`). The
-        // deref is load-bearing, so the auto-deref lint is silenced here.
-        #[allow(clippy::explicit_auto_deref)]
-        // DEBUG SET-ACTIVE-EXPIRE (#411): when the node disabled the active-expiry cycle, this
-        // background reaper is INERT too, so only LAZY reap-on-access removes a key -- the
-        // conformance contract. The flag lives in the per-node runtime `Arc`, so a toggle on any
-        // connection reaches every shard's tick.
-        let reaped = if runtime.active_expire_enabled() {
-            drain_due_keys(&mut *wheel, &mut *store, now, MAX_RECLAIM_PER_CYCLE)
-        } else {
-            0
-        };
-        #[allow(clippy::explicit_auto_deref)]
-        trim_wheel(&mut *wheel, &mut *store, SWEEP_PER_CYCLE);
-        reaped
-        // store + wheel borrows DROP here, before the state borrow below and before
-        // the caller's next await.
-    };
-    if reaped > 0 {
-        let deltas = CounterDeltas {
-            expired: reaped,
+    let mut store = store_rc.borrow_mut();
+    let expired = store.expire_due(now, MAX_RECLAIM_PER_CYCLE);
+    let more = store.has_overdue(now);
+    drop(store);
+    if expired > 0 {
+        state_rc.borrow_mut().counters.apply(CounterDeltas {
+            expired,
             ..CounterDeltas::default()
-        };
-        state_rc.borrow_mut().counters.apply(deltas);
+        });
     }
-    // Publish THIS shard's live key count into its metrics cell (OBSERVABILITY.md, #152), a GAUGE
-    // store OFF the command hot path (this is the periodic reaper, not a command). A no-op when
-    // `/metrics` is disabled (no adopted cell); when enabled the `/metrics` keyspace gauge is
-    // refreshed every expiry cycle (eventually-consistent, zero per-command cost). The brief
-    // `store.len()` read (a sum over the per-DB lengths) and one relaxed atomic store do not touch
-    // the command path.
-    publish_keyspace_keys(store_rc.borrow().len() as u64);
-    reaped
+    more
 }
 
 pub(crate) fn shard_state() -> Rc<RefCell<ShardState>> {
@@ -764,6 +668,7 @@ pub(crate) fn fresh_shard_store(
     ironcache_store::seed_hashes(env.borrow_mut().rng().next_u64());
     let gauge = PROCESS_MEMORY_GAUGE.with(|c| c.borrow().clone());
     let accounting = ShardAccounting::new(gauge.unwrap_or_default());
+    let now = UnixMillis(env.borrow().now_unix_millis());
     // The reserved-band width makes `scan_step` return band-aligned next cursors for the
     // cross-shard composite cursor (0 on a single-shard server, so SCAN stays byte-identical to
     // before the coordinator layer; FIX 1).
@@ -772,6 +677,7 @@ pub(crate) fn fresh_shard_store(
         // The per-DB slot partition (#570): the configured (or default) slot count, published
         // by `run_server_inner` at boot. Bounds a table resize to ~one slot's entries.
         .with_slots_per_db(STORE_SLOTS_PER_DB.load(Ordering::Relaxed))
+        .starting_at(now)
 }
 
 pub(crate) fn shard_store(
@@ -873,16 +779,6 @@ pub(crate) fn ensure_shard_ring(
     }
     stash_shard_ring(Rc::clone(&ring));
     ring
-}
-
-pub(crate) fn shard_wheel() -> Rc<RefCell<TimingWheel>> {
-    WHEEL.with(|cell| {
-        let mut b = cell.borrow_mut();
-        if b.is_none() {
-            *b = Some(Rc::new(RefCell::new(TimingWheel::new())));
-        }
-        Rc::clone(b.as_ref().unwrap())
-    })
 }
 
 pub(crate) fn shard_env() -> Rc<RefCell<SystemEnv>> {

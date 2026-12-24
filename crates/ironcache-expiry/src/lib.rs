@@ -1,435 +1,425 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The per-shard hierarchical timing wheel for active TTL reclamation
-//! (EXPIRATION.md #51, ADR-0002/0003/0005).
+//! The timing wheel of a shard (EXPIRATION.md #51, ADR-0002/0003/0005): it holds the deadlines of
+//! the shard's keys and hands each of them out once it has passed, without looking at the others.
 //!
-//! ## What this is (and is not)
+//! The store owns it, and gives it a [`Timer`] for each deadline that a key gets. It only serves to
+//! free the memory of expired keys in time. That no client sees an expired key is up to the store,
+//! which checks the deadline whenever a key is used.
 //!
-//! This wheel is the ACTIVE-EXPIRY OPTIMIZATION described in EXPIRATION.md: it lets
-//! the owning core find the keys whose deadline has passed in `O(due keys)`, with no
-//! random sampling and no scan of unrelated keys, so resident memory for
-//! expired-but-not-yet-reclaimed keys stays bounded under traffic. It is NOT the
-//! correctness guarantee: the lazy expiry-on-read backstop already in
-//! `ironcache-store` (`now > expire_at` on every read/rmw/contains/type_of) is what
-//! guarantees a client never OBSERVES an expired key. The wheel only bounds the
-//! memory those reaped-on-read keys would otherwise hold while idle.
+//! ## Old timers
 //!
-//! ## Why a stale wheel entry is harmless (no kvobj back-pointer)
+//! A timer stays in the wheel when its key is deleted or gets another deadline, since neither the
+//! key nor the wheel knows where the timer is. That does no harm, because the store looks at the
+//! key before it removes anything, but it takes memory: a key that is written every second with a
+//! TTL of an hour would have 3,600 timers. So the store compares [`TimingWheel::len`] with the
+//! number of its keys that have a deadline, and when there are many more timers than that it calls
+//! [`TimingWheel::sweep`], which looks at a few of them at a time and drops the old ones.
 //!
-//! Because the lazy backstop is the correctness guarantee, the wheel need NOT be
-//! perfectly consistent with the store's real `expire_at`. A key that was re-TTL'd
-//! (EXPIRE again), PERSISTed, or overwritten still has its OLD deadline registered
-//! in the wheel, but the active drain RE-CHECKS the store's real `expire_at` before
-//! deleting: a key whose stored deadline is not actually past `now` is skipped, and a
-//! key that no longer exists is a no-op. So a stale registration costs at most one
-//! wasted store probe; it never deletes a live key. This is precisely why the kvobj
-//! carries NO wheel back-pointer (no slot index to keep in sync, OBJECT_LAYOUT.md):
-//! registrations are append-only and self-correcting.
+//! ## Structure
 //!
-//! ## What a stale entry costs, and how their number stays bounded
+//! There are [`LEVELS`] levels of [`WHEEL_SIZE`] slots each. A slot of the first level is for one
+//! tick, which is [`TICK_MS`], and a slot of the next level for as many ticks as the whole level
+//! below it. A timer goes into the lowest level that reaches its deadline. When the time of a slot
+//! on a higher level comes, its timers move down. This is the hashed hierarchical timing wheel of
+//! Varghese and Lauck. A timer moves a few times at most, and nothing is ever sorted.
 //!
-//! Harmless is not free: an entry holds a copy of the key, and a stale one would keep it until
-//! the old deadline is reached. A key that is rewritten once a second with a TTL of an hour would
-//! have 3,600 of them. So the owner of the wheel compares [`TimingWheel::len`] with the number of
-//! keys that have a deadline, and when the wheel holds many more it calls [`TimingWheel::sweep`],
-//! which looks at a few entries at a time and drops those whose key has another deadline by now,
-//! or none. [`TimingWheel::bytes`] says what the wheel takes, so that it can be counted against
-//! `maxmemory` like everything else a shard holds.
+//! All keys that got the same TTL at about the same time are in one slot, which may be millions.
+//! [`TimingWheel::advance`] moves them down a few at a time, and stops the clock of the wheel until
+//! they have arrived. It goes from one filled slot to the next, so the time in between costs
+//! nothing.
 //!
-//! ## Structure: a hashed hierarchical wheel
+//! ## Determinism
 //!
-//! Four levels of [`WHEEL_SIZE`] slots each, with the bottom level at
-//! [`TICK_MS`]-millisecond resolution (the slot resolution / level count is a
-//! #8/EXPIRATION.md harness-tunable; the consts here are the documented defaults).
-//! A deadline lands in the lowest level whose span still contains it; as the wheel
-//! advances, entries CASCADE down from coarse levels into finer ones until they
-//! reach level 0, where advancing a tick yields the keys due in that tick. This is
-//! the classic hashed-hierarchical timing wheel (Varghese and Lauck): O(1)
-//! registration and O(due) extraction without an O(keyspace) scan.
-//!
-//! ## Determinism and shared-nothing (ADR-0002/0003/0005)
-//!
-//! Time enters ONLY as the `now: UnixMillis` argument the owning core passes (from
-//! the Env clock at the binary edge); this crate imports neither `std::time` nor
-//! `rand`. The wheel is per-shard and unsynchronized: plain owned `Vec`/`Queue`
-//! fields, no `std::sync` lock, no atomic, no interior mutability beyond `&mut self`
-//! (the server owns it as `Rc<RefCell<TimingWheel>>`, exactly like the store/env).
+//! The time comes in as an argument, from the Env clock (ADR-0003). There is no other clock here,
+//! no randomness and no lock.
 
 #![forbid(unsafe_code)]
 
 mod queue;
 
-use ironcache_storage::{UnixMillis, allocated_size};
+use ironcache_storage::UnixMillis;
 use queue::Queue;
 
-/// The bottom-level slot resolution in milliseconds (EXPIRATION.md "wheel
-/// granularity", a #8 harness-tunable). A deadline is bucketed at this resolution,
-/// so the active drain may lag a key's true deadline by up to one tick; the lazy
-/// backstop still prevents OBSERVING the key in that window, so this only affects
-/// how promptly idle memory is reclaimed, never correctness. 100ms balances wheel
-/// memory against reclamation latency.
+/// How many milliseconds a tick has. A key that expires is removed up to a tick later than it
+/// could be.
 pub const TICK_MS: u64 = 100;
 
-/// Slots per wheel level. A power of two so the slot index is a cheap mask, and so
-/// the four levels span `TICK_MS * WHEEL_SIZE^4` milliseconds before a deadline
-/// overflows the top level (with `TICK_MS=100`, `WHEEL_SIZE=64`: ~1.6e9 seconds,
-/// ~52 years), comfortably past any practical TTL.
+/// Slots per level: as many as a `u64` has bits.
 pub const WHEEL_SIZE: usize = 64;
 
-/// The number of hierarchical levels.
+/// The number of levels. Together they reach `WHEEL_SIZE.pow(LEVELS)` ticks ahead, 19 days. A
+/// deadline beyond that goes round the last level until it is near enough.
 pub const LEVELS: usize = 4;
 
-/// The maximum number of elapsed ticks a single [`TimingWheel::advance`] processes
-/// (the tick-walk bound). [`crate::TimingWheel::advance`]'s `max` caps the POPPED keys,
-/// but without this an idle gap would still cost O(gap) ticks of cascade/drain work on
-/// the first command after the gap. With this cap the per-call work is bounded; the
-/// wheel carries `current_tick` forward so subsequent commands (and the 3c background
-/// timer) converge to `now`. An EMPTY wheel skips the walk entirely (O(1)
-/// fast-forward), so this cap only ever binds a non-empty, sparsely-populated wheel
-/// crossed by a large gap; the lazy-read backstop remains the correctness guarantee,
-/// so a deferred tick only delays idle-memory reclamation, never observation.
-pub const MAX_TICKS_PER_CALL: u64 = 4 * WHEEL_SIZE as u64;
+/// How many timers [`TimingWheel::advance`] moves down for each one that it may hand out. A move
+/// takes about ten nanoseconds. No timer moves more often than there are levels.
+const MOVES: usize = 4;
 
-/// A registered expiry: the `(db, key)` the active drain will offer for reclamation
-/// once its tick is reached. The deadline is carried so cascading can re-bucket it
-/// at a finer level without re-deriving it.
-#[derive(Debug, Clone)]
-struct Pending {
-    db: u32,
-    key: Box<[u8]>,
-    /// The absolute deadline this entry was registered for, as a tick index
-    /// (`deadline_ms / TICK_MS`). Cascading re-buckets against this.
-    tick: u64,
+/// A slot is this many bits of a tick.
+const SLOT_BITS: u32 = WHEEL_SIZE.trailing_zeros();
+
+/// If the clock is set back by no more than this many ticks, a minute, the wheel waits for it.
+const PATIENCE: u32 = 600;
+
+/// The wheel starts at this tick, in the middle of what a `u32` can count. That leaves almost seven
+/// years on either side.
+const START: u32 = 1 << 31;
+
+/// The tick of a deadline that is too far away to count.
+const FAR: u32 = u32::MAX;
+
+/// The tick of a timer that is to come out as soon as possible, whatever its deadline is.
+const AT_ONCE: u32 = 0;
+
+/// What the owner of the wheel gives it for a deadline, and gets back when the deadline has passed.
+/// To the wheel these are just numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timer {
+    /// The hash by which the owner finds the key.
+    pub hash: u64,
+    /// Whatever else the owner has to know.
+    pub tag: u32,
 }
 
-/// A per-shard hierarchical timing wheel keyed by absolute deadline ([`UnixMillis`]).
-///
-/// The owning core registers a deadline whenever a command sets a TTL and drains due
-/// entries with [`TimingWheel::advance`]. See the module docs for why a stale entry
-/// is harmless (the active drain re-checks the store's real `expire_at`).
-#[derive(Debug)]
-pub struct TimingWheel {
-    /// `slots[level][slot]` is the queue of pending entries bucketed at that level.
-    /// Level 0 is the finest ([`TICK_MS`] per slot); each higher level's slot spans
-    /// `WHEEL_SIZE` times the level below it.
-    slots: Vec<Vec<Queue<Pending>>>,
-    /// The current logical tick the wheel has advanced to (`now_ms / TICK_MS`). An
-    /// entry whose tick is `<= current_tick` has had its deadline reached. `None`
-    /// until the first `advance` establishes the time base; the first advance does
-    /// not fire anything (it only sets the origin), matching the Valkey
-    /// `now > deadline` boundary, where a key registered for the current tick is not
-    /// yet due.
-    current_tick: Option<u64>,
-    /// The number of entries currently registered.
-    len: usize,
-    /// What the entries take: see [`Self::bytes`].
-    bytes: usize,
-    /// The slot [`Self::sweep`] is at, counted through all levels (`level * WHEEL_SIZE + slot`).
-    hand: usize,
-    /// How many of the entries in that slot the sweep has not looked at yet. They are the ones at
-    /// the front of the queue: an entry that is kept goes to the back, and so does a new one.
-    unseen: usize,
+/// A timer in the wheel. The fields of [`Timer`] are on their own here, so that it takes 16 bytes.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    hash: u64,
+    tag: u32,
+    /// The tick of the deadline, counted from [`TimingWheel::origin`].
+    tick: u32,
 }
 
-impl Default for TimingWheel {
-    fn default() -> Self {
-        Self::new()
+impl Entry {
+    fn timer(self) -> Timer {
+        Timer {
+            hash: self.hash,
+            tag: self.tag,
+        }
     }
 }
 
+/// See the module documentation.
+#[derive(Debug)]
+pub struct TimingWheel {
+    /// Slot `s` of level `l` is at `l * WHEEL_SIZE + s`.
+    slots: Vec<Queue<Entry>>,
+    /// Which slots are not empty: bit `s` of `filled[l]`.
+    filled: [u64; LEVELS],
+    /// Timers whose slot has had its time, on their way to a lower level.
+    falling: Vec<Queue<Entry>>,
+    /// The tick, counted from 1970, that ticks are counted from in here.
+    origin: u64,
+    /// The tick that the wheel is at. All timers before it have been handed out.
+    current: u32,
+    len: usize,
+    bytes: usize,
+    /// The slot that [`Self::sweep`] is at.
+    hand: usize,
+    /// How many timers in that slot the sweep has not looked at yet. They are the ones at the front
+    /// of the queue: a timer that stays goes to the back, and so does a new one.
+    unseen: usize,
+}
+
 impl TimingWheel {
-    /// A fresh, empty wheel with no time base yet (the first [`Self::advance`]
-    /// establishes the origin tick).
+    /// An empty wheel that is at the time `now`.
+    ///
+    /// If [`Self::advance`] is called with an earlier time later, or with one that is years ahead, the
+    /// wheel starts anew then.
     #[must_use]
-    pub fn new() -> Self {
-        let mut slots = Vec::with_capacity(LEVELS);
-        for _ in 0..LEVELS {
-            let mut level = Vec::with_capacity(WHEEL_SIZE);
-            for _ in 0..WHEEL_SIZE {
-                level.push(Queue::default());
-            }
-            slots.push(level);
-        }
-        TimingWheel {
-            slots,
-            current_tick: None,
+    pub fn new(now: UnixMillis) -> Self {
+        let mut wheel = TimingWheel {
+            slots: std::iter::repeat_with(Queue::default)
+                .take(LEVELS * WHEEL_SIZE)
+                .collect(),
+            filled: [0; LEVELS],
+            falling: Vec::new(),
+            origin: 0,
+            current: 0,
             len: 0,
             bytes: 0,
             hand: 0,
             unseen: 0,
-        }
+        };
+        wheel.start_at(now);
+        wheel
     }
 
-    /// The number of entries currently registered.
+    /// The number of timers in the wheel, old ones included.
     #[must_use]
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Whether the wheel holds no entries.
+    /// Whether there is no timer in the wheel.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// What the entries cost the allocator: the copies of the keys and the queues they are in.
-    /// The frame of the wheel (20 KiB, the same for every shard) is not part of it, so an empty
-    /// wheel says 0.
+    /// What the timers cost the allocator. The frame of the wheel, 20 KiB, is not part of it, so
+    /// this is 0 for an empty wheel.
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
     }
 
-    /// Whether two deadlines end up in the same place, so that one entry does for both.
+    /// Hand `timer` out when `deadline` has passed.
+    pub fn register(&mut self, deadline: UnixMillis, timer: Timer) {
+        self.enqueue(Entry {
+            hash: timer.hash,
+            tag: timer.tag,
+            tick: self.tick_of(deadline),
+        });
+    }
+
+    /// Whether there is anything to do for [`Self::advance`] at `now`.
+    #[inline]
     #[must_use]
-    pub fn same_tick(a: UnixMillis, b: UnixMillis) -> bool {
-        a.0 / TICK_MS == b.0 / TICK_MS
+    pub fn is_behind(&self, now: UnixMillis) -> bool {
+        let now = self.tick_of(now);
+        now > self.current || !self.falling.is_empty() || self.is_far_ahead_of(now)
     }
 
-    /// Put an entry at the back of a slot. The caller has counted the entry and its key.
-    fn enqueue(&mut self, (level, slot): (usize, usize), entry: Pending) {
-        let queue = &mut self.slots[level][slot];
-        let before = queue.bytes();
-        queue.push_back(entry);
-        self.bytes = self.bytes - before + queue.bytes();
-    }
-
-    /// Take the entry at the front of a slot out of the wheel.
-    fn dequeue(&mut self, (level, slot): (usize, usize)) -> Option<Pending> {
-        let queue = &mut self.slots[level][slot];
-        let before = queue.bytes();
-        let entry = queue.pop_front()?;
-        self.len -= 1;
-        self.bytes = self.bytes - before + queue.bytes() - allocated_size(entry.key.len());
-        Some(entry)
-    }
-
-    /// The span, in ticks, of one slot at `level` (`WHEEL_SIZE^level`).
-    fn level_span(level: usize) -> u64 {
-        (WHEEL_SIZE as u64).pow(level as u32)
-    }
-
-    /// Pick the level and slot for an entry whose deadline is `tick`, given the
-    /// wheel is currently at `base` ticks. The entry lands in the LOWEST level whose
-    /// per-slot span still distinguishes its remaining delay; a deadline already at
-    /// or behind `base` is bucketed into level 0's current slot so the next advance
-    /// offers it immediately.
-    fn position(base: u64, tick: u64) -> (usize, usize) {
-        let delay = tick.saturating_sub(base);
-        // A deadline already at or behind `base` (delay == 0) must land in level 0's
-        // CURRENT slot (`base % WHEEL_SIZE`), NOT `tick % WHEEL_SIZE`: a past `tick`
-        // hashes to a slot the forward sweep already passed, so it would wait a full
-        // WHEEL_SIZE-tick revolution before being drained. Bucketing it at the current
-        // slot lets the very next advance (which drains `base`'s slot) retire it.
-        if delay == 0 {
-            return (0, (base % WHEEL_SIZE as u64) as usize);
-        }
-        // Find the finest level whose total span (WHEEL_SIZE slots) covers `delay`.
-        for level in 0..LEVELS {
-            let span = Self::level_span(level);
-            if delay < span * WHEEL_SIZE as u64 {
-                // Slot within this level: which of the WHEEL_SIZE buckets at this
-                // resolution the absolute `tick` falls into.
-                let slot = ((tick / span) % WHEEL_SIZE as u64) as usize;
-                return (level, slot);
-            }
-        }
-        // Beyond the top level's reach: clamp into the top level's slot for `tick`
-        // (a deadline ~52 years out with the defaults; it cascades down as time
-        // approaches). Correctness is unaffected because the lazy backstop governs.
-        let top = LEVELS - 1;
-        let span = Self::level_span(top);
-        let slot = ((tick / span) % WHEEL_SIZE as u64) as usize;
-        (top, slot)
-    }
-
-    /// Register `(db, key)` to be offered for reclamation once `deadline` has passed.
+    /// Go on to `now` and return up to `max` timers whose deadline has passed. A deadline has passed
+    /// for the wheel when its tick is over.
     ///
-    /// Registration is append-only and need not be consistent with the store's real
-    /// `expire_at` (the active drain re-checks before deleting; see the module docs),
-    /// so a re-TTL or PERSIST simply leaves a harmless stale entry rather than
-    /// requiring a wheel update. Cheap: O(1) amortized.
-    pub fn register(&mut self, db: u32, key: &[u8], deadline: UnixMillis) {
-        let tick = deadline.0 / TICK_MS;
-        let base = self.current_tick.unwrap_or(tick);
-        self.len += 1;
-        self.bytes += allocated_size(key.len());
-        self.enqueue(
-            Self::position(base, tick),
-            Pending {
-                db,
-                key: key.into(),
-                tick,
-            },
-        );
-    }
-
-    /// Forget every entry. For an owner who knows that no key has a deadline any more.
-    pub fn clear(&mut self) {
-        for queue in self.slots.iter_mut().flatten() {
-            // Mostly there are few entries, or a single one: a lock that has been released.
-            if !queue.is_empty() {
-                *queue = Queue::default();
-            }
-        }
-        self.len = 0;
-        self.bytes = 0;
-        self.unseen = 0;
-    }
-
-    /// Look at up to `looks` entries and drop those that are stale: the key is gone, or its
-    /// deadline is in another tick than the one the entry stands for. `deadline_of` says what
-    /// deadline a key has now.
+    /// This does only so much work at once. As long as [`Self::is_behind`] says so there may be more
+    /// to come, and another call goes on from there.
     ///
-    /// Each call goes on where the last one stopped and the sweep goes round the wheel, so every
-    /// entry gets its turn. When `k` keys are rewritten all the time and the wheel is allowed one
-    /// and a half entries per key, one to two looks for each rewrite keep it there.
+    /// A timer can come out too early, if its deadline was years away when it went in, or if the
+    /// clock is set back later. Then its owner has to register it again.
+    pub fn advance(&mut self, now: UnixMillis, max: usize) -> Vec<Timer> {
+        let mut now_tick = self.tick_of(now);
+        // In a few years there would be no numbers left.
+        if self.is_far_ahead_of(now_tick) || now_tick > START + START / 2 {
+            self.start_at(now);
+            now_tick = self.current;
+        }
+        let mut due = Vec::new();
+        let mut moves = max * MOVES;
+        loop {
+            while !self.falling.is_empty() {
+                if moves == 0 {
+                    return due;
+                }
+                moves -= 1;
+                if let Some(entry) = self.next_falling() {
+                    self.enqueue(entry);
+                }
+            }
+            if self.current >= now_tick {
+                return due;
+            }
+            let slot = self.current as usize % WHEEL_SIZE;
+            while due.len() < max {
+                let Some(entry) = self.dequeue(slot) else {
+                    break;
+                };
+                due.push(entry.timer());
+            }
+            if due.len() >= max {
+                return due;
+            }
+            self.turn_to(self.next_stop().min(now_tick));
+        }
+    }
+
+    /// Look at up to `looks` timers and drop the old ones. `deadline_of` says which deadline the key
+    /// of a timer has now, or `None` if the key is gone or has another timer.
+    ///
+    /// Each call goes on where the last one stopped, so every timer gets its turn. When `k` keys are
+    /// rewritten all the time and there may be one and a half timers for each of them, one to two
+    /// looks for each rewrite keep it at that.
     pub fn sweep(
         &mut self,
         looks: usize,
-        mut deadline_of: impl FnMut(u32, &[u8]) -> Option<UnixMillis>,
+        mut deadline_of: impl FnMut(Timer) -> Option<UnixMillis>,
     ) {
         for _ in 0..looks {
             if self.len == 0 {
                 return;
             }
-            let slot = |hand: usize| (hand / WHEEL_SIZE, hand % WHEEL_SIZE);
-            let mut at = slot(self.hand);
-            // Entries may have fired or moved on to a finer level since the last call.
-            self.unseen = self.unseen.min(self.slots[at.0][at.1].len());
+            // Those that are on their way down come first, and what is kept of them has arrived.
+            if let Some(entry) = self.next_falling() {
+                if self.is_current(entry, &mut deadline_of) {
+                    self.enqueue(entry);
+                }
+                continue;
+            }
+            // Timers may have left the slot since the last call.
+            self.unseen = self.unseen.min(self.slots[self.hand].len());
             while self.unseen == 0 {
-                self.hand = (self.hand + 1) % (LEVELS * WHEEL_SIZE);
-                at = slot(self.hand);
-                self.unseen = self.slots[at.0][at.1].len();
+                self.hand = (self.hand + 1) % self.slots.len();
+                self.unseen = self.slots[self.hand].len();
             }
             self.unseen -= 1;
-            let queue = &mut self.slots[at.0][at.1];
-            let current = queue.front().is_some_and(|entry| {
-                deadline_of(entry.db, &entry.key)
-                    .is_some_and(|deadline| deadline.0 / TICK_MS == entry.tick)
-            });
-            if current {
+            let Some(&entry) = self.slots[self.hand].front() else {
+                return;
+            };
+            if self.is_current(entry, &mut deadline_of) {
+                let queue = &mut self.slots[self.hand];
                 let before = queue.bytes();
                 queue.rotate();
                 self.bytes = self.bytes - before + queue.bytes();
             } else {
-                self.dequeue(at);
+                self.dequeue(self.hand);
             }
         }
     }
 
-    /// Advance the wheel to `now` and pop up to `max` entries whose deadline has
-    /// strictly passed (the Valkey boundary `now > deadline`, i.e. tick strictly
-    /// before the current `now` tick); entries exactly at `now == deadline` stay.
-    /// Returns the `(db, key)` pairs the caller should attempt to reclaim (after
-    /// re-checking the store's real `expire_at`).
-    ///
-    /// Cascades coarse-level entries down into finer levels as ticks elapse. The
-    /// `max` bound keeps the drain off the command-path critical section: the caller
-    /// uses a small cap (e.g. `MAX_RECLAIM_PER_CALL`) so a flood of co-expiring keys
-    /// is reclaimed across several calls instead of stalling one command. Entries not
-    /// returned this call remain bucketed in level 0's elapsed slots and are returned
-    /// by a subsequent advance.
-    ///
-    /// The first advance only establishes the time origin (it sets `current_tick`
-    /// and returns nothing), so a deadline registered before any advance is measured
-    /// against real elapsed ticks rather than firing spuriously at startup.
-    ///
-    /// ## Bounded per-call work across an idle gap (#4)
-    ///
-    /// The `max` cap bounds the POPPED keys, but the tick WALK is bounded too: an EMPTY
-    /// wheel fast-forwards `current_tick` to `now_tick` in O(1) (the common idle case),
-    /// and a non-empty wheel processes at most [`MAX_TICKS_PER_CALL`] elapsed ticks per
-    /// call, carrying `current_tick` forward so later commands converge. So the first
-    /// command after a long idle gap does NOT pay O(gap).
-    pub fn advance(&mut self, now: UnixMillis, max: usize) -> Vec<(u32, Box<[u8]>)> {
-        let now_tick = now.0 / TICK_MS;
-        let Some(mut cur) = self.current_tick else {
-            self.current_tick = Some(now_tick);
-            return Vec::new();
-        };
-        if max == 0 {
-            // Nothing to pop; do not move the clock so a later non-zero-max call still
-            // cascades these ticks. (A zero-budget drain is a no-op.)
-            return Vec::new();
-        }
-
-        // O(1) empty-wheel fast-forward (the #4 advance bound): with no registered
-        // entries there is nothing to cascade or drain across the elapsed ticks, so jump
-        // straight to `now_tick` instead of walking each tick. This is the common case
-        // for the first command after an idle gap, which otherwise paid O(gap).
+    /// Forget all timers. For an owner who knows that no key has a deadline any more.
+    pub fn clear(&mut self) {
         if self.len == 0 {
-            self.current_tick = Some(now_tick);
-            return Vec::new();
+            return;
         }
-
-        let mut due: Vec<(u32, Box<[u8]>)> = Vec::new();
-
-        // Bound the tick walk to MAX_TICKS_PER_CALL elapsed ticks (the #4 advance
-        // bound): even a non-empty, sparsely-populated wheel crossed by a large gap pays
-        // only O(cap) per call, and `current_tick` carries forward so subsequent
-        // commands converge to `now`. The reclamation stays bounded; the lazy backstop
-        // is the correctness guarantee.
-        let walk_limit = now_tick.min(cur.saturating_add(MAX_TICKS_PER_CALL));
-
-        // Walk tick by tick from the current position up to (but NOT including)
-        // now_tick: a key with deadline tick T is due only once we have advanced PAST
-        // T (now_tick > T), matching `now > deadline`. At each elapsed tick we cascade
-        // higher levels down, then drain level 0's slot for that tick.
-        while cur < walk_limit {
-            // The tick we are about to retire is `cur` (entries due strictly before
-            // now_tick). Cascade higher levels at level boundaries so their entries
-            // reach finer slots before we drain.
-            self.cascade(cur);
-
-            let slot = (cur % WHEEL_SIZE as u64) as usize;
-            // Drain this slot up to the remaining budget.
-            while due.len() < max {
-                let Some(p) = self.dequeue((0, slot)) else {
-                    break;
-                };
-                due.push((p.db, p.key));
+        for queue in &mut self.slots {
+            // Mostly there are few timers, or a single one: of a lock that was released.
+            if !queue.is_empty() {
+                *queue = Queue::default();
             }
-            if due.len() >= max {
-                // Budget exhausted mid-slot: keep `current_tick` at `cur` so the
-                // remaining entries in this (and later) elapsed slots are drained by
-                // the next call. We have NOT finished retiring `cur`.
-                self.current_tick = Some(cur);
-                return due;
-            }
-            cur += 1;
         }
-
-        self.current_tick = Some(cur);
-        due
+        self.falling.clear();
+        self.filled = [0; LEVELS];
+        self.len = 0;
+        self.bytes = 0;
+        self.unseen = 0;
     }
 
-    /// Cascade entries from higher levels down toward level 0 as the wheel reaches a
-    /// level boundary at `tick`. When `tick` crosses a slot boundary of level
-    /// `level >= 1` (i.e. `tick` is a multiple of that level's span), the entries in
-    /// that level's now-current slot are re-bucketed into the appropriate finer level
-    /// against the new base, so they land in level 0 by the time their tick is
-    /// retired.
-    fn cascade(&mut self, tick: u64) {
+    /// All timers, in no particular order. For tests.
+    #[doc(hidden)]
+    pub fn iter(&self) -> impl Iterator<Item = Timer> {
+        let queues = self.slots.iter().chain(&self.falling);
+        queues.flat_map(Queue::iter).map(|entry| entry.timer())
+    }
+
+    fn is_current(
+        &self,
+        entry: Entry,
+        deadline_of: &mut impl FnMut(Timer) -> Option<UnixMillis>,
+    ) -> bool {
+        entry.tick == AT_ONCE
+            || deadline_of(entry.timer()).is_some_and(|at| self.tick_of(at) == entry.tick)
+    }
+
+    #[inline]
+    fn tick_of(&self, at: UnixMillis) -> u32 {
+        let tick = (at.0 / TICK_MS).saturating_sub(self.origin);
+        u32::try_from(tick).unwrap_or(FAR)
+    }
+
+    /// Whether the clock was set back so far that it is no use to wait for it.
+    #[inline]
+    fn is_far_ahead_of(&self, now_tick: u32) -> bool {
+        now_tick.saturating_add(PATIENCE) < self.current
+    }
+
+    /// Set the clock of the wheel to `now`, however far that is from where it was. All timers have
+    /// to find their slots again.
+    #[cold]
+    fn start_at(&mut self, now: UnixMillis) {
+        let old_origin = self.origin;
+        self.origin = (now.0 / TICK_MS).saturating_sub(START.into());
+        self.current = self.tick_of(now);
+        for at in 0..self.slots.len() {
+            self.release(at);
+        }
+        for entry in self.falling.iter_mut().flat_map(Queue::iter_mut) {
+            entry.tick = match entry.tick {
+                // It may be near enough to count now, but only the owner knows the deadline.
+                FAR | AT_ONCE => AT_ONCE,
+                tick => {
+                    let tick = (old_origin + u64::from(tick)).saturating_sub(self.origin);
+                    u32::try_from(tick).unwrap_or(FAR)
+                }
+            };
+        }
+    }
+
+    /// The slot for a timer with the deadline `tick`.
+    #[inline]
+    fn slot_for(&self, tick: u32) -> usize {
+        // A deadline that has passed already goes into the slot that is emptied next.
+        let tick = tick.max(self.current);
+        let bits = u32::BITS - (tick - self.current).leading_zeros();
+        // The first level is for delays of up to SLOT_BITS bits, and so on.
+        let level = (bits.saturating_sub(1) / SLOT_BITS).min(LEVELS as u32 - 1);
+        level as usize * WHEEL_SIZE + (tick >> (SLOT_BITS * level)) as usize % WHEEL_SIZE
+    }
+
+    #[inline]
+    fn enqueue(&mut self, entry: Entry) {
+        let at = self.slot_for(entry.tick);
+        let queue = &mut self.slots[at];
+        let before = queue.bytes();
+        queue.push_back(entry);
+        self.bytes = self.bytes - before + queue.bytes();
+        self.len += 1;
+        self.filled[at / WHEEL_SIZE] |= 1 << (at % WHEEL_SIZE);
+    }
+
+    /// Take the timer at the front of a slot out of the wheel.
+    fn dequeue(&mut self, at: usize) -> Option<Entry> {
+        let queue = &mut self.slots[at];
+        let before = queue.bytes();
+        let entry = queue.pop_front()?;
+        self.bytes = self.bytes - before + queue.bytes();
+        self.len -= 1;
+        if queue.is_empty() {
+            self.filled[at / WHEEL_SIZE] &= !(1 << (at % WHEEL_SIZE));
+        }
+        Some(entry)
+    }
+
+    /// Take the next timer that is on its way down out of the wheel.
+    fn next_falling(&mut self) -> Option<Entry> {
+        let queue = self.falling.last_mut()?;
+        let before = queue.bytes();
+        let entry = queue.pop_front()?;
+        self.bytes = self.bytes - before + queue.bytes();
+        self.len -= 1;
+        if queue.is_empty() {
+            self.falling.pop();
+        }
+        Some(entry)
+    }
+
+    /// Send the timers of a slot on their way down.
+    fn release(&mut self, at: usize) {
+        if !self.slots[at].is_empty() {
+            self.falling.push(std::mem::take(&mut self.slots[at]));
+            self.filled[at / WHEEL_SIZE] &= !(1 << (at % WHEEL_SIZE));
+        }
+    }
+
+    /// The first tick after the current one at which a slot has its time that is not empty. `FAR`
+    /// if there is none.
+    fn next_stop(&self) -> u32 {
+        let mut stop = FAR;
+        for (level, &filled) in self.filled.iter().enumerate() {
+            let bits = SLOT_BITS * level as u32;
+            // The slots of this level whose time is yet to come are the next WHEEL_SIZE ones, and
+            // this is the first of them.
+            let first = (self.current >> bits) + 1;
+            let empty = filled
+                .rotate_right(first % WHEEL_SIZE as u32)
+                .trailing_zeros();
+            if empty < u64::BITS {
+                stop = stop.min((first + empty) << bits);
+            }
+        }
+        stop
+    }
+
+    /// The current tick is over, and nothing happens before `tick`.
+    fn turn_to(&mut self, tick: u32) {
+        self.current = tick;
         for level in 1..LEVELS {
-            let span = Self::level_span(level);
-            // Only re-bucket this level when `tick` is at one of its slot boundaries
-            // (its resolution): between boundaries the level's contents are not yet
-            // ready to move down.
-            if tick % span != 0 {
-                continue;
+            let bits = SLOT_BITS * level as u32;
+            if tick.trailing_zeros() < bits {
+                return;
             }
-            let slot = ((tick / span) % WHEEL_SIZE as u64) as usize;
-            if self.slots[level][slot].is_empty() {
-                continue;
-            }
-            let drained = std::mem::take(&mut self.slots[level][slot]);
-            self.bytes -= drained.bytes();
-            for p in drained {
-                // Re-bucket against the new base `tick`; an entry whose deadline is
-                // now within a finer level moves there, otherwise it stays at this
-                // resolution one slot further along (handled by position()).
-                self.enqueue(Self::position(tick, p.tick), p);
-            }
+            self.release(level * WHEEL_SIZE + (tick >> bits) as usize % WHEEL_SIZE);
         }
     }
 }
@@ -437,292 +427,37 @@ impl TimingWheel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    /// A moment in our days, in milliseconds. It is not at the start of a tick.
+    const TODAY: u64 = 1_797_000_000_050;
+    const HOUR: u64 = 3_600_000;
+    const DAY: u64 = 24 * HOUR;
 
     fn ms(t: u64) -> UnixMillis {
         UnixMillis(t)
     }
 
-    /// Drain every due entry at `now`, advancing repeatedly until the wheel has both
-    /// fully caught up to `now_tick` AND popped everything due. A single `advance` is
-    /// bounded (the #4 per-call tick cap + the `max` pop cap), so "an empty batch" no
-    /// longer means "fully drained": we keep going until `current_tick == now_tick` and
-    /// a final advance yields nothing.
-    fn drain_all(w: &mut TimingWheel, now: UnixMillis, max: usize) -> Vec<Vec<u8>> {
-        let now_tick = now.0 / TICK_MS;
-        let mut out = Vec::new();
-        loop {
-            let batch = w.advance(now, max);
-            let empty = batch.is_empty();
-            for (_, k) in batch {
-                out.push(k.into_vec());
-            }
-            // Stop once the wheel has caught up to `now` AND the last advance popped
-            // nothing (no more due entries this tick).
-            if empty && w.current_tick == Some(now_tick) {
-                break;
+    fn timer(i: u64) -> Timer {
+        Timer {
+            hash: i,
+            tag: !(i as u32),
+        }
+    }
+
+    /// Everything that is due at `now`, handed out `max` at a time.
+    fn all_due(w: &mut TimingWheel, now: u64, max: usize) -> Vec<u64> {
+        let mut due = Vec::new();
+        while w.is_behind(ms(now)) {
+            let some = w.advance(ms(now), max);
+            assert!(some.len() <= max);
+            for t in some {
+                assert_eq!(t, timer(t.hash));
+                due.push(t.hash);
             }
         }
-        out
-    }
-
-    #[test]
-    fn first_advance_sets_origin_and_fires_nothing() {
-        let mut w = TimingWheel::new();
-        w.register(0, b"k", ms(50));
-        // Before any time base, the first advance only establishes the origin.
-        let fired = w.advance(ms(10_000), 100);
-        assert!(fired.is_empty(), "first advance must not fire");
-        assert_eq!(w.len(), 1, "the entry is still registered");
-    }
-
-    #[test]
-    fn alive_at_deadline_due_one_tick_past() {
-        // Valkey boundary `now > deadline`: a key with deadline D is ALIVE at now==D
-        // and due only once now strictly exceeds D by at least one tick.
-        let mut w = TimingWheel::new();
-        // Establish the origin at t=0.
-        assert!(w.advance(ms(0), 100).is_empty());
-        // Deadline at exactly 100ms (tick 1).
-        w.register(0, b"k", ms(100));
-        // At now == 100 (tick 1): the key's tick (1) is not strictly before now_tick
-        // (1), so it is NOT due.
-        assert!(w.advance(ms(100), 100).is_empty(), "alive at deadline");
-        // At now == 200 (tick 2): now_tick 2 > deadline tick 1, so it fires.
-        let fired = w.advance(ms(200), 100);
-        assert_eq!(fired.len(), 1);
-        assert_eq!(fired[0].1.as_ref(), b"k");
-        assert!(w.is_empty());
-    }
-
-    #[test]
-    fn advance_yields_exactly_due_keys_none_early() {
-        let mut w = TimingWheel::new();
-        assert!(w.advance(ms(0), 100).is_empty());
-        w.register(0, b"soon", ms(100)); // tick 1
-        w.register(0, b"later", ms(1_000)); // tick 10
-        // Advance to t=500 (tick 5): only "soon" (tick 1 < 5) is due; "later" is not.
-        let fired = w.advance(ms(500), 100);
-        assert_eq!(fired.len(), 1);
-        assert_eq!(fired[0].1.as_ref(), b"soon");
-        // "later" is still registered.
-        assert_eq!(w.len(), 1);
-        // Advance past tick 10 -> "later" fires.
-        let fired2 = w.advance(ms(1_100), 100);
-        assert_eq!(fired2.len(), 1);
-        assert_eq!(fired2[0].1.as_ref(), b"later");
-        assert!(w.is_empty());
-    }
-
-    #[test]
-    fn bounded_drain_takes_ceil_n_over_m_advances() {
-        // N due entries, max M per advance => ceil(N/M) advances to drain all.
-        let mut w = TimingWheel::new();
-        assert!(w.advance(ms(0), 100).is_empty());
-        let n = 25usize;
-        for i in 0..n {
-            // All share the same tick (1) so they are all due at once.
-            w.register(0, format!("k{i}").as_bytes(), ms(100));
-        }
-        let m = 10usize;
-        let now = ms(10_000);
-        let mut advances = 0;
-        let mut total = 0;
-        loop {
-            let batch = w.advance(now, m);
-            if batch.is_empty() {
-                break;
-            }
-            advances += 1;
-            total += batch.len();
-            assert!(batch.len() <= m, "each advance respects the max bound");
-        }
-        assert_eq!(total, n, "all entries eventually drained");
-        // ceil(25/10) = 3.
-        assert_eq!(advances, 3, "ceil(N/M) advances");
-        assert!(w.is_empty());
-    }
-
-    #[test]
-    fn cascade_across_levels_brings_distant_deadline_due() {
-        // A deadline far enough out to land in a higher level must cascade down and
-        // still fire at the right tick.
-        let mut w = TimingWheel::new();
-        assert!(w.advance(ms(0), 100).is_empty());
-        // Level 0 spans TICK_MS*WHEEL_SIZE = 100*64 = 6400ms. Pick a deadline beyond
-        // that so it starts in level 1+.
-        let deadline = TICK_MS * (WHEEL_SIZE as u64) * 3; // tick 192, in level 1
-        w.register(0, b"far", ms(deadline));
-        // Not due before the deadline tick.
-        assert!(
-            w.advance(ms(deadline), 100).is_empty(),
-            "alive at the deadline tick"
-        );
-        // Due once strictly past (advance one full tick beyond).
-        let fired = w.advance(ms(deadline + TICK_MS), 100);
-        assert_eq!(fired.len(), 1, "cascaded entry fires after its deadline");
-        assert_eq!(fired[0].1.as_ref(), b"far");
-        assert!(w.is_empty());
-    }
-
-    #[test]
-    fn many_distinct_deadlines_fire_in_order_across_levels() {
-        let mut w = TimingWheel::new();
-        assert!(w.advance(ms(0), 100).is_empty());
-        // A spread of deadlines crossing level boundaries.
-        let deadlines = [
-            100u64,    // level 0
-            6_400,     // level 0 edge / level 1 start
-            12_800,    // level 1
-            409_600,   // level 2 range
-            1_000_000, // level 2/3
-        ];
-        for (i, d) in deadlines.iter().enumerate() {
-            w.register(0, format!("k{i}").as_bytes(), ms(*d));
-        }
-        // Drain fully at a time well past the largest deadline.
-        let fired = drain_all(&mut w, ms(2_000_000), 100);
-        assert_eq!(fired.len(), deadlines.len(), "all distinct deadlines fired");
-        assert!(w.is_empty());
-    }
-
-    #[test]
-    fn determinism_under_fixed_now_sequence() {
-        // The same registrations replayed against the same `now` sequence yield the
-        // identical due-key sequence (ADR-0003: the wheel reads time only via `now`).
-        let run = || -> Vec<(u32, Vec<u8>)> {
-            let mut w = TimingWheel::new();
-            w.advance(ms(0), 100);
-            for i in 0..50u32 {
-                w.register(
-                    i % 3,
-                    format!("key{i}").as_bytes(),
-                    ms(100 + u64::from(i) * 37),
-                );
-            }
-            let mut out = Vec::new();
-            // A fixed sequence of advances.
-            for step in [200u64, 600, 1_500, 3_000, 10_000] {
-                for (db, k) in w.advance(ms(step), 7) {
-                    out.push((db, k.into_vec()));
-                }
-                // Drain the rest at this step with the same bounded cap.
-                loop {
-                    let b = w.advance(ms(step), 7);
-                    if b.is_empty() {
-                        break;
-                    }
-                    for (db, k) in b {
-                        out.push((db, k.into_vec()));
-                    }
-                }
-            }
-            out
-        };
-        let a = run();
-        let b = run();
-        assert_eq!(a, b, "identical now sequence => identical due sequence");
-        assert_eq!(a.len(), 50, "every registered key eventually fired");
-    }
-
-    #[test]
-    fn past_deadline_fires_on_the_immediately_following_advance() {
-        // The #3 fix: a deadline already at or behind the wheel base must be bucketed
-        // into level 0's CURRENT slot, so the very next advance (one tick past the base)
-        // retires it, instead of waiting up to a full WHEEL_SIZE-tick revolution.
-        let mut w = TimingWheel::new();
-        // Establish the origin well into the wheel (base tick 1000 -> slot 1000 % 64).
-        assert!(w.advance(ms(1000 * TICK_MS), 100).is_empty());
-        // Register a deadline FAR in the past (tick 3, base tick 1000).
-        w.register(0, b"stale", ms(3 * TICK_MS));
-        assert_eq!(w.len(), 1);
-        // The immediately-following advance (one tick past the base) fires it; the old
-        // tick%WHEEL_SIZE bucketing would have parked it ~a revolution away.
-        let fired = w.advance(ms(1001 * TICK_MS), 100);
-        assert_eq!(fired.len(), 1, "past deadline fires on the next advance");
-        assert_eq!(fired[0].1.as_ref(), b"stale");
-        assert!(w.is_empty());
-    }
-
-    #[test]
-    fn empty_wheel_fast_forwards_over_a_huge_gap_in_o1() {
-        // The #4 fix (a): an EMPTY wheel advanced across an enormous idle gap does NOT
-        // walk every tick; it fast-forwards current_tick to now_tick in O(1) and returns
-        // immediately. A 30-day gap is ~25.9M ticks (TICK_MS=100); walking it would be
-        // O(gap), here it is a single jump.
-        let mut w = TimingWheel::new();
-        assert!(w.advance(ms(0), 100).is_empty()); // origin at tick 0
-        let huge = 30u64 * 24 * 60 * 60 * 1000; // 30 days in ms
-        let fired = w.advance(ms(huge), 100);
-        assert!(fired.is_empty(), "empty wheel fires nothing across the gap");
-        // current_tick jumped straight to now_tick (no per-tick walk).
-        assert_eq!(w.current_tick, Some(huge / TICK_MS));
-        // A subsequent registration + advance still works against the fast-forwarded
-        // base (no spurious early fire, normal operation resumes).
-        w.register(0, b"k", ms(huge + 100));
-        assert!(
-            w.advance(ms(huge + 100), 100).is_empty(),
-            "alive at deadline"
-        );
-        let fired2 = w.advance(ms(huge + 200), 100);
-        assert_eq!(fired2.len(), 1);
-        assert_eq!(fired2[0].1.as_ref(), b"k");
-    }
-
-    #[test]
-    fn nonempty_wheel_advance_is_bounded_per_call_across_a_gap() {
-        // The #4 fix (b): a non-empty, SPARSE wheel crossed by a large gap processes at
-        // most MAX_TICKS_PER_CALL elapsed ticks per call (bounded work), carrying
-        // current_tick forward so subsequent calls converge. The entry far in the future
-        // is NOT reached in the first bounded call, but current_tick still advanced by
-        // exactly the cap.
-        let mut w = TimingWheel::new();
-        assert!(w.advance(ms(0), 100).is_empty()); // origin at tick 0
-        // One entry whose deadline is well beyond a single capped walk.
-        let far_tick = MAX_TICKS_PER_CALL * 10; // 2560 ticks out
-        w.register(0, b"far", ms(far_tick * TICK_MS));
-        // Advance across the whole gap in ONE call: the walk is capped, so current_tick
-        // advances by exactly MAX_TICKS_PER_CALL (not the full gap) and "far" is not yet
-        // due.
-        let now_tick = far_tick + 1;
-        let fired = w.advance(ms(now_tick * TICK_MS), 100);
-        assert!(
-            fired.is_empty(),
-            "the far entry is not reached in one capped call"
-        );
-        assert_eq!(
-            w.current_tick,
-            Some(MAX_TICKS_PER_CALL),
-            "current_tick advanced by exactly the per-call cap, not the full gap"
-        );
-        // Subsequent calls converge: each advances the (now still non-empty) wheel by up
-        // to the cap until the entry's tick is retired. A bounded number of calls drains
-        // it (here it is reached once current_tick passes far_tick).
-        let mut calls = 0;
-        loop {
-            let batch = w.advance(ms(now_tick * TICK_MS), 100);
-            calls += 1;
-            if !batch.is_empty() {
-                assert_eq!(batch[0].1.as_ref(), b"far");
-                break;
-            }
-            assert!(calls < 100, "must converge in a bounded number of calls");
-        }
-        assert!(w.is_empty());
-    }
-
-    /// What `len` and `bytes` have to be, counted from scratch.
-    fn recount(w: &TimingWheel) -> (usize, usize) {
-        let mut len = 0;
-        let mut bytes = 0;
-        for queue in w.slots.iter().flatten() {
-            len += queue.len();
-            bytes += queue.bytes();
-            bytes += queue
-                .iter()
-                .map(|p| allocated_size(p.key.len()))
-                .sum::<usize>();
-        }
-        (len, bytes)
+        assert!(w.advance(ms(now), max).is_empty(), "it is not behind");
+        due
     }
 
     /// Numbers that look random and are the same in every run.
@@ -736,116 +471,369 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_bytes_are_what_a_recount_says_after_every_step() {
-        let mut number = numbers(1);
-        let mut w = TimingWheel::new();
-        let mut now = 5_000_000;
-        w.advance(ms(now), 1);
-        for step in 0..20_000 {
-            match number(100) {
-                // Deadlines on every level, some of them past, for keys of all lengths.
-                0..=59 => {
-                    let key = vec![b'k'; number(70) as usize];
-                    let reach = 10u64.pow(2 + number(8) as u32);
-                    let deadline = ms(now - 1_000 + number(reach));
-                    w.register(number(3) as u32, &key, deadline);
-                }
-                60..=79 => {
-                    let reach = 10u64.pow(1 + number(6) as u32);
-                    now += number(reach);
-                    w.advance(ms(now), number(200) as usize);
-                }
-                // Half of the entries it looks at are stale.
-                80..=98 => w.sweep(number(50) as usize, |db, key| {
-                    (number(2) == 0).then(|| ms(u64::from(db) + key.len() as u64))
-                }),
-                _ if number(20) == 0 => w.clear(),
-                _ => {}
-            }
-            assert_eq!((w.len(), w.bytes()), recount(&w), "after step {step}");
+    /// Check what the wheel says about itself against a recount.
+    fn check(w: &TimingWheel) {
+        let queues = || w.slots.iter().chain(&w.falling);
+        assert_eq!(w.len(), queues().map(|q| q.iter().count()).sum::<usize>());
+        assert_eq!(w.bytes(), queues().map(Queue::bytes).sum::<usize>());
+        for (at, queue) in w.slots.iter().enumerate() {
+            let filled = w.filled[at / WHEEL_SIZE] >> (at % WHEEL_SIZE) & 1;
+            assert_eq!(filled == 1, !queue.is_empty(), "slot {at}");
         }
-        drain_all(&mut w, ms(now + 200_000_000_000), 1_000);
-        assert_eq!(recount(&w), (0, 0), "an empty wheel takes nothing");
     }
 
     #[test]
-    fn a_sweep_looks_at_every_entry_and_drops_only_the_stale_ones() {
-        let mut w = TimingWheel::new();
-        w.advance(ms(0), 1);
-        // Entries on several levels, and a few of them in the same slot.
-        let deadline = |i: u64| ms(100 + i * i * 70);
-        for i in 0..300u64 {
-            w.register(0, format!("k{i}").as_bytes(), deadline(i));
+    fn a_timer_takes_sixteen_bytes() {
+        assert_eq!(size_of::<Entry>(), 16);
+        let mut w = TimingWheel::new(ms(TODAY));
+        for i in 0..100_000 {
+            w.register(ms(TODAY + HOUR), timer(i));
         }
-        // Every third key is gone, and every third one after it has got a later deadline.
-        let mut looked_at = std::collections::BTreeSet::new();
-        for _ in 0..100 {
-            w.sweep(3, |_, key| {
-                let i: u64 = std::str::from_utf8(&key[1..]).unwrap().parse().unwrap();
-                assert!(looked_at.insert(i), "k{i} had two turns in one round");
-                match i % 3 {
-                    0 => None,
-                    1 => Some(ms(deadline(i).0 + TICK_MS)),
-                    _ => Some(deadline(i)),
+        assert!(w.bytes() < 100_000 * 17, "{}", w.bytes());
+    }
+
+    #[test]
+    fn a_timer_comes_out_when_the_tick_of_its_deadline_is_over() {
+        for delay in [
+            0,
+            1,
+            99,
+            100,
+            6_300,
+            6_400,
+            409_599,
+            HOUR,
+            18 * DAY,
+            90 * DAY,
+        ] {
+            let mut w = TimingWheel::new(ms(TODAY));
+            let deadline = TODAY + delay;
+            w.register(ms(deadline), timer(1));
+            let tick = deadline / TICK_MS * TICK_MS;
+            assert_eq!(all_due(&mut w, tick + TICK_MS - 1, 9), [], "{delay}");
+            assert_eq!(all_due(&mut w, tick + TICK_MS, 9), [1], "{delay}");
+            assert!(w.is_empty());
+        }
+    }
+
+    #[test]
+    fn it_hands_out_what_is_due_and_nothing_else() {
+        for seed in 0..5 {
+            let mut number = numbers(seed);
+            let mut w = TimingWheel::new(ms(TODAY));
+            let mut now = TODAY;
+            let mut model: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            for i in 0..5_000 {
+                // Up to three years ahead, but mostly not, and sometimes in the past.
+                let reach = 10u64.pow(2 + number(10) as u32);
+                let deadline = now - 1_000 + number(reach);
+                w.register(ms(deadline), timer(i));
+                // One in the past comes out at the end of the tick that the wheel is at.
+                let tick = (deadline / TICK_MS).max(w.origin + u64::from(w.current));
+                model.entry(tick).or_default().push(i);
+                if number(10) > 0 {
+                    continue;
                 }
-            });
+                let reach = 10u64.pow(1 + number(8) as u32);
+                now += number(reach);
+                // Sometimes a step or two only, as when there is a lot to do.
+                if number(3) == 0 {
+                    for t in w.advance(ms(now), number(5) as usize) {
+                        let due = model.range_mut(..now / TICK_MS);
+                        let found = due.map(|(_, all)| all).find_map(|all| {
+                            let at = all.iter().position(|&i| i == t.hash)?;
+                            Some(all.swap_remove(at))
+                        });
+                        assert!(found.is_some(), "{} came out at {now}", t.hash);
+                    }
+                } else {
+                    let mut due = all_due(&mut w, now, 1 + number(30) as usize);
+                    let left = model.split_off(&(now / TICK_MS));
+                    let mut expected: Vec<u64> = model.into_values().flatten().collect();
+                    model = left;
+                    due.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(due, expected, "at {now}");
+                }
+                check(&w);
+            }
+            let left = model.values().map(Vec::len).sum::<usize>();
+            assert_eq!(w.len(), left);
+            now += 4 * 365 * DAY;
+            // The wheel has started anew. What was due comes out at the end of the first tick.
+            assert_eq!(all_due(&mut w, now, 100), []);
+            assert_eq!(all_due(&mut w, now + TICK_MS, 100).len(), left);
+            check(&w);
+            assert_eq!((w.len(), w.bytes()), (0, 0));
         }
-        assert_eq!(looked_at.len(), 300, "one round is one look at each entry");
+    }
+
+    #[test]
+    fn many_keys_with_the_same_ttl_do_not_hold_up_a_command() {
+        const KEYS: u64 = 100_000;
+        for ttl in [HOUR, 10 * DAY] {
+            let mut w = TimingWheel::new(ms(TODAY));
+            for i in 0..KEYS {
+                w.register(ms(TODAY + ttl + i / 1_000), timer(i));
+            }
+            let step = ttl / 5_000;
+            let mut now = TODAY;
+            let mut calls = 0;
+            let mut left = KEYS as usize;
+            while now < TODAY + ttl - step {
+                now += if w.is_behind(ms(now)) { 0 } else { step };
+                let before = w.falling.iter().map(Queue::len).sum::<usize>();
+                assert!(w.advance(ms(now), 20).is_empty(), "nothing is due yet");
+                if before > 0 {
+                    calls += 1;
+                    let after = w.falling.iter().map(Queue::len).sum::<usize>();
+                    assert!(before - after <= 20 * MOVES, "one call moves few of them");
+                }
+            }
+            assert!(calls > 1_000, "{calls} calls");
+            // They come out on time, and a few at a time too.
+            now = TODAY + ttl + TICK_MS;
+            while left > 0 {
+                assert!(w.is_behind(ms(now + TICK_MS)));
+                left -= w.advance(ms(now + TICK_MS), 20).len();
+            }
+            check(&w);
+        }
+    }
+
+    #[test]
+    fn time_in_which_nothing_happens_takes_no_time() {
+        let mut w = TimingWheel::new(ms(TODAY));
+        w.register(ms(TODAY + 18 * DAY), timer(1));
+        // One call is enough to go 17 days ahead, or two when the timer moves down on the way.
+        assert!(w.advance(ms(TODAY + 17 * DAY), 1).is_empty());
+        assert!(!w.is_behind(ms(TODAY + 17 * DAY)));
+        assert_eq!(all_due(&mut w, TODAY + 19 * DAY, 1), [1]);
+        assert!(w.advance(ms(TODAY + 1_000 * DAY), 1).is_empty());
+        assert!(!w.is_behind(ms(TODAY + 1_000 * DAY)));
+    }
+
+    #[test]
+    fn nothing_happens_without_a_budget() {
+        let mut w = TimingWheel::new(ms(TODAY));
+        w.register(ms(TODAY), timer(1));
+        w.register(ms(TODAY + 10_000), timer(2));
+        assert!(w.advance(ms(TODAY + HOUR), 0).is_empty());
+        assert!(w.is_behind(ms(TODAY + HOUR)));
+        assert_eq!(all_due(&mut w, TODAY + HOUR, 1), [1, 2]);
+    }
+
+    #[test]
+    fn it_copes_with_a_clock_that_is_set() {
+        // Deadlines in the next eleven days, and which of them come out when the clock is at `now`.
+        let deadline = |i: u64| TODAY + i * i * i;
+        let full = || {
+            let mut w = TimingWheel::new(ms(TODAY));
+            (0..1_000).for_each(|i| w.register(ms(deadline(i)), timer(i)));
+            w
+        };
+        let all_due_in_order = |w: &mut TimingWheel, now: u64| {
+            // The wheel may start anew, and then it takes a tick more.
+            let mut due = all_due(w, now, 100);
+            due.extend(all_due(w, now + TICK_MS, 100));
+            due.sort_unstable();
+            due
+        };
+        let past = |now: u64| -> Vec<u64> {
+            let over = |i: &u64| deadline(*i) / TICK_MS <= now / TICK_MS;
+            (0..1_000).filter(over).collect()
+        };
+
+        // Set back a little: the wheel waits until the clock is there again.
+        let mut w = full();
+        assert!(!w.is_behind(ms(TODAY - 50_000)));
+        assert!(w.advance(ms(TODAY - 50_000), 100).is_empty());
+        assert_eq!(w.current, START);
+
+        // Set back a lot: every deadline is further away now, but a new one is not.
+        for back in [2 * 60_000, HOUR, 400 * DAY, 9_000 * DAY] {
+            let mut w = full();
+            let now = TODAY - back;
+            assert!(w.is_behind(ms(now)));
+            assert_eq!(all_due(&mut w, now, 100), []);
+            check(&w);
+            w.register(ms(now + 1_000), timer(5_000));
+            assert_eq!(all_due(&mut w, now + 1_200, 100), [5_000], "{back}");
+            assert_eq!(w.len(), 1_000);
+            // Then it is right again.
+            let due = all_due_in_order(&mut w, TODAY + HOUR);
+            if back < 7 * 365 * DAY {
+                assert_eq!(due, past(TODAY + HOUR), "{back}");
+            } else {
+                // They were too far away to count, so their owner has to register them again.
+                assert_eq!(due.len(), 1_000);
+            }
+            check(&w);
+        }
+
+        // Set forward, or not called for a long time.
+        for forward in [HOUR, DAY, 20 * DAY, 3_000 * DAY, 9_000 * DAY] {
+            let mut w = full();
+            let now = TODAY + forward;
+            assert_eq!(all_due_in_order(&mut w, now), past(now), "{forward}");
+            w.register(ms(now + HOUR), timer(5_000));
+            assert!(!all_due(&mut w, now + HOUR - 1_000, 100).contains(&5_000));
+            assert!(all_due(&mut w, now + HOUR + 1_000, 100).contains(&5_000));
+            check(&w);
+        }
+    }
+
+    #[test]
+    fn it_can_start_without_knowing_the_time() {
+        let mut w = TimingWheel::new(ms(0));
+        for i in 0..100 {
+            w.register(ms(TODAY + i * HOUR), timer(i));
+        }
+        // All of them are too far away to count, so they come out as soon as the time is known.
+        assert!(w.is_behind(ms(TODAY)));
+        assert!(w.advance(ms(TODAY), 100).is_empty());
+        // Meanwhile a sweep must not take them for old ones.
+        w.sweep(1_000, |t| Some(ms(TODAY + t.hash * HOUR)));
         assert_eq!(w.len(), 100);
-        let mut left = drain_all(&mut w, ms(100 + 300 * 300 * 70 + 200), 1_000);
-        left.sort();
-        let mut expected: Vec<Vec<u8>> = (0..300u64)
-            .filter(|i| i % 3 == 2)
-            .map(|i| format!("k{i}").into_bytes())
-            .collect();
-        expected.sort();
-        assert_eq!(left, expected, "what is left still fires");
+        assert_eq!(all_due(&mut w, TODAY + TICK_MS, 10).len(), 100);
+        for i in 0..100 {
+            w.register(ms(TODAY + i * HOUR), timer(i));
+        }
+        assert_eq!(all_due(&mut w, TODAY + 10 * HOUR, 10).len(), 10);
+    }
+
+    #[test]
+    fn it_runs_for_as_long_as_you_like() {
+        let mut w = TimingWheel::new(ms(TODAY));
+        let mut now = TODAY;
+        for i in 0..2_000 {
+            w.register(ms(now + 15 * DAY), timer(i));
+            now += 15 * DAY;
+            assert_eq!(all_due(&mut w, now, 1), []);
+            assert_eq!(
+                all_due(&mut w, now + TICK_MS, 1),
+                [i],
+                "after {i} times 15 days"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sweep_looks_at_every_timer_and_drops_only_the_old_ones() {
+        for falling in [false, true] {
+            let mut w = TimingWheel::new(ms(TODAY));
+            // Timers on several levels, and a few of them in the same slot.
+            let deadline = |i: u64| ms(TODAY + 100 + i * i * 70);
+            for i in 0..300 {
+                w.register(deadline(i), timer(i));
+            }
+            if falling {
+                (0..LEVELS * WHEEL_SIZE).for_each(|at| w.release(at));
+            }
+            let mut looked_at = std::collections::BTreeSet::new();
+            for _ in 0..100 {
+                w.sweep(3, |t| {
+                    let i = t.hash;
+                    assert!(looked_at.insert(i), "{i} had two turns in one round");
+                    match i % 3 {
+                        // The key is gone or has another timer, or it has another deadline.
+                        0 => None,
+                        1 => Some(ms(deadline(i).0 + TICK_MS)),
+                        _ => Some(deadline(i)),
+                    }
+                });
+                check(&w);
+            }
+            assert_eq!(looked_at.len(), 300, "one round is one look at each");
+            let mut left = all_due(&mut w, deadline(300).0 + 200, 1_000);
+            left.sort_unstable();
+            assert!(left.into_iter().eq((0..300).filter(|i| i % 3 == 2)));
+        }
+    }
+
+    #[test]
+    fn a_sweep_does_not_wait_for_timers_that_have_left() {
+        let mut w = TimingWheel::new(ms(TODAY));
+        for i in 0..1_000 {
+            w.register(ms(TODAY + 100), timer(i));
+        }
+        w.register(ms(TODAY + HOUR), timer(1_000));
+        // It begins with the slot that has a thousand of them, and they are due before it is through.
+        w.sweep(1, |_| Some(ms(TODAY + 100)));
+        assert_eq!(all_due(&mut w, TODAY + 300, 1_000).len(), 1_000);
+        let mut looked_at = Vec::new();
+        w.sweep(1, |t| {
+            looked_at.push(t.hash);
+            None
+        });
+        assert_eq!(looked_at, [1_000]);
+        assert!(w.is_empty());
     }
 
     #[test]
     fn a_wheel_whose_keys_are_rewritten_all_the_time_stays_in_proportion() {
         const KEYS: usize = 2_000;
         let mut number = numbers(2);
-        let mut w = TimingWheel::new();
-        let mut now = 1_000_000;
-        w.advance(ms(now), 1);
-        let mut deadlines: Vec<Option<UnixMillis>> = vec![None; KEYS];
-        let mut looks = 0;
-        let mut longest = 0;
-        // 100 rewrites per key, 20 a millisecond, with a TTL that none of them lives to see.
-        for write in 0..KEYS * 100 {
-            now += u64::from(write % 20 == 0);
-            assert!(w.advance(ms(now), 20).is_empty(), "nothing is due");
-            let i = number(KEYS as u64) as usize;
-            let deadline = ms(now + 3_600_000);
-            let before = deadlines[i].replace(deadline);
-            if !before.is_some_and(|before| TimingWheel::same_tick(before, deadline)) {
-                w.register(0, &i.to_le_bytes(), deadline);
+        // The TTL starts anew with each write, or the key always ends at the same moment.
+        for ttl in [true, false] {
+            let mut now = TODAY;
+            let mut w = TimingWheel::new(ms(now));
+            let mut timers = vec![None; KEYS];
+            let mut looks = 0;
+            let mut longest = 0;
+            // 100 rewrites per key, 20 a millisecond, and none of the deadlines is reached.
+            for write in 0..KEYS as u64 * 100 {
+                now += u64::from(write % 20 == 0);
+                assert!(w.advance(ms(now), 20).is_empty(), "nothing is due");
+                let key = number(KEYS as u64);
+                let deadline = ms(if ttl { now + HOUR } else { TODAY + 5 * HOUR });
+                // The tag is the number of the write, so only the last timer of a key is current.
+                let timer = Timer {
+                    hash: key,
+                    tag: write as u32,
+                };
+                w.register(deadline, timer);
+                timers[key as usize] = Some((timer, deadline));
+                if w.len() > KEYS * 3 / 2 {
+                    w.sweep(4, |t| {
+                        looks += 1;
+                        let (current, deadline) = timers[t.hash as usize]?;
+                        (current == t).then_some(deadline)
+                    });
+                }
+                longest = longest.max(w.len());
             }
-            if w.len() > KEYS * 3 / 2 {
-                w.sweep(4, |_, key| {
-                    looks += 1;
-                    deadlines[usize::from_le_bytes(key.try_into().unwrap())]
-                });
-            }
-            longest = longest.max(w.len());
+            assert!(longest <= KEYS * 8 / 5, "{longest} timers, {KEYS} keys");
+            let per_rewrite = f64::from(looks) / (KEYS * 100) as f64;
+            assert!(per_rewrite < 2.2, "{per_rewrite} looks for each rewrite");
         }
-        assert!(longest <= KEYS * 8 / 5, "{longest} entries, {KEYS} keys");
-        let per_rewrite = f64::from(looks) / (KEYS * 100) as f64;
-        assert!(per_rewrite < 2.0, "{per_rewrite} looks for each rewrite");
     }
 
     #[test]
-    fn zero_max_is_a_noop_and_preserves_entries() {
-        let mut w = TimingWheel::new();
-        w.advance(ms(0), 100);
-        w.register(0, b"k", ms(100));
-        let fired = w.advance(ms(10_000), 0);
-        assert!(fired.is_empty(), "max==0 fires nothing");
-        assert_eq!(w.len(), 1, "max==0 keeps the entry");
-        // A later non-zero drain still gets it.
-        let fired2 = w.advance(ms(10_000), 100);
-        assert_eq!(fired2.len(), 1);
+    fn sweeps_and_steps_in_any_order_keep_the_books() {
+        let mut number = numbers(1);
+        let mut now = TODAY;
+        let mut w = TimingWheel::new(ms(now));
+        for i in 0..4_000 {
+            let reach = 10u64.pow(2 + number(9) as u32);
+            match number(100) {
+                0..=59 => w.register(ms(now - 1_000 + number(reach)), timer(i)),
+                60..=79 => {
+                    now += number(reach);
+                    w.advance(ms(now), number(200) as usize);
+                }
+                80..=97 => w.sweep(number(50) as usize, |t| {
+                    (t.hash % 2 == 0).then_some(ms(now))
+                }),
+                98 => now -= number(reach),
+                _ if number(20) == 0 => w.clear(),
+                _ => {}
+            }
+            check(&w);
+        }
+        assert_eq!(w.iter().count(), w.len());
+        w.clear();
+        check(&w);
+        assert_eq!((w.len(), w.bytes()), (0, 0));
     }
 }

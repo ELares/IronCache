@@ -1116,7 +1116,7 @@ mod tests {
         }
     }
 
-    /// Seed a raw string value at `key` (avoids the SET command's `TimingWheel` dependency).
+    /// Seed a raw string value at `key`.
     fn seed(store: &mut TestStore, key: &[u8], val: &[u8]) {
         use ironcache_storage::{ExpireWrite, NewValue};
         store.upsert(0, key, NewValue::Bytes(val), ExpireWrite::Clear, NOW);

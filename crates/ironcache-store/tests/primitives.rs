@@ -5,7 +5,7 @@
 //! EXPIRATION.md).
 
 use ironcache_storage::{
-    DataType, Encoding, ExpireWrite, NewValue, NewValueOwned, Replaced, RmwAction, RmwEntry,
+    ActiveExpiry, DataType, Encoding, ExpireWrite, NewValue, NewValueOwned, RmwAction, RmwEntry,
     RmwStep, Store, UnixMillis,
 };
 use ironcache_store::ShardStore;
@@ -25,30 +25,15 @@ fn read_absent_is_none() {
 #[test]
 fn upsert_then_read_round_trips() {
     let mut s = store();
-    let old = s.upsert(0, b"k", NewValue::Bytes(b"hello"), ExpireWrite::Clear, NOW);
-    assert_eq!(old, None, "first upsert: no prior live key");
+    let existed = s.upsert(0, b"k", NewValue::Bytes(b"hello"), ExpireWrite::Clear, NOW);
+    assert!(!existed, "first upsert: no prior live key");
     let v = s.read(0, b"k", NOW).expect("present after upsert");
     assert_eq!(v.as_bytes(), b"hello");
     assert_eq!(v.data_type(), DataType::String);
     assert_eq!(v.encoding(), Encoding::EmbStr);
-    // The next ones report the prior live key and the deadline it had.
-    let at = UnixMillis(NOW.0 + 5);
-    let old = s.upsert(
-        0,
-        b"k",
-        NewValue::Bytes(b"world"),
-        ExpireWrite::Set(at),
-        NOW,
-    );
-    assert_eq!(old, Some(Replaced { expire_at: None }));
+    // A second upsert reports the prior live key existed.
+    assert!(s.upsert(0, b"k", NewValue::Bytes(b"world"), ExpireWrite::Clear, NOW));
     assert_eq!(s.read(0, b"k", NOW).unwrap().as_bytes(), b"world");
-    let old = s.upsert(0, b"k", NewValue::Bytes(b"!"), ExpireWrite::Clear, NOW);
-    assert_eq!(
-        old,
-        Some(Replaced {
-            expire_at: Some(at)
-        })
-    );
 }
 
 #[test]
@@ -358,10 +343,13 @@ fn used_memory_tracks_inserts_and_deletes() {
         reply: (),
     });
     assert_eq!(s.memory_of(0, b"k2", NOW), Some(2_560));
-    assert_eq!(s.used_memory(), two - 1_024 + 3_072 + 512);
+    // The shard also has a timer for it now, in a block for four of them.
+    assert_eq!(s.used_memory(), two - 1_024 + 3_072 + 512 + 64);
     assert_eq!(s.used_memory(), s.recounted_memory());
     // An expired key costs nothing and is gone.
     assert_eq!(s.memory_of(0, b"k2", UnixMillis(5_001)), None);
     s.delete(0, b"key", NOW);
+    // The timer goes when the shard has time for it.
+    s.trim_timers(1);
     assert_eq!(s.used_memory(), 0);
 }

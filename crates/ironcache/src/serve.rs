@@ -23,11 +23,11 @@ use ironcache_store::ShardStore;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-// `Rc` / `RefCell` / `TimingWheel` are used only by the `serve_tests.rs` unit tests (via
+// `Rc` / `RefCell` are used only by the `serve_tests.rs` unit tests (via
 // `use super::*`) now that the serve loops + router moved out of this file (#625), so their imports
 // are `#[cfg(test)]`.
 #[cfg(test)]
-use ironcache_server::{ConnState, Request, TimingWheel, UnixMillis, route};
+use ironcache_server::{ConnState, Request, UnixMillis, route};
 #[cfg(test)]
 use std::cell::RefCell;
 #[cfg(test)]
@@ -164,19 +164,20 @@ pub(crate) use serve_shard_state::{
     STORE_SLOTS_PER_DB, TRACKING, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge,
     begin_steps, ensure_shard_ring, ensure_shard_started, fresh_shard_store,
     install_receiver_flip_barrier, is_serving, is_shard_closed, is_shard_loading, quiesce_shard,
-    report_receiver_shard_committed, scan_reserved_bits, set_replica_passive, set_serving,
-    shard_blocking, shard_env, shard_pubsub, shard_started_at, shard_state, shard_store,
-    shard_tracking, shard_wheel, stash_shard_ring, unquiesce_shard,
+    report_receiver_shard_committed, scan_reserved_bits, set_serving, shard_blocking, shard_env,
+    shard_pubsub, shard_started_at, shard_state, shard_store, shard_tracking, stash_shard_ring,
+    unquiesce_shard,
 };
 // These shard-state items are referenced ONLY by the shard-state unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal
 // test-only re-exports below): the loading/ring setters + the expiry-tick internals + the reap
 // interval the expiry test drives.
 #[cfg(test)]
-use ironcache_server::EXPIRE_CYCLE_INTERVAL;
+use ironcache_server::{EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, TIMERS_PER_CYCLE};
 #[cfg(test)]
 pub(crate) use serve_shard_state::{
-    evict_cycle_tick, expire_cycle_tick, set_shard_loading, shard_ring, spawn_expire_task,
+    evict_cycle_tick, expire_cycle_tick, housekeeping_tick, set_shard_loading, shard_ring,
+    spawn_expire_task,
 };
 // #625: `encode_into` (reply-encoder shim, ~28 call sites) + `ascii_upper` (routing-token
 // uppercaser, also used by `crate::coordinator` as `crate::serve::ascii_upper`). `pub(crate)` so the
