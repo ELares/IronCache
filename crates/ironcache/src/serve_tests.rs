@@ -678,9 +678,6 @@ fn rreq(parts: &[&[u8]]) -> Request {
     }
 }
 
-/// `CLIENT UNPAUSE` (case-insensitive, exactly 2 args) is the pause-recovery command the pause
-/// stall must never hold; everything else (incl. other CLIENT subcommands and a malformed UNPAUSE
-/// with extra args) is NOT exempt and is gated normally.
 #[test]
 fn only_a_command_that_becomes_a_hop_may_follow_parked_hops() {
     let (total, index) = (4, 0);
@@ -694,8 +691,9 @@ fn only_a_command_that_becomes_a_hop_may_follow_parked_hops() {
     let (mine, theirs, other) = (key_on(0, "a"), key_on(1, "b"), key_on(2, "c"));
     let (mine, theirs, other) = (mine.as_bytes(), theirs.as_bytes(), other.as_bytes());
     let mut conn = ConnState::new(1, ProtoVersion::Resp2, false, String::new(), String::new());
-    let joins =
-        |conn: &ConnState, parts: &[&[u8]]| RoutePlan::new(&rreq(parts), home).joins_hop_run(conn);
+    let ctx = guardrail_ctx(0, 0);
+    let plan = |conn: &ConnState, parts: &[&[u8]]| RoutePlan::new(&ctx, conn, &rreq(parts), home);
+    let joins = |conn: &ConnState, parts: &[&[u8]]| plan(conn, parts).joins_hop_run(conn);
 
     // Every key on ONE other shard: parked as a hop, so it is applied after the hops ahead of it.
     assert!(joins(&conn, &[b"get", theirs]));
@@ -711,8 +709,20 @@ fn only_a_command_that_becomes_a_hop_may_follow_parked_hops() {
     // Inside MULTI the command is queued here, not sent.
     conn.in_multi = true;
     assert!(!joins(&conn, &[b"GET", theirs]));
+
+    // Of a client that has yet to log in, the keys are not even looked at.
+    ctx.runtime.set_requirepass("pw");
+    let mut conn = ConnState::new(1, ProtoVersion::Resp2, true, String::new(), String::new());
+    let refused = plan(&conn, &[b"GET", theirs]);
+    assert!(refused.needs_login && refused.remote_owner.is_none());
+    assert!(!plan(&conn, &[b"AUTH", b"pw"]).needs_login);
+    conn.authenticated = true;
+    assert!(joins(&conn, &[b"GET", theirs]));
 }
 
+/// `CLIENT UNPAUSE` (case-insensitive, exactly 2 args) is the pause-recovery command the pause
+/// stall must never hold; everything else (incl. other CLIENT subcommands and a malformed UNPAUSE
+/// with extra args) is NOT exempt and is gated normally.
 #[test]
 fn client_unpause_is_recognized_for_the_pause_exemption() {
     assert!(request_is_client_unpause(&rreq(&[b"CLIENT", b"UNPAUSE"])));

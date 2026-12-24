@@ -633,17 +633,30 @@ pub(crate) struct RoutePlan {
     cmd_upper: ironcache_server::cmd_util::UpperToken,
     /// How the command registry says it is routed.
     class: route::CommandClass,
-    /// The one OTHER shard that owns every key of the command, if there is one.
-    remote_owner: Option<usize>,
+    /// The client has to log in before it may run this command, so it will be refused.
+    pub(crate) needs_login: bool,
+    /// The one OTHER shard that owns every key of the command, if there is one. Not worked out for a
+    /// command that will be refused.
+    pub(crate) remote_owner: Option<usize>,
 }
 
 impl RoutePlan {
     /// Classify `request` and find its owner. The single-key case is one hash + compare with no
     /// allocation; only the genuinely multi-key commands pay the `command_keys` walk.
-    pub(crate) fn new(request: &Request, home: ShardId) -> Self {
+    pub(crate) fn new(
+        ctx: &ServerContext,
+        conn: &ConnState,
+        request: &Request,
+        home: ShardId,
+    ) -> Self {
         let cmd_upper = ascii_upper(request.command());
+        // Without a password to ask for this is one relaxed load.
+        let needs_login = ctx.requires_auth()
+            && !conn.authenticated
+            && !ironcache_server::command_allowed_pre_auth(&cmd_upper);
         let class = route::classify(&cmd_upper);
         let owner = match class {
+            _ if needs_login => None,
             route::CommandClass::KeyedSingle => {
                 route::single_key(request).map(|key| route::owner_shard(key, home.total))
             }
@@ -657,6 +670,7 @@ impl RoutePlan {
         RoutePlan {
             cmd_upper,
             class,
+            needs_login,
             remote_owner: owner.filter(|&owner| owner != home.index),
         }
     }
@@ -808,6 +822,7 @@ pub(crate) async fn route_and_dispatch(
     let RoutePlan {
         cmd_upper,
         class: route,
+        needs_login,
         remote_owner,
     } = plan;
 
@@ -829,15 +844,9 @@ pub(crate) async fn route_and_dispatch(
     // downstream `dispatch_with_cmd` gate uses (AUTH/HELLO/QUIT/RESET), so the two can never
     // diverge and AUTH / HELLO AUTH still work pre-auth unchanged.
     //
-    // DEFAULT (no requirepass) is BYTE-UNCHANGED + adds no cost: `ctx.requires_auth()` reads the
-    // runtime requirepass overlay (the same load the connection's `authenticated` init + the
-    // dispatch gate already do) and short-circuits the `&&` immediately, so an authed or
-    // no-auth-configured connection pays at most this single bool check before falling through to
-    // the identical routing below. The reply is the IDENTICAL `-NOAUTH` the dispatch gate emits.
-    if ctx.requires_auth()
-        && !conn.authenticated
-        && !ironcache_server::command_allowed_pre_auth(&cmd_upper)
-    {
+    // The plan has already checked it, before it looked at any key. The reply is the IDENTICAL
+    // `-NOAUTH` the dispatch gate emits.
+    if needs_login {
         state_rc.borrow_mut().counters.on_command();
         encode_into(
             out,

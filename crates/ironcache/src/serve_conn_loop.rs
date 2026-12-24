@@ -271,7 +271,7 @@ pub(crate) async fn serve_connection(
                     // parked hop ahead of it APPLIED, so send and answer them before it starts. The
                     // parked hops have not been sent yet at this point, and even a command on this
                     // connection's own shard would otherwise overtake them.
-                    let plan = RoutePlan::new(&request, home);
+                    let plan = RoutePlan::new(&ctx, &conn, &request, home);
                     if !pending.is_empty() && !plan.joins_hop_run(&conn) {
                         drain_deferred_hops(
                             &mut pending,
@@ -954,7 +954,7 @@ async fn serve_connection_generic<R>(
                     // parked hop ahead of it APPLIED, so send and answer them before it starts. The
                     // parked hops have not been sent yet at this point, and even a command on this
                     // connection's own shard would otherwise overtake them.
-                    let plan = RoutePlan::new(&request, home);
+                    let plan = RoutePlan::new(&ctx, &conn, &request, home);
                     if !pending.is_empty() && !plan.joins_hop_run(&conn) {
                         drain_deferred_hops(
                             &mut pending,
