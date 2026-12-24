@@ -153,27 +153,28 @@ pub enum CommandClass {
     WholeKeyspace,
 }
 
-/// The KEY-EXTRACTION PATTERN a command uses, named after WHAT it extracts. This is the
-/// const, per-command shape; [`extract_keys`] turns a kind + a concrete [`Request`] into
-/// a [`KeySpec`], preserving exactly the per-pattern logic `command_keys` used before
-/// this registry existed (the `numkeys` parse, the MSET stride, the dest+sources walk).
+/// Which arguments of a command are KEYS, named after where they sit. This is the const,
+/// per-command shape; [`extract_keys`] turns a kind + a concrete [`Request`] into a [`KeySpec`].
 ///
-/// The variants enumerate EXACTLY the patterns the legacy `command_keys` match used. In
-/// particular [`KeySpecKind::Arg1`] is the legacy FALLBACK arm
-/// (`single_key(req).map_or(None, One)`): it returns `args[1]` as the single key, or
-/// `None` if `args[1]` is absent. Every command that hit that fallback arm before (all
-/// `KeyedSingle` commands, MOVE, and every `AlwaysHome`/`WholeKeyspace` command) maps to
-/// `Arg1` here, so `command_keys`'s observable output is byte-identical.
+/// It is the ONE answer to "which bytes are keys", for every command, including those that are not
+/// routed by their keys: the router, the cluster slot check, the ACL key check, client tracking, the
+/// hot-key report and `COMMAND GETKEYS` all read it. So a command whose first argument is no key must
+/// say [`KeySpecKind::NoKeys`]; an `AUTH` that claimed one would put a password into the hot-key report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeySpecKind {
-    /// No routable key: return [`KeySpec::None`] unconditionally. (Reserved; no command
-    /// currently maps here -- the legacy `command_keys` fallback returned `Arg1`, never an
-    /// unconditional `None`, so preserving behavior means using `Arg1` for non-keyed
-    /// commands. Kept for a future command whose key spec is genuinely "none".)
-    None,
-    /// The single key is `args[1]` (the legacy fallback arm `single_key`): `args[1]` ->
-    /// [`KeySpec::One`], or [`KeySpec::None`] if `args[1]` is absent.
+    /// The command names no key.
+    NoKeys,
+    /// The single key is `args[1]`; [`KeySpec::None`] if it is absent.
     Arg1,
+    /// The keys are `args[1..]` up to the last argument, which is a timeout (BLPOP/BRPOP/
+    /// BZPOPMIN/BZPOPMAX).
+    AllButLastArg,
+    /// `args[1]` is a timeout, `numkeys` is at `args[2]`, keys=`args[3..3+numkeys]`
+    /// (BLMPOP/BZMPOP).
+    NumkeysAtArg2,
+    /// The key is `args[2]`, but only after this one subcommand (`MEMORY USAGE key`,
+    /// `DEBUG OBJECT key`). The others name no key.
+    Arg2After(&'static [u8]),
     /// All of `args[1..]` are keys (DEL/EXISTS/UNLINK/TOUCH/SINTER/SUNION/SDIFF/PFCOUNT/
     /// PFMERGE/MGET, and the dest+sources *STORE commands whose dest=args[1] joins the
     /// set so the whole span is args[1..]).
@@ -287,7 +288,9 @@ pub fn request_is_write_for_pause(cmd_upper: &[u8], in_multi: bool, queued: &[Re
     if in_multi {
         return false;
     }
-    is_write(cmd_upper)
+    // The serve layer runs ACL, so it has no entry in the table; it touches no key. An administrator
+    // must be able to lock somebody out during a pause.
+    cmd_upper != b"ACL" && is_write(cmd_upper)
 }
 
 /// One SUBCOMMAND record of a CONTAINER command (CLUSTER / CONFIG / CLIENT / SLOWLOG today;
@@ -737,12 +740,24 @@ pub fn subcommand_spec(cmd_upper: &[u8], sub_upper: &[u8]) -> Option<&'static Su
 #[must_use]
 pub fn extract_keys(kind: KeySpecKind, req: &Request) -> KeySpec<'_> {
     match kind {
-        KeySpecKind::None => KeySpec::None,
-        // The legacy fallback arm: single_key(req).map_or(None, One). `args[1]` -> One,
-        // absent -> None.
+        KeySpecKind::NoKeys => KeySpec::None,
         KeySpecKind::Arg1 => crate::route::single_key(req).map_or(KeySpec::None, KeySpec::One),
         // All of args[1..] are keys.
         KeySpecKind::AllFromArg1 => keys_from(req, 1),
+        KeySpecKind::AllButLastArg => keys_range(req, 1, req.args.len().saturating_sub(1).max(1)),
+        KeySpecKind::NumkeysAtArg2 => {
+            let Some(numkeys) = req.args.get(2).and_then(|a| parse_count(a)) else {
+                return KeySpec::None;
+            };
+            if numkeys == 0 || 3usize.saturating_add(numkeys) > req.args.len() {
+                return KeySpec::None;
+            }
+            keys_range(req, 3, 3 + numkeys)
+        }
+        KeySpecKind::Arg2After(subcommand) => match req.args.get(1) {
+            Some(arg) if arg.eq_ignore_ascii_case(subcommand) => keys_at(req, &[2]),
+            _ => KeySpec::None,
+        },
         // MSET key value [key value ...]: keys at args[1], args[3], ... There must be at
         // least one pair and an EVEN number of pair args (else malformed -> home).
         KeySpecKind::MsetStrided => {
@@ -802,25 +817,13 @@ pub fn extract_keys(kind: KeySpecKind, req: &Request) -> KeySpec<'_> {
         }
         // OBJECT <subcommand> <key>: the key is args[2].
         KeySpecKind::ObjectArg2 => keys_at(req, &[2]),
-        // SORT <key> [...] [STORE dest]: the source key (args[1]) PLUS the STORE dest (the
-        // arg following a STORE token, case-insensitive), when present. The BY/GET pattern
-        // args are NOT keys. A SORT without STORE yields just the source (One).
+        // SORT <key> [...] [STORE dest]: the source key, plus the destination the command will
+        // write to. The BY/GET pattern args are NOT keys. Without STORE it is just the source (One).
         KeySpecKind::SortKeys => {
             let Some(src) = req.args.get(1) else {
                 return KeySpec::None;
             };
-            // Scan the option tail for a STORE token; the NEXT arg is the dest key.
-            let mut dest: Option<&[u8]> = None;
-            let mut i = 2;
-            while i < req.args.len() {
-                if req.args[i].eq_ignore_ascii_case(b"STORE") {
-                    if let Some(d) = req.args.get(i + 1) {
-                        dest = Some(d.as_ref());
-                    }
-                    break;
-                }
-                i += 1;
-            }
+            let dest = crate::cmd_sort::named_by_options(&req.args[2..]).store;
             match dest {
                 Some(d) => KeySpec::Many(vec![src.as_ref(), d]),
                 None => KeySpec::One(src.as_ref()),
@@ -899,8 +902,9 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
     use Arity::{Exact, Min};
     use CommandClass::{AlwaysHome, KeyedMulti, KeyedSingle, WholeKeyspace};
     use KeySpecKind::{
-        AllFromArg1, Arg1, BitopDestArg2SourcesFrom3, MsetStrided, MsetexNumkeysStrided,
-        NumkeysAtArg1, ObjectArg2, SortKeys, TwoKeysArg1Arg2, ZstoreDestNumkeysAtArg2,
+        AllButLastArg, AllFromArg1, Arg1, Arg2After, BitopDestArg2SourcesFrom3, MsetStrided,
+        MsetexNumkeysStrided, NoKeys, NumkeysAtArg1, NumkeysAtArg2, ObjectArg2, SortKeys,
+        TwoKeysArg1Arg2, ZstoreDestNumkeysAtArg2,
     };
     let spec: &'static CommandSpec = match cmd_upper {
         // -- Tier-0 / connection (dispatch.rs). --
@@ -908,7 +912,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"PING",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -917,7 +921,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"ECHO",
             arity: Exact(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -927,7 +931,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             // LOLWUT [VERSION version]: the bare form plus the optional VERSION option.
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -936,7 +940,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"HELLO",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -945,7 +949,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"AUTH",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -954,7 +958,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SELECT",
             arity: Exact(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -964,7 +968,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"QUIT",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: true,
             is_write: false,
@@ -973,7 +977,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"RESET",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: true,
             is_write: false,
@@ -982,7 +986,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"CLIENT",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -991,7 +995,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"COMMAND",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1000,7 +1004,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"INFO",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1009,7 +1013,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"CONFIG",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1024,7 +1028,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SLOWLOG",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1038,7 +1042,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"HOTKEYS",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: KeySpecKind::None,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1047,7 +1051,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"MEMORY",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: Arg2After(b"USAGE"),
             denyoom: false,
             control: false,
             is_write: false,
@@ -1056,7 +1060,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"LATENCY",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1071,7 +1075,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"DEBUG",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: Arg2After(b"OBJECT"),
             denyoom: false,
             control: false,
             is_write: false,
@@ -1085,7 +1089,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"CLUSTER",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1102,7 +1106,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SAVE",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1113,7 +1117,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             // and ignore a trailing arg, so Min(1).
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1122,7 +1126,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"LASTSAVE",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1140,7 +1144,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SHUTDOWN",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1151,7 +1155,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"MULTI",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: true,
             is_write: false,
@@ -1160,7 +1164,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"EXEC",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: true,
             is_write: false,
@@ -1169,7 +1173,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"DISCARD",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: true,
             is_write: false,
@@ -1178,7 +1182,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"WATCH",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: AllFromArg1,
             denyoom: false,
             control: true,
             is_write: false,
@@ -1187,7 +1191,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"UNWATCH",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1198,7 +1202,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"READONLY",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1207,7 +1211,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"READWRITE",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1220,7 +1224,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"ASKING",
             arity: Exact(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1476,7 +1480,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"KEYS",
             arity: Exact(2),
             class: WholeKeyspace,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1485,7 +1489,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SCAN",
             arity: Min(2),
             class: WholeKeyspace,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1494,7 +1498,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"DBSIZE",
             arity: Exact(1),
             class: WholeKeyspace,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1503,7 +1507,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"RANDOMKEY",
             arity: Exact(1),
             class: WholeKeyspace,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -1550,7 +1554,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SWAPDB",
             arity: Exact(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: true,
@@ -1577,7 +1581,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"FLUSHDB",
             arity: Min(1),
             class: WholeKeyspace,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: true,
@@ -1586,7 +1590,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"FLUSHALL",
             arity: Min(1),
             class: WholeKeyspace,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: true,
@@ -1871,7 +1875,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"BLPOP",
             arity: Min(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: AllButLastArg,
             denyoom: false,
             control: false,
             is_write: true,
@@ -1880,7 +1884,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"BRPOP",
             arity: Min(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: AllButLastArg,
             denyoom: false,
             control: false,
             is_write: true,
@@ -1889,7 +1893,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"BLMOVE",
             arity: Exact(6),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: TwoKeysArg1Arg2,
             denyoom: false,
             control: false,
             is_write: true,
@@ -1898,7 +1902,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"BRPOPLPUSH",
             arity: Exact(4),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: TwoKeysArg1Arg2,
             denyoom: false,
             control: false,
             is_write: true,
@@ -1907,7 +1911,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"BLMPOP",
             arity: Min(5),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NumkeysAtArg2,
             denyoom: false,
             control: false,
             is_write: true,
@@ -2626,7 +2630,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"BZPOPMIN",
             arity: Min(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: AllButLastArg,
             denyoom: false,
             control: false,
             is_write: true,
@@ -2635,7 +2639,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"BZPOPMAX",
             arity: Min(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: AllButLastArg,
             denyoom: false,
             control: false,
             is_write: true,
@@ -2644,7 +2648,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"BZMPOP",
             arity: Min(5),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NumkeysAtArg2,
             denyoom: false,
             control: false,
             is_write: true,
@@ -2658,7 +2662,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"WAIT",
             arity: Exact(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2870,7 +2874,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SUBSCRIBE",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2879,7 +2883,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"UNSUBSCRIBE",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2895,7 +2899,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"PSUBSCRIBE",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2904,7 +2908,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"PUNSUBSCRIBE",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2913,7 +2917,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"PUBSUB",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2922,7 +2926,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"PUBLISH",
             arity: Exact(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: true,
@@ -2938,7 +2942,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SSUBSCRIBE",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2947,7 +2951,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SUNSUBSCRIBE",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2956,7 +2960,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SPUBLISH",
             arity: Exact(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: true,
@@ -2972,7 +2976,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"__ICSPUBLISH",
             arity: Exact(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: true,
@@ -2989,7 +2993,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"__ICPUBLISH",
             arity: Exact(3),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: true,
@@ -3006,7 +3010,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"__ICPUBSUB",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: Arg1,
+            key_spec: NoKeys,
             denyoom: false,
             control: false,
             is_write: false,
@@ -3310,10 +3314,9 @@ pub fn render_commandstats_agg(out: &mut String, agg: &[ironcache_observe::CmdSt
 ///
 /// * `first_key` / `last_key` are 1-based arg positions; a NEGATIVE `last_key` counts from the end
 ///   (Redis: `-1` = the last arg). `step` is the stride between successive keys.
-/// * A command with NO key (an `AlwaysHome`/`WholeKeyspace` command whose `key_spec` is `Arg1` or
-///   `None`) is `(0, 0, 0)`, the Redis "no keys" marker.
-/// * `movable == true` flags a command whose key positions depend on a `numkeys` arg or an option
-///   scan (NumkeysAtArg1 / ZstoreDestNumkeysAtArg2 / SortKeys / ObjectArg2 / BitopDestArg2...): a
+/// * A command with NO key is `(0, 0, 0)`, the Redis "no keys" marker.
+/// * `movable == true` flags a command whose key positions depend on a `numkeys` arg, a subcommand
+///   or an option scan (NumkeysAtArg1 / ZstoreDestNumkeysAtArg2 / SortKeys / ObjectArg2 / ...): a
 ///   cluster client then falls back to `COMMAND GETKEYS` (which calls [`extract_keys`]) instead of
 ///   the static positions. For those we still report a best-effort `first_key` (Redis does too) so
 ///   a client that ignores `movablekeys` at least starts at the right offset.
@@ -3324,13 +3327,14 @@ pub fn render_commandstats_agg(out: &mut String, agg: &[ironcache_observe::CmdSt
 #[must_use]
 pub fn command_key_positions(spec: &CommandSpec) -> (i64, i64, i64, bool) {
     match spec.key_spec {
-        // No routable key, OR the single-key fallback: distinguish by class. A KeyedSingle's key
-        // is at arg 1; an AlwaysHome / WholeKeyspace command (PING/INFO/KEYS/SCAN/...) has none.
-        KeySpecKind::None => (0, 0, 0, false),
-        KeySpecKind::Arg1 => match spec.class {
-            CommandClass::KeyedSingle | CommandClass::KeyedMulti => (1, 1, 1, false),
-            CommandClass::AlwaysHome | CommandClass::WholeKeyspace => (0, 0, 0, false),
-        },
+        KeySpecKind::NoKeys => (0, 0, 0, false),
+        KeySpecKind::Arg1 => (1, 1, 1, false),
+        // BLPOP key [key ...] timeout: the last key is the last argument but one.
+        KeySpecKind::AllButLastArg => (1, -2, 1, false),
+        // numkeys at arg 2 -> movable; best-effort first key is arg 3.
+        KeySpecKind::NumkeysAtArg2 => (3, 3, 1, true),
+        // MEMORY USAGE key: movable, because the other subcommands have no key.
+        KeySpecKind::Arg2After(_) => (2, 2, 1, true),
         // DEL/EXISTS/MGET/... : keys are args[1..], step 1.
         KeySpecKind::AllFromArg1 => (1, -1, 1, false),
         // MSET key value [key value ...] : keys at 1,3,5,..., step 2.
@@ -3380,6 +3384,7 @@ pub(crate) mod tests {
         assert!(!request_is_write_for_pause(b"SAVE", false, &[]));
         assert!(!request_is_write_for_pause(b"CLIENT", false, &[]));
         assert!(!request_is_write_for_pause(b"AUTH", false, &[]));
+        assert!(!request_is_write_for_pause(b"ACL", false, &[]));
         // Unknown command: conservatively a write.
         assert!(request_is_write_for_pause(b"NOTACOMMAND", false, &[]));
         // Queued inside an open MULTI: the command does not execute now, so it is NOT held here
@@ -3508,6 +3513,11 @@ pub(crate) mod tests {
         assert_eq!(pos(b"PING"), (0, 0, 0, false));
         assert_eq!(pos(b"INFO"), (0, 0, 0, false));
         assert_eq!(pos(b"KEYS"), (0, 0, 0, false));
+        // The last argument is a timeout.
+        assert_eq!(pos(b"BLPOP"), (1, -2, 1, false));
+        assert_eq!(pos(b"BLMOVE"), (1, 2, 1, false));
+        assert_eq!(pos(b"WATCH"), (1, -1, 1, false));
+        assert!(pos(b"BLMPOP").3, "BLMPOP must be movablekeys");
         // Variadic all-from-arg1: (1, -1, 1).
         assert_eq!(pos(b"MGET"), (1, -1, 1, false));
         assert_eq!(pos(b"DEL"), (1, -1, 1, false));
@@ -3568,14 +3578,7 @@ pub(crate) mod tests {
         let exec = spec_of(b"EXEC").unwrap();
         assert_eq!(exec.arity, Arity::Exact(1));
         assert_eq!(exec.class, CommandClass::AlwaysHome);
-        // NOTE (ambiguity surfaced by #89): the issue text described EXEC/KEYS key_spec as
-        // `None`, but the LEGACY `command_keys` had no unconditional-None arm: every command
-        // not matched by a specific arm fell through to the `single_key` FALLBACK (= args[1]
-        // -> One). So EXEC/KEYS key_spec is `Arg1`, NOT `None`. We preserve that exact legacy
-        // behavior (the routing layer never consumes command_keys for AlwaysHome/
-        // WholeKeyspace commands, so the dead `One(args[1])` is harmless), and the existing
-        // command_keys unit test stays green unchanged.
-        assert_eq!(exec.key_spec, KeySpecKind::Arg1);
+        assert_eq!(exec.key_spec, KeySpecKind::NoKeys);
         assert!(exec.control);
 
         let keys = spec_of(b"KEYS").unwrap();
@@ -3584,7 +3587,7 @@ pub(crate) mod tests {
         // this guard matches the legacy table byte-for-byte.
         assert_eq!(keys.arity, Arity::Exact(2));
         assert_eq!(keys.class, CommandClass::WholeKeyspace);
-        assert_eq!(keys.key_spec, KeySpecKind::Arg1);
+        assert_eq!(keys.key_spec, KeySpecKind::NoKeys);
         assert!(!keys.control);
     }
 
@@ -4104,9 +4107,70 @@ pub(crate) mod tests {
             KeySpec::Many(vec![b"d", b"s"])
         );
         assert_eq!(
-            extract_keys(KeySpecKind::None, &req(&[b"X", b"k"])),
+            extract_keys(KeySpecKind::NoKeys, &req(&[b"X", b"k"])),
             KeySpec::None
         );
+    }
+
+    /// The commands that name keys although they are not ROUTED by them. For everything else the
+    /// router and the cluster slot check would trip over a wrong entry; for these only the permission
+    /// check, the hot-key report and COMMAND GETKEYS would, and quietly.
+    #[test]
+    fn commands_that_are_not_routed_by_a_key_still_name_theirs() {
+        type Words = &'static [&'static [u8]];
+        let named: &[(Words, Words)] = &[
+            (&[b"BLPOP", b"a", b"b", b"0"], &[b"a", b"b"]),
+            (&[b"BRPOP", b"a", b"0"], &[b"a"]),
+            (&[b"BZPOPMIN", b"a", b"b", b"0"], &[b"a", b"b"]),
+            (&[b"BZPOPMAX", b"a", b"0"], &[b"a"]),
+            (
+                &[b"BLMOVE", b"a", b"b", b"LEFT", b"LEFT", b"0"],
+                &[b"a", b"b"],
+            ),
+            (&[b"BRPOPLPUSH", b"a", b"b", b"0"], &[b"a", b"b"]),
+            (&[b"BLMPOP", b"0", b"2", b"a", b"b", b"LEFT"], &[b"a", b"b"]),
+            (&[b"BZMPOP", b"0", b"1", b"a", b"MIN"], &[b"a"]),
+            (&[b"WATCH", b"a", b"b"], &[b"a", b"b"]),
+            (&[b"MEMORY", b"USAGE", b"a", b"SAMPLES", b"5"], &[b"a"]),
+            (&[b"DEBUG", b"object", b"a"], &[b"a"]),
+        ];
+        for (line, expected) in named {
+            let request = req(line);
+            let keys: Vec<&[u8]> = match crate::route::command_keys(line[0], &request) {
+                KeySpec::None => vec![],
+                KeySpec::One(key) => vec![key],
+                KeySpec::Many(keys) => keys,
+            };
+            assert_eq!(&keys, expected, "{}", String::from_utf8_lossy(line[0]));
+        }
+        // Too short to say: no key, so that the command itself replies with its arity error.
+        for line in [
+            &[b"BLPOP".as_slice()][..],
+            &[b"BLPOP".as_slice(), b"a"][..],
+            &[b"BLMPOP".as_slice(), b"0", b"5", b"a", b"LEFT"][..],
+            &[b"MEMORY".as_slice(), b"USAGE"][..],
+        ] {
+            assert_eq!(
+                crate::route::command_keys(line[0], &req(line)),
+                KeySpec::None
+            );
+        }
+
+        // All the others name none. A new command that does has to be added above.
+        for name in all_registry_names() {
+            let spec = spec_of(name).unwrap();
+            let routed = matches!(
+                spec.class,
+                CommandClass::KeyedSingle | CommandClass::KeyedMulti
+            );
+            let listed = named.iter().any(|(line, _)| line[0] == name);
+            assert_eq!(
+                spec.key_spec != KeySpecKind::NoKeys,
+                routed || listed,
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+        }
     }
 
     /// The exhaustive registry name set, in dispatch-arm order. Shared by the consistency

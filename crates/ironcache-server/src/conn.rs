@@ -55,8 +55,8 @@ pub struct ConnState {
     /// `acl_user_name` and updates this. On the no-ACL path the generation never moves, so this
     /// stays equal and the hot path is a single integer compare.
     pub acl_user_gen: u64,
-    /// Whether the connection asked to close (QUIT). The serve loop flushes the
-    /// pending reply and then closes.
+    /// Whether to close the connection once its pending reply is out: it asked to (QUIT), or an ACL
+    /// change took away its user or a channel it listens to.
     pub should_close: bool,
     /// The peer address string, for CLIENT INFO.
     pub addr: String,
@@ -237,6 +237,22 @@ impl ConnState {
         }
     }
 
+    /// Go back to being the `default` user, as a new connection is (#106): the client has to log in
+    /// again to be anyone else, or to do anything at all when a login is required.
+    ///
+    /// The cached rights are those of a server without any ACL, and generation 0 says exactly that.
+    /// Once a user has been set up the registry is past it, so the next command looks up what the
+    /// `default` user may do NOW. Keeping the old generation here would skip that lookup, and hand a
+    /// restricted user who sends RESET the full rights cached below.
+    pub fn log_out(&mut self, requires_auth: bool) {
+        self.authenticated = !requires_auth;
+        self.acl_user = None;
+        // Reuse the existing allocation rather than reassign (clippy::assigning_clones).
+        self.acl_user_name.clear();
+        self.acl_user_name.push_str(DEFAULT_USER);
+        self.acl_user_gen = 0;
+    }
+
     /// Reset the connection to a fresh post-handshake baseline (RESET command):
     /// proto back to RESP2, DB 0, name cleared, transaction state cleared (RESET
     /// inside a MULTI aborts it, matching Redis). Authentication is dropped if a
@@ -245,17 +261,7 @@ impl ConnState {
         self.proto = ProtoVersion::Resp2;
         self.db = 0;
         self.name.clear();
-        self.authenticated = !requires_auth;
-        // RESET drops the authenticated ACL identity back to the implicit default (#106):
-        // a post-RESET connection must re-AUTH to regain a narrowed user, matching Redis
-        // (RESET re-authenticates as the default user when auth is required). The name goes
-        // back to `"default"` (F1) so the post-RESET implicit-default identity re-resolves on a
-        // mid-session `ACL SETUSER default ...`; `acl_user_gen` is left as-is (the next command
-        // re-resolves the `default` user if the generation has since moved).
-        self.acl_user = None;
-        // Reuse the existing allocation rather than reassign (clippy::assigning_clones).
-        self.acl_user_name.clear();
-        self.acl_user_name.push_str(DEFAULT_USER);
+        self.log_out(requires_auth);
         self.clear_txn();
         // RESET exits subscribe mode (Redis: RESET unsubscribes from all channels/patterns).
         // This clears the CONNECTION-side membership only; the serve layer deregisters the
@@ -294,6 +300,19 @@ impl ConnState {
         !self.sub_channels.is_empty()
             || !self.sub_patterns.is_empty()
             || !self.sub_shard_channels.is_empty()
+    }
+
+    /// Whether the connection's user may (still) listen to everything it is subscribed to.
+    #[must_use]
+    pub(crate) fn may_stay_subscribed(&self) -> bool {
+        self.acl_user.as_ref().is_none_or(|user| {
+            let mut channels = self.sub_channels.iter().chain(&self.sub_shard_channels);
+            channels.all(|c| user.can_access_channel(c))
+                && self
+                    .sub_patterns
+                    .iter()
+                    .all(|p| user.can_access_channel_pattern(p))
+        })
     }
 
     /// Enter the transaction (queueing) state for a fresh `MULTI`: mark `in_multi`

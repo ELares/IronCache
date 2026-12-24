@@ -67,14 +67,6 @@ pub struct RuntimeConfig {
     /// value. Behind ONE `Mutex` that lives in this non-hot-path crate and is taken
     /// only on `CONFIG SET`/generation-change (the per-command hot path never locks).
     strings: Mutex<RuntimeStrings>,
-    /// #648: whether auth is required (`requirepass` is set), cached as a relaxed
-    /// `AtomicBool`. Every command consults `requires_auth()` in `route_and_dispatch`;
-    /// without this cache that read took the `strings` `Mutex` AND cloned the digest
-    /// `String` per command (a top-of-profile hot-path lock). The flag is kept in sync
-    /// under the lock wherever `requirepass` changes; the actual password COMPARE (the
-    /// rare AUTH command) still reads the digest under the lock. Seeded from the boot
-    /// config, exactly like `maxmemory`.
-    requires_auth: AtomicBool,
     /// The runtime SAVE POLICY (#58 / durability footgun fix): the periodic-save interval in
     /// SECONDS and the minimum dirty writes a tick requires, BOTH runtime-settable via
     /// `CONFIG SET save "<seconds> <changes> [...]"` (Redis `save` points). `interval_secs == 0`
@@ -240,7 +232,6 @@ impl RuntimeConfig {
             }),
             // #648: seed the auth-required flag from the boot config so a node started with
             // `requirepass` set enforces auth from the first command, with no per-command lock.
-            requires_auth: AtomicBool::new(cfg.requirepass.is_some()),
             // Seed the runtime save policy from the boot config so a node started with a
             // configured cadence (`save_interval_secs`/`save_min_changes`) keeps it; a later
             // `CONFIG SET save` then overrides these LIVE (the periodic saver reads them each tick).
@@ -327,11 +318,10 @@ impl RuntimeConfig {
             .clone()
     }
 
-    /// The current effective `requirepass` as the stored SHA-256 HEX digest (a clone of
-    /// the locked value, `None` if auth is not required), NOT the plaintext (#65). Takes
-    /// the lock; called off the hot path (a `CONFIG GET`, or the auth check, which is
-    /// rare relative to data commands). The auth path hashes the provided guess and
-    /// compares against this digest.
+    /// The configured `requirepass` as its SHA-256 HEX digest (`None` if there is none), NOT the
+    /// plaintext (#65). This is what `CONFIG GET` reports and what an aclfile load falls back on.
+    /// Whether a login is needed, and with which password, is up to the `default` user in the ACL
+    /// registry, which `CONFIG SET requirepass` updates.
     #[must_use]
     pub fn requirepass(&self) -> Option<String> {
         self.strings
@@ -339,19 +329,6 @@ impl RuntimeConfig {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .requirepass
             .clone()
-    }
-
-    /// Whether auth is currently required (a non-empty `requirepass`). #648: a single
-    /// RELAXED atomic load -- the per-command hot path (`route_and_dispatch` checks this on
-    /// every command) no longer takes the `strings` `Mutex` or clones the digest. The flag is
-    /// kept in sync under the lock wherever `requirepass` changes; the actual password COMPARE
-    /// (the rare AUTH command) still reads [`Self::requirepass`] under the lock, so this
-    /// boolean only gates WHETHER a compare is needed. A `CONFIG SET requirepass` racing an
-    /// in-flight command takes effect for subsequent commands (Redis semantics), so the
-    /// relaxed ordering is sufficient.
-    #[must_use]
-    pub fn requires_auth(&self) -> bool {
-        self.requires_auth.load(Ordering::Relaxed)
     }
 
     /// `CONFIG SET maxmemory <bytes>`: store the new ceiling (a relaxed atomic store).
@@ -389,27 +366,21 @@ impl RuntimeConfig {
     /// overlay. The `value` is always a PLAINTEXT password (Redis `requirepass`
     /// semantics); the ACL `#<hash>` pre-hashed syntax is #106 (later), so a digest read
     /// back via `CONFIG GET requirepass` is NOT meant to be re-`SET` (doing so would hash
-    /// the hash). An empty value CLEARS it (`None`, disabling auth), matching Redis. No
-    /// generation bump: the auth path reads `requirepass()` directly. Takes the lock
-    /// (rare, off the hot path).
-    pub fn set_requirepass(&self, value: &str) {
+    /// the hash). An empty value CLEARS it (`None`), matching Redis. The caller has to pass the
+    /// digest on to the ACL registry, which decides about logins. Takes the lock (rare, off the hot
+    /// path).
+    pub fn set_requirepass(&self, value: &[u8]) {
         // Hash the plaintext BEFORE taking the lock so the transient plaintext is dropped
         // promptly; the locked overlay only ever sees the digest.
         let hashed = if value.is_empty() {
             None
         } else {
-            Some(crate::sha256_hex(value.as_bytes()))
+            Some(crate::sha256_hex(value))
         };
-        let present = hashed.is_some();
-        let mut s = self
-            .strings
+        self.strings
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.requirepass = hashed;
-        // #648: keep the hot-path auth flag in sync with the digest, stored while holding the
-        // lock so it is ordered with the string write. Relaxed: a racing in-flight command
-        // observing the old value is fine (the change takes effect for subsequent commands).
-        self.requires_auth.store(present, Ordering::Relaxed);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requirepass = hashed;
     }
 
     /// The CURRENT runtime save policy: `(interval_secs, min_changes)` (#58 durability footgun
@@ -733,7 +704,6 @@ mod tests {
         assert_eq!(rc.policy_name(), "allkeys-lru");
         // The runtime overlay holds the same digest the Config did (no plaintext).
         assert_eq!(rc.requirepass().as_deref(), Some(stored.as_str()));
-        assert!(rc.requires_auth());
         // Generation starts at 0 (no hot-swap yet).
         assert_eq!(rc.generation(), 0);
     }
@@ -909,34 +879,12 @@ mod tests {
         let rc = RuntimeConfig::from_config(&Config::default());
         // SECURITY (#65): CONFIG SET requirepass takes a PLAINTEXT password and stores
         // ONLY its SHA-256 hex digest; the plaintext never lands in the overlay.
-        rc.set_requirepass("secret");
+        rc.set_requirepass(b"secret");
         let stored = rc.requirepass().expect("requirepass should be set");
         assert_eq!(stored, crate::sha256_hex(b"secret"));
         assert_ne!(stored, "secret");
-        assert!(rc.requires_auth());
         // Empty string disables auth (Redis parity).
-        rc.set_requirepass("");
+        rc.set_requirepass(b"");
         assert_eq!(rc.requirepass(), None);
-        assert!(!rc.requires_auth());
-    }
-
-    #[test]
-    fn requires_auth_flag_is_seeded_from_boot_config() {
-        // #648: the hot-path `requires_auth()` reads a cached atomic seeded at construction,
-        // so a node BOOTED with `requirepass` set must enforce auth from the first command
-        // WITHOUT any `CONFIG SET`. `Config::requirepass` holds the digest at rest.
-        let cfg = crate::Config {
-            requirepass: Some(crate::sha256_hex(b"boot-secret")),
-            ..Config::default()
-        };
-        let rc = RuntimeConfig::from_config(&cfg);
-        assert!(
-            rc.requires_auth(),
-            "auth-required must be seeded true from boot config"
-        );
-        assert!(rc.requirepass().is_some());
-        // And the default (no requirepass) seeds false.
-        let rc_default = RuntimeConfig::from_config(&Config::default());
-        assert!(!rc_default.requires_auth());
     }
 }

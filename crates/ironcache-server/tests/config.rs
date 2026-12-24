@@ -401,8 +401,9 @@ fn requirepass_gates_new_connections() {
         let l2 = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr1 = l1.local_addr().unwrap();
         let addr2 = l2.local_addr().unwrap();
-        let ctx1 = ctx(Arc::clone(&runtime), boot.clone());
-        let ctx2 = ctx(Arc::clone(&runtime), boot.clone());
+        let ctx = ctx(runtime, boot);
+        let ctx1 = ctx.clone();
+        let ctx2 = ctx.clone();
         let acc1 = tokio::task::spawn_local(async move {
             let (s, _) = l1.accept().await.unwrap();
             let store =
@@ -445,16 +446,16 @@ fn requirepass_gates_new_connections() {
         assert!(roundtrip(&mut user, &["PING"]).await.starts_with("+PONG"));
 
         // Disable auth again (empty requirepass): the SAME (already-authed) connection
-        // continues to work, and the runtime cell now reports no auth required. (A fresh
-        // connection's gate-off behavior is covered byte-for-byte by the unit test
-        // `config_set_requirepass_empty_clears_auth`; here both single-shot acceptors
-        // have served their one connection, so we assert the cell state directly.)
+        // continues to work, and the server no longer asks for a login. (A fresh connection's
+        // gate-off behavior is covered byte-for-byte by the unit test
+        // `config_set_requirepass_empty_clears_auth`; here both single-shot acceptors have
+        // served their one connection, so we assert the server's state directly.)
         assert!(
             roundtrip(&mut admin, &["CONFIG", "SET", "requirepass", ""])
                 .await
                 .starts_with("+OK")
         );
-        assert!(!runtime.requires_auth(), "empty requirepass disables auth");
+        assert!(!ctx.requires_auth(), "empty requirepass disables auth");
 
         drop(admin);
         drop(user);

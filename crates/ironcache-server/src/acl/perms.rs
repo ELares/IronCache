@@ -395,6 +395,22 @@ impl ChannelPerms {
         self.allchannels || self.patterns.iter().any(|p| glob_match(p, channel))
     }
 
+    /// Whether subscribing to every channel that matches `pattern` stays within these permissions.
+    ///
+    /// Matching it like a channel name would not tell: `news.*` as plain text matches `news.?`, but it
+    /// covers far more channels. As in Redis, it has to BE one of the user's patterns; beyond Redis, it
+    /// may also narrow one down that ends in a single `*`, so `news.*` allows `news.eu.*`.
+    #[must_use]
+    pub fn allows_pattern(&self, pattern: &[u8]) -> bool {
+        self.allchannels
+            || self.patterns.iter().any(|own| {
+                own == pattern
+                    || own.strip_suffix(b"*").is_some_and(|prefix| {
+                        !prefix.iter().any(|b| b"*?[\\".contains(b)) && pattern.starts_with(prefix)
+                    })
+            })
+    }
+
     /// Render back to the Redis ACL channel-rule string (`&*` or `&pat1 &pat2`). An empty
     /// (no-channels) set renders `resetchannels` so a reload reproduces the locked-down set.
     #[must_use]
@@ -436,6 +452,9 @@ pub struct User {
     pub keys: KeyPerms,
     /// The channel-pattern permissions.
     pub channels: ChannelPerms,
+    /// The registry generation from which on this user exists. A connection that was checked last
+    /// before it is logged in as an EARLIER user of the same name, who has been deleted since.
+    pub since: u64,
 }
 
 impl User {
@@ -451,6 +470,7 @@ impl User {
             commands: CommandPerms::nocommands(),
             keys: KeyPerms::nokeys(),
             channels: ChannelPerms::nochannels(),
+            since: 0,
         }
     }
 
@@ -467,6 +487,7 @@ impl User {
             commands: CommandPerms::allcommands(),
             keys: KeyPerms::allkeys(),
             channels: ChannelPerms::allchannels(),
+            since: 0,
         }
     }
 
@@ -483,6 +504,7 @@ impl User {
             commands: CommandPerms::allcommands(),
             keys: KeyPerms::allkeys(),
             channels: ChannelPerms::allchannels(),
+            since: 0,
         }
     }
 
@@ -547,6 +569,25 @@ impl User {
         self.channels.allows(channel)
     }
 
+    /// Whether the user may subscribe to `pattern` (PSUBSCRIBE).
+    #[must_use]
+    pub fn can_access_channel_pattern(&self, pattern: &[u8]) -> bool {
+        self.channels.allows_pattern(pattern)
+    }
+
+    /// Whether a connection may act as this user without logging in. Only asked about the `default`
+    /// user, which is who every new connection is.
+    #[must_use]
+    pub fn needs_no_login(&self) -> bool {
+        self.enabled && self.nopass
+    }
+
+    /// Replace the user's passwords by one, given as its SHA-256 hex digest, or by none (`nopass`).
+    pub fn set_only_password(&mut self, digest: Option<&str>) {
+        self.passwords = digest.map(str::to_owned).into_iter().collect();
+        self.nopass = digest.is_none();
+    }
+
     /// Render this user back to its Redis aclfile / `ACL LIST` rule line (WITHOUT the
     /// leading `user <name>`): `on`/`off`, each `#<digest>` (or `nopass`), the key rules,
     /// the channel rules, and the command rules - in the order Redis `ACL LIST` emits.
@@ -590,6 +631,38 @@ mod tests {
         let allow = CommandPerms::allcommands();
         assert!(allow.allows(b"GET"));
         assert!(allow.is_allcommands());
+    }
+
+    #[test]
+    fn a_channel_pattern_may_narrow_the_users_own_but_not_widen_it() {
+        let mut channels = ChannelPerms::default();
+        for own in [&b"news.?"[..], b"eu.*", b"a*b*", b"lit\\*"] {
+            channels.add_pattern(own);
+        }
+        for (pattern, allowed) in [
+            // Exactly its own.
+            (&b"news.?"[..], true),
+            (b"a*b*", true),
+            (b"lit\\*", true),
+            // Narrower than `eu.*`.
+            (b"eu.north.*", true),
+            (b"eu.?", true),
+            (b"eu.1", true),
+            // These match `news.?` as plain text, but cover more, or cannot be told apart from that.
+            (b"news.*", false),
+            (b"news.1", false),
+            (b"a1b*", false),
+            (b"e*", false),
+            (b"eu*", false),
+            (b"*", false),
+            // An escaped star is a plain character, not an open end.
+            (b"lit\\*x", false),
+        ] {
+            let text = String::from_utf8_lossy(pattern);
+            assert_eq!(channels.allows_pattern(pattern), allowed, "{text}");
+        }
+        assert!(ChannelPerms::allchannels().allows_pattern(b"*"));
+        assert!(!ChannelPerms::default().allows_pattern(b"x"));
     }
 
     #[test]

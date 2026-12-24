@@ -377,6 +377,46 @@ pub struct TlsReloadHandle {
     pub key_path: String,
 }
 
+/// Say so at boot when anyone who can reach the port gets full access. The default bind address is
+/// loopback, so this takes an operator who opened the port without setting a password.
+fn warn_if_open_to_the_network(config: &Config, acl: &ironcache_server::AclState) {
+    if !config.bind.is_loopback() && !acl.login_required() {
+        tracing::warn!(
+            bind = %config.bind,
+            port = config.port,
+            "clients need no password, and this address is reachable from other machines: anyone \
+             who can connect can use this server; set `requirepass`, or a password for the `default` \
+             user in the aclfile"
+        );
+    }
+}
+
+/// Say so at boot when nobody can log in with the configured password, because the aclfile gives the
+/// `default` user another one or switches it off. As in Redis the file wins.
+fn warn_if_requirepass_is_overruled(
+    config: &Config,
+    acl: &ironcache_server::AclState,
+    aclfile: &std::path::Path,
+) {
+    let Some(digest) = config.requirepass.as_ref() else {
+        return;
+    };
+    let Some(default) = acl.get_user(ironcache_server::DEFAULT_USER) else {
+        return;
+    };
+    let reason = if !default.enabled {
+        "switches the `default` user off"
+    } else if !default.passwords.contains(digest) {
+        "sets another password for the `default` user"
+    } else {
+        return;
+    };
+    tracing::warn!(
+        aclfile = %aclfile.display(),
+        "the aclfile {reason}, so `requirepass` is not used"
+    );
+}
+
 /// Boot the server like [`run_server`], but thread an optional [`MetricsRegistry`] through every
 /// shard's [`ServerContext`] (so each shard ADOPTS its pre-allocated counter cell and the metrics
 /// HTTP task can read the cells across threads), and return the [`BootHandles`] the binary uses to
@@ -505,14 +545,14 @@ pub fn run_server_observed(
     // context, exactly like `runtime`. Seeded from the boot-resolved requirepass digest (the
     // legacy single-`default`-user posture); if an `aclfile` is configured its `user ...` lines
     // are LOADED on top so ACL users survive a restart. With no requirepass and no aclfile the
-    // registry is the single all-permissive `default` user, so `is_acl_active()` is false and the
-    // per-command enforcement path is byte-identical (no ACL cost).
+    // registry is the single all-permissive `default` user, and the per-command check is one test.
     let acl = ironcache_server::AclState::from_requirepass(config.requirepass.as_deref());
     if let Some(path) = config.aclfile.as_ref() {
         match std::fs::read_to_string(path) {
-            Ok(text) => match acl.load_users(&text) {
+            Ok(text) => match acl.load_users(&text, config.requirepass.as_deref()) {
                 Ok(n) => {
                     tracing::info!(users = n, path = %path.display(), "loaded ACL users from aclfile");
+                    warn_if_requirepass_is_overruled(config, &acl, path);
                 }
                 Err((lineno, e)) => {
                     // A malformed aclfile is an operator error; fail boot loudly rather than run
@@ -526,6 +566,7 @@ pub fn run_server_observed(
             }
         }
     }
+    warn_if_open_to_the_network(config, &acl);
 
     // The cluster slot-ownership map (CLUSTER_CONTRACT.md #70), built ONCE here at boot and
     // threaded (Arc) into every shard's context. Slice 3: a cluster-ENABLED node ALWAYS gets a

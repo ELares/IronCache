@@ -19,7 +19,7 @@
 use crate::cmd_util::ascii_upper;
 use crate::dispatch::ServerContext;
 use crate::glob::glob_match;
-use ironcache_config::{SetOutcome, apply_set, effective_value, param_specs};
+use ironcache_config::{RuntimeConfig, SetOutcome, apply_set, effective_value, param_specs};
 use ironcache_observe::CounterDeltas;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use zeroize::Zeroizing;
@@ -112,42 +112,60 @@ fn config_set(ctx: &ServerContext, req: &Request) -> Value {
         return Value::ok();
     }
 
+    // ALL OR NOTHING, as in Redis: a typing error in the last pair must not leave the first ones
+    // changed (a new `requirepass`, say, that the operator takes for refused). So everything is tried
+    // first on settings that nobody uses.
+    let trial = RuntimeConfig::from_config(&ctx.boot);
     for pair in rest.chunks_exact(2) {
-        let name = String::from_utf8_lossy(&pair[0]).into_owned();
-        // ZEROIZE-ON-DROP (#145): this owned copy of the SET value may be a PLAINTEXT secret (a
-        // `CONFIG SET requirepass <pw>`). Wrapping it in `Zeroizing<String>` scrubs the backing
-        // bytes the moment this loop iteration drops it, right after `apply_set` has hashed it to a
-        // SHA-256 digest at rest in the runtime overlay, so the cleartext password does not linger on
-        // the heap for a later core dump / memory disclosure. `Zeroizing` derefs to `str`, so
-        // `apply_set` (and the unknown-param / invalid-value error paths, which name only the param)
-        // are byte-unchanged. Off the hot data path: this is the admin CONFIG SET command.
-        let value = Zeroizing::new(String::from_utf8_lossy(&pair[1]).into_owned());
-        match apply_set(&name, &value, &ctx.runtime) {
-            SetOutcome::Applied => {
-                // PROD-7: mirror a SLOWLOG knob into the LIVE `ctx.slowlog` so the per-command
-                // hook + the SLOWLOG command see the new threshold / cap immediately (the runtime
-                // overlay is the canonical CONFIG source `CONFIG GET` reads; the SlowLog holds the
-                // hot-path copy the hook reads with a single relaxed load). The `apply_set` above
-                // already validated + stored into the runtime overlay, so we re-read the parsed
-                // value from it rather than re-parsing.
-                mirror_slowlog_param(ctx, &name);
-            }
-            SetOutcome::UnknownParam => {
-                return Value::error(ErrorReply::config_set_unknown_param(&name));
-            }
-            SetOutcome::RestartRequired => {
-                return Value::error(ErrorReply::config_set_immutable(&name));
-            }
-            // A rejected value (e.g. a malformed `save` directive) AND a recognized-but-unsupported
-            // param (e.g. `appendonly` -- the #58 durability footgun fix: REFUSE rather than silently
-            // accept a durability claim this build cannot honor) both surface the canonical
-            // Redis-shaped CONFIG SET failed error carrying the specific reason.
-            SetOutcome::InvalidValue(reason) | SetOutcome::Unsupported(reason) => {
-                return Value::error(ErrorReply::config_set_failed(&name, &reason));
-            }
+        if let Err(error) = config_set_pair(&pair[0], &pair[1], &trial) {
+            return Value::error(error);
+        }
+    }
+    for pair in rest.chunks_exact(2) {
+        if let Err(error) = config_set_pair(&pair[0], &pair[1], &ctx.runtime) {
+            return Value::error(error);
+        }
+        // PROD-7: mirror a SLOWLOG knob into the LIVE `ctx.slowlog` so the per-command hook + the
+        // SLOWLOG command see the new threshold / cap immediately (the runtime overlay is the
+        // canonical CONFIG source `CONFIG GET` reads; the SlowLog holds the hot-path copy the hook
+        // reads with a single relaxed load). The value is already validated + stored in the overlay,
+        // so we re-read the parsed value from it rather than re-parsing.
+        mirror_slowlog_param(ctx, &String::from_utf8_lossy(&pair[0]));
+        // `requirepass` IS the default user's password (as in Redis), so there is one credential to
+        // check, whichever way it was set.
+        if pair[0].eq_ignore_ascii_case(b"requirepass") {
+            ctx.acl
+                .set_default_password(ctx.runtime.requirepass().as_deref());
         }
     }
     Value::ok()
+}
+
+/// Apply one `name value` pair of a `CONFIG SET` to `runtime`, or say why not.
+fn config_set_pair(name: &[u8], value: &[u8], runtime: &RuntimeConfig) -> Result<(), ErrorReply> {
+    if name.eq_ignore_ascii_case(b"requirepass") {
+        // The one value that may be any bytes at all: a client logs in with the same ones.
+        runtime.set_requirepass(value);
+        return Ok(());
+    }
+    let name = String::from_utf8_lossy(name);
+    // ZEROIZE-ON-DROP (#145): a value may be a PLAINTEXT secret, if only because `requirepass` was
+    // misspelled. Wrapping this owned copy in `Zeroizing<String>` scrubs the backing bytes the moment
+    // it is dropped, so the cleartext does not linger on the heap for a later core dump / memory
+    // disclosure. Off the hot data path: this is the admin CONFIG SET command.
+    let value = Zeroizing::new(String::from_utf8_lossy(value).into_owned());
+    match apply_set(&name, &value, runtime) {
+        SetOutcome::Applied => Ok(()),
+        SetOutcome::UnknownParam => Err(ErrorReply::config_set_unknown_param(&name)),
+        SetOutcome::RestartRequired => Err(ErrorReply::config_set_immutable(&name)),
+        // A rejected value (e.g. a malformed `save` directive) AND a recognized-but-unsupported
+        // param (e.g. `appendonly` -- the #58 durability footgun fix: REFUSE rather than silently
+        // accept a durability claim this build cannot honor) both surface the canonical
+        // Redis-shaped CONFIG SET failed error carrying the specific reason.
+        SetOutcome::InvalidValue(reason) | SetOutcome::Unsupported(reason) => {
+            Err(ErrorReply::config_set_failed(&name, &reason))
+        }
+    }
 }
 
 /// Mirror a just-applied SLOWLOG `CONFIG SET` (`slowlog-log-slower-than` / `slowlog-max-len`) from
@@ -346,12 +364,12 @@ mod tests {
             run(&c, &[b"CONFIG", b"SET", b"requirepass", b"pw"]).0,
             Value::ok()
         );
-        assert!(c.runtime.requires_auth());
+        assert!(c.requires_auth());
         assert_eq!(
             run(&c, &[b"CONFIG", b"SET", b"requirepass", b""]).0,
             Value::ok()
         );
-        assert!(!c.runtime.requires_auth());
+        assert!(!c.requires_auth());
         // Multi-set in one command.
         assert_eq!(
             run(
@@ -570,12 +588,12 @@ mod tests {
         // CONFIG SET requirepass <pw> enables auth; CONFIG SET requirepass "" disables
         // it (Redis parity). Asserted against the runtime cell the auth path reads.
         let c = ctx_with(Config::default());
-        assert!(!c.runtime.requires_auth());
+        assert!(!c.requires_auth());
         assert_eq!(
             run(&c, &[b"CONFIG", b"SET", b"requirepass", b"pw"]).0,
             Value::ok()
         );
-        assert!(c.runtime.requires_auth());
+        assert!(c.requires_auth());
         // SECURITY (#65): the overlay holds the SHA-256 hex of the plaintext, not "pw".
         assert_eq!(
             c.runtime.requirepass().as_deref(),
@@ -586,7 +604,7 @@ mod tests {
             run(&c, &[b"CONFIG", b"SET", b"requirepass", b""]).0,
             Value::ok()
         );
-        assert!(!c.runtime.requires_auth());
+        assert!(!c.requires_auth());
     }
 
     #[test]

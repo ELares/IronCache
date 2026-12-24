@@ -16,7 +16,7 @@
 //!
 //! The remaining categories (`@admin`, `@dangerous`, `@keyspace`, `@connection`, the
 //! per-type `@string`/`@list`/`@hash`/`@set`/`@sortedset`/`@bitmap`/`@hyperloglog`/
-//! `@pubsub`/`@transaction`/`@scripting`-absent, and the `@fast`/`@slow` speed split)
+//! `@pubsub`/`@transaction`, and the `@fast`/`@slow` speed split)
 //! are explicit tables here, transcribed from the canonical Redis ACL category
 //! assignment (src/commands/*.json `acl_categories`). They are a stable Redis fact.
 //!
@@ -30,7 +30,8 @@
 
 use crate::command_spec::{self, CommandClass};
 
-/// The ACL categories IronCache recognizes (a solid v1 subset of the Redis set). Each is
+/// The ACL categories IronCache recognizes: all the Redis ones, so an aclfile written for Redis
+/// loads here. `@geo`, `@stream` and `@scripting` hold no command, because IronCache has none. Each is
 /// a bit in a [`CategorySet`] so a command's membership is a cheap bit test and a user's
 /// `+@cat`/`-@cat` rule is a bit operation. The names map 1:1 to the `@<name>` spelling
 /// `ACL CAT` lists and `ACL SETUSER ... +@<name>` parses.
@@ -72,6 +73,14 @@ pub enum Category {
     /// O(N)-or-worse "slow" commands (Redis ACL `@slow`). Every command is exactly one of
     /// `@fast`/`@slow` in Redis; we mirror that.
     Slow,
+    /// Commands that may make the client wait: BLPOP, BLMOVE, BZPOPMIN, WAIT, ...
+    Blocking,
+    /// Geo commands. None yet.
+    Geo,
+    /// Stream commands. None yet.
+    Stream,
+    /// Scripting commands. None yet.
+    Scripting,
 }
 
 impl Category {
@@ -97,6 +106,10 @@ impl Category {
             Category::Hyperloglog => "hyperloglog",
             Category::Fast => "fast",
             Category::Slow => "slow",
+            Category::Blocking => "blocking",
+            Category::Geo => "geo",
+            Category::Stream => "stream",
+            Category::Scripting => "scripting",
         }
     }
 
@@ -128,6 +141,10 @@ impl Category {
             "hyperloglog" => Category::Hyperloglog,
             "fast" => Category::Fast,
             "slow" => Category::Slow,
+            "blocking" => Category::Blocking,
+            "geo" => Category::Geo,
+            "stream" => Category::Stream,
+            "scripting" => Category::Scripting,
             _ => return None,
         })
     }
@@ -153,6 +170,10 @@ impl Category {
             Category::Hyperloglog,
             Category::Fast,
             Category::Slow,
+            Category::Blocking,
+            Category::Geo,
+            Category::Stream,
+            Category::Scripting,
         ]
     }
 }
@@ -234,6 +255,11 @@ fn type_category(cmd: &[u8]) -> Option<Category> {
         b"RPOPLPUSH",
         b"LPOS",
         b"LMPOP",
+        b"BLPOP",
+        b"BRPOP",
+        b"BLMOVE",
+        b"BRPOPLPUSH",
+        b"BLMPOP",
     ];
     const HASH: &[&[u8]] = &[
         b"HSET",
@@ -317,6 +343,9 @@ fn type_category(cmd: &[u8]) -> Option<Category> {
         b"ZUNIONSTORE",
         b"ZINTERSTORE",
         b"ZDIFFSTORE",
+        b"BZPOPMIN",
+        b"BZPOPMAX",
+        b"BZMPOP",
     ];
     const BITMAP: &[&[u8]] = &[
         b"SETBIT",
@@ -659,6 +688,15 @@ pub fn category_bits(cmd_upper: &[u8]) -> CategorySet {
     if is_transaction(cmd_upper) {
         set.insert(Category::Transaction);
     }
+    if crate::cmd_block::is_blocking_command(cmd_upper) {
+        set.insert(Category::Blocking);
+    }
+    // SORT works on three types at once.
+    if matches!(cmd_upper, b"SORT" | b"SORT_RO") {
+        set.insert(Category::List);
+        set.insert(Category::Set);
+        set.insert(Category::Sortedset);
+    }
     // Every known command is exactly one of @fast / @slow.
     if command_spec::spec_of(cmd_upper).is_some() || is_pubsub(cmd_upper) {
         if is_fast(cmd_upper) {
@@ -800,6 +838,36 @@ mod tests {
         assert!(category_bits(b"SETBIT").contains(Category::Bitmap));
         assert!(category_bits(b"PFADD").contains(Category::Hyperloglog));
         assert!(category_bits(b"GET").contains(Category::String));
+    }
+
+    #[test]
+    fn blocking_commands_are_in_the_categories_of_their_twins() {
+        // `-@list` has to stop BLPOP as well as LPOP.
+        for (blocking, twin) in [
+            (&b"BLPOP"[..], &b"LPOP"[..]),
+            (b"BRPOP", b"RPOP"),
+            (b"BLMOVE", b"LMOVE"),
+            (b"BRPOPLPUSH", b"RPOPLPUSH"),
+            (b"BLMPOP", b"LMPOP"),
+            (b"BZPOPMIN", b"ZPOPMIN"),
+            (b"BZPOPMAX", b"ZPOPMAX"),
+            (b"BZMPOP", b"ZMPOP"),
+        ] {
+            let name = String::from_utf8_lossy(blocking);
+            assert!(crate::cmd_block::is_blocking_command(blocking), "{name}");
+            let (blocking, twin) = (category_bits(blocking), category_bits(twin));
+            assert!(blocking.contains(Category::Blocking), "{name}");
+            assert!(!twin.contains(Category::Blocking), "{name}");
+            for category in [Category::List, Category::Sortedset, Category::Write] {
+                assert_eq!(
+                    blocking.contains(category),
+                    twin.contains(category),
+                    "{name} and @{}",
+                    category.name()
+                );
+            }
+        }
+        assert!(category_bits(b"WAIT").contains(Category::Blocking));
     }
 
     #[test]

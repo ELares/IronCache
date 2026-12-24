@@ -194,7 +194,7 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 | `--unit` | `ironcache` | systemd unit to restart |
 | `--readyz-addr` | `127.0.0.1:9121` | ops endpoint the health gate probes `/readyz` on |
 | `--resp-addr` | `127.0.0.1:6379` | RESP addr for the SAVE-first + `PING` probe |
-| `--auth-file` | -- | file holding `requirepass` (kept out of argv/logs) |
+| `--auth-file` | -- | file holding the password of the `default` user (kept out of argv/logs) |
 | `--health-timeout` | `30` (s) | how long to wait for the restarted server before failing/rolling back |
 | `--no-rollback` | off | leave the new binary in place on a failed gate (debug in situ) |
 | `--yes` | off | skip the confirm prompt; also allow persistence-off + same-version |
@@ -204,6 +204,17 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 Exactly one source (`--binary`, `--from-url`, or `--to`) must be given. If persistence is
 NOT configured, `ironcache upgrade` refuses unless `--yes` (you are accepting a cold
 restart).
+
+> LOGIN: the command logs in as the `default` user, to the old server and to the new one.
+> `requirepass` is that user's password unless the `aclfile` says otherwise, because the file
+> wins:
+>
+> - The file gives `default` a password of its own: use that one in `--auth-file`. 0.1.0 and the
+>   rolling builds before 2026.1224 ignore it, so when you upgrade from one of them, first run
+>   `CONFIG SET requirepass <the password from the file>` on the running server. Otherwise one of
+>   the two servers refuses the login, and the old binary is put back.
+> - The file switches `default` off: the command cannot log in. Switch the user on for the time of
+>   the upgrade, or replace the binary by hand.
 
 > TAG SHAPE: `--to` takes the git TAG, and a FORMAL release tag includes the leading `v`
 > (`--to v1.2.3`, NOT `--to 1.2.3`) even though `ironcache --version` prints the bare

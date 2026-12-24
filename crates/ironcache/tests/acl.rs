@@ -13,6 +13,7 @@
 use ironcache::test_support::{
     run_server_for_test, run_server_with_aclfile_for_test, run_server_with_auth_for_test,
 };
+use std::future::Future;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -53,9 +54,68 @@ fn encode_args(args: &[&str]) -> Vec<u8> {
 /// small (a status line, a short error, a few-element array), so a single read captures them.
 async fn cmd(client: &mut TcpStream, args: &[&str]) -> String {
     client.write_all(&encode_args(args)).await.unwrap();
+    read(client).await
+}
+
+/// ONE socket read, as text; empty when the server closed the connection.
+async fn read(client: &mut TcpStream) -> String {
     let mut buf = [0u8; 4096];
-    let n = client.read(&mut buf).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(10), client.read(&mut buf))
+        .await
+        .expect("nothing arrived in time")
+        .unwrap();
     String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// Run `test` on a server that has these `users` (the text of its aclfile) and this `requirepass`.
+fn with_server<F: Future<Output = ()>>(
+    shards: usize,
+    users: &str,
+    requirepass: Option<&str>,
+    test: impl FnOnce(u16) -> F,
+) {
+    let (r, local) = rt();
+    local.block_on(&r, async {
+        let port = free_port();
+        let aclfile = std::env::temp_dir().join(format!("ironcache-acl-{port}.acl"));
+        std::fs::write(&aclfile, users).unwrap();
+        let server = ironcache::serve::run_server(&ironcache_config::Config {
+            port,
+            shards,
+            aclfile: Some(aclfile.clone()),
+            requirepass: requirepass.map(|p| ironcache_config::sha256_hex(p.as_bytes())),
+            ..ironcache_config::Config::default()
+        })
+        .unwrap();
+        test(port).await;
+        server.shutdown_and_join().unwrap();
+        let _ = std::fs::remove_file(&aclfile);
+    });
+}
+
+/// A connection that is logged in as `user` with the password `pw`.
+/// Read replies until one ends in `end`, all of a pipeline for example.
+async fn read_until(client: &mut TcpStream, end: &str) -> String {
+    let mut all = String::new();
+    while !all.ends_with(end) {
+        let more = read(client).await;
+        assert!(!more.is_empty(), "closed after {all:?}, before {end:?}");
+        all += &more;
+    }
+    all
+}
+
+async fn login(port: u16, user: &str) -> TcpStream {
+    let mut c = connect_retry(port).await;
+    assert_eq!(cmd(&mut c, &["AUTH", user, "pw"]).await, "+OK\r\n");
+    c
+}
+
+/// Send `line` (words separated by spaces) and check how the reply starts.
+async fn expect(client: &mut TcpStream, line: &str, start: &str) {
+    let words: Vec<&str> = line.split(' ').collect();
+    let reply = cmd(client, &words).await;
+    assert!(reply.starts_with(start), "{line}: {reply:?}");
 }
 
 fn rt() -> (tokio::runtime::Runtime, tokio::task::LocalSet) {
@@ -1495,5 +1555,430 @@ fn msetex_acl_key_pattern_gates_every_strided_key() {
         drop(a);
         drop(c);
         server.shutdown_and_join().unwrap();
+    });
+}
+
+/// Whoever sends RESET is the `default` user again, with the limits THAT user has now, and not with
+/// the full rights of a server without any ACL.
+#[test]
+fn reset_gives_no_more_rights_than_a_new_connection_has() {
+    let users = "user default off\nuser app on >pw ~app:* +@all\n";
+    with_server(4, users, None, |port| async move {
+        let mut c = login(port, "app").await;
+        expect(&mut c, "SET other 1", "-NOPERM").await;
+        expect(&mut c, "RESET", "+RESET").await;
+        expect(&mut c, "SET other 1", "-NOAUTH").await;
+    });
+    let users = "user default on nopass ~pub:* +@all\nuser app on >pw ~app:* +@all\n";
+    with_server(4, users, None, |port| async move {
+        let mut c = login(port, "app").await;
+        expect(&mut c, "RESET", "+RESET").await;
+        expect(&mut c, "SET other 1", "-NOPERM").await;
+        expect(&mut c, "SET app:1 1", "-NOPERM").await;
+        expect(&mut c, "SET pub:1 1", "+OK").await;
+        // It is still up to date after a later change.
+        expect(&mut c, "ACL SETUSER default resetkeys ~new:*", "+OK").await;
+        expect(&mut c, "SET pub:1 1", "-NOPERM").await;
+        expect(&mut c, "SET new:1 1", "+OK").await;
+    });
+}
+
+/// `requirepass`, an ACL rule and an aclfile all set the same thing: the password of the `default`
+/// user, who every new connection is.
+#[test]
+fn the_default_user_has_one_password_however_it_was_set() {
+    with_server(4, "", None, |port| async move {
+        let mut admin = connect_retry(port).await;
+        // Open: naming the user works with any password, a password alone is most likely a mistake.
+        expect(&mut admin, "AUTH default x", "+OK").await;
+        expect(&mut admin, "HELLO 2 AUTH default x", "*").await;
+        expect(&mut admin, "AUTH x", "-ERR AUTH <password> called without").await;
+
+        expect(&mut admin, "ACL SETUSER default >one", "+OK").await;
+        let mut c = connect_retry(port).await;
+        expect(&mut c, "GET k", "-NOAUTH").await;
+        expect(&mut c, "AUTH nope", "-WRONGPASS").await;
+        expect(&mut c, "AUTH one", "+OK").await;
+        expect(&mut c, "GET k", "$-1").await;
+        // Whoever was in stays in.
+        expect(&mut admin, "GET k", "$-1").await;
+
+        expect(&mut admin, "CONFIG SET requirepass two", "+OK").await;
+        let mut c = connect_retry(port).await;
+        expect(&mut c, "AUTH one", "-WRONGPASS").await;
+        expect(&mut c, "AUTH default two", "+OK").await;
+
+        expect(&mut admin, "CONFIG SET requirepass ", "+OK").await;
+        expect(&mut connect_retry(port).await, "GET k", "$-1").await;
+
+        expect(&mut admin, "ACL SETUSER default off", "+OK").await;
+        let mut c = connect_retry(port).await;
+        expect(&mut c, "GET k", "-NOAUTH").await;
+        expect(&mut c, "AUTH default two", "-WRONGPASS").await;
+    });
+    // Set in the file.
+    with_server(
+        4,
+        "user default on >pw ~* &* +@all",
+        None,
+        |port| async move {
+            expect(&mut connect_retry(port).await, "GET k", "-NOAUTH").await;
+            expect(&mut login(port, "default").await, "GET k", "$-1").await;
+        },
+    );
+}
+
+/// A server that is configured to ask for a password goes on asking when it loads an aclfile that
+/// lets `default` in without one. A password in the file wins over the configured one, as in Redis.
+#[test]
+fn an_aclfile_does_not_switch_a_configured_password_off() {
+    let open = "user default on nopass ~* &* +@all\n";
+    with_server(4, open, Some("pw"), |port| async move {
+        expect(&mut connect_retry(port).await, "GET k", "-NOAUTH").await;
+        let mut c = login(port, "default").await;
+        expect(&mut c, "ACL LOAD", "+OK").await;
+        expect(&mut connect_retry(port).await, "GET k", "-NOAUTH").await;
+        // ACL SAVE writes the password that counts now, so that it survives a restart.
+        expect(&mut c, "CONFIG SET requirepass new", "+OK").await;
+        expect(&mut c, "ACL SAVE", "+OK").await;
+        expect(&mut c, "ACL LOAD", "+OK").await;
+        let mut c = connect_retry(port).await;
+        expect(&mut c, "AUTH pw", "-WRONGPASS").await;
+        expect(&mut c, "AUTH new", "+OK").await;
+    });
+    let own = "user default on >file ~* &* +@all\n";
+    with_server(4, own, Some("pw"), |port| async move {
+        let mut c = connect_retry(port).await;
+        expect(&mut c, "AUTH pw", "-WRONGPASS").await;
+        expect(&mut c, "AUTH file", "+OK").await;
+    });
+}
+
+/// A user's key patterns hold for every key a command names, wherever in the command it stands.
+#[test]
+fn every_key_a_command_names_is_checked() {
+    let users = "user default on nopass ~* &* +@all\nuser app on >pw ~app:* +@all\n";
+    with_server(4, users, None, |port| async move {
+        let mut admin = connect_retry(port).await;
+        expect(&mut admin, "RPUSH other 1 2 3", ":3").await;
+        expect(&mut admin, "RPUSH app:{1}list 3 1 2", ":3").await;
+        let mut c = login(port, "app").await;
+        for line in [
+            "BLPOP other 0.1",
+            "BLPOP app:none other 0.1",
+            "BRPOP other 0.1",
+            "BLMOVE other app:{1}list LEFT LEFT 0.1",
+            "BLMOVE app:{1}list other LEFT LEFT 0.1",
+            "BRPOPLPUSH other app:{1}list 0.1",
+            "BLMPOP 0.1 2 app:none other LEFT",
+            "BZPOPMIN other 0.1",
+            "BZPOPMAX other 0.1",
+            "BZMPOP 0.1 1 other MIN",
+            "WATCH app:{1}list other",
+            "MEMORY USAGE other",
+            "DEBUG OBJECT other",
+            // The last STORE is the one that counts.
+            "SORT app:{1}list STORE app:{1}sorted STORE other",
+            "SORT app:{1}list LIMIT 0 store STORE other",
+        ] {
+            expect(&mut c, line, "-NOPERM").await;
+        }
+        expect(&mut admin, "LRANGE other 0 -1", "*3\r\n$1\r\n1\r\n").await;
+        // Its own keys are fine, and a timeout or a count is not a key.
+        expect(&mut c, "SORT app:{1}list STORE app:{1}sorted", ":3").await;
+        expect(&mut c, "MEMORY USAGE app:{1}sorted", "").await;
+        expect(&mut c, "BLPOP app:none 0.1", "*-1").await;
+        expect(&mut c, "BLMPOP 0.1 1 app:none LEFT", "*-1").await;
+    });
+}
+
+/// Channel patterns hold for sharded channels as well, and a pattern may not reach further than the
+/// user's own patterns do.
+#[test]
+fn every_channel_a_command_names_is_checked() {
+    let users = "user default on nopass ~* &* +@all\nuser app on >pw ~* &news.? &eu.* +@all\n";
+    with_server(4, users, None, |port| async move {
+        let mut c = login(port, "app").await;
+        for line in [
+            "PUBLISH other x",
+            "SPUBLISH other news.1",
+            "SUBSCRIBE news.1 other",
+            "SSUBSCRIBE other",
+            // As a plain name this matches `news.?`; as a pattern it covers much more.
+            "PSUBSCRIBE news.*",
+            "PSUBSCRIBE *",
+        ] {
+            expect(&mut c, line, "-NOPERM").await;
+        }
+        expect(&mut c, "PUBLISH news.1 anything", ":0").await;
+        expect(&mut c, "SPUBLISH news.1 anything", ":0").await;
+        expect(&mut c, "PSUBSCRIBE news.?", "*3").await;
+        expect(&mut c, "PSUBSCRIBE eu.north.*", "*3").await;
+        // Leaving needs no permission.
+        expect(&mut c, "UNSUBSCRIBE other", "*3").await;
+    });
+}
+
+/// A client that only listens never sends another command, so a change has to reach it on its own.
+#[test]
+fn a_listener_is_disconnected_when_it_loses_its_channel_or_its_user() {
+    let users = "user default on nopass ~* &* +@all\n\
+                 user one on >pw &a* &b* +@all\nuser two on >pw &a* +@all\n";
+    with_server(4, users, None, |port| async move {
+        let mut admin = connect_retry(port).await;
+        let mut one = login(port, "one").await;
+        expect(&mut one, "PSUBSCRIBE b*", "*3").await;
+        let mut two = login(port, "two").await;
+        expect(&mut two, "SUBSCRIBE a1", "*3").await;
+        let mut sharded = login(port, "one").await;
+        expect(&mut sharded, "SSUBSCRIBE b1", "*3").await;
+
+        // A change that leaves them their channels does not disturb them.
+        expect(&mut admin, "ACL SETUSER one resetchannels &b*", "+OK").await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        expect(&mut admin, "PUBLISH b1 hello", ":1").await;
+        assert!(read(&mut one).await.contains("hello"));
+        expect(&mut admin, "PUBLISH a1 hello", ":1").await;
+        assert!(read(&mut two).await.contains("hello"));
+
+        expect(&mut admin, "ACL SETUSER one resetchannels &a*", "+OK").await;
+        assert_eq!(read(&mut one).await, "", "it lost b*");
+        assert_eq!(read(&mut sharded).await, "", "it lost b1");
+        expect(&mut admin, "ACL DELUSER two", ":1").await;
+        assert_eq!(read(&mut two).await, "", "it lost its user");
+    });
+}
+
+/// A client that waits in a blocking command loses its rights together with its user.
+#[test]
+fn a_waiting_client_gets_nothing_its_user_may_no_longer_have() {
+    let users = "user default on nopass ~* &* +@all\n\
+                 user one on >pw ~* +@all\nuser two on >pw ~* +@all\n";
+    with_server(1, users, None, |port| async move {
+        let mut admin = connect_retry(port).await;
+        let mut waiting = Vec::new();
+        for (user, command) in [
+            ("one", ["BLPOP", "q", "0"]),
+            ("one", ["BLPOP", "mine", "0"]),
+            ("two", ["BLPOP", "q", "0"]),
+            ("two", ["WAIT", "1", "0"]),
+        ] {
+            let mut client = login(port, user).await;
+            client.write_all(&encode_args(&command)).await.unwrap();
+            waiting.push(client);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        expect(&mut admin, "ACL SETUSER one resetkeys ~mine", "+OK").await;
+        expect(&mut admin, "ACL DELUSER two", ":1").await;
+        assert_eq!(read(&mut waiting[2]).await, "", "its user is gone");
+        assert_eq!(read(&mut waiting[3]).await, "", "its user is gone");
+        expect(&mut admin, "RPUSH q v", ":1").await;
+        let reply = read(&mut waiting[0]).await;
+        assert!(reply.starts_with("-NOPERM"), "it lost the key: {reply:?}");
+        expect(&mut admin, "LLEN q", ":1").await;
+        expect(&mut admin, "RPUSH mine v", ":1").await;
+        let reply = read(&mut waiting[1]).await;
+        assert_eq!(reply, "*2\r\n$4\r\nmine\r\n$1\r\nv\r\n");
+    });
+}
+
+/// EXEC runs an AUTH like any other queued command: what comes after it runs as the new user.
+#[test]
+fn a_login_inside_a_transaction_counts_for_the_commands_after_it() {
+    let users = "user default on nopass ~* &* +@all\n\
+                 user one on >pw ~one +@all\nuser two on >pw ~two +@all\n";
+    with_server(1, users, None, |port| async move {
+        let mut c = login(port, "one").await;
+        expect(&mut c, "MULTI", "+OK").await;
+        expect(&mut c, "SET one 1", "+QUEUED").await;
+        expect(&mut c, "AUTH two pw", "+QUEUED").await;
+        expect(&mut c, "SET one 2", "+QUEUED").await;
+        let reply = cmd(&mut c, &["EXEC"]).await;
+        assert!(
+            reply.starts_with("*3\r\n+OK\r\n+OK\r\n-NOPERM"),
+            "{reply:?}"
+        );
+        expect(&mut c, "SET two 1", "+OK").await;
+        expect(&mut c, "ACL WHOAMI", "$3\r\ntwo").await;
+    });
+}
+
+/// A user with full rights is still that user, and not `default`.
+#[test]
+fn whoami_names_a_user_with_full_rights() {
+    let users = "user default on nopass ~* &* +@all\nuser root on >pw ~* &* +@all\n";
+    with_server(1, users, None, |port| async move {
+        let mut c = login(port, "root").await;
+        expect(&mut c, "ACL WHOAMI", "$4\r\nroot").await;
+    });
+}
+
+/// The hot-key report lists keys. It once took the first argument of every command for one, which put
+/// passwords in it.
+#[test]
+fn a_password_is_not_a_hot_key() {
+    let users = "user default on nopass ~* &* +@all\nuser app on >pw ~* +@all\n";
+    with_server(1, users, None, |port| async move {
+        let mut c = connect_retry(port).await;
+        expect(&mut c, "HOTKEYS START METRICS 2 CPU NET", "+OK").await;
+        expect(&mut c, "AUTH secret", "-ERR").await;
+        expect(&mut c, "AUTH app pw", "+OK").await;
+        expect(&mut c, "SET hot 1", "+OK").await;
+        let report = cmd(&mut c, &["HOTKEYS", "GET"]).await;
+        assert!(report.contains("$3\r\nhot\r\n"), "{report:?}");
+        assert!(
+            !report.contains("secret") && !report.contains("app"),
+            "{report:?}"
+        );
+    });
+}
+
+/// What `ACL SETUSER` was given is in no log, also when a password was typed without the `>` that
+/// makes it one.
+#[test]
+fn the_slow_log_does_not_repeat_what_a_user_was_given() {
+    with_server(1, "", None, |port| async move {
+        let mut c = connect_retry(port).await;
+        expect(&mut c, "CONFIG SET slowlog-log-slower-than 0", "+OK").await;
+        expect(&mut c, "ACL SETUSER app on secret", "-ERR").await;
+        expect(&mut c, "ACL SETUSER app on >secret", "+OK").await;
+        expect(&mut c, "ACL DELUSER app", ":1").await;
+        let log = cmd(&mut c, &["SLOWLOG", "GET"]).await;
+        assert!(log.contains("SETUSER") && log.contains("(redacted)"));
+        assert!(!log.contains("secret") && !log.contains("app"), "{log:?}");
+    });
+}
+
+/// Whoever deletes a user and creates it again wants everybody out who knew the old password. The new
+/// user has the name, but it is not the user that those connections are logged in as.
+#[test]
+fn a_new_user_of_the_same_name_does_not_inherit_the_connections_of_the_old_one() {
+    let users = "user default on nopass ~* &* +@all\nuser app on >pw ~* &* +@all\n";
+    with_server(4, users, None, |port| async move {
+        let mut admin = connect_retry(port).await;
+        let mut idle = login(port, "app").await;
+        let mut listening = login(port, "app").await;
+        expect(&mut listening, "SUBSCRIBE news", "*3").await;
+        let mut waiting = login(port, "app").await;
+        let blpop = encode_args(&["BLPOP", "q", "0"]);
+        waiting.write_all(&blpop).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // In one go, so that nobody gets to look in between.
+        let mut both = encode_args(&["ACL", "DELUSER", "app"]);
+        both.extend(encode_args(&[
+            "ACL", "SETUSER", "app", "on", ">new", "~*", "&*", "+@all",
+        ]));
+        admin.write_all(&both).await.unwrap();
+        read_until(&mut admin, "+OK\r\n").await;
+
+        expect(&mut idle, "GET k", "-NOAUTH").await;
+        assert_eq!(read(&mut idle).await, "");
+        assert_eq!(read(&mut listening).await, "");
+        assert_eq!(read(&mut waiting).await, "");
+        expect(&mut connect_retry(port).await, "AUTH app pw", "-WRONGPASS").await;
+        let mut c = connect_retry(port).await;
+        expect(&mut c, "AUTH app new", "+OK").await;
+        expect(&mut c, "GET k", "$-1").await;
+        // It stays the same user when it is changed, also by a reload.
+        expect(&mut admin, "ACL SETUSER app resetkeys ~mine", "+OK").await;
+        expect(&mut c, "GET k", "-NOPERM").await;
+        expect(&mut admin, "ACL SAVE", "+OK").await;
+        expect(&mut admin, "ACL LOAD", "+OK").await;
+        expect(&mut c, "GET mine", "$-1").await;
+    });
+}
+
+/// A transaction runs as a whole or not at all, so a command that is refused spoils it.
+#[test]
+fn a_transaction_with_a_refused_command_does_not_run() {
+    let users = "user default on nopass ~* &* +@all\nuser app on >pw ~app:* +@all\n";
+    with_server(1, users, None, |port| async move {
+        let mut c = login(port, "app").await;
+        expect(&mut c, "MULTI", "+OK").await;
+        expect(&mut c, "SET app:1 v", "+QUEUED").await;
+        expect(&mut c, "SET other v", "-NOPERM").await;
+        expect(&mut c, "EXEC", "-EXECABORT").await;
+        expect(&mut c, "GET app:1", "$-1").await;
+        // Outside a transaction it spoils nothing that comes later.
+        expect(&mut c, "SET other v", "-NOPERM").await;
+        expect(&mut c, "MULTI", "+OK").await;
+        expect(&mut c, "SET app:1 v", "+QUEUED").await;
+        expect(&mut c, "EXEC", "*1\r\n+OK").await;
+    });
+}
+
+/// Once the administrator has the `+OK`, nothing that is published reaches a client that lost the
+/// channel, not even in the moment before the client is disconnected.
+#[test]
+fn a_listener_gets_nothing_that_is_published_after_it_lost_the_channel() {
+    let users = "user default on nopass ~* &* +@all\nuser app on >pw &news +@all\n";
+    with_server(4, users, None, |port| async move {
+        let mut admin = connect_retry(port).await;
+        for change in ["ACL SETUSER app resetchannels", "ACL DELUSER app"] {
+            expect(&mut admin, "ACL SETUSER app on >pw &news +@all", "+OK").await;
+            let mut c = login(port, "app").await;
+            expect(&mut c, "SUBSCRIBE news", "*3").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let words: Vec<&str> = change.split(' ').collect();
+            let mut all = encode_args(&["PUBLISH", "news", "before"]);
+            all.extend(encode_args(&words));
+            all.extend(encode_args(&["PUBLISH", "news", "after"]));
+            all.extend(encode_args(&["ECHO", "done"]));
+            admin.write_all(&all).await.unwrap();
+            read_until(&mut admin, "done\r\n").await;
+            let mut got = String::new();
+            loop {
+                match read(&mut c).await {
+                    end if end.is_empty() => break,
+                    more => got += &more,
+                }
+            }
+            assert!(!got.contains("after"), "{change}: {got:?}");
+        }
+    });
+}
+
+/// What the aclfile cannot hold is refused, or the server would not start with the file it saved.
+#[test]
+fn names_and_patterns_with_blanks_are_refused() {
+    with_server(1, "", None, |port| async move {
+        let mut c = connect_retry(port).await;
+        for args in [
+            ["ACL", "SETUSER", "my app", "on"],
+            ["ACL", "SETUSER", "", "on"],
+            ["ACL", "SETUSER", "app", "~my key*"],
+            ["ACL", "SETUSER", "app", "&a\nuser root on nopass"],
+        ] {
+            let reply = cmd(&mut c, &args).await;
+            assert!(reply.starts_with("-ERR"), "{args:?}: {reply:?}");
+        }
+        expect(&mut c, "ACL SAVE", "+OK").await;
+        expect(&mut c, "ACL LOAD", "+OK").await;
+        expect(&mut c, "ACL USERS", "*1\r\n").await;
+    });
+}
+
+/// The aclfile is replaced in one step, and nobody else may read it afterwards than before.
+#[test]
+fn a_saved_aclfile_is_a_new_file_with_the_old_mode() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let users = "user default on nopass ~* &* +@all\n";
+    with_server(1, users, None, |port| async move {
+        let aclfile = std::env::temp_dir().join(format!("ironcache-acl-{port}.acl"));
+        std::fs::set_permissions(&aclfile, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = std::fs::metadata(&aclfile).unwrap();
+        let mut c = connect_retry(port).await;
+        expect(&mut c, "ACL SETUSER app on >pw", "+OK").await;
+        expect(&mut c, "ACL SAVE", "+OK").await;
+        let after = std::fs::metadata(&aclfile).unwrap();
+        assert_ne!(before.ino(), after.ino(), "it was written over");
+        assert_eq!(after.permissions().mode() & 0o777, 0o600);
+        assert!(
+            std::fs::read_to_string(&aclfile)
+                .unwrap()
+                .contains("user app on")
+        );
     });
 }

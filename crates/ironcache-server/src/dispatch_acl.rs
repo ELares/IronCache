@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! ACL / pre-auth command gating split out of `dispatch.rs` (#625): the pre-auth allow-list, the
-//! stale-ACL refresh, the per-command ACL enforcement, and the SORT external-key deref check. These
-//! are the security boundary the dispatch engine + the serve-layer router both consult. Behavior-
-//! preserving relocation: the bodies are byte-identical.
+//! stale-ACL refresh, and the per-command ACL enforcement. These are the security boundary the
+//! dispatch engine + the serve-layer router both consult.
 
 use super::{ServerContext, ascii_upper};
 use crate::conn::ConnState;
@@ -50,86 +49,39 @@ pub fn command_allowed_pre_auth(cmd: &[u8]) -> bool {
 ///   safe choice: a no-requirepass deployment would otherwise leave the connection running as the
 ///   permissive default after its narrowed user was deleted.
 ///
-/// Returns `true` when the connection remains a valid identity (possibly refreshed), `false` when
-/// it was deauthenticated and the caller should close it.
+/// Returns `true` when the connection remains a valid identity (possibly refreshed), `false` when it
+/// has to be closed: it was deauthenticated, or its user lost a channel it is subscribed to (Redis
+/// disconnects such a client too; it would go on receiving messages otherwise). `conn.should_close`
+/// is then set as well, for a caller that still has a reply to send.
 #[must_use]
 pub fn acl_resolve_if_stale(ctx: &ServerContext, conn: &mut ConnState) -> bool {
     // HOT PATH: one relaxed load + compare. Unchanged generation -> nothing to do.
     if ctx.acl.generation() == conn.acl_user_gen {
         return true;
     }
-    // COLD PATH (a mutation happened): re-resolve the connection's user by name under the lock.
-    match ctx.acl.resolve_if_stale(&conn.acl_user_name) {
+    let stays = acl_resolve(ctx, conn) && conn.may_stay_subscribed();
+    conn.should_close |= !stays;
+    stays
+}
+
+/// Look up the rights of the user the connection is logged in as. Returns `false` when that user no
+/// longer exists; the connection is then logged out.
+#[must_use]
+pub(crate) fn acl_resolve(ctx: &ServerContext, conn: &mut ConnState) -> bool {
+    match ctx
+        .acl
+        .resolve_if_stale(&conn.acl_user_name, conn.acl_user_gen)
+    {
         crate::acl::AclResolution::Refresh { user, generation } => {
             conn.acl_user = user;
             conn.acl_user_gen = generation;
             true
         }
         crate::acl::AclResolution::Deauth => {
-            // The user was DELUSER'd: this connection is no longer authenticated AS anyone. Drop
-            // it back to the unauthenticated implicit-default baseline so a NEXT command (if the
-            // caller did not close) hits NOAUTH, and signal the caller to close (Redis parity).
-            conn.authenticated = !ctx.requires_auth();
-            conn.acl_user = None;
-            // Reuse the existing allocation rather than reassign (clippy::assigning_clones).
-            conn.acl_user_name.clear();
-            conn.acl_user_name.push_str(crate::acl::DEFAULT_USER);
-            conn.acl_user_gen = ctx.acl.generation();
+            conn.log_out(ctx.requires_auth());
             false
         }
     }
-}
-
-/// Does this `SORT` / `SORT_RO` request use a BY/GET option that DEREFERENCES external keys?
-///
-/// `SORT key ... [BY pat] ... [GET pat ...]` reads keys built by substituting the source
-/// element into `pat`. Those keys are NOT part of the command key-spec, so the ACL per-key
-/// check cannot see them. The dereferencing forms are:
-/// - `BY pat` where `pat` contains a `*` (a `BY` pattern with NO `*` is `nosort` -- it skips
-///   sorting and does NOT read any external key, so it is EXEMPT, matching `cmd_sort`);
-/// - any `GET pat` that is not exactly `#` (`GET #` projects the element ITSELF, not an
-///   external key, so it is EXEMPT).
-///
-/// This mirrors the option scan in [`crate::cmd_sort`] (BY/GET each consume the next arg) so
-/// the two never diverge. It runs ONLY for SORT/SORT_RO under an active, non-allkeys ACL --
-/// off the hot path for every other command and for allkeys / ACL-off connections.
-#[must_use]
-fn sort_derefs_external_keys(req: &Request) -> bool {
-    // The option tail begins after the command token and the source key (args[0], args[1]).
-    let Some(opts) = req.args.get(2..) else {
-        return false;
-    };
-    let mut i = 0;
-    while i < opts.len() {
-        let tok = &opts[i];
-        if tok.eq_ignore_ascii_case(b"BY") {
-            // BY consumes the next arg as its pattern. A `*` in the pattern means it
-            // dereferences an external key per element; no `*` is the exempt `nosort` form.
-            if let Some(pat) = opts.get(i + 1) {
-                if pat.contains(&b'*') {
-                    return true;
-                }
-            }
-            i += 2;
-        } else if tok.eq_ignore_ascii_case(b"GET") {
-            // GET consumes the next arg as its pattern. `GET #` is the element itself (exempt);
-            // ANY other GET pattern reads an external key.
-            if let Some(pat) = opts.get(i + 1) {
-                if pat.as_ref() != b"#" {
-                    return true;
-                }
-            }
-            i += 2;
-        } else if tok.eq_ignore_ascii_case(b"LIMIT") {
-            // LIMIT consumes two args (offset count); skip them so a numeric arg is never
-            // mistaken for an option token. (ASC/DESC/ALPHA/STORE consume only themselves;
-            // STORE's destination IS in the key-spec, so it is checked by the normal path.)
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    false
 }
 
 /// THE PER-COMMAND ACL ENFORCEMENT CHECK (#106). Given the connection's cached ACL identity
@@ -141,14 +93,13 @@ fn sort_derefs_external_keys(req: &Request) -> bool {
 ///
 /// ## Hot-path discipline (cheap)
 ///
-/// The COMMON case is the no-ACL deployment: `acl_active` is `false` (one relaxed atomic
-/// load) and/or the connection is the implicit default (`acl_user == None`), so this returns
-/// `None` after a single bool test -- byte-identical, O(1), no per-command allocation. Only
+/// The COMMON case is the no-ACL deployment: the connection is the implicit default
+/// (`acl_user == None`), so this returns `None` after a single test, without an allocation. Only
 /// an ACL-governed connection (a narrowed `Some(user)`) pays for the checks:
 /// 1. the COMMAND test: the user's compiled command-rule replay (`can_run_command`, O(rules)).
-/// 2. the KEY test: ONLY for a key-bearing command, a glob match over its FEW key args
+/// 2. the CHANNEL test: ONLY for a pub/sub command, over its channel args.
+/// 3. the KEY test: ONLY for a command that names keys, a glob match over its FEW key args
 ///    (extracted via the #89 command-spec key spec) against the user's key patterns.
-/// 3. the CHANNEL test: ONLY for a pub/sub command, over its channel args.
 ///
 /// The pre-auth allow-list commands (AUTH/HELLO/QUIT/RESET) are NEVER denied here (they ran
 /// before the user was even resolved); they are short-circuited by `acl_user == None` for the
@@ -156,19 +107,14 @@ fn sort_derefs_external_keys(req: &Request) -> bool {
 /// switch users / RESET (Redis: these are always permitted).
 #[must_use]
 pub fn acl_enforce(
-    acl_active: bool,
     acl_user: Option<&crate::acl::User>,
     cmd_upper: &[u8],
     req: &Request,
 ) -> Option<ErrorReply> {
-    // FAST GATE: the no-ACL deployment (no narrowed user anywhere) skips everything. A
-    // connection with no cached narrowed user is the implicit all-permissive default and is
-    // never denied (the `?` returns `None` == ALLOWED); if ACL is globally inactive there is
-    // nothing to enforce either way.
+    // FAST GATE: a connection with no cached narrowed user is the implicit all-permissive default and
+    // is never denied (the `?` returns `None` == ALLOWED). Whoever has narrowed rights is held to them,
+    // also at the moment when the registry has just lost its last narrowed user.
     let user = acl_user?;
-    if !acl_active {
-        return None;
-    }
 
     // The connection-control / handshake commands are ALWAYS allowed (Redis: a user can
     // always AUTH/HELLO/QUIT/RESET regardless of command perms, so it can re-authenticate or
@@ -200,79 +146,46 @@ pub fn acl_enforce(
         return Some(ErrorReply::noperm_command(&user.name, &cmd_lc));
     }
 
-    // (c) CHANNEL permission for pub/sub commands (the channel args are the message targets).
-    // SUBSCRIBE/UNSUBSCRIBE/PUBLISH take channel name(s) at args[1..]; PUBLISH's args[1] is the
-    // channel (args[2] is the message, not a channel, but it is harmless to also pattern-check
-    // a non-channel here -- Redis checks only the channel, so restrict to the right arg).
-    match cmd_upper {
-        b"SUBSCRIBE" | b"UNSUBSCRIBE" | b"PSUBSCRIBE" | b"PUNSUBSCRIBE" => {
-            if !user.channels.is_allchannels() {
-                for ch in req.args.iter().skip(1) {
-                    if !user.can_access_channel(ch) {
-                        return Some(ErrorReply::noperm_channel());
-                    }
-                }
+    // (b) CHANNEL permission. Leaving a channel needs none, as in Redis.
+    if !user.channels.is_allchannels() {
+        let allowed = match cmd_upper {
+            b"SUBSCRIBE" | b"SSUBSCRIBE" => {
+                req.args.iter().skip(1).all(|c| user.can_access_channel(c))
             }
-            return None;
+            b"PSUBSCRIBE" => req
+                .args
+                .iter()
+                .skip(1)
+                .all(|p| user.can_access_channel_pattern(p)),
+            // args[2] is the message.
+            b"PUBLISH" | b"SPUBLISH" => req.args.get(1).is_none_or(|c| user.can_access_channel(c)),
+            _ => true,
+        };
+        if !allowed {
+            return Some(ErrorReply::noperm_channel());
         }
-        b"PUBLISH" => {
-            if !user.channels.is_allchannels() {
-                if let Some(ch) = req.args.get(1) {
-                    if !user.can_access_channel(ch) {
-                        return Some(ErrorReply::noperm_channel());
-                    }
-                }
-            }
-            return None;
-        }
-        _ => {}
     }
 
-    // (b) KEY permission for key-bearing commands. The all-keys fast path skips the whole
-    // extraction. Otherwise extract the command's keys via the #89 command-spec key spec and
-    // require EVERY touched key to be allowed by the user's key patterns.
-    //
-    // ONLY genuine KEYED commands (`KeyedSingle`/`KeyedMulti`) are key-checked. A
-    // `WholeKeyspace` command (KEYS/SCAN/FLUSHALL/FLUSHDB/DBSIZE/RANDOMKEY) owns no specific
-    // key -- its `key_spec` is the `Arg1` fallback that would return the GLOB PATTERN (KEYS
-    // <pattern>) as if it were a key -- so it is gated by COMMAND perms (it is @keyspace /
-    // @dangerous), NOT key perms, exactly like Redis. `AlwaysHome` commands have no key.
+    // (c) KEY permission: EVERY key the command names has to match one of the user's patterns. The
+    // command table says which arguments are keys, also for commands that are not routed by them (the
+    // blocking pops, WATCH, MEMORY USAGE). A command that works on the whole keyspace names no key;
+    // it is governed by its COMMAND permission alone (@keyspace / @dangerous), exactly like Redis.
     if !user.keys.is_allkeys() {
-        // SORT / SORT_RO BY/GET external-key dereference gate (redis#10106 / redis 7.0).
-        // A `BY pattern` containing `*` or a non-`#` `GET pattern` DEREFERENCES external
-        // keys (`weight_*`, `data_*->field`) at runtime; those pattern-keys are NOT in the
-        // command key-spec, so the per-key check below never sees them. Redis closes this
-        // by denying such a SORT unless the user has FULL key-read permission (allkeys).
-        // We are already inside `!is_allkeys()`, so any dereferencing form is denied here.
-        // The non-dereferencing forms are EXEMPT: a `nosort` BY (no `*`, no deref) and
-        // `GET #` (the element itself, not an external key). When ACL is off / the user is
-        // allkeys, this block never runs -> default/allkeys/ACL-off byte-identical.
-        if matches!(cmd_upper, b"SORT" | b"SORT_RO") && sort_derefs_external_keys(req) {
+        // SORT's BY and GET patterns read keys that only show up while it runs, so nothing here can
+        // check them. Like Redis, allow them only to a user who may read every key.
+        if matches!(cmd_upper, b"SORT" | b"SORT_RO")
+            && crate::cmd_sort::named_by_options(req.args.get(2..).unwrap_or_default())
+                .reads_unnamed_keys
+        {
             return Some(ErrorReply::noperm_key());
         }
-        if let Some(spec) = crate::command_spec::spec_of(cmd_upper) {
-            if !matches!(
-                spec.class,
-                crate::command_spec::CommandClass::KeyedSingle
-                    | crate::command_spec::CommandClass::KeyedMulti
-            ) {
-                return None;
-            }
-            match crate::command_spec::extract_keys(spec.key_spec, req) {
-                crate::route::KeySpec::None => {}
-                crate::route::KeySpec::One(k) => {
-                    if !user.can_access_key(k) {
-                        return Some(ErrorReply::noperm_key());
-                    }
-                }
-                crate::route::KeySpec::Many(keys) => {
-                    for k in keys {
-                        if !user.can_access_key(k) {
-                            return Some(ErrorReply::noperm_key());
-                        }
-                    }
-                }
-            }
+        let allowed = match crate::route::command_keys(cmd_upper, req) {
+            crate::route::KeySpec::None => true,
+            crate::route::KeySpec::One(key) => user.can_access_key(key),
+            crate::route::KeySpec::Many(keys) => keys.iter().all(|key| user.can_access_key(key)),
+        };
+        if !allowed {
+            return Some(ErrorReply::noperm_key());
         }
     }
 

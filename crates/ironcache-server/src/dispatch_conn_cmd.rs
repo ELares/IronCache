@@ -10,7 +10,6 @@ use crate::command_spec;
 use crate::conn::ConnState;
 use ironcache_env::Clock;
 use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
-use std::sync::Arc;
 
 /// `PING` -> `+PONG`; `PING msg` -> bulk `msg`.
 pub(crate) fn cmd_ping(req: &Request) -> Value {
@@ -226,12 +225,8 @@ pub(crate) fn cmd_hello(ctx: &ServerContext, state: &mut ConnState, req: &Reques
 
     // Apply AUTH if provided; a failed AUTH aborts HELLO without switching proto.
     if let Some((user, pass)) = pending_auth {
-        match check_auth(ctx, &user, &pass) {
-            AuthResult::Ok(u) => apply_auth_success(ctx, state, u),
-            AuthResult::NoPasswordSet => {
-                return Value::error(ErrorReply::auth_no_password_set());
-            }
-            AuthResult::WrongPass => return Value::error(ErrorReply::wrongpass()),
+        if !log_in(ctx, state, &user, &pass) {
+            return Value::error(ErrorReply::wrongpass());
         }
     }
 
@@ -277,162 +272,52 @@ fn is_hello_option(arg: &[u8]) -> bool {
 
 /// `AUTH [user] pass` (PROTOCOL.md Tier-0, ERRORS.md auth strings).
 ///
-/// `AUTH <pass>` authenticates as `default` (the legacy single-password path); `AUTH <user>
-/// <pass>` authenticates as that ACL user (#106). On success the resolved `Arc<User>` is
-/// CACHED on the connection so the per-command authorization check reads it lock-free.
+/// `AUTH <pass>` logs in as `default`; `AUTH <user> <pass>` as that ACL user (#106).
 pub(crate) fn cmd_auth(ctx: &ServerContext, state: &mut ConnState, req: &Request) -> Value {
     let (user, pass): (&[u8], &[u8]) = match req.args.len() {
+        // A password alone, on a server that asks for none, is most likely a client pointed at the
+        // wrong server. Redis says so rather than accept it. Naming the user is fine: `default`
+        // without a password takes any.
+        2 if ctx.acl.default_has_no_password() => {
+            return Value::error(ErrorReply::auth_no_password_set());
+        }
         2 => (b"default", &req.args[1]),
         3 => (&req.args[1], &req.args[2]),
         _ => return Value::error(ErrorReply::wrong_arity("auth")),
     };
-    match check_auth(ctx, user, pass) {
-        AuthResult::Ok(u) => {
-            apply_auth_success(ctx, state, u);
-            Value::ok()
-        }
-        AuthResult::NoPasswordSet => Value::error(ErrorReply::auth_no_password_set()),
-        AuthResult::WrongPass => Value::error(ErrorReply::wrongpass()),
+    if log_in(ctx, state, user, pass) {
+        Value::ok()
+    } else {
+        Value::error(ErrorReply::wrongpass())
     }
 }
 
-/// Commit a successful authentication onto the connection: mark authenticated and CACHE the
-/// resolved ACL user (#106). When the resolved user is the all-permissive default, we cache
-/// `None` (the implicit-default fast path) so the per-command enforcement gate skips it and
-/// the no-ACL deployment stays byte-identical; a NARROWED user is cached as `Some(Arc<User>)`.
+/// Log the connection in as `user` (an empty name means `default`). Returns `false`, changing
+/// nothing, for a wrong password as well as for an unknown or disabled user, so that a reply never
+/// tells which it was.
 ///
-/// F1 (live revocation): also record the user's NAME and the registry GENERATION the user was
-/// resolved against. The per-command path re-resolves by `acl_user_name` when the generation
-/// moves, so a mid-session `ACL SETUSER`/`DELUSER` reaches this connection. The generation is
-/// read from the SAME registry the user came from; a concurrent mutation between resolve and
-/// this read only makes the cached generation conservatively stale (the next command re-checks).
-fn apply_auth_success(ctx: &ServerContext, state: &mut ConnState, user: Arc<crate::acl::User>) {
+/// The ACL registry holds every credential: `requirepass` is the `default` user's password there. It
+/// compares in CONSTANT TIME against SHA-256 digests; the plaintext guess lives only as `pass`.
+///
+/// The user's rights are cached on the connection, so the per-command check needs no lock (#106).
+/// They are looked up here once more, together with the registry generation they belong to: a change
+/// that slips in after the password check is then either in these rights or newer than this
+/// generation, and the next command picks it up (F1, live revocation).
+fn log_in(ctx: &ServerContext, state: &mut ConnState, user: &[u8], pass: &[u8]) -> bool {
+    let name = if user.is_empty() {
+        crate::acl::DEFAULT_USER.into()
+    } else {
+        String::from_utf8_lossy(user)
+    };
+    let Some(user) = ctx.acl.authenticate(&name, pass) else {
+        return false;
+    };
     state.authenticated = true;
     // Reuse the existing allocation rather than reassign (clippy::assigning_clones).
     state.acl_user_name.clone_from(&user.name);
-    state.acl_user_gen = ctx.acl.generation();
-    state.acl_user = if user.is_all_permissive() {
-        None
-    } else {
-        Some(user)
-    };
-}
-
-/// The outcome of an authentication attempt: the resolved ACL user on success.
-enum AuthResult {
-    /// Authenticated; carries the resolved `Arc<User>` to cache on the connection.
-    Ok(Arc<crate::acl::User>),
-    /// `AUTH` was issued but no password / ACL user is configured for the target.
-    NoPasswordSet,
-    /// Wrong username/password pair, or the user is disabled.
-    WrongPass,
-}
-
-/// Check credentials against the ACL registry (#106). `AUTH <pass>` targets `default`; `AUTH
-/// <user> <pass>` targets that user. The registry resolves the user, verifies the password
-/// in CONSTANT TIME against the stored SHA-256 digests (or accepts any for a `nopass` user),
-/// and gates on the user being enabled. The plaintext guess lives only as `pass` during
-/// hashing and is never stored or logged.
-///
-/// Backward compatibility: with NO requirepass and NO ACL config, the registry holds the
-/// `default` `nopass` user, so a bare `AUTH <anything>` for `default` would succeed -- but
-/// Redis instead replies `ERR Client sent AUTH, but no password is set` in that posture. We
-/// preserve that by reporting [`AuthResult::NoPasswordSet`] when targeting `default` and no
-/// requirepass is configured AND no narrower ACL is active. Once an ACL is active (a real
-/// `default` password, or any other user), normal resolution applies.
-fn check_auth(ctx: &ServerContext, user: &[u8], pass: &[u8]) -> AuthResult {
-    let name = if user.is_empty() {
-        crate::acl::DEFAULT_USER.to_owned()
-    } else {
-        String::from_utf8_lossy(user).into_owned()
-    };
-
-    let targets_default = name.eq_ignore_ascii_case(crate::acl::DEFAULT_USER);
-
-    // Redis parity: `AUTH <pass>` against the bare default with no password set is an ERR,
-    // not a silent success. This is true exactly when targeting `default`, no requirepass is
-    // configured, and the ACL registry is otherwise inactive (only the all-permissive
-    // default exists). Any active ACL (a default password, or another user) skips this.
-    if targets_default && ctx.runtime.requirepass().is_none() && !ctx.acl.is_acl_active() {
-        return AuthResult::NoPasswordSet;
-    }
-
-    // LEGACY requirepass compatibility for the `default` user (see [`check_default_requirepass`]).
-    // `Some(result)` = the requirepass path DECIDED the auth (matched -> Ok, or a nopass default
-    // mismatch -> WrongPass); `None` = fall through to the normal ACL verify below.
-    if targets_default {
-        if let Some(result) = check_default_requirepass(ctx, pass) {
-            return result;
-        }
-    }
-
-    match ctx.acl.authenticate(&name, pass) {
-        Some(u) => AuthResult::Ok(u),
-        None => AuthResult::WrongPass,
-    }
-}
-
-/// The LEGACY `requirepass` path for the `default` user (#106 back-compat). `CONFIG SET
-/// requirepass` (and boot requirepass) live in the runtime overlay, NOT the ACL registry, so for
-/// `default` we ALSO accept the CURRENT runtime requirepass digest -- a `CONFIG SET requirepass`
-/// takes effect LIVE for `AUTH <pass>` alongside any ACL `>pass` digests the registry holds. The
-/// compare is constant-time over the fixed-width hex digests.
-///
-/// SECURITY: when a runtime requirepass IS configured it is AUTHORITATIVE. A `CONFIG SET
-/// requirepass` does not touch the registry, so the boot-default is still `nopass` (it would
-/// accept ANY password). We must NOT let that implicit `nopass` bypass the live requirepass: so a
-/// mismatch against the requirepass digest, when the default carries NO explicit ACL password, is
-/// `-WRONGPASS` here (not a fall-through to the nopass ACL verify).
-///
-/// Returns `Some(AuthResult)` when this path DECIDES the auth (digest match -> `Ok` with the live
-/// default user; or a nopass-default mismatch -> `WrongPass`); `None` when there is no requirepass,
-/// or the default carries explicit ACL passwords (let the caller's ACL verify run those).
-fn check_default_requirepass(ctx: &ServerContext, pass: &[u8]) -> Option<AuthResult> {
-    let configured_hash = ctx.runtime.requirepass()?;
-    let guess_hash = ironcache_config::sha256_hex(pass);
-    if constant_time_eq(guess_hash.as_bytes(), configured_hash.as_bytes()) {
-        // Resolve the live `default` user to cache (its perms apply); fall back to the all-
-        // permissive default if somehow absent (it cannot be deleted).
-        let u = ctx
-            .acl
-            .get_user(crate::acl::DEFAULT_USER)
-            .unwrap_or_else(|| Arc::new(crate::acl::User::default_nopass()));
-        return Some(AuthResult::Ok(u));
-    }
-    // Mismatch: only an EXPLICIT ACL password on the default may still authenticate; the implicit
-    // boot `nopass` must NOT (it would defeat the requirepass).
-    let default_is_nopass = ctx
-        .acl
-        .get_user(crate::acl::DEFAULT_USER)
-        .is_none_or(|u| u.nopass);
-    if default_is_nopass {
-        Some(AuthResult::WrongPass)
-    } else {
-        None
-    }
-}
-
-/// Compare two byte slices in CONSTANT TIME with respect to their CONTENTS: the running
-/// time depends only on the slice LENGTHS, never on WHERE the first differing byte is,
-/// so an attacker cannot learn a correct password byte-by-byte from response timing
-/// (the timing-leak finding). No new dependency: a hand-rolled fold.
-///
-/// Mechanism: if the lengths differ, return false immediately (length is not secret in
-/// this model). Otherwise fold every byte pair into an XOR accumulator and check it is
-/// zero at the END, examining ALL bytes regardless of an early mismatch. The accumulator
-/// is read through [`std::hint::black_box`] before the final compare so the optimizer
-/// cannot prove the loop short-circuitable and re-introduce a data-dependent early exit.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        acc |= x ^ y;
-    }
-    // Defeat any optimization that would let the compiler reintroduce an early-out:
-    // force the accumulator to be materialized before the zero test.
-    std::hint::black_box(acc) == 0
+    // THIS user, and not one that somebody else puts in its place before the next line.
+    state.acl_user_gen = user.since;
+    super::dispatch_acl::acl_resolve(ctx, state)
 }
 
 /// `SELECT index` (PROTOCOL.md Tier-0). Validates the range `[0, databases)`.
