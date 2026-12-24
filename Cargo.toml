@@ -8,8 +8,8 @@
 # OBSERVABILITY.md), ironcache-server (dispatch and Tier-0 connection state machine,
 # COMMANDS.md/CONNECTION_LIFECYCLE.md), and the ironcache binary (CLI_BINARY.md,
 # ADR-0020). PR-1 scope: boot plus wire, Tier-0 commands only. PR-3a adds
-# ironcache-eviction (the pluggable EvictionPolicy: S3-FIFO/Random/NoEviction,
-# EVICTION.md/ADR-0008) plus the memory ceiling and denyoom admission.
+# ironcache-eviction (the maxmemory policies, EVICTION.md/ADR-0032) plus the
+# memory ceiling and denyoom admission.
 
 [workspace]
 resolver = "2"

@@ -73,8 +73,9 @@ coordinator (#29) into per-shard primitive calls.
 The API carries hooks so cross-cutting concerns attach without the command layer
 knowing the engine internals:
 
-- **eviction hook** (#48): on insert/access the EvictionPolicy is notified and may
-  select victims when the shard is at its memory budget (ADR-0007/0008).
+- **eviction hook** (#48): on every use of a key the hook turns its usage counter
+  into the next value. Which keys to evict when the shard is over its memory budget
+  is not up to the hook but to the store's `evict_to_fit` (ADR-0007/0032).
 - **expiration hook** (#51): TTL is read/written through the same entry; lazy
   expiry is checked on Read/RMW and active expiry runs in the background.
 - **accounting hook** (#41/ADR-0006): every insert/delete updates the shard's
@@ -126,7 +127,7 @@ may assume a single backend.
 
 ## References
 
-- ADR-0002, ADR-0005, ADR-0006, ADR-0007, ADR-0008; issues #15, #35, #64, #48,
+- ADR-0002, ADR-0005, ADR-0006, ADR-0007, ADR-0032; issues #15, #35, #64, #48,
   #51, #41, #60, #29, #128, #129, #95.
 - Claims: [garnet-narrow-waist-api], [garnet-two-stores],
   [faster-hybridlog-three-regions].

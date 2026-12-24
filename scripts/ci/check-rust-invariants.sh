@@ -109,7 +109,7 @@ fi
 section "no std::sync locks in hot-path crates"
 # The hot-path crates: those that own per-shard state. As of PR-3a these are the
 # storage waist (ironcache-storage), the concrete per-shard store (ironcache-store),
-# the per-shard eviction policy (ironcache-eviction: S3-FIFO queues / Random roster,
+# the per-shard eviction policy (ironcache-eviction: which policy, and its RNG,
 # unsynchronized per ADR-0005), the per-shard TTL timing wheel (ironcache-expiry,
 # unsynchronized per ADR-0005), plus ironcache-server (connection state) and
 # ironcache-observe (per-shard counters). ironcache-runtime is the I/O seam and is

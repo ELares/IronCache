@@ -1,7 +1,7 @@
 # Design: Per-shard background advisor (expert selection + bounded knob autotuning)
 
-Issue: #126. Decisions: ADR-0013 (advisor off/shadow default posture), ADR-0008
-(S3-FIFO default eviction). Related: #91 (safety guardrails, ADVISOR_SAFETY.md),
+Issue: #126. Decisions: ADR-0013 (advisor off/shadow default posture), ADR-0032
+(eviction by a clock hand). Related: #91 (safety guardrails, ADVISOR_SAFETY.md),
 #48 (EvictionPolicy trait, EVICTION.md), #49 (W-TinyLFU filter, WTINYLFU.md), #85
 (config snapshot, CONFIG.md), #13 (no per-request inference), #88 (parent,
 decomposed).
@@ -36,13 +36,13 @@ safety envelope (bounds enforcement, rollback, kill-switch, seeding), owned by
 
 ### Policy set
 
-- The experts are the cheap deterministic policies already behind the trait:
+- The experts are cheap deterministic policies behind the trait, which are still to
+  be written (EVICTION.md lists what exists):
   SIEVE (one FIFO, a hand, a visited bit) [sieve-algorithm], a W-TinyLFU
   admission filter [wtinylfu-caffeine-sketch] (the non-ML floor, WTINYLFU.md
   #49), and sampled LRU/LFU. The controller selects among them and tunes their
-  knobs; it never invents a policy. The default eviction core remains S3-FIFO
-  with its small/main split [s3fifo-small-main-split] (ADR-0008), which the
-  advisor may select but does not replace as the baseline.
+  knobs; it never invents a policy. The default policy remains the clock hand of
+  ADR-0032, which the advisor may select but does not replace as the baseline.
 
 ### Bounded knob set
 
@@ -90,7 +90,7 @@ safety envelope (bounds enforcement, rollback, kill-switch, seeding), owned by
 
 ## References
 
-- ADR-0013, ADR-0008; issues #91, #48, #49, #85, #13, #154, #88; specs
+- ADR-0013, ADR-0032; issues #91, #48, #49, #85, #13, #154, #88; specs
   ADVISOR_SAFETY.md, EVICTION.md, WTINYLFU.md, CONFIG.md.
 - Claims: [lecar-regret-min-18x], [cacheus-experts], [wtinylfu-caffeine-sketch],
-  [sieve-algorithm], [s3fifo-small-main-split], [redis-lfu-log-factor].
+  [sieve-algorithm], [redis-lfu-log-factor].

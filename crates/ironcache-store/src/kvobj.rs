@@ -40,7 +40,7 @@ use ironcache_config::{
     DEFAULT_ZSET_MAX_LISTPACK_ENTRIES, DEFAULT_ZSET_MAX_LISTPACK_VALUE,
 };
 use ironcache_storage::{
-    DataType, Encoding, EncodingThresholds, HashValue, IncrOutcome, LexBound, ListValue,
+    DataType, Encoding, EncodingThresholds, HashValue, IncrOutcome, LexBound, ListValue, MAX_FREQ,
     NewValueOwned, ScoreBound, SetValue, UnixMillis, ZAddFlags, ZAddOutcome, ZSetValue,
 };
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
@@ -50,7 +50,7 @@ use std::ptr::NonNull;
 /// The packed per-key header (OBJECT_LAYOUT.md "packed header and metadata bits").
 ///
 /// In the eventual FAM layout these fields are bit-packed into a few bytes (type +
-/// encoding in 4 bits each, a 2-bit eviction rank, a TTL-present flag, a reserved
+/// encoding in 4 bits each, a 7-bit usage counter, a TTL-present flag, a reserved
 /// snapshot-version u32). Here they are plain fields with the SAME semantics; the
 /// packing is the #8 follow-up. None of the reserved fields are load-bearing in
 /// PR-2a (eviction is the no-op hook; the snapshot cut is PR-later), but they are
@@ -61,14 +61,9 @@ pub struct Header {
     pub data_type: DataType,
     /// The value encoding (4-bit field in the packed layout).
     pub encoding: Encoding,
-    /// The 2-bit access frequency counter, capped at 3. This is the SINGLE SOURCE OF
-    /// TRUTH for eviction frequency (the freq-in-object work that superseded ADR-0008's
-    /// policy-owned S3-FIFO queues): the access path WRITES it (the store calls
-    /// `bump_freq` inline on every read) and the eviction path READS it (the cache-mode
-    /// `evict_to_fit` table-scan evicts the lowest-frequency entries first). It lives in
-    /// the live tagged-pointer `Entry` (the Str blob flags byte for thin string objects,
-    /// `CollEntry.eviction_rank` for boxed collections), NOT in this owned `Header` view,
-    /// which is the read-complete decode helper. Stored as a `u8`, masked to two bits.
+    /// The usage counter that decides which keys are evicted (ADR-0032). The live one is in the
+    /// table's `Entry` (see [`Entry::freq`]); this owned view is the read-complete decode helper
+    /// and always starts at 0.
     pub eviction_rank: u8,
     /// Whether a TTL deadline is present (the TTL-present flag bit). Mirrors
     /// `expire_at.is_some()`; kept explicit to match the packed-header shape.
@@ -79,9 +74,6 @@ pub struct Header {
 }
 
 impl Header {
-    /// The maximum S3-FIFO rank (2-bit counter capped at 3, ADR-0008).
-    pub const MAX_EVICTION_RANK: u8 = 3;
-
     /// A header for a freshly written STRING value of the given encoding/ttl.
     #[must_use]
     pub fn new(encoding: Encoding, ttl_present: bool) -> Self {
@@ -2292,17 +2284,10 @@ mod blob {
     /// The flags byte bit: a TTL deadline u64 follows the header.
     pub const FLAG_HAS_TTL: u8 = 0b0000_0001;
     /// The byte offset of the flags byte WITHIN the blob (the third header byte, after
-    /// `data_type` and `encoding`). Named so the shared-reference freq accessor can reach
-    /// the exact byte `str_flags`/`set_freq` read/write, instead of a bare `2`.
+    /// `data_type` and `encoding`).
     pub const FLAGS_OFFSET: usize = 2;
-    /// The S3-FIFO 2-bit promote frequency, packed into bits 1-2 of the flags byte
-    /// (freq-in-object). Bit 0 is [`FLAG_HAS_TTL`]; bits 1-2 hold the 0..=3 frequency
-    /// the eviction policy reads through the store's `VictimFreq` accessor. Packing it
-    /// into the EXISTING flags byte adds NO bytes to the blob and needs NO new `unsafe`
-    /// (the byte is read/written through the safe `str_blob()`/`str_blob_mut()` views).
+    /// The usage counter takes the other 7 bits of the flags byte, above [`FLAG_HAS_TTL`].
     pub const FREQ_SHIFT: u8 = 1;
-    /// The 2-bit mask for the freq field once shifted down (a value in 0..=3).
-    pub const FREQ_MASK: u8 = 0b0000_0011;
 }
 
 /// Encode a [`DataType`] as the blob header's first byte.
@@ -2435,8 +2420,7 @@ impl CollVal {
 /// closures read it (no separate map key allocation).
 #[derive(Debug, Clone)]
 pub struct CollEntry {
-    /// The eviction rank (2-bit S3-FIFO counter; RESERVED, mirrors the old
-    /// `Header::eviction_rank`). Not load-bearing today (the policy owns the rank).
+    /// The usage counter that decides which keys are evicted ([`Entry::freq`]).
     pub eviction_rank: u8,
     /// The forkless-snapshot version stamp (#60; RESERVED, mirrors the old
     /// `Header::snapshot_version`).
@@ -3079,8 +3063,7 @@ impl Entry {
             _ => {
                 let data_type = self.data_type();
                 let encoding = self.encoding();
-                // Carry the S3-FIFO freq across the rebuild: this is a TTL-only change to
-                // the SAME value, not a fresh write, so the promote frequency must survive.
+                // Carry the usage counter across the rebuild: it is the same key and value.
                 let freq = self.freq();
                 // Re-extract key + value from the OLD blob before rebuilding.
                 let key = self.key().to_vec();
@@ -3101,122 +3084,64 @@ impl Entry {
         }
     }
 
-    /// The maximum S3-FIFO 2-bit promote frequency (capped at 3, ADR-0008).
-    const MAX_FREQ: u8 = 3;
-
-    /// The S3-FIFO 2-bit promote frequency of this entry (0..=3), the freq-in-object
-    /// counter the eviction policy reads through the store's `VictimFreq` accessor.
+    /// The usage counter of this entry, at most [`MAX_FREQ`]. A use of the key raises it and the
+    /// search for a key to evict lowers it, both by the rules of the policy in
+    /// `ironcache-eviction`; the store applies them.
     ///
-    /// For a Str entry it is bits 1-2 of the flags byte (read via the safe `str_blob()`
-    /// view; bit 0 is the TTL-present flag). For a Coll entry it is the
-    /// `CollEntry.eviction_rank` field, masked to 2 bits.
+    /// A Str entry keeps it in the flags byte, above the TTL-present bit. A Coll entry has a field
+    /// for it, [`CollEntry::eviction_rank`].
     #[must_use]
     pub fn freq(&self) -> u8 {
-        if let Some(blob) = self.str_blob() {
-            (Entry::str_flags(blob) >> blob::FREQ_SHIFT) & blob::FREQ_MASK
-        } else {
-            self.coll_ref()
-                .map_or(0, |c| c.eviction_rank & blob::FREQ_MASK)
+        match self.str_blob() {
+            Some(blob) => Entry::str_flags(blob) >> blob::FREQ_SHIFT,
+            None => self.coll_ref().map_or(0, |c| c.eviction_rank),
         }
     }
 
-    /// Set the S3-FIFO 2-bit promote frequency (capped at [`Self::MAX_FREQ`]). For a Str
-    /// entry it patches bits 1-2 of the flags byte in place through the safe
-    /// `str_blob_mut()` view (no realloc, no layout change, no new `unsafe`); for a Coll
-    /// entry it writes `CollEntry.eviction_rank`.
-    pub fn set_freq(&mut self, f: u8) {
-        let f = f.min(Entry::MAX_FREQ);
-        if let Some(c) = self.coll_mut() {
-            c.eviction_rank = f;
-            return;
-        }
-        if let Some(blob) = self.str_blob_mut() {
-            // Clear the existing freq bits (1-2), then OR in the new value, leaving the
-            // TTL-present bit (0) and any high bits untouched. The flags byte is at the
-            // fixed blob offset 2 (after data_type and encoding).
-            let flags = blob[2];
-            blob[2] = (flags & !(blob::FREQ_MASK << blob::FREQ_SHIFT)) | (f << blob::FREQ_SHIFT);
-        }
-    }
-
-    /// Bump the S3-FIFO 2-bit promote frequency by one, saturating at
-    /// [`Self::MAX_FREQ`] (the read-path hot bump: the store calls this on the
-    /// just-accessed entry, so the freq lives with the object and `on_access` needs no
-    /// policy lookup).
-    pub fn bump_freq(&mut self) {
-        let next = (self.freq() + 1).min(Entry::MAX_FREQ);
-        self.set_freq(next);
-    }
-
-    /// Bump the S3-FIFO 2-bit promote frequency by one (saturating at [`Self::MAX_FREQ`])
-    /// through a SHARED `&self` reference, using INTERIOR MUTABILITY on the entry's own
-    /// heap allocation. This is the GET/read-path bump.
+    /// Set the usage counter, to [`MAX_FREQ`] at the most.
     ///
-    /// A cache read must not need `&mut` on the table (nor on the entry) merely to record
-    /// that a key was touched: the store's `read`/`rmw` look the entry up with the SHARED
-    /// `find` and bump the freq through this accessor, so the hot read path is a shared
-    /// borrow end to end. (The mutating [`Self::bump_freq`] above stays for the write paths
-    /// that already hold `&mut`, e.g. `rmw_mut` and eviction second-chance.)
+    /// This takes `&self`: a cache read must not need `&mut` on the table (nor on the entry)
+    /// merely to record that a key was used, so the counter is written with INTERIOR MUTABILITY.
     ///
     /// # Why a non-atomic interior-mutable write is SOUND here
     ///
     /// `Entry` is an 8-byte tagged `NonNull<u8>` that SOLELY OWNS its pointee (a Str blob
-    /// or a `Box<CollEntry>`). The freq lives INSIDE that pointee, a SEPARATE allocation
+    /// or a `Box<CollEntry>`). The counter lives INSIDE that pointee, a SEPARATE allocation
     /// from the `Entry`'s own pointer word, so the `&self` borrow -- which covers only the
     /// pointer word -- does not forbid mutating the pointee. We load the owned raw pointer
-    /// (raw pointers are `Copy` and carry their allocation's write provenance) and patch a
+    /// (raw pointers are `Copy` and carry their allocation's write provenance) and write a
     /// single byte through it, forming NO overlapping `&`/`&mut` view of that byte for the
-    /// write. There is no CROSS-THREAD aliasing to guard against either: a shard's `Entry`s
-    /// are owned by exactly one core and never sent across threads (ADR-0002/0005, the
-    /// store is `!Send`/`!Sync`), so a plain non-atomic write is the correct primitive (an
-    /// atomic would be pure overhead with a single writer and no reader on another thread).
-    /// The freq is a bounded 0..=3 counter, not a clock or entropy source, so this stays
-    /// deterministic (ADR-0003).
-    ///
-    /// The bump is BYTE-IDENTICAL to [`Self::bump_freq`]: it computes the same
-    /// `(freq + 1).min(MAX_FREQ)` and writes the same bits, so S3-FIFO eviction selects the
-    /// same victims whether a key was touched through the shared or the mutable path.
-    pub fn bump_freq_shared(&self) {
+    /// write. A shard's `Entry`s are owned by exactly one core (ADR-0002/0005). The one
+    /// exception is a table that a save still shares with the persist thread, and the store
+    /// does not write a counter there (`ShardStore::touch`, and point 2 on `FrozenSlot`). So a
+    /// plain non-atomic write is the correct primitive.
+    pub fn set_freq(&self, freq: u8) {
+        let freq = freq.min(MAX_FREQ);
         if self.is_coll() {
             let ce = self.coll_ptr();
             // SAFETY: this is a Coll entry, so `coll_ptr` recovered the live, aligned,
             // non-null `Box<CollEntry>` pointer this `Entry` owns (identical recovery to
-            // `coll_ref`/`coll_mut`). We hold `&self`, no `&CollEntry`/`&mut CollEntry` view
-            // is live across this write (the read path bumps BEFORE it borrows the value for
-            // the view), and the shard is single-threaded, so read-modify-writing the
-            // `eviction_rank` field through the owned pointer is sound. The stored value is
-            // `<= MAX_FREQ`, matching `set_freq`'s Coll arm exactly.
+            // `coll_ref`/`coll_mut`). No `&CollEntry`/`&mut CollEntry` view is live across this
+            // write (callers set the counter BEFORE they borrow the value for a view), and only
+            // this thread accesses the field (see above), so writing it through the owned
+            // pointer is sound.
             unsafe {
-                let cur = (*ce).eviction_rank & blob::FREQ_MASK;
-                (*ce).eviction_rank = (cur + 1).min(Entry::MAX_FREQ);
+                (*ce).eviction_rank = freq;
             }
         } else {
             // SAFETY: this is a Str entry (low tag bit 0), so `self.0` points to the start
             // of the blob allocation this `Entry` owns; the flags byte at
             // `STR_BLOB_OFFSET + blob::FLAGS_OFFSET` was initialized by `alloc_str_blob` and
-            // lies within the allocation (that offset is the same one `str_flags`/`set_freq`
-            // read/write). We read-modify-write that ONE byte through the owned raw pointer,
-            // patching only the freq bits (1-2) and leaving the TTL-present bit (0) and any
-            // high bits untouched -- byte-for-byte what `set_freq`'s Str arm does through the
-            // `&mut` blob view. No `str_blob()`/`str_blob_mut()` slice is live across this
-            // write, and the shard is single-threaded, so the write is sound.
+            // lies within the allocation (that offset is the same one `str_flags` reads). We
+            // read-modify-write that ONE byte through the owned raw pointer and leave the
+            // TTL-present bit as it is. No `str_blob()`/`str_blob_mut()` slice is live across
+            // this write, and only this thread accesses the byte (see above), so the write is
+            // sound.
             unsafe {
-                let flags_ptr = self.0.as_ptr().add(STR_BLOB_OFFSET + blob::FLAGS_OFFSET);
-                let flags = flags_ptr.read();
-                let cur = (flags >> blob::FREQ_SHIFT) & blob::FREQ_MASK;
-                let next = (cur + 1).min(Entry::MAX_FREQ);
-                let patched =
-                    (flags & !(blob::FREQ_MASK << blob::FREQ_SHIFT)) | (next << blob::FREQ_SHIFT);
-                flags_ptr.write(patched);
+                let flags = self.0.as_ptr().add(STR_BLOB_OFFSET + blob::FLAGS_OFFSET);
+                flags.write((flags.read() & blob::FLAG_HAS_TTL) | (freq << blob::FREQ_SHIFT));
             }
         }
-    }
-
-    /// Decrement the S3-FIFO 2-bit promote frequency by one, saturating at 0 (the
-    /// main-queue second-chance step, driven by the policy through `VictimFreq::dec`).
-    pub fn dec_freq(&mut self) {
-        let cur = self.freq();
-        self.set_freq(cur.saturating_sub(1));
     }
 
     /// The logical byte length of the value (STRLEN basis).
@@ -3322,8 +3247,8 @@ impl Entry {
         let data_type = self.data_type();
         let encoding = self.encoding();
         let expire_at = self.expire_at();
-        // The value object is preserved INTACT (encoding + remaining TTL), so the
-        // S3-FIFO freq travels with it across the rebuild rather than resetting to 0.
+        // The value object is preserved INTACT (encoding + remaining TTL), and its usage
+        // counter goes with it.
         let freq = self.freq();
         let value = self.str_value_bytes().to_vec();
         *self = Entry::build_str_blob(data_type, encoding, expire_at, new_key, &value);
@@ -3555,147 +3480,54 @@ mod tests {
         assert_eq!(i.accounted_bytes(), 1 + 5); // "12345" is 5 decimal digits
     }
 
-    // -- freq-in-object (S3-FIFO 2-bit promote frequency on the stored Entry): the
-    // Str path packs it into spare FLAGS bits (no blob layout change, no new unsafe);
-    // the Coll path uses CollEntry.eviction_rank. These run under `cargo miri test`. --
+    // -- The usage counter on the stored Entry: a Str packs it into the flags byte, a Coll has a
+    // field for it. These run under `cargo miri test`. --
 
     #[test]
-    fn str_entry_freq_packs_into_spare_flags_bits_and_caps_at_3() {
-        let mut e = Entry::str_from_bytes(b"k", b"value", None);
-        assert_eq!(e.freq(), 0, "a fresh entry starts at freq 0");
-        e.bump_freq();
-        assert_eq!(e.freq(), 1);
-        e.bump_freq();
-        e.bump_freq();
-        assert_eq!(e.freq(), 3);
-        e.bump_freq();
-        assert_eq!(e.freq(), 3, "freq caps at MAX_FREQ (3)");
-        e.set_freq(2);
-        assert_eq!(e.freq(), 2);
-        e.set_freq(7);
-        assert_eq!(e.freq(), 3, "set_freq caps at 3");
-        e.dec_freq();
-        assert_eq!(e.freq(), 2);
-        // The freq bits must NOT disturb the rest of the entry: key/value/type/encoding
-        // and the TTL-present flag are all read through the same blob bytes.
-        assert_eq!(e.key(), b"k");
-        assert_eq!(e.str_value_bytes(), b"value");
-        assert_eq!(e.data_type(), DataType::String);
-        assert_eq!(
-            e.expire_at(),
-            None,
-            "no TTL: bit 0 untouched by the freq bits"
-        );
-    }
-
-    #[test]
-    fn str_entry_freq_and_ttl_flag_are_independent() {
-        // The freq bits (1-2) and the TTL-present bit (0) share the flags byte; setting
-        // one must not corrupt the other.
-        let mut e = Entry::str_from_bytes(b"k", b"v", Some(UnixMillis(12345)));
-        assert_eq!(e.expire_at(), Some(UnixMillis(12345)));
-        assert_eq!(e.freq(), 0);
-        e.set_freq(3);
-        assert_eq!(e.freq(), 3);
-        // The TTL deadline still reads back exactly (TTL-present bit + the deadline
-        // bytes are untouched by the freq write).
-        assert_eq!(e.expire_at(), Some(UnixMillis(12345)));
-        assert_eq!(e.key(), b"k");
-        assert_eq!(e.str_value_bytes(), b"v");
-    }
-
-    #[test]
-    fn coll_entry_freq_uses_eviction_rank() {
+    fn the_usage_counter_has_seven_bits_and_disturbs_nothing_else() {
+        let deadline = Some(UnixMillis(12_345));
         let mut list = ListVal::new();
         list.push_back(b"a", TH);
-        let mut e = Entry::coll(b"mylist", CollVal::List(list), None);
-        assert!(e.is_collection());
-        assert_eq!(e.freq(), 0);
-        e.bump_freq();
-        e.bump_freq();
-        assert_eq!(e.freq(), 2);
-        e.set_freq(9);
-        assert_eq!(e.freq(), 3, "Coll freq caps at 3 (masked to 2 bits)");
-        e.dec_freq();
-        assert_eq!(e.freq(), 2);
-        assert_eq!(e.key(), b"mylist");
+        for e in [
+            Entry::str_from_bytes(b"k", b"value", None),
+            Entry::str_from_bytes(b"k", b"value", deadline),
+            Entry::coll(b"k", CollVal::List(list), deadline),
+        ] {
+            let (expire_at, data_type, encoding) = (e.expire_at(), e.data_type(), e.encoding());
+            let (bytes, blob_len) = (e.accounted_bytes(), e.str_blob().map(<[u8]>::len));
+            assert_eq!(e.freq(), 0, "a fresh entry has not been used");
+            for freq in [1, 2, 3, 64, MAX_FREQ, 0, 90] {
+                e.set_freq(freq);
+                assert_eq!(e.freq(), freq);
+                assert_eq!(e.key(), b"k");
+                assert_eq!(e.expire_at(), expire_at);
+                assert_eq!((e.data_type(), e.encoding()), (data_type, encoding));
+                assert_eq!(e.accounted_bytes(), bytes);
+                assert_eq!(e.str_blob().map(<[u8]>::len), blob_len);
+            }
+            if !e.is_collection() {
+                assert_eq!(e.str_value_bytes(), b"value");
+            }
+            e.set_freq(u8::MAX);
+            assert_eq!(e.freq(), MAX_FREQ);
+        }
     }
 
     #[test]
     fn freq_survives_a_ttl_rebuild_and_a_rekey() {
         // A TTL add/remove rebuilds the Str blob; a rekey rebuilds it with a new key.
-        // Both preserve the SAME value, so the S3-FIFO freq must travel across.
+        // Both preserve the SAME value, so the usage counter must travel across.
         let mut e = Entry::str_from_bytes(b"k", b"v", None);
-        e.set_freq(3);
+        e.set_freq(100);
         e.set_expire_at(Some(UnixMillis(999))); // adds the TTL field -> rebuild
-        assert_eq!(e.freq(), 3, "freq survives a TTL-add rebuild");
+        assert_eq!(e.freq(), 100, "freq survives a TTL-add rebuild");
         assert_eq!(e.expire_at(), Some(UnixMillis(999)));
         e.set_expire_at(None); // removes the TTL field -> rebuild
-        assert_eq!(e.freq(), 3, "freq survives a TTL-remove rebuild");
+        assert_eq!(e.freq(), 100, "freq survives a TTL-remove rebuild");
         e.rekey(b"newkey");
-        assert_eq!(e.freq(), 3, "freq survives a rekey");
+        assert_eq!(e.freq(), 100, "freq survives a rekey");
         assert_eq!(e.key(), b"newkey");
         assert_eq!(e.str_value_bytes(), b"v");
-    }
-
-    #[test]
-    fn bump_freq_shared_matches_the_mutable_bump_through_a_shared_ref() {
-        // The GET read-path bump (#576 prerequisite): bumping the freq through a SHARED
-        // `&Entry` (interior mutability) must be BYTE-IDENTICAL to the mutable `bump_freq`,
-        // so S3-FIFO eviction sees the same freq either way. Take a plain `&Entry` (NOT
-        // `&mut`) to prove the bump needs no unique borrow.
-        let e = Entry::str_from_bytes(b"k", b"value", None);
-        let shared: &Entry = &e;
-        assert_eq!(shared.freq(), 0, "fresh entry starts at freq 0");
-        shared.bump_freq_shared();
-        assert_eq!(shared.freq(), 1, "shared bump reaches 1 through &self");
-        shared.bump_freq_shared();
-        shared.bump_freq_shared();
-        assert_eq!(shared.freq(), 3);
-        shared.bump_freq_shared();
-        assert_eq!(
-            shared.freq(),
-            3,
-            "shared bump caps at MAX_FREQ (3), like bump_freq"
-        );
-        // The freq write must not disturb the rest of the entry (same invariant the
-        // mutable-bump test asserts).
-        assert_eq!(shared.key(), b"k");
-        assert_eq!(shared.str_value_bytes(), b"value");
-        assert_eq!(shared.data_type(), DataType::String);
-        assert_eq!(
-            shared.expire_at(),
-            None,
-            "no TTL: bit 0 untouched by the shared bump"
-        );
-
-        // A Str entry WITH a TTL: the shared bump patches only bits 1-2, leaving the
-        // TTL-present bit (0) and the deadline bytes intact.
-        let ttl = Entry::str_from_bytes(b"k2", b"v", Some(UnixMillis(12345)));
-        let ttl_ref: &Entry = &ttl;
-        ttl_ref.bump_freq_shared();
-        assert_eq!(ttl.freq(), 1);
-        assert_eq!(
-            ttl.expire_at(),
-            Some(UnixMillis(12345)),
-            "TTL survives the shared bump"
-        );
-        assert_eq!(ttl.str_value_bytes(), b"v");
-
-        // The Coll arm writes `eviction_rank` through the owned box pointer, again matching
-        // the mutable `bump_freq` and capping at 3.
-        let mut list = ListVal::new();
-        list.push_back(b"a", TH);
-        let coll = Entry::coll(b"mylist", CollVal::List(list), None);
-        let coll_ref: &Entry = &coll;
-        assert_eq!(coll_ref.freq(), 0);
-        coll_ref.bump_freq_shared();
-        coll_ref.bump_freq_shared();
-        assert_eq!(coll_ref.freq(), 2, "Coll shared bump tracks eviction_rank");
-        coll_ref.bump_freq_shared();
-        coll_ref.bump_freq_shared();
-        assert_eq!(coll_ref.freq(), 3, "Coll shared bump caps at 3");
-        assert_eq!(coll_ref.key(), b"mylist");
     }
 
     #[test]
@@ -3703,8 +3535,8 @@ mod tests {
         // #515 ZERO-COPY GET soundness invariant. `pin_value_frozen` hands the kernel the VALUE byte
         // range (`str_value_bytes`) to splice, and holds a frozen slot `Arc` so no WRITE can mutate
         // those bytes under the in-flight send. But a CONCURRENT read of the still-shared (pre-COW)
-        // entry may interior-mutably bump the S3-FIFO freq bits in the FLAGS byte (`blob[2]`) via
-        // `bump_freq_shared`. That is sound ONLY because the flags byte is STRICTLY DISJOINT from the
+        // entry may interior-mutably write the usage counter in the FLAGS byte (`blob[2]`) via
+        // `set_freq`. That is sound ONLY because the flags byte is STRICTLY DISJOINT from the
         // pinned value range: the freq write and the kernel's value read touch different bytes. This
         // test locks that layout invariant, so a future change that widens the value range to cover
         // the flags byte (or moves the freq bits into the value span) fails loudly here rather than
@@ -3737,8 +3569,8 @@ mod tests {
         // A freq bump must NOT move or realloc the value (the pin captured its ptr) and must NOT
         // change any value byte -- it patches only the disjoint flags byte.
         let before_ptr = val_start;
-        for _ in 0..3 {
-            e.bump_freq_shared();
+        for freq in 1..=3 {
+            e.set_freq(freq);
         }
         let after = e.str_value_bytes();
         assert_eq!(
@@ -3756,21 +3588,6 @@ mod tests {
             3,
             "the freq bump did land (in the disjoint flags byte)"
         );
-    }
-
-    #[test]
-    fn bump_freq_shared_is_byte_identical_to_bump_freq_over_a_full_sweep() {
-        // Drive both bump variants through the same access sequence and assert the freq
-        // agrees at every step: the shared read-path bump must select the SAME S3-FIFO
-        // victims as the historical `&mut` bump.
-        let mut mutable = Entry::str_from_bytes(b"key", b"payload", None);
-        let shared = Entry::str_from_bytes(b"key", b"payload", None);
-        let shared_ref: &Entry = &shared;
-        for _ in 0..6 {
-            mutable.bump_freq();
-            shared_ref.bump_freq_shared();
-            assert_eq!(mutable.freq(), shared.freq());
-        }
     }
 
     // -- ListVal unit tests (PR-5): the abstract list-op vocabulary + the

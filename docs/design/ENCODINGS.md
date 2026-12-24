@@ -44,8 +44,8 @@ occupies no separate allocation at all, so there is nothing to share. Second, an
 decisively, a shared/refcounted object cannot carry per-key eviction metadata,
 which is why Redis itself disables the shared-integer pool under an LRU/LFU
 `maxmemory` policy [redis-shared-integers-10000]; IronCache is cache-mode with
-eviction on by default and a per-key S3-FIFO rank folded into every kvobj
-(ADR-0007/0008, OBJECT_LAYOUT), so the pool is incompatible with the default
+eviction on by default and a per-key usage counter folded into every kvobj
+(ADR-0007/0032, OBJECT_LAYOUT), so the pool is incompatible with the default
 posture regardless of inlining. The pool would be pure complexity and a refcount
 surface for no memory win. This is a deliberate
 divergence (a default-internal-representation difference, not an observable one:

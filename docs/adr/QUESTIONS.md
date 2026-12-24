@@ -15,7 +15,7 @@ question open.
 | #32 hot-shard mitigation | How to handle a hot shard and reclaim memory under shard-per-core? | #33, #36 (resolved on paper: ADR-0004/0005, reclamation needs no concurrent machinery on the owned hot path; empirical skew benchmark filed as #170) |
 | #37 encoding thresholds | Adaptive vs fixed listpack/intset conversion thresholds? | #35 (decided: ADR-0018 fixed Redis-compatible thresholds, adaptive deferred to the advisor) |
 | #42 allocator bench | jemalloc vs mimalloc vs snmalloc under a cache workload? | #41 (decided: ADR-0006 jemalloc on introspection/defrag-hint grounds; #42 re-milestoned to M1 as empirical validation, gated on #8) |
-| #47 eviction bench | SIEVE vs S3-FIFO vs W-TinyLFU vs ARC/LIRS on real traces? | #46 (decided: ADR-0008 S3-FIFO default; #47 re-milestoned to M1 as empirical validation on cachemon + our traces) |
+| #47 eviction bench | SIEVE vs S3-FIFO vs W-TinyLFU vs ARC/LIRS on real traces? | #46 (decided: ADR-0032, a clock hand over a usage counter, which supersedes ADR-0008 S3-FIFO; #47 re-milestoned to M1 as empirical validation on cachemon + our traces) |
 | #57 value-size survey | Value-size and compressibility distribution? | #52, #53 |
 | #54 pure-Rust zstd parity | Does pure-Rust zstd match C zstd on ratio, throughput, and level/dictionary configurability for our payloads? | #54 (decided on paper: ADR-0021 keeps the C-bound default, pure-Rust behind an off-by-default feature; the parity benchmark is an empirical-validation follow-up to be filed, gating promotion) |
 | #61 snapshot overhead | Bound snapshot memory overhead and fast restart? | #59, #60 |

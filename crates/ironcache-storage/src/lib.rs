@@ -51,7 +51,7 @@
 //!
 //! The FROZEN surface is: the key-level primitives (read/upsert/delete/rmw), the
 //! TTL effect ([`ExpireWrite`] and the per-entry `expire_at` deadline), the
-//! accounting hook, and the eviction victim-KEY selection ([`EvictionHook`]). The
+//! accounting hook, and the eviction hook ([`EvictionHook`]). The
 //! value-internal in-place mutation described above, and the store-internal
 //! snapshot pre-image hook (see [`Store`]), are ADDITIVE extensions that land with
 //! their features without reopening this waist.
@@ -82,11 +82,10 @@
 //! command's `denyoom` flag and runs `freeMemoryIfNeeded`/`performEvictions` BEFORE
 //! the command body, not inside the storage layer). This keeps the primitives
 //! frozen and lets the dispatch layer own the policy: the store exposes
-//! [`Store::used_memory`] (a read) today, and PR-3 adds an evict-to-fit path the
-//! dispatch layer drives by calling [`EvictionHook::select_victim`] (which returns
-//! the victim `(db, key)`) and then deleting it in a loop until under budget, or
-//! replying `-OOM` for a `denyoom` write when nothing more can be freed. This is a
-//! recorded decision, not a change to the FROZEN four primitives.
+//! [`Store::used_memory`] (a read) and [`Admit::evict_to_fit`], which the dispatch
+//! layer calls before a `denyoom` write; it replies `-OOM` when the store is still
+//! over budget afterwards. This is a recorded decision, not a change to the FROZEN
+//! four primitives.
 
 #![forbid(unsafe_code)]
 
@@ -554,9 +553,8 @@ pub enum ExpireWrite {
 /// edits through a typed view ([`OccupiedEntryMut::as_list_mut`]) and returns
 /// [`RmwAction::Mutated`] to signal "the edit already happened on the borrowed
 /// handle". The STORE measures the accounting delta around the closure (it does NOT
-/// trust the handler), re-fires the eviction sizing hooks, recomputes the encoding
-/// from the post-edit representation, and removes the key if the edit emptied the
-/// collection. This mechanism is the FROZEN surface all four collection types build
+/// trust the handler), recomputes the encoding from the post-edit representation, and
+/// removes the key if the edit emptied the collection. This mechanism is the FROZEN surface all four collection types build
 /// on (lists in PR-5; hashes/sets/zsets in PR-6/7/8 add `as_hash_mut`/`as_set_mut`/
 /// `as_zset_mut` to [`OccupiedEntryMut`] additively).
 pub enum RmwEntry<'a> {
@@ -1557,7 +1555,7 @@ pub enum RmwAction {
     /// collection in-place mutation): the edit already happened, so this variant
     /// carries NO value (it adds no generic parameter and does not touch the
     /// existing variants). The store measures the byte delta around the closure,
-    /// re-fires the eviction sizing hooks, recomputes the encoding from the
+    /// recomputes the encoding from the
     /// post-edit representation, and -- if the edit EMPTIED the collection --
     /// removes the key (the empty-collection-deletes-key backstop). Meaningful only
     /// on the [`RmwEntry::OccupiedMut`] arm; on any other arm it is treated as
@@ -1570,104 +1568,31 @@ pub enum RmwAction {
 // accounting) needs no primitive-signature change.
 // ---------------------------------------------------------------------------
 
-/// The eviction policy hook (#48, ADR-0008 S3-FIFO). The store fires these from
-/// INSIDE the primitives: `on_access` on a read/rmw of a live key, `on_insert` on
-/// an insert, `on_remove` on a delete/replace/expiry. PR-2a ships
-/// [`NullEviction`] (all no-ops); the real S3-FIFO policy and `select_victim`
-/// driving land in PR-3 (`ironcache-eviction`).
+/// The largest usage counter a stored entry can hold. The counter has 7 bits there.
+pub const MAX_FREQ: u8 = 127;
+
+/// The eviction policy hook (#48, ADR-0032): what the store asks the policy on every use of a key.
 ///
-/// `db` is the validated logical DB id (the same id SELECT validates, KEYSPACE.md);
-/// `key` is the entry's key BYTES.
-///
-/// ## Why this RESERVED hook is byte-keyed (a PR-3 refinement)
-///
-/// This trait was reserved in PR-2a with a `key_hash: u64` argument as a placeholder.
-/// PR-3 refines it to take `key: &[u8]` directly, because the only thing
-/// [`Self::select_victim`] can return that the store can act on is the OWNED key
-/// bytes (`Box<[u8]>`, the store's table key): a u64 hash cannot drive a delete from
-/// a byte-keyed map (EVICTION.md `evict_victim() -> key`). Keeping the policy's
-/// queues keyed by the same bytes it must return makes the policy coherent in ONE
-/// place rather than carrying a parallel hash->key side map. The store already has
-/// `key: &[u8]` at every call site, so this refinement is mechanical there. This is
-/// a reserved-hook refinement, NOT a change to the FROZEN four primitives.
+/// A policy keeps nothing per key. What it knows about one is a small usage counter that lives on
+/// the stored entry, so there is no list or index to update when a key is added or removed. The
+/// rest of a policy is about which key to evict. Only the store's `evict_to_fit` needs that, so it
+/// is on the concrete policy in `ironcache-eviction`.
 pub trait EvictionHook {
-    /// A live key was read or observed in an rmw.
+    /// The usage counter an entry should hold after one more use, given the one it holds now. It
+    /// must not go above [`MAX_FREQ`].
     ///
-    /// ## The 2-bit S3-FIFO frequency moved OUT of `on_access` (freq-in-object)
-    ///
-    /// PR-3a kept the S3-FIFO 2-bit promote frequency in a policy-side per-key index,
-    /// bumped here on every read. That index (slab + handle queues + key->slot map)
-    /// was net-new per-key memory (~28 B/key on the whole-process `used_memory`),
-    /// which lost the memory head-to-head. The freq now lives ON the stored object
-    /// (the kvobj's `CollEntry.eviction_rank` / the Str blob's spare FLAGS bits), and
-    /// the STORE bumps the just-accessed entry's freq INLINE on the read path (it
-    /// already holds the entry, so this is O(1) with no policy lookup). The store
-    /// therefore NO LONGER calls `on_access` on the hot path: it is dead for the
-    /// FIFO-class engine. The method is retained for the no-op policies and any
-    /// future hook that wants a notification, but the per-read bump is the store's.
-    fn on_access(&mut self, db: u32, key: &[u8]);
-    /// A new value was inserted, costing `bytes` logical bytes.
-    fn on_insert(&mut self, db: u32, key: &[u8], bytes: usize);
-    /// A value was removed (delete, replace, or expiry), freeing `bytes`.
-    fn on_remove(&mut self, db: u32, key: &[u8], bytes: usize);
-    /// Pick a victim to evict when over budget, or `None` if none. Returns the
-    /// `(db, key)` pair so the caller (`ShardStore::evict_to_fit`) can delete it
-    /// from the correct per-DB map: the KEY bytes (not a hash) are returned because
-    /// the store's table is keyed by the owned key bytes (`Box<[u8]>`, ADR-0008), so
-    /// a hash cannot drive the delete (EVICTION.md `evict_victim() -> key`).
-    ///
-    /// ## `freq`: the store-side per-key frequency accessor (freq-in-object)
-    ///
-    /// The S3-FIFO promote/second-chance decision needs each candidate's 2-bit
-    /// frequency. That frequency now lives ON the stored object, not in the policy,
-    /// so the policy reads/decrements it through `freq` (a [`VictimFreq`] the store
-    /// passes, backed by its own per-DB tables). `freq.get` returns `None` when the
-    /// key is no longer present (a stale queue entry the policy must skip);
-    /// `freq.dec` decrements the live entry's frequency for a main second-chance. The
-    /// S3-FIFO ordering LOGIC (10/90 small/main split, ghost ring, re-offer drain,
-    /// guaranteed-progress rounds) stays IN the policy; only the freq STORAGE moved.
-    /// Policies that keep their own frequency (W-TinyLFU's sketch) or none (Random,
-    /// NoEviction) ignore `freq`.
-    fn select_victim(&mut self, freq: &mut dyn VictimFreq) -> Option<(u32, Box<[u8]>)>;
+    /// A use is a read, a read-modify-write or an overwrite of a live key.
+    fn on_access(&mut self, freq: u8) -> u8;
 }
 
-/// The store-side per-key frequency accessor a policy's [`EvictionHook::select_victim`]
-/// uses to read and decrement a candidate's 2-bit S3-FIFO frequency (freq-in-object).
-///
-/// The 2-bit promote frequency moved OUT of the eviction policy (where it cost a
-/// net-new per-key index) and ONTO the stored object. `select_victim` is still
-/// policy-only, so the store passes this trait object as the bridge: the policy holds
-/// only the key queues, and reaches the freq (which lives in the store's tables)
-/// through here.
-///
-/// - [`Self::get`] returns the candidate's frequency, or `None` if the key is no
-///   longer present (a stale queue entry the policy skips as a tombstone).
-/// - [`Self::dec`] decrements the live entry's frequency by one (saturating at 0),
-///   the main-queue second-chance step.
-pub trait VictimFreq {
-    /// The 2-bit frequency (0..=3) of the live entry for `(db, key)`, or `None` if the
-    /// key is no longer present (skip it as a stale tombstone).
-    fn get(&self, db: u32, key: &[u8]) -> Option<u8>;
-    /// Decrement the live entry's frequency by one (saturating at 0). A no-op if the
-    /// key is no longer present.
-    fn dec(&mut self, db: u32, key: &[u8]);
-}
-
-/// A no-op eviction hook (PR-2a default). Eviction-on-by-default (ADR-0007) and
-/// the S3-FIFO policy land in PR-3; until then nothing is ever selected.
+/// The hook for a store that never evicts, and so has no use for the counter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NullEviction;
 
 impl EvictionHook for NullEviction {
     #[inline]
-    fn on_access(&mut self, _db: u32, _key: &[u8]) {}
-    #[inline]
-    fn on_insert(&mut self, _db: u32, _key: &[u8], _bytes: usize) {}
-    #[inline]
-    fn on_remove(&mut self, _db: u32, _key: &[u8], _bytes: usize) {}
-    #[inline]
-    fn select_victim(&mut self, _freq: &mut dyn VictimFreq) -> Option<(u32, Box<[u8]>)> {
-        None
+    fn on_access(&mut self, freq: u8) -> u8 {
+        freq
     }
 }
 
@@ -1791,12 +1716,11 @@ pub trait Store {
     ///
     /// THE STORE MEASURES THE ACCOUNTING DELTA (it does not trust the handler): it
     /// records `accounted_bytes()` BEFORE handing out the mutable handle and AFTER the
-    /// closure returns `Mutated`, then charges the signed difference and re-fires
-    /// `on_remove(old)`/`on_insert(new)`. It recomputes the stored `encoding` from the
-    /// post-edit representation, and if the edit emptied the collection it removes the
-    /// key. A handler that already knows the post-edit count is zero may return
-    /// [`RmwAction::Delete`] directly instead; both are supported. A lazily-expired
-    /// key is presented as `Vacant` and removed before the closure runs.
+    /// closure returns `Mutated`, then charges the signed difference. It recomputes the
+    /// stored `encoding` from the post-edit representation, and if the edit emptied the
+    /// collection it removes the key. A handler that already knows the post-edit count is
+    /// zero may return [`RmwAction::Delete`] directly instead; both are supported. A
+    /// lazily-expired key is presented as `Vacant` and removed before the closure runs.
     fn rmw_mut<R>(
         &mut self,
         db: u32,
@@ -1854,11 +1778,9 @@ pub trait Admit {
     /// bumps the `evicted_keys` counter and, if still over budget, replies `-OOM`).
     fn evict_to_fit(&mut self, budget_bytes: u64, now: UnixMillis) -> u64;
 
-    /// The access-frequency estimate for `(db, key)` for OBJECT FREQ, or `None` if the
-    /// configured policy keeps no frequency estimate (every non-LFU policy). The
-    /// dispatch layer maps `None` to the canonical OBJECT FREQ LFU-gating error and a
-    /// `Some(v)` to the integer reply. Additive (read-only introspection over the
-    /// configured policy), NOT one of the frozen four primitives.
+    /// The usage counter of `(db, key)` for OBJECT FREQ, or `None` if the key is absent or the
+    /// policy does not rank keys by frequency (every non-LFU policy). Reading it is not a use of
+    /// the key. Additive (read-only introspection), NOT one of the frozen four primitives.
     fn access_freq(&self, db: u32, key: &[u8]) -> Option<u8>;
 }
 
@@ -1889,7 +1811,7 @@ pub trait ActiveExpiry {
 // ---------------------------------------------------------------------------
 // Runtime policy-swap surface (CONFIG.md maxmemory-policy hot-swap, #50/#85, PR-4b).
 // A SEPARATE trait from the frozen four primitives (like Admit/ActiveExpiry): it lets
-// the dispatch layer rebuild a shard's eviction policy on a `CONFIG SET
+// the dispatch layer change a shard's eviction policy on a `CONFIG SET
 // maxmemory-policy` WITHOUT naming the concrete policy enum (which lives in
 // ironcache-eviction, a crate the waist does not depend on, to keep the waist
 // policy-agnostic). The waist names only a policy NAME string and an RNG SEED; the
@@ -1900,31 +1822,17 @@ pub trait ActiveExpiry {
 
 /// The runtime eviction-policy swap surface (CONFIG.md `maxmemory-policy` hot-swap).
 /// NOT one of the frozen four primitives; an additive waist trait. A `CONFIG SET
-/// maxmemory-policy` on the dispatch path rebuilds the serving shard's policy through
+/// maxmemory-policy` on the dispatch path changes the serving shard's policy through
 /// this, seeded from the Env RNG (ADR-0003 determinism: the seed comes through the
 /// determinism seam, never std rand). The concrete per-shard store implements it.
-///
-/// The previous policy's eviction RANKING HISTORY (S3-FIFO queue positions / W-TinyLFU
-/// sketch counts / LRU recency) is reset on swap, which is acceptable (Redis itself
-/// warns the policy switch "takes time to adjust"). But the new policy IS RE-SEEDED from
-/// the live keyspace (its roster is repopulated from every resident key), so eviction
-/// works IMMEDIATELY after a swap: a populated over-budget shard can still select a
-/// victim on the very next write rather than spuriously replying `-OOM` until keys are
-/// re-observed. Only the ranking metadata resets; the candidate set does not.
 pub trait PolicySwap {
-    /// Rebuild this shard's eviction policy from the Redis `maxmemory-policy` `name`,
-    /// seeding any RNG-bearing variant (`*-random`) from `rng_seed` (drawn by the
-    /// caller through the Env RNG seam, ADR-0003). Returns `false` if `name` is not a
-    /// recognized policy name (the dispatch layer validated it already, so this is the
-    /// defensive path).
+    /// Change this shard's eviction policy to the Redis `maxmemory-policy` `name`, seeding the
+    /// policies that draw random numbers from `rng_seed`. Returns `false`, changing nothing, if
+    /// `name` is not a policy name (the dispatch layer has already validated it).
     ///
-    /// On a successful swap the new policy's RANKING HISTORY starts empty (the
-    /// eviction-ordering reset CONFIG.md/Redis both document), but its CANDIDATE ROSTER
-    /// is RE-SEEDED from the live keyspace: every resident, not-yet-lazily-expired entry
-    /// (its deadline has not strictly passed at `now`) is re-observed into the new policy
-    /// so `select_victim` has candidates immediately and eviction does not falsely OOM.
-    /// `now` is the lazy-expiry boundary used to skip entries past their deadline.
-    fn set_policy_by_name(&mut self, name: &str, rng_seed: u64, now: UnixMillis) -> bool;
+    /// This takes constant time. The usage counters are on the stored keys, so the new policy
+    /// starts from what the old one learned. Naming the policy already in force does nothing.
+    fn set_policy_by_name(&mut self, name: &str, rng_seed: u64) -> bool;
 
     /// Refresh this shard's cached collection-encoding thresholds (#40) from the runtime overlay.
     /// Called on the SAME per-command generation-change check as the policy hot-swap (a
@@ -2351,26 +2259,6 @@ mod tests {
         // Saturating: subtracting past zero stays at zero.
         a.sub(1_000);
         assert_eq!(a.used(), 0);
-    }
-
-    /// A no-op [`VictimFreq`] for unit tests: no key is ever present, so a policy that
-    /// consults it treats every candidate as a stale tombstone. Used where the test does
-    /// not exercise the freq-keyed promote/second-chance path.
-    struct NoFreq;
-    impl VictimFreq for NoFreq {
-        fn get(&self, _db: u32, _key: &[u8]) -> Option<u8> {
-            None
-        }
-        fn dec(&mut self, _db: u32, _key: &[u8]) {}
-    }
-
-    #[test]
-    fn null_eviction_selects_nothing_and_is_inert() {
-        let mut e = NullEviction;
-        e.on_access(0, b"k");
-        e.on_insert(0, b"k", 10);
-        e.on_remove(0, b"k", 10);
-        assert_eq!(e.select_victim(&mut NoFreq), None);
     }
 
     #[test]

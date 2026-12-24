@@ -99,9 +99,9 @@ under the thread-per-core model (ADR-0002). It also resolves the RESET semantics
 - `CLIENT NO-TOUCH ON|OFF` stops commands on this connection from updating keys'
   LRU/LFU access metadata, so an admin or scanning connection can read without
   perturbing eviction statistics [redis-client-no-evict-no-touch]; `OFF` restores
-  normal touch. This binds to the eviction metadata (ADR-0008 default S3-FIFO and
-  the EvictionPolicy trait): the per-connection no-touch flag suppresses the
-  access-time/frequency bump on the read path for that connection only.
+  normal touch. This binds to the usage counter that eviction goes by (ADR-0032):
+  the per-connection no-touch flag stops that connection's commands from raising it.
+  Not implemented yet: the command replies `+OK` and has no effect.
 
 ### COMMAND DOCS / INFO / COUNT / GETKEYS
 
@@ -179,8 +179,8 @@ under the thread-per-core model (ADR-0002). It also resolves the RESET semantics
 
 - ADR-0002 (shared-nothing thread-per-core; byte-faithful vs synthesized fields,
   per-core buffers, cross-core kill/pause messaging), ADR-0009 (behavioral
-  equivalence, the compatibility map COMMAND DOCS honors), ADR-0008 (default
-  eviction policy S3-FIFO and the eviction metadata NO-TOUCH suppresses);
+  equivalence, the compatibility map COMMAND DOCS honors), ADR-0032 (eviction and
+  the usage counter NO-TOUCH leaves alone);
   AUTH.md (#104, the default user RESET deauthenticates to); issues #15
   (PROTOCOL, deferred CLIENT subset and the RESET open question), #86
   (OBSERVABILITY, INFO and the byte counters), #137 (ADMISSION,

@@ -1,6 +1,6 @@
 # Design: Offline Belady optimal-eviction oracle in the benchmark harness
 
-Issue: #93. Decisions: ADR-0008 (S3-FIFO default, the policy whose gap this oracle
+Issue: #93. Decisions: ADR-0032 (the clock hand, the policy whose gap this oracle
 measures), ADR-0016 (headline metrics and benchmark methodology the oracle
 reports under). Related: #47 (eviction bake-off, the offline consumer of the
 oracle table), #87 (the online Belady-gap estimator, which reuses this oracle as
@@ -138,7 +138,7 @@ oracle and its schema, not the harness around it.
 
 ## References
 
-- ADR-0008, ADR-0016; issues #47, #87, #48, #8, #88, #13, #156, #46.
+- ADR-0032, ADR-0008, ADR-0016; issues #47, #87, #48, #8, #88, #13, #156, #46.
 - Specs: docs/experiments/eviction-bakeoff.md (#47), docs/design/EVICTION.md (#48),
   docs/design/WTINYLFU.md (#49), docs/design/BENCHMARK.md (#8),
   docs/NON_GOALS.md (#13/#156 no-ML-on-the-data-path), docs/AI_PIPELINE.md

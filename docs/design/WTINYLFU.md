@@ -7,6 +7,10 @@ for determinism), ADR-0013 (advisor default posture). Related: #48 (EvictionPoli
 trait seam, EVICTION.md), #47 (the bake-off), #8 (harness), #126 (advisor), #111
 (object layout).
 
+> STATUS: not implemented. A first version of this filter served the `*-lfu`
+> policies until ADR-0032 replaced it. How they work now is in EVICTION.md. The rest
+> of this document is the original plan.
+
 ## Goal and scope
 
 This spec defines the frequency-admission filter that fronts cache admission for

@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Integration: the per-shard store driving a real `EvictionPolicy` through
-//! evict-to-fit + the memory ceiling (EVICTION.md, ADMISSION.md, ADR-0007/8).
+//! Integration: the per-shard store driving a real eviction policy through
+//! evict-to-fit + the memory ceiling (EVICTION.md, ADMISSION.md, ADR-0007/0032).
 //!
-//! These exercise the store's `evict_to_fit` against the bundled policies under the
-//! zero-per-key-state batch-LFU contract:
-//! - UNDER budget: `evict_to_fit` is a no-op (frees nothing, does not even scan).
-//! - OVER budget (cache mode): the store SCANS its table and frees the LOWEST-frequency
-//!   live entries to fit (a hotter key survives over a never-accessed cold key); the
-//!   cache-mode policy holds NO per-key state.
+//! These exercise the store's `evict_to_fit`, which picks its victims from what each entry
+//! carries (a usage counter and a deadline):
+//! - UNDER budget: `evict_to_fit` is a no-op (frees nothing, does not even look).
+//! - OVER budget (cache mode): it frees keys to fit, and no more. A key in use survives over
+//!   one that was never read.
 //! - `noeviction`: frees nothing (the -OOM path).
 //! - `volatile-*`: only frees TTL-bearing keys (a non-TTL key is never a candidate).
+//!
+//! Which keys each policy prefers is covered by `eviction_policies.rs`.
 //!
 //! The store is constructed with an explicit policy via `with_hooks` (the binary's
 //! wiring path).
 
-use ironcache_eviction::Policy;
+use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_storage::{
     Admit, ExpireWrite, NewValue, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
@@ -24,6 +25,10 @@ type PolicyStore = ShardStore<Policy, ironcache_storage::CountingAccounting>;
 
 fn store_with(policy: Policy) -> PolicyStore {
     ShardStore::with_hooks(16, policy, ironcache_storage::CountingAccounting::new())
+}
+
+fn store_with_name(name: &str) -> PolicyStore {
+    store_with(map_policy_name(name, 42).expect("a Redis policy name"))
 }
 
 /// Blind-set a key with a 100-byte value (so the byte budget is easy to reason about)
@@ -106,14 +111,12 @@ fn cache_mode_under_budget_is_a_noop() {
 
 #[test]
 fn cross_db_eviction_tie_break_is_deterministic() {
-    // The same key bytes can be resident in two dbs at the same frequency (each db is its
-    // own table; `scan_hash` is key-only), so the two eviction candidates differ ONLY in
-    // `db`. The victim sort must break that tie on `db` for a TOTAL, deterministic order
-    // (ADR-0003): without it the two candidates compare Equal and `sort_unstable` is free
-    // to order them by hashbrown's per-table RANDOMIZED iteration order, evicting a
-    // different db run-to-run. We force exactly one eviction over many FRESH stores (each
-    // with a fresh randomized hash state) and assert the LOWER db index is ALWAYS the
-    // victim; a regression would flip some iterations.
+    // The same key bytes can be resident in two dbs at the same frequency, so the two
+    // eviction candidates differ ONLY in `db`. Which one goes must not depend on anything
+    // that varies from run to run, such as the per-table RANDOMIZED iteration order
+    // (ADR-0003). We force exactly one eviction over many FRESH stores (each with a fresh
+    // randomized hash state) and assert the LOWER db index is ALWAYS the victim; a
+    // regression would flip some iterations.
     for _ in 0..64 {
         let mut st = store_with(Policy::cache_default());
         let v = vec![b'v'; 100];
@@ -152,29 +155,25 @@ fn cross_db_eviction_tie_break_is_deterministic() {
 
 #[test]
 fn pooled_eviction_is_deterministic_across_pool_carryover() {
-    // The pooled cache-mode evictor CARRIES its victim pool across `evict_to_fit` calls (the
-    // amortization), and a warm carried candidate can trigger a one-shot refill. Drive the
-    // SAME multi-call sequence (warm a subset, then several partial-drain evictions that each
-    // leave pool leftovers for the next call) on many FRESH stores -- each with a fresh
-    // randomized table hash state -- and assert the final resident keyset is IDENTICAL across
-    // all of them. A nondeterministic victim order (e.g. hashbrown's per-table iteration order
-    // leaking through the carried pool) would diverge run-to-run. Locks ADR-0003 for the
-    // pool carry-state, which the fresh-store and roster-path determinism tests do not cover.
+    // A search for victims can find more than are needed, and the store CARRIES the rest over to
+    // the next `evict_to_fit` call. Drive the SAME multi-call sequence (warm a subset, then
+    // several partial evictions that leave victims for the next call) on many FRESH stores --
+    // each with a fresh randomized table hash state -- and assert the final resident keyset is
+    // IDENTICAL across all of them. A nondeterministic victim order (e.g. hashbrown's per-table
+    // iteration order leaking through) would diverge run-to-run (ADR-0003).
     let mut reference: Option<Vec<bool>> = None;
     for _ in 0..16 {
         let mut st = store_with(Policy::cache_default());
         for i in 0u32..60 {
             set(&mut st, format!("k{i}").as_bytes());
         }
-        // Warm the first 15 keys (bump in-object freq) so the victim order is freq-driven and
-        // the warm-candidate carryover path is exercised.
+        // Warm the first 15 keys so that the victim order depends on the counters.
         for _ in 0..3 {
             for i in 0u32..15 {
                 let _ = st.read(0, format!("k{i}").as_bytes(), UnixMillis(0));
             }
         }
-        // Several partial-drain evictions with a DECREASING budget so each call evicts a few
-        // and leaves pool leftovers for the next (exercises carryover + the warm-retry).
+        // Several evictions with a DECREASING budget, so that each call evicts a few.
         let full = st.used_memory();
         for step in 1..=5u64 {
             st.evict_to_fit(full.saturating_sub(full * step / 8), UnixMillis(0));
@@ -200,10 +199,7 @@ fn pooled_eviction_is_deterministic_across_pool_carryover() {
 fn volatile_only_evicts_ttl_keys_and_spares_non_ttl_keys() {
     // volatile-* restricts victims to TTL-bearing keys. Mix TTL and non-TTL keys,
     // force eviction, and confirm only the TTL keys can be freed.
-    let mut st = store_with(Policy::S3Fifo(
-        // volatile-only S3-FIFO (the volatile-lru/lfu/ttl mapping).
-        ironcache_eviction::S3Fifo::new(true),
-    ));
+    let mut st = store_with_name("volatile-lru");
     assert!(st.policy_volatile_only());
     // Two non-TTL keys and two TTL keys (deadline far in the future so they are live).
     set(&mut st, b"persist1");
@@ -238,18 +234,11 @@ fn volatile_only_evicts_ttl_keys_and_spares_non_ttl_keys() {
 
 #[test]
 fn a_read_then_replaced_hot_key_keeps_its_frequency_and_survives_eviction() {
-    // freq-in-object + batch-LFU eviction (pinned here): the 2-bit access frequency lives
-    // ON the entry, so a key that is READ (freq up) then REPLACED via a blind SET KEEPS
-    // its frequency (the put_object freq-carry path). The cache-mode policy holds NO
-    // per-key state; when over budget the STORE scans its table and evicts the
-    // LOWEST-frequency entries first, so the read-then-replaced hot key (high freq)
-    // survives over never-touched cold one-hit-wonders (freq 0). The pre-freq-in-object
-    // policy reset freq to 0 on any replace (an artifact of free-then-reinsert), which
-    // would have evicted this key as a cold one-hit-wonder. This pins the chosen,
-    // more-correct behavior (a written key is an accessed key) so it cannot regress.
+    // The usage counter lives ON the entry, so a key that is READ (counter up) then REPLACED
+    // via a blind SET must KEEP it (the put_object carry path): a written key is an accessed
+    // key. It then survives over never-touched cold one-hit-wonders (counter 0).
     let mut st = store_with(Policy::cache_default());
-    // Hot key: insert, read several times (freq saturates), then REPLACE it with a blind
-    // SET (the freq-carry path under test).
+    // Hot key: insert, read several times, then REPLACE it with a blind SET.
     set(&mut st, b"hot");
     for _ in 0..3 {
         assert!(st.read(0, b"hot", UnixMillis(0)).is_some());
@@ -260,9 +249,7 @@ fn a_read_then_replaced_hot_key_keeps_its_frequency_and_survives_eviction() {
         set(&mut st, format!("cold{i}").as_bytes());
     }
     let before = st.used_memory();
-    // Evict hard. The table scan sorts by ascending frequency: the cold keys (freq 0) are
-    // freed first to fit the budget; the hot key (high freq) is the LAST candidate and
-    // survives.
+    // Evict hard. The cold keys (freq 0) are freed first to fit the budget.
     let _ = st.evict_to_fit(400, UnixMillis(0));
     assert!(st.used_memory() < before, "eviction must free cold keys");
     assert!(
@@ -277,7 +264,7 @@ fn a_read_then_replaced_hot_key_keeps_its_frequency_and_survives_eviction() {
 
 #[test]
 fn volatile_only_with_no_ttl_keys_frees_nothing() {
-    let mut st = store_with(Policy::S3Fifo(ironcache_eviction::S3Fifo::new(true)));
+    let mut st = store_with_name("volatile-lru");
     set(&mut st, b"a");
     set(&mut st, b"b");
     let before = st.used_memory();
@@ -291,9 +278,8 @@ fn volatile_only_with_no_ttl_keys_frees_nothing() {
 
 /// Attach a TTL to an EXISTING key the way the 3b EXPIRE command does: an `rmw`
 /// with `RmwAction::Keep` (value untouched) + `ExpireWrite::Set` (the new deadline).
-/// This is NOT a rewrite (`upsert` would re-insert and so re-track the key through
-/// the eviction `on_insert` funnel, masking the re-eligibility path); it sets only
-/// the deadline, which is exactly the case #46 must handle.
+/// This is NOT a rewrite; it sets only the deadline, which is exactly the case #46
+/// must handle.
 fn expire_existing(st: &mut PolicyStore, key: &[u8], deadline: u64) {
     st.rmw(0, key, UnixMillis(0), |entry| {
         assert!(
@@ -311,15 +297,12 @@ fn expire_existing(st: &mut PolicyStore, key: &[u8], deadline: u64) {
 #[test]
 fn volatile_re_eligibility_after_expire_attaches_a_ttl() {
     // The #46 fix: a non-TTL key the volatile-* policy could not evict (because it
-    // lacks a TTL) must REMAIN an eviction candidate, so a later EXPIRE that attaches
-    // a TTL makes it eligible. The PR-3a bug dropped such a key from the policy on the
-    // first skip, so it could never be evicted again even after gaining a TTL.
-    let mut st = store_with(Policy::S3Fifo(ironcache_eviction::S3Fifo::new(true)));
+    // lacks a TTL) must become eligible once a later EXPIRE attaches a TTL. The PR-3a bug
+    // dropped such a key for good the first time it was skipped.
+    let mut st = store_with_name("volatile-lru");
     assert!(st.policy_volatile_only());
 
-    // All keys start WITHOUT a TTL. (No `read` between the phases: a read fires
-    // `on_access`, which bumps the S3-FIFO frequency and would confound the proof with
-    // frequency-promotion; the entry count is asserted instead to confirm survival.)
+    // All keys start WITHOUT a TTL.
     set(&mut st, b"a");
     set(&mut st, b"b");
     set(&mut st, b"c");
@@ -327,21 +310,16 @@ fn volatile_re_eligibility_after_expire_attaches_a_ttl() {
     assert_eq!(st.len(), 3);
     assert!(before > 0);
 
-    // Phase 1: with no TTL-bearing keys, a volatile-* policy frees NOTHING (it tries
-    // each key, finds no TTL, RE-REGISTERS it, and the bounded scan stops). This both
-    // proves the OOM-when-no-evictable-volatile-key behavior AND exercises the skip +
-    // re-register path that #46 must make non-destructive. The PR-3a bug dropped each
-    // skipped key from the policy here, so phase 2 could never evict it.
+    // Phase 1: with no TTL-bearing keys, a volatile-* policy frees NOTHING. This proves the
+    // OOM-when-no-evictable-volatile-key behavior, and leaves the store knowing that there
+    // is nothing to find.
     let freed = st.evict_to_fit(0, UnixMillis(0));
     assert_eq!(freed, 0, "no TTL keys: volatile-only frees nothing");
     assert_eq!(st.used_memory(), before, "nothing was evicted");
-    assert_eq!(st.len(), 3, "all keys survive (re-registered, NOT dropped)");
+    assert_eq!(st.len(), 3, "all keys survive");
 
     // Phase 2: EXPIRE attaches a TTL to ONE previously-skipped key (the 3b EXPIRE
-    // path: set the deadline without rewriting the value, so the eviction `on_insert`
-    // funnel does NOT run). The #46 fix means this key is still tracked by the policy
-    // from phase 1, so it is now an eligible victim. (b starts at frequency 0, so this
-    // single access leaves it at 1, which is still evict-eligible.)
+    // path: set the deadline without rewriting the value).
     expire_existing(&mut st, b"b", 1_000_000);
 
     // Now evict_to_fit CAN free that key (and only that key: a and c still lack a TTL).
@@ -367,16 +345,11 @@ fn volatile_re_eligibility_after_expire_attaches_a_ttl() {
 
 #[test]
 fn volatile_main_resident_ttl_victim_is_evicted_not_false_oom() {
-    // Volatile-only over the batch-LFU table scan: a single TTL-bearing key, even one
-    // with a HIGH access frequency, surrounded by many never-accessed non-TTL keys, must
-    // still be found and evicted (it is the ONLY eligible victim) rather than the scan
-    // replying a premature -OOM while an evictable volatile key exists. The table scan
-    // collects only TTL-bearing live entries as candidates under volatile-only, so the
-    // single TTL key is always reachable regardless of its frequency; the non-TTL keys
-    // are never candidates. (Originally a regression guard for the old S3-FIFO
-    // small/main-starvation false-OOM bug, #2; the failure mode is structurally gone now
-    // that there are no queues, but the volatile-only correctness it asserts is pinned.)
-    let mut st = store_with(Policy::S3Fifo(ironcache_eviction::S3Fifo::new(true)));
+    // A single TTL-bearing key, even one with a HIGH access frequency, surrounded by many
+    // never-accessed non-TTL keys, must still be found and evicted (it is the ONLY eligible
+    // victim) rather than the search giving up with a premature -OOM while an evictable
+    // volatile key exists (#2).
+    let mut st = store_with_name("volatile-lru");
     assert!(st.policy_volatile_only());
 
     // One TTL key, read several times so it carries a HIGH frequency (it is still the only
@@ -399,7 +372,7 @@ fn volatile_main_resident_ttl_victim_is_evicted_not_false_oom() {
     let evicted = st.evict_to_fit(budget, UnixMillis(0));
     assert!(
         evicted >= 1,
-        "the main-resident TTL victim must be evicted (no false -OOM)"
+        "the TTL victim must be evicted (no false -OOM)"
     );
     assert!(
         st.read(0, b"vol", UnixMillis(0)).is_none(),
@@ -419,7 +392,7 @@ fn volatile_main_resident_ttl_victim_is_evicted_not_false_oom() {
 #[test]
 fn random_policy_evicts_to_fit() {
     // The Random policy (allkeys-random) also frees memory to fit the budget.
-    let mut st = store_with(Policy::Random(ironcache_eviction::Random::new(42, false)));
+    let mut st = store_with_name("allkeys-random");
     for i in 0u32..30 {
         set(&mut st, format!("r{i}").as_bytes());
     }
@@ -434,9 +407,7 @@ fn evict_to_fit_is_deterministic_on_replay() {
     // A seeded Random policy + identical writes produce identical victims on replay
     // (the determinism contract, ADR-0003). We capture which keys survive.
     let run = || -> Vec<bool> {
-        let mut st = store_with(Policy::Random(ironcache_eviction::Random::new(
-            0xABCD, false,
-        )));
+        let mut st = store_with_name("allkeys-random");
         for i in 0u32..20 {
             set(&mut st, format!("d{i}").as_bytes());
         }
@@ -458,14 +429,11 @@ fn evict_to_fit_is_deterministic_on_replay() {
 
 #[test]
 fn policy_name_and_accessors_reflect_the_configured_policy() {
-    use ironcache_eviction::map_policy_name;
-
     assert_eq!(store_with(Policy::NoEviction).policy_name(), "noeviction");
 
     // The CONFIGURED name round-trips VERBATIM through the store's Admit::policy_name,
-    // NOT the engine-family name: a server configured `allkeys-lfu` reports exactly
-    // `allkeys-lfu` (safe for INFO / CONFIG GET), even though the engine that serves
-    // it is FIFO-class (ADR-0009).
+    // in the spelling Redis uses: a server configured `allkeys-lfu` reports exactly
+    // `allkeys-lfu` (safe for INFO / CONFIG GET).
     assert_eq!(
         store_with(map_policy_name("allkeys-lfu", 1).unwrap()).policy_name(),
         "allkeys-lfu"
@@ -492,9 +460,8 @@ fn policy_name_and_accessors_reflect_the_configured_policy() {
 
 #[test]
 fn pool_eviction_frees_lowest_freq_to_fit_a_hot_key_survives_a_cold_one() {
-    // The amortized eviction-pool path frees the LOWEST-frequency victims first, exactly
-    // like the prior full-scan path: a hot key (read several times, freq up) survives over
-    // a never-touched cold key. This is the pool's coldest-first ordering under test.
+    // The LOWEST-frequency keys go first: a hot key (read several times) survives over a
+    // never-touched cold key.
     let mut st = store_with(Policy::cache_default());
     set(&mut st, b"hot");
     for _ in 0..3 {
@@ -502,28 +469,26 @@ fn pool_eviction_frees_lowest_freq_to_fit_a_hot_key_survives_a_cold_one() {
     }
     set(&mut st, b"cold");
     let before = st.used_memory();
-    // Budget fits roughly one of the two ~101-byte entries: the cold (freq 0) one is the
-    // pooled coldest and goes first; the hot one (high freq) is spared.
+    // Budget fits roughly one of the two ~101-byte entries.
     let evicted = st.evict_to_fit(before / 2, UnixMillis(0));
-    assert!(evicted >= 1, "the pool must evict the cold key to fit");
+    assert!(evicted >= 1, "the cold key must be evicted to fit");
     assert!(
         st.read(0, b"cold", UnixMillis(0)).is_none(),
-        "the cold (freq 0) key is the pooled coldest victim"
+        "the cold (freq 0) key is the victim"
     );
     assert!(
         st.read(0, b"hot", UnixMillis(0)).is_some(),
-        "the hot (high freq) key survives the pooled eviction"
+        "the hot (high freq) key survives"
     );
 }
 
 #[test]
 fn sustained_pool_eviction_stays_under_budget_and_spares_a_hot_key() {
-    // SUSTAINED eviction (the workload the amortized pool exists for): a cache pinned at a
-    // low budget where insert after insert exceeds it. After every batch of cold inserts
-    // the store must drive `used_memory()` back to at or under budget, and a hot
-    // (freq-bumped) key must survive MANY cold inserts (it is never the pooled coldest).
+    // SUSTAINED eviction: a cache pinned at a low budget where insert after insert exceeds
+    // it. After every insert the store must drive `used_memory()` back to at or under
+    // budget, and a hot key must survive MANY cold inserts.
     let mut st = store_with(Policy::cache_default());
-    // Establish a hot key and saturate its frequency.
+    // Establish a hot key.
     set(&mut st, b"hot");
     for _ in 0..8 {
         assert!(st.read(0, b"hot", UnixMillis(0)).is_some());
@@ -545,37 +510,34 @@ fn sustained_pool_eviction_stays_under_budget_and_spares_a_hot_key() {
     // The hot key survived the whole sustained-eviction run.
     assert!(
         st.read(0, b"hot", UnixMillis(0)).is_some(),
-        "the hot key must survive many rounds of cold inserts under pooled eviction"
+        "the hot key must survive many rounds of cold inserts"
     );
 }
 
 #[test]
 fn pooled_candidate_deleted_between_refill_and_eviction_is_handled() {
-    // A pooled candidate can go STALE: deleted between the refill scan and the pop that
-    // would evict it. The pool re-validates on every pop, so a missing key is SKIPPED (no
-    // panic, no false eviction) and the episode still makes progress (it refills and evicts
-    // a live key). We force a refill+partial-drain, delete a victim that is still pooled,
-    // then continue evicting and assert no panic and that we end at or under budget.
+    // A victim that is carried over can go STALE: deleted between the search that found it and
+    // the call that would evict it. Each one is checked again when its turn comes, so a missing
+    // key is SKIPPED (no panic, no false eviction) and the call still makes progress. We evict a
+    // little, delete some keys, then continue evicting and assert no panic and that we end at or
+    // under budget.
     let mut st = store_with(Policy::cache_default());
     for i in 0u32..40 {
         set(&mut st, format!("k{i}").as_bytes());
     }
     let total = st.used_memory();
-    // First episode: evict down to a budget that frees only a few keys, so the pool is
-    // refilled once and only PARTIALLY drained (candidates remain pooled for next time).
+    // First evict down to a budget that frees only a few keys.
     let high_budget = total - 250;
     st.evict_to_fit(high_budget, UnixMillis(0));
     assert!(st.used_memory() <= high_budget);
-    // Delete several still-resident keys directly (some are likely still in the pool from
-    // the partial drain above): the next episode's pops must tolerate the stale entries.
+    // Delete several still-resident keys directly.
     for i in 0u32..40 {
         st.delete(0, format!("k{i}").as_bytes(), UnixMillis(0));
         if i >= 5 {
             break;
         }
     }
-    // Second episode: drive hard. It must NOT panic on the stale (deleted) pooled entries
-    // and must end at or under budget by refilling and evicting the live remainder.
+    // Then drive hard.
     let evicted = st.evict_to_fit(300, UnixMillis(0));
     let _ = evicted; // progress is asserted via the budget check, not a fixed count
     assert!(
@@ -587,11 +549,9 @@ fn pooled_candidate_deleted_between_refill_and_eviction_is_handled() {
 
 #[test]
 fn volatile_only_pool_eviction_spares_non_ttl_keys() {
-    // Volatile-only under the amortized pool: live non-TTL keys are NEVER collected into the
-    // pool (spared), exactly as the full-scan path spared them. Only the TTL-bearing keys
-    // can be freed. (The same contract as `volatile_only_evicts_ttl_keys_and_spares_non_ttl_keys`,
-    // re-asserted here explicitly against the pooled path.)
-    let mut st = store_with(Policy::S3Fifo(ironcache_eviction::S3Fifo::new(true)));
+    // Live non-TTL keys are NEVER victims under a volatile-* policy. Only the TTL-bearing keys
+    // can be freed.
+    let mut st = store_with_name("volatile-lru");
     assert!(st.policy_volatile_only());
     set(&mut st, b"keep1");
     set(&mut st, b"keep2");
@@ -601,18 +561,18 @@ fn volatile_only_pool_eviction_spares_non_ttl_keys() {
     let _ = st.evict_to_fit(0, UnixMillis(0));
     assert!(
         st.read(0, b"ttl1", UnixMillis(0)).is_none(),
-        "ttl1 (TTL) is a pooled victim"
+        "ttl1 (TTL) is a victim"
     );
     assert!(
         st.read(0, b"ttl2", UnixMillis(0)).is_none(),
-        "ttl2 (TTL) is a pooled victim"
+        "ttl2 (TTL) is a victim"
     );
     assert!(
         st.read(0, b"keep1", UnixMillis(0)).is_some(),
-        "keep1 (no TTL) is never pooled and must survive"
+        "keep1 (no TTL) must survive"
     );
     assert!(
         st.read(0, b"keep2", UnixMillis(0)).is_some(),
-        "keep2 (no TTL) is never pooled and must survive"
+        "keep2 (no TTL) must survive"
     );
 }

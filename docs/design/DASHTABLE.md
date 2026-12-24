@@ -41,7 +41,8 @@ The #285 convergence, restated precisely:
   (Dash reports >90% [dash-load-factor]) instead of oscillating between 50% and
   100%.
 
-- **(b) True O(1) eviction.** The current pooled evictor (EVICTION.md) is
+- **(b) True O(1) eviction** (since solved in another way, ADR-0032). The current
+  pooled evictor (EVICTION.md) is
   O(N/CAP) amortized: `hashbrown::HashTable` exposes no cheap random bucket access,
   so each refill must SCAN the whole table for the coldest CAP candidates (the
   per-refill clone-all + sort within that scan was already removed by the
@@ -133,6 +134,14 @@ the serve layer, encodings, and command handlers are untouched.
   (a documented follow-up; Dragonfly also defers merge).
 
 ### Segment-local O(1) eviction (the freq-in-object integration)
+
+> STATUS: not in the store, only in the standalone crate
+> (`Dashtable::insert_cache`). The pooled evictor and the counter decay described
+> here are gone too. The store now evicts by a hand that goes round the tables
+> (ADR-0032, EVICTION.md), on both index types and at a cost that does not depend
+> on the number of keys. Which keys share a segment depends on a hash that is
+> seeded differently in every process, so evicting within one would also not be
+> the same on every run (ADR-0003).
 
 Cache mode replaces split-on-full with EVICT-on-full, O(1), in the segment the
 insert already touches, integrating the existing freq-in-object 2-bit frequency

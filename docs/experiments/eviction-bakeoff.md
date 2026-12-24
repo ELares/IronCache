@@ -2,6 +2,9 @@
 
 Issue: #47. Provisional decision: ADR-0008 pins S3-FIFO as the default eviction policy.
 
+> STATUS: ADR-0032 has since superseded ADR-0008, so the policy to put to the test is
+> the clock hand of EVICTION.md. None of the policies named below is in the code.
+
 ## Provisional decision (already pinned)
 
 ADR-0008 (Accepted, issue #46) selects **S3-FIFO** as the default online eviction
