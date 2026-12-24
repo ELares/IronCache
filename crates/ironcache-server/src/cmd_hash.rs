@@ -115,7 +115,8 @@ impl HashView<'_> {
             return hash.len();
         };
         let deadlines = hash.field_ttl_pairs();
-        hash.len() - deadlines.iter().filter(|(_, at)| *at <= now).count()
+        let over = deadlines.iter().filter(|(_, at)| *at <= now).count();
+        hash.len().saturating_sub(over)
     }
 
     /// All fields with their values, in the order of [`HashValue::pairs`].

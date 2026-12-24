@@ -55,7 +55,7 @@ fn text(value: &Value) -> String {
         Value::Error(error) => error.line(),
         Value::Integer(number) => number.to_string(),
         Value::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-        Value::Null | Value::BulkString(None) => "nil".to_owned(),
+        Value::Null | Value::BulkString(None) | Value::Array(None) => "nil".to_owned(),
         Value::Array(Some(items)) => list(items),
         Value::Map(pairs) => {
             let items = pairs.iter().flat_map(|(field, value)| [field, value]);
