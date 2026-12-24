@@ -6076,7 +6076,10 @@ fn zmpop_min_max_and_count() {
         ),
         Value::Array(Some(vec![
             bulk(b"z2"),
-            Value::Array(Some(vec![Value::Array(Some(vec![bulk(b"a"), bulk(b"1")]))])),
+            Value::Array(Some(vec![Value::Array(Some(vec![
+                bulk(b"a"),
+                Value::Double(1.0)
+            ]))])),
         ]))
     );
     // MAX with COUNT 2 pops the two highest (c,3 then b,2).
@@ -6091,8 +6094,8 @@ fn zmpop_min_max_and_count() {
         Value::Array(Some(vec![
             bulk(b"z2"),
             Value::Array(Some(vec![
-                Value::Array(Some(vec![bulk(b"c"), bulk(b"3")])),
-                Value::Array(Some(vec![bulk(b"b"), bulk(b"2")])),
+                Value::Array(Some(vec![bulk(b"c"), Value::Double(3.0)])),
+                Value::Array(Some(vec![bulk(b"b"), Value::Double(2.0)])),
             ])),
         ]))
     );

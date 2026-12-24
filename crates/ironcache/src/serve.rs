@@ -64,7 +64,7 @@ mod serve_txn_block;
 #[path = "serve_util.rs"]
 mod serve_util;
 
-use serve_hop::{DeferredHop, drain_deferred_hops};
+use serve_hop::{DeferredHop, MAX_PARKED_HOPS, drain_deferred_hops};
 // #625: the per-connection serve loops. `serve_connection` is spawned by `run_server_observed`
 // (below); `subscriber_gate_blocks` is used by the router. The io_uring loop wrappers are cfg-gated.
 #[cfg(all(target_os = "linux", feature = "io_uring_raw"))]

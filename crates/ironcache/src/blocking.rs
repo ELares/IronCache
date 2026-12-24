@@ -26,6 +26,10 @@
 //! killed blocked connection cannot leak a registry entry and a push never wakes a gone
 //! connection.
 //!
+//! It also WAKES the next waiter in line. A push wakes one client, however many elements it adds,
+//! and the client it wakes may leave without taking any (it was killed, or its time was up). Passing
+//! the wake on is what serves the others.
+//!
 //! ## Spin-free wake (no busy-wait)
 //!
 //! A parked connection `select!`s on the waiter's `Notify` (the wake), the runtime timer
@@ -117,6 +121,14 @@ impl ShardBlocking {
         false
     }
 
+    /// Whether nobody has waited for `(db, key)` longer than `conn_id`.
+    fn is_first(&self, db: u32, key: &[u8], conn_id: u64) -> bool {
+        self.queues
+            .get(&(db, Bytes::copy_from_slice(key)))
+            .and_then(VecDeque::front)
+            .is_some_and(|(id, _)| *id == conn_id)
+    }
+
     /// Whether `(db, key)` has at least one parked waiter (test/introspection helper).
     #[must_use]
     pub fn has_waiter(&self, db: u32, key: &[u8]) -> bool {
@@ -187,6 +199,13 @@ impl WaiterGuard {
             wake,
         )
     }
+
+    /// Whether this connection is the next one to be served from `key`. A client that waits for
+    /// several keys is woken for one of them and must leave the others to those who came first.
+    #[must_use]
+    pub fn is_first(&self, key: &[u8]) -> bool {
+        self.registry.borrow().is_first(self.db, key, self.conn_id)
+    }
 }
 
 impl Drop for WaiterGuard {
@@ -198,6 +217,7 @@ impl Drop for WaiterGuard {
         let mut reg = self.registry.borrow_mut();
         for key in &self.keys {
             reg.deregister(self.db, key, self.conn_id);
+            reg.wake_one(self.db, key);
         }
     }
 }
@@ -206,7 +226,9 @@ impl Drop for WaiterGuard {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::pin::pin;
     use std::rc::Rc;
+    use std::task::{Context, Waker};
 
     fn registry() -> Rc<RefCell<ShardBlocking>> {
         Rc::new(RefCell::new(ShardBlocking::default()))
@@ -269,6 +291,22 @@ mod tests {
         assert!(reg.borrow().has_waiter(0, b"k"));
         drop(g1);
         assert_eq!(reg.borrow().total_waiters(), 0);
+    }
+
+    #[test]
+    fn a_waiter_that_leaves_wakes_the_next_one() {
+        let reg = registry();
+        let notified = |wake: &Notify| {
+            let mut context = Context::from_waker(Waker::noop());
+            pin!(wake.notified()).poll(&mut context).is_ready()
+        };
+        let (g1, _wake1) = WaiterGuard::park(&reg, 0, &[b"k".to_vec()], 1);
+        let (g2, wake2) = WaiterGuard::park(&reg, 0, &[b"other".to_vec(), b"k".to_vec()], 2);
+        let (_g3, wake3) = WaiterGuard::park(&reg, 0, &[b"k".to_vec()], 3);
+        drop(g1);
+        assert!(notified(&wake2) && !notified(&wake3));
+        drop(g2);
+        assert!(notified(&wake3));
     }
 
     #[test]

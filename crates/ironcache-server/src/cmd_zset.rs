@@ -1121,13 +1121,13 @@ pub fn cmd_zpopmax<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 // ===========================================================================
 
 /// Build the ZMPOP element list: an ARRAY of `[member, score]` 2-element arrays (the score a
-/// bulk string in the Redis HUMAN spelling). Redis ZMPOP nests each (member, score) pair as
+/// RESP3 double, or a bulk string under RESP2). Redis ZMPOP nests each (member, score) pair as
 /// its OWN 2-element array in BOTH protocols (unlike the WITHSCORES flat/nested split), so we
 /// build the explicit nested shape here rather than reuse the WITHSCORES `Value::Pairs`.
 fn zmpop_members(pairs: Vec<(Vec<u8>, f64)>) -> Value {
     let out: Vec<Value> = pairs
         .into_iter()
-        .map(|(m, s)| Value::Array(Some(vec![bulk(m), score_bulk(s)])))
+        .map(|(m, s)| Value::Array(Some(vec![bulk(m), Value::Double(s)])))
         .collect();
     Value::Array(Some(out))
 }

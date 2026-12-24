@@ -150,6 +150,39 @@ fn cross_shard_keyed_is_noauth_until_authenticated() {
     });
 }
 
+/// A client may send a command while no password is needed, and `CLIENT PAUSE` may hold it until one is.
+/// It must not run then, whichever shard its key is on.
+#[test]
+fn a_command_that_a_pause_held_back_needs_the_password_set_meanwhile() {
+    let (r, local) = rt();
+    local.block_on(&r, async {
+        let port = free_port();
+        let _server = run_server_with_auth_for_test(port, 4, PASS);
+        let mut admin = connect_retry(port).await;
+        let mut c = connect_retry(port).await;
+        assert_eq!(cmd(&mut c, &["GET", "k"]).await, NOAUTH);
+        auth_ok(&mut admin).await;
+        for i in 0..8 {
+            let key = format!("held:{i}");
+            let ok = b"+OK\r\n";
+            let mut admin_says = async |args: &[&str]| assert_eq!(cmd(&mut admin, args).await, ok);
+            admin_says(&["CONFIG", "SET", "requirepass", ""]).await;
+            assert_eq!(cmd(&mut c, &["SET", "free", "v"]).await, ok);
+            admin_says(&["CLIENT", "PAUSE", "200", "WRITE"]).await;
+            c.write_all(&encode_args(&["SET", &key, "v"]))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            admin_says(&["CONFIG", "SET", "requirepass", PASS]).await;
+            admin_says(&["AUTH", PASS]).await;
+            let mut reply = [0u8; 64];
+            let n = c.read(&mut reply).await.unwrap();
+            assert_eq!(&reply[..n], NOAUTH, "SET {key}");
+            assert_eq!(cmd(&mut admin, &["EXISTS", &key]).await, b":0\r\n");
+        }
+    });
+}
+
 /// (b) WHOLE-KEYSPACE FAN-OUT: KEYS / SCAN / FLUSHALL must be NOAUTH while unauthenticated, then
 /// work after AUTH. These broadcast to every shard on the home core; the bypass let an anonymous
 /// client enumerate or WIPE the keyspace.
