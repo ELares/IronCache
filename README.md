@@ -67,7 +67,7 @@ approaches, and adversarially verify every load-bearing claim before trusting it
   Pub/Sub fan-out. Disabled by default; the write hot path pays nothing until a flag
   is set.
 - **Blocking commands**: BLPOP/BRPOP, BLMOVE/BRPOPLPUSH, BLMPOP, BZPOPMIN/BZPOPMAX,
-  BZMPOP, and WAIT.
+  BZMPOP, and WAIT, on any keys of a node.
 
 ### Architecture
 

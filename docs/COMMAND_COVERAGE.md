@@ -65,6 +65,12 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   some keys of an `MSET` before the others, and `SINTER` may see one set before a change or a
   transaction and another one after it. Send them in a `MULTI` where that matters
   ([COORDINATOR.md](design/COORDINATOR.md)).
+- **Blocking commands take any keys of a node.** Whoever waits longest is served first, whichever
+  command brings the element, and before any command that comes later. If the keys of one client are on
+  several shards, two things can differ from Redis: when one transaction fills two of its keys, it may be
+  served from either, and a key that has become something else in the meantime is passed over
+  instead of ending the wait with `-WRONGTYPE`. `CLIENT UNBLOCK` does not exist yet
+  ([BLOCKING_COMMANDS.md](design/BLOCKING_COMMANDS.md)).
 - **Cluster routing.** In cluster mode, keyed commands hash to one of 16384 CRC16 slots and route
   with `-MOVED` / `-ASK` exactly like Redis Cluster; a multi-key command that spans slots is
   rejected with `CROSSSLOT`.

@@ -649,6 +649,28 @@ mod tests {
     }
 
     #[test]
+    fn wait_takes_whole_numbers() {
+        let wait = |replicas: &str, timeout: &str| {
+            let request = req(&[b"WAIT", replicas.as_bytes(), timeout.as_bytes()]);
+            parse_wait(&request).map_err(|error| error.line())
+        };
+        assert_eq!(wait("2", "1500"), Ok((2, Some(1500))));
+        assert_eq!(wait("-1", "0"), Ok((-1, None)), "0 is forever");
+        for (replicas, timeout, error) in [
+            ("1.5", "0", "-ERR value is not an integer or out of range"),
+            ("a", "-1", "-ERR value is not an integer or out of range"),
+            ("1", "0.5", "-ERR timeout is not an integer or out of range"),
+            ("1", "-1", "-ERR timeout is negative"),
+        ] {
+            assert_eq!(wait(replicas, timeout), Err(error.to_owned()));
+        }
+        assert_eq!(
+            parse_wait(&req(&[b"WAIT", b"1"])).unwrap_err().line(),
+            "-ERR wrong number of arguments for 'wait' command"
+        );
+    }
+
+    #[test]
     fn blpop_on_present_list_pops_immediately() {
         let mut store = test_store();
         rpush(&mut store, b"k", &[b"a", b"b"]);

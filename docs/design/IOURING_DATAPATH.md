@@ -137,7 +137,7 @@ explicitly noted, and every path is SAFE (a defined reply, no hang, no silent dr
   leaving the output empty -- so the client never hangs. LIMITATION: true block-until-data (parking
   past the first attempt) is NOT yet supported on the io_uring path; it is a documented follow-up
   (it needs a `select!` over the io_uring `recv` future whose cancel-on-drop semantics want a Linux
-  soak to validate). The tokio path keeps the full `run_block_park` implementation.
+  soak to validate). On the tokio path clients wait (BLOCKING_COMMANDS.md).
 - CLIENT PAUSE: enforced (the same conservative-superset stall the tokio loop applies, re-checked
   via the Runtime timer seam so UNPAUSE / CLIENT KILL take effect promptly).
 - The idle-timeout (PROD-SAFETY #4) timer race remains deferred on the io_uring loop; the

@@ -151,9 +151,8 @@ Load-bearing fields per section:
 - `# Server`: `redis_version:7.4.0` (compatibility tag), `ironcache_version:<real>`,
   `redis_mode:standalone`, `process_id`, `run_id`, `tcp_port`, `uptime_in_seconds`,
   `io_threads_active` (= shard count).
-- `# Clients`: `connected_clients`, `maxclients`, `blocked_clients` (currently always
-  `0` -- the counter is not yet wired even though BLPOP/BRPOP/BLMOVE/WAIT ship, so INFO
-  under-reports genuinely blocked clients; tracked by #661), `cluster_connections:0`.
+- `# Clients`: `connected_clients`, `maxclients`, `blocked_clients` (how many wait in a
+  BLPOP, BLMOVE, WAIT or the like, on all shards), `cluster_connections:0`.
   Connection saturation = `connected_clients` near `maxclients`.
 - `# Memory`: `used_memory`, `used_memory_human`, `used_memory_rss`, `maxmemory`,
   `maxmemory_policy`, `mem_fragmentation_ratio` (RSS/used), `mem_allocator`.
