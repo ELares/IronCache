@@ -137,6 +137,10 @@ fn config_set(ctx: &ServerContext, req: &Request) -> Value {
             ctx.acl
                 .set_default_password(ctx.runtime.requirepass().as_deref());
         }
+        // Clients that are idle already have to know how long they may be so from now on.
+        if pair[0].eq_ignore_ascii_case(b"timeout") {
+            ctx.clients.nudge_all();
+        }
     }
     Value::ok()
 }

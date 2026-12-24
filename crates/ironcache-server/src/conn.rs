@@ -4,14 +4,31 @@
 //!
 //! A connection's state is shard-core-local; there is no cross-core sharing
 //! (ADR-0002). It holds the negotiated protocol version, the selected DB, the
-//! client name, the authenticated flag, and the per-connection client id.
+//! authenticated flag, and the per-connection client id. What other clients can
+//! see of it is in its [`ClientHandle`].
 
 use crate::acl::{DEFAULT_USER, User};
 use bytes::Bytes;
+use ironcache_observe::ClientHandle;
+use ironcache_observe::clients::{Activity, flag};
 use ironcache_protocol::{ErrorReply, ProtoVersion, Request};
 use ironcache_storage::WatchEntry;
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// Which replies a client wants (`CLIENT REPLY`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplyMode {
+    /// All of them.
+    #[default]
+    On,
+    /// None, until it asks for them again.
+    Off,
+    /// Neither the one to this command nor the one to the next.
+    SkipNext,
+    /// Not the one to this command.
+    SkipThis,
+}
 
 /// The mutable state of a single client connection.
 ///
@@ -23,12 +40,20 @@ use std::sync::Arc;
 pub struct ConnState {
     /// Monotonic per-process client id (CLIENT ID / HELLO `id`).
     pub id: u64,
+    /// This client as the others see it. Its address and its names are only there.
+    pub client: Arc<ClientHandle>,
     /// The negotiated protocol version (RESP2 until `HELLO 3`).
     pub proto: ProtoVersion,
     /// The selected logical database index.
     pub db: u32,
-    /// The client-set name (CLIENT SETNAME / HELLO SETNAME), empty if unset.
-    pub name: String,
+    /// Its last command, for [`Activity::cmd`].
+    pub last_command: u64,
+    /// `CLIENT REPLY`: which replies the client wants.
+    pub reply_mode: ReplyMode,
+    /// `CLIENT NO-EVICT ON`.
+    pub no_evict: bool,
+    /// `CLIENT NO-TOUCH ON`.
+    pub no_touch: bool,
     /// Whether the connection has authenticated. When no password is configured
     /// the connection is authenticated from the start (Redis behavior).
     pub authenticated: bool,
@@ -58,10 +83,6 @@ pub struct ConnState {
     /// Whether to close the connection once its pending reply is out: it asked to (QUIT), or an ACL
     /// change took away its user or a channel it listens to.
     pub should_close: bool,
-    /// The peer address string, for CLIENT INFO.
-    pub addr: String,
-    /// The local (server) address string, for CLIENT INFO.
-    pub laddr: String,
     /// Whether the connection is inside a transaction (`MULTI` opened, `EXEC`/
     /// `DISCARD`/`RESET` not yet seen). While `true`, every non-control command is
     /// QUEUED rather than executed (TRANSACTIONS.md "queue then apply", PR-10a).
@@ -188,11 +209,7 @@ pub struct ConnState {
 }
 
 impl ConnState {
-    /// Construct the initial state for a new connection.
-    ///
-    /// `requires_auth` is whether a password is configured; if not, the connection
-    /// starts authenticated (Redis: with no `requirepass`, every connection is
-    /// effectively authenticated as the default user).
+    /// The state of a new connection that the node does not know about ([`Self::of`]).
     #[must_use]
     pub fn new(
         id: u64,
@@ -201,11 +218,27 @@ impl ConnState {
         addr: String,
         laddr: String,
     ) -> Self {
+        let client = ClientHandle::new(id, addr, laddr, -1, 0);
+        Self::of(Arc::new(client), default_proto, requires_auth)
+    }
+
+    /// Construct the initial state for the new connection of `client`.
+    ///
+    /// `requires_auth` is whether a password is configured; if not, the connection
+    /// starts authenticated (Redis: with no `requirepass`, every connection is
+    /// effectively authenticated as the default user).
+    #[must_use]
+    pub fn of(client: Arc<ClientHandle>, default_proto: ProtoVersion, requires_auth: bool) -> Self {
+        DEFAULT_USER.clone_into(&mut client.names().user);
         ConnState {
-            id,
+            id: client.id,
+            client,
             proto: default_proto,
             db: 0,
-            name: String::new(),
+            last_command: 0,
+            reply_mode: ReplyMode::On,
+            no_evict: false,
+            no_touch: false,
             authenticated: !requires_auth,
             // No explicit ACL user on a fresh connection: the implicit all-permissive default
             // (full access) until an `AUTH <user> <pass>` caches a narrowed identity. On the
@@ -220,8 +253,6 @@ impl ConnState {
             // against the live registry generation and re-resolves only if a mutation has moved it.
             acl_user_gen: 0,
             should_close: false,
-            addr,
-            laddr,
             in_multi: false,
             queued: Vec::new(),
             queued_bytes: 0,
@@ -265,6 +296,53 @@ impl ConnState {
         self.acl_user_name.clear();
         self.acl_user_name.push_str(DEFAULT_USER);
         self.acl_user_gen = 0;
+        self.publish_user();
+    }
+
+    /// Tell the other clients who this one is logged in as.
+    pub(crate) fn publish_user(&self) {
+        self.acl_user_name.clone_into(&mut self.client.names().user);
+    }
+
+    /// Tell the other clients what this one is doing. Nobody else can look at this state.
+    pub fn publish(&self) {
+        let flags = [
+            (self.proto == ProtoVersion::Resp3, flag::RESP3),
+            (self.tracking_on, flag::TRACKING),
+            (self.tracking_bcast, flag::BCAST),
+            (self.readonly, flag::READONLY),
+            (self.no_evict, flag::NO_EVICT),
+            (self.no_touch, flag::NO_TOUCH),
+        ];
+        let flags = flags.map(|(is_set, flag)| if is_set { flag } else { 0 });
+        self.client.publish(Activity {
+            db: u64::from(self.db),
+            sub: self.sub_channels.len() as u64,
+            psub: self.sub_patterns.len() as u64,
+            ssub: self.sub_shard_channels.len() as u64,
+            multi: if self.in_multi {
+                1 + self.queued.len() as u64
+            } else {
+                0
+            },
+            watch: (self.watch.len() + self.watch_elsewhere.len()) as u64,
+            multi_mem: self.queued_bytes as u64,
+            flags: flags.iter().sum(),
+            redir: self.tracking_redirect,
+            cmd: self.last_command,
+        });
+    }
+
+    /// Whether the client does not want the reply to the command that has just run. This has to be asked
+    /// once after each command.
+    pub fn hides_reply(&mut self) -> bool {
+        self.reply_mode = match self.reply_mode {
+            ReplyMode::On => return false,
+            ReplyMode::Off => ReplyMode::Off,
+            ReplyMode::SkipNext => ReplyMode::SkipThis,
+            ReplyMode::SkipThis => ReplyMode::On,
+        };
+        true
     }
 
     /// Reset the connection to a fresh post-handshake baseline (RESET command):
@@ -274,7 +352,11 @@ impl ConnState {
     pub fn reset(&mut self, requires_auth: bool) {
         self.proto = ProtoVersion::Resp2;
         self.db = 0;
-        self.name.clear();
+        // Its library is still the same one (Redis keeps that, too).
+        self.client.names().name.clear();
+        self.reply_mode = ReplyMode::On;
+        self.no_evict = false;
+        self.no_touch = false;
         self.log_out(requires_auth);
         self.clear_txn();
         // RESET exits subscribe mode (Redis: RESET unsubscribes from all channels/patterns).

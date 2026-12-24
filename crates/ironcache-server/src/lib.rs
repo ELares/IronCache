@@ -18,6 +18,7 @@ pub mod admission;
 pub mod cmd_acl;
 pub mod cmd_bitmap;
 pub mod cmd_block;
+pub mod cmd_client;
 pub mod cmd_cluster;
 pub mod cmd_config;
 pub mod cmd_dump;
@@ -71,8 +72,8 @@ pub use cmd_sort::{sort_patterns_stay, sort_reads_unnamed_keys};
 // `route` (its legacy path) below; `Arity` is re-exported via `cmd_txn` (its legacy path).
 pub use command_spec::{
     Arity, CommandSpec, ICCOUNTKEYSINSLOT, ICEXISTS, ICGETKEYSINSLOT, ICINFOKEYSPACE, ICPUBLISH,
-    ICPUBSUB, ICSPUBLISH, KeySpecKind, command_stat_index, is_write, render_commandstats_agg,
-    request_is_write_for_pause, spec_of,
+    ICPUBSUB, ICSPUBLISH, KeySpecKind, command_code, command_stat_index, is_write,
+    render_commandstats_agg, request_is_write_for_pause, spec_of,
 };
 pub use conn::{ConnState, with_its_own_memory};
 pub use dispatch::{

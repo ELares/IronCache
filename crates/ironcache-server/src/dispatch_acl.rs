@@ -47,7 +47,8 @@ pub fn command_allowed_pre_auth(cmd: &[u8]) -> bool {
 ///   NOAUTH gate, and return `false` so the caller CLOSES it -- mirroring Redis, which kills a
 ///   deleted user's clients. Closing (vs silently reverting to the all-permissive default) is the
 ///   safe choice: a no-requirepass deployment would otherwise leave the connection running as the
-///   permissive default after its narrowed user was deleted.
+///   permissive default after its narrowed user was deleted. A connection that waits for something, be
+///   it only for its next command, looks here as well when users change, so it is closed at once.
 ///
 /// Returns `true` when the connection remains a valid identity (possibly refreshed), `false` when it
 /// has to be closed: it was deauthenticated, or its user lost a channel it is subscribed to (Redis

@@ -138,10 +138,11 @@ explicitly noted, and every path is SAFE (a defined reply, no hang, no silent dr
   past the first attempt) is NOT yet supported on the io_uring path; it is a documented follow-up
   (it needs a `select!` over the io_uring `recv` future whose cancel-on-drop semantics want a Linux
   soak to validate). On the tokio path clients wait (BLOCKING_COMMANDS.md).
-- CLIENT PAUSE: enforced (the same conservative-superset stall the tokio loop applies, re-checked
-  via the Runtime timer seam so UNPAUSE / CLIENT KILL take effect promptly).
-- The idle-timeout (PROD-SAFETY #4) timer race remains deferred on the io_uring loop; the
-  `maxclients` cap + peer-close detection still bound connections.
+- CLIENT KILL, CLIENT UNPAUSE, the idle `timeout` and the stop of the server reach a connection at once,
+  whatever it waits for, as in the tokio loop.
+- CLIENT PAUSE: holds up the same commands as in the tokio loop. LIMITATION: the connection does not
+  read during the pause, since giving up a `recv` could lose what it has received. So if the client
+  leaves in the meantime, the command that was held up still runs when the pause is over.
 
 A CI job (`io-uring` in `.github/workflows/rust.yml`, ubuntu) builds + clippy-lints + tests the
 feature; the io_uring serve loop additionally cross-compile-checks against an aarch64-linux target

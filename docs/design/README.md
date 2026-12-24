@@ -115,8 +115,8 @@ Specs added as the M1 milestone progresses.
 - [ADVISOR_PROMOTION.md](ADVISOR_PROMOTION.md): the offline-replay + shadow-A/B
   promotion gate proving a change beats the static baseline before it acts (#154).
 - [ADMIN_COMMANDS.md](ADMIN_COMMANDS.md): the admin/introspection command family
-  (CLIENT LIST/INFO/KILL/PAUSE/NO-EVICT/NO-TOUCH with byte-faithful-vs-synthesized
-  fields, COMMAND DOCS/INFO/COUNT/GETKEYS, RESET semantics) (#150).
+  (how clients see and reach each other with CLIENT LIST/KILL/UNBLOCK/PAUSE, what the
+  fields mean, CLIENT REPLY, COMMAND DOCS/INFO/COUNT/GETKEYS, RESET semantics) (#150).
 - [RUNTIME_ABSTRACTION.md](RUNTIME_ABSTRACTION.md): the Runtime/IO trait seam
   (owned buffers, monomorphization, Cargo-feature backend select) keeping
   monoio/glommio/tokio swappable (#27).

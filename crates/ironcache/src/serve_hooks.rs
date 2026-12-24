@@ -5,23 +5,15 @@
 //! AFTER a command's reply is encoded (off the per-key hot path). Behavior-preserving relocation:
 //! the bodies are byte-identical to their former in-`serve.rs` definitions.
 
-use super::{ShardState, TRACKING, ascii_upper, shard_pubsub, shard_tracking};
+use super::{
+    ShardState, TRACKING, ascii_upper, is_subscribe_command, shard_pubsub, shard_tracking,
+};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, Request};
+use ironcache_server::{ConnState, Request, command_code};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Record a command into the SLOWLOG ring + the LATENCY `command` event IF it met the threshold
-/// (PROD-7). Called ONLY when the SLOWLOG was enabled at the start of the command (the hot-path hook
-/// short-circuits otherwise), so the elapsed-time read + the threshold compare are the only cost on
-/// a fast command, and the ring/monitor locks are touched ONLY for a genuinely slow command (rare).
-///
-/// `start` is the monotonic instant captured before dispatch; the elapsed micros are measured here
-/// through the SAME Env clock seam (ADR-0003). The unix TIMESTAMP for the entry is read from the Env
-/// wall clock. The args + this connection's addr/name are copied into the entry (capped by the ring
-/// builder). The LATENCY `command` event samples the same elapsed time in milliseconds, gated on a
-/// fixed floor so the monitor only records meaningful spikes.
 /// Record one command into the serving shard's INFO COMMANDSTATS / ERRORSTATS tables (#413),
 /// driven off the already-encoded reply so there is no second dispatch. `out_before` is the
 /// offset where THIS command's reply began in `out`; an error reply starts with `-`, and its
@@ -29,13 +21,15 @@ use std::rc::Rc;
 /// tracked (an unknown command has no canonical name and was rejected); the name key is the
 /// registry `&'static`, so a record allocates nothing. `elapsed_us` is this command's measured
 /// micros (shared with the slowlog timing read). Off the per-key hot path; one map update.
+///
+/// Returns the command for [`ConnState::last_command`].
 pub(crate) fn record_command_stats(
     state_rc: &Rc<RefCell<ShardState>>,
     request: &Request,
     out_before: usize,
     out: &[u8],
     elapsed_us: u64,
-) {
+) -> u64 {
     // LATENCY HISTOGRAM (#546): record this command's elapsed micros into the shard's per-shard
     // histogram FIRST, before the `spec_of` gate below early-returns for an unknown command. The
     // histogram is the operator-facing tail-latency view (p99/p99.9 graphable from `/metrics`), so
@@ -47,7 +41,7 @@ pub(crate) fn record_command_stats(
     state_rc.borrow().counters.observe_latency(elapsed_us);
     let cmd_upper = ascii_upper(request.command());
     let Some(spec) = ironcache_server::spec_of(&cmd_upper) else {
-        return;
+        return 0;
     };
     // The reply for THIS command begins at `out_before`; a leading `-` is an error reply (the
     // command ran but failed). A push/array/status/integer/bulk lead byte is a success.
@@ -58,7 +52,8 @@ pub(crate) fn record_command_stats(
     // of the #545 `# Stats` rollup. ONE relaxed atomic add, no lock, no allocation (the slot is
     // pre-allocated). Only registry commands reach here (the `spec_of` gate above), so the ordinal is
     // always present; a defensive miss is a no-op.
-    if let Some(index) = ironcache_server::command_stat_index(spec.name) {
+    let index = ironcache_server::command_stat_index(spec.name);
+    if let Some(index) = index {
         state_rc
             .borrow()
             .counters
@@ -79,23 +74,27 @@ pub(crate) fn record_command_stats(
             .command_stats
             .record_error(&rest[..code_len]);
     }
+    index.map_or(0, |index| command_code(index, &cmd_upper, request))
 }
 
-/// CLIENT TRACKING read-register / write-invalidate hook (#409), run after each command. A READ by
-/// a tracking connection registers its read keys in THIS shard's tracking table; ANY write (by any
-/// connection) invalidates its keys for every tracking client (NOLOOP skips the writer's own
-/// connection); FLUSHALL/FLUSHDB invalidate everything.
+/// `request` for [`ConnState::last_command`], if it has not run yet.
+pub(crate) fn code_of(request: &Request) -> u64 {
+    let cmd_upper = ascii_upper(request.command());
+    let index = ironcache_server::command_stat_index(&cmd_upper);
+    index.map_or(0, |index| command_code(index, &cmd_upper, request))
+}
+
+/// Whether the client does not want the reply to `request`, which is `reply` (`CLIENT REPLY`). This has to be
+/// asked once after each command, and after the hooks that look at the reply.
 ///
-/// PERF: the common no-tracking path is gated to a single bool + one thread-local borrow + `is_none`
-/// (the table is never created until a tracking client reads), so a server with no tracking clients
-/// pays one cheap check per command and allocates nothing. Only when tracking is active does it
-/// uppercase the command + consult the key spec.
-///
-/// SCOPE (this stage): SINGLE-SHARD-correct. A tracking client's read and the matching write both
-/// run on the key's owner shard, which IS this shard when `shards == 1` (the default + the
-/// differential bar). The cross-shard case (a read routed to a remote owner shard) is a documented
-/// follow-up; a stale foreign-shard entry self-heals when its key next changes (the push to a gone
-/// connection fails and is shed).
+/// The confirmations of `SUBSCRIBE` and its relatives are no replies but messages, which a client always
+/// gets.
+pub(crate) fn hides_reply(conn: &mut ConnState, request: &Request, reply: &[u8]) -> bool {
+    let is_confirmation =
+        || reply.first() != Some(&b'-') && is_subscribe_command(&ascii_upper(request.command()));
+    conn.hides_reply() && !is_confirmation()
+}
+
 /// Whether a DEFAULT-mode tracking read should register its keys, given the OPTIN/OPTOUT mode and
 /// the one-shot `CLIENT CACHING` flag (#409 stage 3). Default mode (neither OPTIN nor OPTOUT) tracks
 /// every read; OPTIN tracks only after `CACHING YES`; OPTOUT tracks unless `CACHING NO`.
@@ -127,6 +126,21 @@ pub(crate) fn consume_caching_flag(conn: &mut ConnState, request: &Request) {
     }
 }
 
+/// CLIENT TRACKING read-register / write-invalidate hook (#409), run after each command. A READ by
+/// a tracking connection registers its read keys in THIS shard's tracking table; ANY write (by any
+/// connection) invalidates its keys for every tracking client (NOLOOP skips the writer's own
+/// connection); FLUSHALL/FLUSHDB invalidate everything.
+///
+/// PERF: the common no-tracking path is gated to a single bool + one thread-local borrow + `is_none`
+/// (the table is never created until a tracking client reads), so a server with no tracking clients
+/// pays one cheap check per command and allocates nothing. Only when tracking is active does it
+/// uppercase the command + consult the key spec.
+///
+/// SCOPE (this stage): SINGLE-SHARD-correct. A tracking client's read and the matching write both
+/// run on the key's owner shard, which IS this shard when `shards == 1` (the default + the
+/// differential bar). The cross-shard case (a read routed to a remote owner shard) is a documented
+/// follow-up; a stale foreign-shard entry self-heals when its key next changes (the push to a gone
+/// connection fails and is shed).
 pub(crate) fn apply_client_tracking(
     conn: &ConnState,
     push_tx: &tokio::sync::mpsc::Sender<crate::pubsub::ServerPush>,
@@ -299,6 +313,16 @@ pub(crate) fn record_hotkeys(
     ctx.hotkeys.record(&keys, cmd_elapsed_us, net_bytes, now_ms);
 }
 
+/// Record a command into the SLOWLOG ring + the LATENCY `command` event IF it met the threshold
+/// (PROD-7). Called ONLY when the SLOWLOG was enabled at the start of the command (the hot-path hook
+/// short-circuits otherwise), so the elapsed-time read + the threshold compare are the only cost on
+/// a fast command, and the ring/monitor locks are touched ONLY for a genuinely slow command (rare).
+///
+/// `start` is the monotonic instant captured before dispatch; the elapsed micros are measured here
+/// through the SAME Env clock seam (ADR-0003). The unix TIMESTAMP for the entry is read from the Env
+/// wall clock. The args + this connection's addr/name are copied into the entry (capped by the ring
+/// builder). The LATENCY `command` event samples the same elapsed time in milliseconds, gated on a
+/// fixed floor so the monitor only records meaningful spikes.
 pub(crate) fn record_slow_command(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
@@ -329,8 +353,8 @@ pub(crate) fn record_slow_command(
             unix_secs,
             micros,
             &raw_args,
-            conn.addr.clone(),
-            conn.name.clone(),
+            conn.client.addr.clone(),
+            conn.client.names().name.clone(),
         );
     }
     // LATENCY `command` event (PROD-7): sample this command's elapsed time in MILLISECONDS, gated on

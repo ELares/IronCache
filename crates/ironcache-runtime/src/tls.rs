@@ -16,10 +16,8 @@
 //! TLS is a documented follow-up). Instead, the CLIENT serve loop reads/writes a
 //! [`ClientStream`] -- an enum of either the plain [`tokio::net::TcpStream`] (the
 //! DEFAULT, `tls = off`) or a [`tokio_rustls::server::TlsStream`]. The plain variant's
-//! [`ClientStream::recv`] / [`ClientStream::send`] are a THIN PASSTHROUGH to the exact
-//! same `TcpStream` read/write code [`crate::TokioRuntime`] runs, so the plaintext hot
-//! path is byte-identical to before this layer; the TLS variant pays the rustls
-//! record framing only when TLS is configured.
+//! [`ClientStream::receive`] / [`ClientStream::send`] only pass everything on to the
+//! `TcpStream`; the TLS variant pays the rustls record framing only when TLS is configured.
 //!
 //! ## Determinism boundary (ADR-0003)
 //!
@@ -34,6 +32,7 @@ use arc_swap::ArcSwap;
 use rustls_pki_types::pem::PemObject;
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -295,14 +294,15 @@ pub async fn accept_tls(acceptor: &RustlsAcceptor, tcp: TcpStream) -> io::Result
     Ok(ClientStream::Tls(Box::new(tls)))
 }
 
+/// The room that [`ClientStream::receive`] makes for what comes next, in bytes.
+pub const RECEIVE_ROOM: usize = 16 * 1024;
+
 /// The stream the CLIENT serve loop reads/writes: either a plain TCP connection (the
 /// DEFAULT, `tls = off`) or a rustls-terminated TLS connection (`tls = on`).
 ///
-/// The serve loop is written against THIS type (its [`Self::recv`] / [`Self::send`])
+/// The serve loop is written against THIS type (its [`Self::receive`] / [`Self::send`])
 /// instead of the raw [`crate::Runtime`] methods, so a single loop serves both
-/// transports. The plaintext variant is a thin passthrough to the SAME `TcpStream`
-/// read/write code the [`crate::TokioRuntime`] backend uses (the owned-buffer model,
-/// RUNTIME_ABSTRACTION.md), so `tls = off` is byte-identical to before this layer.
+/// transports.
 #[derive(Debug)]
 pub enum ClientStream {
     /// A plaintext client connection (the default). Byte-identical to the pre-TLS path.
@@ -344,25 +344,30 @@ impl ClientStream {
         }
     }
 
-    /// Read into the owned `buf` (owned-buffer model, RUNTIME_ABSTRACTION.md), appending
-    /// to its existing contents, and return the buffer plus the byte count (0 = peer
-    /// closed). The plaintext arm is the SAME code as [`crate::TokioRuntime::recv`]
-    /// (byte-identical hot path); the TLS arm reads decrypted application bytes out of
-    /// the rustls record layer.
+    /// The number of the socket, for `CLIENT INFO`.
+    #[must_use]
+    pub fn fd(&self) -> i32 {
+        match self {
+            ClientStream::Plain(s) => s.as_raw_fd(),
+            ClientStream::Tls(s) => s.get_ref().0.as_raw_fd(),
+        }
+    }
+
+    /// Wait for what the peer sends next, add it to `buf`, and return how many bytes that were. 0 means
+    /// that the peer has closed the connection.
+    ///
+    /// This can be given up at any time: as long as it has not returned, nothing has been taken from the
+    /// stream.
     ///
     /// # Errors
     ///
     /// Propagates the underlying read error.
-    pub async fn recv(&mut self, mut buf: Vec<u8>) -> io::Result<RecvResult<Vec<u8>>> {
-        let start = IoBuf::len(&buf);
-        let want = 16 * 1024;
-        buf.resize(start + want, 0);
-        let n = match self {
-            ClientStream::Plain(s) => s.read(&mut buf[start..]).await?,
-            ClientStream::Tls(s) => s.read(&mut buf[start..]).await?,
-        };
-        buf.truncate(start + n);
-        Ok(RecvResult { buf, n })
+    pub async fn receive(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        buf.reserve(RECEIVE_ROOM);
+        match self {
+            ClientStream::Plain(s) => s.read_buf(buf).await,
+            ClientStream::Tls(s) => s.read_buf(buf).await,
+        }
     }
 
     /// Write all of `buf`, then hand the buffer back EMPTY, so the caller can fill it again
@@ -962,19 +967,27 @@ mod tests {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let (ready, server_waits) = tokio::sync::oneshot::channel();
             let server = tokio::task::spawn_local(async move {
                 let (tcp, _peer) = listener.accept().await.unwrap();
                 let mut s = ClientStream::plain(tcp);
+                assert!(s.fd() >= 0);
                 // peer/local addr work on the plain variant.
                 assert!(s.peer_addr().is_ok());
                 assert!(s.local_addr().is_ok());
-                let res = s.recv(Vec::with_capacity(16)).await.unwrap();
-                assert_eq!(&res.buf[..res.n], b"PING\r\n");
+                // What is there already stays, and nothing gets lost if we stop waiting.
+                let mut buf = b"rest of ".to_vec();
+                let waited = tokio::time::timeout(Duration::from_millis(1), s.receive(&mut buf));
+                assert!(waited.await.is_err());
+                ready.send(()).unwrap();
+                assert_eq!(s.receive(&mut buf).await.unwrap(), 6);
+                assert_eq!(buf, b"rest of PING\r\n");
                 let returned = s.send(b"+PONG\r\n".to_vec()).await.unwrap();
                 // The allocation comes back for the next reply, the sent bytes do not.
                 assert!(returned.is_empty() && returned.capacity() >= 7);
             });
             let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            server_waits.await.unwrap();
             client.write_all(b"PING\r\n").await.unwrap();
             let mut reply = [0u8; 7];
             client.read_exact(&mut reply).await.unwrap();

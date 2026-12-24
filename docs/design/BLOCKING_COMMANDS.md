@@ -119,14 +119,19 @@ a wait ends early. Out of scope: the connection-lifecycle reaper itself
 - The io_uring datapath does the same outside of transactions for the time being
   (IOURING_DATAPATH.md).
 
-### How a wait ends early
+### While a client waits
 
-- The connection goes on reading while it waits, so it notices when the client closes it. What
+- The connection goes on reading, so it notices when the client closes it. What
   the client sends in the meantime runs after the wait, and may take as much memory as other
   unread input (`query-buffer-limit`).
+- What others have for the client is sent right away: invalidations if it tracks keys, and
+  messages if it is subscribed to something with RESP3.
+- `CLIENT UNBLOCK` ends the wait as if its time was up, or with an error
+  (ADMIN_COMMANDS.md). The commands behind it go on.
 - `CLIENT KILL`, the end of the user, and the stop of the server reach the connection at once.
   It is closed, and gives up its places. So a waiting client neither leaks a slot of `maxclients`
   (ADMISSION.md #137) nor holds up a stop (SHUTDOWN.md).
+- The idle `timeout` does not count for it (CONNECTION_LIFECYCLE.md).
 - `blocked_clients` in INFO counts the clients of all shards that wait (METRICS.md).
 
 ### Differences from Redis
@@ -145,8 +150,6 @@ And wherever the keys are:
   Redis only notices a list where there was nothing.
 - A timeout that is negative is an error, however small it is. In Redis `-0.0001` is rounded
   to 0, which means forever.
-- What the server sends on its own (invalidations for a client with tracking, messages for a
-  subscriber with RESP3) reaches a client that waits only after its wait.
 
 ## Open questions
 

@@ -5,6 +5,7 @@
 //! For an element of a list or a sorted set a client waits at the shards that have its keys, see
 //! [`crate::blocking`].
 
+use super::serve_wait::{ClientSide, End, Event};
 use super::{HomeShard, Place, add_parts};
 use crate::blocking::{Outcome, Tried, Wait, Waiting, line_up, try_now};
 use crate::coordinator::{self, ShardWork, shard_unavailable_error};
@@ -12,17 +13,16 @@ use crate::locks::LockSet;
 use crate::session::{Refusal, Session};
 use crate::shards::{Here, Shards};
 use ironcache_env::{Clock, Monotonic};
-use ironcache_observe::ClientHandle;
+use ironcache_observe::clients::Unblock;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
-use ironcache_runtime::{ClientStream, RecvResult, Runtime, TokioRuntime};
+use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::{
-    BlockOp, BlockSpec, ConnState, Request, Value, acl_resolve_if_stale, in_sync_replica_count,
-    owner_shard, parse_block, parse_wait,
+    BlockOp, BlockSpec, ConnState, Request, Value, in_sync_replica_count, owner_shard, parse_block,
+    parse_wait,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -223,16 +223,10 @@ async fn line_up_on_each(
 /// How often `WAIT` looks how many replicas have got everything. Nobody tells it when one has.
 const LOOK_AT_REPLICAS_EVERY: Duration = Duration::from_millis(50);
 
-/// A connection that waits.
+/// A connection whose client waits in a blocking command.
 pub(crate) struct Parked<'a> {
     pub(crate) home: HomeShard<'a>,
-    pub(crate) stream: &'a mut ClientStream,
-    pub(crate) conn: &'a mut ConnState,
-    pub(crate) client: &'a ClientHandle,
-    /// Whether the server is about to stop.
-    pub(crate) shutdown: &'a AtomicBool,
-    /// Where to put what the client sends in the meantime: its next commands.
-    pub(crate) read_buf: &'a mut Vec<u8>,
+    pub(crate) side: ClientSide<'a>,
 }
 
 impl Parked<'_> {
@@ -258,30 +252,26 @@ impl Parked<'_> {
         // An answer always counts, also if the connection has to be closed: the element is out of its list.
         // And the places are given up before the reply is sent, which can take its time.
         let outcome = loop {
-            if self.has_to_close() {
-                let outcome = waiting.stop(id, inbox).await;
-                break outcome.unwrap_or(Outcome::Disconnect);
-            }
             // They are looked at in this order. A client that sends without a pause must not keep us from
             // looking at the others.
-            tokio::select! {
+            let event = tokio::select! {
                 biased;
                 outcome = waiting.answer() => {
                     waiting.leave_others(id, inbox).await;
                     break outcome;
                 }
-                () = self.client.nudged() => {}
-                () = &mut time_is_up => {
-                    let outcome = waiting.stop(id, inbox).await;
-                    break outcome.unwrap_or_else(Outcome::nothing);
-                }
-                received = self.stream.recv(Vec::new()) => {
-                    if !self.keep_for_later(received) {
-                        let outcome = waiting.stop(id, inbox).await;
-                        break outcome.unwrap_or(Outcome::Disconnect);
-                    }
-                }
-            }
+                () = &mut time_is_up => Event::End(End::Unblocked(Unblock::TimeOut)),
+                event = self.side.event() => event,
+            };
+            let Some(end) = self.side.is_the_end(event).await else {
+                continue;
+            };
+            let outcome = waiting.stop(id, inbox).await;
+            break outcome.unwrap_or_else(|| match end {
+                End::Close => Outcome::Disconnect,
+                End::Unblocked(Unblock::TimeOut) => Outcome::nothing(),
+                End::Unblocked(Unblock::Fail) => Outcome::Reply(unblocked()),
+            });
         };
         it_is_over(home);
         outcome.into_reply()
@@ -289,7 +279,7 @@ impl Parked<'_> {
 
     async fn for_replicas(mut self, enough: i64, until: Option<Monotonic>) -> Option<Value> {
         let rt = TokioRuntime::new();
-        while !self.has_to_close() {
+        loop {
             let in_sync = in_sync_replica_count(self.home.ctx);
             let now = self.home.env.borrow().now();
             let left = until.map_or(LOOK_AT_REPLICAS_EVERY, |until| {
@@ -298,35 +288,21 @@ impl Parked<'_> {
             if in_sync >= enough || left.is_zero() {
                 return Some(Value::Integer(in_sync));
             }
-            tokio::select! {
-                () = rt.timer(left.min(LOOK_AT_REPLICAS_EVERY)) => {}
-                received = self.stream.recv(Vec::new()) => {
-                    if !self.keep_for_later(received) {
-                        return None;
-                    }
-                }
+            let event = tokio::select! {
+                () = rt.timer(left.min(LOOK_AT_REPLICAS_EVERY)) => Event::Nudge,
+                event = self.side.event() => event,
+            };
+            match self.side.is_the_end(event).await {
+                None => {}
+                Some(End::Close) => return None,
+                Some(End::Unblocked(Unblock::TimeOut)) => return Some(Value::Integer(in_sync)),
+                Some(End::Unblocked(Unblock::Fail)) => return Some(unblocked()),
             }
         }
-        None
     }
+}
 
-    /// Whether the client must not wait any longer: it was killed, its user is gone, or the server stops.
-    fn has_to_close(&mut self) -> bool {
-        self.client.is_killed()
-            || self.shutdown.load(Ordering::Relaxed)
-            || !acl_resolve_if_stale(self.home.ctx, self.conn)
-    }
-
-    /// Keep what has come in. The serve loop runs it after the wait. Returns `false` if the connection has
-    /// to be closed: the client has gone away, or it has sent more than a connection may buffer.
-    fn keep_for_later(&mut self, received: std::io::Result<RecvResult<Vec<u8>>>) -> bool {
-        let Ok(received) = received else { return false };
-        let sent = &received.buf[..received.n];
-        // #527: net input, like what the serve loop reads itself.
-        let state = self.home.state_rc.borrow();
-        state.counters.on_net_input(sent.len() as u64);
-        self.read_buf.extend_from_slice(sent);
-        let limit = self.home.ctx.runtime.query_buffer_limit();
-        !sent.is_empty() && (limit == 0 || self.read_buf.len() as u64 <= limit)
-    }
+/// What a client gets instead of what it has waited for (`CLIENT UNBLOCK <id> ERROR`).
+fn unblocked() -> Value {
+    Value::error(ErrorReply::unblocked_by_client())
 }

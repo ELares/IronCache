@@ -45,26 +45,6 @@ impl Server {
     }
 }
 
-fn text(value: &Value) -> String {
-    let list = |items: &[Value]| {
-        let items: Vec<String> = items.iter().map(text).collect();
-        format!("[{}]", items.join(" "))
-    };
-    match value {
-        Value::SimpleString(line) => line.clone(),
-        Value::Error(error) => error.line(),
-        Value::Integer(number) => number.to_string(),
-        Value::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-        Value::Null | Value::BulkString(None) | Value::Array(None) => "nil".to_owned(),
-        Value::Array(Some(items)) => list(items),
-        Value::Map(pairs) => {
-            let items = pairs.iter().flat_map(|(field, value)| [field, value]);
-            list(&items.cloned().collect::<Vec<_>>())
-        }
-        other => format!("{other:?}"),
-    }
-}
-
 #[test]
 fn no_command_uses_or_shows_a_field_whose_time_is_up() {
     // The command, its answer, and what `a` is afterwards.

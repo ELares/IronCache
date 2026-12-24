@@ -66,6 +66,16 @@ impl Client {
         panic!("the server never came up on port {port}");
     }
 
+    /// Where the server sees this connection come from.
+    pub fn addr(&self) -> String {
+        self.stream.local_addr().unwrap().to_string()
+    }
+
+    /// Send these bytes, whatever they are.
+    pub async fn send_bytes(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).await.unwrap();
+    }
+
     /// Send commands all at once, each written like `SET key value`.
     pub async fn send(&mut self, commands: impl IntoIterator<Item = impl AsRef<str>>) {
         let mut bytes = String::new();
@@ -76,7 +86,7 @@ impl Client {
                 write!(bytes, "${}\r\n{arg}\r\n", arg.len()).unwrap();
             }
         }
-        self.stream.write_all(bytes.as_bytes()).await.unwrap();
+        self.send_bytes(bytes.as_bytes()).await;
     }
 
     /// The next reply, the way it is written ([`Reply`]).
@@ -114,13 +124,18 @@ impl Client {
         reply
     }
 
+    /// One of the figures in `INFO clients`.
+    pub async fn about_clients(&mut self, name: &str) -> usize {
+        let info = self.ask("INFO clients").await;
+        let (_, count) = info.split_once(&format!("{name}:")).expect("it is there");
+        let digits = count.split(|c: char| !c.is_ascii_digit()).next();
+        digits.unwrap().parse().unwrap()
+    }
+
     /// How many clients of the server are waiting in a blocking command. One that has got its reply does
     /// not count any more.
     pub async fn waiting(&mut self) -> usize {
-        let info = self.ask("INFO clients").await;
-        let (_, count) = info.split_once("blocked_clients:").expect("it is there");
-        let digits = count.split(|c: char| !c.is_ascii_digit()).next();
-        digits.unwrap().parse().unwrap()
+        self.about_clients("blocked_clients").await
     }
 
     /// Return once `count` clients are waiting.
@@ -143,6 +158,22 @@ impl Client {
         self.unread.is_empty() && matches!(read, Ok(Ok(0) | Err(_)))
     }
 
+    /// How many bytes there are until the server closes this connection.
+    pub async fn bytes_to_the_end(mut self) -> usize {
+        let mut count = self.unread.len();
+        let mut buffer = vec![0; 1 << 16];
+        loop {
+            let read = tokio::time::timeout(DEADLINE, self.stream.read(&mut buffer));
+            let Ok(read) = read.await else {
+                panic!("it is still open after {count} bytes");
+            };
+            match read {
+                Ok(0) | Err(_) => return count,
+                Ok(bytes) => count += bytes,
+            }
+        }
+    }
+
     /// Run `commands` in a `MULTI`, and return the reply to the `EXEC`.
     pub async fn transaction(&mut self, commands: &[impl AsRef<str>]) -> String {
         let commands = commands.iter().map(AsRef::as_ref);
@@ -157,7 +188,8 @@ impl Client {
     }
 }
 
-/// A reply. It is written like in the protocol, `+OK`, `:1`, `$value`, `$-1`, but an array like `[+OK :1]`.
+/// A reply. It is written like in the protocol, `+OK`, `:1`, `$value`, `$-1`, but an array like `[+OK :1]`,
+/// and a push like `[> $message $channel $text]`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reply {
     One(String),
@@ -184,15 +216,19 @@ fn parse(bytes: &[u8]) -> Option<(Reply, usize)> {
     let mut length = line_end + 2;
     let reply = match line.split_at(1) {
         ("+" | "-" | ":" | "_", _) | (_, "-1") => Reply::One(line.to_owned()),
-        ("$", size) => {
+        (kind @ ("$" | "="), size) => {
             let from = length;
             length = from + size.parse::<usize>().unwrap() + 2;
             let value = bytes.get(from..length)?;
             // Not every value is text.
-            Reply::One(format!("${}", value[..value.len() - 2].escape_ascii()))
+            let value = value[..value.len() - 2].escape_ascii();
+            Reply::One(format!("{kind}{value}"))
         }
-        (kind @ ("*" | "%"), size) => {
+        (kind @ ("*" | "%" | ">"), size) => {
             let mut items = Vec::new();
+            if kind == ">" {
+                items.push(Reply::One(kind.to_owned()));
+            }
             for _ in 0..size.parse::<usize>().unwrap() * if kind == "%" { 2 } else { 1 } {
                 let (item, item_length) = parse(&bytes[length..])?;
                 items.push(item);
