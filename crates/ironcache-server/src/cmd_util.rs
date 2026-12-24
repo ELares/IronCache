@@ -39,6 +39,16 @@ pub(crate) fn pick_with_repeats(
     picks.collect()
 }
 
+/// How many different ones there are among `names`.
+///
+/// One command can bring hundreds of thousands, so this must not compare each with every other.
+pub(crate) fn count_distinct<'a>(names: impl Iterator<Item = &'a [u8]>) -> i64 {
+    let mut names: Vec<&[u8]> = names.collect();
+    names.sort_unstable();
+    names.dedup();
+    names.len() as i64
+}
+
 /// Inline capacity of [`UpperToken`]'s stack buffer. Every real RESP command verb,
 /// subcommand, and option token is far shorter than this (the longest internal token,
 /// `__ICCOUNTKEYSINSLOT`, is 19 bytes), so the inline path covers every hot-path
@@ -332,6 +342,13 @@ pub fn parse_lex_bound(arg: &[u8]) -> Option<ironcache_storage::LexBound> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_comes_up_again_counts_once() {
+        let names: [&[u8]; 5] = [b"b", b"a", b"", b"b", b"a"];
+        assert_eq!(count_distinct(names.into_iter()), 3);
+        assert_eq!(count_distinct(std::iter::empty()), 0);
+    }
 
     #[test]
     fn picks_repeat_until_the_reply_gets_too_large() {

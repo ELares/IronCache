@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! No command may bring the server down, whatever its arguments are.
+//! No command may bring the server down, whatever its arguments are, or hold up its shard for minutes
+//! because it has very many of them.
 //!
 //! In the shipped build a panic ends the process (`panic = "abort"`), an integer overflow is a panic
 //! (`overflow-checks`), and so is a request for more memory than there can be. Any of them costs all
@@ -7,7 +8,7 @@
 //! that are good at finding these: numbers at the edges of their types, numbers that are fine until
 //! something is added to them, words that are options somewhere, keys of every type.
 //!
-//! What the commands answer is not looked at.
+//! What the commands answer is only looked at in the test with very many elements.
 
 use super::*;
 use crate::command_spec::CLIENT_COMMAND_NAMES;
@@ -323,6 +324,28 @@ fn no_command_brings_the_server_down() {
     problems.sort();
     problems.dedup();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_new_key_with_very_many_elements_does_not_take_minutes() {
+    // To compare each of them with every other one would take longer than a test may.
+    const MANY: usize = 400_000;
+    let elements: Vec<String> = (0..MANY).map(|n| format!("element:{n}")).collect();
+    let mut server = Server::with_data();
+    for name in ["SADD", "HSET", "ZADD"] {
+        // The key is called like the command.
+        let mut command = vec![name, name];
+        for element in elements.iter().map(String::as_str) {
+            match name {
+                "SADD" => command.push(element),
+                "HSET" => command.extend([element, "1"]),
+                _ => command.extend(["1", element]),
+            }
+        }
+        // The first few come up again, and do not count twice.
+        command.extend_from_within(2..10);
+        assert_eq!(server.run(&command), Value::Integer(MANY as i64), "{name}");
+    }
 }
 
 #[test]

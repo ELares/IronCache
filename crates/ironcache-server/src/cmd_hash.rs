@@ -47,7 +47,9 @@
 //! [`HashValue::is_listpack`]: ironcache_storage::HashValue::is_listpack
 
 use crate::cmd_expire::{ExpireKind, resolve_expire_at};
-use crate::cmd_util::{ascii_upper, parse_f64, parse_i64, parse_i64_strict, pick_with_repeats};
+use crate::cmd_util::{
+    ascii_upper, count_distinct, parse_f64, parse_i64, parse_i64_strict, pick_with_repeats,
+};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
@@ -159,7 +161,7 @@ fn hset_generic<S: Store>(
             let added = if is_hmset {
                 0
             } else {
-                count_distinct_fields(&pairs)
+                count_distinct(pairs.iter().map(|(field, _)| field.as_slice()))
             };
             RmwStep {
                 action: RmwAction::Insert(new_hash(pairs)),
@@ -200,19 +202,6 @@ fn hset_generic<S: Store>(
         }
         RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
-}
-
-/// Count the DISTINCT fields in a pair list (for HSET's new-field count on a created
-/// hash: a repeated field counts once). O(n^2) over the (small) pair list, which is
-/// fine for the create path; the OccupiedMut path counts via `set` returns instead.
-fn count_distinct_fields(pairs: &[(Vec<u8>, Vec<u8>)]) -> i64 {
-    let mut seen: Vec<&[u8]> = Vec::new();
-    for (f, _) in pairs {
-        if !seen.contains(&f.as_slice()) {
-            seen.push(f);
-        }
-    }
-    seen.len() as i64
 }
 
 /// `HSET key field value [field value ...]` -> the number of new fields added.
