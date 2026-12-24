@@ -55,7 +55,7 @@
 //! [`SetValue::is_listpack`]: ironcache_storage::SetValue::is_listpack
 //! [`OccupiedEntryMut::as_set_mut`]: ironcache_storage::OccupiedEntryMut::as_set_mut
 
-use crate::cmd_util::{ascii_upper, parse_i64};
+use crate::cmd_util::{ascii_upper, count_distinct, parse_i64, pick_with_repeats};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
@@ -126,7 +126,7 @@ pub fn cmd_sadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         RmwEntry::Vacant => {
             // Create the set from the members. Count DISTINCT new members (a repeated
             // member in one SADD counts once, like Redis).
-            let added = count_distinct(&members);
+            let added = count_distinct(members.iter().map(Vec::as_slice));
             RmwStep {
                 action: RmwAction::Insert(new_set(members)),
                 // A freshly created set has no TTL (Redis: a created key has no TTL).
@@ -153,19 +153,6 @@ pub fn cmd_sadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         }
         RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
-}
-
-/// Count the DISTINCT members in a member list (for SADD's new-member count on a created
-/// set: a repeated member counts once). O(n^2) over the (small) create list, fine for the
-/// create path; the OccupiedMut path counts via `add` returns instead.
-fn count_distinct(members: &[Vec<u8>]) -> i64 {
-    let mut seen: Vec<&[u8]> = Vec::new();
-    for m in members {
-        if !seen.contains(&m.as_slice()) {
-            seen.push(m);
-        }
-    }
-    seen.len() as i64
 }
 
 /// `SREM key member [member ...]` -> the number of members actually removed. Removing the
@@ -439,14 +426,16 @@ fn srandmember_reply(members: &[Vec<u8>], count: Option<i64>, seed: u64) -> Valu
             Value::Array(Some(chosen.into_iter().map(bulk).collect()))
         }
         Some(c) => {
-            // Negative: WITH REPEATS, exactly |count| members (each drawn independently). A
-            // large |count| allocates |count| slots; this MATCHES Redis's own unbounded
-            // SRANDMEMBER-negative-count behavior (parity, not a bug; deferred #8 follow-up).
-            let want = c.unsigned_abs() as usize;
-            let out: Vec<Value> = (0..want)
-                .map(|_| bulk(members[(rng.next() % n as u64) as usize].clone()))
-                .collect();
-            Value::Array(Some(out))
+            // Negative: WITH REPEATS, exactly |count| members (each drawn independently). Redis
+            // has no limit there; it runs out of memory instead.
+            let size = |pick: usize| members[pick].len();
+            match pick_with_repeats(c.unsigned_abs(), n, || rng.next(), size) {
+                Ok(chosen) => {
+                    let chosen = chosen.into_iter().map(|pick| bulk(members[pick].clone()));
+                    Value::Array(Some(chosen.collect()))
+                }
+                Err(error) => Value::error(error),
+            }
         }
     }
 }
@@ -935,7 +924,7 @@ pub fn cmd_icstoreset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &R
     }
     let dest = req.args[1].clone();
     let members: Vec<Vec<u8>> = req.args[2..].iter().map(|b| b.to_vec()).collect();
-    let card = count_distinct(&members);
+    let card = count_distinct(members.iter().map(Vec::as_slice));
     if members.is_empty() {
         // Defensive: an empty member list deletes dest (Redis deletes dest on an empty
         // *STORE result). The coordinator normally routes the empty case as `DEL dest` and

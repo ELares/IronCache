@@ -157,6 +157,13 @@ struct Inner {
     net: Option<SpaceSaving>,
 }
 
+impl Inner {
+    /// Unix-ms at which the session stops by itself, if it has a DURATION.
+    fn end(&self) -> Option<u64> {
+        (self.cfg.duration_ms > 0).then(|| self.start_unix_ms.saturating_add(self.cfg.duration_ms))
+    }
+}
+
 /// The node-level HOTKEYS tracking container (#428). One per node, shared by `Arc` onto every shard's
 /// [`crate`] context. See the module docs for the perf-gate rationale.
 #[derive(Debug)]
@@ -294,8 +301,8 @@ impl Hotkeys {
         }
         // DURATION auto-stop: once the window elapses, freeze the session as stopped and drop this
         // sample (it belongs after the window).
-        if inner.cfg.duration_ms > 0 && now_unix_ms >= inner.start_unix_ms + inner.cfg.duration_ms {
-            inner.stop_unix_ms = inner.start_unix_ms + inner.cfg.duration_ms;
+        if let Some(end) = inner.end().filter(|&end| now_unix_ms >= end) {
+            inner.stop_unix_ms = end;
             self.state.store(State::Stopped as u8, Ordering::Relaxed);
             return;
         }
@@ -328,11 +335,8 @@ impl Hotkeys {
         let mut guard = self.lock();
         let inner = guard.as_mut()?;
         let mut active = self.state.load(Ordering::Relaxed) == State::Active as u8;
-        if active
-            && inner.cfg.duration_ms > 0
-            && now_unix_ms >= inner.start_unix_ms + inner.cfg.duration_ms
-        {
-            inner.stop_unix_ms = inner.start_unix_ms + inner.cfg.duration_ms;
+        if let Some(end) = inner.end().filter(|&end| active && now_unix_ms >= end) {
+            inner.stop_unix_ms = end;
             self.state.store(State::Stopped as u8, Ordering::Relaxed);
             active = false;
         }
@@ -430,6 +434,16 @@ mod tests {
         // Totals see all 9 (90 us); the sketch saw every 3rd command -> 3 samples -> 30 us for k.
         assert_eq!(snap.all_us, 90);
         assert_eq!(snap.cpu.unwrap()[0], (Bytes::from_static(b"k"), 30));
+    }
+
+    #[test]
+    fn a_duration_longer_than_time_itself_never_ends() {
+        let h = Hotkeys::new();
+        h.start(cfg(true, false, 2, 1, u64::MAX), 1_000).unwrap();
+        h.record(&[b"k"], 5, 0, 2_000);
+        let snap = h.snapshot(3_000).unwrap();
+        assert!(snap.active);
+        assert_eq!((snap.all_us, snap.duration_ms), (5, 2_000));
     }
 
     #[test]

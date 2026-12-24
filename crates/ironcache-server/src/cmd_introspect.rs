@@ -270,10 +270,11 @@ fn debug_sleep(req: &Request) -> Value {
     let Some(secs) = crate::cmd_util::parse_f64(&req.args[2]) else {
         return Value::error(ErrorReply::not_a_valid_float());
     };
-    if secs.is_sign_negative() || !secs.is_finite() {
+    // Neither a negative time, nor one that is not finite or too long to be one.
+    let Ok(time) = std::time::Duration::try_from_secs_f64(secs) else {
         return Value::error(ErrorReply::err("Invalid sleep time"));
-    }
-    std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+    };
+    std::thread::sleep(time);
     Value::ok()
 }
 

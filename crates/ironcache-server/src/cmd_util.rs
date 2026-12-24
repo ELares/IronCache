@@ -3,6 +3,52 @@
 //! tier and the new string/keyspace modules). Kept in one place so the command
 //! modules do not each re-roll case-folding and integer parsing.
 
+use ironcache_protocol::ErrorReply;
+
+/// The most memory a reply may take in which elements of a collection come up more than once
+/// (`SRANDMEMBER key -100`). How many the client gets has nothing to do with how much data there is, so
+/// without a limit one short command could use up all the memory.
+const MAX_REPEATED: usize = 512 * 1024 * 1024;
+
+/// About what an element of such a reply takes besides its own bytes.
+const PER_ELEMENT: usize = 128;
+
+/// Pick `count` of `len` elements at random, by their numbers. The same one can come up again.
+///
+/// `random` gives the random numbers, and `size` the length of an element. If the reply would get too
+/// large ([`MAX_REPEATED`]: four million small elements), there is none.
+pub(crate) fn pick_with_repeats(
+    count: u64,
+    len: usize,
+    mut random: impl FnMut() -> u64,
+    size: impl Fn(usize) -> usize,
+) -> Result<Vec<usize>, ErrorReply> {
+    // Too many, however short they are.
+    if count > (MAX_REPEATED / PER_ELEMENT) as u64 {
+        return Err(ErrorReply::value_out_of_range());
+    }
+    let mut taken = 0;
+    let picks = (0..count).map(|_| {
+        let pick = (random() % len as u64) as usize;
+        taken += PER_ELEMENT + size(pick);
+        if taken > MAX_REPEATED {
+            return Err(ErrorReply::value_out_of_range());
+        }
+        Ok(pick)
+    });
+    picks.collect()
+}
+
+/// How many different ones there are among `names`.
+///
+/// One command can bring hundreds of thousands, so this must not compare each with every other.
+pub(crate) fn count_distinct<'a>(names: impl Iterator<Item = &'a [u8]>) -> i64 {
+    let mut names: Vec<&[u8]> = names.collect();
+    names.sort_unstable();
+    names.dedup();
+    names.len() as i64
+}
+
 /// Inline capacity of [`UpperToken`]'s stack buffer. Every real RESP command verb,
 /// subcommand, and option token is far shorter than this (the longest internal token,
 /// `__ICCOUNTKEYSINSLOT`, is 19 bytes), so the inline path covers every hot-path
@@ -296,6 +342,43 @@ pub fn parse_lex_bound(arg: &[u8]) -> Option<ironcache_storage::LexBound> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_comes_up_again_counts_once() {
+        let names: [&[u8]; 5] = [b"b", b"a", b"", b"b", b"a"];
+        assert_eq!(count_distinct(names.into_iter()), 3);
+        assert_eq!(count_distinct(std::iter::empty()), 0);
+    }
+
+    #[test]
+    fn picks_repeat_until_the_reply_gets_too_large() {
+        let mut next = 0;
+        let mut count_up = || {
+            next += 1;
+            next
+        };
+        let picks = pick_with_repeats(5, 3, &mut count_up, |_| 1);
+        assert_eq!(picks.unwrap(), [1, 2, 0, 1, 2]);
+        // As many small ones as fit, and one more.
+        let most = (MAX_REPEATED / PER_ELEMENT) as u64;
+        assert_eq!(
+            pick_with_repeats(most, 3, || 0, |_| 0).unwrap().len() as u64,
+            most
+        );
+        let too_large = ErrorReply::value_out_of_range();
+        assert_eq!(
+            pick_with_repeats(most + 1, 3, || 0, |_| 0),
+            Err(too_large.clone())
+        );
+        assert_eq!(
+            pick_with_repeats(u64::MAX, 3, || 0, |_| 0),
+            Err(too_large.clone())
+        );
+        // Four of 128 MB would do, if there were nothing but their bytes.
+        let long = |_| MAX_REPEATED / 4;
+        assert_eq!(pick_with_repeats(3, 1, || 0, long).unwrap(), [0, 0, 0]);
+        assert_eq!(pick_with_repeats(4, 1, || 0, long), Err(too_large));
+    }
 
     #[test]
     fn ascii_upper_inline_is_byte_identical_to_std() {

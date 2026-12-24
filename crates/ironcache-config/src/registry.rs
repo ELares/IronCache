@@ -632,15 +632,16 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
         },
         // The protocol bulk-string + string-growth ceiling (Redis `proto-max-bulk-len`): a byte
         // count accepted as a human size ("512mb") OR a plain integer. `0` is rejected (a zero
-        // ceiling would reject every value); a malformed value is rejected.
+        // ceiling would reject every value), and so is more than the store can hold in one string; a
+        // malformed value is rejected.
         "proto-max-bulk-len" => match crate::parse_human_size(value) {
-            Ok(0) => {
-                SetOutcome::InvalidValue("proto-max-bulk-len must be greater than 0".to_owned())
-            }
-            Ok(bytes) => {
-                runtime.set_proto_max_bulk_len(bytes);
-                SetOutcome::Applied
-            }
+            Ok(bytes) => match crate::check_proto_max_bulk_len(bytes) {
+                Ok(()) => {
+                    runtime.set_proto_max_bulk_len(bytes);
+                    SetOutcome::Applied
+                }
+                Err(reason) => SetOutcome::InvalidValue(format!("proto-max-bulk-len {reason}")),
+            },
             Err(e) => SetOutcome::InvalidValue(e.to_string()),
         },
         // The TCP keepalive idle interval in seconds (Redis `tcp-keepalive`): a plain non-negative
@@ -1009,11 +1010,13 @@ mod tests {
             apply_set("proto-max-bulk-len", "0", &rc),
             SetOutcome::InvalidValue(_)
         ));
-        // Garbage is rejected; the prior value is untouched.
-        assert!(matches!(
-            apply_set("proto-max-bulk-len", "huge", &rc),
-            SetOutcome::InvalidValue(_)
-        ));
+        // So is garbage, and more than the store can hold; the prior value is untouched.
+        for value in ["huge", "1073741825", "2gb", "9223372036854775807"] {
+            assert!(matches!(
+                apply_set("proto-max-bulk-len", value, &rc),
+                SetOutcome::InvalidValue(_)
+            ));
+        }
         assert_eq!(rc.proto_max_bulk_len(), 4096);
         assert!(lookup("PROTO-MAX-BULK-LEN").is_some());
     }

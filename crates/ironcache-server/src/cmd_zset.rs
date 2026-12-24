@@ -63,7 +63,9 @@
 //! [`OccupiedEntryMut::as_zset_mut`]: ironcache_storage::OccupiedEntryMut::as_zset_mut
 //! [`format_human_double`]: ironcache_protocol::format_human_double
 
-use crate::cmd_util::{ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound};
+use crate::cmd_util::{
+    ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_with_repeats,
+};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
@@ -328,21 +330,24 @@ fn create_gate_passes(cur: f64, new: f64, flags: ZAddFlags) -> bool {
 /// REPEATED member with GT/LT/NX gate identically on the create path: the first occurrence
 /// of a member is a new add (GT/LT do NOT gate a brand-new member), and a later occurrence
 /// is an UPDATE that NX suppresses and GT/LT gate against the running score. (A plain
-/// last-write-wins map would let a later, gated-out score win instead.) Insertion order is
-/// preserved (the store re-sorts into (score, member) order anyway). NaN was already
+/// last-write-wins map would let a later, gated-out score win instead.) The members come out
+/// sorted by name (the store re-sorts into (score, member) order anyway). NaN was already
 /// rejected at parse time on this path, so no NaN check is needed here.
 #[allow(clippy::float_cmp)] // `score != cur` is the exact Redis CH "changed" check.
 fn resolve_create_pairs(
     pairs: &[(f64, Vec<u8>)],
     flags: ZAddFlags,
 ) -> (Vec<(Vec<u8>, f64)>, i64, i64) {
-    // (member, current-score) in first-insertion order; a linear scan matches the small
-    // per-command pair count and keeps the order deterministic.
+    // Sorting brings the pairs of a repeated member together and leaves them in the order in
+    // which they were given. So only the last one built can be the same, and the time does not
+    // grow with the square of the number of pairs.
+    let mut by_member: Vec<&(f64, Vec<u8>)> = pairs.iter().collect();
+    by_member.sort_by(|(_, one), (_, other)| one.cmp(other));
     let mut built: Vec<(Vec<u8>, f64)> = Vec::with_capacity(pairs.len());
     let mut added: i64 = 0;
     let mut changed: i64 = 0;
-    for (score, member) in pairs {
-        match built.iter_mut().find(|(m, _)| m == member) {
+    for (score, member) in by_member {
+        match built.last_mut().filter(|(last, _)| last == member) {
             None => {
                 // Absent: XX suppresses adding a new member; GT/LT alone still ADD (they
                 // only gate UPDATES), matching ZSetVal::add's vacant arm.
@@ -1274,11 +1279,14 @@ fn zrandmember_reply(
         }
         Some(c) => {
             // Negative: WITH REPEATS, exactly |count|, each drawn independently.
-            let want = c.unsigned_abs() as usize;
-            let chosen: Vec<(Vec<u8>, f64)> = (0..want)
-                .map(|_| members[(rng.next() % n as u64) as usize].clone())
-                .collect();
-            members_reply(chosen, with_scores)
+            let size = |pick: usize| members[pick].0.len();
+            match pick_with_repeats(c.unsigned_abs(), n, || rng.next(), size) {
+                Ok(chosen) => {
+                    let chosen = chosen.into_iter().map(|pick| members[pick].clone());
+                    members_reply(chosen.collect(), with_scores)
+                }
+                Err(error) => Value::error(error),
+            }
         }
     }
 }
@@ -3305,6 +3313,20 @@ mod tests {
             bulk_str(&cmd_zscore(&mut s, 0, NOW, &req(&[b"ZSCORE", b"z2", b"m"]))),
             Some("1".to_owned())
         );
+    }
+
+    #[test]
+    fn zadd_create_path_keeps_the_order_of_a_repeated_member() {
+        let mut s = test_store();
+        // m gets 2, then not 1 (because of GT), then 3. n comes in between.
+        let command: [&[u8]; 12] = [
+            b"ZADD", b"z", b"GT", b"CH", b"2", b"m", b"5", b"n", b"1", b"m", b"3", b"m",
+        ];
+        assert_eq!(int(&zadd(&mut s, &command)), 3);
+        for (member, score) in [(b"m", "3"), (b"n", "5")] {
+            let got = cmd_zscore(&mut s, 0, NOW, &req(&[b"ZSCORE", b"z", member]));
+            assert_eq!(bulk_str(&got), Some(score.to_owned()));
+        }
     }
 
     // ---- *STORE rejects WITHSCORES; ZRANGE BYLEX+WITHSCORES; ZRANGESTORE LIMIT. ----

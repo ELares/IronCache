@@ -7,6 +7,9 @@ use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_storage::CountingAccounting;
 use ironcache_store::ShardStore;
 
+#[path = "extreme_arguments_tests.rs"]
+mod extreme_arguments;
+
 /// The store type the dispatch tests drive: the concrete per-shard store wired
 /// with a real eviction policy (so it satisfies the `Admit` bound dispatch now
 /// requires). Defaults to the cache-mode policy.

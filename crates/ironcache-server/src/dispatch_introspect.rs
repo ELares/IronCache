@@ -202,7 +202,7 @@ fn parse_hotkeys_start(req: &Request) -> Result<ironcache_observe::HotkeysConfig
                 // the selection is accepted but informational; selected-slots reports the full range).
                 let n = parse_u64_arg(req.args.get(i + 1).ok_or_else(syntax_err)?)
                     .ok_or_else(syntax_err)? as usize;
-                let end = i + 2 + n;
+                let end = (i + 2).saturating_add(n);
                 if n == 0 || end > req.args.len() {
                     return Err(Value::error(ErrorReply::syntax_error()));
                 }
