@@ -187,6 +187,7 @@ IronCache actually emits are listed.
 | `# Clients`      | `connected_clients` | Currently-open client connections. |
 | `# Clients`      | `maxclients` | Configured client connection ceiling (NOT exported to `/metrics`; the "connections near limit" alert is an absolute threshold vs this). |
 | `# Clients`      | `blocked_clients` | Clients blocked on a blocking command. |
+| `# Clients`      | `tracking_clients` | Clients that have their keys tracked (`CLIENT TRACKING`). |
 | `# Memory`       | `used_memory` / `used_memory_rss` | Live allocated bytes / RSS (match the `ironcache_used_memory*` gauges). |
 | `# Memory`       | `maxmemory` / `maxmemory_policy` | Ceiling bytes and the eviction policy. |
 | `# Memory`       | `mem_fragmentation_ratio` | RSS over allocated. High on a node with little data, where most of the RSS is memory that the allocator keeps at hand. |
@@ -198,6 +199,7 @@ IronCache actually emits are listed.
 | `# Stats`        | `instantaneous_ops_per_sec` | Recent commands-per-second rate (#549). |
 | `# Stats`        | `expired_keys` / `evicted_keys` | Match the `*_keys_total` counters. |
 | `# Stats`        | `keyspace_hits` / `keyspace_misses` | Match the `ironcache_keyspace_*_total` counters. |
+| `# Stats`        | `tracking_total_keys` / `tracking_total_items` / `tracking_total_prefixes` | Keys that the node remembers for clients with `CLIENT TRACKING`, the same with each key counted once for each of its readers, and the prefixes of clients with `BCAST`. |
 | `# Replication`  | `role` | `master` or `replica`. |
 | `# Replication`  | `connected_slaves` / `slaveN` | Replica count and per-replica `ip/port/state/offset/lag`. |
 | `# Replication`  | `master_link_status` (replica) | `up` / `down` of the link to the master (drives `ironcache_replication_link_up`). |

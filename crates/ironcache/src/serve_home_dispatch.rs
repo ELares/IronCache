@@ -414,9 +414,10 @@ pub(crate) fn drain_zc_sink(
 /// PARITY WITH `dispatch`. The command counter, the `keyspace_hits`/`keyspace_misses` fold, the
 /// per-command notify-flag snapshot (so a lazy-TTL `expired` event fired by `store.read` reads the
 /// CURRENT flags), the lazy-expiry `expired_keys` drain, and remembering the key for a client that has
-/// its keys tracked are all reproduced so INFO + keyspace notifications + tracking stay identical. The WRONGTYPE and NULL replies reuse the EXACT `Value`s `cmd_get`
-/// returns (byte-identical). The router's post-dispatch wake + keyspace-event publish still run on
-/// the returned `close` flag, exactly as for the general path. Removing other keys that are due and
+/// its keys tracked are all reproduced so INFO + keyspace notifications + tracking stay identical. The
+/// WRONGTYPE and NULL replies reuse the EXACT `Value`s `cmd_get` returns (byte-identical). The router's
+/// post-dispatch wake + keyspace-event publish still run on the returned `close` flag, exactly as for
+/// the general path. Removing other keys that are due and
 /// the rare maxmemory-policy hot-swap check are deliberately NOT reproduced here: neither affects a
 /// GET's reply bytes (they reap OTHER keys / swap the eviction policy), both are still driven by
 /// every non-GET command and the background reap timer, and skipping them on a read matches Redis's

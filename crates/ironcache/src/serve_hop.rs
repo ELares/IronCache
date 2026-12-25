@@ -64,8 +64,8 @@ enum ShardResult {
 }
 
 /// Encode ONE resolved hop's reply into `out` and run its per-command hooks (commandstats, hotkeys,
-/// caching, slowlog) exactly as the inline path does. Shared by BOTH drain paths --
-/// the `pending.len() == 1` fast path and the coalesced multi-hop demux -- so a deferred hop is
+/// caching, slowlog) exactly as the inline path does. Shared by BOTH drain paths -- the
+/// `pending.len() == 1` fast path and the coalesced multi-hop demux -- so a deferred hop is
 /// observably identical however it was routed; only the reply is assembled here, still in order.
 /// `value` is the owner's reply (`None` = owner gone/errored -> encoded as the shard-unavailable
 /// error, exactly as the un-coalesced path did).
@@ -102,9 +102,9 @@ fn encode_and_run_hooks(
 }
 
 /// Drain a run of [`DeferredHop`]s (in FIFO order) into `out`: send them, await + encode each reply,
-/// then run its per-command hooks (commandstats, hotkeys, caching, slowlog) exactly
-/// as the inline path does -- so a deferred remote command is observably identical to a
-/// non-deferred one, only its reply is assembled later (still in order). Called before every command
+/// then run its per-command hooks (commandstats, hotkeys, caching, slowlog) exactly as the inline path
+/// does -- so a deferred remote command is observably identical to a non-deferred one, only its reply
+/// is assembled later (still in order). Called before every command
 /// that is not a hop itself and at end of batch, so such a command sees the whole run applied and
 /// `out` stays strictly append-in-command-order (FIFO on the wire).
 pub(crate) async fn drain_deferred_hops(

@@ -62,6 +62,14 @@ const READS: &[(&str, &str, &str)] = &[
         "SORT_RO a ALPHA GET *",
         "a",
     ),
+    // They count even if the command is wrong in another way.
+    (
+        "SADD a x",
+        "!SINTERCARD 2 a b LIMIT -1; !ZUNION 2 c d BOGUS",
+        "a b c d",
+    ),
+    ("RPUSH a b", "!SORT_RO a GET * BOGUS", "a"),
+    ("", "MULTI; SINTERCARD 2 b c LIMIT -1; EXEC", "b c"),
     // These are for writing, even if they only have a look this time.
     ("RPUSH a b c; SET b 1; SET c 2", "SORT a ALPHA GET *", ""),
     ("SET a 1", "GETEX a; BITFIELD b GET u8 0", ""),
@@ -155,8 +163,11 @@ enum Who {
 }
 use Who::{Reader, Writer};
 
-/// What happens to a client with certain options: what it or another one does, and what it hears then.
-const STORIES: &[(&str, &[(Who, &str, &str)])] = &[
+/// Who does something, what that is, and what the reader hears then.
+type Step = (Who, &'static str, &'static str);
+
+/// What happens to a client with certain options.
+const STORIES: &[(&str, &[Step])] = &[
     (
         "",
         &[
@@ -305,22 +316,39 @@ const STORIES: &[(&str, &[(Who, &str, &str)])] = &[
 /// the others. Returns what the client is told by the way: the keys that have changed, `*` for all keys, or
 /// `gone` if the client is gone that was to be told instead.
 ///
-/// Whoever has got the reply to a change can rely on it that everybody else has been told. So nothing here
-/// has to wait for a message.
+/// Whoever has got the reply to a change can rely on it that everybody has been told before they get any
+/// other reply. So nothing here has to wait for a message.
 pub async fn told(client: &mut Client, commands: &str) -> String {
     let commands = commands.split("; ").filter(|command| !command.is_empty());
-    let commands: Vec<&str> = commands.chain(["PING the-end"]).collect();
-    let sent = commands
-        .iter()
-        .map(|command| command.trim_start_matches('!'));
-    client.send(sent).await;
-    told_until_replied(client, &commands).await
+    let commands: Vec<&str> = commands.collect();
+    let mut told = BTreeSet::new();
+    if !commands.is_empty() {
+        let sent = commands
+            .iter()
+            .map(|command| command.trim_start_matches('!'));
+        client.send(sent).await;
+        hear(client, &commands, &mut told).await;
+    }
+    // With BCAST, Redis tells a client of its own changes when it has run all that the client has sent.
+    client.send(["PING the-end"]).await;
+    hear(client, &["PING the-end"], &mut told).await;
+    in_one_line(told)
 }
 
 /// What `client` is told until it has got the replies to all of these commands, which it has sent already.
 pub async fn told_until_replied(client: &mut Client, commands: &[&str]) -> String {
-    let mut commands = commands.iter().peekable();
     let mut told = BTreeSet::new();
+    hear(client, commands, &mut told).await;
+    in_one_line(told)
+}
+
+fn in_one_line(told: BTreeSet<String>) -> String {
+    told.into_iter().collect::<Vec<_>>().join(" ")
+}
+
+/// Add to `told` what `client` is told until it has got the replies to all of these commands.
+async fn hear(client: &mut Client, commands: &[&str], told: &mut BTreeSet<String>) {
+    let mut commands = commands.iter().peekable();
     while let Some(command) = commands.peek() {
         let reply = client.value().await;
         if let Some(keys) = changed_keys(&reply) {
@@ -331,7 +359,6 @@ pub async fn told_until_replied(client: &mut Client, commands: &[&str]) -> Strin
             commands.next();
         }
     }
-    told.into_iter().collect::<Vec<_>>().join(" ")
 }
 
 /// What a message says about keys. `None` if it is something else, like the reply to a command.

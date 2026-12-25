@@ -74,6 +74,11 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   they are on. `CLIENT LIST` has the same fields in the same order. The sizes of buffers are those of our
   own ([ADMIN_COMMANDS.md](design/ADMIN_COMMANDS.md)). `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` are
   accepted and shown, but have no effect.
+- **Client-side caching** (`CLIENT TRACKING`) has all modes and options of Redis 7.4, wherever the
+  client and the keys are. Clients also hear of `SWAPDB`, and those with `NOLOOP` of keys that have
+  expired, which Redis does not tell. A `FLUSHALL` can be told more than once. Fields of a hash whose
+  time is up are told when the hash is written to the next time
+  ([CLIENT_TRACKING.md](design/CLIENT_TRACKING.md)).
 - **Cluster routing.** In cluster mode, keyed commands hash to one of 16384 CRC16 slots and route
   with `-MOVED` / `-ASK` exactly like Redis Cluster; a multi-key command that spans slots is
   rejected with `CROSSSLOT`.

@@ -339,10 +339,11 @@ impl ClientHandle {
         self.nudge();
     }
 
-    /// For the connection: the client waits in a blocking command until the guard is dropped.
+    /// For the connection: the client waits in a blocking command until the guard is dropped. What it
+    /// waits for has to be published before that.
     #[must_use]
     pub fn waits(&self) -> WaitGuard<'_> {
-        self.waits.store(WAITS, Ordering::Relaxed);
+        self.waits.store(WAITS, Ordering::Release);
         WaitGuard(self)
     }
 
@@ -350,14 +351,15 @@ impl ClientHandle {
     /// dropped. As in Redis, nobody can unblock it then.
     #[must_use]
     pub fn held_up(&self) -> WaitGuard<'_> {
-        self.waits.store(HELD_UP, Ordering::Relaxed);
+        self.waits.store(HELD_UP, Ordering::Release);
         WaitGuard(self)
     }
 
-    /// Whether the client waits in a blocking command or for the end of a `CLIENT PAUSE`.
+    /// Whether the client waits in a blocking command or for the end of a `CLIENT PAUSE`. Whoever looks at
+    /// this first, and then at its [`Self::activity`], sees what it waits for, and not the command before.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
-        self.waits.load(Ordering::Relaxed) != DOES_NOT_WAIT
+        self.waits.load(Ordering::Acquire) != DOES_NOT_WAIT
     }
 
     /// `CLIENT UNBLOCK`: end the wait of the client in a blocking command. Returns whether it was in one.

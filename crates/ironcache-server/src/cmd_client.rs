@@ -249,6 +249,8 @@ fn by_id(ctx: &ServerContext, id: i64) -> Option<std::sync::Arc<ClientHandle>> {
 fn describe(lines: &mut String, client: &ClientHandle, now_ms: u64) {
     use core::fmt::Write;
 
+    // This comes first, so that the command shown with it is the one that the client waits for.
+    let waits = client.is_waiting();
     let activity = client.activity();
     let buffers = client.buffers();
     let names = client.names().clone();
@@ -258,7 +260,7 @@ fn describe(lines: &mut String, client: &ClientHandle, now_ms: u64) {
     let flags: String = [
         (listens, 'P'),
         (activity.multi > 0, 'x'),
-        (client.is_waiting(), 'b'),
+        (waits, 'b'),
         (has(flag::TRACKING), 't'),
         (has(flag::REDIRECT_IS_GONE), 'R'),
         (has(flag::BCAST), 'B'),

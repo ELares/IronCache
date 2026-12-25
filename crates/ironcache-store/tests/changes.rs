@@ -163,7 +163,7 @@ fn a_key_whose_time_is_up_is_told_when_it_goes() {
         set(&mut store, key, ExpireWrite::Set(LATER));
     }
     heard();
-    assert!(store.read(0, b"asked for", LATER).is_none());
+    assert!(store.read(0, b"asked for", MUCH_LATER).is_none());
     assert_eq!(heard(), ["dropped asked for"]);
     while store.has_overdue(MUCH_LATER) {
         store.expire_due(MUCH_LATER, 10);

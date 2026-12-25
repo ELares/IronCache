@@ -61,7 +61,7 @@ It also resolves the RESET semantics #15 left open.
 
   | Field | Here |
   |---|---|
-  | `flags` | `P` subscribed, `x` in a `MULTI`, `b` waiting in a blocking command or for the end of a `CLIENT PAUSE`, `t` tracking keys, `B` tracking with `BCAST`, `r` `READONLY`, `e` `NO-EVICT`, `T` `NO-TOUCH`, `N` none of these. The other letters of Redis are never shown |
+  | `flags` | `P` subscribed, `x` in a `MULTI`, `b` waiting in a blocking command or for the end of a `CLIENT PAUSE`, `t` tracking keys, `R` tracking with a `REDIRECT` to a client that is gone, `B` tracking with `BCAST`, `r` `READONLY`, `e` `NO-EVICT`, `T` `NO-TOUCH`, `N` none of these. The other letters of Redis are never shown |
   | `qbuf`, `qbuf-free` | the bytes that have arrived of a command that is not complete yet, and the room behind them |
   | `multi-mem` | the commands that are queued in a `MULTI` |
   | `rbs`, `rbp` | the size of the buffer for replies, and how much of it the last replies have taken |

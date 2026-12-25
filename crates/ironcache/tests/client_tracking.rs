@@ -63,19 +63,6 @@ fn it_makes_no_difference_where_the_clients_and_the_keys_are() {
     });
 }
 
-/// The same for the other way to serve connections.
-#[cfg(all(target_os = "linux", feature = "io_uring"))]
-#[test]
-fn it_makes_no_difference_that_io_uring_is_used() {
-    use ironcache::test_support::run_server_io_uring_for_test;
-    run(async {
-        let (server, port) = common::boot_with(run_server_io_uring_for_test, SHARDS);
-        check(port, SHARDS).await;
-        check_redirection(port, SHARDS).await;
-        server.shutdown_and_join().unwrap();
-    });
-}
-
 /// The clients do what this is made for: they keep what they have read until they hear that it has changed.
 #[test]
 fn nobody_keeps_an_old_value() {

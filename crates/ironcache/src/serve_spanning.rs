@@ -291,7 +291,18 @@ pub(crate) async fn run_spanning(
         Spanning::PopFromFirst => crate::multikey::pop_from_first(shards, cmd_upper, request).await,
         Spanning::SwapDatabases => crate::spanning_move::swap_databases(shards, request).await,
     };
-    let reply = reply.unwrap_or_else(Value::error);
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) => {
+            // Its keys count as read nevertheless, as in Redis and with a single shard. It may have failed
+            // before any shard has seen them.
+            if inbox.remembers() {
+                let keys = locks::keys_of(cmd_upper, request).map(|(key, _)| key);
+                let _ = shards.exist(keys).await;
+            }
+            Value::error(error)
+        }
+    };
     encode_into(out, &reply, conn.proto);
 }
 

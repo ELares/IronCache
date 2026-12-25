@@ -30,17 +30,12 @@ pub fn run(test: impl Future<Output = ()>) {
 }
 
 pub fn boot(shards: usize) -> (ShardSet, u16) {
-    boot_with(run_server_for_test, shards)
-}
-
-/// Have `start` start a server at a free port.
-pub fn boot_with(start: fn(u16, usize) -> ShardSet, shards: usize) -> (ShardSet, u16) {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
-    (start(port, shards), port)
+    (run_server_for_test(port, shards), port)
 }
 
 /// `count` keys on each shard, those of shard 0 first.

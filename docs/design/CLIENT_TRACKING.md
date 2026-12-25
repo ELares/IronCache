@@ -1,100 +1,126 @@
-# Design: CLIENT TRACKING (BCAST + RESP3 push default, bounded table, RESP2 REDIRECT)
+# Design: CLIENT TRACKING (each shard tracks its own keys, a mailbox for each client)
 
-Issue: #21. Decisions: ADR-0002 (shared-nothing; a write on any shard must reach every tracking
-client), ADR-0019 (RESP3-first reply shaping, RESP2 fallback). Related: #20/SERVER_PUSH.md (the
-push delivery path this consumes), #15/PROTOCOL.md (HELLO proto negotiation, connection ids),
-#107/COORDINATOR.md (cross-shard write notification), #86/OBSERVABILITY.md (table-size and
-spurious-invalidation metrics), #137/ADMISSION.md (the global byte cap composes with memory
-pressure).
+Issue: #21. Decisions: ADR-0002 (shared-nothing; a change on any shard must reach every client that
+keeps a copy), ADR-0019 (RESP3-first reply shaping, RESP2 fallback). Related: SERVER_PUSH.md (#20,
+the frames, and when they go out), PROTOCOL.md (#15, HELLO), COORDINATOR.md (#107, messages between
+shards), TRANSACTIONS.md (#19), EVICTION.md, EXPIRATION.md.
 
 ## Goal and scope
 
-Client-side caching moves hot reads off the server, so getting `CLIENT TRACKING` right is central
-to the most-efficient-cache pitch. This spec owns the tracking state machine, the bounded global
-tracking table with its cap and eviction, and the RESP2 REDIRECT path. It leads with BCAST plus
-RESP3 same-connection invalidation push as the recommended mode and supports the per-client table
-for compatibility behind a hard cap. The wire push encoding is out of scope and lives in
-SERVER_PUSH.md (#20), which this spec consumes.
+With client-side caching, a client keeps copies of what it has read, and the server tells it when a
+copy may be out of date. That moves the hottest reads off the server. All of it stands on one
+promise: **nobody goes on with an old value without having been told**. A message too many only costs
+another read, so in doubt there is one. This document is about how a client is tracked, who
+remembers what, and who hears of what, and when. What the frames look like is in SERVER_PUSH.md.
 
 ## Design
 
-### The tracking state machine
+### How a client is tracked
 
-- `CLIENT TRACKING ON [REDIRECT id] [BCAST] [OPTIN|OPTOUT] [NOLOOP] [PREFIX p ...]` drives two
-  server profiles with very different memory cost [client-tracking-options]. A connection is in
-  one of three states: tracking off (default), default tracking (per-client table), or BCAST
-  tracking (prefix subscriptions). HELLO 3 negotiates RESP3 per connection [resp3-opt-in-via-hello];
-  modern clients default to RESP3, so same-connection push is first-class day one (ADR-0019).
-- BCAST plus RESP3 same-connection push is the recommended mode. It costs O(prefixes) server
-  memory, needs no second connection, and is race-free, directly serving the minimal-memory goal.
-  Non-overlapping PREFIX sets are honored; an empty prefix tracks everything.
+- `CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX p ...] [BCAST] [OPTIN] [OPTOUT] [NOLOOP]`,
+  `CLIENT CACHING YES|NO`, `CLIENT TRACKINGINFO` and `CLIENT GETREDIR` do what they do in Redis 7.4
+  [client-tracking-options]: which options go together, which changes are refused, what a second `ON`
+  keeps, and how long a `CACHING` counts (for the next command, or the next transaction).
+- In the default mode the server remembers which keys the client has read. When one of them changes,
+  the client hears of it once, and has to read the key again to hear of the next change.
+- With `BCAST` it only remembers what the client's keys begin with (`PREFIX`), and the client hears of
+  every change to such a key. That costs next to no memory, however many keys there are.
+- With RESP3 the messages come on the same connection [resp3-opt-in-via-hello]. A client without it
+  names another connection that gets them (`REDIRECT`): as a push if that one has RESP3, or else, if
+  it is subscribed to anything, as a message of the channel `__redis__:invalidate`
+  [resp2-invalidation-channel]. If that connection is gone, a client with RESP3 is told so.
 
-### Bounded global tracking table
+### Each shard tracks its own keys
 
-- Default (non-BCAST) tracking keeps a server-side map from key to the set of client-ids that read
-  it, costing O(tracked_keys x clients). It is a single global structure keyed on client-id, not
-  per-shard sub-tables: a write on any shard must invalidate every client that read the key, so
-  under shared-nothing (ADR-0002) one global map gives a single enforceable cap and avoids fan-out
-  across shard-local tables. Cross-shard writes notify the table through the coordinator
-  (COORDINATOR.md).
-- The table is bounded by a single global hard byte cap (config `tracking-table-max-bytes`) and an
-  optional `tracking-table-max-keys` companion. The current size is exported as a metric
-  (OBSERVABILITY.md). One global cap matches Redis's bounded-table model and the minimal-memory
-  goal better than a per-client quota.
+- Each shard has a table (`ironcache-server/src/tracking.rs`): which of its keys have been read by
+  whom since they last changed, who listens for what, and how each client is tracked. There is none
+  as long as no client has its keys tracked. This replaces the earlier plan of one table for the
+  node, which every read of a tracked client and every write would have had to get at (ADR-0002).
+- When a client changes how it is tracked, or is gone, its connection tells all shards. The client
+  gets its reply after all of them know. Inside a transaction they know before its next command runs.
+- What a shard does for a client carries the number of that client, and whether what it reads counts
+  (`OnBehalf`). The shard remembers a key in one go with reading it, so no change can get in between.
+- The store tells what changes (`ironcache-storage/src/changes.rs`), at the few places that every
+  change passes. So it does not matter what causes it: a command, a transaction, a client that has
+  waited for an element, a deadline, eviction, replication, or a slot that arrives. Nor can a new
+  command forget to tell.
 
-### Eviction under pressure
+### From the change to the client
 
-- When a cap is exceeded, IronCache evicts the oldest tracked key entries and sends each affected
-  client a real (spurious) invalidation so the client refetches. It never silently drops an entry:
-  a spurious invalidation is always safe, while a silent drop risks a stale client cache. The
-  eviction reuses the invalidation push path in SERVER_PUSH.md and bumps a spurious-invalidation
-  counter.
+- Each connection has a mailbox (`ironcache-observe/src/clients.rs`). It is the one thing that shards
+  share here, behind a lock that is held for as long as it takes to add a message.
+- The shard that changes a key puts the message into the mailbox of everybody concerned, in one go
+  with the change, and so before the reply to the change goes out. The connection sends what is in the
+  mailbox before the reply to the next command of its client, or at once if it has nothing else to
+  do. So whoever knows that a change is done can rely on it: a client that asks anything now hears of
+  the change before it gets its answer.
+- A message never overtakes a reply: the one about a key comes after the reply that the copy was made
+  from, and the one about a client's own change comes after the reply to the command, or to the
+  `EXEC`.
+- If a client does not read what it is sent, its mailbox fills up. At 4 MiB, one message takes the
+  place of all: forget everything. Nobody waits for that client, and it is not disconnected.
 
-### RESP2 REDIRECT mode
+### What counts
 
-- RESP2 clients cannot receive same-connection push, so invalidations go to the
-  `__redis__:invalidate` Pub/Sub channel on a second connection named by `REDIRECT client-id`
-  [resp2-invalidation-channel]. A `FLUSHALL` produces the contractual null-array invalidation on
-  that channel. The channel name and null-on-flush semantics are reused exactly; clients are
-  steered to the single-connection RESP3 path, with RESP2 REDIRECT kept for compatibility.
+- **As read** counts each key that is named by a command that does not write, whether the key is there
+  or not, and even if it is of the wrong type: `GET`, `MGET`, `EXISTS`, `TTL`, `SINTER` and so on, also
+  in a transaction. What a writing command reads on the way does not (`SMOVE`, `SORT`, `GETEX`), nor
+  does `WATCH`, nor what `KEYS` and `SCAN` find, nor the keys that a pattern of `SORT_RO` leads to.
+- **As a change** counts what counts for `WATCH`, and that a key expires or is evicted. Only the name
+  of a key matters, not its database.
+- `FLUSHALL`, `FLUSHDB`, `SWAPDB`, and a replica that takes a new copy of all data from its primary
+  tell every client with tracking to forget everything.
 
-### Invalidation namespace and NOLOOP
+### Limits
 
-- If SELECT / multi-DB is supported, invalidation uses a single cross-DB namespace identical to
-  Redis; if multi-DB is not supported, tracking is documented as DB-agnostic and the question is
-  moot. NOLOOP suppresses the invalidation to the connection that performed the write. The
-  keyspace-notification write hook is shared but stays off by default
-  [keyspace-notifications-off-by-default], so tracking does not implicitly enable notifications.
+- `tracking-table-max-keys` (1,000,000, 0 for no limit) is how many keys the node remembers in the
+  default mode. Each shard may remember an equal part of that. If there is one too many, the shard
+  forgets another one, and tells those who have read it that it has changed. It takes the keys in
+  turn, and never the one that has only just been read.
+- There is no limit in bytes. The table counts as part of the memory of the process, so `maxmemory`
+  makes room for it like for everything else (EVICTION.md).
+- `INFO` shows `tracking_clients`, `tracking_total_keys`, `tracking_total_items` (a key counts once
+  for each of its readers) and `tracking_total_prefixes`. The numbers of keys and items are those of
+  up to 100 ms ago.
 
-### Differential oracle
+### Differences from Redis 7.4
 
-- Invalidation arrival timing and message shape must be observably indistinguishable from Valkey,
-  which is wire-identical to Redis 7.2 RESP2/RESP3 [valkey-resp-identical], so Valkey is the
-  differential oracle across write, expire, evict, and FLUSHALL.
+- `SWAPDB` is told. Redis tells nobody, and clients take what they have read in one database for what
+  is in the other one now.
+- A client with `NOLOOP` hears of a key that has expired or been evicted, even if it was its own
+  command that came across it. In the default mode Redis leaves it with the old value.
+- After a `FLUSHALL`, `FLUSHDB` or `SWAPDB` a client can hear up to once from each shard that it has
+  to forget everything.
+- With `BCAST`, keys that begin with different prefixes can come in one message, and what a client
+  with `NOLOOP` has not changed alone is told: somebody else pushes an element, and the client that
+  waits for it takes it.
+- If several prefixes overlap, the error can name another pair of them.
+- A field of a hash whose time is up is told when a command that writes uses the hash the next time.
+  Redis has a background task that removes such fields. (Commands that read do not show the field any
+  more, so only a copy that was made earlier is concerned.)
 
-## Open questions
+### Costs
 
-- Default `tracking-table-max-bytes`, and whether it scales with `maxmemory`.
-- Whether NOLOOP suppression applies per-connection only or also across a REDIRECT pair.
-- Whether OPTIN/OPTOUT ship at M2 or only always-track plus BCAST initially.
-- Whether SELECT / multi-DB exists at all (decides the single-namespace versus DB-agnostic wording).
+- Without any client that has its keys tracked, a change looks at one pointer of its shard, and a
+  command at whether its client has tracking on.
+- For a client that has, each read looks up its keys in the table, and a message to another shard gets
+  a small envelope. With `BCAST` clients, each change looks up the beginning of the key once for each
+  length that prefixes have.
 
 ## Acceptance and test hooks
 
-- BCAST plus RESP3 same-connection invalidation works with non-overlapping PREFIX sets; redis-cli
-  and a RESP3 client get pushes with no second connection [client-tracking-options].
-- The default per-client table enforces the hard global byte cap and emits spurious invalidations
-  on overflow; the table-size metric is exported.
-- RESP2 clients receive invalidations on `__redis__:invalidate` via REDIRECT, and a FLUSHALL
-  produces the null invalidation [resp2-invalidation-channel].
-- If multi-DB is supported, invalidation uses a single cross-DB namespace identical to Redis;
-  otherwise it is documented as DB-agnostic.
-- A differential test asserts invalidation timing and message shape match pinned Valkey across
-  write, expire, evict, and FLUSHALL [valkey-resp-identical].
+- `crates/ironcache/tests/common/tracking.rs` lists what counts as read and as a change, and what
+  clients with different options hear, step by step. `client_tracking.rs` checks it with one shard and
+  with several, for clients on each of them, and `differential.rs` with a real Redis.
+- The comparisons with made-up commands (`spanning_commands.rs`, `differential.rs`) also compare which
+  keys clients hear of, in both modes.
+- `client_tracking.rs` also has clients that keep copies while others write, and never find an old
+  value among them, one that does not read, and what is not the same as in Redis.
+- `crates/ironcache-store/tests/changes.rs` checks that the store tells of every kind of change, and
+  the tests of `tracking.rs` and `clients.rs` who hears of it, and what happens at the limits.
 
 ## References
 
-- ADR-0002, ADR-0019; issues #21, #20, #15, #107, #86, #137; specs SERVER_PUSH.md, PROTOCOL.md,
-  COORDINATOR.md, OBSERVABILITY.md, ADMISSION.md.
-- Claims: [client-tracking-options], [resp3-opt-in-via-hello], [resp2-invalidation-channel],
-  [valkey-resp-identical], [keyspace-notifications-off-by-default].
+- ADR-0002, ADR-0019; issues #21, #20, #15, #107, #409; specs SERVER_PUSH.md, PROTOCOL.md,
+  COORDINATOR.md, TRANSACTIONS.md, EVICTION.md, EXPIRATION.md, ADMIN_COMMANDS.md.
+- Claims: [client-tracking-options], [resp3-opt-in-via-hello], [resp2-invalidation-channel].

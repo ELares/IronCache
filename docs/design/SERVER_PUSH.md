@@ -12,10 +12,11 @@ fan-out and back-pressure), #70/CLUSTER_CONTRACT.md (slot routing), #86/OBSERVAB
 Four Redis features deliver data outside the request/reply flow: classic Pub/Sub, sharded
 Pub/Sub, keyspace notifications, and client-side-caching (CSC) invalidations. On the wire they
 are one shape: a RESP3 push frame (`>`) on RESP3 connections and a multi-bulk array on RESP2
-connections [resp-type-prefixes]. This spec defines one internal push abstraction serving all
-four: the `ServerPush` value and its per-connection renderer, the routing tables that feed it,
-FIFO ordering, the per-shard fan-out topology absorbed from #108, and back-pressure. Out of
-scope: the CSC tracking table and its state machine (#21, which consumes this path) and the
+connections [resp-type-prefixes]. This spec defines one internal push abstraction serving the first
+three: the `ServerPush` value and its per-connection renderer, the routing tables that feed it,
+FIFO ordering, the per-shard fan-out topology absorbed from #108, and back-pressure. Invalidations
+go out at the same moments, but get to the connection in another way (see below). Out of
+scope: who hears of which invalidation (#21, CLIENT_TRACKING.md) and the
 client-visible cluster contract (#70, the slot-math reference here).
 
 ## Design
@@ -23,8 +24,8 @@ client-visible cluster contract (#70, the slot-math reference here).
 ### The ServerPush value and the per-connection renderer
 
 - One internal `ServerPush { kind, payload }` value carries every push: classic message,
-  pattern message, sharded message, keyspace/keyevent notification, and CSC invalidation. A
-  single per-connection renderer turns it into bytes, so framing is written once and the four
+  pattern message, sharded message, and keyspace/keyevent notification. A
+  single per-connection renderer turns it into bytes, so framing is written once and the
   features cannot drift.
 - RESP2 vs RESP3 is chosen at the connection writer from the per-connection negotiated proto, not
   at the publisher. A connection starts RESP2 and upgrades only on `HELLO 3` [resp3-opt-in-via-hello],
@@ -70,11 +71,15 @@ client-visible cluster contract (#70, the slot-math reference here).
 
 ### CSC invalidation delivery
 
-- CSC invalidations ride this path as a `ServerPush` of kind invalidation. On RESP3 they are a
-  push on the same connection (the lead path); on RESP2 they are a message on the
-  `__redis__:invalidate` channel delivered to a REDIRECT connection [resp2-invalidation-channel].
-  This spec owns only the delivery encoding and FIFO placement; what to invalidate and when is
-  owned by CLIENT_TRACKING.md (#21).
+- On RESP3 an invalidation is a push on the same connection (the lead path); on RESP2 it is a
+  message of the `__redis__:invalidate` channel, delivered to a REDIRECT connection that is
+  subscribed to something [resp2-invalidation-channel]. What to invalidate and when is owned by
+  CLIENT_TRACKING.md (#21).
+- Invalidations do not ride the `ServerPush` queue. A message of a channel can only be delivered or
+  not, so a subscriber that is too slow gets disconnected. Invalidations can be summed up: many of
+  them come to "forget everything". So they wait in the mailbox of the connection, which does that
+  when it is full. The connection writes them at the same moments as pushes, and what the next
+  section says holds for both.
 
 ### FIFO ordering
 
@@ -92,9 +97,7 @@ client-visible cluster contract (#70, the slot-math reference here).
 
 ## Open questions
 
-- Whether CSC RESP3 invalidations interleave strictly after the writing command's reply on other
-  connections, or only best-effort across connections.
-- Per-DB versus single cross-DB namespace for keyspace notifications and CSC, pending the SELECT
+- Per-DB versus single cross-DB namespace for keyspace notifications, pending the SELECT
   decision.
 - Sharded Pub/Sub fan-out to a shard's replicas versus master-only delivery.
 - Whether a sustained slow pubsub consumer is shed gradually before the hard disconnect.
@@ -103,8 +106,8 @@ client-visible cluster contract (#70, the slot-math reference here).
 
 - One internal push value renders byte-identical RESP3 push (`>`) and RESP2 multi-bulk frames,
   selected by per-connection proto [resp-type-prefixes][resp3-opt-in-via-hello].
-- SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE, `__keyspace`/`__keyevent`, and CSC invalidations all flow
-  through the single abstraction.
+- SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE and `__keyspace`/`__keyevent` all flow through the single
+  abstraction.
 - Keyspace notifications default off and activate only via the config flag string
   [keyspace-notifications-off-by-default].
 - SSUBSCRIBE and a key write to the same hash tag resolve to one shard via CRC16, with no
