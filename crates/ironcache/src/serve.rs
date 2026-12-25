@@ -1034,9 +1034,9 @@ pub fn run_server_observed(
 
     // RUNTIME BACKEND SELECTION (PROD-10 / #28). The DEFAULT (`runtime = tokio`, and the only
     // option in the default no-feature build / off Linux) drives the per-shard bootstrap on the
-    // portable tokio backend, byte-unchanged. `runtime = io_uring` is honored ONLY when ALL of:
-    //   * the binary was built `--features io_uring`,
-    //   * the target is Linux, and
+    // portable tokio backend, byte-unchanged. `runtime = io_uring[_raw]` is honored ONLY when ALL of:
+    //   * the binary was built with the feature of the same name,
+    //   * the target is Linux, and its kernel can do it, and
     //   * TLS is OFF (rustls does not compose with io_uring in v1; see below),
     // are true; in every other case we LOG a one-line fallback and use the tokio backend, so
     // selecting io_uring can never fail to start a node. Whichever it is, a connection is served in the

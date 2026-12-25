@@ -588,13 +588,11 @@ pub struct ShardCounters {
 /// A RAII guard for one PARKED blocking client (#661). [`ShardCounters::block_guard`] increments
 /// the shard's `blocked_clients` gauge on construction; this drops it on EVERY normal park exit --
 /// a wake, a timeout, or a client disconnect -- so INFO's node-wide `blocked_clients` reflects the
-/// LIVE parked count and no exit path can leak it. The tokio serve loop holds one across the entire
-/// block-park (the io_uring datapath does not truly park in v1 -- it replies immediately -- so it
-/// has no parked client to count; a guard must be added there if it ever gains a real park).
-/// Holds an owned `Arc` to the shard's cell, so it needs no borrow of the counters and its `Drop`
-/// runs after the guard outlives the serve borrow. (On an unwinding panic the `Drop` also clears
-/// the count; the shipping release profile is `panic = abort`, where the process ends and the live
-/// count is moot regardless.)
+/// LIVE parked count and no exit path can leak it. The serve loop holds one across the entire
+/// block-park. Holds an owned `Arc` to the shard's cell, so it needs no borrow of the counters and
+/// its `Drop` runs after the guard outlives the serve borrow. (On an unwinding panic the `Drop` also
+/// clears the count; the shipping release profile is `panic = abort`, where the process ends and the
+/// live count is moot regardless.)
 pub struct BlockedGuard {
     cell: Arc<ShardCountersCell>,
 }

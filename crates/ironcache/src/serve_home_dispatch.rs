@@ -345,12 +345,12 @@ fn get_home_by_ref(
                 // io_uring connection is SPLICED into the socket write straight from the store -- its
                 // bytes are NEVER copied into `out`. A smaller value, a `0` threshold (zero-copy
                 // disabled), or any value on an ordinary connection, takes the by-ref COPY fast path
-                // (#511): frame `$<len>\r\n<bytes>\r\n`
-                // straight from the stored bytes into `out` -- no `Bytes::copy_from_slice`, no
-                // `Value::BulkString`. `out` is a distinct buffer from `store`, so `v.as_bytes()` (a
-                // borrow into the store) and `&mut out` do not alias; the borrow ends at the arm
-                // boundary, inside the store scope. The threshold is one relaxed atomic load per home
-                // GET (config-tunable, hot-reloadable via `CONFIG SET zero-copy-get-threshold`).
+                // (#511): frame `$<len>\r\n<bytes>\r\n` straight from the stored bytes into `out` --
+                // no `Bytes::copy_from_slice`, no `Value::BulkString`. `out` is a distinct buffer from
+                // `store`, so `v.as_bytes()` (a borrow into the store) and `&mut out` do not alias; the
+                // borrow ends at the arm boundary, inside the store scope. The threshold is one relaxed
+                // atomic load per home GET (config-tunable, hot-reloadable via `CONFIG SET
+                // zero-copy-get-threshold`).
                 let zc_threshold = ctx.runtime.zero_copy_get_threshold();
                 if zc_threshold != 0
                     && bytes.len() as u64 >= zc_threshold

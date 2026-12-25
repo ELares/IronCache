@@ -173,9 +173,8 @@ fn shard_fixed_ring() -> Option<FixedRing> {
                 // Any registered-buffer tier -> register this shard's slab. BOTH non-owned tiers
                 // (OneShotFixed and MultishotProvided) run the SAME one-shot `read_fixed` path here,
                 // since tokio-uring has no multishot receives. That is safe because READ_FIXED (5.1) is
-                // available whenever any newer tier is. A
-                // registration failure (e.g. RLIMIT_MEMLOCK) degrades to the owned path rather than
-                // failing the shard.
+                // available whenever any newer tier is. A registration failure (e.g. RLIMIT_MEMLOCK)
+                // degrades to the owned path rather than failing the shard.
                 Ok(caps) if select_datapath(caps) != DataPath::OneShotOwned => {
                     match FixedRing::register(FIXED_RING_COUNT, FIXED_RING_BUF_SIZE) {
                         Ok(ring) => ShardDatapath::Fixed(ring),

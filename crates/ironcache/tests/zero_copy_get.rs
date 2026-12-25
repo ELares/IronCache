@@ -252,12 +252,10 @@ fn a_large_value_that_the_client_does_not_want_is_not_sent() {
         let _server = run_server_for_test(port, 1);
         let mut c = connect_retry(port).await;
         let large = vec![b'L'; 2 * ZC_THRESHOLD];
-        for (key, value) in [(&b"large"[..], &large[..]), (b"small", b"s")] {
-            assert_eq!(
-                cmd_expect(&mut c, &[b"SET", key, value], 5).await,
-                b"+OK\r\n"
-            );
-        }
+        let set = cmd_expect(&mut c, &[b"SET", b"large", &large], 5).await;
+        assert_eq!(set, b"+OK\r\n");
+        let set = cmd_expect(&mut c, &[b"SET", b"small", b"s"], 5).await;
+        assert_eq!(set, b"+OK\r\n");
 
         let commands: [&[&[u8]]; 8] = [
             &[b"CLIENT", b"REPLY", b"SKIP"],
