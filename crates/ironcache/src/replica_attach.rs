@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! HA-7d LIVE per-shard replica attach: wire the HA-7b full-sync + HA-7c tail into the live
-//! serve path so a node that becomes a committed REPLICA of some slots mirrors the slot
-//! OWNER's keyspace and serves READONLY reads from it.
+//! serve path so a node that becomes a committed REPLICA of another one mirrors that one's
+//! keyspace and serves READONLY reads from it.
 //!
 //! This module is the bridge between three already-built pieces and the running shard:
 //! - the committed [`ironcache_cluster::SlotMap`] (`ctx.cluster`), written by the Raft
-//!   `ConfigSm` when an `AssignReplica` naming this node commits, and read here through
-//!   [`SlotMap::is_replica_of_self`] / [`SlotMap::moved_target`];
+//!   `ConfigSm` when a `SetPrimary` naming this node commits, and read here through
+//!   [`SlotMap::my_primary`](ironcache_cluster::SlotMap::my_primary);
 //! - the replication primitives in [`ironcache_repl`] (the [`ReplObserver`] + [`ReplRing`]
 //!   tail source, [`drive_full_sync`] / [`receive_full_sync`], [`drain_and_ship`] /
 //!   [`ReplicaApplier`]);
@@ -52,8 +52,8 @@
 //! ONLY when `ctx.raft.is_some()` (raft-governance mode). The DEFAULT static path and the
 //! raft-control-plane-without-replicas path therefore never reach this module; nothing here
 //! runs, no listener binds, no observer is installed, and the [`crate::serve::REPLICA_PASSIVE`]
-//! guard stays `false`. Even in raft-mode, the replica side does NOTHING until an
-//! `AssignReplica` naming this node is committed into the shared map (the control task polls
+//! guard stays `false`. Even in raft-mode, the replica side does NOTHING until a
+//! `SetPrimary` naming this node is committed into the shared map (the control task polls
 //! and stays idle until then).
 //!
 //! ## Single-shard correctness (shards == 1), the per-shard pattern documented
@@ -62,7 +62,7 @@
 //! ONE replica control task per node, both correct for a single shard. With `shards == 1`
 //! THIS node's single shard owns the union of every slot it owns, and a slot it replicates
 //! maps to THIS one shard, so "this shard should be a replica" reduces to "is this node a
-//! committed replica of ANY slot" ([`any_replica_of_self`]). The MULTI-SHARD generalization
+//! replica". The MULTI-SHARD generalization
 //! is the identical pattern per shard: each shard installs its observer + listener at its own
 //! repl port band and the control task filters slots to the ones THIS shard would own; the
 //! repl primitives are already per-shard (`ReplRing` / `ReplObserver` / `ReplicaApplier` are
@@ -72,8 +72,8 @@
 //!
 //! ## Two roles on every raft-mode shard
 //!
-//! Every raft-mode shard plays BOTH roles, because the committed map can make it an owner
-//! (primary) of some slots and a replica of others at the same time:
+//! Every raft-mode shard is ready for BOTH roles, because the committed map can make the node a
+//! primary or a replica at any time:
 //!
 //! 1. PRIMARY: at shard boot it installs a [`ReplObserver`] feeding a per-shard [`ReplRing`]
 //!    (so every local write is observed into the tail buffer) and runs a repl LISTENER on the
@@ -84,7 +84,7 @@
 //!    affect the default static path (it never reaches this module).
 //! 2. REPLICA: a control task polls the committed map on the [`Runtime::timer`] cadence (NOT
 //!    `std::sleep`). When THIS shard should be a replica and is not yet attached, it dials the
-//!    slot owner's repl endpoint, [`receive_full_sync`]s into a FRESH [`ShardStoreImpl`], and
+//!    primary's repl endpoint, [`receive_full_sync`]s into a FRESH [`ShardStoreImpl`], and
 //!    on success ATOMICALLY swaps it into the live thread-local store handle, marks the shard
 //!    [`crate::serve::set_replica_passive`] (CARRY-FORWARD 2), then tails: recv frames and
 //!    [`ReplicaApplier::apply`] them, re-full-syncing on a [`ApplyOutcome::Gap`].
@@ -105,6 +105,7 @@ use std::rc::Rc;
 use ironcache_clusterbus::ClusterSecurity;
 use ironcache_env::Clock;
 use ironcache_protocol::slot::key_slot;
+use ironcache_raft::ConfigCmd;
 use ironcache_repl::{
     ApplyOutcome, DiskBacklog, Frame, FrameError, InSyncReplicas, ReplId, ReplNodeStatus,
     ReplObserver, ReplOffset, ReplRing, ReplicaApplier, ShipOutcome, decode_kvobj, drain_and_ship,
@@ -139,7 +140,7 @@ const FULLSYNC_CHUNK_MAX: usize = 256;
 /// How often the primary's per-connection serve loop wakes to drain new tail ops onto the wire
 /// (and the replica's control task re-checks the committed map / re-dials). Through the
 /// [`Runtime::timer`] seam (ADR-0003), never `std::sleep`. Small so the tail latency is low and
-/// a freshly-committed AssignReplica is acted on promptly; the cost when idle is one timer wake.
+/// a freshly-committed SetPrimary is acted on promptly; the cost when idle is one timer wake.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Backoff between replica dial / re-sync attempts when the owner is unreachable or a sync
@@ -164,7 +165,7 @@ const REPL_PORT_OFFSET: u16 = 20_000;
 /// `port + REPL_PORT_OFFSET` whenever it fits a `u16`; for a high port it falls back to
 /// `port - REPL_PORT_OFFSET`. Either way it is a bijection on distinct client ports, so two
 /// co-located nodes never collide on a repl port (the property the raft-mode loopback tests
-/// rely on). The advertised OWNER port a replica resolves through [`SlotMap::moved_target`] is
+/// rely on). The advertised port a replica finds in the map is
 /// the owner's CLIENT port, so the replica dials `repl_port(owner_client_port)` to reach the
 /// owner's repl listener.
 #[must_use]
@@ -174,17 +175,6 @@ pub(crate) fn repl_port(port: u16) -> u16 {
     } else {
         port - REPL_PORT_OFFSET
     }
-}
-
-/// Whether THIS node is a committed REPLICA of ANY of the 16384 slots (the single-shard
-/// "this shard should be a replica" test, HA-7d). A cold scan of the committed map's
-/// `is_replica_of_self` (two atomic loads per slot, NO node lock per slot in the common
-/// all-`UNASSIGNED` case), run only on the control task's poll cadence (never the hot path).
-/// Returns the FIRST such slot so the caller can resolve THAT slot's owner endpoint; `None`
-/// when this node replicates nothing (the steady state until an AssignReplica commits).
-#[must_use]
-fn any_replica_of_self(map: &ironcache_cluster::SlotMap) -> Option<u16> {
-    (0..ironcache_cluster::CLUSTER_SLOTS).find(|&slot| map.is_replica_of_self(slot))
 }
 
 /// Whether THIS node is the committed IMPORTING destination of SOME slot (HA-6 data-copy), and
@@ -736,7 +726,7 @@ async fn serve_replica_conn(
         // candidate: `CLUSTER FAILOVER` is re-checked ON THE CANDIDATE against its TRUE APPLIED offset
         // (`build_failover` -> `replica_read_in_sync` -> `is_in_sync`, reading the candidate's own
         // `node_offset`, advanced only by `set_replica_applied` AFTER a synchronous store apply) and
-        // committed through the raft `PromoteReplica` fence; a FORCE/TAKEOVER that would bypass it is
+        // committed through the raft `FailOver` fence; a FORCE/TAKEOVER that would bypass it is
         // refused. So this is the SAME shipped-lag definition the ADR-0026 write-durability quorum
         // already uses -- not a new, weaker one -- and the applied-through-H truth check is a separate,
         // load-bearing gate that MUST stay intact.
@@ -969,7 +959,7 @@ async fn read_attach_handshake(
 /// replica-side link lifecycle). When `attach_once` returns the link is down; this task records
 /// HOW LONG it has been continuously down, and once that exceeds `failover.failover_timeout` AND
 /// the replica was IN SYNC at last contact (the lag gate, so a stale replica is never promoted),
-/// it PROPOSES `PromoteReplica { its replicated slots, itself }` to the Raft leader through the
+/// it PROPOSES `FailOver { from its primary, to itself }` to the Raft leader through the
 /// `Send` [`RaftHandle`]. On the leader the proposal commits and every node (including the OLD
 /// primary, once it rejoins) applies it; the committed log + the epoch bump is THE SPLIT-BRAIN
 /// FENCE (only one owner per slot at any committed epoch). A spurious promotion (the primary was
@@ -1013,7 +1003,7 @@ async fn run_replica_control(
     // and the primary forces a full re-sync (instead of resuming against a reset history).
     let mut resume = ResumeState::FRESH;
     loop {
-        // Should THIS shard be a replica right now? (single-shard: replica of ANY slot.)
+        // Should THIS shard be a replica right now?
         //
         // H1 DUAL-ROLE GUARD (fail safe, never corrupt): on the single-shard model a shard
         // serves ONE of {owner-importing, passive-replica} at a time, because the replica role
@@ -1032,111 +1022,100 @@ async fn run_replica_control(
             rt.timer(POLL_INTERVAL).await;
             continue;
         }
-        if let Some(slot) = any_replica_of_self(&cluster) {
-            // Resolve the slot OWNER's advertised CLIENT endpoint; the repl listener is at
-            // `repl_port` of that client port. `moved_target` returns None for an unassigned
-            // slot (mid-formation); back off and re-check.
-            if let Some((host, owner_client_port)) = cluster.moved_target(slot) {
-                // RESOLVE the owner's repl endpoint accepting a DNS hostname OR an IP literal (k8s):
-                // `host` is re-fetched from the committed map each loop iteration, so this re-resolves
-                // on every (re)attach -- a restarted owner pod that kept its DNS name but got a new IP
-                // is dialed at its new address. The old IP-only parse silently skipped a DNS-named
-                // owner (no replication ever attached). A not-yet-resolvable host backs off + retries.
-                //
-                // H1: `resolve` is ASYNC (getaddrinfo on tokio's blocking pool, bounded by
-                // RESOLVE_TIMEOUT via the Runtime timer seam), so a wedged resolver never freezes this
-                // shard's executor; awaited with the shard's `rt`.
-                if let Ok(owner_addr) = ironcache_clusterbus::PeerEndpoint::new(
-                    host.clone(),
-                    repl_port(owner_client_port),
+        if let Some(primary) = cluster.my_primary() {
+            // The repl listener is at `repl_port` of the advertised CLIENT port.
+            let (host, owner_client_port) = (primary.host, primary.port);
+            // RESOLVE the owner's repl endpoint accepting a DNS hostname OR an IP literal (k8s):
+            // `host` is re-fetched from the committed map each loop iteration, so this re-resolves
+            // on every (re)attach -- a restarted owner pod that kept its DNS name but got a new IP
+            // is dialed at its new address. The old IP-only parse silently skipped a DNS-named
+            // owner (no replication ever attached). A not-yet-resolvable host backs off + retries.
+            //
+            // H1: `resolve` is ASYNC (getaddrinfo on tokio's blocking pool, bounded by
+            // RESOLVE_TIMEOUT via the Runtime timer seam), so a wedged resolver never freezes this
+            // shard's executor; awaited with the shard's `rt`.
+            if let Ok(owner_addr) =
+                ironcache_clusterbus::PeerEndpoint::new(host.clone(), repl_port(owner_client_port))
+                    .resolve(&rt)
+                    .await
+            {
+                // Attach: full-sync + atomic swap + passive + tail. Returns when the link
+                // drops or a Gap forces a re-attach; we loop and re-attach (re-checking the
+                // map first, so a role removal stops us). Publishes the replica-side status
+                // (role / link / offsets) into `status` for INFO / CLUSTER SHARDS + the HA-8
+                // gate; the master ENDPOINT reported is the owner's advertised CLIENT
+                // host:port (what an operator dials), not the internal repl port.
+                resume = attach_once(
+                    &rt,
+                    owner_addr,
+                    &host,
+                    owner_client_port,
+                    &store_rc,
+                    databases,
+                    policy_name,
+                    reserved_bits,
+                    &status,
+                    replica_security.as_ref(),
+                    &self_node_id,
+                    resume,
+                    persist.as_ref(),
                 )
-                .resolve(&rt)
-                .await
-                {
-                    // Attach: full-sync + atomic swap + passive + tail. Returns when the link
-                    // drops or a Gap forces a re-attach; we loop and re-attach (re-checking the
-                    // map first, so a role removal stops us). Publishes the replica-side status
-                    // (role / link / offsets) into `status` for INFO / CLUSTER SHARDS + the HA-8
-                    // gate; the master ENDPOINT reported is the owner's advertised CLIENT
-                    // host:port (what an operator dials), not the internal repl port.
-                    resume = attach_once(
-                        &rt,
-                        owner_addr,
-                        &host,
-                        owner_client_port,
-                        &store_rc,
-                        databases,
-                        policy_name,
-                        reserved_bits,
-                        &status,
-                        replica_security.as_ref(),
-                        &self_node_id,
-                        resume,
-                        persist.as_ref(),
-                    )
-                    .await;
-                    // The attach returned: the link is down (drop / gap / dial fail). BEFORE we
-                    // publish link-down, snapshot whether the replica was in sync AT LAST CONTACT:
-                    // `attach_once` left the status with link UP (set at attach) + the last
-                    // observed master head + applied offset, so `is_in_sync` here reflects the lag
-                    // at the moment the link broke. A dial-fail (never attached this round) leaves
-                    // the prior link state; in_sync is false then, which correctly withholds a
-                    // promotion until a real in-sync contact has happened.
-                    // The in-sync verdict AS OBSERVED right now: on a REAL attach-then-drop the
-                    // status still shows link UP here (set_master_link_down is called below), so this
-                    // reflects the lag at the moment the link broke; on a DIAL-FAIL (never attached
-                    // this round) the link is already down so this is false (and we keep the latch
-                    // instead).
-                    let observed_in_sync = status.is_in_sync(failover.replica_max_lag);
-                    // Was the link actually UP this round (a real attach), vs a dial-fail that never
-                    // connected? A real attach means THIS return starts a FRESH outage, so reset the
-                    // outage clock; a dial-fail leaves the running outage clock intact (the master
-                    // has been unreachable continuously). Snapshot the link BEFORE marking it down.
-                    let was_attached = status.snapshot().master_link.is_up();
-                    // Publish the link-down state (HA-7e) so INFO reports master_link_status:down
-                    // and the read-staleness + promotion gates see this replica as not in sync
-                    // until it re-attaches.
-                    status.set_master_link_down();
-                    // HA-8: the outage clock. A fresh attach-then-drop RESTARTS it at `now` (so the
-                    // failover timeout measures THIS unbroken outage, not a stale earlier one); a
-                    // dial-fail with the link already down KEEPS the existing start. Then check
-                    // whether the outage + the lag gate warrant a self-promotion.
-                    let now = now_monotonic();
-                    if was_attached {
-                        down_since = Some(now);
-                    }
-                    // LATCH the in-sync verdict: a real attach updates it from this contact; a
-                    // dial-fail keeps the prior value (so the gate, which fires several iterations
-                    // later once the timeout elapses, sees the last-contact state, not the now-down
-                    // state). See `latch_in_sync`.
-                    last_contact_in_sync =
-                        latch_in_sync(was_attached, observed_in_sync, last_contact_in_sync);
-                    let started = *down_since.get_or_insert(now);
-                    if now.saturating_duration_since(started) >= failover.failover_timeout {
-                        maybe_propose_self_promotion(
-                            &cluster,
-                            raft.as_ref(),
-                            &self_node_id,
-                            last_contact_in_sync,
-                        )
-                        .await;
-                        // Whether or not the proposal landed (it may have been NotLeader, or the
-                        // committed promotion may not have applied here yet), keep retrying on the
-                        // backoff cadence; once the promotion commits, this node OWNS the slots and
-                        // `any_replica_of_self` returns None, so the loop falls through to the idle
-                        // poll (it is no longer a replica of anything).
-                    }
-                    // After a link drop, back off briefly before re-attaching.
-                    rt.timer(RECONNECT_BACKOFF).await;
-                    continue;
+                .await;
+                // The attach returned: the link is down (drop / gap / dial fail). BEFORE we
+                // publish link-down, snapshot whether the replica was in sync AT LAST CONTACT:
+                // `attach_once` left the status with link UP (set at attach) + the last
+                // observed master head + applied offset, so `is_in_sync` here reflects the lag
+                // at the moment the link broke. A dial-fail (never attached this round) leaves
+                // the prior link state; in_sync is false then, which correctly withholds a
+                // promotion until a real in-sync contact has happened.
+                // The in-sync verdict AS OBSERVED right now: on a REAL attach-then-drop the
+                // status still shows link UP here (set_master_link_down is called below), so this
+                // reflects the lag at the moment the link broke; on a DIAL-FAIL (never attached
+                // this round) the link is already down so this is false (and we keep the latch
+                // instead).
+                let observed_in_sync = status.is_in_sync(failover.replica_max_lag);
+                // Was the link actually UP this round (a real attach), vs a dial-fail that never
+                // connected? A real attach means THIS return starts a FRESH outage, so reset the
+                // outage clock; a dial-fail leaves the running outage clock intact (the master
+                // has been unreachable continuously). Snapshot the link BEFORE marking it down.
+                let was_attached = status.snapshot().master_link.is_up();
+                // Publish the link-down state (HA-7e) so INFO reports master_link_status:down
+                // and the read-staleness + promotion gates see this replica as not in sync
+                // until it re-attaches.
+                status.set_master_link_down();
+                // HA-8: the outage clock. A fresh attach-then-drop RESTARTS it at `now` (so the
+                // failover timeout measures THIS unbroken outage, not a stale earlier one); a
+                // dial-fail with the link already down KEEPS the existing start. Then check
+                // whether the outage + the lag gate warrant a self-promotion.
+                let now = now_monotonic();
+                if was_attached {
+                    down_since = Some(now);
                 }
+                // LATCH the in-sync verdict: a real attach updates it from this contact; a
+                // dial-fail keeps the prior value (so the gate, which fires several iterations
+                // later once the timeout elapses, sees the last-contact state, not the now-down
+                // state). See `latch_in_sync`.
+                last_contact_in_sync =
+                    latch_in_sync(was_attached, observed_in_sync, last_contact_in_sync);
+                let started = *down_since.get_or_insert(now);
+                if now.saturating_duration_since(started) >= failover.failover_timeout {
+                    maybe_propose_self_promotion(&cluster, raft.as_ref(), last_contact_in_sync)
+                        .await;
+                    // Whether or not the proposal landed (it may have been NotLeader, or the
+                    // committed promotion may not have applied here yet), keep retrying on the
+                    // backoff cadence; once the promotion commits, this node OWNS the slots and has
+                    // no primary any more, so the loop falls through to the idle poll.
+                }
+                // After a link drop, back off briefly before re-attaching.
+                rt.timer(RECONNECT_BACKOFF).await;
+                continue;
             }
             // Owner not resolvable yet: treat as a down link for the outage clock too, then back
             // off and re-check.
             down_since.get_or_insert_with(now_monotonic);
             rt.timer(RECONNECT_BACKOFF).await;
         } else {
-            // Not a replica (the steady state until an AssignReplica commits, OR after a committed
+            // Not a replica (the steady state until a SetPrimary commits, OR after a committed
             // promotion made THIS node the owner). The link is healthy-or-irrelevant: clear the
             // outage clock + the latched in-sync verdict so a future replica role starts a fresh
             // failover-timeout window with no stale latch.
@@ -1149,15 +1128,15 @@ async fn run_replica_control(
 }
 
 /// The replica-side HA-8 failover proposal: if this node was IN SYNC at last contact (the lag
-/// gate) and a Raft handle is available, PROPOSE `PromoteReplica { the slots this node replicates,
-/// itself }` to the leader. A no-op when not in sync (a stale replica must NOT be promoted -> no
+/// gate) and a Raft handle is available, PROPOSE `FailOver { from its primary, to itself }` to the
+/// leader. A no-op when not in sync (a stale replica must NOT be promoted -> no
 /// data loss) or when there is no handle (defensive; raft-mode always has one). The proposal is
 /// fire-and-forget from this task's perspective: a `NotLeader` outcome just means we retry on the
 /// next outage tick; a committed promotion flips ownership cluster-wide via the fenced log.
 ///
 /// HA-9 LEADER-FORWARDING is what makes this work from ANY in-sync replica, not just one that
 /// happens to be the raft leader: `handle.propose()` on a follower now transparently FORWARDS the
-/// `PromoteReplica` to the recognized leader, which proposes + commits it (the fenced owner flip
+/// `FailOver` to the recognized leader, which proposes + commits it (the fenced owner flip
 /// then applies on every node). Before forwarding, a follower's propose returned `NotLeader` and
 /// self-promotion could only fire when the in-sync replica was itself the leader; now any in-sync
 /// replica can drive its own promotion. No logic change here is needed: the forward lives in the
@@ -1165,13 +1144,11 @@ async fn run_replica_control(
 async fn maybe_propose_self_promotion(
     cluster: &ironcache_cluster::SlotMap,
     raft: Option<&ironcache_server::RaftHandle>,
-    self_node_id: &str,
     in_sync_at_last_contact: bool,
 ) {
-    // Decide WHAT to promote via the pure lag gate, factored into `promotion_proposal` so the gate
-    // is unit-testable WITHOUT a RaftHandle. `None` -> a stale replica (the gate refused) or this
-    // node replicates nothing: propose nothing.
-    let Some(slots) = promotion_proposal(cluster, in_sync_at_last_contact) else {
+    // Decide via the pure lag gate, factored into `promotion_proposal` so the gate is unit-testable
+    // WITHOUT a RaftHandle. `None` -> a stale replica (the gate refused) or no replica: propose nothing.
+    let Some(proposal) = promotion_proposal(cluster, in_sync_at_last_contact) else {
         return;
     };
     let Some(handle) = raft else {
@@ -1180,12 +1157,7 @@ async fn maybe_propose_self_promotion(
     // Propose the promotion. Committed -> every node applies the owner flip (the fence); NotLeader
     // -> a follower cannot commit, so we simply retry on the next outage tick (the usual way a
     // forming cluster finds the leader; HA-4c surfaces no leader hint yet).
-    let _ = handle
-        .propose(ironcache_raft::ConfigCmd::PromoteReplica {
-            slots,
-            new_primary: self_node_id.to_owned(),
-        })
-        .await;
+    let _ = handle.propose(proposal).await;
 }
 
 /// The latched "in sync at last master contact" verdict (HA-8 fix). A REAL attach (`was_attached`)
@@ -1200,38 +1172,24 @@ fn latch_in_sync(was_attached: bool, observed: bool, prev: bool) -> bool {
 }
 
 /// The PURE HA-8 failover DECISION (the lag gate), split out from [`maybe_propose_self_promotion`]
-/// so it is unit-testable without a control-plane handle. Returns `Some(slots)` ONLY when BOTH:
+/// so it is unit-testable without a control-plane handle. Returns `Some` ONLY when BOTH:
 /// (1) this node was IN SYNC within the bound at last contact (the lag gate -- a STALE replica
 /// must NEVER be promoted, or a committed promotion would lose the writes it had not yet pulled),
-/// and (2) it currently replicates at least one slot (the set it would become primary of). Returns
-/// `None` otherwise. A deterministic function of the committed map + the in-sync flag the caller
-/// snapshotted BEFORE the link went down; no time / rand / IO. The slot scan runs only on the cold
-/// control cadence (never the hot path).
+/// and (2) it is a replica. A deterministic function of the committed map + the in-sync flag the caller
+/// snapshotted BEFORE the link went down; no time / rand / IO.
 #[must_use]
 fn promotion_proposal(
     cluster: &ironcache_cluster::SlotMap,
     in_sync_at_last_contact: bool,
-) -> Option<Vec<u16>> {
+) -> Option<ConfigCmd> {
     // THE LAG GATE: never promote a replica that was not in sync within the bound at last contact.
     if !in_sync_at_last_contact {
         return None;
     }
-    let slots = slots_replicated_by_self(cluster);
-    if slots.is_empty() {
-        return None;
-    }
-    Some(slots)
-}
-
-/// Every slot THIS node is a committed REPLICA of (HA-8: the set a self-promotion would transfer
-/// to it). A cold scan of `is_replica_of_self` over the 16384 slots, run only on the control
-/// task's failover cadence (never the hot path), mirroring [`any_replica_of_self`] but collecting
-/// the whole set rather than the first.
-#[must_use]
-fn slots_replicated_by_self(map: &ironcache_cluster::SlotMap) -> Vec<u16> {
-    (0..ironcache_cluster::CLUSTER_SLOTS)
-        .filter(|&slot| map.is_replica_of_self(slot))
-        .collect()
+    Some(ConfigCmd::FailOver {
+        from: cluster.my_primary()?.id.into(),
+        to: cluster.me().id.into(),
+    })
 }
 
 /// The current monotonic instant through THIS shard's stable `SystemEnv` clock seam (ADR-0003):
@@ -1565,7 +1523,7 @@ async fn run_import_control(
         // single-shard model the two cannot share one `Rc<RefCell<ShardStoreImpl>>` (an additive
         // insert into a passive mirror has wrong delete semantics; a replica store swap would
         // discard the importer's merged keys). So if THIS shard is acting as a passive replica --
-        // or is a committed replica of any slot (the replica control task is about to / has
+        // or is a committed replica (the replica control task is about to / has
         // attached + swapped) -- do NOT run the import: skip to the idle poll until the replica
         // role clears. The replica control task holds the complementary guard (it does not attach
         // while this node is a committed importer). One of the two roles always yields, so the
@@ -1573,7 +1531,7 @@ async fn run_import_control(
         // corruption. The multi-shard generalization (a distinct shard per role) is the real fix,
         // tracked. The `is_passive` read borrows the store only for the synchronous flag check.
         let acting_passive = store_rc.borrow().is_passive();
-        if acting_passive || any_replica_of_self(&cluster).is_some() {
+        if acting_passive || cluster.my_primary().is_some() {
             rt.timer(POLL_INTERVAL).await;
             continue;
         }
@@ -2008,136 +1966,35 @@ mod tests {
         assert_ne!(repl_port(high), repl_port(high - 1));
     }
 
-    /// `any_replica_of_self` is `None` on a fresh map (this node replicates nothing) and
-    /// `Some(slot)` once an AssignReplica for self is committed -- the single-shard "should
-    /// this shard be a replica" predicate. Uses the cluster crate's public surface to build a
-    /// committed-replica state the way the ConfigSm apply does (`set_slot_replica`).
-    #[test]
-    fn any_replica_of_self_tracks_committed_assignment() {
-        let id0 = "0000000000000000000000000000000000000000";
-        let id1 = "1111111111111111111111111111111111111111";
-        // A 2-node static map; self == id1 (owns the upper half, replicates nothing yet).
-        let map = ironcache_cluster::SlotMap::build(
-            vec![
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: id0.into(),
-                        host: "10.0.0.10".into(),
-                        port: 6379,
-                    },
-                    vec![[0, 8191]],
-                ),
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: id1.into(),
-                        host: "10.0.0.11".into(),
-                        port: 6379,
-                    },
-                    vec![[8192, 16383]],
-                ),
-            ],
-            id1,
-        )
-        .expect("valid 2-node map");
-
-        // Fresh: self replicates nothing.
-        assert_eq!(any_replica_of_self(&map), None);
-
-        // Commit "self (id1) replicates slot 0" exactly as the ConfigSm apply does.
-        map.set_slot_replica(0, id1).expect("known node");
-        assert_eq!(any_replica_of_self(&map), Some(0));
-        // The owner of slot 0 is still id0 (replica assignment does not change ownership), so a
-        // replica resolves the owner endpoint via moved_target.
-        assert_eq!(map.moved_target(0), Some(("10.0.0.10".to_string(), 6379)));
-    }
-
-    /// A 2-node map with self (id1) committed as a replica of two id0-owned slots, the way a
-    /// committed AssignReplica leaves it.
-    fn map_self_replicates_two_slots() -> ironcache_cluster::SlotMap {
-        let id0 = "0000000000000000000000000000000000000000";
-        let id1 = "1111111111111111111111111111111111111111";
-        let map = ironcache_cluster::SlotMap::build(
-            vec![
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: id0.into(),
-                        host: "10.0.0.10".into(),
-                        port: 6379,
-                    },
-                    vec![[0, 8191]],
-                ),
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: id1.into(),
-                        host: "10.0.0.11".into(),
-                        port: 6379,
-                    },
-                    vec![[8192, 16383]],
-                ),
-            ],
-            id1,
-        )
-        .expect("valid 2-node map");
-        // self (id1) replicates two slots id0 owns.
-        map.set_slot_replica(0, id1).expect("known node");
-        map.set_slot_replica(7, id1).expect("known node");
-        map
-    }
-
-    /// THE LAG GATE (HA-8, the safety half of the failover decision). `promotion_proposal` proposes
-    /// the replicated slots ONLY when the node was in sync at last contact; a NOT-in-sync (stale)
+    /// THE LAG GATE (HA-8, the safety half of the failover decision): `promotion_proposal` proposes a
+    /// failover ONLY for a replica, and only when it was in sync at last contact; a NOT-in-sync (stale)
     /// replica is refused (`None`) so a committed promotion can never lose the writes it had not yet
     /// pulled. This drives the gate decision directly (the `if !in_sync` branch), which the DST
     /// split-brain gate proves the APPLY of but does not itself exercise.
     #[test]
-    fn promotion_proposal_lag_gate_refuses_a_stale_replica() {
-        let map = map_self_replicates_two_slots();
-
-        // In sync -> propose exactly the slots this node replicates.
-        assert_eq!(
-            promotion_proposal(&map, true),
-            Some(vec![0, 7]),
-            "an in-sync replica proposes its replicated slots"
-        );
-        // NOT in sync (stale / past the lag bound at last contact) -> propose NOTHING.
-        assert_eq!(
-            promotion_proposal(&map, false),
-            None,
-            "a stale replica must NEVER be promoted (the lag gate)"
-        );
-    }
-
-    /// `promotion_proposal` is also `None` for an in-sync node that replicates NO slot (nothing to
-    /// promote) -- the second half of the decision, so an idle in-sync node never proposes a
-    /// no-op (empty-slots) promotion.
-    #[test]
-    fn promotion_proposal_is_none_when_node_replicates_nothing() {
-        let id0 = "0000000000000000000000000000000000000000";
-        let id1 = "1111111111111111111111111111111111111111";
+    fn only_a_replica_that_was_in_sync_proposes_a_failover() {
+        let (id0, id1) = ("0".repeat(40), "1".repeat(40));
+        let node = |id: &str, host: &str| ironcache_cluster::NodeEntry {
+            id: id.into(),
+            host: host.into(),
+            port: 6379,
+        };
         let map = ironcache_cluster::SlotMap::build(
             vec![
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: id0.into(),
-                        host: "10.0.0.10".into(),
-                        port: 6379,
-                    },
-                    vec![[0, 8191]],
-                ),
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: id1.into(),
-                        host: "10.0.0.11".into(),
-                        port: 6379,
-                    },
-                    vec![[8192, 16383]],
-                ),
+                (node(&id0, "10.0.0.10"), vec![[0, 16383]]),
+                (node(&id1, "10.0.0.11"), vec![]),
             ],
-            id1,
+            &id1,
         )
         .expect("valid 2-node map");
-        // In sync but replicates nothing -> no proposal.
-        assert_eq!(promotion_proposal(&map, true), None);
+        assert_eq!(promotion_proposal(&map, true), None, "it is no replica");
+
+        map.set_primary(&id1, &id0).unwrap();
+        assert_eq!(promotion_proposal(&map, false), None, "a stale replica");
+        assert_eq!(
+            promotion_proposal(&map, true),
+            Some(ConfigCmd::FailOver { from: id0, to: id1 })
+        );
     }
 
     /// THE HA-8 LATCH FIX (regression): the in-sync verdict the promotion gate uses is LATCHED at

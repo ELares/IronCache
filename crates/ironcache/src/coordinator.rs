@@ -498,8 +498,8 @@ pub async fn run_drain_loop(
     }
     // HA-7d LIVE replica attach: ONLY in raft-governance mode (`ctx.raft.is_some()`). The
     // DEFAULT static path and the raft-control-plane-WITHOUT-replicas path are byte-unchanged:
-    // this is the SOLE invocation of `replica_attach`, gated here, and it does no work until an
-    // `AssignReplica` naming this node is committed into `ctx.cluster`. It installs this shard's
+    // this is the SOLE invocation of `replica_attach`, gated here, and it does no work until a
+    // `SetPrimary` naming this node is committed into `ctx.cluster`. It installs this shard's
     // primary repl observer + listener and spawns the replica control task on the shard's
     // LocalSet (the drain loop runs there), exactly the executor `spawn_on_shard` needs. It is
     // idempotent per shard (guarded), so a connection arriving before the drain loop's first

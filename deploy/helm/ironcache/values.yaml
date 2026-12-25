@@ -36,9 +36,9 @@ cluster:
   # `<pod>.<svc>.<ns>.svc.cluster.local`, lazily at Raft dial time.
 
   # WRITE-SIDE durability guardrail (min_replicas_to_write): the minimum in-sync
-  # replicas an owner must have before it ACCEPTS a write, so an acknowledged write
-  # survives that many node losses. 0 = disabled (Redis default). Keep 0 with this chart:
-  # the static topology has no replicas (runtime-Raft only), so >= 1 fails writes -NOREPLICAS.
+  # replicas an owner must have before it ACCEPTS a write, which limits what a failover
+  # can lose. 0 = disabled (Redis default). Keep 0 with this chart: every node has slots
+  # of its own and none is a replica, so >= 1 fails writes -NOREPLICAS.
   minReplicasToWrite: 0
   # Raft-log compaction threshold (entries above the last snapshot). Bounds the
   # on-disk log + restart replay.

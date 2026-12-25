@@ -677,146 +677,52 @@ fn free_contiguous_ports(n: usize) -> u16 {
     panic!("could not find {n} contiguous free ports after 256 attempts");
 }
 
-/// Boot a real RAFT-GOVERNANCE node (HA-4c) on `127.0.0.1:port` (single shard): cluster mode
-/// enabled, `cluster_mode = Raft`, with the shared `topology` (which supplies the voter set + the
-/// peer cluster-bus addresses) and this node's `announce_id`. The node spawns its Raft
-/// control-plane thread (a RAFTMSG listener on `port + 10000`, dialing each peer's bus port) and
-/// installs the shared `Arc<SlotMap>` the control plane governs as `ctx.cluster`. Slot ownership
-/// is NOT taken from the topology's static ranges here: it is established at runtime through
-/// committed `CLUSTER ADDSLOTS` proposals (the topology ranges are ignored in raft-mode, so the
-/// caller may leave them empty).
+/// The configuration of a node of a cluster with Raft (HA-4c). `topology` names the first voters and says where
+/// to find them. Slots that it gives to a node belong to that one as soon as the cluster has formed; without
+/// any, `CLUSTER ADDSLOTS` has to do that.
+#[must_use]
+pub fn raft_config_for_test(
+    port: u16,
+    shards: usize,
+    topology: ClusterTopology,
+    announce_id: &str,
+) -> Config {
+    Config {
+        cluster_enabled: true,
+        cluster_mode: ClusterMode::Raft,
+        cluster_topology: Some(topology),
+        cluster_announce_id: Some(announce_id.to_owned()),
+        ..test_config(port, shards)
+    }
+}
+
+/// Start a server with this configuration.
 ///
 /// # Panics
 ///
-/// Panics if the server fails to bind, OR if the topology fails to validate.
+/// Panics if the configuration is not valid or the server does not start.
+#[must_use]
+pub fn run_config_for_test(config: &Config) -> ShardSet {
+    config.validate().expect("the configuration is not valid");
+    run_server(config).expect("the server does not start")
+}
+
+/// Start a node of a cluster with Raft that has one shard ([`raft_config_for_test`]).
+///
+/// # Panics
+///
+/// Panics if the topology is not valid or the server does not start.
 #[must_use]
 pub fn run_raft_node_for_test(port: u16, topology: ClusterTopology, announce_id: &str) -> ShardSet {
-    run_raft_node_for_test_with(port, topology, announce_id, None)
+    run_config_for_test(&raft_config_for_test(port, 1, topology, announce_id))
 }
 
-/// Like [`run_raft_node_for_test`] but with an OPTIONAL short HA-8 `failover_timeout_secs`
-/// override (`Some(secs)`), so a failover test can drive a promotion in seconds instead of
-/// waiting the production default. `None` leaves the default. `replica_max_lag` keeps its default
-/// (generous, so an attached-and-caught-up replica is in-sync and thus promotable).
+/// Like [`run_raft_node_for_test`], but writes need `min_replicas_to_write` replicas (ADR-0026). Any replica
+/// that is attached counts, however far it is behind.
 ///
 /// # Panics
 ///
-/// Panics if the server fails to bind, OR if the topology fails to validate.
-#[must_use]
-pub fn run_raft_node_for_test_with(
-    port: u16,
-    topology: ClusterTopology,
-    announce_id: &str,
-    failover_timeout_secs: Option<u64>,
-) -> ShardSet {
-    let mut config = Config {
-        cluster_enabled: true,
-        cluster_mode: ClusterMode::Raft,
-        cluster_topology: Some(topology),
-        cluster_announce_id: Some(announce_id.to_owned()),
-        ..test_config(port, 1)
-    };
-    if let Some(secs) = failover_timeout_secs {
-        config.failover_timeout_secs = secs;
-    }
-    config
-        .validate()
-        .expect("test raft cluster topology must validate");
-    run_server(&config).expect("test raft cluster node failed to bind")
-}
-
-/// Like [`run_raft_node_for_test`] but with the WRITE-SIDE replication guardrail enabled
-/// (`min-replicas-to-write`, ADR-0026) at `min_replicas_to_write`, so a guardrail loopback test can
-/// drive an owner that REJECTS a write (`-NOREPLICAS`) until enough replicas are in sync. The lag
-/// bound (`min_replicas_max_lag`) is left generous so an attached + caught-up replica counts toward
-/// the quorum promptly; the failover timeout keeps its default.
-///
-/// # Panics
-///
-/// Panics if the server fails to bind, OR if the topology fails to validate.
-/// Like [`run_raft_node_for_test`] but ALSO returns the raft-mode [`RaftHandle`](ironcache_server::RaftHandle)
-/// (HA-prod-membership), so a test can observe the live Raft CONFIGURATION (voter / learner sets)
-/// directly via `RaftHandle::config` without a new wire surface.
-///
-/// # Panics
-///
-/// Panics if the server fails to bind, OR if the topology fails to validate.
-#[must_use]
-pub fn run_raft_node_with_handle(
-    port: u16,
-    topology: ClusterTopology,
-    announce_id: &str,
-) -> (ShardSet, Option<ironcache_server::RaftHandle>) {
-    let config = Config {
-        cluster_enabled: true,
-        cluster_mode: ClusterMode::Raft,
-        cluster_topology: Some(topology),
-        cluster_announce_id: Some(announce_id.to_owned()),
-        ..test_config(port, 1)
-    };
-    config
-        .validate()
-        .expect("test raft cluster topology must validate");
-    crate::serve::run_server_inner(&config).expect("test raft node failed to bind")
-}
-
-/// Like [`run_raft_joining_node_for_test`] but ALSO returns the raft-mode
-/// [`RaftHandle`](ironcache_server::RaftHandle), so a test can observe the joiner's adopted
-/// membership directly (HA-prod-membership).
-///
-/// # Panics
-///
-/// Panics if the server fails to bind, OR if the topology fails to validate.
-#[must_use]
-pub fn run_raft_joining_node_with_handle(
-    port: u16,
-    topology: ClusterTopology,
-    announce_id: &str,
-) -> (ShardSet, Option<ironcache_server::RaftHandle>) {
-    let config = Config {
-        cluster_enabled: true,
-        cluster_mode: ClusterMode::Raft,
-        cluster_topology: Some(topology),
-        cluster_announce_id: Some(announce_id.to_owned()),
-        cluster_raft_joining: true,
-        ..test_config(port, 1)
-    };
-    config
-        .validate()
-        .expect("test raft joining topology must validate");
-    crate::serve::run_server_inner(&config).expect("test raft joining node failed to bind")
-}
-
-/// Boot a real RAFT node that is JOINING an already-formed cluster at runtime (HA-prod-membership):
-/// `cluster_raft_joining = true`, so it boots as a NON-VOTER (it does not campaign and is not in the
-/// initial voter set) and learns it is a member only when the leader's committed `AddLearner` (then
-/// auto-promote `PromoteLearner`) entry replicates to it after an operator `CLUSTER MEET`. The
-/// `topology` lists ALL nodes (so the joiner derives every `NodeId` + bus address); `announce_id` is
-/// this joiner's id. Used by the membership loopback to bring up a 4th node that MEET stages in.
-///
-/// # Panics
-///
-/// Panics if the server fails to bind, OR if the topology fails to validate.
-#[must_use]
-pub fn run_raft_joining_node_for_test(
-    port: u16,
-    topology: ClusterTopology,
-    announce_id: &str,
-) -> ShardSet {
-    let config = Config {
-        cluster_enabled: true,
-        cluster_mode: ClusterMode::Raft,
-        cluster_topology: Some(topology),
-        cluster_announce_id: Some(announce_id.to_owned()),
-        cluster_raft_joining: true,
-        ..test_config(port, 1)
-    };
-    config
-        .validate()
-        .expect("test raft joining topology must validate");
-    run_server(&config).expect("test raft joining node failed to bind")
-}
-
+/// Panics if the topology is not valid or the server does not start.
 #[must_use]
 pub fn run_raft_node_for_test_min_replicas(
     port: u16,
@@ -824,20 +730,49 @@ pub fn run_raft_node_for_test_min_replicas(
     announce_id: &str,
     min_replicas_to_write: u32,
 ) -> ShardSet {
-    let config = Config {
-        cluster_enabled: true,
-        cluster_mode: ClusterMode::Raft,
-        cluster_topology: Some(topology),
-        cluster_announce_id: Some(announce_id.to_owned()),
+    run_config_for_test(&Config {
         min_replicas_to_write,
-        // A generous lag bound so a caught-up replica is counted in-sync quickly.
         min_replicas_max_lag: 1_000_000,
-        ..test_config(port, 1)
+        ..raft_config_for_test(port, 1, topology, announce_id)
+    })
+}
+
+/// Like [`run_raft_node_for_test`], but also returns the [`RaftHandle`](ironcache_server::RaftHandle), which
+/// shows the voters and learners that Raft has (HA-prod-membership).
+///
+/// # Panics
+///
+/// Panics if the topology is not valid or the server does not start.
+#[must_use]
+pub fn run_raft_node_with_handle(
+    port: u16,
+    topology: ClusterTopology,
+    announce_id: &str,
+) -> (ShardSet, Option<ironcache_server::RaftHandle>) {
+    let config = raft_config_for_test(port, 1, topology, announce_id);
+    config.validate().expect("the configuration is not valid");
+    crate::serve::run_server_inner(&config).expect("the server does not start")
+}
+
+/// Like [`run_raft_node_with_handle`], but the node joins a cluster that has formed already
+/// (HA-prod-membership): it is no voter and does not campaign, and learns that it is a member when the entry
+/// with which the leader adds it arrives, after a `CLUSTER MEET`. `topology` names ALL nodes.
+///
+/// # Panics
+///
+/// Panics if the topology is not valid or the server does not start.
+#[must_use]
+pub fn run_raft_joining_node_with_handle(
+    port: u16,
+    topology: ClusterTopology,
+    announce_id: &str,
+) -> (ShardSet, Option<ironcache_server::RaftHandle>) {
+    let config = Config {
+        cluster_raft_joining: true,
+        ..raft_config_for_test(port, 1, topology, announce_id)
     };
-    config
-        .validate()
-        .expect("test raft cluster topology must validate");
-    run_server(&config).expect("test raft cluster node failed to bind")
+    config.validate().expect("the configuration is not valid");
+    crate::serve::run_server_inner(&config).expect("the server does not start")
 }
 
 /// A server uses tokio where it cannot have io_uring. Where these tests run it must have it, or what runs

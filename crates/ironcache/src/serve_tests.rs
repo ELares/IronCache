@@ -1211,74 +1211,81 @@ fn redirect_for_keys_empty_is_none() {
 
 // ----- HA-7d replica-read routing (REPLICA_READ.md #147) -----
 //
-// `self` = node A owns the low half [0,8191]; node B owns [8192,16383]. We make A a REPLICA
-// of one of B's slots and assert: a READONLY read for that slot is served locally (None),
-// a WRITE is MOVED to B even under READONLY, and a non-READONLY read is MOVED to B.
+// `self` = node A is a REPLICA of node B, which owns all slots. We assert: a READONLY read is served
+// locally (None), a WRITE is MOVED to B even under READONLY, and a non-READONLY read is MOVED to B.
 
-/// `redirect_map()` plus: `self` (node A) is made a replica of a single B-owned slot. Returns
-/// `(map, foreign_replicated_key)` where the key hashes to that slot.
-fn redirect_map_with_self_replica() -> (ironcache_cluster::SlotMap, String) {
+/// `redirect_map()`, but node B owns all slots, and `self` (node A) is a replica of it. Returns
+/// `(map, key)`; the key belongs to B.
+fn redirect_map_of_a_replica() -> (ironcache_cluster::SlotMap, String) {
     let map = redirect_map();
-    let key = key_in_slot_range(8192, 16383); // B-owned
-    let slot = ironcache_protocol::key_slot(key.as_bytes());
-    // A (== self, RID_A) replicates this B-owned slot.
-    map.set_slot_replica(slot, RID_A)
-        .expect("RID_A is a known node");
-    (map, key)
+    let all: Vec<u16> = (0..ironcache_protocol::CLUSTER_SLOTS).collect();
+    map.give_slots(&all, RID_B).unwrap();
+    map.set_primary(RID_A, RID_B).unwrap();
+    (map, key_in_slot_range(8192, 16383))
+}
+
+/// The context of a node that is a replica, in sync with its primary if `in_sync`.
+fn ctx_of_a_replica(in_sync: bool) -> ServerContext {
+    let mut ctx = guardrail_ctx(0, 1);
+    ctx.cluster = Some(Arc::new(redirect_map_of_a_replica().0));
+    if in_sync {
+        let status = ctx.repl_status.as_ref().unwrap();
+        status.set_replica_attached("127.0.0.1", 7000, ironcache_repl::ReplOffset(0));
+    }
+    ctx
+}
+
+/// What `CLUSTER FAILOVER` with these words says to the node of `ctx`.
+fn failover_error(ctx: &ServerContext, words: &[&'static str]) -> String {
+    let words: Vec<_> = words.iter().map(|&word| bytes::Bytes::from(word)).collect();
+    build_failover(ctx, &words).unwrap_err().line()
 }
 
 #[test]
 fn cluster_failover_refuses_force_and_takeover() {
     // FORCE / TAKEOVER bypass the in-sync + committed-consensus safety gates: refuse them (#371).
-    let ctx = guardrail_ctx(0, 1);
-    assert!(
-        build_failover(&ctx, &[bytes::Bytes::from("FORCE")]).is_err(),
-        "FAILOVER FORCE must be refused"
-    );
-    assert!(
-        build_failover(&ctx, &[bytes::Bytes::from("TAKEOVER")]).is_err(),
-        "FAILOVER TAKEOVER must be refused"
-    );
-}
-
-#[test]
-fn cluster_failover_refuses_a_node_that_is_not_an_in_sync_replica() {
-    // THE DATA-SAFETY GATE: guardrail_ctx's fresh ReplNodeStatus is NOT a replica (role !=
-    // Replica), so replica_read_in_sync is false and the failover is refused. A non-in-sync
-    // node must never be promotable (promoting it would lose committed writes).
-    let ctx = guardrail_ctx(0, 1);
-    assert!(
-        build_failover(&ctx, &[]).is_err(),
-        "a non-in-sync node must not be promotable"
-    );
-}
-
-#[test]
-fn cluster_failover_of_an_in_sync_replica_proposes_promote_replica_for_its_slots() {
-    // The positive path: an IN-SYNC replica of some slots may take them over. `set_replica_attached`
-    // sets role=Replica + link up + node_offset == master_offset (lag 0, so is_in_sync is true),
-    // and `redirect_map_with_self_replica` makes RID_A (self) the replica of a slot.
-    let mut ctx = guardrail_ctx(0, 1);
-    ctx.cluster = Some(std::sync::Arc::new(redirect_map_with_self_replica().0));
-    ctx.repl_status.as_ref().unwrap().set_replica_attached(
-        "127.0.0.1",
-        7000,
-        ironcache_repl::ReplOffset(0),
-    );
-    let cmds = build_failover(&ctx, &[]).expect("an in-sync replica may fail over");
-    assert_eq!(cmds.len(), 1);
-    match &cmds[0] {
-        ironcache_raft::ConfigCmd::PromoteReplica { slots, new_primary } => {
-            assert!(!slots.is_empty(), "promotes the replicated slots");
-            assert_eq!(new_primary, RID_A, "names self as the new primary");
-        }
-        other => panic!("expected a PromoteReplica proposal, got {other:?}"),
+    let ctx = ctx_of_a_replica(true);
+    for word in ["FORCE", "TAKEOVER", "takeover"] {
+        let line = failover_error(&ctx, &[word]);
+        assert!(line.contains("not supported"), "{word}: {line}");
+    }
+    for words in [&["NOW"][..], &["FORCE", "TAKEOVER"]] {
+        assert_eq!(failover_error(&ctx, words), "-ERR syntax error");
     }
 }
 
 #[test]
+fn cluster_failover_refuses_a_node_that_is_not_an_in_sync_replica() {
+    // THE DATA-SAFETY GATE: the link to the primary was never up here, so replica_read_in_sync is
+    // false and the failover is refused. A non-in-sync node must never be promotable (promoting it
+    // would lose committed writes).
+    let line = failover_error(&ctx_of_a_replica(false), &[]);
+    assert!(line.contains("not in sync"), "{line}");
+}
+
+#[test]
+fn a_primary_has_nobody_to_take_over_from() {
+    let primary = guardrail_ctx(0, 1);
+    let expected = "-ERR You should send CLUSTER FAILOVER to a replica";
+    assert_eq!(failover_error(&primary, &[]), expected);
+    assert_eq!(failover_error(&primary, &["FORCE"]), expected);
+}
+
+#[test]
+fn cluster_failover_of_an_in_sync_replica_takes_over_from_its_primary() {
+    let commands = build_failover(&ctx_of_a_replica(true), &[]).unwrap();
+    assert_eq!(
+        commands,
+        [ironcache_raft::ConfigCmd::FailOver {
+            from: RID_B.to_owned(),
+            to: RID_A.to_owned(),
+        }]
+    );
+}
+
+#[test]
 fn replica_serves_readonly_read_locally() {
-    let (map, key) = redirect_map_with_self_replica();
+    let (map, key) = redirect_map_of_a_replica();
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
     // READONLY (replica_serves = true via readonly=true & GET is a read): served locally.
@@ -1290,13 +1297,36 @@ fn replica_serves_readonly_read_locally() {
 }
 
 #[test]
+fn a_replica_that_has_taken_over_serves_everything() {
+    let (map, key) = redirect_map_of_a_replica();
+    map.fail_over(RID_B, RID_A).unwrap();
+    let commands: [&[&[u8]]; 2] = [&[b"GET", key.as_bytes()], &[b"SET", key.as_bytes(), b"v"]];
+    for command in commands {
+        let route = route::classify(command[0]);
+        let redirect = |readonly| {
+            cluster_redirect(
+                &map,
+                route,
+                command[0],
+                &rreq(command),
+                readonly,
+                true,
+                None,
+                None,
+            )
+        };
+        assert_eq!((redirect(false), redirect(true)), (None, None));
+    }
+}
+
+#[test]
 fn replica_read_past_the_lag_bound_moves_to_owner() {
     // HA-8 staleness bound (REPLICA_READ.md, finishing the 7d TODO): a READONLY read for a
     // slot this node replicates is served LOCALLY only while IN SYNC. When the replica is NOT
     // in sync (link down OR lag > max_lag, surfaced as replica_in_sync = false), the SAME read
     // returns MOVED to the OWNER -- a stale replica never serves a stale read. (Contrast
     // `replica_serves_readonly_read_locally`, which passes in_sync = true and is served local.)
-    let (map, key) = redirect_map_with_self_replica();
+    let (map, key) = redirect_map_of_a_replica();
     let slot = ironcache_protocol::key_slot(key.as_bytes());
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
@@ -1308,7 +1338,7 @@ fn replica_read_past_the_lag_bound_moves_to_owner() {
 
 #[test]
 fn replica_moves_write_even_under_readonly() {
-    let (map, key) = redirect_map_with_self_replica();
+    let (map, key) = redirect_map_of_a_replica();
     let slot = ironcache_protocol::key_slot(key.as_bytes());
     let req = rreq(&[b"SET", key.as_bytes(), b"v"]);
     let route = route::classify(b"SET");
@@ -1320,7 +1350,7 @@ fn replica_moves_write_even_under_readonly() {
 
 #[test]
 fn replica_moves_non_readonly_read() {
-    let (map, key) = redirect_map_with_self_replica();
+    let (map, key) = redirect_map_of_a_replica();
     let slot = ironcache_protocol::key_slot(key.as_bytes());
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");

@@ -72,7 +72,7 @@ pub struct ClusterView {
     /// The min-replicas-max-lag bound (ADR-0026): a replica is in sync when its lag is `<= max_lag`.
     pub max_lag: u64,
     /// Whether the config-plane raft has a majority quorum (a recognized leader), so a
-    /// `PromoteReplica` fence can commit.
+    /// `FailOver` fence can commit.
     pub raft_quorum: bool,
     /// The id of the node that was the PRIMARY when the roll STARTED. The I/O layer records it once
     /// (roles flip on promotion, so it must be remembered): when this node's role flips to `Replica`,
@@ -132,7 +132,7 @@ impl ClusterView {
     }
 
     /// Has the promotion committed -- is the pre-roll primary now a REPLICA? `upgrade_step`'s
-    /// `primary_demoted` (the `PromoteReplica` fence flipped ownership away from it).
+    /// `primary_demoted` (the `FailOver` fence flipped ownership away from it).
     #[must_use]
     pub fn primary_demoted(&self) -> bool {
         self.old_primary_id.as_ref().is_some_and(|id| {

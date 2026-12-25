@@ -3607,9 +3607,7 @@ impl StateMachine for ConfigSm {
                 let _ = self.map.set_slot_node(*slot, node);
             }
             ConfigCmd::AssignSlots { node, slots } => {
-                for &slot in slots {
-                    let _ = self.map.set_slot_node(slot, node);
-                }
+                let _ = self.map.give_slots(slots, node);
             }
             ConfigCmd::UnassignSlots { slots } => {
                 // The inverse of AssignSlots: clear each slot's owner (owner=UNASSIGNED +
@@ -3620,22 +3618,15 @@ impl StateMachine for ConfigSm {
                     self.map.clear_slot_owner(slot);
                 }
             }
-            ConfigCmd::AssignReplica { node, slots } => {
-                // HA-7d: record `node` as the slot's replica in the parallel structure
-                // (deterministic across nodes, like the owner assignment above).
-                for &slot in slots {
-                    let _ = self.map.set_slot_replica(slot, node);
-                }
+            ConfigCmd::SetPrimary { node, primary } => {
+                let _ = self.map.set_primary(node, primary);
             }
-            ConfigCmd::PromoteReplica { slots, new_primary } => {
-                // HA-8 FAILOVER: flip each slot's OWNER to `new_primary` (set_slot_node keeps
-                // mine[] in lockstep, so the OLD primary's owns() goes false on apply -- the
-                // split-brain fence) and CLEAR `new_primary` from the slot's replica set (it is
-                // the owner now). Deterministic + idempotent, like the assignment arms above.
-                for &slot in slots {
-                    let _ = self.map.set_slot_node(slot, new_primary);
-                    self.map.clear_slot_replica(slot, new_primary);
-                }
+            ConfigCmd::FailOver { from, to } => {
+                // The OLD primary's owns() goes false on apply: the split-brain fence.
+                let _ = self.map.fail_over(from, to);
+            }
+            ConfigCmd::AssignReplica { .. } | ConfigCmd::PromoteReplica { .. } => {
+                unreachable!("only in the logs of older versions, which no test here has")
             }
             ConfigCmd::SetSlotMigrating { slot, dest } => {
                 // HA-6: NODE-RELATIVE -- only the slot's current OWNER (the SOURCE) carries a
@@ -4273,8 +4264,8 @@ fn slot_ownership_under_partition() {
 // =====================================================================
 // HA-8: FAILOVER (promotion) -- THE SPLIT-BRAIN GATE.
 //
-// A committed PromoteReplica transfers a slot's ownership from a (dead) primary
-// to an in-sync replica. The danger is SPLIT-BRAIN (two owners of a slot) and
+// A committed FailOver transfers the slots of a (dead) primary to an in-sync
+// replica. The danger is SPLIT-BRAIN (two owners of a slot) and
 // DATA LOSS (promoting a stale replica). These scenarios prove the APPLY-side
 // fence: across an entire partition/heal failover timeline, NO two nodes ever
 // `owns()` a slot at the SAME committed state, and the epoch advances on the
@@ -4301,7 +4292,7 @@ fn slot_ownership_under_partition() {
 /// Why epoch-keyed and not unconditional: during an ACTIVE partition a stale
 /// minority node sits at an EARLIER epoch (it cannot commit), still showing
 /// `owns()==true` for a slot it last owned, while the majority commits a
-/// PromoteReplica that gives a NEW owner the slot at a HIGHER epoch. That transient
+/// FailOver that gives a NEW owner the slot at a HIGHER epoch. That transient
 /// is NOT split-brain -- the two believe they own at DIFFERENT epochs, and a client
 /// touching the stale node gets MOVED carrying the OLD epoch (the system as a whole
 /// has advanced). The DANGEROUS thing -- two owners a client could see as
@@ -4403,7 +4394,7 @@ fn run_to_leader_in_group(
 /// promotes ONLY the replica it has marked in-sync (`in_sync_replica`); it asserts
 /// a too-stale replica (`stale_replica`) is NEVER named in a promotion. This is the
 /// same gate `replica_is_in_sync` enforces in production (the controller proposes
-/// PromoteReplica only for an in-sync candidate); here we prove the COMMITTED
+/// FailOver only for an in-sync candidate); here we prove the COMMITTED
 /// PROMOTION itself is split-brain-safe given that gate.
 #[allow(clippy::too_many_lines)]
 fn run_failover_split_brain_gate(
@@ -4456,23 +4447,18 @@ fn run_failover_split_brain_gate(
             },
         );
     }
-    // Record BOTH peers as replicas of the slots (AssignReplica). They are equal in
-    // the committed map; the lag gate (which one is in-sync) lives in the failover
-    // controller's decision, modeled below.
-    cluster.propose(
-        owner,
-        ConfigCmd::AssignReplica {
-            node: slot_id(in_sync_replica),
-            slots: slots.to_vec(),
-        },
-    );
-    cluster.propose(
-        owner,
-        ConfigCmd::AssignReplica {
-            node: slot_id(stale_replica),
-            slots: slots.to_vec(),
-        },
-    );
+    // BOTH peers are replicas of the owner. They are equal in the committed map; the
+    // lag gate (which one is in-sync) lives in the failover controller's decision,
+    // modeled below.
+    for replica in [in_sync_replica, stale_replica] {
+        cluster.propose(
+            owner,
+            ConfigCmd::SetPrimary {
+                node: slot_id(replica),
+                primary: slot_id(owner),
+            },
+        );
+    }
     cluster.run_steps(3_000);
     assert_3e_invariants(&cluster, &mut epochs);
     assert_at_most_one_owner_per_slot(&cluster);
@@ -4510,9 +4496,9 @@ fn run_failover_split_brain_gate(
     );
     cluster.propose(
         maj_leader,
-        ConfigCmd::PromoteReplica {
-            slots: slots.to_vec(),
-            new_primary: slot_id(new_primary),
+        ConfigCmd::FailOver {
+            from: slot_id(owner),
+            to: slot_id(new_primary),
         },
     );
     for _ in 0..25 {
@@ -4537,7 +4523,7 @@ fn run_failover_split_brain_gate(
     );
 
     // HEAL. The OLD primary, catching its Raft log up, applies the committed
-    // PromoteReplica: its `owns()` for the slots goes FALSE (it serves MOVED). The
+    // FailOver: its `owns()` for the slots goes FALSE (it serves MOVED). The
     // split-brain checker runs through the entire reconciliation.
     cluster.net.heal();
     for _ in 0..30 {
@@ -4565,6 +4551,15 @@ fn run_failover_split_brain_gate(
             Some((slot_host(new_primary), SLOT_PORT)),
             "seed {seed}: the old primary must MOVED slot {s} to the new owner's endpoint"
         );
+    }
+    // On every node the old primary and the other replica copy the new one now.
+    for id in cluster.ids.clone() {
+        let map = cluster.map(id);
+        assert_eq!(map.primary_of(&slot_id(new_primary)), None);
+        for copy in [owner, stale_replica] {
+            let primary = map.primary_of(&slot_id(copy));
+            assert_eq!(primary.as_deref(), Some(slot_id(new_primary).as_str()));
+        }
     }
     // No committed change was lost: every node's committed prefix agrees with the leader's.
     let final_leader = {
@@ -4625,7 +4620,7 @@ fn failover_split_brain_gate() {
 // dependency. The split-brain DST gate above models that gate at the DECISION level
 // -- the failover controller (the test) promotes ONLY the in-sync replica and
 // asserts it never names the stale one -- which is exactly how the production
-// controller consumes the predicate before proposing a `PromoteReplica`.
+// controller consumes the predicate before proposing a `FailOver`.
 
 // =====================================================================
 // HA-6: ONLINE SLOT MIGRATION -- THE CRASH-AT-FLIP GATE.
@@ -5277,9 +5272,9 @@ fn config_sm_snapshot_restore_round_trips() {
             slot: 100,
             node: slot_id(peer2),
         },
-        ConfigCmd::AssignReplica {
+        ConfigCmd::SetPrimary {
             node: slot_id(peer3),
-            slots: vec![0, 1],
+            primary: slot_id(id),
         },
         // slot 2 is owned by self, so MIGRATING toward peer2 holds (gated on owns()).
         ConfigCmd::SetSlotMigrating {
@@ -5313,7 +5308,10 @@ fn config_sm_snapshot_restore_round_trips() {
         b.serialize_committed(),
         "the restored map's committed view must match the source's"
     );
-    assert!(b.is_replica_of(0, &slot_id(peer3)) && b.is_replica_of(1, &slot_id(peer3)));
+    assert_eq!(
+        b.primary_of(&slot_id(peer3)).as_deref(),
+        Some(slot_id(id).as_str())
+    );
     assert_eq!(
         b.migration_state(2),
         ironcache_cluster::MigrationState::Migrating

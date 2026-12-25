@@ -5,9 +5,13 @@
 //! the other node. The words are read by the same functions as without Raft (`cmd_cluster`).
 
 use super::{ShardState, ascii_upper, encode_into, replica_read_in_sync};
+use crate::coordinator::Inbox;
+use crate::whole_keyspace::gather_node_keyspace;
 use bytes::Bytes;
+use ironcache_cluster::{SlotMap, SlotMutError};
 use ironcache_protocol::ErrorReply;
 use ironcache_raft::ConfigCmd;
+use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::cmd_cluster::{
     parse_address, parse_config_epoch, parse_slot_list, parse_slot_ranges, parse_slot_strict,
@@ -15,9 +19,10 @@ use ironcache_server::cmd_cluster::{
 };
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::split;
-use ironcache_server::{ConnState, Request};
+use ironcache_server::{ConnState, LeaderHint, ProposeOutcome, RaftHandle, Request};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 /// Handle a raft-mode `CLUSTER` MUTATOR by proposing the matching [`ConfigCmd`]
 /// through the control plane (HA-4c). Returns `Some(close)` (always `Some(false)`) when the
@@ -35,14 +40,18 @@ use std::rc::Rc;
 ///   * `DELSLOTS` / `DELSLOTSRANGE`  -> `UnassignSlots { slots }` (the parsed / range-expanded list)
 ///   * `FLUSHSLOTS`                  -> `UnassignSlots { slots }` (every slot THIS node owns in the
 ///     committed map; Redis FLUSHSLOTS clears the node's own slots)
+///   * `REPLICATE`                   -> `SetPrimary { node, primary }`
+///   * `FAILOVER`                    -> `FailOver { from: the primary, to: self_id }`
 ///
-/// On commit -> `+OK`; when this node is NOT the leader -> `-CLUSTERDOWN ...` (the client retries
-/// against the leader). The slot/argument validation mirrors the Redis error shapes the static
+/// Once this node has applied it -> `+OK`; when no leader can be reached -> `-CLUSTERDOWN ...` (the client
+/// tries again). The slot/argument validation mirrors the Redis error shapes the static
 /// `cmd_cluster` mutators use for the common cases. `commands_processed` is bumped exactly once
 /// (matching every other route), regardless of outcome.
 pub(crate) async fn try_raft_cluster_mutator(
     ctx: &ServerContext,
     conn: &ConnState,
+    inbox: &Inbox,
+    home: ShardId,
     state_rc: &Rc<RefCell<ShardState>>,
     request: &Request,
     out: &mut Vec<u8>,
@@ -54,16 +63,12 @@ pub(crate) async fn try_raft_cluster_mutator(
     // Build the ConfigCmd SEQUENCE for a recognized mutator, or return the appropriate immediate
     // error / None (non-mutator). `Err(reply)` is a validation error to send WITHOUT proposing;
     // `Ok(cmds)` is the ordered batch to propose+commit; `None` falls through to home dispatch.
-    //
-    // ADDSLOTS / ADDSLOTSRANGE prepend a self-`AddNode` (build_self_assign): they assign slots to
-    // THIS node, but a FOLLOWER's committed map does not yet know the leader's id (each node boots
-    // `empty_self` knowing only itself; MEET is leader -> peer). Committing `AddNode{self}` FIRST
-    // teaches every node the leader's id+endpoint, so the following `AssignSlots{self}` applies
-    // (and MOVED resolves) on every node. AddNode is idempotent on the leader's own table.
     let built: Result<Vec<ConfigCmd>, ErrorReply> = match (sub.as_slice(), args) {
-        (b"ADDSLOTS", slots) => parse_slot_list(slots).map(|slots| build_self_assign(ctx, slots)),
+        (b"ADDSLOTS", slots) => {
+            parse_slot_list(slots).and_then(|slots| build_self_assign(ctx, slots))
+        }
         (b"ADDSLOTSRANGE", ranges) => parse_slot_ranges(ranges, "cluster|addslotsrange")
-            .map(|slots| build_self_assign(ctx, slots)),
+            .and_then(|slots| build_self_assign(ctx, slots)),
         (b"SETSLOT", [slot, action, node @ ..]) => {
             build_setslot(ctx, slot, action, node).map(|c| vec![c])
         }
@@ -82,17 +87,8 @@ pub(crate) async fn try_raft_cluster_mutator(
         (b"SET-CONFIG-EPOCH", [epoch]) => {
             parse_config_epoch(epoch).map(|epoch| vec![ConfigCmd::SetConfigEpoch(epoch)])
         }
-        // HA-7d: `CLUSTER REPLICATE <node-id> <slot> [slot ...]` assigns `<node-id>` as a REPLICA
-        // of the listed slots (drives `AssignReplica`). The named node must already be known (a
-        // prior MEET / AddNode); the committed log order guarantees that, and the replica node
-        // then attaches to each slot OWNER's primary (full-sync + tail) and serves READONLY reads.
-        (b"REPLICATE", [node, slots @ ..]) => parse_slot_list(slots).map(|slots| {
-            let node = String::from_utf8_lossy(node).into_owned();
-            vec![ConfigCmd::AssignReplica { node, slots }]
-        }),
-        // HA-8 / #371: `CLUSTER FAILOVER` promotes THIS in-sync replica to owner of the slots it
-        // replicates via a committed `PromoteReplica` (the operator entry point to the same path the
-        // automatic failover uses). The in-sync gate (the data-safety crux) lives in `build_failover`.
+        (b"REPLICATE", [primary]) => build_replicate(ctx, inbox, home, primary).await,
+        (b"REPLICATE", [node, slots @ ..]) => build_replicate_for(ctx, node, slots),
         (b"FAILOVER", how) => build_failover(ctx, how),
         // DELSLOTS / DELSLOTSRANGE UN-assign the parsed / range-expanded slots (the inverse of
         // ADDSLOTS / ADDSLOTSRANGE; the SAME slot-parse helpers). FLUSHSLOTS UN-assigns every slot
@@ -113,7 +109,7 @@ pub(crate) async fn try_raft_cluster_mutator(
     };
 
     let cmds = match built {
-        Ok(cmds) => cmds,
+        Ok(cmds) => introducing_this_node(ctx, cmds),
         Err(reply) => {
             // A validation error (bad slot / arity / node id): reply now, do not propose.
             state_rc.borrow_mut().counters.on_command();
@@ -147,43 +143,24 @@ pub(crate) async fn try_raft_cluster_mutator(
 
     // Count the command once (matching the home / remote / fan-out paths), then propose each
     // ConfigCmd in order and await its commit. The whole mutator replies `+OK` only if EVERY
-    // entry commits; the FIRST NotLeader short-circuits to the `-CLUSTERDOWN` redirect (a
-    // follower never commits anything, so a partial batch cannot land).
+    // entry commits; the FIRST that does not ends it with `-CLUSTERDOWN`. The entries before that
+    // one stay, and do no harm: the client sends the command again, and they have no effect twice.
     state_rc.borrow_mut().counters.on_command();
     let handle = ctx
         .raft
         .as_ref()
         .expect("caller checked ctx.raft.is_some() before dispatching a raft mutator");
+    let mut last = None;
     for cmd in cmds {
-        if matches!(
-            handle.propose(cmd).await,
-            ironcache_server::ProposeOutcome::NotLeader
-        ) {
-            // No leader reachable (no leader recognized, or a forward to the leader timed out;
-            // with HA-9 forwarding a follower normally COMMITS transparently, so this is the
-            // genuine no-leader / timeout case). PROD-9: resolve the leader's ADVERTISED CLIENT
-            // endpoint (the SAME host:port `CLUSTER SHARDS` reports, dial-able by an operator) from
-            // the raft `leader_id` via the committed slot map, so the redirect NAMES where to reissue
-            // -- not the cluster-bus port (which is not a client target). Distinct messages for the
-            // resolvable-client, unresolvable-but-known-id (degrade), and no-leader-elected cases.
-            let msg = match ironcache_server::resolve_leader_hint(ctx) {
-                // SelfIsLeader is unreachable here (a self-leader commits rather than redirecting),
-                // but fold it into the no-leader retry text rather than panicking on an impossible
-                // state: if we somehow got NotLeader while believing we are the leader, a retry is
-                // the safe answer.
-                ironcache_server::LeaderHint::SelfIsLeader
-                | ironcache_server::LeaderHint::NoLeader => {
-                    "NOTLEADER no leader is currently elected; retry the CLUSTER write once a leader is elected"
-                        .to_owned()
-                }
-                ironcache_server::LeaderHint::Client(addr) => format!(
-                    "NOTLEADER the current raft leader is {addr}; reissue the CLUSTER write there"
-                ),
-                ironcache_server::LeaderHint::NodeId(id) => format!(
-                    "NOTLEADER this node is not the raft leader; the leader is raft node {id} (its client address is not yet known here); retry the CLUSTER write against the leader"
-                ),
-            };
-            encode_into(out, &Value::error(ErrorReply::clusterdown(msg)), conn.proto);
+        let ProposeOutcome::Committed(index) = handle.propose(cmd.clone()).await else {
+            encode_into(out, &Value::error(no_leader(ctx)), conn.proto);
+            return Some(false);
+        };
+        last = Some((index, cmd));
+    }
+    if let Some((index, cmd)) = last {
+        if let Err(reply) = applied_here(ctx, handle, index, &cmd).await {
+            encode_into(out, &Value::error(reply), conn.proto);
             return Some(false);
         }
     }
@@ -219,6 +196,74 @@ pub(crate) async fn try_raft_cluster_mutator(
     encode_into(out, &Value::ok(), conn.proto);
     // The connection stays open in every case (mirrors the static CLUSTER path).
     Some(false)
+}
+
+/// The reply when a change could not be committed: no leader is recognized, or a forward to it timed out (with
+/// HA-9 forwarding a follower normally COMMITS transparently).
+///
+/// PROD-9: it names the leader's ADVERTISED CLIENT endpoint (the SAME host:port `CLUSTER SHARDS` reports,
+/// dial-able by an operator), not the cluster-bus port, which is not a client target.
+fn no_leader(ctx: &ServerContext) -> ErrorReply {
+    ErrorReply::clusterdown(match ironcache_server::resolve_leader_hint(ctx) {
+        // SelfIsLeader is unreachable here (a self-leader commits rather than redirecting), but fold it
+        // into the no-leader retry text rather than panicking on an impossible state.
+        LeaderHint::SelfIsLeader | LeaderHint::NoLeader => {
+            "NOTLEADER no leader is currently elected; retry the CLUSTER write once a leader is elected"
+                .to_owned()
+        }
+        LeaderHint::Client(addr) => {
+            format!("NOTLEADER the current raft leader is {addr}; reissue the CLUSTER write there")
+        }
+        LeaderHint::NodeId(id) => format!(
+            "NOTLEADER this node is not the raft leader; the leader is raft node {id} (its client address is not yet known here); retry the CLUSTER write against the leader"
+        ),
+    })
+}
+
+/// How long the reply to a change waits for this node's own copy of the map.
+const OWN_COPY: Duration = Duration::from_secs(2);
+
+/// Waits until this node has applied the entry `index`, `cmd`, so that whoever asks it after the reply finds the
+/// change, and looks whether the entry had an effect: it was checked before, but somebody else may have
+/// changed the cluster at the same time.
+async fn applied_here(
+    ctx: &ServerContext,
+    handle: &RaftHandle,
+    index: u64,
+    cmd: &ConfigCmd,
+) -> Result<(), ErrorReply> {
+    let applied = tokio::time::timeout(OWN_COPY, handle.applied(index)).await;
+    if applied != Ok(true) {
+        // It is committed all the same.
+        return Ok(());
+    }
+    let map = slot_map(ctx)?;
+    let has_worked = match cmd {
+        ConfigCmd::SetPrimary { node, primary } => {
+            map.primary_of(node).as_deref() == Some(primary.as_str())
+        }
+        ConfigCmd::FailOver { to, .. } => map.primary_of(to).is_none(),
+        _ => true,
+    };
+    if has_worked {
+        Ok(())
+    } else {
+        Err(ErrorReply::err(
+            "Nothing was done, because the cluster has just changed. Look at CLUSTER NODES and try again",
+        ))
+    }
+}
+
+/// The map of the cluster. A node in raft mode always has it.
+fn slot_map(ctx: &ServerContext) -> Result<&SlotMap, ErrorReply> {
+    ctx.cluster
+        .as_deref()
+        .ok_or_else(ErrorReply::cluster_disabled)
+}
+
+/// `-ERR` with the text that Redis has for it.
+fn refused(why: &SlotMutError) -> ErrorReply {
+    ErrorReply::err(why.to_string())
 }
 
 /// The Raft-membership side of a raft-mode `CLUSTER MEET` / `FORGET` (HA-prod-membership), captured
@@ -260,7 +305,7 @@ enum MembershipIntent {
 /// StatefulSet pod) is reachable and a restarted pod's new IP is picked up, instead of the old code
 /// which dropped a DNS-named joiner's address (`None`) because it only accepted an IP literal.
 async fn apply_membership_intent(
-    handle: &ironcache_server::RaftHandle,
+    handle: &RaftHandle,
     intent: MembershipIntent,
     known_announce_ids: &[String],
 ) -> Option<String> {
@@ -351,30 +396,95 @@ async fn apply_membership_intent(
     }
 }
 
-/// Build the SELF-ASSIGN batch for `CLUSTER ADDSLOTS` / `ADDSLOTSRANGE` (HA-4c): a self-`AddNode`
-/// (so every node learns this node's id+endpoint before the assignment references it; idempotent
-/// on self) FOLLOWED by `AssignSlots { node: self, slots }`.
-fn build_self_assign(ctx: &ServerContext, slots: Vec<u16>) -> Vec<ConfigCmd> {
+/// `cmds`, and before them `AddNode` for this node, if one of them names it: a node starts with a map that
+/// has nobody but itself, and unless somebody has introduced it, it is the only one that knows it. The others
+/// would do nothing for a command with an id that they do not know. Nothing happens if they know it.
+fn introducing_this_node(ctx: &ServerContext, mut cmds: Vec<ConfigCmd>) -> Vec<ConfigCmd> {
     let (id, host, port) = self_node_endpoint(ctx);
-    vec![
-        ConfigCmd::AddNode {
-            id: id.clone(),
-            host,
-            port,
-        },
-        ConfigCmd::AssignSlots { node: id, slots },
-    ]
+    let names_it = |cmd: &ConfigCmd| match cmd {
+        ConfigCmd::AssignSlots { node, .. } | ConfigCmd::SetSlotOwner { node, .. } => *node == id,
+        ConfigCmd::SetSlotMigrating { dest, .. } => *dest == id,
+        ConfigCmd::SetSlotImporting { src, dest, .. } => *src == id || *dest == id,
+        ConfigCmd::SetPrimary { node, primary } => *node == id || *primary == id,
+        _ => false,
+    };
+    if cmds.iter().any(names_it) {
+        cmds.insert(0, ConfigCmd::AddNode { id, host, port });
+    }
+    cmds
 }
 
-/// Build the committed `ConfigCmd` for a manual `CLUSTER FAILOVER` (#371): promote THIS node from
-/// replica to OWNER of the slots it replicates, proposed + committed through the leader (the same
-/// raft path every other `ConfigCmd` mutator uses).
+/// `CLUSTER ADDSLOTS` / `ADDSLOTSRANGE` (HA-4c): the slots belong to this node from now on. Not on a replica:
+/// with slots of its own it would not be one any more.
+fn build_self_assign(ctx: &ServerContext, slots: Vec<u16>) -> Result<Vec<ConfigCmd>, ErrorReply> {
+    if slot_map(ctx)?.my_primary().is_some() {
+        return Err(ErrorReply::err("Please use ADDSLOTS only with masters."));
+    }
+    let node = self_node_endpoint(ctx).0;
+    Ok(vec![ConfigCmd::AssignSlots { node, slots }])
+}
+
+/// `CLUSTER REPLICATE <primary>`, as in Redis: THIS node becomes a replica of `primary`. It has to be empty,
+/// unless it is a replica already: then it only changes its primary, and what it has of the old one goes.
+async fn build_replicate(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    home: ShardId,
+    primary: &[u8],
+) -> Result<Vec<ConfigCmd>, ErrorReply> {
+    let map = slot_map(ctx)?;
+    let primary = String::from_utf8_lossy(primary).into_owned();
+    let node = self_node_endpoint(ctx).0;
+    map.may_replicate(&node, &primary)
+        .map_err(|why| refused(&why))?;
+    match map.primary_of(&node) {
+        Some(already) if *already == *primary => return Ok(Vec::new()),
+        Some(_) => {}
+        None => {
+            let databases = ctx.databases;
+            let keyspace = gather_node_keyspace(inbox, ctx, databases, 0, home.index).await;
+            if keyspace.iter().any(|db| db.keys > 0) {
+                return Err(refused(&SlotMutError::ReplicaNotEmpty));
+            }
+        }
+    }
+    Ok(vec![ConfigCmd::SetPrimary { node, primary }])
+}
+
+/// `CLUSTER REPLICATE <node> <slot> [<slot> ...]`, which Redis does not have: `node` becomes a replica of the
+/// node that owns these slots, and any node may be asked. It is no more than another way to name the primary: a
+/// replica has a copy of everything that its primary has, and nothing else.
+fn build_replicate_for(
+    ctx: &ServerContext,
+    node: &[u8],
+    slots: &[Bytes],
+) -> Result<Vec<ConfigCmd>, ErrorReply> {
+    let slots = parse_slot_list(slots)?;
+    let map = slot_map(ctx)?;
+    let node = String::from_utf8_lossy(node).into_owned();
+    let mut owners = slots.iter().map(|&slot| map.owner_id(slot));
+    let Some(primary) = owners.next().flatten() else {
+        return Err(ErrorReply::err("These slots belong to no node"));
+    };
+    if owners.any(|owner| owner.as_ref() != Some(&primary)) {
+        return Err(ErrorReply::err(
+            "These slots do not belong to one node, and a replica copies all that one node has",
+        ));
+    }
+    map.may_replicate(&node, &primary)
+        .map_err(|why| refused(&why))?;
+    let primary = String::from(primary);
+    Ok(vec![ConfigCmd::SetPrimary { node, primary }])
+}
+
+/// `CLUSTER FAILOVER` (#371): THIS node, a replica, takes the place of its primary, proposed + committed
+/// through the leader (the same raft path every other `ConfigCmd` mutator uses).
 ///
 /// DATA-SAFETY (the crux): refuse unless this node is an IN-SYNC replica, reusing the EXACT gate the
 /// AUTOMATIC promotion and the replica-read path use ([`replica_read_in_sync`]: `is_in_sync` within
 /// `replica_max_lag`, ADR-0026). So a manual failover can NEVER promote a node the automatic path
 /// would not, and a stale replica is never promoted (which would lose committed writes). The
-/// committed `PromoteReplica` then atomically transfers ownership + bumps the config epoch (the
+/// committed `FailOver` then atomically transfers ownership + bumps the config epoch (the
 /// split-brain fence: at most one owner per slot per epoch), and the OLD owner steps down on apply.
 /// There is a small check-to-commit window (the replica could fall behind before the entry commits),
 /// identical to the automatic path's; the epoch fence still guarantees no two committed owners.
@@ -385,39 +495,31 @@ pub(crate) fn build_failover(
     ctx: &ServerContext,
     how: &[Bytes],
 ) -> Result<Vec<ConfigCmd>, ErrorReply> {
-    // FORCE / TAKEOVER would bypass the safety gates; not supported (do not bypass, per #371).
-    if !how.is_empty() {
+    let by_force = match how {
+        [] => false,
+        [word] if matches!(ascii_upper(word).as_slice(), b"FORCE" | b"TAKEOVER") => true,
+        _ => return Err(ErrorReply::syntax_error()),
+    };
+    let Some(primary) = slot_map(ctx)?.my_primary() else {
+        return Err(ErrorReply::err(
+            "You should send CLUSTER FAILOVER to a replica",
+        ));
+    };
+    if by_force {
         return Err(ErrorReply::err(
             "CLUSTER FAILOVER FORCE/TAKEOVER is not supported (it would bypass the in-sync + \
              committed-consensus safety gates); use a bare CLUSTER FAILOVER",
         ));
     }
-    // THE DATA-SAFETY GATE: only an in-sync replica may take over (the SAME gate the automatic
-    // promotion uses). A non-replica / link-down / lagging node is refused here, never promoted.
     if !replica_read_in_sync(ctx) {
         return Err(ErrorReply::err(
-            "CLUSTER FAILOVER refused: this node is not an in-sync replica (not a replica, link \
-             down, or lagging past replica_max_lag); promoting it would risk losing committed writes",
+            "CLUSTER FAILOVER refused: this replica is not in sync (link down, or lagging past \
+             replica_max_lag); promoting it would risk losing committed writes",
         ));
     }
-    let Some(map) = ctx.cluster.as_ref() else {
-        return Err(ErrorReply::err(
-            "CLUSTER FAILOVER requires cluster mode with a slot map",
-        ));
-    };
-    // The slots this node currently replicates are exactly the slots it would take ownership of.
-    let slots: Vec<u16> = (0..ironcache_cluster::CLUSTER_SLOTS)
-        .filter(|&s| map.is_replica_of_self(s))
-        .collect();
-    if slots.is_empty() {
-        return Err(ErrorReply::err(
-            "CLUSTER FAILOVER refused: this node replicates no slots to take over",
-        ));
-    }
-    let (id, _host, _port) = self_node_endpoint(ctx);
-    Ok(vec![ConfigCmd::PromoteReplica {
-        slots,
-        new_primary: id,
+    Ok(vec![ConfigCmd::FailOver {
+        from: primary.id.into(),
+        to: self_node_endpoint(ctx).0,
     }])
 }
 
@@ -435,8 +537,8 @@ fn build_unassign(slots: Vec<u16>) -> Vec<ConfigCmd> {
 /// the running node's slots; an empty set (the node owns nothing) is a valid, degenerate batch.
 ///
 /// DOCUMENTED DIVERGENCE (same as the static `cluster_flushslots`): Redis errors `DB must be empty
-/// to perform CLUSTER FLUSHSLOTS.` when the keyspace is non-empty; IronCache has no per-slot key
-/// count index yet, so it cannot test DB-emptiness and proposes unconditionally.
+/// to perform CLUSTER FLUSHSLOTS.` when the keyspace is non-empty; this one proposes
+/// unconditionally.
 pub(crate) fn build_flushslots(ctx: &ServerContext) -> Vec<ConfigCmd> {
     // The committed map is always installed as ctx.cluster in raft-mode (the caller established
     // cluster_mode == Raft); collect the slots this node owns. If, defensively, no map is present,
@@ -455,19 +557,13 @@ pub(crate) fn build_flushslots(ctx: &ServerContext) -> Vec<ConfigCmd> {
 /// - `<slot> IMPORTING <id>` -> [`ConfigCmd::SetSlotImporting`] (destination-side handshake, HA-6).
 /// - `<slot> STABLE`         -> [`ConfigCmd::SetSlotStable`]    (clear/abort, HA-6).
 ///
-/// NODE/MIGRATING/IMPORTING take a node id; STABLE takes none.
+/// NODE/MIGRATING/IMPORTING take a node id, which must not be that of a replica; STABLE takes none.
 ///
 /// HA-6 (Finding 2): the `IMPORTING <src>` proposal carries an explicit `dest` so apply tags
 /// IMPORTING on EXACTLY the destination node (via `SlotMap::is_self`), never on a bystander
-/// non-owner. The wire command stays `SETSLOT <slot> IMPORTING <src>` (the operator names only the
-/// source). In IronCache's raft model every CLUSTER mutator is proposed by the LEADER (a follower
-/// replies `-CLUSTERDOWN`), so "the node running the command" is the leader, NOT the importer --
-/// using the local node id would tag the leader, which is wrong. The slot is already MIGRATING
-/// toward a known DEST (the MIGRATING step of the handshake committed first), so the builder reads
-/// the recorded migration peer (`migration_peer_id`) as the dest. If the slot is not yet migrating
-/// on the leader (a malformed handshake with no prior MIGRATING, or a single node issuing IMPORTING
-/// against itself), it falls back to the local node id -- the conservative choice that tags the
-/// running node, matching the standalone Redis-style case.
+/// non-owner. The wire command stays `SETSLOT <slot> IMPORTING <src>`, as in Redis, where it is sent
+/// to the destination. Here the SOURCE may get it too: it knows the destination from the MIGRATING
+/// step (`migration_peer_id`). Any other node takes itself for the destination.
 fn build_setslot(
     ctx: &ServerContext,
     slot: &[u8],
@@ -475,22 +571,24 @@ fn build_setslot(
     node: &[Bytes],
 ) -> Result<ConfigCmd, ErrorReply> {
     let slot = parse_slot_strict(slot)?;
-    let name = |node: &Bytes| String::from_utf8_lossy(node).into_owned();
+    let no_replica = |node: &Bytes| {
+        let node = String::from_utf8_lossy(node).into_owned();
+        match slot_map(ctx)?.primary_of(&node) {
+            None => Ok(node),
+            Some(_) => Err(ErrorReply::err("Target node is not a master")),
+        }
+    };
     match (ascii_upper(action).as_slice(), node) {
         (b"NODE", [node]) => Ok(ConfigCmd::SetSlotOwner {
             slot,
-            node: name(node),
+            node: no_replica(node)?,
         }),
         (b"MIGRATING", [dest]) => Ok(ConfigCmd::SetSlotMigrating {
             slot,
-            dest: name(dest),
+            dest: no_replica(dest)?,
         }),
         (b"IMPORTING", [src]) => {
-            // The dest is the node this slot is MIGRATING toward (the recorded migration peer the
-            // prior committed MIGRATING step set), so apply tags IMPORTING on EXACTLY that node --
-            // never on the leader (which proposes every mutator) or a bystander non-owner. Fall back
-            // to the local node id when the slot is not yet migrating on the leader (a handshake with
-            // no prior MIGRATING, or a node issuing IMPORTING against itself).
+            // The node that this slot is MIGRATING toward, which only its source knows, else this one.
             let dest = ctx
                 .cluster
                 .as_deref()
@@ -498,7 +596,7 @@ fn build_setslot(
                 .unwrap_or_else(|| self_node_endpoint(ctx).0);
             Ok(ConfigCmd::SetSlotImporting {
                 slot,
-                src: name(src),
+                src: no_replica(src)?,
                 dest,
             })
         }
@@ -528,11 +626,10 @@ const MAX_REBALANCE_APPLY_MOVES: usize = 128;
 /// operator flips caught-up slots in between, which lets `rebalance_moves` recompute). An empty batch
 /// (already balanced, or every move already in flight) commits nothing and replies `+OK`.
 fn build_rebalance_apply(ctx: &ServerContext) -> Result<Vec<ConfigCmd>, ErrorReply> {
-    let map = ctx
-        .cluster
-        .as_deref()
-        .ok_or_else(|| ErrorReply::err("This instance has cluster support disabled"))?;
-    Ok(rebalance_apply_cmds(map, MAX_REBALANCE_APPLY_MOVES))
+    Ok(rebalance_apply_cmds(
+        slot_map(ctx)?,
+        MAX_REBALANCE_APPLY_MOVES,
+    ))
 }
 
 /// The PURE core of [`build_rebalance_apply`] (#371): the `MIGRATING` + `IMPORTING` `ConfigCmd`s for
@@ -569,7 +666,7 @@ pub(crate) fn rebalance_apply_cmds(
 /// peer's `CLUSTER MYID` before falling back to the synth id. Generous enough for a one-round-trip
 /// loopback / LAN fetch, short enough that a MEET to a not-yet-up peer does not hang the serve
 /// path (it falls back and the cluster still forms). Read through the Runtime timer seam.
-const MEET_ID_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const MEET_ID_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Build the `AddNode { id, host, port }` ConfigCmd for raft-mode `CLUSTER MEET <ip> <port> [bus]`
 /// (HA-4c + item-7 id-reconciliation).
@@ -592,14 +689,13 @@ const MEET_ID_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_mil
 ///
 /// FALLBACK (peer unreachable): if the fetch fails or times out (the peer is not yet up, refuses,
 /// or returns a non-id reply), we FALL BACK to the deterministic `synth_meet_node_id` so a MEET to
-/// a transiently-down peer STILL makes progress and the cluster forms (the synth entry later
-/// reconciles when the peer comes up and is re-MEET'd, or via the cluster crate's defensive
-/// `SlotMap::dedup_nodes_by_endpoint`). This is the documented fallback the slice-3 static MEET
-/// also uses.
+/// a transiently-down peer STILL makes progress and the cluster forms. The server is in the table twice then,
+/// once it is up; the map takes both entries for one server. This is the documented fallback the slice-3
+/// static MEET also uses.
 ///
 /// SCOPING (no SWIM): this is a LIGHTWEIGHT id-reconciliation, deliberately NOT a SWIM/Lifeguard
 /// failure detector. Raft already provides the cluster's liveness + failover signal (heartbeats,
-/// elections, committed `PromoteReplica`), so a separate gossip failure detector would be
+/// elections, committed `FailOver`), so a separate gossip failure detector would be
 /// redundant. The only gap raft-mode MEET had was learning a peer's stable IDENTITY at join time,
 /// which one bounded `CLUSTER MYID` fetch closes; ongoing liveness stays Raft's job.
 ///

@@ -19,7 +19,6 @@ HERE="$(cd "$(dirname "$0")" && pwd)"; cd "$HERE"
 COMPOSE=(docker compose --env-file versions.env -f docker-compose.smoke.yml)
 NET=ic630_default
 ID1=1111111111111111111111111111111111111111
-ID3=3333333333333333333333333333333333333333
 rc() { docker run --rm --network "$NET" redis:7-alpine redis-cli -h "$1" -p 6379 "${@:2}" 2>&1 | tr -d '\r'; }
 
 cleanup() {
@@ -45,9 +44,9 @@ done
 for _ in $(seq 1 12); do rc ironcache-1 CLUSTER INFO | grep -q cluster_state:ok && break; sleep 3; done
 rc ironcache-1 CLUSTER INFO | grep -q cluster_state:ok || fail "cluster never reached cluster_state:ok"
 
-# --- 2. attach node-3 as a replica of node-1's slots ---------------------------------------------
+# --- 2. attach node-3 as a replica of node-1 -----------------------------------------------------
 echo "== attaching node-3 as a replica of node-1 =="
-rc ironcache-1 CLUSTER REPLICATE "$ID3" $(seq 0 16383) >/dev/null 2>&1 || true
+rc ironcache-3 CLUSTER REPLICATE "$ID1" >/dev/null 2>&1 || true
 for _ in $(seq 1 10); do rc ironcache-1 INFO replication | grep -q connected_slaves:1 && break; sleep 2; done
 rc ironcache-1 INFO replication | grep -q connected_slaves:1 || fail "node-3 never attached as a replica"
 echo "  versions before roll: node-1=$(rc ironcache-1 INFO server | grep -i ironcache_version) node-3=$(rc ironcache-3 INFO server | grep -i ironcache_version)"

@@ -176,7 +176,7 @@ pub struct NodeObservation {
 }
 
 /// The raft quorum signal parsed from `CLUSTER INFO` (#392): quorum is `cluster_state:ok` AND a
-/// recognized `cluster_raft_leader` (a leader that can COMMIT the `PromoteReplica` fence).
+/// recognized `cluster_raft_leader` (a leader that can COMMIT the `FailOver` fence).
 #[derive(Debug, Clone, Copy)]
 pub struct QuorumObservation {
     /// `cluster_state:ok`.
@@ -228,7 +228,7 @@ pub trait ClusterClient {
     ) -> Result<QuorumObservation, ClusterUpgradeError>;
 
     /// Commit the promotion of `node` (the chosen candidate) via `CLUSTER FAILOVER` (the server
-    /// re-checks its OWN in-sync gate + proposes the committed `PromoteReplica` epoch fence).
+    /// re-checks its OWN in-sync gate + proposes the committed `FailOver` epoch fence).
     ///
     /// # Errors
     /// A refusal (`-` reply) or a transport failure.
@@ -635,7 +635,7 @@ impl<C: ClusterClient, U: NodeUpgrader> LiveCluster<C, U> {
         let members = self.discover_members_any_seed()?;
         // 1b. #733: the AUTHORITATIVE per-node role is the `CLUSTER SHARDS` projection, NOT the node's
         // self-reported INFO `role`. A demoted old primary keeps reporting INFO `role:master` after a
-        // committed `PromoteReplica` (its self-role lags), which used to leave `primary_demoted` false
+        // committed `FailOver` (its self-role lags), which used to leave `primary_demoted` false
         // and short-circuit the roll to a FALSE success (the old primary never upgraded). `CLUSTER
         // SHARDS` moves it to `replica` immediately (ownership transferred), so we key roles off it.
         // A node absent from `CLUSTER SHARDS` (e.g. a slot-less voter) falls back to its INFO role.
@@ -865,7 +865,7 @@ impl<C: ClusterClient, U: NodeUpgrader> UpgradeActions for LiveCluster<C, U> {
         }
 
         // (c) COMMIT: only now, with the candidate provably holding every acked write, issue
-        //     CLUSTER FAILOVER (the server re-checks in-sync + commits the PromoteReplica epoch
+        //     CLUSTER FAILOVER (the server re-checks in-sync + commits the FailOver epoch
         //     fence). On failure, unpause and surface (fail closed).
         if let Err(e) = self.client.cluster_failover(&candidate) {
             let _ = self.pauser.unfreeze(&pause_target);
@@ -878,7 +878,7 @@ impl<C: ClusterClient, U: NodeUpgrader> UpgradeActions for LiveCluster<C, U> {
 
         // (e) #733 CONFIRM the promotion is VISIBLE to our own observer before returning, so the next
         //     planning tick does not re-derive a stale "not demoted" from a seed that has not yet
-        //     APPLIED the committed PromoteReplica. `cluster_failover` resolves on COMMIT (majority
+        //     APPLIED the committed FailOver. `cluster_failover` resolves on COMMIT (majority
         //     append + commit-advance); a FOLLOWER seed applies the entry into its SlotMap only on its
         //     next heartbeat, so its CLUSTER SHARDS can briefly still project the OLD owner as master.
         //     A stale re-derive would drive a spurious second Promote (the server's in-sync gate
@@ -1420,7 +1420,7 @@ fn flat_lookup<'a>(items: &'a [RawReply], key: &str) -> Option<&'a RawReply> {
 /// One member as projected by `CLUSTER SHARDS` (#733): its id AND its COMMITTED role for the shard
 /// (`master` = the slot owner, `replica` = a replica of the owner). This is the AUTHORITATIVE role
 /// source for the roll: a demoted old primary can keep reporting INFO `role:master` after a
-/// `PromoteReplica` failover (its self-role lags), but `CLUSTER SHARDS` projects it as a `replica`
+/// `FailOver` (its self-role lags), but `CLUSTER SHARDS` projects it as a `replica`
 /// immediately (ownership moved). The driver keys `primary_demoted` / `master_on_target` off THIS,
 /// not the node's self-reported INFO role (see [`LiveCluster::refresh`]).
 #[derive(Debug, Clone)]
@@ -1624,7 +1624,7 @@ mod tests {
         demote_leaves_committed_master: bool,
         /// #733 (confirm-poll test): how many `CLUSTER SHARDS` reads AFTER a failover still project the
         /// PRE-promotion ownership (a follower seed that has not yet APPLIED the committed
-        /// PromoteReplica). 0 = no lag. `cluster_failover` snapshots the pre-flip roles for this many
+        /// FailOver). 0 = no lag. `cluster_failover` snapshots the pre-flip roles for this many
         /// `discover_members` calls; `promote_candidate`'s confirm-poll must absorb it (no re-promote).
         promote_visibility_lag: u32,
         /// Runtime state for the lag above: the pre-promotion `(id, role)` projection + reads remaining.
@@ -1688,7 +1688,7 @@ mod tests {
             _seed: &ActuationTarget,
         ) -> Result<Vec<ShardMember>, ClusterUpgradeError> {
             let mut sim = self.sim.borrow_mut();
-            // #733: while a follower seed's applied slot map lags the committed PromoteReplica, CLUSTER
+            // #733: while a follower seed's applied slot map lags the committed FailOver, CLUSTER
             // SHARDS projects the PRE-promotion ownership. Serve the snapshot until the lag drains.
             let lagged = match &mut sim.lagging_roles {
                 Some((snapshot, ticks)) if *ticks > 0 => {

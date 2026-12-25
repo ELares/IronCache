@@ -587,8 +587,9 @@ impl HomeShard<'_> {
             b"PUBSUB" => return handle_pubsub(conn, inbox, id, request, out).await,
             b"ACL" => return handle_acl_command(ctx, conn, self.env, request, out),
             b"CLUSTER" if ctx.raft.is_some() => {
-                let changes = try_raft_cluster_mutator(ctx, conn, self.state_rc, request, out);
-                if changes.await.is_some() {
+                let state = self.state_rc;
+                let change = try_raft_cluster_mutator(ctx, conn, inbox, id, state, request, out);
+                if change.await.is_some() {
                     return;
                 }
             }

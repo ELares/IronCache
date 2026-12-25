@@ -42,7 +42,7 @@
 //! `ironcache_raft::tests::failover_split_brain_gate` (1000+ partition/heal timelines). So the
 //! sequencing part (b) makes the promotion EFFECT controllable: after the driver issues the
 //! failover the harness client flips the observed roles (candidate -> master, old primary ->
-//! replica), exactly as a committed `PromoteReplica` would, so the state machine advances
+//! replica), exactly as a committed `FailOver` would, so the state machine advances
 //! deterministically WITHOUT a real committed promotion.
 //!
 //! The same part also OVERLAYS the observed per-node VERSION from the controllable roll model:
@@ -961,7 +961,7 @@ impl RollState {
         self.resync.get(id).copied().unwrap_or(0)
     }
     /// The effective role: the REAL observed role before any promotion; after the injected failover
-    /// the candidate is master and the old primary a replica (exactly a committed PromoteReplica).
+    /// the candidate is master and the old primary a replica (exactly a committed FailOver).
     fn effective_role(&self, id: &str, real_role: NodeRole) -> NodeRole {
         match &self.promoted {
             Some(c) if id == c => NodeRole::Master,
@@ -1078,7 +1078,7 @@ impl ClusterClient for RollHarnessClient {
         // Do NOT drive a real committed promotion: a loopback self-promotion is not deterministic
         // (raft_cluster.rs:1508), and its correctness is DST-proven by
         // ironcache_raft::tests::failover_split_brain_gate. Record it and flip the observed roles so
-        // the NEXT refresh advances exactly as a committed PromoteReplica would.
+        // the NEXT refresh advances exactly as a committed FailOver would.
         let mut st = self.state.borrow_mut();
         st.failovers += 1;
         st.promoted = Some(node.id.clone());

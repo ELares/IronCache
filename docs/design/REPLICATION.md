@@ -2,13 +2,13 @@
 
 Issue: #77. Decisions: ADR-0026 (asynchronous primary/replica is the default, WAIT
 is a bounded durability floor not a consistency mode; the loss window is named and
-guardrails ship on). Related: #76 (the consistency-model decision ADR-0026
-records), SNAPSHOT.md (#60, the forkless diskless full-sync stream this reuses as
-its bulk channel), CONTROL_PLANE.md (#73, where consensus and failover live, out
-of scope here), MIGRATION.md (#75, whose per-slot mutation stream shares this
-offset-cursor shape), DISTRIBUTION.md (#68, clustering umbrella), #147 (replica-
-read contract), #78 (the opt-in strongly-consistent tier layered on this
-baseline).
+guardrails ship on), ADR-0036 (a replica copies a whole node). Related: #76 (the
+consistency-model decision ADR-0026 records), SNAPSHOT.md (#60, the forkless
+diskless full-sync stream this reuses as its bulk channel), CONTROL_PLANE.md (#73,
+where consensus and failover live, out of scope here), MIGRATION.md (#75, whose
+per-slot mutation stream shares this offset-cursor shape), DISTRIBUTION.md (#68,
+clustering umbrella), #147 (replica-read contract), #78 (the opt-in
+strongly-consistent tier layered on this baseline).
 
 ## Goal and scope
 
@@ -26,6 +26,15 @@ strong-consistency tier are out of scope (CONTROL_PLANE.md #73, #78), as is the
 read contract (#147).
 
 ## Design
+
+### Who copies whom
+
+Replication is between nodes (ADR-0036). A replica has a copy of everything that one
+other node, its primary, has, and owns no slots. The slot map of the cluster says who the
+primary of each node is (`SlotMap::primary_of`), so the replicas of a slot are those of its
+owner, also after the slot has moved. Two entries of the Raft log change it: `SetPrimary`
+makes a node the replica of another one, and `FailOver` gives all slots of a node to one of
+its replicas, which its other replicas and the node itself then copy.
 
 ### Stream identity: (replid, byte-offset)
 

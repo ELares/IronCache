@@ -32,6 +32,7 @@
 //! at the max; rejected once peers are known) are wrong for a log-driven counter and would let
 //! distinct ownership states share an epoch.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ironcache_cluster::{NodeEntry, SlotMap};
@@ -113,9 +114,7 @@ impl StateMachine for ConfigSm {
                 let _ = self.map.set_slot_node(*slot, node);
             }
             ConfigCmd::AssignSlots { node, slots } => {
-                for &slot in slots {
-                    let _ = self.map.set_slot_node(slot, node);
-                }
+                let _ = self.map.give_slots(slots, node);
             }
             ConfigCmd::UnassignSlots { slots } => {
                 // The inverse of AssignSlots (the committed analog of CLUSTER DELSLOTS /
@@ -130,49 +129,33 @@ impl StateMachine for ConfigSm {
                     self.map.clear_slot_owner(slot);
                 }
             }
+            ConfigCmd::SetPrimary { node, primary } => {
+                let _ = self.map.set_primary(node, primary);
+            }
+            ConfigCmd::FailOver { from, to } => {
+                // The fence against two owners is exactly this apply: slots change hands in a failover ONLY
+                // through the committed log. A node that has not applied it yet is behind, at an older epoch;
+                // once it has, it owns nothing any more. Of two replicas that want to take over, the second one
+                // finds that it is no replica of `from` any more, and nothing happens.
+                let _ = self.map.fail_over(from, to);
+            }
             ConfigCmd::AssignReplica { node, slots } => {
-                // HA-7d: record `node` as the replica of each slot in the NEW parallel structure
-                // (set_slot_replica), NOT the owner bitmap. Deterministic across nodes (same map
-                // state + same command), so swallowing the unknown-node error keeps every node's
-                // apply identical; the leader proposes AddNode{node} before this, so the committed
-                // order never produces a spurious error.
-                for &slot in slots {
-                    let _ = self.map.set_slot_replica(slot, node);
+                // From the log of an older version: a replica of single slots. It copies their owner now.
+                let owner = slots.iter().find_map(|&slot| self.map.owner_id(slot));
+                if let Some(owner) = owner {
+                    let _ = self.map.set_primary(node, &owner);
                 }
             }
             ConfigCmd::PromoteReplica { slots, new_primary } => {
-                // HA-8 FAILOVER (the SOLE ownership-transfer-on-failover path). For each slot:
-                // (1) flip the OWNER to `new_primary` via the SAME `set_slot_node` path the other
-                // ownership commands use, which keeps `mine[]` in lockstep with `owner[]` (so the
-                // hot `owns()` bitmap is correct on every node, INCLUDING the old primary once it
-                // catches its log up: its `mine[slot]` goes false -> `owns()` false -> it serves
-                // MOVED); then (2) CLEAR `new_primary` from the slot's replica set (it is the owner
-                // now, not a replica). Deterministic across nodes (same map state + same command),
-                // so swallowing the unknown-node error keeps every node's apply identical; the
-                // promotion is proposed only after `new_primary` is a committed AddNode + replica,
-                // so the committed order never produces a spurious error. IDEMPOTENT: re-applying
-                // sets the same owner and re-clears an already-clear replica entry (a no-op).
-                //
-                // THE SPLIT-BRAIN FENCE is exactly this apply: promotion ownership flows ONLY
-                // through the committed log, so there is never a committed state in which two nodes
-                // both `owns()` a slot. The per-entry epoch bump advances the cluster config epoch
-                // monotonically, so a node holding stale ownership at an OLDER epoch is provably
-                // behind; a client hitting the old owner gets a standard MOVED redirect to the new
-                // owner (the redirect itself carries no epoch -- the epoch is the consensus-side
-                // ordering that guarantees the old owner stops owning once it applies this entry).
-                for &slot in slots {
-                    // #728/#730: capture the DEMOTED old owner BEFORE flipping, then re-home it as the
-                    // new owner's REPLICA so the CLUSTER SHARDS projection keeps listing it (else it is
-                    // omitted -> the rolling-upgrade driver's post-promotion membership check sees
-                    // `discovered=[new]` != inventory and aborts with a spurious drift).
-                    let old_owner = self.map.owner_id(slot);
-                    let _ = self.map.set_slot_node(slot, new_primary);
-                    self.map.clear_slot_replica(slot, new_primary);
-                    if let Some(old) = old_owner.as_deref() {
-                        if old != new_primary.as_str() {
-                            let _ = self.map.set_slot_replica(slot, old);
-                        }
-                    }
+                // From the log of an older version: a failover of single slots. Whoever had them becomes the
+                // replica of the new owner, unless it has other slots left (that is refused).
+                let owners: BTreeSet<Box<str>> = slots
+                    .iter()
+                    .filter_map(|&slot| self.map.owner_id(slot))
+                    .collect();
+                let _ = self.map.give_slots(slots, new_primary);
+                for owner in owners {
+                    let _ = self.map.set_primary(&owner, new_primary);
                 }
             }
             ConfigCmd::SetSlotMigrating { slot, dest } => {
@@ -192,8 +175,8 @@ impl StateMachine for ConfigSm {
                 // HA-6 DESTINATION-side: tag the slot IMPORTING from `src` on EXACTLY the `dest`
                 // node. NODE-RELATIVE: a committed ConfigCmd applies on EVERY node, so the tag must
                 // be set only where THIS node IS the destination. The discriminator is
-                // `is_self(dest)` (an endpoint compare against `me()`, mirroring `set_slot_node` /
-                // `is_replica_of_self` so the dual announce-id / synth-id identity is handled), NOT
+                // `is_self(dest)` (an endpoint compare against `me()`, mirroring `set_slot_node`
+                // so the dual announce-id / synth-id identity is handled), NOT
                 // `!owns()`: in an N>=3 cluster a BYSTANDER (a third node that is neither `src` nor
                 // `dest`) is ALSO a non-owner, so the old `!owns()` form tagged IT importing too --
                 // which, combined with a leaked one-shot ASKING, would serve a key on a wrong-owner
@@ -220,7 +203,7 @@ impl StateMachine for ConfigSm {
 
     fn snapshot(&self) -> Vec<u8> {
         // HA-3c (Raft section 7): serialize the applied config state -- the SHARED SlotMap's
-        // committed view (node table, owner / replica / migration per slot, epoch) plus this
+        // committed view (node table, owner / migration per slot, primaries, epoch) plus this
         // machine's log-driven epoch counter -- so a follower restored from it converges to the
         // SAME committed view. The layout is [u64 epoch][SlotMap committed-config bytes]: the
         // epoch counter leads, then the node-independent `serialize_committed` form. Both are a
@@ -386,258 +369,141 @@ mod tests {
         assert!(!map0.owns(1) && !map1.owns(0));
     }
 
-    /// HA-7d: a committed AssignReplica records the named node as the slot's REPLICA in the
-    /// parallel structure (NOT the owner bitmap, so owns() is unchanged), bumps the log-driven
-    /// epoch once, and is idempotent on re-apply.
-    #[test]
-    fn assign_replica_populates_replicas_bumps_epoch_and_is_idempotent() {
-        let map = Arc::new(SlotMap::empty_self(ID0, "127.0.0.1", 7000));
-        let mut sm = ConfigSm::new(Arc::clone(&map));
-        // ID0 owns [0,1]; ID1 (a known peer) replicates them.
-        sm.apply(&config_entry(
-            1,
-            ConfigCmd::AddNode {
-                id: ID1.to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 7001,
-            },
-        ));
-        sm.apply(&config_entry(
-            2,
-            ConfigCmd::AssignSlots {
-                node: ID0.to_owned(),
-                slots: vec![0, 1],
-            },
-        ));
-        let epoch_before = sm.config_epoch();
-        sm.apply(&config_entry(
-            3,
-            ConfigCmd::AssignReplica {
-                node: ID1.to_owned(),
-                slots: vec![0, 1],
-            },
-        ));
-        // The replica is recorded; ownership (owns()) is untouched.
-        assert!(map.is_replica_of(0, ID1) && map.is_replica_of(1, ID1));
-        assert!(
-            map.owns(0) && map.owns(1),
-            "AssignReplica must not change owns()"
-        );
-        assert!(
-            !map.is_replica_of(0, ID0),
-            "the owner is not recorded as a replica"
-        );
-        // Exactly one epoch bump for the one AssignReplica entry.
-        assert_eq!(sm.config_epoch(), epoch_before + 1);
-        assert_eq!(map.current_epoch(), sm.config_epoch());
-
-        // Idempotent re-apply: same replica, same epoch +1 per entry (deterministic), no change to
-        // the projection beyond the bump.
-        sm.apply(&config_entry(
-            4,
-            ConfigCmd::AssignReplica {
-                node: ID1.to_owned(),
-                slots: vec![0, 1],
-            },
-        ));
-        assert!(map.is_replica_of(0, ID1) && map.is_replica_of(1, ID1));
-        assert_eq!(sm.config_epoch(), epoch_before + 2);
+    /// What ID0, ID1 and ID2 have after the same log, in which each of them is added first.
+    fn three_views(log: &[ConfigCmd]) -> [Arc<SlotMap>; 3] {
+        let nodes = [(ID0, 7000), (ID1, 7001), (ID2, 7002)];
+        let added = nodes.map(|(id, port)| ConfigCmd::AddNode {
+            id: id.to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+        });
+        let views = nodes.map(|(id, port)| {
+            let map = Arc::new(SlotMap::empty_self(id, "127.0.0.1", port));
+            let mut sm = ConfigSm::new(Arc::clone(&map));
+            for (before, cmd) in added.iter().chain(log).enumerate() {
+                sm.apply(&config_entry(before as u64 + 1, cmd.clone()));
+                // Each entry counts, also one without effect.
+                assert_eq!(map.current_epoch(), before as u64 + 1);
+            }
+            map
+        });
+        // The same cluster in the eyes of all three.
+        let first = views[0].serialize_committed();
+        assert_eq!(views[1].serialize_committed(), first);
+        assert_eq!(views[2].serialize_committed(), first);
+        views
     }
 
-    /// HA-8 FAILOVER: a committed PromoteReplica flips each slot's OWNER to `new_primary`, CLEARS
-    /// `new_primary` from the slot's replica set, bumps the log-driven epoch once, keeps `mine[]`
-    /// in lockstep ON THE NEW OWNER (owns() true), and is idempotent on re-apply.
-    #[test]
-    fn promote_replica_flips_owner_clears_replica_bumps_epoch_and_is_idempotent() {
-        // Node ID1's view (self == ID1): ID0 owns [0,1]; ID1 replicates them; then ID1 is promoted.
-        let map = Arc::new(SlotMap::empty_self(ID1, "127.0.0.1", 7001));
-        let mut sm = ConfigSm::new(Arc::clone(&map));
-        sm.apply(&config_entry(
-            1,
-            ConfigCmd::AddNode {
-                id: ID0.to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 7000,
-            },
-        ));
-        sm.apply(&config_entry(
-            2,
-            ConfigCmd::AssignSlots {
-                node: ID0.to_owned(),
-                slots: vec![0, 1],
-            },
-        ));
-        sm.apply(&config_entry(
-            3,
-            ConfigCmd::AssignReplica {
-                node: ID1.to_owned(),
-                slots: vec![0, 1],
-            },
-        ));
-        // Pre-promotion: ID0 owns (so ID1 does not), ID1 is the replica.
-        assert!(
-            !map.owns(0) && !map.owns(1),
-            "ID0 owns pre-promotion, not self (ID1)"
-        );
-        assert!(map.is_replica_of(0, ID1) && map.is_replica_of(1, ID1));
-        let epoch_before = sm.config_epoch();
-        let map_epoch_before = map.current_epoch();
-
-        // PROMOTE ID1 (self) to owner of [0,1].
-        sm.apply(&config_entry(
-            4,
-            ConfigCmd::PromoteReplica {
-                slots: vec![0, 1],
-                new_primary: ID1.to_owned(),
-            },
-        ));
-        // The new owner is ID1 (self): owns() flips TRUE (mine[] in lockstep), replica cleared.
-        assert!(
-            map.owns(0) && map.owns(1),
-            "the promoted node now owns() the slots"
-        );
-        assert!(
-            !map.is_replica_of(0, ID1) && !map.is_replica_of(1, ID1),
-            "the promoted node is cleared from the replica set"
-        );
-        // #728/#730: the DEMOTED old owner (ID0) is RE-HOMED as the new owner's REPLICA, so the
-        // CLUSTER SHARDS projection keeps listing it. Without this, a rolling upgrade's post-promotion
-        // membership check sees only the new owner (discovered=[new]) and aborts with a spurious drift.
-        assert!(
-            map.is_replica_of(0, ID0) && map.is_replica_of(1, ID0),
-            "the demoted old owner is re-homed as the new owner's replica"
-        );
-        // Exactly one epoch bump for the one PromoteReplica entry (the split-brain fence: a stale
-        // client sees the advanced epoch in its MOVED).
-        assert_eq!(sm.config_epoch(), epoch_before + 1);
-        assert!(map.current_epoch() > map_epoch_before);
-        assert_eq!(map.current_epoch(), sm.config_epoch());
-
-        // Idempotent re-apply: same owner, replica stays clear, epoch advances +1 per entry.
-        sm.apply(&config_entry(
-            5,
-            ConfigCmd::PromoteReplica {
-                slots: vec![0, 1],
-                new_primary: ID1.to_owned(),
-            },
-        ));
-        assert!(map.owns(0) && map.owns(1));
-        assert!(!map.is_replica_of(0, ID1) && !map.is_replica_of(1, ID1));
-        assert!(
-            map.is_replica_of(0, ID0) && map.is_replica_of(1, ID0),
-            "the re-homed old owner stays the replica across an idempotent re-apply"
-        );
-        assert_eq!(sm.config_epoch(), epoch_before + 2);
+    /// The primaries of ID0, ID1 and ID2.
+    fn primaries(map: &SlotMap) -> [String; 3] {
+        [ID0, ID1, ID2].map(|id| map.primary_of(id).map_or("-".to_owned(), String::from))
     }
 
-    /// HA-8 THE SPLIT-BRAIN FENCE (apply-side): the OLD primary applying the SAME committed
-    /// PromoteReplica LOSES ownership (owns() -> false), so once it catches its Raft log up it
-    /// serves MOVED to the new owner -- there is no committed state with two owners.
-    #[test]
-    fn old_primary_loses_ownership_when_promotion_applies() {
-        // Node ID0's view (self == ID0): ID0 OWNS [0,1] (the old primary); ID1 replicates them.
-        let map = Arc::new(SlotMap::empty_self(ID0, "127.0.0.1", 7000));
-        let mut sm = ConfigSm::new(Arc::clone(&map));
-        sm.apply(&config_entry(
-            1,
-            ConfigCmd::AddNode {
-                id: ID1.to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 7001,
-            },
-        ));
-        sm.apply(&config_entry(
-            2,
-            ConfigCmd::AssignSlots {
-                node: ID0.to_owned(),
-                slots: vec![0, 1],
-            },
-        ));
-        sm.apply(&config_entry(
-            3,
-            ConfigCmd::AssignReplica {
-                node: ID1.to_owned(),
-                slots: vec![0, 1],
-            },
-        ));
-        // The old primary owns the slots before the promotion applies.
-        assert!(map.owns(0) && map.owns(1), "ID0 is the owner pre-promotion");
-
-        // The SAME committed PromoteReplica{ID1} applies here (the old primary's log catches up).
-        sm.apply(&config_entry(
-            4,
-            ConfigCmd::PromoteReplica {
-                slots: vec![0, 1],
-                new_primary: ID1.to_owned(),
-            },
-        ));
-        // THE FENCE: the old primary's owns() is now FALSE -> it serves MOVED to ID1, the new
-        // owner. moved_target resolves to ID1's advertised endpoint (port 7001).
-        assert!(
-            !map.owns(0) && !map.owns(1),
-            "the OLD primary loses ownership when the promotion applies (no two owners)"
-        );
-        assert_eq!(map.moved_target(0), Some(("127.0.0.1".to_owned(), 7001)));
-        assert_eq!(map.moved_target(1), Some(("127.0.0.1".to_owned(), 7001)));
+    fn assign(node: &str, slots: &[u16]) -> ConfigCmd {
+        ConfigCmd::AssignSlots {
+            node: node.to_owned(),
+            slots: slots.to_vec(),
+        }
     }
 
-    /// HA-8: two independent ConfigSms (the new owner's view and the old owner's view) fed the
-    /// IDENTICAL committed sequence including a PromoteReplica converge so that EXACTLY ONE node
-    /// owns each slot -- the linearizable-ownership property across a failover.
+    fn set_primary(node: &str, primary: &str) -> ConfigCmd {
+        ConfigCmd::SetPrimary {
+            node: node.to_owned(),
+            primary: primary.to_owned(),
+        }
+    }
+
+    fn fail_over(from: &str, to: &str) -> ConfigCmd {
+        ConfigCmd::FailOver {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        }
+    }
+
     #[test]
-    fn promote_replica_converges_to_one_owner_across_nodes() {
-        let seq = [
-            ConfigCmd::AddNode {
-                id: ID0.to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 7000,
-            },
-            ConfigCmd::AddNode {
-                id: ID1.to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 7001,
-            },
-            ConfigCmd::AssignSlots {
-                node: ID0.to_owned(),
-                slots: vec![10, 20],
-            },
-            ConfigCmd::AssignReplica {
-                node: ID1.to_owned(),
-                slots: vec![10, 20],
-            },
-            ConfigCmd::PromoteReplica {
-                slots: vec![10, 20],
-                new_primary: ID1.to_owned(),
-            },
+    fn a_failover_turns_the_roles_round_on_every_node() {
+        let mut log = vec![
+            assign(ID0, &[0, 1, 16_383]),
+            set_primary(ID1, ID0),
+            set_primary(ID2, ID0),
         ];
-        let map0 = Arc::new(SlotMap::empty_self(ID0, "127.0.0.1", 7000));
-        let map1 = Arc::new(SlotMap::empty_self(ID1, "127.0.0.1", 7001));
-        let mut sm0 = ConfigSm::new(Arc::clone(&map0));
-        let mut sm1 = ConfigSm::new(Arc::clone(&map1));
-        for (i, cmd) in seq.iter().enumerate() {
-            let idx = i as u64 + 1;
-            sm0.apply(&config_entry(idx, cmd.clone()));
-            sm1.apply(&config_entry(idx, cmd.clone()));
+        let [map0, map1, map2] = three_views(&log);
+        assert_eq!(primaries(&map0), ["-", ID0, ID0]);
+        for slot in [0, 1, 16_383] {
+            assert!(map0.owns(slot) && !map1.owns(slot) && !map2.owns(slot));
+            assert!(!map0.copies(slot) && map1.copies(slot) && map2.copies(slot));
         }
-        // Same log-driven epoch on both nodes.
-        assert_eq!(map0.current_epoch(), map1.current_epoch());
-        for slot in [10u16, 20] {
-            // The new owner (ID1) owns; the old owner (ID0) does NOT -> exactly one owner.
-            assert!(!map0.owns(slot), "old owner ID0 lost the slot {slot}");
-            assert!(map1.owns(slot), "new owner ID1 owns the slot {slot}");
-            // Both nodes resolve MOVED / ownership to the SAME endpoint (ID1, port 7001).
-            assert_eq!(
-                map0.moved_target(slot),
-                map1.moved_target(slot),
-                "nodes disagree on the owner of slot {slot} after failover"
-            );
-            assert_eq!(
-                map0.moved_target(slot),
-                Some(("127.0.0.1".to_owned(), 7001))
-            );
-            // The promoted node is the replica of NEITHER slot anymore (it is the owner).
-            assert!(!map0.is_replica_of(slot, ID1) && !map1.is_replica_of(slot, ID1));
+
+        // The first replica takes over. The second one wants to as well, but comes too late; the first one
+        // asks once more.
+        log.push(fail_over(ID0, ID1));
+        for late in [None, Some(fail_over(ID0, ID2)), Some(fail_over(ID0, ID1))] {
+            log.extend(late);
+            let [map0, map1, map2] = three_views(&log);
+            assert_eq!(primaries(&map0), [ID1, "-", ID1]);
+            for slot in [0, 1, 16_383] {
+                assert!(!map0.owns(slot) && map1.owns(slot) && !map2.owns(slot));
+                assert!(map0.copies(slot) && !map1.copies(slot) && map2.copies(slot));
+                // The old primary sends its clients to the new one.
+                let there = Some(("127.0.0.1".to_owned(), 7001));
+                assert_eq!(map0.moved_target(slot), there);
+                assert_eq!(map2.moved_target(slot), there);
+            }
         }
+    }
+
+    #[test]
+    fn a_replica_with_slots_of_its_own_is_none() {
+        // Refused by the command, but the log may say it.
+        let log = [
+            assign(ID0, &[0]),
+            assign(ID1, &[1]),
+            set_primary(ID1, ID0),
+            set_primary(ID2, ID0),
+            assign(ID2, &[2]),
+        ];
+        let [map0, map1, map2] = three_views(&log);
+        assert_eq!(primaries(&map0), ["-", "-", "-"]);
+        assert!(map0.owns(0) && map1.owns(1) && map2.owns(2));
+    }
+
+    /// Versions before ADR-0036 had replicas and failovers of single slots.
+    #[test]
+    fn the_log_of_an_older_version_is_understood() {
+        let replica = |node: &str, slots: &[u16]| ConfigCmd::AssignReplica {
+            node: node.to_owned(),
+            slots: slots.to_vec(),
+        };
+        let promoted = |slots: &[u16], node: &str| ConfigCmd::PromoteReplica {
+            slots: slots.to_vec(),
+            new_primary: node.to_owned(),
+        };
+        // ID2 is named for a slot that nobody has (without effect) and for some of the slots of ID0. ID0 is
+        // named for a slot of ID1: that was possible, and cost it its own data.
+        let mut log = vec![
+            assign(ID0, &[0, 1, 2]),
+            assign(ID1, &[5]),
+            replica(ID2, &[9]),
+            replica(ID2, &[8, 1, 2]),
+            replica(ID0, &[5]),
+        ];
+        let [map0, _, map2] = three_views(&log);
+        assert_eq!(primaries(&map0), ["-", "-", ID0]);
+        assert!(map2.copies(0) && map2.copies(1) && !map2.copies(5));
+
+        // Some slots change hands: both have slots now.
+        log.push(promoted(&[1, 2], ID2));
+        let [map0, _, map2] = three_views(&log);
+        assert_eq!(primaries(&map0), ["-", "-", "-"]);
+        assert!(map0.owns(0) && map2.owns(1) && map2.owns(2));
+
+        // The last one too: the old owner has nothing left, and copies the new one.
+        log.push(promoted(&[0], ID2));
+        log.push(promoted(&[0, 1, 2], ID2));
+        let [map0, _, map2] = three_views(&log);
+        assert_eq!(primaries(&map0), [ID2, "-", "-"]);
+        assert!(map0.copies(0) && map0.copies(2) && !map0.copies(5));
+        assert!(map2.owns(0) && map2.owns(1) && map2.owns(2));
     }
 
     /// HA-6: SetSlotMigrating / SetSlotImporting / SetSlotStable drive the parallel migration
@@ -859,53 +725,6 @@ mod tests {
             MigrationState::None,
             "the bystander (a non-owner non-dest) must NOT be tagged IMPORTING"
         );
-    }
-
-    /// HA-7d: two independent ConfigSms fed the IDENTICAL committed sequence (including an
-    /// AssignReplica) converge to the same (owner, replica) projection on both nodes -- the
-    /// linearizable-ownership property extended to the replica leg.
-    #[test]
-    fn assign_replica_converges_two_nodes() {
-        let seq = [
-            ConfigCmd::AddNode {
-                id: ID0.to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 7000,
-            },
-            ConfigCmd::AddNode {
-                id: ID1.to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 7001,
-            },
-            ConfigCmd::AssignSlots {
-                node: ID0.to_owned(),
-                slots: vec![0, 5, 100],
-            },
-            ConfigCmd::AssignReplica {
-                node: ID1.to_owned(),
-                slots: vec![0, 5, 100],
-            },
-        ];
-        let map0 = Arc::new(SlotMap::empty_self(ID0, "127.0.0.1", 7000));
-        let map1 = Arc::new(SlotMap::empty_self(ID1, "127.0.0.1", 7001));
-        let mut sm0 = ConfigSm::new(Arc::clone(&map0));
-        let mut sm1 = ConfigSm::new(Arc::clone(&map1));
-        for (i, cmd) in seq.iter().enumerate() {
-            let idx = i as u64 + 1;
-            sm0.apply(&config_entry(idx, cmd.clone()));
-            sm1.apply(&config_entry(idx, cmd.clone()));
-        }
-        assert_eq!(map0.current_epoch(), map1.current_epoch());
-        // Both nodes agree: ID0 owns the slots, ID1 replicates them (the id-based projection is
-        // index-independent, so it converges regardless of per-node table order).
-        for slot in [0u16, 5, 100] {
-            assert!(map0.owns(slot), "node0 view: ID0 owns {slot}");
-            assert!(!map1.owns(slot), "node1 view: ID0 (not self) owns {slot}");
-            assert!(
-                map0.is_replica_of(slot, ID1) && map1.is_replica_of(slot, ID1),
-                "both nodes agree ID1 replicates slot {slot}"
-            );
-        }
     }
 
     /// A committed `UnassignSlots` clears the owner of each named slot (the inverse of AssignSlots;

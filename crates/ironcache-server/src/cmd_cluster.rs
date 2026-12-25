@@ -48,7 +48,9 @@ use crate::cmd_util::{ascii_upper, parse_i64};
 use crate::dispatch::ServerContext;
 use crate::subcommands::{help, no_such, split, syntax_error};
 use bytes::Bytes;
+use ironcache_cluster::{Member, NodeEntry};
 use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
+use std::fmt::Write as _;
 
 /// `CLUSTER <subcommand> [args]` (CLUSTER_CONTRACT.md #70, slice 1). Matches on the
 /// UPPERCASED subcommand.
@@ -115,7 +117,7 @@ pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
         (b"REBALANCE", [mode]) => cluster_rebalance(ctx, Some(mode)),
         // In RAFT-governance mode, REPLICATE and FAILOVER (#371) are handled BEFORE this point by
         // the serve-layer raft mutator (`try_raft_cluster_mutator` proposes the committed
-        // `AssignReplica` / `PromoteReplica`), so they only reach here on a NON-raft single node,
+        // `SetPrimary` / `FailOver`), so they only reach here on a NON-raft single node,
         // where there are no replicas / no consensus path: keep the not-supported reply. RESET is
         // still deferred.
         (b"REPLICATE" | b"FAILOVER" | b"RESET", _) => Value::error(ErrorReply::err(format!(
@@ -388,7 +390,7 @@ fn cluster_meet(ctx: &ServerContext, host: &[u8], port: &[u8], bus_port: Option<
         Err(v) => return v,
     };
     let id = synth_node_id(&host, port);
-    map.meet(ironcache_cluster::NodeEntry {
+    map.meet(NodeEntry {
         id: id.into_boxed_str(),
         host: host.into_boxed_str(),
         port,
@@ -705,35 +707,41 @@ fn rebalance_target_map(node_id: &str, current: u32, target: u32) -> Value {
     ])
 }
 
-/// `CLUSTER SLOTS` -> an array with ONE slot range, `[0, 16383, [ip, port, node_id]]`,
-/// because the single-node cluster owns the entire slot space (slice-1 simplification).
-///
-/// Each range is `[start, end, [host, port, node_id], ...]` per Redis; we emit exactly one
-/// served-by triple (self). The host/port come from the boot config and the node id from
-/// `ctx.info`.
+/// `CLUSTER SLOTS` -> for each run of slots `[start, end, [host, port, node_id], ...]` as in Redis: the
+/// node that owns them comes first, then its replicas. Without a topology this node owns all slots.
 fn cluster_slots(ctx: &ServerContext) -> Value {
     match &ctx.cluster {
         Some(map) => {
-            // ONE owned snapshot of the node table, paired with ONE ranges() read; the
-            // `owner` index from ranges() indexes this snapshot.
-            let nodes = map.nodes();
-            let ranges = map
-                .ranges()
-                .into_iter()
-                .filter_map(|(start, end, idx)| {
-                    let n = nodes.get(idx)?;
-                    let served = served_by_triple(&n.host, n.port, &n.id);
-                    Some(Value::Array(Some(vec![
-                        Value::Integer(i64::from(start)),
-                        Value::Integer(i64::from(end)),
-                        served,
-                    ])))
-                })
+            let members = map.members();
+            let mut runs: Vec<((u16, u16), &Member)> = members
+                .iter()
+                .flat_map(|member| member.slots.iter().map(move |&run| (run, member)))
                 .collect();
-            Value::Array(Some(ranges))
+            runs.sort_unstable_by_key(|&(run, _)| run);
+            let served = |member: &Member| {
+                served_by_triple(&member.node.host, member.node.port, &member.node.id)
+            };
+            let ranges = runs.into_iter().map(|((first, last), primary)| {
+                let mut range = vec![
+                    Value::Integer(i64::from(first)),
+                    Value::Integer(i64::from(last)),
+                    served(primary),
+                ];
+                range.extend(replicas_of(&members, primary).map(served));
+                Value::Array(Some(range))
+            });
+            Value::Array(Some(ranges.collect()))
         }
         None => cluster_slots_singlenode(ctx),
     }
+}
+
+/// The replicas of `primary`.
+fn replicas_of<'a>(members: &'a [Member], primary: &'a Member) -> impl Iterator<Item = &'a Member> {
+    let its_id = Some(&primary.node.id);
+    members
+        .iter()
+        .filter(move |member| member.primary.as_ref() == its_id)
 }
 
 /// The slice-1 single-node `CLUSTER SLOTS`: one `[0, 16383, [bind, port, node_id]]` range.
@@ -770,84 +778,34 @@ fn served_by_triple_str(host: &str, port: u16, id: &str) -> Value {
     ]))
 }
 
-/// `CLUSTER SHARDS` -> an array with ONE shard owning the whole slot space (single-node
-/// cluster, slice-1 simplification).
-///
-/// Each shard is a map `{slots => [start, end], nodes => [<node-map>]}`; the one node is
-/// self, a master at `0` replication offset reporting `health: online`, exactly the fields
-/// Redis populates in `clusterReplyShards`.
+/// `CLUSTER SHARDS` -> for each node that owns slots a map
+/// `{slots => [start, end, ...], nodes => [<node-map>, ...]}` with the fields that Redis populates in
+/// `clusterReplyShards`: the owner as `master`, then its replicas. Without a topology this node owns all
+/// slots.
 fn cluster_shards(ctx: &ServerContext) -> Value {
     match &ctx.cluster {
         Some(map) => {
-            // One shard map per slot-OWNING node. Collect each node's coalesced ranges from
-            // `map.ranges()`, emit `{slots => [s0,e0, s1,e1, ...], nodes => [<master>, <replica>*]}`.
-            // The master node entry reports its REAL replication-offset + health (HA-7e); each
-            // node that REPLICATES one of the shard's slots is appended as a `role => replica`
-            // entry. In static mode (no replicas assigned, no repl status cell) this reduces to
-            // exactly the slice-2/3 projection: one master per shard at offset 0, health online.
-            let ranges = map.ranges();
-            let nodes = map.nodes();
-            // THIS node's live replication status, used to fill the real offset/health/role for
-            // the self entry (a node has live repl state only for ITSELF; peers keep the
-            // projection default). `None` -> the byte-compatible master/0/online default. Self is
-            // identified by the MAP's own `me()` id (the authority on which table entry is this
-            // node), so the status is applied to the right entry even if the same physical node
-            // appears under more than one id.
-            let self_status = ctx.repl_status.as_ref().map(|s| s.snapshot());
-            let self_id = map.me().id;
-            let shards = nodes
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, n)| {
-                    // The flat [start, end] integer pairs for THIS owner node, in slot order.
-                    let mut slots = Vec::new();
-                    let mut owned_slots: Vec<u16> = Vec::new();
-                    for &(start, end, owner) in &ranges {
-                        if owner == idx {
-                            slots.push(Value::Integer(i64::from(start)));
-                            slots.push(Value::Integer(i64::from(end)));
-                            owned_slots.push(start);
-                        }
-                    }
-                    // A node that owns no slots is not a shard MASTER (it appears, if at all, as a
-                    // replica under the shard it mirrors); skip it here.
-                    if slots.is_empty() {
-                        return None;
-                    }
-                    // The master node entry: real status iff it is self, else the projection default.
-                    let mut shard_nodes = vec![shard_node_entry(
-                        n,
-                        ShardRole::Master,
-                        node_status_for(n, &self_id, self_status.as_ref()),
-                    )];
-                    // Append each node that REPLICATES one of this shard's slots (HA-7d). The MVP
-                    // single-replica-per-slot means at most one replica per slot; dedup so a node
-                    // replicating several of the shard's slots appears once.
-                    let mut seen_replicas: Vec<usize> = Vec::new();
-                    let rep_slot = owned_slots.first().copied();
-                    if let Some(slot) = rep_slot {
-                        for rep_idx in map.replicas_of(slot) {
-                            let rep_idx = rep_idx as usize;
-                            if seen_replicas.contains(&rep_idx) {
-                                continue;
-                            }
-                            seen_replicas.push(rep_idx);
-                            if let Some(rep) = nodes.get(rep_idx) {
-                                shard_nodes.push(shard_node_entry(
-                                    rep,
-                                    ShardRole::Replica,
-                                    node_status_for(rep, &self_id, self_status.as_ref()),
-                                ));
-                            }
-                        }
-                    }
-                    Some(Value::Map(vec![
-                        (Value::bulk_str("slots"), Value::Array(Some(slots))),
-                        (Value::bulk_str("nodes"), Value::Array(Some(shard_nodes))),
-                    ]))
-                })
-                .collect();
-            Value::Array(Some(shards))
+            let members = map.members();
+            // The offset and the health of THIS node are the real ones; what the other nodes have, it
+            // does not know. It is found by the id that the map has for it.
+            let own_status = ctx.repl_status.as_ref().map(|s| s.snapshot());
+            let my_id = map.me().id;
+            let entry = |member: &Member, role: ShardRole| {
+                let status = node_status_for(&member.node, &my_id, own_status.as_ref());
+                shard_node_entry(&member.node, role, status)
+            };
+            let owners = members.iter().filter(|member| !member.slots.is_empty());
+            let shards = owners.map(|owner| {
+                let ends = owner.slots.iter().flat_map(|&(first, last)| [first, last]);
+                let slots = ends.map(|slot| Value::Integer(i64::from(slot))).collect();
+                let mut nodes = vec![entry(owner, ShardRole::Master)];
+                nodes.extend(replicas_of(&members, owner).map(|r| entry(r, ShardRole::Replica)));
+                Value::Map(vec![
+                    (Value::bulk_str("slots"), Value::Array(Some(slots))),
+                    (Value::bulk_str("nodes"), Value::Array(Some(nodes))),
+                ])
+            });
+            Value::Array(Some(shards.collect()))
         }
         None => cluster_shards_singlenode(ctx),
     }
@@ -855,8 +813,7 @@ fn cluster_shards(ctx: &ServerContext) -> Value {
 
 /// The role a node plays WITHIN a CLUSTER SHARDS shard map (HA-7e): the shard's master, or one of
 /// its replicas. Distinct from the node's globally-observed [`ironcache_repl::ReplRole`]; here it
-/// is the structural position in the projection (the owner is the master, an assigned replica is a
-/// replica).
+/// is the structural position in the projection (the owner is the master, its replicas are replicas).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShardRole {
     Master,
@@ -895,7 +852,7 @@ impl NodeShardStatus {
 /// caught up. (`fail` is reserved for a node believed down by the cluster, which the single-node
 /// repl status cannot determine alone; a master-believed-down judgment is HA-8 territory.)
 fn node_status_for(
-    node: &ironcache_cluster::NodeEntry,
+    node: &NodeEntry,
     self_id: &str,
     self_status: Option<&ironcache_repl::ReplStatusSnapshot>,
 ) -> NodeShardStatus {
@@ -959,11 +916,7 @@ fn cluster_shards_singlenode(ctx: &ServerContext) -> Value {
 ///
 /// A master with `status = NodeShardStatus::default_online()` renders EXACTLY the slice-2/3 bytes
 /// (role master, replication-offset 0, health online), so the static-mode projection is unchanged.
-fn shard_node_entry(
-    node: &ironcache_cluster::NodeEntry,
-    role: ShardRole,
-    status: NodeShardStatus,
-) -> Value {
+fn shard_node_entry(node: &NodeEntry, role: ShardRole, status: NodeShardStatus) -> Value {
     let role_str = match role {
         ShardRole::Master => "master",
         ShardRole::Replica => "replica",
@@ -1001,7 +954,7 @@ fn shard_node_entry(
 /// [`shard_node_entry`] with the default-online status, so the single-node bytes match Redis (and
 /// the multi-node master-default path) exactly.
 fn shard_node_map(host: &str, port: u16, id: &str) -> Value {
-    let node = ironcache_cluster::NodeEntry {
+    let node = NodeEntry {
         id: id.into(),
         host: host.into(),
         port,
@@ -1009,56 +962,39 @@ fn shard_node_map(host: &str, port: u16, id: &str) -> Value {
     shard_node_entry(&node, ShardRole::Master, NodeShardStatus::default_online())
 }
 
-/// `CLUSTER NODES` -> a RESP3 verbatim string (txt) with ONE line for self, owning the full
-/// `0-16383` slot range, in the Redis gossip text format
-/// `<id> <ip>:<port>@<cport> myself,master - 0 0 0 connected 0-16383\n` where
-/// `cport = port + 10000`.
+/// `CLUSTER NODES` -> a RESP3 verbatim string (txt) with one line for each node, in the Redis gossip text
+/// format, such as
+/// `<id> <ip>:<port>@<cport> myself,master - 0 0 0 connected 0-5460 6000\n` or
+/// `<id> <ip>:<port>@<cport> slave <id of its primary> 0 0 0 connected\n`, where `cport = port + 10000`.
 ///
-/// The listen `ip:port` comes from the boot config (`ctx.boot.bind`/`ctx.info.tcp_port`);
-/// self is `myself,master`, `connected`, owning the whole slot space (single-node cluster,
-/// slice-1 simplification). Redis replies CLUSTER NODES via `addReplyVerbatim(..., "txt")`,
-/// so this is a `VerbatimString` (it degrades to a bulk string under RESP2 automatically).
+/// Redis replies CLUSTER NODES via `addReplyVerbatim(..., "txt")`, so this is a `VerbatimString` (it
+/// degrades to a bulk string under RESP2 automatically).
 ///
 /// PROD-9: in RAFT mode, the node THIS node recognizes as the raft LEADER gets an extra `,leader`
-/// flag (e.g. `myself,master,leader` / `master,leader`) so a client can DISCOVER the leader from the
+/// flag (e.g. `myself,master,leader` / `slave,leader`) so a client can DISCOVER the leader from the
 /// introspection without trial-and-error. The flag is ADDED only when a raft leader is recognized
 /// and resolves to a table node; the single-node / static / no-leader paths are byte-identical.
 fn cluster_nodes(ctx: &ServerContext) -> Value {
     let Some(map) = &ctx.cluster else {
         return cluster_nodes_singlenode(ctx);
     };
-    // One gossip line per node, in table order; THIS node is flagged `myself,master`, the
-    // others `master`. Each node's served slot ranges (its coalesced runs from `map.ranges()`)
-    // are space-joined as the trailing field. ONE owned `nodes()` snapshot + ONE `ranges()`
-    // read, paired so the `owner` index from ranges() indexes this snapshot.
-    let ranges = map.ranges();
-    let nodes = map.nodes();
-    let self_id = map.me().id;
-    // The raft leader's announce id (PROD-9), if a leader is recognized and is in the table; the
-    // node with this id gets the extra `,leader` flag. `None` outside raft mode / when no leader is
-    // recognized, so those paths keep the byte-identical flags.
+    let my_id = map.me().id;
     let leader_id = leader_announce_id(ctx);
     let mut text = String::new();
-    for (node_idx, n) in nodes.iter().enumerate() {
-        let is_leader = leader_id.as_deref() == Some(n.id.as_ref());
-        let flags = match (n.id == self_id, is_leader) {
-            (true, true) => "myself,master,leader",
-            (true, false) => "myself,master",
-            (false, true) => "master,leader",
-            (false, false) => "master",
-        };
-        let owned: Vec<String> = ranges
-            .iter()
-            .filter(|&&(_, _, idx)| idx == node_idx)
-            .map(|&(start, end, _)| {
-                if start == end {
-                    start.to_string()
-                } else {
-                    format!("{start}-{end}")
-                }
-            })
-            .collect();
-        text.push_str(&node_line(&n.host, n.port, &n.id, flags, &owned.join(" ")));
+    for member in map.members() {
+        let mut flags = Vec::new();
+        if member.node.id == my_id {
+            flags.push("myself");
+        }
+        flags.push(if member.primary.is_some() {
+            "slave"
+        } else {
+            "master"
+        });
+        if leader_id.as_deref() == Some(&*member.node.id) {
+            flags.push("leader");
+        }
+        text.push_str(&node_line(&member, &flags.join(",")));
     }
     verbatim_txt(text.as_bytes())
 }
@@ -1066,27 +1002,37 @@ fn cluster_nodes(ctx: &ServerContext) -> Value {
 /// The slice-1 single-node `CLUSTER NODES` line: self owns the whole `0-16383` space, flagged
 /// `myself,master`, `connected`. Used when no static topology is configured.
 fn cluster_nodes_singlenode(ctx: &ServerContext) -> Value {
-    let last_slot = CLUSTER_SLOTS - 1;
-    let line = node_line(
-        &ctx.boot.bind.to_string(),
-        ctx.info.tcp_port,
-        ctx.info.cluster_node_id,
-        "myself,master",
-        &format!("0-{last_slot}"),
-    );
-    verbatim_txt(line.as_bytes())
+    let myself = Member {
+        node: NodeEntry {
+            id: ctx.info.cluster_node_id.into(),
+            host: ctx.boot.bind.to_string().into(),
+            port: ctx.info.tcp_port,
+        },
+        primary: None,
+        slots: vec![(0, CLUSTER_SLOTS - 1)],
+    };
+    verbatim_txt(node_line(&myself, "myself,master").as_bytes())
 }
 
-/// Build one Redis `CLUSTER NODES` gossip text line:
-/// `<id> <host>:<port>@<cport> <flags> <master> 0 0 0 connected <ranges>\n`.
+/// One line of `CLUSTER NODES`, as in Redis:
+/// `<id> <host>:<port>@<cport> <flags> <primary or -> 0 0 0 connected[ <slots>...]\n`.
 ///
-/// The cluster bus port is the listen port + 10000 (Redis's fixed offset). The `<master>`
-/// field is `-` (no replicas in slice 2). The trailing `\n` (NOT `\r\n`) terminates each line
-/// in the Redis NODES text format. `ranges` is the already-formatted served-slot field (e.g.
-/// `0-5460` or `0-100 200-300`).
-fn node_line(host: &str, port: u16, id: &str, flags: &str, ranges: &str) -> String {
-    let cport = u32::from(port) + 10_000;
-    format!("{id} {host}:{port}@{cport} {flags} - 0 0 0 connected {ranges}\n")
+/// The cluster bus port is the listen port + 10000 (Redis's fixed offset). The trailing `\n` (NOT `\r\n`)
+/// terminates each line in the Redis NODES text format.
+fn node_line(member: &Member, flags: &str) -> String {
+    let NodeEntry { id, host, port } = &member.node;
+    let cport = u32::from(*port) + 10_000;
+    let primary = member.primary.as_deref().unwrap_or("-");
+    let mut line = format!("{id} {host}:{port}@{cport} {flags} {primary} 0 0 0 connected");
+    for (first, last) in &member.slots {
+        if first == last {
+            let _ = write!(line, " {first}");
+        } else {
+            let _ = write!(line, " {first}-{last}");
+        }
+    }
+    line.push('\n');
+    line
 }
 
 /// A RESP3 verbatim string with the `txt` format (degrades to a bulk string under RESP2).
@@ -1170,10 +1116,12 @@ fn cluster_help() -> Value {
         "    Introduce another node into this node's cluster (run on the leader).",
         "FORGET <node-id>",
         "    Remove a node from the cluster.",
+        "REPLICATE <node-id>",
+        "    Make this node, which must be empty, a replica of <node-id>.",
         "REPLICATE <node-id> <slot> [<slot> ...]",
-        "    Make this node a replica of <node-id> for the named slots (per-slot form).",
+        "    Make <node-id> a replica of the node that owns these slots.",
         "FAILOVER",
-        "    Promote this in-sync replica to owner of the slots it replicates (FORCE/TAKEOVER unsupported).",
+        "    Let this in-sync replica take the place of its primary (FORCE/TAKEOVER unsupported).",
         "ADDSLOTS <slot> [<slot> ...]",
         "    Assign the named slots to this node.",
         "ADDSLOTSRANGE <start> <end> [<start> <end> ...]",
@@ -1940,7 +1888,7 @@ mod tests {
         );
     }
 
-    /// HA-7e: when THIS node (ID1) is a committed REPLICA of another node's slot AND its repl
+    /// HA-7e: when THIS node (ID1) is a REPLICA of another node AND its repl
     /// status says role=replica, the replica appears as a `role => replica` node entry under the
     /// owning master's shard, reporting its applied offset + health (online while the link is up,
     /// loading while down). The master entry stays a master. This exercises the
@@ -1949,10 +1897,11 @@ mod tests {
     #[test]
     fn shards_reports_replica_node_entry_with_offset_and_health() {
         let c = ctx_with_map(); // self == ID1
-        // Commit "self (ID1) replicates a slot OWNED by ID0 (the 0-5460 shard)", exactly as the
-        // ConfigSm apply does. ID0 owns slot 0.
+        // ID1 copies ID0, which owns the 0-5460 shard, exactly as the ConfigSm apply does it. For that
+        // it must not have slots of its own.
         let map = c.cluster.as_ref().unwrap();
-        map.set_slot_replica(0, MAP_ID1).expect("known node");
+        map.flush_slots();
+        map.set_primary(MAP_ID1, MAP_ID0).unwrap();
 
         // Publish this node's REPLICA status: attached to ID0's endpoint, link up, applied 77.
         let mut c = c;
@@ -2037,6 +1986,69 @@ mod tests {
             node_field(&id0_shard2[1], "health"),
             Some(Value::bulk_str("loading")),
             "a replica with a down link reports loading"
+        );
+    }
+
+    /// The map of `ctx_with_map`, but ID2 has the slots of ID1 as well, and ID1 copies it.
+    fn ctx_as_a_replica() -> ServerContext {
+        let c = ctx_with_map();
+        let map = c.cluster.as_ref().unwrap();
+        let slots: Vec<u16> = (0..CLUSTER_SLOTS).filter(|&s| map.owns(s)).collect();
+        map.give_slots(&slots, MAP_ID2).unwrap();
+        map.set_primary(MAP_ID1, MAP_ID2).unwrap();
+        c
+    }
+
+    #[test]
+    fn nodes_shows_whom_a_replica_copies() {
+        let body = text_body(&run(&ctx_as_a_replica(), &[b"CLUSTER", b"NODES"]));
+        assert_eq!(
+            body,
+            format!(
+                "{MAP_ID0} 10.0.0.10:7000@17000 master - 0 0 0 connected 0-5460\n\
+                 {MAP_ID1} 10.0.0.11:7001@17001 myself,slave {MAP_ID2} 0 0 0 connected\n\
+                 {MAP_ID2} 10.0.0.12:7002@17002 master - 0 0 0 connected 5461-16383\n"
+            )
+        );
+    }
+
+    #[test]
+    fn nodes_shows_single_slots_and_runs() {
+        let c = ctx_with_map();
+        let map = c.cluster.as_ref().unwrap();
+        map.flush_slots();
+        map.add_slots(&[6000, 6002, 6003]).unwrap();
+        let body = text_body(&run(&c, &[b"CLUSTER", b"NODES"]));
+        assert!(body.contains(" connected 6000 6002-6003\n"), "{body}");
+    }
+
+    #[test]
+    fn slots_shows_the_replicas_after_the_owner() {
+        let Value::Array(Some(ranges)) = run(&ctx_as_a_replica(), &[b"CLUSTER", b"SLOTS"]) else {
+            panic!("expected an array");
+        };
+        let node = |host: &str, port: i64, id: &str| {
+            Value::Array(Some(vec![
+                Value::bulk_str(host),
+                Value::Integer(port),
+                Value::bulk_str(id),
+            ]))
+        };
+        assert_eq!(
+            ranges,
+            [
+                Value::Array(Some(vec![
+                    Value::Integer(0),
+                    Value::Integer(5460),
+                    node("10.0.0.10", 7000, MAP_ID0),
+                ])),
+                Value::Array(Some(vec![
+                    Value::Integer(5461),
+                    Value::Integer(16383),
+                    node("10.0.0.12", 7002, MAP_ID2),
+                    node("10.0.0.11", 7001, MAP_ID1),
+                ])),
+            ]
         );
     }
 

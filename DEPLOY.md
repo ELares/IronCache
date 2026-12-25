@@ -648,10 +648,10 @@ supervisor has to grant that time and a little more: the StatefulSet's
 `--stop-timeout 60`. Raise the limit and the supervisor's time together for a large
 dataset.
 
-In a cluster,
-`min_replicas_to_write` bounds how many ACKNOWLEDGED writes a failover can lose to
-the async-replication window: an owner rejects a write unless it has that many
-in-sync replicas, so an acked write is known to be on that many nodes.
+In a cluster, `min_replicas_to_write` bounds how many ACKNOWLEDGED writes a failover can
+lose to the async-replication window: an owner refuses writes while it has fewer in-sync
+replicas than that. It does not wait for them, so the last writes may not have reached them.
+`WAIT` tells a client when they have.
 
 Each pod gets its own PVC via the StatefulSet `volumeClaimTemplate`
 (`ReadWriteOnce`, default 10Gi); set `persistence.storageClassName` to an SSD class
@@ -745,9 +745,9 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
   (drain, rolling node upgrade) takes at most one pod at a time, so a 3-node
   cluster always keeps its 2-node majority.
 - **Scaling / durability**: `min_replicas_to_write` is the write-side durability
-  knob -- raise it toward the replica count for stronger durability (an acked write
-  is on more nodes) at the cost of write availability when a replica is down. Slot
-  rebalancing onto newly added nodes is an online-migration operation (`CLUSTER
+  knob -- raise it toward the number of replicas that every owner has for stronger
+  durability (a failover loses less) at the cost of write availability when a replica is
+  down. Slot rebalancing onto newly added nodes is an online-migration operation (`CLUSTER
   SETSLOT` proposals through the Raft log); changing `replicas` in the chart adds
   pods + topology entries but the slot map is governed by Raft at runtime.
 
@@ -775,7 +775,7 @@ cluster_announce_id = "<HOST-A-40-hex-id>"   # the ONLY per-node line
 data_dir = "/var/lib/ironcache"
 save_interval_secs = 900
 save_min_changes = 1
-min_replicas_to_write = 0                    # see the -NOREPLICAS trap below
+min_replicas_to_write = 0                    # see "Replicas" below
 
 [[cluster_topology.nodes]]
 id = "<HOST-A-40-hex-id>"
@@ -820,14 +820,42 @@ redis-cli -c -h 10.0.0.1 cluster slots   # the three ranges above
 redis-cli -c -h 10.0.0.1 set smoke ok    # -c follows the -MOVED redirect to the owner
 ```
 
-**The -NOREPLICAS trap.** A static topology declares PRIMARY ownership only -- no
-node starts as a replica of any slot. So `min_replicas_to_write >= 1` on a fresh
-cluster fails EVERY write with `-NOREPLICAS Not enough good replicas to write.`
-Keep it 0 until replicas exist, then add them at runtime:
-`CLUSTER REPLICATE <node-id> <slot> [slot ...]` -- note the IronCache-specific
-PER-SLOT argument shape (Redis's `CLUSTER REPLICATE` takes a whole node and there
-is no `REPLICAOF`/`SLAVEOF` here). The replica full-syncs over the repl plane and
-serves reads only on `READONLY` connections.
+**Replicas.** Each of these nodes has a third of the data, and nobody else has a copy of
+it. A replica is a node of its own, as in Redis Cluster: it copies everything that one
+other node, its primary, has, and owns no slots. So for a replica of every node, run a
+second server on each host, for the node of ANOTHER host: say, A gets a replica of B, B one
+of C, and C one of A. It has a port and a `data_dir` of its own (with port 6380 it also needs
+16380 and 26380 open), and an entry in the topology of all nodes, without slots:
+
+```toml
+[[cluster_topology.nodes]]
+id = "<HOST-A-SECOND-40-hex-id>"
+host = "10.0.0.1"
+port = 6380
+slots = []
+```
+
+All six nodes vote. The cluster goes on as long as four of them are up, so any one host can
+fail.
+
+The topology does not say whose replica it is. Tell each of them once, when the cluster is
+up. The Raft log remembers it:
+
+```sh
+redis-cli -h 10.0.0.1 -p 6380 cluster replicate <HOST-B-40-hex-id>
+redis-cli -h 10.0.0.1 -p 6380 cluster nodes      # it is a "slave" of B now
+```
+
+A node that has slots, or keys, refuses that, as in Redis: a replica replaces all it has with
+the data of its primary. There is a second form, `CLUSTER REPLICATE <node-id> <slot> [slot
+...]`, which any node accepts for another one: that one becomes a replica of the node that
+owns these slots. (There is no `REPLICAOF`/`SLAVEOF`.) The replica then copies the data over
+the replication port, serves reads on connections that have sent `READONLY`, and takes over
+all slots of its primary when that has been gone for `failover_timeout_secs`.
+
+As long as an owner has no replica that is in sync, `min_replicas_to_write >= 1` fails EVERY
+write to it with `-NOREPLICAS Not enough good replicas to write.` So keep it 0 until all of
+them have one.
 
 **Scale-out (adding a fourth host).** The Raft-native join flow is: the new node
 boots as a NON-VOTER (`cluster_raft_joining = true` in its TOML, or

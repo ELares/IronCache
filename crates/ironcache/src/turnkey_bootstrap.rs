@@ -134,7 +134,7 @@ fn is_fresh_for_bootstrap(cluster: &SlotMap, raft: &RaftHandle) -> bool {
 ///
 /// ORDER MATTERS (the committed-log invariant the `ConfigSm` relies on): EVERY `AddNode` is emitted
 /// BEFORE ANY `AssignSlots`, so an assignment never references a node the table has not yet learned
-/// (the same ordering `build_self_assign`'s `AddNode`-then-`AssignSlots` keeps). The declared
+/// (the same ordering as `introducing_this_node` has). The declared
 /// `[start, end]` ranges are expanded inclusively into the flat slot list `AssignSlots` carries; the
 /// expansion mirrors `CLUSTER ADDSLOTSRANGE`'s. A node declaring no slots contributes only its
 /// `AddNode` (a primary-less member, e.g. a pure replica host in a future topology).

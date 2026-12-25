@@ -505,12 +505,11 @@ fn migration_decision(
 ///
 /// `replica_serves` is the HA-7d replica-read gate: `true` when the request is a READ on a
 /// READONLY connection (computed by the caller from `conn.readonly && !is_write`). When set, a
-/// slot this node does NOT own but IS a committed replica of ([`SlotMap::is_replica_of_self`]) is
+/// slot this node does NOT own but has a copy of, because its primary owns it ([`SlotMap::copies`]), is
 /// served LOCALLY (returns `None`), the replica-read leg of REPLICA_READ.md #147. A write, a
 /// non-READONLY read, or a slot this node neither owns nor replicates still returns `-MOVED` to
 /// the OWNER. `replica_serves` is `false` for every non-replica/non-readonly path, so the default
-/// (owner-only) routing is byte-unchanged; the cold `is_replica_of_self` check runs ONLY when a
-/// slot is already known foreign AND the connection opted into replica reads.
+/// (owner-only) routing is byte-unchanged.
 ///
 /// The redirect target is the OWNER node's advertised `host:port` (what the client should dial),
 /// never the bind address. `moved_target` resolves the owner's advertised endpoint under the
@@ -544,10 +543,14 @@ fn moved_if_unowned(
         return None;
     }
     // HA-7d replica read: a READONLY read for a slot this node replicates is served locally.
-    if replica_serves && map.is_replica_of_self(slot) {
+    if replica_serves && map.copies(slot) {
         return None;
     }
     let (host, port) = map.moved_target(slot)?;
+    if map.owns(slot) {
+        // It has become this node's in the meantime, for example by a failover.
+        return None;
+    }
     Some(ironcache_protocol::ErrorReply::moved(
         slot,
         &format!("{host}:{port}"),
@@ -1069,7 +1072,8 @@ pub(crate) async fn route_and_dispatch(
         && ctx.cluster_mode() == ironcache_config::ClusterMode::Raft
         && ctx.raft.is_some()
     {
-        if let Some(close) = try_raft_cluster_mutator(ctx, conn, state_rc, request, out).await {
+        let close = try_raft_cluster_mutator(ctx, conn, inbox, home, state_rc, request, out).await;
+        if let Some(close) = close {
             return close;
         }
         // Not a mutator (an introspection subcommand or a malformed CLUSTER): fall through to the
