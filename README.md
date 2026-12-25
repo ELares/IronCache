@@ -318,21 +318,21 @@ target/release/ironcache server
 
 ### Build features
 
-The published release binaries are built with **default features only**
-(`default = []` on the `ironcache` crate). Three opt-in build features exist, all
-from-source:
+A build from source has none of these unless you ask for them (`default = []` on the
+`ironcache` crate). The published Linux binaries and images are built with
+`io_uring_raw`:
 
-- **`io_uring`**: the Linux io_uring datapath. Enabling it is a TWO-step opt-in:
-  build with `cargo build --release -p ironcache --features io_uring` AND select it
-  at boot with `--runtime io_uring` (or `IRONCACHE_RUNTIME=io_uring`, or TOML
-  `runtime = "io_uring"`). It is honored only on a Linux build with the feature and
-  TLS off; in every other case (feature absent, non-Linux, TLS on) the boot LOGS a
-  one-line fallback and serves on tokio, never failing to start. It is NOT in the
-  published release binaries, and its measured wins are on PIPELINED workloads:
-  it ELIMINATES tokio's single-endpoint deep-pipeline cliff (+187% at pipeline
-  depth 32, artifact in
-  [docs/bench/IOURING_DATAPATH_BENCH.md](docs/bench/IOURING_DATAPATH_BENCH.md)),
-  at the cost of about 8% at pipeline 1 (no pipelining).
+- **`io_uring_raw`**: the Linux io_uring datapath. The server only uses it if you
+  choose it at boot, with `--runtime io_uring_raw` (or
+  `IRONCACHE_RUNTIME=io_uring_raw`, or TOML `runtime = "io_uring_raw"`). Where it
+  cannot work (feature absent, an old kernel, io_uring forbidden in a container, TLS
+  on) the server LOGS why and uses tokio instead. It is worth a try for very deep
+  pipelines on a single endpoint: +34% at pipeline depth 32, but 8 to 12% less than
+  tokio at depths of 1 to 16
+  ([docs/bench/COALESCING_REBENCH.md](docs/bench/COALESCING_REBENCH.md)). More in
+  [docs/design/IOURING_DATAPATH.md](docs/design/IOURING_DATAPATH.md).
+- **`io_uring`**: the older one, on top of `tokio-uring` (`--runtime io_uring`). It
+  does not build for musl, so it is in no published binary.
 - **`hugepages`**: backs the store tables and value blobs with transparent huge
   pages by appending `thp:always,metadata_thp:auto` to the baked-in jemalloc
   `malloc_conf`. The same behavior is available at RUNTIME on any binary (including

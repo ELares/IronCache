@@ -12,6 +12,7 @@
 //! cross-shard fan-out and the per-shard-gather introspection are genuinely exercised.
 
 use ironcache::test_support::run_server_for_test;
+use ironcache_runtime::bootstrap::ShardSet;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -20,6 +21,38 @@ use tokio::net::TcpStream;
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+ironcache::also_with_io_uring!(
+    cross_shard_delivery_and_receiver_count,
+    publish_counts_all_subscribers_and_zero_for_none,
+    subscribe_mode_gate_resp2_blocks_other_commands_resp3_allows,
+    subscribe_reply_shape_and_unsubscribe_all,
+    resp3_push_frame_vs_resp2_array_frame,
+    disconnect_cleanup_leaves_no_leak,
+    ping_while_subscribed_resp2_is_pong_array,
+    back_pressure_sheds_slow_consumer_and_publisher_stays_responsive,
+    single_shard_subscribe_publish_parity,
+    non_subscriber_hot_path_get_set_unchanged,
+    pattern_delivery_cross_shard,
+    exact_and_pattern_double_delivery_and_double_count,
+    punsubscribe_no_args_unsubscribes_all_patterns,
+    pubsub_introspection_cross_shard,
+    pubsub_introspection_single_shard_parity,
+    pubsub_unknown_subcommand_errors,
+    pattern_delivery_resp3_push_frame,
+    single_shard_pattern_delivery_parity,
+    fix_a_reset_clears_subscriptions_from_the_shard_table,
+    fix_b_resp2_subscriber_publish_and_pubsub_are_subscribe_mode_errors,
+    fix_c_subscribing_in_multi_is_rejected_and_execabort,
+    fix_d_flooded_non_reading_subscriber_is_disconnected,
+    fix_f_client_internal_verb_in_multi_dirties_and_execaborts,
+    fix_g_bare_pubsub_is_wrong_arity,
+    fix_h_pubsub_channels_and_numpat_reject_extra_args,
+    sharded_ssubscribe_spublish_delivery_and_count,
+    sharded_and_regular_namespaces_are_separate,
+    pubsub_shardchannels_and_shardnumsub,
+    sunsubscribe_stops_delivery_and_subscribe_mode_allows_ssubscribe,
+);
 
 /// Grab a free TCP port by binding an ephemeral listener and dropping it.
 fn free_port() -> u16 {
@@ -39,11 +72,24 @@ async fn connect_retry(port: u16) -> TcpStream {
     panic!("server never came up on port {port}");
 }
 
-/// Boot a multi-shard server, returning (handle, port).
-fn boot(shards: usize) -> (ironcache_runtime::bootstrap::ShardSet, u16) {
+/// A server that stops when it goes out of scope. The clients that a test has connected after it started
+/// are gone by then. It would wait for them for a few seconds otherwise.
+struct Server(Option<ShardSet>);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let stopped = self.0.take().unwrap().shutdown_and_join();
+        if !std::thread::panicking() {
+            stopped.unwrap();
+        }
+    }
+}
+
+/// Boot a multi-shard server, returning (server, port).
+fn boot(shards: usize) -> (Server, u16) {
     let port = free_port();
     let set = run_server_for_test(port, shards);
-    (set, port)
+    (Server(Some(set)), port)
 }
 
 // ---------------------------------------------------------------------------
@@ -229,7 +275,7 @@ fn cross_shard_delivery_and_receiver_count() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut a = connect_retry(port).await;
         let mut b = connect_retry(port).await;
         let mut abuf = Vec::new();
@@ -256,8 +302,6 @@ fn cross_shard_delivery_and_receiver_count() {
             .await
             .expect("A must receive the published message");
         assert_message(&msg, b"ch", b"hello");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -268,7 +312,7 @@ fn publish_counts_all_subscribers_and_zero_for_none() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         // Three subscribers on the same channel (they spread across shards via SO_REUSEPORT).
         let mut subs = Vec::new();
         for _ in 0..3 {
@@ -287,8 +331,6 @@ fn publish_counts_all_subscribers_and_zero_for_none() {
         // A channel nobody subscribed to: 0 receivers.
         let z = send_and_read(&mut pubc, &mut pb, &[b"PUBLISH", b"silent", b"x"]).await;
         assert_eq!(z, Resp::Integer(0), "PUBLISH to no subscribers returns 0");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -299,7 +341,7 @@ fn subscribe_mode_gate_resp2_blocks_other_commands_resp3_allows() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
 
         // RESP2 path: subscribe, then GET is rejected with the exact Redis error.
         let mut c = connect_retry(port).await;
@@ -324,8 +366,6 @@ fn subscribe_mode_gate_resp2_blocks_other_commands_resp3_allows() {
         assert_eq!(setr, Resp::Simple(b"OK".to_vec()), "RESP3 subscriber SET works");
         let getr = send_and_read(&mut d, &mut db, &[b"GET", b"k"]).await;
         assert_eq!(getr, Resp::Bulk(Some(b"v".to_vec())), "RESP3 subscriber GET works");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -336,7 +376,7 @@ fn subscribe_reply_shape_and_unsubscribe_all() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
         let mut c = connect_retry(port).await;
         let mut cb = Vec::new();
 
@@ -378,8 +418,6 @@ fn subscribe_reply_shape_and_unsubscribe_all() {
             last_count = count;
         }
         assert_eq!(last_count, 0, "UNSUBSCRIBE-all ends at running count 0");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -390,7 +428,7 @@ fn resp3_push_frame_vs_resp2_array_frame() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
 
         // RESP2 subscriber.
         let mut r2 = connect_retry(port).await;
@@ -427,8 +465,6 @@ fn resp3_push_frame_vs_resp2_array_frame() {
             assert_message(&m3, b"ch", b"v"),
             "RESP3 delivery is a `>` push"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -438,7 +474,7 @@ fn disconnect_cleanup_leaves_no_leak() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
 
         // We need the publisher to land on the SAME shard the subscriber used so the
         // disconnect cleanup is observable as a 0-count publish on that channel regardless of
@@ -463,8 +499,6 @@ fn disconnect_cleanup_leaves_no_leak() {
             Resp::Integer(0),
             "a disconnected subscriber leaves no leak"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -474,7 +508,7 @@ fn ping_while_subscribed_resp2_is_pong_array() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
         let mut c = connect_retry(port).await;
         let mut cb = Vec::new();
         let _ = send_and_read(&mut c, &mut cb, &[b"SUBSCRIBE", b"ch"]).await;
@@ -495,8 +529,6 @@ fn ping_while_subscribed_resp2_is_pong_array() {
         };
         assert_eq!(items[0], Resp::Bulk(Some(b"pong".to_vec())));
         assert_eq!(items[1], Resp::Bulk(Some(b"hi".to_vec())));
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -507,7 +539,7 @@ fn back_pressure_sheds_slow_consumer_and_publisher_stays_responsive() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
 
         // The slow consumer subscribes, reads ONLY its subscribe confirmation, then never
         // reads again.
@@ -552,8 +584,6 @@ fn back_pressure_sheds_slow_consumer_and_publisher_stays_responsive() {
             Resp::Integer(0),
             "publisher responsive; consumer gone"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -563,7 +593,7 @@ fn single_shard_subscribe_publish_parity() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(1);
+        let (_server, port) = boot(1);
         let mut a = connect_retry(port).await;
         let mut ab = Vec::new();
         let _ = send_and_read(&mut a, &mut ab, &[b"SUBSCRIBE", b"one"]).await;
@@ -582,8 +612,6 @@ fn single_shard_subscribe_publish_parity() {
             .await
             .expect("single-shard subscriber must receive");
         assert_message(&msg, b"one", b"v");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -594,7 +622,7 @@ fn non_subscriber_hot_path_get_set_unchanged() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut c = connect_retry(port).await;
         let mut cb = Vec::new();
         let setr = send_and_read(&mut c, &mut cb, &[b"SET", b"k", b"v"]).await;
@@ -604,8 +632,6 @@ fn non_subscriber_hot_path_get_set_unchanged() {
         // A PING on a non-subscriber is the normal +PONG simple string (NOT the pong array).
         let pong = send_and_read(&mut c, &mut cb, &[b"PING"]).await;
         assert_eq!(pong, Resp::Simple(b"PONG".to_vec()));
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -621,7 +647,7 @@ fn pattern_delivery_cross_shard() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut a = connect_retry(port).await;
         let mut b = connect_retry(port).await;
         let mut abuf = Vec::new();
@@ -647,8 +673,6 @@ fn pattern_delivery_cross_shard() {
             .await
             .expect("pattern subscriber must receive the pmessage");
         assert_pmessage(&msg, b"news.*", b"news.tech", b"x");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -659,7 +683,7 @@ fn exact_and_pattern_double_delivery_and_double_count() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut a = connect_retry(port).await;
         let mut abuf = Vec::new();
 
@@ -696,8 +720,6 @@ fn exact_and_pattern_double_delivery_and_double_count() {
             [b"message".to_vec(), b"pmessage".to_vec()],
             "one message + one pmessage delivered for a single PUBLISH"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -708,7 +730,7 @@ fn punsubscribe_no_args_unsubscribes_all_patterns() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
         let mut c = connect_retry(port).await;
         let mut cb = Vec::new();
 
@@ -744,8 +766,6 @@ fn punsubscribe_no_args_unsubscribes_all_patterns() {
             Resp::Integer(0),
             "no pattern subscribers after PUNSUBSCRIBE"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -756,7 +776,7 @@ fn run_pubsub_introspection(shards: usize) {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(shards);
+        let (_server, port) = boot(shards);
 
         // Several subscribers on a mix of channels + a pattern, spread across shards via
         // SO_REUSEPORT. Keep the sockets alive for the lifetime of the introspection.
@@ -832,9 +852,6 @@ fn run_pubsub_introspection(shards: usize) {
             Resp::Integer(1),
             "PUBSUB NUMPAT counts DISTINCT patterns globally (the same pattern on 2 conns is 1)"
         );
-
-        server.shutdown_and_join().unwrap();
-        drop(held);
     });
 }
 
@@ -854,7 +871,7 @@ fn pubsub_unknown_subcommand_errors() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
         let mut c = connect_retry(port).await;
         let mut cb = Vec::new();
         let err = send_and_read(&mut c, &mut cb, &[b"PUBSUB", b"BOGUS"]).await;
@@ -865,7 +882,6 @@ fn pubsub_unknown_subcommand_errors() {
             line,
             b"ERR unknown subcommand or wrong number of arguments for 'BOGUS'. Try PUBSUB HELP."
         );
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -875,7 +891,7 @@ fn pattern_delivery_resp3_push_frame() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut r3 = connect_retry(port).await;
         let mut r3b = Vec::new();
         hello3(&mut r3).await;
@@ -894,8 +910,6 @@ fn pattern_delivery_resp3_push_frame() {
             assert_pmessage(&m3, b"news.*", b"news.tech", b"v"),
             "RESP3 pattern delivery is a `>` push frame"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -905,7 +919,7 @@ fn single_shard_pattern_delivery_parity() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(1);
+        let (_server, port) = boot(1);
         let mut a = connect_retry(port).await;
         let mut ab = Vec::new();
         let _ = send_and_read(&mut a, &mut ab, &[b"PSUBSCRIBE", b"ev.*"]).await;
@@ -924,8 +938,6 @@ fn single_shard_pattern_delivery_parity() {
             .await
             .expect("single-shard pattern subscriber must receive");
         assert_pmessage(&msg, b"ev.*", b"ev.login", b"v");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -952,7 +964,7 @@ fn fix_a_reset_clears_subscriptions_from_the_shard_table() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut a = connect_retry(port).await;
         let mut ab = Vec::new();
 
@@ -1009,8 +1021,6 @@ fn fix_a_reset_clears_subscriptions_from_the_shard_table() {
             .await
             .expect("re-subscribed connection must receive on its fresh push channel");
         assert_message(&msg, b"ch", b"again");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1023,7 +1033,7 @@ fn fix_b_resp2_subscriber_publish_and_pubsub_are_subscribe_mode_errors() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
 
         // RESP2 subscriber: PUBLISH and PUBSUB are both rejected with the subscribe-mode error.
         let mut c = connect_retry(port).await;
@@ -1064,8 +1074,6 @@ fn fix_b_resp2_subscriber_publish_and_pubsub_are_subscribe_mode_errors() {
         let mut eb = Vec::new();
         let n = send_and_read(&mut e, &mut eb, &[b"PUBLISH", b"none", b"v"]).await;
         assert_eq!(n, Resp::Integer(0), "non-subscriber PUBLISH works");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1077,7 +1085,7 @@ fn fix_c_subscribing_in_multi_is_rejected_and_execabort() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
         let mut c = connect_retry(port).await;
         let mut cb = Vec::new();
 
@@ -1107,8 +1115,6 @@ fn fix_c_subscribing_in_multi_is_rejected_and_execabort() {
             Resp::Bulk(None),
             "the rejected SUBSCRIBE did not subscribe"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1121,7 +1127,7 @@ fn fix_d_flooded_non_reading_subscriber_is_disconnected() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
 
         // The slow consumer subscribes, reads only its confirmation, then never reads again.
         let mut slow = connect_retry(port).await;
@@ -1182,8 +1188,6 @@ fn fix_d_flooded_non_reading_subscriber_is_disconnected() {
             Resp::Integer(0),
             "publisher responsive; consumer gone"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1196,7 +1200,7 @@ fn fix_f_client_internal_verb_in_multi_dirties_and_execaborts() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
         let mut c = connect_retry(port).await;
         let mut cb = Vec::new();
 
@@ -1222,8 +1226,6 @@ fn fix_f_client_internal_verb_in_multi_dirties_and_execaborts() {
             b"EXECABORT Transaction discarded because of previous errors.",
             "a client internal verb in MULTI dirties the txn -> EXECABORT"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1234,7 +1236,7 @@ fn fix_g_bare_pubsub_is_wrong_arity() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
         let mut c = connect_retry(port).await;
         let mut cb = Vec::new();
         let err = send_and_read(&mut c, &mut cb, &[b"PUBSUB"]).await;
@@ -1243,7 +1245,6 @@ fn fix_g_bare_pubsub_is_wrong_arity() {
             b"ERR wrong number of arguments for 'pubsub' command",
             "bare PUBSUB is wrong-arity, not unknown-subcommand"
         );
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1256,7 +1257,7 @@ fn fix_h_pubsub_channels_and_numpat_reject_extra_args() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(2);
+        let (_server, port) = boot(2);
         let mut c = connect_retry(port).await;
         let mut cb = Vec::new();
 
@@ -1291,8 +1292,6 @@ fn fix_h_pubsub_channels_and_numpat_reject_extra_args() {
             6,
             "PUBSUB NUMSUB accepts any number of channels"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1321,7 +1320,7 @@ fn sharded_ssubscribe_spublish_delivery_and_count() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut a = connect_retry(port).await;
         let mut b = connect_retry(port).await;
         let mut abuf = Vec::new();
@@ -1343,8 +1342,6 @@ fn sharded_ssubscribe_spublish_delivery_and_count() {
             .await
             .expect("A must receive the sharded message");
         assert_smessage(&msg, b"sch", b"hello");
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1356,7 +1353,7 @@ fn sharded_and_regular_namespaces_are_separate() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut reg = connect_retry(port).await; // SUBSCRIBE x
         let mut shd = connect_retry(port).await; // SSUBSCRIBE x
         let mut pubr = connect_retry(port).await; // publisher
@@ -1400,8 +1397,6 @@ fn sharded_and_regular_namespaces_are_separate() {
             read_with_timeout(&mut shd, &mut sbuf, 300).await.is_none(),
             "a SSUBSCRIBEr must NOT receive a PUBLISH"
         );
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1412,7 +1407,7 @@ fn pubsub_shardchannels_and_shardnumsub() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut a = connect_retry(port).await;
         let mut q = connect_retry(port).await;
         let mut abuf = Vec::new();
@@ -1446,8 +1441,6 @@ fn pubsub_shardchannels_and_shardnumsub() {
         assert_eq!(items[1], Resp::Integer(1));
         assert_eq!(items[2], Resp::Bulk(Some(b"absent".to_vec())));
         assert_eq!(items[3], Resp::Integer(0));
-
-        server.shutdown_and_join().unwrap();
     });
 }
 
@@ -1459,7 +1452,7 @@ fn sunsubscribe_stops_delivery_and_subscribe_mode_allows_ssubscribe() {
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let (server, port) = boot(4);
+        let (_server, port) = boot(4);
         let mut a = connect_retry(port).await;
         let mut b = connect_retry(port).await;
         let mut abuf = Vec::new();
@@ -1483,7 +1476,5 @@ fn sunsubscribe_stops_delivery_and_subscribe_mode_allows_ssubscribe() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let sp = send_and_read(&mut b, &mut bbuf, &[b"SPUBLISH", b"sch", b"x"]).await;
         assert_eq!(sp, Resp::Integer(0), "after SUNSUBSCRIBE, SPUBLISH reaches nobody");
-
-        server.shutdown_and_join().unwrap();
     });
 }

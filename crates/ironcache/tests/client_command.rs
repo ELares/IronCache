@@ -14,6 +14,22 @@ use std::time::Duration;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+ironcache::also_with_io_uring!(
+    everybody_sees_the_same_clients,
+    others_see_at_once_what_a_client_does,
+    a_killed_client_is_gone_at_once,
+    a_client_that_reads_nothing_can_be_killed,
+    the_right_clients_are_killed_on_all_shards,
+    a_pause_holds_up_nothing_but_the_command_and_what_comes_after_it,
+    a_command_does_not_run_after_a_pause_if_its_client_has_gone,
+    a_client_gets_messages_while_it_waits,
+    a_client_that_waits_can_be_unblocked,
+    an_element_that_comes_while_a_client_is_unblocked_is_not_lost,
+    a_client_only_gets_the_replies_that_it_wants,
+    only_a_client_that_could_do_something_is_idle,
+    a_pause_does_not_hold_up_the_stop,
+);
+
 const SHARDS: usize = 4;
 
 /// Connections go to the shards in turn, so each shard gets one of these. The server has begun to serve

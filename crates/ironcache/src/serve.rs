@@ -1091,11 +1091,7 @@ pub fn run_server_observed(
     let set = if io_uring_ok {
         #[cfg(all(target_os = "linux", feature = "io_uring"))]
         {
-            tracing::info!(
-                "runtime = io_uring: using the Linux io_uring datapath (plaintext); the \
-                 registered-buffer / multishot fast path and a perf benchmark are deferred to a \
-                 Linux soak (no throughput claim made)"
-            );
+            tracing::info!("runtime = io_uring: using the Linux io_uring datapath (plaintext)");
             ironcache_runtime::run_shards_uring(
                 &shard_cfg,
                 move |backend, stream, shard, shutdown| {
@@ -1114,9 +1110,7 @@ pub fn run_server_observed(
         #[cfg(all(target_os = "linux", feature = "io_uring_raw"))]
         {
             tracing::info!(
-                "runtime = io_uring_raw: using the Linux RAW io_uring datapath (plaintext, #682); \
-                 it cross-builds on static-musl and reaches multishot (deferred to a Linux soak; no \
-                 throughput claim made)"
+                "runtime = io_uring_raw: using the Linux RAW io_uring datapath (plaintext, #682)"
             );
             ironcache_runtime::run_shards_raw_uring(
                 &shard_cfg,

@@ -36,17 +36,13 @@
 //! `(io::Result<_>, buf)`). What is received is copied once, out of the buffer of a read that
 //! the connection keeps ([`UringTcpStream`]).
 //!
-//! ## Scope of THIS v1 (honest)
+//! ## Scope
 //!
-//! This delivers a CORRECT, CI-built io_uring `Runtime` + a per-shard io_uring bootstrap
-//! that drives the PLAINTEXT datapath through the trait's owned-buffer `recv`/`send`. It is
-//! the registered-buffer / multishot-recv fast path's SUBSTRATE (IOURING_DATAPATH.md), not
-//! yet that fast path: the multishot/provided-buffer optimization and the per-shard
-//! registered slab are deferred to the Linux soak/benchmark, where they can be measured. No
-//! throughput claim is made here. TLS over io_uring is NOT composed in v1 (rustls' tokio
-//! `AsyncRead`/`AsyncWrite` adapters do not drive io_uring submissions); a `runtime =
-//! io_uring` boot with TLS enabled FALLS BACK to the tokio backend (documented in the boot
-//! selection), so TLS is never broken.
+//! The serve loop goes through the shard's registered buffers ([`crate::fixed_datapath`]).
+//! Multishot receives are only in the raw backend, `tokio-uring` has none. TLS over io_uring is
+//! NOT composed (rustls' tokio `AsyncRead`/`AsyncWrite` adapters do not drive io_uring
+//! submissions); a `runtime = io_uring` boot with TLS enabled FALLS BACK to the tokio backend
+//! (documented in the boot selection), so TLS is never broken.
 
 #![allow(clippy::module_name_repetitions)]
 

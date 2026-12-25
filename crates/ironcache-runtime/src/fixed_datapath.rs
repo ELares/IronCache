@@ -10,8 +10,8 @@
 //! them IN PLACE. No buffer ever leaves the shard, matching the shared-nothing model (ADR-0002).
 //!
 //! [`FixedRing`] wraps `tokio-uring`'s `FixedBufPool` (which does the index bookkeeping for this
-//! high-level tier). The raw-io_uring MULTISHOT tier (provided-buffer rings, which tokio-uring does
-//! not expose) is a following slice and uses the lower-level [`crate::buffer_pool`] ledger instead.
+//! high-level tier). The MULTISHOT tier needs provided buffers, which tokio-uring does not expose. Only
+//! the raw backend has it.
 //!
 //! Whole-module gated to `#[cfg(all(target_os = "linux", feature = "io_uring"))]` at the `pub mod`
 //! in `lib.rs`, so it compiles + is functionally tested only on the io_uring path (a real ring).
@@ -170,11 +170,10 @@ fn shard_fixed_ring() -> Option<FixedRing> {
         if matches!(*cell.borrow(), ShardDatapath::Unresolved) {
             // First use on this shard: decide the datapath + (maybe) register the slab, ONCE.
             let resolved = match probe_uring_caps() {
-                // Any registered-buffer tier -> register this shard's slab. NOTE: for now BOTH
-                // non-owned tiers (OneShotFixed and MultishotProvided) run the SAME one-shot
-                // `read_fixed` path here -- the multishot provided-buffer-ring datapath is an
-                // unimplemented following slice -- so the tier distinction is coarse today; it is
-                // safe because READ_FIXED (5.1) is available whenever any newer tier is. A
+                // Any registered-buffer tier -> register this shard's slab. BOTH non-owned tiers
+                // (OneShotFixed and MultishotProvided) run the SAME one-shot `read_fixed` path here,
+                // since tokio-uring has no multishot receives. That is safe because READ_FIXED (5.1) is
+                // available whenever any newer tier is. A
                 // registration failure (e.g. RLIMIT_MEMLOCK) degrades to the owned path rather than
                 // failing the shard.
                 Ok(caps) if select_datapath(caps) != DataPath::OneShotOwned => {

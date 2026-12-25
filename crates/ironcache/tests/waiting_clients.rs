@@ -21,6 +21,21 @@ use tokio::task::JoinSet;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+ironcache::also_with_io_uring!(
+    who_has_waited_longest_is_served_first,
+    nobody_overtakes_a_client_that_waits,
+    a_waiting_client_is_served_by_whatever_brings_an_element,
+    an_element_passes_from_one_waiting_client_to_the_next,
+    a_key_of_another_type_is_not_what_a_client_waits_for,
+    a_waiting_client_gets_what_a_transaction_leaves,
+    who_has_a_reply_does_not_wait_any_more,
+    a_waiting_client_can_be_sent_away,
+    waiting_clients_do_not_hold_up_the_stop,
+    a_right_can_be_taken_from_a_client_that_waits,
+    over_the_memory_limit_a_waiting_client_cannot_move_anything,
+    every_element_is_taken_once,
+);
+
 const SHARDS: usize = 4;
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value";

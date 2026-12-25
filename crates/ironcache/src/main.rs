@@ -799,14 +799,7 @@ fn cmd_config(cli: &Cli) -> anyhow::Result<()> {
     println!("bind = \"{}\"", cfg.bind);
     println!("port = {}", cfg.port);
     println!("shards = {}", cfg.shards);
-    println!(
-        "runtime = \"{}\"",
-        match cfg.runtime {
-            ironcache_config::RuntimeBackend::Tokio => "tokio",
-            ironcache_config::RuntimeBackend::IoUring => "io_uring",
-            ironcache_config::RuntimeBackend::IoUringRaw => "io_uring_raw",
-        }
-    );
+    println!("runtime = \"{}\"", cfg.runtime.name());
     println!("databases = {}", cfg.databases);
     println!("maxmemory = {}", cfg.maxmemory);
     println!("maxmemory-policy = \"{}\"", cfg.maxmemory_policy);

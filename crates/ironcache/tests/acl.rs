@@ -23,6 +23,13 @@ use tokio::net::TcpStream;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+ironcache::also_with_io_uring!(
+    a_listener_is_disconnected_when_it_loses_its_channel_or_its_user,
+    a_waiting_client_gets_nothing_its_user_may_no_longer_have,
+    a_new_user_of_the_same_name_does_not_inherit_the_connections_of_the_old_one,
+    a_listener_gets_nothing_that_is_published_after_it_lost_the_channel,
+);
+
 /// Grab a free TCP port by binding an ephemeral listener and dropping it.
 fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

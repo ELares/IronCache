@@ -447,12 +447,12 @@ pub enum HandoffRole {
 ///
 /// * [`Tokio`](RuntimeBackend::Tokio) (DEFAULT): the cross-platform tokio current-thread,
 ///   per-core-pinned backend (RUNTIME.md, ADR-0002). The only backend on macOS/Windows/BSD and
-///   the only one in the default build (the `io_uring` Cargo feature is off by default).
-/// * [`IoUring`](RuntimeBackend::IoUring) (OPT-IN, LINUX-ONLY): the io_uring datapath. It takes
-///   effect ONLY when the binary was built `--features io_uring` AND is running on Linux AND TLS
-///   is off; in EVERY other case the boot SILENTLY FALLS BACK to `Tokio` (with a one-line log),
-///   so requesting it can never fail to start a node. The full registered-buffer / multishot
-///   fast path is deferred to a Linux soak (no throughput claim is made at v1).
+///   the only one in the default build (the Cargo features of the others are off by default).
+/// * [`IoUring`](RuntimeBackend::IoUring) and [`IoUringRaw`](RuntimeBackend::IoUringRaw) (OPT-IN,
+///   LINUX-ONLY): the io_uring datapath. It takes effect ONLY when the binary was built with the
+///   feature of the same name AND is running on a Linux that has io_uring AND TLS is off; in EVERY
+///   other case the boot FALLS BACK to `Tokio` and logs it. So requesting it does not keep a node
+///   from starting, except with [`ClusterMode::ShardOwners`], where it is refused.
 ///
 /// TOML (`runtime = "io_uring"`) + the `IRONCACHE_RUNTIME` env var + the `--runtime` CLI flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -467,6 +467,18 @@ pub enum RuntimeBackend {
     /// built directly on the `io-uring` crate (cross-builds on static-musl, reaches multishot). Same
     /// fallback rules as [`IoUring`] (tokio off-Linux / no `io_uring_raw` feature / TLS on).
     IoUringRaw,
+}
+
+impl RuntimeBackend {
+    /// Its name in the configuration.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            RuntimeBackend::Tokio => "tokio",
+            RuntimeBackend::IoUring => "io_uring",
+            RuntimeBackend::IoUringRaw => "io_uring_raw",
+        }
+    }
 }
 
 /// The fully-resolved, effective configuration the server boots from.

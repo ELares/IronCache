@@ -1,28 +1,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! #515 ZERO-COPY GET (io_uring). Drives the RAW io_uring datapath end-to-end (the backend whose
-//! `send_zc` submits `iovec`s pointing STRAIGHT at pinned store memory, read by the kernel at
-//! completion time -- the real use-after-free surface, not the copying materialize fallback the
-//! tokio-uring backend takes) and asserts:
+//! #515 ZERO-COPY GET. A plain GET of a large value on the client's own shard need not copy it into the
+//! reply. The raw io_uring backend submits `iovec`s that point STRAIGHT at pinned store memory, which the
+//! kernel reads at completion time -- the real use-after-free surface; the tokio-uring backend puts the
+//! values into the reply when it sends it, and with tokio they are copied like small ones. The client must
+//! get the same bytes from all of them:
 //!
 //! 1. A large String GET is byte-identical to the copying path -- `$<len>\r\n<bytes>\r\n` -- for a
 //!    plain value, a BINARY value with embedded NUL/CR/LF, and values straddling the `ZC_THRESHOLD`
 //!    (just below = copy path, at/above = zero-copy path). Both paths must produce the same wire
 //!    bytes.
 //! 2. A PIPELINED batch of several large GETs (several splices in ONE `send_zc` flush) returns every
-//!    reply correct and in FIFO order.
-//! 3. THE MEMORY-CRITICAL RACE: a reader connection hammering `GET k` on a large value while a second
+//!    reply correct and in FIFO order, also with small replies and replies of other shards in between.
+//! 3. A value whose reply the client does not want is not sent.
+//! 4. THE MEMORY-CRITICAL RACE: a reader connection hammering `GET k` on a large value while a second
 //!    connection concurrently OVERWRITES `k` with a different large value / DELETEs it / churns the
 //!    table (forcing slot `Arc` COWs + resizes). Every GET reply must be EITHER the null bulk OR a
 //!    well-framed bulk whose body is EXACTLY one of the known values -- NEVER a torn mix of the two.
 //!    A mix would mean the value blob was mutated in place while the zero-copy send was reading it;
-//!    the frozen-slot-`Arc` pin (#576 COW) must make that impossible. Under ASan (the Linux io_uring
-//!    CI job) an actual use-after-free of the pinned bytes also trips the sanitizer.
-//!
-//! The whole file is a no-op unless built for Linux with the `io_uring_raw` feature (the only config
-//! in which the raw backend is honored); off that config it compiles to an empty crate.
-#![cfg(all(target_os = "linux", feature = "io_uring_raw"))]
+//!    the frozen-slot-`Arc` pin (#576 COW) must make that impossible.
 
-use ironcache::test_support::run_server_io_uring_raw_for_test;
+use ironcache::test_support::run_server_for_test;
+use ironcache_server::route::owner_shard;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -31,6 +29,14 @@ use tokio::net::TcpStream;
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+ironcache::also_with_io_uring!(
+    zero_copy_get_is_byte_identical_across_the_threshold,
+    zero_copy_get_pipelined_batch_keeps_order_and_bytes,
+    large_values_keep_their_place_among_other_replies,
+    a_large_value_that_the_client_does_not_want_is_not_sent,
+    zero_copy_get_survives_concurrent_same_key_mutation_and_churn,
+);
 
 /// The #515 zero-copy size floor: `DEFAULT_ZERO_COPY_GET_THRESHOLD` (the server here runs with the
 /// default `zero-copy-get-threshold`), mirrored so the boundary cases pin to the real value. A value
@@ -108,7 +114,7 @@ fn zero_copy_get_is_byte_identical_across_the_threshold() {
     let (r, local) = rt();
     local.block_on(&r, async {
         let port = free_port();
-        let _server = run_server_io_uring_raw_for_test(port, 1);
+        let _server = run_server_for_test(port, 1);
         let mut c = connect_retry(port).await;
 
         // A binary value comfortably above the threshold: mostly a marker byte, with NUL/CR/LF/0xFF
@@ -157,7 +163,7 @@ fn zero_copy_get_pipelined_batch_keeps_order_and_bytes() {
     let (r, local) = rt();
     local.block_on(&r, async {
         let port = free_port();
-        let _server = run_server_io_uring_raw_for_test(port, 1);
+        let _server = run_server_for_test(port, 1);
         let mut c = connect_retry(port).await;
 
         // Three distinct large values -> three splices in ONE flush. Distinct fill bytes + lengths so
@@ -190,13 +196,100 @@ fn zero_copy_get_pipelined_batch_keeps_order_and_bytes() {
     });
 }
 
+/// The first of `{tag}0`, `{tag}1`, ... that shard `shard` of `shards` owns.
+fn key_on(tag: &str, shard: usize, shards: usize) -> String {
+    (0..u32::MAX)
+        .map(|i| format!("{tag}{i}"))
+        .find(|key| owner_shard(key.as_bytes(), shards) == shard)
+        .unwrap()
+}
+
+#[test]
+fn large_values_keep_their_place_among_other_replies() {
+    let (r, local) = rt();
+    local.block_on(&r, async {
+        const SHARDS: usize = 3;
+        let port = free_port();
+        let _server = run_server_for_test(port, SHARDS);
+        let mut c = connect_retry(port).await;
+
+        // A small and a large value on each shard, one of which is the client's own.
+        let mut values = Vec::new();
+        for shard in 0..SHARDS {
+            for (tag, length) in [("small", 3), ("large", 2 * ZC_THRESHOLD)] {
+                let key = key_on(tag, shard, SHARDS);
+                let value = key.bytes().cycle().take(length).collect::<Vec<u8>>();
+                let set = cmd_expect(&mut c, &[b"SET", key.as_bytes(), &value], 5).await;
+                assert_eq!(set, b"+OK\r\n");
+                values.push((key, value));
+            }
+        }
+
+        // Each of them right after each other one, and after a reply that has nothing to do with a value.
+        let mut pipeline = Vec::new();
+        let mut expected = Vec::new();
+        for first in &values {
+            for second in &values {
+                pipeline.extend_from_slice(&encode_args(&[b"PING"]));
+                expected.extend_from_slice(b"+PONG\r\n");
+                for (key, value) in [first, second] {
+                    pipeline.extend_from_slice(&encode_args(&[b"GET", key.as_bytes()]));
+                    expected.extend_from_slice(&bulk_frame(value));
+                }
+            }
+        }
+        c.write_all(&pipeline).await.unwrap();
+        let got = read_exact_len(&mut c, expected.len()).await;
+        assert!(got == expected, "a reply is in the wrong place");
+    });
+}
+
+#[test]
+fn a_large_value_that_the_client_does_not_want_is_not_sent() {
+    let (r, local) = rt();
+    local.block_on(&r, async {
+        let port = free_port();
+        let _server = run_server_for_test(port, 1);
+        let mut c = connect_retry(port).await;
+        let large = vec![b'L'; 2 * ZC_THRESHOLD];
+        for (key, value) in [(&b"large"[..], &large[..]), (b"small", b"s")] {
+            assert_eq!(
+                cmd_expect(&mut c, &[b"SET", key, value], 5).await,
+                b"+OK\r\n"
+            );
+        }
+
+        let commands: [&[&[u8]]; 8] = [
+            &[b"CLIENT", b"REPLY", b"SKIP"],
+            &[b"GET", b"large"],
+            &[b"GET", b"small"],
+            &[b"CLIENT", b"REPLY", b"OFF"],
+            &[b"GET", b"large"],
+            &[b"CLIENT", b"REPLY", b"ON"],
+            &[b"GET", b"large"],
+            &[b"GET", b"small"],
+        ];
+        let pipeline: Vec<u8> = commands.iter().flat_map(|args| encode_args(args)).collect();
+        let small = bulk_frame(b"s");
+        let expected = [&small[..], b"+OK\r\n", &bulk_frame(&large), &small].concat();
+        c.write_all(&pipeline).await.unwrap();
+        let got = read_exact_len(&mut c, expected.len()).await;
+        assert!(
+            got == expected,
+            "{} bytes, not {}",
+            got.len(),
+            expected.len()
+        );
+    });
+}
+
 #[test]
 fn zero_copy_get_survives_concurrent_same_key_mutation_and_churn() {
     let (r, local) = rt();
     local.block_on(&r, async {
         const N: usize = 64 * 1024;
         let port = free_port();
-        let _server = run_server_io_uring_raw_for_test(port, 1);
+        let _server = run_server_for_test(port, 1);
 
         let val_a = vec![b'A'; N];
         let val_b = vec![b'B'; N];

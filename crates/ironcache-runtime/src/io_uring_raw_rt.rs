@@ -1281,7 +1281,7 @@ impl Runtime for RawIoUringRuntime {
 /// Run `fut` to completion on a fresh raw io_uring runtime pinned to the CURRENT thread: build a
 /// tokio current-thread runtime + `LocalSet`, install this thread's [`Driver`] (one ring), spawn the
 /// completion-drain task, register the submit-on-park flush, and block on `fut`. This is the raw
-/// analog of `tokio_uring::start`; the per-shard serve loop runs inside it (in a later slice). The
+/// analog of `tokio_uring::start`; the per-shard serve loop runs inside it. The
 /// caller must be on a thread with no other tokio runtime.
 ///
 /// # Panics

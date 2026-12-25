@@ -116,8 +116,6 @@ a wait ends early. Out of scope: the connection-lifecycle reaper itself
   (a null/empty reply) rather than parking the EXEC
   [redis-blocking-noop-inside-multi-exec]. Blocking inside EXEC would stall the
   atomic apply and the owning core.
-- The io_uring datapath does the same outside of transactions for the time being
-  (IOURING_DATAPATH.md).
 
 ### While a client waits
 

@@ -18,6 +18,19 @@ use std::time::Duration;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+ironcache::also_with_io_uring!(
+    it_makes_no_difference_where_the_clients_and_the_keys_are,
+    nobody_keeps_an_old_value,
+    a_client_hears_of_its_own_change_after_the_reply,
+    a_client_that_has_waited_hears_what_others_would_hear,
+    clients_hear_when_the_time_of_a_key_is_up,
+    clients_hear_when_a_key_has_to_make_room,
+    clients_hear_when_two_databases_change_places,
+    clients_hear_what_the_server_forgets,
+    nothing_is_left_of_a_client_that_is_gone,
+    a_client_that_does_not_listen_is_no_burden,
+);
+
 const SHARDS: usize = 4;
 
 /// Each of them is on another shard.
