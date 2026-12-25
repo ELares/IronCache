@@ -180,6 +180,13 @@ pub fn param_specs() -> &'static [ParamSpec] {
             name: "maxmemory-samples",
             kind: SetKind::AcceptedNoOp,
         },
+        // How many keys that clients have read are remembered for them (Redis
+        // `tracking-table-max-keys`, see `CLIENT TRACKING`). RUNTIME-SETTABLE: the background cycle
+        // of each shard forgets what is over the limit, so a lower one counts soon. `0` is no limit.
+        ParamSpec {
+            name: "tracking-table-max-keys",
+            kind: SetKind::Runtime,
+        },
         // The SLOWLOG knobs (PROD-7). RUNTIME-SETTABLE: `CONFIG SET slowlog-log-slower-than <micros>`
         // (`-1` disables the SLOWLOG; `0` logs everything) and `CONFIG SET slowlog-max-len <n>`
         // update the live SLOWLOG the per-command timing hook + the SLOWLOG command read.
@@ -350,6 +357,7 @@ pub fn effective_value(name: &str, runtime: &RuntimeConfig, boot: &Config) -> Op
         // `tcp-keepalive` is seconds (`0` = disabled).
         "proto-max-bulk-len" => runtime.proto_max_bulk_len().to_string(),
         "tcp-keepalive" => runtime.tcp_keepalive_secs().to_string(),
+        "tracking-table-max-keys" => runtime.tracking_table_max_keys().to_string(),
         // The SLOWLOG knobs (PROD-7): read the overlay so a `CONFIG SET slowlog-*` is reflected.
         "slowlog-log-slower-than" => runtime.slowlog_log_slower_than().to_string(),
         "slowlog-max-len" => runtime.slowlog_max_len().to_string(),
@@ -652,6 +660,16 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
                 SetOutcome::Applied
             }
             Err(_) => SetOutcome::InvalidValue(format!("'{value}' is not a valid tcp-keepalive")),
+        },
+        // The keys that are remembered for clients with `CLIENT TRACKING`: a number, `0` for no limit.
+        "tracking-table-max-keys" => match value.parse::<u64>() {
+            Ok(keys) => {
+                runtime.set_tracking_table_max_keys(keys);
+                SetOutcome::Applied
+            }
+            Err(_) => {
+                SetOutcome::InvalidValue("argument couldn't be parsed into an integer".to_owned())
+            }
         },
         // The 8 collection-encoding thresholds (#40): NOW live (were accepted-but-ignored). A change
         // affects FUTURE inserts only; existing keys keep their encoding (Redis parity). The
@@ -1019,6 +1037,27 @@ mod tests {
         }
         assert_eq!(rc.proto_max_bulk_len(), 4096);
         assert!(lookup("PROTO-MAX-BULK-LEN").is_some());
+    }
+
+    #[test]
+    fn the_size_of_the_tracking_table_can_be_set_at_runtime() {
+        let cfg = boot();
+        let rc = RuntimeConfig::from_config(&cfg);
+        let name = "tracking-table-max-keys";
+        let is = |expected: &str| {
+            assert_eq!(effective_value(name, &rc, &cfg).as_deref(), Some(expected));
+        };
+        is("1000000");
+        for value in ["500", "0"] {
+            assert_eq!(apply_set(name, value, &rc), SetOutcome::Applied);
+            is(value);
+        }
+        for value in ["-1", "many", ""] {
+            let outcome = apply_set(name, value, &rc);
+            assert!(matches!(outcome, SetOutcome::InvalidValue(_)), "{value}");
+            is("0");
+        }
+        assert!(lookup("Tracking-Table-Max-Keys").is_some());
     }
 
     /// Area C: `tcp-keepalive` is RUNTIME-SETTABLE. GET reports the live value; SET accepts a

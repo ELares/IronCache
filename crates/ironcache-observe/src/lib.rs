@@ -406,6 +406,11 @@ pub struct ShardCountersCell {
     /// the `/metrics` keyspace gauge is eventually-consistent (bounded by the expiry cycle) at
     /// ZERO per-command cost. The metrics task sums it across shards for the node-wide keyspace.
     keyspace_keys: AtomicU64,
+    /// How many of this shard's keys are remembered because a client with `CLIENT TRACKING` has read
+    /// them, and how many such pairs of a key and a client there are. GAUGES, published by the
+    /// shard's background cycle.
+    tracking_keys: AtomicU64,
+    tracking_items: AtomicU64,
     /// COORDINATOR HOP counters (#556) -- the #517 zero-hop MEASUREMENT harness. Same shared-nothing
     /// `Relaxed`-atomic pattern as the counters above (one writer per counter, uncontended on this
     /// shard's own cache line), so each is the SAME single increment a plain `u64 += 1` compiled to.
@@ -458,6 +463,8 @@ impl Default for ShardCountersCell {
             keyspace_hits: AtomicU64::new(0),
             keyspace_misses: AtomicU64::new(0),
             keyspace_keys: AtomicU64::new(0),
+            tracking_keys: AtomicU64::new(0),
+            tracking_items: AtomicU64::new(0),
             hops_sent: AtomicU64::new(0),
             hops_served: AtomicU64::new(0),
             local_served: AtomicU64::new(0),
@@ -488,6 +495,8 @@ impl ShardCountersCell {
             keyspace_hits: self.keyspace_hits.load(Ordering::Relaxed),
             keyspace_misses: self.keyspace_misses.load(Ordering::Relaxed),
             keyspace_keys: self.keyspace_keys.load(Ordering::Relaxed),
+            tracking_keys: self.tracking_keys.load(Ordering::Relaxed),
+            tracking_items: self.tracking_items.load(Ordering::Relaxed),
             hops_sent: self.hops_sent.load(Ordering::Relaxed),
             hops_served: self.hops_served.load(Ordering::Relaxed),
             local_served: self.local_served.load(Ordering::Relaxed),
@@ -523,10 +532,17 @@ impl ShardCountersCell {
         self.keyspace_keys.store(keys, Ordering::Relaxed);
     }
 
+    /// Publish how many keys this shard remembers for clients with `CLIENT TRACKING`, and how many
+    /// pairs of a key and a client. Called by the background cycle, like [`Self::set_keyspace_keys`].
+    pub fn set_tracking(&self, keys: u64, items: u64) {
+        self.tracking_keys.store(keys, Ordering::Relaxed);
+        self.tracking_items.store(items, Ordering::Relaxed);
+    }
+
     /// Zero the RESETTABLE stat counters (`CONFIG RESETSTAT`, #531): the eviction / expiry /
     /// keyspace hit-miss totals and the command / connection COUNTERS, the SAME set Redis
     /// `resetServerStats` clears. It DELIBERATELY leaves `connected_clients` (a live gauge, not a
-    /// since-reset stat) and `keyspace_keys` (a live key-count gauge) untouched, matching
+    /// since-reset stat) and the other gauges, like `keyspace_keys`, untouched, matching
     /// [`ShardCounters::apply`]'s per-shard reset. The registry fans this across EVERY cell so a
     /// NODE-WIDE INFO rollup ([`MetricsRegistry::aggregate`]) actually zeroes -- see
     /// [`MetricsRegistry::reset_stats`]; each store is `Relaxed` (independent monotonic tallies,
@@ -1545,6 +1561,12 @@ pub struct CounterSnapshot {
     /// the node-wide key count for the `/metrics` keyspace gauge. Published off the command hot
     /// path (the periodic expiry tick), so it is eventually-consistent.
     pub keyspace_keys: u64,
+    /// The keys of this shard that are remembered for clients with `CLIENT TRACKING` (a GAUGE, INFO
+    /// `tracking_total_keys`). No other shard has them, so the sum is that of the node.
+    pub tracking_keys: u64,
+    /// The same, but a key counts once for each client that has read it (INFO
+    /// `tracking_total_items`).
+    pub tracking_items: u64,
     /// Cross-shard requests this shard DISPATCHED to a peer (the hop it paid), #556.
     pub hops_sent: u64,
     /// Cross-shard requests this shard RECEIVED + served for a peer (its drain loop), #556.
@@ -1570,6 +1592,8 @@ impl CounterSnapshot {
             keyspace_hits: self.keyspace_hits + other.keyspace_hits,
             keyspace_misses: self.keyspace_misses + other.keyspace_misses,
             keyspace_keys: self.keyspace_keys + other.keyspace_keys,
+            tracking_keys: self.tracking_keys + other.tracking_keys,
+            tracking_items: self.tracking_items + other.tracking_items,
             hops_sent: self.hops_sent + other.hops_sent,
             hops_served: self.hops_served + other.hops_served,
             local_served: self.local_served + other.local_served,
@@ -1730,6 +1754,11 @@ pub struct RuntimeStats {
     /// `blocked_clients` gauge (see [`CounterSnapshot::blocked_clients`]); the dispatch layer sets
     /// it from `MetricsRegistry::aggregate`.
     pub blocked_clients: u64,
+    /// `tracking_clients`: connections that have switched `CLIENT TRACKING` on. Every shard knows
+    /// all of them, so the caller takes this from its own.
+    pub tracking_clients: u64,
+    /// `tracking_total_prefixes`: how many different prefixes they listen for (`BCAST`).
+    pub tracking_prefixes: u64,
     /// `instantaneous_ops_per_sec`: a coarse commands-per-second estimate (the rolling delta the
     /// caller computes off the per-shard `commands_processed` total); `0` before the first sample.
     pub instantaneous_ops_per_sec: u64,
@@ -2213,6 +2242,8 @@ pub fn build_info<C: Clock>(
         // saturation off `connected_clients` / `maxclients`.
         let _ = write!(out, "maxclients:{}\r\n", runtime_stats.maxclients);
         let _ = write!(out, "blocked_clients:{}\r\n", runtime_stats.blocked_clients);
+        let tracking_clients = runtime_stats.tracking_clients;
+        let _ = write!(out, "tracking_clients:{tracking_clients}\r\n");
         out.push_str("\r\n");
     }
     if want("memory") {
@@ -2295,6 +2326,14 @@ pub fn build_info<C: Clock>(
         // PR-3b: keyspace hit/miss totals from read commands.
         let _ = write!(out, "keyspace_hits:{}\r\n", rolled.keyspace_hits);
         let _ = write!(out, "keyspace_misses:{}\r\n", rolled.keyspace_misses);
+        // What is remembered for clients that keep copies (`CLIENT TRACKING`).
+        for (what, count) in [
+            ("keys", rolled.tracking_keys),
+            ("items", rolled.tracking_items),
+            ("prefixes", runtime_stats.tracking_prefixes),
+        ] {
+            let _ = write!(out, "tracking_total_{what}:{count}\r\n");
+        }
         out.push_str("\r\n");
     }
     if want("replication") {
@@ -3044,6 +3083,45 @@ mod tests {
         assert!(body.contains("maxmemory_policy:volatile-ttl\r\n"), "{body}");
         assert!(!body.contains("maxmemory_policy:noeviction\r\n"), "{body}");
         assert!(body.contains("evicted_keys:7\r\n"), "{body}");
+    }
+
+    #[test]
+    fn info_says_how_much_is_remembered_for_tracking() {
+        let registry = MetricsRegistry::new(2);
+        registry.shard_cell(0).set_tracking(3, 5);
+        registry.shard_cell(1).set_tracking(10, 20);
+        registry.reset_stats();
+        let runtime = RuntimeStats {
+            tracking_clients: 2,
+            tracking_prefixes: 4,
+            ..RuntimeStats::default()
+        };
+        let env = TestEnv::new(1);
+        let info = |section| {
+            build_info(
+                &env,
+                &server(),
+                registry.aggregate(),
+                MemoryInfo::default(),
+                eff(),
+                &repl(),
+                &PersistenceInfo::disabled(),
+                &[],
+                runtime,
+                Some(section),
+            )
+        };
+        for (section, lines) in [
+            ("clients", "\r\ntracking_clients:2\r\n"),
+            (
+                "stats",
+                "\r\ntracking_total_keys:13\r\ntracking_total_items:25\r\n\
+                 tracking_total_prefixes:4\r\n",
+            ),
+        ] {
+            let info = info(section);
+            assert!(info.contains(lines), "{info}");
+        }
     }
 
     #[test]

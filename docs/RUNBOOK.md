@@ -238,7 +238,8 @@ monitoring is ON by default in IronCache (a deliberate divergence from Redis).
 `CONFIG REWRITE` (returns `-ERR The server is running without a config file` today).
 Live-tunable params include `maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`,
 `slowlog-log-slower-than`, `slowlog-max-len`, `save`, `requirepass`,
-`notify-keyspace-events`, `proto-max-bulk-len`, `tcp-keepalive`. Restart-required params
+`notify-keyspace-events`, `proto-max-bulk-len`, `tcp-keepalive`, `tracking-table-max-keys`.
+Restart-required params
 (`bind`, `port`, `databases`, `shards`) reject a runtime `CONFIG SET` with
 `-ERR CONFIG SET failed (possibly related to argument '<param>') - can't set immutable config`.
 
