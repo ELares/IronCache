@@ -26,6 +26,7 @@ const READS: &[(&str, &str, &str)] = &[
         "a b c d",
     ),
     ("SET a 1", "GETRANGE a 0 0; BITFIELD_RO c GET u8 0", "a c"),
+    ("SET a 1", "MEMORY USAGE a; MEMORY USAGE d", "a d"),
     ("PFADD a x", "PFCOUNT a b", "a b"),
     (
         "RPUSH a x",

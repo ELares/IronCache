@@ -6,7 +6,7 @@
 use super::serve_wait::{ClientSide, add_news, held_up_for, publish, send_out};
 use super::{
     BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, HomeShard, MAX_PARKED_HOPS, Parked,
-    RoutePlan, ShardState, adopt_metrics_cell, adopt_process_memory_gauge, code_of,
+    RoutePlan, ShardState, adopt_metrics_cell, adopt_process_memory_gauge, code_of, count_error,
     deregister_all_subscriptions, drain_deferred_hops, encode_into, end_watches,
     ensure_shard_started, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
     release_watches, route_and_dispatch, scan_reserved_bits, shard_env, shard_started_at,
@@ -20,7 +20,7 @@ use ironcache_observe::clients::Nudges;
 use ironcache_runtime::RECEIVE_ROOM;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, DecodeOutcome, Limits, ProtoVersion, decode_shared};
+use ironcache_server::{ConnState, DecodeOutcome, Limits, ProtoVersion, Value, decode_shared};
 use std::cell::RefCell;
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
@@ -94,7 +94,7 @@ pub(crate) async fn serve_connection<C: Connection>(
         let mut reject = Vec::with_capacity(64);
         encode_into(
             &mut reject,
-            &ironcache_server::Value::Error(ironcache_server::ErrorReply::err(
+            &Value::Error(ironcache_server::ErrorReply::err(
                 "max number of clients reached",
             )),
             default_proto,
@@ -442,6 +442,9 @@ pub(crate) async fn serve_connection<C: Connection>(
                         let Some(reply) = parked.wait(park).await else {
                             break 'conn;
                         };
+                        if let Value::Error(error) = &reply {
+                            count_error(&state_rc, error);
+                        }
                         if !silent {
                             encode_into(&mut out, &reply, conn.proto);
                         }
@@ -471,8 +474,9 @@ pub(crate) async fn serve_connection<C: Connection>(
                     // the malformed frame still go out (in order) before the error + close -- otherwise
                     // the overlap would silently drop them (the inline path flushed them).
                     drain_hops!();
+                    count_error(&state_rc, &e);
                     if !conn.hides_reply() {
-                        encode_into(&mut out, &ironcache_server::Value::Error(e), conn.proto);
+                        encode_into(&mut out, &Value::Error(e), conn.proto);
                     }
                     flush!();
                     break 'conn;
@@ -596,7 +600,7 @@ pub(crate) fn subscriber_gate_blocks(
     let name = String::from_utf8_lossy(cmd_upper).to_ascii_lowercase();
     encode_into(
         out,
-        &ironcache_server::Value::error(ironcache_protocol::ErrorReply::subscribe_mode(&name)),
+        &Value::error(ironcache_protocol::ErrorReply::subscribe_mode(&name)),
         conn.proto,
     );
     true

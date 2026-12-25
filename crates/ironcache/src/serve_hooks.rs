@@ -1,23 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-command observability hooks split out of `serve.rs` (#625): the INFO COMMANDSTATS/ERRORSTATS +
 //! LATENCY recorder, the HOTKEYS attribution, and the SLOWLOG record + arg redaction. These run
-//! AFTER a command's reply is encoded (off the per-key hot path). Behavior-preserving relocation:
-//! the bodies are byte-identical to their former in-`serve.rs` definitions.
+//! AFTER a command's reply is encoded (off the per-key hot path).
 
 use super::{ShardState, ascii_upper, is_subscribe_command};
 use ironcache_env::{Clock, SystemEnv};
+use ironcache_protocol::{ErrorReply, errors_in};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, Request, command_code};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Record one command into the serving shard's INFO COMMANDSTATS / ERRORSTATS tables (#413),
-/// driven off the already-encoded reply so there is no second dispatch. `out_before` is the
-/// offset where THIS command's reply began in `out`; an error reply starts with `-`, and its
-/// CODE is the first token after the `-` (up to a space or CR). Only REGISTRY commands are
-/// tracked (an unknown command has no canonical name and was rejected); the name key is the
-/// registry `&'static`, so a record allocates nothing. `elapsed_us` is this command's measured
-/// micros (shared with the slowlog timing read). Off the per-key hot path; one map update.
+/// Record one command for INFO COMMANDSTATS / ERRORSTATS (#413) in the counters of the serving shard,
+/// which INFO adds up over all shards. This is driven off the already-encoded reply so there is no second
+/// dispatch: `out_before` is the offset where THIS command's reply began in `out`. `elapsed_us` is this
+/// command's measured micros (shared with the slowlog timing read). A few relaxed atomic adds, no lock
+/// and no allocation.
 ///
 /// Returns the command for [`ConnState::last_command`].
 pub(crate) fn record_command_stats(
@@ -27,51 +25,36 @@ pub(crate) fn record_command_stats(
     out: &[u8],
     elapsed_us: u64,
 ) -> u64 {
-    // LATENCY HISTOGRAM (#546): record this command's elapsed micros into the shard's per-shard
-    // histogram FIRST, before the `spec_of` gate below early-returns for an unknown command. The
-    // histogram is the operator-facing tail-latency view (p99/p99.9 graphable from `/metrics`), so
-    // it must count EVERY command that reached the timing site -- known or not -- to stay consistent
-    // with the commands-processed total. This is the single per-command choke point every serve path
-    // funnels through (the serve loop and the deferred-hop drain call it with the SAME reused
+    let state = state_rc.borrow();
+    let counters = &state.counters;
+    // LATENCY HISTOGRAM (#546): the operator-facing tail-latency view (p99/p99.9 graphable from
+    // `/metrics`). It must count EVERY command that reached the timing site -- known or not -- to stay
+    // consistent with the commands-processed total. This is the single per-command choke point every
+    // serve path funnels through (the serve loop and the deferred-hop drain call it with the SAME reused
     // SLOWLOG/COMMANDSTATS elapsed), so recording here covers them all with no new clock read: a
     // branchless find-bucket + one relaxed atomic increment (see `observe_latency`).
-    state_rc.borrow().counters.observe_latency(elapsed_us);
+    counters.observe_latency(elapsed_us);
     let cmd_upper = ascii_upper(request.command());
-    let Some(spec) = ironcache_server::spec_of(&cmd_upper) else {
-        return 0;
-    };
-    // The reply for THIS command begins at `out_before`; a leading `-` is an error reply (the
-    // command ran but failed). A push/array/status/integer/bulk lead byte is a success.
-    let failed = out.get(out_before) == Some(&b'-');
-    // COMMANDSTATS node-wide (#527): record this command's calls/usec/failed into THIS shard's
-    // per-command atomic slot in the metrics registry (indexed by the command's STABLE ordinal), so
-    // INFO COMMANDSTATS sums it across shards via `aggregate_command_stats` -- the per-command analog
-    // of the #545 `# Stats` rollup. ONE relaxed atomic add, no lock, no allocation (the slot is
-    // pre-allocated). Only registry commands reach here (the `spec_of` gate above), so the ordinal is
-    // always present; a defensive miss is a no-op.
-    let index = ironcache_server::command_stat_index(spec.name);
-    if let Some(index) = index {
-        state_rc
-            .borrow()
-            .counters
-            .on_command_stat(index, elapsed_us, failed);
+    // An error reply starts with `-`. Only the reply to EXEC can have errors in it.
+    let reply = &out[out_before..];
+    let failed = reply.first() == Some(&b'-');
+    if failed || cmd_upper.as_slice() == b"EXEC" {
+        for code in errors_in(reply) {
+            counters.on_error(code as usize);
+        }
     }
-    if failed {
-        // The error CODE: the first whitespace/CR-delimited token after the `-`. ERRORSTATS stays
-        // serving-shard-scoped (#527 follow-up): record it into THIS shard's local error table for
-        // the `errorstat_*` section (cross-shard error aggregation is the remaining smaller follow-up).
-        let code_start = out_before + 1;
-        let rest = &out[code_start..];
-        let code_len = rest
-            .iter()
-            .position(|&b| b == b' ' || b == b'\r')
-            .unwrap_or(rest.len());
-        state_rc
-            .borrow_mut()
-            .command_stats
-            .record_error(&rest[..code_len]);
-    }
-    index.map_or(0, |index| command_code(index, &cmd_upper, request))
+    // An unknown command has no name to be counted under.
+    let index = ironcache_server::command_stat_index(&cmd_upper);
+    index.map_or(0, |index| {
+        counters.on_command_stat(index, elapsed_us, failed);
+        command_code(index, &cmd_upper, request)
+    })
+}
+
+/// Count an error that a client is sent for another reason than a command that has just run.
+pub(crate) fn count_error(state_rc: &Rc<RefCell<ShardState>>, error: &ErrorReply) {
+    let kind = error.code() as usize;
+    state_rc.borrow().counters.on_error(kind);
 }
 
 /// `request` for [`ConnState::last_command`], if it has not run yet.

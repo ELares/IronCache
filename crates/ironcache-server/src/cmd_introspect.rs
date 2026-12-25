@@ -207,20 +207,14 @@ fn encoding_name_static(enc: Encoding) -> &'static [u8] {
 /// `DEBUG <subcommand> [args]` (#411): the conformance subset. ACL-gated under @admin +
 /// @dangerous (registered in the command spec). An unimplemented subcommand returns the
 /// standard unknown-subcommand error (NOT a silent OK), so a suite relying on a real DEBUG
-/// behavior we do not model fails loudly rather than misleadingly passing.
-pub fn cmd_debug<S: Store>(
-    runtime: &ironcache_config::RuntimeConfig,
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
+/// behavior we do not model fails loudly rather than misleadingly passing. `DEBUG OBJECT key` is not
+/// run here, but by [`debug_object`].
+pub fn cmd_debug(runtime: &ironcache_config::RuntimeConfig, req: &Request) -> Value {
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("debug"));
     }
     let sub = crate::cmd_util::ascii_upper(&req.args[1]);
     match sub.as_slice() {
-        b"OBJECT" => debug_object(store, db, now, req),
         // JMAP is a JVM-heap hint with no engine meaning here; a no-op OK (Redis returns OK).
         b"JMAP" => Value::ok(),
         b"SLEEP" => debug_sleep(req),
@@ -243,9 +237,17 @@ pub fn cmd_debug<S: Store>(
 /// / `lru` fields the TCL `assert_encoding` helper and friends parse. `-ERR no such key` for
 /// a missing key (Redis wording). `serializedlength` is the value's logical byte length (a
 /// best-effort proxy for the RDB-serialized size; the suites assert on `encoding`).
-fn debug_object<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+pub(crate) fn debug_object<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    req: &Request,
+) -> Value {
     if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("debug"));
+        return Value::error(ErrorReply::unknown_subcommand(
+            "DEBUG",
+            &String::from_utf8_lossy(&req.args[1]),
+        ));
     }
     match store.read(db, &req.args[2], now) {
         Some(v) => {

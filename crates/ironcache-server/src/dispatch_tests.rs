@@ -119,9 +119,8 @@ fn run(ctx: &ServerContext, st: &mut ConnState, parts: &[&[u8]]) -> Value {
         UnixMillis(0),
         &mut shard_gen,
         &zero,
-        &|| (String::new(), String::new()),
         &|| None,
-        MemoryInfo::default(),
+        &MemoryInfo::default,
         &mut deltas,
         &req(parts),
     )
@@ -162,9 +161,8 @@ fn run_on_deltas(
         now,
         &mut shard_gen,
         &zero,
-        &|| (String::new(), String::new()),
         &|| None,
-        MemoryInfo::default(),
+        &MemoryInfo::default,
         &mut deltas,
         &req(parts),
     );
@@ -1673,9 +1671,8 @@ fn run_admit(
         now,
         &mut shard_gen,
         &zero,
-        &|| (String::new(), String::new()),
         &|| None,
-        MemoryInfo::default(),
+        &MemoryInfo::default,
         &mut deltas,
         &req(parts),
     );
@@ -2747,6 +2744,12 @@ impl TtlShard {
         run_on(&self.c, &mut self.s, &mut self.st, now, parts)
     }
 
+    /// How many keys have a deadline, in all databases.
+    fn keys_with_deadline(&self) -> usize {
+        let databases = 0..self.c.databases;
+        databases.map(|db| self.st.db_deadlines(db).0).sum()
+    }
+
     /// Let time go by until `now`, and then run commands that ask for no key until the shard has
     /// removed all that is due.
     fn pass(&mut self, now: u64) {
@@ -2776,7 +2779,7 @@ fn keys_whose_ttl_is_renewed_all_the_time_do_not_fill_the_memory() {
                 };
             }
         }
-        let keys = shard.st.keys_with_deadline();
+        let keys = shard.keys_with_deadline();
         assert!(keys > KEYS / 2);
         assert!(
             shard.st.timers() <= keys * 2,
@@ -2876,9 +2879,9 @@ fn a_key_expires_whatever_has_happened_to_it() {
             assert!(shard.st.all_deadlines_have_timers(), "round {round}");
         }
         // Now nobody asks for the keys any more.
-        let (keys, waiting) = (shard.st.len(), shard.st.keys_with_deadline());
+        let (keys, waiting) = (shard.st.len(), shard.keys_with_deadline());
         shard.pass(shard.now + 60_000);
-        assert_eq!(shard.st.keys_with_deadline(), 0, "round {round}");
+        assert_eq!(shard.keys_with_deadline(), 0, "round {round}");
         assert_eq!(shard.st.len(), keys - waiting, "round {round}");
         expired += waiting;
     }
@@ -3689,9 +3692,8 @@ fn run_swap(
         UnixMillis(0),
         shard_gen,
         &zero,
-        &|| (String::new(), String::new()),
         &|| None,
-        MemoryInfo::default(),
+        &MemoryInfo::default,
         &mut deltas,
         &req(parts),
     )
@@ -6055,6 +6057,57 @@ fn memory_usage_doctor_stats_help() {
     ));
 }
 
+/// What the process takes in memory is read for the commands that show it, also in a transaction. The
+/// others do not ask, since that is a call into the allocator.
+#[test]
+fn only_the_commands_that_show_the_memory_of_the_process_ask_for_it() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    let mut env = TestEnv::new(1);
+    let mut shard_gen = c.runtime.generation();
+    let asked = std::cell::Cell::new(0);
+    let memory = || {
+        asked.set(asked.get() + 1);
+        MemoryInfo {
+            used_memory: 123_456,
+            used_memory_rss: 234_567,
+        }
+    };
+    for (command, times) in [
+        ("SET a 1", 0),
+        ("MEMORY USAGE a", 0),
+        ("MEMORY HELP", 0),
+        ("MEMORY STATS", 1),
+        ("MEMORY DOCTOR", 1),
+        ("INFO memory", 1),
+        ("MULTI", 0),
+        ("INFO memory", 0),
+        ("GET a", 0),
+        ("MEMORY STATS", 0),
+        ("EXEC", 2),
+    ] {
+        asked.set(0);
+        let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        let reply = dispatch(
+            &c,
+            &mut s,
+            &mut env,
+            &mut st,
+            UnixMillis(0),
+            &mut shard_gen,
+            &CounterSnapshot::default,
+            &|| None,
+            &memory,
+            &mut CounterDeltas::default(),
+            &req(&words),
+        );
+        assert_eq!(asked.get(), times, "{command}");
+        let shown = text(&reply).contains("123456");
+        assert_eq!(shown, times > 0, "{command}: {reply:?}");
+    }
+}
+
 /// The shard counts what a collection costs. It must not go through the whole collection for that
 /// whenever one element is looked at or changed.
 #[test]
@@ -6249,8 +6302,6 @@ fn info_instantaneous_ops_per_sec_tracks_driven_load() {
     let mut env = TestEnv::new(1);
     let rollup = || reg.aggregate();
     let rollup_fn: RollupFn<'_> = &rollup;
-    let cmdstats = || (String::new(), String::new());
-    let cmdstats_fn: CmdStatsFn<'_> = &cmdstats;
     let keyspace = || None;
     let keyspace_fn: KeyspaceFn<'_> = &keyspace;
     let info_req = req(&[b"INFO", b"stats"]);
@@ -6264,9 +6315,8 @@ fn info_instantaneous_ops_per_sec_tracks_driven_load() {
         &env,
         &store,
         rollup_fn,
-        cmdstats_fn,
         keyspace_fn,
-        MemoryInfo::default(),
+        &MemoryInfo::default,
         &info_req,
     ));
     assert!(
@@ -6285,9 +6335,8 @@ fn info_instantaneous_ops_per_sec_tracks_driven_load() {
         &env,
         &store,
         rollup_fn,
-        cmdstats_fn,
         keyspace_fn,
-        MemoryInfo::default(),
+        &MemoryInfo::default,
         &info_req,
     ));
     assert!(

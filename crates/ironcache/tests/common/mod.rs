@@ -4,6 +4,7 @@
 //! Each test file is a program of its own and uses some of this, hence the `allow`.
 #![allow(dead_code)]
 
+pub mod figures;
 pub mod made_up;
 pub mod made_up_waits;
 pub mod tracking;

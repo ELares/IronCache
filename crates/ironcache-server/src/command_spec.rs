@@ -36,7 +36,7 @@
 #![forbid(unsafe_code)]
 
 use crate::route::KeySpec;
-use ironcache_protocol::Request;
+use ironcache_protocol::{ErrorCode, Request};
 
 /// The INTERNAL token the cross-shard coordinator uses to fan a PUBLISH out to every shard's
 /// LOCAL subscriber table (SERVER_PUSH.md #20 / COORDINATOR.md #107, PR 91a). NOT a client
@@ -95,11 +95,11 @@ pub const ICCOUNTKEYSINSLOT: &[u8] = b"__ICCOUNTKEYSINSLOT";
 pub const ICGETKEYSINSLOT: &[u8] = b"__ICGETKEYSINSLOT";
 
 /// The INTERNAL whole-keyspace verb the coordinator uses to gather the NODE-WIDE `# Keyspace`
-/// section for INFO (#531): `__ICINFOKEYSPACE <databases>` asks every shard for its per-db key
-/// count, and the home core SUMS the partials element-wise into the per-db node totals (the SAME
-/// scatter-gather DBSIZE uses, so INFO's `# Keyspace` matches DBSIZE on a multi-shard node). Each
-/// shard replies an Array of `<databases>` Integers, `[db_len(0), db_len(1), ...]`. NOT a client
-/// command: like [`ICCOUNTKEYSINSLOT`]/[`ICGETKEYSINSLOT`] it is DELIBERATELY ABSENT from the
+/// section for INFO (#531): `__ICINFOKEYSPACE <databases>` asks every shard for what it knows of each
+/// database, and the home core adds that up (the SAME scatter-gather DBSIZE uses, so INFO's
+/// `# Keyspace` matches DBSIZE on a multi-shard node). Each shard replies an Array of Integers, four
+/// for each of its databases that is not empty: those of `ironcache_observe::KeyspaceDbLine`. NOT a
+/// client command: like [`ICCOUNTKEYSINSLOT`]/[`ICGETKEYSINSLOT`] it is DELIBERATELY ABSENT from the
 /// [`spec_of`] registry (dispatched only via the whole-keyspace fan-out, which allow-lists it in
 /// its defense check), so the registry-vs-dispatch cross-check is untouched.
 pub const ICINFOKEYSPACE: &[u8] = b"__ICINFOKEYSPACE";
@@ -1000,7 +1000,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         b"MEMORY" => &CommandSpec {
             name: b"MEMORY",
             arity: Min(2),
-            class: AlwaysHome,
+            class: KeyedMulti,
             key_spec: Arg2After(b"USAGE"),
             denyoom: false,
             control: false,
@@ -1015,16 +1015,14 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: false,
         },
-        // DEBUG conformance subset (#411): an AlwaysHome admin container (token + subcommand,
-        // arity Min(2)), like CONFIG/SLOWLOG. NOT key-routed (Redis DEBUG carries no key spec --
-        // DEBUG OBJECT reads its key on the LOCAL shard, the same node-local scope Redis cluster
-        // gives DEBUG; the conformance suites are single-node so every key is home). NOT a
-        // keyspace write (SET-ACTIVE-EXPIRE toggles a node flag, not a key), so `is_write: false`.
-        // The @admin/@dangerous ACL categories are assigned in acl/categories.rs.
+        // DEBUG conformance subset (#411): an admin container (token + subcommand, arity Min(2)), like
+        // CONFIG/SLOWLOG. DEBUG OBJECT runs on the shard that has its key, the others name no key and
+        // stay home. NOT a keyspace write (SET-ACTIVE-EXPIRE toggles a node flag, not a key), so
+        // `is_write: false`. The @admin/@dangerous ACL categories are assigned in acl/categories.rs.
         b"DEBUG" => &CommandSpec {
             name: b"DEBUG",
             arity: Min(2),
-            class: AlwaysHome,
+            class: KeyedMulti,
             key_spec: Arg2After(b"OBJECT"),
             denyoom: false,
             control: false,
@@ -3171,10 +3169,9 @@ pub const CLIENT_COMMAND_NAMES: &[&[u8]] = &[
 /// the node-wide INFO COMMANDSTATS rollup sums each command across shards -- the per-command analog
 /// of what #545 did for the top-level `# Stats`.
 ///
-/// Backed by a once-built name->ordinal map so the serve loop's per-command lookup is ONE hash (the
-/// SAME cost the prior per-shard `CommandStats` HashMap tally paid), with no allocation. `None` for a
-/// token not in the client table -- the internal `__IC*` verbs, which `spec_of` rejects and the serve
-/// loop never records. The ordinals are dense over `[0, CLIENT_COMMAND_NAMES.len())`, which
+/// Backed by a once-built name->ordinal map so the serve loop's per-command lookup is ONE hash, with
+/// no allocation. `None` for a token not in the client table: an unknown command, or one of the
+/// internal `__IC*` verbs. The ordinals are dense over `[0, CLIENT_COMMAND_NAMES.len())`, which
 /// `command_stat_slots_fit_the_registry` asserts fits [`ironcache_observe::COMMAND_STAT_SLOTS`].
 #[must_use]
 pub fn command_stat_index(name: &[u8]) -> Option<usize> {
@@ -3229,9 +3226,8 @@ pub fn command_name(code: u64) -> String {
 /// `cmdstat_<lowercased name>:calls=..,usec=..,usec_per_call=..,rejected_calls=..,failed_calls=..`
 /// line per command with a non-zero call count, mapping each [`CLIENT_COMMAND_NAMES`] ordinal back to
 /// its name (`agg[ordinal]`). SORTED by name so the body is deterministic (ADR-0003), and carrying
-/// the exact Redis field shape go-redis / redis-py parse -- the SAME shape the prior serving-shard
-/// `CommandStats::render_commandstats` produced, now node-wide.
-pub fn render_commandstats_agg(out: &mut String, agg: &[ironcache_observe::CmdStat]) {
+/// the exact Redis field shape go-redis / redis-py parse.
+pub(crate) fn render_commandstats_agg(out: &mut String, agg: &[ironcache_observe::CmdStat]) {
     use core::fmt::Write;
     let mut rows: Vec<(&'static [u8], ironcache_observe::CmdStat)> = CLIENT_COMMAND_NAMES
         .iter()
@@ -3255,6 +3251,18 @@ pub fn render_commandstats_agg(out: &mut String, agg: &[ironcache_observe::CmdSt
             "cmdstat_{lname}:calls={},usec={},usec_per_call={per_call:.2},rejected_calls={},failed_calls={}\r\n",
             s.calls, s.usec, s.rejected_calls, s.failed_calls
         );
+    }
+}
+
+/// Render the body of `# Errorstats`: how many errors of each kind clients have been sent, by the first word
+/// of the error. `counts` has the number of each [`ErrorCode`] in its place.
+pub(crate) fn render_errorstats(out: &mut String, counts: &[u64]) {
+    use core::fmt::Write;
+    let codes = ErrorCode::ALL.iter().map(|code| code.token());
+    let mut errors: Vec<_> = codes.zip(counts).filter(|(_, count)| **count > 0).collect();
+    errors.sort_unstable();
+    for (code, count) in errors {
+        let _ = write!(out, "errorstat_{code}:count={count}\r\n");
     }
 }
 
@@ -3456,6 +3464,28 @@ pub(crate) mod tests {
         assert!(out.find("cmdstat_get").unwrap() < out.find("cmdstat_set").unwrap());
     }
 
+    #[test]
+    fn every_kind_of_error_can_be_counted_and_shown() {
+        let mut counts = [0; ironcache_observe::ERROR_STAT_SLOTS];
+        for (i, &code) in ErrorCode::ALL.iter().enumerate() {
+            // `ALL` is made to be looked up with the number of the code. This also fails if there are more
+            // codes than numbers can be kept.
+            assert_eq!(code as usize, i);
+            counts[code as usize] = i as u64;
+        }
+        let mut out = String::new();
+        render_errorstats(&mut out, &counts);
+        // The first one was not seen.
+        assert!(!out.contains("errorstat_ERR:"), "{out}");
+        assert_eq!(out.lines().count(), ErrorCode::ALL.len() - 1);
+        let line = format!(
+            "errorstat_WRONGTYPE:count={}\r\n",
+            ErrorCode::WrongType as u64
+        );
+        assert!(out.contains(&line), "{out}");
+        assert!(out.lines().is_sorted(), "{out}");
+    }
+
     /// COMMAND key-position projection (#158): the `(first, last, step, movable)` a cluster client
     /// reads to route must match each command's real key layout (cross-checked against the canonical
     /// Redis COMMAND table positions).
@@ -3609,6 +3639,7 @@ pub(crate) mod tests {
             b"BITOP",
             b"BITPOS",
             b"COPY",
+            b"DEBUG",
             b"DECR",
             b"DECRBY",
             b"DEL",
@@ -3668,6 +3699,7 @@ pub(crate) mod tests {
             b"LREM",
             b"LSET",
             b"LTRIM",
+            b"MEMORY",
             b"MGET",
             b"MOVE",
             b"MSET",

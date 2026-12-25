@@ -113,17 +113,14 @@ async fn serve_one(mut stream: tokio::net::TcpStream, ctx: ServerContext) {
                 DecodeOutcome::Complete { request, consumed } => {
                     let rollup = || *counters.borrow();
                     let now = UnixMillis(env.now_unix_millis());
-                    // Read the process-global allocator figures for INFO (ADR-0006),
-                    // mirroring the server binary's once-per-INFO single-snapshot read
-                    // (one epoch advance -> allocated + resident from the same snapshot).
-                    let mem = if request.command().eq_ignore_ascii_case(b"INFO") {
+                    // Read the process-global allocator figures like the server binary
+                    // (ADR-0006), if a command asks for them.
+                    let mem = || {
                         let (used_memory, used_memory_rss) = process_memory();
                         MemoryInfo {
                             used_memory,
                             used_memory_rss,
                         }
-                    } else {
-                        MemoryInfo::default()
                     };
                     let mut deltas = CounterDeltas::default();
                     let reply = dispatch(
@@ -134,9 +131,8 @@ async fn serve_one(mut stream: tokio::net::TcpStream, ctx: ServerContext) {
                         now,
                         &mut shard_gen,
                         &rollup,
-                        &|| (String::new(), String::new()),
                         &|| None,
-                        mem,
+                        &mem,
                         &mut deltas,
                         &request,
                     );
@@ -1419,9 +1415,8 @@ async fn serve_one_shared(
                             now,
                             &mut shard_gen,
                             &rollup,
-                            &|| (String::new(), String::new()),
                             &|| None,
-                            MemoryInfo::default(),
+                            &MemoryInfo::default,
                             &mut deltas,
                             &request,
                         )

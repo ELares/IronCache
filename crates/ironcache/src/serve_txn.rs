@@ -197,18 +197,24 @@ impl Queued {
     fn shard(&self, home: ShardId) -> Option<usize> {
         match self.place {
             Place::Shard(shard) => Some(shard),
-            Place::Home if is_about_keys(&self.cmd_upper) => Some(home.index),
+            Place::Home if is_about_keys(&self.cmd_upper, &self.request) => Some(home.index),
             Place::Home | Place::Spanning(_) => None,
         }
     }
 }
 
 /// Whether a shard can run the command for a connection of another one.
-fn is_about_keys(cmd_upper: &[u8]) -> bool {
-    matches!(
+fn is_about_keys(cmd_upper: &[u8], request: &Request) -> bool {
+    let can_have_keys = matches!(
         route::classify(cmd_upper),
         route::CommandClass::KeyedSingle | route::CommandClass::KeyedMulti
-    ) || is_blocking_pop(cmd_upper)
+    ) || is_blocking_pop(cmd_upper);
+    // `MEMORY USAGE` has one, `MEMORY STATS` does not.
+    can_have_keys
+        && !matches!(
+            route::command_keys(cmd_upper, request),
+            route::KeySpec::None
+        )
 }
 
 /// The commands that wait to be sent to their shards, and their places in the transaction.

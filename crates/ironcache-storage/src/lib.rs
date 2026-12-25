@@ -1837,9 +1837,6 @@ pub trait ActiveExpiry {
     /// Whether another call of [`Self::expire_due`] at `now` has something to do.
     fn has_overdue(&self, now: UnixMillis) -> bool;
 
-    /// How many keys have a deadline.
-    fn keys_with_deadline(&self) -> usize;
-
     /// What the store has noted about a deadline stays for a while when the key is deleted or gets
     /// another one. If there is a lot of that, look at up to `looks` notes and drop the old ones.
     ///
@@ -2198,6 +2195,10 @@ pub trait Keyspace {
     /// expired keys), so this returns the table length WITHOUT running the lazy
     /// backstop, matching the oracle.
     fn db_len(&self, db: u32) -> usize;
+
+    /// How many keys of `db` have a deadline, and the average of these deadlines. Overdue keys that
+    /// have not been removed yet count here, too.
+    fn db_deadlines(&self, db: u32) -> (usize, UnixMillis);
 
     /// A pseudo-random live key from `db` (RANDOMKEY), or `None` if `db` is empty (of
     /// live keys). `pick` is a random index the CALLER drew from the Env RNG (ADR-0003:

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! End-to-end tests for INFO COMMANDSTATS / ERRORSTATS (#413): boot the REAL server over a
 //! real socket, drive a few commands (some succeeding, one erroring), and assert the per-command
-//! and per-error tables INFO renders carry the Redis field shapes go-redis / redis-py parse.
+//! and per-error tables INFO renders carry the Redis field shapes go-redis / redis-py parse. Which errors
+//! count is a matter for `common/figures.rs`.
 
 use ironcache::test_support::run_server_for_test;
 use std::time::Duration;
@@ -124,11 +125,15 @@ fn info_commandstats_and_errorstats_render_the_redis_shapes() {
             "WRONGTYPE must be counted: {es:?}"
         );
 
-        // The DEFAULT INFO does NOT include commandstats/errorstats (Redis keeps default small).
+        // The DEFAULT INFO does NOT include commandstats, but errorstats it does, as in Redis.
         let default_info = cmd(&mut c, &["INFO"]).await;
         assert!(
             !default_info.contains("cmdstat_") && !default_info.contains("# Commandstats"),
             "default INFO must NOT include commandstats"
+        );
+        assert!(
+            default_info.contains("errorstat_WRONGTYPE:count=1\r\n"),
+            "default INFO must include errorstats: {default_info:?}"
         );
 
         // CONFIG RESETSTAT clears the tables.

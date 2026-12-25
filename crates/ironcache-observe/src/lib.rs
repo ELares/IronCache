@@ -21,6 +21,10 @@ pub mod clients;
 
 pub use clients::{ClientHandle, ClientRegistry};
 
+mod sections;
+
+pub use sections::Sections;
+
 /// Operator-introspection state (PROD-7): the SLOWLOG ring and the LATENCY monitor. Kept in its own
 /// module since each is a small node-level structure behind one justified lock (off the per-command hot
 /// path); see [`ops`] for the shared-nothing carve-out rationale.
@@ -71,87 +75,6 @@ pub struct CmdStat {
     pub rejected_calls: u64,
     /// Executions that ran but returned an ERROR reply (Redis `failed_calls`).
     pub failed_calls: u64,
-}
-
-/// Per-shard command + error execution stats for INFO `COMMANDSTATS` / `ERRORSTATS` (#413).
-/// PER-SHARD and home-shard-local for INFO (the same scope the other INFO counters use): the
-/// serve loop records each executed command's elapsed micros + whether its reply was an error,
-/// and INFO renders the serving shard's table. Read only on the owning shard (NOT cross-thread
-/// like [`ShardCountersCell`]), so a plain map with no atomics. `CONFIG RESETSTAT` clears it.
-///
-/// The command key is the registry's `&'static` canonical name, so a record allocates nothing;
-/// the error key is the error CODE (the first whitespace-delimited token, e.g. `ERR` /
-/// `WRONGTYPE` / `NOPERM`), owned because it is parsed from the reply.
-#[derive(Debug, Default)]
-pub struct CommandStats {
-    cmds: std::collections::HashMap<&'static [u8], CmdStat>,
-    errors: std::collections::HashMap<Box<[u8]>, u64>,
-}
-
-impl CommandStats {
-    /// Record one EXECUTED command: `name` is the registry canonical name (a `&'static`, so the
-    /// key allocates nothing), `usec` its elapsed micros, `failed` whether its reply was an error.
-    pub fn record(&mut self, name: &'static [u8], usec: u64, failed: bool) {
-        let e = self.cmds.entry(name).or_default();
-        e.calls = e.calls.saturating_add(1);
-        e.usec = e.usec.saturating_add(usec);
-        if failed {
-            e.failed_calls = e.failed_calls.saturating_add(1);
-        }
-    }
-
-    /// Record one error reply by its CODE (the first token of the error line, uppercase by Redis
-    /// convention), for INFO ERRORSTATS.
-    pub fn record_error(&mut self, code: &[u8]) {
-        *self.errors.entry(code.into()).or_insert(0) += 1;
-    }
-
-    /// Clear every command + error tally (`CONFIG RESETSTAT`).
-    pub fn reset(&mut self) {
-        self.cmds.clear();
-        self.errors.clear();
-    }
-
-    /// Append the `# Commandstats` section BODY (no header) to `out`: one
-    /// `cmdstat_<lowercased name>:calls=N,usec=N,usec_per_call=N.NN,rejected_calls=N,failed_calls=N`
-    /// line per command, matching the Redis field shape go-redis / redis-py parse. Sorted by name
-    /// so the output is deterministic.
-    pub fn render_commandstats(&self, out: &mut String) {
-        use core::fmt::Write;
-        let mut names: Vec<&&'static [u8]> = self.cmds.keys().collect();
-        names.sort_unstable();
-        for name in names {
-            let s = self.cmds[*name];
-            let lname = String::from_utf8_lossy(name).to_ascii_lowercase();
-            #[allow(clippy::cast_precision_loss)]
-            let per_call = if s.calls == 0 {
-                0.0
-            } else {
-                s.usec as f64 / s.calls as f64
-            };
-            let _ = write!(
-                out,
-                "cmdstat_{lname}:calls={},usec={},usec_per_call={per_call:.2},rejected_calls={},failed_calls={}\r\n",
-                s.calls, s.usec, s.rejected_calls, s.failed_calls
-            );
-        }
-    }
-
-    /// Append the `# Errorstats` section BODY (no header) to `out`: one `errorstat_<CODE>:count=N`
-    /// line per error code (Redis shape). Sorted by code for determinism.
-    pub fn render_errorstats(&self, out: &mut String) {
-        use core::fmt::Write;
-        let mut codes: Vec<&Box<[u8]>> = self.errors.keys().collect();
-        codes.sort_unstable();
-        for code in codes {
-            let c = String::from_utf8_lossy(code);
-            let _ = write!(
-                out,
-                "errorstat_{c}:count={}\r\n",
-                self.errors[code.as_ref()]
-            );
-        }
-    }
 }
 
 /// The number of latency histogram buckets (#546): the 18 finite log-spaced `le` upper bounds
@@ -317,6 +240,10 @@ impl LatencyHistogram {
 /// the command NAMES (it is below the server in the dep graph), only the opaque ordinal.
 pub const COMMAND_STAT_SLOTS: usize = 256;
 
+/// How many kinds of errors a shard can count (INFO `ERRORSTATS`). As with the commands, only the server
+/// knows what they are called.
+pub const ERROR_STAT_SLOTS: usize = 32;
+
 /// One command's cross-shard-readable execution tally (#527): the atomic backing of a [`CmdStat`],
 /// one per command SLOT in a [`ShardCountersCell`]. Written ONLY by the owning shard's serve loop
 /// (uncontended `Relaxed` adds -- the SAME single-increment the counters use, no lock and no
@@ -444,6 +371,8 @@ pub struct ShardCountersCell {
     /// no allocation -- the slot is pre-allocated), read cross-thread by the rollup. `CONFIG
     /// RESETSTAT` clears it (a since-start stat, like the counters).
     cmd_stats: Box<[CmdStatCell]>,
+    /// How many errors of each kind the clients of this shard have been sent.
+    errors: [AtomicU64; ERROR_STAT_SLOTS],
 }
 
 impl Default for ShardCountersCell {
@@ -472,6 +401,7 @@ impl Default for ShardCountersCell {
             cmd_stats: (0..COMMAND_STAT_SLOTS)
                 .map(|_| CmdStatCell::default())
                 .collect(),
+            errors: [const { AtomicU64::new(0) }; ERROR_STAT_SLOTS],
         }
     }
 }
@@ -500,7 +430,15 @@ impl ShardCountersCell {
             hops_sent: self.hops_sent.load(Ordering::Relaxed),
             hops_served: self.hops_served.load(Ordering::Relaxed),
             local_served: self.local_served.load(Ordering::Relaxed),
+            error_replies: self.errors().sum(),
         }
+    }
+
+    /// How many errors of each kind there have been.
+    fn errors(&self) -> impl Iterator<Item = u64> {
+        self.errors
+            .iter()
+            .map(|count| count.load(Ordering::Relaxed))
     }
 
     /// Record one command's elapsed micros into this shard's latency HISTOGRAM (#546): a
@@ -564,6 +502,9 @@ impl ShardCountersCell {
         // node-wide COMMANDSTATS rollup zeroes (#531 parity with the `# Stats` reset).
         for slot in &self.cmd_stats {
             slot.reset();
+        }
+        for count in &self.errors {
+            count.store(0, Ordering::Relaxed);
         }
         // The coordinator HOP counters (#556) are `_total` since-start stats like
         // `commands_processed`, so `CONFIG RESETSTAT` clears them too (an operator resetting stats
@@ -722,6 +663,11 @@ impl ShardCounters {
         if let Some(slot) = self.cell.cmd_stats.get(index) {
             slot.record(usec, failed);
         }
+    }
+
+    /// Count an error that a client is sent. `kind` is below [`ERROR_STAT_SLOTS`].
+    pub fn on_error(&self, kind: usize) {
+        self.cell.errors[kind].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record that THIS shard DISPATCHED one single-target cross-shard keyed hop to a peer (#556):
@@ -1007,6 +953,18 @@ impl MetricsRegistry {
         out
     }
 
+    /// How many errors of each kind the clients of all shards have been sent.
+    #[must_use]
+    pub fn aggregate_errors(&self) -> [u64; ERROR_STAT_SLOTS] {
+        let mut sums = [0; ERROR_STAT_SLOTS];
+        for cell in self.cells.iter() {
+            for (sum, count) in sums.iter_mut().zip(cell.errors()) {
+                *sum += count;
+            }
+        }
+        sums
+    }
+
     /// One [`CounterSnapshot`] per shard, in shard-index order (`[i]` is shard `i`), for the
     /// per-shard labeled `/metrics` series (#362). Lock-free: each cell is loaded independently. The
     /// node rollup ([`Self::aggregate`]) is the sum of these.
@@ -1156,6 +1114,11 @@ pub fn render_prometheus(counters: CounterSnapshot, gauges: MetricsGauges) -> St
         "ironcache_keyspace_misses_total",
         "Read commands that found no live key.",
         counters.keyspace_misses,
+    );
+    counter(
+        "ironcache_error_replies_total",
+        "Errors sent to clients.",
+        counters.error_replies,
     );
     // COORDINATOR HOP counters (#556, the #517 zero-hop measurement harness): how much cross-shard
     // hopping the node is doing, and the no-hop path it takes. hop-rate = hops_sent / (hops_sent +
@@ -1518,10 +1481,9 @@ pub struct CounterDeltas {
     /// Keyspace misses from read commands this command.
     pub keyspace_misses: u64,
     /// `CONFIG RESETSTAT` (PR-4b): when true, [`ShardCounters::apply`] zeroes the
-    /// resettable STAT counters on the serving shard FIRST (serving-shard-scoped, like
-    /// the single-shard KEYS/SCAN scope; the cross-shard reset is a coordinator
-    /// follow-up). The dispatch layer sets this for a `CONFIG RESETSTAT` and the serve
-    /// loop honors it in `apply`.
+    /// resettable STAT counters on the serving shard FIRST. The dispatch layer sets this
+    /// for a `CONFIG RESETSTAT`, and the serve loop also has those of the other shards
+    /// zeroed ([`MetricsRegistry::reset_stats`]).
     pub reset_stats: bool,
 }
 
@@ -1572,6 +1534,8 @@ pub struct CounterSnapshot {
     /// Keyed requests this shard served LOCALLY (owner == home, no hop), #556 -- the complement of
     /// `hops_sent`, so hop-rate = `hops_sent / (hops_sent + local_served)`.
     pub local_served: u64,
+    /// Errors sent to clients (INFO `total_error_replies`).
+    pub error_replies: u64,
 }
 
 impl CounterSnapshot {
@@ -1595,6 +1559,7 @@ impl CounterSnapshot {
             hops_sent: self.hops_sent + other.hops_sent,
             hops_served: self.hops_served + other.hops_served,
             local_served: self.local_served + other.local_served,
+            error_replies: self.error_replies + other.error_replies,
         }
     }
 }
@@ -2141,7 +2106,7 @@ impl Default for PersistenceInfo {
 }
 
 /// One database's line in the INFO `# Keyspace` section (durability/operability fix #5):
-/// `dbN:keys=<keys>,expires=<expires>,avg_ttl=0`, the Redis shape dashboards parse. Only DBs with
+/// `dbN:keys=<keys>,expires=<expires>,avg_ttl=<ms>`, the Redis shape dashboards parse. Only DBs with
 /// at least one key are emitted (Redis omits empty DBs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyspaceDbLine {
@@ -2149,16 +2114,14 @@ pub struct KeyspaceDbLine {
     pub db: u32,
     /// The number of keys in the database (DBSIZE).
     pub keys: u64,
-    /// The number of keys with an expiry set. NOTE: per-db expiry counting is not tracked cheaply
-    /// today (it would be an O(n) scan), so the caller passes `0`; the `keys` field is the
-    /// load-bearing one operators monitor, and the `expires` field is present for shape parity. A
-    /// real per-db expires tally is a documented follow-up.
+    /// How many of them have a deadline.
     pub expires: u64,
+    /// The average of these deadlines, in milliseconds since 1970.
+    pub deadline: u64,
 }
 
-/// Build the `INFO` reply body (OBSERVABILITY.md). `section` is the optional
-/// lowercased section filter (e.g. `server`); `None` or `"default"`/`"all"`
-/// renders all sections.
+/// Build the `INFO` reply body (OBSERVABILITY.md) with those `sections` that this crate knows about. The
+/// statistics of the commands and the errors need their names, so the caller has to add them.
 ///
 /// `memory` carries the process-global allocator figures (ADR-0006), read once by
 /// the caller; the `memory` section reports them for `used_memory`/`used_memory_rss`
@@ -2182,18 +2145,12 @@ pub fn build_info<C: Clock>(
     persistence: &PersistenceInfo,
     keyspace: &[KeyspaceDbLine],
     runtime_stats: RuntimeStats,
-    section: Option<&str>,
+    sections: &Sections,
 ) -> String {
     // `write!` into a String never fails; the `let _ =` discards the Result.
     use core::fmt::Write as _;
 
-    let want = |name: &str| match section {
-        None => true,
-        Some(s) => {
-            let s = s.to_ascii_lowercase();
-            s == "default" || s == "all" || s == "everything" || s == name
-        }
-    };
+    let want = |name: &str| sections.has(name);
 
     let uptime_secs = clock
         .now()
@@ -2324,6 +2281,7 @@ pub fn build_info<C: Clock>(
         // PR-3b: keyspace hit/miss totals from read commands.
         let _ = write!(out, "keyspace_hits:{}\r\n", rolled.keyspace_hits);
         let _ = write!(out, "keyspace_misses:{}\r\n", rolled.keyspace_misses);
+        let _ = write!(out, "total_error_replies:{}\r\n", rolled.error_replies);
         // What is remembered for clients that keep copies (`CLIENT TRACKING`).
         for (what, count) in [
             ("keys", rolled.tracking_keys),
@@ -2363,7 +2321,7 @@ pub fn build_info<C: Clock>(
         out.push_str("\r\n");
     }
     if want("keyspace") {
-        push_keyspace_section(&mut out, keyspace);
+        push_keyspace_section(&mut out, keyspace, clock.now_unix_millis());
     }
     out
 }
@@ -2407,12 +2365,11 @@ fn push_persistence_section(out: &mut String, p: &PersistenceInfo) {
 }
 
 /// Append the INFO `# Keyspace` section (operability fix #5) to `out`: one
-/// `dbN:keys=<n>,expires=<m>,avg_ttl=0` line per NON-EMPTY database (Redis omits empty DBs), the
-/// shape dashboards parse. The `keys` count is the live DBSIZE the caller read per db;
-/// `expires`/`avg_ttl` are 0 today (per-db expiry counting is an O(n) scan, a documented follow-up),
-/// with `keys` the load-bearing field. The section header is emitted even with no databases so the
-/// section is always present for a section-filtered `INFO keyspace`.
-fn push_keyspace_section(out: &mut String, keyspace: &[KeyspaceDbLine]) {
+/// `dbN:keys=<n>,expires=<m>,avg_ttl=<ms>` line per NON-EMPTY database (Redis omits empty DBs), the
+/// shape dashboards parse. `keys` is the live DBSIZE. Redis finds `avg_ttl` out by samples, here it is
+/// exact. The section header is emitted even with no databases so the section is always present for a
+/// section-filtered `INFO keyspace`.
+fn push_keyspace_section(out: &mut String, keyspace: &[KeyspaceDbLine], now_ms: u64) {
     use core::fmt::Write as _;
     out.push_str("# Keyspace\r\n");
     for line in keyspace {
@@ -2421,8 +2378,12 @@ fn push_keyspace_section(out: &mut String, keyspace: &[KeyspaceDbLine]) {
         }
         let _ = write!(
             out,
-            "db{}:keys={},expires={},avg_ttl=0\r\n",
-            line.db, line.keys, line.expires
+            "db{}:keys={},expires={},avg_ttl={}\r\n",
+            line.db,
+            line.keys,
+            line.expires,
+            // Without a deadline it is 0. Keys that are overdue and still there can make it negative.
+            line.deadline.saturating_sub(now_ms)
         );
     }
     out.push_str("\r\n");
@@ -2511,6 +2472,10 @@ mod tests {
     use super::*;
     use ironcache_env::{Monotonic, TestEnv};
     use std::time::Duration;
+
+    fn only(section: &'static str) -> Sections {
+        Sections::of(&[bytes::Bytes::from_static(section.as_bytes())])
+    }
 
     #[test]
     fn server_version_prefers_build_version_over_crate_version() {
@@ -2796,7 +2761,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            None,
+            &Sections::default(),
         );
         assert!(body.contains("# Server\r\n"));
         assert!(body.contains("# Clients\r\n"));
@@ -2848,7 +2813,7 @@ mod tests {
             &PersistenceInfo::default(),
             &[],
             RuntimeStats::default(),
-            Some("server"),
+            &only("server"),
         );
         assert!(body.contains("redis_mode:cluster\r\n"), "{body}");
         assert!(!body.contains("redis_mode:standalone\r\n"), "{body}");
@@ -2864,7 +2829,7 @@ mod tests {
             &PersistenceInfo::default(),
             &[],
             RuntimeStats::default(),
-            Some("server"),
+            &only("server"),
         );
         assert!(
             standalone.contains("redis_mode:standalone\r\n"),
@@ -2901,7 +2866,7 @@ mod tests {
             &persistence,
             &[],
             RuntimeStats::default(),
-            Some("persistence"),
+            &only("persistence"),
         );
         assert!(body.contains("# Persistence\r\n"), "{body}");
         assert!(body.contains("loading:0\r\n"), "{body}");
@@ -2926,7 +2891,7 @@ mod tests {
             },
             &[],
             RuntimeStats::default(),
-            Some("persistence"),
+            &only("persistence"),
         );
         assert!(
             failed.contains("rdb_last_bgsave_status:err\r\n"),
@@ -2943,7 +2908,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("persistence"),
+            &only("persistence"),
         );
         assert!(off.contains("rdb_last_save_time:0\r\n"), "{off}");
         assert!(off.contains("save:\r\n"), "{off}");
@@ -2989,12 +2954,14 @@ mod tests {
             KeyspaceDbLine {
                 db: 0,
                 keys: 42,
-                expires: 0,
+                expires: 7,
+                deadline: env.now_unix_millis() + 1_500,
             },
             KeyspaceDbLine {
                 db: 3,
                 keys: 5,
                 expires: 0,
+                deadline: 0,
             },
         ];
         let body = build_info(
@@ -3007,11 +2974,11 @@ mod tests {
             &PersistenceInfo::disabled(),
             &keyspace,
             RuntimeStats::default(),
-            Some("keyspace"),
+            &only("keyspace"),
         );
         assert!(body.contains("# Keyspace\r\n"), "{body}");
         assert!(
-            body.contains("db0:keys=42,expires=0,avg_ttl=0\r\n"),
+            body.contains("db0:keys=42,expires=7,avg_ttl=1500\r\n"),
             "{body}"
         );
         assert!(
@@ -3044,7 +3011,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("memory"),
+            &only("memory"),
         );
         assert!(
             body.contains(&format!("maxmemory:{}\r\n", 256 * 1024 * 1024)),
@@ -3076,7 +3043,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            None,
+            &Sections::default(),
         );
         assert!(body.contains("maxmemory_policy:volatile-ttl\r\n"), "{body}");
         assert!(!body.contains("maxmemory_policy:noeviction\r\n"), "{body}");
@@ -3106,7 +3073,7 @@ mod tests {
                 &PersistenceInfo::disabled(),
                 &[],
                 runtime,
-                Some(section),
+                &only(section),
             )
         };
         for (section, lines) in [
@@ -3141,7 +3108,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("memory"),
+            &only("memory"),
         );
         assert!(
             body.contains(&format!("used_memory:{}\r\n", 2 * 1024 * 1024)),
@@ -3169,7 +3136,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("memory"),
+            &only("memory"),
         );
         assert!(body.contains("used_memory:0\r\n"), "{body}");
         assert!(body.contains("used_memory_human:0B\r\n"), "{body}");
@@ -3199,7 +3166,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("server"),
+            &only("server"),
         );
         assert!(only_server.contains("# Server\r\n"));
         assert!(!only_server.contains("# Memory\r\n"));
@@ -3219,7 +3186,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("cluster"),
+            &only("cluster"),
         );
         assert!(only_cluster.contains("# Cluster\r\n"));
         assert!(only_cluster.contains("cluster_enabled:0\r\n"));
@@ -3240,7 +3207,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("server"),
+            &only("server"),
         );
         assert!(body.contains("uptime_in_seconds:90\r\n"), "{body}");
     }
@@ -3260,7 +3227,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("replication"),
+            &only("replication"),
         );
         assert!(body.contains("# Replication\r\n"), "{body}");
         assert!(body.contains("role:master\r\n"), "{body}");
@@ -3300,7 +3267,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("replication"),
+            &only("replication"),
         );
         assert!(body.contains("role:master\r\n"), "{body}");
         assert!(body.contains("connected_slaves:1\r\n"), "{body}");
@@ -3334,7 +3301,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("replication"),
+            &only("replication"),
         );
         assert!(body.contains("role:replica\r\n"), "{body}");
         assert!(body.contains("master_host:10.0.0.1\r\n"), "{body}");
@@ -3360,7 +3327,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("replication"),
+            &only("replication"),
         );
         assert!(body.contains("master_link_status:down\r\n"), "{body}");
     }
@@ -3380,7 +3347,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("server"),
+            &only("server"),
         );
         assert!(!only_server.contains("# Replication\r\n"), "{only_server}");
         let only_repl = build_info(
@@ -3393,7 +3360,7 @@ mod tests {
             &PersistenceInfo::disabled(),
             &[],
             RuntimeStats::default(),
-            Some("replication"),
+            &only("replication"),
         );
         assert!(only_repl.contains("# Replication\r\n"), "{only_repl}");
         assert!(!only_repl.contains("# Server\r\n"), "{only_repl}");

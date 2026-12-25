@@ -417,8 +417,8 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// [`Self::dbs`], a fixed 22 KB or so for a database that was ever written to, and the state
     /// for WATCH, for replication and for a running save ([`Self::held`]).
     used: u64,
-    /// How many keys have a deadline.
-    deadlines: usize,
+    /// How many keys have a deadline, and in which databases they are.
+    deadlines: expire::Deadlines,
     /// The timers for these deadlines ([`expire`]).
     timers: expire::Timers,
     /// While a save is on, what the tables cost that it still reads and that this shard has
@@ -697,7 +697,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             eviction,
             accounting,
             used: 0,
-            deadlines: 0,
+            deadlines: expire::Deadlines::new(n),
             timers: expire::Timers::new(UnixMillis(0)),
             held: 0,
             lazy_expired: 0,
@@ -951,7 +951,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             Some(entry)
         })?;
         self.account_sub(entry.accounted_bytes());
-        self.deadlines -= usize::from(entry.expire_at().is_some());
+        self.deadlines.change(db_idx, entry.expire_at(), None);
         Some(entry)
     }
 
@@ -1353,12 +1353,10 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // The old entry is dropped at the end, after it was taken off the count, as in `take_entry`.
         let old_bytes = old.as_ref().map_or(0, Entry::accounted_bytes);
         self.account_change(old_bytes, new_bytes);
+        let old_deadline = old.as_ref().and_then(Entry::expire_at);
+        self.deadlines.change(db_idx, old_deadline, deadline);
         if deadline.is_some() {
-            self.deadlines += 1;
             self.may_expire[db_idx][slot] = true;
-        }
-        if old.as_ref().is_some_and(|e| e.expire_at().is_some()) {
-            self.deadlines -= 1;
         }
         if let (Some(deadline), Some(number)) = (deadline, number) {
             self.start_timer((db_idx, slot), h, number, deadline);
@@ -1522,9 +1520,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             }
             let is = obj.accounted_bytes();
             self.account_change(was, is);
-            self.deadlines -= usize::from(old.is_some());
+            self.deadlines.change(db_idx, old, deadline);
             if let Some(deadline) = deadline {
-                self.deadlines += 1;
                 self.may_expire[db_idx][slot] = true;
                 self.start_timer((db_idx, slot), h, number, deadline);
             }
@@ -2065,6 +2062,10 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             .map_or(0, |slots| slots.iter().map(|t| t.len()).sum())
     }
 
+    fn db_deadlines(&self, db: u32) -> (usize, UnixMillis) {
+        self.deadlines.of_db(self.db_index(db))
+    }
+
     fn random_key(&mut self, db: u32, pick: u64, now: UnixMillis) -> Option<Box<[u8]>> {
         let db_idx = self.db_index(db);
         let slots = self.dbs.get(db_idx)?;
@@ -2185,6 +2186,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             self.dbs.swap(ai, bi);
             self.may_expire.swap(ai, bi);
             self.timers.swap_dbs(ai, bi);
+            self.deadlines.swap_dbs(ai, bi);
             self.touch_watches_of_swap(a, b);
             // Whoever tracks a key does not know in which database it was.
             changes::tell(Changed::Everything);

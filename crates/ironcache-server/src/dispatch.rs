@@ -27,7 +27,9 @@ use std::sync::Arc;
 // `dispatch_inner` (still here) calls these, so they are re-imported into this module's scope.
 #[path = "dispatch_introspect.rs"]
 mod dispatch_introspect;
-use dispatch_introspect::{cmd_hotkeys, cmd_info, cmd_latency, cmd_memory, cmd_slowlog};
+use dispatch_introspect::{
+    cmd_hotkeys, cmd_info, cmd_latency, cmd_memory, cmd_slowlog, keyspace_lines, memory_usage,
+};
 // #625: the connection + server-admin command handlers, relocated verbatim. `dispatch_inner` calls
 // the entrypoints; `ShutdownMode` / `parse_shutdown` / `in_sync_replica_count` are re-exported `pub`
 // so the crate root's `pub use dispatch::{...}` keeps resolving them.
@@ -288,25 +290,14 @@ pub type RollupFn<'a> = &'a dyn Fn() -> CounterSnapshot;
 /// A source of the NODE-WIDE `# Keyspace` per-db lines for INFO (#531). The serve loop supplies the
 /// cross-shard sum (gathered by the SAME whole-keyspace scatter-gather `DBSIZE` uses) as
 /// `Some(lines)`, so INFO's `dbN:keys=...` counts equal `DBSIZE` on a multi-shard node. `None`
-/// tells [`cmd_info`] to fall back to the SERVING shard's local `db_len` (the single-shard node,
-/// where the serving shard IS the whole keyspace, and any path -- EXEC replay / a unit-test
-/// dispatch -- that cannot fan out); that fallback is byte-identical to the pre-#531 behavior.
-/// Invoked ONLY when INFO renders the keyspace section (zero cost on every other command).
+/// tells [`cmd_info`] to show what the SERVING shard has (the single-shard node, where the serving
+/// shard IS the whole keyspace, and a unit test, which cannot fan out).
+/// Invoked ONLY by INFO (zero cost on every other command).
 pub type KeyspaceFn<'a> = &'a dyn Fn() -> Option<Vec<KeyspaceDbLine>>;
 
-/// Yields the INFO `COMMANDSTATS` + `ERRORSTATS` section BODIES (#413) as
-/// `(commandstats_body, errorstats_body)`, rendered by the serve layer. The `COMMANDSTATS` body is
-/// now NODE-WIDE (#527): the serve loop records each command's calls/usec/failed into its shard's
-/// per-command atomic slot in the metrics registry, and this closure sums EVERY shard's table via
-/// [`ironcache_observe::MetricsRegistry::aggregate_command_stats`] -- the per-command analog of the
-/// node-wide `# Stats` rollup ([`RollupFn`], #545), invariant to which shard homed the connection.
-/// The `ERRORSTATS` body remains the SERVING shard's local `errorstat_*` table (home-shard-local,
-/// the same scope the pre-#527 per-command table used); cross-shard error aggregation is the
-/// remaining smaller follow-up (the acceptance surface is per-command `calls`, not error codes).
-/// `INFO` invokes it ONLY for the `commandstats` / `errorstats` / `everything` sections, so it costs
-/// nothing on the common INFO path; a caller with no metrics registry + no per-shard error table
-/// (bare unit-test contexts) passes a closure yielding two empty strings.
-pub type CmdStatsFn<'a> = &'a dyn Fn() -> (String, String);
+/// Reads what the process takes in memory (ADR-0006). That is a call into the allocator, so only the
+/// commands that show it ask: `INFO`, `MEMORY STATS` and `MEMORY DOCTOR`, also in a transaction.
+pub type MemoryFn<'a> = &'a dyn Fn() -> MemoryInfo;
 
 /// Dispatch one request to its handler, returning the reply [`Value`].
 ///
@@ -428,9 +419,8 @@ pub fn dispatch<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwap 
     now: UnixMillis,
     shard_generation: &mut u64,
     rollup: RollupFn<'_>,
-    cmdstats: CmdStatsFn<'_>,
     keyspace: KeyspaceFn<'_>,
-    mem: MemoryInfo,
+    mem: MemoryFn<'_>,
     deltas: &mut CounterDeltas,
     req: &Request,
 ) -> Value {
@@ -447,7 +437,6 @@ pub fn dispatch<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwap 
         now,
         shard_generation,
         rollup,
-        cmdstats,
         keyspace,
         mem,
         deltas,
@@ -475,9 +464,8 @@ pub fn dispatch_with_cmd<
     now: UnixMillis,
     shard_generation: &mut u64,
     rollup: RollupFn<'_>,
-    cmdstats: CmdStatsFn<'_>,
     keyspace: KeyspaceFn<'_>,
-    mem: MemoryInfo,
+    mem: MemoryFn<'_>,
     deltas: &mut CounterDeltas,
     req: &Request,
     cmd: &[u8],
@@ -596,7 +584,7 @@ pub fn dispatch_with_cmd<
 
     match admit_command(ctx, store, now, deltas, req, cmd) {
         Ok(()) => dispatch_inner(
-            ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, req, cmd,
+            ctx, state, env, store, now, rollup, keyspace, mem, deltas, req, cmd,
         ),
         Err(oom) => Value::error(oom),
     }
@@ -644,9 +632,8 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
     store: &mut S,
     now: UnixMillis,
     rollup: RollupFn<'_>,
-    cmdstats: CmdStatsFn<'_>,
     keyspace: KeyspaceFn<'_>,
-    mem: MemoryInfo,
+    mem: MemoryFn<'_>,
     deltas: &mut CounterDeltas,
     req: &Request,
     cmd: &[u8],
@@ -759,7 +746,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         b"WATCH" => cmd_watch(state, store, now, req),
         b"UNWATCH" => cmd_unwatch(state, store, req),
         b"EXEC" => exec_transaction(
-            ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, req,
+            ctx, state, env, store, now, rollup, keyspace, mem, deltas, req,
         ),
         b"CLIENT" => cmd_client(ctx, state, env, req),
         b"COMMAND" => cmd_command(req),
@@ -772,21 +759,21 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // lives in the serve layer (it needs the command's elapsed micros + keys). `now` supplies the
         // Env-clock unix-ms for the session timestamps. AlwaysHome, no key.
         b"HOTKEYS" => cmd_hotkeys(ctx, now, req),
-        // MEMORY USAGE/DOCTOR/STATS/HELP (PROD-7). USAGE is what the store counts for a key;
-        // STATS reuses the observe gauges; DOCTOR is a human string. AlwaysHome; only USAGE keys.
-        b"MEMORY" => cmd_memory(ctx, store, db, now, mem, req),
+        // MEMORY DOCTOR/STATS/HELP (PROD-7). STATS reuses the observe gauges; DOCTOR is a human string.
+        // USAGE is about a key and runs below, with the other commands that are.
+        b"MEMORY" if !names_a_key(cmd, req) => cmd_memory(ctx, mem, req),
         // LATENCY RESET/HISTORY/LATEST/DOCTOR/HELP (PROD-7). Reads/resets the node-level monitor in
         // `ctx.latency`; the per-command SAMPLE that feeds it lives in the serve layer. AlwaysHome.
         b"LATENCY" => cmd_latency(ctx, req),
-        // DEBUG conformance subset (#411): OBJECT/JMAP/SLEEP/SET-ACTIVE-EXPIRE/STRINGMATCH-LEN/
-        // QUICKLIST-PACKED-THRESHOLD. AlwaysHome admin container; OBJECT reads its key on this
-        // shard; SET-ACTIVE-EXPIRE toggles the node's active-expiry flag via `ctx.runtime`.
-        b"DEBUG" => cmd_introspect::cmd_debug(&ctx.runtime, store, db, now, req),
-        // INFO reads only the CLOCK half of the env seam (uptime); pass `env` as the
-        // `&C: Clock` it needs. `store` is the SERVING shard's, used ONLY as the `# Keyspace`
-        // fallback (`Keyspace::db_len`) when `keyspace` yields `None`; on a multi-shard node the
-        // serve loop hands `keyspace` the NODE-WIDE per-db counts (#531) so INFO matches DBSIZE.
-        b"INFO" => cmd_info(ctx, env, store, rollup, cmdstats, keyspace, mem, req),
+        // DEBUG conformance subset (#411): JMAP/SLEEP/SET-ACTIVE-EXPIRE/STRINGMATCH-LEN/
+        // QUICKLIST-PACKED-THRESHOLD. SET-ACTIVE-EXPIRE toggles the node's active-expiry flag via
+        // `ctx.runtime`. OBJECT runs below like MEMORY USAGE.
+        b"DEBUG" if !names_a_key(cmd, req) => cmd_introspect::cmd_debug(&ctx.runtime, req),
+        // INFO reads only the CLOCK half of the env seam; pass `env` as the `&C: Clock` it needs.
+        // `store` is the SERVING shard's, used ONLY as the `# Keyspace` fallback when `keyspace`
+        // yields `None`; on a multi-shard node the serve loop hands `keyspace` the NODE-WIDE per-db
+        // counts (#531) so INFO matches DBSIZE.
+        b"INFO" => cmd_info(ctx, env, store, rollup, keyspace, mem, req),
         // CONFIG GET/SET/RESETSTAT/REWRITE/HELP (PR-4b). RESETSTAT signals the counter reset via
         // `deltas.reset_stats`; the serve loop honors it NODE-WIDE (#531) -- it zeroes the serving
         // shard's cell (ShardCounters::apply) AND fans the reset across every shard's cell.
@@ -836,6 +823,14 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
             reply
         }),
     }
+}
+
+/// Whether `req` is about a key. Of some commands only one form is, such as `MEMORY USAGE key`.
+fn names_a_key(cmd: &[u8], req: &Request) -> bool {
+    !matches!(
+        crate::route::command_keys(cmd, req),
+        crate::route::KeySpec::None
+    )
 }
 
 /// The KEYED-DATA command bodies: the
@@ -1144,6 +1139,9 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"SORT_RO" => cmd_sort::cmd_sort_ro(store, db, now, req, ctx.info.cluster_enabled),
         // -- Introspection: OBJECT ENCODING/REFCOUNT/IDLETIME/FREQ/HELP (PR-4a, #40). --
         b"OBJECT" => cmd_introspect::cmd_object(store, db, now, req),
+        // The forms of MEMORY and DEBUG that name a key: MEMORY USAGE and DEBUG OBJECT.
+        b"MEMORY" => memory_usage(store, db, now, req),
+        b"DEBUG" => cmd_introspect::debug_object(store, db, now, req),
         _ => {
             let name = String::from_utf8_lossy(req.command()).into_owned();
             let rest: Vec<&[u8]> = req.args[1..].iter().map(bytes::Bytes::as_ref).collect();
@@ -1345,19 +1343,16 @@ pub fn dispatch_remote_whole_keyspace<E: Env, S: Store + Keyspace>(
             }
             None => Value::Array(Some(Vec::new())),
         },
-        // #531: THIS shard's per-db key counts for the node-wide INFO `# Keyspace`. `args[1]` is the
-        // `databases` count (from the issuing node's config); reply an Array of that many Integers,
-        // `[db_len(0), db_len(1), ...]`, which the home core SUMS element-wise (the SAME db_len each
-        // shard's DBSIZE partial reports, so the merged per-db totals equal DBSIZE). A missing /
-        // malformed count is defensive-zero (an empty array), never a panic; the serve loop always
-        // supplies the config's `databases`.
+        // #531: what THIS shard knows for the node-wide INFO `# Keyspace` (see
+        // `command_spec::ICINFOKEYSPACE`). `args[1]` is the `databases` count (from the issuing node's
+        // config). A missing / malformed count is defensive-zero (an empty array), never a panic; the
+        // serve loop always supplies the config's `databases`.
         b"__ICINFOKEYSPACE" => {
-            let databases = whole_keyspace_databases_arg(req);
-            Value::Array(Some(
-                (0..databases)
-                    .map(|i| Value::Integer(store.db_len(i) as i64))
-                    .collect(),
-            ))
+            let lines = keyspace_lines(store, whole_keyspace_databases_arg(req));
+            let numbers = lines
+                .iter()
+                .flat_map(|line| [u64::from(line.db), line.keys, line.expires, line.deadline]);
+            Value::Array(Some(numbers.map(|n| Value::Integer(n as i64)).collect()))
         }
         // The classify gate above already excludes everything else.
         _ => Value::error(ErrorReply::err(
@@ -1387,9 +1382,8 @@ fn whole_keyspace_count_arg(req: &Request) -> usize {
 }
 
 /// Parse the `databases` argument (`args[1]`) of an `__ICINFOKEYSPACE` internal request (#531): the
-/// number of logical DBs the issuing node is configured with, so this shard reports `db_len(0)`..
-/// `db_len(databases-1)`. Returns `0` (an empty per-db array) if absent / malformed -- the serve
-/// loop always supplies the config's `databases`, so this is purely defensive, never a panic.
+/// number of logical DBs the issuing node is configured with. Returns `0` if absent / malformed --
+/// the serve loop always supplies the config's `databases`, so this is purely defensive, never a panic.
 fn whole_keyspace_databases_arg(req: &Request) -> u32 {
     req.args
         .get(1)

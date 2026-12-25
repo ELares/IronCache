@@ -8,7 +8,7 @@ use super::{ShardState, ShardStoreImpl, encode_into};
 use crate::connection::LargeValues;
 use crate::coordinator::Inbox;
 use ironcache_env::{Clock, SystemEnv};
-use ironcache_observe::{CounterSnapshot, KeyspaceDbLine, MemoryInfo};
+use ironcache_observe::{CounterSnapshot, KeyspaceDbLine, MemoryInfo, Sections};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
@@ -18,19 +18,10 @@ use ironcache_store::process_memory;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Whether an `INFO [section]` reply will INCLUDE the `# Keyspace` section (#531), so the router
-/// only pays the cross-shard keyspace gather when the client will actually see it. This mirrors
-/// `ironcache_observe::build_info`'s section `want` gate EXACTLY: the keyspace section renders for a
-/// bare `INFO` (no section) or a section of `default` / `all` / `everything` / `keyspace` (case-
-/// insensitive). `INFO server` / `INFO stats` / etc. do NOT include it, so they skip the fan-out.
+/// Whether the reply to an `INFO` has the `# Keyspace` section (#531). Only then the other shards have to be
+/// asked.
 pub(crate) fn info_reply_includes_keyspace(request: &Request) -> bool {
-    match request.args.get(1) {
-        None => true,
-        Some(section) => {
-            let s = String::from_utf8_lossy(section).to_ascii_lowercase();
-            s == "default" || s == "all" || s == "everything" || s == "keyspace"
-        }
-    }
+    Sections::of(&request.args[1..]).has("keyspace")
 }
 
 /// The NODE-WIDE `# Keyspace` lines for `request`, if it is an `INFO` that shows them and this shard
@@ -69,7 +60,7 @@ pub(crate) fn handle_request(
     request: &Request,
     cmd_upper: &[u8],
     // #531: the NODE-WIDE INFO `# Keyspace` lines (per-db counts summed across every shard), or
-    // `None` to fall back to THIS shard's local `db_len`. The router gathers it (via a whole-
+    // `None` to fall back to what THIS shard has. The router gathers it (via a whole-
     // keyspace fan-out) ONLY for an INFO whose reply includes the keyspace section on a >1-shard
     // node; every other command and the single-shard node pass `None` (byte-identical). Borrowed
     // from the router's stack for the duration of the synchronous dispatch.
@@ -141,50 +132,26 @@ pub(crate) fn dispatch_at_home(
     };
     let rollup: &dyn Fn() -> CounterSnapshot = &snapshot_fn;
     // #531: the node-wide INFO keyspace source. `Some` slice -> yield the fanned-out per-db lines;
-    // `None` -> `cmd_info` falls back to this shard's local `db_len` (single-shard / non-INFO).
+    // `None` -> `cmd_info` falls back to what this shard has (single-shard / non-INFO).
     let keyspace_fn = || node_keyspace.map(<[_]>::to_vec);
     let keyspace: ironcache_server::KeyspaceFn<'_> = &keyspace_fn;
-    // COMMANDSTATS / ERRORSTATS render (#413): render the serving shard's per-command + per-error
-    // tables into the INFO section bodies. Invoked ONLY when INFO asks for those sections (the
-    // closure is not called otherwise), and it borrows `state_rc` immutably like `rollup` does
-    // (sequentially, never aliasing dispatch's later mutable borrow).
-    let cmdstats_fn = || {
-        let (mut cs, mut es) = (String::new(), String::new());
-        // COMMANDSTATS node-wide (#527): sum EVERY shard's per-command atomic table via the registry
-        // (the SAME cross-shard rollup #545 uses for `# Stats`) and render node-wide `cmdstat_<cmd>`
-        // lines -- invariant to which shard homed this connection. The registry is always present in
-        // the binary; a bare unit-test context without one renders an empty body (it records no
-        // per-command stats either), byte-identical to the pre-#527 empty-closure fallback.
-        if let Some(reg) = ctx.metrics_registry.as_ref() {
-            ironcache_server::render_commandstats_agg(&mut cs, &reg.aggregate_command_stats());
-        }
-        // ERRORSTATS stays serving-shard-scoped (#527 follow-up): render THIS shard's local error
-        // table (single-shard nodes see the whole node; multi-shard error aggregation is the
-        // remaining smaller follow-up).
-        state_rc.borrow().command_stats.render_errorstats(&mut es);
-        (cs, es)
-    };
-    let cmdstats: ironcache_server::CmdStatsFn<'_> = &cmdstats_fn;
     // Compute `now` once per command from the shard's wall clock, then run dispatch
     // against the per-shard store. `env` and `store` are SEPARATE RefCells, so the
     // env clock read at the dispatch call site can overlap the held store
     // borrow_mut with no conflict: overlapping borrows of distinct RefCells never
     // alias the same cell.
     let now = UnixMillis(env.borrow().now_unix_millis());
-    // The process-global allocator figures for INFO (ADR-0006). One call advances
-    // the jemalloc epoch (a mallctl) ONCE and reads allocated + resident from the
-    // SAME snapshot, so the two INFO figures are mutually consistent. Read it ONLY
-    // for INFO (once, on the shard serving the command) and keep it off every other
-    // command's hot path. A process-global figure must NOT be summed across shards;
-    // one read on the serving shard is the honest total.
-    let mem = if request.command().eq_ignore_ascii_case(b"INFO") {
+    // The process-global allocator figures (ADR-0006). One call advances the jemalloc epoch (a
+    // mallctl) ONCE and reads allocated + resident from the SAME snapshot, so the two are mutually
+    // consistent. Only the commands that show them ask, which keeps it off the hot path. A
+    // process-global figure must NOT be summed across shards; one read on the serving shard is the
+    // honest total.
+    let mem = || {
         let (used_memory, used_memory_rss) = process_memory();
         MemoryInfo {
             used_memory,
             used_memory_rss,
         }
-    } else {
-        MemoryInfo::default()
     };
     let mut deltas = CounterDeltas::default();
     // The shard's last-seen runtime-config generation (PR-4b), copied OUT of state_rc
@@ -216,9 +183,8 @@ pub(crate) fn dispatch_at_home(
             now,
             &mut shard_generation,
             rollup,
-            cmdstats,
             keyspace,
-            mem,
+            &mem,
             &mut deltas,
             request,
             cmd_upper,
@@ -239,11 +205,6 @@ pub(crate) fn dispatch_at_home(
         let mut st = state_rc.borrow_mut();
         if deltas != CounterDeltas::default() {
             st.counters.apply(deltas);
-        }
-        // CONFIG RESETSTAT (#413): the same signal that zeroes the counter cell also clears the
-        // per-command + per-error stats tables (Redis `resetServerStats` resets both).
-        if reset_stats {
-            st.command_stats.reset();
         }
         st.last_policy_generation = shard_generation;
     }

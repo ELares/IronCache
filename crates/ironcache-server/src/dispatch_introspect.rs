@@ -5,11 +5,13 @@
 //! preserving relocation: the bodies are byte-identical to their former in-`dispatch.rs` definitions.
 
 use super::{ServerContext, ascii_upper};
-use crate::{CmdStatsFn, KeyspaceFn, RollupFn};
+use crate::cmd_util::parse_i64;
+use crate::command_spec::{render_commandstats_agg, render_errorstats};
+use crate::{KeyspaceFn, MemoryFn, RollupFn};
 use ironcache_env::Clock;
 use ironcache_observe::{
     EffectiveMemoryConfig, KeyspaceDbLine, MemoryInfo, PersistenceInfo, ReplicaLine,
-    ReplicationInfo, build_info,
+    ReplicationInfo, Sections, build_info,
 };
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{Keyspace, Store, UnixMillis};
@@ -326,25 +328,18 @@ fn hotkeys_help() -> Value {
 
 // -- MEMORY (PROD-7) ---------------------------------------------------------------------------
 
-/// `MEMORY USAGE key [SAMPLES n] | DOCTOR | STATS | HELP` (PROD-7). USAGE is what the store counts
-/// for one key; STATS reuses the observe gauges + the process-global allocator figure
-/// `mem`; DOCTOR is a human string.
-pub(crate) fn cmd_memory<S: Store>(
-    ctx: &ServerContext,
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    mem: MemoryInfo,
-    req: &Request,
-) -> Value {
+/// `MEMORY DOCTOR | STATS | HELP` (PROD-7). STATS reuses the observe gauges + the process-global
+/// allocator figures of `mem`; DOCTOR is a human string. For USAGE see [`memory_usage`].
+pub(crate) fn cmd_memory(ctx: &ServerContext, mem: MemoryFn<'_>, req: &Request) -> Value {
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("memory"));
     }
     let sub = ascii_upper(&req.args[1]);
     match sub.as_slice() {
-        b"USAGE" => memory_usage(store, db, now, req),
-        b"DOCTOR" => memory_doctor(mem),
-        b"STATS" => memory_stats(ctx, mem),
+        // It lacks the key.
+        b"USAGE" => Value::error(ErrorReply::wrong_arity("memory|usage")),
+        b"DOCTOR" => memory_doctor(mem()),
+        b"STATS" => memory_stats(ctx, mem()),
         b"HELP" => memory_help(),
         _ => Value::error(ErrorReply::unknown_subcommand(
             "MEMORY",
@@ -357,24 +352,27 @@ pub(crate) fn cmd_memory<S: Store>(
 /// absent. It is the figure that the shard counts against `maxmemory` ([`Store::memory_of`]), for
 /// collections as well. The shard has it at hand, so there is nothing to sample: `SAMPLES n` is
 /// accepted and has no effect.
-fn memory_usage<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() < 3 {
+pub(crate) fn memory_usage<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    req: &Request,
+) -> Value {
+    let [_, _, key, options @ ..] = req.args.as_slice() else {
         return Value::error(ErrorReply::wrong_arity("memory|usage"));
-    }
-    // Parse an optional `SAMPLES <n>` (accepted for compatibility; see the fn docs).
-    if req.args.len() > 3 {
-        if req.args.len() != 5 || !ascii_upper(&req.args[3]).eq_ignore_ascii_case(b"SAMPLES") {
-            return Value::error(ErrorReply::syntax_error());
-        }
-        if core::str::from_utf8(&req.args[4])
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .is_none()
-        {
-            return Value::error(ErrorReply::not_an_integer());
+    };
+    for option in options.chunks(2) {
+        let samples = match option {
+            [name, samples] if name.eq_ignore_ascii_case(b"SAMPLES") => parse_i64(samples),
+            _ => return Value::error(ErrorReply::syntax_error()),
+        };
+        match samples {
+            None => return Value::error(ErrorReply::not_an_integer()),
+            Some(..0) => return Value::error(ErrorReply::syntax_error()),
+            Some(_) => {}
         }
     }
-    match store.memory_of(db, &req.args[2], now) {
+    match store.memory_of(db, key, now) {
         Some(bytes) => Value::Integer(bytes as i64),
         None => Value::Null,
     }
@@ -568,31 +566,33 @@ fn latency_help() -> Value {
     Value::Array(Some(lines.iter().map(|l| Value::bulk_str(l)).collect()))
 }
 
-/// `INFO [section]` -> delegates to ironcache-observe. `mem` is the process-global
-/// allocator snapshot (ADR-0006) the caller read once at the binary edge (the
-/// server crate has no access to the concrete store's mallctl readers, by the
-/// layering contract; the binary supplies the figure).
-///
-/// Each argument is an orthogonal INFO input the serve layer threads in (ctx / clock / store /
-/// the counter rollup / the commandstats closure / the #531 node-wide keyspace rollup / the memory
-/// snapshot / the request); bundling them into a struct would only obscure the per-section borrows,
-/// so the over-7-args lint is allowed here with that justification.
-#[allow(clippy::too_many_arguments)]
+/// What `INFO` shows about the databases of this shard. The empty ones are left out.
+pub(crate) fn keyspace_lines<S: Keyspace>(store: &S, databases: u32) -> Vec<KeyspaceDbLine> {
+    let lines = (0..databases).map(|db| {
+        let (expires, deadline) = store.db_deadlines(db);
+        KeyspaceDbLine {
+            db,
+            keys: store.db_len(db) as u64,
+            expires: expires as u64,
+            deadline: deadline.0,
+        }
+    });
+    lines.filter(|line| line.keys > 0).collect()
+}
+
+/// `INFO [section ...]` -> delegates to ironcache-observe. `mem` reads the figures of the
+/// allocator for the whole process (ADR-0006): the server crate has no access to the concrete
+/// store's mallctl readers, by the layering contract, so the binary supplies it.
 pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
     ctx: &ServerContext,
     clock: &C,
     store: &S,
     rollup: RollupFn<'_>,
-    cmdstats: CmdStatsFn<'_>,
     keyspace_rollup: KeyspaceFn<'_>,
-    mem: MemoryInfo,
+    mem: MemoryFn<'_>,
     req: &Request,
 ) -> Value {
-    let section = if req.args.len() >= 2 {
-        Some(String::from_utf8_lossy(&req.args[1]).into_owned())
-    } else {
-        None
-    };
+    let sections = Sections::of(&req.args[1..]);
     // PR-4b: report the CURRENT effective maxmemory + policy (read from the runtime
     // overlay), so a `CONFIG SET maxmemory`/`maxmemory-policy` is reflected in INFO.
     // The policy name is cloned once here (off the per-command hot path: INFO is rare).
@@ -629,21 +629,8 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
     // `keyspace_rollup` (the SAME whole-keyspace scatter-gather DBSIZE uses), so on a multi-shard
     // node these `dbN:keys=...` counts equal DBSIZE and no longer vary by which shard homed the
     // connection. `None` (a single-shard node -- the serving shard IS the whole keyspace -- or an
-    // EXEC-replay / unit-test path that cannot fan out) falls back to THIS shard's local `db_len`,
-    // byte-identical to the pre-#531 behavior. `expires` is 0 (per-db expiry counting is an O(n)
-    // scan, a follow-up); `keys` is the load-bearing field operators monitor.
-    let keyspace: Vec<KeyspaceDbLine> = keyspace_rollup().unwrap_or_else(|| {
-        (0..ctx.databases)
-            .filter_map(|db| {
-                let keys = store.db_len(db) as u64;
-                (keys > 0).then_some(KeyspaceDbLine {
-                    db,
-                    keys,
-                    expires: 0,
-                })
-            })
-            .collect()
-    });
+    // unit-test path that cannot fan out) falls back to what THIS shard has.
+    let keyspace = keyspace_rollup().unwrap_or_else(|| keyspace_lines(store, ctx.databases));
     // The node-wide counter rollup (summed across every shard's cell via the always-present
     // `MetricsRegistry`, #531). Read ONCE here: it feeds both the `# Stats`/`# Clients` fields and the
     // ops/sec sampler below (the sampler must see the SAME total the section reports).
@@ -675,34 +662,29 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
         clock,
         &ctx.info,
         rolled,
-        mem,
+        mem(),
         effective,
         &replication,
         &persistence,
         &keyspace,
         runtime_stats,
-        section.as_deref(),
+        &sections,
     );
-    // COMMANDSTATS / ERRORSTATS (#413): appended for an EXPLICIT `commandstats` / `errorstats`
-    // request OR `INFO all` / `INFO everything`, NOT the default `INFO` (Redis excludes them from
-    // default to keep the reply small). Rendered by the serve layer from the SERVING shard's
-    // `CommandStats` via the `cmdstats` closure, invoked ONLY here (zero cost on the common path).
-    if let Some(sec) = section.as_deref() {
-        let sl = sec.to_ascii_lowercase();
-        let all = sl == "all" || sl == "everything";
-        if all || sl == "commandstats" || sl == "errorstats" {
-            let (commandstats, errorstats) = cmdstats();
-            if (all || sl == "commandstats") && !commandstats.is_empty() {
-                body.push_str("# Commandstats\r\n");
-                body.push_str(&commandstats);
-                body.push_str("\r\n");
-            }
-            if (all || sl == "errorstats") && !errorstats.is_empty() {
-                body.push_str("# Errorstats\r\n");
-                body.push_str(&errorstats);
-                body.push_str("\r\n");
-            }
+    // The names of the commands and of the errors are known here. As above, this is about all shards.
+    let registry = ctx.metrics_registry.as_ref();
+    if sections.has("commandstats") {
+        body.push_str("# Commandstats\r\n");
+        if let Some(registry) = registry {
+            render_commandstats_agg(&mut body, &registry.aggregate_command_stats());
         }
+        body.push_str("\r\n");
+    }
+    if sections.has("errorstats") {
+        body.push_str("# Errorstats\r\n");
+        if let Some(registry) = registry {
+            render_errorstats(&mut body, &registry.aggregate_errors());
+        }
+        body.push_str("\r\n");
     }
     Value::bulk(body.into_bytes())
 }

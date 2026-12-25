@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! End-to-end test for #531: INFO's `# Stats` / `# Clients` / `# Keyspace` sections must aggregate
-//! across ALL shards (node-wide), NOT report the serving shard's ~1/N slice, and must NOT vary by
-//! which connection (hence which accept shard) reads them. It boots a REAL multi-shard node over
-//! real sockets, drives traffic through several connections, and asserts:
+//! What a server says about itself and its keys is about ALL shards (#531): INFO, MEMORY and DEBUG OBJECT.
+//! The first tests are about what a real Redis says too (`common/figures.rs`).
+//!
+//! For the last one, INFO's `# Stats` / `# Clients` / `# Keyspace` sections must aggregate across ALL
+//! shards (node-wide), NOT report the serving shard's ~1/N slice, and must NOT vary by which
+//! connection (hence which accept shard) reads them. It boots a REAL multi-shard node over real
+//! sockets, drives traffic through several connections, and asserts:
 //!
 //!   * `keyspace_hits` / `keyspace_misses` / `total_connections_received` read from two DIFFERENT
 //!     connections are EQUAL (node-wide invariance) and reflect the WHOLE node's traffic, not the
@@ -14,6 +17,9 @@
 //! With the pre-#531 serving-shard-scoped rollup these node-wide totals VARIED per connection and
 //! reported roughly 1/N of the node; this test pins the fix.
 
+mod common;
+
+use common::{Client, boot, keys_of_each_shard, run};
 use ironcache::test_support::run_server_for_test;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -118,6 +124,85 @@ fn integer_reply(reply: &str) -> i64 {
         .trim_end()
         .parse()
         .unwrap_or_else(|_| panic!("not an integer reply: {reply:?}"))
+}
+
+#[test]
+fn a_server_describes_itself_like_a_redis() {
+    for shards in [1, 4] {
+        run(async {
+            let (server, port) = boot(shards);
+            common::figures::check(port, shards).await;
+            server.shutdown_and_join().unwrap();
+        });
+    }
+}
+
+/// The average time that the keys of a database have left, in milliseconds.
+async fn average_ttl(client: &mut Client, db: u32) -> u64 {
+    let info = client.ask("INFO keyspace").await;
+    let mut lines = info.split("\\r\\n");
+    let start = format!("db{db}:");
+    let line = lines.find(|line| line.starts_with(&start));
+    let (_, average) = line.unwrap().split_once("avg_ttl=").unwrap();
+    average.parse().unwrap()
+}
+
+/// It counts every key, and not every shard, and it stays with the keys.
+#[test]
+fn the_average_time_to_live_is_that_of_all_keys() {
+    const SHARDS: usize = 4;
+    run(async {
+        let (server, port) = boot(SHARDS);
+        let mut client = Client::connect(port).await;
+        // Six keys of the first shard, and one of each other shard.
+        let keys = keys_of_each_shard(SHARDS, 6);
+        let long = keys[..6].iter().map(|key| (key, 400));
+        let short = keys[6..].iter().step_by(6).map(|key| (key, 100));
+        for (key, seconds) in long.chain(short) {
+            let set = format!("SET {key} value EX {seconds}");
+            client.ask_well(set).await;
+        }
+        client.ask_well("SET forever 1").await;
+        let expected = 280_000..=300_000;
+        let average = average_ttl(&mut client, 0).await;
+        assert!(expected.contains(&average), "{average} ms");
+        client.ask_well("SWAPDB 0 1").await;
+        client.ask_well("SET forever 1").await;
+        assert_eq!(average_ttl(&mut client, 0).await, 0);
+        let average = average_ttl(&mut client, 1).await;
+        assert!(expected.contains(&average), "{average} ms");
+        drop(client);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+#[test]
+fn debug_object_finds_a_key_on_every_shard() {
+    run(async {
+        for shards in [1, 4] {
+            let (server, port) = boot(shards);
+            let mut client = Client::connect(port).await;
+            let mut commands = vec!["DEBUG SLEEP 0".to_owned()];
+            for key in keys_of_each_shard(shards, 1) {
+                client.ask_well(format!("SET {key} 1")).await;
+                let command = format!("DEBUG OBJECT {key}");
+                let reply = client.ask_well(&command).await;
+                assert!(reply.starts_with("+Value at:"), "{reply}");
+                assert!(reply.contains(" encoding:int "), "{reply}");
+                commands.push(command);
+            }
+            // Together with one that is about no key.
+            let replies = client.transaction(&commands).await;
+            assert!(replies.starts_with("[+OK +Value at:"), "{replies}");
+            assert_eq!(replies.matches(" encoding:int ").count(), shards);
+            let reply = client.ask("DEBUG OBJECT missing").await;
+            assert_eq!(reply, "-ERR no such key");
+            let reply = client.ask("DEBUG OBJECT").await;
+            assert!(reply.starts_with("-ERR unknown subcommand or wrong number of"));
+            drop(client);
+            server.shutdown_and_join().unwrap();
+        }
+    });
 }
 
 #[test]

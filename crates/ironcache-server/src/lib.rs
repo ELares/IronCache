@@ -74,11 +74,11 @@ pub use cmd_sort::{sort_patterns_stay, sort_reads_unnamed_keys};
 pub use command_spec::{
     Arity, CommandSpec, ICCOUNTKEYSINSLOT, ICEXISTS, ICGETKEYSINSLOT, ICINFOKEYSPACE, ICPUBLISH,
     ICPUBSUB, ICSPUBLISH, KeySpecKind, command_code, command_stat_index, is_write,
-    render_commandstats_agg, request_is_write_for_pause, spec_of,
+    request_is_write_for_pause, spec_of,
 };
 pub use conn::{ConnState, with_its_own_memory};
 pub use dispatch::{
-    CmdStatsFn, EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE,
+    EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE, MemoryFn,
     RollupFn, ServerContext, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce, acl_resolve_if_stale,
     command_allowed_pre_auth, dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace,
     dispatch_with_cmd, exec_denies, in_sync_replica_count, maybe_hot_swap_policy, parse_shutdown,
@@ -107,9 +107,9 @@ pub use ironcache_repl::{
     replica_is_in_sync,
 };
 
-// Re-export the observe types the binary supplies to dispatch (the INFO memory
-// snapshot it reads once at the binary edge, and the per-command counter deltas the
-// serve loop folds into the shard counters after dispatch returns).
+// Re-export the observe types the binary supplies to dispatch (the memory figures of the
+// process, and the per-command counter deltas the serve loop folds into the shard counters
+// after dispatch returns).
 pub use ironcache_observe::{CounterDeltas, MemoryInfo};
 
 // Re-export the protocol types callers need so the binary depends on one crate

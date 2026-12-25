@@ -108,14 +108,12 @@ async fn serve_one(
                     let snapshot_fn = || counters.borrow().snapshot();
                     let rollup: &dyn Fn() -> CounterSnapshot = &snapshot_fn;
                     let now = UnixMillis(0);
-                    let mem = if request.command().eq_ignore_ascii_case(b"INFO") {
+                    let mem = || {
                         let (used_memory, used_memory_rss) = process_memory();
                         MemoryInfo {
                             used_memory,
                             used_memory_rss,
                         }
-                    } else {
-                        MemoryInfo::default()
                     };
                     let mut deltas = CounterDeltas::default();
                     let reply = dispatch(
@@ -126,9 +124,8 @@ async fn serve_one(
                         now,
                         &mut shard_gen,
                         rollup,
-                        &|| (String::new(), String::new()),
                         &|| None,
-                        mem,
+                        &mem,
                         &mut deltas,
                         &request,
                     );

@@ -17,67 +17,89 @@
 
 use core::fmt::Write as _;
 
-/// The canonical leading error tokens (ERRORS.md "canonical prefixes"). Each
-/// renders as the uppercase token at the start of an error reply. Clients switch
-/// on these tokens, so the set and spelling are part of the contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorCode {
+/// Defines [`ErrorCode`] from the list of the codes and their tokens.
+macro_rules! error_codes {
+    ($($(#[$doc:meta])* $name:ident = $token:literal,)*) => {
+        /// The canonical leading error tokens (ERRORS.md "canonical prefixes"). Each
+        /// renders as the uppercase token at the start of an error reply. Clients switch
+        /// on these tokens, so the set and spelling are part of the contract.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ErrorCode {
+            $($(#[$doc])* $name,)*
+        }
+
+        impl ErrorCode {
+            /// All of them. The number of each (`code as usize`) is its place in here.
+            pub const ALL: &'static [ErrorCode] = &[$(ErrorCode::$name,)*];
+
+            /// The uppercase leading token, byte-identical to Valkey.
+            #[must_use]
+            pub const fn token(self) -> &'static str {
+                match self {
+                    $(ErrorCode::$name => $token,)*
+                }
+            }
+        }
+    };
+}
+
+error_codes! {
     /// Generic error: unknown command, arity, syntax, parse failures.
-    Err,
+    Err = "ERR",
     /// Operation against a key holding the wrong kind of value.
-    WrongType,
+    WrongType = "WRONGTYPE",
     /// Unsupported `HELLO` protocol version.
-    NoProto,
+    NoProto = "NOPROTO",
     /// Authentication required.
-    NoAuth,
+    NoAuth = "NOAUTH",
     /// Invalid username/password pair or disabled user.
-    WrongPass,
+    WrongPass = "WRONGPASS",
     /// ACL permission denied.
-    NoPerm,
+    NoPerm = "NOPERM",
     /// Transaction discarded due to previous errors.
-    ExecAbort,
+    ExecAbort = "EXECABORT",
     /// Command not allowed while out of memory (write under maxmemory).
-    Oom,
+    Oom = "OOM",
     /// Key already exists (e.g. `RESTORE` without `REPLACE`).
-    BusyKey,
+    BusyKey = "BUSYKEY",
     /// Reserved/unused: there is NO canonical `-OUTOFRANGE` leading token in
     /// Redis. Index/offset out-of-range and `SELECT` use the plain `ERR` token
     /// (`ERR value is not an integer or out of range`, `ERR index out of range`,
     /// `ERR DB index is out of range`), so this variant has no live constructor.
     /// It is kept only to avoid churning the freeze-point enum discriminants; do
     /// not introduce a constructor that emits `-OUTOFRANGE`.
-    OutOfRange,
+    OutOfRange = "OUTOFRANGE",
     /// `SCRIPT KILL` / `FUNCTION KILL` with nothing currently running
     /// (`-NOTBUSY No scripts in execution right now.`). NOT `UNWATCH`/`DISCARD`:
     /// those reply with the plain `ERR` token, not `NOTBUSY`.
-    NotBusy,
+    NotBusy = "NOTBUSY",
     /// `-MOVED <slot> <ip:port>` cluster redirection: the slot is permanently owned by
     /// another node (CLUSTER_CONTRACT.md #70, slice 2). The client updates its cached slot
     /// map and retries at the advertised address.
-    Moved,
+    Moved = "MOVED",
     /// `-CROSSSLOT ...` a multi-key command whose keys do not all hash to one slot, rejected
     /// in cluster mode (CLUSTER_CONTRACT.md #70, slice 2) rather than scattered.
-    CrossSlot,
+    CrossSlot = "CROSSSLOT",
     /// `-CLUSTERDOWN ...` a slot is unassigned / not served (the cluster is not fully
     /// covered). Slice-2 validation requires a complete static map, so this is reachable only
     /// on a (currently rejected) partial map; the constructor exists for completeness.
-    ClusterDown,
+    ClusterDown = "CLUSTERDOWN",
     /// `-ASK <slot> <ip:port>` the TRANSIENT cluster redirection (HA-6 online slot migration):
     /// the slot is MIGRATING and the requested key has already moved to the destination. UNLIKE
     /// MOVED, the client does NOT update its slot map (ownership has not changed); it sends
     /// `ASKING` then the command ONCE to the destination. Verified against redis/redis
     /// `src/cluster.c` (`clusterRedirectClient`, `"-ASK %d %s:%d"`).
-    Ask,
+    Ask = "ASK",
     /// `-TRYAGAIN ...` (HA-6): a MULTI-KEY command on a MIGRATING slot whose keys are SPLIT (some
     /// already migrated to the destination, some still local) cannot be served atomically on either
     /// side, so the client is asked to retry shortly (the migration will converge). Verified against
     /// redis/redis `src/cluster.c` (`"-TRYAGAIN Multiple keys request during rehashing of slot"`).
-    TryAgain,
+    TryAgain = "TRYAGAIN",
     /// `-NOREPLICAS Not enough good replicas to write.` (ADR-0026, the WRITE-SIDE replication
     /// guardrail): a `min-replicas-to-write` owner rejects a write because fewer than the required
     /// number of replicas are currently in sync. Verified against redis/redis `src/server.c`
     /// (`shared.noreplicaserr`, `"-NOREPLICAS Not enough good replicas to write."`).
-    NoReplicas,
+    NoReplicas = "NOREPLICAS",
     /// `-LOADING <message>` the server is loading the dataset in memory and cannot serve the
     /// command right now (Redis 6+ `shared.loadingerr`). IronCache emits it during the streamed
     /// live-cutover upgrade (#391): while a shard is quiescing writes for the final delta cut, a
@@ -85,37 +107,40 @@ pub enum ErrorCode {
     /// pattern-match the leading `LOADING` token to retry transiently, so the token is part of the
     /// contract. Added at the END of the enum so no existing discriminant churns (the freeze-point
     /// rule above).
-    Loading,
+    Loading = "LOADING",
     /// `-UNBLOCKED ...` a client that waited in a blocking command has to go on without what it waited for.
-    Unblocked,
+    Unblocked = "UNBLOCKED",
 }
 
-impl ErrorCode {
-    /// The uppercase leading token, byte-identical to Valkey.
-    #[must_use]
-    pub const fn token(self) -> &'static str {
-        match self {
-            ErrorCode::Err => "ERR",
-            ErrorCode::WrongType => "WRONGTYPE",
-            ErrorCode::NoProto => "NOPROTO",
-            ErrorCode::NoAuth => "NOAUTH",
-            ErrorCode::WrongPass => "WRONGPASS",
-            ErrorCode::NoPerm => "NOPERM",
-            ErrorCode::ExecAbort => "EXECABORT",
-            ErrorCode::Oom => "OOM",
-            ErrorCode::BusyKey => "BUSYKEY",
-            ErrorCode::OutOfRange => "OUTOFRANGE",
-            ErrorCode::NotBusy => "NOTBUSY",
-            ErrorCode::Moved => "MOVED",
-            ErrorCode::CrossSlot => "CROSSSLOT",
-            ErrorCode::ClusterDown => "CLUSTERDOWN",
-            ErrorCode::Ask => "ASK",
-            ErrorCode::TryAgain => "TRYAGAIN",
-            ErrorCode::NoReplicas => "NOREPLICAS",
-            ErrorCode::Loading => "LOADING",
-            ErrorCode::Unblocked => "UNBLOCKED",
+/// The codes of the errors in an encoded reply. That is the reply itself, or some of the replies in that to
+/// an `EXEC`.
+pub fn errors_in(mut reply: &[u8]) -> impl Iterator<Item = ErrorCode> {
+    std::iter::from_fn(move || {
+        // Every value begins with a line, and only after that of a string comes something else than the
+        // next value.
+        loop {
+            let end = reply.iter().position(|&b| b == b'\n')?;
+            let (line, rest) = reply.split_at(end + 1);
+            let line = line.trim_ascii_end();
+            reply = rest;
+            match line.first()? {
+                b'-' => {
+                    let token = line[1..].split(|&b| b == b' ').next()?;
+                    let mut codes = ErrorCode::ALL.iter();
+                    let code = codes.find(|code| code.token().as_bytes() == token);
+                    return Some(code.copied().unwrap_or(ErrorCode::Err));
+                }
+                b'$' | b'=' | b'!' => {
+                    let length = std::str::from_utf8(&line[1..]).ok()?.parse::<usize>();
+                    // Without a length it is a null.
+                    if let Ok(length) = length {
+                        reply = reply.get(length + 2..)?;
+                    }
+                }
+                _ => {}
+            }
         }
-    }
+    })
 }
 
 /// A fully-formed error reply: a [`ErrorCode`] plus the message text that follows
@@ -1739,5 +1764,34 @@ mod tests {
             "-WRONGTYPE Key is not a valid HyperLogLog string value."
         );
         assert_eq!(ErrorReply::hll_invalid_value().code(), ErrorCode::WrongType);
+    }
+
+    #[test]
+    fn the_errors_in_a_reply_are_found() {
+        use crate::{ProtoVersion, Value};
+        let codes = |value: &Value, proto| {
+            let mut encoded = Vec::new();
+            crate::encode(&mut encoded, value, proto);
+            errors_in(&encoded).collect::<Vec<_>>()
+        };
+        let text = |text: &str| Value::bulk_str(text);
+        let wrong_type = || Value::error(ErrorReply::wrong_type());
+        let exec = Value::Array(Some(vec![
+            Value::ok(),
+            wrong_type(),
+            // What only looks like an error, in a string.
+            text("-ERR x\r\n-OOM y\r\n"),
+            text(""),
+            Value::Null,
+            Value::Array(Some(vec![text("-NOAUTH"), Value::Integer(-1)])),
+            Value::Array(None),
+            Value::Map(vec![(text("-ERR"), Value::Double(1.5))]),
+            Value::error(ErrorReply::syntax_error()),
+        ]));
+        for proto in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+            assert_eq!(codes(&exec, proto), [ErrorCode::WrongType, ErrorCode::Err]);
+            assert_eq!(codes(&wrong_type(), proto), [ErrorCode::WrongType]);
+            assert!(codes(&text("-ERR x"), proto).is_empty());
+        }
     }
 }

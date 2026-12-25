@@ -114,6 +114,7 @@ Node-wide series (from `render_prometheus`):
 | `ironcache_keyspace_hits_total` / `ironcache_keyspace_misses_total` | counter | Hit ratio. |
 | `ironcache_expired_keys_total` | counter | TTL reclamation rate. |
 | `ironcache_evicted_keys_total` | counter | maxmemory eviction rate (an eviction storm shows here). |
+| `ironcache_error_replies_total` | counter | Errors that clients were sent; `INFO errorstats` shows which. |
 | `ironcache_keyspace_keys` | gauge | Total live keys. |
 | `ironcache_used_memory_bytes` / `ironcache_used_memory_rss_bytes` | gauge | Memory + RSS. |
 | `ironcache_maxmemory_bytes` | gauge | The effective ceiling. |
@@ -145,7 +146,8 @@ added in #549; `INFO replication` (below) carries the same signal in RESP form.
 
 ### `INFO` sections (RESP)
 
-Request specific sections: `INFO server clients memory persistence stats replication`.
+Request specific sections: `INFO server clients memory persistence stats replication`. All figures are
+about the whole node, whichever connection asks.
 Load-bearing fields per section:
 
 - `# Server`: `redis_version:7.4.0` (compatibility tag), `ironcache_version:<real>`,
@@ -169,15 +171,18 @@ Load-bearing fields per section:
 - `# Stats`: `total_connections_received`, `total_commands_processed`,
   `instantaneous_ops_per_sec` (coarse ops/sec), `rejected_connections` (refused by the
   `maxclients` gate), `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`,
-  `tracking_total_keys`, `tracking_total_items`, `tracking_total_prefixes`. When the first of
-  these is at `tracking-table-max-keys`, clients are told to drop copies that are still good.
+  `total_error_replies`, `tracking_total_keys`, `tracking_total_items`, `tracking_total_prefixes`.
+  When `tracking_total_keys` is at `tracking-table-max-keys`, clients are told to drop copies that
+  are still good.
 - `# Replication`: master side `role:master`, `connected_slaves`, and one
   `slaveN:ip=..,port=..,state=online,offset=..,lag=..` line per replica (the `lag` is the
   master's `head - replica_acked` view); replica side `role:replica`, `master_host`,
   `master_port`, `master_link_status` (`up`/`down`), `slave_read_only:1`,
   `slave_repl_offset`. `master_repl_offset` is reported in both roles.
-- `# Keyspace`: `dbN:keys=<n>,expires=<m>,avg_ttl=0` per non-empty DB (`expires`/`avg_ttl`
-  are `0` today; `keys` is the load-bearing field).
+- `# Errorstats`: `errorstat_<CODE>:count=<n>` for each kind of error that clients were sent, such as
+  `WRONGTYPE`, `OOM` or `NOPERM`; `ERR` is all that has no kind of its own.
+- `# Keyspace`: `dbN:keys=<n>,expires=<m>,avg_ttl=<ms>` per non-empty DB: its keys, how many of them
+  have a TTL, and how long those have left on average, in milliseconds.
 
 ---
 
@@ -212,9 +217,10 @@ command.
 for a lossless swap); `CLIENT UNPAUSE` releases early.
 
 ### INFO
-`INFO [section ...]` -- sections above. `INFO all` (or an explicit `commandstats` /
-`errorstats`) adds `# Commandstats` (per-command counts) and `# Errorstats`
-(per-error-token counts), which pinpoint WHICH command or WHICH error is spiking.
+`INFO [section ...]` -- sections above. `INFO all` (or an explicit `commandstats`) adds
+`# Commandstats` (per-command counts). Together with `# Errorstats` that pinpoints WHICH command or
+WHICH error is spiking. A command in a transaction is counted when it is queued, and with the time that
+takes; what it costs to run is part of `EXEC`.
 
 ### MEMORY
 `MEMORY USAGE <key> [SAMPLES n]` (what the key and its value count towards `maxmemory` in

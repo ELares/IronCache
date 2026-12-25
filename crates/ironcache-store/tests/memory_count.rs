@@ -320,12 +320,22 @@ impl Bench {
         assert_eq!(used, self.told.total.get(), "after {what}");
     }
 
-    /// How many keys have a deadline, looking at each.
-    fn deadlines(&mut self) -> usize {
+    /// What the store says about the deadlines must be right, too. Returns how many there are.
+    fn check_deadlines(&mut self) -> usize {
         let (from, all) = (SnapshotCursor::START, UnixMillis(0));
         let (keys, _) = self.store.snapshot_chunk(from, 1_000, all);
-        let with_deadline = keys.iter().filter(|(_, _, key)| key.expire_at.is_some());
-        with_deadline.count()
+        let mut found = 0;
+        for db in 0..DATABASES {
+            let of_db = keys.iter().filter(|(of, _, _)| *of == db);
+            let deadlines: Vec<u64> = of_db
+                .filter_map(|(_, _, key)| Some(key.expire_at?.0))
+                .collect();
+            let average = deadlines.iter().sum::<u64>() / (deadlines.len() as u64).max(1);
+            let expected = (deadlines.len(), UnixMillis(average));
+            assert_eq!(self.store.db_deadlines(db), expected, "database {db}");
+            found += deadlines.len();
+        }
+        found
     }
 }
 
@@ -444,9 +454,7 @@ fn the_count_is_what_a_recount_says_after_every_kind_of_write() {
             bench.check(what);
             assert!(bench.store.all_deadlines_have_timers(), "after {what}");
             if i % 50 == 0 {
-                let deadlines = bench.deadlines();
-                assert_eq!(bench.store.keys_with_deadline(), deadlines);
-                with_deadline += deadlines;
+                with_deadline += bench.check_deadlines();
                 bench.toggle_save();
                 bench.check("the start or the end of a save");
             }
@@ -454,7 +462,7 @@ fn the_count_is_what_a_recount_says_after_every_kind_of_write() {
         assert!(with_deadline > 1_000, "{with_deadline}");
         bench.store.flush_all();
         bench.check("FLUSHALL");
-        assert_eq!(bench.store.keys_with_deadline(), 0);
+        assert_eq!(bench.check_deadlines(), 0);
     }
 }
 
