@@ -800,9 +800,8 @@ For a persisted node, the working set reloads from the last committed snapshot.
 ### Downgrade / snapshot-version mismatch (#530)
 
 A downgrade (or a rollback to a binary older than the one that wrote the on-disk dump) can
-hit a snapshot whose FORMAT version this binary does not understand
-(`FORMAT_VERSION` in `crates/ironcache-persist/src/format.rs`, currently `1`; the manifest has
-`2` with `snapshot_deltas`). The start finds out before it loads anything, and logs:
+hit a snapshot whose FORMAT version this binary does not understand (the manifest has format
+`1`, or `2` with `snapshot_deltas`). The start finds out before it loads anything, and logs:
 
 ```
 ERROR ironcache: THE SNAPSHOT CANNOT BE LOADED AS A WHOLE dir=/var/lib/ironcache problem=a newer
@@ -828,6 +827,9 @@ version of IronCache has written it: this version reads formats up to 2, and it 
   snapshot can be loaded.
 
 There is no CLI flag for this key; it is TOML/env only.
+
+A file with data has a version of its own. It is `1`, and `2` only if one of its keys takes 4 GiB or more.
+Older versions of IronCache cannot read such a file, and take it for a damaged one.
 
 ---
 
@@ -864,6 +866,6 @@ rot as the code moves; symbols are greppable.
 | #530 error text | `Problem::TooNew` and `Checked::log` in `crates/ironcache-persist/src/check.rs` |
 | #530 fail-closed at boot | `BootSnapshot::choose` in `crates/ironcache/src/boot_snapshot.rs` |
 | #530 `refuse_empty_start_on_version_mismatch` key | `Config::refuse_empty_start_on_version_mismatch` in `crates/ironcache-config/src/lib.rs` |
-| `FORMAT_VERSION` | `FORMAT_VERSION` in `crates/ironcache-persist/src/format.rs` |
+| Versions of the snapshot format | `MANIFEST_VERSION_BASE` / `MANIFEST_VERSION_DELTA` in `crates/ironcache-persist/src/format.rs`; `VERSION` / `VERSION_WITH_LONG_RECORDS` in `crates/ironcache-persist/src/data.rs` |
 | `cluster_mode`, `data_dir`, `handoff_socket`, save points | `Config::cluster_mode` / `Config::data_dir` / `Config::handoff_socket` in `crates/ironcache-config/src/lib.rs` |
 </content>

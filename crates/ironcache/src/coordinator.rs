@@ -812,7 +812,7 @@ pub(crate) fn run_shard_work(
     match work {
         ShardWork::Single { request, db, reply } => {
             // #676 HOL-BLOCK FIX: `__ICSAVE` runs the whole per-shard
-            // dump (freeze + await the off-core persist thread). Awaiting it INLINE here PARKED this
+            // save (freeze + await the off-core persist thread). Awaiting it INLINE here PARKED this
             // shard's drain loop for the ENTIRE save wall-time, so every cross-shard HOP queued to this
             // shard stalled ~the save duration (measured: during-save p99.9 ~= save wall-time; ~7/8 of
             // commands are hops in the default round-robin-accept config, and `fan_out_save` parks EVERY
@@ -1063,10 +1063,9 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
         };
     }
 
-    // NOTE (#571): `__ICSAVE` is NOT handled here. Because the per-shard dump now YIELDS between
-    // snapshot chunks (a bounded save tail, not a full-keyspace block), it is an ASYNC unit, and
-    // [`run_shard_work`] gives it a task of its own BEFORE this synchronous `run_remote` is
-    // reached (the yielding [`run_local_save`]). Keeping `run_remote` fully SYNCHRONOUS keeps the
+    // NOTE: `__ICSAVE` is NOT handled here. A shard waits for the thread that writes its file, so that is
+    // an ASYNC unit, and [`run_shard_work`] gives it a task of its own BEFORE this synchronous `run_remote`
+    // is reached (the async [`run_local_save`]). Keeping `run_remote` fully SYNCHRONOUS keeps the
     // hot cross-shard keyed / whole-keyspace path off the async state machine; only the save path is
     // async. A stray `__ICSAVE` reaching here would fall through to the keyed dispatcher, which
     // defensively refuses a mis-routed internal verb -- but `run_shard_work` intercepts it first.
@@ -1579,18 +1578,18 @@ pub async fn fan_out_split(
     replies
 }
 
-/// Fan an `__ICSAVE` out to EVERY shard for a full cross-shard SAVE (#58/#571), running the home
-/// shard's dump on the YIELDING save path INLINE (no self-channel hop) and every other shard off
+/// Fan an `__ICSAVE` out to EVERY shard for a full cross-shard SAVE (#58), running the home
+/// shard's part INLINE (no self-channel hop) and every other shard's off
 /// its own drain loop. Returns the `(shard_index, reply)` pairs in NO guaranteed order (the caller
 /// maps each shard's reply to its manifest entry by the index it built).
 ///
 /// This mirrors [`fan_out_split`] structurally (enqueue every REMOTE sub-request first so the shards
-/// dump concurrently, then run the HOME shard's partial locally, then gather the remote replies), but
-/// the home partial is the ASYNC yielding [`run_local_save`] -- which awaits between snapshot chunks
-/// so shard 0 services its OWN queued writes during its dump too (the entire benefit for a
+/// save concurrently, then run the HOME shard's partial locally, then gather the remote replies), but
+/// the home partial is the ASYNC [`run_local_save`] -- which awaits the thread that writes the file, so
+/// that shard 0 services its OWN clients in the meantime too (the entire benefit for a
 /// single-shard node) -- and a synchronous `FnOnce` local closure cannot express that await. NO
-/// `RefCell` borrow is held across any await: `run_local_save` releases its per-chunk store borrow
-/// before each yield, exactly like `fan_out_split`'s no-borrow-across-await contract.
+/// `RefCell` borrow is held across any await, exactly like `fan_out_split`'s no-borrow-across-await
+/// contract.
 ///
 /// A dead shard (send error / cancelled oneshot, only at shutdown / a shard panic) yields a
 /// SHARD-UNAVAILABLE [`ShardReply`] for that shard rather than a hang.
@@ -1604,8 +1603,8 @@ pub async fn fan_out_save(
     let mut replies: Vec<(usize, ShardReply)> = Vec::with_capacity(subreqs.len());
     let mut pending: Vec<(usize, oneshot::Receiver<ShardReply>)> =
         Vec::with_capacity(subreqs.len());
-    // The home shard's __ICSAVE, deferred so its inline yielding dump runs AFTER every remote
-    // sub-request is enqueued (so the shards dump concurrently), exactly as fan_out_split orders it.
+    // The home shard's __ICSAVE, deferred so its inline save runs AFTER every remote
+    // sub-request is enqueued (so the shards save concurrently), exactly as fan_out_split orders it.
     let mut home_subreq: Option<Request> = None;
 
     for (shard, req) in subreqs {
@@ -1628,9 +1627,8 @@ pub async fn fan_out_save(
         }
     }
 
-    // The HOME shard dumps its OWN partition INLINE on the YIELDING path (no self hop): it awaits
-    // between chunks with the per-chunk store borrow released, so shard 0 services its queued writes
-    // during its own dump too.
+    // The HOME shard saves its OWN partition INLINE (no self hop). It awaits the thread that writes the
+    // file, so shard 0 services its clients during its own save too.
     if let Some(req) = home_subreq {
         replies.push((home.index, run_local_save(ctx, &req).await));
     }
@@ -1800,71 +1798,6 @@ const _: fn() = || {
     assert_send::<Vec<ironcache_store::FrozenSlot>>();
 };
 
-/// Run ONE shard's `__ICSAVE <save_unix_secs> <shard_index> <dir>` against THIS shard's store
-/// (#58 persistence, #576 per-slot Arc-COW off-thread persist): DUMP this shard's whole partition to
-/// a new file in `<dir>` ATOMICALLY (tmp -> fsync -> rename) and return its manifest
-/// entry encoded as `*3 [:shard :keys :crc]` (see [`crate::persist::encode_save_reply`]). On an I/O
-/// error it returns a proto error the home core surfaces as a failed SAVE.
-///
-/// ## Per-slot Arc-COW freeze (#576): the shard does NO O(N) copy; the datapath stays uncontended
-///
-/// The seconds-long p99.9 stalls (#576) were NOT the encode+fsync (#586 already moved those off-thread)
-/// -- they were the O(N) `snapshot_chunk` COPY of the whole keyspace into owned records, which HAD to
-/// stay on the serving core (the store is `!Send`) and contended the datapath on memory bandwidth
-/// (throttling only STRETCHED that contention). This fix removes the serving-side copy entirely:
-///
-/// - FREEZE: the shard calls [`ShardStore::begin_save`](ironcache_store::ShardStore::begin_save), which
-///   takes an `Arc` clone of every non-empty slot table (O(slots) atomic refcount bumps, NOT an
-///   O(N-keys) copy) and flips the store's `saving` flag. Returns a `Vec<FrozenSlot>`. A SHORT
-///   `borrow_mut`, dropped immediately.
-/// - HAND OFF: the frozen slots move to a DEDICATED persist thread (`std::thread`, `ic-persist-<n>`)
-///   which does ALL the O(N) work OFF the serving core --
-///   [`dump_frozen_slots`](ironcache_persist::dump_frozen_slots) iterates each frozen slot's entries,
-///   reconstructs + encodes each (`to_kvobj` + `encode_kvobj` + CRC), then
-///   [`write_shard_dump`](ironcache_persist::write_shard_dump)s the sealed file ATOMICALLY. It touches
-///   ONLY the frozen `Arc`s + the filesystem, never a live shard cell.
-/// - SERVE THROUGHOUT: while the persist thread runs, the shard task AWAITS the result on a
-///   `tokio::sync::oneshot` (a cross-thread wake, NOT a blocking join), so the shard keeps serving.
-///   Datapath reads share the frozen `Arc`s (a shared deref, no atomic); datapath writes COW a still
-///   frozen slot on first touch (`Arc::make_mut`, a one-time ~0.7ms deep-clone per written slot) and
-///   then mutate the fresh copy, so a write is NEVER visible in the concurrent dump and NEVER touches a
-///   pointee the persist thread reads.
-/// - END: once the result arrives (success OR error -- both mean the persist thread's closure has fully
-///   exited, so all its reads are done and its `FrozenSlot`s are dropped), the shard clears the `saving`
-///   flag via [`ShardStore::end_save`](ironcache_store::ShardStore::end_save). It is cleared ONLY here
-///   (not on task cancellation): if this task is cancelled at shutdown the flag stays set, which is the
-///   SAFE direction (the datapath keeps COWing + skips freq bumps, never racing the still-running
-///   persist thread) on an already-exiting process.
-///
-/// So the ONLY shard-thread cost is O(slots) refcount bumps at freeze plus a one-time COW per slot that
-/// is actually written DURING the save; the whole O(N) encode+fsync is off the serving core. That is
-/// what reaches ms-class datapath latency during a save (the p99.9 lever #571/#578/#586 could not).
-///
-/// ## Consistency (#576): a per-shard POINT-IN-TIME as of the freeze (stronger than #571)
-///
-/// Because a write COWs a still-frozen slot before mutating it, the entries the persist thread reads are
-/// IMMUTABLE for the save, so the dump is a per-shard POINT-IN-TIME view AS OF `begin_save`: a key
-/// written mid-save keeps its PRE-freeze value in the dump (or is omitted if newly created), while the
-/// live store keeps the new value. This is STRONGER than the pre-#576 chunked walk (which could capture
-/// a mid-dump write). Cross-shard it stays FUZZY (each shard freezes at its own instant), the accepted
-/// cache warm-start tradeoff (see [`ironcache_persist`]).
-///
-/// ## Crash-safety (unchanged, #530): the manifest is written LAST
-///
-/// The persist thread writes only this shard's per-shard file (atomic tmp -> fsync -> rename). The
-/// manifest -- the COMMIT POINT -- is still written LAST by the home core via
-/// [`ironcache_persist::SnapshotDir::commit`] only AFTER every shard's reply (each returned only once
-/// its persist thread FINISHED its file write). So a crash between the per-shard writes and the manifest
-/// leaves the PRIOR committed snapshot intact, and an un-committed `.icss` (a cancelled/panicked save)
-/// is ignored by load and deleted by the next save. `now` is read from THIS shard's Env clock (ADR-0003,
-/// the lazy-expiry basis); the save produces NO counter deltas.
-///
-/// ## Save-backpressure throttle (#578): now INERT for the tail (the copy it throttled is gone)
-///
-/// The `save-backpressure-percent` knob stays settable (CONFIG), but the freeze-based save does NO
-/// serving-side copy loop for it to throttle, so it no longer paces the datapath -- consistent with the
-/// #576 finding that throttling only STRETCHED (never bounded) the during-save tail. It is not read
-/// here.
 /// The parsed `__ICSAVE` request (#676): the shard index, the target snapshot dir, and what to write.
 type IcsaveParsed = (u32, std::path::PathBuf, SaveMode);
 
@@ -1898,13 +1831,14 @@ fn parse_icsave(request: &Request) -> Result<IcsaveParsed, Value> {
     })
 }
 
-/// Encode + atomically write ONE shard's save file for the decided mode (#676): the whole frozen
-/// keyspace as a BASE file, or ONLY the drained dirty keys (each a PUT of the frozen value or a
-/// TOMBSTONE) as a DELTA file. Returns the manifest reply the home core collects. Runs ON the persist
-/// thread (the caller wraps it in `catch_unwind`); touches only the frozen `Arc`s + the filesystem.
-fn encode_shard_save(
+/// Write ONE shard's save file for the decided mode (#676): the whole frozen keyspace as a BASE file, or
+/// ONLY the drained dirty keys (each a PUT of the frozen value or a TOMBSTONE) as a DELTA file. Returns the
+/// manifest reply the home core collects. Runs ON the persist thread (the caller wraps it in
+/// `catch_unwind`); touches only the frozen `Arc`s + the filesystem. The `Arc`s are released when it
+/// returns, or when it panics.
+fn write_shard_save(
     mode: SaveMode,
-    frozen: &[ironcache_store::FrozenSlot],
+    frozen: Vec<ironcache_store::FrozenSlot>,
     dirty_for_delta: &[(u32, Box<[u8]>)],
     shard_index: u32,
     now: UnixMillis,
@@ -1912,28 +1846,75 @@ fn encode_shard_save(
 ) -> std::io::Result<crate::persist::SaveReply> {
     match mode {
         SaveMode::Base { save_id } => {
-            let dump = ironcache_persist::dump_frozen_slots(frozen, shard_index, now);
-            ironcache_persist::write_shard_dump(&dump, shard_index, save_id, dir)
+            ironcache_persist::save_frozen_shard(frozen, shard_index, save_id, dir, now)
                 .map(crate::persist::SaveReply::Base)
         }
         SaveMode::Delta {
             base_epoch,
             delta_epoch,
         } => {
-            let dump = ironcache_persist::build_delta_from_frozen(
-                frozen,
+            let id = (base_epoch, delta_epoch);
+            ironcache_persist::save_frozen_delta(
+                &frozen,
                 dirty_for_delta,
                 shard_index,
-                base_epoch,
-                delta_epoch,
+                id,
+                dir,
                 now,
-            );
-            ironcache_persist::write_delta_file(&dump, shard_index, base_epoch, delta_epoch, dir)
-                .map(crate::persist::SaveReply::Delta)
+            )
+            .map(crate::persist::SaveReply::Delta)
         }
     }
 }
 
+/// Run ONE shard's `__ICSAVE` against THIS shard's store (#58): write its whole partition, or what has
+/// changed since the save before (#676), to a new file in the given directory. Returns the entry of that
+/// file for the manifest ([`crate::persist::encode_save_reply`]). An I/O error becomes a proto error that the
+/// home core surfaces as a failed SAVE.
+///
+/// ## The shard goes on serving (#576)
+///
+/// - FREEZE: the shard calls [`ShardStore::begin_save`](ironcache_store::ShardStore::begin_save), which
+///   takes an `Arc` clone of every non-empty slot table (O(slots) atomic refcount bumps, NOT an
+///   O(N-keys) copy) and flips the store's `saving` flag. Returns a `Vec<FrozenSlot>`. A SHORT
+///   `borrow_mut`, dropped immediately.
+/// - HAND OFF: the frozen slots move to a DEDICATED persist thread (`std::thread`, `ic-persist-<n>`),
+///   which does ALL the O(N) work OFF the serving core: it encodes the entries one after the other and
+///   writes them to the file through a small buffer ([`ironcache_persist::save_frozen_shard`]), so it needs
+///   next to no memory. It touches ONLY the frozen `Arc`s + the filesystem, never a live shard cell.
+/// - SERVE THROUGHOUT: while the persist thread runs, the shard task AWAITS the result on a
+///   `tokio::sync::oneshot` (a cross-thread wake, NOT a blocking join), so the shard keeps serving.
+///   Datapath reads share the frozen `Arc`s (a shared deref, no atomic); datapath writes COW a still
+///   frozen slot on first touch (`Arc::make_mut`, a one-time ~0.7ms deep-clone per written slot) and
+///   then mutate the fresh copy, so a write is NEVER visible in the concurrent save and NEVER touches a
+///   pointee the persist thread reads. That thread lets go of each slot as soon as it has written it. From
+///   then on a write to it needs no copy, and the old version of a copied one is freed.
+/// - END: once the result arrives (success OR error -- both mean that the persist thread has let go of all
+///   its `FrozenSlot`s), the shard clears the `saving` flag via
+///   [`ShardStore::end_save`](ironcache_store::ShardStore::end_save). It is cleared ONLY here
+///   (not on task cancellation): if this task is cancelled at shutdown the flag stays set, which is the
+///   SAFE direction (the datapath keeps COWing + skips freq bumps, never racing the still-running
+///   persist thread) on an already-exiting process.
+///
+/// ## Consistency (#576): a per-shard POINT-IN-TIME as of the freeze
+///
+/// Because a write COWs a still-frozen slot before mutating it, the entries the persist thread reads are
+/// IMMUTABLE for the save: a key written mid-save keeps its PRE-freeze value in the file (or is omitted if
+/// newly created), while the live store keeps the new value. Cross-shard it stays FUZZY (each shard freezes
+/// at its own instant), the accepted cache warm-start tradeoff (see [`ironcache_persist`]).
+///
+/// ## Crash-safety (#530): the manifest is written LAST
+///
+/// The persist thread writes only this shard's file (atomic tmp -> fsync -> rename). The manifest -- the
+/// COMMIT POINT -- is written by the home core via [`ironcache_persist::SnapshotDir::commit`] only AFTER
+/// every shard's reply (each returned only once its persist thread FINISHED its file write). So a crash
+/// between the per-shard writes and the manifest leaves the PRIOR committed snapshot intact, and an
+/// un-committed `.icss` (a cancelled/panicked save) is ignored by load and deleted by the next save. `now` is
+/// read from THIS shard's Env clock (ADR-0003, the lazy-expiry basis); the save produces NO counter deltas.
+///
+/// ## The `save-backpressure-percent` knob (#578) has no effect
+///
+/// It stays settable (CONFIG), but there is no serving-side copy loop left that it could throttle.
 async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
     let (shard_index, dir, mode) = match parse_icsave(request) {
         Ok(parsed) => parsed,
@@ -2018,8 +1999,7 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
             // core. A graceful no-op when the knob is unset (default) or on a non-Linux host; a bad
             // core just logs once and runs unpinned. Purely a scheduling action (ADR-0003 untouched).
             crate::affinity::apply_persist_pin(&persist_cpu_spec);
-            // OFF the serving core: iterate the frozen slots, reconstruct + encode each entry (the
-            // `to_kvobj` deep-clone + `encode_kvobj` codec + CRC), and write the sealed file ATOMICALLY.
+            // OFF the serving core: iterate the frozen slots, encode each entry, and write the file.
             // Touches ONLY the frozen `Arc`s (de-facto immutable for the save -- the datapath COWs before
             // any write) + the filesystem, never a live shard cell (ADR-0002 datapath isolation).
             //
@@ -2029,11 +2009,14 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
             // prior snapshot is intact (the manifest is written last), so this is a failed save, never
             // data loss. `AssertUnwindSafe` is sound: the caught closure only READS the frozen `Arc`s
             // (immutable for the save) + the filesystem, so a mid-encode unwind leaves no shared state
-            // observably broken (the frozen slots are dropped below regardless).
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                encode_shard_save(
+            // observably broken.
+            //
+            // The frozen `Arc`s move into it, so in any case they are released BEFORE the send below: by
+            // the time the shard clears `saving` every live slot is back to strong_count 1.
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                write_shard_save(
                     mode,
-                    &frozen,
+                    frozen,
                     &dirty_for_delta,
                     shard_index,
                     now,
@@ -2057,11 +2040,6 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
                     )))
                 }
             };
-            // Release the frozen `Arc`s NOW (all reads + the file write are done): a slot that the
-            // datapath COW'd away is freed here (no live reader remains); a still-shared slot just
-            // decrements its atomic refcount. Done BEFORE the send so that by the time the shard clears
-            // `saving` every live slot is back to strong_count 1.
-            drop(frozen);
             // The receiver may be gone (this save task was cancelled at shutdown): the send error is
             // harmless -- the un-committed `.icss` is ignored by load (the manifest is written last).
             let _ = done_tx.send(result);
@@ -2095,14 +2073,11 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
     }
 }
 
-/// Run the HOME shard's `__ICSAVE` partial LOCALLY (#58 persistence, #571 yielding, #576 off-thread
-/// persist), returning the home shard's [`ShardReply`]. This is the async local step [`fan_out_save`]
-/// runs for the home shard: the home core does NOT round-trip its OWN save through its channel; it
-/// dumps inline via the SAME [`save_shard_local`] every remote shard runs (so the home shard's file is
-/// byte-identical to a remote shard's), COPYING chunk-by-chunk to its dedicated persist thread and
-/// awaiting between chunks so the home shard's OWN queued writes are serviced during its dump too. A
-/// save produces no counter deltas, so the reply carries default deltas. The per-chunk store borrow is
-/// released before each yield (the no-borrow-across-await contract).
+/// Run the HOME shard's `__ICSAVE` LOCALLY (#58), returning the home shard's [`ShardReply`]. This is the
+/// async local step [`fan_out_save`] runs for the home shard: the home core does NOT round-trip its OWN save
+/// through its channel; it runs the SAME [`save_shard_local`] as every remote shard, and serves its clients
+/// just as they do while its persist thread writes. A save produces no counter deltas, so the reply carries
+/// default deltas.
 pub async fn run_local_save(ctx: &ServerContext, request: &Request) -> ShardReply {
     ShardReply {
         value: save_shard_local(ctx, request).await,
@@ -2112,8 +2087,8 @@ pub async fn run_local_save(ctx: &ServerContext, request: &Request) -> ShardRepl
 
 /// Load this shard's keys from the snapshot into its store, when the server starts (#58): those that the
 /// router is going to look for here. They can be in any file of the snapshot, for this server may have
-/// another [`Layout`](ironcache_server::Layout) than the one that has written it. A file that is missing or
-/// damaged is left out, and [`crate::boot_snapshot`] reports that.
+/// another [`Layout`](ironcache_server::Layout) than the one that has written it. The shard only reads files
+/// that have some. A file that is missing or damaged is left out, and [`crate::boot_snapshot`] reports that.
 ///
 /// The store is borrowed and released here, without an `.await` in between. `now` comes from the clock of
 /// this shard's env (ADR-0003). A key that has expired by then is left out.
@@ -2133,13 +2108,19 @@ fn load_shard_on_boot(
     // Load from the dir THIS boot resolved (#390): the tmpfs upgrade-handoff staging dir when a
     // valid, fresher-or-equal handoff is present, else the durable `data_dir`. Resolved ONCE, by the
     // first shard that comes here, so every shard loads from the SAME source (no mid-boot flap).
-    let boot = persist.boot_snapshot(&ctx.boot);
+    let boot = persist.boot_snapshot(&ctx.boot, layout);
     let load_dir = &boot.dir;
-    let (snapshot, evicted, over_budget) = {
+    let (loaded, evicted, over_budget) = {
         let mut store = store_rc.borrow_mut();
-        let snapshot = ironcache_persist::load_shard_resharded(&mut store, load_dir, now, |key| {
-            layout.shard_of(key) == shard_index
-        });
+        let shard_of = |key: &[u8]| layout.shard_of(key);
+        let loaded = ironcache_persist::load_shard(
+            &mut store,
+            load_dir,
+            &boot.snapshot,
+            shard_index,
+            now,
+            shard_of,
+        );
         // MAXMEMORY ENFORCEMENT ON LOAD (durability footgun fix #4): a snapshot LARGER than
         // `maxmemory` would otherwise load fully and boot the node ALREADY over the ceiling (an OOM
         // risk the live admission path never gets a chance to prevent, since admission only runs on
@@ -2157,16 +2138,15 @@ fn load_shard_on_boot(
         } else {
             (0, false)
         };
-        (snapshot, evicted, over_budget)
+        (loaded, evicted, over_budget)
     };
-    let loaded = snapshot.keys;
-    for problem in snapshot.problems {
+    for problem in loaded.problems {
         persist.note_load_problem(boot, shard_index, problem);
     }
-    if loaded > 0 {
+    if loaded.keys > 0 {
         tracing::info!(
             shard = shard_index,
-            loaded,
+            loaded = loaded.keys,
             evicted,
             dir = %load_dir.display(),
             "ironcache: shard loaded keys from snapshot"

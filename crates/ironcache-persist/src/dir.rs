@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::check::{self, Checked, Problem};
+use crate::data::DataFile;
 use crate::format::{self, DeltaManifestEntry, Manifest, ShardManifestEntry};
 use crate::{MAX_DELTAS_PER_BASE, SaveMode, decide_snapshot_mode};
 
@@ -51,10 +52,9 @@ impl SnapshotDir {
         }
     }
 
-    /// Read every file of the snapshot, for a server with `databases` databases, and log what cannot be
-    /// loaded.
-    pub fn check(&mut self, databases: u32) -> Checked {
-        let checked = check::check_snapshot(&self.path, databases);
+    /// Read every file of the snapshot ([`check::check_snapshot`]), and log what cannot be loaded.
+    pub fn check(&mut self, databases: u32, shard_of: impl Fn(&[u8]) -> usize + Sync) -> Checked {
+        let checked = check::check_snapshot(&self.path, databases, shard_of);
         checked.log(&self.path);
         self.problems.clone_from(&checked.problems);
         checked
@@ -181,7 +181,8 @@ impl SnapshotDir {
         deltas: Vec<DeltaManifestEntry>,
     ) -> io::Result<()> {
         let manifest = Manifest::new(save_id, save_unix_secs, entries, deltas);
-        if let Some(file) = manifest.files().find(|f| !self.path.join(f).exists()) {
+        let mut names = manifest.files().map(DataFile::name);
+        if let Some(file) = names.find(|name| !self.path.join(name).exists()) {
             return Err(io::Error::other(format!(
                 "{file} is gone, does another server use the same directory?"
             )));
@@ -242,7 +243,7 @@ impl SnapshotDir {
         let Some(manifest) = found.as_deref().and_then(Manifest::decode) else {
             return Ok(0);
         };
-        let named: HashSet<&str> = manifest.files().collect();
+        let named: HashSet<&str> = manifest.files().map(DataFile::name).collect();
         let (mut removed, mut failed) = (0, None);
         for entry in std::fs::read_dir(&self.path)?.collect::<io::Result<Vec<_>>>()? {
             let name = entry.file_name();

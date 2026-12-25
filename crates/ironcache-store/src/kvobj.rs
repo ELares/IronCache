@@ -297,6 +297,11 @@ impl ListVal {
         self.quicklisted = true;
     }
 
+    /// Call `f` with every element from head to tail, until it fails. Nothing is copied.
+    pub fn try_each<E>(&self, mut f: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        self.elems.iter().try_for_each(|element| f(element))
+    }
+
     /// Normalize a signed Redis index against the current length into a `usize`
     /// in-bounds offset, or `None` if it falls outside `[0, len)`. A negative index
     /// counts from the tail (`-1` is the last element).
@@ -736,6 +741,22 @@ impl HashVal {
     pub fn force_large_encoding(&mut self) {
         self.convert_to_hashtable();
     }
+
+    /// Call `f` with every field and its value, until it fails. Nothing is copied. The small form is
+    /// in the order of insertion. The order of the large one means nothing, and [`HashValue::pairs`] is
+    /// for callers that need the same one every time.
+    pub fn try_each<E>(&self, mut f: impl FnMut(&[u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
+        match &self.data {
+            HashData::ListPack(v) => v.iter().try_for_each(|(field, value)| f(field, value)),
+            HashData::HashTable(m) => m.iter().try_for_each(|(field, value)| f(field, value)),
+        }
+    }
+
+    /// The fields that have a deadline, in no particular order.
+    pub fn deadlines(&self) -> impl Iterator<Item = (&[u8], UnixMillis)> {
+        let deadlines = self.ttls.iter().flat_map(|ttls| &ttls.deadlines);
+        deadlines.map(|(field, deadline)| (&**field, *deadline))
+    }
 }
 
 impl HashValue for HashVal {
@@ -1173,6 +1194,16 @@ impl SetVal {
     pub fn force_listpack(&mut self) {
         self.convert_intset_to_listpack();
     }
+
+    /// Call `f` with every member, until it fails. Nothing is copied. The order of the large form means
+    /// nothing, and [`SetValue::members`] is for callers that need the same one every time.
+    pub fn try_each<E>(&self, mut f: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        match &self.repr {
+            SetRepr::IntSet(v) => v.iter().try_for_each(|n| f(&int_decimal_bytes(*n))),
+            SetRepr::ListPack(v) => v.iter().try_for_each(|member| f(member)),
+            SetRepr::HashTable(m) => m.iter().try_for_each(|member| f(member)),
+        }
+    }
 }
 
 impl SetValue for SetVal {
@@ -1513,6 +1544,18 @@ impl ZSetVal {
         self.convert_to_skiplist();
     }
 
+    /// Call `f` with every member and its score, ordered by score and member, until it fails. Nothing
+    /// is copied.
+    pub fn try_each<E>(&self, mut f: impl FnMut(&[u8], f64) -> Result<(), E>) -> Result<(), E> {
+        match &self.repr {
+            ZSetRepr::ListPack(v) => v.iter().try_for_each(|(member, score)| f(member, *score)),
+            ZSetRepr::SkipList(z) => {
+                let mut index = z.index.iter();
+                index.try_for_each(|(score, member)| f(member, score.0))
+            }
+        }
+    }
+
     /// Find the index of `member` in the sorted listpack form (linear scan), or `None`.
     fn listpack_pos(v: &[ZSetEntry], member: &[u8]) -> Option<usize> {
         v.iter().position(|(m, _)| m.as_ref() == member)
@@ -1528,10 +1571,10 @@ impl ZSetVal {
     }
 
     /// Set `member` to `score` UNCONDITIONALLY (used by `add`/`incr` after the flag
-    /// decision is made). Adds if absent, rewrites the score if present (re-sorting in the
-    /// listpack form, remove-then-reinsert in the skiplist index), and re-checks the
+    /// decision is made, and by a decoder). Adds if absent, rewrites the score if present (re-sorting
+    /// in the listpack form, remove-then-reinsert in the skiplist index), and re-checks the
     /// listpack->skiplist transition against the LIVE `t` caps. Returns whether the member was NEW.
-    fn put(&mut self, member: &[u8], score: f64, t: &EncodingThresholds) -> bool {
+    pub fn put(&mut self, member: &[u8], score: f64, t: &EncodingThresholds) -> bool {
         let was_new = match &mut self.repr {
             ZSetRepr::ListPack(v) => {
                 let was_new = if let Some(i) = ZSetVal::listpack_pos(v, member) {
@@ -3341,6 +3384,12 @@ impl Entry {
             CollVal::ZSet(ref mut z) => Some(z),
             _ => None,
         }
+    }
+
+    /// The stored collection, or `None` for a Str entry.
+    #[must_use]
+    pub fn as_coll_val(&self) -> Option<&CollVal> {
+        self.coll_ref().map(|c| &c.value)
     }
 
     /// A mutable borrow of the whole stored [`CollVal`] (the collection value union),

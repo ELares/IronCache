@@ -1,61 +1,57 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The binary's PERSISTENCE serve wiring (#58 durable on-disk snapshot): load-on-boot, the
-//! cross-shard `SAVE` / `BGSAVE` fan-out (each shard dumps its OWN partition on its OWN thread via
-//! the forkless `ironcache_persist::dump_shard_keyspace`), the manifest commit, `LASTSAVE`, and the
-//! periodic save policy.
+//! cross-shard `SAVE` / `BGSAVE` fan-out (each shard saves its OWN partition), the manifest commit,
+//! `LASTSAVE`, and the periodic save policy.
 //!
 //! This lives in the BINARY (not `ironcache-server`) because persistence needs the CONCRETE
-//! per-shard [`crate::serve::ShardStoreImpl`] (to dump it via `snapshot_chunk` + `insert_object`),
-//! the `data_dir` (the snapshot location), and the env Clock (the save timestamp / `LASTSAVE`
+//! per-shard [`crate::serve::ShardStoreImpl`] (to freeze its tables and to load keys into it), the
+//! `data_dir` (the snapshot location), and the env Clock (the save timestamp / `LASTSAVE`
 //! value) -- none of which the generic, store-waist-only dispatch layer has. The serve router
 //! INTERCEPTS `SAVE` / `BGSAVE` / `LASTSAVE` BEFORE the generic dispatch (exactly like the raft
 //! `CLUSTER` mutator + the `WholeKeyspace` fan-out); the `ironcache-server` dispatch arms for these
 //! commands are the persistence-disabled fallback (no data_dir / a path that reaches dispatch
 //! directly).
 //!
-//! ## Each shard dumps its own file (no cross-shard lock)
+//! ## Each shard saves to its own file (no cross-shard lock)
 //!
 //! A node runs `shards` per-core stores (ADR-0002, shared-nothing). A save FANS OUT an internal
-//! `__ICSAVE` verb to every shard via the coordinator: each shard runs
-//! [`ironcache_persist::save_shard_to_dir`] against ITS OWN store ON ITS OWN thread (the forkless,
-//! memory-neutral `snapshot_chunk` pull), writes `<data_dir>/dump-shard-<n>-<save id>.icss` ATOMICALLY
-//! (tmp -> fsync -> rename), and returns its manifest entry. The home core then COMMITS the snapshot by
-//! writing the manifest LAST (atomic + fsync'd). No other save uses these file names, so one that fails
-//! or is interrupted leaves the prior snapshot complete ([`ironcache_persist::SnapshotDir`]).
+//! `__ICSAVE` verb to every shard via the coordinator ([`coordinator::fan_out_save`]). Each shard
 //!
-//! Because each shard dumps at its OWN instant, the cross-shard snapshot is PER-SHARD-CONSISTENT but
-//! CROSS-SHARD FUZZY (no global point-in-time); acceptable for a cache, NOT a fork-COW RDB.
+//! 1. FREEZES its store in O(slots) `Arc` refcount bumps (`ShardStore::begin_save`, #576). It copies no
+//!    keys.
+//! 2. hands the frozen slot tables to a DEDICATED OS thread (`ic-persist-<n>`), which writes
+//!    `<data_dir>/dump-shard-<n>-<save id>.icss` ATOMICALLY (tmp -> fsync -> rename), entry by entry
+//!    through a small buffer ([`ironcache_persist::save_frozen_shard`]).
+//! 3. keeps serving in the meantime. Reads share the frozen `Arc`s, and a write COW-copies its slot (a
+//!    one-time deep clone) before mutating, so the frozen view the persist thread reads is never touched
+//!    (`FrozenSlot`, the `unsafe impl Send` soundness argument). That thread touches ONLY the frozen `Arc`s
+//!    and the filesystem, never a live shard cell, so the shared-nothing DATAPATH (ADR-0002) is unaffected.
+//! 4. returns the entry of its file for the manifest, as soon as the thread is done (a cross-thread wake on
+//!    a `tokio::sync::oneshot`, not a blocking join).
+//!
+//! The home core then COMMITS the snapshot by writing the manifest LAST (atomic + fsync'd). No other save
+//! uses these file names, so one that fails or is interrupted leaves the prior snapshot complete
+//! ([`ironcache_persist::SnapshotDir`]).
+//!
+//! So a save needs no memory for the data. Only slots that are written to while it runs are there twice, until
+//! the old version is in the file.
+//!
+//! The file of a shard is a POINT-IN-TIME as of its freeze. But each shard freezes at its OWN instant, so
+//! the snapshot is CROSS-SHARD FUZZY (no global point-in-time); acceptable for a cache, NOT a fork-COW RDB.
 //!
 //! ## `SAVE` vs `BGSAVE`
 //!
 //! - `SAVE` BLOCKS the issuing connection until every shard has written + the manifest is committed
-//!   (Redis parity), then replies `+OK`. The per-shard dump uses the forkless `snapshot_chunk`, so
-//!   it never double-memories the keyspace.
+//!   (Redis parity), then replies `+OK`. Unlike in Redis, the other clients are served all the time.
 //! - `BGSAVE` kicks the SAME save off the ISSUING request path (spawned on the home shard's
 //!   executor) and replies `+Background saving started` immediately, so the ISSUING connection is
 //!   not blocked.
-//! - YIELDING dump (#571): each dumping shard now re-acquires its store borrow PER CHUNK and
-//!   `yield`s between snapshot chunks (`save_shard_local`), so a `SAVE`/`BGSAVE` no longer
-//!   monopolizes the serving shard for its whole keyspace dump -- the shard services queued writes
-//!   DURING the dump (a bounded, predictable save tail instead of a full-keyspace block). The
-//!   tradeoff is that the snapshot is no longer a strict per-shard point-in-time; it is an
-//!   APPROXIMATE warm-start restore point (a deliberate choice for a cache, see the
-//!   `ironcache_persist` module consistency note). The crash-safety invariant is unaffected: the
-//!   manifest is still written LAST, so a torn/partial dump is never loaded.
-//! - OFF-THREAD persist via PER-SLOT ARC-COW (#576): the shard no longer COPIES its keyspace at all.
-//!   It FREEZES its store in O(slots) `Arc` refcount bumps (`ShardStore::begin_save`) and hands the
-//!   frozen slot tables to a DEDICATED per-shard OS thread (`ic-persist-<n>`) that does the whole
-//!   seconds-long ENCODE + FSYNC OFF the serving core, so the datapath stays ms-class DURING a save
-//!   (the #576 p99.9 fix, which #571/#578/#586 could only blunt -- the O(N) serving-side copy WAS the
-//!   contention). `save_shard_local` awaits the persist thread's file-write result on a
-//!   `tokio::sync::oneshot` (a cross-thread wake, not a blocking join), so the shard keeps serving:
-//!   reads share the frozen `Arc`s, and a write COW-copies its slot (a one-time deep clone) before
-//!   mutating, so the frozen view the persist thread reads is never touched (`FrozenSlot`, the
-//!   `unsafe impl Send` soundness argument). The detached persist thread touches ONLY the frozen
-//!   `Arc`s + the filesystem, never a live shard cell, so the shared-nothing DATAPATH (ADR-0002) is
-//!   unaffected; and it still writes the per-shard file before the home core commits the manifest
-//!   LAST, so crash-safety is unchanged. The dump is now a per-shard POINT-IN-TIME as of the freeze
-//!   (stronger than the #571 chunked walk); cross-shard it stays fuzzy.
+//!
+//! ## A start
+//!
+//! The first shard that needs it has the whole snapshot checked ([`BootSnapshot::choose`]). Then every shard
+//! loads the keys that the router looks for on it ([`ironcache_persist::load_shard`]), from whichever files
+//! they are in.
 //!
 //! ## Default-off (#58)
 //!
@@ -78,17 +74,16 @@ use ironcache_config::Config;
 use ironcache_persist::{Problem, SaveMode, SnapshotDir};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{Request, Value};
+use ironcache_server::{Layout, Request, Value};
 
 use crate::boot_snapshot::BootSnapshot;
 use crate::coordinator::{self, Inbox};
 
 /// The INTERNAL cross-shard SAVE verb (mirrors `__ICEXISTS` / `__ICPUBLISH`): the home core
-/// broadcasts `__ICSAVE <save_unix_secs>` to every shard via the coordinator inbox; each shard
-/// dumps ITS OWN partition to its file and returns its manifest entry. NOT a client command (the
+/// sends an `__ICSAVE` to every shard via the coordinator inbox; each shard
+/// saves ITS OWN partition to its file and returns its manifest entry. NOT a client command (the
 /// serve router gates it like the other internal verbs); it is dispatched DIRECTLY by the
-/// coordinator's [`crate::coordinator::run_remote`], so it is DELIBERATELY ABSENT from the
-/// `spec_of` registry (like `__ICEXISTS`).
+/// coordinator, so it is DELIBERATELY ABSENT from the `spec_of` registry (like `__ICEXISTS`).
 pub const ICSAVE: &[u8] = b"__ICSAVE";
 
 /// The poll cadence the exit-path latch wait uses while it waits for a busy save to free the latch
@@ -200,18 +195,18 @@ impl PersistState {
     /// not done before the shards start, because it can take a while, and `/livez` has to answer meanwhile.
     ///
     /// If the server must not start with this snapshot, the process ends here.
-    pub fn boot_snapshot(&self, config: &Config) -> &BootSnapshot {
+    pub fn boot_snapshot(&self, config: &Config, layout: Layout) -> &BootSnapshot {
         self.boot.get_or_init(|| {
             let staging = self
                 .handoff_base
                 .as_deref()
                 .map(crate::handoff::handoff_staging_dir);
             let mut snapshots = lock(&self.snapshots);
-            let boot =
-                BootSnapshot::choose(config, &mut snapshots, staging).unwrap_or_else(|refusal| {
-                    tracing::error!("ironcache: {refusal}");
-                    std::process::exit(1)
-                });
+            let boot = BootSnapshot::choose(config, layout, &mut snapshots, staging);
+            let boot = boot.unwrap_or_else(|refusal| {
+                tracing::error!("ironcache: {refusal}");
+                std::process::exit(1)
+            });
             if !boot.problems.is_empty() {
                 self.stats.set_load_incomplete();
             }
@@ -524,7 +519,7 @@ impl Drop for SaveGuard {
     }
 }
 
-/// One shard's `__ICSAVE` reply, decoded (#676): either a BASE file (a full dump this shard wrote) or
+/// One shard's `__ICSAVE` reply, decoded (#676): either a BASE file (all keys of this shard) or
 /// a DELTA file (only the keys mutated since the base). The home core collects these into the
 /// committed manifest -- base entries into `entries`, delta entries into the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,23 +634,18 @@ fn icsave_request(save_unix_secs: u64, shard: usize, dir: &Path, mode: SaveMode)
     Request { args }
 }
 
-/// PERFORM a full cross-shard SAVE (#58): fan an `__ICSAVE` out to EVERY shard (each dumps its OWN
-/// partition to its file ON ITS OWN thread via the forkless `snapshot_chunk`), collect the per-shard
-/// manifest entries, and COMMIT the snapshot by writing the manifest LAST (atomic + fsync'd). On
-/// success records the committed save (stamps `LASTSAVE`, updates the dirty counter) and returns
-/// `Ok(())`; on any shard error or the manifest write failing returns an `Err(message)` the caller
-/// surfaces, and the snapshot is still the one from before.
+/// PERFORM a full cross-shard SAVE (#58): fan an `__ICSAVE` out to EVERY shard (each saves its OWN
+/// partition to its file), collect the per-shard manifest entries, and COMMIT the snapshot by writing the
+/// manifest LAST (atomic + fsync'd). On success records the committed save (stamps `LASTSAVE`, updates the
+/// dirty counter) and returns `Ok(())`; on any shard error or the manifest write failing returns an
+/// `Err(message)` the caller surfaces, and the snapshot is still the one from before.
 ///
 /// SERIALIZED: the caller must hold the save latch ([`PersistState::try_begin_save`]'s [`SaveGuard`])
 /// so two saves never race on the same files + manifest. The guard releases the latch on drop
 /// (completion, panic, or cancellation), so this fn never needs to release it itself.
 ///
 /// The fan-out uses [`coordinator::fan_out_save`] (a DIFFERENT sub-request per shard -- each carries
-/// its own shard index for its file name): the home shard's `__ICSAVE` runs INLINE on the YIELDING
-/// [`coordinator::run_local_save`], every other shard off its drain loop. Each per-shard dump yields
-/// between snapshot chunks (#571) so the shard services queued writes DURING the dump. No `RefCell`
-/// borrow is held across any await (the per-shard `save_shard_local` releases its per-chunk store
-/// borrow before each yield).
+/// its own shard index for its file name). No `RefCell` borrow is held across any await.
 ///
 /// `save_unix_secs` is the home core's wall-clock time (read from the env Clock seam by the caller,
 /// ADR-0003); it is recorded in the manifest and reported by `LASTSAVE`.
@@ -785,8 +775,8 @@ async fn with_snapshots<T: Send + 'static>(
     }
 }
 
-/// The dir-generic cross-shard SAVE: fan an `__ICSAVE` out to EVERY shard (each dumps its OWN
-/// partition to a new file ON ITS OWN thread), collect the manifest entries, and COMMIT by writing
+/// The dir-generic cross-shard SAVE: fan an `__ICSAVE` out to EVERY shard (each saves its OWN
+/// partition to a new file), collect the manifest entries, and COMMIT by writing
 /// `dump.manifest` LAST (atomic + fsync'd). `snapshots` is the DURABLE `data_dir` for a normal
 /// SAVE/BGSAVE/periodic save and the TMPFS staging dir for the #390 upgrade handoff -- the write
 /// mechanics (per-shard atomic file, manifest-last commit, CRC fail-closed) are IDENTICAL on both, so
@@ -904,9 +894,6 @@ async fn save_shards(
     let subreqs: Vec<(usize, Request)> = (0..inbox.len())
         .map(|shard| (shard, icsave_request(save_unix_secs, shard, dir, mode)))
         .collect();
-    // Fan out via the SAVE-specific fan-out (#571): the home shard's own dump runs INLINE on the
-    // YIELDING `run_local_save` (awaits between snapshot chunks), which a synchronous `fan_out_split`
-    // local closure cannot express; every other shard dumps off its drain loop (also yielding).
     let replies = coordinator::fan_out_save(ctx, inbox, home, db, subreqs).await;
 
     // The epoch cut in EVERY shard's `__ICSAVE` DRAINED its per-shard dirty set (unconditionally when
@@ -1321,7 +1308,7 @@ mod tests {
         let boot = BootSnapshot {
             dir: dir.clone(),
             problems: vec![missing("known")],
-            delete_after_load: None,
+            ..BootSnapshot::default()
         };
         state.note_load_problem(&boot, 0, missing("known"));
         assert!(!state.stats.load_incomplete());

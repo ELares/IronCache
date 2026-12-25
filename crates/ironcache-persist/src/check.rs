@@ -3,16 +3,16 @@
 //! missing, the keys in it are not there, and the next save would replace what is left of the snapshot.
 //! So the snapshot is set aside then, in a folder that no save touches.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::delta::{self, DeltaRecord, DeltaRecordReader};
-use crate::format::{
-    self, DeltaManifestEntry, Manifest, ManifestError, RecordReader, ShardManifestEntry,
-};
+use ironcache_repl::RecordHead;
+
+use crate::data::{self, Change, DataFile};
+use crate::format::{self, Manifest, ManifestError};
 
 /// Something that keeps a snapshot, or a part of it, from being loaded.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -82,16 +82,6 @@ pub enum FileProblem {
     OutOfOrder,
 }
 
-impl Problem {
-    pub(crate) fn shard_file(entry: &ShardManifestEntry, what: FileProblem) -> Self {
-        Problem::File {
-            file: entry.file.clone(),
-            what,
-            records: entry.keys,
-        }
-    }
-}
-
 /// What [`check_snapshot`] has found.
 #[derive(Debug, Clone, Default)]
 pub struct Checked {
@@ -101,9 +91,20 @@ pub struct Checked {
     pub problems: Vec<Problem>,
     /// How many keys can be loaded. One that is in several files counts more than once.
     pub usable: u64,
+    /// For each file of the manifest, which shards have to load it because it has keys for them. None, if it
+    /// is of no use.
+    shards: Vec<Vec<bool>>,
 }
 
 impl Checked {
+    /// The files that have keys for `shard`, in the order in which they have to be loaded.
+    pub(crate) fn files_for(&self, shard: usize) -> Vec<DataFile<'_>> {
+        let files = self.manifest.iter().flat_map(Manifest::files);
+        let files = files.zip(&self.shards);
+        let ours = files.filter(|(_, shards)| shards.get(shard) == Some(&true));
+        ours.map(|(file, _)| file).collect()
+    }
+
     /// Log every problem as an error. `dir` is where the snapshot is.
     pub fn log(&self, dir: &Path) {
         const AT_MOST: usize = 20;
@@ -118,12 +119,17 @@ impl Checked {
     }
 }
 
-/// Read every file of the snapshot in `dir`, for a server with `databases` databases.
+/// Read every file of the snapshot in `dir`, for a server with `databases` databases and the keys on the shards
+/// that `shard_of` gives.
 #[must_use]
-pub fn check_snapshot(dir: &Path, databases: u32) -> Checked {
+pub fn check_snapshot(
+    dir: &Path,
+    databases: u32,
+    shard_of: impl Fn(&[u8]) -> usize + Sync,
+) -> Checked {
     let manifest = || std::fs::read(format::manifest_path(dir)).ok();
     let mut seen = manifest();
-    let mut checked = check_once(dir, databases);
+    let mut checked = check_once(dir, databases, &shard_of);
     // If another process saves to this directory, it may just have deleted the files that were missing.
     for _ in 0..5 {
         let now = manifest();
@@ -131,38 +137,47 @@ pub fn check_snapshot(dir: &Path, databases: u32) -> Checked {
             break;
         }
         seen = now;
-        checked = check_once(dir, databases);
+        checked = check_once(dir, databases, &shard_of);
     }
     checked
 }
 
-fn check_once(dir: &Path, databases: u32) -> Checked {
+fn check_once(dir: &Path, databases: u32, shard_of: &(impl Fn(&[u8]) -> usize + Sync)) -> Checked {
+    let mut checked = Checked::default();
     let manifest = match open_manifest(dir) {
         Ok(Some(manifest)) => manifest,
-        Ok(None) => return Checked::default(),
+        Ok(None) => return checked,
         Err(problem) => {
-            return Checked {
-                problems: vec![problem],
-                ..Checked::default()
-            };
+            checked.problems.push(problem);
+            return checked;
         }
     };
-    let mut checked = Checked::default();
-    for (usable, problems) in check_shard_files(dir, &manifest.entries, databases) {
-        checked.usable += usable;
-        checked.problems.extend(problems);
-    }
-    let (deltas, unusable) = read_deltas(dir, &manifest);
-    checked.problems.extend(unusable);
-    for (file, body) in &deltas {
-        let mut records = DeltaRecordReader::new(body);
-        let puts = std::iter::from_fn(|| records.next_record()).filter_map(|record| match record {
-            DeltaRecord::Put { db, value, .. } => Some((db, value)),
-            DeltaRecord::Tombstone { .. } => None,
-        });
-        let (usable, problems) = check_records(file, puts, databases);
-        checked.usable += usable;
-        checked.problems.extend(problems);
+    let files: Vec<DataFile<'_>> = manifest.files().collect();
+    let found = check_files(dir, &files, databases, shard_of);
+    // The number of the last delta for each shard. They build on each other, so the first one that is of no
+    // use is the end of them. There is `None` then. The first number is 1.
+    let mut deltas: HashMap<u32, Option<u64>> = HashMap::new();
+    for (file, mut findings) in files.into_iter().zip(found) {
+        if let DataFile::Delta(delta) = file {
+            let last = deltas.entry(delta.shard).or_insert(Some(0));
+            let is_next = delta.base_epoch == manifest.save_id
+                && last.is_some_and(|last| delta.delta_epoch > last);
+            if !is_next {
+                findings = Err(FileProblem::OutOfOrder);
+            }
+            *last = findings.is_ok().then_some(delta.delta_epoch);
+        }
+        match findings {
+            Ok(findings) => {
+                checked.usable += findings.usable;
+                checked.problems.extend(findings.problems);
+                checked.shards.push(findings.shards);
+            }
+            Err(what) => {
+                checked.problems.push(file.problem(what));
+                checked.shards.push(Vec::new());
+            }
+        }
     }
     checked.manifest = Some(manifest);
     checked
@@ -193,25 +208,37 @@ pub fn open_manifest(dir: &Path) -> Result<Option<Manifest>, Problem> {
     }
 }
 
-/// How many keys in one file can be loaded, and what is wrong with it.
-type Findings = (u64, Vec<Problem>);
+/// What is in a file.
+struct Findings {
+    /// How many keys can be loaded.
+    usable: u64,
+    /// Why others cannot be.
+    problems: Vec<Problem>,
+    /// Which shards the file has keys for.
+    shards: Vec<bool>,
+}
 
-/// Every shard has a file, and all of them together can be large, so several threads share the work.
-fn check_shard_files(dir: &Path, entries: &[ShardManifestEntry], databases: u32) -> Vec<Findings> {
+/// All files together can be large, so several threads share the work.
+fn check_files(
+    dir: &Path,
+    files: &[DataFile<'_>],
+    databases: u32,
+    shard_of: &(impl Fn(&[u8]) -> usize + Sync),
+) -> Vec<Result<Findings, FileProblem>> {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let next = AtomicUsize::new(0);
     let work = || {
         let mut found = Vec::new();
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(entry) = entries.get(index) else {
+            let Some(file) = files.get(index) else {
                 return found;
             };
-            found.push((index, check_shard_file(dir, entry, databases)));
+            found.push((index, check_file(dir, *file, databases, shard_of)));
         }
     };
-    let mut found: Vec<(usize, Findings)> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..threads.min(entries.len()))
+    let mut found: Vec<(usize, _)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads.min(files.len()))
             .map(|_| scope.spawn(work))
             .collect();
         threads
@@ -223,115 +250,54 @@ fn check_shard_files(dir: &Path, entries: &[ShardManifestEntry], databases: u32)
     found.into_iter().map(|(_, findings)| findings).collect()
 }
 
-fn check_shard_file(dir: &Path, entry: &ShardManifestEntry, databases: u32) -> Findings {
-    match read_shard_file(dir, entry) {
-        Ok(body) => {
-            let mut records = RecordReader::new(&body);
-            let records = std::iter::from_fn(|| records.next_record());
-            check_records(&entry.file, records, databases)
-        }
-        Err(what) => (0, vec![Problem::shard_file(entry, what)]),
-    }
-}
-
-/// Look at the records of a file, each with its database, as load would.
-fn check_records<'a>(
-    file: &str,
-    records: impl Iterator<Item = (u32, &'a [u8])>,
+/// Look at every key in a file. The values are not put together, so this takes little memory.
+fn check_file(
+    dir: &Path,
+    file: DataFile<'_>,
     databases: u32,
-) -> Findings {
+    shard_of: &impl Fn(&[u8]) -> usize,
+) -> Result<Findings, FileProblem> {
     let (mut usable, mut elsewhere, mut unknown) = (0, 0, 0);
-    for (db, record) in records {
-        if db >= databases {
-            elsewhere += 1;
-        } else if ironcache_repl::decode_kvobj(record).is_none() {
-            unknown += 1;
-        } else {
-            usable += 1;
+    let mut shards = Vec::new();
+    let mut is_for_shard_of = |key: &[u8]| {
+        let shard = shard_of(key);
+        if shards.len() <= shard {
+            shards.resize(shard + 1, false);
         }
-    }
+        shards[shard] = true;
+    };
+    data::read(dir, file, |db, change| match change {
+        Change::Put(_) if db >= databases => elsewhere += 1,
+        Change::Put(mut record) => {
+            let head = RecordHead::read(&mut record);
+            if let Some(head) = head.filter(|head| head.check_value(&mut record)) {
+                is_for_shard_of(&head.key);
+                usable += 1;
+            } else {
+                unknown += 1;
+            }
+        }
+        Change::Gone(key) if db < databases => is_for_shard_of(key),
+        Change::Gone(_) => {}
+    })?;
     let mut problems = Vec::new();
+    let name = || file.name().to_owned();
     if elsewhere > 0 {
         problems.push(Problem::NoSuchDatabase {
-            file: file.to_owned(),
+            file: name(),
             keys: elsewhere,
         });
     }
     if unknown > 0 {
         problems.push(Problem::UnknownRecords {
-            file: file.to_owned(),
+            file: name(),
             keys: unknown,
         });
     }
-    (usable, problems)
-}
-
-/// The records of one shard file, if they are what the save has written.
-pub(crate) fn read_shard_file(
-    dir: &Path,
-    entry: &ShardManifestEntry,
-) -> Result<Vec<u8>, FileProblem> {
-    let mut bytes = read_file(&dir.join(&entry.file))?;
-    match format::split_shard_header(&bytes, entry.shard) {
-        Some(body) if format::crc32(body) == entry.crc => {}
-        _ => return Err(FileProblem::Damaged),
-    }
-    bytes.drain(..format::SHARD_HEADER_LEN);
-    Ok(bytes)
-}
-
-/// The deltas of a snapshot that can be applied, in order, as name and records of each file, and what is
-/// wrong with the others. A delta builds on the one before it for the same shard, so the first one that
-/// cannot be used is the end of them for that shard.
-pub(crate) fn read_deltas(
-    dir: &Path,
-    manifest: &Manifest,
-) -> (Vec<(String, Vec<u8>)>, Vec<Problem>) {
-    let (mut usable, mut problems) = (Vec::new(), Vec::new());
-    let mut ended: HashSet<u32> = HashSet::new();
-    let mut last_epoch: HashMap<u32, u64> = HashMap::new();
-    for delta in &manifest.deltas {
-        let last = last_epoch.get(&delta.shard);
-        let fits = !ended.contains(&delta.shard)
-            && delta.base_epoch == manifest.save_id
-            && last.is_none_or(|&last| delta.delta_epoch > last);
-        let body = if fits {
-            read_delta_file(dir, delta)
-        } else {
-            Err(FileProblem::OutOfOrder)
-        };
-        match body {
-            Ok(body) => {
-                last_epoch.insert(delta.shard, delta.delta_epoch);
-                usable.push((delta.file.clone(), body));
-            }
-            Err(what) => {
-                ended.insert(delta.shard);
-                problems.push(Problem::File {
-                    file: delta.file.clone(),
-                    what,
-                    records: delta.puts + delta.tombstones,
-                });
-            }
-        }
-    }
-    (usable, problems)
-}
-
-fn read_delta_file(dir: &Path, entry: &DeltaManifestEntry) -> Result<Vec<u8>, FileProblem> {
-    let mut bytes = read_file(&dir.join(&entry.file))?;
-    match delta::split_delta_header(&bytes, entry.shard) {
-        Some((_, _, body)) if format::crc32(body) == entry.crc => {}
-        _ => return Err(FileProblem::Damaged),
-    }
-    bytes.drain(..delta::DELTA_HEADER_LEN);
-    Ok(bytes)
-}
-
-fn read_file(path: &Path) -> Result<Vec<u8>, FileProblem> {
-    std::fs::read(path).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => FileProblem::Missing,
-        _ => FileProblem::Unreadable(e.to_string()),
+    Ok(Findings {
+        usable,
+        problems,
+        shards,
     })
 }
 
@@ -435,6 +401,8 @@ mod tests {
 
     const NOW: UnixMillis = UnixMillis(1_000);
     const DATABASES: u32 = 4;
+    /// The length of the header in the file of a full save.
+    const HEADER_LEN: usize = 12;
 
     /// A `tracing_subscriber::fmt` WRITER that appends every formatted event to a shared buffer, so a
     /// test can assert an expected log event actually FIRED (in-process, no global logger installed).
@@ -490,9 +458,8 @@ mod tests {
             store.insert_object(0, KvObj::from_bytes(key.as_bytes(), b"value", None));
             let changed: Vec<_> = store.take_dirty_keys().unwrap().into_iter().collect();
             let frozen = store.begin_save();
-            let dump = crate::build_delta_from_frozen(&frozen, &changed, 1, 1, epoch, NOW);
-            store.end_save();
-            deltas.push(crate::write_delta_file(&dump, 1, 1, epoch, dir).unwrap());
+            let delta = crate::save_frozen_delta(&frozen, &changed, 1, (1, epoch), dir, NOW);
+            deltas.push(delta.unwrap());
         }
         crate::write_manifest_v2(dir, 1, 1, entries, deltas).unwrap();
     }
@@ -524,30 +491,27 @@ mod tests {
         let shard_0 = dir.join("dump-shard-0-1.icss");
         let manifest = format::manifest_path(&dir);
         let expect = |databases: u32, usable: u64, problems: &[&str]| {
-            let checked = check_snapshot(&dir, databases);
+            // One shard gets the keys of the full save, and the other one those of the deltas.
+            let shard_of = |key: &[u8]| usize::from(key != b"key");
+            let checked = check_snapshot(&dir, databases, shard_of);
             let found: Vec<String> = checked.problems.iter().map(ToString::to_string).collect();
             assert_eq!(found, problems);
             assert_eq!(checked.usable, usable, "{problems:?}");
-            // Load leaves out the same files. It does not count keys that it cannot use.
-            let mut store: ShardStore<NullEviction, CountingAccounting> =
-                ShardStore::new(DATABASES);
-            let loaded = crate::load_shard_resharded(&mut store, &dir, NOW, |_| true);
-            let mut unusable = checked.problems;
-            unusable.retain(|p| {
-                !matches!(
-                    p,
-                    Problem::NoSuchDatabase { .. } | Problem::UnknownRecords { .. }
-                )
-            });
-            assert_eq!(loaded.problems, unusable);
+            // Load leaves out the same files, so it finds nothing new.
+            for shard in 0..2 {
+                let mut store: ShardStore<NullEviction, CountingAccounting> =
+                    ShardStore::new(databases);
+                let loaded = crate::load_shard(&mut store, &dir, &checked, shard, NOW, shard_of);
+                assert_eq!(loaded.problems, []);
+            }
         };
-        assert!(check_snapshot(&dir, DATABASES).manifest.is_none());
+        assert!(check_snapshot(&dir, DATABASES, |_| 0).manifest.is_none());
         expect(DATABASES, 0, &[]);
         write_snapshot(&dir);
         expect(DATABASES, 8, &[]);
-        assert!(check_snapshot(&dir, DATABASES).manifest.is_some());
+        assert!(check_snapshot(&dir, DATABASES, |_| 0).manifest.is_some());
 
-        for at in [2, 5, 9, format::SHARD_HEADER_LEN + 3] {
+        for at in [2, 5, 9, HEADER_LEN + 3] {
             flip(&shard_0, at);
             expect(DATABASES, 5, &["dump-shard-0-1.icss is damaged (keys: 3)"]);
             flip(&shard_0, at);
@@ -590,10 +554,11 @@ mod tests {
 
         // A value of a kind that this version does not know.
         let mut file = std::fs::read(&shard_0).unwrap();
-        format::put_record(&mut file, 0, b"\xEE\xEE");
+        // In database 0, 2 bytes.
+        file.extend_from_slice(b"\0\0\0\0\x02\0\0\0\xEE\xEE");
         std::fs::write(&shard_0, &file).unwrap();
         let mut changed = crate::read_manifest(&dir).unwrap();
-        changed.entries[0].crc = format::crc32(&file[format::SHARD_HEADER_LEN..]);
+        changed.entries[0].crc = format::crc32(&file[HEADER_LEN..]);
         std::fs::write(&manifest, changed.encode()).unwrap();
         expect(
             DATABASES,
@@ -641,7 +606,7 @@ mod tests {
             .finish();
         let mut snapshots = SnapshotDir::open(&dir);
         let folder = tracing::subscriber::with_default(subscriber, || {
-            assert!(snapshots.check(DATABASES).manifest.is_none());
+            assert!(snapshots.check(DATABASES, |_| 0).manifest.is_none());
             snapshots.set_aside_if_damaged().unwrap();
             snapshots.set_aside().pop().unwrap()
         });
@@ -661,7 +626,7 @@ mod tests {
         flip(&dir.join("dump-shard-0-1.icss"), 20);
         std::fs::write(dir.join("dump-shard-0-2.icss.tmp"), b"unfinished").unwrap();
         std::fs::write(dir.join("ironcache-raft-1.log"), b"not a snapshot").unwrap();
-        let problems = check_snapshot(&dir, DATABASES).problems;
+        let problems = check_snapshot(&dir, DATABASES, |_| 0).problems;
         let mut expected = contents(&dir);
         expected.retain(|(name, _)| name.starts_with("dump") && name != "dump-shard-0-2.icss.tmp");
 
@@ -724,7 +689,7 @@ mod tests {
         std::fs::remove_file(&manifest).unwrap();
         std::fs::create_dir(&manifest).unwrap();
         let mut snapshots = SnapshotDir::open(&dir);
-        assert_eq!(snapshots.check(DATABASES).problems.len(), 1);
+        assert_eq!(snapshots.check(DATABASES, |_| 0).problems.len(), 1);
         for _ in 0..2 {
             let error = save(&mut snapshots).unwrap_err().to_string();
             assert!(
@@ -768,7 +733,7 @@ mod tests {
             let before = contents(&dir);
             let mut snapshots = SnapshotDir::open(&dir);
             if name == "shard" {
-                assert_eq!(snapshots.check(DATABASES).problems.len(), 1);
+                assert_eq!(snapshots.check(DATABASES, |_| 0).problems.len(), 1);
             } // A save sees the others on its own, even if they have happened since the start.
 
             // A file is in the way of the folder.
@@ -793,7 +758,8 @@ mod tests {
             let mut kept = contents(&folder);
             kept.retain(|(name, _)| name != "README.txt");
             assert_eq!(kept, before, "{name}");
-            assert!(SnapshotDir::open(&dir).check(DATABASES).problems.is_empty());
+            let checked = SnapshotDir::open(&dir).check(DATABASES, |_| 0);
+            assert!(checked.problems.is_empty());
             std::fs::remove_dir_all(&dir).ok();
         }
     }

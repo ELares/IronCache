@@ -3,31 +3,31 @@
 //! warm-restart, #63 durable log).
 //!
 //! IronCache is an in-memory cache: by default it loses all data on restart (the ephemeral
-//! durability stance, ROADMAP #59). This crate adds OPT-IN durable persistence: a point-in-time
-//! on-disk SNAPSHOT of the whole keyspace, atomic + crash-safe, loaded on boot. It is the engine
-//! half of `SAVE` / `BGSAVE` / `LASTSAVE`; the serve layer wires the commands and the periodic
-//! save policy on top.
+//! durability stance, ROADMAP #59). This crate adds OPT-IN durable persistence: an on-disk SNAPSHOT of
+//! the whole keyspace, atomic + crash-safe, loaded on boot. It is the engine half of `SAVE` / `BGSAVE` /
+//! `LASTSAVE`; the serve layer wires the commands and the periodic save policy on top.
 //!
-//! ## What it reuses (so this is well-scoped, not a new engine)
+//! ## How a save goes
 //!
-//! - The FORKLESS, memory-neutral per-shard dump iterator
-//!   [`ironcache_store::ShardStore::snapshot_chunk`] (HA-5b #60): a resumable, constant-memory
-//!   SCAN dump that yields each live key as an owned [`ironcache_store::KvObj`]. [`dump_shard_keyspace`]
-//!   drives it chunk by chunk, so a save never double-memories the keyspace (its transient memory is
-//!   O(`DUMP_CHUNK`), not the whole keyspace). The serve path drives it through
-//!   [`ShardDumpBuilder`], re-acquiring the store borrow PER CHUNK and `yield`ing the shard between
-//!   chunks (#571), so `SAVE`/`BGSAVE` no longer BLOCK the dumping shard for its whole keyspace dump
-//!   -- the shard services queued writes DURING the dump, a bounded/predictable save tail. (The sync
-//!   [`crate::dump_shard_keyspace`] used by this crate's tests + [`crate::save_shard_to_dir`] still
-//!   holds the borrow across the whole walk, so it stays per-shard point-in-time.)
-//! - The KvObj WIRE CODEC ([`ironcache_repl::encode_kvobj`] / [`ironcache_repl::decode_kvobj`]):
-//!   the SAME faithful, one-way-ratchet-preserving encoding the HA-7b replication full-sync uses
-//!   is reused VERBATIM as the on-disk record value, so the snapshot file and the replication
-//!   stream share one audited codec. (Each record also carries the logical `db`, which the
-//!   `KvObj` does not, see [`format::put_record`].)
-//! - [`ironcache_store::ShardStore::insert_object`] for load-on-boot: each decoded `KvObj` is
-//!   replayed through the store's insert funnel (accounting / eviction / observer fire as for any
-//!   insert), so a loaded keyspace is indistinguishable from one built by client writes.
+//! Every shard freezes its tables ([`ironcache_store::ShardStore::begin_save`], #576) and goes on serving.
+//! A thread of its own writes what was in them at that moment to a file ([`save_frozen_shard`]). Then the
+//! manifest makes the files of all shards the snapshot ([`SnapshotDir::commit`]).
+//!
+//! With `snapshot_deltas`, a save usually writes only what has changed since the one before
+//! ([`save_frozen_delta`], #676). Such deltas add to a full save, until there are [`MAX_DELTAS_PER_BASE`] of
+//! them.
+//!
+//! ## How a start goes
+//!
+//! First it reads the whole snapshot, to find out whether all of it can be loaded ([`check_snapshot`]). Then
+//! every shard loads the keys that belong to it ([`load_shard`]). These can be in the files of other shards
+//! than its own, because the server may have another number of shards than the one that has saved.
+//!
+//! ## Memory
+//!
+//! Files are written and read piece by piece ([`data`]). A save or a start needs memory for a copy of the
+//! data at no time, not even for that of one large hash. Only what the shards change while a save runs is
+//! there twice, until the save has written the old version.
 //!
 //! ## Crash-safety (see [`format`])
 //!
@@ -36,56 +36,33 @@
 //! that fails or is interrupted leaves the PRIOR snapshot complete. A torn file is caught by its CRC
 //! and never loaded. A start reports it and keeps the whole snapshot aside (see [`check`]).
 //!
-//! ## Snapshot consistency: FUZZY (approximate warm-start restore point), by DECISION (#571)
+//! ## Consistency
 //!
-//! Each shard dumps its OWN partition on its OWN thread (no global lock, no fork-COW). The serve
-//! path drives that dump chunk-by-chunk and YIELDS the shard between chunks (#571) so queued writes
-//! run DURING the dump. Two consequences, both a DELIBERATE choice for a CACHE (not an accident):
-//!
-//! - WITHIN a shard the snapshot is NO LONGER a clean point-in-time: because writes interleave
-//!   between chunks, an early chunk may hold a key's pre-write value while a late chunk holds another
-//!   key's post-write value. The walk is `scan_hash`-cursor stable (SCAN semantics), so a key present
-//!   for the WHOLE dump is captured at least once; a key created/deleted mid-dump may or may not
-//!   appear.
-//! - ACROSS shards it is also FUZZY: different shards dump at slightly different instants, so a write
-//!   landing on shard A after A dumped but before B dumped is in B's file and not A's.
-//!
-//! We ACCEPT this: IronCache is a cache, so an APPROXIMATE warm-start restore point (bounded save
-//! tail, writes never stalled behind a dump) is worth far more than a strict global point-in-time,
-//! and no cross-key transactional durability is promised. A strict point-in-time snapshot would need
-//! versioning / copy-on-write (the forkless epoch-cut serializer in SNAPSHOT.md, a much larger
-//! change) -- deliberately OUT of scope here. The CRASH-SAFETY invariant is INDEPENDENT of this
-//! fuzziness and STILL HOLDS: the manifest is written LAST (below), so a torn/partial dump is never
-//! loaded -- a restart loads a fully-committed (if fuzzy) snapshot or the prior one, never a
-//! half-written file.
-//!
-//! ## A snapshot loads into any number of shards
-//!
-//! Each shard writes a file with its keys. The server that loads them may have another number of shards, or
-//! give them other keys. So its shards don't each read one file: every shard reads all of them, and keeps
-//! the keys that the router is going to look for there. See [`load_shard_resharded`].
+//! The file of a shard has its keys as they were at ONE moment. But the shards do not stop each other, so it
+//! is not the same moment for all of them: a snapshot may have a write to one shard and lack an earlier one
+//! to another. That is good enough for a cache to start from (#571).
 //!
 //! ## Default-off (the hot path + boot path are byte-unchanged)
 //!
 //! Persistence is engaged ONLY when the serve layer calls these functions, which it does ONLY
 //! when a `data_dir` is configured. With no `data_dir` the serve layer never calls in here, no
-//! files are written, boot starts empty, and the store's hot write path is untouched (this crate
-//! adds NO per-write cost: it observes the keyspace only through the read-only `snapshot_chunk`).
+//! files are written, and boot starts empty.
 //!
 //! ## Determinism (ADR-0003)
 //!
-//! This crate reads NO clock and NO RNG: `now` (the lazy-expiry basis the dump skips dead keys
-//! at, and the load drops already-expired keys at) and `save_unix_secs` (the manifest timestamp
-//! `LASTSAVE` reports) are passed in by the caller, sourced from the `ironcache-env` Clock seam
-//! at the serve layer.
+//! This crate reads NO clock and NO RNG: `now`, by which a save and a start leave out expired keys, and
+//! `save_unix_secs` (the manifest timestamp `LASTSAVE` reports) are passed in by the caller, sourced
+//! from the `ironcache-env` Clock seam at the serve layer.
 
 // No unsafe anywhere: this crate is pure file I/O + the reused safe codec/store APIs.
 #![forbid(unsafe_code)]
 
 pub mod check;
-pub mod delta;
+pub mod data;
 pub mod dir;
 pub mod format;
+pub mod load;
+pub mod save;
 
 pub use check::{Checked, FileProblem, Problem, check_snapshot, set_aside};
 pub use dir::{SavePlan, SnapshotDir};
@@ -93,333 +70,11 @@ pub use format::{
     DeltaManifestEntry, MANIFEST_VERSION_BASE, MANIFEST_VERSION_DELTA, Manifest, ManifestError,
     ShardManifestEntry, crc32, delta_file_name, manifest_path, shard_file_name,
 };
+pub use load::{Loaded, load_shard, load_shard_from_dir};
+pub use save::{save_frozen_delta, save_frozen_shard, save_shard_to_dir};
 
 use std::io;
 use std::path::Path;
-
-use ironcache_storage::{AccountingHook, EvictionHook, Store, UnixMillis};
-use ironcache_store::{Entry, FrozenSlot, ShardStore, SnapshotCursor, SnapshotEntry};
-
-/// The number of keys [`dump_shard_keyspace`] EXAMINES per
-/// [`ironcache_store::ShardStore::snapshot_chunk`] call. Bounds the per-chunk owned `Vec` (and
-/// its per-entry `KvObj` clones), so the dump's transient memory is O(`DUMP_CHUNK`), NEVER a
-/// full-keyspace materialization (the forkless, memory-neutral property HA-5b provides). 512 is a
-/// balance: large enough to amortize the per-chunk borrow/sort overhead, small enough to bound the
-/// transient buffer.
-///
-/// The chunked iterator RELEASES the store borrow between chunks, and the yielding save path
-/// EXPLOITS that (#571): [`ShardDumpBuilder`] lets the coordinator re-acquire the store borrow
-/// PER CHUNK and `yield` the shard between chunks, so a `SAVE`/`BGSAVE` no longer monopolizes the
-/// serving shard for its whole keyspace dump (a bounded, predictable save tail instead of a
-/// full-keyspace block). The chunking bounds memory regardless of whether the caller yields.
-pub const DUMP_CHUNK: usize = 512;
-
-/// The result of dumping one shard's keyspace to a byte buffer ([`dump_shard_keyspace`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShardDump {
-    /// The complete shard snapshot file bytes (header + db-tagged kvcodec records), ready to be
-    /// written atomically with [`format::write_file_atomic`].
-    pub bytes: Vec<u8>,
-    /// The number of live keys recorded (across all of this shard's databases).
-    pub keys: u64,
-    /// The CRC-32 of the file's RECORD BODY (the bytes after the header), recorded in the
-    /// manifest and re-validated on load to detect a torn file.
-    pub crc: u32,
-}
-
-/// DUMP one shard's keyspace to an in-memory snapshot file buffer, FORKLESS and memory-neutrally
-/// (HA-5b #60): drive [`ironcache_store::ShardStore::snapshot_chunk`] chunk by chunk over the
-/// shard's whole keyspace, encode each yielded [`ironcache_store::KvObj`] with the reused
-/// [`ironcache_repl::encode_kvobj`] codec, and append it as a db-tagged record. The returned
-/// [`ShardDump`] carries the file bytes (header + records), the live key count, and the body CRC
-/// for the manifest.
-///
-/// `now` is the lazy-expiry basis: `snapshot_chunk` SKIPS a logically-dead key (so the snapshot
-/// never persists an already-expired key), exactly as SCAN does.
-///
-/// ## Forkless + memory-neutral (this SYNC form is per-shard-consistent; the YIELDING form is not)
-///
-/// The chunked pull bounds the transient memory to O([`DUMP_CHUNK`]) (the per-chunk `Vec` + its
-/// `KvObj` clones), never the whole keyspace, and `snapshot_chunk` RELEASES the store borrow
-/// between chunks. The MEMORY property holds unconditionally: a `BGSAVE` or `SAVE` never doubles the
-/// shard's memory.
-///
-/// This function holds the `&store` SHARED borrow across the WHOLE walk, so it is
-/// PER-SHARD-CONSISTENT (a single point-in-time view of the shard) but BLOCKS the shard for the
-/// full dump. It is retained for the persist crate's own round-trip tests + [`save_shard_to_dir`].
-/// The SERVE path instead drives the dump chunk-by-chunk through [`ShardDumpBuilder`], re-acquiring
-/// the store borrow per chunk and `yield`ing between chunks (#571) so the shard services queued
-/// writes DURING the dump; that yielding form is NOT per-shard point-in-time (see
-/// [`ShardDumpBuilder`] and the module-level consistency note), which is the accepted warm-start
-/// tradeoff for a cache.
-///
-/// `&S` is a SHARED borrow: the dump never mutates the store (it does not even reap the
-/// lazily-expired keys it skips, unlike a command-path read), so it is purely an observer.
-#[must_use]
-pub fn dump_shard_keyspace<E: EvictionHook, A: AccountingHook>(
-    store: &ShardStore<E, A>,
-    shard: u32,
-    now: UnixMillis,
-) -> ShardDump {
-    let mut builder = ShardDumpBuilder::new();
-    let databases = store.databases();
-
-    let mut cursor = SnapshotCursor::START;
-    while !cursor.is_done(databases) {
-        let (chunk, next) = store.snapshot_chunk(cursor, DUMP_CHUNK, now);
-        builder.push_chunk(&chunk);
-        cursor = next;
-    }
-    builder.finish(shard)
-}
-
-/// DUMP a shard's FROZEN slot tables to an in-memory snapshot file buffer, the #576
-/// per-slot Arc-COW off-thread SAVE path. The shard called
-/// [`ironcache_store::ShardStore::begin_save`] to FREEZE its keyspace into `frozen`
-/// ([`FrozenSlot`]s, `Arc` clones of its non-empty slot tables) in O(slots) with NO O(N)
-/// serving-side copy; this runs ENTIRELY on the dedicated persist thread, iterating each
-/// frozen slot's entries directly and encoding them ([`ShardDumpBuilder::push_entry`] ->
-/// the `encode_kvobj` codec + CRC). The returned [`ShardDump`] carries the file bytes, the
-/// live key count, and the body CRC for the manifest.
-///
-/// The dump reflects the store AS OF the freeze: because a datapath write COW-copies a still
-/// frozen slot before mutating it (`ShardStore::slot_table_mut`), the entries `frozen` holds
-/// are IMMUTABLE for this call, so the dump is a per-shard POINT-IN-TIME view (stronger than
-/// the pre-#576 chunked walk) with NO risk of reading a torn / concurrently-mutated pointee.
-///
-/// `now` is the lazy-expiry basis (the shard's clock, ADR-0003): a logically-dead entry is
-/// SKIPPED, exactly as `snapshot_chunk` / SCAN do, so the snapshot never persists an
-/// already-expired key.
-#[must_use]
-pub fn dump_frozen_slots(frozen: &[FrozenSlot], shard: u32, now: UnixMillis) -> ShardDump {
-    let mut builder = ShardDumpBuilder::new();
-    for slot in frozen {
-        let db = slot.db();
-        for entry in slot.entries() {
-            if entry.is_expired(now) {
-                continue; // never persist a logically-dead key (matches snapshot_chunk / SCAN).
-            }
-            builder.push_entry(db, entry);
-        }
-    }
-    builder.finish(shard)
-}
-
-/// Build a DELTA file from the frozen snapshot + the keys DIRTIED since the base (#676 Phase 1b): for
-/// each dirty `(db, key)`, look it up in the frozen slots via [`FrozenSlot::find`] -- a PRESENT and
-/// live key becomes a delta PUT (its frozen entry re-encoded, byte-identical to the base record for
-/// that key), an ABSENT or EXPIRED one a TOMBSTONE (warm-start must remove it so it does not
-/// resurrect from the base). It touches ONLY the dirty keys, never the whole keyspace -- that is the
-/// point of #676 (the persist-thread READ shrinks to the dirty fraction, the lever that moves the
-/// during-snapshot p99.9 bandwidth floor).
-///
-/// The keys are sorted for a DETERMINISTIC on-disk record order (ADR-0003; the taken dirty set is
-/// unordered). `base_epoch` / `delta_epoch` are stamped into the delta header (the manifest chain
-/// records the same, so the loader binds the delta to its base + orders the chain).
-///
-/// PERF NOTE: the lookup filters the flat frozen slice by `db` then probes each of that db's frozen
-/// slots, so it is O(non-empty-slots-per-db) hash-probes per dirty key (most are immediate misses).
-/// For a small dirty set this is cheap and runs OFF the serving core (the persist thread); a
-/// slot-routed O(1)-per-key variant is a follow-up gated on the c7g tail measurement (measure-first).
-#[must_use]
-pub fn build_delta_from_frozen(
-    frozen: &[FrozenSlot],
-    dirty: &[(u32, Box<[u8]>)],
-    shard: u32,
-    base_epoch: u64,
-    delta_epoch: u64,
-    now: UnixMillis,
-) -> delta::DeltaDump {
-    // Deterministic record order: sort the unordered dirty set by (db, key).
-    let mut sorted: Vec<&(u32, Box<[u8]>)> = dirty.iter().collect();
-    sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    let mut builder = delta::DeltaBuilder::new();
-    for (db, key) in sorted {
-        let found = frozen
-            .iter()
-            .filter(|s| s.db() == *db)
-            .find_map(|s| s.find(key));
-        match found {
-            // Present + live at the freeze -> a PUT carrying the frozen entry (the state as of the cut).
-            Some(entry) if !entry.is_expired(now) => builder.push_put(*db, entry),
-            // Absent, or present-but-expired (logically dead) -> a TOMBSTONE.
-            _ => builder.push_tombstone(*db, key),
-        }
-    }
-    builder.finish(shard, base_epoch, delta_epoch)
-}
-
-/// INCREMENTAL builder for a shard [`ShardDump`], so the caller can drive
-/// [`ShardStore::snapshot_chunk`](ironcache_store::ShardStore::snapshot_chunk) itself and RELEASE
-/// the store borrow (and, on the serve path, `yield` the shard) BETWEEN chunks (#571). It is the
-/// chunk-at-a-time form of [`dump_shard_keyspace`]: feed each bounded chunk to [`push_chunk`], then
-/// [`finish`] to seal the file bytes + the body CRC recorded in the manifest.
-///
-/// ## Cursor stability across a released borrow (the correctness crux)
-///
-/// Because the caller releases the store borrow between chunks, a concurrent write CAN mutate the
-/// table (insert / delete / `hashbrown` resize, and post-#570 a per-slot resize) between chunks.
-/// This is SAFE and gives SCAN semantics because `snapshot_chunk` walks the RESIZE-STABLE
-/// `scan_hash` order and its cursor is the `scan_hash` THRESHOLD of the next un-examined key (NOT a
-/// table slot index): it rebuilds the sorted order from the CURRENT contents each chunk and resumes
-/// at `scan_hash >= cursor`. So a key present for the WHOLE dump (its `scan_hash` is fixed) is
-/// emitted AT LEAST ONCE; a key inserted/deleted mid-dump MAY or may not appear (acceptable). This
-/// is the SAME iterator (and the same guarantee) the replication full-sync already relies on while
-/// it awaits shipping each chunk to a replica -- the yielding save just reuses that proven
-/// mutation-tolerant walk.
-///
-/// [`push_chunk`]: ShardDumpBuilder::push_chunk
-/// [`finish`]: ShardDumpBuilder::finish
-#[derive(Debug, Default)]
-pub struct ShardDumpBuilder {
-    /// The db-tagged kvcodec record body accumulated so far (header prepended at `finish`).
-    body: Vec<u8>,
-    /// The live keys recorded so far (across all of this shard's databases).
-    keys: u64,
-    /// A REUSED per-entry encode buffer (#676 Phase 0): [`Self::push_entry`] encodes each entry
-    /// into this and copies it into `body`, so the persist thread makes no fresh per-entry `Vec`
-    /// allocation. `clear()` between entries keeps the one grown allocation.
-    scratch: Vec<u8>,
-}
-
-impl ShardDumpBuilder {
-    /// A fresh, empty builder.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// APPEND one bounded [`ShardStore::snapshot_chunk`](ironcache_store::ShardStore::snapshot_chunk)
-    /// batch to the running dump body, encoding each yielded [`KvObj`](ironcache_store::KvObj) with
-    /// the reused [`ironcache_repl::encode_kvobj`] codec as a db-tagged record. Byte-identical to the
-    /// per-chunk work [`dump_shard_keyspace`] does inline, so the sealed file is the same whether the
-    /// caller yielded between chunks or not.
-    pub fn push_chunk(&mut self, chunk: &[SnapshotEntry]) {
-        for (db, _key, kv) in chunk {
-            let encoded = ironcache_repl::encode_kvobj(kv);
-            format::put_record(&mut self.body, *db, &encoded);
-            self.keys += 1;
-        }
-    }
-
-    /// APPEND one stored [`Entry`] (read directly from a [`FrozenSlot`]) as a db-tagged
-    /// record, the #576 off-thread FREEZE path's analogue of [`Self::push_chunk`]. It encodes
-    /// the entry with [`ironcache_repl::encode_entry_into`], which for the common string family
-    /// reads the frozen blob's key + value bytes IN PLACE (no intermediate
-    /// [`ironcache_store::KvObj`] deep-clone), and for collections keeps the bounded per-entry
-    /// clone. The record is byte-identical to the `encode_kvobj(to_kvobj)` one `push_chunk`
-    /// produces for the same key (asserted by the parity test), so the sealed file and its CRC
-    /// are unchanged. Halving the per-entry copy matters because the persist thread's
-    /// full-keyspace read is the memory-bandwidth-bound cost behind the during-snapshot tail
-    /// (#676). The caller applies the lazy-expiry skip (a logically-dead entry is not pushed).
-    pub fn push_entry(&mut self, db: u32, entry: &Entry) {
-        self.scratch.clear();
-        ironcache_repl::encode_entry_into(&mut self.scratch, entry);
-        format::put_record(&mut self.body, db, &self.scratch);
-        self.keys += 1;
-    }
-
-    /// SEAL the accumulated body into a [`ShardDump`]: prepend the file header for `shard` and
-    /// compute the body CRC recorded in the manifest (revalidated on load to detect a torn file).
-    #[must_use]
-    pub fn finish(self, shard: u32) -> ShardDump {
-        let crc = format::crc32(&self.body);
-        // Prepend the file header to the record body to form the complete file bytes.
-        let mut bytes = Vec::with_capacity(format::SHARD_HEADER_LEN + self.body.len());
-        format::put_shard_header(&mut bytes, shard);
-        bytes.extend_from_slice(&self.body);
-        ShardDump {
-            bytes,
-            keys: self.keys,
-            crc,
-        }
-    }
-}
-
-/// SAVE one shard: dump its keyspace ([`dump_shard_keyspace`]) and write the resulting file
-/// ATOMICALLY to `<dir>/dump-shard-<shard>-<save_id>.icss` (tmp -> fsync -> rename). Returns the
-/// manifest entry the caller collects to commit the manifest LAST.
-///
-/// This is the per-shard half of a save; the manifest (the COMMIT POINT) is written by
-/// [`write_manifest`] only AFTER every shard's file is on disk, so a crash between the shard
-/// writes and the manifest write leaves the PRIOR committed snapshot intact.
-///
-/// # Errors
-///
-/// Returns any underlying [`io::Error`] from the atomic file write; the caller treats it as a
-/// failed save (the prior committed snapshot stays current).
-pub fn save_shard_to_dir<E: EvictionHook, A: AccountingHook>(
-    store: &ShardStore<E, A>,
-    shard: u32,
-    save_id: u64,
-    dir: &Path,
-    now: UnixMillis,
-) -> io::Result<ShardManifestEntry> {
-    let dump = dump_shard_keyspace(store, shard, now);
-    write_shard_dump(&dump, shard, save_id, dir)
-}
-
-/// WRITE an already-assembled shard [`ShardDump`] ATOMICALLY to
-/// `<dir>/dump-shard-<shard>-<save_id>.icss` (tmp -> fsync -> rename) and return its manifest entry. This is
-/// the file-write half of a save, split out of [`save_shard_to_dir`] so the YIELDING save path
-/// (#571) can build the dump INCREMENTALLY via [`ShardDumpBuilder`] with the store borrow released
-/// between chunks, then hand the sealed bytes here for the one atomic write. The manifest (the
-/// COMMIT POINT) is still written LAST by [`write_manifest`], so a crash between this per-shard
-/// write and the manifest write leaves the PRIOR committed snapshot intact.
-///
-/// # Errors
-///
-/// Returns any underlying [`io::Error`] from the atomic file write; the caller treats it as a
-/// failed save (the prior committed snapshot stays current).
-pub fn write_shard_dump(
-    dump: &ShardDump,
-    shard: u32,
-    save_id: u64,
-    dir: &Path,
-) -> io::Result<ShardManifestEntry> {
-    let file = format::shard_file_name(shard, save_id);
-    format::write_file_atomic(&dir.join(&file), &dump.bytes)?;
-    Ok(ShardManifestEntry {
-        shard,
-        file,
-        keys: dump.keys,
-        crc: dump.crc,
-    })
-}
-
-/// WRITE one shard's DELTA file ATOMICALLY to `<dir>` under its name ([`delta_file_name`])
-/// (tmp -> fsync -> rename) and return the [`DeltaManifestEntry`] the caller appends to the manifest
-/// chain (#676). The delta `bytes` already carry the self-describing header (shard, base_epoch,
-/// delta_epoch); `base_epoch` / `delta_epoch` are passed here only to populate the manifest entry.
-/// The per-shard delta writes happen BEFORE the manifest is committed LAST, so a crash between them
-/// leaves the prior committed snapshot intact (a leftover delta the not-yet-written manifest does not
-/// reference is ignored on load), exactly like [`write_shard_dump`].
-///
-/// # Errors
-///
-/// Returns any underlying [`io::Error`] from the atomic file write; the caller treats it as a failed
-/// save (the prior committed snapshot stays current).
-pub fn write_delta_file(
-    dump: &delta::DeltaDump,
-    shard: u32,
-    base_epoch: u64,
-    delta_epoch: u64,
-    dir: &Path,
-) -> io::Result<format::DeltaManifestEntry> {
-    let file = format::delta_file_name(shard, base_epoch, delta_epoch);
-    let path = dir.join(&file);
-    format::write_file_atomic(&path, &dump.bytes)?;
-    Ok(format::DeltaManifestEntry {
-        shard,
-        file,
-        puts: dump.puts,
-        tombstones: dump.tombstones,
-        crc: dump.crc,
-        base_epoch,
-        delta_epoch,
-    })
-}
 
 /// COMMIT a save: write the manifest ATOMICALLY (tmp -> fsync -> rename) as the LAST step, after
 /// every shard file is durably on disk. The manifest is the single point that makes the new
@@ -465,9 +120,8 @@ pub fn write_manifest_v2(
 }
 
 /// The maximum number of DELTA rounds chained onto one base before a save COMPACTS to a fresh base
-/// (#676 whole-snapshot). Bounds warm-start replay ([`fold_deltas`] over the chain) and on-disk delta
-/// count. A "round" appends one delta per shard, so this counts rounds (the max `delta_epoch`), not
-/// files.
+/// (#676 whole-snapshot). Bounds what a start has to read, and the number of files. A "round" appends one
+/// delta per shard, so this counts rounds (the max `delta_epoch`), not files.
 pub const MAX_DELTAS_PER_BASE: u32 = 8;
 
 /// The mode of the NEXT whole-snapshot save (#676): every shard does the SAME thing.
@@ -532,183 +186,6 @@ pub fn read_manifest(dir: &Path) -> Option<Manifest> {
     check::open_manifest(dir).ok().flatten()
 }
 
-/// LOAD one shard's committed snapshot file into `store` (the load-on-boot path), replaying each
-/// decoded [`ironcache_store::KvObj`] through [`ironcache_store::ShardStore::insert_object`] under
-/// its recorded `db`. Returns the number of keys loaded.
-///
-/// The file is validated against its committed manifest `entry`:
-/// - the file header must match (magic / version / shard index), else NO keys are loaded;
-/// - the file's recomputed body CRC must equal the manifest's recorded CRC, else the file is
-///   treated as TORN and NO keys are loaded (start-empty for that shard, never corrupt-load);
-/// - a record whose recorded db is out of range for `store`, or that fails to decode, is skipped.
-///
-/// `now` drops an ALREADY-EXPIRED key on load (a key whose TTL deadline has strictly passed at
-/// `now` is not inserted), so a snapshot taken long ago does not resurrect dead keys.
-///
-/// A missing file (the manifest references a file that is not present) loads nothing.
-///
-/// This takes every key of the file. The start of the server uses [`load_shard_resharded`], for the keys may
-/// belong on other shards now.
-pub fn load_shard_from_dir<E: EvictionHook, A: AccountingHook>(
-    store: &mut ShardStore<E, A>,
-    dir: &Path,
-    entry: &ShardManifestEntry,
-    now: UnixMillis,
-) -> u64 {
-    let Ok(body) = check::read_shard_file(dir, entry) else {
-        return 0;
-    };
-    // No re-shard filter: accept every record (the caller is the single-store, same-layout path).
-    load_records_into(store, &body, now, |_key| true)
-}
-
-/// Load a shard's part of the snapshot in `dir` into its `store`.
-///
-/// A key may be in the file of any shard: the snapshot can come from a server with another number of shards,
-/// or with other keys on them. So this reads all the files, and keeps the keys for which `is_here` is true.
-/// That has to be the same answer as the router's, or nobody finds them. When every shard has done this,
-/// all the keys are there, each of them once. Every file is read as often as there are shards, but only at
-/// the start of the server.
-///
-/// A file that is missing or damaged is left out as a whole, and is in [`Loaded::problems`]. A key that has
-/// expired by `now` is left out too.
-pub fn load_shard_resharded<E: EvictionHook, A: AccountingHook>(
-    store: &mut ShardStore<E, A>,
-    dir: &Path,
-    now: UnixMillis,
-    is_here: impl Fn(&[u8]) -> bool,
-) -> Loaded {
-    let mut loaded = Loaded::default();
-    let manifest = match check::open_manifest(dir) {
-        Ok(Some(manifest)) => manifest,
-        Ok(None) => return loaded,
-        Err(problem) => {
-            loaded.problems.push(problem);
-            return loaded;
-        }
-    };
-    for entry in &manifest.entries {
-        match check::read_shard_file(dir, entry) {
-            Ok(body) => {
-                loaded.keys += load_records_into(store, &body, now, &is_here);
-            }
-            Err(what) => loaded.problems.push(Problem::shard_file(entry, what)),
-        }
-    }
-    // The deltas come on top of that (#676). No key is in those of two shards, so they can be taken together.
-    let (deltas, problems) = check::read_deltas(dir, &manifest);
-    loaded.problems.extend(problems);
-    if !deltas.is_empty() {
-        let bodies: Vec<&[u8]> = deltas.iter().map(|(_, body)| body.as_slice()).collect();
-        let net = apply_delta_chain(store, &bodies, now, &is_here);
-        loaded.keys = loaded.keys.saturating_add_signed(net);
-    }
-    loaded
-}
-
-/// What [`load_shard_resharded`] has done.
-#[derive(Debug, Default)]
-pub struct Loaded {
-    /// How many keys the shard has now from the snapshot.
-    pub keys: u64,
-    /// The files that it could not use, so that keys are missing.
-    pub problems: Vec<Problem>,
-}
-
-/// Decode every record in a shard file `body` and insert each into `store` under its recorded db,
-/// dropping any key whose TTL has already passed at `now` and any key `keep` rejects. Returns the
-/// count inserted. TOTAL: a record that fails to decode, or whose db is out of range, is skipped
-/// (the decode is bounds-checked and never panics).
-fn load_records_into<E: EvictionHook, A: AccountingHook, K: Fn(&[u8]) -> bool>(
-    store: &mut ShardStore<E, A>,
-    body: &[u8],
-    now: UnixMillis,
-    keep: K,
-) -> u64 {
-    let databases = store.databases() as u32;
-    let mut loaded = 0u64;
-    let mut rr = format::RecordReader::new(body);
-    while let Some((db, rec)) = rr.next_record() {
-        if db >= databases {
-            continue; // a record for a db this store does not have (a reconfiguration): skip.
-        }
-        let Some(kv) = ironcache_repl::decode_kvobj(rec) else {
-            continue; // a malformed record (cannot happen once the CRC matched): skip it.
-        };
-        if !keep(&kv.key) {
-            continue; // a key this caller does not own (the re-shard filter): skip it.
-        }
-        // Drop an already-expired key on load: a deadline strictly in the past at `now` is dead.
-        if let Some(UnixMillis(deadline)) = kv.expire_at {
-            if now.0 > deadline {
-                continue;
-            }
-        }
-        store.insert_object(db, kv);
-        loaded += 1;
-    }
-    loaded
-}
-
-/// Apply a delta CHAIN onto an already-base-loaded store (#676 loader replay): fold the chain into
-/// the net per-`(db, key)` effect (later-wins, tombstone-removes) and apply each effect this shard
-/// OWNS -- a `Put` decodes + inserts (OVERWRITING the base value), a `Tombstone` deletes the base's
-/// key. The deltas are re-sharded by the SAME `keep` filter the base load used, so an N->M shard
-/// change routes delta keys exactly like base keys (the loader contract). An already-expired `Put` is
-/// dropped, matching the base load. Returns the NET key change (+new keys, -removed keys) for the
-/// load count.
-///
-/// `delta_bodies` are the chain's record bodies in manifest (apply) order, oldest first, ALREADY
-/// truncated by the caller to a CONTIGUOUS good PREFIX per shard (a torn / missing / base-mismatched
-/// link and everything after it in that shard's chain is dropped, so the fold never crosses a hole).
-fn apply_delta_chain<E: EvictionHook, A: AccountingHook, K: Fn(&[u8]) -> bool>(
-    store: &mut ShardStore<E, A>,
-    delta_bodies: &[&[u8]],
-    now: UnixMillis,
-    keep: K,
-) -> i64 {
-    let databases = store.databases() as u32;
-    let mut net: i64 = 0;
-    for ((db, key), effect) in delta::fold_deltas(delta_bodies.iter().copied()) {
-        if db >= databases {
-            continue; // a record for a db this store does not have (a reconfiguration): skip.
-        }
-        if !keep(&key) {
-            continue; // a key this shard does not own under the current shard count: skip (reshard).
-        }
-        match effect {
-            delta::DeltaEffect::Put(blob) => {
-                let Some(kv) = ironcache_repl::decode_kvobj(&blob) else {
-                    continue; // a malformed value (cannot happen once the CRC matched): skip.
-                };
-                if let Some(UnixMillis(deadline)) = kv.expire_at {
-                    if now.0 > deadline {
-                        // An already-expired PUT: the key is logically DEAD. Do NOT merely skip -- if
-                        // a value for this key survived in the base, skipping would RESURRECT the
-                        // stale base value. DELETE it, so the result matches a full base of the
-                        // post-delta state (which drops the expired record, leaving the key absent).
-                        if store.delete(db, &key, now) {
-                            net -= 1;
-                        }
-                        continue;
-                    }
-                }
-                let existed = store.contains_live(db, &key, now);
-                store.insert_object(db, kv);
-                if !existed {
-                    net += 1; // a brand-new key (an overwrite of a base key does not change the count).
-                }
-            }
-            delta::DeltaEffect::Tombstone => {
-                if store.delete(db, &key, now) {
-                    net -= 1; // removed a base key.
-                }
-            }
-        }
-    }
-    net
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,43 +196,49 @@ mod tests {
 
     type TestStore = ShardStore<NullEviction, CountingAccounting>;
 
-    /// The shard count the C1 mismatch test SAVES with (re-shard then loads into 2 + 8).
-    const SAVE_SHARDS: usize = 4;
-    /// The DATABASE count for every test store (the `ShardStore::new` arg; unrelated to shards).
+    /// The number of databases of every store here.
     const DBS: u32 = 4;
 
-    // Which shard has a key. The server does that in another way (`ironcache_server::Layout`), but here any
-    // will do: this is FNV-1a.
-    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    fn test_hash64(key: &[u8]) -> u64 {
-        let mut hash = FNV_OFFSET_BASIS;
-        for &b in key {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-        hash
-    }
+    /// Which shard has a key. The server does that in another way (`ironcache_server::Layout`), but here any
+    /// will do: this is FNV-1a.
     fn test_owner_shard(key: &[u8], n_shards: usize) -> usize {
-        let n = n_shards.max(1) as u64;
-        usize::try_from(test_hash64(key) % n).expect("modulo fits usize")
+        const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mix = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME);
+        let hash = key.iter().fold(FNV_OFFSET_BASIS, mix);
+        usize::try_from(hash % n_shards as u64).expect("modulo fits usize")
     }
 
-    /// Load the snapshot in `dir` into the stores of all the shards. Returns the number of keys.
-    fn load_all(stores: &mut [&mut TestStore], dir: &Path, now: UnixMillis) -> u64 {
-        let shards = stores.len();
-        let each = stores.iter_mut().enumerate().map(|(shard, store)| {
-            load_shard_resharded(store, dir, now, |key| {
-                test_owner_shard(key, shards) == shard
-            })
-        });
-        each.map(|loaded| loaded.keys).sum()
+    /// Load the snapshot in `dir` with so many shards. All of it has to be fine.
+    fn load_all(dir: &Path, shards: usize, now: UnixMillis) -> Vec<TestStore> {
+        let shard_of = |key: &[u8]| test_owner_shard(key, shards);
+        let snapshot = check_snapshot(dir, DBS, shard_of);
+        assert_eq!(snapshot.problems, []);
+        let load = |shard| {
+            let mut store = ShardStore::new(DBS);
+            let loaded = load_shard(&mut store, dir, &snapshot, shard, now, shard_of);
+            assert_eq!(loaded.problems, []);
+            assert_eq!(loaded.keys, store.len() as u64);
+            store
+        };
+        (0..shards).map(load).collect()
     }
 
-    /// Load a single shard file body into one store with NO re-shard filter (the test helper for the
-    /// same-shard-count path; mirrors `load_shard_from_dir`'s `|_| true`).
-    fn load_body_all(store: &mut TestStore, body: &[u8], now: UnixMillis) -> u64 {
-        load_records_into(store, body, now, |_key| true)
+    /// Everything in `stores`: database, key and record, sorted. No key is in there twice, and each is on the
+    /// shard where it belongs.
+    fn contents(stores: &[TestStore]) -> Vec<(u32, Vec<u8>, Vec<u8>)> {
+        let mut all = Vec::new();
+        for (shard, store) in stores.iter().enumerate() {
+            assert_eq!(store.used_memory(), store.recounted_memory());
+            for (db, entry) in store.entries() {
+                assert_eq!(test_owner_shard(entry.key(), stores.len()), shard);
+                let record = ironcache_repl::encode_kvobj(&entry.to_kvobj());
+                all.push((db, entry.key().to_vec(), record));
+            }
+        }
+        all.sort_unstable();
+        assert!(all.is_sorted_by(|a, b| (a.0, &a.1) < (b.0, &b.1)));
+        all
     }
 
     /// A throwaway temp directory unique to the test + process (so concurrent test runs do not
@@ -771,539 +254,393 @@ mod tests {
         dir
     }
 
-    /// Populate a store with a representative keyspace across multiple dbs: strings (int / embstr
-    /// / raw), a TTL'd key, and a collection (a hash). Returns the live key count.
-    fn populate(store: &mut TestStore) -> u64 {
-        // db 0: strings of each encoding.
-        store.insert_object(0, KvObj::from_bytes(b"int", b"12345", None));
-        store.insert_object(0, KvObj::from_bytes(b"emb", b"short string", None));
-        store.insert_object(0, KvObj::from_bytes(b"raw", &vec![b'x'; 1024], None));
-        // db 0: a key with a FAR-FUTURE TTL (survives load).
-        store.insert_object(
-            0,
-            KvObj::from_bytes(b"ttl-alive", b"v", Some(UnixMillis(10_000_000))),
-        );
-        // db 1: a hash (a collection) + another string.
-        store.insert_object(
-            1,
-            KvObj::from_new_owned(
-                b"h",
-                NewValueOwned::hash(vec![
-                    (b"f1".to_vec(), b"v1".to_vec()),
-                    (b"f2".to_vec(), b"v2".to_vec()),
-                ]),
-                None,
-                &EncodingThresholds::defaults(),
-            ),
-        );
-        store.insert_object(1, KvObj::from_bytes(b"db1-str", b"hello db1", None));
-        6
+    /// The keys that have changed since the last call.
+    fn changed_keys(store: &mut TestStore) -> Vec<(u32, Box<[u8]>)> {
+        let changed = store.take_dirty_keys().expect("they are being tracked");
+        changed.into_iter().collect()
     }
 
-    /// #676 Phase 0 correctness gate: [`ironcache_repl::encode_entry_into`] (the direct,
-    /// no-`KvObj`-clone path `push_entry` now uses) MUST be byte-identical to the prior
-    /// `encode_kvobj(&entry.to_kvobj())` for EVERY encoding, across the string family (the fast
-    /// path) AND collections (the fallback). Any drift would silently change the on-disk snapshot
-    /// bytes and their manifest CRC and diverge from the replication codec, so this asserts exact
-    /// equality over a frozen keyspace covering every case.
+    /// Every type of value, with a deadline and without, in several databases, and on whichever of two shards
+    /// it belongs.
     #[test]
-    #[allow(clippy::too_many_lines)] // a flat battery of insert cases; splitting hurts readability
-    fn encode_entry_into_is_byte_identical_to_encode_kvobj() {
-        let th = EncodingThresholds::defaults();
-        let mut store: TestStore = ShardStore::new(2);
-        // Strings of every encoding, plus the edge cases the fast path must get exactly right.
-        store.insert_object(0, KvObj::from_bytes(b"int", b"12345", None));
-        store.insert_object(0, KvObj::from_bytes(b"int-neg", b"-42", None));
-        store.insert_object(0, KvObj::from_bytes(b"int-zero", b"0", None));
-        // i64 boundary ints: format_i64's i128-negation / u64-magnitude parse is the trickiest
-        // part of the canonical-digit invariant the fast path leans on (review LOW finding).
-        store.insert_object(
-            0,
-            KvObj::from_bytes(b"int-min", b"-9223372036854775808", None),
-        );
-        store.insert_object(
-            0,
-            KvObj::from_bytes(b"int-max", b"9223372036854775807", None),
-        );
-        store.insert_object(0, KvObj::from_bytes(b"emb", b"short string", None));
-        store.insert_object(0, KvObj::from_bytes(b"raw", &vec![b'x'; 1024], None));
-        store.insert_object(0, KvObj::from_bytes(b"empty", b"", None));
-        store.insert_object(0, KvObj::from_bytes(b"binkey\0\xff", b"\x00\x01\xfe", None));
-        store.insert_object(
-            0,
-            KvObj::from_bytes(b"ttl", b"v", Some(UnixMillis(10_000_000))),
-        );
-        // A TTL'd INT: the fast path's most common numeric-with-expiry shape, exercising the
-        // ttl marker AND the canonical-digit value together (review LOW finding).
-        store.insert_object(
-            0,
-            KvObj::from_bytes(b"ttlint", b"98765", Some(UnixMillis(9_000_000))),
-        );
-        // Collections (the deep-clone fallback branch): one of each type, INCLUDING an intset set
-        // (numeric members) and a field-TTL hash (the HASHTABLEEX enc tag the invariant relies on
-        // being Hash-only) so the enc-tag surface is byte-checked, not just asserted in prose.
-        store.insert_object(
-            1,
-            KvObj::from_new_owned(
-                b"hash",
-                NewValueOwned::hash(vec![
-                    (b"f1".to_vec(), b"v1".to_vec()),
-                    (b"f2".to_vec(), b"v2".to_vec()),
-                ]),
-                None,
-                &th,
+    fn everything_is_loaded_as_it_was_saved() {
+        let now = UnixMillis(1_000);
+        let dir = temp_dir("everything");
+        let limits = &EncodingThresholds::defaults();
+        let words = |count: usize| (0..count).map(|i| format!("word-{i}").into_bytes());
+        let pairs = |count: usize| words(count).map(|word| (word.clone(), word));
+        let values = [
+            NewValueOwned::Bytes(b"12345".to_vec().into()),
+            NewValueOwned::Bytes(b"short".to_vec().into()),
+            NewValueOwned::Bytes(vec![b'x'; 600_000].into()),
+            NewValueOwned::list(words(3).collect()),
+            NewValueOwned::list(words(20_000).collect()),
+            NewValueOwned::hash(pairs(3).collect()),
+            NewValueOwned::hash(pairs(20_000).collect()),
+            NewValueOwned::hash_ex(
+                pairs(3).collect(),
+                vec![(b"word-1".to_vec(), UnixMillis(5_000))],
             ),
-        );
-        store.insert_object(
-            1,
-            KvObj::from_new_owned(
-                b"list",
-                NewValueOwned::list(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]),
-                None,
-                &th,
-            ),
-        );
-        store.insert_object(
-            1,
-            KvObj::from_new_owned(
-                b"set",
-                NewValueOwned::set(vec![b"m1".to_vec(), b"m2".to_vec()]),
-                None,
-                &th,
-            ),
-        );
-        store.insert_object(
-            1,
-            KvObj::from_new_owned(
-                b"zset",
-                NewValueOwned::zset(vec![(b"m1".to_vec(), 1.5), (b"m2".to_vec(), 2.0)]),
-                None,
-                &th,
-            ),
-        );
-        store.insert_object(
-            1,
-            KvObj::from_new_owned(
-                b"intset",
-                NewValueOwned::set(vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]),
-                None,
-                &th,
-            ),
-        );
-        store.insert_object(
-            1,
-            KvObj::from_new_owned(
-                b"hash-ex",
-                NewValueOwned::hash_ex(
-                    vec![
-                        (b"f1".to_vec(), b"v1".to_vec()),
-                        (b"f2".to_vec(), b"v2".to_vec()),
-                    ],
-                    vec![(b"f1".to_vec(), UnixMillis(12_000_000))],
-                ),
-                None,
-                &th,
-            ),
-        );
-
-        let frozen = store.begin_save();
-        let mut checked = 0usize;
-        for slot in &frozen {
-            for entry in slot.entries() {
-                let mut direct = Vec::new();
-                ironcache_repl::encode_entry_into(&mut direct, entry);
-                let via_kvobj = ironcache_repl::encode_kvobj(&entry.to_kvobj());
-                assert_eq!(
-                    direct,
-                    via_kvobj,
-                    "encode_entry_into diverged from encode_kvobj for key {:?}",
-                    entry.key()
-                );
-                checked += 1;
+            NewValueOwned::set(words(3).collect()),
+            NewValueOwned::set(words(20_000).collect()),
+            NewValueOwned::set(vec![b"1".to_vec(), b"2".to_vec()]),
+            NewValueOwned::zset(words(3).zip([1.5, -2.0, 0.0]).collect()),
+            NewValueOwned::zset(words(20_000).zip((0..).map(f64::from)).collect()),
+        ];
+        let mut stores = vec![TestStore::new(DBS), TestStore::new(DBS)];
+        for (i, value) in values.into_iter().enumerate() {
+            for db in 0..DBS {
+                let key = format!("key-{i}");
+                let deadline = (db == 1).then_some(UnixMillis(2_000));
+                let object = KvObj::from_new_owned(key.as_bytes(), value.clone(), deadline, limits);
+                stores[test_owner_shard(key.as_bytes(), 2)].insert_object(db, object);
             }
         }
+        let entries = [1, 0].map(|shard: u32| {
+            let entry = save_shard_to_dir(&stores[shard as usize], shard, 1, &dir, now).unwrap();
+            assert_eq!(entry.keys, stores[shard as usize].len() as u64);
+            entry
+        });
+        let manifest = write_manifest(&dir, 1, 1_700_000_000, entries.to_vec()).unwrap();
+        assert_eq!(manifest.total_keys(), 13 * 4);
+        assert_eq!(manifest.save_unix_secs, 1_700_000_000);
+        // The manifest is sorted by shard regardless of the order entries were passed.
         assert_eq!(
-            checked, 17,
-            "expected all 17 inserted entries frozen and checked"
+            [manifest.entries[0].shard, manifest.entries[1].shard],
+            [0, 1]
         );
+
+        assert!(contents(&load_all(&dir, 2, now)) == contents(&stores));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A server with another number of shards, or with the same number and other keys on them, finds them all.
     #[test]
-    fn dump_then_load_round_trips_key_for_key() {
+    fn a_snapshot_loads_into_any_number_of_shards() {
         let now = UnixMillis(1_000);
-        let mut src: TestStore = ShardStore::new(4);
-        let expected = populate(&mut src);
-
-        let dump = dump_shard_keyspace(&src, 0, now);
-        assert_eq!(dump.keys, expected, "every live key is recorded");
-
-        // Strip the header and replay into a FRESH store; assert identical contents.
-        let body = format::split_shard_header(&dump.bytes, 0).expect("valid header");
-        assert_eq!(
-            format::crc32(body),
-            dump.crc,
-            "the recorded crc matches the body"
-        );
-
-        let mut dst: TestStore = ShardStore::new(4);
-        let loaded = load_body_all(&mut dst, body, now);
-        assert_eq!(loaded, expected);
-        assert_eq!(dst.len(), src.len(), "DBSIZE-equivalent matches");
-        assert_eq!(dst.used_memory(), dst.recounted_memory());
-
-        // Spot-check values + TTL survive (read returns the same bytes; the TTL key is alive).
-        assert_read_eq(&mut dst, 0, b"int", b"12345");
-        assert_read_eq(&mut dst, 0, b"emb", b"short string");
-        assert_read_eq(&mut dst, 1, b"db1-str", b"hello db1");
-        let v = dst
-            .read(0, b"ttl-alive", now)
-            .expect("ttl key alive on load");
-        assert_eq!(
-            v.expire_at(),
-            Some(UnixMillis(10_000_000)),
-            "TTL round-trips"
-        );
+        let dir = temp_dir("reshard");
+        let mut saved: Vec<TestStore> = (0..4).map(|_| ShardStore::new(DBS)).collect();
+        for i in 0..200 {
+            let key = format!("key:{i}");
+            let value = format!("v{i}");
+            let object = KvObj::from_bytes(key.as_bytes(), value.as_bytes(), None);
+            saved[test_owner_shard(key.as_bytes(), 4)].insert_object(i % DBS, object);
+        }
+        let save = |(store, shard)| save_shard_to_dir(store, shard, 1, &dir, now).unwrap();
+        let entries: Vec<_> = saved.iter().zip(0..).map(save).collect();
+        write_manifest(&dir, 1, 0, entries).unwrap();
+        for shards in [1, 2, 4, 5, 8, 300] {
+            let loaded = contents(&load_all(&dir, shards, now));
+            assert_eq!(loaded, contents(&saved), "{shards}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn assert_read_eq(store: &mut TestStore, db: u32, key: &[u8], expected: &[u8]) {
-        let v = store.read(db, key, UnixMillis(1_000)).expect("key present");
-        assert_eq!(v.as_bytes(), expected, "value round-trips for {key:?}");
-    }
-
+    /// If every shard has the keys that it has saved, it has to read only its own file.
     #[test]
-    fn expired_key_is_dropped_on_load() {
-        let now = UnixMillis(5_000);
-        let mut src: TestStore = ShardStore::new(1);
-        // A key whose deadline is in the FUTURE relative to the dump's `now` so the DUMP keeps
-        // it, but in the PAST relative to the LOAD's later `now` so the LOAD drops it.
-        src.insert_object(0, KvObj::from_bytes(b"soon", b"v", Some(UnixMillis(6_000))));
-        src.insert_object(0, KvObj::from_bytes(b"keep", b"v", None));
-
-        let dump = dump_shard_keyspace(&src, 0, now); // now < 6000: "soon" is still alive, dumped.
-        assert_eq!(dump.keys, 2);
-
-        let body = format::split_shard_header(&dump.bytes, 0).unwrap();
-        let mut dst: TestStore = ShardStore::new(1);
-        // Load LATER (now=7000 > 6000): the expired key is dropped, the permanent one kept.
-        let loaded = load_body_all(&mut dst, body, UnixMillis(7_000));
-        assert_eq!(loaded, 1, "the expired key is dropped on load");
-        assert!(dst.read(0, b"soon", UnixMillis(7_000)).is_none());
-        assert!(dst.read(0, b"keep", UnixMillis(7_000)).is_some());
-    }
-
-    #[test]
-    fn torn_crc_file_is_rejected_load_as_empty() {
-        let now = UnixMillis(1_000);
-        let dir = temp_dir("torn");
-        let mut src: TestStore = ShardStore::new(2);
-        populate(&mut src);
-
-        let entry = save_shard_to_dir(&src, 0, 1, &dir, now).expect("save shard 0");
-        // CORRUPT the on-disk file body (flip a byte past the header) WITHOUT updating the
-        // manifest CRC: load must reject it as torn and load NOTHING (never corrupt-load, never
-        // panic).
-        let path = dir.join(&entry.file);
-        let mut bytes = std::fs::read(&path).unwrap();
-        let body_start = format::SHARD_HEADER_LEN;
-        bytes[body_start] ^= 0xFF;
-        format::write_file_atomic(&path, &bytes).unwrap();
-
-        let mut dst: TestStore = ShardStore::new(2);
-        let loaded = load_shard_from_dir(&mut dst, &dir, &entry, now);
-        assert_eq!(loaded, 0, "a torn file is rejected (load as empty)");
-        assert!(dst.is_empty());
+    fn a_shard_reads_only_files_with_keys_for_it() {
+        let now = UnixMillis(0);
+        let dir = temp_dir("only-files");
+        let mut entries = Vec::new();
+        for shard in 0..3u32 {
+            let mut store = TestStore::new(DBS);
+            for i in 0..100 {
+                let key = format!("key:{i}");
+                if test_owner_shard(key.as_bytes(), 3) == shard as usize {
+                    store.insert_object(0, KvObj::from_bytes(key.as_bytes(), b"v", None));
+                }
+            }
+            entries.push(save_shard_to_dir(&store, shard, 1, &dir, now).unwrap());
+        }
+        write_manifest(&dir, 1, 0, entries).unwrap();
+        let names = |shards: usize, shard: usize| {
+            let snapshot = check_snapshot(&dir, DBS, |key| test_owner_shard(key, shards));
+            let files = snapshot.files_for(shard).into_iter();
+            files.map(|file| file.name().to_owned()).collect::<Vec<_>>()
+        };
+        for shard in 0..3 {
+            assert_eq!(names(3, shard), [shard_file_name(shard as u32, 1)]);
+        }
+        assert_eq!(names(1, 0).len(), 3);
+        assert!(names(1, 1).is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn build_delta_puts_present_and_tombstones_absent_or_expired() {
-        // #676 delta build: resolve the dirty keys against the frozen snapshot into PUT/TOMBSTONE.
-        let now = UnixMillis(10);
-        let mut store: TestStore = ShardStore::new(1);
-        // BASE (tracking OFF): keys that exist before the epoch cut.
-        store.insert_object(0, KvObj::from_bytes(b"keep", b"base", None));
-        store.insert_object(0, KvObj::from_bytes(b"del", b"base", None));
+    fn expired_keys_are_neither_saved_nor_loaded() {
+        let dir = temp_dir("expired");
+        let mut store = TestStore::new(DBS);
+        for (key, deadline) in [("soon", 6_000), ("later", 7_000)] {
+            let deadline = Some(UnixMillis(deadline));
+            store.insert_object(0, KvObj::from_bytes(key.as_bytes(), b"v", deadline));
+        }
+        store.insert_object(0, KvObj::from_bytes(b"never", b"v", None));
+        for (saved_at, loaded_at, saved, loaded) in [
+            // A key is expired as soon as its deadline is over, and not before.
+            (6_000, 6_000, 3, 3),
+            (6_000, 7_000, 3, 2),
+            (6_001, 7_000, 2, 2),
+            (6_001, 7_001, 2, 1),
+        ] {
+            let entry = save_shard_to_dir(&store, 0, 1, &dir, UnixMillis(saved_at)).unwrap();
+            assert_eq!(entry.keys, saved, "{saved_at}");
+            write_manifest(&dir, 1, 0, vec![entry.clone()]).unwrap();
+            let stores = load_all(&dir, 1, UnixMillis(loaded_at));
+            assert_eq!(stores[0].len(), loaded, "{saved_at} {loaded_at}");
+            let mut store = TestStore::new(DBS);
+            let keys = load_shard_from_dir(&mut store, &dir, &entry, UnixMillis(loaded_at));
+            assert_eq!(keys, loaded as u64);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
-        // EPOCH CUT: track every write from here.
+    /// #576: the shard goes on while a thread writes its tables. The file has what was in them when they were
+    /// frozen, and the shard has what came after that.
+    #[test]
+    fn a_save_has_everything_as_it_was_at_its_beginning() {
+        let now = UnixMillis(1_000);
+        let dir = temp_dir("frozen");
+        let mut stores = vec![TestStore::new(DBS)];
+        let key = |i: usize| format!("k{i}").into_bytes();
+        for i in 0..400 {
+            let value = format!("v{i}");
+            stores[0].insert_object(1, KvObj::from_bytes(&key(i), value.as_bytes(), None));
+        }
+        let at_the_beginning = contents(&stores);
+        let frozen = stores[0].begin_save();
+        let mut at_the_end = at_the_beginning.clone();
+        for i in 0..400 {
+            let object = KvObj::from_bytes(&key(i), b"new", None);
+            if i % 2 == 0 {
+                let changed = at_the_end.iter_mut().find(|(_, name, _)| *name == key(i));
+                changed.unwrap().2 = ironcache_repl::encode_kvobj(&object);
+                stores[0].insert_object(1, object);
+            } else if i % 4 == 3 {
+                at_the_end.retain(|(_, name, _)| *name != key(i));
+                assert!(stores[0].delete(1, &key(i), now));
+            }
+        }
+        let entry = std::thread::scope(|scope| {
+            let save = scope.spawn(|| save_frozen_shard(frozen, 0, 1, &dir, now));
+            save.join().unwrap().unwrap()
+        });
+        stores[0].end_save();
+        assert_eq!(entry.keys, 400);
+        write_manifest(&dir, 1, 0, vec![entry]).unwrap();
+        assert_eq!(contents(&load_all(&dir, 1, now)), at_the_beginning);
+        assert_eq!(contents(&stores), at_the_end);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_delta_has_what_has_changed() {
+        let now = UnixMillis(10);
+        let dir = temp_dir("delta");
+        let mut store = TestStore::new(DBS);
+        for key in ["same", "changed", "deleted", "expired"] {
+            store.insert_object(0, KvObj::from_bytes(key.as_bytes(), b"before", None));
+        }
         store.enable_dirty_tracking();
-        store.insert_object(0, KvObj::from_bytes(b"keep", b"updated", None)); // overwrite -> PUT
-        store.insert_object(0, KvObj::from_bytes(b"new", b"fresh", None)); // create -> PUT
-        store.insert_object(0, KvObj::from_bytes(b"gone-ttl", b"v", Some(UnixMillis(5)))); // expired at now=10
-        assert!(store.delete(0, b"del", now)); // delete -> TOMBSTONE
-
-        let dirty: Vec<(u32, Box<[u8]>)> = store
-            .take_dirty_keys()
-            .expect("tracking on")
-            .into_iter()
-            .collect();
+        store.insert_object(0, KvObj::from_bytes(b"changed", b"after", None));
+        store.insert_object(0, KvObj::from_bytes(b"new", b"value", None));
+        store.insert_object(0, KvObj::from_bytes(b"expired", b"v", Some(UnixMillis(5))));
+        store.insert_object(2, KvObj::from_bytes(b"new", b"value", None));
+        assert!(store.delete(0, b"deleted", now));
+        let changed = changed_keys(&mut store);
         let frozen = store.begin_save();
-        let dump = build_delta_from_frozen(&frozen, &dirty, 0, 1, 2, now);
+        let delta = save_frozen_delta(&frozen, &changed, 3, (5, 2), &dir, now).unwrap();
+        assert_eq!(delta.file, "dump-shard-3-5-delta-2.icsd");
+        assert_eq!((delta.puts, delta.tombstones), (3, 2));
+        let mut found = Vec::new();
+        data::read(&dir, data::DataFile::Delta(&delta), |db, change| {
+            let (key, is_there) = match change {
+                data::Change::Put(mut record) => {
+                    let head = ironcache_repl::RecordHead::read(&mut record).unwrap();
+                    (head.key, true)
+                }
+                data::Change::Gone(key) => (key.into(), false),
+            };
+            found.push((db, String::from_utf8(key.into()).unwrap(), is_there));
+        })
+        .unwrap();
+        let expected = [
+            (0, "changed", true),
+            (0, "deleted", false),
+            (0, "expired", false),
+            (0, "new", true),
+            (2, "new", true),
+        ];
         assert_eq!(
-            dump.puts, 2,
-            "keep (overwrite) + new (create) are live PUTs"
+            found,
+            expected.map(|(db, key, is_there)| (db, key.to_owned(), is_there))
         );
-        assert_eq!(
-            dump.tombstones, 2,
-            "del (deleted) + gone-ttl (expired) are TOMBSTONEs"
-        );
-
-        // Fold the delta and verify the net per-(db,key) effect + the header epochs.
-        let (base_epoch, delta_epoch, body) =
-            delta::split_delta_header(&dump.bytes, 0).expect("valid delta header");
-        assert_eq!((base_epoch, delta_epoch), (1, 2));
-        let net = delta::fold_deltas([body]);
-        assert!(matches!(
-            net.get(&(0, b"keep".to_vec())),
-            Some(delta::DeltaEffect::Put(_))
-        ));
-        assert!(matches!(
-            net.get(&(0, b"new".to_vec())),
-            Some(delta::DeltaEffect::Put(_))
-        ));
-        assert_eq!(
-            net.get(&(0, b"del".to_vec())),
-            Some(&delta::DeltaEffect::Tombstone)
-        );
-        assert_eq!(
-            net.get(&(0, b"gone-ttl".to_vec())),
-            Some(&delta::DeltaEffect::Tombstone)
-        );
-        assert_eq!(net.len(), 4);
-        drop(frozen);
-        store.end_save();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// However a key has changed since the full save, a start finds it as it was at the last delta. That goes
+    /// for another number of shards, too.
     #[test]
-    fn apply_delta_chain_overwrites_inserts_removes_and_reshards() {
-        let now = UnixMillis(0);
-        let mut store: TestStore = ShardStore::new(1);
-        // A "base": keep + del + foreign (foreign will be filtered out by the reshard `keep`).
-        store.insert_object(0, KvObj::from_bytes(b"keep", b"base", None));
-        store.insert_object(0, KvObj::from_bytes(b"del", b"base", None));
-        store.insert_object(0, KvObj::from_bytes(b"foreign", b"base", None));
-
-        // A delta body: overwrite keep, create new, tombstone del, and a PUT for foreign (which the
-        // reshard filter drops, so foreign keeps its base value).
-        let enc = |k: &[u8], v: &[u8]| ironcache_repl::encode_kvobj(&KvObj::from_bytes(k, v, None));
-        let mut body = Vec::new();
-        delta::put_put_record(&mut body, 0, b"keep", &enc(b"keep", b"updated"));
-        delta::put_put_record(&mut body, 0, b"new", &enc(b"new", b"fresh"));
-        delta::put_tombstone_record(&mut body, 0, b"del");
-        delta::put_put_record(
-            &mut body,
-            0,
-            b"foreign",
-            &enc(b"foreign", b"should-be-skipped"),
-        );
-
-        // Reshard filter: this shard owns everything EXCEPT "foreign".
-        let net = apply_delta_chain(&mut store, &[body.as_slice()], now, |k| k != b"foreign");
-        // new (+1) + del removed (-1) + keep overwrite (0) + foreign skipped (0) = 0.
-        assert_eq!(net, 0);
-        assert!(
-            store.contains_live(0, b"keep", now),
-            "overwritten, still present"
-        );
-        assert!(
-            store.contains_live(0, b"new", now),
-            "delta PUT inserted a new key"
-        );
-        assert!(
-            !store.contains_live(0, b"del", now),
-            "delta TOMBSTONE removed it"
-        );
-        assert!(
-            store.contains_live(0, b"foreign", now),
-            "the un-owned delta PUT was reshard-filtered; the base value survives"
-        );
-    }
-
-    #[test]
-    fn v2_snapshot_base_plus_delta_loads_into_a_fresh_store() {
-        // END TO END: build a base snapshot, then a delta from tracked writes, write a v2 manifest,
-        // and load it all into a FRESH store -- the final state must be base-with-the-delta-applied.
-        const SAVE_ID: u64 = 7; // the base generation; the delta's base_epoch must match it.
-        let dir = temp_dir("v2-delta-load");
-        let now = UnixMillis(0);
-
-        // BASE at t0: {keep=base, del=base}.
-        let mut src: TestStore = ShardStore::new(1);
-        src.insert_object(0, KvObj::from_bytes(b"keep", b"base", None));
-        src.insert_object(0, KvObj::from_bytes(b"del", b"base", None));
-        let base_frozen = src.begin_save();
-        let base_dump = dump_frozen_slots(&base_frozen, 0, now);
-        let base_entry = write_shard_dump(&base_dump, 0, SAVE_ID, &dir).expect("write base file");
-        drop(base_frozen);
-        src.end_save();
-
-        // WRITES at t1 (tracked): overwrite keep, create new, delete del.
-        src.enable_dirty_tracking();
-        src.insert_object(0, KvObj::from_bytes(b"keep", b"updated", None));
-        src.insert_object(0, KvObj::from_bytes(b"new", b"fresh", None));
-        assert!(src.delete(0, b"del", now));
-        let dirty: Vec<(u32, Box<[u8]>)> = src
-            .take_dirty_keys()
-            .expect("tracking on")
-            .into_iter()
-            .collect();
-
-        // DELTA at t2: build it from the frozen post-write snapshot, base_epoch == the manifest save_id.
-        let delta_frozen = src.begin_save();
-        let delta_dump = build_delta_from_frozen(&delta_frozen, &dirty, 0, SAVE_ID, 1, now);
-        drop(delta_frozen);
-        src.end_save();
-        let delta_file = "dump-shard-0-delta-1.icsd".to_string();
-        format::write_file_atomic(&dir.join(&delta_file), &delta_dump.bytes).expect("write delta");
-
-        // v2 MANIFEST tying the base + the delta chain together.
-        let manifest = format::Manifest {
-            version: format::MANIFEST_VERSION_DELTA,
-            shards: 1,
-            save_id: SAVE_ID,
-            save_unix_secs: 1,
-            entries: vec![base_entry],
-            deltas: vec![format::DeltaManifestEntry {
-                shard: 0,
-                file: delta_file,
-                puts: delta_dump.puts,
-                tombstones: delta_dump.tombstones,
-                crc: delta_dump.crc,
-                base_epoch: SAVE_ID,
-                delta_epoch: 1,
-            }],
+    fn a_full_save_and_its_deltas_are_as_good_as_a_newer_full_save() {
+        let dir = temp_dir("deltas");
+        let mut stores = vec![TestStore::new(DBS), TestStore::new(DBS)];
+        let mut random = 1u64;
+        let mut next = |below: u64| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (random >> 33) % below
         };
-        format::write_file_atomic(&format::manifest_path(&dir), &manifest.encode())
-            .expect("write v2 manifest");
+        let (mut entries, mut deltas) = (Vec::new(), Vec::new());
+        let mut now = UnixMillis(0);
+        for epoch in 0..=u64::from(MAX_DELTAS_PER_BASE) {
+            for step in 0..200 {
+                let key = format!("key-{}", next(150));
+                let store = &mut stores[test_owner_shard(key.as_bytes(), 2)];
+                let db = next(DBS.into()) as u32;
+                if next(3) == 0 {
+                    store.delete(db, key.as_bytes(), now);
+                } else {
+                    // Some are gone before the next save, some before the start, and some stay.
+                    let deadline = (next(3) == 0).then(|| UnixMillis(now.0 + next(400)));
+                    let value = format!("value-{epoch}-{step}");
+                    let object = KvObj::from_bytes(key.as_bytes(), value.as_bytes(), deadline);
+                    store.insert_object(db, object);
+                }
+                now.0 += 1;
+            }
+            for (store, shard) in stores.iter_mut().zip(0..) {
+                if epoch == 0 {
+                    entries.push(save_shard_to_dir(store, shard, 7, &dir, now).unwrap());
+                    store.enable_dirty_tracking();
+                    continue;
+                }
+                let changed = changed_keys(store);
+                let frozen = store.begin_save();
+                let id = (7, epoch);
+                deltas.push(save_frozen_delta(&frozen, &changed, shard, id, &dir, now).unwrap());
+                drop(frozen);
+                store.end_save();
+            }
+            write_manifest_v2(&dir, 7, 0, entries.clone(), deltas.clone()).unwrap();
+            now.0 += 50;
+            let mut expected = contents(&stores);
+            expected.retain(|(_, _, record)| {
+                let object = ironcache_repl::decode_kvobj(record).unwrap();
+                object.expire_at.is_none_or(|deadline| now <= deadline)
+            });
+            assert!(expected.len() > 50);
+            for shards in [1, 2, 3] {
+                let loaded = contents(&load_all(&dir, shards, now));
+                assert_eq!(loaded, expected, "{epoch} {shards}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
-        // LOAD into a fresh store, which takes every key.
-        let mut dst: TestStore = ShardStore::new(1);
-        let loaded = load_shard_resharded(&mut dst, &dir, now, |_| true).keys;
-        assert_eq!(loaded, 2, "base 2 + delta (new +1, del -1) = 2 live keys");
-        assert!(dst.contains_live(0, b"keep", now));
-        assert!(dst.contains_live(0, b"new", now));
-        assert!(
-            !dst.contains_live(0, b"del", now),
-            "the tombstone removed del"
+    /// The files were fine when the start has checked them, but that does not mean that they still are when a
+    /// shard loads them. Then it has nothing from such a file.
+    #[test]
+    fn a_file_that_is_damaged_after_the_check_is_left_out() {
+        let now = UnixMillis(0);
+        let dir = temp_dir("after-the-check");
+        let mut store = TestStore::new(DBS);
+        let set = |store: &mut TestStore, key: &str, value: &str| {
+            store.insert_object(0, KvObj::from_bytes(key.as_bytes(), value.as_bytes(), None));
+        };
+        set(&mut store, "a", "full");
+        set(&mut store, "b", "full");
+        let mut entries = vec![save_shard_to_dir(&store, 0, 1, &dir, now).unwrap()];
+        let mut other = TestStore::new(DBS);
+        set(&mut other, "c", "full");
+        entries.push(save_shard_to_dir(&other, 1, 1, &dir, now).unwrap());
+        store.enable_dirty_tracking();
+        let mut deltas = Vec::new();
+        for epoch in 1..=3 {
+            let value = epoch.to_string();
+            set(&mut store, "a", &value);
+            set(&mut store, &format!("new-{epoch}"), &value);
+            let changed = changed_keys(&mut store);
+            let frozen = store.begin_save();
+            let delta = save_frozen_delta(&frozen, &changed, 0, (1, epoch), &dir, now);
+            deltas.push(delta.unwrap());
+            drop(frozen);
+            store.end_save();
+        }
+        write_manifest_v2(&dir, 1, 0, entries, deltas).unwrap();
+        let snapshot = check_snapshot(&dir, DBS, |_| 0);
+        assert_eq!(
+            (snapshot.usable, snapshot.problems.as_slice()),
+            (9, &[][..])
         );
 
-        // VALUE check: re-dump the loaded store; keep must carry the UPDATED value, no stale base.
-        let check_frozen = dst.begin_save();
-        let bytes = dump_frozen_slots(&check_frozen, 0, now).bytes;
-        assert!(
-            bytes.windows(7).any(|w| w == b"updated"),
-            "keep was overwritten to the delta value"
+        let expect = |damaged: &[&str], keys: &[(&str, &str)], problems: &[&str]| {
+            for name in damaged {
+                let mut bytes = std::fs::read(dir.join(name)).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                std::fs::write(dir.join(name), bytes).unwrap();
+            }
+            let mut store = TestStore::new(DBS);
+            let loaded = load_shard(&mut store, &dir, &snapshot, 0, now, |_| 0);
+            let mut found: Vec<_> = store
+                .entries()
+                .map(|(_, entry)| {
+                    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+                    (text(entry.key()), text(entry.str_value_bytes()))
+                })
+                .collect();
+            found.sort_unstable();
+            let expected: Vec<_> = keys
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            assert_eq!(found, expected, "{damaged:?}");
+            assert_eq!(loaded.keys, keys.len() as u64);
+            let texts: Vec<_> = loaded.problems.iter().map(ToString::to_string).collect();
+            assert_eq!(texts, problems, "{damaged:?}");
+            assert_eq!(store.used_memory(), store.recounted_memory());
+        };
+        let new = [("new-1", "1"), ("new-2", "2"), ("new-3", "3")];
+        let all = [&[("a", "3"), ("b", "full"), ("c", "full")][..], &new].concat();
+        expect(&[], &all, &[]);
+        let second = "dump-shard-0-1-delta-2.icsd";
+        expect(
+            &[second],
+            &[("a", "1"), ("b", "full"), ("c", "full"), ("new-1", "1")],
+            &[
+                "dump-shard-0-1-delta-2.icsd is damaged (keys: 2)",
+                "dump-shard-0-1-delta-3.icsd cannot be used without the file before it (keys: 2)",
+            ],
         );
-        assert!(bytes.windows(5).any(|w| w == b"fresh"), "new is present");
-        assert!(
-            !bytes.windows(4).any(|w| w == b"base"),
-            "no stale base value survived the delta"
+        // This makes it whole again.
+        expect(
+            &[second, "dump-shard-0-1.icss"],
+            &[&[("a", "3"), ("c", "full")][..], &new].concat(),
+            &["dump-shard-0-1.icss is damaged (keys: 2)"],
         );
-        drop(check_frozen);
-        dst.end_save();
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn apply_delta_chain_expired_put_deletes_the_base_key_no_resurrection() {
-        // A delta PUT that is ALREADY EXPIRED at warm-start must DELETE the (base-resident) key, not
-        // just skip -- else the stale base value would resurrect (reviewer-caught divergence from a
-        // full base of the post-delta state, which drops the expired record).
-        let now = UnixMillis(10);
-        let mut store: TestStore = ShardStore::new(1);
-        store.insert_object(0, KvObj::from_bytes(b"k", b"v1", None)); // base value, no TTL
-        assert!(store.contains_live(0, b"k", now));
+    fn a_single_file_is_loaded_as_a_whole_or_not_at_all() {
+        let now = UnixMillis(1_000);
+        let dir = temp_dir("single");
+        let mut store = TestStore::new(DBS);
+        for i in 0..100 {
+            let key = format!("key-{i}");
+            store.insert_object(i % DBS, KvObj::from_bytes(key.as_bytes(), b"value", None));
+        }
+        let entry = save_shard_to_dir(&store, 5, 1, &dir, now).unwrap();
+        let mut loaded = TestStore::new(DBS);
+        assert_eq!(load_shard_from_dir(&mut loaded, &dir, &entry, now), 100);
 
-        let mut body = Vec::new();
-        let expired =
-            ironcache_repl::encode_kvobj(&KvObj::from_bytes(b"k", b"v2", Some(UnixMillis(5))));
-        delta::put_put_record(&mut body, 0, b"k", &expired); // PUT k=v2 with deadline 5 < now 10
-        let net = apply_delta_chain(&mut store, &[body.as_slice()], now, |_| true);
-
-        assert_eq!(net, -1, "the expired PUT removed the base key");
-        assert!(
-            !store.contains_live(0, b"k", now),
-            "no resurrection: the stale base value must not survive an expired delta PUT"
-        );
-    }
-
-    #[test]
-    fn loader_truncates_a_shard_chain_at_a_torn_delta() {
-        // A torn MIDDLE delta (a manifest CRC that does not match its file) truncates the shard's
-        // chain to the good prefix: the delta BEFORE the tear applies, the tear + everything after it
-        // is dropped (never fold across a hole).
-        const SID: u64 = 3;
-        let dir = temp_dir("delta-truncate");
-        let now = UnixMillis(0);
-        let mut src: TestStore = ShardStore::new(1);
-        src.insert_object(0, KvObj::from_bytes(b"a", b"base", None));
-        src.insert_object(0, KvObj::from_bytes(b"b", b"base", None));
-        let bf = src.begin_save();
-        let base_entry = write_shard_dump(&dump_frozen_slots(&bf, 0, now), 0, 1, &dir).unwrap();
-        drop(bf);
-        src.end_save();
-
-        // Two delta files for shard 0: d1 (epoch 1) PUT a=d1; d2 (epoch 2) PUT b=d2. Write both files
-        // correctly, but give d2's MANIFEST entry a WRONG crc so the loader sees d2 as torn.
-        let enc = |k: &[u8], v: &[u8]| ironcache_repl::encode_kvobj(&KvObj::from_bytes(k, v, None));
-        let write_delta = |name: &str, epoch: u64, recs: &[u8]| -> u32 {
-            let mut file = Vec::new();
-            delta::put_delta_header(&mut file, 0, SID, epoch);
-            file.extend_from_slice(recs);
-            format::write_file_atomic(&dir.join(name), &file).unwrap();
-            format::crc32(recs)
-        };
-        let mut r1 = Vec::new();
-        delta::put_put_record(&mut r1, 0, b"a", &enc(b"a", b"d1"));
-        let crc1 = write_delta("d1.icsd", 1, &r1);
-        let mut r2 = Vec::new();
-        delta::put_put_record(&mut r2, 0, b"b", &enc(b"b", b"d2"));
-        write_delta("d2.icsd", 2, &r2); // file is valid, but the manifest crc below is WRONG.
-
-        let manifest = format::Manifest {
-            version: format::MANIFEST_VERSION_DELTA,
-            shards: 1,
-            save_id: SID,
-            save_unix_secs: 1,
-            entries: vec![base_entry],
-            deltas: vec![
-                format::DeltaManifestEntry {
-                    shard: 0,
-                    file: "d1.icsd".to_string(),
-                    puts: 1,
-                    tombstones: 0,
-                    crc: crc1,
-                    base_epoch: SID,
-                    delta_epoch: 1,
-                },
-                format::DeltaManifestEntry {
-                    shard: 0,
-                    file: "d2.icsd".to_string(),
-                    puts: 1,
-                    tombstones: 0,
-                    crc: 0xDEAD_BEEF, // WRONG crc -> the loader treats d2 as torn.
-                    base_epoch: SID,
-                    delta_epoch: 2,
-                },
-            ],
-        };
-        format::write_file_atomic(&format::manifest_path(&dir), &manifest.encode()).unwrap();
-
-        let mut dst: TestStore = ShardStore::new(1);
-        let loaded = load_shard_resharded(&mut dst, &dir, now, |_| true).keys;
-        assert_eq!(
-            loaded, 2,
-            "base a+b = 2; d1 overwrote a (0), d2 truncated (0)"
-        );
-        let bytes = dump_frozen_slots(&dst.begin_save(), 0, now).bytes;
-        assert!(
-            bytes.windows(2).any(|w| w == b"d1"),
-            "d1 (before the tear) applied: a=d1"
-        );
-        assert!(
-            !bytes.windows(2).any(|w| w == b"d2"),
-            "d2 (the torn link) was NOT applied: b stays base"
-        );
-        dst.end_save();
+        let path = dir.join(&entry.file);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+        let mut loaded = TestStore::new(DBS);
+        assert_eq!(load_shard_from_dir(&mut loaded, &dir, &entry, now), 0);
+        assert!(loaded.is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(load_shard_from_dir(&mut loaded, &dir, &entry, now), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1433,148 +770,14 @@ mod tests {
     }
 
     #[test]
-    fn write_delta_file_names_correctly_and_round_trips() {
-        let dir = temp_dir("write-delta");
-        let now = UnixMillis(0);
-        // A store + a tracked write -> a real delta.
-        let mut store: TestStore = ShardStore::new(1);
-        store.insert_object(0, KvObj::from_bytes(b"base", b"v", None));
-        store.enable_dirty_tracking();
-        store.insert_object(0, KvObj::from_bytes(b"new", b"fresh", None));
-        let dirty: Vec<(u32, Box<[u8]>)> = store.take_dirty_keys().unwrap().into_iter().collect();
-        let frozen = store.begin_save();
-        let dump = build_delta_from_frozen(&frozen, &dirty, 0, 5, 2, now);
-        drop(frozen);
-        store.end_save();
-
-        // Write it -> a DeltaManifestEntry, named per the convention.
-        let entry = write_delta_file(&dump, 0, 5, 2, &dir).expect("write delta file");
-        assert_eq!(entry.file, "dump-shard-0-5-delta-2.icsd");
-        assert_eq!(
-            (entry.shard, entry.base_epoch, entry.delta_epoch),
-            (0, 5, 2)
-        );
-        assert_eq!(entry.puts, dump.puts);
-        assert_eq!(entry.crc, dump.crc);
-
-        // The written file validates against the entry (magic/version/shard + body CRC) and folds.
-        let manifest = Manifest::new(5, 0, Vec::new(), vec![entry]);
-        let (deltas, problems) = check::read_deltas(&dir, &manifest);
-        assert_eq!(problems, []);
-        let net = delta::fold_deltas([deltas[0].1.as_slice()]);
-        assert!(matches!(
-            net.get(&(0, b"new".to_vec())),
-            Some(delta::DeltaEffect::Put(_))
-        ));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn full_save_load_via_manifest_round_trips() {
-        let now = UnixMillis(2_000);
-        let dir = temp_dir("manifest");
-
-        // Two shards: place each key on its REAL owner (the router hash), so the per-shard files
-        // hold exactly the keys their shard owns -- the production invariant the dump preserves.
-        let mut s: [TestStore; 2] = [ShardStore::new(2), ShardStore::new(2)];
-        let keyvals: &[(&[u8], &[u8])] = &[(b"a", b"1"), (b"bee", b"99"), (b"c", b"three")];
-        for (k, v) in keyvals {
-            let owner = test_owner_shard(k, 2);
-            s[owner].insert_object(0, KvObj::from_bytes(k, v, None));
-        }
-
-        // SAVE: per-shard files, then commit the manifest LAST.
-        let e0 = save_shard_to_dir(&s[0], 0, 1, &dir, now).unwrap();
-        let e1 = save_shard_to_dir(&s[1], 1, 1, &dir, now).unwrap();
-        let manifest = write_manifest(&dir, 1, 1_700_000_000, vec![e1, e0]).unwrap();
-        assert_eq!(manifest.shards, 2);
-        assert_eq!(manifest.total_keys(), 3);
-        assert_eq!(manifest.save_unix_secs, 1_700_000_000);
-        // The manifest is sorted by shard regardless of the order entries were passed.
-        assert_eq!(manifest.entries[0].shard, 0);
-        assert_eq!(manifest.entries[1].shard, 1);
-
-        // LOAD the whole snapshot into fresh stores via the manifest, RE-SHARDING by the router hash
-        // (same shard count, so each key lands back on its owner). All three keys round-trip.
-        let mut d0: TestStore = ShardStore::new(2);
-        let mut d1: TestStore = ShardStore::new(2);
-        let mut stores: Vec<&mut TestStore> = vec![&mut d0, &mut d1];
-        let total = load_all(&mut stores, &dir, now);
-        assert_eq!(total, 3);
-        for (k, v) in keyvals {
-            let owner = test_owner_shard(k, 2);
-            let got = stores[owner]
-                .read(0, k, now)
-                .expect("key present on its owner");
-            assert_eq!(got.as_bytes(), *v, "{k:?} round-trips on its owner shard");
-        }
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// THE C1 TEST: a snapshot saved with N shards loads CORRECTLY into a node with M != N shards
-    /// (re-shard on load). Save 4 shards, then reload into 2 and into 8, and assert EVERY key is
-    /// readable on its (re-computed) owner -- no key lost when the count shrinks, no GET misrouted
-    /// when it grows. This is the bug the old "file-i -> shard-i" load would have silently failed.
-    #[test]
-    fn shard_count_mismatch_reshards_every_key() {
-        let now = UnixMillis(1_000);
-        let dir = temp_dir("reshard");
-
-        // Save with 4 shards: distribute 200 keys onto their real owners over 4 shards. (The store
-        // ctor arg is the DATABASE count, unrelated to the logical shard count the route uses.)
-        let total_keys = 200usize;
-        let mut src: Vec<TestStore> = (0..SAVE_SHARDS).map(|_| ShardStore::new(DBS)).collect();
-        for i in 0..total_keys {
-            let key = format!("key:{i}");
-            let owner = test_owner_shard(key.as_bytes(), SAVE_SHARDS);
-            src[owner].insert_object(
-                0,
-                KvObj::from_bytes(key.as_bytes(), format!("v{i}").as_bytes(), None),
-            );
-        }
-        let mut entries = Vec::new();
-        for (shard, store) in src.iter().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
-            let e = save_shard_to_dir(store, shard as u32, 1, &dir, now).unwrap();
-            entries.push(e);
-        }
-        let manifest = write_manifest(&dir, 1, 1_700_000_000, entries).unwrap();
-        assert_eq!(manifest.shards, 4);
-        assert_eq!(manifest.total_keys() as usize, total_keys);
-
-        // Reload into a DIFFERENT shard count and assert every key is present on its new owner.
-        for &load_shards in &[2usize, 8usize] {
-            let mut dst: Vec<TestStore> = (0..load_shards).map(|_| ShardStore::new(DBS)).collect();
-            let mut refs: Vec<&mut TestStore> = dst.iter_mut().collect();
-            let loaded = load_all(&mut refs, &dir, now) as usize;
-            assert_eq!(
-                loaded, total_keys,
-                "all {total_keys} keys re-shard into {load_shards} shards (none lost)"
-            );
-            for i in 0..total_keys {
-                let key = format!("key:{i}");
-                let owner = test_owner_shard(key.as_bytes(), load_shards);
-                let got = refs[owner]
-                    .read(0, key.as_bytes(), now)
-                    .unwrap_or_else(|| panic!("key:{i} missing after reshard to {load_shards}"));
-                assert_eq!(got.as_bytes(), format!("v{i}").as_bytes());
-            }
-            // And no key landed on the WRONG shard (a misroute would leave it unreadable on owner).
-            let dbsize: usize = refs.iter().map(|s| s.len()).sum();
-            assert_eq!(dbsize, total_keys, "no duplicate / stray key after reshard");
-        }
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
     fn no_manifest_loads_nothing() {
         let dir = temp_dir("empty");
-        let mut d0: TestStore = ShardStore::new(1);
-        let mut stores: Vec<&mut TestStore> = vec![&mut d0];
-        // No save has happened: read_manifest is None, load_all loads nothing (start-empty).
         assert!(read_manifest(&dir).is_none());
-        assert_eq!(load_all(&mut stores, &dir, UnixMillis(1)), 0);
-        assert!(d0.is_empty());
+        assert!(
+            load_all(&dir, 2, UnixMillis(1))
+                .iter()
+                .all(TestStore::is_empty)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1598,10 +801,9 @@ mod tests {
         };
         // Loads with another number of shards, and checks that all keys are from the same save.
         let expect = |value: &[u8], after: &str| {
-            let mut stores: [TestStore; 2] = [ShardStore::new(1), ShardStore::new(1)];
-            let mut refs: Vec<&mut TestStore> = stores.iter_mut().collect();
-            let loaded = load_all(&mut refs, &path, now);
-            assert_eq!(loaded as usize, KEYS, "keys after {after}");
+            let mut stores = load_all(&path, 2, now);
+            let loaded: usize = stores.iter().map(TestStore::len).sum();
+            assert_eq!(loaded, KEYS, "keys after {after}");
             for key in (0..KEYS).map(key) {
                 let store = &mut stores[test_owner_shard(&key, 2)];
                 let found = store.read(0, &key, now).expect("loaded");
@@ -1648,176 +850,5 @@ mod tests {
         let files = std::fs::read_dir(&path).unwrap().count();
         assert_eq!(files, SHARDS + 1, "nothing of the old one is left");
         std::fs::remove_dir_all(&path).ok();
-    }
-
-    /// #571 CURSOR STABILITY (the correctness crux): the CHUNKED dump ([`ShardDumpBuilder`] driving
-    /// [`ShardStore::snapshot_chunk`]) stays CORRECT when the table is MUTATED BETWEEN chunks. The
-    /// yielding save releases the store borrow between chunks, so a concurrent write CAN
-    /// insert/delete/RESIZE (and, post-#570, resize a per-slot table) between chunks. This test
-    /// simulates that writer: it drives the dump chunk by chunk and, between chunks, INSERTS brand-new
-    /// keys (forcing table growth/resizes) and DELETES churn keys. Every key present for the WHOLE
-    /// dump MUST be captured at least once (SCAN semantics, `scan_hash`-threshold cursor); the walk
-    /// must not panic, lose a stable key, or corrupt the file. Keys created/deleted mid-dump may or
-    /// may not appear (acceptable). This is what makes the yielding save safe.
-    #[test]
-    fn chunked_dump_survives_mutation_between_chunks() {
-        let now = UnixMillis(1_000);
-        let mut store: TestStore = ShardStore::new(2);
-
-        // The STABLE set (db 0): present for the ENTIRE dump, so every one must survive the snapshot.
-        let stable = 600usize;
-        for i in 0..stable {
-            let k = format!("stable:{i}");
-            store.insert_object(
-                0,
-                KvObj::from_bytes(k.as_bytes(), format!("v{i}").as_bytes(), None),
-            );
-        }
-        // CHURN keys (db 1) that exist at dump-start but get DELETED mid-dump.
-        for i in 0..200usize {
-            let k = format!("churn:{i}");
-            store.insert_object(1, KvObj::from_bytes(k.as_bytes(), b"x", None));
-        }
-
-        // Drive the dump CHUNK BY CHUNK (small chunk so the walk spans MANY mutation windows),
-        // mutating the store BETWEEN chunks exactly as a concurrent writer would during a yield.
-        let databases = store.databases();
-        let mut builder = ShardDumpBuilder::new();
-        let mut cursor = SnapshotCursor::START;
-        let mut chunk_no = 0u32;
-        // A generous cap: the cursor strictly advances, so this loop terminates well within it (the
-        // cap just fails loudly instead of hanging if a regression breaks cursor progress).
-        while !cursor.is_done(databases) {
-            assert!(chunk_no < 100_000, "the chunked dump must terminate");
-            let (chunk, next) = store.snapshot_chunk(cursor, 32, now);
-            builder.push_chunk(&chunk);
-            cursor = next;
-            // MUTATE between chunks (bounded to the first 40 chunks so the walk still drains): insert
-            // NEW keys (grow + resize the db-0 slot tables) and delete churn keys from db 1.
-            if chunk_no < 40 {
-                for j in 0..16u32 {
-                    let k = format!("fresh:{chunk_no}:{j}");
-                    store.insert_object(0, KvObj::from_bytes(k.as_bytes(), b"n", None));
-                }
-                let target = format!("churn:{chunk_no}");
-                store.remove_keys_where(|key| key == target.as_bytes());
-            }
-            chunk_no += 1;
-        }
-        let dump = builder.finish(0);
-
-        // The sealed file's recorded CRC matches its body (no corruption from the interleaved writes).
-        let body = format::split_shard_header(&dump.bytes, 0).expect("valid header");
-        assert_eq!(format::crc32(body), dump.crc, "recorded crc matches body");
-
-        // LOAD the snapshot; EVERY stable key must be present with its value intact (at-least-once).
-        let mut dst: TestStore = ShardStore::new(2);
-        load_body_all(&mut dst, body, now);
-        for i in 0..stable {
-            let k = format!("stable:{i}");
-            let got = dst.read(0, k.as_bytes(), now).unwrap_or_else(|| {
-                panic!("stable key {k} missing from a dump taken under concurrent mutation")
-            });
-            assert_eq!(
-                got.as_bytes(),
-                format!("v{i}").as_bytes(),
-                "{k} value intact through a mutating dump"
-            );
-        }
-    }
-
-    /// #576 COW CORRECTNESS through a real DUMP + RELOAD: a [`dump_frozen_slots`] over a
-    /// `begin_save` freeze is a per-shard POINT-IN-TIME. Overwriting + deleting keys on the LIVE
-    /// store AFTER the freeze must NOT change the dumped file (deep-clone-on-COW isolated it), so
-    /// the RELOAD holds every key's PRE-freeze value; the LIVE store holds the POST-write values.
-    /// A shallow clone would have let a post-freeze overwrite/delete corrupt/free the dumped
-    /// entry's pointee (torn value / crash).
-    #[test]
-    fn dump_frozen_slots_is_point_in_time_across_later_writes() {
-        let now = UnixMillis(1_000);
-        let mut store: TestStore = ShardStore::new(2);
-        let n = 400usize;
-        for i in 0..n {
-            store.insert_object(
-                0,
-                KvObj::from_bytes(format!("k{i}").as_bytes(), format!("v{i}").as_bytes(), None),
-            );
-        }
-
-        // FREEZE, then DUMP the frozen slots to file bytes exactly as the persist thread does.
-        let frozen = store.begin_save();
-        let dump = dump_frozen_slots(&frozen, 0, now);
-        assert_eq!(
-            dump.keys, n as u64,
-            "the dump records the whole pre-freeze keyspace"
-        );
-
-        // MUTATE the LIVE store AFTER the freeze: overwrite the even keys, delete a quarter.
-        for i in 0..n {
-            let k = format!("k{i}");
-            if i % 2 == 0 {
-                store.insert_object(
-                    0,
-                    KvObj::from_bytes(k.as_bytes(), format!("NEW{i}").as_bytes(), None),
-                );
-            } else if i % 4 == 3 {
-                store.delete(0, k.as_bytes(), now);
-            }
-        }
-        drop(frozen);
-        store.end_save();
-
-        // The DUMP is the frozen point-in-time: reload it and assert EVERY key has its PRE-freeze
-        // value and the file is not corrupt (CRC matches).
-        let body = format::split_shard_header(&dump.bytes, 0).expect("valid header");
-        assert_eq!(
-            format::crc32(body),
-            dump.crc,
-            "recorded crc matches the body (no corruption)"
-        );
-        let mut reloaded: TestStore = ShardStore::new(2);
-        let loaded = load_body_all(&mut reloaded, body, now);
-        assert_eq!(
-            loaded, n as u64,
-            "the dump holds the whole pre-freeze keyspace"
-        );
-        for i in 0..n {
-            let k = format!("k{i}");
-            let got = reloaded
-                .read(0, k.as_bytes(), now)
-                .expect("pre-freeze key present in the dump");
-            assert_eq!(
-                got.as_bytes(),
-                format!("v{i}").as_bytes(),
-                "the dump has the PRE-freeze value for {k} (COW isolation)"
-            );
-        }
-
-        // The LIVE store reflects the POST-write state (writes landed on the fresh COW copies).
-        for i in 0..n {
-            let k = format!("k{i}");
-            if i % 2 == 0 {
-                assert_eq!(
-                    store
-                        .read(0, k.as_bytes(), now)
-                        .expect("overwritten key live")
-                        .as_bytes(),
-                    format!("NEW{i}").as_bytes()
-                );
-            } else if i % 4 == 3 {
-                assert!(
-                    store.read(0, k.as_bytes(), now).is_none(),
-                    "deleted key gone from the live store"
-                );
-            } else {
-                assert_eq!(
-                    store
-                        .read(0, k.as_bytes(), now)
-                        .expect("untouched key live")
-                        .as_bytes(),
-                    format!("v{i}").as_bytes()
-                );
-            }
-        }
     }
 }

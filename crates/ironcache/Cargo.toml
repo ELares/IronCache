@@ -33,8 +33,8 @@ ironcache-observe = { workspace = true }
 ironcache-storage = { workspace = true }
 ironcache-store = { workspace = true }
 # Durable on-disk SNAPSHOT persistence (#58/#62/#63). The binary owns the concrete per-shard
-# stores + the data_dir + the env Clock, so the cross-shard SAVE/BGSAVE fan-out (each shard dumps
-# its own partition via the forkless snapshot_chunk) + the atomic manifest commit + load-on-boot
+# stores + the data_dir + the env Clock, so the cross-shard SAVE/BGSAVE fan-out (each shard saves
+# its own partition from frozen tables) + the atomic manifest commit + load-on-boot
 # are wired HERE. Default-off: with no data_dir configured the persist path is never entered and
 # the boot + hot path are byte-unchanged. A leaf above the store (reuses the KvObj codec from
 # ironcache-repl), so it adds no third-party deps.

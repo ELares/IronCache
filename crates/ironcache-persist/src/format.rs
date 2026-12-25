@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The ON-DISK SNAPSHOT FORMAT (#58 persistence umbrella, #62 warm-restart): the
-//! per-shard snapshot file (`dump-shard-<n>-<save id>.icss`), the small commit MANIFEST
-//! (`dump.manifest`), the CRC that detects a torn file, and the ATOMIC,
-//! CRASH-SAFE write helpers (tmp -> fsync -> rename, then the manifest fsync'd LAST).
+//! The ON-DISK SNAPSHOT FORMAT (#58 persistence umbrella, #62 warm-restart): the names of its files,
+//! the small commit MANIFEST (`dump.manifest`), the CRC that detects a torn file, and the ATOMIC,
+//! CRASH-SAFE way to write a file (tmp -> fsync -> rename, the manifest LAST). What is in the files
+//! with the data is in [`crate::data`].
 //!
 //! ## Why two layers (per-shard files + one manifest)
 //!
 //! The store is shared-nothing thread-per-core (ADR-0002): each shard owns a PARTITION
-//! of the keyspace on its own thread. So each shard writes its OWN file ON ITS OWN
-//! THREAD with no cross-shard lock (the per-shard dump is driven by the forkless
-//! `snapshot_chunk`, see [`crate::dump_shard_keyspace`]). The MANIFEST is the single
-//! COMMIT POINT that ties a set of per-shard files into ONE loadable snapshot: it
-//! records the format version, the shard count, and per-shard `(file, key count, CRC)`,
-//! plus a monotone save id / timestamp the caller passes through the env seam (the store
-//! reads no clock, ADR-0003).
+//! of the keyspace on its own thread. So each shard has a file of its own, which needs no
+//! cross-shard lock. The MANIFEST is the single COMMIT POINT that ties a set of per-shard files into
+//! ONE loadable snapshot: it records the format version, the shard count, and per-shard
+//! `(file, key count, CRC)`, plus a monotone save id / timestamp the caller passes through the env
+//! seam (the store reads no clock, ADR-0003).
 //!
 //! The snapshot is PER-SHARD-CONSISTENT but CROSS-SHARD FUZZY: each shard's file is a
 //! consistent point-in-time view of THAT shard, but shards dump at slightly different
@@ -37,21 +35,20 @@
 //! caller (sourced from the `ironcache-env` Clock seam at the serve layer). The CRC and the
 //! byte layout are pure functions of the input.
 
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// The magic at the head of EVERY snapshot file and the manifest: the ASCII `ICSS` (IronCache
+use crate::data::DataFile;
+
+/// The magic at the head of the manifest and of every file of a full save: the ASCII `ICSS` (IronCache
 /// Snapshot) tag, so a stray / foreign / truncated-to-zero file is rejected before any decode.
 pub const MAGIC: [u8; 4] = *b"ICSS";
 
-/// The on-disk FORMAT VERSION. Bumped only on a breaking layout change; the decode helpers reject an
-/// unknown version rather than mis-parsing it, and [`Manifest::read`] tells it from a damaged file, so a
-/// mismatch fails LOUDLY instead of silently starting empty (#530).
-pub const FORMAT_VERSION: u32 = 1;
-
 /// The MANIFEST layout version written for a BASE-ONLY snapshot (no delta chain): byte-identical to
-/// every pre-delta manifest (#676 Phase 1b), so an OLDER binary loads it unchanged. Equal to
-/// [`FORMAT_VERSION`]; the shard-file header version and this base-manifest version move together.
+/// every pre-delta manifest (#676 Phase 1b), so an OLDER binary loads it unchanged. [`Manifest::read`]
+/// tells a version that it does not know from a damaged file, so a mismatch fails LOUDLY instead of
+/// silently starting empty (#530).
 pub const MANIFEST_VERSION_BASE: u32 = 1;
 
 /// The MANIFEST layout version written when the snapshot carries a per-shard DELTA CHAIN (#676).
@@ -131,34 +128,55 @@ pub fn manifest_path(dir: &Path) -> PathBuf {
     dir.join(MANIFEST_NAME)
 }
 
-/// A pure CRC-32 (IEEE 802.3 / zlib polynomial `0xEDB88320`, reflected) over `data`. Hand-rolled (no
-/// third-party dep) and deterministic; it detects a TORN shard file (a partial write a crash left, or
-/// bit-rot) so load rejects it as no-snapshot rather than feeding corrupt bytes to the decoder. NOT a
-/// cryptographic checksum (an adversary is out of scope for a local on-disk dump); it is an integrity
-/// check.
-///
-/// It takes 8 bytes at a time ("slicing-by-8"), since a start computes it for all files in every shard. It is
-/// written without iterators because those are 20 times as slow in a debug build.
+/// The CRC-32 of IEEE 802.3 and zlib (polynomial `0xEDB88320`, reflected), of data that comes piece by
+/// piece. It finds out whether a file is cut off or has changed. It is no protection against somebody
+/// who changes it on purpose.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Crc32(u32);
+
+impl Crc32 {
+    /// The CRC before the first piece.
+    pub(crate) const fn new() -> Self {
+        Crc32(u32::MAX)
+    }
+
+    /// Add the next piece.
+    ///
+    /// It takes 8 bytes at a time ("slicing-by-8"), since a start computes it for all files. It is written
+    /// without iterators because those are 20 times as slow in a debug build.
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        static TABLES: [[u32; 256]; 8] = build_crc_tables();
+        let mut crc = self.0;
+        while let &[b0, b1, b2, b3, b4, b5, b6, b7, ref rest @ ..] = data {
+            let [c0, c1, c2, c3] = crc.to_le_bytes();
+            crc = TABLES[7][(b0 ^ c0) as usize]
+                ^ TABLES[6][(b1 ^ c1) as usize]
+                ^ TABLES[5][(b2 ^ c2) as usize]
+                ^ TABLES[4][(b3 ^ c3) as usize]
+                ^ TABLES[3][b4 as usize]
+                ^ TABLES[2][b5 as usize]
+                ^ TABLES[1][b6 as usize]
+                ^ TABLES[0][b7 as usize];
+            data = rest;
+        }
+        for byte in data {
+            crc = (crc >> 8) ^ TABLES[0][(byte ^ crc.to_le_bytes()[0]) as usize];
+        }
+        self.0 = crc;
+    }
+
+    /// The CRC of all pieces so far.
+    pub(crate) const fn value(self) -> u32 {
+        !self.0
+    }
+}
+
+/// The [`Crc32`] of `data`.
 #[must_use]
-pub fn crc32(mut data: &[u8]) -> u32 {
-    static TABLES: [[u32; 256]; 8] = build_crc_tables();
-    let mut crc = u32::MAX;
-    while let &[b0, b1, b2, b3, b4, b5, b6, b7, ref rest @ ..] = data {
-        let [c0, c1, c2, c3] = crc.to_le_bytes();
-        crc = TABLES[7][(b0 ^ c0) as usize]
-            ^ TABLES[6][(b1 ^ c1) as usize]
-            ^ TABLES[5][(b2 ^ c2) as usize]
-            ^ TABLES[4][(b3 ^ c3) as usize]
-            ^ TABLES[3][b4 as usize]
-            ^ TABLES[2][b5 as usize]
-            ^ TABLES[1][b6 as usize]
-            ^ TABLES[0][b7 as usize];
-        data = rest;
-    }
-    for byte in data {
-        crc = (crc >> 8) ^ TABLES[0][(byte ^ crc.to_le_bytes()[0]) as usize];
-    }
-    !crc
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = Crc32::new();
+    crc.update(data);
+    crc.value()
 }
 
 /// The lookup tables, built at compile time. `[k][b]` is what the byte `b` does to the CRC if `k` more
@@ -246,7 +264,7 @@ pub struct Manifest {
     /// pre-delta manifest, so an older binary loads it unchanged.
     pub version: u32,
     /// The number of shards that this snapshot was taken from. The server that loads it may have another
-    /// number of them (see [`crate::load_shard_resharded`]).
+    /// number of them ([`crate::load_shard`]).
     pub shards: u32,
     /// The id of the full save that this snapshot starts from. Every full save takes one that is higher
     /// than all before it in the same directory ([`crate::SnapshotDir`]). A delta keeps the id of the
@@ -301,10 +319,11 @@ impl Manifest {
         }
     }
 
-    /// The names of all files that make up the snapshot, apart from the manifest itself.
-    pub fn files(&self) -> impl Iterator<Item = &str> {
-        let full = self.entries.iter().map(|e| e.file.as_str());
-        full.chain(self.deltas.iter().map(|d| d.file.as_str()))
+    /// All files that make up the snapshot, apart from the manifest itself, in the order in which they have
+    /// to be loaded.
+    pub fn files(&self) -> impl Iterator<Item = DataFile<'_>> {
+        let full = self.entries.iter().map(DataFile::Shard);
+        full.chain(self.deltas.iter().map(DataFile::Delta))
     }
 
     /// Serialize the manifest to its on-disk bytes: a fixed header (`MAGIC`, version, shards,
@@ -460,90 +479,49 @@ impl Manifest {
     }
 }
 
-/// The fixed header at the head of EACH per-shard snapshot file: `MAGIC`, the format version,
-/// and the shard index. The records follow the header; the manifest's CRC covers ONLY the
-/// record body (after this header), so the header is self-describing for a sanity check and the
-/// body CRC catches a torn record stream.
-pub const SHARD_HEADER_LEN: usize = 4 + 4 + 4;
-
-/// Write the fixed per-shard file header into `out` (prefix of a shard snapshot file).
-pub fn put_shard_header(out: &mut Vec<u8>, shard: u32) {
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&shard.to_le_bytes());
+/// A file that gets its name when it is complete. Until then it is `<path>.tmp`, and whatever was at
+/// `path` stays there. If it does not get that far, it is deleted.
+#[derive(Debug)]
+pub(crate) struct AtomicFile {
+    pub(crate) file: File,
+    path: PathBuf,
+    is_complete: bool,
 }
 
-/// Validate + strip a shard file header, returning the RECORD BODY slice (the bytes the
-/// kvcodec records were appended after). `None` if the header is short / wrong magic / unknown
-/// version / wrong shard (so load treats the file as no-snapshot rather than mis-decoding it).
-#[must_use]
-pub fn split_shard_header(buf: &[u8], shard: u32) -> Option<&[u8]> {
-    if buf.len() < SHARD_HEADER_LEN {
-        return None;
+impl AtomicFile {
+    /// Begin a file that is going to be at `path`.
+    pub(crate) fn create(path: &Path) -> io::Result<Self> {
+        Ok(AtomicFile {
+            file: File::create(tmp_path(path))?,
+            path: path.to_owned(),
+            is_complete: false,
+        })
     }
-    if buf[0..4] != MAGIC {
-        return None;
+
+    /// Give the file its name. A crash can change nothing about it after that, for the contents, and then the
+    /// name, have to be on the disk first.
+    ///
+    /// Only if the last step has failed is there a new file in spite of the error, and a crash may still
+    /// take it back.
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        self.file.sync_all()?;
+        std::fs::rename(tmp_path(&self.path), &self.path)?;
+        self.is_complete = true;
+        fsync_dir_of(&self.path)
     }
-    let version = u32::from_le_bytes(buf[4..8].try_into().ok()?);
-    if version != FORMAT_VERSION {
-        return None;
-    }
-    let file_shard = u32::from_le_bytes(buf[8..12].try_into().ok()?);
-    if file_shard != shard {
-        return None;
-    }
-    Some(&buf[SHARD_HEADER_LEN..])
 }
 
-/// One record in the shard file body: a `[u32 db LE][u32 record-len LE][encode_kvobj bytes]`.
-/// The DB is carried EXPLICITLY because a [`ironcache_store::KvObj`] holds only the key, not the
-/// logical database (KEYSPACE.md per-DB keyspace); load routes each record into its recorded db.
-/// Appended by the dump, read back one at a time by load.
-pub fn put_record(out: &mut Vec<u8>, db: u32, encoded: &[u8]) {
-    out.extend_from_slice(&db.to_le_bytes());
-    #[allow(clippy::cast_possible_truncation)]
-    out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-    out.extend_from_slice(encoded);
-}
-
-/// Iterate the records in a shard file body, yielding each record's `(db, bytes)`.
-/// TOTAL: a truncated db / length / record returns `None` from `next` and the iteration ends, so
-/// a torn tail never panics (the body CRC already rejected a torn file before this is reached on
-/// the load path; this is the belt-and-suspenders decode).
-pub struct RecordReader<'a> {
-    body: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> RecordReader<'a> {
-    /// Start reading records from a shard file body (the slice [`split_shard_header`] returned).
-    #[must_use]
-    pub fn new(body: &'a [u8]) -> Self {
-        RecordReader { body, pos: 0 }
-    }
-
-    /// The next record's `(db, bytes)`, or `None` at the end (or on a truncated record).
-    pub fn next_record(&mut self) -> Option<(u32, &'a [u8])> {
-        if self.pos == self.body.len() {
-            return None;
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        if !self.is_complete {
+            // The disk may be full, and the next save needs the space.
+            let _ = std::fs::remove_file(tmp_path(&self.path));
         }
-        let db_end = self.pos.checked_add(4)?;
-        let db = u32::from_le_bytes(self.body.get(self.pos..db_end)?.try_into().ok()?);
-        let len_end = db_end.checked_add(4)?;
-        let len = u32::from_le_bytes(self.body.get(db_end..len_end)?.try_into().ok()?) as usize;
-        let end = len_end.checked_add(len)?;
-        let rec = self.body.get(len_end..end)?;
-        self.pos = end;
-        Some((db, rec))
     }
 }
 
-/// Write `bytes` to `path` ATOMICALLY and CRASH-SAFELY: write `<path>.tmp`, FSYNC the temp
-/// file's contents to durable media, then RENAME it over `path` (an atomic replace on POSIX).
-/// A crash before the rename leaves the prior `path` intact (only a stray `.tmp` remains); a
-/// crash after the rename leaves the fully-written new file. The PARENT directory is also
-/// fsync'd so the rename itself is durable (otherwise a crash could lose the directory entry
-/// update even though the file bytes are on disk).
+/// Write `bytes` to `path` ATOMICALLY and CRASH-SAFELY: at any time there is either the old file or the
+/// complete new one, even after a crash.
 ///
 /// # Errors
 ///
@@ -551,19 +529,9 @@ impl<'a> RecordReader<'a> {
 /// caller treats a save error as a failed save (the prior snapshot stays the committed one). Only if
 /// the last step has failed is there a new file at `path`, and a crash may still take it back.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = tmp_path(path);
-    let written = std::fs::File::create(&tmp)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_all() // the contents have to be on disk before the rename commits them.
-        })
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if let Err(e) = written {
-        // The disk may be full, and the next save needs the space.
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    fsync_dir_of(path)
+    let mut file = AtomicFile::create(path)?;
+    file.file.write_all(bytes)?;
+    file.finish()
 }
 
 /// The `<path>.tmp` sibling used as the atomic-write staging file.
@@ -653,6 +621,12 @@ mod tests {
                 }
             }
             assert_eq!(crc32(&data[..length]), !slow, "{length}");
+            // And in whatever pieces it comes.
+            let mut pieces = Crc32::new();
+            for piece in data[..length].chunks(length % 11 + 1) {
+                pieces.update(piece);
+            }
+            assert_eq!(pieces.value(), !slow, "{length}");
         }
     }
 
@@ -878,43 +852,6 @@ mod tests {
         let mid = torn.len() / 2;
         torn[mid] ^= 0xFF;
         assert!(Manifest::decode(&torn).is_none());
-    }
-
-    #[test]
-    fn shard_header_round_trips_and_rejects_mismatch() {
-        let mut buf = Vec::new();
-        put_shard_header(&mut buf, 5);
-        put_record(&mut buf, 0, b"abc");
-        put_record(&mut buf, 7, b"defg");
-
-        // The header validates for shard 5 and yields the record body.
-        let body = split_shard_header(&buf, 5).expect("valid header");
-        let mut rr = RecordReader::new(body);
-        assert_eq!(rr.next_record(), Some((0u32, &b"abc"[..])));
-        assert_eq!(rr.next_record(), Some((7u32, &b"defg"[..])));
-        assert_eq!(rr.next_record(), None);
-
-        // A wrong shard index is rejected (the manifest pairs a file with its shard).
-        assert!(split_shard_header(&buf, 6).is_none());
-
-        // A short / foreign buffer is rejected.
-        assert!(split_shard_header(b"IC", 5).is_none());
-        assert!(split_shard_header(b"XXXXxxxxyyyy", 5).is_none());
-    }
-
-    #[test]
-    fn record_reader_tolerates_truncated_tail() {
-        let mut buf = Vec::new();
-        put_shard_header(&mut buf, 0);
-        put_record(&mut buf, 0, b"complete");
-        // Append a truncated record (a db prefix + a length promising 100 bytes, but no bytes).
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&100u32.to_le_bytes());
-        let body = split_shard_header(&buf, 0).expect("valid header");
-        let mut rr = RecordReader::new(body);
-        assert_eq!(rr.next_record(), Some((0u32, &b"complete"[..])));
-        // The truncated tail yields None (no panic), ending iteration.
-        assert_eq!(rr.next_record(), None);
     }
 
     #[test]
