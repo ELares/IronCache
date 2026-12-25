@@ -272,104 +272,91 @@ fn a_client_is_shown_as_in_redis() {
     assert!(info.contains(" flags=PxbtRBr "), "{info}");
 }
 
+/// What a client sends after `CLIENT`, what `CLIENT TRACKINGINFO` says then, and the error if it is one.
+const TRACKING: &[(&str, &str, &str)] = &[
+    ("TRACKING OFF", "[off] redirect -1 prefixes []", ""),
+    ("TRACKING ON", "[on] redirect 0 prefixes []", ""),
+    (
+        "TRACKING on NoLoop REDIRECT 2",
+        "[on noloop] redirect 2 prefixes []",
+        "",
+    ),
+    ("TRACKING ON OPTIN", "[on optin] redirect 0 prefixes []", ""),
+    (
+        "CACHING yes",
+        "[on optin caching-yes] redirect 0 prefixes []",
+        "",
+    ),
+    (
+        "TRACKING ON OPTOUT",
+        "[on optin caching-yes] redirect 0 prefixes []",
+        "You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then \
+         re-enabling it with a different mode.",
+    ),
+    (
+        "TRACKING ON BCAST",
+        "[on optin caching-yes] redirect 0 prefixes []",
+        "You can't switch BCAST mode on/off before disabling tracking for this client, and then \
+         re-enabling it with a different mode.",
+    ),
+    (
+        "CACHING NO",
+        "[on optin caching-yes] redirect 0 prefixes []",
+        "CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.",
+    ),
+    ("TRACKING ON", "[on] redirect 0 prefixes []", ""),
+    (
+        "CACHING YES",
+        "[on] redirect 0 prefixes []",
+        "CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.",
+    ),
+    // There has been no other command since the CACHING, so it still counts.
+    (
+        "TRACKING ON OPTOUT",
+        "[on optout caching-no] redirect 0 prefixes []",
+        "",
+    ),
+    ("TRACKING OFF", "[off] redirect -1 prefixes []", ""),
+    (
+        "TRACKING ON BCAST PREFIX b PREFIX a",
+        "[on bcast] redirect 0 prefixes [a b]",
+        "",
+    ),
+    (
+        "TRACKING ON BCAST PREFIX c NOLOOP REDIRECT 1",
+        "[on bcast noloop] redirect 1 prefixes [a b c]",
+        "",
+    ),
+    (
+        "TRACKING ON BCAST PREFIX x PREFIX bc",
+        "[on bcast noloop] redirect 1 prefixes [a b c]",
+        "Prefix 'bc' overlaps with an existing prefix 'b'. Prefixes for a single client must not \
+         overlap.",
+    ),
+    (
+        "TRACKING ON BCAST",
+        "[on bcast] redirect 0 prefixes [ a b c]",
+        "",
+    ),
+    (
+        "TRACKING ON BCAST PREFIX b2",
+        "[on bcast] redirect 0 prefixes [ a b c]",
+        "Prefix 'b2' overlaps with an existing prefix ''. Prefixes for a single client must not \
+         overlap.",
+    ),
+    ("TRACKING OFF", "[off] redirect -1 prefixes []", ""),
+    ("TRACKING ON BCAST", "[on bcast] redirect 0 prefixes []", ""),
+];
+
 #[test]
 fn tracking_goes_from_one_state_to_the_next_as_in_redis() {
     let mut server = Server::new();
     server.connect("0.0.0.0:6379", "default");
-    let overlap = "Prefixes for a single client must not overlap.";
-    let another_mode = "before disabling tracking for this client, and then re-enabling it with a \
-                        different mode.";
-    let refused = |problem: String| format!("-ERR {problem}");
-    let ok = || "OK".to_owned();
-    // What the client sends, the answer, and what CLIENT TRACKINGINFO says after that.
-    for (command, answer, info) in [
-        ("TRACKING OFF", ok(), "[off] redirect -1 prefixes []"),
-        ("TRACKING ON", ok(), "[on] redirect 0 prefixes []"),
-        (
-            "TRACKING on NoLoop REDIRECT 2",
-            ok(),
-            "[on noloop] redirect 2 prefixes []",
-        ),
-        (
-            "TRACKING ON OPTIN",
-            ok(),
-            "[on optin] redirect 0 prefixes []",
-        ),
-        (
-            "CACHING yes",
-            ok(),
-            "[on optin caching-yes] redirect 0 prefixes []",
-        ),
-        (
-            "TRACKING ON OPTOUT",
-            refused(format!("You can't switch OPTIN/OPTOUT mode {another_mode}")),
-            "[on optin caching-yes] redirect 0 prefixes []",
-        ),
-        (
-            "TRACKING ON BCAST",
-            refused(format!("You can't switch BCAST mode on/off {another_mode}")),
-            "[on optin caching-yes] redirect 0 prefixes []",
-        ),
-        (
-            "CACHING NO",
-            refused(
-                "CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode."
-                    .to_owned(),
-            ),
-            "[on optin caching-yes] redirect 0 prefixes []",
-        ),
-        ("TRACKING ON", ok(), "[on] redirect 0 prefixes []"),
-        (
-            "CACHING YES",
-            refused(
-                "CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode."
-                    .to_owned(),
-            ),
-            "[on] redirect 0 prefixes []",
-        ),
-        // There has been no other command since the CACHING, so it still counts.
-        (
-            "TRACKING ON OPTOUT",
-            ok(),
-            "[on optout caching-no] redirect 0 prefixes []",
-        ),
-        ("TRACKING OFF", ok(), "[off] redirect -1 prefixes []"),
-        (
-            "TRACKING ON BCAST PREFIX b PREFIX a",
-            ok(),
-            "[on bcast] redirect 0 prefixes [a b]",
-        ),
-        (
-            "TRACKING ON BCAST PREFIX c NOLOOP REDIRECT 1",
-            ok(),
-            "[on bcast noloop] redirect 1 prefixes [a b c]",
-        ),
-        (
-            "TRACKING ON BCAST PREFIX x PREFIX bc",
-            refused(format!(
-                "Prefix 'bc' overlaps with an existing prefix 'b'. {overlap}"
-            )),
-            "[on bcast noloop] redirect 1 prefixes [a b c]",
-        ),
-        (
-            "TRACKING ON BCAST",
-            ok(),
-            "[on bcast] redirect 0 prefixes [ a b c]",
-        ),
-        (
-            "TRACKING ON BCAST PREFIX b2",
-            refused(format!(
-                "Prefix 'b2' overlaps with an existing prefix ''. {overlap}"
-            )),
-            "[on bcast] redirect 0 prefixes [ a b c]",
-        ),
-        ("TRACKING OFF", ok(), "[off] redirect -1 prefixes []"),
-        (
-            "TRACKING ON BCAST",
-            ok(),
-            "[on bcast] redirect 0 prefixes []",
-        ),
-    ] {
+    for &(command, info, error) in TRACKING {
+        let answer = match error {
+            "" => "OK".to_owned(),
+            error => format!("-ERR {error}"),
+        };
         assert_eq!(
             server.ask(&format!("CLIENT {command}")),
             answer,
@@ -377,8 +364,8 @@ fn tracking_goes_from_one_state_to_the_next_as_in_redis() {
         );
         let is = server.ask("CLIENT TRACKINGINFO");
         assert_eq!(is, format!("[flags {info}]"), "{command}");
-        let redirect = info.split(' ').skip_while(|word| *word != "redirect");
-        let redirect = redirect.skip(1).next().unwrap();
+        let (_, redirect) = info.split_once("redirect ").unwrap();
+        let (redirect, _) = redirect.split_once(' ').unwrap();
         assert_eq!(server.ask("CLIENT GETREDIR"), redirect, "{command}");
     }
 

@@ -6,6 +6,7 @@
 
 pub mod made_up;
 pub mod made_up_waits;
+pub mod tracking;
 
 use ironcache::test_support::run_server_for_test;
 use ironcache_runtime::bootstrap::ShardSet;
@@ -29,12 +30,17 @@ pub fn run(test: impl Future<Output = ()>) {
 }
 
 pub fn boot(shards: usize) -> (ShardSet, u16) {
+    boot_with(run_server_for_test, shards)
+}
+
+/// Have `start` start a server at a free port.
+pub fn boot_with(start: fn(u16, usize) -> ShardSet, shards: usize) -> (ShardSet, u16) {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
-    (run_server_for_test(port, shards), port)
+    (start(port, shards), port)
 }
 
 /// `count` keys on each shard, those of shard 0 first.
@@ -124,12 +130,17 @@ impl Client {
         reply
     }
 
-    /// One of the figures in `INFO clients`.
-    pub async fn about_clients(&mut self, name: &str) -> usize {
-        let info = self.ask("INFO clients").await;
+    /// One of the figures in a section of `INFO`.
+    pub async fn figure(&mut self, section: &str, name: &str) -> usize {
+        let info = self.ask(format!("INFO {section}")).await;
         let (_, count) = info.split_once(&format!("{name}:")).expect("it is there");
         let digits = count.split(|c: char| !c.is_ascii_digit()).next();
         digits.unwrap().parse().unwrap()
+    }
+
+    /// One of the figures in `INFO clients`.
+    pub async fn about_clients(&mut self, name: &str) -> usize {
+        self.figure("clients", name).await
     }
 
     /// How many clients of the server are waiting in a blocking command. One that has got its reply does
@@ -189,7 +200,7 @@ impl Client {
 }
 
 /// A reply. It is written like in the protocol, `+OK`, `:1`, `$value`, `$-1`, but an array like `[+OK :1]`,
-/// and a push like `[> $message $channel $text]`.
+/// a set like `[~ $a $b]`, and a push like `[> $message $channel $text]`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reply {
     One(String),
@@ -215,7 +226,7 @@ fn parse(bytes: &[u8]) -> Option<(Reply, usize)> {
     let line = std::str::from_utf8(&bytes[..line_end]).unwrap();
     let mut length = line_end + 2;
     let reply = match line.split_at(1) {
-        ("+" | "-" | ":" | "_", _) | (_, "-1") => Reply::One(line.to_owned()),
+        ("+" | "-" | ":" | "_" | "," | "#", _) | (_, "-1") => Reply::One(line.to_owned()),
         (kind @ ("$" | "="), size) => {
             let from = length;
             length = from + size.parse::<usize>().unwrap() + 2;
@@ -224,9 +235,9 @@ fn parse(bytes: &[u8]) -> Option<(Reply, usize)> {
             let value = value[..value.len() - 2].escape_ascii();
             Reply::One(format!("{kind}{value}"))
         }
-        (kind @ ("*" | "%" | ">"), size) => {
+        (kind @ ("*" | "%" | ">" | "~"), size) => {
             let mut items = Vec::new();
-            if kind == ">" {
+            if matches!(kind, ">" | "~") {
                 items.push(Reply::One(kind.to_owned()));
             }
             for _ in 0..size.parse::<usize>().unwrap() * if kind == "%" { 2 } else { 1 } {

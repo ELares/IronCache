@@ -52,8 +52,10 @@ impl Tracking {
     pub(crate) fn on_behalf(&self, id: u64) -> OnBehalf {
         let remember = if self.optin {
             self.caching
+        } else if self.optout {
+            !self.caching
         } else {
-            !self.bcast && !(self.optout && self.caching)
+            !self.bcast
         };
         if remember || self.noloop {
             OnBehalf { id, remember }
@@ -372,7 +374,8 @@ impl Table {
     fn shrink_to(&mut self, limit: usize, at_most: usize) {
         let too_many = self.keys.len().saturating_sub(limit);
         for _ in 0..too_many.min(at_most) {
-            if self.hand >= self.keys.len() {
+            // The last one has only just come.
+            if self.hand + 1 >= self.keys.len() {
                 self.hand = 0;
             }
             let key = self.keys[self.hand].clone();

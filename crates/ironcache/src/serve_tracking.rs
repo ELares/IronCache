@@ -137,11 +137,11 @@ mod tests {
         ConnState::new(id, proto, false, String::new(), String::new())
     }
 
-    fn redirected_to(target: &Arc<ClientHandle>) -> Option<Tracking> {
-        Some(Tracking {
+    fn redirected_to(target: &Arc<ClientHandle>) -> Tracking {
+        Tracking {
             redirect: Some(Arc::clone(target)),
             ..Tracking::default()
-        })
+        }
     }
 
     fn key(name: &'static str) -> Notice {
@@ -221,7 +221,7 @@ mod tests {
         let mut conn = connect(1, ProtoVersion::Resp3);
         let is_gone = |conn: &ConnState| conn.tracking.as_ref().unwrap().redirect_is_gone;
 
-        conn.track(redirected_to(&target));
+        conn.track(Some(redirected_to(&target)));
         conn.client.tell(Notice::RedirectIsGone(6), false);
         assert_eq!(hears(&mut conn), "", "that was another one");
         assert!(!is_gone(&conn));
@@ -231,7 +231,7 @@ mod tests {
             assert!(is_gone(&conn));
         }
 
-        conn.track(redirected_to(&target));
+        conn.track(Some(redirected_to(&target)));
         conn.proto = ProtoVersion::Resp2;
         conn.client.tell(Notice::RedirectIsGone(7), false);
         assert_eq!(hears(&mut conn), "");
