@@ -359,7 +359,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     }
                     // A `GET` may have left a large value in the store. Then its key is on this shard, so it
                     // was not parked, and nothing has been awaited since it ran.
-                    let large_before = large.count();
+                    let (large_before, large_bytes_before) = (large.count(), large.bytes());
                     if C::SENDS_FROM_STORE {
                         large.add_new();
                     }
@@ -384,8 +384,10 @@ pub(crate) async fn serve_connection<C: Connection>(
                     // when a tracking session is active. The gate is ONE relaxed atomic load, so the
                     // default (no session) path -- and the perf-gate -- never reach the recorder.
                     if ctx.hotkeys.is_active() {
+                        let from_store = large.bytes() - large_bytes_before;
                         let reply_bytes =
-                            u64::try_from(out.len().saturating_sub(out_before)).unwrap_or(u64::MAX);
+                            u64::try_from(out.len().saturating_sub(out_before) + from_store)
+                                .unwrap_or(u64::MAX);
                         record_hotkeys(&ctx, &env, &request, cmd_elapsed_us, reply_bytes);
                     }
                     conn.end_caching(request.command());

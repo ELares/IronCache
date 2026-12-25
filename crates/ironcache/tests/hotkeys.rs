@@ -124,6 +124,43 @@ fn field<'a>(reply: &'a Resp, name: &[u8]) -> &'a Resp {
     panic!("missing field {:?}", std::str::from_utf8(name));
 }
 
+ironcache::also_with_io_uring!(a_large_value_counts_with_all_its_bytes);
+
+/// Also if it is sent right out of the store, as it is with io_uring.
+#[test]
+fn a_large_value_counts_with_all_its_bytes() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        const LENGTH: usize = 100_000;
+        let port = free_port();
+        let _server = run_server_for_test(port, 1);
+        let mut a = connect_retry(port).await;
+        let mut ab = Vec::new();
+        let ok = Resp::Simple(b"OK".to_vec());
+        let large = vec![b'x'; LENGTH];
+        assert_eq!(cmd(&mut a, &mut ab, &[b"SET", b"large", &large]).await, ok);
+        let start: &[&[u8]] = &[b"HOTKEYS", b"START", b"METRICS", b"2", b"CPU", b"NET"];
+        assert_eq!(cmd(&mut a, &mut ab, start).await, ok);
+        let value = cmd(&mut a, &mut ab, &[b"GET", b"large"]).await;
+        assert!(value == Resp::Bulk(Some(large)), "another value");
+
+        let report = cmd(&mut a, &mut ab, &[b"HOTKEYS", b"GET"]).await;
+        let Resp::Array(items) = field(&report, b"by-net-bytes") else {
+            panic!("no list in {report:?}");
+        };
+        assert_eq!(items[0], Resp::Bulk(Some(b"large".to_vec())));
+        assert!(
+            matches!(items[1], Resp::Integer(bytes) if bytes > LENGTH as i64),
+            "{:?}",
+            items[1]
+        );
+    });
+}
+
 #[test]
 fn hotkeys_end_to_end_tracks_a_hot_key() {
     let rt = tokio::runtime::Builder::new_current_thread()
