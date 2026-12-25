@@ -59,6 +59,11 @@ pub(crate) async fn handle_persist_command(
             let secs = persist.last_save() as i64;
             encode_into(out, &Value::Integer(secs), conn.proto);
         }
+        _ if crate::replication::is_incomplete(ctx) => {
+            // What this replica has of its primary's data is not worth saving yet.
+            let error = ironcache_protocol::ErrorReply::loading();
+            encode_into(out, &Value::error(error), conn.proto);
+        }
         b"SAVE" => {
             // `SAVE` -> the normal DURABLE data_dir save (Redis parity). `SAVE HANDOFF` -> the #390
             // upgrade-handoff save, staged on tmpfs when the RAM-headroom guard admits it (else the

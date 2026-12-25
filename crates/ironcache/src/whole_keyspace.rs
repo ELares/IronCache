@@ -194,7 +194,7 @@ pub async fn gather_node_keyspace(
             bytes::Bytes::from(databases.to_string()),
         ],
     };
-    let replies = coordinator::fan_out_all(inbox, &request, db, home, || {
+    let replies = coordinator::fan_out_all(ctx, inbox, &request, db, home, || {
         coordinator::run_local_whole_keyspace(ctx, &request, db)
     })
     .await;
@@ -243,7 +243,7 @@ pub async fn fan_out_and_merge(
 ) {
     // The home shard's partial runs LOCALLY + SYNCHRONOUSLY (the `local` closure); every
     // other shard runs it via its drain loop. `fan_out_all` gathers the pairs by shard id.
-    let replies = coordinator::fan_out_all(inbox, request, db, home, || {
+    let replies = coordinator::fan_out_all(ctx, inbox, request, db, home, || {
         coordinator::run_local_whole_keyspace(ctx, request, db)
     })
     .await;
@@ -292,7 +292,7 @@ pub async fn run_home_only(
     out: &mut Vec<u8>,
     proto: ProtoVersion,
 ) {
-    let reply = match inbox.turn(request).await {
+    let reply = match inbox.turn(ctx, request).await {
         Ok(_turn) => coordinator::run_local_whole_keyspace(ctx, request, db).value,
         Err(error) => Value::error(error),
     };
@@ -405,7 +405,7 @@ pub async fn scan_cross_shard(
 
     // Run the per-shard SCAN step: LOCAL on the home shard, else a single hop to shard_idx.
     let reply_value = if shard_idx == home {
-        match inbox.turn(&inner_req).await {
+        match inbox.turn(ctx, &inner_req).await {
             Ok(_turn) => coordinator::run_local_whole_keyspace(ctx, &inner_req, db).value,
             Err(error) => Value::error(error),
         }

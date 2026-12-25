@@ -70,6 +70,7 @@ pub fn was_refused(cmd_upper: &[u8], request: &Request, error: &[u8]) -> bool {
                 | ErrorCode::Loading
                 | ErrorCode::Oom
                 | ErrorCode::NoReplicas
+                | ErrorCode::ReadOnly
                 | ErrorCode::Moved
                 | ErrorCode::Ask
                 | ErrorCode::TryAgain

@@ -165,7 +165,8 @@ impl Shards<'_> {
             asked.push((places, done));
         }
         if let Some(Batch { commands, places }) = here {
-            let done = match self.inbox.turn_for(|| LockSet::of_all(&commands)).await {
+            let touches = || LockSet::of_all(&commands);
+            let done = match self.inbox.turn_for(self.ctx, touches).await {
                 Ok(_turn) => {
                     let let_in = self.inbox.in_session();
                     let run =
@@ -292,7 +293,8 @@ impl Shards<'_> {
             }
         }
         for step in here {
-            let turn = self.inbox.turn_for(|| step.touches.clone()).await?;
+            let touches = || step.touches.clone();
+            let turn = self.inbox.turn_for(self.ctx, touches).await?;
             self.inbox.on_behalf(|| step.run(self.ctx));
             drop(turn);
         }

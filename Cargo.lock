@@ -608,9 +608,8 @@ dependencies = [
 name = "ironcache-repl"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "ironcache-env",
- "ironcache-runtime",
- "ironcache-sim",
  "ironcache-storage",
  "ironcache-store",
  "tokio",

@@ -33,9 +33,11 @@ use arc_swap::ArcSwap;
 use rustls_pki_types::pem::PemObject;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor as RustlsAcceptor;
 use tokio_rustls::TlsConnector as RustlsConnector;
@@ -684,12 +686,56 @@ impl SecureStream {
         };
         exported.map_err(io::Error::other)
     }
+
+    fn inner(self: Pin<&mut Self>) -> Pin<&mut dyn Both> {
+        match self.get_mut() {
+            SecureStream::Plain(s) => Pin::new(s),
+            SecureStream::ClientTls(s) => Pin::new(s),
+            SecureStream::ServerTls(s) => Pin::new(s),
+        }
+    }
+}
+
+/// What all kinds of a [`SecureStream`] can do.
+trait Both: AsyncRead + AsyncWrite + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin> Both for T {}
+
+/// With these two a connection can be split, to read and to write at the same time (`tokio::io::split`).
+impl AsyncRead for SecureStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.inner().poll_read(cx, buf)
+    }
+}
+
+/// With TLS the end of what has been written may stay here until there is a flush ([`write_all_out`]).
+impl AsyncWrite for SecureStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.inner().poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner().poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner().poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::both_ways::nothing_comes;
+    use crate::peer_auth::tests::{plain, tls};
     use std::cell::Cell;
 
     // A throwaway self-signed test cert + key generated ONCE with openssl and pasted here, so the
@@ -968,6 +1014,39 @@ mod tests {
     }
 
     // --- Intra-cluster transport security (PROD-3) ---
+
+    /// Each end has a lot to send, and reads at the same time.
+    #[test]
+    fn both_halves_of_a_connection_between_nodes_can_be_in_use_at_once() {
+        const LEN: usize = 1 << 20;
+        /// What the other end has sent.
+        async fn use_both(stream: SecureStream, byte: u8) -> Vec<u8> {
+            let (mut read, mut write) = tokio::io::split(stream);
+            let mut bytes = vec![0; LEN];
+            let send = async {
+                write.write_all(&vec![byte; LEN]).await.unwrap();
+                write.flush().await.unwrap();
+            };
+            let (received, ()) = tokio::join!(read.read_exact(&mut bytes), send);
+            received.unwrap();
+            write.shutdown().await.unwrap();
+            assert_eq!(read.read(&mut [0; 8]).await.unwrap(), 0, "that was all");
+            bytes
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for (one, other) in [plain().await, tls().await] {
+                let both = async { tokio::join!(use_both(one, 1), use_both(other, 2)) };
+                let (from_other, from_one) = tokio::time::timeout(Duration::from_secs(20), both)
+                    .await
+                    .expect("one of them has never got everything");
+                assert!(from_other == vec![2; LEN] && from_one == vec![1; LEN]);
+            }
+        });
+    }
 
     #[test]
     fn constant_time_eq_matches_naive_equality() {

@@ -26,6 +26,7 @@ use tokio::sync::oneshot;
 
 use crate::coordinator::Inbox;
 use crate::persist::{PersistState, do_save_all, wait_to_begin_save};
+use crate::replication;
 
 /// What the shards and the main thread have to know about the save before the end. One per node, in
 /// its [`PersistState`].
@@ -218,7 +219,8 @@ pub async fn save_before_exit(
             }
             let closed = persist.final_save.close();
             let now_secs = crate::serve::shard_env().borrow().now_unix_millis() / 1_000;
-            let mut save = std::pin::pin!(do_save_all(&persist, &inbox, &ctx, home, db, now_secs));
+            let save = save_what_is_there(&persist, &inbox, &ctx, home, db, now_secs);
+            let mut save = std::pin::pin!(save);
             let outcome = tokio::select! {
                 biased;
                 outcome = &mut save => outcome,
@@ -255,6 +257,30 @@ pub async fn save_before_exit(
         outcome = outcome => outcome.unwrap_or_else(|_| late(limit)),
         () = rt.timer(limit) => late(limit),
     }
+}
+
+/// Save everything, unless this node is a replica that has only a part of what its primary has. Then the last snapshot
+/// is the best that there is, and it stays.
+async fn save_what_is_there(
+    persist: &Arc<PersistState>,
+    inbox: &Inbox,
+    ctx: &ServerContext,
+    home: ShardId,
+    db: u32,
+    now_secs: u64,
+) -> Result<(), String> {
+    if !replication::is_incomplete(ctx) {
+        let saved = do_save_all(persist, inbox, ctx, home, db, now_secs).await;
+        // It may have begun with that just now.
+        if saved.is_ok() || !replication::is_incomplete(ctx) {
+            return saved;
+        }
+    }
+    tracing::warn!(
+        "ironcache: this replica does not have everything from its primary yet, so it does not save anything; the \
+         last snapshot stays as it is"
+    );
+    Ok(())
 }
 
 /// Shard 0's duty to say what came of the save after a signal. The other shards and the main thread wait
@@ -362,6 +388,22 @@ mod tests {
         assert!(save.refuses_writes());
         drop(two);
         assert!(!save.refuses_writes());
+    }
+
+    /// A replica that has only a part of the data can stop. But it leaves the last snapshot alone.
+    #[tokio::test]
+    async fn a_replica_that_does_not_have_everything_stops_without_a_new_snapshot() {
+        use crate::test_support::{REPLICA, link_to_primary, one_of_two};
+        let ctx = one_of_two(REPLICA);
+        let link = link_to_primary(&ctx);
+        link.begin();
+        let persist = persist(1);
+        let (inbox, mut shards) = crate::coordinator::build_inboxes(1);
+        let home = ShardId { index: 1, total: 2 };
+        let saved = save_what_is_there(&persist, &inbox, &ctx, home, 0, 1_700_000_000);
+        assert_eq!(saved.await, Ok(()));
+        assert!(shards[0].try_recv().is_err(), "no shard has to write");
+        assert_eq!(persist.last_save(), 0);
     }
 
     #[test]

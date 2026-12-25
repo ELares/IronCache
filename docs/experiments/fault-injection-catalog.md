@@ -76,10 +76,9 @@ ADR-0014, so every path has at least one seeded scenario per relevant injector.
   snapshot (during the versioned cut traversal or the serialization stream) must
   leave the live dataset intact and the partial snapshot discardable, never
   half-applied. A torn-write or fsync-failure during snapshot output must fail
-  closed rather than emit a snapshot that loads as partial data. The diskless
-  full-sync receiver under the network injector (drops, partition mid-stream)
-  must abort gracefully into its separate arena without corrupting the live
-  dataset.
+  closed rather than emit a snapshot that loads as partial data. A replica whose
+  first copy breaks off under the network injector (drops, partition mid-stream)
+  must neither serve nor save the half of it that it has (REPLICATION.md).
 - Warm-restart path (#62, mmap state file plus pointer fixup): a crash injected
   during the graceful drain or during the `.meta` state-file write must abort the
   warm restart and fall back to a clean cold start with the reason logged, never a

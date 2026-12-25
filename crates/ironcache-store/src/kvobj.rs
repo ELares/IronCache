@@ -3001,23 +3001,9 @@ impl Entry {
         }
     }
 
-    /// Reconstruct the public [`KvObj`] transfer type from this stored entry (HA-5b #60:
-    /// the REVERSE of [`Self::from_kvobj`]). This is the OWNED, borrow-free per-entry
-    /// representation the forkless SNAPSHOT iterator emits: it carries everything a replica
-    /// needs to replay the write (the data type + encoding in the header, the key bytes, the
-    /// value -- string bytes or a deep-cloned collection -- and the TTL deadline). A replica
-    /// re-applies it through [`ShardStore::insert_object`](crate::ShardStore::insert_object),
-    /// which round-trips it back to an `Entry`.
-    ///
-    /// READ-ONLY over the existing blob/`CollEntry` fields: it adds NO per-key bytes and
-    /// does NOT touch the hot write path. The value is reconstructed FAITHFULLY: an
-    /// int-encoded string yields [`ValueRepr::Int`] (parsed from its canonical decimal
-    /// digits), an embstr/raw string yields [`ValueRepr::Inline`]/[`ValueRepr::Raw`] per the
-    /// stored encoding, and a collection yields the matching boxed [`ValueRepr`] variant by
-    /// DEEP-CLONING the stored `CollVal` (the only allocation on the snapshot path, bounded
-    /// per chunk). The reserved [`Header::snapshot_version`] is left at its default -- it is
-    /// not load-bearing for the snapshot (correctness comes from the HA-5a stream, not a
-    /// per-key version; see [`ShardStore::snapshot_chunk`](crate::ShardStore::snapshot_chunk)).
+    /// The same as an object of its own, with a copy of the value: the reverse of [`Self::from_kvobj`]. It has the
+    /// type, the encoding and the deadline of this one, so [`ShardStore::insert_object`](crate::ShardStore::insert_object)
+    /// puts the same entry into another store.
     #[must_use]
     pub fn to_kvobj(&self) -> KvObj {
         let data_type = self.data_type();

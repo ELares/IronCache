@@ -71,12 +71,11 @@ fn ctx_full(pass: Option<&str>, maxmemory: u64, policy: &str) -> ServerContext {
             cluster_node_id: "0000000000000000000000000000000000000000",
             run_id: "0000000000000000000000000000000000000000",
             cluster_enabled: false,
+            replication_protocol: 1,
         },
         cluster: None,
         raft: None,
-        repl_status: None,
-        in_sync_replicas: None,
-        repl_history_id: None,
+        replication: None,
         metrics_registry: None,
         persist_stats: None,
         process_memory: std::sync::Arc::new(ironcache_observe::ProcessMemoryGauge::new()),
@@ -555,125 +554,42 @@ fn info_text(c: &ServerContext, s: &mut ConnState, section: &[&[u8]]) -> String 
     }
 }
 
-/// HA-7e: with NO repl status cell (the default static path), INFO `# Replication` reports the
-/// byte-compatible standalone posture: role:master, connected_slaves:0, master_repl_offset:0.
 #[test]
-fn info_replication_default_is_standalone_master() {
-    let c = ctx(None); // ctx has repl_status: None
-    let mut s = state(&c);
-    let body = info_text(&c, &mut s, &[b"replication"]);
-    assert!(body.contains("# Replication\r\n"), "{body}");
-    assert!(body.contains("role:master\r\n"), "{body}");
-    assert!(body.contains("connected_slaves:0\r\n"), "{body}");
-    assert!(body.contains("master_repl_offset:0\r\n"), "{body}");
-    assert!(!body.contains("slave0:"), "{body}");
-}
-
-/// HA-7e: a master with a connected replica reports connected_slaves:1 + a slave0: line with
-/// the slave's offset + lag.
-#[test]
-fn info_replication_master_with_connected_slave() {
+fn info_and_wait_know_the_replicas() {
     let mut c = ctx(None);
-    let status = std::sync::Arc::new(ironcache_repl::ReplNodeStatus::new());
-    status.set_master_head(ironcache_repl::ReplOffset(200));
-    status.set_replica(0, ironcache_repl::ReplOffset(190)); // lag 10, no advertised id
-    c.repl_status = Some(status);
     let mut s = state(&c);
     let body = info_text(&c, &mut s, &[b"replication"]);
-    assert!(body.contains("role:master\r\n"), "{body}");
-    assert!(body.contains("connected_slaves:1\r\n"), "{body}");
-    // The slaveN line carries the offset + lag (the endpoint is a placeholder in the MVP
-    // handshake; the offset/lag are the load-bearing fields).
     assert!(
-        body.contains("state=online,offset=190,lag=10\r\n"),
+        body.contains("role:master\r\nconnected_slaves:0\r\n"),
         "{body}"
     );
-    assert!(body.contains("master_repl_offset:200\r\n"), "{body}");
-}
+    let wait: &[&[u8]] = &[b"WAIT", b"1", b"0"];
+    assert_eq!(run(&c, &mut s, wait), Value::Integer(0));
 
-/// #365 stage 3: with the replica's advertised id captured (stage 2) AND the cluster slot map
-/// holding that member, the `slaveN` line reports the replica's REAL advertised endpoint,
-/// resolved via `node_id_from_announce`, not the `ip=,port=0` placeholder.
-#[test]
-fn info_replication_resolves_the_replica_endpoint_from_the_slot_map() {
-    // The replica advertised this 40-hex announce id; its NodeId is the first 16 hex.
-    let replica_id = "aaaaaaaaaaaaaaaa000000000000000000000000";
-    let node_id = ironcache_raft_net::node_id_from_announce(replica_id).0;
-    let self_id = "1111111111111111111111111111111111111111";
-    let map = ironcache_cluster::SlotMap::build(
-        vec![
-            (
-                ironcache_cluster::NodeEntry {
-                    id: self_id.into(),
-                    host: "10.0.0.1".into(),
-                    port: 7001,
-                },
-                vec![[0, 16383]],
-            ),
-            (
-                ironcache_cluster::NodeEntry {
-                    id: replica_id.into(),
-                    host: "10.0.0.5".into(),
-                    port: 7005,
-                },
-                vec![],
-            ),
-        ],
-        self_id,
-    )
-    .expect("a full map with the replica as a no-slot member is valid");
-
-    let mut c = ctx(None);
+    let [me, other] = ["1", "2"].map(|digit| digit.repeat(40));
+    let nodes = [&me, &other].map(|id| {
+        let id = id.as_str().into();
+        let (host, port) = ("10.0.0.5".into(), 7005);
+        ironcache_cluster::NodeEntry { id, host, port }
+    });
+    let [mine, others] = nodes;
+    let nodes = vec![(mine, vec![[0, 16383]]), (others, vec![])];
+    let map = ironcache_cluster::SlotMap::build(nodes, &me).unwrap();
+    let replication = ironcache_repl::status::Replication::new("a run", 1);
+    let replication = std::sync::Arc::new(replication);
+    let pairing = ironcache_repl::pairing::Pairing::new(1, 1).unwrap();
+    let changes = std::sync::atomic::AtomicU64::new(190);
+    replication.set_head(0, std::sync::Arc::new(changes));
+    let link = replication.link_to_replica(&other, pairing, (0, 0));
+    link.complete(190, replication.now());
     c.cluster = Some(std::sync::Arc::new(map));
-    let status = std::sync::Arc::new(ironcache_repl::ReplNodeStatus::new());
-    status.set_master_head(ironcache_repl::ReplOffset(200));
-    status.set_replica(node_id, ironcache_repl::ReplOffset(190)); // lag 10, captured at attach
-    c.repl_status = Some(status);
-
-    let mut s = state(&c);
+    c.replication = Some(replication);
     let body = info_text(&c, &mut s, &[b"replication"]);
     assert!(
-        body.contains("slave0:ip=10.0.0.5,port=7005,state=online,offset=190,lag=10\r\n"),
-        "the slaveN line resolves the replica's real endpoint: {body}"
-    );
-}
-
-/// #365 stage 3 fallback: without a cluster (standalone) the endpoint stays the `ip=,port=0`
-/// placeholder; the offset/lag are still real, so an operator loses nothing load-bearing.
-#[test]
-fn info_replication_replica_endpoint_is_a_placeholder_without_a_cluster() {
-    let mut c = ctx(None); // no cluster set
-    let status = std::sync::Arc::new(ironcache_repl::ReplNodeStatus::new());
-    status.set_master_head(ironcache_repl::ReplOffset(200));
-    status.set_replica(0xABCD, ironcache_repl::ReplOffset(190)); // an id, but no cluster to resolve it
-    c.repl_status = Some(status);
-    let mut s = state(&c);
-    let body = info_text(&c, &mut s, &[b"replication"]);
-    assert!(
-        body.contains("slave0:ip=,port=0,state=online,offset=190,lag=10\r\n"),
+        body.contains("slave0:ip=10.0.0.5,port=7005,state=online,offset=190,lag="),
         "{body}"
     );
-}
-
-/// HA-7e: a replica reports role:replica, its master endpoint, master_link_status, the offsets,
-/// and slave_read_only:1.
-#[test]
-fn info_replication_replica_view() {
-    let mut c = ctx(None);
-    let status = std::sync::Arc::new(ironcache_repl::ReplNodeStatus::new());
-    status.set_replica_attached("10.0.0.9", 6400, ironcache_repl::ReplOffset(50));
-    status.set_observed_master_head(ironcache_repl::ReplOffset(60));
-    status.set_replica_applied(ironcache_repl::ReplOffset(58));
-    c.repl_status = Some(status);
-    let mut s = state(&c);
-    let body = info_text(&c, &mut s, &[b"replication"]);
-    assert!(body.contains("role:replica\r\n"), "{body}");
-    assert!(body.contains("master_host:10.0.0.9\r\n"), "{body}");
-    assert!(body.contains("master_port:6400\r\n"), "{body}");
-    assert!(body.contains("master_link_status:up\r\n"), "{body}");
-    assert!(body.contains("slave_read_only:1\r\n"), "{body}");
-    assert!(body.contains("slave_repl_offset:58\r\n"), "{body}");
-    assert!(body.contains("master_repl_offset:60\r\n"), "{body}");
+    assert_eq!(run(&c, &mut s, wait), Value::Integer(1));
 }
 
 // -- Data commands (PR-2a) through dispatch over a real ShardStore. --

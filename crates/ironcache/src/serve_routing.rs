@@ -11,6 +11,8 @@ use super::{
     run_by_itself, try_handle_pubsub, try_raft_cluster_mutator, watch_across_shards,
 };
 use crate::coordinator;
+use crate::locks::{Access, whole_shard};
+use crate::replication;
 use ironcache_env::{Clock, Monotonic, SystemEnv};
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
@@ -21,17 +23,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Whether THIS node's replica link is currently IN SYNC within the configured
-/// `replica_max_lag` (HA-8 replica-read staleness bound): the HA-7e `is_in_sync` signal off
-/// `ctx.repl_status` (link up AND lag <= max_lag). Returns `false` when there is no repl-status
-/// cell (the default static / non-raft path), which combined with the `readonly` gate keeps that
-/// path's routing byte-unchanged (it never reaches the replica-serve leg anyway). Cold: reads a
-/// handful of atomics off the node-level status cell, never per stored key.
-pub(crate) fn replica_read_in_sync(ctx: &ServerContext) -> bool {
-    ctx.repl_status
-        .as_ref()
-        .is_some_and(|s| s.is_in_sync(ctx.boot.replica_max_lag))
-}
+/// Says for a slot whether this node can answer reads from the copy that it has as a replica
+/// ([`replication::may_read`]). `None` if the client has not said that this is good enough for it (`READONLY`).
+pub(crate) type MayRead<'a> = Option<&'a dyn Fn(u16) -> bool>;
 
 /// The HA-6 migration context the redirect needs that the static/WATCH paths do NOT: whether the
 /// connection set the one-shot `ASKING` flag, and a resolver telling whether a given CLIENT-VISIBLE
@@ -102,22 +96,18 @@ pub(crate) fn shard_owner_home(ctx: &ServerContext, home: ShardId) -> Option<Sha
 ///   `-CROSSSLOT` and this is checked BEFORE ownership (a cross-slot command is CROSSSLOT even
 ///   when none of its slots is local, matching Redis), so cluster mode never scatters a
 ///   cross-slot multi-key command.
-/// - A single resolved slot NOT owned by this node yields `-MOVED <slot> <owner host:port>`;
-///   an owned (or co-located + owned) slot yields `None` and falls through unchanged.
+/// - A single resolved slot NOT owned by this node yields `-MOVED <slot> <owner host:port>`, or
+///   `-CLUSTERDOWN` if nobody owns it; an owned (or co-located + owned) slot yields `None` and
+///   falls through unchanged.
 ///
 /// A malformed / short request that yields no key ([`route::KeySpec::None`]) returns `None`, so
 /// the home handler emits the proper error rather than a redirect.
-// It takes many orthogonal inputs (the map, the command's class + key spec, two read-gate flags, the
-// migration context, and the shard-owner home). Bundling them would obscure more than it clarifies, so
-// allow the extra parameter.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cluster_redirect(
     map: &ironcache_cluster::SlotMap,
     route: route::CommandClass,
     cmd_upper: &[u8],
     request: &Request,
-    readonly: bool,
-    replica_in_sync: bool,
+    may_read: MayRead<'_>,
     migration: Option<&MigrationCtx<'_>>,
     home_owner: Option<ShardId>,
 ) -> Option<ironcache_protocol::ErrorReply> {
@@ -131,22 +121,9 @@ pub(crate) fn cluster_redirect(
         route::CommandClass::AlwaysHome | route::CommandClass::WholeKeyspace => return None,
     };
 
-    // HA-7d replica-read gate (REPLICA_READ.md #147): a READ on a READONLY connection MAY be
-    // served locally by a replica of the slot. A WRITE never is (it returns MOVED to the owner),
-    // and a non-READONLY connection never is (the default strong-read behavior). The command's
-    // write-ness comes from the #89 registry (`is_write`); an unknown command is treated as a
-    // write (conservative), so a replica never serves an unrecognized command locally.
-    //
-    // HA-8 REPLICA-READ STALENESS BOUND (REPLICA_READ.md, finishing the 7d TODO): a replica may
-    // serve the READONLY read ONLY while WITHIN the lag bound (link up AND lag <= max_lag, the
-    // HA-7e `is_in_sync` signal, threaded in as `replica_in_sync`). Past the bound (or link down)
-    // it is NOT in sync, so `replica_serves` is false and the slot it replicates-but-does-not-own
-    // returns MOVED to the OWNER -- a stale replica never serves a stale read. In the default
-    // static path there is no replication, so the caller passes `replica_in_sync = false` AND
-    // `readonly` is the only other gate, keeping that path byte-unchanged (a static node owns its
-    // slots, so it never reaches the replica leg regardless).
-    let replica_serves =
-        readonly && replica_in_sync && !ironcache_server::command_spec::is_write(cmd_upper);
+    // A replica answers reads only (REPLICA_READ.md #147). What the command registry (#89) does not know counts as a
+    // write.
+    let may_read = may_read.filter(|_| !ironcache_server::command_spec::is_write(cmd_upper));
 
     // (b) reduce the key(s) to a slot via the CLIENT-VISIBLE key_slot (CRC16 + hash-tag) and
     // apply the ONE shared redirect rule (CROSSSLOT-before-MOVED). The `route::KeySpec` is just
@@ -155,20 +132,12 @@ pub(crate) fn cluster_redirect(
     match spec {
         // No routable key (malformed / short): fall through, the handler errors properly.
         route::KeySpec::None => None,
-        route::KeySpec::One(k) => redirect_for_keys(
-            map,
-            std::iter::once(k),
-            replica_serves,
-            migration,
-            home_owner,
-        ),
-        route::KeySpec::Many(keys) => redirect_for_keys(
-            map,
-            keys.iter().copied(),
-            replica_serves,
-            migration,
-            home_owner,
-        ),
+        route::KeySpec::One(k) => {
+            redirect_for_keys(map, std::iter::once(k), may_read, migration, home_owner)
+        }
+        route::KeySpec::Many(keys) => {
+            redirect_for_keys(map, keys.iter().copied(), may_read, migration, home_owner)
+        }
     }
 }
 
@@ -183,8 +152,8 @@ pub(crate) fn cluster_redirect(
 /// - reduce each key to its slot via [`ironcache_protocol::key_slot`] (CRC16/XMODEM + hash-tag);
 /// - if any key's slot differs from the first key's slot -> `-CROSSSLOT` (checked BEFORE
 ///   ownership: a cross-slot request is CROSSSLOT even when none of its slots is local);
-/// - else the request resolves to ONE slot -> `-MOVED <slot> <owner host:port>` if this node
-///   does not own it, else `None`.
+/// - else the request resolves to ONE slot -> `-MOVED <slot> <owner host:port>` if another node
+///   owns it, `-CLUSTERDOWN` if nobody does, else `None`.
 ///
 /// An EMPTY key sequence yields `None` (no routable key: the home handler errors properly); it
 /// cannot occur for a well-formed command but is handled defensively rather than indexing.
@@ -196,7 +165,7 @@ pub(crate) fn cluster_redirect(
 pub(crate) fn redirect_for_keys<'a, I>(
     map: &ironcache_cluster::SlotMap,
     keys: I,
-    replica_serves: bool,
+    may_read: MayRead<'_>,
     migration: Option<&MigrationCtx<'_>>,
     home_owner: Option<ShardId>,
 ) -> Option<ironcache_protocol::ErrorReply>
@@ -224,93 +193,41 @@ where
             return decision.into_reply();
         }
     }
-    // All keys co-locate on one non-migrating slot: MOVED if this node neither owns nor (read-only)
-    // replicates it. `replica_serves` carries the HA-7d READONLY-read gate (see `moved_if_unowned`).
-    moved_if_unowned(map, first_slot, replica_serves, home_owner)
+    // All keys co-locate on one non-migrating slot.
+    let may_read = |slot| may_read.is_some_and(|may_read| may_read(slot));
+    moved_if_unowned(map, first_slot, may_read, home_owner)
 }
 
-/// THE WRITE-SIDE replication guardrail decision (ADR-0026, Redis `min-replicas-to-write`). Returns
-/// `Some(-NOREPLICAS)` when a WRITE to a slot THIS node owns must be REJECTED because fewer than
-/// `min_replicas_to_write` replicas are currently in sync, else `None` (the write proceeds).
+/// `-NOREPLICAS` if the command changes data, and there are fewer than `min_replicas_to_write` replicas that have a
+/// copy of this node which is not older than `min_replicas_max_lag` seconds (ADR-0026). So what a client has been told
+/// is done is hardly ever lost with this node.
 ///
-/// The CALLER has already established `ctx.boot.min_replicas_to_write > 0` (the byte-unchanged
-/// short-circuit) and that the redirect returned `None` (so a keyed slot here is OWNED, not foreign
-/// / read-replica-served). This function applies the remaining gates and is otherwise a PURE
-/// decision over the context + the parsed request (it reads only the count atomic + the slot map +
-/// the registry `is_write` bit; no store, no time, no rand):
-///
-/// 1. ONLY WRITES: a read command is never blocked (`is_write` from the #89 registry). An unknown
-///    command is conservatively a write, but the redirect already passed it, so it is keyless/admin
-///    (gate 3 then exempts it).
-/// 2. ONLY in raft-mode with the count cell present (`ctx.in_sync_replicas` is `Some` iff raft-mode,
-///    the same gate the cell is created under). `None` -> no guardrail (defensive; the caller's
-///    `> 0` gate plus a static node having no cell already excludes this).
-/// 3. ONLY OWNED KEYED slots: a keyless / admin / whole-keyspace command carries no slot, so it is
-///    EXEMPT (Redis gates `min-replicas-to-write` on the per-command `is-write` + a key; a keyless
-///    admin write like FLUSHALL is not slot-replicated through this path). A keyed command's slot is
-///    resolved via the CLIENT-VISIBLE `key_slot`; the redirect guarantees this node OWNS it.
-/// 4. THE QUORUM: reject when the in-sync replica count (`InSyncReplicas::count`, ONE relaxed load)
-///    is BELOW `min_replicas_to_write`.
+/// This is `min-replicas-to-write` of Redis. As there, it is off if one of the two is 0, and it also holds for a
+/// command that changes all the data. Somebody else counts the replicas ([`crate::replication`]). This only looks at
+/// the result, so it does not cost much.
 pub(crate) fn write_guardrail(
     ctx: &ServerContext,
     route: route::CommandClass,
     cmd_upper: &[u8],
     request: &Request,
 ) -> Option<ironcache_protocol::ErrorReply> {
-    // (1) ONLY WRITES. A read is never blocked.
-    if !ironcache_server::command_spec::is_write(cmd_upper) {
+    let least = ctx.boot.min_replicas_to_write as usize;
+    let is_off = least == 0 || ctx.boot.min_replicas_max_lag == 0;
+    if is_off || !ironcache_server::command_spec::is_write(cmd_upper) {
         return None;
     }
-    // (2) The count cell exists ONLY in raft-mode (the same gate it is created under). Without it
-    // there is no replication to gate on, so the guardrail does not apply.
-    let in_sync = ctx.in_sync_replicas.as_deref()?;
-
-    // (3) ONLY a KEYED slot this node OWNS. A keyless / admin / whole-keyspace command carries no
-    // routable slot, so it is exempt (mirrors `cluster_redirect`'s keyless exemption). For a keyed
-    // command we resolve its CLIENT-VISIBLE slot; the redirect already ensured this node owns it
-    // (a foreign slot returned MOVED above and never reaches here), so an owned keyed write is the
-    // only case that proceeds to the quorum check.
-    let has_owned_keyed_slot = match route {
+    let replication = ctx.replication.as_deref()?;
+    let changes_data = match route {
         route::CommandClass::KeyedSingle => route::single_key(request).is_some(),
-        route::CommandClass::KeyedMulti => {
-            // A multi-key write co-locates on one owned slot (CROSSSLOT was rejected by the redirect
-            // above), so the presence of any key means an owned keyed slot is being written.
-            !matches!(
-                route::command_keys(cmd_upper, request),
-                route::KeySpec::None
-            )
-        }
-        // No slot: keyless / admin / whole-keyspace writes are exempt (not slot-replicated here).
-        route::CommandClass::AlwaysHome | route::CommandClass::WholeKeyspace => false,
+        route::CommandClass::KeyedMulti => !matches!(
+            route::command_keys(cmd_upper, request),
+            route::KeySpec::None
+        ),
+        route::CommandClass::WholeKeyspace => true,
+        route::CommandClass::AlwaysHome => false,
     };
-    if !has_owned_keyed_slot {
-        return None;
-    }
-
-    // (4) THE QUORUM: reject when too few replicas are currently in sync. ONE relaxed atomic load,
-    // delegated to the pure decision so the gate is unit-testable without a ServerContext.
-    write_guardrail_decision(ctx.boot.min_replicas_to_write, in_sync.count())
-}
-
-/// THE PURE write-side quorum decision (ADR-0026), split out of [`write_guardrail`] so the
-/// reject/allow rule is unit-testable over plain values (no `ServerContext`, no atomics, no I/O).
-/// Returns `Some(-NOREPLICAS)` when the live `in_sync_count` is BELOW the required
-/// `min_replicas_to_write`, else `None` (the write proceeds). The CALLER has already applied the
-/// is-write / owned-keyed-slot / raft-mode gates; this is only the final count compare.
-///
-/// `min_required == 0` would never reach here (the hot-path caller short-circuits on `> 0` before
-/// touching the count), but it is handled correctly anyway: `count >= 0` always holds, so it
-/// returns `None` (allow), which is the byte-unchanged default.
-#[must_use]
-pub(crate) fn write_guardrail_decision(
-    min_required: u32,
-    in_sync_count: usize,
-) -> Option<ironcache_protocol::ErrorReply> {
-    if (in_sync_count as u64) < u64::from(min_required) {
-        Some(ironcache_protocol::ErrorReply::no_replicas())
-    } else {
-        None
-    }
+    let has_enough = replication.good_replicas().unwrap_or(0) >= least;
+    (changes_data && !has_enough).then(ErrorReply::no_replicas)
 }
 
 /// The outcome of the HA-6 migration redirect decision for one slot's keys. Distinct from a bare
@@ -500,26 +417,21 @@ fn migration_decision(
     }
 }
 
-/// `Some(-MOVED <slot> <owner host:port>)` when THIS node does not own `slot` (and does not serve
-/// it as a read-only replica), else `None`.
+/// `Some(-MOVED <slot> <owner host:port>)` when THIS node does not own `slot`, else `None`.
 ///
-/// `replica_serves` is the HA-7d replica-read gate: `true` when the request is a READ on a
-/// READONLY connection (computed by the caller from `conn.readonly && !is_write`). When set, a
-/// slot this node does NOT own but has a copy of, because its primary owns it ([`SlotMap::copies`]), is
-/// served LOCALLY (returns `None`), the replica-read leg of REPLICA_READ.md #147. A write, a
-/// non-READONLY read, or a slot this node neither owns nor replicates still returns `-MOVED` to
-/// the OWNER. `replica_serves` is `false` for every non-replica/non-readonly path, so the default
-/// (owner-only) routing is byte-unchanged.
+/// A slot that nobody has gets `-CLUSTERDOWN`, as in Redis. That is also how it looks to a node that has just started
+/// and does not know the state of the cluster yet: if it took a write now, whoever has the slot would not know of it.
+///
+/// `may_read` tells for a slot of another node whether this is a read that this node can answer from the copy that it
+/// has as a replica (REPLICA_READ.md #147).
 ///
 /// The redirect target is the OWNER node's advertised `host:port` (what the client should dial),
 /// never the bind address. `moved_target` resolves the owner's advertised endpoint under the
-/// node lock (the COLD redirect path); the `?` on its `None` (an unassigned slot) is defensive
-/// (an empty-self / mid-formation node may not yet own the slot, so we simply do not redirect
-/// rather than dial a nonexistent owner).
-fn moved_if_unowned(
+/// node lock (the COLD redirect path).
+pub(crate) fn moved_if_unowned(
     map: &ironcache_cluster::SlotMap,
     slot: u16,
-    replica_serves: bool,
+    may_read: impl FnOnce(u16) -> bool,
     home_owner: Option<ShardId>,
 ) -> Option<ironcache_protocol::ErrorReply> {
     // SHARD-OWNERS (#517 PR4): the projection map has N nodes (one per shard), but every shard shares
@@ -539,22 +451,18 @@ fn moved_if_unowned(
             &format!("{host}:{port}"),
         ));
     }
-    if map.owns(slot) {
+    if map.owns(slot) || may_read(slot) {
         return None;
     }
-    // HA-7d replica read: a READONLY read for a slot this node replicates is served locally.
-    if replica_serves && map.copies(slot) {
-        return None;
-    }
-    let (host, port) = map.moved_target(slot)?;
+    let owner = map.moved_target(slot);
     if map.owns(slot) {
         // It has become this node's in the meantime, for example by a failover.
         return None;
     }
-    Some(ironcache_protocol::ErrorReply::moved(
-        slot,
-        &format!("{host}:{port}"),
-    ))
+    match owner {
+        Some((host, port)) => Some(ErrorReply::moved(slot, &format!("{host}:{port}"))),
+        None => Some(ErrorReply::clusterdown_slot_unserved()),
+    }
 }
 
 /// HA-6: consume the one-shot `ASKING` flag for THIS command and return whether it was set.
@@ -579,6 +487,9 @@ pub(crate) fn consume_one_shot_asking(cmd_upper: &[u8], conn: &mut ConnState) ->
 /// The reply that sends the client to another node of the cluster, if the command belongs there
 /// (CLUSTER_CONTRACT.md #70, slice 2): `-MOVED` or `-ASK`, or an error such as `-CROSSSLOT`.
 ///
+/// A command that changes everything on a node, like `FLUSHALL`, belongs to no node in particular. A replica only
+/// refuses it: `-READONLY`.
+///
 /// `ctx.cluster` is `Some` ONLY when cluster mode is enabled AND a topology is configured, so a
 /// standalone (or topology-less) node skips this entirely (Redis parity: a non-cluster node never sends
 /// MOVED).
@@ -592,6 +503,9 @@ pub(crate) async fn redirect_elsewhere(
 ) -> Option<ironcache_protocol::ErrorReply> {
     let (ctx, home) = (here.ctx, here.id);
     let map = ctx.cluster.as_deref()?;
+    if map.is_replica() && whole_shard(cmd_upper, request) == Some(Access::Write) {
+        return Some(ErrorReply::read_only());
+    }
     if cmd_upper == b"WATCH" || ironcache_server::is_blocking_pop(cmd_upper) {
         // These have keys, though they are not routed by them. A replica may not serve either: WATCH
         // guards a write, and a pop is one. Neither takes part in the ASK handshake of a migration: they
@@ -601,7 +515,7 @@ pub(crate) async fn redirect_elsewhere(
             route::KeySpec::One(key) => vec![key],
             route::KeySpec::Many(keys) => keys,
         };
-        return redirect_for_keys(map, keys, false, None, shard_owner_home(ctx, home));
+        return redirect_for_keys(map, keys, None, None, shard_owner_home(ctx, home));
     }
     // HA-6 MULTI-SHARD EXACT PRESENCE (COORDINATOR.md #107): while a slot is on its way to another node,
     // each key of it is served by the node that has it, so this node has to know which it has. A key may
@@ -628,13 +542,13 @@ pub(crate) async fn redirect_elsewhere(
         asking,
         key_present: &key_present,
     };
+    let may_read: &dyn Fn(u16) -> bool = &|slot| replication::may_read(ctx, slot);
     cluster_redirect(
         map,
         class,
         cmd_upper,
         request,
-        conn.readonly,
-        replica_read_in_sync(ctx),
+        conn.readonly.then_some(may_read),
         Some(&mig),
         shard_owner_home(ctx, home),
     )
@@ -968,7 +882,7 @@ pub(crate) async fn route_and_dispatch(
     // (`None`) falls through to the normal routing + dispatch. Split out so this router stays small.
     if !conn.in_multi {
         if let Some(close) = try_handle_pubsub(
-            conn, home, inbox, push_tx, shed_flag, state_rc, &cmd_upper, request, out,
+            ctx, conn, home, inbox, push_tx, shed_flag, state_rc, &cmd_upper, request, out,
         )
         .await
         {
@@ -1032,26 +946,11 @@ pub(crate) async fn route_and_dispatch(
         return false;
     }
 
-    // WRITE-SIDE REPLICATION GUARDRAIL (ADR-0026, Redis `min-replicas-to-write`). After the
-    // redirect above returned `None` (so this node OWNS the keyed slot, or the command is
-    // keyless/admin), an owned WRITE is REJECTED with `-NOREPLICAS Not enough good replicas to
-    // write.` when too few replicas are currently in sync -- so an ACKNOWLEDGED write is known to
-    // be on at least `min_replicas_to_write` replicas, bounding the failover loss window.
-    //
-    // BYTE-UNCHANGED at the default: the FIRST gate is `min_replicas_to_write > 0`. With the
-    // guardrail at its default-disabled 0 this whole block short-circuits BEFORE touching the
-    // count atomic, the map, or `is_write` -- the write hot path is byte-identical to before. The
-    // check applies ONLY to WRITES (`is_write`), ONLY to slots this node OWNS (the redirect already
-    // sent foreign / read-replica-served slots away), and ONLY in raft-mode (the count cell is
-    // `Some` only there). Reads are never blocked.
-    if ctx.boot.min_replicas_to_write > 0 {
-        if let Some(reply) = write_guardrail(ctx, class, &cmd_upper, request) {
-            state_rc.borrow_mut().counters.on_command();
-            encode_into(out, &ironcache_server::Value::error(reply), conn.proto);
-            // Short-circuit WITHOUT closing the connection: the client may retry once enough
-            // replicas are back in sync (the same non-closing contract as the redirect above).
-            return false;
-        }
+    if let Some(error) = write_guardrail(ctx, class, &cmd_upper, request) {
+        state_rc.borrow_mut().counters.on_command();
+        encode_into(out, &ironcache_server::Value::error(error), conn.proto);
+        // The client may try it again once there are enough replicas.
+        return false;
     }
 
     // RAFT-MODE CLUSTER MUTATOR -> PROPOSAL (HA-4c). A `CLUSTER ADDSLOTS / ADDSLOTSRANGE /
@@ -1137,7 +1036,7 @@ pub(crate) async fn route_and_dispatch(
                 state_rc.borrow().counters.on_local_served();
             }
             let node_keyspace = node_keyspace(ctx, inbox, home, conn.db, &cmd_upper, request).await;
-            let turn = match inbox.turn(request).await {
+            let turn = match inbox.turn(ctx, request).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     state_rc.borrow_mut().counters.on_command();

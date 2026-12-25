@@ -41,6 +41,7 @@ pub mod dispatch;
 pub mod glob;
 pub mod memory;
 pub mod rdb;
+pub mod replication;
 pub mod route;
 pub mod subcommands;
 pub mod tracking;
@@ -83,10 +84,11 @@ pub use dispatch::{
     EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE, MemoryFn,
     RollupFn, ServerContext, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce, acl_resolve_if_stale,
     dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace, dispatch_with_cmd,
-    exec_denies, in_sync_replica_count, is_logged_out, look_up, maybe_hot_swap_policy, must_log_in,
-    parse_bgsave, parse_shutdown, refuse, subscription_denies,
+    exec_denies, is_logged_out, look_up, maybe_hot_swap_policy, must_log_in, parse_bgsave,
+    parse_shutdown, refuse, replicas_up_to_date, subscription_denies,
 };
 pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room, room_needed};
+pub use replication::replication_info;
 pub use route::{CommandClass, KeySpec, Layout, classify, command_keys, single_key};
 
 // Re-export the Raft control-plane handle (HA-4c) carried by `ServerContext::raft`, so the
@@ -96,16 +98,6 @@ pub use route::{CommandClass, KeySpec, Layout, classify, command_keys, single_ke
 // Raft membership path (HA-prod-membership): MEET -> AddLearner, auto-promote, FORGET -> RemoveVoter.
 pub use ironcache_raft_net::{
     ClusterConfig, MembershipOutcome, ProposeOutcome, RaftHandle, Status,
-};
-
-// Re-export the replication STATUS types (HA-7e) carried by `ServerContext::repl_status`, so the
-// serve layer (and the binary's repl tasks that publish to it) can name them via
-// `ironcache_server::{ReplNodeStatus, ...}` without each taking its own repl dependency edge. The
-// INFO `# Replication` section + CLUSTER SHARDS render from a `ReplStatusSnapshot`; HA-8 consumes
-// `replica_is_in_sync` / `ReplNodeStatus::is_in_sync` as the promotion gate.
-pub use ironcache_repl::{
-    InSyncReplicas, LinkStatus, ReplId, ReplNodeStatus, ReplRole, ReplStatusSnapshot, ReplicaLag,
-    replica_is_in_sync,
 };
 
 // Re-export the observe types the binary supplies to dispatch (the memory figures of the

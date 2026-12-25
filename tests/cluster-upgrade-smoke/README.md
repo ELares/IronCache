@@ -1,36 +1,31 @@
 # Cluster rolling-upgrade docker smoke (#630)
 
-A live, on-demand docker smoke for `ironcache upgrade --cluster`: it rolls a real 3-node raft
-cluster from one binary version to the next **under continuous write load**, replica-first with the
-RPO=0 failover-freeze fence, and asserts the properties the decomposed unit tests + DST cannot
-observe (they stub the live cluster signals).
-
-It reliably reproduced the bugs #630 was filed to catch (#733 driver false-success, #728/#735 the
-post-promotion CLUSTER SHARDS membership drift) and is now the standing regression gate for them.
+A live, on-demand docker smoke for `ironcache upgrade --cluster`: it takes a real 3-node raft
+cluster from one binary version to the next **under continuous write load**, with containers that are
+replaced one after the other. Its predecessor found the bugs #733 (the driver reported success too
+early) and #728/#735 (it lost track of the nodes after a failover).
 
 ## What it asserts
 
-1. the driver reports **SUCCESS**;
+1. the command reports **SUCCESS**;
 2. **every node -- including the old primary -- reaches the target version** (regression gate for
    [#733], where the old primary was silently left on the old binary);
 3. **zero acked-write loss** across the roll (RPO=0, the durability guarantee);
-4. only a **brief, bounded write-pause** (< 5% of writes): the RPO=0 fence deliberately
-   `CLIENT PAUSE WRITE`s the old primary for the drain window, and this single-entry writer also
-   blips when its entry node is recreated -- so a short pause is expected + correct; a SUSTAINED
-   outage (the cluster going unavailable) is the real failure this catches.
+4. only a **brief, bounded write-pause** (< 5% of writes): writes wait while a replica takes over
+   (`CLIENT PAUSE`), and this single-entry writer also blips when its entry node is recreated -- so a
+   short pause is expected + correct; a SUSTAINED outage (the cluster going unavailable) is the
+   real failure this catches.
 
 ## Why its own topology
 
-This is a **1-master + in-sync-replica** cluster (node-1 owns all 16384 slots; node-2/3 attach as
-replicas at runtime), which is what a replica-first-then-promote rolling upgrade needs. That is
-deliberately different from `deploy/compose/docker-compose.cluster.yml`, which is a 3-way **sharded,
-no-replica** topology on a single published image -- not drivable by a rolling upgrade. It is also
-single-shard (`shards = 1`): the HA replica path is single-shard by design (see [#731]), so a
-multi-shard node cannot deliver RPO=0 on promotion.
+Here node 1 owns all 16384 slots, node 3 becomes its replica at runtime, and node 2 only votes. That is
+the smallest cluster in which a replica can take the place of a primary while the third node keeps the
+majority. It is deliberately different from `deploy/compose/docker-compose.cluster.yml`, whose three nodes
+all have slots and no replicas: `ironcache upgrade --cluster` refuses such a cluster.
 
 The two node binaries come from **one source tree** and differ only by the compile-time
-`IRONCACHE_BUILD_VERSION` stamp (v1 = 1.0.0, v2 = 2.0.0); v2 also carries the `upgrade --cluster`
-driver. So this harness builds them from source rather than committing ~130MB artifacts.
+`IRONCACHE_BUILD_VERSION` stamp (v1 = 1.0.0, v2 = 2.0.0). So this harness builds them from source rather
+than committing ~130MB artifacts.
 
 ## Prerequisites
 
@@ -53,12 +48,10 @@ cd tests/cluster-upgrade-smoke
 
 ## Not a required CI gate
 
-This boots real containers and forms a live raft quorum, which is **not** how this repo runs CI
-(docker is used there only to build images on tags and to `config`-validate compose). Live 3-node
-raft formation is also load-sensitive/flaky, which is why the in-process cousin
-`crates/ironcache/tests/cluster_upgrade_live.rs` is `#[ignore]`d (nightly-only). Run this smoke
-**on demand / nightly on a docker host**, not as a required PR check. The always-on CI proof of the
-safety mechanism is the deterministic single-node freeze-seam test (`freeze_seam_holds_a_real_write`).
+This needs a Docker host, which CI only uses to build images and to check the compose files. CI has the
+same with processes in place of containers, and with one version that is started again:
+`an_upgrade_of_a_cluster_loses_nothing` in `crates/ironcache/tests/cluster_processes.rs`. Run this smoke
+**on demand** before a release, or when something about containers has changed.
 
 ## Files
 
@@ -67,15 +60,14 @@ safety mechanism is the deterministic single-node freeze-seam test (`freeze_seam
 | `build.sh` | build the two versioned node binaries + the driver-runner image from source |
 | `smoke.sh` | the orchestrator: bring up, form, replicate, load, roll, verify, assert, tear down |
 | `docker-compose.smoke.yml` | the 3-node master+replica cluster (bind-mounts `bin/ironcache-${IC_VER_N}`) |
-| `config/node{1,2,3}.toml` | per-node server config (single-shard, raft, node-1 owns all slots) |
-| `inventory.toml` | the driver's static actuation map (compose-network addresses) |
+| `config/node{1,2,3}.toml` | per-node server config (raft, node-1 owns all slots) |
+| `inventory.toml` | how the command reaches the nodes (compose-network addresses) |
 | `recreate.sh` | the `--actuator-command`: bump a node's binary tag + `--force-recreate` it |
 | `load.sh` / `verify.sh` | the writer (record every acked key) / the post-roll zero-loss verifier |
 | `Dockerfile.driver` | the driver-runner image (glibc + docker CLI + compose plugin) |
 | `versions.env.example` | the all-v1 baseline `smoke.sh` seeds `versions.env` from |
 
 [#630]: https://github.com/ELares/IronCache/issues/630
-[#731]: https://github.com/ELares/IronCache/issues/731
 [#733]: https://github.com/ELares/IronCache/issues/733
 [#728]: https://github.com/ELares/IronCache/issues/728
 [#735]: https://github.com/ELares/IronCache/issues/735

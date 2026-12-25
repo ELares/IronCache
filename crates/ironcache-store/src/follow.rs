@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Keeping a copy of a shard up to date somewhere else, such as in a snapshot, or in the process that
-//! takes over in a live upgrade.
+//! Keeping a copy of a shard up to date somewhere else, such as in a snapshot, on a replica, or in the
+//! process that takes over in a live upgrade.
 //!
 //! Whoever does that *follows* the shard ([`ShardStore::follow`]). From then on the store knows how far
 //! this follower is, and [`ShardStore::take_news`] has what is new since the last time. That is not what
@@ -22,13 +22,19 @@
 //! **Order.** The news of one call has to be passed on in the order above, and after the news of the call
 //! before. If a key changes between the call and the moment when the follower looks it up, it is in the
 //! news again the next time, so nothing is lost by that.
+//!
+//! **How far a copy is.** The store counts its changes ([`ShardStore::changes`]). Whoever has passed on
+//! all news when the count was `n` has everything up to the change `n`.
 
 use crate::freeze::FrozenSlot;
 use crate::key_set::KeySet;
 use crate::{ShardStore, slot_index};
 use ironcache_storage::{AccountingHook, EvictionHook};
+use std::fmt;
 use std::mem::take;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
 
 /// Somebody who follows a store. It is a stranger to every other store, also to one that takes the place
 /// of the one it follows.
@@ -44,11 +50,37 @@ pub enum BeginsWith {
     Everything,
 }
 
+/// The keys that a follower wants, if those are not all ([`ShardStore::follow_some`]).
+#[derive(Clone)]
+pub struct Wanted(Arc<IsWanted>);
+
+type IsWanted = dyn Fn(&[u8]) -> bool + Send + Sync;
+
+impl Wanted {
+    /// All keys that `is_wanted` is true for.
+    pub fn new(is_wanted: impl Fn(&[u8]) -> bool + Send + Sync + 'static) -> Self {
+        Wanted(Arc::new(is_wanted))
+    }
+
+    /// Whether `key` is one of them.
+    #[must_use]
+    pub fn has(&self, key: &[u8]) -> bool {
+        (self.0)(key)
+    }
+}
+
+impl fmt::Debug for Wanted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Wanted")
+    }
+}
+
 /// What a follower does not have yet ([`ShardStore::take_news`]).
 pub struct News {
     /// First, it has to remove all keys of these databases.
     pub emptied: Vec<u32>,
-    /// Then it has to add those in this table. If there is no table here, it has got them all.
+    /// Then it has to add those in this table, as far as it wants them. If there is no table here, it has got
+    /// them all.
     pub table: Option<FrozenSlot>,
     /// Then it has to look up what is at these keys now. None of them is in `table`. As long as there are
     /// tables, they are only here if they get too many.
@@ -73,6 +105,12 @@ impl ChangedKeys {
         self.of_db.is_empty()
     }
 
+    /// About how much memory they take.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.of_db.iter().map(|(_, keys)| keys.bytes()).sum()
+    }
+
     /// The keys with their databases. Those of one database are in the order in which they have changed
     /// for the first time.
     pub fn iter(&self) -> impl Iterator<Item = (u32, &[u8])> + '_ {
@@ -85,9 +123,13 @@ impl ChangedKeys {
 #[derive(Debug)]
 pub(crate) struct Follower {
     id: FollowerId,
+    /// `None`: it wants all keys.
+    wanted: Option<Wanted>,
     of_db: Vec<Progress>,
     /// How much memory all [`Progress::changed`] take ([`KeySet::bytes`]).
     names: usize,
+    /// It waits for news ([`ShardStore::poll_news`]).
+    waiting: Option<Waker>,
 }
 
 /// How far a follower is with one database.
@@ -102,15 +144,17 @@ struct Progress {
 }
 
 impl Follower {
-    fn new(id: FollowerId, databases: usize, next: usize) -> Self {
+    fn new(id: FollowerId, wanted: Option<Wanted>, databases: usize, next: usize) -> Self {
         let progress = |_| Progress {
             next,
             ..Progress::default()
         };
         Follower {
             id,
+            wanted,
             of_db: (0..databases).map(progress).collect(),
             names: 0,
+            waiting: None,
         }
     }
 
@@ -118,7 +162,7 @@ impl Follower {
     /// take up `most` bytes.
     fn note(&mut self, (db_idx, slot): (usize, usize), key: &[u8], most: usize) {
         let progress = &mut self.of_db[db_idx];
-        if slot >= progress.next {
+        if slot >= progress.next || self.wanted.as_ref().is_some_and(|wanted| !wanted.has(key)) {
             return;
         }
         let before = progress.changed.bytes();
@@ -130,6 +174,14 @@ impl Follower {
                 self.start_over(largest);
             }
         }
+        self.wake();
+    }
+
+    /// There is something new.
+    fn wake(&mut self) {
+        if let Some(waiting) = self.waiting.take() {
+            waiting.wake();
+        }
     }
 
     /// Pass on the database `db_idx` from scratch.
@@ -138,6 +190,7 @@ impl Follower {
         progress.emptied |= progress.next > 0;
         progress.next = 0;
         self.names -= take(&mut progress.changed).bytes();
+        self.wake();
     }
 
     /// The database `db_idx` has no keys any more, in none of its `tables`.
@@ -177,14 +230,23 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// Remember from now on what is new for somebody who keeps a copy of this shard, until
     /// [`Self::unfollow`].
     pub fn follow(&mut self, begins_with: BeginsWith) -> FollowerId {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = FollowerId(NEXT.fetch_add(1, Ordering::Relaxed));
         let next = match begins_with {
             BeginsWith::Nothing => 0,
             BeginsWith::Everything => self.slots,
         };
-        let databases = self.dbs.len();
-        self.followers.push(Follower::new(id, databases, next));
+        self.add_follower(None, next)
+    }
+
+    /// The same for somebody who has nothing yet, and only wants these keys.
+    pub fn follow_some(&mut self, wanted: Wanted) -> FollowerId {
+        self.add_follower(Some(wanted), 0)
+    }
+
+    fn add_follower(&mut self, wanted: Option<Wanted>, next: usize) -> FollowerId {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = FollowerId(NEXT.fetch_add(1, Ordering::Relaxed));
+        let follower = Follower::new(id, wanted, self.dbs.len(), next);
+        self.followers.push(follower);
         id
     }
 
@@ -221,6 +283,47 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             table: table.map(|(db_idx, slot)| self.lend(db_idx, slot)),
             changed,
         })
+    }
+
+    /// This follower did not get news that it has taken, so they are new for it again: these databases were
+    /// emptied, and then these keys have changed. (A table can't be put back.)
+    pub fn put_back(&mut self, id: FollowerId, emptied: &[u32], changed: &ChangedKeys) {
+        let (slots, most) = (self.slots, most_names(self.used));
+        let Some(at) = self.position(id) else { return };
+        let follower = &mut self.followers[at];
+        for &db in emptied {
+            follower.of_db[db as usize].emptied = true;
+        }
+        for (db, key) in changed.iter() {
+            follower.note((db as usize, slot_index(key, slots)), key, most);
+        }
+    }
+
+    /// Wait until there is something new for this follower. That is also over if it does not follow this
+    /// store. Only the last one who asks is woken.
+    pub fn poll_news(&mut self, id: FollowerId, context: &Context<'_>) -> Poll<()> {
+        if self.changed_keys(id) == Some(0) {
+            if let Some(at) = self.position(id) {
+                self.followers[at].waiting = Some(context.waker().clone());
+                return Poll::Pending;
+            }
+        }
+        Poll::Ready(())
+    }
+
+    /// The number of changes so far. It goes on as long as the store lives, whether somebody follows it or
+    /// not, and other threads may look at it at any time. Every key that changes or goes counts as one, and so
+    /// does a database that is emptied.
+    #[must_use]
+    pub fn changes(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.changes)
+    }
+
+    #[inline]
+    fn count_change(&self) {
+        // Only this thread writes it.
+        let count = self.changes.load(Ordering::Relaxed);
+        self.changes.store(count + 1, Ordering::Relaxed);
     }
 
     /// How many keys have changed since this follower has taken the last news. `None` if there is more to
@@ -262,6 +365,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// Something has happened to `key` in `db_idx`, or it is gone.
     #[inline]
     pub(crate) fn tell_followers(&mut self, db_idx: usize, key: &[u8]) {
+        self.count_change();
         // Most stores have none, and then this is all.
         if !self.followers.is_empty() {
             self.note_change(db_idx, key);
@@ -279,6 +383,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
 
     /// All keys of `db_idx` are about to go at once.
     pub(crate) fn tell_followers_of_flush(&mut self, db_idx: usize) {
+        self.count_change();
         if self.followers.is_empty() {
             return;
         }
@@ -299,6 +404,16 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             }
         }
     }
+
+    /// These two databases have changed places.
+    pub(crate) fn tell_followers_of_swap(&mut self, databases: [usize; 2]) {
+        self.count_change();
+        for follower in &mut self.followers {
+            for db_idx in databases {
+                follower.start_over(db_idx);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -306,10 +421,12 @@ mod tests {
     use super::*;
     use ironcache_eviction::Policy;
     use ironcache_storage::{
-        ActiveExpiry, Admit, CountingAccounting, ExpireWrite, Keyspace, MoveMode, NewValue, Store,
-        UnixMillis,
+        ActiveExpiry, Admit, CountingAccounting, ExpireWrite, Keyspace, MoveMode, NewValue,
+        NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
     };
     use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Wake;
 
     const NOW: UnixMillis = UnixMillis(0);
 
@@ -336,9 +453,11 @@ mod tests {
         )
     }
 
-    /// Everything a store has, and also what should not be there any more.
-    fn contents(store: &TestStore) -> BTreeMap<(u32, Vec<u8>), String> {
-        let entries = store.entries().map(|(db, entry)| {
+    /// Everything a store has of what somebody wants, and also what should not be there any more.
+    fn contents(store: &TestStore, wanted: Option<&Wanted>) -> BTreeMap<(u32, Vec<u8>), String> {
+        let is_wanted = |key: &[u8]| wanted.is_none_or(|wanted| wanted.has(key));
+        let entries = store.entries().filter(|(_, entry)| is_wanted(entry.key()));
+        let entries = entries.map(|(db, entry)| {
             let object = entry.to_kvobj();
             let value = format!("{:?} until {:?}", object.value, object.expire_at);
             ((db, object.key.into_vec()), value)
@@ -349,6 +468,8 @@ mod tests {
     /// Somebody who keeps a copy of a store.
     struct Mirror {
         id: FollowerId,
+        /// The keys that it wants, if not all.
+        wanted: Option<Wanted>,
         copy: TestStore,
         /// What it has asked for, but not passed on yet.
         news: Option<News>,
@@ -357,9 +478,13 @@ mod tests {
     }
 
     impl Mirror {
-        fn of(store: &mut TestStore, slowness: u64) -> Self {
+        fn of(store: &mut TestStore, slowness: u64, wanted: Option<Wanted>) -> Self {
             Mirror {
-                id: store.follow(BeginsWith::Nothing),
+                id: match &wanted {
+                    None => store.follow(BeginsWith::Nothing),
+                    Some(wanted) => store.follow_some(wanted.clone()),
+                },
+                wanted,
                 copy: test_store(store.databases() as u32, 4),
                 news: None,
                 slowness,
@@ -377,18 +502,27 @@ mod tests {
                 self.copy.flush_db(db);
             }
             let is_last = news.table.is_none();
+            let is_wanted = |key: &[u8]| self.wanted.as_ref().is_none_or(|wanted| wanted.has(key));
             if let Some(table) = news.table {
-                for entry in table.entries() {
+                for entry in table.entries().filter(|entry| is_wanted(entry.key())) {
                     self.copy.insert_object(table.db(), entry.to_kvobj());
                 }
             }
             for (db, key) in news.changed.iter() {
+                assert!(is_wanted(key));
                 match store.peek(db, key) {
                     Some(entry) => self.copy.insert_object(db, entry.to_kvobj()),
                     None => drop(self.copy.delete(db, key, NOW)),
                 }
             }
             is_last
+        }
+
+        /// It cannot pass on what it has asked for, so it has to ask again. Tables are not among it.
+        fn put_back(&mut self, store: &mut TestStore) {
+            let news = self.news.take().unwrap();
+            assert!(news.table.is_none());
+            store.put_back(self.id, &news.emptied, &news.changed);
         }
 
         /// Pass on everything, and see whether the copy is right.
@@ -401,8 +535,14 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(contents(&self.copy), contents(store));
+            let expected = contents(store, self.wanted.as_ref());
+            assert_eq!(contents(&self.copy, None), expected);
         }
+    }
+
+    /// About half of all keys.
+    fn some() -> Wanted {
+        Wanted::new(|key| key.iter().map(|&byte| usize::from(byte)).sum::<usize>() % 2 == 0)
     }
 
     #[test]
@@ -430,6 +570,76 @@ mod tests {
         let news = store.take_news(id).unwrap();
         assert!(news.changed.is_empty());
         assert_eq!(summary(&news), (vec![], false, vec![]));
+    }
+
+    #[test]
+    fn an_edit_in_place_is_news_if_it_changes_something() {
+        enum Edit {
+            Add(&'static str),
+            Remove(&'static str),
+        }
+        use Edit::{Add, Remove};
+
+        let mut store = test_store(1, 256);
+        let id = store.follow(BeginsWith::Everything);
+        let until = |at| ExpireWrite::Set(UnixMillis(at));
+        let same = ExpireWrite::Unchanged;
+        for (number, edit, expire, is_news) in [
+            (1, Add("one"), same, true),
+            (2, Add("two"), same, true),
+            // These two change nothing.
+            (3, Add("two"), same, false),
+            (4, Remove("three"), same, false),
+            // Only the deadline.
+            (5, Add("two"), until(9), true),
+            (6, Add("two"), until(9), false),
+            (7, Add("two"), ExpireWrite::Clear, true),
+            // The set goes with its last member.
+            (8, Remove("one"), same, true),
+            (9, Remove("two"), same, true),
+        ] {
+            store.rmw_mut(0, b"set", NOW, |entry| {
+                let action = match (entry, edit) {
+                    (RmwEntry::OccupiedMut(mut entry), edit) => {
+                        let thresholds = entry.thresholds();
+                        let set = entry.as_set_mut().unwrap();
+                        let has_changed = match edit {
+                            Add(member) => set.add(member.as_bytes(), &thresholds),
+                            Remove(member) => set.remove(member.as_bytes()),
+                        };
+                        if has_changed {
+                            RmwAction::Mutated
+                        } else {
+                            RmwAction::Keep
+                        }
+                    }
+                    (_, Add(member)) => {
+                        RmwAction::Insert(NewValueOwned::set(vec![member.as_bytes().to_vec()]))
+                    }
+                    (_, Remove(_)) => unreachable!("the set is there"),
+                };
+                RmwStep {
+                    action,
+                    expire,
+                    reply: (),
+                }
+            });
+            let news = store.take_news(id).unwrap();
+            let expected = if is_news {
+                vec![(0, "set".to_owned())]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(summary(&news), (vec![], false, expected), "edit {number}");
+        }
+        assert!(store.peek(0, b"set").is_none());
+
+        // A read removes a key whose time is up.
+        store.upsert(0, b"key", NewValue::Int(1), until(9), NOW);
+        assert_eq!(store.take_news(id).unwrap().changed.len(), 1);
+        assert!(store.read(0, b"key", UnixMillis(10)).is_none());
+        assert_eq!(store.take_news(id).unwrap().changed.len(), 1);
+        assert!(store.peek(0, b"key").is_none());
     }
 
     #[test]
@@ -530,6 +740,145 @@ mod tests {
     }
 
     #[test]
+    fn a_follower_may_want_only_some_keys() {
+        let mut store = test_store(2, 1);
+        for i in 0..10 {
+            put(&mut store, 0, &i.to_string());
+        }
+        let id = store.follow_some(some());
+        // All of them are in the table.
+        let news = store.take_news(id).unwrap();
+        assert_eq!(news.table.unwrap().entries().count(), 10);
+        assert!(store.take_news(id).unwrap().table.is_none());
+        for i in 0..10 {
+            put(&mut store, 1, &i.to_string());
+        }
+        store.flush_db(1);
+        put(&mut store, 1, "3");
+        put(&mut store, 1, "4");
+        assert_eq!(store.changed_keys(id), None);
+        let news = store.take_news(id).unwrap();
+        let changed = vec![(1, "4".to_owned())];
+        assert_eq!(summary(&news), (vec![1], false, changed));
+    }
+
+    #[test]
+    fn what_a_follower_did_not_get_is_new_again() {
+        let mut store = test_store(3, 1);
+        for db in [0, 1] {
+            put(&mut store, db, "before");
+        }
+        let id = store.follow(BeginsWith::Everything);
+        store.flush_db(1);
+        for (db, key) in [(0, "a"), (0, "b"), (1, "new")] {
+            put(&mut store, db, key);
+        }
+        let news = store.take_news(id).unwrap();
+        assert_eq!(store.changed_keys(id), Some(0));
+        for (db, key) in [(0, "b"), (0, "c")] {
+            put(&mut store, db, key);
+        }
+        store.put_back(id, &news.emptied, &news.changed);
+        let changed = [(0, "b"), (0, "c"), (0, "a"), (1, "new")];
+        let changed = changed.map(|(db, key)| (db, key.to_owned())).to_vec();
+        let news = store.take_news(id).unwrap();
+        assert_eq!(summary(&news), (vec![1], false, changed));
+
+        // Nobody has to look for a key any more if its table comes again.
+        store.swap_db(0, 2);
+        store.put_back(id, &news.emptied, &news.changed);
+        let news = [(); 2].map(|()| summary(&store.take_news(id).unwrap()));
+        let changed = vec![(1, "new".to_owned())];
+        assert_eq!(news[0], (vec![0, 1, 2], true, vec![]));
+        assert_eq!(news[1], (vec![], false, changed));
+
+        // This one does not follow the store any more.
+        store.unfollow(id);
+        store.put_back(id, &[0], &ChangedKeys::default());
+        assert!(store.take_news(id).is_none());
+    }
+
+    /// Counts how often somebody was woken.
+    #[derive(Default)]
+    struct Alarm(AtomicUsize);
+
+    impl Wake for Alarm {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn whoever_waits_for_news_is_woken() {
+        let mut store = test_store(2, 256);
+        put(&mut store, 0, "0");
+        let id = store.follow_some(some());
+        let alarm = Arc::new(Alarm::default());
+        let waker = Waker::from(Arc::clone(&alarm));
+        let context = Context::from_waker(&waker);
+        let rings = || alarm.0.load(Ordering::Relaxed);
+
+        // There is a table, and then nobody knows yet that it was the last one.
+        for _ in 0..2 {
+            assert!(store.poll_news(id, &context).is_ready());
+            store.take_news(id).unwrap();
+        }
+        assert!(store.poll_news(id, &context).is_pending());
+        // It does not want this one.
+        put(&mut store, 0, "1");
+        store.read(0, b"0", NOW);
+        assert_eq!(rings(), 0);
+        put(&mut store, 0, "2");
+        put(&mut store, 0, "4");
+        assert_eq!(rings(), 1);
+
+        let changes: [fn(&mut TestStore); 4] = [
+            |store| {
+                store.delete(0, b"0", NOW);
+            },
+            |store| {
+                store.flush_all();
+            },
+            |store| store.swap_db(0, 1),
+            |store| {
+                store.remove_keys_where(|key| key == b"0");
+            },
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            put(&mut store, 0, "0");
+            while store.changed_keys(id) != Some(0) {
+                store.take_news(id).unwrap();
+            }
+            assert!(store.poll_news(id, &context).is_pending());
+            change(&mut store);
+            assert_eq!(rings(), i + 2);
+            assert!(store.poll_news(id, &context).is_ready());
+        }
+        store.unfollow(id);
+        assert!(store.poll_news(id, &context).is_ready());
+    }
+
+    #[test]
+    fn every_change_is_counted() {
+        let mut store = test_store(2, 256);
+        let changes = store.changes();
+        let count = || changes.load(Ordering::Relaxed);
+        for key in ["a", "a", "b"] {
+            put(&mut store, 0, key);
+        }
+        assert_eq!(count(), 3);
+        store.read(0, b"a", NOW);
+        assert!(!store.delete(0, b"nothing", NOW));
+        assert_eq!(count(), 3);
+        assert!(store.delete(0, b"a", NOW));
+        assert_eq!(count(), 4);
+        store.swap_db(0, 1);
+        assert_eq!(count(), 5);
+        store.flush_db(1);
+        assert_eq!(count(), 6);
+    }
+
+    #[test]
     fn a_follower_of_another_store_is_a_stranger() {
         let mut store = test_store(1, 256);
         let mut other = test_store(1, 256);
@@ -560,7 +909,7 @@ mod tests {
     fn a_database_with_too_many_changed_keys_is_passed_on_again() {
         let mut store = test_store(2, 256);
         put(&mut store, 1, "before");
-        let mut mirror = Mirror::of(&mut store, 1);
+        let mut mirror = Mirror::of(&mut store, 1, None);
         mirror.catch_up(&mut store);
         put(&mut store, 1, "after");
         let mut most = 0;
@@ -657,7 +1006,8 @@ mod tests {
                     70 => store.settle(),
                     71 if mirrors.len() < 4 => {
                         let slowness = [1, 5, 1_000][below(3) as usize];
-                        mirrors.push(Mirror::of(&mut store, slowness));
+                        let wanted = (below(2) == 0).then(some);
+                        mirrors.push(Mirror::of(&mut store, slowness, wanted));
                     }
                     72 if below(5) == 0 && !mirrors.is_empty() => {
                         let gone = mirrors.remove(below(mirrors.len() as u64) as usize);
@@ -669,12 +1019,15 @@ mod tests {
                     }
                     _ => {
                         for mirror in &mut mirrors {
-                            if below(mirror.slowness) == 0 {
-                                if mirror.news.is_none() {
-                                    mirror.ask(&mut store);
-                                } else {
-                                    mirror.pass_on(&store);
+                            if below(mirror.slowness) > 0 {
+                                continue;
+                            }
+                            match &mirror.news {
+                                None => mirror.ask(&mut store),
+                                Some(news) if news.table.is_none() && below(4) == 0 => {
+                                    mirror.put_back(&mut store);
                                 }
+                                Some(_) => drop(mirror.pass_on(&store)),
                             }
                         }
                     }

@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! For tests of what passes on the data of a shard: a thread that is one, clients that do anything with its data, and
+//! what there is in the end.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use ironcache_env::{Clock as _, SystemEnv};
+use ironcache_protocol::{Request, Value};
+use ironcache_repl::encode_kvobj;
+use ironcache_server::dispatch::ServerContext;
+use ironcache_storage::{Keyspace as _, UnixMillis};
+use ironcache_store::{Entry, KvObj};
+use tokio::task::LocalSet;
+use tokio::time::{sleep, timeout};
+
+use crate::coordinator::{run_transaction, this_shards_store};
+use crate::serve::{ShardStoreImpl, is_shard_closed};
+
+/// Run `test` on a thread of its own. That is the only shard of the server `ctx`, and has no data yet.
+pub(crate) fn on_a_shard<F: Future<Output = ()>>(
+    ctx: ServerContext,
+    test: impl FnOnce(ServerContext) -> F + Send + 'static,
+) {
+    let shard = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        LocalSet::new().block_on(&runtime, test(ctx));
+    };
+    std::thread::spawn(shard).join().unwrap();
+}
+
+/// Nothing that a test waits for takes so long.
+pub(crate) const LONG: Duration = Duration::from_secs(60);
+
+/// Wait until this is so.
+pub(crate) async fn until(is_so: impl Fn() -> bool) {
+    let looking = async {
+        while !is_so() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let in_time = timeout(LONG, looking).await;
+    in_time.expect("it does not get any further");
+}
+
+/// What is in a store: every key with its deadline, and all that a snapshot has of it.
+pub(crate) type Contents = BTreeMap<(u32, Vec<u8>), (Option<UnixMillis>, Vec<u8>)>;
+
+pub(crate) fn contents(store: &ShardStoreImpl) -> Contents {
+    let of_entry = |(db, entry): (u32, &Entry)| {
+        let object = entry.to_kvobj();
+        ((db, object.key.to_vec()), item(&object))
+    };
+    store.entries().map(of_entry).collect()
+}
+
+/// What [`Contents`] have for this object.
+pub(crate) fn item(object: &KvObj) -> (Option<UnixMillis>, Vec<u8>) {
+    (object.expire_at, encode_kvobj(object))
+}
+
+/// The keys that are not the same in both. It does not matter whether one that has expired is still there.
+pub(crate) fn differences(a: &Contents, b: &Contents) -> BTreeSet<String> {
+    let now = UnixMillis(SystemEnv::new().now_unix_millis());
+    let get = |contents: &Contents, key: &(u32, Vec<u8>)| {
+        let found = contents.get(key).cloned();
+        found.filter(|(deadline, _)| deadline.is_none_or(|deadline| deadline >= now))
+    };
+    a.keys()
+        .chain(b.keys())
+        .filter(|key| get(a, key) != get(b, key))
+        .map(|(db, key)| format!("{db} {}", String::from_utf8_lossy(key)))
+        .collect()
+}
+
+/// Run a command. Returns `None` if the shard refuses it, and otherwise whether it is not an error.
+pub(crate) fn run(ctx: &ServerContext, db: u32, command: &str) -> Option<bool> {
+    let words = command.split(' ');
+    let words = words.map(|word| bytes::Bytes::copy_from_slice(word.as_bytes()));
+    let request = Request {
+        args: words.collect(),
+    };
+    let replies = run_transaction(ctx, &[], db, &[request], false).ok()?;
+    Some(!matches!(replies[0], Value::Error(_)))
+}
+
+/// What clients do. For each `#` they take one of a few numbers, so it is about the same keys all the time.
+pub(crate) const COMMANDS: [&str; 24] = [
+    "SET string:# #",
+    "SET string:# # EX 1000",
+    "SET string:# # PX 1",
+    "APPEND string:# x",
+    "PERSIST string:#",
+    "RENAME string:# string:#",
+    "RPUSH list:# # #",
+    "RPUSH list:# # # # word",
+    "LPOP list:#",
+    "PEXPIRE list:# 1",
+    "SADD set:# # #",
+    "SADD set:# word-#",
+    "SREM set:# #",
+    "MOVE set:# 1",
+    "HSET hash:# field-# #",
+    "HEXPIRE hash:# 1000 FIELDS 1 field-0",
+    "HDEL hash:# field-#",
+    "COPY hash:# hash:# REPLACE",
+    "ZADD zset:# 1.5 member-#",
+    "ZREM zset:# member-#",
+    "EXPIRE zset:# 1000",
+    "DEL string:# list:# set:# hash:# zset:#",
+    "FLUSHDB",
+    "SWAPDB",
+];
+
+/// Clients that do anything, in two databases. With the same seed they do the same.
+pub(crate) struct Clients {
+    ctx: ServerContext,
+    random: u64,
+    pub(crate) may_flush: bool,
+    /// The commands that have worked at least once.
+    pub(crate) worked: BTreeSet<&'static str>,
+    pub(crate) refused: usize,
+}
+
+impl Clients {
+    pub(crate) fn new(ctx: &ServerContext, seed: u64, may_flush: bool) -> Self {
+        Clients {
+            ctx: ctx.clone(),
+            random: seed,
+            may_flush,
+            worked: BTreeSet::new(),
+            refused: 0,
+        }
+    }
+
+    pub(crate) fn below(&mut self, limit: usize) -> usize {
+        // SplitMix64.
+        self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.random;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (mixed ^ (mixed >> 31)) as usize % limit
+    }
+
+    pub(crate) fn write(&mut self) {
+        let mut form = COMMANDS[self.below(COMMANDS.len())];
+        // After one of these, everything has to be sent again.
+        let is_rare = matches!(form, "FLUSHDB" | "SWAPDB") && self.below(20) > 0;
+        if is_rare || (form == "FLUSHDB" && !self.may_flush) {
+            form = COMMANDS[0];
+        }
+        self.send(form);
+    }
+
+    pub(crate) fn send(&mut self, form: &'static str) {
+        let mut command = String::new();
+        for (i, part) in form.split('#').enumerate() {
+            if i > 0 {
+                command.push_str(&self.below(6).to_string());
+            }
+            command.push_str(part);
+        }
+        let db = self.below(2) as u32;
+        let done = match form {
+            "FLUSHDB" | "SWAPDB" if is_shard_closed() => None,
+            "FLUSHDB" => {
+                this_shards_store(&self.ctx).borrow_mut().flush_db(db);
+                Some(true)
+            }
+            "SWAPDB" => {
+                this_shards_store(&self.ctx).borrow_mut().swap_db(0, 1);
+                Some(true)
+            }
+            _ => run(&self.ctx, db, &command),
+        };
+        match done {
+            Some(true) => {
+                self.worked.insert(form);
+            }
+            Some(false) => {}
+            None => self.refused += 1,
+        }
+    }
+}

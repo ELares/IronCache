@@ -1,0 +1,1363 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The end of a connection that has the data, and sends it.
+//!
+//! The first time, the other shard gets everything that this one has for it. After that it gets what has changed
+//! since, again and again. The store knows what that is ([`ironcache_store::News`]): the names of keys, and what is
+//! at a key is looked up when it is sent. So a key that is written to a thousand times meanwhile is sent once, and
+//! somebody who is slow only makes the list of names longer.
+//!
+//! **Units.** Whatever is sent belongs to a unit, and at the end of a unit the other shard has what this one had at
+//! one moment ([`ironcache_repl::wire`]). For that, the last keys are looked up in one go, while no transaction is
+//! halfway. If there are too many for that, all of them are sent without holding anybody up, and then those that
+//! have changed in the meantime, which are mostly fewer.
+//!
+//! **If the connection breaks,** this shard remembers for a while how far the other one is ([`Session`]). When it
+//! comes back, it gets what it has missed, and not everything from scratch.
+
+use std::cell::{Cell, RefCell};
+use std::convert::Infallible;
+use std::future::{pending, poll_fn};
+use std::io::{self, Write};
+use std::mem::take;
+use std::pin::pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use ironcache_cluster::SlotMap;
+use ironcache_env::Monotonic;
+use ironcache_protocol::key_slot;
+use ironcache_repl::pairing::Pairing;
+use ironcache_repl::status::{Link, Replication};
+use ironcache_repl::wire::{self, ACK_LEN, Answer, Hello, Preamble, VERSION, Wants, Welcome};
+use ironcache_runtime::SecureStream;
+use ironcache_server::dispatch::ServerContext;
+use ironcache_store::{BeginsWith, ChangedKeys, Entry, FollowerId, FrozenSlot, News, Wanted};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::yield_now;
+use tokio::time::{sleep, timeout};
+
+use super::listener::Connection;
+use super::{
+    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, closed, in_time, read_block, unix_now, unknown,
+};
+use crate::coordinator::this_shards_store;
+use crate::locks::{self, Access, Held, LockSet};
+use crate::serve::ShardStoreImpl;
+
+/// So many pieces can wait for the connection. Then there is always something to send, and not much in memory.
+const PIECES: usize = 2;
+
+/// The last keys of a unit are looked up in one go if that is not more than [`STEP`]. Every time that this was not
+/// enough, it may be twice as much, but never more than this. The clients of this shard have to wait for it.
+const MOST_AT_ONCE: usize = 16 * 1024 * 1024;
+
+/// So many bytes of names may be on their way to be sent again if the connection breaks.
+const MOST_NAMES: usize = 64 * 1024 * 1024;
+
+/// If the other shard has not said anything for so long, it is not there any more.
+const SILENCE: Duration = Duration::from_secs(30);
+
+/// This shard remembers for so long how far somebody is who has no connection.
+const MEMORY: Duration = Duration::from_secs(300);
+
+thread_local! {
+    /// The sessions of this shard.
+    static SESSIONS: RefCell<Vec<Rc<Session>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What this shard knows about a shard of another node that gets its data.
+struct Session {
+    number: u64,
+    /// Who that is, and what it wants.
+    hello: Hello,
+    store: Rc<RefCell<ShardStoreImpl>>,
+    /// How many changes there were in the store.
+    changes: Arc<AtomicU64>,
+    follower: FollowerId,
+    /// The keys that it wants, if not all.
+    wanted: Option<Wanted>,
+    on_its_way: RefCell<OnItsWay>,
+    /// It has everything up to this change, and at that time this was all there was.
+    done: Cell<Option<(u64, Monotonic)>>,
+    /// The connection ends when this is gone.
+    connection: RefCell<Option<oneshot::Sender<()>>>,
+    /// Since when there is no connection.
+    alone_since: Cell<Option<Monotonic>>,
+}
+
+/// What was sent, but the other shard has not said yet that it has got it.
+#[derive(Default)]
+struct OnItsWay {
+    /// What was new each time that the store was asked: the databases that were emptied, and the changed keys.
+    rounds: Vec<(Vec<u32>, Rc<ChangedKeys>)>,
+    /// How much memory these names take.
+    names: usize,
+    /// There was more to it than that, so it can't be sent again.
+    is_lost: bool,
+}
+
+impl Session {
+    /// The session for `hello`, and whether it goes on with an earlier one. If the same shard has another
+    /// connection, that one ends: when this is over, nothing is sent there any more. The new one ends with the
+    /// receiver.
+    fn take_up(
+        ctx: &ServerContext,
+        run: &str,
+        hello: &Hello,
+        wanted: impl FnOnce() -> Option<Wanted>,
+    ) -> (Rc<Self>, bool, oneshot::Receiver<()>) {
+        let (connection, stopped) = oneshot::channel();
+        let before = SESSIONS.with_borrow_mut(|sessions| {
+            let at = sessions.iter().position(|session| session.is_of(hello))?;
+            Some(sessions.swap_remove(at))
+        });
+        if let Some(before) = &before {
+            before.connection.take();
+        }
+        let before = before.filter(|before| before.can_go_on(run, hello));
+        let goes_on = before.is_some();
+        let session = before.unwrap_or_else(|| {
+            let store = this_shards_store(ctx);
+            Rc::new(Session::new(store, hello.clone(), wanted()))
+        });
+        session.send_again();
+        session.connection.replace(Some(connection));
+        session.alone_since.set(None);
+        SESSIONS.with_borrow_mut(|sessions| sessions.push(Rc::clone(&session)));
+        (session, goes_on, stopped)
+    }
+
+    fn new(store: Rc<RefCell<ShardStoreImpl>>, hello: Hello, wanted: Option<Wanted>) -> Self {
+        static NUMBERS: AtomicU64 = AtomicU64::new(1);
+        let changes = store.borrow().changes();
+        let follower = match &wanted {
+            Some(wanted) => store.borrow_mut().follow_some(wanted.clone()),
+            None => store.borrow_mut().follow(BeginsWith::Nothing),
+        };
+        Session {
+            number: NUMBERS.fetch_add(1, Ordering::Relaxed),
+            hello,
+            store,
+            changes,
+            follower,
+            wanted,
+            on_its_way: RefCell::default(),
+            done: Cell::new(None),
+            connection: RefCell::new(None),
+            alone_since: Cell::new(None),
+        }
+    }
+
+    /// Whether this is about the same shard, and a copy of the same kind.
+    fn is_of(&self, hello: &Hello) -> bool {
+        let is_replica = |hello: &Hello| hello.wants == Wants::Everything;
+        self.hello.node == hello.node
+            && self.hello.preamble.target == hello.preamble.target
+            && is_replica(&self.hello) == is_replica(hello)
+    }
+
+    /// Whether the other shard has asked for this one, and there is nothing that it can't get any more.
+    fn can_go_on(&self, run: &str, hello: &Hello) -> bool {
+        let asked = hello.session.as_ref();
+        let has_enough = match (&self.hello.wants, &hello.wants) {
+            (Wants::Everything, Wants::Everything) => true,
+            // Some of them may have moved in the meantime.
+            (Wants::Slots(slots), Wants::Slots(wanted)) => {
+                wanted.iter().all(|slot| slots.has(slot))
+            }
+            _ => false,
+        };
+        asked.is_some_and(|asked| asked.run == run && asked.number == self.number)
+            && self.hello.preamble.targets == hello.preamble.targets
+            && has_enough
+            && !self.on_its_way.borrow().is_lost
+    }
+
+    /// `news` is on its way now, as far as it can be sent again.
+    fn note_names(&self, emptied: Vec<u32>, changed: &Rc<ChangedKeys>) {
+        let mut on_its_way = self.on_its_way.borrow_mut();
+        on_its_way.names += changed.bytes();
+        if on_its_way.names > MOST_NAMES {
+            on_its_way.is_lost = true;
+            on_its_way.rounds.clear();
+        }
+        if !on_its_way.is_lost {
+            on_its_way.rounds.push((emptied, Rc::clone(changed)));
+        }
+    }
+
+    /// Something is on its way now that can't be sent again.
+    fn note_table(&self) {
+        let mut on_its_way = self.on_its_way.borrow_mut();
+        on_its_way.is_lost = true;
+        on_its_way.rounds.clear();
+    }
+
+    /// Everything has arrived. That was all up to the change `position`, which was the last one at the time `at`.
+    fn note_arrival(&self, position: u64, at: Monotonic) {
+        self.on_its_way.take();
+        self.done.set(Some((position, at)));
+    }
+
+    /// Nobody knows whether what is on its way has arrived, so it is new again.
+    fn send_again(&self) {
+        let on_its_way = self.on_its_way.take();
+        let mut store = self.store.borrow_mut();
+        for (emptied, changed) in &on_its_way.rounds {
+            store.put_back(self.follower, emptied, changed);
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.store.borrow_mut().unfollow(self.follower);
+    }
+}
+
+/// This shard is a copy itself from now on, so nobody gets anything from it any more.
+pub(super) fn end_all() {
+    for session in SESSIONS.take() {
+        session.connection.take();
+    }
+}
+
+/// Forget those that have not come back for a long time.
+pub(super) fn tidy(now: Monotonic) {
+    let is_known = |session: &Rc<Session>| {
+        let alone_since = session.alone_since.get();
+        alone_since.is_none_or(|since| now.saturating_duration_since(since) < MEMORY)
+    };
+    SESSIONS.with_borrow_mut(|sessions| sessions.retain(is_known));
+}
+
+/// Give the shard at the other end of `connection` what it wants, as long as it is there. This runs on the shard
+/// number `index` of this node, which is the one that the other one has asked for.
+pub(crate) async fn serve(ctx: ServerContext, index: usize, connection: Connection) {
+    let (Some(map), Some(replication)) = (ctx.cluster.clone(), ctx.replication.clone()) else {
+        return;
+    };
+    let source = Source {
+        ctx,
+        index: index as u32,
+        map,
+        replication,
+    };
+    let from = connection.from;
+    if let Err(error) = source.serve(connection).await {
+        tracing::warn!(%from, %error, "ironcache: a node could not connect to copy from this one");
+    }
+}
+
+/// A shard that has data for other nodes.
+struct Source {
+    ctx: ServerContext,
+    index: u32,
+    map: Arc<SlotMap>,
+    replication: Arc<Replication>,
+}
+
+impl Source {
+    /// This is an error if the two have not come to an agreement.
+    async fn serve(self, connection: Connection) -> io::Result<()> {
+        let tcp = TcpStream::from_std(connection.tcp)?;
+        tcp.set_nodelay(true)?;
+        let mut stream = match &connection.security {
+            Some(security) => security.accept(tcp).await?,
+            None => SecureStream::plain(tcp),
+        };
+        let hello = in_time(PATIENCE, read_block(&mut stream)).await?;
+        let hello = Hello::from_bytes(&hello)
+            .filter(|hello| hello.preamble == connection.preamble)
+            .ok_or_else(unknown)?;
+        let pairing = match self.check(&hello) {
+            Ok(pairing) => pairing,
+            Err(why) => {
+                // This is nothing special: the two nodes do not hear of a change at the same moment.
+                tracing::debug!(from = %connection.from, why, "ironcache: this node can't be copied");
+                return in_time(PATIENCE, self.answer(&mut stream, &hello, Err(why))).await;
+            }
+        };
+        let run = self.replication.run();
+        let wanted = || wanted_by(&hello, pairing);
+        let (session, goes_on, mut stopped) = Session::take_up(&self.ctx, run, &hello, wanted);
+        let link = (hello.wants == Wants::Everything).then(|| {
+            let shards = (self.index, hello.preamble.target);
+            let link = (self.replication).link_to_replica(&hello.node, pairing, shards);
+            match session.done.get().filter(|_| goes_on) {
+                Some((position, at)) => link.complete(position, at),
+                None => link.begin(),
+            }
+            link
+        });
+        let welcome = Welcome {
+            session: wire::Session {
+                run: run.to_owned(),
+                number: session.number,
+            },
+            goes_on,
+        };
+        let service = Service {
+            source: self,
+            session,
+            link,
+            work: Cell::default(),
+        };
+        let answer = service.source.answer(&mut stream, &hello, Ok(welcome));
+        let answered = tokio::select! {
+            biased;
+            _ = &mut stopped => return Ok(()),
+            answered = in_time(PATIENCE, answer) => answered,
+        };
+        if let Err(e) = answered {
+            service.leave();
+            return Err(e);
+        }
+        drop(connection.beginning);
+        service.run(stream, stopped).await;
+        Ok(())
+    }
+
+    fn shards(&self) -> u32 {
+        self.ctx.shards as u32
+    }
+
+    /// How the shards of both nodes belong together, or why the other one does not get what it wants.
+    fn check(&self, hello: &Hello) -> Result<Pairing, String> {
+        let Preamble {
+            version,
+            target,
+            targets,
+            k,
+        } = hello.preamble;
+        if version == 0 || targets > MOST_SHARDS {
+            return Err("this can't be a node of IronCache".to_owned());
+        }
+        let databases = self.ctx.databases;
+        if hello.databases != databases {
+            return Err(format!("this node has {databases} databases"));
+        }
+        let shards = self.shards();
+        let pairing = Pairing::new(shards, targets).ok_or("a node has at least one shard")?;
+        // Without knowing the number of shards, the other node only asks for the first one that has its keys.
+        let is_known = hello.sources == shards;
+        if !is_known && (hello.sources != 0 || pairing.sources_of_each() > 1) {
+            return Err(format!("this node has {shards} shards"));
+        }
+        if pairing.source(target, k) != Some(self.index) {
+            return Err("no shard of this node has these keys".to_owned());
+        }
+        if let Wants::Slots(slots) = &hello.wants {
+            if !slots.iter().all(|slot| self.map.owns(slot)) {
+                return Err("this node does not have all of these slots".to_owned());
+            }
+        }
+        self.check_again(hello)?;
+        Ok(pairing)
+    }
+
+    /// Whether the other node still gets what it wants. This changes when the nodes agree on something else.
+    fn check_again(&self, hello: &Hello) -> Result<(), String> {
+        if let Some(primary) = self.map.my_primary() {
+            return Err(format!("this node is a replica of {} itself", primary.id));
+        }
+        match &hello.wants {
+            Wants::Everything => {
+                let primary = self.map.primary_of(&hello.node);
+                let is_replica = primary.is_some_and(|primary| self.map.is_self(&primary));
+                is_replica.then_some(()).ok_or_else(|| {
+                    let me = self.map.me().id;
+                    format!("as far as {me} knows, the other node is not its replica")
+                })
+            }
+            // As long as there is one that has not moved yet.
+            Wants::Slots(slots) => {
+                let has_any = slots.iter().any(|slot| self.map.owns(slot));
+                let why = || "this node does not have these slots any more".to_owned();
+                has_any.then_some(()).ok_or_else(why)
+            }
+        }
+    }
+
+    async fn answer(
+        &self,
+        stream: &mut SecureStream,
+        hello: &Hello,
+        outcome: Result<Welcome, String>,
+    ) -> io::Result<()> {
+        let answer = Answer {
+            version: hello.preamble.version.min(VERSION),
+            sources: self.shards(),
+            outcome,
+        };
+        stream.write_all(&answer.to_bytes()).await?;
+        stream.flush().await
+    }
+}
+
+/// Which of the keys of this shard the other one wants, if that is not all of them.
+fn wanted_by(hello: &Hello, pairing: Pairing) -> Option<Wanted> {
+    let (target, targets) = (hello.preamble.target, hello.preamble.targets);
+    let is_its_own = move |slot: u16| u32::from(slot) % targets == target;
+    match &hello.wants {
+        Wants::Everything if pairing.targets_of_each() == 1 => None,
+        Wants::Everything => Some(Wanted::new(move |key| is_its_own(key_slot(key)))),
+        Wants::Slots(slots) => {
+            let slots = slots.clone();
+            Some(Wanted::new(move |key| {
+                let slot = key_slot(key);
+                slots.has(slot) && is_its_own(slot)
+            }))
+        }
+    }
+}
+
+/// A connection to a shard that gets the data of this one.
+struct Service {
+    source: Source,
+    session: Rc<Session>,
+    /// If the other node is a replica, everybody can see here how far it is.
+    link: Option<Link>,
+    /// How long the clients of this shard had to wait for the current unit.
+    work: Cell<Duration>,
+}
+
+/// Leads to the connection.
+type Line = mpsc::Sender<Vec<u8>>;
+
+impl Service {
+    /// Do all of it, until something is wrong, or until the other shard has another connection (`stopped`).
+    async fn run(self, stream: SecureStream, stopped: oneshot::Receiver<()>) {
+        let (shard, node) = (self.source.index, &self.session.hello.node);
+        tracing::info!(shard, node, "ironcache: another node copies from this one");
+        let (reader, writer) = tokio::io::split(stream);
+        let (line, pieces) = mpsc::channel(PIECES);
+        let acks = watch::Sender::new(0);
+        let Err(why) = tokio::select! {
+            // If this shard is about to become a copy itself, nothing more may be sent.
+            biased;
+            _ = stopped => return,
+            why = self.read_acks(reader, &acks) => why,
+            why = write_pieces(writer, pieces) => why,
+            why = self.send_units(&line, acks.subscribe()) => why,
+            why = self.look_after_it() => why,
+        };
+        self.leave();
+        tracing::info!(shard, node, %why, "ironcache: another node does not copy from this one any more");
+    }
+
+    /// The connection is over, and there is no other one. If the other shard still gets this, it may come back.
+    fn leave(&self) {
+        if self.source.check_again(&self.session.hello).is_ok() {
+            let now = self.now();
+            self.session.alone_since.set(Some(now));
+            return;
+        }
+        let is_another = |session: &Rc<Session>| !Rc::ptr_eq(session, &self.session);
+        SESSIONS.with_borrow_mut(|sessions| sessions.retain(is_another));
+    }
+
+    fn now(&self) -> Monotonic {
+        self.source.replication.now()
+    }
+
+    /// How many changes there were in this shard.
+    fn position(&self) -> u64 {
+        self.session.changes.load(Ordering::Relaxed)
+    }
+
+    /// Clients had to wait since `began`.
+    fn add_work(&self, began: Monotonic) {
+        let work = self.now().saturating_duration_since(began);
+        self.work.set(self.work.get() + work);
+    }
+
+    /// Hear how far the other shard is.
+    async fn read_acks(
+        &self,
+        mut reader: impl AsyncRead + Unpin,
+        acks: &watch::Sender<u64>,
+    ) -> io::Result<Infallible> {
+        let mut bytes = [0; ACK_LEN];
+        loop {
+            in_time(SILENCE, reader.read_exact(&mut bytes)).await?;
+            let position = wire::acked(bytes).ok_or_else(unknown)?;
+            if let Some(link) = &self.link {
+                link.heard(self.now());
+            }
+            acks.send_replace(position);
+            // This counts even if the connection breaks now, so `send_units` hears of it before anything else is read.
+            yield_now().await;
+        }
+    }
+
+    /// See once in a while whether the other node still gets this.
+    async fn look_after_it(&self) -> io::Result<Infallible> {
+        loop {
+            sleep(SIGN_OF_LIFE).await;
+            let checked = self.source.check_again(&self.session.hello);
+            checked.map_err(io::Error::other)?;
+        }
+    }
+
+    /// Send one unit after the other.
+    async fn send_units(
+        &self,
+        line: &Line,
+        mut acks: watch::Receiver<u64>,
+    ) -> io::Result<Infallible> {
+        loop {
+            let (position, at) = self.send_unit(line, &mut acks).await?;
+            // Until the other shard says that it has all of it. What it has said before that does not count, even
+            // if the position is the same: it may be gone since.
+            loop {
+                acks.changed().await.map_err(|_| closed())?;
+                if *acks.borrow_and_update() >= position {
+                    break;
+                }
+            }
+            self.session.note_arrival(position, at);
+            if let Some(link) = &self.link {
+                link.complete(position, at);
+                self.source.replication.tell_waiting();
+            }
+            self.wait_for_news(position).await;
+        }
+    }
+
+    /// Send everything that the other shard does not have yet. That is everything up to a change, which was the last
+    /// one at that time: both are the answer.
+    async fn send_unit(
+        &self,
+        line: &Line,
+        acks: &mut watch::Receiver<u64>,
+    ) -> io::Result<(u64, Monotonic)> {
+        let mut out = Out {
+            service: self,
+            line,
+            thread: None,
+        };
+        let mut at_once = STEP;
+        loop {
+            let mut turn = None;
+            if self.has_only_names() {
+                // This may be the end of the unit, so nobody can be halfway through something.
+                out.settle().await?;
+                turn = Some(self.turn(line).await);
+            }
+            let news = self
+                .session
+                .store
+                .borrow_mut()
+                .take_news(self.session.follower);
+            let News {
+                emptied,
+                table,
+                changed,
+            } = news.ok_or_else(|| io::Error::other("the data of this shard was replaced"))?;
+            let mut piece = Vec::new();
+            for &db in &emptied {
+                wire::emptied(&mut piece, db);
+            }
+            let changed = Rc::new(changed);
+            let mut keys = changed.iter();
+            if let Some(table) = table {
+                drop(turn.take());
+                self.session.note_table();
+                out.send(take(&mut piece)).await?;
+                out.send_table(table).await?;
+            } else {
+                self.session.note_names(emptied, &changed);
+            }
+            if let Some(turn) = turn {
+                let is_all = self.look_up(&mut piece, &mut keys, at_once)?;
+                let (position, at) = (self.position(), self.now());
+                if is_all {
+                    wire::complete(&mut piece, position);
+                    acks.mark_unchanged();
+                }
+                drop(turn);
+                out.send(take(&mut piece)).await?;
+                if is_all {
+                    return Ok((position, at));
+                }
+                at_once = MOST_AT_ONCE.min(2 * at_once);
+            }
+            // These do not have to be from the same moment: if one of them changes now, it is among the next news.
+            loop {
+                let is_all = self.look_up(&mut piece, &mut keys, STEP)?;
+                out.send(take(&mut piece)).await?;
+                if is_all {
+                    break;
+                }
+                yield_now().await;
+            }
+        }
+    }
+
+    /// Whether there is nothing new but the names of keys that have changed.
+    fn has_only_names(&self) -> bool {
+        let store = self.session.store.borrow();
+        store.changed_keys(self.session.follower).is_some()
+    }
+
+    /// Wait until nobody is halfway through a transaction or a command on several shards. As long as the answer is
+    /// there, nobody else changes anything.
+    async fn turn(&self, line: &Line) -> Held {
+        let began = self.now();
+        let mut turn = pin!(locks::take(LockSet::whole(Access::Read)));
+        loop {
+            // This must not wait for anything else: when the turn has come, everybody waits for the end of it.
+            if let Ok(turn) = timeout(SIGN_OF_LIFE, &mut turn).await {
+                self.add_work(began);
+                return turn;
+            }
+            let mut piece = Vec::new();
+            wire::ping(&mut piece, self.position());
+            // If there is no room for it, the other shard hears something anyway.
+            let _ = line.try_send(piece);
+        }
+    }
+
+    /// Add what is at the next of these `keys` to `piece`, until that has `most` bytes. Whether those were all keys.
+    fn look_up<'a>(
+        &self,
+        piece: &mut Vec<u8>,
+        keys: &mut impl Iterator<Item = (u32, &'a [u8])>,
+        most: usize,
+    ) -> io::Result<bool> {
+        let (began, now) = (self.now(), unix_now());
+        let store = self.session.store.borrow();
+        let is_all = loop {
+            if piece.len() >= most {
+                break false;
+            }
+            let Some((db, key)) = keys.next() else {
+                break true;
+            };
+            match store.peek(db, key) {
+                Some(entry) if !entry.is_expired(now) => wire::put(piece, db, entry)?,
+                _ => wire::gone(piece, db, key),
+            }
+        };
+        self.add_work(began);
+        Ok(is_all)
+    }
+
+    /// Wait until the next unit makes sense. The other shard has everything up to the change `position`.
+    async fn wait_for_news(&self, position: u64) {
+        let shard = self.source.index as usize;
+        let replication = &self.source.replication;
+        // Clients get at least ten times as much time as this, unless one of them waits for just that.
+        let pause = 10 * self.work.take();
+        let pause = pause.clamp(Duration::from_millis(1), Duration::from_millis(100));
+        let hurry = replication.hurry();
+        if !replication.is_waited_for(shard, position) {
+            tokio::select! {
+                () = sleep(pause) => {}
+                () = hurry => {}
+            }
+        }
+        let mut next = pin!(sleep(SIGN_OF_LIFE));
+        loop {
+            let hurry = replication.hurry();
+            if replication.is_waited_for(shard, position) {
+                return;
+            }
+            let news = poll_fn(|context| {
+                let mut store = self.session.store.borrow_mut();
+                store.poll_news(self.session.follower, context)
+            });
+            tokio::select! {
+                () = news => return,
+                () = &mut next => return,
+                () = hurry => {}
+            }
+        }
+    }
+}
+
+/// Takes the pieces of a unit to the connection. Whole tables are for a thread of their own, so that the clients of
+/// this shard notice nothing of them.
+struct Out<'a> {
+    service: &'a Service,
+    line: &'a Line,
+    thread: Option<Thread>,
+}
+
+impl Out<'_> {
+    /// Send this after everything else.
+    async fn send(&mut self, piece: Vec<u8>) -> io::Result<()> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        match &mut self.thread {
+            Some(thread) => thread.add(Job::Piece(piece)).await,
+            None => self.line.send(piece).await.map_err(|_| closed()),
+        }
+    }
+
+    /// Send all keys of this table that the other shard wants, after everything else.
+    async fn send_table(&mut self, table: FrozenSlot) -> io::Result<()> {
+        let thread = match &mut self.thread {
+            Some(thread) => thread,
+            None => self.thread.insert(self.service.start_thread(self.line)?),
+        };
+        thread.add(Job::Table(table)).await
+    }
+
+    /// Wait until the thread has done all that. Then it is gone.
+    async fn settle(&mut self) -> io::Result<()> {
+        let Some(Thread { jobs, end }) = self.thread.take() else {
+            return Ok(());
+        };
+        drop(jobs);
+        end.await.unwrap_or_else(|_| Err(closed()))
+    }
+}
+
+/// What the thread for whole tables has to do.
+enum Job {
+    /// Send this.
+    Piece(Vec<u8>),
+    /// Send what is in this table.
+    Table(FrozenSlot),
+}
+
+/// The thread for whole tables. It is there as long as there are any in a unit.
+struct Thread {
+    jobs: mpsc::Sender<Job>,
+    /// Here it says that it is done, or why it can't be.
+    end: oneshot::Receiver<io::Result<()>>,
+}
+
+impl Thread {
+    async fn add(&mut self, job: Job) -> io::Result<()> {
+        if self.jobs.send(job).await.is_ok() {
+            return Ok(());
+        }
+        (&mut self.end).await.unwrap_or_else(|_| Err(closed()))
+    }
+}
+
+impl Service {
+    fn start_thread(&self, line: &Line) -> io::Result<Thread> {
+        let (jobs, mut to_do) = mpsc::channel(1);
+        let (tell, end) = oneshot::channel();
+        let cpus = self.source.ctx.boot.persist_cpu.clone();
+        let wanted = self.session.wanted.clone();
+        let mut pieces = Pieces {
+            piece: Vec::new(),
+            line: line.clone(),
+        };
+        std::thread::Builder::new()
+            .name(format!("ic-replicate-{}", self.source.index))
+            .spawn(move || {
+                crate::affinity::apply_persist_pin(&cpus);
+                let _ = tell.send(do_jobs(&mut to_do, wanted.as_ref(), &mut pieces));
+            })?;
+        Ok(Thread { jobs, end })
+    }
+}
+
+fn do_jobs(
+    jobs: &mut mpsc::Receiver<Job>,
+    wanted: Option<&Wanted>,
+    out: &mut Pieces,
+) -> io::Result<()> {
+    while let Some(job) = jobs.blocking_recv() {
+        match job {
+            Job::Piece(piece) => out.write_all(&piece)?,
+            Job::Table(table) => {
+                let now = unix_now();
+                let is_sent = |entry: &&Entry| {
+                    let is_wanted = wanted.is_none_or(|wanted| wanted.has(entry.key()));
+                    is_wanted && !entry.is_expired(now)
+                };
+                for entry in table.entries().filter(is_sent) {
+                    wire::put(out, table.db(), entry)?;
+                }
+            }
+        }
+    }
+    out.flush()
+}
+
+/// Sends to the connection what is written to it, in pieces of [`STEP`].
+struct Pieces {
+    piece: Vec<u8>,
+    line: Line,
+}
+
+impl Write for Pieces {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.piece.len() >= STEP {
+            self.flush()?;
+        }
+        let count = bytes.len().min(STEP - self.piece.len());
+        self.piece.reserve_exact(STEP - self.piece.len());
+        self.piece.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let piece = take(&mut self.piece);
+        if piece.is_empty() {
+            return Ok(());
+        }
+        self.line.blocking_send(piece).map_err(|_| closed())
+    }
+}
+
+/// Send all `pieces`.
+async fn write_pieces(
+    mut writer: impl AsyncWrite + Unpin,
+    mut pieces: mpsc::Receiver<Vec<u8>>,
+) -> io::Result<Infallible> {
+    while let Some(piece) = pieces.recv().await {
+        writer.write_all(&piece).await?;
+        writer.flush().await?;
+    }
+    // Nobody makes any more. Whoever has done that says why.
+    pending().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_shard::{
+        Clients, Contents, LONG, contents, differences, item, on_a_shard, run, until,
+    };
+    use crate::test_support::{PRIMARY, REPLICA, one_of_two};
+    use ironcache_repl::wire::{Change, Decoder, Message};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
+    use tokio::task::spawn_local;
+
+    /// A shard of the replica, or of a node that gets some slots. It has everything as soon as it comes, and not only
+    /// at the end of a unit.
+    struct Target {
+        ctx: ServerContext,
+        hello: Hello,
+        stream: Option<SecureStream>,
+        decoder: Decoder,
+        contents: Contents,
+        /// What has come since the last unit.
+        news: Vec<String>,
+        /// The last unit ended with this change.
+        position: u64,
+    }
+
+    impl Target {
+        /// One of so many shards that copy from the one that `ctx` is about.
+        fn new(ctx: &ServerContext, target: u32, targets: u32) -> Self {
+            let preamble = Preamble {
+                version: VERSION,
+                target,
+                targets,
+                k: 0,
+            };
+            let hello = Hello {
+                preamble,
+                node: REPLICA.to_owned(),
+                databases: ctx.databases,
+                sources: 1,
+                wants: Wants::Everything,
+                session: None,
+            };
+            Target {
+                ctx: ctx.clone(),
+                hello,
+                stream: None,
+                decoder: Decoder::default(),
+                contents: Contents::new(),
+                news: Vec::new(),
+                position: 0,
+            }
+        }
+
+        /// Connect with the shard. It says whether it goes on with the session, or why there is nothing to get.
+        async fn connect(&mut self) -> Result<bool, String> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stream, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+            let (tcp, from) = accepted.unwrap();
+            let beginnings = Arc::new(Semaphore::new(1));
+            let connection = Connection {
+                tcp: tcp.into_std().unwrap(),
+                from,
+                preamble: self.hello.preamble,
+                security: None,
+                beginning: beginnings.try_acquire_owned().unwrap(),
+            };
+            spawn_local(serve(self.ctx.clone(), 0, connection));
+
+            let mut stream = SecureStream::plain(stream.unwrap());
+            stream.write_all(&self.hello.to_bytes()).await.unwrap();
+            let answer = read_block(&mut stream).await.unwrap();
+            let answer = Answer::from_bytes(&answer).unwrap();
+            assert_eq!((answer.version, answer.sources), (VERSION, 1));
+            let Welcome { session, goes_on } = answer.outcome?;
+            if !goes_on {
+                self.contents.clear();
+                self.position = 0;
+            }
+            self.news.clear();
+            self.hello.session = Some(session);
+            self.decoder = Decoder::default();
+            self.stream = Some(stream);
+            Ok(goes_on)
+        }
+
+        /// What comes next. `None`: the connection is closed.
+        async fn message(&mut self) -> Option<Message> {
+            loop {
+                if let Some(message) = self.decoder.message().unwrap() {
+                    return Some(message);
+                }
+                let stream = self.stream.as_mut()?;
+                let read = stream.read_buf(self.decoder.room());
+                let read = timeout(LONG, read).await.expect("nothing has come");
+                // It does not matter how it was closed.
+                if read.unwrap_or(0) == 0 {
+                    self.stream = None;
+                }
+            }
+        }
+
+        /// Take what comes next. Whether that was the end of a unit: nobody tells the shard that it has arrived.
+        async fn take_next(&mut self) -> bool {
+            match self.message().await.expect("the connection is closed") {
+                Message::Change(change) => {
+                    self.change(change);
+                    false
+                }
+                Message::Complete(position) => {
+                    self.position = position;
+                    true
+                }
+                Message::Ping(_) => false,
+            }
+        }
+
+        fn change(&mut self, change: Change) {
+            let news = match change {
+                Change::Put(db, object) => {
+                    let key = object.key.to_vec();
+                    let news = format!("{db} {}", String::from_utf8_lossy(&key));
+                    self.contents.insert((db, key), item(&object));
+                    news
+                }
+                Change::Gone(db, key) => {
+                    self.contents.remove(&(db, key.to_vec()));
+                    format!("{db} {} is gone", String::from_utf8_lossy(&key))
+                }
+                Change::Emptied(db) => {
+                    self.contents.retain(|(its, _), _| *its != db);
+                    format!("{db} is empty")
+                }
+            };
+            self.news.push(news);
+        }
+
+        /// Take the rest of a unit, and tell the shard that it has arrived. What was in it?
+        async fn unit(&mut self) -> Vec<String> {
+            while !self.take_next().await {}
+            let stream = self.stream.as_mut().unwrap();
+            stream.write_all(&wire::ack(self.position)).await.unwrap();
+            let mut news = take(&mut self.news);
+            news.sort_unstable();
+            news
+        }
+
+        /// Take units until there is something in one. (If nothing is new, there is an empty one every second.)
+        async fn changes(&mut self) -> Vec<String> {
+            loop {
+                let news = self.unit().await;
+                if !news.is_empty() {
+                    return news;
+                }
+            }
+        }
+
+        /// Take one unit after the other until this is so.
+        async fn go_on_until(&mut self, is_so: impl Fn() -> bool) {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = until(&is_so) => return,
+                    _ = self.unit() => {}
+                }
+            }
+        }
+
+        /// The keys that are not the same here and in the shard.
+        fn differences(&self) -> Vec<String> {
+            let ours = contents(&this_shards_store(&self.ctx).borrow());
+            differences(&ours, &self.contents).into_iter().collect()
+        }
+    }
+
+    /// Run a command in the database 0.
+    fn send(ctx: &ServerContext, command: &str) {
+        assert_eq!(run(ctx, 0, command), Some(true), "{command}");
+    }
+
+    #[test]
+    fn a_shard_sends_everything_once_and_then_what_has_changed() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            for n in 0..3_000 {
+                send(&ctx, &format!("SET {n} before"));
+            }
+            let mut target = Target::new(&ctx, 0, 1);
+            assert_eq!(target.connect().await, Ok(false));
+            assert_eq!(target.unit().await.len(), 3_000);
+
+            for n in 0..100 {
+                send(&ctx, &format!("SET 5 {n}"));
+            }
+            for command in ["DEL 6", "SET new 1", "DEL new"] {
+                send(&ctx, command);
+            }
+            let changed = ["0 5", "0 6 is gone", "0 new is gone"];
+            assert_eq!(target.changes().await, changed);
+            assert_eq!(target.differences(), [""; 0]);
+
+            // The connection breaks before the shard hears that something has arrived.
+            send(&ctx, "SET 7 after");
+            while !target.take_next().await {}
+            target.stream = None;
+            send(&ctx, "SET 8 after");
+            assert_eq!(target.connect().await, Ok(true));
+            assert_eq!(target.changes().await, ["0 7", "0 8"]);
+            assert_eq!(target.differences(), [""; 0]);
+
+            // Nobody knows anything of these.
+            let session = target.hello.session.clone().unwrap();
+            let run = "another run".to_owned();
+            let number = session.number + 1;
+            let others = [
+                None,
+                Some(wire::Session { run, ..session }),
+                Some(wire::Session { number, ..session }),
+            ];
+            for session in others {
+                target.hello.session = session;
+                assert_eq!(target.connect().await, Ok(false));
+                assert_eq!(target.unit().await.len(), 2_999);
+            }
+        });
+    }
+
+    #[test]
+    fn a_shard_remembers_for_a_while_how_far_somebody_is() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let replication = ctx.replication.clone().unwrap();
+            send(&ctx, "SET a 1");
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            target.unit().await;
+            let is_alone = || {
+                SESSIONS.with_borrow(|sessions| {
+                    let [session] = &sessions[..] else {
+                        panic!("{} sessions", sessions.len());
+                    };
+                    session.alone_since.get().is_some()
+                })
+            };
+            for goes_on in [true, false] {
+                assert!(!is_alone());
+                tidy(replication.now().saturating_add(2 * MEMORY));
+                target.stream = None;
+                until(is_alone).await;
+                let since = replication.now();
+                tidy(since.saturating_add(MEMORY / 2));
+                assert!(is_alone());
+                if !goes_on {
+                    tidy(since.saturating_add(MEMORY));
+                    assert!(SESSIONS.with_borrow(Vec::is_empty));
+                    let store = this_shards_store(&ctx);
+                    until(|| store.borrow().followers() == 0).await;
+                }
+                assert_eq!(target.connect().await, Ok(goes_on));
+                send(&ctx, "SET b 1");
+                target.unit().await;
+            }
+
+            // It may not have everything yet when the connection breaks. Then a table can't be sent again.
+            target.hello.session = None;
+            target.connect().await.unwrap();
+            while !target.take_next().await {}
+            assert_eq!(target.connect().await, Ok(false));
+        });
+    }
+
+    #[test]
+    fn whatever_happens_a_replica_has_the_same_in_the_end() {
+        static WENT_ON: AtomicUsize = AtomicUsize::new(0);
+        for seed in 1..=4 {
+            on_a_shard(one_of_two(PRIMARY), move |ctx| async move {
+                let mut clients = Clients::new(&ctx, seed, seed % 2 == 0);
+                for _ in 0..1_000 {
+                    clients.write();
+                }
+                // Nobody changes these.
+                for n in 0..2_000 {
+                    assert_eq!(run(&ctx, n % 2, &format!("SET {n} {n}")), Some(true));
+                }
+                let clients = Rc::new(RefCell::new(clients));
+                let writing = Rc::clone(&clients);
+                let writing = spawn_local(async move {
+                    loop {
+                        writing.borrow_mut().write();
+                        yield_now().await;
+                    }
+                });
+                let below = |limit| clients.borrow_mut().below(limit);
+                let mut target = Target::new(&ctx, 0, 1);
+                for _ in 0..12 {
+                    if target.connect().await.unwrap() {
+                        WENT_ON.fetch_add(1, Ordering::Relaxed);
+                    }
+                    for _ in 0..below(5) {
+                        target.unit().await;
+                    }
+                    // It breaks in the middle of a unit, or before the shard hears that this one has arrived.
+                    for _ in 0..below(10) {
+                        if target.take_next().await {
+                            break;
+                        }
+                    }
+                    // Sometimes the next one is there before the shard notices it.
+                    if below(2) == 0 {
+                        target.stream = None;
+                    }
+                }
+                writing.abort();
+                let _ = writing.await;
+                assert_eq!(clients.borrow().refused, 0);
+                target.connect().await.unwrap();
+                let changes = this_shards_store(&ctx).borrow().changes();
+                while target.position != changes.load(Ordering::Relaxed) {
+                    target.unit().await;
+                }
+                assert_eq!(target.differences(), [""; 0], "seed {seed}");
+                assert!(clients.borrow().may_flush || target.contents.len() >= 2_000);
+            });
+        }
+        assert!(WENT_ON.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn what_changes_while_much_is_on_its_way_is_sent_again() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            target.unit().await;
+            // Together, that is more than the connection can hold.
+            let value = "x".repeat(100_000);
+            for n in 0..300 {
+                send(&ctx, &format!("SET {n} {value}"));
+            }
+            for _ in 0..5 {
+                assert!(!target.take_next().await);
+            }
+            for command in ["SET 0 after", "DEL 1"] {
+                send(&ctx, command);
+            }
+            let news = target.unit().await;
+            assert_eq!((news.len(), &*news[1]), (302, "0 0"));
+            assert_eq!(target.differences(), [""; 0]);
+        });
+    }
+
+    #[test]
+    fn only_the_last_connection_of_a_shard_counts() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            send(&ctx, "SET a 1");
+            let mut first = Target::new(&ctx, 0, 1);
+            first.connect().await.unwrap();
+            first.unit().await;
+            let mut second = Target::new(&ctx, 0, 1);
+            second.hello.session = first.hello.session.clone();
+            send(&ctx, "SET b 1");
+            assert_eq!(second.connect().await, Ok(true));
+            assert_eq!(second.changes().await, ["0 b"]);
+            while first.message().await.is_some() {}
+            let replication = ctx.replication.as_ref().unwrap();
+            assert_eq!(replication.replicas().len(), 1);
+        });
+    }
+
+    #[test]
+    fn everybody_can_see_how_far_a_replica_is() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let replication = ctx.replication.clone().unwrap();
+            replication.set_head(0, this_shards_store(&ctx).borrow().changes());
+            send(&ctx, "SET a 1");
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            assert_eq!(replication.replicas()[0].node(), REPLICA);
+            assert_eq!(replication.count_up_to_date(), 0);
+            let has_everything = || replication.count_up_to_date() == 1;
+            target.go_on_until(has_everything).await;
+
+            // A client waits until what it has written is on the replica.
+            send(&ctx, "SET b 1");
+            let waiter = replication.wait_for_acks();
+            assert_eq!(waiter.count(), 0);
+            target.go_on_until(|| waiter.count() == 1).await;
+
+            target.stream = None;
+            until(|| replication.replicas().is_empty()).await;
+            assert_eq!(target.connect().await, Ok(true));
+            assert_eq!(waiter.count(), 1, "it is known how far it was");
+        });
+    }
+
+    #[test]
+    fn no_unit_ends_in_the_middle_of_a_transaction() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            target.unit().await;
+            let transaction = locks::take(LockSet::whole(Access::Write)).await;
+            send(&ctx, "SET a 1");
+            // Until it is over, the shard only says that it is still there.
+            let message = target.message().await;
+            assert!(matches!(message, Some(Message::Ping(1))), "{message:?}");
+            send(&ctx, "SET b 1");
+            drop(transaction);
+            assert_eq!(target.changes().await, ["0 a", "0 b"]);
+        });
+    }
+
+    #[test]
+    fn every_shard_gets_its_own_keys() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            for n in 0..1_000 {
+                send(&ctx, &format!("SET {n} 1"));
+            }
+            let mut targets = [0, 1, 2].map(|target| Target::new(&ctx, target, 3));
+            let mut keys = 0;
+            for (i, target) in (0..).zip(&mut targets) {
+                target.connect().await.unwrap();
+                target.unit().await;
+                let mut contents = target.contents.keys();
+                assert!(contents.all(|(_, key)| key_slot(key) % 3 == i));
+                keys += target.contents.len();
+            }
+            assert_eq!(keys, 1_000);
+            // All of them are one replica.
+            assert_eq!(ctx.replication.as_ref().unwrap().replicas().len(), 1);
+
+            // This is in the slot 15495, and that in the slot 7365. Both belong to the first one.
+            for command in ["SET a 1", "SET c 1"] {
+                send(&ctx, command);
+            }
+            assert_eq!(targets[0].changes().await, ["0 a", "0 c"]);
+            for target in &mut targets[1..] {
+                assert_eq!(target.unit().await, [""; 0]);
+            }
+        });
+    }
+
+    #[test]
+    fn slots_are_copied_until_they_have_moved() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            // These have the slots 15495, 3300, 7365 and 11298.
+            for command in ["SET a 1", "SET b 1", "SET c 1", "SET d 1"] {
+                send(&ctx, command);
+            }
+            let slots = |slots: &[u16]| Wants::Slots(slots.iter().copied().collect());
+            let mut target = Target::new(&ctx, 0, 1);
+            target.hello.wants = slots(&[3300, 15495]);
+            assert_eq!(target.connect().await, Ok(false));
+            assert_eq!(target.unit().await, ["0 a", "0 b"]);
+            let replication = ctx.replication.as_ref().unwrap();
+            assert!(replication.replicas().is_empty(), "it is no replica");
+
+            // One of them has moved.
+            let map = ctx.cluster.clone().unwrap();
+            map.give_slots(&[15495], REPLICA).unwrap();
+            for command in ["SET b 2", "SET c 2"] {
+                send(&ctx, command);
+            }
+            assert_eq!(target.changes().await, ["0 b"]);
+            let why = "this node does not have all of these slots";
+            assert_eq!(target.connect().await, Err(why.to_owned()));
+            target.hello.wants = slots(&[3300]);
+            assert_eq!(target.connect().await, Ok(true));
+
+            // This was the last one, so nobody will come back.
+            map.give_slots(&[3300], REPLICA).unwrap();
+            while target.message().await.is_some() {}
+            until(|| SESSIONS.with_borrow(Vec::is_empty)).await;
+        });
+    }
+
+    #[test]
+    fn nobody_gets_anything_from_a_replica() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            target.unit().await;
+            let map = ctx.cluster.clone().unwrap();
+            map.fail_over(PRIMARY, REPLICA).unwrap();
+            end_all();
+            while target.message().await.is_some() {}
+            let why = format!("this node is a replica of {REPLICA} itself");
+            assert_eq!(target.connect().await, Err(why));
+        });
+    }
+
+    #[test]
+    fn a_shard_says_why_somebody_gets_nothing() {
+        let ctx = one_of_two(PRIMARY);
+        let hello = Target::new(&ctx, 0, 1).hello;
+        let map = ctx.cluster.clone().unwrap();
+        let source = Source {
+            index: 0,
+            map: Arc::clone(&map),
+            replication: ctx.replication.clone().unwrap(),
+            ctx,
+        };
+        let says = |change: fn(&mut Hello)| {
+            let mut hello = hello.clone();
+            change(&mut hello);
+            source.check(&hello).err().unwrap_or_default()
+        };
+        assert_eq!(says(|_| ()), "");
+        assert_eq!(says(|hello| hello.sources = 0), "");
+        assert_eq!(says(|hello| hello.sources = 2), "this node has 1 shards");
+        let databases = "this node has 16 databases";
+        assert_eq!(says(|hello| hello.databases = 1), databases);
+        let stranger = "this can't be a node of IronCache";
+        assert_eq!(says(|hello| hello.preamble.version = 0), stranger);
+        let too_many = says(|hello| hello.preamble.targets = MOST_SHARDS + 1);
+        assert_eq!(too_many, stranger);
+        let no_shards = "a node has at least one shard";
+        assert_eq!(says(|hello| hello.preamble.targets = 0), no_shards);
+        let nothing = "no shard of this node has these keys";
+        assert_eq!(says(|hello| hello.preamble.k = 1), nothing);
+        assert_eq!(says(|hello| hello.preamble.target = 1), nothing);
+        let another = says(|hello| hello.node = PRIMARY.to_owned());
+        let expected = "as far as aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa knows, the other node is not its replica";
+        assert_eq!(another, expected);
+
+        let one_slot = |hello: &mut Hello| hello.wants = Wants::Slots([5].into_iter().collect());
+        assert_eq!(says(one_slot), "");
+        map.clear_slot_owner(5);
+        let gone = "this node does not have all of these slots";
+        assert_eq!(says(one_slot), gone);
+        assert_eq!(says(|_| ()), "");
+        map.fail_over(PRIMARY, REPLICA).unwrap();
+        let expected = "this node is a replica of bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb itself";
+        assert_eq!(says(|_| ()), expected);
+    }
+}

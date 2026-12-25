@@ -749,7 +749,7 @@ fn raft_mode_slot_migration_asks_serves_under_asking_and_flips_to_moved() {
         // owner whether or not IMPORTING is live (a non-owner that has not yet applied IMPORTING also
         // MOVEDs, and so does an importing-no-ASKING node), so polling a plain GET for MOVED cannot
         // distinguish the two and would race the apply under load. Probe with `ASKING; GET` until it
-        // is served (a non-MOVED reply -- here `$-1`, the key absent on DEST), which positively
+        // is served (no error -- here `$-1`, the key absent on DEST), which positively
         // confirms IMPORTING is applied. ASKING is one-shot, so each probe re-sends it.
         let dest_importing_live = {
             let start = env.now();
@@ -757,7 +757,7 @@ fn raft_mode_slot_migration_asks_serves_under_asking_and_flips_to_moved() {
                 let ask = cmd(&mut clients[dest_idx], &["ASKING"]).await;
                 assert!(ask.starts_with("+OK"), "ASKING should reply +OK, got {ask:?}");
                 let reply = cmd(&mut clients[dest_idx], &["GET", &key]).await;
-                if !reply.starts_with("-MOVED") {
+                if !reply.starts_with('-') {
                     break true; // served locally -> the committed IMPORTING tag is applied on DEST
                 }
                 if deadline_passed(&env, start, timeout) {
@@ -1049,7 +1049,7 @@ fn raft_mode_slot_migration_live_copies_snapshot_and_stream_to_dest() {
                 let ask = cmd(&mut clients[dest_idx], &["ASKING"]).await;
                 assert!(ask.starts_with("+OK"), "ASKING should reply +OK, got {ask:?}");
                 let reply = cmd(&mut clients[dest_idx], &["GET", pre_keys[0]]).await;
-                if !reply.starts_with("-MOVED") {
+                if !reply.starts_with('-') {
                     break true; // served locally -> IMPORTING is applied on DEST
                 }
                 if deadline_passed(&env, start, timeout) {
@@ -1063,7 +1063,7 @@ fn raft_mode_slot_migration_live_copies_snapshot_and_stream_to_dest() {
         // ---- (4) THE LIVE STREAM DURING MIGRATION: UPDATE a pre-existing key on SRC while the
         // migration is live. The key is PRESENT on the still-owning SRC, so the SET is served
         // LOCALLY on SRC (the migration redirect serves present keys), the write lands in SRC's
-        // store, SRC's observer enqueues it, and the DEST's scoped import tail must ship it across.
+        // store, and from there it has to come to DEST like everything else in the slot.
         // We do NOT touch DEST here -- the ONLY path the new value can reach DEST is the live copy.
         let r = cmd(&mut clients[src_idx], &["SET", pre_keys[0], "v1-during"]).await;
         assert!(
@@ -1495,23 +1495,6 @@ fn raft_mode_min_replicas_to_write_rejects_until_a_replica_is_in_sync() {
     clean_raft_logs(ports);
 }
 
-/// HA-7d passivity: a replica's shard store must NOT independently expire/evict keys; removals
-/// arrive ONLY from the replication stream. End-to-end full convergence under TTL is timing
-/// -sensitive over real sockets, so this asserts the structural guarantee directly: the replica
-/// shard's active-expiry reaper is gated OFF (`is_replica_passive`) once the shard attaches as a
-/// replica. The serve-layer unit (`expire_cycle_tick` returns 0 when passive, default false) plus
-/// the replica-attach `set_replica_passive(true)` after the swap are the wired guard; this test
-/// documents the end-to-end intent and is covered structurally by the in-crate unit tests
-/// (`crate::serve` passive guard + `replica_attach` swap) which run under `cargo test -p ironcache`.
-#[test]
-fn ha7d_replica_is_passive_note() {
-    // The passivity guard is enforced in-process by `crate::serve::expire_cycle_tick` (returns 0
-    // when `is_replica_passive()`) and set by `replica_attach::attach_once` after the atomic store
-    // swap. Those are exercised by the `-p ironcache` lib unit tests; this acceptance-suite marker
-    // records the contract (REPLICA_READ.md #147: a replica applies removals only from the stream)
-    // without re-driving a flaky real-time TTL race here.
-}
-
 // `too_many_lines` + `needless_range_loop` allowed: ONE end-to-end HA-8 acceptance flow (formation,
 // owner + in-sync replica, READONLY serve, then KILL the owner so the replica's link drops, and
 // assert the live HA-8 replica-read STALENESS BOUND -- the replica stops serving the now-stale read
@@ -1836,16 +1819,14 @@ fn raft_mode_delslotsrange_unassigns_a_range_and_converges() {
              range is now UN-assigned) + cluster_state:fail"
         );
 
-        // The cleared slots are owned by NOBODY: a key in the unassigned range is no longer redirected
-        // to an owner (no MOVED), so it is NOT served by the old owner anymore. We assert the leader,
-        // which DID own the range, now serves the key locally (it owns nothing in that range) rather
-        // than MOVING it elsewhere -- i.e. the GET does NOT come back as a -MOVED to a stale owner.
+        // The cleared slots are owned by NOBODY: no node takes a key in the unassigned range any more,
+        // neither the leader, which DID own the range, nor another one, and none sends the client to a
+        // stale owner.
         let unassigned_key = key_in_range(0, 99);
-        let get = cmd(&mut clients[leader_idx], &["GET", &unassigned_key]).await;
-        assert!(
-            !get.starts_with("-MOVED"),
-            "a key in the UN-assigned range must NOT MOVED to a stale owner, got {get:?}"
-        );
+        for client in &mut clients {
+            let get = cmd(client, &["GET", &unassigned_key]).await;
+            assert_eq!(get, "-CLUSTERDOWN Hash slot not served\r\n");
+        }
     });
 
     clean_raft_logs(ports);

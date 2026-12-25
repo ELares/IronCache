@@ -80,6 +80,14 @@ pub trait StateMachine {
         let _ = data;
         unimplemented!("StateMachine::restore is required for log compaction (Raft section 7)")
     }
+
+    /// Everything that was committed before this node started has been applied. [`RaftNode`] calls this once, and
+    /// what it applies afterwards is new.
+    ///
+    /// The commit index is not persisted. So after a start the log is applied again, from its beginning or from the
+    /// last snapshot, once a leader says what is committed. Until then the state of the machine is one of long ago,
+    /// and one that others act on should not be shown to them. The default does nothing.
+    fn caught_up(&mut self) {}
 }
 
 /// The trivial default [`StateMachine`]: it interprets NO payload and merely counts

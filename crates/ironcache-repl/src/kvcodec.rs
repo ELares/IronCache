@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The record of one key: its name, its deadline, its value, and the form in which the value is kept. The
-//! files of a snapshot are made of such records, and a primary sends them to its replicas (HA-7b).
+//! files of a snapshot are made of such records, and a primary sends them to its replicas.
 //!
 //! ## The layout
 //!
@@ -26,9 +26,8 @@
 //!
 //! ## Why there is no serde in here
 //!
-//! For the same reason as in [`crate::frames`]: the workspace keeps it away from the transport, and a fixed
-//! layout is smaller and easier to check. The decoder never panics. For anything that is cut off, too long or
-//! unknown it says `None`.
+//! A fixed layout is smaller and easier to check. The decoder never panics. For anything that is cut off, too
+//! long or unknown it says `None`.
 
 use std::borrow::Cow;
 use std::io::{self, Write};

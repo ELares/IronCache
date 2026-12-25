@@ -231,11 +231,10 @@ pub(crate) fn spawn_expire_task(
             }
             // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
             ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
-            let more_to_expire = expire_cycle_tick(&env, &store_rc, &state_rc, &ctx.runtime);
-            let more_to_evict = evict_cycle_tick(&env, &store_rc, &state_rc, &ctx.runtime);
+            let has_more_to_do = make_way_tick(&ctx, &env, &store_rc, &state_rc);
             // Otherwise this would wait for the next command on this shard.
             crate::coordinator::follow_up(&ctx, &inbox, shard, None);
-            wait = if more_to_expire || more_to_evict {
+            wait = if has_more_to_do {
                 SHORT_PAUSE
             } else {
                 EXPIRE_CYCLE_INTERVAL.saturating_sub(waited)
@@ -276,6 +275,26 @@ fn tracking_tick(ctx: &ServerContext) {
             cell.set_tracking(counts.keys, counts.items);
         }
     });
+}
+
+/// Remove what is there for too long, and what there is no room for ([`expire_cycle_tick`] and
+/// [`evict_cycle_tick`]). Returns whether there may be more to do.
+///
+/// Nothing goes while a `CLIENT PAUSE` is on, as in Redis. Whoever holds up the writes wants the data to stand
+/// still, so that a replica can get all of it.
+pub(crate) fn make_way_tick(
+    ctx: &ServerContext,
+    env: &Rc<RefCell<SystemEnv>>,
+    store_rc: &Rc<RefCell<ShardStoreImpl>>,
+    state_rc: &Rc<RefCell<ShardState>>,
+) -> bool {
+    let pause = ctx.clients.paused(|| env.borrow().now().as_millis());
+    if pause.is_some() {
+        return false;
+    }
+    let more_to_expire = expire_cycle_tick(env, store_rc, state_rc, &ctx.runtime);
+    let more_to_evict = evict_cycle_tick(env, store_rc, state_rc, &ctx.runtime);
+    more_to_expire || more_to_evict
 }
 
 /// Evict this shard's part when the node is over `maxmemory`. The write gate does the same before
@@ -469,12 +488,7 @@ pub(crate) static STORE_SLOTS_PER_DB: std::sync::atomic::AtomicUsize =
 /// and scan-band width, WITHOUT caching it in the thread-local (unlike [`shard_store`], which
 /// builds-once-and-caches the LIVE store).
 ///
-/// This is the constructor the HA-7d replica attach hands to `receive_full_sync` as its
-/// `make_store` argument. The temp store a full-sync loads into must be the SAME concrete type
-/// the live serve path uses, so an ATOMIC SWAP of it into the live `STORE` handle is
-/// type-identical and behaves the same (same Policy from the configured name, same
-/// accounting, same scan-band bits). It shares the build logic with [`shard_store`]
-/// so the two never drift. `pub(crate)` for [`crate::replica_attach`].
+/// [`shard_store`] uses it, and tests that need another store of the same kind.
 pub(crate) fn fresh_shard_store(
     databases: u32,
     policy_name: &str,

@@ -276,6 +276,9 @@ pub struct Status {
     pub last_applied: u64,
     /// How many entries the state machine has applied (the apply witness).
     pub applied_count: u64,
+    /// Whether this node has applied everything that was committed before it started. Before that its state machine
+    /// has the state of some earlier time ([`RaftNode::has_caught_up`]).
+    pub has_caught_up: bool,
     /// The leader this node currently recognizes for its term, if any (HA-9
     /// leader-forwarding). Mirrors the engine's passive [`RaftNode::leader_id`] record:
     /// `Some(self)` on a leader, the recognized peer on a follower, `None` on a
@@ -399,6 +402,7 @@ impl NodeHandle {
             commit_index: 0,
             last_applied: 0,
             applied_count: 0,
+            has_caught_up: leader_id.is_some(),
             leader_id,
         };
         let (status_tx, status_rx) = watch::channel(status);
@@ -682,6 +686,7 @@ where
             commit_index: raft.commit_index(),
             last_applied: raft.last_applied(),
             applied_count: raft.applied_count(),
+            has_caught_up: raft.has_caught_up(),
             leader_id: raft.leader_id(),
         };
         let (status_tx, status_rx) = watch::channel(initial);
@@ -1424,6 +1429,7 @@ where
             commit_index: self.raft.commit_index(),
             last_applied: self.raft.last_applied(),
             applied_count: self.raft.applied_count(),
+            has_caught_up: self.raft.has_caught_up(),
             leader_id: self.raft.leader_id(),
         };
         let leader_before = self.status_tx.borrow().leader_id;

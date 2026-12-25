@@ -9,6 +9,7 @@ pub mod figures;
 pub mod made_up;
 pub mod made_up_waits;
 pub mod others;
+pub mod processes;
 pub mod tracking;
 
 use ironcache::test_support::run_server_for_test;
@@ -106,6 +107,14 @@ impl Client {
         let _ = stream.set_nodelay(true);
         let unread = Vec::new();
         Client { stream, unread }
+    }
+
+    /// The same. `None`: the port is not open.
+    pub async fn connect_if_open(port: u16) -> Option<Self> {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+        let _ = stream.set_nodelay(true);
+        let unread = Vec::new();
+        Some(Client { stream, unread })
     }
 
     /// The same, but the system keeps very little for this one that it has not read yet.

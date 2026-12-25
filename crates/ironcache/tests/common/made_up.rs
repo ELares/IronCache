@@ -411,7 +411,7 @@ const FORMS_IN_MULTI: &[&str] = &[
 const KINDS: [&str; 6] = ["list", "set", "zset", "string", "hll", "hash"];
 
 /// Makes up commands. With the same seed it makes up the same ones.
-pub(super) struct Script {
+pub struct Script {
     state: u64,
     like: Like,
     /// Whether a key is one of another kind now and then.
@@ -419,7 +419,7 @@ pub(super) struct Script {
 }
 
 impl Script {
-    pub(super) fn new(seed: u64, like: Like) -> Self {
+    pub fn new(seed: u64, like: Like) -> Self {
         Script {
             state: seed,
             like,
@@ -428,7 +428,7 @@ impl Script {
     }
 
     /// The next number, below `limit`.
-    pub(super) fn below(&mut self, limit: usize) -> usize {
+    pub fn below(&mut self, limit: usize) -> usize {
         // SplitMix64.
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut mixed = self.state;
@@ -482,7 +482,7 @@ impl Script {
     }
 
     /// A command that has one of `forms`.
-    pub(super) fn command(&mut self, forms: &[&str]) -> String {
+    pub fn command(&mut self, forms: &[&str]) -> String {
         loop {
             let form = self.one_of(forms);
             let command = self.fill(form);
@@ -513,7 +513,7 @@ impl Script {
 }
 
 /// Everything that is in the two databases: what is at each key, how it is stored, and until when.
-pub(super) async fn everything(client: &mut Client, like: Like) -> Vec<(String, Reply)> {
+pub async fn everything(client: &mut Client, like: Like) -> Vec<(String, Reply)> {
     let keys = KINDS
         .iter()
         .flat_map(|kind| (0..12).map(move |n| format!("{kind}:{n}")));

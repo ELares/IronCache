@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! For tests: a node with one shard that copies from another one, and that other one, which the test plays.
+
+use std::io;
+use std::net::SocketAddr;
+use std::rc::Rc;
+
+use ironcache_repl::wire::{self, ACK_LEN, Answer, Hello, Preamble, Session, VERSION, Welcome};
+use ironcache_runtime::SecureStream;
+use ironcache_runtime::tokio_rt::bind_exclusive_std;
+use ironcache_storage::{EncodingThresholds, ExpireWrite, NewValue, NewValueOwned, Store as _};
+use ironcache_store::{KvObj, ShardStore};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+use super::listener::port_for;
+use super::{Shard, read_block, unix_now};
+use crate::coordinator::build_inboxes;
+use crate::test_shard::{LONG, on_a_shard};
+use crate::test_support::{REPLICA, one_of_two_at};
+
+/// Run `test` on the only shard of a replica. Its primary is on this machine, too.
+pub(super) fn with_a_primary<F: Future<Output = ()>>(
+    test: impl FnOnce(Rc<Shard>, Primary) -> F + Send + 'static,
+) {
+    let listener = bind_exclusive_std(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The system gives out large numbers.
+    let port_for_clients = port - 20_000;
+    assert_eq!(port_for(port_for_clients), port);
+    let ctx = one_of_two_at("127.0.0.1", port_for_clients, REPLICA);
+    on_a_shard(ctx, move |ctx| async move {
+        let primary = Primary {
+            listener: TcpListener::from_std(listener).unwrap(),
+        };
+        let shard = Shard {
+            inbox: build_inboxes(1).0,
+            index: 0,
+            persist: None,
+            map: ctx.cluster.clone().unwrap(),
+            replication: ctx.replication.clone().unwrap(),
+            security: None,
+            ctx,
+        };
+        test(Rc::new(shard), primary).await;
+    });
+}
+
+/// What the shard has. Of the values this is only the beginning.
+pub(super) fn held(shard: &Shard) -> Vec<String> {
+    let store = shard.store();
+    let store = store.borrow();
+    let entries = store.entries().map(|(_, entry)| {
+        let value = entry.str_value_bytes();
+        let [key, value] = [entry.key(), &value[..value.len().min(5)]].map(String::from_utf8_lossy);
+        format!("{key}={value}")
+    });
+    let mut held: Vec<String> = entries.collect();
+    held.sort_unstable();
+    held
+}
+
+/// A client writes `key` here.
+pub(super) fn write(shard: &Shard, key: &str) {
+    let value = NewValue::Bytes(b"0");
+    let (store, now) = (shard.store(), unix_now());
+    let mut store = store.borrow_mut();
+    store.upsert(0, key.as_bytes(), value, ExpireWrite::Clear, now);
+}
+
+/// The other node.
+pub(super) struct Primary {
+    listener: TcpListener,
+}
+
+impl Primary {
+    /// The next connection.
+    pub(super) async fn accept(&self) -> Source {
+        loop {
+            let accepted = timeout(LONG, self.listener.accept()).await;
+            let (tcp, _) = accepted.expect("nobody connects").unwrap();
+            // The shard may have found out in the meantime that it does not need this one.
+            if let Ok(source) = Source::take_up(tcp).await {
+                return source;
+            }
+        }
+    }
+}
+
+/// A shard of the other node, with its connection.
+pub(super) struct Source {
+    stream: SecureStream,
+    /// What the shard that copies has said.
+    pub(super) hello: Hello,
+}
+
+impl Source {
+    async fn take_up(mut tcp: TcpStream) -> io::Result<Self> {
+        let mut preamble = [0; Preamble::LEN];
+        tcp.read_exact(&mut preamble).await?;
+        let mut stream = SecureStream::plain(tcp);
+        let hello = read_block(&mut stream).await?;
+        let hello = Hello::from_bytes(&hello).unwrap();
+        assert_eq!(Preamble::from_bytes(preamble), Some(hello.preamble));
+        Ok(Source { stream, hello })
+    }
+
+    /// It gets what it wants. The other node has so many shards, and this is the number of the session.
+    pub(super) async fn welcome(&mut self, sources: u32, number: u64, goes_on: bool) {
+        let session = session(number);
+        self.answer(sources, Ok(Welcome { session, goes_on })).await;
+    }
+
+    /// It gets nothing.
+    pub(super) async fn refuse(&mut self, sources: u32, why: &str) {
+        self.answer(sources, Err(why.to_owned())).await;
+    }
+
+    async fn answer(&mut self, sources: u32, outcome: Result<Welcome, String>) {
+        let answer = Answer {
+            version: VERSION,
+            sources,
+            outcome,
+        };
+        self.send(&[answer.to_bytes()]).await;
+    }
+
+    pub(super) async fn send(&mut self, messages: &[Vec<u8>]) {
+        // If the connection is closed, the test finds that out in another way.
+        let _ = self.stream.write_all(&messages.concat()).await;
+    }
+
+    /// Wait until the shard says that it has everything up to the change `position`.
+    pub(super) async fn arrives(&mut self, position: u64) {
+        while self.hears().await.expect("the connection is closed") != position {}
+    }
+
+    /// Wait until the shard has closed the connection.
+    pub(super) async fn until_closed(&mut self) {
+        while self.hears().await.is_some() {}
+    }
+
+    /// Where the shard says that it is. `None`: the connection is closed.
+    async fn hears(&mut self) -> Option<u64> {
+        let mut bytes = [0; ACK_LEN];
+        let read = tokio::io::AsyncReadExt::read_exact(&mut self.stream, &mut bytes);
+        let read = timeout(LONG, read).await.expect("nothing has come");
+        read.is_ok().then(|| wire::acked(bytes).unwrap())
+    }
+}
+
+/// The session with this number.
+pub(super) fn session(number: u64) -> Session {
+    Session {
+        run: "a run of the primary".to_owned(),
+        number,
+    }
+}
+
+/// This is at a key now.
+pub(super) fn put(key: &str, value: &str) -> Vec<u8> {
+    let limits = EncodingThresholds::defaults();
+    let value = NewValueOwned::Bytes(value.to_owned().into());
+    let object = KvObj::from_new_owned(key.as_bytes(), value, None, &limits);
+    let mut store = ShardStore::new(1);
+    store.insert_object(0, object);
+    let mut out = Vec::new();
+    let entry = store.peek(0, key.as_bytes()).unwrap();
+    wire::put(&mut out, 0, entry).unwrap();
+    out
+}
+
+/// There is nothing at a key now.
+pub(super) fn gone(key: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire::gone(&mut out, 0, key.as_bytes());
+    out
+}
+
+/// There is nothing in a database now.
+pub(super) fn emptied(db: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire::emptied(&mut out, db);
+    out
+}
+
+/// The unit is over.
+pub(super) fn complete(position: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire::complete(&mut out, position);
+    out
+}
+
+/// The unit is not over yet.
+pub(super) fn ping(position: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire::ping(&mut out, position);
+    out
+}

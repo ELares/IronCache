@@ -242,7 +242,7 @@ pub async fn fan_out_multikey(
             let keys = &request.args[1..];
             let (subreqs, positions) = group_by_owner(b"MGET", keys, layout);
             let replies =
-                coordinator::fan_out_split(inbox, home, db, clone_subreqs(&subreqs), |r| {
+                coordinator::fan_out_split(ctx, inbox, home, db, clone_subreqs(&subreqs), |r| {
                     coordinator::run_local_keyed(inbox, ctx, r, db)
                 })
                 .await;
@@ -252,7 +252,7 @@ pub async fn fan_out_multikey(
             // Pairs are args[1..]; group by owner(key), one sub-MSET per owning shard.
             let pairs = &request.args[1..];
             let subreqs = group_pairs_by_owner(pairs, layout);
-            let replies = coordinator::fan_out_split(inbox, home, db, subreqs, |r| {
+            let replies = coordinator::fan_out_split(ctx, inbox, home, db, subreqs, |r| {
                 coordinator::run_local_keyed(inbox, ctx, r, db)
             })
             .await;
@@ -263,7 +263,7 @@ pub async fn fan_out_multikey(
         b"DEL" | b"EXISTS" | b"UNLINK" | b"TOUCH" => {
             let keys = &request.args[1..];
             let (subreqs, _positions) = group_by_owner(cmd_upper, keys, layout);
-            let replies = coordinator::fan_out_split(inbox, home, db, subreqs, |r| {
+            let replies = coordinator::fan_out_split(ctx, inbox, home, db, subreqs, |r| {
                 coordinator::run_local_keyed(inbox, ctx, r, db)
             })
             .await;

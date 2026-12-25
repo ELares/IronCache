@@ -114,10 +114,14 @@ slot projection, gated on `cluster-enabled` exactly like Redis's `clusterCommand
   RESET) and the live-resharding SETSLOT states (MIGRATING / IMPORTING / STABLE)
   remain `-ERR <SUBCOMMAND> is not supported on a single-node cluster` (slice 4).
 
-This single-node auto-slots behavior is the ONE deliberate divergence from Redis:
+This single-node auto-slots behavior was the ONE deliberate divergence from Redis:
 a fresh real-Redis cluster-enabled node owns NO slots until `CLUSTER ADDSLOTS`,
-whereas an enabled IronCache node owns all 16384 immediately (so an unmodified
-client routes to it without a slot-assignment step). Multi-node slot assignment,
+whereas an enabled IronCache node owned all 16384 immediately. That is over since
+nodes can form a cluster at runtime: without a topology a node has no slots either.
+UPDATED: a key whose slot belongs to no node is refused with `-CLUSTERDOWN Hash slot
+not served`, as in Redis. Before, whichever node was asked took it, and nobody else
+knew of it. In raft mode a node that has just started gives the same answer until it
+has heard which slots it has (CONTROL_PLANE.md). Multi-node slot assignment,
 `CLUSTER ADDSLOTS`, MOVED/ASK redirection, and CROSSSLOT enforcement arrive in
 slice 2; everything else in this slice matches Redis. CLUSTER COUNTKEYSINSLOT and
 GETKEYSINSLOT are bounds-validated but return a documented placeholder (0 / empty)

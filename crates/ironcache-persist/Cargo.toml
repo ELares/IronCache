@@ -22,10 +22,7 @@ ironcache-store = { workspace = true }
 # The frozen storage waist: `UnixMillis` (the TTL / save-timestamp basis) and the
 # data-type / encoding tags the on-disk record carries through the KvObj codec.
 ironcache-storage = { workspace = true }
-# The KvObj WIRE CODEC (`write_entry` / `RecordHead`): the SAME hand-rolled,
-# length-delimited, faithful (one-way-ratchet-preserving) encoding the HA-7b
-# full-sync uses for a `KvObj` is reused VERBATIM as the on-disk record format, so
-# the snapshot file and the replication stream share one audited codec.
+# How a key and its value are written down (`kvcodec`): in a file of a snapshot as on the way to a replica.
 ironcache-repl = { workspace = true }
 # The TYPED-ERROR derive for what can be wrong with a snapshot (`check::Problem`).
 # thiserror is the workspace's standard error derive.

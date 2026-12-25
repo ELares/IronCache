@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# #630 actuator (invoked by the driver's --actuator-command): "upgrade" one node to v2
-# by bumping its bind-mounted binary tag in versions.env and force-recreating just it.
-# The driver waits for exit 0 (--wait => healthy); it confirms raft re-attach on its next refresh.
+# #630: the --actuator-command. It "upgrades" one node to v2 by bumping its bind-mounted binary
+# tag in versions.env and force-recreating just it. It must end with 0 only when the node runs
+# again (--wait => healthy). Then the command looks at the cluster itself.
 set -euo pipefail
 # Local colima/lima users can point IC_DOCKER_BIN at their docker-CLI dir; contributors with
 # docker already on PATH need nothing.

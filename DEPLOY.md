@@ -88,10 +88,10 @@ pass `--metrics-addr off`.
 | `cluster_mode` | `IRONCACHE_CLUSTER_MODE` | `static` (default), `raft`, or `shard-owners` (see note below) |
 | `cluster_announce_id` | `IRONCACHE_CLUSTER_ANNOUNCE_ID` | this node's stable 40-hex id |
 | `cluster_topology.nodes` | (TOML only) | the peer list + slot ownership |
-| `replica_max_lag` | `IRONCACHE_REPLICA_MAX_LAG` | promotion-eligibility + replica-read lag bound, in writes (default 256) |
-| `failover_timeout_secs` | `IRONCACHE_FAILOVER_TIMEOUT_SECS` | continuous link-down seconds before a replica self-promotes (default 5) |
-| `min_replicas_to_write` | `IRONCACHE_MIN_REPLICAS_TO_WRITE` | write-side durability guardrail |
-| `min_replicas_max_lag` | `IRONCACHE_MIN_REPLICAS_MAX_LAG` | lag bound for the in-sync quorum (default 10) |
+| `failover_timeout_secs` | `IRONCACHE_FAILOVER_TIMEOUT_SECS` | a replica takes the place of its primary when that has said nothing for so many seconds (default 5). It serves reads until its copy is twice as old |
+| `replica_max_lag` | `IRONCACHE_REPLICA_MAX_LAG` | how many changes a replica may lack for these two things (default 0 = that does not matter) |
+| `min_replicas_to_write` | `IRONCACHE_MIN_REPLICAS_TO_WRITE` | a primary refuses writes if fewer replicas than this have a recent copy (default 0 = off) |
+| `min_replicas_max_lag` | `IRONCACHE_MIN_REPLICAS_MAX_LAG` | how old such a copy may be, in seconds (default 10; 0 switches the check off) |
 | `raft_snapshot_threshold` | `IRONCACHE_RAFT_SNAPSHOT_THRESHOLD` | Raft-log compaction threshold |
 | `raft_snapshot_chunk_bytes` | `IRONCACHE_RAFT_SNAPSHOT_CHUNK_BYTES` | InstallSnapshot chunk size in bytes (default 256 KiB) |
 | `cluster_secret` | `IRONCACHE_CLUSTER_SECRET` | shared peer-auth secret (bus + repl) |
@@ -650,8 +650,8 @@ supervisor has to grant that time and a little more: the StatefulSet's
 dataset.
 
 In a cluster, `min_replicas_to_write` bounds how many ACKNOWLEDGED writes a failover can
-lose to the async-replication window: an owner refuses writes while it has fewer in-sync
-replicas than that. It does not wait for them, so the last writes may not have reached them.
+lose to the async-replication window: an owner refuses writes while fewer replicas than that
+have a recent copy. It does not wait for them, so the last writes may not have reached them.
 `WAIT` tells a client when they have.
 
 Each pod gets its own PVC via the StatefulSet `volumeClaimTemplate`
@@ -738,7 +738,8 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
   Peer DNS is resolved LAZILY at dial time, so a peer that is not up yet does not
   abort another node's boot -- the others try again and again. (If a topology declares
   NO slots at all, slot ownership is established entirely by runtime `CLUSTER
-  ADDSLOTS` / `SETSLOT` proposals.)
+  ADDSLOTS` / `SETSLOT` proposals. A key whose slot no node has is refused with
+  `-CLUSTERDOWN Hash slot not served`.)
 - **Quorum / PDB**: a Raft cluster needs a majority alive. Keep an ODD node count.
   The PodDisruptionBudget (`maxUnavailable: 1`) ensures a voluntary disruption
   (drain, rolling node upgrade) takes at most one pod at a time, so a 3-node
@@ -850,11 +851,15 @@ the data of its primary. There is a second form, `CLUSTER REPLICATE <node-id> <s
 ...]`, which any node accepts for another one: that one becomes a replica of the node that
 owns these slots. (There is no `REPLICAOF`/`SLAVEOF`.) The replica then copies the data over
 the replication port, serves reads on connections that have sent `READONLY`, and takes over
-all slots of its primary when that has been gone for `failover_timeout_secs`.
+all slots of its primary when that has said nothing for `failover_timeout_secs`.
 
-As long as an owner has no replica that is in sync, `min_replicas_to_write >= 1` fails EVERY
-write to it with `-NOREPLICAS Not enough good replicas to write.` So keep it 0 until all of
-them have one.
+`INFO replication` on the replica says `master_link_status:up` when it has everything. As long as
+an owner has no such replica, `min_replicas_to_write >= 1` fails EVERY write to it with
+`-NOREPLICAS Not enough good replicas to write.` So keep it 0 until all of them have one.
+
+A replica and its primary may have different numbers of `shards`. But there is a connection for each
+two of them that can have the same keys: 8 for 8 and 8 shards, also 8 for 8 and 4, but 56 for 8 and
+7. So give them the same number, or let one be a multiple of the other.
 
 **Scale-out (adding a fourth host).** The Raft-native join flow is: the new node
 boots as a NON-VOTER (`cluster_raft_joining = true` in its TOML, or

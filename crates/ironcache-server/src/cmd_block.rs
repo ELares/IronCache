@@ -71,11 +71,17 @@ fn parse_timeout_secs(arg: &[u8]) -> Result<BlockTimeoutMs, ErrorReply> {
     Ok((ms > 0.0).then_some(ms as u64))
 }
 
-/// `WAIT numreplicas timeout`: for how many replicas to wait, and for how long at most.
-pub fn parse_wait(req: &Request) -> Result<(i64, BlockTimeoutMs), ErrorReply> {
+/// `WAIT numreplicas timeout`: for how many replicas to wait, and for how long at most. The clients of a replica have
+/// changed nothing that they could wait for.
+pub fn parse_wait(req: &Request, is_on_replica: bool) -> Result<(i64, BlockTimeoutMs), ErrorReply> {
     let [_, replicas, timeout] = req.args.as_slice() else {
         return Err(ErrorReply::wrong_arity("wait"));
     };
+    if is_on_replica {
+        return Err(ErrorReply::err(
+            "WAIT cannot be used with replica instances.",
+        ));
+    }
     let replicas = parse_i64_strict(replicas).ok_or_else(ErrorReply::not_an_integer)?;
     let timeout = parse_i64_strict(timeout)
         .ok_or_else(|| ErrorReply::err("timeout is not an integer or out of range"))?;
@@ -652,7 +658,7 @@ mod tests {
     fn wait_takes_whole_numbers() {
         let wait = |replicas: &str, timeout: &str| {
             let request = req(&[b"WAIT", replicas.as_bytes(), timeout.as_bytes()]);
-            parse_wait(&request).map_err(|error| error.line())
+            parse_wait(&request, false).map_err(|error| error.line())
         };
         assert_eq!(wait("2", "1500"), Ok((2, Some(1500))));
         assert_eq!(wait("-1", "0"), Ok((-1, None)), "0 is forever");
@@ -665,8 +671,14 @@ mod tests {
             assert_eq!(wait(replicas, timeout), Err(error.to_owned()));
         }
         assert_eq!(
-            parse_wait(&req(&[b"WAIT", b"1"])).unwrap_err().line(),
+            parse_wait(&req(&[b"WAIT", b"1"]), true).unwrap_err().line(),
             "-ERR wrong number of arguments for 'wait' command"
+        );
+        assert_eq!(
+            parse_wait(&req(&[b"WAIT", b"a", b"b"]), true)
+                .unwrap_err()
+                .line(),
+            "-ERR WAIT cannot be used with replica instances."
         );
     }
 

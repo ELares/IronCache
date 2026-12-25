@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Copies of the data of one node on another one (docs/design/REPLICATION.md).
+//!
+//! In a cluster with Raft a node can be a replica of another one, its primary (`CLUSTER REPLICATE`), and slots
+//! can move from one node to another. In both cases, each shard of the node that wants the data connects to those
+//! shards of the other node that have it ([`ironcache_repl::pairing`]). What they say to each other is in
+//! [`ironcache_repl::wire`].
+//!
+//! - [`listener`] takes these connections, and gives each of them to the shard that it is for.
+//! - [`source`] is what this shard does then: it sends everything, and after that what has changed, again and again.
+//! - [`target`] is the other end. It applies what comes, so that its shard has what the source had at one moment.
+//! - [`control`] finds out what this node has to copy, and from which one. That is what the slot map says, and so
+//!   what the nodes have agreed on. It also notices that a primary is gone.
+//! - [`import`] does the same for slots that are about to move to this node.
+//! - [`serving`] says what clients can do on a replica, and whether it has everything.
+
+mod control;
+mod import;
+pub mod listener;
+#[cfg(test)]
+mod made_up;
+mod serving;
+pub(crate) mod source;
+mod target;
+
+pub(crate) use serving::{check, copies_begun, is_current, is_incomplete, may_read};
+
+use std::cell::RefCell;
+use std::io;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use ironcache_cluster::SlotMap;
+use ironcache_clusterbus::ClusterSecurity;
+use ironcache_config::Config;
+use ironcache_env::{Clock as _, SystemEnv};
+use ironcache_repl::status::Replication;
+use ironcache_repl::wire::LONGEST_BLOCK;
+use ironcache_runtime::tokio_rt::bind_exclusive_std;
+use ironcache_runtime::{Runtime as _, SecureStream, TokioRuntime};
+use ironcache_server::dispatch::ServerContext;
+use ironcache_storage::{ScanCursor, UnixMillis};
+use tokio::io::AsyncReadExt;
+use tokio::task::yield_now;
+use tokio::time::timeout;
+
+use crate::coordinator::{self, Inbox, this_shards_store};
+use crate::locks::{self, Access, Held, LockSet};
+use crate::persist::PersistState;
+use crate::serve::ShardStoreImpl;
+
+/// Each side says something at least once in this time, so that the other one knows that it is still there.
+const SIGN_OF_LIFE: Duration = Duration::from_secs(1);
+
+/// How long the other side may take for each answer while a connection begins.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// About so many bytes of messages are made or applied at once. Then the clients of the shard get their turn.
+const STEP: usize = 256 * 1024;
+
+/// The same in time.
+const TURN: Duration = Duration::from_millis(1);
+
+/// How often a shard looks at the slot map.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// So long a replica has to have heard nothing from its primary before it takes its place.
+fn longest_silence(boot: &Config) -> Duration {
+    // The primary may have nothing else to say than that it is still there.
+    Duration::from_secs(boot.failover_timeout_secs).max(2 * SIGN_OF_LIFE)
+}
+
+/// No node has more shards than this.
+const MOST_SHARDS: u32 = ScanCursor::MAX_SHARDS as u32;
+
+/// What a node needs to exchange data with others. It is there before the shards start.
+pub struct Setup {
+    /// Where the others connect. The first shard takes it.
+    listener: Mutex<Option<std::net::TcpListener>>,
+    /// How the nodes of this cluster protect their connections, if they do.
+    security: Option<ClusterSecurity>,
+}
+
+impl Setup {
+    /// Listen for other nodes.
+    ///
+    /// # Errors
+    ///
+    /// The port is in use, or something is wrong with the files for `cluster_tls`. A server that ran without this
+    /// would look as if everything was fine, but nobody could have a copy of its data.
+    pub fn new(config: &Config) -> anyhow::Result<Self> {
+        if config.repl_backlog_disk_bytes > 0 {
+            tracing::warn!(
+                "`repl_backlog_disk_bytes` has no effect any more: replicas need no such file"
+            );
+        }
+        let security = crate::raft_boot::build_cluster_security(config)?;
+        let address = SocketAddr::new(config.bind, listener::port_for(config.port));
+        let listener = bind_exclusive_std(address)
+            .map_err(|e| anyhow::anyhow!("the port for the replicas of this node: {e}"))?;
+        Ok(Setup {
+            listener: Mutex::new(Some(listener)),
+            security,
+        })
+    }
+}
+
+/// A shard of this node that may have to copy something from another one.
+struct Shard {
+    ctx: ServerContext,
+    inbox: Inbox,
+    index: u32,
+    persist: Option<Arc<PersistState>>,
+    map: Arc<SlotMap>,
+    replication: Arc<Replication>,
+    security: Option<ClusterSecurity>,
+}
+
+impl Shard {
+    /// How many shards this node has.
+    fn count(&self) -> u32 {
+        self.inbox.len() as u32
+    }
+
+    fn store(&self) -> Rc<RefCell<ShardStoreImpl>> {
+        this_shards_store(&self.ctx)
+    }
+
+    /// Something has changed here under the lock `turn`. Tell those who have to know.
+    fn follow_up(&self, turn: &Held) {
+        coordinator::follow_up(&self.ctx, &self.inbox, self.index as usize, Some(turn));
+    }
+
+    /// Remove all keys that `goes` is true for. Clients get their turn in between, so `is_right` has to say before
+    /// every step whether that is still right. The answer is whether it always was.
+    async fn remove_keys(&self, is_right: impl Fn() -> bool, goes: impl Fn(&[u8]) -> bool) -> bool {
+        let store = self.store();
+        let tables = store.borrow().tables();
+        let tables =
+            (0..self.ctx.databases).flat_map(|db| (0..tables).map(move |table| (db, table)));
+        let mut tables = tables.peekable();
+        while tables.peek().is_some() {
+            let turn = locks::take(LockSet::whole(Access::Write)).await;
+            if !is_right() {
+                return false;
+            }
+            let began = self.replication.now();
+            while self.replication.now().saturating_duration_since(began) < TURN {
+                let Some((db, table)) = tables.next() else {
+                    break;
+                };
+                store.borrow_mut().remove_from_table(db, table, &goes);
+            }
+            self.follow_up(&turn);
+            drop(turn);
+            yield_now().await;
+        }
+        true
+    }
+}
+
+/// Begin with all of this on the shard number `index`, the one that this runs on. It has its own data already.
+pub(crate) fn start(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    index: usize,
+    persist: Option<Arc<PersistState>>,
+    setup: &Setup,
+) {
+    let (Some(map), Some(replication)) = (ctx.cluster.clone(), ctx.replication.clone()) else {
+        // Without Raft nobody says who is a replica of whom.
+        return;
+    };
+    replication.set_head(index, this_shards_store(ctx).borrow().changes());
+    let runtime = TokioRuntime::new();
+    if index == 0 {
+        let mut listener = setup
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(listener) = listener.take() {
+            let (security, inbox) = (setup.security.clone(), inbox.clone());
+            runtime.spawn_on_shard(listener::run(listener, security, inbox));
+        }
+    }
+    let shard = Rc::new(Shard {
+        ctx: ctx.clone(),
+        inbox: inbox.clone(),
+        index: index as u32,
+        persist,
+        map,
+        replication,
+        security: setup.security.clone(),
+    });
+    if index == 0 {
+        runtime.spawn_on_shard(control::keep_watch(Rc::clone(&shard)));
+    }
+    runtime.spawn_on_shard(control::run(shard));
+}
+
+/// The time of day.
+fn unix_now() -> UnixMillis {
+    UnixMillis(SystemEnv::new().now_unix_millis())
+}
+
+/// Wait for something that depends on the other side, but not for ever.
+async fn in_time<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    timeout(limit, work).await.unwrap_or_else(|_| {
+        let why = format!("the other side has said nothing for {limit:?}");
+        Err(io::Error::new(io::ErrorKind::TimedOut, why))
+    })
+}
+
+/// Read something that begins with its length.
+async fn read_block(stream: &mut SecureStream) -> io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    AsyncReadExt::read_exact(stream, &mut len).await?;
+    let len = u32::from_le_bytes(len);
+    if len > LONGEST_BLOCK {
+        return Err(unknown());
+    }
+    let mut block = vec![0; len as usize];
+    AsyncReadExt::read_exact(stream, &mut block).await?;
+    Ok(block)
+}
+
+fn unknown() -> io::Error {
+    let why = "the other side has sent something that this version does not know";
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the connection is closed")
+}

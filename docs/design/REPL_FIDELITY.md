@@ -2,6 +2,13 @@
 
 # Design: per-replica replication fidelity (real endpoints, N replicas, true lag)
 
+**Status: done, but in another way.** The replication was built anew (ADR-0036, ADR-0037,
+[REPLICATION.md](REPLICATION.md)), and what this document asks for came with it: a replica says
+who it is when it connects, the primary keeps for each of them up to which change it has
+everything, and `INFO`, `CLUSTER SHARDS` and `/topology` show that. The code that is named below
+(`replica_attach.rs`, `lag.rs`, `Frame::ReplConf`) does not exist any more. The text stays as a
+record of what was wrong.
+
 Issue: #365 (the per-replica fidelity remainder; the structured `/topology` read
 core landed in #439). Decisions: ADR-0002 (shared-nothing thread-per-core),
 ADR-0003 (determinism / Env seam), ADR-0026 (the min-replicas-max-lag in-sync

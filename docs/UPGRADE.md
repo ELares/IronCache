@@ -30,7 +30,7 @@ peer of `docs/RUNBOOK.md` (symptom-to-action) and `DEPLOY.md` (install / config)
 | One node that cannot wait until its data is loaded again, and has memory for it twice | a second process | [Live upgrade](#live-upgrade-sigusr1), with or without a `data_dir` |
 | A raft cluster (`cluster_mode = raft`) with replicas | replica failover | [HA cluster](#ha-cluster-rolling-upgrade) -- ownership moves off the node before you touch it |
 | A raft cluster with replicas or a `cluster_secret`, of a release before 2026.1224 | none: all nodes stop | [All nodes at once](#from-an-older-release-all-nodes-at-once) |
-| A Kubernetes StatefulSet (the Helm chart) | per-node availability gap (no-replica default), or out-of-band failover-freeze | [Kubernetes](#kubernetes-helm-rolling-upgrades) -- the native rollout has no failover-before-drain hook |
+| A Kubernetes StatefulSet (the Helm chart) | none for the chart's nodes (each is away once, one after the other); replica failover for a cluster of your own | [Kubernetes](#kubernetes-helm-rolling-upgrades) -- the native rollout has no failover-before-drain hook |
 
 `cluster_mode` and `data_dir` are config keys (`Config::cluster_mode` / `Config::data_dir`
 in `crates/ironcache-config/src/lib.rs`; TOML `cluster_mode = "raft"` / `data_dir = "..."`,
@@ -72,7 +72,8 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
      each shard. The check does not look at this one, because the limit is that of the
      service (`LimitNOFILE=`, `ulimit -n`).
    - Nobody else may listen on the port. Two servers of theirs could have the same one, and each got
-     a part of the clients. The check does not look at this one either.
+     a part of the clients. The check does not look at this one either. In raft mode the same goes for
+     the port of the replication (the port + 20000).
    - With `cluster_mode = "raft"`, too, the `slots` in `cluster_topology` have to exist, and no two
      nodes may have the same one. They did not look at that. A new cluster with a slot that does not
      exist crashed at every start (it works again with this version, once the configuration is right),
@@ -96,19 +97,17 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    green pre-flight status means the swap does not depend on that final save being the
    first successful one.
 
-3. **Replication is healthy (HA only).** Every replica you are relying on for failover
-   must have its link up and its lag inside the promotion bound, or a `CLUSTER FAILOVER`
-   will refuse (see [HA cluster](#ha-cluster-rolling-upgrade)). Check per node:
+3. **Replication is healthy (HA only).** Every replica you are relying on for failover has to be
+   connected with its primary and have a complete copy of it, or a `CLUSTER FAILOVER` will refuse
+   (see [HA cluster](#ha-cluster-rolling-upgrade)). Check per node:
 
    ```sh
-   redis-cli INFO replication      # master_link_status:up ; slave_repl_offset near master_repl_offset
+   redis-cli INFO replication      # on a replica: role:slave ; master_link_status:up
    ```
 
-   or scrape `/metrics`: `ironcache_replication_link_up` must be `1` and
-   `ironcache_replication_lag_offset` small (`render_prometheus` in
-   `crates/ironcache-observe/src/lib.rs`; #549). The promotion lag bound is
-   `replica_max_lag` (`Config::replica_max_lag`, default `DEFAULT_REPLICA_MAX_LAG` = 256,
-   `crates/ironcache-config/src/lib.rs`).
+   or scrape `/metrics`: `ironcache_replication_link_up` must be `1` (`render_prometheus` in
+   `crates/ironcache-observe/src/lib.rs`; #549). `ironcache_replication_lag_offset` is the number
+   of changes that a replica lacks, as far as it knows.
 
 4. **The ops endpoint is reachable.** `ironcache upgrade`'s health gate probes `/readyz`
    and the RESP `PING`; the packaged unit exposes the endpoint on `127.0.0.1:9121`
@@ -424,36 +423,38 @@ over.
 
 ## HA cluster rolling upgrade
 
-In a raft-governance cluster (`cluster_mode = raft`) some nodes OWN slots, and serve their reads
-and writes. Others are REPLICAS: a replica has a copy of everything that one other node, its
-primary, has, no slots of its own, and serves READONLY reads
-(`crates/ironcache/src/replica_attach.rs`). Who copies whom is decided through the Raft control
-plane, NOT with a `REPLICAOF`/`SLAVEOF` command (those do not exist in IronCache). The operator
-levers are the raft-mode `CLUSTER` mutators, handled by `try_raft_cluster_mutator`
-(`crates/ironcache/src/serve_cluster_cmd.rs`):
+In a raft-governance cluster (`cluster_mode = raft`) a node is one of these:
+
+- a **primary**: it has slots, and serves their reads and writes;
+- a **replica**: it has a copy of everything that one other node has, its primary, and no slots
+  of its own. It serves reads on connections that have sent `READONLY`;
+- a node **without data**, which only votes.
+
+All nodes agree through Raft on who copies whom. There is no `REPLICAOF`/`SLAVEOF` command, but
+there are these two (`crates/ironcache/src/serve_cluster_cmd.rs`):
 
 - `CLUSTER REPLICATE <node-id>` makes the node that gets the command a replica of the other one
-  (commits `SetPrimary`; `build_replicate`). As in Redis, it must have neither slots nor keys.
-- `CLUSTER FAILOVER`, sent to an in-sync replica, gives it all slots of its primary, and makes the
-  old primary and its other replicas copy from it. That is one entry in the Raft log, which also
-  bumps the config epoch (commits `FailOver`; `build_failover`).
+  (`build_replicate`). As in Redis, it must have neither slots nor keys.
+- `CLUSTER FAILOVER`, sent to a replica with a current copy, gives it all slots of its primary.
+  From then on the old primary and its other replicas copy from it. All of that is one entry in
+  the Raft log (`build_failover`).
 
-The strategy: **move ownership off a node before you upgrade it.**
-
-You can drive that whole sequence AUTOMATICALLY with `ironcache upgrade --cluster`
-([Automated](#automated-ironcache-upgrade---cluster)), or perform it BY HAND with the
-per-node commands ([Manual](#1-confirm-the-topology-and-write-safety)). The automated path
-runs the same steps the manual sections describe, with the added failover-freeze fence.
+The strategy: **before a primary is stopped, one of its replicas takes its place.** The command
+`ironcache upgrade --cluster` does that for all nodes
+([Automated](#automated-ironcache-upgrade---cluster)). The same can be done
+[by hand](#by-hand-one-node-after-the-other).
 
 ### From an older release: all nodes at once
 
-Two things have changed since the releases before 2026.1224 that keep a cluster from running
+Three things have changed since the releases before 2026.1224 that keep a cluster from running
 with both:
 
 - With a `cluster_secret`, a node of theirs and one of this version do not talk to each other.
   They sent the secret itself, and now the nodes only prove that they know it (`docs/TLS.md`).
 - They cannot read what a newer node writes into the Raft log when a replica is named or takes
   over.
+- A replica gets its copy in another way. So a node of this version cannot copy one of theirs,
+  or be copied by it.
 
 So a cluster that has a secret or replicas is not upgraded node by node:
 
@@ -472,212 +473,209 @@ So a cluster that has a secret or replicas is not upgraded node by node:
 
 Without a secret and without replicas, each node can be upgraded like a single one.
 
+Some of what scripts and settings may count on is now as in Redis:
+
+- `INFO replication` says `role:slave` on a replica (before: `role:replica`). `master_link_status:up`
+  means that it is connected *and* has everything. The `lag` of a replica is in seconds.
+- `min_replicas_max_lag` is in seconds (default 10). It was a number of changes. Whoever has set it
+  to thousands of them would now let copies count that are hours old.
+- `replica_max_lag` is off by default (0). The default was 256 changes, and with that no replica of a
+  busy primary could take over. `repl_backlog_disk_bytes` has no effect any more.
+- A key in a slot that no node has is refused with `-CLUSTERDOWN Hash slot not served`. A node without
+  a topology in its configuration needs `CLUSTER ADDSLOTS` before it takes any key. A raft node that
+  has just been started answers like this until it has heard from the others; `/readyz` waits for that.
+- A replica refuses `FLUSHALL` and `FLUSHDB` with `-READONLY`, and `WAIT` with an error. While it does not
+  have everything yet, it refuses `SAVE` and `BGSAVE` with `-LOADING`.
+
 ### Automated: `ironcache upgrade --cluster`
 
-`ironcache upgrade --cluster` runs the whole roll from ONE orchestrator invocation: it
-discovers the live topology, upgrades the replicas first (each via the single-node flow on
-its host), promotes an upgraded in-sync replica, then upgrades the old primary LAST. The
-dynamic topology (roles, versions, lag, membership) is read live over the authenticated
-RESP surface; a small static TOML **inventory** supplies what cannot be discovered: how to
-reach each node (`resp_addr` + optional `auth`) and how to actuate its out-of-band binary
-swap (`ssh_target` + `upgrade_source`), plus the observe `seeds`.
+This command gives all nodes of a cluster the new version, one after the other, while clients go
+on reading and writing. It runs on any machine that reaches the client ports of all nodes. It asks
+them how the cluster is, does the next thing, and asks again:
 
-**Safety model (RPO 0).** Before each promotion the driver applies a *failover-freeze*
-fence: `CLIENT PAUSE WRITE` on the OLD primary (no further write is acknowledged), drain
-the chosen candidate's master-side lag to EXACTLY 0, and only THEN `CLUSTER FAILOVER`. If
-the drain does not reach 0 within `--drain-timeout`, it FAILS CLOSED (unpause, no
-promotion). So freeze-drain-failover loses **zero acknowledged writes** (RPO 0), and the
-primary is always upgraded last. Only one node is ever down at a time, so reads stay served
-throughout.
+1. The nodes without slots come first: those without data, and then the replicas. After each one
+   it waits until all replicas have a complete copy again.
+2. Then a replica takes the place of the first primary that has the old version. So that one is a
+   replica now, and is upgraded like the others. It goes on like this until no primary is left.
 
-**Inventory format** (TOML; all values below are PLACEHOLDERS -- use your own hosts):
+A node that has slots is never stopped, and no two nodes are down at the same time.
+
+**No write is lost that a client was told is done.** While a replica takes over, the old primary
+lets its clients wait with their writes (`CLIENT PAUSE <ms> WRITE`), and the replicas get the last
+changes (`WAIT`). Only then the replica is told to take over (`CLUSTER FAILOVER`). The writes go on
+when the old primary says itself that it is a replica now, so it sends them to the new one
+(`-MOVED`). If the last changes do not arrive within `--drain-timeout`, the writes go on at the old
+primary, nothing has changed, and the upgrade stops.
+
+**Every primary needs a replica.** If one has none, the command says so before it changes
+anything. Give it one, or run `ironcache upgrade` on this node: then nobody serves its slots for as
+long as it takes to restart.
+
+**The inventory** is a file that says how each node is reached. *All* nodes of the cluster belong
+in it, also those without data. (The values here are only examples.)
 
 ```toml
-# Which node(s) to CLUSTER-observe from (the seed discovery order). Each must name a
-# [[node]] id; at least one is required.
-seeds = ["node-a"]
+[[node]]
+id             = "1111111111111111111111111111111111111111"  # as in CLUSTER NODES
+resp_addr      = "10.0.0.1:6379"          # where it serves clients
+auth           = "REQUIREPASS"            # the password of the `default` user, if there is one
+ssh_target     = "deploy@node-a.example"  # user@host, or an alias that ssh knows
+upgrade_source = "--to v1.2.3"            # the arguments for `ironcache upgrade` on this node
 
 [[node]]
-id             = "node-a"                 # announce id (the promotion / CLUSTER FAILOVER target)
-resp_addr      = "10.0.0.1:6379"          # authenticated RESP host:port (INFO / CLUSTER / PAUSE)
-auth           = "REQUIREPASS"            # optional requirepass (sent only over the RESP socket)
-ssh_target     = "deploy@node-a.example"  # opaque ssh target (user@host or an ssh alias)
-upgrade_source = "--to v1.2.3"            # the per-node `ironcache upgrade` source args
-
-[[node]]
-id             = "node-b"
+id             = "2222222222222222222222222222222222222222"
 resp_addr      = "10.0.0.2:6379"
 ssh_target     = "deploy@node-b.example"
 upgrade_source = "--to v1.2.3"
 
 [[node]]
-id             = "node-c"
+id             = "3333333333333333333333333333333333333333"
 resp_addr      = "10.0.0.3:6379"
 ssh_target     = "deploy@node-c.example"
 upgrade_source = "--to v1.2.3"
 ```
 
-The inventory is validated fail-closed before any node is touched: it must be well-formed
-TOML with at least one `[[node]]`, unique non-empty ids, well-formed `host:port` addresses,
-and at least one seed that names a declared node. An unknown key or a bad address is a clear
-error, not a silent default.
+What a node does is not in there, because the cluster knows that. The command does nothing if a node
+is missing, if there is one too many, or if an address is that of another node. The file may have
+passwords, so nobody else should be able to read it.
 
-**Preview first, then run.** `--dry-run` OBSERVES the cluster once and prints the derived
-plan (current versions, the replica roll order, the promotion candidate, the primary
-upgraded LAST) then EXITS, taking NO action -- confirm primary-last before committing:
+> TLS: neither this command nor `ironcache upgrade` can connect to a server with `tls = on`. Such a
+> cluster is upgraded [by hand](#by-hand-one-node-after-the-other), and each of its nodes
+> [with `redis-cli --tls`](#from-an-older-release-or-by-hand).
+
+**Preview first, then run.** With `--dry-run` the command shows all steps, and changes nothing:
 
 ```sh
-# Preview the plan (no upgrade, no failover):
 ironcache upgrade --cluster --inventory cluster.toml --to v1.2.3 --dry-run
+# 1. upgrade 3333333333333333333333333333333333333333 (now 1.2.2)
+# 2. upgrade 2222222222222222222222222222222222222222 (now 1.2.2)
+# 3. wait until 2222222222222222222222222222222222222222 has everything from 1111111111111111111111111111111111111111
+# 4. let 2222222222222222222222222222222222222222 take the place of 1111111111111111111111111111111111111111
+# 5. wait until 1111111111111111111111111111111111111111 has everything from 2222222222222222222222222222222222222222
+# 6. upgrade 1111111111111111111111111111111111111111 (now 1.2.2)
+# 7. wait until 1111111111111111111111111111111111111111 has everything from 2222222222222222222222222222222222222222
+# Nothing was changed. After 7 steps all nodes would have v1.2.3.
 
-# Execute the roll:
 ironcache upgrade --cluster --inventory cluster.toml --to v1.2.3
 ```
 
-Both `--inventory <FILE>` and `--to <TAG>` are REQUIRED in cluster mode (dev / lock builds
-pin a constant version, so the target cannot be inferred). The per-node local flags
-(`--target`, `--unit`, `--resp-addr`, `--readyz-addr`, `--auth-file`) do NOT apply on the
-orchestrator; each node's reach + actuation comes from the inventory.
-
-Cluster-mode tuning flags (sensible defaults; match the driver / server defaults):
+It prints each step when it begins. If something does not work, it says what, and stops. The cluster
+goes on. It can also be broken off at any time. In both cases, run the same command again: it sees
+how far the nodes are, and goes on from there. If writes were held at that moment, they go on by
+themselves after 35 seconds at most (`--drain-timeout` and 15 seconds, or `--pause-ms` if that is
+longer).
 
 | Flag | Default | Purpose |
 |------|---------|---------|
-| `--inventory <FILE>` | -- (required) | the static actuation-map TOML |
-| `--to <TAG>` | -- (required) | the explicit target version to roll to |
-| `--max-lag <N>` | server `replica_max_lag` (256) | promotion candidate pre-filter (the freeze drains to lag 0 regardless) |
-| `--drain-timeout <SECS>` | `60` | failover-freeze drain bound before failing closed |
-| `--pause-ms <MS>` | `30000` | the `CLIENT PAUSE WRITE` window on the old primary during a promotion |
-| `--per-node-timeout <SECS>` | `30` | bound on each per-node RESP exchange |
-| `--max-ticks <N>` | `300` | tick budget before failing loud (`StalledAfterBudget`) instead of looping |
-| `--dry-run` | off | observe once, print the plan, take no action |
-| `--actuator-command <TEMPLATE>` | off (SSH) | actuate each node's swap by running a LOCAL command instead of SSH |
+| `--inventory <FILE>` | -- (required) | the file with all nodes |
+| `--to <TAG>` | -- (required) | the version that all nodes will have. A node is done when it says this one in `INFO` (`ironcache_version`); a `v` in front does not matter |
+| `--dry-run` | off | show the steps, and change nothing |
+| `--actuator-command <COMMAND>` | off (ssh) | how a node gets the new version, see below |
+| `--max-lag <N>` | `0` | go on only while no replica lacks more changes than this. With `0` it is enough that each of them is connected and has a complete copy |
+| `--drain-timeout <SECS>` | `20` | how long the last changes may take to get to the replicas while clients wait |
+| `--pause-ms <MS>` | `0` | how long writes are held if it does not get clear whether a replica has taken over. It is never less than `--drain-timeout` and 15 seconds |
+| `--per-node-timeout <SECS>` | `30` | how long a node may take for an answer |
+| `--max-ticks <N>` | `7200` | how many times to look, twice in a second, while there is nothing to do but wait, for example for a complete copy (7200: an hour). Then the upgrade stops |
 
-**Actuation: SSH by default, or a local command.** By default the driver actuates each
-node's out-of-band binary swap over SSH (`ssh <ssh_target> ironcache upgrade <upgrade_source>
---yes`), so the node's own hardened single-node upgrade (verify -> SAVE -> swap -> restart ->
-health-gate -> auto-rollback) runs on the node host. For deployments that actuate through a
-container orchestrator, `systemd`, or config-management rather than an interactive SSH login,
-`--actuator-command '<TEMPLATE>'` runs a local command per node instead, with `{id}` /
-`{source}` / `{target}` replaced by that node's inventory `id` / `upgrade_source` /
-`ssh_target`. The command is run directly (no shell), must exit 0 only once the node is up on
-the new binary, and the orchestration (observe -> replicas first -> failover-freeze -> primary
-last) is identical to the SSH path. For example, to roll a docker-composed cluster:
+The flags of the upgrade of [a single server](#the-upgrade) (`--target`, `--unit`, `--auth-file` and
+so on) are about the server on this machine. They go into the `upgrade_source` of a node.
+
+**How a node gets the new version.** For each node the command runs `ssh <ssh_target> ironcache
+upgrade <upgrade_source> --yes`. So everything happens there that is described in
+[The upgrade](#the-upgrade): the check of the files, the save, the restart, and the way back if the new
+version does not work. Where nodes are containers, or something else than ssh installs programs, give
+it a command of your own:
 
 ```sh
 ironcache upgrade --cluster --inventory cluster.toml --to v1.2.3 \
-  --actuator-command 'docker compose up -d --force-recreate --wait {id}'
+  --actuator-command 'docker compose up -d --force-recreate --wait {target}'
 ```
 
-On a stall or an action error the driver exits NONZERO and names the blocking step (no
-quorum, no in-sync candidate, or a node upgrade that did not complete), fail-closed. The
-manual sections below describe the same mechanism step by step (and are the fallback if you
-prefer to drive it yourself).
+In each of its words `{id}`, `{target}` and `{source}` stand for the `id`, the `ssh_target` and the
+`upgrade_source` of the node. No shell reads the command, so quotes or `&&` mean nothing in it. It must
+end without an error only when the node runs with the new version.
 
-### 1. Confirm the topology and write-safety
+### By hand, one node after the other
+
+**1. Look at the cluster.**
 
 ```sh
-redis-cli CLUSTER INFO        # cluster_enabled:1, state ok
-redis-cli CLUSTER NODES       # who owns what, who replicates what
-redis-cli CLUSTER SHARDS
+redis-cli CLUSTER INFO        # cluster_state:ok, and cluster_raft_leader:<id>
+redis-cli CLUSTER NODES       # who has which slots, and who copies whom
 ```
 
-For an upgrade that must not lose an acknowledged write to the async-replication window,
-require replica acknowledgement on the owner BEFORE you start
-(`Config::min_replicas_to_write` in `crates/ironcache-config/src/lib.rs`, default 0 =
-disabled):
+With `min_replicas_to_write = 1` a primary refuses writes with `-NOREPLICAS` if no replica has a recent
+copy, so a failover can only lose the writes of the last moment. "Recent" means: not older than
+`min_replicas_max_lag` seconds (default 10), as in Redis. Whoever wants to be certain about a write can
+ask how many replicas have it: `WAIT 1 1000` (`crates/ironcache-config/src/lib.rs` describes the
+settings).
 
-```
-min_replicas_to_write = 1     # owner rejects writes with -NOREPLICAS when under-replicated
-min_replicas_max_lag  = 10    # in-sync bound, in LOGICAL WRITE OFFSETS (the default,
-                              # DEFAULT_MIN_REPLICAS_MAX_LAG = 10)
-```
-
-`min_replicas_max_lag` counts LOGICAL WRITES (the same offset unit as
-`ironcache_replication_lag_offset`), not seconds; a replica lagging past it stops counting
-toward `min_replicas_to_write` (`Config::min_replicas_max_lag`, default
-`DEFAULT_MIN_REPLICAS_MAX_LAG` = 10).
-
-### 2. Upgrade the replicas first
-
-A replica restart does not move ownership; the owner keeps serving throughout. Upgrade
-each replica node one at a time with the single-node [`ironcache upgrade`](#the-upgrade)
-flow. After each one comes back, confirm it re-attached before touching the next:
+**2. Upgrade the nodes without slots**, one after the other, with
+[`ironcache upgrade`](#the-upgrade). Nobody notices, because the primaries serve all slots. After each
+one wait until it has a complete copy again:
 
 ```sh
-redis-cli INFO replication | grep -E 'role|master_link_status|slave_repl_offset'
-# role:replica ; master_link_status:up ; slave_repl_offset catching up to master_repl_offset
+redis-cli INFO replication | grep -E 'role|master_link_status|master_sync_in_progress'
+# role:slave ; master_link_status:up ; master_sync_in_progress:0
 ```
 
-`master_link_status` flips `up`/`down` in `push_replication_section`
-(`crates/ironcache-observe/src/lib.rs`); the same signal is
-`ironcache_replication_link_up` on `/metrics`.
+`master_link_status` is `up` only if the replica is connected and has everything (`replication_info` in
+`crates/ironcache-server/src/replication.rs`). On `/metrics` that is `ironcache_replication_link_up`.
+`ironcache upgrade` begins with a `SAVE`, and as long as a replica does not have everything, it refuses
+that with `-LOADING`: its last snapshot has more than it has itself.
 
-### 3. Promote a replica, then upgrade the old owner
-
-When only the owner is left on the old version, promote a healthy, in-sync replica so the
-owner role moves off the node you are about to restart. Run ON the replica you want to
-become owner:
+**3. Let a replica take the place of the primary.**
 
 ```sh
-redis-cli -h <replica-host> -p <replica-port> CLUSTER FAILOVER
+redis-cli -h <primary> CLIENT PAUSE 30000 WRITE      # its clients wait with what they want to write
+redis-cli -h <primary> WAIT 1 10000                  # all of its replicas, if it has several
+redis-cli -h <replica> CLUSTER FAILOVER              # has to say OK
+redis-cli -h <primary> CLUSTER NODES | grep myself   # repeat it until this is a slave
+redis-cli -h <primary> CLIENT UNPAUSE
 ```
 
-`CLUSTER FAILOVER` REFUSES (so you cannot promote an unsafe node) when
-(`build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs`):
+`WAIT` says how many replicas have everything that has been written until now, by whatever client. If it
+says less than you asked for, call it off with `CLIENT UNPAUSE`. Without the pause, writes can be lost
+that the old primary still confirms before it knows that it is none any more.
 
-- the node is not a replica -> `You should send CLUSTER FAILOVER to a replica`;
-- it is not in sync (its link is down, or its lag exceeds the bound) -> `CLUSTER FAILOVER
-  refused: this replica is not in sync ...`;
-- you passed `FORCE`/`TAKEOVER` (those bypass the safety gates and are unsupported) ->
-  use a bare `CLUSTER FAILOVER`.
+`CLUSTER FAILOVER` refuses if
 
-On a single-node cluster `CLUSTER FAILOVER` / `CLUSTER REPLICATE` return
-`... is not supported on a single-node cluster` (`crates/ironcache-server/src/cmd_cluster.rs`).
+- the node is not a replica: `You should send CLUSTER FAILOVER to a replica`;
+- the replica is not connected, or does not have everything: `CLUSTER FAILOVER refused: this replica is
+  not in sync ...`;
+- there is a `FORCE` or a `TAKEOVER`: these are not supported.
 
-When it says OK, the replica has all slots of the old owner (the config epoch bumped), and the
-old owner is a replica of it, as its other replicas are. Now upgrade the old owner with the
-single-node flow, like any other replica, and verify it rejoins (`CLUSTER NODES`, `/readyz`
-green).
+An error that begins with `CLUSTERDOWN` means that the nodes have no leader at the moment. The replica
+may still take over a little later, so look at `CLUSTER NODES` before you try again.
 
-### Unplanned failover (what happens if a node just dies)
+**4. Upgrade the old primary.** It is a replica now, and copies everything from the new one. Wait until it has
+done that, as in step 2, and upgrade it. Then go on with the next primary.
 
-If a node is stopped without a controlled `CLUSTER FAILOVER`, its replicas detect the
-master link down and, after `failover_timeout_secs` of CONTINUOUS down-time, an in-sync
-replica SELF-proposes its own promotion through Raft (HA-8;
-`Config::failover_timeout_secs` in `crates/ironcache-config/src/lib.rs`, default
-`DEFAULT_FAILOVER_TIMEOUT_SECS` = 5 s). A replica is only promotable while its link was up
-and its lag was `<= replica_max_lag` (`Config::replica_max_lag`, default
-`DEFAULT_REPLICA_MAX_LAG` = 256), so a stale replica is never promoted. The controlled `CLUSTER FAILOVER` is
-preferred for upgrades because it moves ownership with no down-timeout window and no
-write-rejection blip.
+### When a primary fails
 
-### How the clustered driver is verified (#392)
+If a primary says nothing any more for `failover_timeout_secs` (default 5), a replica that has a complete
+copy proposes to take its place, and does it if most of the nodes agree (`crates/ironcache/src/replication/control.rs`).
+What the old primary has confirmed just before, and the replica did not have yet, is lost: see
+`min_replicas_to_write` and `WAIT` above. When the old primary is back, it is a replica of the new one.
 
-The rolling-upgrade driver's guarantees are checked across layers, because an in-process
-loopback harness cannot deterministically drive a real committed failover, and booting a
-real raft cluster is load-sensitive (flaky as a hard CI gate). The split
-(`crates/ironcache/tests/cluster_upgrade_live.rs`):
+With `replica_max_lag` a replica does not take over if it lacks more changes than that, as far as it
+knows. This is off by default: on a busy node that many changes are a moment, and nobody would serve the
+slots.
 
-- **Always-on CI gate -- the FREEZE** (`freeze_seam_holds_a_real_write`): on a MINIMAL
-  single-node server (no raft, no formation, so deterministic) the driver's exact freeze
-  seam (`CLIENT PAUSE <ms> WRITE` via the shipped `Pauser`) is shown to HOLD a live
-  concurrent write (no `+OK`) until `CLIENT UNPAUSE`, then release + apply it. This is the
-  reliable hard gate for the load-bearing RPO=0 mechanism the failover-freeze fence uses.
-- **On-demand full live acceptance** (`live_cluster_upgrade_acceptance`, `#[ignore]`):
-  against a REAL 3-node raft cluster it proves real OBSERVE (the `INFO` / `CLUSTER INFO`
-  parse assembles a correct cluster view) and primary-last SEQUENCING (both replicas
-  upgraded before the primary, exactly one failover, `old_primary_id` fixed, terminates
-  completed; the promotion EFFECT is made controllable since a loopback self-promotion is
-  not deterministic). It PASSES when run but is gated off the default CI run (load-sensitive
-  formation timing); run with `cargo test -- --ignored` / nightly.
-- **DST promotion correctness**: the committed-promotion semantics (at most one owner per
-  epoch across partition/heal timelines) are proven exhaustively by the deterministic
-  split-brain gate `ironcache_raft::tests::failover_split_brain_gate`, not on a live cluster.
-- **Docker smoke (local, not CI)**: a real committed promotion under sustained traffic plus
-  the adversarial no-freeze control (which must SHOW acked-write loss when the freeze is
-  disabled) are a docker-harness follow-up that exercises the real RESP transport and the
-  real binary swap end to end.
+For an upgrade a `CLUSTER FAILOVER` is better: nobody waits for the timeout, and nothing is lost.
+
+### How this is verified
+
+- `an_upgrade_of_a_cluster_loses_nothing` (`crates/ironcache/tests/cluster_processes.rs`) has a real cluster
+  of five processes, two primaries among them, and clients that write all the time. All nodes are restarted in the
+  way of this command. After that everything has to be there that was confirmed, also on the replicas.
+- The tests in `crates/ironcache/src/cluster_upgrade/` have a made-up cluster in which things go wrong: a node does
+  not get the new version, or gets a wrong one, the last changes do not arrive, there is no leader, or a
+  primary does not hear that another one has taken its place.
+- `failover_split_brain_gate` (`crates/ironcache-raft/src/lib_tests.rs`) simulates networks that break and
+  heal: a slot never has two owners.
+- `tests/cluster-upgrade-smoke/` runs the command itself, with containers and two versions. It needs Docker and
+  is started by hand.
 
 ---
 
@@ -728,48 +726,49 @@ helm upgrade ironcache <chart-ref> -f values.yaml
 
 ### Case B -- a replicated (HA) cluster
 
-If the owner of a slot has an in-sync replica (see [HA cluster](#ha-cluster-rolling-upgrade)),
-the slot can fail over instead of going dark. The chart does not deploy such a cluster: every one
-of its nodes has slots, and a replica is a node without any. It takes manifests of your own, with
-more nodes in the topology than there are slot ranges. And note **how** a slot fails over when
-the StatefulSet rolls:
+If the primaries have replicas (see [HA cluster](#ha-cluster-rolling-upgrade)), clients need not wait
+for a pod that is replaced. The chart does not deploy such a cluster: every one of its nodes has slots,
+and a replica is a node without any. It takes manifests of your own, with more nodes in the topology
+than there are slot ranges.
 
-- **Bare rollout = UNPLANNED failover.** Deleting a primary pod is an ungraceful owner loss
-  from the cluster's view: an in-sync replica self-proposes promotion only after
-  `failover_timeout_secs` of continuous downtime (default 5 s), so those slots see a brief
-  write-rejection blip + the down-timeout window. RPO is bounded by the replica's lag
-  (`replica_max_lag`, default 256) and is 0 for the graceful save-on-exit case, but the blip
-  is client-visible.
-- **Controlled failover = no blip, RPO = 0.** The `CLUSTER FAILOVER` fence moves ownership to
-  a caught-up replica *before* the old primary is touched, with no down-timeout window. That
-  is exactly what the `ironcache upgrade --cluster` driver orchestrates (pause writes -> drain
-  the candidate to lag 0 -> `CLUSTER FAILOVER` -> commit; fail-closed on drain timeout). See
-  [HA cluster rolling upgrade](#ha-cluster-rolling-upgrade).
+**A bare rollout** deletes the pod of a primary without telling the others. A replica takes over only
+when the primary has said nothing for `failover_timeout_secs` (default 5). Until then nobody serves its
+slots, and what it has confirmed in its last moments can be missing on the replica.
 
-**The gap on Kubernetes:** the native StatefulSet rollout does not invoke the controlled
-fence, and the chart's `preStop` is a **lame-duck sleep only** (it deprograms the Service
-endpoint; it does not fail over slots). A pod's `preStop` also *cannot* safely run the fence
-itself: there is no self-failover command -- a controlled handoff has to identify the Raft
-leader, poll a candidate's lag to 0 cluster-wide, and `CLUSTER FAILOVER` the *candidate*, none
-of which a single terminating node can drive within its grace window. So for a zero-downtime
-upgrade of a replicated cluster you must run the controlled failover **out of band**:
+**`ironcache upgrade --cluster`** lets a replica take over before the pod is deleted. So nobody waits for
+the timeout, and nothing is lost. The StatefulSet must not replace pods on its own then:
 
-1. Before touching a primary, move its ownership to an upgraded, in-sync replica with the
-   `ironcache upgrade --cluster` driver or the [manual](#3-promote-a-replica-then-upgrade-the-old-owner)
-   `CLUSTER FAILOVER` sequence. On Kubernetes this means driving the roll from the driver
-   (e.g. an `--actuator-command` that recreates each pod in order) rather than a bare
-   `helm upgrade`, or performing the failover by hand and then letting the rollout proceed.
-2. Automating failover-before-drain on *every* pod deletion (so a bare `helm upgrade` becomes
-   safe) requires a controller reconciling cluster state -- it is out of scope for a
-   declarative chart and is part of the planned operator (see `deploy/K8S_READINESS_PLAN.md`).
+1. Give it `updateStrategy: {type: OnDelete}`, and then the new image. Nothing happens yet.
+2. Run the command in a place from where it reaches all pods and may delete them. In the
+   [inventory](#automated-ironcache-upgrade---cluster) the `resp_addr` is the address of a pod, and the
+   `ssh_target` its name:
+
+   ```sh
+   ironcache upgrade --cluster --inventory cluster.toml --to v1.2.3 \
+     --actuator-command 'sh upgrade-pod.sh {target}'
+   ```
+
+   with a small `upgrade-pod.sh` like this one:
+
+   ```sh
+   set -e
+   kubectl delete pod "$1"                                        # returns when it has stopped
+   until kubectl get pod "$1" >/dev/null 2>&1; do sleep 1; done   # the StatefulSet makes a new one
+   kubectl wait --for=condition=Ready pod "$1" --timeout=15m
+   ```
+
+The chart's `preStop` hook does nothing of that. It only sleeps for a moment, until the Service sends no
+more clients there. For a replica to take over before *any* pod is deleted, whoever deletes it, somebody
+has to watch the cluster all the time. That is a task for the planned operator
+(`deploy/K8S_READINESS_PLAN.md`).
 
 ### RPO knob
 
 `cluster.minReplicasToWrite` (`min_replicas_to_write`) is 0 by default, so writes are accepted
 whether or not there are replicas. With the chart's topology (Case A) it MUST stay 0 -- `>= 1`
 would fail every write `-NOREPLICAS`. Where the owners have replicas (Case B), `>= 1` makes an
-owner refuse writes while fewer of them than that are in sync, so that a failover can only lose
-the writes of the last moment. It does not wait for them: `WAIT` does.
+owner refuse writes while fewer of them than that have a recent copy, so that a failover can only
+lose the writes of the last moment. It does not wait for them: `WAIT` does.
 
 ---
 
@@ -790,8 +789,9 @@ After any upgrade, confirm the NEW binary is the one serving:
    PROVES a real restart happened, or a live upgrade: there is a new process after both.
 
 2. **Readiness.** `/readyz` returns `200` only once load-on-boot finished for every shard
-   AND (in raft mode) a leader is recognized; otherwise `503` with
-   `not ready: load-on-boot incomplete` or `not ready: raft: no leader recognized`
+   AND (in raft mode) a leader is recognized and the node has heard from it which slots it
+   has; otherwise `503` with the reason: `not ready: load-on-boot incomplete`, `not ready:
+   raft: no leader recognized` or `not ready: raft: the state of the cluster is not known yet`
    (`ReadyState` in `crates/ironcache/src/metrics_http.rs`). Liveness is `/livez`; both plus
    `/metrics` are served on the ops endpoint (boot log `metrics: serving /metrics, /livez,
    /readyz`).
@@ -815,7 +815,7 @@ After any upgrade, confirm the NEW binary is the one serving:
    is a sign the new binary is not behaving; consider rolling back.
 
 4. **Persistence + replication (as applicable).** `rdb_last_bgsave_status:ok`, and on a
-   replica `master_link_status:up` with `slave_repl_offset` catching up.
+   replica `master_link_status:up`: it is connected, and has everything.
 
 ---
 
@@ -899,7 +899,7 @@ rot as the code moves; symbols are greppable.
 | Server default ops bind `127.0.0.1:9091` | `DEFAULT_METRICS_ADDR` / `effective_metrics_addr` in `crates/ironcache/src/cli.rs` |
 | `INFO server` `ironcache_version` / `redis_version:7.4.0` | `build_info` in `crates/ironcache-observe/src/lib.rs` |
 | `INFO persistence` `rdb_last_bgsave_status:ok\|err` (#549) | `push_persistence_section` in `crates/ironcache-observe/src/lib.rs` |
-| `INFO replication` `master_link_status`, `role`, offsets | `push_replication_section` in `crates/ironcache-observe/src/lib.rs` |
+| `INFO replication` `master_link_status`, `role`, offsets | `push_replication_section` in `crates/ironcache-observe/src/lib.rs`; `replication_info` in `crates/ironcache-server/src/replication.rs` |
 | `/metrics` latency histogram (#546) | `render_latency_histogram` in `crates/ironcache-observe/src/lib.rs` |
 | `/metrics` hop counters + inbox depth (#556) | `render_prometheus` / `render_inbox_depth` in `crates/ironcache-observe/src/lib.rs` |
 | `/metrics` `ironcache_uptime_seconds`, repl gauges (#549) | `render_prometheus` in `crates/ironcache-observe/src/lib.rs` |
@@ -907,7 +907,8 @@ rot as the code moves; symbols are greppable.
 | `CLUSTER REPLICATE` -> `SetPrimary` + refusals | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve_cluster_cmd.rs`; `SlotMap::may_replicate` in `crates/ironcache-cluster/src/lib.rs` |
 | `CLUSTER FAILOVER` -> `FailOver` + refusals | `try_raft_cluster_mutator` / `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs` |
 | Older releases cannot read the new entries of the Raft log, this one can read theirs | `get_config` in `codec.rs` and `storage.rs`, `ConfigSm::apply` in `config_sm.rs`, all in `crates/ironcache-raft-net/src/` |
-| `failover_timeout_secs` (5), `replica_max_lag` (256), `min_replicas_to_write` (0), `min_replicas_max_lag` (10) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
+| What `ironcache upgrade --cluster` does next, and when it stops | `Cluster::next` in `crates/ironcache/src/cluster_upgrade/plan.rs`; `Roll` in `roll.rs`; `UpgradeError` in `mod.rs` |
+| `failover_timeout_secs` (5), `replica_max_lag` (0: no limit), `min_replicas_to_write` (0), `min_replicas_max_lag` (10, in seconds) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
 | #530 error text | `Problem::TooNew` and `Checked::log` in `crates/ironcache-persist/src/check.rs` |
 | #530 fail-closed at boot | `BootSnapshot::choose` in `crates/ironcache/src/boot_snapshot.rs` |
 | #530 `refuse_empty_start_on_version_mismatch` key | `Config::refuse_empty_start_on_version_mismatch` in `crates/ironcache-config/src/lib.rs` |

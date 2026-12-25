@@ -7,8 +7,9 @@
 //!     raft-mode the control-plane role/term/commit/voters),
 //!   * `GET /livez`   -> `200 OK` once the process is up (a Kubernetes liveness probe), and
 //!   * `GET /readyz`  -> `200 OK` when load-on-boot has finished AND (in raft-mode) a leader is
-//!     recognized AND the node is not draining, else `503` with a short reason (a readiness probe;
-//!     a draining node fails readiness so k8s deprograms its endpoint before shutdown).
+//!     recognized and this node knows the state of the cluster AND the node is not draining, else
+//!     `503` with a short reason (a readiness probe; a draining node fails readiness so k8s
+//!     deprograms its endpoint before shutdown).
 //!
 //! ## Why hand-rolled instead of a web framework
 //!
@@ -268,43 +269,18 @@ impl MetricsState {
         }
     }
 
-    /// Derive the replication gauges (#549) from the node's repl-status snapshot -- the SAME cell the
-    /// INFO `# Replication` path reads (carried on the `/topology` handle). Returns
-    /// `(link_up, lag_offset)`:
-    ///
-    /// * standalone (no status cell) -> `(true, 0)`, the master default (no upstream link to lose);
-    /// * a MASTER -> link up, lag = its WORST connected replica's lag (`head - acked`), or 0;
-    /// * a REPLICA -> link up iff attached to its master, lag = `master_offset - node_offset` (0 when
-    ///   caught up or the link is down / unknown).
-    ///
-    /// The lag is in LOGICAL WRITE OFFSETS (IronCache tracks a write offset, not a time delta), the
-    /// honest unit. A cheap, lock-free-ish snapshot read on the cold scrape path.
+    /// The replication gauges (#549): whether a replica has a connection and a complete copy, and how many changes are
+    /// missing. For a primary the first is always true, and the second is about the replica that lacks the most. This
+    /// is what `INFO` shows, too.
     fn replication_gauges(&self) -> (bool, u64) {
-        let Some(status) = self.topology.repl_status.as_ref() else {
-            return (true, 0);
-        };
-        let snap = status.snapshot();
-        match snap.role {
-            ironcache_server::ReplRole::Master => {
-                let worst = snap
-                    .replicas
-                    .iter()
-                    .map(|r| snap.slave_lag_of(r.acked).lag().unwrap_or(0))
-                    .max()
-                    .unwrap_or(0);
-                (true, worst)
-            }
-            ironcache_server::ReplRole::Replica => {
-                let up = snap.master_link.is_up();
-                let lag = snap.replica_lag().lag().unwrap_or(0);
-                (up, lag)
-            }
-        }
+        let (map, replication) = (&self.topology.cluster, &self.topology.replication);
+        let info = ironcache_server::replication_info(map.as_deref(), replication.as_deref());
+        (info.is_up(), info.missing())
     }
 
     /// Whether the node is READY to serve traffic. Returns `Ok(())` when load-on-boot is done AND
-    /// (raft-mode) a leader is recognized; otherwise `Err(reason)` with a short cause string the
-    /// `/readyz` body reports.
+    /// (raft-mode) a leader is recognized and the state of the cluster is known; otherwise
+    /// `Err(reason)` with a short cause string the `/readyz` body reports.
     fn readiness(&self) -> Result<(), &'static str> {
         // Draining (P0-5): fail readiness the instant graceful shutdown begins so k8s stops routing
         // NEW clients here BEFORE the drain -- deprogramming the Service endpoint. Checked FIRST so a
@@ -322,8 +298,13 @@ impl MetricsState {
             // A raft node is ready only once it recognizes a leader (it has joined a formed
             // cluster / an election has resolved). `leader_id` is `Some` on a leader or a
             // follower that knows its leader; `None` while forming or mid-election.
-            if raft.status().leader_id.is_none() {
+            let status = raft.status();
+            if status.leader_id.is_none() {
                 return Err("raft: no leader recognized");
+            }
+            // Until then it does not know which slots it has, so it could only refuse every key.
+            if !status.has_caught_up {
+                return Err("raft: the state of the cluster is not known yet");
             }
         }
         Ok(())
@@ -656,6 +637,8 @@ fn serve(listener: std::net::TcpListener, state: MetricsState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{REPLICA, link_to_primary, one_of_two};
+    use crate::topology::tests::handle_of;
     use ironcache_observe::ShardCounters;
 
     fn test_state() -> (
@@ -823,8 +806,7 @@ mod tests {
 
     #[test]
     fn metrics_route_includes_replication_gauges() {
-        // #549: the replication gauges appear in a scrape. Standalone (test_state has no repl status):
-        // the master default -- link up, no lag.
+        // #549: the replication gauges appear in a scrape. Without replication: link up, no lag.
         let (state, _r, _l, _rd) = test_state();
         let text = String::from_utf8(state.respond("GET", "/metrics")).unwrap();
         assert!(
@@ -837,12 +819,11 @@ mod tests {
             "{text}"
         );
 
-        // A REPLICA whose link is UP and lagging by 50 logical write offsets: link_up 1, lag 50.
-        let status = Arc::new(ironcache_server::ReplNodeStatus::new());
-        status.set_replica_attached("10.0.0.1", 7002, ironcache_repl::ReplOffset(100));
-        status.set_observed_master_head(ironcache_repl::ReplOffset(150));
-        let mut topo = crate::topology::TopologyHandle::standalone("replica-node", 6379, 2);
-        topo.repl_status = Some(Arc::clone(&status));
+        // A replica that is connected, but 50 changes behind.
+        let ctx = one_of_two(REPLICA);
+        let link = link_to_primary(&ctx);
+        link.complete(100, ctx.replication.as_ref().unwrap().now());
+        link.set_head(150);
         let state = MetricsState::new(
             MetricsRegistry::new(2),
             Arc::new(AtomicBool::new(true)),
@@ -851,7 +832,7 @@ mod tests {
             Arc::new(|| 0),
             None,
             None,
-            topo,
+            handle_of(&ctx),
             None,
             None,
         );
@@ -862,15 +843,12 @@ mod tests {
             "a lagging replica reports its offset lag: {text}"
         );
 
-        // The link going DOWN flips link_up to 0 and the lag to unknown (0) -- the replica's alert.
-        status.set_master_link_down();
+        // Without a connection nobody knows whether there are more of them by now.
+        drop(link);
         let text = String::from_utf8(state.respond("GET", "/metrics")).unwrap();
+        assert!(text.contains("ironcache_replication_link_up 0\n"), "{text}");
         assert!(
-            text.contains("ironcache_replication_link_up 0\n"),
-            "a down link reports link_up 0: {text}"
-        );
-        assert!(
-            text.contains("ironcache_replication_lag_offset 0\n"),
+            text.contains("ironcache_replication_lag_offset 50\n"),
             "{text}"
         );
     }

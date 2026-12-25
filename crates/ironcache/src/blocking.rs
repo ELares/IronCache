@@ -20,6 +20,7 @@
 
 use crate::coordinator::{self, Inbox, ShardWork};
 use crate::locks::{self, Held, LockSet};
+use crate::replication;
 use crate::serve::{
     Place, Spanning, add_parts, ascii_upper, is_shard_closed, shard_env, shard_state,
     write_guardrail,
@@ -159,7 +160,9 @@ impl Client {
             };
         }
         let (cmd_upper, request) = (ascii_upper(self.request.command()), &self.request);
+        let has_moved = || replication::check(ctx, || LockSet::of_all([request])).err();
         let refused = acl_enforce(user.as_deref(), &cmd_upper, request)
+            .or_else(|| has_moved().map(Refusal::into_error))
             .or_else(|| write_guardrail(ctx, CommandClass::KeyedMulti, &cmd_upper, request));
         refused.map(|error| Outcome::Reply(Value::error(error)))
     }
@@ -291,11 +294,9 @@ impl Wait {
             reply,
         } = self;
         shard_state().borrow().counters.on_hop_served();
-        let tried = if is_shard_closed() {
-            Err(ErrorReply::loading())
-        } else {
-            try_now(ctx, db, &client.request, &spec)
-        };
+        let tried = coordinator::may_run(ctx, || LockSet::of_all([&client.request]))
+            .map_err(Refusal::into_error)
+            .and_then(|()| try_now(ctx, db, &client.request, &spec));
         let tried = tried.map(|popped| match popped {
             Some(popped) => Tried::Reply(popped),
             None => Tried::InLine(line_up(ctx.layout(), here.index, db, &spec, client)),
@@ -509,6 +510,35 @@ pub(crate) fn leave(place: u64) {
     });
 }
 
+/// Send away the clients in line whose keys this node does not have any more, because it has become a replica. They
+/// get the reply that their command would get if it came now. As long as this node is one, this has to be done again
+/// and again: another shard may have such a client for a moment.
+pub(crate) fn send_away(ctx: &ServerContext) {
+    if !ctx.is_replica() {
+        return;
+    }
+    let waiting: Vec<(u64, Rc<Waiter>)> = LINES.with_borrow(|lines| {
+        let waiting = lines.waiting.iter();
+        waiting
+            .map(|(place, waiter)| (*place, Rc::clone(waiter)))
+            .collect()
+    });
+    for (place, waiter) in waiting {
+        let Err(refusal) = replication::check(ctx, || waiter.touches.clone()) else {
+            continue;
+        };
+        match waiter.client.status.take() {
+            Ok(()) => {
+                leave(place);
+                let reply = Value::error(refusal.into_error());
+                waiter.client.answer(Outcome::Reply(reply));
+            }
+            Err(Status::OVER) => leave(place),
+            Err(_) => {}
+        }
+    }
+}
+
 /// Give what has come in to the clients that wait for it. This has to follow everything that can bring
 /// something ([`coordinator::follow_up`]). `held` are the locks under which that has happened.
 ///
@@ -630,14 +660,16 @@ async fn move_away(ctx: &ServerContext, inbox: &Inbox, here: ShardId, place: u64
     add_parts(&mut parts, ctx, here, spanning, &cmd_upper, request);
     let session = match Session::open(ctx, here, inbox, parts).await {
         Ok(session) => session,
-        Err(Refusal::OutOfMemory) => {
-            let error = Refusal::OutOfMemory.into_error();
-            finish(place, &waiter.client, Some(Value::error(error)));
+        Err(refusal @ (Refusal::OutOfMemory | Refusal::Elsewhere(_) | Refusal::ReadOnly)) => {
+            let error = Value::error(refusal.into_error());
+            finish(place, &waiter.client, Some(error));
             return coordinator::follow_up(ctx, inbox, here.index, None);
         }
         // Writes are refused at the moment. The key is still among those to look at, so the shard's timer
         // is going to try again.
-        Err(_) => return finish(place, &waiter.client, None),
+        Err(Refusal::Loading | Refusal::Unavailable | Refusal::Changed) => {
+            return finish(place, &waiter.client, None);
+        }
     };
     let shards = Shards {
         ctx,

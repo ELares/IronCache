@@ -146,11 +146,13 @@ pub enum ShardWork {
     },
     /// Hand over everything that is here to the new process of a live upgrade.
     LiveUpgrade(crate::live_upgrade::send::Task),
+    /// Give another node of the cluster a copy of what is here, as long as it wants one ([`crate::replication`]).
+    Replicate(Box<crate::replication::listener::Connection>),
 }
 
 impl ShardWork {
-    /// What this work touches, so what must not be locked by somebody else when it runs. A session and a
-    /// live upgrade are not in here: they ask for their locks themselves.
+    /// What this work touches, so what must not be locked by somebody else when it runs. A session, a live
+    /// upgrade and the copy for another node are not in here: they ask for their locks themselves.
     fn touches(&self) -> LockSet {
         let mut set = LockSet::default();
         match self {
@@ -174,7 +176,8 @@ impl ShardWork {
             | ShardWork::Unwatch(_)
             | ShardWork::StopWaiting(_)
             | ShardWork::Track { .. }
-            | ShardWork::LiveUpgrade(_) => {}
+            | ShardWork::LiveUpgrade(_)
+            | ShardWork::Replicate(_) => {}
         }
         set
     }
@@ -294,19 +297,24 @@ impl Inbox {
     }
 
     /// [`turn`] for `request`.
-    pub(crate) async fn turn(&self, request: &Request) -> Result<Option<Held>, ErrorReply> {
-        self.turn_for(|| LockSet::of_all([request])).await
+    pub(crate) async fn turn(
+        &self,
+        ctx: &ServerContext,
+        request: &Request,
+    ) -> Result<Option<Held>, ErrorReply> {
+        self.turn_for(ctx, || LockSet::of_all([request])).await
     }
 
     /// [`turn`] for a command on this inbox. A session has the locks already, so it never waits.
     pub(crate) async fn turn_for(
         &self,
+        ctx: &ServerContext,
         touches: impl Fn() -> LockSet,
     ) -> Result<Option<Held>, ErrorReply> {
         if self.in_session {
             return Ok(None);
         }
-        turn(touches).await
+        turn(ctx, touches).await.map_err(Refusal::into_error)
     }
 }
 
@@ -314,19 +322,32 @@ impl Inbox {
 /// on it. Keep the answer until it has run.
 ///
 /// # Errors
-/// The command writes, and the shard takes no writes any more. That has to be known when the command
-/// runs. A live upgrade stands in the same line as the command, and what is written after its turn never
-/// gets to the new server; nor is it in the snapshot of a server that stops.
-pub(crate) async fn turn(touches: impl Fn() -> LockSet) -> Result<Option<Held>, ErrorReply> {
+/// It may not run any more ([`may_run`]).
+pub(crate) async fn turn(
+    ctx: &ServerContext,
+    touches: impl Fn() -> LockSet,
+) -> Result<Option<Held>, Refusal> {
     let held = if locks::in_use() {
         locks::turn(touches()).await
     } else {
         None
     };
-    if crate::serve::is_shard_closed() && touches().writes() {
-        return Err(ErrorReply::loading());
-    }
+    may_run(ctx, touches)?;
     Ok(held)
+}
+
+/// Whether something that `touches` this may happen on THIS shard, now that it is its turn. The router has asked the
+/// same before, but it may have had to wait since then.
+///
+/// # Errors
+/// - It writes, and the shard takes no writes any more. A live upgrade stands in the same line as the commands, and
+///   what is written after its turn never gets to the new server; nor is it in the snapshot of a server that stops.
+/// - This node has become a replica ([`crate::replication::check`]).
+pub(crate) fn may_run(ctx: &ServerContext, touches: impl Fn() -> LockSet) -> Result<(), Refusal> {
+    if crate::serve::is_shard_closed() && touches().writes() {
+        return Err(Refusal::Loading);
+    }
+    crate::replication::check(ctx, touches)
 }
 
 /// The receiver end of a single cross-shard hop (from [`dispatch_via_send_owned`]).
@@ -421,6 +442,7 @@ pub async fn run_drain_loop(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     ready: Option<Arc<crate::metrics_http::ReadyState>>,
     arrival: Option<Arc<crate::live_upgrade::new::Arrival>>,
+    replication: Option<Arc<crate::replication::Setup>>,
 ) {
     // The runtime TIMER seam (ADR-0003) the shutdown-flag poll below arms; imported at the top of
     // the fn (not mid-body) so clippy's items-after-statements stays happy.
@@ -497,29 +519,10 @@ pub async fn run_drain_loop(
     if let Some(ready) = ready.as_ref() {
         ready.signal_shard_loaded();
     }
-    // HA-7d LIVE replica attach: ONLY in raft-governance mode (`ctx.raft.is_some()`). The
-    // DEFAULT static path and the raft-control-plane-WITHOUT-replicas path are byte-unchanged:
-    // this is the SOLE invocation of `replica_attach`, gated here, and it does no work until a
-    // `SetPrimary` naming this node is committed into `ctx.cluster`. It installs this shard's
-    // primary repl observer + listener and spawns the replica control task on the shard's
-    // LocalSet (the drain loop runs there), exactly the executor `spawn_on_shard` needs. It is
-    // idempotent per shard (guarded), so a connection arriving before the drain loop's first
-    // poll calling it again is harmless. The store handle is the SAME `Rc` the serve loop holds.
-    if ctx.raft.is_some() {
-        let store_rc = crate::serve::shard_store(
-            ctx.databases,
-            ctx.info.maxmemory_policy,
-            crate::serve::scan_reserved_bits(ctx.shards),
-        );
-        let (bind, port) = (ctx.boot.bind, ctx.info.tcp_port);
-        crate::replica_attach::spawn_on_shard(
-            &ctx,
-            store_rc,
-            bind,
-            port,
-            shard_index,
-            persist.clone(),
-        );
+    // From now on other nodes can have a copy of what is here, and this shard can have one of another node. Only
+    // in raft mode the nodes agree on who has a copy of whom.
+    if let Some(setup) = &replication {
+        crate::replication::start(&ctx, &inbox, shard_index, persist.clone(), setup);
     }
     // A new cluster begins with the nodes and slots of the configuration, if it names any. One shard sees to
     // that for the node.
@@ -717,6 +720,10 @@ pub(crate) fn run_shard_work(
         ShardWork::LiveUpgrade(task) => {
             ironcache_runtime::TokioRuntime::new().spawn_on_shard(task.run(ctx.clone()));
         }
+        ShardWork::Replicate(connection) => {
+            let serve = crate::replication::source::serve(ctx.clone(), shard_index, *connection);
+            ironcache_runtime::TokioRuntime::new().spawn_on_shard(serve);
+        }
     }
     follow_up(ctx, inbox, shard_index, held);
 }
@@ -772,16 +779,14 @@ pub(crate) fn has_changed(ctx: &ServerContext, watched: &[WatchEntry]) -> bool {
 /// shards. That is asked once, before any of it runs. What is let in runs to its end: it is not refused
 /// halfway, whatever happens to the shard in the meantime.
 ///
-/// `writes` tells whether it writes here, and `room` about how many bytes of data it adds.
+/// `touches` tells what it touches here, and `room` about how many bytes of data it adds.
 pub(crate) fn let_in(
     ctx: &ServerContext,
-    writes: impl FnOnce() -> bool,
+    touches: impl Fn() -> LockSet,
     room: impl FnOnce() -> u64,
     watched: &[WatchEntry],
 ) -> Result<(), Refusal> {
-    if crate::serve::is_shard_closed() && writes() {
-        return Err(Refusal::Loading);
-    }
+    may_run(ctx, touches)?;
     // This comes before the watched keys, as in Redis: they may be evicted here.
     if ctx.maxmemory() > 0 && !make_room(ctx, room()) {
         return Err(Refusal::OutOfMemory);
@@ -826,18 +831,14 @@ pub(crate) fn run_transaction(
     in_session: bool,
 ) -> Result<Vec<Value>, Refusal> {
     if !in_session {
-        let names = || {
-            commands
-                .iter()
-                .map(|request| (crate::serve::ascii_upper(request.command()), request))
-        };
-        let writes = || names().any(|(cmd_upper, _)| ironcache_server::is_write(&cmd_upper));
+        let touches = || LockSet::of_all(commands);
         let room = || {
-            names()
-                .map(|(cmd_upper, request)| room_needed(&cmd_upper, request))
-                .sum()
+            let each = commands
+                .iter()
+                .map(|request| room_needed(&crate::serve::ascii_upper(request.command()), request));
+            each.sum()
         };
-        let_in(ctx, writes, room, watched)?;
+        let_in(ctx, touches, room, watched)?;
     }
     let now = UnixMillis(shard_env().borrow().now_unix_millis());
     let replies = commands
@@ -975,6 +976,13 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
         && ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[])
     {
         return ShardReply::refused(ErrorReply::loading());
+    }
+    // The same goes for a node that has become a replica in the meantime.
+    if !in_session {
+        let touches = || LockSet::of_all([request]);
+        if let Err(refusal) = crate::replication::check(ctx, touches) {
+            return ShardReply::refused(refusal.into_error());
+        }
     }
 
     // The internal whole-keyspace partials run `cmd_keyspace` / `db_len` reads over THIS shard's
@@ -1185,7 +1193,7 @@ pub async fn run_on_owner(
     db: u32,
 ) -> Value {
     if owner == home.index {
-        match inbox.turn(request).await {
+        match inbox.turn(ctx, request).await {
             Ok(_turn) => run_local_keyed(inbox, ctx, request, db).value,
             Err(error) => Value::error(error),
         }
@@ -1258,6 +1266,7 @@ pub async fn presence_via(inbox: &Inbox, target: usize, key: &[u8], db: u32) -> 
 /// The requests are dispatched concurrently (all oneshots are created and enqueued, then
 /// awaited), so a slow shard does not serialize the others beyond the await-on-full bound.
 pub async fn fan_out_all(
+    ctx: &ServerContext,
     inbox: &Inbox,
     request: &Request,
     db: u32,
@@ -1293,7 +1302,7 @@ pub async fn fan_out_all(
 
     // The HOME shard's partial: run LOCALLY + SYNCHRONOUSLY on the home thread-locals (the
     // `local` closure), exactly like the single-key local fast path -- no self-channel hop.
-    let reply = match inbox.turn(request).await {
+    let reply = match inbox.turn(ctx, request).await {
         Ok(_turn) => local(),
         Err(error) => ShardReply::refused(error),
     };
@@ -1339,6 +1348,7 @@ pub async fn fan_out_all(
 /// and returns before any `.await`, so NO `RefCell` borrow of the home thread-locals is
 /// held across the awaits (the no-borrow-across-await contract, exactly as [`fan_out_all`]).
 pub async fn fan_out_split(
+    ctx: &ServerContext,
     inbox: &Inbox,
     home: ShardId,
     db: u32,
@@ -1375,7 +1385,7 @@ pub async fn fan_out_split(
     // home thread-locals, exactly like the single-key local fast path -- no self-channel
     // hop. The closure returns before any await, so no borrow is held across the awaits.
     if let Some(req) = home_subreq {
-        let reply = match inbox.turn(&req).await {
+        let reply = match inbox.turn(ctx, &req).await {
             Ok(_turn) => local(&req),
             Err(error) => ShardReply::refused(error),
         };
@@ -2012,6 +2022,10 @@ fn spawn_periodic_save(
             if persist.final_save.refuses_writes() {
                 continue;
             }
+            // A replica that has just begun to copy its primary saves when it has everything.
+            if crate::replication::is_incomplete(&ctx) {
+                continue;
+            }
             // Read the LIVE policy each tick so a `CONFIG SET save` is honored without a restart.
             let (interval_secs, min_changes) = ctx.runtime.save_policy();
             let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
@@ -2340,7 +2354,12 @@ pub fn run_local_pubsub(request: &Request) -> Value {
 /// never hangs the introspection. The `local` closure returns before any `.await`, so NO RefCell
 /// borrow of the home shard's table is held across the awaits (the no-borrow-across-await
 /// contract).
-pub async fn fan_out_pubsub(inbox: &Inbox, request: &Request, home: usize) -> Value {
+pub async fn fan_out_pubsub(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    request: &Request,
+    home: usize,
+) -> Value {
     // The broadcast request: the internal verb + the original subcommand and its args.
     let mut args: Vec<bytes::Bytes> = Vec::with_capacity(request.args.len());
     args.push(bytes::Bytes::from_static(ironcache_server::ICPUBSUB));
@@ -2349,7 +2368,7 @@ pub async fn fan_out_pubsub(inbox: &Inbox, request: &Request, home: usize) -> Va
 
     // `db` is irrelevant to introspection (channels are a single cross-DB namespace this pass);
     // pass 0 for envelope symmetry with the other fan-outs.
-    let replies = fan_out_all(inbox, &ic_request, 0, home, || ShardReply {
+    let replies = fan_out_all(ctx, inbox, &ic_request, 0, home, || ShardReply {
         value: run_local_pubsub(&ic_request),
         deltas: CounterDeltas::default(),
     })

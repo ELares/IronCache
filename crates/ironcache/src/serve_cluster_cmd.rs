@@ -4,7 +4,7 @@
 //! FORGET/FAILOVER/REPLICATE/FLUSHSLOTS), the membership-intent apply, and how MEET learns the id of
 //! the other node. The words are read by the same functions as without Raft (`cmd_cluster`).
 
-use super::{ShardState, ascii_upper, encode_into, replica_read_in_sync};
+use super::{ShardState, ascii_upper, encode_into};
 use crate::coordinator::Inbox;
 use crate::whole_keyspace::gather_node_keyspace;
 use bytes::Bytes;
@@ -480,14 +480,12 @@ fn build_replicate_for(
 /// `CLUSTER FAILOVER` (#371): THIS node, a replica, takes the place of its primary, proposed + committed
 /// through the leader (the same raft path every other `ConfigCmd` mutator uses).
 ///
-/// DATA-SAFETY (the crux): refuse unless this node is an IN-SYNC replica, reusing the EXACT gate the
-/// AUTOMATIC promotion and the replica-read path use ([`replica_read_in_sync`]: `is_in_sync` within
-/// `replica_max_lag`, ADR-0026). So a manual failover can NEVER promote a node the automatic path
-/// would not, and a stale replica is never promoted (which would lose committed writes). The
+/// DATA-SAFETY (the crux): refuse unless this replica has got everything from its primary up to a moment ago
+/// ([`crate::replication::is_current`], ADR-0026), because what it lacks is lost. The
 /// committed `FailOver` then atomically transfers ownership + bumps the config epoch (the
 /// split-brain fence: at most one owner per slot per epoch), and the OLD owner steps down on apply.
-/// There is a small check-to-commit window (the replica could fall behind before the entry commits),
-/// identical to the automatic path's; the epoch fence still guarantees no two committed owners.
+/// There is a small check-to-commit window (the replica could fall behind before the entry commits);
+/// the epoch fence still guarantees no two committed owners.
 ///
 /// `FORCE` / `TAKEOVER` (which in Redis bypass the in-sync and committed-consensus safety) are
 /// REFUSED: the only supported form is the safe, gated, committed failover.
@@ -500,7 +498,8 @@ pub(crate) fn build_failover(
         [word] if matches!(ascii_upper(word).as_slice(), b"FORCE" | b"TAKEOVER") => true,
         _ => return Err(ErrorReply::syntax_error()),
     };
-    let Some(primary) = slot_map(ctx)?.my_primary() else {
+    let role = slot_map(ctx)?.role();
+    let Some(primary) = role.primary else {
         return Err(ErrorReply::err(
             "You should send CLUSTER FAILOVER to a replica",
         ));
@@ -511,10 +510,10 @@ pub(crate) fn build_failover(
              committed-consensus safety gates); use a bare CLUSTER FAILOVER",
         ));
     }
-    if !replica_read_in_sync(ctx) {
+    if !crate::replication::is_current(ctx, role.number) {
         return Err(ErrorReply::err(
-            "CLUSTER FAILOVER refused: this replica is not in sync (link down, or lagging past \
-             replica_max_lag); promoting it would risk losing committed writes",
+            "CLUSTER FAILOVER refused: this replica is not in sync (it has no connection with its primary, or \
+             does not have everything yet); promoting it would risk losing committed writes",
         ));
     }
     Ok(vec![ConfigCmd::FailOver {

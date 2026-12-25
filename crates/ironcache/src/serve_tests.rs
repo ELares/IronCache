@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
+use crate::test_support::{PRIMARY, REPLICA, context_of, link_to_primary, one_of_two};
 use ironcache_env::{Clock, Env, Rng};
+use ironcache_repl::pairing::Pairing;
+use ironcache_repl::status::{Link, Replication};
 use ironcache_runtime::TokioRuntime;
 use ironcache_storage::{ExpireWrite, NewValue, Store};
+use std::time::Duration;
 
 /// The per-shard handles that the steps of the background task work on.
 type TimerFixtures = (
@@ -130,6 +134,40 @@ fn an_idle_shard_leaves_expired_keys_alone_when_it_is_told_to() {
     assert!(!expire_cycle_tick(&env, &store, &state, &rt_cfg));
     assert_eq!(store.borrow().len(), 0);
     assert_eq!(state.borrow().counters.snapshot().expired_keys, 2);
+}
+
+#[test]
+fn nothing_goes_on_its_own_during_a_pause() {
+    let gauge = Arc::new(ironcache_observe::ProcessMemoryGauge::new());
+    adopt_process_memory_gauge(&gauge);
+    let ctx = context_of(ironcache_config::Config::default());
+    let (env, _, state) = timer_fixtures();
+    let store = Rc::new(RefCell::new(fresh_shard_store(16, "allkeys-lru", 0)));
+    let now = UnixMillis(env.borrow().now_unix_millis());
+    for i in 0..5_000 {
+        let key = format!("k{i}").into_bytes();
+        let value = NewValue::Bytes(&[b'x'; 100]);
+        let mut store = store.borrow_mut();
+        store.upsert(0, &key, value, ExpireWrite::Clear, now);
+    }
+    plant_expired(&store, b"old");
+    let limit = store.borrow().used_memory() / 2;
+    ctx.runtime.set_maxmemory(limit);
+    let tick = || make_way_tick(&ctx, &env, &store, &state);
+
+    let millis = env.borrow().now().as_millis();
+    ctx.clients.pause(millis, 3_600_000, true);
+    assert!(!tick(), "it need not come back soon");
+    assert_eq!(store.borrow().len(), 5_001);
+
+    // The timers go off every 100 ms. If the eviction came across this key before its timer, it would be counted later.
+    std::thread::sleep(Duration::from_millis(110));
+    ctx.clients.unpause();
+    while tick() {}
+    let left = store.borrow().len() as u64;
+    let gone = state.borrow().counters.snapshot();
+    assert_eq!((gone.expired_keys, gone.evicted_keys), (1, 5_000 - left));
+    assert!(left > 0 && store.borrow().used_memory() <= limit);
 }
 
 #[test]
@@ -671,9 +709,9 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
         ctx.runtime
             .set_maxmemory(u64::from(refusal == Refusal::OutOfMemory));
         let both = run(&[get.clone(), set.clone(), get.clone()]);
-        assert_eq!(both, Err(refusal));
+        assert_eq!(both, Err(refusal.clone()));
         assert_eq!(run(&[get.clone(), get.clone()]).unwrap().len(), 2);
-        assert_eq!(open(&set).await.err(), Some(refusal));
+        assert_eq!(open(&set).await.err(), Some(refusal.clone()));
         assert_eq!(open(&get).await.err(), None);
 
         // A session that has begun must not end halfway, so what it sends to a shard is not refused.
@@ -697,7 +735,7 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
             let done = if in_session {
                 Ok(vec![Value::ok(), Value::ok()])
             } else {
-                Err(refusal)
+                Err(refusal.clone())
             };
             assert_eq!(several.await.unwrap(), done);
         }
@@ -834,6 +872,10 @@ fn key_in_slot_range(lo: u16, hi: u16) -> String {
     panic!("no key in [{lo}, {hi}]");
 }
 
+/// A client that may read from this copy, and one that may not because it is too old.
+const YES: Option<&dyn Fn(u16) -> bool> = Some(&|_| true);
+const NO: Option<&dyn Fn(u16) -> bool> = Some(&|_| false);
+
 #[test]
 fn redirect_owned_single_key_proceeds() {
     let map = redirect_map();
@@ -841,7 +883,7 @@ fn redirect_owned_single_key_proceeds() {
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
     assert_eq!(
-        cluster_redirect(&map, route, b"GET", &req, false, false, None, None),
+        cluster_redirect(&map, route, b"GET", &req, None, None, None),
         None,
         "an owned single-key command proceeds (no redirect)"
     );
@@ -849,99 +891,84 @@ fn redirect_owned_single_key_proceeds() {
 
 // ----- WRITE-SIDE replication guardrail (ADR-0026, min-replicas-to-write) -----
 
-/// The PURE quorum decision: reject `-NOREPLICAS` only when the in-sync count is BELOW the
-/// required minimum; otherwise allow. This is the count-compare heart of `write_guardrail`.
-#[test]
-fn write_guardrail_decision_rejects_below_quorum() {
-    // min_replicas_to_write = 0 (disabled) ALWAYS allows, regardless of the count -- this is
-    // the byte-unchanged default (the hot-path caller never even reaches here at 0).
-    assert_eq!(write_guardrail_decision(0, 0), None);
-    assert_eq!(write_guardrail_decision(0, 5), None);
-
-    // min = 1: 0 in-sync replicas -> NOREPLICAS; 1 (or more) in sync -> allow.
-    let reply = write_guardrail_decision(1, 0).expect("0 in-sync < 1 required -> reject");
-    assert_eq!(
-        reply.line(),
-        "-NOREPLICAS Not enough good replicas to write."
-    );
-    assert_eq!(write_guardrail_decision(1, 1), None);
-    assert_eq!(write_guardrail_decision(1, 2), None);
-
-    // min = 2: 1 in sync is still below quorum (reject); 2 meets it (allow).
-    assert!(write_guardrail_decision(2, 1).is_some());
-    assert_eq!(write_guardrail_decision(2, 2), None);
+/// What the guardrail says to these words.
+fn guardrail(ctx: &ServerContext, words: &[&[u8]]) -> Option<String> {
+    let error = write_guardrail(ctx, route::classify(words[0]), words[0], &rreq(words));
+    error.map(|error| error.line())
 }
 
-/// The FULL `write_guardrail`: a WRITE to an OWNED slot below quorum is `-NOREPLICAS`; the
-/// same write WITH the quorum met is allowed; a READ is NEVER blocked even below quorum; a
-/// keyless/admin command is exempt. Drives the real function with a constructed context.
 #[test]
-fn write_guardrail_blocks_owned_writes_only() {
-    let key = key_in_slot_range(0, 8191); // owned by self (node A) in the redirect map.
-
-    // A context with the guardrail enabled (min_replicas_to_write = 1) and ZERO in-sync
-    // replicas: an owned WRITE must be rejected.
-    let ctx_no_replica = guardrail_ctx(1, 0);
-    let set_req = rreq(&[b"SET", key.as_bytes(), b"v"]);
-    let reply = write_guardrail(&ctx_no_replica, route::classify(b"SET"), b"SET", &set_req)
-        .expect("an owned write with 0 in-sync replicas is rejected");
-    assert_eq!(
-        reply.line(),
-        "-NOREPLICAS Not enough good replicas to write."
-    );
-
-    // A READ is never blocked, even with 0 in-sync replicas.
-    let get_req = rreq(&[b"GET", key.as_bytes()]);
-    assert_eq!(
-        write_guardrail(&ctx_no_replica, route::classify(b"GET"), b"GET", &get_req),
-        None,
-        "a read is never blocked by the write-side guardrail"
-    );
-
-    // A keyless / admin write (PING is AlwaysHome) carries no slot -> exempt.
-    let ping_req = rreq(&[b"PING"]);
-    assert_eq!(
-        write_guardrail(
-            &ctx_no_replica,
-            route::classify(b"PING"),
-            b"PING",
-            &ping_req
-        ),
-        None,
-        "a keyless command is exempt (no replicated slot)"
-    );
-
-    // With ONE in-sync replica, the SAME owned write is allowed (quorum met).
-    let ctx_one_replica = guardrail_ctx(1, 1);
-    assert_eq!(
-        write_guardrail(&ctx_one_replica, route::classify(b"SET"), b"SET", &set_req),
-        None,
-        "an owned write with the quorum met proceeds"
-    );
-}
-
-/// Build a minimal raft-mode `ServerContext` for the guardrail tests: the write-side knobs set
-/// to `min_required`, the in-sync count cell seeded to `count`, and a cluster map where self
-/// owns the low half (so a low-half key is OWNED). Only the fields the guardrail reads matter.
-fn guardrail_ctx(min_required: u32, count: usize) -> ServerContext {
-    let in_sync = Arc::new(ironcache_server::InSyncReplicas::new());
-    for _ in 0..count {
-        in_sync.set_replica_in_sync(false, true);
+fn a_write_needs_enough_good_replicas() {
+    let refused = Some("-NOREPLICAS Not enough good replicas to write.".to_owned());
+    let set: &[&[u8]] = &[b"SET", b"k", b"v"];
+    for (least, good, is_refused) in [
+        (0, 0, false),
+        (0, 5, false),
+        (1, 0, true),
+        (1, 1, false),
+        (1, 2, false),
+        (2, 1, true),
+        (2, 2, false),
+    ] {
+        let expected = refused.clone().filter(|_| is_refused);
+        assert_eq!(
+            guardrail(&guardrail_ctx(least, good), set),
+            expected,
+            "{good} of {least}"
+        );
     }
+
+    let mut ctx = guardrail_ctx(1, 0);
+    let writes: [&[&[u8]]; 3] = [set, &[b"FLUSHALL"], &[b"MSET", b"k", b"v", b"l", b"w"]];
+    for words in writes {
+        assert_eq!(guardrail(&ctx, words), refused, "{words:?}");
+    }
+    // None of these changes any data. The last one lacks its key.
+    let others: [&[&[u8]]; 4] = [&[b"GET", b"k"], &[b"PING"], &[b"DBSIZE"], &[b"SET"]];
+    for words in others {
+        assert_eq!(guardrail(&ctx, words), None, "{words:?}");
+    }
+    // As in Redis, this setting switches it off, too.
+    ctx.boot.min_replicas_max_lag = 0;
+    assert_eq!(guardrail(&ctx, set), None);
+    ctx.boot.min_replicas_max_lag = 10;
+    // Without replication there is nobody to wait for.
+    ctx.replication = None;
+    assert_eq!(guardrail(&ctx, set), None);
+}
+
+/// The context of a node in a cluster with the slots of [`redirect_map`]. It wants to have `least` good replicas, and
+/// has `good` of them.
+fn guardrail_ctx(least: u32, good: usize) -> ServerContext {
+    let replication = Arc::new(Replication::new("a run", 1));
+    let now = replication.now();
+    let replicas: Vec<Link> = (0..good)
+        .map(|i| {
+            let link = replication.link_to_replica(&format!("replica {i}"), one_shard(), (0, 0));
+            link.complete(0, now);
+            link
+        })
+        .collect();
+    replication.count_good_replicas(now, Duration::from_secs(10));
+    drop(replicas);
     let mut ctx = crate::test_support::context_of(ironcache_config::Config {
         port: 7001,
         shards: 1,
         cluster_enabled: true,
         cluster_mode: ironcache_config::ClusterMode::Raft,
-        min_replicas_to_write: min_required,
+        min_replicas_to_write: least,
         min_replicas_max_lag: 10,
         ..ironcache_config::Config::default()
     });
     ctx.info.cluster_node_id = RID_A;
     ctx.cluster = Some(Arc::new(redirect_map()));
-    ctx.repl_status = Some(Arc::new(ironcache_server::ReplNodeStatus::new()));
-    ctx.in_sync_replicas = Some(in_sync);
+    ctx.replication = Some(replication);
     ctx
+}
+
+/// Both nodes have one.
+fn one_shard() -> Pairing {
+    Pairing::new(1, 1).unwrap()
 }
 
 /// #549: a FORCED save failure flips INFO `rdb_last_bgsave_status` to `err`. We point the data
@@ -990,8 +1017,8 @@ fn a_failed_save_flips_rdb_last_bgsave_status_to_err() {
 /// Meanwhile `rdb_bgsave_in_progress` says that a save runs.
 #[tokio::test]
 async fn writes_during_a_save_are_unsaved_after_it() {
-    use crate::coordinator::{ShardReply, ShardWork, build_inboxes};
-    use crate::persist::{SaveReply, do_save_all, encode_save_reply};
+    use crate::coordinator::build_inboxes;
+    use crate::persist::do_save_all;
     let dir = std::env::temp_dir().join(format!("ic-writes-during-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let persist = std::sync::Arc::new(crate::persist::PersistState::in_dir(dir.clone()));
@@ -1004,31 +1031,93 @@ async fn writes_during_a_save_are_unsaved_after_it() {
 
     let guard = persist.try_begin_save().unwrap();
     let save = do_save_all(&persist, &inbox, &ctx, home, 0, 1_700_000_000);
-    let shard = async {
-        let Some(ShardWork::Single { reply, .. }) = shards[0].recv().await else {
-            panic!("the shard has to save its keys");
-        };
+    let shard = save_as_a_shard(&mut shards[0], &dir, || {
         assert!(persist.stats.save_in_progress());
         persist.note_write();
-        let file = ironcache_persist::format::shard_file_name(0, 1);
-        std::fs::write(dir.join(&file), b"").unwrap();
-        let entry = ironcache_persist::ShardManifestEntry {
-            shard: 0,
-            file,
-            keys: 0,
-            crc: 0,
-        };
-        let _ = reply.send(ShardReply {
-            value: encode_save_reply(&SaveReply::Base(entry)),
-            deltas: ironcache_observe::CounterDeltas::default(),
-        });
-    };
+    });
     let (saved, ()) = tokio::join!(save, shard);
     saved.unwrap();
     drop(guard);
     assert!(!persist.stats.save_in_progress());
     assert_eq!(persist.last_save(), 1_700_000_000);
     assert_eq!(persist.dirty(), 1, "only the one during the save");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Do what the only shard has to do for a save in `dir`: write a file, here without keys. Before that, do `meanwhile`.
+async fn save_as_a_shard(
+    work: &mut tokio::sync::mpsc::Receiver<crate::coordinator::ShardWork>,
+    dir: &std::path::Path,
+    meanwhile: impl FnOnce(),
+) {
+    use crate::coordinator::{ShardReply, ShardWork};
+    use crate::persist::{SaveReply, encode_save_reply};
+    let Some(ShardWork::Single { request, reply, .. }) = work.recv().await else {
+        panic!("the shard has to save its keys");
+    };
+    meanwhile();
+    // The last word of the request is the number of the save.
+    let save_id = String::from_utf8_lossy(request.args.last().unwrap()).parse();
+    let file = ironcache_persist::format::shard_file_name(0, save_id.unwrap());
+    std::fs::write(dir.join(&file), b"").unwrap();
+    let entry = ironcache_persist::ShardManifestEntry {
+        shard: 0,
+        file,
+        keys: 0,
+        crc: 0,
+    };
+    let _ = reply.send(ShardReply {
+        value: encode_save_reply(&SaveReply::Base(entry)),
+        deltas: ironcache_observe::CounterDeltas::default(),
+    });
+}
+
+/// A replica that has begun to copy its primary has only a part of the data. The snapshot from before is worth more,
+/// so it stays until there is everything.
+#[tokio::test]
+async fn a_replica_does_not_save_a_part_of_the_data() {
+    use crate::coordinator::build_inboxes;
+    use crate::persist::{PersistState, do_save_all};
+    let dir = std::env::temp_dir().join(format!("ic-save-incomplete-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let persist = Arc::new(PersistState::in_dir(dir.clone()));
+    let ctx = one_of_two(REPLICA);
+    let link = link_to_primary(&ctx);
+    link.begin();
+    let (inbox, mut shards) = build_inboxes(1);
+    let home = ShardId { index: 1, total: 2 };
+    let save = || do_save_all(&persist, &inbox, &ctx, home, 0, 1_700_000_000);
+    let error = save().await.unwrap_err();
+    assert!(error.contains("does not have everything"), "{error}");
+    assert!(shards[0].try_recv().is_err(), "no shard has to write");
+    for command in ["SAVE", "BGSAVE"] {
+        let (request, mut out) = (rreq(&[command.as_bytes()]), Vec::new());
+        let conn = test_conn();
+        let word = command.as_bytes();
+        handle_persist_command(
+            &persist, &ctx, &conn, home, &inbox, word, &request, &mut out,
+        )
+        .await;
+        let reply = String::from_utf8(out).unwrap();
+        assert!(reply.starts_with("-LOADING "), "{command}: {reply}");
+    }
+
+    // It has everything, but begins again while the shards write.
+    complete(&ctx, &link);
+    let begin_again = || {
+        link.begin();
+        complete(&ctx, &link);
+    };
+    let shard = save_as_a_shard(&mut shards[0], &dir, begin_again);
+    let (saved, ()) = tokio::join!(save(), shard);
+    let error = saved.unwrap_err();
+    assert!(error.contains("has begun to copy"), "{error}");
+    assert_eq!(persist.last_save(), 0);
+
+    let shard = save_as_a_shard(&mut shards[0], &dir, || {});
+    let (saved, ()) = tokio::join!(save(), shard);
+    saved.unwrap();
+    assert_eq!(persist.last_save(), 1_700_000_000);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1039,10 +1128,35 @@ fn redirect_foreign_single_key_is_moved() {
     let slot = ironcache_protocol::key_slot(key.as_bytes());
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
-    let reply = cluster_redirect(&map, route, b"GET", &req, false, false, None, None)
+    let reply = cluster_redirect(&map, route, b"GET", &req, None, None, None)
         .expect("foreign key -> MOVED");
     // The MOVED carries the CLIENT-VISIBLE slot and node B's ADVERTISED host:port.
     assert_eq!(reply.line(), format!("-MOVED {slot} 10.0.0.2:7002"));
+}
+
+/// Nobody takes a key whose slot has no owner: neither the node that had it, nor one that has just started and does not
+/// know anything about the cluster yet.
+#[test]
+fn a_key_in_a_slot_that_nobody_has_is_refused() {
+    let before = redirect_map();
+    let key = key_in_slot_range(0, 8191);
+    before.clear_slot_owner(ironcache_protocol::key_slot(key.as_bytes()));
+    let started = ironcache_cluster::SlotMap::empty_self(RID_A, "10.0.0.1", 7001);
+    let key = key.as_bytes();
+    let commands: [&[&[u8]]; 3] = [&[b"GET", key], &[b"SET", key, b"v"], &[b"DEL", key, key]];
+    let ping: &[&[u8]] = &[b"PING"];
+    for map in [&before, &started] {
+        let refusal = |words: &[&[u8]]| {
+            let route = route::classify(words[0]);
+            let error = cluster_redirect(map, route, words[0], &rreq(words), NO, None, None);
+            error.map(|error| error.line())
+        };
+        for words in commands {
+            let down = Some("-CLUSTERDOWN Hash slot not served");
+            assert_eq!(refusal(words).as_deref(), down);
+        }
+        assert_eq!(refusal(ping), None);
+    }
 }
 
 #[test]
@@ -1053,7 +1167,7 @@ fn redirect_cross_slot_multi_key_is_crossslot_regardless_of_ownership() {
     let hi = key_in_slot_range(8192, 16383);
     let req = rreq(&[b"MGET", lo.as_bytes(), hi.as_bytes()]);
     let route = route::classify(b"MGET");
-    let reply = cluster_redirect(&map, route, b"MGET", &req, false, false, None, None)
+    let reply = cluster_redirect(&map, route, b"MGET", &req, None, None, None)
         .expect("cross-slot -> CROSSSLOT");
     assert_eq!(
         reply.line(),
@@ -1071,8 +1185,8 @@ fn redirect_cross_slot_multi_key_is_crossslot_regardless_of_ownership() {
         })
         .expect("a second distinct high-half slot");
     let req2 = rreq(&[b"MGET", h1.as_bytes(), h2.as_bytes()]);
-    let reply2 = cluster_redirect(&map, route, b"MGET", &req2, false, false, None, None)
-        .expect("still CROSSSLOT");
+    let reply2 =
+        cluster_redirect(&map, route, b"MGET", &req2, None, None, None).expect("still CROSSSLOT");
     assert_eq!(
         reply2.line(),
         "-CROSSSLOT Keys in request don't hash to the same slot",
@@ -1120,7 +1234,7 @@ fn redirect_colocated_multi_key_owned_proceeds() {
     let req = rreq(&[b"MGET", k1.as_bytes(), k2.as_bytes()]);
     let route = route::classify(b"MGET");
     assert_eq!(
-        cluster_redirect(&map, route, b"MGET", &req, false, false, None, None),
+        cluster_redirect(&map, route, b"MGET", &req, None, None, None),
         None,
         "co-located + owned multi-key proceeds"
     );
@@ -1135,7 +1249,7 @@ fn redirect_exempts_keyless_admin_and_whole_keyspace() {
         let req = rreq(&[cmd, b"*"]);
         let route = route::classify(cmd);
         assert_eq!(
-            cluster_redirect(&map, route, cmd, &req, false, false, None, None),
+            cluster_redirect(&map, route, cmd, &req, None, None, None),
             None,
             "{} must be exempt from cluster redirect",
             String::from_utf8_lossy(cmd)
@@ -1151,7 +1265,7 @@ fn redirect_malformed_keyed_command_falls_through() {
     let req = rreq(&[b"GET"]);
     let route = route::classify(b"GET");
     assert_eq!(
-        cluster_redirect(&map, route, b"GET", &req, false, false, None, None),
+        cluster_redirect(&map, route, b"GET", &req, None, None, None),
         None
     );
 }
@@ -1168,7 +1282,7 @@ fn redirect_for_keys_owned_single_proceeds() {
     let map = redirect_map();
     let key = key_in_slot_range(0, 8191); // owned by self
     assert_eq!(
-        redirect_for_keys(&map, std::iter::once(key.as_bytes()), false, None, None),
+        redirect_for_keys(&map, std::iter::once(key.as_bytes()), None, None, None),
         None,
         "a single owned key proceeds (this is the WATCH-of-owned-key +OK case)"
     );
@@ -1179,7 +1293,7 @@ fn redirect_for_keys_foreign_single_is_moved() {
     let map = redirect_map();
     let key = key_in_slot_range(8192, 16383); // owned by node B
     let slot = ironcache_protocol::key_slot(key.as_bytes());
-    let reply = redirect_for_keys(&map, std::iter::once(key.as_bytes()), false, None, None)
+    let reply = redirect_for_keys(&map, std::iter::once(key.as_bytes()), None, None, None)
         .expect("foreign key -> MOVED (the WATCH-of-foreign-key case)");
     assert_eq!(reply.line(), format!("-MOVED {slot} 10.0.0.2:7002"));
 }
@@ -1190,7 +1304,7 @@ fn redirect_for_keys_cross_slot_is_crossslot() {
     let lo = key_in_slot_range(0, 8191);
     let hi = key_in_slot_range(8192, 16383);
     let keys = [lo.as_bytes(), hi.as_bytes()];
-    let reply = redirect_for_keys(&map, keys.iter().copied(), false, None, None)
+    let reply = redirect_for_keys(&map, keys.iter().copied(), None, None, None)
         .expect("two keys spanning slots -> CROSSSLOT (the WATCH-of-two-spanning-keys case)");
     assert_eq!(
         reply.line(),
@@ -1203,7 +1317,7 @@ fn redirect_for_keys_empty_is_none() {
     let map = redirect_map();
     let empty: std::iter::Empty<&[u8]> = std::iter::empty();
     assert_eq!(
-        redirect_for_keys(&map, empty, false, None, None),
+        redirect_for_keys(&map, empty, None, None, None),
         None,
         "no key -> None (defensive; a well-formed WATCH always has >=1 key)"
     );
@@ -1224,15 +1338,9 @@ fn redirect_map_of_a_replica() -> (ironcache_cluster::SlotMap, String) {
     (map, key_in_slot_range(8192, 16383))
 }
 
-/// The context of a node that is a replica, in sync with its primary if `in_sync`.
-fn ctx_of_a_replica(in_sync: bool) -> ServerContext {
-    let mut ctx = guardrail_ctx(0, 1);
-    ctx.cluster = Some(Arc::new(redirect_map_of_a_replica().0));
-    if in_sync {
-        let status = ctx.repl_status.as_ref().unwrap();
-        status.set_replica_attached("127.0.0.1", 7000, ironcache_repl::ReplOffset(0));
-    }
-    ctx
+/// The replica of `ctx` has everything from its primary now.
+fn complete(ctx: &ServerContext, link: &Link) {
+    link.complete(7, ctx.replication.as_ref().unwrap().now());
 }
 
 /// What `CLUSTER FAILOVER` with these words says to the node of `ctx`.
@@ -1244,23 +1352,43 @@ fn failover_error(ctx: &ServerContext, words: &[&'static str]) -> String {
 #[test]
 fn cluster_failover_refuses_force_and_takeover() {
     // FORCE / TAKEOVER bypass the in-sync + committed-consensus safety gates: refuse them (#371).
-    let ctx = ctx_of_a_replica(true);
+    let ctx = one_of_two(REPLICA);
+    let link = link_to_primary(&ctx);
+    complete(&ctx, &link);
     for word in ["FORCE", "TAKEOVER", "takeover"] {
-        let line = failover_error(&ctx, &[word]);
-        assert!(line.contains("not supported"), "{word}: {line}");
+        let error = failover_error(&ctx, &[word]);
+        assert!(error.contains("not supported"), "{word}: {error}");
     }
     for words in [&["NOW"][..], &["FORCE", "TAKEOVER"]] {
         assert_eq!(failover_error(&ctx, words), "-ERR syntax error");
     }
 }
 
+/// A replica that lacks something must not take the place of its primary: that would be lost.
 #[test]
-fn cluster_failover_refuses_a_node_that_is_not_an_in_sync_replica() {
-    // THE DATA-SAFETY GATE: the link to the primary was never up here, so replica_read_in_sync is
-    // false and the failover is refused. A non-in-sync node must never be promotable (promoting it
-    // would lose committed writes).
-    let line = failover_error(&ctx_of_a_replica(false), &[]);
-    assert!(line.contains("not in sync"), "{line}");
+fn a_replica_only_takes_over_if_it_has_everything() {
+    let ctx = one_of_two(REPLICA);
+    let is_refused = || {
+        let error = failover_error(&ctx, &[]);
+        assert!(error.contains("not in sync"), "{error}");
+    };
+    is_refused();
+    let link = link_to_primary(&ctx);
+    is_refused();
+    complete(&ctx, &link);
+    let commands = build_failover(&ctx, &[]).unwrap();
+    assert_eq!(
+        commands,
+        [ironcache_raft::ConfigCmd::FailOver {
+            from: PRIMARY.to_owned(),
+            to: REPLICA.to_owned(),
+        }]
+    );
+    link.begin();
+    is_refused();
+    complete(&ctx, &link);
+    drop(link);
+    is_refused();
 }
 
 #[test]
@@ -1272,25 +1400,13 @@ fn a_primary_has_nobody_to_take_over_from() {
 }
 
 #[test]
-fn cluster_failover_of_an_in_sync_replica_takes_over_from_its_primary() {
-    let commands = build_failover(&ctx_of_a_replica(true), &[]).unwrap();
-    assert_eq!(
-        commands,
-        [ironcache_raft::ConfigCmd::FailOver {
-            from: RID_B.to_owned(),
-            to: RID_A.to_owned(),
-        }]
-    );
-}
-
-#[test]
 fn replica_serves_readonly_read_locally() {
     let (map, key) = redirect_map_of_a_replica();
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
-    // READONLY (replica_serves = true via readonly=true & GET is a read): served locally.
+    // READONLY, and the copy is good enough: served locally.
     assert_eq!(
-        cluster_redirect(&map, route, b"GET", &req, true, true, None, None),
+        cluster_redirect(&map, route, b"GET", &req, YES, None, None),
         None,
         "a READONLY GET for a replicated slot is served locally (no MOVED)"
     );
@@ -1303,35 +1419,25 @@ fn a_replica_that_has_taken_over_serves_everything() {
     let commands: [&[&[u8]]; 2] = [&[b"GET", key.as_bytes()], &[b"SET", key.as_bytes(), b"v"]];
     for command in commands {
         let route = route::classify(command[0]);
-        let redirect = |readonly| {
-            cluster_redirect(
-                &map,
-                route,
-                command[0],
-                &rreq(command),
-                readonly,
-                true,
-                None,
-                None,
-            )
-        };
-        assert_eq!((redirect(false), redirect(true)), (None, None));
+        for may_read in [None, YES, NO] {
+            let request = rreq(command);
+            let error = cluster_redirect(&map, route, command[0], &request, may_read, None, None);
+            assert_eq!(error, None);
+        }
     }
 }
 
 #[test]
 fn replica_read_past_the_lag_bound_moves_to_owner() {
-    // HA-8 staleness bound (REPLICA_READ.md, finishing the 7d TODO): a READONLY read for a
-    // slot this node replicates is served LOCALLY only while IN SYNC. When the replica is NOT
-    // in sync (link down OR lag > max_lag, surfaced as replica_in_sync = false), the SAME read
-    // returns MOVED to the OWNER -- a stale replica never serves a stale read. (Contrast
-    // `replica_serves_readonly_read_locally`, which passes in_sync = true and is served local.)
+    // HA-8 staleness bound (REPLICA_READ.md): a READONLY read for a slot this node replicates is
+    // served LOCALLY only while the copy is good enough (`replication::may_read`). When it is not,
+    // the SAME read returns MOVED to the OWNER -- a stale replica never serves a stale read.
     let (map, key) = redirect_map_of_a_replica();
     let slot = ironcache_protocol::key_slot(key.as_bytes());
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
     // READONLY but NOT in sync: the replica is too stale to serve -> MOVED to the owner (B).
-    let reply = cluster_redirect(&map, route, b"GET", &req, true, false, None, None)
+    let reply = cluster_redirect(&map, route, b"GET", &req, NO, None, None)
         .expect("a READONLY read past the lag bound MOVEDs to the owner");
     assert_eq!(reply.line(), format!("-MOVED {slot} 10.0.0.2:7002"));
 }
@@ -1343,7 +1449,7 @@ fn replica_moves_write_even_under_readonly() {
     let req = rreq(&[b"SET", key.as_bytes(), b"v"]);
     let route = route::classify(b"SET");
     // SET is a write: MOVED to the OWNER (B) even on a READONLY connection.
-    let reply = cluster_redirect(&map, route, b"SET", &req, true, true, None, None)
+    let reply = cluster_redirect(&map, route, b"SET", &req, YES, None, None)
         .expect("a write on a replica is MOVED to the owner even under READONLY");
     assert_eq!(reply.line(), format!("-MOVED {slot} 10.0.0.2:7002"));
 }
@@ -1355,21 +1461,8 @@ fn replica_moves_non_readonly_read() {
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
     // A non-READONLY (default) connection gets MOVED to the owner for the strong read.
-    let reply = cluster_redirect(&map, route, b"GET", &req, false, false, None, None)
+    let reply = cluster_redirect(&map, route, b"GET", &req, None, None, None)
         .expect("a non-READONLY read of a replicated-but-not-owned slot is MOVED to the owner");
-    assert_eq!(reply.line(), format!("-MOVED {slot} 10.0.0.2:7002"));
-}
-
-#[test]
-fn replica_read_does_not_engage_for_a_slot_this_node_does_not_replicate() {
-    // A READONLY read for a B-owned slot this node does NOT replicate is still MOVED.
-    let map = redirect_map(); // no replica assignment
-    let key = key_in_slot_range(8192, 16383);
-    let slot = ironcache_protocol::key_slot(key.as_bytes());
-    let req = rreq(&[b"GET", key.as_bytes()]);
-    let route = route::classify(b"GET");
-    let reply = cluster_redirect(&map, route, b"GET", &req, true, true, None, None)
-        .expect("READONLY does not serve a slot this node neither owns nor replicates");
     assert_eq!(reply.line(), format!("-MOVED {slot} 10.0.0.2:7002"));
 }
 
@@ -1394,7 +1487,7 @@ fn migrating_source_absent_key_is_ask_to_dest() {
         asking: false,
         key_present: &key_present,
     };
-    let reply = cluster_redirect(&map, route, b"GET", &req, false, false, Some(&ctx), None)
+    let reply = cluster_redirect(&map, route, b"GET", &req, None, Some(&ctx), None)
         .expect("absent key on a migrating slot -> ASK");
     // ASK carries the client-visible slot and the DEST's advertised host:port (B = 10.0.0.2:7002).
     assert_eq!(reply.line(), format!("-ASK {slot} 10.0.0.2:7002"));
@@ -1415,7 +1508,7 @@ fn migrating_source_present_key_is_served() {
         key_present: &key_present,
     };
     assert_eq!(
-        cluster_redirect(&map, route, b"GET", &req, false, false, Some(&ctx), None),
+        cluster_redirect(&map, route, b"GET", &req, None, Some(&ctx), None),
         None,
         "a present key on a migrating slot is served locally"
     );
@@ -1443,7 +1536,7 @@ fn migrating_source_mixed_multikey_is_tryagain() {
         asking: false,
         key_present: &key_present,
     };
-    let reply = cluster_redirect(&map, route, b"MGET", &req, false, false, Some(&ctx), None)
+    let reply = cluster_redirect(&map, route, b"MGET", &req, None, Some(&ctx), None)
         .expect("a split multi-key on a migrating slot -> TRYAGAIN");
     assert_eq!(
         reply.line(),
@@ -1466,7 +1559,7 @@ fn importing_dest_without_asking_is_moved_to_owner() {
         asking: false, // NO ASKING
         key_present: &key_present,
     };
-    let reply = cluster_redirect(&map, route, b"GET", &req, false, false, Some(&ctx), None)
+    let reply = cluster_redirect(&map, route, b"GET", &req, None, Some(&ctx), None)
         .expect("an importing slot without ASKING -> MOVED to the owner");
     // MOVED to the OWNER (B = 10.0.0.2:7002), NOT served locally.
     assert_eq!(reply.line(), format!("-MOVED {slot} 10.0.0.2:7002"));
@@ -1487,7 +1580,7 @@ fn importing_dest_with_asking_is_served() {
         key_present: &key_present,
     };
     assert_eq!(
-        cluster_redirect(&map, route, b"GET", &req, false, false, Some(&ctx), None),
+        cluster_redirect(&map, route, b"GET", &req, None, Some(&ctx), None),
         None,
         "an importing slot WITH ASKING is served locally (the ASK second leg)"
     );
@@ -1511,7 +1604,7 @@ fn post_flip_source_serves_moved_not_ask() {
         asking: false,
         key_present: &key_present,
     };
-    let reply = cluster_redirect(&map, route, b"GET", &req, false, false, Some(&ctx), None)
+    let reply = cluster_redirect(&map, route, b"GET", &req, None, Some(&ctx), None)
         .expect("post-FLIP the old owner serves MOVED");
     assert_eq!(
         reply.line(),
@@ -1639,8 +1732,8 @@ fn no_migration_state_is_byte_identical_to_static_redirect() {
     for (cmd, key) in [(b"GET".as_slice(), &owned), (b"GET".as_slice(), &foreign)] {
         let req = rreq(&[cmd, key.as_bytes()]);
         let route = route::classify(cmd);
-        let with_mig = cluster_redirect(&map, route, cmd, &req, false, false, Some(&ctx_ask), None);
-        let without_mig = cluster_redirect(&map, route, cmd, &req, false, false, None, None);
+        let with_mig = cluster_redirect(&map, route, cmd, &req, None, Some(&ctx_ask), None);
+        let without_mig = cluster_redirect(&map, route, cmd, &req, None, None, None);
         assert_eq!(
             with_mig, without_mig,
             "no migration state -> Some(ctx) must equal None for key {key}"
@@ -1790,16 +1883,7 @@ fn in_multi_importing_slot_honors_transaction_scoped_asking() {
         key_present: &key_present,
     };
     assert_eq!(
-        cluster_redirect(
-            &map,
-            route,
-            b"GET",
-            &req,
-            false,
-            false,
-            Some(&mig_asking),
-            None
-        ),
+        cluster_redirect(&map, route, b"GET", &req, None, Some(&mig_asking), None),
         None,
         "an in-MULTI command on an IMPORTING slot WITH the transaction-scoped ASKING is served"
     );
@@ -1810,17 +1894,8 @@ fn in_multi_importing_slot_honors_transaction_scoped_asking() {
         asking: false,
         key_present: &key_present,
     };
-    let reply = cluster_redirect(
-        &map,
-        route,
-        b"GET",
-        &req,
-        false,
-        false,
-        Some(&mig_no_asking),
-        None,
-    )
-    .expect("an in-MULTI importing command WITHOUT ASKING is MOVED (dirties the txn)");
+    let reply = cluster_redirect(&map, route, b"GET", &req, None, Some(&mig_no_asking), None)
+        .expect("an in-MULTI importing command WITHOUT ASKING is MOVED (dirties the txn)");
     assert_eq!(reply.line(), format!("-MOVED {slot} 10.0.0.2:7002"));
 }
 
@@ -1843,17 +1918,8 @@ fn in_multi_non_migrating_slot_is_byte_identical_to_pre_fix() {
     for key in [&owned, &foreign] {
         let req = rreq(&[b"GET", key.as_bytes()]);
         let route = route::classify(b"GET");
-        let with_mig = cluster_redirect(
-            &map,
-            route,
-            b"GET",
-            &req,
-            false,
-            false,
-            Some(&ctx_ask),
-            None,
-        );
-        let pre_fix = cluster_redirect(&map, route, b"GET", &req, false, false, None, None);
+        let with_mig = cluster_redirect(&map, route, b"GET", &req, None, Some(&ctx_ask), None);
+        let pre_fix = cluster_redirect(&map, route, b"GET", &req, None, None, None);
         assert_eq!(
             with_mig, pre_fix,
             "no migration state -> the in-MULTI Some(ctx) must equal the pre-fix None for {key}"

@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What clients can do here while this node is a replica, and what it can do with its data.
+//!
+//! The router looks at the slot map as soon as a command comes in, and sends the client to the primary if it has to
+//! go there. After that the command may have to wait, for a lock or on its way to another shard. If this node
+//! becomes a replica in the meantime, the command must not change anything any more: that would be lost without a
+//! word. So the shard that runs it asks again, at the very moment when it does ([`check`]).
+
+use ironcache_protocol::key_slot;
+use ironcache_repl::status::Replication;
+use ironcache_server::dispatch::ServerContext;
+
+use super::{SIGN_OF_LIFE, longest_silence};
+use crate::locks::{Access, LockSet};
+use crate::serve::moved_if_unowned;
+use crate::session::Refusal;
+
+/// Whether a client may read the keys of `slot` from the copy that this node has of its primary. That copy can be a
+/// little old, so the client has to agree to it first (`READONLY`).
+pub(crate) fn may_read(ctx: &ServerContext, slot: u16) -> bool {
+    let (Some(map), Some(replication)) = (ctx.cluster.as_deref(), ctx.replication.as_deref())
+    else {
+        return false;
+    };
+    let most_age = longest_silence(&ctx.boot).saturating_mul(2);
+    let most_lag = ctx.boot.replica_max_lag;
+    // The number of the role comes after the slot: when a role begins, it changes before the slots do.
+    map.copies(slot) && replication.may_read(map.role_number(), slot, most_age, most_lag)
+}
+
+/// Whether this node, in the role with this number, has got everything from its primary up to a moment ago, and still
+/// has all its connections.
+pub(crate) fn is_current(ctx: &ServerContext, role: u64) -> bool {
+    let Some(replication) = ctx.replication.as_deref() else {
+        return false;
+    };
+    let now = replication.now();
+    replication.own(role).is_some_and(|copy| {
+        let age = copy.age(now);
+        copy.is_linked() && age.is_some_and(|age| age <= 2 * SIGN_OF_LIFE)
+    })
+}
+
+/// Whether this node is a replica that has begun to copy its primary, and does not have everything yet. Then it can't
+/// save anything: the last snapshot has more.
+pub(crate) fn is_incomplete(ctx: &ServerContext) -> bool {
+    let replication = ctx.replication.as_deref();
+    ctx.is_replica() && replication.is_some_and(Replication::is_incomplete)
+}
+
+/// How many times this node has begun to copy a primary ([`Replication::begun`]).
+pub(crate) fn copies_begun(ctx: &ServerContext) -> u64 {
+    ctx.replication.as_deref().map_or(0, Replication::begun)
+}
+
+/// Whether something that `touches` this may happen on this shard now, or why not.
+pub(crate) fn check(ctx: &ServerContext, touches: impl FnOnce() -> LockSet) -> Result<(), Refusal> {
+    let Some(map) = ctx.cluster.as_deref().filter(|map| map.is_replica()) else {
+        return Ok(());
+    };
+    let touches = touches();
+    if touches.changes_everything() {
+        return Err(Refusal::ReadOnly);
+    }
+    for (key, access) in touches.uses() {
+        let may_read = |slot| access == Access::Read && may_read(ctx, slot);
+        if let Some(error) = moved_if_unowned(map, key_slot(key), may_read, None) {
+            return Err(Refusal::Elsewhere(error));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::turn;
+    use crate::locks;
+    use crate::test_shard::on_a_shard;
+    use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two};
+    use bytes::Bytes;
+    use ironcache_server::Request;
+    use tokio::task::{spawn_local, yield_now};
+
+    fn request(command: &str) -> Request {
+        let words = command.split(' ');
+        let words = words.map(|word| Bytes::copy_from_slice(word.as_bytes()));
+        Request {
+            args: words.collect(),
+        }
+    }
+
+    /// What this node says to `command` when it is about to run.
+    fn says(ctx: &ServerContext, command: &str) -> Result<(), String> {
+        let request = request(command);
+        let checked = check(ctx, || LockSet::of_all([&request]));
+        checked.map_err(|refusal| refusal.into_error().line())
+    }
+
+    fn assert_says(ctx: &ServerContext, commands: &[&str], expected: &str) {
+        for command in commands {
+            let said = says(ctx, command);
+            assert_eq!(
+                said.err().as_deref().unwrap_or("nothing"),
+                expected,
+                "{command}"
+            );
+        }
+    }
+
+    /// The key `a` has the slot 15495.
+    const MOVED: &str = "-MOVED 15495 10.0.0.1:7001";
+
+    #[test]
+    fn a_primary_does_everything() {
+        let ctx = one_of_two(PRIMARY);
+        assert_says(&ctx, &["GET a", "SET a v", "FLUSHALL", "DBSIZE"], "nothing");
+    }
+
+    #[test]
+    fn a_replica_shows_what_is_current_and_changes_nothing() {
+        let mut ctx = one_of_two(REPLICA);
+        ctx.boot.replica_max_lag = 10;
+        let now = ctx.replication.as_ref().unwrap().now();
+        assert_says(&ctx, &["GET a"], MOVED);
+        let link = link_to_primary(&ctx);
+        assert_says(&ctx, &["GET a"], MOVED);
+        link.complete(7, now);
+        assert_says(&ctx, &["GET a", "EXISTS a", "DBSIZE", "KEYS *"], "nothing");
+        assert_says(&ctx, &["SET a v", "GETDEL a", "BLPOP a 0"], MOVED);
+        let read_only = "-READONLY You can't write against a read only replica.";
+        assert_says(&ctx, &["FLUSHALL", "FLUSHDB"], read_only);
+
+        // It hears that there is more, but does not have that yet.
+        link.set_head(17);
+        assert_says(&ctx, &["GET a"], "nothing");
+        link.set_head(18);
+        assert_says(&ctx, &["GET a"], MOVED);
+        link.complete(18, now);
+        assert_says(&ctx, &["GET a"], "nothing");
+        // It has got only a part of what is new.
+        link.is_getting_mixed();
+        assert_says(&ctx, &["GET a"], MOVED);
+        link.complete(19, now);
+
+        // Nobody has the slot any more. If a replica took something for it, that would be lost.
+        let map = ctx.cluster.as_ref().unwrap();
+        map.clear_slot_owner(15495);
+        let nobody = "-CLUSTERDOWN Hash slot not served";
+        assert_says(&ctx, &["GET a", "SET a v"], nobody);
+        assert_says(&ctx, &["GET b"], "nothing");
+        assert!(!may_read(&ctx, 15495) && may_read(&ctx, 3300));
+        // It is the primary now.
+        map.fail_over(PRIMARY, REPLICA).unwrap();
+        assert_says(&ctx, &["GET b", "SET b v", "FLUSHALL"], "nothing");
+    }
+
+    #[test]
+    fn a_command_that_had_to_wait_does_not_change_anything_in_the_new_role() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let transaction = locks::take(LockSet::whole(Access::Write)).await;
+            let waiting = ["SET a v", "GET a", "FLUSHALL", "DBSIZE"].map(|command| {
+                let (ctx, request) = (ctx.clone(), request(command));
+                spawn_local(async move {
+                    let turn = turn(&ctx, || LockSet::of_all([&request])).await;
+                    turn.err().map(|refusal| refusal.into_error().line())
+                })
+            });
+            yield_now().await;
+            assert!(waiting.iter().all(|command| !command.is_finished()));
+            let map = ctx.cluster.as_ref().unwrap();
+            map.fail_over(PRIMARY, REPLICA).unwrap();
+            drop(transaction);
+            let mut said = Vec::new();
+            for command in waiting {
+                said.push(command.await.unwrap());
+            }
+            let moved = Some("-MOVED 15495 10.0.0.5:7005".to_owned());
+            let read_only = "-READONLY You can't write against a read only replica.";
+            let expected = [moved.clone(), moved, Some(read_only.to_owned()), None];
+            assert_eq!(said, expected);
+        });
+    }
+
+    #[test]
+    fn a_replica_is_incomplete_from_the_beginning_of_a_copy_until_its_end() {
+        let ctx = one_of_two(REPLICA);
+        let now = ctx.replication.as_ref().unwrap().now();
+        assert!(!is_incomplete(&ctx), "it still has what it had before");
+        let link = link_to_primary(&ctx);
+        for begun in 1..3 {
+            link.begin();
+            assert!(is_incomplete(&ctx));
+            assert_eq!(copies_begun(&ctx), begun);
+            link.complete(7, now);
+            assert!(!is_incomplete(&ctx));
+        }
+        // A primary has nothing but what it has.
+        link.begin();
+        let map = ctx.cluster.as_ref().unwrap();
+        map.fail_over(PRIMARY, REPLICA).unwrap();
+        assert!(!is_incomplete(&ctx));
+    }
+}

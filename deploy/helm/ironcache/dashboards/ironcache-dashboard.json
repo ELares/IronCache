@@ -1157,8 +1157,8 @@
     {
       "id": 16,
       "type": "timeseries",
-      "title": "Replication lag (logical write offsets)",
-      "description": "Replication lag in LOGICAL WRITE OFFSETS (IronCache tracks a write offset, not a time delta). A replica reports its own lag; a master reports its worst replica.",
+      "title": "Replication lag (changes)",
+      "description": "How many changes a replica does not have yet (this is not a time). A replica reports its own lag; a master reports its worst replica.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1242,7 +1242,7 @@
           "refId": "A",
           "range": true,
           "instant": false,
-          "legendFormat": "lag (offsets)",
+          "legendFormat": "lag (changes)",
           "format": "time_series"
         }
       ]

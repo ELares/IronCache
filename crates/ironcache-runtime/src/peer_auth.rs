@@ -213,7 +213,7 @@ async fn read(stream: &mut SecureStream) -> io::Result<Block> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tls::{
         accept_cluster_tls, build_acceptor, build_cluster_client_config, connect_tls,
@@ -236,7 +236,7 @@ mod tests {
     }
 
     /// The same with TLS, but nobody looks at the certificate.
-    async fn tls() -> (SecureStream, SecureStream) {
+    pub(crate) async fn tls() -> (SecureStream, SecureStream) {
         let (dialer, listener) = tcp().await;
         let acceptor = build_acceptor(CERT, KEY).unwrap();
         let connector = build_cluster_client_config(None, true).unwrap();
@@ -247,7 +247,7 @@ mod tests {
         (dialer.unwrap(), listener.unwrap())
     }
 
-    async fn plain() -> (SecureStream, SecureStream) {
+    pub(crate) async fn plain() -> (SecureStream, SecureStream) {
         let (dialer, listener) = tcp().await;
         (SecureStream::plain(dialer), SecureStream::plain(listener))
     }
