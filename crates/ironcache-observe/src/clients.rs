@@ -82,9 +82,9 @@ figures! {
 figures! {
     /// The buffers of a connection, in bytes. The names are those of `CLIENT LIST`.
     Buffers, SharedBuffers {
-        /// What has arrived of a command that is not complete yet.
+        /// What has arrived and has not run yet.
         qbuf,
-        /// The room behind that.
+        /// The room for more of that.
         qbuf_free,
         /// The size of the buffer for replies.
         rbs,
@@ -285,14 +285,13 @@ impl ClientHandle {
         self.buffers.store(buffers);
     }
 
-    /// For the connection: something has arrived, or everything has been sent.
+    /// For the connection: something has arrived, or has been sent.
     pub fn touch(&self, now_ms: u64) {
         self.last_use_ms.store(now_ms, Ordering::Relaxed);
-        self.unsent.store(0, Ordering::Relaxed);
     }
 
-    /// For the connection: it sends this many bytes from now on, until [`Self::touch`]. That can take
-    /// long if the client does not read them.
+    /// For the connection: it sends this many bytes from now on. That can take long if the client does not
+    /// read them. 0 when everything has been sent.
     pub fn sends(&self, bytes: usize) {
         self.unsent.store(bytes as u64, Ordering::Relaxed);
     }
@@ -494,13 +493,6 @@ impl Nudges {
             }
         })
         .await;
-    }
-
-    /// Wait until somebody kills the client.
-    pub async fn killed(&mut self) {
-        while !self.client.is_killed() {
-            self.wait().await;
-        }
     }
 }
 
@@ -704,6 +696,8 @@ mod tests {
         client.sends(700);
         assert_eq!((client.unsent(), client.last_use_ms()), (700, 1000));
         client.touch(2500);
+        assert_eq!((client.unsent(), client.last_use_ms()), (700, 2500));
+        client.sends(0);
         assert_eq!((client.unsent(), client.last_use_ms()), (0, 2500));
 
         client.names().name.push_str("worker");
@@ -777,27 +771,23 @@ mod tests {
         assert!(!is_ready(pin!(to_second.wait()), context));
         second.kill();
         assert_eq!(woken.times(), 2, "a kill is one too");
-        assert!(is_ready(pin!(to_second.killed()), context));
+        assert!(second.is_killed() && is_ready(pin!(to_second.wait()), context));
     }
 
     #[test]
-    fn whoever_waits_for_the_end_sleeps_through_other_nudges() {
+    fn whoever_has_waited_last_is_woken() {
         let client = Arc::new(ClientHandle::new(1, String::new(), String::new(), -1, 0));
         let mut nudges = Nudges::of(&client);
         let [first, second] = [(); 2].map(|()| Arc::new(Woken::default()));
         let wakers = [&first, &second].map(|woken| Waker::from(Arc::clone(woken)));
         let [in_first, in_second] = &mut [&wakers[0], &wakers[1]].map(Context::from_waker);
 
-        let mut killed = pin!(nudges.killed());
-        assert!(!is_ready(killed.as_mut(), in_first));
+        let mut waits = pin!(nudges.wait());
+        assert!(!is_ready(waits.as_mut(), in_first));
+        assert!(!is_ready(waits.as_mut(), in_second));
         client.nudge();
-        assert_eq!(first.times(), 1);
-        assert!(!is_ready(killed.as_mut(), in_first));
-        // From here on somebody else is to be woken.
-        assert!(!is_ready(killed.as_mut(), in_second));
-        client.kill();
-        assert_eq!((first.times(), second.times()), (1, 1));
-        assert!(is_ready(killed.as_mut(), in_second));
+        assert_eq!((first.times(), second.times()), (0, 1));
+        assert!(is_ready(waits.as_mut(), in_second));
     }
 
     fn key(name: &'static str) -> Notice {

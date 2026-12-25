@@ -215,7 +215,7 @@ mod uring_tests;
 pub mod tls;
 #[cfg(feature = "tls")]
 pub use tls::{
-    ClientStream, HANDSHAKE_TIMEOUT, RECEIVE_ROOM, ReloadableAcceptor, TlsConfigError, accept_tls,
+    ClientStream, HANDSHAKE_TIMEOUT, ReloadableAcceptor, TlsConfigError, accept_tls,
     build_acceptor, build_server_config,
 };
 // Intra-cluster transport security (PROD-3): the node-to-node secure stream + the client-side
@@ -227,6 +227,24 @@ pub use tls::{
     authenticate_peer, authenticate_peer_bounded, build_cluster_client_config, connect_tls,
     constant_time_eq, read_peer_secret, send_secret,
 };
+
+// Sending to a client that goes on sending, for every kind of connection of the serve loop.
+#[cfg(any(
+    feature = "tls",
+    all(
+        target_os = "linux",
+        any(feature = "io_uring", feature = "io_uring_raw")
+    )
+))]
+pub mod both_ways;
+#[cfg(any(
+    feature = "tls",
+    all(
+        target_os = "linux",
+        any(feature = "io_uring", feature = "io_uring_raw")
+    )
+))]
+pub use both_ways::Meanwhile;
 
 pub mod bootstrap;
 pub use bootstrap::{ShardConfig, ShardId, ShardSet, available_shards};
@@ -294,50 +312,31 @@ pub trait BatchedRecvSend:
         read_buf: &mut Vec<u8>,
     ) -> impl Future<Output = std::io::Result<usize>>;
 
-    /// Write the reply `data` in full, RETURNING the owned buffer for the serve loop to reuse.
+    /// Write the reply `data` in full, RETURNING the owned buffer for the serve loop to reuse. What the peer
+    /// sends until then goes to `meanwhile`.
     ///
-    /// If this or one of the other sends is given up, nobody knows how much the peer has got. All that can
-    /// be done with the stream then is to drop it.
+    /// If this or [`Self::send_zc`] is given up, nobody knows how much the peer has got. All that can be done
+    /// with the stream then is to drop it. The same goes for an error.
     fn send_batch(
         &self,
         stream: &mut Self::Stream,
         data: Vec<u8>,
+        meanwhile: Meanwhile<'_>,
     ) -> impl Future<Output = std::io::Result<Vec<u8>>>;
 
-    /// SCATTER-GATHER write (#515 P1): write the ordered list of owned buffers `bufs` in full as ONE
-    /// logical reply, RETURNING them for reuse. This is the primitive the zero-copy GET flush builds
-    /// on (#515): a later slice interleaves inline stored-value segments between framing segments so a
-    /// present value is written store->socket with no intermediate copy. The io_uring backend
-    /// overrides this with a real vectored `writev` (one iovec per buffer, no concatenation); the
-    /// DEFAULT here is a behavior-preserving fallback that concatenates into one buffer and calls
-    /// [`Self::send_batch`], so a backend without a vectored op (or a caller before the writev path is
-    /// wired) stays correct + byte-identical. Empty `bufs` (or all-empty) is a no-op returning them.
-    fn send_vectored(
-        &self,
-        stream: &mut Self::Stream,
-        bufs: Vec<Vec<u8>>,
-    ) -> impl Future<Output = std::io::Result<Vec<Vec<u8>>>> {
-        async move {
-            let total: usize = bufs.iter().map(Vec::len).sum();
-            if total == 0 {
-                return Ok(bufs);
-            }
-            // Fallback: one contiguous buffer, byte-identical to a vectored write of the same bytes.
-            let mut flat = Vec::with_capacity(total);
-            for b in &bufs {
-                flat.extend_from_slice(b);
-            }
-            self.send_batch(stream, flat).await?;
-            Ok(bufs)
-        }
-    }
+    /// Let the others on this shard go on, and come back after them.
+    ///
+    /// What they have asked the kernel for only gets there when nobody on the shard has anything to do. That
+    /// happens before this returns, and it does not with `yield_now`.
+    fn give_way(&self) -> impl Future<Output = ()>;
 
     /// ZERO-COPY SPLICE write (#515): send the logical concatenation
     /// `out[0..at1] + val1 + out[at1..at2] + val2 + ... + out[at_n..]` as ONE `writev`, where each
     /// `val` is a caller-PINNED region ([`ZcInsert`]) spliced into `out` at its `at` offset -- so a
     /// stored value is written store->socket with NO copy into `out`. The framing (`$len\r\n`, `\r\n`,
     /// and every non-zero-copy reply) lives in `out`; only the value bytes are by-pointer.
-    /// RETURNS `out` for reuse. Empty `inserts` is exactly a `send_batch(out)` (byte-identical).
+    /// RETURNS `out` for reuse. Empty `inserts` is exactly a `send_batch(out)` (byte-identical), and
+    /// `meanwhile` is the same as there.
     ///
     /// # The pin lifetime (why this is sound + a safe fn)
     ///
@@ -366,11 +365,12 @@ pub trait BatchedRecvSend:
         out: Vec<u8>,
         inserts: Vec<ZcInsert>,
         pins: Vec<Box<dyn core::any::Any>>,
+        meanwhile: Meanwhile<'_>,
     ) -> impl Future<Output = std::io::Result<Vec<u8>>> {
         async move {
             if inserts.is_empty() {
                 drop(pins); // no pinned regions referenced.
-                return self.send_batch(stream, out).await;
+                return self.send_batch(stream, out, meanwhile).await;
             }
             // Fallback: materialize the spliced sequence into one buffer (copies the pinned values),
             // byte-identical to the vectored write of the same logical bytes.
@@ -385,7 +385,7 @@ pub trait BatchedRecvSend:
                 flat.extend_from_slice(unsafe { std::slice::from_raw_parts(ins.ptr, ins.len) });
             }
             flat.extend_from_slice(&out[out_pos..]);
-            self.send_batch(stream, flat).await?;
+            self.send_batch(stream, flat, meanwhile).await?;
             Ok(out)
         }
     }

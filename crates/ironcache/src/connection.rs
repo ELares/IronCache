@@ -3,7 +3,7 @@
 //! the ordinary one, plain or with TLS ([`ClientStream`]), and that of the io_uring backends
 //! (`UringConnection`, IOURING_DATAPATH.md). Everything else is the same for all of them.
 
-use ironcache_runtime::{ClientStream, ReloadableAcceptor, ZcInsert};
+use ironcache_runtime::{ClientStream, Meanwhile, ReloadableAcceptor, ZcInsert};
 use ironcache_store::ZcPin;
 use std::any::Any;
 use std::cell::RefCell;
@@ -22,10 +22,19 @@ pub(crate) trait Connection: AsFd {
     /// This can be given up at any time, and nothing gets lost.
     async fn receive(&mut self, buf: &mut Vec<u8>) -> io::Result<usize>;
 
-    /// Send `out`, with the values of `large` in their places. Returns the buffer, which is empty then.
+    /// Send `out`, with the values of `large` in their places. Returns the buffer, which is empty then. What
+    /// the client sends until then goes to `meanwhile`.
     ///
     /// If this is given up, nobody knows how much the client has got. So the connection has to be closed.
-    async fn send(&mut self, out: Vec<u8>, large: LargeValues) -> io::Result<Vec<u8>>;
+    async fn send(
+        &mut self,
+        out: Vec<u8>,
+        large: LargeValues,
+        meanwhile: Meanwhile<'_>,
+    ) -> io::Result<Vec<u8>>;
+
+    /// Let the others on this shard go on, and come back after them.
+    async fn give_way(&mut self);
 }
 
 impl Connection for ClientStream {
@@ -35,9 +44,18 @@ impl Connection for ClientStream {
         ClientStream::receive(self, buf).await
     }
 
-    async fn send(&mut self, out: Vec<u8>, large: LargeValues) -> io::Result<Vec<u8>> {
+    async fn send(
+        &mut self,
+        out: Vec<u8>,
+        large: LargeValues,
+        meanwhile: Meanwhile<'_>,
+    ) -> io::Result<Vec<u8>> {
         debug_assert_eq!(large.count(), 0, "this cannot send from the store");
-        ClientStream::send(self, out).await
+        ClientStream::send(self, out, meanwhile).await
+    }
+
+    async fn give_way(&mut self) {
+        tokio::task::yield_now().await;
     }
 }
 
@@ -67,7 +85,7 @@ pub(crate) use uring::UringConnection;
 ))]
 mod uring {
     use super::{Connection, LEFT, LargeValues};
-    use ironcache_runtime::BatchedRecvSend;
+    use ironcache_runtime::{BatchedRecvSend, Meanwhile};
     use std::io;
     use std::os::fd::{AsFd, BorrowedFd};
 
@@ -100,12 +118,22 @@ mod uring {
             self.backend.recv_batch(&mut self.stream, buf).await
         }
 
-        async fn send(&mut self, out: Vec<u8>, large: LargeValues) -> io::Result<Vec<u8>> {
+        async fn send(
+            &mut self,
+            out: Vec<u8>,
+            large: LargeValues,
+            meanwhile: Meanwhile<'_>,
+        ) -> io::Result<Vec<u8>> {
             let LargeValues { places, pins, .. } = large;
-            let sent = self.backend.send_zc(&mut self.stream, out, places, pins);
+            let stream = &mut self.stream;
+            let sent = self.backend.send_zc(stream, out, places, pins, meanwhile);
             let mut out = sent.await?;
             out.clear();
             Ok(out)
+        }
+
+        async fn give_way(&mut self) {
+            self.backend.give_way().await;
         }
     }
 }

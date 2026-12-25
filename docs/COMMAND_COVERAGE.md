@@ -63,6 +63,10 @@ HISTOGRAM`, `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an em
 - **`COMMAND` and the ACL categories** describe each command and subcommand as Redis 7.4 does: words,
   flags, places of the keys, categories. A `CLUSTER REPLICATE` takes the slots after the node, and a
   client may start a subscription when the memory is full.
+- **A client may send any number of commands before it reads the first reply.** But if it gets more
+  than `query-buffer-limit` (1 GiB) ahead of its replies, its connection is closed. Redis goes on, and
+  keeps all the replies in memory. A single command may have 1,048,576 words, and in Redis 7.4 any
+  number ([PROTOCOL.md](design/PROTOCOL.md), [HARDENING.md](design/HARDENING.md)).
 - **Transactions take any keys of a node.** The keys of a `MULTI`/`EXEC` block and of its `WATCH` may
   be on any shard, and neither another transaction nor a command about a single key sees only some
   of its changes ([TRANSACTIONS.md](design/TRANSACTIONS.md)). In cluster mode the node has to own all

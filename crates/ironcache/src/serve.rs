@@ -51,6 +51,8 @@ mod serve_home_dispatch;
 mod serve_hooks;
 #[path = "serve_hop.rs"]
 mod serve_hop;
+#[path = "serve_input.rs"]
+mod serve_input;
 #[path = "serve_pubsub_cmd.rs"]
 mod serve_pubsub_cmd;
 #[path = "serve_routing.rs"]
@@ -63,6 +65,8 @@ mod serve_signal;
 mod serve_spanning;
 #[path = "serve_tracking.rs"]
 mod serve_tracking;
+#[path = "serve_turn.rs"]
+mod serve_turn;
 #[path = "serve_txn.rs"]
 mod serve_txn;
 #[path = "serve_util.rs"]

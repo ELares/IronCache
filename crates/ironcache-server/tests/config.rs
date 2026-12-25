@@ -144,7 +144,7 @@ async fn serve_one(
                         return;
                     }
                 }
-                DecodeOutcome::Incomplete => break,
+                DecodeOutcome::Incomplete { .. } => break,
                 DecodeOutcome::Error(e) => {
                     let bytes = encode_to_vec(&Value::Error(e), conn.proto);
                     let _ = stream.write_all(&bytes).await;

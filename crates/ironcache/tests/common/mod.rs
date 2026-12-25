@@ -7,6 +7,7 @@
 pub mod figures;
 pub mod made_up;
 pub mod made_up_waits;
+pub mod others;
 pub mod tracking;
 
 use ironcache::test_support::run_server_for_test;
@@ -16,7 +17,7 @@ use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::LocalSet;
 
 /// How long a reply may take. A transaction that waits for a lock it never gets would hang the test.
@@ -68,6 +69,18 @@ impl Client {
         panic!("the server never came up on port {port}");
     }
 
+    /// The same, but the system keeps very little for this one that it has not read yet.
+    pub async fn connect_with_little_room(port: u16) -> Self {
+        // Only a server that is there already can be reached in this way.
+        drop(Client::connect(port).await);
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let unread = Vec::new();
+        Client { stream, unread }
+    }
+
     /// Where the server sees this connection come from.
     pub fn addr(&self) -> String {
         self.stream.local_addr().unwrap().to_string()
@@ -76,6 +89,12 @@ impl Client {
     /// Send these bytes, whatever they are.
     pub async fn send_bytes(&mut self, bytes: &[u8]) {
         self.stream.write_all(bytes).await.unwrap();
+    }
+
+    /// The same, unless the server has closed the connection.
+    pub async fn try_send_bytes(&mut self, bytes: &[u8]) -> bool {
+        let sent = tokio::time::timeout(DEADLINE, self.stream.write_all(bytes)).await;
+        sent.expect("the server does not take it").is_ok()
     }
 
     /// Send commands all at once, each written like `SET key value`.
@@ -112,6 +131,21 @@ impl Client {
             let read = tokio::time::timeout(DEADLINE, read).await.ok()?;
             assert_ne!(read.unwrap(), 0, "connection closed");
         }
+    }
+
+    /// The next bytes, as they are.
+    pub async fn bytes(&mut self, count: usize) -> Vec<u8> {
+        let mut bytes = std::mem::take(&mut self.unread);
+        let reading = async {
+            while bytes.len() < count {
+                let read = self.stream.read_buf(&mut bytes).await;
+                assert_ne!(read.unwrap(), 0, "connection closed");
+            }
+        };
+        let in_time = tokio::time::timeout(DEADLINE, reading).await.is_ok();
+        assert!(in_time, "only {} of {count} bytes", bytes.len());
+        self.unread = bytes.split_off(count);
+        bytes
     }
 
     pub async fn ask(&mut self, command: impl AsRef<str>) -> String {
@@ -165,20 +199,22 @@ impl Client {
         self.unread.is_empty() && matches!(read, Ok(Ok(0) | Err(_)))
     }
 
+    /// The bytes until the server closes this connection.
+    pub async fn all_bytes(mut self) -> Vec<u8> {
+        let reading =
+            async { while matches!(self.stream.read_buf(&mut self.unread).await, Ok(1..)) {} };
+        let in_time = tokio::time::timeout(DEADLINE, reading).await.is_ok();
+        assert!(
+            in_time,
+            "it is still open after {} bytes",
+            self.unread.len()
+        );
+        self.unread
+    }
+
     /// How many bytes there are until the server closes this connection.
-    pub async fn bytes_to_the_end(mut self) -> usize {
-        let mut count = self.unread.len();
-        let mut buffer = vec![0; 1 << 16];
-        loop {
-            let read = tokio::time::timeout(DEADLINE, self.stream.read(&mut buffer));
-            let Ok(read) = read.await else {
-                panic!("it is still open after {count} bytes");
-            };
-            match read {
-                Ok(0) | Err(_) => return count,
-                Ok(bytes) => count += bytes,
-            }
-        }
+    pub async fn bytes_to_the_end(self) -> usize {
+        self.all_bytes().await.len()
     }
 
     /// Run `commands` in a `MULTI`, and return the reply to the `EXEC`.

@@ -389,14 +389,15 @@ fn output_buffer_limit_cuts_off_a_pipelined_batch_mid_batch() {
 
         let mut c = connect_retry(port).await;
 
-        // Store one moderate value (~512 bytes, comfortably UNDER the cap so no single reply trips
-        // it): the batch must cross the cap only by ACCUMULATION across commands.
-        let val = "y".repeat(512);
+        // Store one moderate value (UNDER the cap so no single reply trips it): the batch must cross
+        // the cap only by ACCUMULATION across commands.
+        let val = "y".repeat(3000);
         assert_eq!(cmd(&mut c, &["SET", "k", &val]).await, b"+OK\r\n");
 
-        // Pipeline 200 GETs of it in ONE write: ~200 * ~520 bytes ~= 104 KiB of reply, which crosses
-        // the 4 KiB cap after ~8 commands. The intra-batch check (#529) must cut the batch off there
-        // and close the connection, so the client sees EOF with far less than the full 104 KiB.
+        // Pipeline 200 GETs of it in ONE write: ~600 KB of reply, which crosses the 4 KiB cap with the
+        // second command. (It must not take many of them: replies also go out when the connection has
+        // kept its shard to itself for a while.) The intra-batch check (#529) must cut the batch off
+        // there and close the connection, so the client sees EOF with far less than all of it.
         let mut batch = Vec::new();
         for _ in 0..200 {
             batch.extend_from_slice(&encode_args(&["GET", "k"]));

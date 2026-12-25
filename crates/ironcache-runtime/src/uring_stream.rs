@@ -51,9 +51,10 @@ impl UringTcpStream {
         Self::new(TcpStream::from_std(socket))
     }
 
-    /// The socket, to write to. Who reads from it directly takes away what [`Self::receive`] waits for.
-    pub(crate) fn socket(&self) -> &TcpStream {
-        &self.socket
+    /// The socket, to write to, also while something is received. Who reads from it directly takes away what
+    /// [`Self::receive`] waits for.
+    pub(crate) fn socket(&self) -> Rc<TcpStream> {
+        Rc::clone(&self.socket)
     }
 
     /// Append what the peer sends next to `buf`, and return how many bytes that were. 0 means that the peer

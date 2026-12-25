@@ -2217,6 +2217,107 @@ fn what_will_not_run_is_refused_as_in_redis() {
     });
 }
 
+/// What a client may send, byte for byte: whether it is written well or not.
+const SENT_AS_IT_IS: &[&str] = &[
+    // Lines.
+    "SET a 1\r\nGET a\nget \t a\r\n",
+    "\r\n\n \r\n\t\nPING\r\n",
+    "ECHO \"b c\"\r\nECHO 'b \" c'\r\nECHO b\"c d\"\r\nECHO b'c d'\r\nECHO \"\"\r\nECHO ''\r\n",
+    "ECHO \"\\x41\\x7e\\xZZ\\x4\\n\\r\\t\\b\\a\\\\\\\"\\q\"\r\n",
+    "ECHO 'it\\'s \\n \\x41 \\\\'\r\nECHO a\\nb\r\n",
+    "\x0b\x0cECHO\t\x0ba\x0bb\r\nECHO 'a'\x0b\r\n",
+    "ECHO \"a\"b\r\nPING\r\n",
+    "ECHO 'a'b\r\nPING\r\n",
+    "ECHO \"a\r\nPING\r\n",
+    "ECHO 'a\\'\r\nPING\r\n",
+    "\"ECHO\" a\r\n\"\"\r\n",
+    "POST / HTTP/1.1\r\nHost: here\r\n\r\nPING\r\n",
+    // Arrays.
+    "*0\r\n*-1\r\n*-7\r\n*1\r\n$4\r\nPING\r\n",
+    "*2\r\n$4\r\nECHO\r\n$0\r\n\r\n*2\r\n$4\r\nECHO\r\n$2\r\n\r\n\r\n",
+    "*2\r\n$4\r\nPING\r\n",
+    "*x\r\nPING\r\n",
+    "*\r\nPING\r\n",
+    "* 1\r\nPING\r\n",
+    "*+1\r\n$4\r\nPING\r\n",
+    "*01\r\n$4\r\nPING\r\n",
+    "*-0\r\nPING\r\n",
+    "*1\r\n$04\r\nPING\r\n",
+    "*99999999999999999999\r\nPING\r\n",
+    "*1\r\nPING\r\n",
+    "*1\r\n+PING\r\n",
+    "*1\r\n$x\r\nPING\r\n",
+    "*1\r\n$-1\r\nPING\r\n",
+    "*1\r\n$536870913\r\nPING\r\n",
+];
+
+/// Whatever a client sends means the same, or is wrong in the same words. Before it has logged in it may not
+/// send much.
+#[test]
+fn what_a_client_sends_is_read_as_in_redis() {
+    const QUIT: &str = "*1\r\n$4\r\nQUIT\r\n";
+    let Some(redis) = redis_or_skip("what_a_client_sends_is_read_as_in_redis") else {
+        return;
+    };
+    // The bytes that come back until the server closes the connection.
+    let answer = async |port: u16, sent: &str| {
+        let mut client = common::Client::connect(port).await;
+        client.try_send_bytes(sent.as_bytes()).await;
+        client.all_bytes().await.escape_ascii().to_string()
+    };
+    let long = "1".repeat(70_000);
+    let too_long = [
+        long.clone(),
+        format!("*{long}"),
+        format!("*1\r\n${long}"),
+        format!("PING\r\n*2\r\n${long}"),
+    ];
+    let word = "x".repeat(16 * 1024);
+    let before_login = [
+        "PING\r\nGET a\r\n*0\r\n".to_owned(),
+        "*10\r\n$6\r\nEXISTS\r\n".to_owned() + &"$1\r\nx\r\n".repeat(9),
+        "*11\r\n$4\r\nPING\r\n".to_owned(),
+        "PING\r\n*11\r\n".to_owned(),
+        format!("*2\r\n$4\r\nECHO\r\n$16384\r\n{word}\r\n"),
+        "*2\r\n$4\r\nECHO\r\n$16385\r\n".to_owned(),
+        "AUTH x\r\n*2\r\n$4\r\nECHO\r\n$16385\r\n".to_owned(),
+        format!("AUTH secret\r\n*2\r\n$4\r\nECHO\r\n$16385\r\nx{word}\r\n"),
+        "AUTH secret\r\n*11\r\n$6\r\nEXISTS\r\n".to_owned() + &"$1\r\nx\r\n".repeat(10),
+        "AUTH secret\r\nRESET\r\n*11\r\n".to_owned(),
+    ];
+    common::run(async {
+        for shards in [1, 4] {
+            let (iron, port) = common::boot(shards);
+            let mut different = Vec::new();
+            let mut compare = async |sent: &str| {
+                let [ours, theirs] = [answer(port, sent).await, answer(redis.port, sent).await];
+                if ours != theirs {
+                    let sent: String = sent.escape_default().take(200).collect();
+                    different.push(format!("{sent}: {ours} instead of {theirs}"));
+                }
+            };
+            for sent in SENT_AS_IT_IS {
+                compare(&format!("{sent}{QUIT}")).await;
+            }
+            for sent in &too_long {
+                compare(sent).await;
+            }
+            compare(&format!("CONFIG SET requirepass secret\r\n{QUIT}")).await;
+            for sent in &before_login {
+                compare(&format!("{sent}{QUIT}")).await;
+            }
+            let no_password = "AUTH secret\r\nCONFIG SET requirepass \"\"\r\n";
+            compare(&format!("{no_password}{QUIT}")).await;
+            assert!(
+                different.is_empty(),
+                "{shards} shards:\n{}",
+                different.join("\n")
+            );
+            iron.shutdown_and_join().expect("ironcache shutdown");
+        }
+    });
+}
+
 /// The commands that Redis does not have.
 const ONLY_OURS: &[&str] = &[
     "cluster|rebalance",

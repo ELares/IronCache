@@ -83,7 +83,7 @@ pub use dispatch::{
     EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE, MemoryFn,
     RollupFn, ServerContext, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce, acl_resolve_if_stale,
     dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace, dispatch_with_cmd,
-    exec_denies, in_sync_replica_count, look_up, maybe_hot_swap_policy, must_log_in,
+    exec_denies, in_sync_replica_count, is_logged_out, look_up, maybe_hot_swap_policy, must_log_in,
     parse_shutdown, refuse, subscription_denies,
 };
 pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room, room_needed};
@@ -118,7 +118,8 @@ pub use ironcache_observe::{CounterDeltas, MemoryInfo};
 // Re-export the protocol types callers need so the binary depends on one crate
 // for the server surface.
 pub use ironcache_protocol::{
-    DecodeOutcome, ErrorReply, Limits, ProtoVersion, Request, Value, decode, decode_shared, encode,
+    DecodeOutcome, ErrorReply, Limits, Partial, ProtoVersion, Request, Value, decode,
+    decode_shared, encode,
 };
 
 // Re-export the storage WAIST types the binary needs to construct/pass a store and

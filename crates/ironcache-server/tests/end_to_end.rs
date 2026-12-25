@@ -145,7 +145,7 @@ async fn serve_one(mut stream: tokio::net::TcpStream, ctx: ServerContext) {
                         return;
                     }
                 }
-                DecodeOutcome::Incomplete => break,
+                DecodeOutcome::Incomplete { .. } => break,
                 DecodeOutcome::Error(e) => {
                     let bytes = encode_to_vec(&ironcache_server::Value::Error(e), conn.proto);
                     let _ = stream.write_all(&bytes).await;
@@ -1430,7 +1430,7 @@ async fn serve_one_shared(
                         break 'outer;
                     }
                 }
-                DecodeOutcome::Incomplete => break,
+                DecodeOutcome::Incomplete { .. } => break,
                 DecodeOutcome::Error(e) => {
                     let bytes = encode_to_vec(&ironcache_server::Value::Error(e), conn.proto);
                     let _ = stream.write_all(&bytes).await;
