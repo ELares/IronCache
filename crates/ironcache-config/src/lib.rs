@@ -1421,12 +1421,10 @@ impl Config {
                     // STATIC governance: the topology IS the slot map, so it must be a COMPLETE,
                     // non-overlapping, self-inclusive static assignment (slice 2 rule).
                     ClusterMode::Static => validate_topology(topo, announce)?,
-                    // RAFT governance (HA-4c): the topology supplies ONLY the voter set + the
-                    // peer cluster-bus addresses; slot ownership is established at runtime through
-                    // committed proposals (each node boots `empty_self` owning zero slots). So the
-                    // slot RANGES are ignored and the completeness/overlap rules do NOT apply;
-                    // only the node-IDENTITY rules (40-hex ids, no duplicates, self present) are
-                    // enforced here so the voter set is well-formed.
+                    // RAFT governance (HA-4c): the topology supplies the voter set + the peer
+                    // cluster-bus addresses, and the slots that a NEW cluster begins with (later
+                    // changes are decided at runtime, through committed proposals). So it may
+                    // leave slots out, but what it says has to make sense.
                     ClusterMode::Raft => validate_raft_topology(topo, announce)?,
                     // SHARD-OWNERS (#517): a standalone node derives its slot owners from its OWN
                     // shard count, so a config `cluster_topology` is meaningless here -- reject it
@@ -1707,6 +1705,19 @@ impl Config {
 /// from the [`ironcache_cluster::SlotMapError`] when the topology is not a complete, valid,
 /// self-inclusive static map.
 pub fn validate_topology(topo: &ClusterTopology, announce_id: &str) -> Result<(), ConfigError> {
+    static_map(topo, announce_id)
+        .map(|_| ())
+        .map_err(|e| ConfigError::Invalid {
+            field: "cluster_topology",
+            reason: e.to_string(),
+        })
+}
+
+/// The static slot map that `topo` describes, if it does describe one.
+fn static_map(
+    topo: &ClusterTopology,
+    announce_id: &str,
+) -> Result<ironcache_cluster::SlotMap, ironcache_cluster::SlotMapError> {
     let nodes: Vec<(ironcache_cluster::NodeEntry, Vec<[u16; 2]>)> = topo
         .nodes
         .iter()
@@ -1722,25 +1733,19 @@ pub fn validate_topology(topo: &ClusterTopology, announce_id: &str) -> Result<()
         })
         .collect();
     ironcache_cluster::SlotMap::build(nodes, announce_id)
-        .map(|_| ())
-        .map_err(|e| ConfigError::Invalid {
-            field: "cluster_topology",
-            reason: e.to_string(),
-        })
 }
 
-/// Validate a [`ClusterTopology`] for RAFT governance (HA-4c): the topology supplies only the
-/// voter set + peer cluster-bus addresses, NOT a static slot map, so this enforces ONLY the
-/// node-IDENTITY rules and IGNORES the slot ranges (which are established at runtime through
-/// committed proposals). The rules:
+/// Validate a [`ClusterTopology`] for RAFT governance (HA-4c): the topology supplies the voter set,
+/// the peer cluster-bus addresses, and the slots that a new cluster begins with. The rules:
 ///   * at least one node;
 ///   * every id is exactly 40 lowercase hex characters (the Redis node-id shape the SlotMap
 ///     and the Raft id mapping require);
 ///   * no duplicate ids;
-///   * `announce_id` names one of the nodes (this node is in its own voter set).
-///
-/// This deliberately does NOT call `SlotMap::build` (which requires complete, non-overlapping
-/// slot coverage) because a raft-mode topology legitimately carries EMPTY slot ranges.
+///   * `announce_id` names one of the nodes (this node is in its own voter set);
+///   * the slots exist, and no two nodes have the same one. Otherwise the cluster would decide
+///     something in its first moments that no node can carry out, and it would find that in its log
+///     at every start from then on. Slots that nobody has are fine: the operator gives them to
+///     somebody at runtime.
 ///
 /// HOST FORMAT (k8s StatefulSet support): a node's `host` may be a DNS HOSTNAME (e.g. a per-pod
 /// StatefulSet name `ironcache-0.ironcache.default.svc.cluster.local`) OR an IP literal. This
@@ -1817,7 +1822,10 @@ pub fn validate_raft_topology(
             ),
         });
     }
-    Ok(())
+    match static_map(topo, announce_id) {
+        Ok(_) | Err(ironcache_cluster::SlotMapError::Gap(_)) => Ok(()),
+        Err(why) => Err(invalid(why.to_string())),
+    }
 }
 
 /// A single layer of optional overrides. The TOML file deserializes directly into
@@ -3873,9 +3881,43 @@ mod tests {
     }
 
     #[test]
-    fn raft_mode_topology_ignores_empty_slot_ranges_but_enforces_identity() {
-        // In RAFT mode the topology supplies only the voter set, so EMPTY slot ranges validate
-        // (the static-completeness rule does NOT apply): the would-be "gap" is ignored.
+    fn raft_topology_must_name_slots_that_exist_and_each_of_them_once() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        // What is wrong with it, or nothing.
+        let check = |of_a: &[[u16; 2]], of_b: &[[u16; 2]]| {
+            let config = Config {
+                cluster_mode: ClusterMode::Raft,
+                ..topology_config(true, Some(&a), &[(&a, of_a), (&b, of_b)])
+            };
+            match config.validate() {
+                Ok(()) => String::new(),
+                Err(ConfigError::Invalid { field, reason }) => format!("{field}: {reason}"),
+                Err(why) => panic!("{why}"),
+            }
+        };
+        assert_eq!(check(&[[0, 8_191]], &[[8_192, 16_383]]), "");
+        // The operator gives the others to somebody later.
+        assert_eq!(check(&[[0, 100], [102, 200]], &[]), "");
+
+        let rule = "start must be <= end and end < 16384";
+        assert_eq!(
+            check(&[[0, 20_000]], &[]),
+            format!("cluster_topology: invalid slot range [0, 20000] ({rule})")
+        );
+        assert_eq!(
+            check(&[], &[[5, 3]]),
+            format!("cluster_topology: invalid slot range [5, 3] ({rule})")
+        );
+        assert_eq!(
+            check(&[[0, 100]], &[[100, 200]]),
+            format!("cluster_topology: slot 100 is owned by both '{a}' and '{b}'")
+        );
+    }
+
+    #[test]
+    fn raft_mode_topology_accepts_empty_slot_ranges_but_enforces_identity() {
+        // In RAFT mode the operator may give the slots to the nodes at runtime, so EMPTY slot
+        // ranges validate (the static-completeness rule does NOT apply).
         let cfg = Config {
             cluster_mode: ClusterMode::Raft,
             ..topology_config(

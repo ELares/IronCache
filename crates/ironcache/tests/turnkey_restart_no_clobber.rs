@@ -1,44 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! PROD-turnkey REGRESSION acceptance: the turnkey auto-bootstrap driver must NOT re-bootstrap a
-//! RESTARTED node and clobber runtime slot ownership (the no-snapshot-recovery race).
+//! A cluster that is started again keeps everything that was changed since its beginning.
 //!
-//! ## The hazard this exercises (the bug the in-process tests miss)
+//! A new cluster begins with the slots of its configuration (`src/turnkey_bootstrap.rs`). A node that has just been
+//! started again has its log, but does not know yet what of it is decided, so for a moment the cluster looks new to it.
+//! If it leads the cluster in this moment, it proposes that beginning once more. This must have no effect. Otherwise
+//! every slot that was moved since then would go back to the node that had it at first.
 //!
-//! The turnkey driver auto-applies the shipped static `cluster_topology` on a FRESH cluster. Its
-//! fresh-only guard originally read the shared `SlotMap` projection (`slots_assigned` /
-//! `known_nodes` / `current_epoch`), which a node republishes ONLY when its `ConfigSm` applies /
-//! restores. On the COMMON no-snapshot RESTART (the default `raft_snapshot_threshold` is 1024 and a
-//! normally-sized cluster never reaches it), the engine recovers raft membership but does NOT replay
-//! the committed `Config(ConfigCmd)` tail at construction, so the shared map is transiently PRISTINE
-//! (epoch 0, slots 0, known_nodes 1) while `is_leader()` can already be true. The driver therefore
-//! sampled the projection as FRESH and re-proposed the STATIC topology above the unapplied recovered
-//! tail -- silently reverting every runtime migration / failover once the tail applied.
-//!
-//! Because that race needs a TRUE process restart (a freshly-constructed engine recovering a
-//! persisted log with NO snapshot, with `commit_index`/`last_applied` reset to 0), it cannot be
-//! reproduced against the in-process `run_raft_node_for_test` (whose detached raft thread keeps
-//! running across a data-shard kill). So this test drives the REAL compiled binary as THREE
-//! SUBPROCESSES, kills one with SIGKILL, and relaunches it on the SAME data_dir / port.
-//!
-//! ## The flow
-//!
-//!   1. Form a FRESH 3-node turnkey cluster (NO manual MEET/ADDSLOTS) -> cluster_state:ok, 16384
-//!      slots, 3 known nodes.
-//!   2. Runtime `CLUSTER SETSLOT 0 NODE <node2>` -- migrate slot 0 (in node0's DECLARED block
-//!      [0,5460]) to node2, a NON-declared owner, committed through the log.
-//!   3. COLD-RESTART the whole cluster: SIGKILL all three, then relaunch all three on the SAME
-//!      data_dirs/ports WITHOUT a snapshot (only a handful of committed entries, well under
-//!      `raft_snapshot_threshold`). Every node recovers with commit_index/last_applied reset to 0
-//!      and a pristine shared map; whichever wins the re-election runs its turnkey driver in the
-//!      pristine window -- the surest provocation of the race.
-//!   4. ASSERT the runtime migration SURVIVES: slot 0 still routes to node2 from node0 (its DECLARED
-//!      owner) AND node1 -- the turnkey driver did NOT re-bootstrap / clobber it back to the static
-//!      layout.
-//!
-//! Pre-fix this FAILS (the re-elected leader runs its driver while its shared map is pristine,
-//! samples the projection as fresh, and re-proposes the static split -> slot 0 reverts to node0).
-//! Post-fix it PASSES (the driver consults the engine's recovered persisted-log fact: a non-empty
-//! log means RESTARTED, so EVERY node stands down and never re-bootstraps).
+//! It takes real processes to test that: all nodes have to forget everything that is not in their logs. So three of
+//! them form a cluster, slot 0 moves from the node that the configuration gives it to (node 0) to node 2, and then all
+//! of them are killed and started again, several times.
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
@@ -50,13 +20,9 @@ const ID0: &str = "0000000000000000000000000000000000000000";
 const ID1: &str = "1111111111111111111111111111111111111111";
 const ID2: &str = "2222222222222222222222222222222222222222";
 
-/// How many full-cluster cold-restart cycles to run. The re-bootstrap race fires only when the
-/// re-elected leader's turnkey driver polls in the brief post-election, pre-commit window (its shared
-/// map still pristine). On loopback that window is a single replication RTT, so ONE cold restart hits
-/// it only ~1-in-3 of the time. 12 cycles make the PRE-FIX failure overwhelmingly likely
-/// (1 - (2/3)^12 ~= 99%) while the POST-FIX run is always green (the persisted-log gate makes every
-/// node stand down on every cycle).
-const COLD_RESTART_CYCLES: usize = 12;
+/// How often all of them are killed. Whether the next leader looks at the wrong moment is a matter of luck. (That it
+/// does no harm then is also tested with certainty, in `config_sm.rs`.)
+const COLD_RESTART_CYCLES: usize = 4;
 
 /// Grab a free TCP port (bind ephemeral, read it, drop). A brief TOCTOU window before the binary
 /// rebinds; fine on loopback for a test.
@@ -78,8 +44,8 @@ fn node_data_dir(tag: &str, idx: usize) -> PathBuf {
 
 /// Write a per-node TOML config with the FULL shipped 3-node topology (declared slots), this node's
 /// announce id + data_dir. The keyspace save policy is left off (we write no keys), and the default
-/// `raft_snapshot_threshold` (1024) is kept so the handful of committed entries NEVER snapshots --
-/// the exact no-snapshot recovery path the regression needs.
+/// `raft_snapshot_threshold` (1024) is kept, so the few committed entries never become a snapshot:
+/// the nodes would know them at once then.
 fn write_node_config(dir: &Path, self_id: &str, ports: [u16; 3]) -> PathBuf {
     let cfg = format!(
         r#"# SPDX-License-Identifier: MIT OR Apache-2.0
@@ -250,10 +216,6 @@ fn clean_dirs(dirs: &[PathBuf]) {
     }
 }
 
-/// THE REGRESSION TEST. A runtime slot migration (SETSLOT to a non-declared owner) must SURVIVE a
-/// no-snapshot restart of a node -- the turnkey driver must NOT re-bootstrap the restarted node and
-/// clobber the migration back to the static layout.
-//
 // `too_many_lines` allowed: ONE end-to-end flow (form -> migrate -> kill -> restart -> assert
 // survival), read in sequence over real subprocesses + sockets.
 #[test]
@@ -309,25 +271,8 @@ fn runtime_slot_migration_survives_a_no_snapshot_restart_no_turnkey_clobber() {
         );
         drop(c1);
 
-        // ---- (3) + (4) REPEATED FULL-CLUSTER COLD RESTART + NO-CLOBBER ASSERTION.
-        //
-        // The re-bootstrap race is timing-dependent: it fires only when the re-elected leader's
-        // turnkey driver polls in the brief window AFTER it wins leadership (status published as
-        // leader) but BEFORE its election no-op commits and `apply_committed` replays the recovered
-        // tail (so its shared map is still PRISTINE). On loopback that window is a single short
-        // replication RTT, so ONE cold restart hits it only sometimes. We therefore run SEVERAL
-        // cold-restart cycles: pre-fix, at least one cycle lands in the window and reverts slot 0 to
-        // its declared owner (node0) -> the assertion FAILS; post-fix the persisted-log gate makes
-        // EVERY node stand down on EVERY cycle, so slot 0 stays at node2 across all of them.
+        // ---- (3) + (4) ALL OF THEM ARE KILLED AND STARTED AGAIN, SEVERAL TIMES.
         for cycle in 0..COLD_RESTART_CYCLES {
-            // SIGKILL all three (a hard crash), then relaunch all three on the SAME data_dirs / ports
-            // WITHOUT a snapshot. The committed log (3 AddNode + 3 AssignSlots + 1 SETSLOT = 7
-            // entries) is far under the default raft_snapshot_threshold (1024), so EVERY node takes
-            // the NO-SNAPSHOT recovery path: a freshly-constructed engine with commit_index /
-            // last_applied reset to 0 and a PRISTINE shared map (recompute_config_from_log recovers
-            // raft membership, NOT the ConfigSm slots/epoch/nodes). Whichever node wins the
-            // re-election runs its turnkey driver in that pristine window -- the exact catastrophic
-            // scenario the bug describes.
             for child in &mut children {
                 if let Some(c) = child.take() {
                     kill_hard(c);
@@ -347,10 +292,8 @@ fn runtime_slot_migration_survives_a_no_snapshot_restart_no_turnkey_clobber() {
             );
 
             // NO-CLOBBER: the runtime migration of slot 0 to node2 must SURVIVE the cold restart,
-            // observed from node0 (slot 0's DECLARED owner) AND node1. If the turnkey driver
-            // re-bootstrapped, slot 0 reverts to node0 (route / serve there) -- the data-loss
-            // regression. The recovered tail applies a moment after boot, so poll for the expected
-            // route; if it never appears within the bound the migration was clobbered.
+            // observed from node0 (slot 0's DECLARED owner) AND node1. A node knows of it a moment
+            // after its start, so poll for the expected route.
 
             // (a) From node0 (slot 0's DECLARED owner): GET of a slot-0 key must MOVED to node2, NOT
             // serve locally (a local serve = node0 re-claimed slot 0 = clobbered back to static).
@@ -370,8 +313,8 @@ fn runtime_slot_migration_survives_a_no_snapshot_restart_no_turnkey_clobber() {
                  restart, expected {expect_node2:?}"
             );
 
-            // (c) STABILITY: re-check after a short quiet window (a few poll sleeps) so a delayed
-            // re-bootstrap (the driver polls every 200ms) cannot clobber it later in this cycle.
+            // (c) STABILITY: re-check after a short quiet window (a few poll sleeps), so that nothing
+            // that comes later in this cycle has changed it either.
             for _ in 0..10 {
                 std::thread::sleep(POLL_SLEEP);
             }

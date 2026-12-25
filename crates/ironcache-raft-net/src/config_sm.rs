@@ -36,7 +36,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ironcache_cluster::{NodeEntry, SlotMap};
-use ironcache_raft::{ConfigCmd, EntryPayload, LogEntry, StateMachine};
+use ironcache_raft::{ConfigCmd, EntryPayload, FoundingNode, LogEntry, StateMachine};
 
 /// The production config state machine: drives the SHARED `Arc<SlotMap>` (which is also
 /// `ctx.cluster` on every shard) from the committed log (HA-4c). See the module docs.
@@ -73,6 +73,19 @@ impl ConfigSm {
     pub fn config_epoch(&self) -> u64 {
         self.epoch
     }
+
+    /// A new cluster begins with these nodes, each with its slots.
+    fn form(&self, nodes: &[FoundingNode]) {
+        for node in nodes {
+            self.map.meet(NodeEntry {
+                id: node.id.as_str().into(),
+                host: node.host.as_str().into(),
+                port: node.port,
+            });
+            let slots = node.slots.iter().flat_map(|&[first, last]| first..=last);
+            let _ = self.map.give_slots(&slots.collect::<Vec<u16>>(), &node.id);
+        }
+    }
 }
 
 impl StateMachine for ConfigSm {
@@ -98,6 +111,12 @@ impl StateMachine for ConfigSm {
         // committed order never produces a spurious error (AddNode precedes any reference to
         // the node; ownership is moved away before a RemoveNode).
         match cmd {
+            ConfigCmd::Form { nodes } => {
+                // Whatever else has been decided was decided about a cluster that exists already.
+                if self.epoch == 1 {
+                    self.form(nodes);
+                }
+            }
             ConfigCmd::AddNode { id, host, port } => {
                 // Idempotent: a node applying AddNode for its OWN id (already in its empty_self
                 // table) is a no-op in the cluster crate.
@@ -367,6 +386,66 @@ mod tests {
         assert!(map0.owns(0) && map0.owns(5) && map0.owns(100));
         assert!(map1.owns(1) && map1.owns(2) && map1.owns(3));
         assert!(!map0.owns(1) && !map1.owns(0));
+    }
+
+    #[test]
+    fn a_slot_that_does_not_exist_does_no_harm() {
+        let map = Arc::new(SlotMap::empty_self(ID0, "node-0", 7000));
+        let mut sm = ConfigSm::new(Arc::clone(&map));
+        sm.apply(&config_entry(1, assign(ID0, &[16_383, 16_384, 20_000])));
+        assert!(map.owns(16_383));
+        assert_eq!(map.slots_assigned(), 1);
+    }
+
+    #[test]
+    fn a_new_cluster_is_formed_once_and_only_if_nobody_was_faster() {
+        let form = |nodes: &[(&str, &[[u16; 2]])]| ConfigCmd::Form {
+            nodes: nodes
+                .iter()
+                .map(|&(id, slots)| FoundingNode {
+                    id: id.to_owned(),
+                    host: format!("node-{}", &id[..1]),
+                    port: 7000,
+                    slots: slots.to_vec(),
+                })
+                .collect(),
+        };
+        let first = form(&[
+            (ID0, &[[0, 9_999]]),
+            (ID1, &[[10_000, 16_000], [16_002, 16_383]]),
+            (ID2, &[]),
+        ]);
+        let second = form(&[(ID0, &[]), (ID1, &[]), (ID2, &[[0, 16_383]])]);
+        // How many nodes ID1 knows after this log, and who has these slots.
+        let after = |log: &[&ConfigCmd]| {
+            let map = Arc::new(SlotMap::empty_self(ID1, "node-1", 7000));
+            let mut sm = ConfigSm::new(Arc::clone(&map));
+            for (index, &cmd) in (1..).zip(log) {
+                sm.apply(&config_entry(index, cmd.clone()));
+                // Each entry counts, also one without effect.
+                assert_eq!(map.current_epoch(), index);
+            }
+            let owners = [0, 9_999, 10_000, 16_001, 16_383]
+                .map(|slot| map.owner_id(slot).map_or("-".to_owned(), String::from));
+            (map.known_nodes(), owners.map(|id| id[..1].to_owned()))
+        };
+        let words = |owners: [&str; 5]| owners.map(str::to_owned);
+
+        let formed = (3, words(["0", "0", "1", "-", "1"]));
+        assert_eq!(after(&[&first]), formed);
+        // The leader before had proposed the same, or something else.
+        assert_eq!(after(&[&first, &second]), formed);
+        // Nothing is taken back by it.
+        let moved = assign(ID2, &[0]);
+        let changed = (3, words(["2", "0", "1", "-", "1"]));
+        assert_eq!(after(&[&first, &moved, &first]), changed);
+        // Somebody has begun to form it by hand.
+        let met = ConfigCmd::AddNode {
+            id: ID2.to_owned(),
+            host: "node-2".to_owned(),
+            port: 7000,
+        };
+        assert_eq!(after(&[&met, &first]), (2, words(["-"; 5])));
     }
 
     /// What ID0, ID1 and ID2 have after the same log, in which each of them is added first.

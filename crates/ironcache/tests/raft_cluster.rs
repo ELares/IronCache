@@ -246,7 +246,7 @@ fn key_in_range(lo: u16, hi: u16) -> String {
 #[test]
 #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
 fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
-    // Generous bound: election base+jitter is 150-300ms and proposals must commit across three
+    // Generous bound: a leader is elected after 1 to 2 s, and proposals must commit across three
     // real TCP-connected nodes, so several seconds is ample even on a loaded CI machine.
     let timeout = CONVERGENCE_TIMEOUT;
 

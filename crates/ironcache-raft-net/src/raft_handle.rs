@@ -13,10 +13,16 @@
 //! [`ProposeOutcome`] the mutator maps to `+OK` / `-CLUSTERDOWN`, and (c) the `is_leader()` /
 //! `leader_hint()` reads the redirect uses.
 
+use core::time::Duration;
+
 use ironcache_clusterbus::PeerEndpoint;
 use ironcache_raft::{ConfigCmd, EntryPayload, MembershipChange, NodeId};
 
 use crate::{ClusterConfig, MembershipOutcome, NodeHandle, Status};
+
+/// So long a proposal waits for a leader if there is none. An election takes one to two seconds, and now and then nobody
+/// wins the first one.
+const ELECTION: Duration = Duration::from_secs(3);
 
 /// The outcome of proposing a [`ConfigCmd`] through the Raft control plane.
 ///
@@ -72,25 +78,6 @@ impl RaftHandle {
         RaftHandle::new(NodeHandle::for_test(id, leader_id))
     }
 
-    /// Like [`for_test`](RaftHandle::for_test) but with an explicit RECOVERED persisted-log last
-    /// index (PROD-turnkey), so a test can model a node that RESTARTED onto persisted state and
-    /// assert the turnkey driver refuses to re-bootstrap it. `0` is a truly fresh node (the
-    /// [`for_test`](RaftHandle::for_test) default). Wraps
-    /// [`NodeHandle::for_test_recovered`](crate::NodeHandle::for_test_recovered).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn for_test_recovered(
-        id: NodeId,
-        leader_id: Option<NodeId>,
-        recovered_last_log_index: u64,
-    ) -> Self {
-        RaftHandle::new(NodeHandle::for_test_recovered(
-            id,
-            leader_id,
-            recovered_last_log_index,
-        ))
-    }
-
     /// Whether THIS node currently believes it is the Raft leader (a cheap, non-blocking read
     /// of the published status snapshot). A mutator proposes only when this is true; a follower
     /// redirects instead of proposing a doomed entry.
@@ -139,6 +126,8 @@ impl RaftHandle {
     /// Propose `cmd` through the Raft log (forwarding to the leader if this node is a follower,
     /// HA-9) and await TRUE COMMIT.
     ///
+    /// If nobody leads the cluster at the moment, this waits for a leader, for 3 seconds at most.
+    ///
     /// Returns [`ProposeOutcome::Committed`] with the leader-assigned log index once the entry is
     /// COMMITTED on a majority (HA-prod-commit-ack: the ack resolves on the commit-advance, not at
     /// append; see the variant docs), or [`ProposeOutcome::NotLeader`] when the entry could not be
@@ -149,6 +138,10 @@ impl RaftHandle {
     /// proposal's one-shot ack channel, which the single control-plane task fulfills when the entry
     /// commits (directly on the leader, or via the leader's forwarded reply on a follower).
     pub async fn propose(&self, cmd: ConfigCmd) -> ProposeOutcome {
+        let mut status = self.inner.status.clone();
+        let leader = status.wait_for(|now| now.leader_id.is_some());
+        // Without one it is up to the node to say no.
+        let _ = tokio::time::timeout(ELECTION, leader).await;
         match self.inner.propose(EntryPayload::Config(cmd)).await {
             Some(index) => ProposeOutcome::Committed(index),
             None => ProposeOutcome::NotLeader,
@@ -171,30 +164,6 @@ impl RaftHandle {
     #[must_use]
     pub fn node_id(&self) -> NodeId {
         self.inner.id()
-    }
-
-    /// The engine's RECOVERED persisted-log last index, sampled ONCE at construction (PROD-turnkey).
-    /// A CONSTRUCTION-TIME FACT (not the live, growing index): `0` for a truly fresh node, `> 0` for
-    /// a node that RESTARTED onto persisted state -- including the COMMON no-snapshot restart, where
-    /// the recovery path recovers raft membership but does NOT replay the `ConfigSm` slots/epoch/
-    /// nodes, leaving the shared `SlotMap` transiently pristine while the committed config tail is
-    /// un-applied. The turnkey bootstrap driver reads this -- not that racy shared-map projection --
-    /// to decide freshness.
-    #[must_use]
-    pub fn recovered_last_log_index(&self) -> u64 {
-        self.inner.recovered_last_log_index()
-    }
-
-    /// Whether this node booted with a NON-EMPTY persisted Raft log (PROD-turnkey): `true` for a
-    /// node that RESTARTED onto persisted state (any committed bootstrap / runtime migration /
-    /// failover left a log entry), `false` for a TRULY FRESH node (empty persisted log). This is the
-    /// robust freshness gate the turnkey driver uses: a fresh cluster (empty log) still bootstraps
-    /// turnkey; a restarted node (non-empty log) NEVER re-bootstraps, EVEN on the common no-snapshot
-    /// restart path where the shared-map projection is transiently pristine. A construction-time
-    /// fact, immutable for the life of the handle.
-    #[must_use]
-    pub fn has_persisted_log(&self) -> bool {
-        self.inner.recovered_last_log_index() > 0
     }
 
     /// The live cluster CONFIGURATION (voter + learner sets) this node has adopted (HA-prod-membership).
@@ -224,5 +193,61 @@ impl RaftHandle {
         addr: Option<PeerEndpoint>,
     ) -> MembershipOutcome {
         self.inner.propose_membership(change, addr).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Event;
+    use ironcache_raft::Role;
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, watch};
+
+    #[test]
+    fn a_proposal_waits_for_a_leader_but_not_for_ever() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (inbox, mut events) = mpsc::unbounded_channel();
+            let (status, status_now) = watch::channel(Status {
+                role: Role::Follower,
+                current_term: 1,
+                commit_index: 0,
+                last_applied: 0,
+                applied_count: 0,
+                leader_id: None,
+            });
+            let raft = RaftHandle::new(NodeHandle {
+                id: NodeId(1),
+                inbox,
+                status: status_now,
+                config: watch::channel(ClusterConfig::default()).1,
+                addrs: Arc::default(),
+            });
+            // What the node answers to the next proposal.
+            let mut answer = async |index| {
+                let Some(Event::Propose { ack: Some(ack), .. }) = events.recv().await else {
+                    panic!("this is no proposal");
+                };
+                ack.send(index).unwrap();
+            };
+
+            // There is no leader, so the node says no in the end.
+            let (outcome, ()) =
+                tokio::join!(raft.propose(ConfigCmd::SetConfigEpoch(1)), answer(None));
+            assert_eq!(outcome, ProposeOutcome::NotLeader);
+
+            // One is elected in the meantime.
+            let elected = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                status.send_modify(|status| status.leader_id = Some(NodeId(2)));
+                answer(Some(7)).await;
+            };
+            let (outcome, ()) = tokio::join!(raft.propose(ConfigCmd::SetConfigEpoch(1)), elected);
+            assert_eq!(outcome, ProposeOutcome::Committed(7));
+        });
     }
 }

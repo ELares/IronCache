@@ -86,10 +86,8 @@ pub mod test_support;
 /// The structured topology read endpoint (#365): the versioned JSON `/topology` document the
 /// console reads membership/slots/epoch/raft state from, coherent in standalone mode.
 pub mod topology;
-/// TURNKEY cluster formation (PROD-turnkey): on a FRESH raft cluster the elected leader auto-applies
-/// the shipped static `cluster_topology`'s node table + slot ownership through the Raft log, so a
-/// deploy reaches `cluster_state:ok` with all slots assigned WITHOUT a manual `CLUSTER MEET` /
-/// `ADDSLOTS`. Idempotent + fresh-only (never re-bootstraps / clobbers a committed config).
+/// A new raft cluster begins with the nodes and slots of the configuration, without a `CLUSTER MEET` or
+/// `CLUSTER ADDSLOTS`.
 pub mod turnkey_bootstrap;
 /// `ironcache upgrade`: the operator-run, verified (sha256), data-safe (SAVE-first), health-gated,
 /// auto-rolling-back binary self-updater (#387 mechanism). The signature anchor (#386), HTTPS

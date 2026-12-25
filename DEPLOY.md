@@ -727,20 +727,18 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
 
 - **Formation (TURNKEY)**: in raft mode every node boots from the SAME topology
   (the voter set + the peer bus addresses, `host:(port+10000)`, AND each node's
-  declared `slots`). It builds one shared slot map seeded with its own id, then the
-  Raft control plane elects a leader. On a FRESH cluster (an empty committed
-  config) the elected leader AUTO-APPLIES the topology's declared node table + slot
-  ownership through the replicated log, so all nodes converge on one ownership view
+  declared `slots`). The nodes elect a leader, which takes one to two seconds. In a
+  new cluster the leader then has the topology's nodes and slots decided, all of it
+  at once, through the replicated log, so all nodes converge on one ownership view
   -- `cluster_state:ok` with all 16384 slots assigned -- with NO operator action.
   You do NOT hand-run `CLUSTER MEET` / `CLUSTER ADDSLOTS` for the shipped static
   topology; those commands are reserved for RUNTIME changes (adding a node,
-  rebalancing). The auto-apply is fresh-only and idempotent: it fires once on a
-  pristine cluster and never re-runs, so a node RESTART (which recovers its
-  persisted committed config) does NOT re-bootstrap or clobber any runtime change /
-  migration. Peer DNS is resolved LAZILY at dial time, so a peer that is not up yet
-  does not abort another node's boot -- the adapter retries each heartbeat. (If a
-  topology declares NO slots at all, no auto-apply happens and slot ownership is
-  established entirely by runtime `CLUSTER ADDSLOTS` / `SETSLOT` proposals.)
+  rebalancing). The declared slots only count if nothing has ever been decided about
+  the cluster, so a node RESTART does not take back any runtime change / migration.
+  Peer DNS is resolved LAZILY at dial time, so a peer that is not up yet does not
+  abort another node's boot -- the others try again and again. (If a topology declares
+  NO slots at all, slot ownership is established entirely by runtime `CLUSTER
+  ADDSLOTS` / `SETSLOT` proposals.)
 - **Quorum / PDB**: a Raft cluster needs a majority alive. Keep an ODD node count.
   The PodDisruptionBudget (`maxUnavailable: 1`) ensures a voluntary disruption
   (drain, rolling node upgrade) takes at most one pod at a time, so a 3-node

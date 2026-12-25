@@ -1720,6 +1720,9 @@ impl SlotMap {
     /// [`set_slot_node`](Self::set_slot_node) for all of `slots`. A replica that gets slots is one no more:
     /// it has data of its own from now on.
     ///
+    /// Slots that do not exist are left out. Older versions have put into the log of a new cluster whatever
+    /// its configuration said, and no node could start any more if this failed.
+    ///
     /// # Errors
     ///
     /// [`SlotMutError::UnknownNode`] if `node_id` is not in the node table.
@@ -1731,7 +1734,7 @@ impl SlotMap {
             self.share_out(&table);
         }
         let shares = self.shares(&table);
-        for &slot in slots {
+        for &slot in slots.iter().filter(|&&slot| slot < CLUSTER_SLOTS) {
             self.store_owner(slot as usize, node as u16, &shares);
             // HA-6: the FLIP completes (or aborts) any migration on this slot. Clear the parallel
             // migration arrays in lockstep with the owner store (cold path, never read by owns()).
