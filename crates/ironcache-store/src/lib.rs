@@ -2769,6 +2769,10 @@ pub struct FrozenSlot {
     /// The logical database this slot belongs to (captured at freeze), so the persist thread
     /// writes each record under its correct `db` tag.
     db: u32,
+    /// Its place among the `slots` tables of that database.
+    slot: usize,
+    /// How many tables each database has.
+    slots: usize,
     /// An `Arc` clone of one of the store's slot tables, frozen at [`ShardStore::begin_save`].
     /// Solely read (never `&mut`) by the persist thread until it is dropped.
     table: Arc<HashTable<Entry>>,
@@ -2798,21 +2802,23 @@ impl FrozenSlot {
     /// Iterate the frozen slot's entries by SHARED reference (the persist thread's read-only
     /// dump source). The `impl Iterator` return keeps the underlying `hashbrown` iterator an
     /// implementation detail. The caller (the persist crate) applies the lazy-expiry skip via
-    /// [`Entry::is_expired`] and encodes each live entry with [`Entry::to_kvobj`].
+    /// [`Entry::is_expired`].
     pub fn entries(&self) -> impl Iterator<Item = &Entry> + '_ {
         self.table.iter()
     }
 
-    /// Look up `key` in this frozen slot, O(1) (#676 delta build): a dirty key PRESENT here becomes a
-    /// delta PUT (encode this entry), an ABSENT one a TOMBSTONE. Probes with the store's own hasher
-    /// (captured at freeze), so the hash matches how the datapath inserted the entry. This is the
-    /// per-dirty-key lookup that lets a delta touch ONLY the dirty keys instead of re-reading the
-    /// whole keyspace (the point of #676). The caller applies the lazy-expiry skip via
-    /// [`Entry::is_expired`] (a present-but-expired key is logically absent -> a TOMBSTONE).
+    /// Look up `key` of database `db` in `frozen`, which is what one [`ShardStore::begin_save`] has
+    /// returned (#676): a changed key that is there becomes a PUT of the delta, and one that is not a
+    /// TOMBSTONE. This way a delta reads only the changed keys, and not everything there is. An expired
+    /// key is found, too ([`Entry::is_expired`]).
     #[must_use]
-    pub fn find(&self, key: &[u8]) -> Option<&Entry> {
-        let hash = self.hasher.hash_one(key);
-        self.table.find(hash, |e| e.key() == key)
+    pub fn find<'a>(frozen: &'a [FrozenSlot], db: u32, key: &[u8]) -> Option<&'a Entry> {
+        let slot = slot_index(key, frozen.first()?.slots);
+        // They are in this order, but the empty ones are not among them.
+        let table = frozen.binary_search_by_key(&(db, slot), |table| (table.db, table.slot));
+        let table = &frozen[table.ok()?];
+        let hash = table.hasher.hash_one(key);
+        table.table.find(hash, |e| e.key() == key)
     }
 }
 
@@ -2854,22 +2860,34 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         for (db_idx, dbv) in self.dbs.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let db = db_idx as u32;
-            for slot in dbv {
+            for (slot, table) in dbv.iter().enumerate() {
                 // Skip empty slots: nothing to dump, and a mid-save insert there is a new key
                 // the snapshot may omit, so it need not be frozen (an in-place insert is fine).
-                if slot.is_empty() {
+                if table.is_empty() {
                     continue;
                 }
                 // O(1) freeze: an atomic refcount bump. A later write to this slot sees
                 // strong_count > 1 and COWs, protecting these frozen entries.
                 frozen.push(FrozenSlot {
                     db,
-                    table: Arc::clone(slot),
+                    slot,
+                    slots: self.slots,
+                    table: Arc::clone(table),
                     hasher: self.hasher.clone(),
                 });
             }
         }
         frozen
+    }
+
+    /// All entries with their databases, for a save that has the store to itself until it is done.
+    /// Expired ones are among them ([`Entry::is_expired`]).
+    pub fn entries(&self) -> impl Iterator<Item = (u32, &Entry)> + '_ {
+        let databases = (0u32..).zip(&self.dbs);
+        databases.flat_map(|(db, tables)| {
+            let entries = tables.iter().flat_map(|table| table.iter());
+            entries.map(move |entry| (db, entry))
+        })
     }
 
     /// END an off-thread SAVE (#576): clear the [`Self::saving`] flag. MUST be called only
@@ -2942,8 +2960,8 @@ impl FrozenCursor {
 /// live chunked scan CAN drop such a key when a concurrent rehash moves it behind the cursor;
 /// that torn-scan window is exactly what driving the handoff off the frozen view closes.
 ///
-/// It ADDS a read-only accessor over the existing [`FrozenSlot`] surface (same shape the
-/// persist crate's `dump_frozen_slots` consumes); it does NOT touch the frozen-save primitives
+/// It ADDS a read-only accessor over the existing [`FrozenSlot`] surface (a save goes through the
+/// entries of the slots directly); it does NOT touch the frozen-save primitives
 /// ([`ShardStore::begin_save`] / [`ShardStore::end_save`] / the COW write path),
 /// so their soundness argument is unchanged.
 ///
@@ -4163,7 +4181,7 @@ mod dirty_tracking_tests {
     #[test]
     fn frozen_slot_find_locates_present_and_misses_absent() {
         // The #676 delta build resolves each dirty key against the frozen snapshot: present -> PUT,
-        // absent -> TOMBSTONE. FrozenSlot::find is that O(1) lookup.
+        // absent -> TOMBSTONE. FrozenSlot::find is that lookup.
         let mut store = ShardStore::new(2);
         store.upsert(
             0,
@@ -4183,24 +4201,44 @@ mod dirty_tracking_tests {
         assert!(store.delete(0, b"gone", NOW)); // deleted BEFORE the freeze -> absent in the snapshot
 
         let frozen = store.begin_save();
-        // A key lives in exactly one frozen slot; search across them.
-        let find = |key: &[u8]| frozen.iter().find_map(|s| s.find(key));
-        assert!(
-            find(b"present").is_some(),
-            "a resident key is found (a delta PUT)"
-        );
-        assert_eq!(find(b"present").unwrap().key(), b"present");
-        assert!(find(b"other-db").is_some(), "a key in another db is found");
-        assert!(
-            find(b"gone").is_none(),
-            "a key deleted before the freeze is absent (a delta TOMBSTONE)"
-        );
-        assert!(
-            find(b"never-written").is_none(),
-            "a never-written key is absent"
-        );
+        let find = |db: u32, key: &[u8]| FrozenSlot::find(&frozen, db, key);
+        assert_eq!(find(0, b"present").unwrap().key(), b"present");
+        assert_eq!(find(1, b"other-db").unwrap().key(), b"other-db");
+        // Not there, only in the other database, or deleted before the freeze.
+        for (db, key) in [
+            (0, &b"never-written"[..]),
+            (1, b"present"),
+            (0, b"other-db"),
+            (0, b"gone"),
+            (2, b"present"),
+        ] {
+            assert!(find(db, key).is_none(), "{db} {key:?}");
+        }
         drop(frozen);
         store.end_save();
+        assert!(FrozenSlot::find(&[], 0, b"present").is_none());
+    }
+
+    #[test]
+    fn every_entry_is_found_in_its_frozen_slot() {
+        for slots in [1, 8, 256] {
+            let mut store = ShardStore::new(3).with_slots_per_db(slots);
+            for i in 0..500u32 {
+                let key = format!("key:{i}");
+                let value = NewValue::Bytes(b"v");
+                store.upsert(i % 3, key.as_bytes(), value, ExpireWrite::Clear, NOW);
+            }
+            let frozen = store.begin_save();
+            let mut seen = 0;
+            for (db, entry) in store.entries() {
+                let found = FrozenSlot::find(&frozen, db, entry.key()).unwrap();
+                assert_eq!(found.key(), entry.key());
+                seen += 1;
+            }
+            assert_eq!(seen, 500, "{slots} slots");
+            drop(frozen);
+            store.end_save();
+        }
     }
 
     #[test]

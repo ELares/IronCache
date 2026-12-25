@@ -3,7 +3,9 @@
 //! with several shards and over a real socket. The allocator's own figure is the judge, so jemalloc
 //! is installed as in the binary.
 
+use ironcache::serve::run_server;
 use ironcache::test_support::run_server_for_test;
+use ironcache_config::Config;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -56,6 +58,17 @@ impl Client {
         self.run(1, &command);
     }
 
+    /// How many keys the node has.
+    fn keys(&mut self) -> usize {
+        self.0
+            .get_mut()
+            .write_all(b"*1\r\n$6\r\nDBSIZE\r\n")
+            .unwrap();
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        line[1..].trim_end().parse().unwrap()
+    }
+
     fn used_memory(&mut self) -> u64 {
         let mut command = Vec::new();
         add(&mut command, &[b"INFO", b"memory"]);
@@ -80,18 +93,30 @@ fn add(batch: &mut Vec<u8>, words: &[&[u8]]) {
     }
 }
 
-fn node(limit: u64) -> (impl Sized, Vec<Client>) {
+fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    listener.local_addr().unwrap().port()
+}
+
+fn connect(port: u16) -> Vec<Client> {
+    (0..CLIENTS).map(|_| Client::connect(port)).collect()
+}
+
+fn node(limit: u64) -> (impl Sized, Vec<Client>) {
+    let port = free_port();
     let node = run_server_for_test(port, SHARDS);
-    let mut clients: Vec<Client> = (0..CLIENTS).map(|_| Client::connect(port)).collect();
+    let mut clients = connect(port);
     clients[0].set_limit(limit);
     (node, clients)
 }
 
 /// What a command of a test looks like: it adds the one with this number to a batch.
 type Command = fn(&mut Vec<u8>, usize);
+
+fn add_value_of_10_kb(batch: &mut Vec<u8>, i: usize) {
+    let key = format!("l{i:06}");
+    add(batch, &[b"SET", key.as_bytes(), &[b'v'; 10_000]]);
+}
 
 /// Let all clients at once send their part of `commands` commands. Returns the most memory that was
 /// in use in the second half of that. The first half is for the allocator to settle on the new
@@ -156,10 +181,7 @@ fn a_full_node_uses_what_it_may_and_no_more() {
                 add(batch, &words);
             },
         ),
-        ("values of 10 KB", 3_000, 1, |batch, i| {
-            let key = format!("l{i:06}");
-            add(batch, &[b"SET", key.as_bytes(), &[b'v'; 10_000]]);
-        }),
+        ("values of 10 KB", 3_000, 1, add_value_of_10_kb),
     ];
     for (what, commands, per_batch, command) in kinds {
         let most = fill(&mut clients, commands, per_batch, command);
@@ -200,4 +222,46 @@ fn a_node_without_traffic_shrinks_to_a_lower_limit() {
         (LIMIT * 85 / 100..=LIMIT + LIMIT / 10).contains(&used),
         "{used} bytes used, the limit is {LIMIT}"
     );
+}
+
+/// What a save or a start needs for itself is memory in use, too. If it were as much as the data, the node
+/// would evict keys to make room for it.
+#[test]
+fn neither_a_save_nor_a_start_evicts_anything() {
+    // About 24 MB in a node that may use 32 MB.
+    const KEYS: usize = 2_400;
+    let dir = std::env::temp_dir().join(format!("ic-memory-limit-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = || {
+        let port = free_port();
+        let config = Config {
+            port,
+            shards: SHARDS,
+            maxmemory: 2 * LIMIT,
+            data_dir: Some(dir.clone()),
+            ..Config::default()
+        };
+        (run_server(&config).unwrap(), connect(port))
+    };
+
+    let (server, mut clients) = start();
+    fill(&mut clients, KEYS, 1, add_value_of_10_kb);
+    assert_eq!(clients[0].keys(), KEYS, "after the writes");
+    for _ in 0..10 {
+        clients[0].run(1, b"*1\r\n$4\r\nSAVE\r\n");
+    }
+    // Every shard looks at the memory ten times a second.
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(clients[0].keys(), KEYS, "after the saves");
+    drop(clients);
+    server.shutdown_and_join().unwrap();
+
+    let (server, mut clients) = start();
+    assert_eq!(clients[0].keys(), KEYS, "after the start");
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(clients[0].keys(), KEYS, "a while after the start");
+    drop(clients);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }

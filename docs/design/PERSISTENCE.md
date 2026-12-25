@@ -129,46 +129,36 @@ into a false sense of durability:
   until the next good one. Writes that come during a save stay in
   `rdb_changes_since_last_save` after it.
 
-### Yielding snapshot: a bounded save tail, and the fuzzy-consistency decision (#571)
+### How a save goes: frozen tables, a thread per shard, small buffers (#571, #588)
 
-The shipped per-shard dump is **forkless** and **memory-neutral** (a resumable, constant-memory
-`snapshot_chunk` SCAN pull, #60), and it now also **yields the serving shard between snapshot
-chunks** so a `SAVE`/`BGSAVE` does not block the shard for its whole keyspace dump:
+1. **Freeze.** A shard keeps its keys in many small tables (256 for each database), each behind an `Arc`. A
+   save takes a reference to every one of them (`ShardStore::begin_save`). That copies no keys, so it is over
+   at once.
+2. **Write.** Each shard has a thread for its save, `ic-persist-<n>`. It writes one key after the other to
+   the file of the shard, through a buffer of 256 KB. As soon as it has written a table, it lets go of it.
+3. **Serve.** Meanwhile the shard goes on serving. Before it changes a table that the save still needs, it
+   makes a copy for itself and leaves the old one to the save.
+4. **Commit.** When all shards have written their files, the manifest is replaced (next section).
 
-- **Per-chunk borrow + yield.** The dump loop re-acquires the shard's store borrow **per chunk**
-  (not across the whole dump), pulls one bounded `DUMP_CHUNK` batch, releases the borrow, and
-  `yield`s. Between yields the shard's executor services queued writes (its connection serve loops,
-  and -- for a `BGSAVE`, which runs off a spawned task -- its drain loop). So a write homed on a
-  dumping shard is **serviced during the dump instead of blocked until it ends**: the save tail is
-  bounded and predictable (one `DUMP_CHUNK` of work between servicing points) rather than a
-  full-keyspace stall. This is the tail-latency moat versus Redis fork-stalls and Dragonfly
-  snapshot-spikes -- a save no longer causes a p99.9 spike whenever it aligns with writes.
+- **Memory.** A save needs the buffers, and a second copy of the tables that clients write to before the
+  save is through with them. If they write everywhere at once, that is as much again as the data. If they do
+  not write, it is next to nothing, however large the data or a single key is. `maxmemory` does not include
+  the old copies (ADR-0034), so room for them has to be left beside it.
+- **Consistency is deliberately fuzzy between shards.** The file of a shard has its keys as they were at one
+  moment, the freeze. But the shards do not freeze at the same moment, so a snapshot can have a write to one
+  shard and lack an earlier one to another. IronCache is a **cache**: a restore point that is only
+  approximately one moment, and never holds up a request, is worth more than an exact one for which all shards
+  would have to stop. No durability is promised for transactions across keys. This is a conscious decision
+  (#571).
+- **Crash-safety does not depend on that.** The **manifest is written LAST** (tmp -> fsync -> rename, after
+  every per-shard file is durable), and no save touches the files of the one before, so a start loads a
+  complete snapshot, this one or the prior one, never a half-written file or a mix of the two.
 
-- **Consistency is DELIBERATELY fuzzy: an approximate warm-start restore point.** Because writes
-  interleave between chunks, the snapshot is **no longer a strict point-in-time** view even within a
-  single shard (an early chunk may hold a key's pre-write value while a later chunk holds another
-  key's post-write value), and it was already cross-shard fuzzy (each shard dumps at a slightly
-  different instant). We **accept** this: IronCache is a **cache**, so an approximate warm-start
-  restore point that never stalls the request path is worth far more than a strict global
-  point-in-time, and no cross-key transactional durability is promised. This is a conscious decision,
-  not an accident. A strict point-in-time snapshot would require versioning / copy-on-write (the
-  forkless epoch-cut serializer sketched in SNAPSHOT.md), a much larger change deliberately **out of
-  scope** here.
-
-- **The dump stays correct under concurrent mutation.** The chunk cursor is the resize-stable
-  `scan_hash` **threshold** of the next un-examined key (KEYSPACE.md cursor-stability contract), not a
-  table slot index, and the walk rebuilds its sorted order from current contents each chunk. So a key
-  present for the **whole** dump is captured **at least once** (SCAN semantics); a key created or
-  deleted mid-dump may or may not appear. This is the same iterator the replication full-sync already
-  relies on while it awaits shipping each chunk to a replica, and it is unchanged by the per-slot
-  table partition (#570). A regression test drives a dump chunk-by-chunk while inserting (forcing
-  resizes) and deleting between chunks and asserts every stable key survives.
-
-- **Crash-safety is independent of the fuzziness and still holds.** The **manifest is written LAST**
-  (tmp -> fsync -> rename, after every per-shard file is durable), and no save touches the files of the
-  one before (next section), so a boot loads a fully committed (if fuzzy) snapshot or the prior one,
-  never a half-written file or a mix of the two. A CRC mismatch on a shard file is treated as no-snapshot for that file, and a foreign / newer
-  format version fails closed loudly (#530) rather than silently starting empty.
+A shard's file has a header (what kind of file it is, its format version, the shard) and then one record after
+the other: the database, a length, and the key with its value, encoding and deadlines, in the form in which
+replication sends it. The CRC of all that is in the manifest. A record of 4 GiB or more has `0xFFFFFFFF` for its
+length, and the real one in the next 8 bytes. A file with such a record has format version 2, which older versions
+do not read. All others have version 1.
 
 ### Every save has its own files (ADR-0035)
 
@@ -199,7 +189,7 @@ needs room for two snapshots.
 
 Load skips a file that is damaged or missing, so the server has less than the snapshot had, and its next
 save would replace what is left of it. Therefore a start reads all files once before the shards load them
-(`check_snapshot`, on all cores):
+(`check_snapshot`, next section):
 
 - Each **problem** is an error in the log: the manifest is damaged, missing, or of a newer version, a file is
   damaged or missing or cannot be read, or it has keys in databases that the server does not have. The start
@@ -213,63 +203,35 @@ save would replace what is left of it. Therefore a start reads all files once be
 - The id comes from the names, sizes and times of the files, so further starts use the same folder. Nobody
   deletes the folder but the operator.
 
-### Save-backpressure throttle: the concurrent-snapshot p99.9 stopgap (#577)
+### How a start goes
 
-Yielding between chunks (#571) does NOT bound the save tail: the `c7g` tail bench measured a
-catastrophic concurrent-snapshot p99.9 of ~3.5s, because a full-speed dump contends with the datapath
-for the whole save window. `save_backpressure_percent` was introduced on the HYPOTHESIS that throttling
-the save would cut that tail.
+1. **Check** (`check_snapshot`). All cores together read all files once. That finds what is damaged, and which
+   shards of this server have keys in which file.
+2. **Load** (`load_shard`). Each shard reads the files with keys for it, and takes only those. If the server has
+   as many shards as before, that is just the file that the same shard has written, so the shards together
+   read the snapshot once. With another number, most shards read more than one file.
 
-WARNING (measured on c7g, the hypothesis was WRONG): **the throttle makes the tail WORSE, not better.**
-A/B: snapshot p99.9 was 3.5s at `pct=100` (off), 6.8s at `pct=25`, 16.75s at `pct=10`. Throttling
-STRETCHES the save's wall-time, and because the real bottleneck is the save SHARING MEMORY BANDWIDTH
-with the datapath (not CPU duty), a longer save is a LONGER contention window and thus a WORSE tail.
-The knob is retained ONLY for bounding background save CPU when the during-save tail is not a concern;
-it must NOT be used to protect the tail. The actual fix is the per-slot Arc-COW (#588, below).
+Both go through the files with small buffers, so a start needs little more memory than the data takes
+afterwards. A hash, a set or a sorted set is put together element by element in its final form, so the time for it
+only grows with its size. The same code reads what a replica gets from its primary.
 
-- **The knob.** `save_backpressure_percent` is a runtime config value in `1..=100`, **default 100 =
-  no throttle** (a save dumps at full speed, byte-identical to the pre-#577 behavior, so the default
-  deployment is unchanged -- this is strictly opt-in). It is live-settable with
-  `CONFIG SET save-backpressure-percent <1-100>` (validated: a value outside `1..=100` is rejected,
-  never silently clamped) and reported by `CONFIG GET save-backpressure-percent`.
+### The save-backpressure throttle has no effect any more (#577)
 
-- **The throttle.** In the per-shard dump loop (`coordinator::save_shard_local`), after each chunk the
-  loop reads the live percent and, when it is below 100, **sleeps proportionally**:
-  `sleep = chunk_time * (100 - pct) / pct`. The original intent was to share the core `pct : (100 - pct)`
-  so the datapath throughput stays above the offered load. MEASUREMENT DISPROVED this: the bottleneck is
-  not CPU duty but memory bandwidth, so throttling only lengthens the save (and the tail). The per-chunk store borrow
-  is already dropped before the sleep (the no-borrow-across-await contract), so the sleep just lets the
-  shard service its queued writes. `chunk_time` is measured on the shard's **Env monotonic clock** and
-  the sleep is armed on the **Runtime timer seam** (ADR-0003), so the save path carries no `std::time`.
-  At `pct == 100` no sleep is inserted and the loop is byte-identical to the #571 yielding dump.
+`save-backpressure-percent` made the shard sleep between the steps in which it copied its keys for a save.
+Since #588 it copies none, so nothing uses the setting. `CONFIG SET` still takes it (1 to 100), so that
+setups which have it do not fail.
 
-- **The TRADEOFF (honest cost).** Throttling **stretches the save's wall-time to about `1/pct`**: at
-  `pct = 10` a ~2s dump becomes a ~20s wall-time save (the save only gets a tenth of the core). That is
-  fine at a **realistic 5-15 min save cadence** (a 20s save every 10 min is ~3% of the background
-  window, and the tail is protected the whole time), and **wrong at an aggressive every-few-seconds
-  cadence** (a 20s save on a 3s cadence never finishes before the next one is due). **The rule is
-  `save-cadence >> save-duration`**: pick a `pct` low enough to protect the tail but high enough that a
-  throttled save still completes comfortably inside the cadence. When the cadence cannot be relaxed,
-  leave the throttle at 100 (or use a milder `pct`) and rely on the isolation fix below.
+It would not be worth reviving. It was meant to cut the p99.9 latency during a save, which was 3.5s on a c7g. But
+at 25 percent that became 6.8s, and at 10 percent 16.75s: a slower save is in the way for longer. What has helped
+instead:
 
-- **The actual fix that landed: per-slot Arc-COW (#588).** The throttle failed (above); an earlier
-  off-thread-encode attempt (#576 PR-B, #586) ALSO measured no improvement (~3.9s) because it still
-  copied the keyspace on the serving core. What worked is the per-slot Arc copy-on-write (#588): each
-  slot table is an `Arc<HashTable>`; a save `Arc`-clones each slot into a frozen `Send` view read IN
-  PLACE off-core by a dedicated persist thread, with NO O(N) serving-side copy (a write to a frozen
-  slot copies just that slot). Measured on c7g: concurrent-snapshot p99.9 dropped from 3.5s to ~291ms
-  (11.5x). That ~291ms is HISTORICAL -- it is the #588 Arc-COW change alone; the during-save tail was
-  later taken to ~30ms by PR #742 (see docs/bench/TAIL_LATENCY.md for the current record).
-  **SUPERSEDED:** the residual gap to ms-class was long believed to be a FUNDAMENTAL
-  memory-bandwidth-headroom tradeoff of the multi-core datapath, reachable only by shrinking the
-  save's data footprint. That was DISPROVEN by measurement (#676): a pacer built on the bandwidth
-  theory was refuted on c7g and reverted (#740/#741), and a 1-shard-vs-8-shard ablation showed the
-  BIGGER 1-shard save stalling ~60x LESS -- the opposite of any bandwidth story. The real cause was a
-  cross-shard-hop head-of-line block (`__ICSAVE` running inline in each sibling shard's drain loop);
-  PR #742 spawns it off the loop and the during-save p99.9 went 794ms -> 30ms, into Dragonfly's class.
-  The historical framing is kept below for provenance (see CONFIG.md "Dedicated persist core" and
-  #589), but reducing the save footprint (incremental/compressed snapshots) is an optimization,
-  which is deferred. The durable-save tail is COMPETITIVE (sub-second), not category-leading.
+- The frozen tables (#588), for the copying was done by the serving core: 3.5s -> 291ms.
+- Not to keep the other shards waiting (#742). Each shard had handled its part of the save in the loop that
+  also handles the commands from other shards. Now it has a task of its own: 794ms -> 30ms, not far from the
+  19ms of Dragonfly.
+
+For a while the memory bandwidth of the machine was believed to be the limit. Measurements have disproved that
+(#676). docs/bench/TAIL_LATENCY.md has the figures, and CONFIG.md says what a dedicated core for the save does.
 
 ## Open questions
 

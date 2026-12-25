@@ -79,3 +79,16 @@ PERSISTENCE.md has the details.
   reads all files anyway, that is a small part of the time, and a faster checksum
   saves more than it takes.
 - A snapshot that was set aside takes its space until somebody deletes it.
+
+## Amendment (2026-12-25): what a start reads
+
+The decision stands, but two of its consequences have changed:
+
+- The check now also finds out which shards have keys in which file, and a shard
+  loads only the files with keys for it. A server that has as many shards as before
+  reads the snapshot twice, not once for each shard and once more.
+- An older version cannot load a file with a key that takes 4 GiB or more. The
+  length of such a record did not fit its field, which made everything after it
+  unreadable for any version. These files now have a longer length and the format
+  version 2, so an older version does not try to read them: to it they are damaged.
+  All other files are as before.

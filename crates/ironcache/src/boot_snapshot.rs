@@ -13,22 +13,26 @@ use std::path::{Path, PathBuf};
 
 use ironcache_config::Config;
 use ironcache_persist::{Checked, Problem, SnapshotDir};
+use ironcache_server::Layout;
 
 /// The snapshot that a start loads.
 #[derive(Debug, Default)]
 pub struct BootSnapshot {
     /// Where it is.
     pub dir: PathBuf,
+    /// What is in there.
+    pub snapshot: Checked,
     /// The staging dir of an upgrade, which is not needed any more after the start.
     pub delete_after_load: Option<PathBuf>,
-    /// What cannot be loaded.
+    /// What cannot be loaded, here or in the snapshot that was not chosen.
     pub problems: Vec<Problem>,
 }
 
 impl BootSnapshot {
     /// Choose between the snapshot in the data dir and the one in `staging`, where the server before this one
     /// may have left it for an upgrade (`SAVE HANDOFF`, #390). The newer one wins, unless it is damaged and
-    /// the other one is whole or has more keys. What is damaged is set aside.
+    /// the other one is whole or has more keys. What is damaged is set aside. The keys go to the shards where
+    /// `layout` has them.
     ///
     /// # Errors
     ///
@@ -36,9 +40,11 @@ impl BootSnapshot {
     /// is set. Nothing has happened to the files.
     pub fn choose(
         config: &Config,
+        layout: Layout,
         snapshots: &mut SnapshotDir,
         staging: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
+        let shard_of = |key: &[u8]| layout.shard_of(key);
         let data_dir = snapshots.path().to_path_buf();
         for folder in snapshots.set_aside() {
             tracing::warn!(
@@ -51,17 +57,18 @@ impl BootSnapshot {
         let staging = staging.filter(|staging| is_newer(staging, &data_dir));
         let mut staged = Checked::default();
         if let Some(staging) = &staging {
-            staged = ironcache_persist::check_snapshot(staging, config.databases);
+            staged = ironcache_persist::check_snapshot(staging, config.databases, shard_of);
             staged.log(staging);
             if staged.problems.is_empty() {
                 return Ok(BootSnapshot {
                     dir: staging.clone(),
+                    snapshot: staged,
                     delete_after_load: Some(staging.clone()),
                     problems: Vec::new(),
                 });
             }
         }
-        let durable = snapshots.check(config.databases);
+        let durable = snapshots.check(config.databases, shard_of);
         let problem = durable.problems.first().or(staged.problems.first());
         if let (0, Some(problem)) = (durable.usable + staged.usable, problem) {
             anyhow::ensure!(
@@ -78,21 +85,20 @@ impl BootSnapshot {
         }
         let durable_is_better =
             durable.usable > staged.usable || (durable.usable > 0 && durable.problems.is_empty());
-        let mut boot = BootSnapshot {
-            dir: data_dir,
-            delete_after_load: None,
-            problems: staged.problems,
+        let mut problems = staged.problems.clone();
+        let is_kept = |staging: &PathBuf| keep_damaged_handoff(staging, &data_dir, &problems);
+        let delete_after_load = staging.clone().filter(is_kept);
+        problems.extend(durable.problems.iter().cloned());
+        let (dir, snapshot) = match staging {
+            Some(staging) if !durable_is_better => (staging, staged),
+            _ => (data_dir, durable),
         };
-        if let Some(staging) = staging {
-            if keep_damaged_handoff(&staging, &boot) {
-                boot.delete_after_load = Some(staging.clone());
-            }
-            if !durable_is_better {
-                boot.dir = staging;
-            }
-        }
-        boot.problems.extend(durable.problems);
-        Ok(boot)
+        Ok(BootSnapshot {
+            dir,
+            snapshot,
+            delete_after_load,
+            problems,
+        })
     }
 }
 
@@ -108,8 +114,8 @@ fn is_newer(staging: &Path, data_dir: &Path) -> bool {
 
 /// Keep a damaged handoff in the data dir. The staging dir is in memory, and the next upgrade of any server
 /// on this host deletes it. Returns whether it is safe.
-fn keep_damaged_handoff(staging: &Path, boot: &BootSnapshot) -> bool {
-    match ironcache_persist::set_aside(staging, &boot.dir, &boot.problems) {
+fn keep_damaged_handoff(staging: &Path, data_dir: &Path, problems: &[Problem]) -> bool {
+    match ironcache_persist::set_aside(staging, data_dir, problems) {
         Ok(folder) => {
             tracing::error!(
                 folder = %folder.display(),
@@ -185,6 +191,7 @@ mod tests {
     fn choose(config: &Config, data: &Path, staging: &Path) -> anyhow::Result<BootSnapshot> {
         BootSnapshot::choose(
             config,
+            Layout::ranges(1),
             &mut SnapshotDir::open(data),
             Some(staging.to_path_buf()),
         )
@@ -234,6 +241,15 @@ mod tests {
             assert_eq!(boot.problems.len(), problems, "{case}");
             let folders = SnapshotDir::open(&data).set_aside();
             assert_eq!(folders.len(), set_aside, "{case}");
+            // It is what a shard gets from there.
+            let mut store: ShardStore<NullEviction, CountingAccounting> = ShardStore::new(1);
+            let (dir, snapshot) = (&boot.dir, &boot.snapshot);
+            let loaded =
+                ironcache_persist::load_shard(&mut store, dir, snapshot, 0, UnixMillis(0), |_| 0);
+            assert_eq!(loaded.problems, [], "{case}");
+            let is_there = [durable, handoff][usize::from(is_loaded)];
+            let has_key = matches!(is_there, Some(Whole(_) | Damaged(_)));
+            assert_eq!(loaded.keys, u64::from(has_key), "{case}");
         }
     }
 

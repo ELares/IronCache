@@ -198,10 +198,9 @@ pub fn param_specs() -> &'static [ParamSpec] {
             name: "slowlog-max-len",
             kind: SetKind::Runtime,
         },
-        // The save-backpressure throttle (#577, the concurrent-snapshot p99.9 stopgap). RUNTIME-
-        // SETTABLE: `CONFIG SET save-backpressure-percent <1-100>` bounds the fraction of the serving
-        // core a `SAVE`/`BGSAVE` consumes; `100` (the default) is no throttle (byte-identical saves).
-        // A value outside `1..=100` is rejected (never a silent clamp).
+        // The save-backpressure throttle (#577). Accepted, but without an effect since #588
+        // (`DEFAULT_SAVE_BACKPRESSURE_PERCENT`). A value outside `1..=100` is rejected (never a silent
+        // clamp).
         ParamSpec {
             name: "save-backpressure-percent",
             kind: SetKind::Runtime,
@@ -362,7 +361,6 @@ pub fn effective_value(name: &str, runtime: &RuntimeConfig, boot: &Config) -> Op
         "slowlog-log-slower-than" => runtime.slowlog_log_slower_than().to_string(),
         "slowlog-max-len" => runtime.slowlog_max_len().to_string(),
         // The save-backpressure throttle (#577): read the overlay so a `CONFIG SET` is reflected.
-        // `100` = no throttle (the default).
         "save-backpressure-percent" => runtime.save_backpressure_percent().to_string(),
         // Keyspace notifications (PROD-8): render the live overlay flags back to the canonical Redis
         // flag string (the empty string when disabled, the default).
@@ -611,9 +609,8 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
                 SetOutcome::InvalidValue("argument couldn't be parsed into an integer".to_owned())
             }
         },
-        // The save-backpressure throttle (#577): a percent in `1..=100`. `100` = no throttle (the
-        // default). `0` is REJECTED (a zero-percent core budget would sleep forever), as is anything
-        // above 100 or non-numeric -- never a silent clamp, matching the neighboring numeric setters.
+        // The save-backpressure throttle (#577): a percent in `1..=100`. Anything else is REJECTED --
+        // never a silent clamp, matching the neighboring numeric setters.
         "save-backpressure-percent" => match value.parse::<u64>() {
             Ok(pct) if (1..=100).contains(&pct) => {
                 runtime.set_save_backpressure_percent(pct);
@@ -1093,7 +1090,7 @@ mod tests {
     }
 
     /// #577: `save-backpressure-percent` is RUNTIME-SETTABLE. GET reports the live value (default
-    /// 100 = no throttle); SET accepts `1..=100`; `0`, above-100, negative, and garbage are all
+    /// 100); SET accepts `1..=100`; `0`, above-100, negative, and garbage are all
     /// rejected as invalid values (never a silent clamp), leaving the prior value untouched.
     #[test]
     fn apply_set_save_backpressure_percent_is_runtime_settable_and_validated() {

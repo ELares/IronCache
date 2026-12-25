@@ -75,13 +75,13 @@ were found and not yet evicted take memory, at most for one table.
 
 ### During a save
 
-The save thread reads the tables as they were when the save began. The shard may
-not write to a table while they share it, not even a counter, so it first copies a
-table that it has to change. Until then the counters in that table stay as they
-are: uses do not count, and the hand lowers nothing. Storing and evicting keys are
-changes, so a shard that is short of memory soon has its own copy of most tables.
-What only the save still uses does not count towards the limit, because evicting
-keys would not free it.
+The save thread writes one table after the other to the file, as they were when the
+save began. The shard may not write to a table while they share it, not even a
+counter, so it first copies a table that it has to change. Until then, or until the
+save is through with that table, its counters stay as they are: uses do not count,
+and the hand lowers nothing. Storing and evicting keys are changes, so a shard that
+is short of memory soon has its own copy of most tables. What only the save still
+uses does not count towards the limit, because evicting keys would not free it.
 
 ### Redis policy names (#50)
 

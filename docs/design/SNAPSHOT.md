@@ -8,6 +8,9 @@ boundaries, HYBRIDLOG_ENGINE.md), #67 (io_uring streaming writer), #33 (epoch GC
 reclamation interlock), #77 (op-log handoff for replication), #63 (RDB-compatible
 base record format, DURABLE_LOG.md), #100 (crash injection).
 
+> **What is built differs.** Instead of a version for each key, a save uses frozen copies of the tables. See
+> PERSISTENCE.md, "How a save goes". This document is the design from before that.
+
 ## Goal and scope
 
 A point-in-time snapshot must not fork. Redis BGSAVE forks a copy-on-write child

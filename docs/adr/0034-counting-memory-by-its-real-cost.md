@@ -120,3 +120,14 @@ key is (`docs/design/EXPIRATION.md`).
 instructions than before this decision, not a fifth. The timers of deleted keys
 stay until the shard clears them away. It begins with that when there are more than
 one and a half times as many timers as keys with a deadline.
+
+## Amendment (2026-12-25): what a save needs for itself
+
+The decision stands. But one part of a save was not a copy that a shard had left
+to it: it put the files of all shards together in memory before it wrote them, and
+for a moment it had that twice. No shard counts such memory, so it was overhead, and
+a node close to its limit evicted keys to make room for it. With 160 MB of data and a
+limit of 200 MB, one save cost 6,225 of 16,000 keys.
+
+A save now writes through a buffer of 256 KB for each shard, and a start reads in the
+same way (`docs/design/PERSISTENCE.md`). So the overhead hardly changes while they run.
