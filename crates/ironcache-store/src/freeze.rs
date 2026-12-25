@@ -253,6 +253,7 @@ mod tests {
     use ironcache_storage::{
         Admit, CountingAccounting, ExpireWrite, Keyspace, NewValue, Store, UnixMillis,
     };
+    use std::collections::BTreeSet;
 
     const NOW: UnixMillis = UnixMillis(0);
 
@@ -373,8 +374,9 @@ mod tests {
             assert_eq!(store.evict_to_fit(store.used_memory() - 1, NOW), 1);
         }
         assert_eq!(count(&frozen), 100);
-        let mut entries = frozen.iter().flat_map(FrozenSlot::entries);
-        assert!(entries.all(|entry| entry.freq() == 2));
+        let entries = frozen.iter().flat_map(FrozenSlot::entries);
+        let counters: BTreeSet<u8> = entries.map(Entry::freq).collect();
+        assert_eq!(counters, BTreeSet::from([2]));
         drop(frozen);
         store.settle();
         assert_eq!(store.evict_to_fit(0, NOW), 50);

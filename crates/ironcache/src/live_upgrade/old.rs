@@ -571,7 +571,7 @@ mod tests {
         while Answer::Done.write(&mut &*link).is_ok() {
             let question = loop {
                 match reader.message() {
-                    Ok(Message::Put(..) | Message::Gone(..)) => {}
+                    Ok(Message::Put(..) | Message::Gone(..) | Message::Emptied(_)) => {}
                     Ok(Message::Stage) => break Question::Stage,
                     Ok(Message::Cutover) => break Question::Cutover,
                     Ok(Message::Commit) => break Question::Commit,
