@@ -4,7 +4,8 @@
 //!
 //! A shard writes everything into a first file as soon as it has it, while clients still use the old process. What
 //! changes after that goes into small files of its own, like the ones that `snapshot-deltas` is about. So there is
-//! hardly anything left to write when nobody can write to the server any more.
+//! hardly anything left to write when nobody can write to the server any more. Only if a whole database is emptied
+//! or swapped meanwhile, the first file is written again.
 
 use std::io;
 use std::mem::take;
@@ -14,6 +15,7 @@ use ironcache_persist::{
     DeltaManifestEntry, SaveMode, ShardManifestEntry, save_entries, save_frozen_delta,
 };
 use ironcache_storage::UnixMillis;
+use ironcache_store::{BeginsWith, FollowerId};
 
 use crate::persist::{PersistState, SaveGuard, lock};
 use crate::serve::ShardStoreImpl;
@@ -74,6 +76,7 @@ impl TakeoverSave {
         ShardSave {
             save: self,
             shard,
+            follower: None,
             files: 0,
         }
     }
@@ -120,7 +123,9 @@ impl TakeoverSave {
 pub struct ShardSave<'a> {
     save: &'a TakeoverSave,
     shard: u32,
-    /// How many there are.
+    /// This knows what is not in the files yet, as soon as there is a file with everything.
+    follower: Option<FollowerId>,
+    /// How many were written.
     files: u64,
 }
 
@@ -145,27 +150,43 @@ impl ShardSave<'_> {
         } = self.save;
         let dir = &persist.dir;
         let failed = |e: io::Error| format!("cannot save to {}: {e}", dir.display());
-        if self.files == 0 {
-            let entries = store.entries().inspect(|_| still_at_it());
-            let file = save_entries(entries, self.shard, *save_id, dir, now).map_err(failed)?;
-            lock(written).full.push(file);
-            // From here on it keeps a list of what changes.
-            store.enable_dirty_tracking();
-        } else {
-            let count = store.dirty_key_count().unwrap_or(0);
+        let changed = self
+            .follower
+            .and_then(|id| Some((id, store.changed_keys(id)?)));
+        if let Some((id, count)) = changed {
             if count < if is_last { 1 } else { WORTH_A_FILE } {
                 return Ok(());
             }
-            let changed: Vec<_> = store.take_dirty_keys().into_iter().flatten().collect();
+            let news = store.take_news(id);
+            let changed = news.map(|news| news.changed).unwrap_or_default();
             let epochs = (*save_id, self.files);
-            let frozen = store.begin_save();
+            let frozen = store.freeze();
             let file = save_frozen_delta(&frozen, &changed, self.shard, epochs, dir, now);
             drop(frozen);
-            store.end_save();
+            store.settle();
             lock(written).changes.push(file.map_err(failed)?);
+        } else {
+            // It takes the place of the one before, if there is one.
+            let entries = store.entries().inspect(|_| still_at_it());
+            let file = save_entries(entries, self.shard, *save_id, dir, now).map_err(failed)?;
+            let mut written = lock(written);
+            written.full.retain(|file| file.shard != self.shard);
+            written.changes.retain(|file| file.shard != self.shard);
+            written.full.push(file);
+            if let Some(id) = self.follower.take() {
+                store.unfollow(id);
+            }
+            self.follower = Some(store.follow(BeginsWith::Everything));
         }
         self.files += 1;
         Ok(())
+    }
+
+    /// This was all that `store` had to save.
+    pub fn end(self, store: &mut ShardStoreImpl) {
+        if let Some(id) = self.follower {
+            store.unfollow(id);
+        }
     }
 }
 
@@ -174,7 +195,7 @@ mod tests {
     use super::*;
     use crate::serve::fresh_shard_store;
     use ironcache_persist::{check_snapshot, load_shard, read_manifest, write_manifest};
-    use ironcache_storage::{ExpireWrite, NewValue, Store as _};
+    use ironcache_storage::{ExpireWrite, Keyspace as _, NewValue, Store as _};
     use std::path::{Path, PathBuf};
 
     const NOW: UnixMillis = UnixMillis(5_000);
@@ -266,6 +287,42 @@ mod tests {
         let keys = loaded(&dir, 1);
         assert_eq!(keys.len(), WORTH_A_FILE);
         assert!(keys.contains(&pair("1-7", "b")) && keys.contains(&pair("1-8", "a")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn after_a_flush_everything_is_written_again() {
+        let dir = data_dir("flush");
+        let persist = Arc::new(PersistState::in_dir(dir.clone()));
+        let save = TakeoverSave::begin(&persist).unwrap();
+        let mut files = save.of_shard(0);
+        let mut store = store();
+        set(&mut store, "0-before", "a");
+        files.save(&mut store, false, NOW, || ()).unwrap();
+        set(&mut store, "0-before", "b");
+        files.save(&mut store, true, NOW, || ()).unwrap();
+        let written = || {
+            let written = lock(&save.written);
+            (written.full.len(), written.changes.len())
+        };
+        assert_eq!(written(), (1, 1));
+
+        store.flush_db(1);
+        set(&mut store, "0-after", "a");
+        files.save(&mut store, false, NOW, || ()).unwrap();
+        assert_eq!(written(), (1, 0));
+        set(&mut store, "0-last", "a");
+        files.save(&mut store, true, NOW, || ()).unwrap();
+        assert_eq!(written(), (1, 1));
+        files.end(&mut store);
+        assert_eq!(store.followers(), 0);
+
+        save.commit(NOW);
+        save.end();
+        let pair = |key: &str| (key.to_owned(), "a".to_owned());
+        assert_eq!(loaded(&dir, 0), [pair("0-after"), pair("0-last")]);
+        let manifest_and_files = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(manifest_and_files, 3, "the first delta is gone");
         std::fs::remove_dir_all(&dir).ok();
     }
 

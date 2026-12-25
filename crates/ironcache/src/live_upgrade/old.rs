@@ -305,7 +305,8 @@ impl Host {
             if let Err(e) = persist.snapshots().take_back() {
                 tracing::warn!(error = %e, "ironcache: cannot read the manifest of the snapshot");
             }
-            // The shards have forgotten what has changed since the last save.
+            // It may be the one of the new process now, and the shards only know what has changed since the
+            // last one of this process.
             persist.force_needs_base();
         }
         ended

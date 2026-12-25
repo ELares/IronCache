@@ -1308,12 +1308,13 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// told about it.
     ///
     /// They go together with their tables, and new ones take the place of those. So a table that was lent
-    /// is not copied for that, and nothing has to be remembered or looked up for each key.
+    /// is not copied for that, and nothing has to be looked up for each key.
     fn remove_all_of(&mut self, db: u32) -> u64 {
         let db_idx = self.db_index(db);
         // #515 P2 fence, as in `remove_entry`.
         self.drain_barrier();
         self.touch_watches_where(|store, of, key| of == db && store.peek(db, key).is_some());
+        self.tell_followers_of_flush(db_idx);
         if let Some(observer) = &mut self.repl_observer {
             for entry in self.dbs[db_idx].iter().flat_map(|table| table.iter()) {
                 observer.on_remove(db, entry.key());
@@ -1338,9 +1339,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.deadlines.clear(db_idx);
         // Often there are no deadlines left now, and then this frees all timers.
         self.trim_timers(0);
-        for follower in &mut self.followers {
-            follower.note_flush(db_idx, self.slots, removed > 0);
-        }
         removed
     }
 

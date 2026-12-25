@@ -15,8 +15,9 @@
 //! because a key that is written to all the time would be passed on with every table otherwise.
 //!
 //! **Many changes at once.** `FLUSHDB` and `FLUSHALL` are one mark for each database, not a name for each
-//! key. After a `SWAPDB`, the two databases are passed on from scratch. The same happens to a database if
-//! so many of its keys have changed that their names would take too much memory ([`most_names`]).
+//! key, unless there are only [a few](A_FEW). After a `SWAPDB`, the two databases are passed on from
+//! scratch. The same happens to a database if so many of its keys have changed that their names would take
+//! too much memory ([`most_names`]).
 //!
 //! **Order.** The news of one call has to be passed on in the order above, and after the news of the call
 //! before. If a key changes between the call and the moment when the follower looks it up, it is in the
@@ -139,14 +140,11 @@ impl Follower {
         self.names -= take(&mut progress.changed).bytes();
     }
 
-    /// The database `db_idx` has no keys any more, in none of its `tables`. `had_keys` says whether it had
-    /// any just before.
-    pub(crate) fn note_flush(&mut self, db_idx: usize, tables: usize, had_keys: bool) {
-        let progress = &mut self.of_db[db_idx];
-        // Otherwise it has nothing of this database, or will have nothing after what it was told already.
-        progress.emptied |= progress.next > 0 && (had_keys || !progress.changed.is_empty());
-        progress.next = tables;
-        self.names -= take(&mut progress.changed).bytes();
+    /// The database `db_idx` has no keys any more, in none of its `tables`.
+    fn note_flush(&mut self, db_idx: usize, tables: usize) {
+        self.start_over(db_idx);
+        // There is nothing to pass on.
+        self.of_db[db_idx].next = tables;
     }
 
     /// How many keys have changed, if that is all.
@@ -160,6 +158,11 @@ impl Follower {
             .sum()
     }
 }
+
+/// If a database has less than this part of all keys of the shard, one more or less that is emptied does not
+/// matter, and the followers get the names of its keys. Otherwise a small database that is emptied all the
+/// time would make every snapshot a full one: a mark is more than a delta can say.
+const A_FEW: usize = 8;
 
 /// So many bytes of names of changed keys are worth it for a shard whose data takes `used` bytes. If there
 /// are more, it is better to pass on everything than to remember them all.
@@ -271,6 +274,29 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         let most = most_names(self.used);
         for follower in &mut self.followers {
             follower.note(place, key, most);
+        }
+    }
+
+    /// All keys of `db_idx` are about to go at once.
+    pub(crate) fn tell_followers_of_flush(&mut self, db_idx: usize) {
+        if self.followers.is_empty() {
+            return;
+        }
+        let tables = &self.dbs[db_idx];
+        let keys: usize = tables.iter().map(|table| table.len()).sum();
+        if keys > self.len() / A_FEW {
+            for follower in &mut self.followers {
+                follower.note_flush(db_idx, self.slots);
+            }
+            return;
+        }
+        let most = most_names(self.used);
+        for (slot, table) in tables.iter().enumerate() {
+            for entry in table.iter() {
+                for follower in &mut self.followers {
+                    follower.note((db_idx, slot), entry.key(), most);
+                }
+            }
         }
     }
 }
@@ -423,14 +449,39 @@ mod tests {
             (vec![0, 1], false, vec![(1, "new".to_owned())])
         );
 
-        // There was nothing in the first one, so nothing has changed.
+        // There was nothing in it, so nothing has changed.
         store.flush_db(0);
         assert_eq!(store.changed_keys(id), Some(0));
-        // Here the follower still has the key.
+        // Here the follower still has a key.
         assert!(store.delete(1, b"new", NOW));
         store.flush_db(1);
         let news = store.take_news(id).unwrap();
-        assert_eq!(summary(&news), (vec![1], false, vec![]));
+        let changed = vec![(1, "new".to_owned())];
+        assert_eq!(summary(&news), (vec![], false, changed));
+    }
+
+    #[test]
+    fn a_small_database_that_is_emptied_is_a_few_changed_keys() {
+        let mut store = test_store(2, 256);
+        for i in 0..70 {
+            put(&mut store, 0, &i.to_string());
+        }
+        let id = store.follow(BeginsWith::Everything);
+        for i in 0..10 {
+            put(&mut store, 1, &i.to_string());
+        }
+        store.take_news(id).unwrap();
+        assert_eq!(store.flush_db(1), 10);
+        assert_eq!(store.changed_keys(id), Some(10));
+        let news = store.take_news(id).unwrap();
+        assert!(news.changed.iter().all(|(db, _)| db == 1));
+
+        // One more, and it is not that small any more.
+        for i in 0..11 {
+            put(&mut store, 1, &i.to_string());
+        }
+        assert_eq!(store.flush_db(1), 11);
+        assert_eq!(store.changed_keys(id), None);
     }
 
     #[test]

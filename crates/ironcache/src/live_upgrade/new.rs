@@ -14,7 +14,7 @@ use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_runtime::bootstrap::AcceptGate;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_storage::{Store as _, UnixMillis};
+use ironcache_storage::{Keyspace as _, Store as _, UnixMillis};
 use tokio::sync::watch;
 
 use super::save::{ShardSave, TakeoverSave};
@@ -103,8 +103,6 @@ impl Arrival {
                 let _ = Answer::Failed(&why).write(&mut &link);
                 self.give_up(shard, &why);
             }
-            // The next save is a full one anyway.
-            store.disable_dirty_tracking();
         }
 
         // Every shard has been told to take over once all of them are here.
@@ -214,9 +212,18 @@ pub(super) fn receive(
                 store.delete(db, &key, now());
                 continue;
             }
+            Message::Emptied(db) => {
+                store.flush_db(db);
+                continue;
+            }
             Message::Stage => false,
             Message::Cutover => true,
-            Message::Commit => return Ok(()),
+            Message::Commit => {
+                if let Some(save) = save {
+                    save.end(store);
+                }
+                return Ok(());
+            }
         };
         if let Some(save) = &mut save {
             let mut heard = clock.now();
