@@ -18,7 +18,7 @@ use ironcache_cluster::SlotMap;
 use ironcache_config::ClusterTopology;
 use ironcache_raft::{ConfigCmd, FoundingNode};
 use ironcache_runtime::{Runtime, TokioRuntime};
-use ironcache_server::{ProposeOutcome, RaftHandle};
+use ironcache_server::{ProposeOutcome, RaftHandle, View};
 
 /// How often to look whether there is something to do.
 const LOOK: Duration = Duration::from_millis(200);
@@ -49,7 +49,7 @@ async fn form(cluster: Arc<SlotMap>, raft: RaftHandle, nodes: Vec<FoundingNode>)
     while cluster.current_epoch() == 0 {
         // A node that has been started again hears a moment later what is decided already.
         let status = raft.status();
-        if status.is_leader() && status.has_caught_up {
+        if status.is_leader() && status.view == View::Shown {
             let nodes = nodes.clone();
             let outcome = raft.propose(ConfigCmd::Form { nodes }).await;
             if matches!(outcome, ProposeOutcome::Committed(_)) && cluster.current_epoch() == 1 {

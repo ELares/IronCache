@@ -6,7 +6,7 @@
 //!
 //! **Positions.** Every shard counts its changes ([`Replication::set_head`]). A copy of a shard is at the
 //! position `n` if it has everything that had changed when the count was `n`. The count begins with the
-//! process, so a position says nothing to another run of the node.
+//! process, so a position says nothing without the run that it belongs to ([`Point`]).
 //!
 //! **Time.** A copy is as old as the last moment at which nothing was missing. All times are those of one
 //! clock ([`Replication::now`]).
@@ -23,11 +23,29 @@ use tokio::sync::futures::Notified;
 
 use crate::pairing::{Pairing, Pairs};
 
+/// Everything that a node had at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Point {
+    /// In which run of the node that was ([`new_run`]).
+    pub run: u64,
+    /// How many changes all its shards had had by then in this run.
+    pub position: u64,
+}
+
+/// The number of a run of a node that begins `millis` milliseconds after the beginning of 1970. That of a later run is
+/// greater, and `random` sees to it that no other one has the same, whatever somebody does to the clock.
+#[must_use]
+pub fn new_run(millis: u64, random: u64) -> u64 {
+    (millis << 20) | (random >> 44)
+}
+
 /// How far one shard is with its copy of another one. Only the task that makes the copy writes this.
 #[derive(Debug, Default)]
 pub struct PairCopy {
     /// How many connections there are for it. There can be two for a moment, if one takes the place of another.
     links: AtomicU32,
+    /// The run of the source in which this copy has begun.
+    run: AtomicU64,
     /// The copy has all changes up to this one.
     position: AtomicU64,
     /// When that was all there was ([`to_time`]). 0: never.
@@ -55,6 +73,11 @@ impl PairCopy {
         self.position.store(0, Ordering::Release);
         self.head.store(0, Ordering::Release);
         self.is_mixed.store(false, Ordering::Release);
+    }
+
+    /// The copy that has just begun ([`Self::begin`]) is one of what the source has in its run `run`.
+    pub fn set_run(&self, run: u64) {
+        self.run.store(run, Ordering::Release);
     }
 
     /// The target has everything that had changed up to `position`, which was the last change at the time `at`.
@@ -110,7 +133,12 @@ impl PairCopy {
 
     /// Whether it has everything up to the change `head`.
     fn has(&self, head: u64) -> bool {
-        self.complete_at.load(Ordering::Acquire) > 0 && self.position() >= head
+        self.is_complete() && self.position() >= head
+    }
+
+    /// Whether it has had everything at some time since it has begun.
+    fn is_complete(&self) -> bool {
+        self.complete_at.load(Ordering::Acquire) > 0
     }
 }
 
@@ -161,6 +189,20 @@ impl NodeCopy {
             .by_source()
             .filter_map(|targets| targets.iter().map(PairCopy::position).min())
             .sum()
+    }
+
+    /// What the copy has of the other node. `None`: some part of it is not complete, or not from the same run of that
+    /// node as the others.
+    #[must_use]
+    pub fn point(&self) -> Option<Point> {
+        let run_of = |pair: &PairCopy| pair.run.load(Ordering::Acquire);
+        let run = self.pairs.iter().next().map(run_of)?;
+        let mut pairs = self.pairs.iter();
+        let is_whole = pairs.all(|pair| pair.is_complete() && run_of(pair) == run);
+        is_whole.then(|| Point {
+            run,
+            position: self.position(),
+        })
     }
 
     /// How many changes the whole copy does not have, as far as the source has said that.
@@ -278,7 +320,7 @@ const NOT_COUNTED: usize = usize::MAX;
 /// What a node knows about its copies.
 #[derive(Debug)]
 pub struct Replication {
-    run: Box<str>,
+    run: u64,
     clock: SystemEnv,
     /// How many changes each shard has had.
     heads: Box<[OnceLock<Arc<AtomicU64>>]>,
@@ -301,11 +343,11 @@ pub struct Replication {
 }
 
 impl Replication {
-    /// For a node with so many shards. `run` is the id of this run of the server.
+    /// For a node with so many shards. `run` is the number of this run of it ([`new_run`]).
     #[must_use]
-    pub fn new(run: &str, shards: usize) -> Self {
+    pub fn new(run: u64, shards: usize) -> Self {
         Replication {
-            run: run.into(),
+            run,
             clock: SystemEnv::new(),
             heads: (0..shards).map(|_| OnceLock::new()).collect(),
             replicas: Mutex::default(),
@@ -319,10 +361,25 @@ impl Replication {
         }
     }
 
-    /// The id of this run of the server.
+    /// The number of this run of the node.
     #[must_use]
-    pub fn run(&self) -> &str {
-        &self.run
+    pub fn run(&self) -> u64 {
+        self.run
+    }
+
+    /// Everything that this node has now.
+    #[must_use]
+    pub fn point(&self) -> Point {
+        Point {
+            run: self.run,
+            position: self.heads().iter().sum(),
+        }
+    }
+
+    /// Whether all shards count their changes. They begin with that when they have loaded their data.
+    #[must_use]
+    pub fn has_all_heads(&self) -> bool {
+        self.heads.iter().all(|head| head.get().is_some())
     }
 
     /// The time, by the clock of everything in here.
@@ -561,6 +618,8 @@ mod tests {
     use std::pin::pin;
     use std::task::{Context, Waker};
 
+    const RUN: u64 = 7;
+
     fn at(millis: u64) -> Monotonic {
         Monotonic::from_since_origin(Duration::from_millis(millis))
     }
@@ -571,7 +630,7 @@ mod tests {
 
     /// A node with so many shards, which are at these changes.
     fn at_changes<const N: usize>(heads: [u64; N]) -> (Arc<Replication>, [Arc<AtomicU64>; N]) {
-        let replication = Arc::new(Replication::new("a run", N));
+        let replication = Arc::new(Replication::new(RUN, N));
         let heads = heads.map(|head| Arc::new(AtomicU64::new(head)));
         for (shard, head) in heads.iter().enumerate() {
             replication.set_head(shard, Arc::clone(head));
@@ -614,6 +673,58 @@ mod tests {
         assert_eq!((copy.age(at(1000)), copy.position()), (None, 100));
         assert!(!copy.has(&[0, 0]));
         assert_eq!(copy.missing(&[100, 102]), 102);
+    }
+
+    #[test]
+    fn a_later_run_has_a_greater_number() {
+        let runs = [
+            new_run(1_700_000_000_000, 0),
+            new_run(1_700_000_000_000, u64::MAX),
+            new_run(1_700_000_000_001, 0),
+        ];
+        assert!(runs.is_sorted_by(|a, b| a < b));
+    }
+
+    #[test]
+    fn a_copy_is_one_of_a_single_run_of_the_other_node() {
+        let copy = NodeCopy::new("a", pairing(1, 2));
+        let [first, second] = [0, 1].map(|target| copy.pair(0, target));
+        for (pair, position) in [(first, 5), (second, 4)] {
+            assert_eq!(copy.point(), None);
+            pair.set_run(RUN);
+            pair.complete(position, at(0));
+        }
+        let point = |run, position| Some(Point { run, position });
+        assert_eq!(copy.point(), point(RUN, 4));
+        // What comes next does not take away what is there.
+        first.set_head(9);
+        first.is_getting_mixed();
+        assert_eq!(copy.point(), point(RUN, 4));
+
+        // The other node was started again, and this one copies it from scratch.
+        first.begin();
+        first.set_run(RUN + 1);
+        assert_eq!(copy.point(), None);
+        first.complete(3, at(1));
+        assert_eq!(copy.point(), None);
+        second.begin();
+        second.set_run(RUN + 1);
+        second.complete(2, at(1));
+        assert_eq!(copy.point(), point(RUN + 1, 2));
+    }
+
+    #[test]
+    fn a_node_has_what_all_its_shards_have() {
+        let replication = Replication::new(RUN, 2);
+        let heads = [3, 4].map(|head| Arc::new(AtomicU64::new(head)));
+        for (shard, head) in heads.iter().enumerate() {
+            assert!(!replication.has_all_heads());
+            replication.set_head(shard, Arc::clone(head));
+        }
+        assert!(replication.has_all_heads());
+        heads[1].fetch_add(1, Ordering::Release);
+        let (run, position) = (RUN, 8);
+        assert_eq!(replication.point(), Point { run, position });
     }
 
     #[test]

@@ -88,6 +88,12 @@ pub trait StateMachine {
     /// last snapshot, once a leader says what is committed. Until then the state of the machine is one of long ago,
     /// and one that others act on should not be shown to them. The default does nothing.
     fn caught_up(&mut self) {}
+
+    /// Whether the others see the state of the machine. It may keep it to itself for some time after a start, but not
+    /// again after that.
+    fn is_shown(&self) -> bool {
+        true
+    }
 }
 
 /// The trivial default [`StateMachine`]: it interprets NO payload and merely counts

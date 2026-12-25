@@ -276,15 +276,39 @@ pub struct Status {
     pub last_applied: u64,
     /// How many entries the state machine has applied (the apply witness).
     pub applied_count: u64,
-    /// Whether this node has applied everything that was committed before it started. Before that its state machine
-    /// has the state of some earlier time ([`RaftNode::has_caught_up`]).
-    pub has_caught_up: bool,
+    /// What the rest of this node sees of what the cluster has decided.
+    pub view: View,
     /// The leader this node currently recognizes for its term, if any (HA-9
     /// leader-forwarding). Mirrors the engine's passive [`RaftNode::leader_id`] record:
     /// `Some(self)` on a leader, the recognized peer on a follower, `None` on a
     /// candidate / just-stepped-down node. A follower forwards a proposal to this peer;
     /// [`NodeHandle::leader_hint`] resolves it to a `host:port` via the static peer map.
     pub leader_id: Option<NodeId>,
+}
+
+/// What the rest of a node sees of what the cluster has decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// Nothing, because the node does not know it itself. It was started a moment ago, and has not applied everything yet
+    /// that was committed before ([`RaftNode::has_caught_up`]).
+    Unknown,
+    /// Nothing, although the node knows it by now. Its state machine has a reason for that
+    /// ([`StateMachine::is_shown`]).
+    Held,
+    /// Everything. From now on that stays so.
+    Shown,
+}
+
+impl View {
+    fn of<S: RaftStorage, M: StateMachine>(raft: &RaftNode<S, M>) -> Self {
+        if !raft.has_caught_up() {
+            View::Unknown
+        } else if raft.state_machine().is_shown() {
+            View::Shown
+        } else {
+            View::Held
+        }
+    }
 }
 
 impl Status {
@@ -402,7 +426,11 @@ impl NodeHandle {
             commit_index: 0,
             last_applied: 0,
             applied_count: 0,
-            has_caught_up: leader_id.is_some(),
+            view: if leader_id.is_some() {
+                View::Shown
+            } else {
+                View::Unknown
+            },
             leader_id,
         };
         let (status_tx, status_rx) = watch::channel(status);
@@ -686,7 +714,7 @@ where
             commit_index: raft.commit_index(),
             last_applied: raft.last_applied(),
             applied_count: raft.applied_count(),
-            has_caught_up: raft.has_caught_up(),
+            view: View::of(&raft),
             leader_id: raft.leader_id(),
         };
         let (status_tx, status_rx) = watch::channel(initial);
@@ -1429,7 +1457,7 @@ where
             commit_index: self.raft.commit_index(),
             last_applied: self.raft.last_applied(),
             applied_count: self.raft.applied_count(),
-            has_caught_up: self.raft.has_caught_up(),
+            view: View::of(&self.raft),
             leader_id: self.raft.leader_id(),
         };
         let leader_before = self.status_tx.borrow().leader_id;
@@ -2223,7 +2251,7 @@ mod tests {
             },
             LogEntry {
                 term: 10,
-                index: 25,
+                index: 26,
                 payload: EntryPayload::Config(ConfigCmd::Form { nodes: vec![] }),
             },
             // HA-3d: a LogEntry of every MembershipChange shape inside a ConfigChange

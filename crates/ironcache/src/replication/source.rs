@@ -1308,7 +1308,7 @@ mod tests {
             target.connect().await.unwrap();
             target.unit().await;
             let map = ctx.cluster.clone().unwrap();
-            map.fail_over(PRIMARY, REPLICA).unwrap();
+            map.fail_over(PRIMARY, REPLICA, None).unwrap();
             end_all();
             while target.message().await.is_some() {}
             let why = format!("this node is a replica of {REPLICA} itself");
@@ -1356,7 +1356,7 @@ mod tests {
         let gone = "this node does not have all of these slots";
         assert_eq!(says(one_slot), gone);
         assert_eq!(says(|_| ()), "");
-        map.fail_over(PRIMARY, REPLICA).unwrap();
+        map.fail_over(PRIMARY, REPLICA, None).unwrap();
         let expected = "this node is a replica of bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb itself";
         assert_eq!(says(|_| ()), expected);
     }

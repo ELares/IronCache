@@ -18,7 +18,7 @@ use core::time::Duration;
 use ironcache_clusterbus::PeerEndpoint;
 use ironcache_raft::{ConfigCmd, EntryPayload, MembershipChange, NodeId};
 
-use crate::{ClusterConfig, MembershipOutcome, NodeHandle, Status};
+use crate::{ClusterConfig, MembershipOutcome, NodeHandle, Status, View};
 
 /// So long a proposal waits for a leader if there is none. An election takes one to two seconds, and now and then nobody
 /// wins the first one.
@@ -149,13 +149,13 @@ impl RaftHandle {
     }
 
     /// Waits until THIS node has applied the entry `index` to its own state machine, and shows it
-    /// ([`Status::has_caught_up`]). That may be a little after [`propose`](RaftHandle::propose) has said that it is
+    /// ([`View::Shown`]). That may be a little after [`propose`](RaftHandle::propose) has said that it is
     /// committed: a follower that has forwarded a proposal learns of the commit with the next message of the leader.
     ///
     /// It has no time limit of its own. `false`: the control plane has stopped before that.
     pub async fn applied(&self, index: u64) -> bool {
         let mut status = self.inner.status.clone();
-        let applied = status.wait_for(|now| now.has_caught_up && now.last_applied >= index);
+        let applied = status.wait_for(|now| now.view == View::Shown && now.last_applied >= index);
         applied.await.is_ok()
     }
 
@@ -218,7 +218,7 @@ mod tests {
                 commit_index: 0,
                 last_applied: 0,
                 applied_count: 0,
-                has_caught_up: false,
+                view: View::Unknown,
                 leader_id: None,
             });
             let raft = RaftHandle::new(NodeHandle {

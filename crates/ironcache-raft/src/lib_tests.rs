@@ -3653,9 +3653,12 @@ impl StateMachine for ConfigSm {
             ConfigCmd::SetPrimary { node, primary } => {
                 let _ = self.map.set_primary(node, primary);
             }
-            ConfigCmd::FailOver { from, to } => {
+            ConfigCmd::FailOver { from, to, run } => {
                 // The OLD primary's owns() goes false on apply: the split-brain fence.
-                let _ = self.map.fail_over(from, to);
+                let _ = self.map.fail_over(from, to, *run);
+            }
+            ConfigCmd::Serves { node, run } => {
+                let _ = self.map.serves(node, *run);
             }
             ConfigCmd::AssignReplica { .. } | ConfigCmd::PromoteReplica { .. } => {
                 unreachable!("only in the logs of older versions, which no test here has")
@@ -4593,6 +4596,7 @@ fn run_failover_split_brain_gate(
         ConfigCmd::FailOver {
             from: slot_id(owner),
             to: slot_id(new_primary),
+            run: None,
         },
     );
     for _ in 0..25 {

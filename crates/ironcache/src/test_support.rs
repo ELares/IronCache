@@ -150,7 +150,7 @@ pub(crate) fn one_of_two_at(
     });
     ctx.info.cluster_node_id = me;
     ctx.cluster = Some(Arc::new(map));
-    let replication = ironcache_repl::status::Replication::new("a run", 1);
+    let replication = ironcache_repl::status::Replication::new(1, 1);
     ctx.replication = Some(Arc::new(replication));
     ctx
 }

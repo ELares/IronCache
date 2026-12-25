@@ -151,7 +151,7 @@ mod tests {
         assert_says(&ctx, &["GET b"], "nothing");
         assert!(!may_read(&ctx, 15495) && may_read(&ctx, 3300));
         // It is the primary now.
-        map.fail_over(PRIMARY, REPLICA).unwrap();
+        map.fail_over(PRIMARY, REPLICA, None).unwrap();
         assert_says(&ctx, &["GET b", "SET b v", "FLUSHALL"], "nothing");
     }
 
@@ -169,7 +169,7 @@ mod tests {
             yield_now().await;
             assert!(waiting.iter().all(|command| !command.is_finished()));
             let map = ctx.cluster.as_ref().unwrap();
-            map.fail_over(PRIMARY, REPLICA).unwrap();
+            map.fail_over(PRIMARY, REPLICA, None).unwrap();
             drop(transaction);
             let mut said = Vec::new();
             for command in waiting {
@@ -198,7 +198,7 @@ mod tests {
         // A primary has nothing but what it has.
         link.begin();
         let map = ctx.cluster.as_ref().unwrap();
-        map.fail_over(PRIMARY, REPLICA).unwrap();
+        map.fail_over(PRIMARY, REPLICA, None).unwrap();
         assert!(!is_incomplete(&ctx));
     }
 }

@@ -246,12 +246,12 @@ mod tests {
             let is_passive = || shard.store().borrow().is_passive();
             until(is_passive).await;
             // This has happened long ago, and the node hears of it only now.
-            shard.map.fail_over(PRIMARY, REPLICA).unwrap();
+            shard.map.fail_over(PRIMARY, REPLICA, None).unwrap();
             until(|| !is_passive()).await;
             assert_eq!(held(&shard), ["a=0"]);
 
             // Here it is not over so soon.
-            shard.map.fail_over(REPLICA, PRIMARY).unwrap();
+            shard.map.fail_over(REPLICA, PRIMARY, None).unwrap();
             let mut source = primary.accept().await;
             assert!(is_passive());
             assert_eq!(held(&shard), ["a=0"]);
@@ -260,7 +260,7 @@ mod tests {
             source.arrives(1).await;
             assert_eq!(held(&shard), ["b=1"]);
             // When it takes the place of its primary, it goes on with what it has.
-            shard.map.fail_over(PRIMARY, REPLICA).unwrap();
+            shard.map.fail_over(PRIMARY, REPLICA, None).unwrap();
             source.until_closed().await;
             until(|| !is_passive()).await;
             assert_eq!(held(&shard), ["b=1"]);

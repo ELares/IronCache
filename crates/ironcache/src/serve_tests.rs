@@ -940,7 +940,7 @@ fn a_write_needs_enough_good_replicas() {
 /// The context of a node in a cluster with the slots of [`redirect_map`]. It wants to have `least` good replicas, and
 /// has `good` of them.
 fn guardrail_ctx(least: u32, good: usize) -> ServerContext {
-    let replication = Arc::new(Replication::new("a run", 1));
+    let replication = Arc::new(Replication::new(1, 1));
     let now = replication.now();
     let replicas: Vec<Link> = (0..good)
         .map(|i| {
@@ -1376,14 +1376,18 @@ fn a_replica_only_takes_over_if_it_has_everything() {
     let link = link_to_primary(&ctx);
     is_refused();
     complete(&ctx, &link);
-    let commands = build_failover(&ctx, &[]).unwrap();
-    assert_eq!(
-        commands,
-        [ironcache_raft::ConfigCmd::FailOver {
+    let map = ctx.cluster.as_ref().unwrap();
+    for run in [None, Some(5)] {
+        if let Some(run) = run {
+            map.serves(PRIMARY, run).unwrap();
+        }
+        let expected = ironcache_raft::ConfigCmd::FailOver {
             from: PRIMARY.to_owned(),
             to: REPLICA.to_owned(),
-        }]
-    );
+            run,
+        };
+        assert_eq!(build_failover(&ctx, &[]).unwrap(), [expected]);
+    }
     link.begin();
     is_refused();
     complete(&ctx, &link);
@@ -1415,7 +1419,7 @@ fn replica_serves_readonly_read_locally() {
 #[test]
 fn a_replica_that_has_taken_over_serves_everything() {
     let (map, key) = redirect_map_of_a_replica();
-    map.fail_over(RID_B, RID_A).unwrap();
+    map.fail_over(RID_B, RID_A, None).unwrap();
     let commands: [&[&[u8]]; 2] = [&[b"GET", key.as_bytes()], &[b"SET", key.as_bytes(), b"v"]];
     for command in commands {
         let route = route::classify(command[0]);

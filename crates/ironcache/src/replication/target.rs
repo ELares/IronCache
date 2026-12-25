@@ -827,7 +827,7 @@ mod tests {
             source.welcome(1, 7, false).await;
             source.send(&[put("a", "1"), complete(5)]).await;
             source.arrives(5).await;
-            shard.map.fail_over(PRIMARY, REPLICA).unwrap();
+            shard.map.fail_over(PRIMARY, REPLICA, None).unwrap();
             source.send(&[gone("a"), complete(9)]).await;
             source.until_closed().await;
             timeout(LONG, copying).await.unwrap().unwrap();
