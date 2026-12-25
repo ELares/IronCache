@@ -6,7 +6,7 @@
 //! PUBSUB, plus the close-path subscription deregistration. Behavior-preserving relocation: the
 //! bodies are byte-identical to their former in-`serve.rs` definitions.
 
-use super::{ShardState, ascii_upper, encode_into, purge_conn_tracking, shard_pubsub};
+use super::{ShardState, ascii_upper, encode_into, shard_pubsub};
 use crate::coordinator;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::{ConnState, ProtoVersion, Request};
@@ -550,11 +550,6 @@ fn ping_subscribed_reply(request: &Request) -> ironcache_server::Value {
 /// the connection's subscriptions are home-shard-local, so this runs on the connection's home
 /// shard. A no-op when not subscribed.
 pub(crate) fn deregister_all_subscriptions(conn: &ConnState) {
-    // CLIENT TRACKING (#409): purge this connection from the per-shard tracking table on close, so a
-    // later write never pushes an invalidation to a gone connection. A no-op (no alloc) when no
-    // tracking client ever used this shard; runs regardless of the pub/sub state below.
-    purge_conn_tracking(conn.id);
-
     if conn.sub_channels.is_empty()
         && conn.sub_patterns.is_empty()
         && conn.sub_shard_channels.is_empty()

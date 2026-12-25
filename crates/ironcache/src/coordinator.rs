@@ -32,10 +32,12 @@ use crate::locks::{self, Held, LockSet};
 use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_state, shard_store};
 use crate::session::Refusal;
 use ironcache_env::Clock;
+use ironcache_observe::ClientHandle;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
+use ironcache_server::tracking::{self, OnBehalf, Tracking};
 // `Admit` (evict_to_fit) + `Store` (used_memory) are brought into scope for the load-on-boot
 // maxmemory enforcement (durability fix #4); the concrete shard store implements both.
 use ironcache_server::{
@@ -143,6 +145,17 @@ pub enum ShardWork {
     Wait(Box<crate::blocking::Wait>),
     /// The client with this place does not wait here any longer.
     StopWaiting(u64),
+    /// Do this work, and mind that it is for this client ([`tracking::on_behalf`]).
+    OnBehalf(OnBehalf, Box<ShardWork>),
+    /// This is how a client has its keys tracked from now on ([`tracking::set`]).
+    Track {
+        /// The client.
+        client: Arc<ClientHandle>,
+        /// How, or `None` for not at all.
+        tracking: Option<Box<Tracking>>,
+        /// Where to say that it is done.
+        done: oneshot::Sender<()>,
+    },
 }
 
 impl ShardWork {
@@ -166,7 +179,11 @@ impl ShardWork {
             }
             ShardWork::Step(step) => set = step.touches.clone(),
             ShardWork::Wait(wait) => set = wait.touches(),
-            ShardWork::Session(_) | ShardWork::Unwatch(_) | ShardWork::StopWaiting(_) => {}
+            ShardWork::OnBehalf(_, work) => return work.touches(),
+            ShardWork::Session(_)
+            | ShardWork::Unwatch(_)
+            | ShardWork::StopWaiting(_)
+            | ShardWork::Track { .. } => {}
         }
         set
     }
@@ -213,6 +230,8 @@ impl ShardReply {
 pub struct Inbox {
     queues: Arc<[mpsc::Sender<ShardWork>]>,
     in_session: bool,
+    /// Whose commands go this way. Each connection has an `Inbox` of its own.
+    client: OnBehalf,
 }
 
 impl std::ops::Deref for Inbox {
@@ -228,17 +247,54 @@ impl From<Vec<mpsc::Sender<ShardWork>>> for Inbox {
         Inbox {
             queues: queues.into(),
             in_session: false,
+            client: OnBehalf::NOBODY,
         }
     }
 }
 
 impl Inbox {
-    /// The inbox of a session, which leads to the tasks that hold its locks.
-    pub(crate) fn of_session(queues: Vec<mpsc::Sender<ShardWork>>) -> Self {
+    /// The inbox of a session, which leads to the tasks that hold its locks. It is for the same client as
+    /// this one.
+    pub(crate) fn of_session(&self, queues: Vec<mpsc::Sender<ShardWork>>) -> Self {
         Inbox {
             queues: queues.into(),
             in_session: true,
+            client: self.client,
         }
+    }
+
+    /// From now on, this is for commands of `client`.
+    pub(crate) fn work_for(&mut self, client: OnBehalf) {
+        self.client = client;
+    }
+
+    /// The same inbox for a part of a command that reads what the client has not asked for.
+    pub(crate) fn not_reading(&self) -> Self {
+        Inbox {
+            client: self.client.not_reading(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether the client wants to hear of changes to what it reads.
+    pub(crate) fn remembers(&self) -> bool {
+        self.client.remembers()
+    }
+
+    /// Have a shard do something for the client. This waits as long as its queue is full. `false` if the
+    /// shard is gone. (What is for nobody in particular goes straight into a queue.)
+    pub(crate) async fn send(&self, shard: usize, work: ShardWork) -> bool {
+        let work = if self.client == OnBehalf::NOBODY {
+            work
+        } else {
+            ShardWork::OnBehalf(self.client, Box::new(work))
+        };
+        self.queues[shard].send(work).await.is_ok()
+    }
+
+    /// Do something for the client on this shard.
+    pub(crate) fn on_behalf<T>(&self, work: impl FnOnce() -> T) -> T {
+        tracking::on_behalf(self.client, work)
     }
 
     /// Whether this leads to a session. What comes by it has been let in already ([`let_in`]).
@@ -821,6 +877,20 @@ pub(crate) fn run_shard_work(
             wait.run(ctx, ShardId { index, total });
         }
         ShardWork::StopWaiting(place) => crate::blocking::leave(place),
+        ShardWork::OnBehalf(client, work) => {
+            tracking::on_behalf(client, || {
+                run_shard_work(ctx, inbox, shard_index, *work, held, in_session);
+            });
+            return;
+        }
+        ShardWork::Track {
+            client,
+            tracking,
+            done,
+        } => {
+            tracking::set(&client, tracking.as_deref());
+            let _ = done.send(());
+        }
     }
     follow_up(ctx, inbox, shard_index, held);
 }
@@ -1249,10 +1319,7 @@ pub async fn dispatch_via_send(
         db,
         reply: tx,
     };
-    if inbox[target].send(work).await.is_err() {
-        return None;
-    }
-    Some(rx)
+    inbox.send(target, work).await.then_some(rx)
 }
 
 /// As [`dispatch_via_send`] but takes the request BY VALUE (no clone) -- used by the #674 drain, which
@@ -1269,10 +1336,7 @@ pub async fn dispatch_via_send_owned(
         db,
         reply: tx,
     };
-    if inbox[target].send(work).await.is_err() {
-        return None;
-    }
-    Some(rx)
+    inbox.send(target, work).await.then_some(rx)
 }
 
 /// The COALESCED send (#674): enqueue ONE [`ShardWork::Batch`] of `requests` (all for owning shard
@@ -1292,10 +1356,7 @@ pub async fn dispatch_batch_send(
         db,
         reply: tx,
     };
-    if inbox[target].send(work).await.is_err() {
-        return None;
-    }
-    Some(rx)
+    inbox.send(target, work).await.then_some(rx)
 }
 
 /// The AWAIT half of a cross-shard hop: await the reply from [`dispatch_via_send`] and encode it
@@ -1354,9 +1415,8 @@ pub async fn dispatch_one_value(inbox: &Inbox, target: usize, request: &Request,
         db,
         reply: tx,
     };
-    if inbox[target].send(work).await.is_err() {
-        return Value::error(shard_unavailable_error());
-    }
+    // If the shard is gone, so is the sending end of the reply.
+    let _ = inbox.send(target, work).await;
     match rx.await {
         Ok(reply) => reply.value,
         Err(_) => Value::error(shard_unavailable_error()),
@@ -1554,13 +1614,10 @@ pub async fn fan_out_split(
             db,
             reply: tx,
         };
-        // Await-on-full back-pressure. A send error means the owning shard's receiver is
-        // gone (shutdown / shard died): record a shard-unavailable reply for it directly.
-        if inbox[shard].send(work).await.is_err() {
-            replies.push((shard, shard_unavailable_reply()));
-        } else {
-            pending.push((shard, rx));
-        }
+        // Await-on-full back-pressure. If the shard is gone, so is the sending end of its reply, and the
+        // gather below records that.
+        let _ = inbox.send(shard, work).await;
+        pending.push((shard, rx));
     }
 
     // The HOME shard's subset (if it owns any key): run LOCALLY + SYNCHRONOUSLY on the
@@ -1677,7 +1734,7 @@ pub fn run_local_keyed(
     db: u32,
 ) -> ShardReply {
     let now = UnixMillis(shard_env().borrow().now_unix_millis());
-    run_keyed_at(ctx, request, db, now, inbox.in_session)
+    inbox.on_behalf(|| run_keyed_at(ctx, request, db, now, inbox.in_session))
 }
 
 /// [`run_local_keyed`] at a time the caller has read, for several commands that belong together, and that

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-shard core-local state split out of `serve.rs` (#625): the `thread_local!` shard-state block
-//! (store / replication ring / env / pub-sub + tracking + blocking registries /
-//! metrics cells / lifecycle flags) and every `shard_*` accessor + the passive/loading/serving/
+//! (store / replication ring / env / pub-sub registry / metrics cells /
+//! lifecycle flags) and every `shard_*` accessor + the passive/loading/serving/
 //! quiesce flags + the lazy background-expiry task + the metrics-cell adoption helpers. Shared-nothing
 //! (ADR-0002): each item is core-local and never crosses threads.
 
@@ -11,6 +11,7 @@ use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_observe::ShardCounters;
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
+use ironcache_server::tracking;
 use ironcache_server::{
     CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, MemoryLimit, Room, ScanCursor,
     ShardAccounting, TIMERS_PER_CYCLE, UnixMillis, make_room, maybe_hot_swap_policy,
@@ -105,14 +106,6 @@ thread_local! {
     // handle it stores is the `Send` mpsc push sender of each subscriber (a PUBLISH fans out
     // to every shard, so each shard renders to its own connections from its own table).
     static PUBSUB: RefCell<Option<Rc<RefCell<crate::pubsub::ShardPubSub>>>> =
-        const { RefCell::new(None) };
-    // The shard's PER-SHARD CLIENT TRACKING invalidation table (#409): key -> {conn id -> push
-    // handle}, the keys tracking clients READ on this (owner) shard. Core-local (per shard,
-    // shared-nothing ADR-0002), NO lock, held as Rc<RefCell<..>> exactly like PUBSUB: a tracking
-    // client's read registers here, a write to the key on the SAME owner shard invalidates here,
-    // and the stored `Send` push sender delivers the invalidation cross-core to the client's conn.
-    // Created lazily per shard thread; empty until a tracking client reads (zero non-tracking cost).
-    pub(crate) static TRACKING: RefCell<Option<Rc<RefCell<crate::pubsub::ShardTracking>>>> =
         const { RefCell::new(None) };
 }
 
@@ -225,21 +218,6 @@ pub(crate) fn shard_pubsub() -> Rc<RefCell<crate::pubsub::ShardPubSub>> {
     })
 }
 
-/// This shard's CLIENT TRACKING invalidation table (#409), lazily created on first use on this
-/// shard thread (mirrors [`shard_pubsub`]). `pub(crate)` so the read-registration hook, the
-/// write-invalidation hook, and the disconnect cleanup all reach the SAME per-shard table.
-pub(crate) fn shard_tracking() -> Rc<RefCell<crate::pubsub::ShardTracking>> {
-    TRACKING.with(|cell| {
-        let mut b = cell.borrow_mut();
-        if b.is_none() {
-            *b = Some(Rc::new(RefCell::new(
-                crate::pubsub::ShardTracking::default(),
-            )));
-        }
-        Rc::clone(b.as_ref().unwrap())
-    })
-}
-
 /// Bring up THIS shard's background tasks at shard boot: lazily init the per-shard
 /// store/env/state handles and spawn the background task ([`spawn_expire_task`]) ONCE.
 ///
@@ -317,6 +295,7 @@ pub(crate) fn spawn_expire_task(
             if waited >= EXPIRE_CYCLE_INTERVAL {
                 waited = Duration::ZERO;
                 housekeeping_tick(&store_rc);
+                tracking_tick(&ctx);
             }
             // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
             ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
@@ -350,6 +329,18 @@ pub(crate) fn housekeeping_tick(store_rc: &Rc<RefCell<ShardStoreImpl>>) {
     // `/metrics` keyspace gauge is refreshed every cycle (eventually-consistent, zero per-command
     // cost).
     publish_keyspace_keys(store.len() as u64);
+}
+
+/// Forget what this shard has remembered for clients with `CLIENT TRACKING` and does not need any more,
+/// and publish for INFO how much is left. Like [`housekeeping_tick`], every shard does this at all times.
+fn tracking_tick(ctx: &ServerContext) {
+    tracking::tidy_up(ctx);
+    let counts = tracking::counts();
+    METRICS_CELL.with(|cell| {
+        if let Some(cell) = cell.borrow().as_ref() {
+            cell.set_tracking(counts.keys, counts.items);
+        }
+    });
 }
 
 /// Evict this shard's part when the node is over `maxmemory`. The write gate does the same before

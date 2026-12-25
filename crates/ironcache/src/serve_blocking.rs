@@ -106,7 +106,8 @@ async fn begin_here(
     until: Option<Monotonic>,
 ) -> Result<First, ErrorReply> {
     let turn = home.inbox.turn(request).await?;
-    let first = try_now(home.ctx, conn.db, request, spec).map(|popped| {
+    let pop = || try_now(home.ctx, conn.db, request, spec);
+    let first = home.inbox.on_behalf(pop).map(|popped| {
         popped.map_or_else(
             || {
                 let (mut waiting, client) = Waiting::new(conn, request, until);
@@ -141,9 +142,8 @@ async fn begin_on(
     };
     home.state_rc.borrow().counters.on_hop_sent();
     // If the shard is gone, so is the sending end of the reply.
-    let _ = home.inbox[shard]
-        .send(ShardWork::Wait(Box::new(wait)))
-        .await;
+    let wait = ShardWork::Wait(Box::new(wait));
+    let _ = home.inbox.send(shard, wait).await;
     match tried
         .await
         .unwrap_or_else(|_| Err(shard_unavailable_error()))?
@@ -170,7 +170,8 @@ async fn begin_on_several(
     let HomeShard { ctx, id, inbox, .. } = home;
     let mut parts = BTreeMap::new();
     add_parts(&mut parts, ctx, id, place, cmd_upper, request);
-    let session = Session::open(ctx, id, inbox, parts)
+    // What it only looks at does not count as read.
+    let session = Session::open(ctx, id, &inbox.not_reading(), parts)
         .await
         .map_err(Refusal::into_error)?;
     let shards = Shards {

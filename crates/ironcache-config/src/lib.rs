@@ -173,6 +173,11 @@ pub(crate) fn check_proto_max_bulk_len(bytes: u64) -> Result<(), &'static str> {
 /// see [`runtime::RuntimeConfig::tcp_keepalive_secs`]).
 pub const DEFAULT_TCP_KEEPALIVE: u64 = 300;
 
+/// The default `tracking-table-max-keys` (Redis default 1,000,000): how many keys that clients have
+/// read are remembered for them, on all shards together, so that `CLIENT TRACKING` can tell them of
+/// changes. `0` is no limit. Runtime-settable via `CONFIG SET tracking-table-max-keys`.
+pub const DEFAULT_TRACKING_TABLE_MAX_KEYS: u64 = 1_000_000;
+
 /// The default shard count: the host's available parallelism via
 /// [`std::thread::available_parallelism`] (CONFIG.md), which honors cgroup CPU
 /// quotas (unlike the `num_cpus` crate). Never zero (a degenerate host reports at
@@ -568,6 +573,12 @@ pub struct Config {
     /// overlay, so a `CONFIG SET tcp-keepalive` applies to NEWLY-accepted connections
     /// (existing connections keep the option set at their own accept time, matching Redis).
     pub tcp_keepalive_secs: u64,
+    /// How many keys that clients have read are remembered for them, on all shards together (Redis
+    /// `tracking-table-max-keys`, default [`DEFAULT_TRACKING_TABLE_MAX_KEYS`]). Clients that switch
+    /// `CLIENT TRACKING` on are told when a key that they have read changes. When there are more keys
+    /// than this, some are forgotten, and their readers are told as if they had changed. `0` is no
+    /// limit. Runtime-settable.
+    pub tracking_table_max_keys: u64,
     /// The HASH listpack->hashtable entry-count cap (Redis `hash-max-listpack-entries`,
     /// default [`DEFAULT_HASH_MAX_LISTPACK_ENTRIES`]). The store reads the live runtime
     /// value at the hash encoding-transition decision; a `CONFIG SET` affects FUTURE
@@ -942,6 +953,7 @@ impl Default for Config {
             // The Redis `tcp-keepalive` default (300 s): SO_KEEPALIVE idle interval on accepted
             // connections so a dead peer is reaped. Runtime-settable; `0` disables keepalive.
             tcp_keepalive_secs: DEFAULT_TCP_KEEPALIVE,
+            tracking_table_max_keys: DEFAULT_TRACKING_TABLE_MAX_KEYS,
             // The 8 collection-encoding thresholds, seeded from the compiled Redis defaults so the
             // default deployment's encoding transitions are byte-identical. Runtime-settable via
             // `CONFIG SET`; a change affects FUTURE inserts only (existing keys keep their encoding).
@@ -1874,6 +1886,11 @@ pub struct ConfigOverlay {
     /// TOML (`tcp_keepalive_secs = 300`) + the `IRONCACHE_TCP_KEEPALIVE` env var. `None`
     /// leaves the lower layer (default [`DEFAULT_TCP_KEEPALIVE`] = 300); `0` disables it.
     pub tcp_keepalive_secs: Option<u64>,
+    /// How many keys that clients have read are remembered for them (Redis
+    /// `tracking-table-max-keys`). TOML (`tracking_table_max_keys = 1000000`) + the
+    /// `IRONCACHE_TRACKING_TABLE_MAX_KEYS` env var. `None` leaves the lower layer (default
+    /// [`DEFAULT_TRACKING_TABLE_MAX_KEYS`]); `0` is no limit.
+    pub tracking_table_max_keys: Option<u64>,
     /// The 8 collection-encoding listpack/intset thresholds (`hash-max-listpack-entries`,
     /// `hash-max-listpack-value`, `list-max-listpack-size`, `set-max-intset-entries`,
     /// `set-max-listpack-entries`, `set-max-listpack-value`, `zset-max-listpack-entries`,
@@ -2065,6 +2082,7 @@ const KNOWN_TOML_KEYS: &[&str] = &[
     "query_buffer_limit",
     "proto_max_bulk_len",
     "tcp_keepalive_secs",
+    "tracking_table_max_keys",
     "hash_max_listpack_entries",
     "hash_max_listpack_value",
     "list_max_listpack_size",
@@ -2321,6 +2339,13 @@ impl ConfigOverlay {
             o.tcp_keepalive_secs = Some(v.parse().map_err(|_| ConfigError::Invalid {
                 field: "tcp_keepalive_secs",
                 reason: format!("not a number of seconds: {v}"),
+            })?);
+        }
+        // How many keys are remembered for clients with `CLIENT TRACKING`; 0 is no limit.
+        if let Ok(v) = env_var("IRONCACHE_TRACKING_TABLE_MAX_KEYS") {
+            o.tracking_table_max_keys = Some(v.parse().map_err(|_| ConfigError::Invalid {
+                field: "tracking_table_max_keys",
+                reason: format!("not a number of keys: {v}"),
             })?);
         }
         // The 8 collection-encoding thresholds (Redis `*-max-listpack-*` / `set-max-intset-entries`).
@@ -2682,6 +2707,9 @@ impl ConfigOverlay {
         }
         if let Some(v) = self.tcp_keepalive_secs {
             cfg.tcp_keepalive_secs = v;
+        }
+        if let Some(v) = self.tracking_table_max_keys {
+            cfg.tracking_table_max_keys = v;
         }
         if let Some(v) = self.hash_max_listpack_entries {
             cfg.hash_max_listpack_entries = v;

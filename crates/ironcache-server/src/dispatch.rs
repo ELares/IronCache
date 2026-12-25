@@ -14,7 +14,7 @@ use crate::conn::ConnState;
 use crate::memory::{MemoryLimit, admit, room_needed};
 use crate::{
     cmd_bitmap, cmd_cluster, cmd_config, cmd_dump, cmd_expire, cmd_hash, cmd_hll, cmd_introspect,
-    cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_txn, cmd_zset,
+    cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_txn, cmd_zset, tracking,
 };
 use ironcache_config::{ClusterMode, Config, RuntimeConfig};
 use ironcache_env::{Env, Rng};
@@ -830,7 +830,11 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // bodies live in [`dispatch_keyed_data`], the SINGLE keyed-arm definition that
         // BOTH this home path and the cross-shard [`dispatch_remote_keyed`] path call, so
         // the two cannot diverge (COORDINATOR.md #107).
-        _ => dispatch_keyed_data(ctx, env, store, db, now, deltas, req, cmd),
+        _ => tracking::on_behalf(state.on_behalf(), || {
+            let reply = dispatch_keyed_data(ctx, env, store, db, now, deltas, req, cmd);
+            tracking::remember_reads(ctx, cmd, req);
+            reply
+        }),
     }
 }
 
@@ -1172,7 +1176,8 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
 /// seam, ADR-0003), NOT supplied by the home shard, so a seeded replay reaps/expires
 /// identically on the owning core. `deltas` accumulates this command's counter changes; the
 /// caller folds them into the OWNING shard's counters (where the data lives) and ships a
-/// copy back so the home core does not double-count.
+/// copy back so the home core does not double-count. The caller also says for which client
+/// this shard works ([`tracking::on_behalf`]), in case it has its keys tracked.
 ///
 /// If somehow handed a non-keyed command (a classification bug; never happens given the
 /// serve loop's `route::classify` + `command_keys` gate), it returns an internal error
@@ -1238,7 +1243,11 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
         admit_command(ctx, store, now, deltas, req, &cmd)
     };
     match room {
-        Ok(()) => dispatch_keyed_data(ctx, env, store, db, now, deltas, req, &cmd),
+        Ok(()) => {
+            let reply = dispatch_keyed_data(ctx, env, store, db, now, deltas, req, &cmd);
+            tracking::remember_reads(ctx, &cmd, req);
+            reply
+        }
         Err(oom) => Value::error(oom),
     }
 }

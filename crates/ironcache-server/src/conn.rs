@@ -8,6 +8,7 @@
 //! see of it is in its [`ClientHandle`].
 
 use crate::acl::{DEFAULT_USER, User};
+use crate::tracking::{self, OnBehalf, Tracking};
 use bytes::Bytes;
 use ironcache_observe::ClientHandle;
 use ironcache_observe::clients::{Activity, flag};
@@ -128,9 +129,7 @@ pub struct ConnState {
     /// named channel in the shard table). The push SENDER deliberately lives in the serve
     /// layer, NOT here: it is a tokio handle, and this crate carries no tokio dependency.
     pub sub_channels: HashSet<Bytes>,
-    /// The PSUBSCRIBE patterns this connection is subscribed to (SERVER_PUSH.md). RESERVED
-    /// for PR 91b; always empty this pass. Designed in now so [`Self::is_subscriber`] and the
-    /// disconnect cleanup already account for patterns without reshaping the struct.
+    /// The PSUBSCRIBE patterns this connection is subscribed to (SERVER_PUSH.md).
     pub sub_patterns: HashSet<Bytes>,
     /// The SHARD channels this connection is SSUBSCRIBEd to (sharded Pub/Sub, #410). A SEPARATE
     /// namespace from [`Self::sub_channels`]; the SSUBSCRIBE confirmation count is the size of
@@ -138,43 +137,12 @@ pub struct ConnState {
     /// Drives the disconnect-cleanup deregistration from the serve layer's `shard_channels` table.
     /// A connection holding any shard subscription is "in subscribe mode" ([`Self::is_subscriber`]).
     pub sub_shard_channels: HashSet<Bytes>,
-    /// CLIENT TRACKING: server-assisted client-side caching is ON for this connection (#409). When
-    /// set, a READ registers the read keys in the per-shard tracking table, and a later change to
-    /// one of them pushes an `invalidate` to this connection. Default `false`, so the non-tracking
-    /// hot path is a single bool test. `CLIENT TRACKING OFF` and RESET clear it (which also purges
-    /// this connection from every shard's tracking table). BCAST/OPTIN/OPTOUT/REDIRECT are later
-    /// stages.
-    pub tracking_on: bool,
-    /// CLIENT TRACKING `NOLOOP` (#409): suppress invalidation pushes caused by THIS connection's
-    /// OWN writes (a client that already updated its cache does not need the echo). Default `false`.
-    pub tracking_noloop: bool,
-    /// CLIENT TRACKING `BCAST` mode (#409 stage 2): broadcast tracking by key PREFIX instead of by
-    /// individual read keys. When set, the connection does NOT register the keys it reads; instead
-    /// its [`Self::tracking_prefixes`] are registered once, and EVERY changed key matching a prefix
-    /// pushes an invalidation (sticky, not one-shot). Default `false` (the per-read default mode).
-    pub tracking_bcast: bool,
-    /// The BCAST key prefixes this connection tracks (#409 stage 2). Empty with `tracking_bcast`
-    /// means the EMPTY prefix (track ALL keys). The serve layer registers these in the per-shard
-    /// tracking table on the BCAST-enter transition and purges them on OFF/RESET/disconnect.
-    pub tracking_prefixes: Vec<Bytes>,
-    /// CLIENT TRACKING `OPTIN` mode (#409 stage 3): in default (per-read) tracking, register a
-    /// read's keys ONLY when the connection ran `CLIENT CACHING YES` immediately before. Mutually
-    /// exclusive with [`Self::tracking_optout`] and with BCAST. Default `false`.
-    pub tracking_optin: bool,
-    /// CLIENT TRACKING `OPTOUT` mode (#409 stage 3): register every read's keys EXCEPT when the
-    /// connection ran `CLIENT CACHING NO` immediately before. Mutually exclusive with `OPTIN` and
-    /// with BCAST. Default `false`.
-    pub tracking_optout: bool,
-    /// The ONE-SHOT `CLIENT CACHING YES|NO` flag (#409 stage 3): `Some(true)` after `CACHING YES`,
-    /// `Some(false)` after `CACHING NO`, consumed by the NEXT command's track decision (then
-    /// cleared). Only meaningful in OPTIN/OPTOUT mode. `None` otherwise.
-    pub caching_next: Option<bool>,
-    /// The CLIENT TRACKING REDIRECT target connection id (#409 stage 4): `0` means NO redirect (the
-    /// tracking client receives its own `invalidate` pushes, RESP3 only); a non-zero id routes this
-    /// connection's invalidations to that OTHER connection as a `message __redis__:invalidate [keys]`
-    /// on the `__redis__:invalidate` channel (the target must `SUBSCRIBE` it), so a RESP2 client can
-    /// be tracked. Set by `CLIENT TRACKING ON REDIRECT <id>`; cleared on `OFF`/RESET. Default `0`.
-    pub tracking_redirect: u64,
+    /// How the keys of this client are tracked (`CLIENT TRACKING`), if they are. Its own shard and the
+    /// others have a copy.
+    pub tracking: Option<Box<Tracking>>,
+    /// The other shards do not know yet that [`Self::tracking`] has changed. This crate cannot reach
+    /// them, so the serve loop looks here and tells them.
+    pub tracking_changed: bool,
     /// The per-connection CLUSTER read-only bit (REPLICA_READ.md #147, HA-7d). `false` (read
     /// -write) by default; `READONLY` sets it, `READWRITE` clears it. On a REPLICA node, a keyed
     /// READ for a slot this node replicates is served LOCALLY only when this bit is set; otherwise
@@ -264,14 +232,8 @@ impl ConnState {
             sub_channels: HashSet::new(),
             sub_patterns: HashSet::new(),
             sub_shard_channels: HashSet::new(),
-            tracking_on: false,
-            tracking_noloop: false,
-            tracking_bcast: false,
-            tracking_prefixes: Vec::new(),
-            tracking_optin: false,
-            tracking_optout: false,
-            caching_next: None,
-            tracking_redirect: 0,
+            tracking: None,
+            tracking_changed: false,
             // Read-write by default (the strong-read behavior unmodified clients expect); a client
             // opts into replica reads with READONLY (REPLICA_READ.md #147).
             readonly: false,
@@ -306,10 +268,14 @@ impl ConnState {
 
     /// Tell the other clients what this one is doing. Nobody else can look at this state.
     pub fn publish(&self) {
+        let tracking = self.tracking.as_deref();
+        let is_bcast = tracking.is_some_and(|tracking| tracking.bcast);
+        let redirect_is_gone = tracking.is_some_and(|tracking| tracking.redirect_is_gone);
         let flags = [
             (self.proto == ProtoVersion::Resp3, flag::RESP3),
-            (self.tracking_on, flag::TRACKING),
-            (self.tracking_bcast, flag::BCAST),
+            (tracking.is_some(), flag::TRACKING),
+            (is_bcast, flag::BCAST),
+            (redirect_is_gone, flag::REDIRECT_IS_GONE),
             (self.readonly, flag::READONLY),
             (self.no_evict, flag::NO_EVICT),
             (self.no_touch, flag::NO_TOUCH),
@@ -328,9 +294,46 @@ impl ConnState {
             watch: (self.watch.len() + self.watch_elsewhere.len()) as u64,
             multi_mem: self.queued_bytes as u64,
             flags: flags.iter().sum(),
-            redir: self.tracking_redirect,
+            redir: tracking
+                .and_then(|tracking| tracking.redirect.as_ref())
+                .map_or(0, |target| target.id),
             cmd: self.last_command,
         });
+    }
+
+    /// Track the keys of this client like this from now on, or not at all.
+    pub fn track(&mut self, tracking: Option<Tracking>) {
+        if self.tracking.is_none() && tracking.is_none() {
+            return;
+        }
+        tracking::set(&self.client, tracking.as_ref());
+        self.tracking = tracking.map(Box::new);
+        self.tracking_changed = true;
+    }
+
+    /// For whom a shard works that runs a command of this client now.
+    #[must_use]
+    pub fn on_behalf(&self) -> OnBehalf {
+        self.tracking
+            .as_deref()
+            .map_or(OnBehalf::NOBODY, |tracking| tracking.on_behalf(self.id))
+    }
+
+    /// `command` is over, and with it what a `CLIENT CACHING` before it was about: that is the next
+    /// command, or the next transaction with all of its commands.
+    pub fn end_caching(&mut self, command: &[u8]) {
+        if let Some(tracking) = &mut self.tracking {
+            if !self.in_multi && !command.eq_ignore_ascii_case(b"CLIENT") {
+                tracking.caching = false;
+            }
+        }
+    }
+
+    /// Whether there was a `CLIENT CACHING`, and the command that it is about has not run yet.
+    #[must_use]
+    pub fn is_caching(&self) -> bool {
+        let tracking = self.tracking.as_deref();
+        tracking.is_some_and(|tracking| tracking.caching)
     }
 
     /// Whether the client does not want the reply to the command that has just run. This has to be asked
@@ -366,17 +369,7 @@ impl ConnState {
         self.sub_channels.clear();
         self.sub_patterns.clear();
         self.sub_shard_channels.clear();
-        // RESET turns CLIENT TRACKING OFF (Redis parity); the serve layer observes the connection
-        // leave tracking mode and purges it from every shard's tracking table (the same split as
-        // the subscribe-mode cleanup).
-        self.tracking_on = false;
-        self.tracking_noloop = false;
-        self.tracking_bcast = false;
-        self.tracking_prefixes.clear();
-        self.tracking_optin = false;
-        self.tracking_optout = false;
-        self.caching_next = None;
-        self.tracking_redirect = 0;
+        self.track(None);
         // RESET clears the CLUSTER read-only bit back to read-write (Redis parity).
         self.readonly = false;
         // RESET clears any pending one-shot ASKING (HA-6): a fresh baseline never carries a stale

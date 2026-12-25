@@ -63,6 +63,8 @@ mod serve_shard_state;
 mod serve_signal;
 #[path = "serve_spanning.rs"]
 mod serve_spanning;
+#[path = "serve_tracking.rs"]
+mod serve_tracking;
 #[path = "serve_txn.rs"]
 mod serve_txn;
 #[path = "serve_util.rs"]
@@ -132,12 +134,12 @@ pub(crate) use serve_cluster_cmd::{
 pub(crate) use serve_pubsub_cmd::{
     deregister_all_subscriptions, handle_publish, handle_pubsub, handle_spublish, try_handle_pubsub,
 };
-// #625: the per-command observability + client-tracking hooks (COMMANDSTATS/LATENCY, CLIENT
-// TRACKING, HOTKEYS, SLOWLOG) + the close-path tracking purge. `pub(crate)` re-export so the serve
-// loops resolve them unchanged.
+// CLIENT TRACKING.
+pub(crate) use serve_tracking::{add_mail, stop_tracking, tell_shards};
+// #625: the per-command observability hooks (COMMANDSTATS/LATENCY, HOTKEYS, SLOWLOG). `pub(crate)`
+// re-export so the serve loops resolve them unchanged.
 pub(crate) use serve_hooks::{
-    apply_client_tracking, code_of, consume_caching_flag, hides_reply, purge_conn_tracking,
-    record_command_stats, record_hotkeys, record_slow_command,
+    code_of, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
 };
 // #625: which commands are handled apart from the others + the internal-verb reply. `pub(crate)`
 // re-export so the spine still in `serve` (route_and_dispatch, handle_request) resolves them unchanged.
@@ -148,11 +150,11 @@ pub(crate) use serve_classify::{is_subscribe_command, reject_internal_verb};
 #[cfg(test)]
 pub(crate) use serve_shard_state::SERVING_GATE_TEST_LOCK;
 pub(crate) use serve_shard_state::{
-    STORE_SLOTS_PER_DB, TRACKING, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge,
-    begin_steps, ensure_shard_ring, ensure_shard_started, fresh_shard_store,
-    install_receiver_flip_barrier, is_serving, is_shard_closed, is_shard_loading, quiesce_shard,
-    report_receiver_shard_committed, scan_reserved_bits, set_serving, shard_env, shard_pubsub,
-    shard_started_at, shard_state, shard_store, shard_tracking, stash_shard_ring, unquiesce_shard,
+    STORE_SLOTS_PER_DB, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge, begin_steps,
+    ensure_shard_ring, ensure_shard_started, fresh_shard_store, install_receiver_flip_barrier,
+    is_serving, is_shard_closed, is_shard_loading, quiesce_shard, report_receiver_shard_committed,
+    scan_reserved_bits, set_serving, shard_env, shard_pubsub, shard_started_at, shard_state,
+    shard_store, stash_shard_ring, unquiesce_shard,
 };
 // These shard-state items are referenced ONLY by the shard-state unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal

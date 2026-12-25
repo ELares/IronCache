@@ -152,7 +152,8 @@ Load-bearing fields per section:
   `redis_mode:standalone`, `process_id`, `run_id`, `tcp_port`, `uptime_in_seconds`,
   `io_threads_active` (= shard count).
 - `# Clients`: `connected_clients`, `maxclients`, `blocked_clients` (how many wait in a
-  BLPOP, BLMOVE, WAIT or the like, on all shards), `cluster_connections:0`.
+  BLPOP, BLMOVE, WAIT or the like, on all shards), `tracking_clients` (with
+  `CLIENT TRACKING`), `cluster_connections:0`.
   Connection saturation = `connected_clients` near `maxclients`.
 - `# Memory`: `used_memory`, `used_memory_human`, `used_memory_rss`, `maxmemory`,
   `maxmemory_policy`, `mem_fragmentation_ratio` (RSS/used), `mem_allocator`.
@@ -167,7 +168,9 @@ Load-bearing fields per section:
   log lines below.
 - `# Stats`: `total_connections_received`, `total_commands_processed`,
   `instantaneous_ops_per_sec` (coarse ops/sec), `rejected_connections` (refused by the
-  `maxclients` gate), `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`.
+  `maxclients` gate), `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`,
+  `tracking_total_keys`, `tracking_total_items`, `tracking_total_prefixes`. When the first of
+  these is at `tracking-table-max-keys`, clients are told to drop copies that are still good.
 - `# Replication`: master side `role:master`, `connected_slaves`, and one
   `slaveN:ip=..,port=..,state=online,offset=..,lag=..` line per replica (the `lag` is the
   master's `head - replica_acked` view); replica side `role:replica`, `master_host`,
@@ -238,8 +241,8 @@ monitoring is ON by default in IronCache (a deliberate divergence from Redis).
 `CONFIG REWRITE` (returns `-ERR The server is running without a config file` today).
 Live-tunable params include `maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`,
 `slowlog-log-slower-than`, `slowlog-max-len`, `save`, `requirepass`,
-`notify-keyspace-events`, `proto-max-bulk-len`, `tcp-keepalive`. Restart-required params
-(`bind`, `port`, `databases`, `shards`) reject a runtime `CONFIG SET` with
+`notify-keyspace-events`, `proto-max-bulk-len`, `tcp-keepalive`, `tracking-table-max-keys`.
+Restart-required params (`bind`, `port`, `databases`, `shards`) reject a runtime `CONFIG SET` with
 `-ERR CONFIG SET failed (possibly related to argument '<param>') - can't set immutable config`.
 
 ### DEBUG

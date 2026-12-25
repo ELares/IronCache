@@ -9,11 +9,14 @@ use crate::cmd_util::{ascii_upper, parse_i64_strict};
 use crate::command_spec::{command_code, command_name, command_stat_index, subcommand_spec};
 use crate::conn::{ConnState, ReplyMode};
 use crate::dispatch::ServerContext;
+use crate::tracking::Tracking;
 use bytes::Bytes;
 use ironcache_env::Clock;
 use ironcache_observe::ClientHandle;
 use ironcache_observe::clients::{Unblock, flag};
-use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
+use ironcache_protocol::{ErrorReply, Request, Value};
+use std::collections::BTreeSet;
+use std::ops::Bound;
 
 /// Runs a `CLIENT` command.
 pub(crate) fn cmd_client<E: Clock>(
@@ -246,6 +249,8 @@ fn by_id(ctx: &ServerContext, id: i64) -> Option<std::sync::Arc<ClientHandle>> {
 fn describe(lines: &mut String, client: &ClientHandle, now_ms: u64) {
     use core::fmt::Write;
 
+    // This comes first, so that the command shown with it is the one that the client waits for.
+    let waits = client.is_waiting();
     let activity = client.activity();
     let buffers = client.buffers();
     let names = client.names().clone();
@@ -255,8 +260,9 @@ fn describe(lines: &mut String, client: &ClientHandle, now_ms: u64) {
     let flags: String = [
         (listens, 'P'),
         (activity.multi > 0, 'x'),
-        (client.is_waiting(), 'b'),
+        (waits, 'b'),
         (has(flag::TRACKING), 't'),
+        (has(flag::REDIRECT_IS_GONE), 'R'),
         (has(flag::BCAST), 'B'),
         (has(flag::READONLY), 'r'),
         (has(flag::NO_EVICT), 'e'),
@@ -534,159 +540,205 @@ fn help() -> Value {
     Value::Array(Some(lines.iter().map(|line| Value::simple(line)).collect()))
 }
 
-/// The options of `CLIENT TRACKING ON`.
-// Each one is a switch of its own in the protocol.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Default)]
-struct Tracking {
-    noloop: bool,
-    bcast: bool,
-    optin: bool,
-    optout: bool,
-    /// The client that gets the invalidations instead of this one, or 0.
-    redirect: u64,
-    prefixes: Vec<Bytes>,
+/// The options of `CLIENT TRACKING`, and the prefixes among them.
+fn tracking_options(
+    ctx: &ServerContext,
+    args: &[Bytes],
+) -> Result<(Tracking, Vec<Bytes>), ErrorReply> {
+    let mut options = Tracking::default();
+    let mut prefixes = Vec::new();
+    let mut args = args.iter();
+    while let Some(option) = args.next() {
+        match ascii_upper(option).as_slice() {
+            b"NOLOOP" => options.noloop = true,
+            b"BCAST" => options.bcast = true,
+            b"OPTIN" => options.optin = true,
+            b"OPTOUT" => options.optout = true,
+            b"PREFIX" => {
+                let prefix = args.next().ok_or_else(ErrorReply::syntax_error)?;
+                // It outlives the input that it came with.
+                prefixes.push(Bytes::copy_from_slice(prefix));
+            }
+            b"REDIRECT" => {
+                let id = args.next().ok_or_else(ErrorReply::syntax_error)?;
+                if options.redirect.is_some() {
+                    let message = "A client can only redirect to a single other client";
+                    return Err(ErrorReply::err(message));
+                }
+                let id = parse_i64_strict(id).ok_or_else(ErrorReply::not_an_integer)?;
+                let target = by_id(ctx, id).ok_or_else(|| {
+                    ErrorReply::err("The client ID you want redirect to does not exist")
+                })?;
+                options.redirect = Some(target);
+            }
+            _ => return Err(ErrorReply::syntax_error()),
+        }
+    }
+    Ok((options, prefixes))
 }
 
-impl Tracking {
-    fn parse(args: &[Bytes]) -> Result<Self, ErrorReply> {
-        let mut options = Tracking::default();
-        let mut args = args.iter();
-        while let Some(option) = args.next() {
-            match ascii_upper(option).as_slice() {
-                b"NOLOOP" => options.noloop = true,
-                b"BCAST" => options.bcast = true,
-                b"OPTIN" => options.optin = true,
-                b"OPTOUT" => options.optout = true,
-                b"PREFIX" => {
-                    let prefix = args.next().ok_or_else(ErrorReply::syntax_error)?;
-                    options.prefixes.push(prefix.clone());
-                }
-                b"REDIRECT" => {
-                    let id = args.next().ok_or_else(ErrorReply::syntax_error)?;
-                    let id = parse_i64_strict(id).and_then(|id| u64::try_from(id).ok());
-                    options.redirect = id.ok_or_else(|| ErrorReply::err("Invalid client ID"))?;
-                }
-                _ => return Err(ErrorReply::syntax_error()),
-            }
-        }
-        Ok(options)
+/// How a client is tracked after a `CLIENT TRACKING ON` with these options. That may not be the first one:
+/// `before` is how it is tracked until now.
+fn tracked_with(
+    mut options: Tracking,
+    prefixes: Vec<Bytes>,
+    before: Option<&Tracking>,
+) -> Result<Tracking, ErrorReply> {
+    let changes = |change: fn(&Tracking, &Tracking) -> bool| {
+        before.is_some_and(|before| change(before, &options))
+    };
+    let problem = if !options.bcast && !prefixes.is_empty() {
+        Some("PREFIX option requires BCAST mode to be enabled")
+    } else if changes(|before, now| before.bcast != now.bcast) {
+        Some(
+            "You can't switch BCAST mode on/off before disabling tracking for this client, and \
+             then re-enabling it with a different mode.",
+        )
+    } else if options.bcast && (options.optin || options.optout) {
+        Some("OPTIN and OPTOUT are not compatible with BCAST")
+    } else if options.optin && options.optout {
+        Some("You can't specify both OPTIN mode and OPTOUT mode")
+    } else if changes(|before, now| before.optin && now.optout || before.optout && now.optin) {
+        Some(
+            "You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and \
+             then re-enabling it with a different mode.",
+        )
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        return Err(ErrorReply::err(problem));
     }
+    if let Some(before) = before {
+        options.prefixes.clone_from(&before.prefixes);
+        options.caching = before.caching;
+    }
+    if options.bcast {
+        add_prefixes(&mut options.prefixes, prefixes)?;
+    }
+    Ok(options)
+}
 
-    /// Whether the options go together.
-    fn check(&self) -> Result<(), ErrorReply> {
-        if self.optin && self.optout {
-            let message = "You can't specify both OPTIN mode and OPTOUT mode";
-            return Err(ErrorReply::err(message));
+/// Add the prefixes that a `BCAST` client names to those that it has already.
+fn add_prefixes(all: &mut BTreeSet<Bytes>, new: Vec<Bytes>) -> Result<(), ErrorReply> {
+    let overlap = |prefix: &[u8], which: &str, other: &[u8]| {
+        Err(ErrorReply::err(format!(
+            "Prefix '{}' overlaps with {which} prefix '{}'. Prefixes for a single client must not \
+             overlap.",
+            String::from_utf8_lossy(prefix),
+            String::from_utf8_lossy(other)
+        )))
+    };
+    for prefix in &new {
+        if let Some(existing) = overlapping(all, prefix) {
+            return overlap(prefix, "an existing", existing);
         }
-        if (self.optin || self.optout) && self.bcast {
-            let message = "OPTIN and OPTOUT are not compatible with BCAST";
-            return Err(ErrorReply::err(message));
-        }
-        if !self.prefixes.is_empty() && !self.bcast {
-            let message = "PREFIX option requires BCAST mode to be enabled";
-            return Err(ErrorReply::err(message));
-        }
-        // A key that fits two of them would be reported twice.
-        for (a, prefix) in self.prefixes.iter().enumerate() {
-            for (b, other) in self.prefixes.iter().enumerate() {
-                if a != b && prefix.starts_with(other) {
-                    return Err(ErrorReply::err(format!(
-                        "Prefix '{}' overlaps with an existing prefix '{}'. Prefixes for a single \
-                         client must not overlap.",
-                        String::from_utf8_lossy(prefix),
-                        String::from_utf8_lossy(other)
-                    )));
-                }
-            }
-        }
-        Ok(())
     }
+    // In order, one that begins with another one comes after it. All between the two begin with it as well.
+    let mut order: Vec<usize> = (0..new.len()).collect();
+    order.sort_by_key(|&at| &new[at]);
+    for pair in order.windows(2) {
+        if new[pair[1]].starts_with(&new[pair[0]]) {
+            let (first, second) = (pair[0].min(pair[1]), pair[0].max(pair[1]));
+            return overlap(&new[first], "another provided", &new[second]);
+        }
+    }
+    if new.is_empty() {
+        all.insert(Bytes::new()); // It wants to hear of all keys.
+    }
+    all.extend(new);
+    Ok(())
+}
+
+/// The first of the prefixes that some key can begin with as well as with `prefix`.
+fn overlapping<'a>(prefixes: &'a BTreeSet<Bytes>, prefix: &[u8]) -> Option<&'a Bytes> {
+    // The empty one is there if the client has once wanted to hear of all keys. The others do not overlap
+    // each other, so only the neighbours of the new one can overlap it.
+    let empty = prefixes.first().filter(|first| first.is_empty());
+    let below = (Bound::<&[u8]>::Unbounded, Bound::Excluded(prefix));
+    let below = prefixes.range::<[u8], _>(below).next_back();
+    let above = (Bound::Included(prefix), Bound::<&[u8]>::Unbounded);
+    let above = prefixes.range::<[u8], _>(above).next();
+    empty
+        .or_else(|| below.filter(|other| prefix.starts_with(other)))
+        .or_else(|| above.filter(|other| other.starts_with(prefix)))
 }
 
 /// `CLIENT TRACKING <ON|OFF> [REDIRECT <id>] [PREFIX <prefix> ...] [BCAST] [OPTIN] [OPTOUT] [NOLOOP]`:
-/// have the server tell the client when a key changes that it has read (#409). This is what the client
-/// wants. The serving layer acts on it.
-///
-/// An invalidation is a push, which only RESP3 has. With RESP2 they have to go to another connection
-/// that is subscribed to `__redis__:invalidate`.
+/// have the server tell the client when something changes that it has read (CLIENT_TRACKING.md).
 fn tracking(
     ctx: &ServerContext,
     state: &mut ConnState,
     args: &[Bytes],
 ) -> Result<Value, ErrorReply> {
-    let on = is_on(&args[0])?;
-    let options = Tracking::parse(&args[1..])?;
-    options.check()?;
-    if on {
-        if options.redirect != 0 && ctx.clients.by_id(options.redirect).is_none() {
-            let message = "The client ID you want redirect to does not exist";
-            return Err(ErrorReply::err(message));
-        }
-        if state.proto != ProtoVersion::Resp3 && options.redirect == 0 {
-            return Err(ErrorReply::err(
-                "Client tracking can be enabled only in RESP3 mode or when a redirection client is \
-                 specified via the 'REDIRECT' option",
-            ));
-        }
-    }
-    let options = if on { options } else { Tracking::default() };
-    state.tracking_on = on;
-    state.tracking_noloop = options.noloop;
-    state.tracking_bcast = options.bcast;
-    state.tracking_prefixes = options.prefixes;
-    state.tracking_optin = options.optin;
-    state.tracking_optout = options.optout;
-    state.tracking_redirect = options.redirect;
-    state.caching_next = None;
+    let (options, prefixes) = tracking_options(ctx, &args[1..])?;
+    let tracking = if is_on(&args[0])? {
+        let before = state.tracking.as_deref();
+        Some(tracked_with(options, prefixes, before)?)
+    } else {
+        None
+    };
+    state.track(tracking);
     Ok(Value::ok())
 }
 
-/// `CLIENT CACHING <YES|NO>`: whether the server is to remember the keys that the next command reads
-/// (#409). `YES` is for `OPTIN` and `NO` for `OPTOUT`.
+/// `CLIENT CACHING <YES|NO>`: whether what the next command reads counts. Without it nothing does with
+/// `OPTIN`, and everything does with `OPTOUT`.
 fn caching(state: &mut ConnState, answer: &[u8]) -> Result<Value, ErrorReply> {
-    let yes = match ascii_upper(answer).as_slice() {
-        b"YES" => true,
-        b"NO" => false,
-        _ => return Err(ErrorReply::syntax_error()),
-    };
-    if !(state.tracking_optin || state.tracking_optout) {
+    let Some(tracking) = &mut state.tracking else {
         return Err(ErrorReply::err(
             "CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or \
              OPTOUT mode enabled",
         ));
+    };
+    let (is_right, message) = match ascii_upper(answer).as_slice() {
+        b"YES" => (
+            tracking.optin,
+            "CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.",
+        ),
+        b"NO" => (
+            tracking.optout,
+            "CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.",
+        ),
+        _ => return Err(ErrorReply::syntax_error()),
+    };
+    if !is_right {
+        return Err(ErrorReply::err(message));
     }
-    state.caching_next = Some(yes);
+    tracking.caching = true;
     Ok(Value::ok())
 }
 
-/// The client that gets the invalidations of this one: 0 if it gets them itself, -1 if there are none.
+/// The client that hears of the changes instead of this one: 0 if there is none, -1 without tracking.
 fn redirection(state: &ConnState) -> i64 {
-    if state.tracking_on {
-        i64::try_from(state.tracking_redirect).unwrap_or(i64::MAX)
-    } else {
-        -1
-    }
+    state.tracking.as_ref().map_or(-1, |tracking| {
+        let target = tracking.redirect.as_ref();
+        target.map_or(0, |target| target.id as i64)
+    })
 }
 
 /// `CLIENT TRACKINGINFO`.
 fn tracking_info(state: &ConnState) -> Value {
+    let off = Tracking::default();
+    let tracking = state.tracking.as_deref().unwrap_or(&off);
+    let is_on = state.tracking.is_some();
     let flags = [
-        (true, if state.tracking_on { "on" } else { "off" }),
-        (state.tracking_bcast, "bcast"),
-        (state.tracking_optin, "optin"),
-        (state.tracking_optout, "optout"),
-        (state.tracking_noloop, "noloop"),
-        (state.caching_next == Some(true), "caching-yes"),
-        (state.caching_next == Some(false), "caching-no"),
+        (is_on, "on"),
+        (!is_on, "off"),
+        (tracking.bcast, "bcast"),
+        (tracking.optin, "optin"),
+        (tracking.optin && tracking.caching, "caching-yes"),
+        (tracking.optout, "optout"),
+        (tracking.optout && tracking.caching, "caching-no"),
+        (tracking.noloop, "noloop"),
+        (tracking.redirect_is_gone, "broken_redirect"),
     ];
     let flags = flags.iter().filter(|(is_set, _)| *is_set);
     let flags = flags.map(|(_, name)| Value::bulk_str(name)).collect();
-    // Without any prefixes, `bcast` is about all keys.
-    let prefixes = state.tracking_prefixes.iter();
+    let prefixes = tracking.prefixes.iter();
     let prefixes = prefixes.map(|p| Value::bulk(p.clone())).collect();
     Value::Map(vec![
-        (Value::bulk_str("flags"), Value::Array(Some(flags))),
+        (Value::bulk_str("flags"), Value::Set(flags)),
         (
             Value::bulk_str("redirect"),
             Value::Integer(redirection(state)),

@@ -147,8 +147,8 @@ Specs added as the M1 milestone progresses.
 - [SERVER_PUSH.md](SERVER_PUSH.md): the unified server-push channel (Pub/Sub,
   sharded Pub/Sub, keyspace notifications, client-side-caching) and its fan-out
   topology under shared-nothing (#20, #108).
-- [CLIENT_TRACKING.md](CLIENT_TRACKING.md): CLIENT TRACKING (BCAST + RESP3 push
-  default, bounded global table, RESP2 REDIRECT) (#21).
+- [CLIENT_TRACKING.md](CLIENT_TRACKING.md): CLIENT TRACKING (each shard tracks its own
+  keys, a mailbox for each client, BCAST, RESP2 REDIRECT) (#21).
 - [BITMAPS.md](BITMAPS.md): bitmap and BITFIELD semantics over the string type
   (SETBIT/GETBIT zero-fill, BITCOUNT/BITPOS BYTE|BIT, BITOP, BITFIELD overflow) (#131).
 - [SHUTDOWN.md](SHUTDOWN.md): the graceful shutdown contract (SHUTDOWN NOSAVE/SAVE,

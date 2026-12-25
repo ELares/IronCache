@@ -2,6 +2,7 @@
 //! Made-up commands with several keys, to compare two servers. Whatever is sent to one goes to the other
 //! too, and has to do the same there.
 
+use super::tracking::{told, tracked};
 use super::{Client, Reply};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -17,7 +18,7 @@ pub enum Like {
 /// Send `rounds` commands and transactions to the server at `port`, and the same ones to the server at
 /// `other_port`, which it is compared with. They have to give the same replies, to have the same data all
 /// along, and to agree about what has changed: in what they tell subscribers about each key (keyspace
-/// events), and to a client that watches one.
+/// events), to a client that watches one, and to those that have their keys tracked.
 ///
 /// The server gets the commands over `connections` different ones, so that they do not all come in at the
 /// same shard.
@@ -32,6 +33,8 @@ pub async fn compare(
     let mut script = Script::new(seed, like);
     let mut other = Side::connect(other_port, 1).await;
     let mut ours = Side::connect(port, connections).await;
+    let mut other_listeners = Listeners::connect(other_port, &mut other.clients).await;
+    let mut our_listeners = Listeners::connect(port, &mut ours.clients).await;
     let mut latest = VecDeque::new();
     for round in 1..=rounds {
         let commands = script.next();
@@ -71,6 +74,17 @@ pub async fn compare(
             "seed {seed}, after\n{latest:#?}"
         );
 
+        let expected = other_listeners.news(&mut other.watcher, &commands).await;
+        let found = our_listeners.news(&mut ours.watcher, &commands).await;
+        if like == Like::Redis && commands.iter().any(|command| command.starts_with("SWAPDB")) {
+            // Redis does not tell anybody that the databases have changed places, and goes by what has
+            // been read before. Ours does.
+            other_listeners.start_again(&mut other.clients).await;
+            our_listeners.start_again(&mut ours.clients).await;
+        } else {
+            assert_eq!(found, expected, "seed {seed}, after\n{latest:#?}");
+        }
+
         if round % 25 == 0 {
             let expected = everything(&mut other.clients[0], like).await;
             let found = everything(&mut ours.clients[client_number], like).await;
@@ -96,6 +110,52 @@ pub(super) struct Side {
     pub(super) watcher: Client,
     /// And this one is told what happens to all the keys.
     subscriber: Client,
+}
+
+/// Those who hear which keys have changed.
+struct Listeners {
+    port: u16,
+    /// This one hears of the keys that the clients of a [`Side`] have read.
+    of_what_is_read: Client,
+    /// This one hears of all keys.
+    of_everything: Client,
+}
+
+impl Listeners {
+    async fn connect(port: u16, clients: &mut [Client]) -> Self {
+        let mut listeners = Listeners {
+            port,
+            of_what_is_read: tracked(port, "").await,
+            of_everything: tracked(port, " BCAST").await,
+        };
+        listeners.start_again(clients).await;
+        listeners
+    }
+
+    /// Replace the clients by new ones, that have not read anything yet.
+    async fn start_again(&mut self, clients: &mut [Client]) {
+        let id = self.of_what_is_read.ask("CLIENT ID").await;
+        let track = format!("CLIENT TRACKING on REDIRECT {}", &id[1..]);
+        for client in clients {
+            client.ask_well("CLIENT TRACKING off").await;
+            *client = Client::connect(self.port).await;
+            client.ask_well(&track).await;
+        }
+    }
+
+    /// The keys of which both of them have heard since the last time.
+    async fn news(&mut self, watcher: &mut Client, commands: &[String]) -> [String; 2] {
+        if commands.iter().any(|command| command.contains("EXAT 1")) {
+            // The time of these keys is up. They go when somebody looks at them, if not before.
+            let keys = KINDS.map(|kind| (0..5).map(|n| format!("{kind}:{n}")).collect::<Vec<_>>());
+            let exists = format!("EXISTS {}", keys.concat().join(" "));
+            told(watcher, &format!("SELECT 1; {exists}; SELECT 0; {exists}")).await;
+        }
+        [
+            told(&mut self.of_what_is_read, "").await,
+            told(&mut self.of_everything, "").await,
+        ]
+    }
 }
 
 /// A channel and a message.

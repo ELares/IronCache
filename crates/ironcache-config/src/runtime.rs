@@ -159,6 +159,10 @@ pub struct RuntimeConfig {
     /// the accept path reads it (one relaxed load) so a change applies to newly-accepted
     /// connections. Seeded from the boot config (default 300).
     tcp_keepalive_secs: AtomicU64,
+    /// How many keys that clients have read are remembered for them, on all shards together (Redis
+    /// `tracking-table-max-keys`). `0` is no limit. Read by the background cycle of each shard, and
+    /// only while there are clients with `CLIENT TRACKING`.
+    tracking_table_max_keys: AtomicU64,
     /// The 8 collection-encoding listpack/intset thresholds (`hash-max-listpack-entries`, ...). The
     /// store reads the live value AT the encoding-transition decision (already a size branch), so
     /// at the compiled default this is one extra relaxed load on the (cold) transition check and
@@ -273,6 +277,7 @@ impl RuntimeConfig {
             // keeps its value; a later `CONFIG SET` overrides live (the serve/accept path reads it).
             proto_max_bulk_len: AtomicU64::new(cfg.proto_max_bulk_len),
             tcp_keepalive_secs: AtomicU64::new(cfg.tcp_keepalive_secs),
+            tracking_table_max_keys: AtomicU64::new(cfg.tracking_table_max_keys),
             // The 8 collection-encoding thresholds, seeded from the boot config (the compiled Redis
             // defaults unless overridden). The store reads these at the encoding-transition decision.
             hash_max_listpack_entries: AtomicU64::new(cfg.hash_max_listpack_entries as u64),
@@ -585,6 +590,19 @@ impl RuntimeConfig {
     /// value-growth edits. The caller validated the byte size (non-zero).
     pub fn set_proto_max_bulk_len(&self, bytes: u64) {
         self.proto_max_bulk_len.store(bytes, Ordering::Relaxed);
+    }
+
+    /// How many keys that clients have read are remembered for them, on all shards together
+    /// (`tracking-table-max-keys`). `0` is no limit.
+    #[must_use]
+    pub fn tracking_table_max_keys(&self) -> u64 {
+        self.tracking_table_max_keys.load(Ordering::Relaxed)
+    }
+
+    /// `CONFIG SET tracking-table-max-keys <keys>`. The background cycle of each shard forgets what
+    /// is over the new limit.
+    pub fn set_tracking_table_max_keys(&self, keys: u64) {
+        self.tracking_table_max_keys.store(keys, Ordering::Relaxed);
     }
 
     /// The current effective `tcp-keepalive` idle interval in SECONDS (default 300); `0` disables

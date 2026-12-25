@@ -662,9 +662,12 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
         reg.ops_rate()
             .observe(clock.now_unix_millis(), rolled.commands_processed)
     });
+    let tracking = crate::tracking::counts();
     let runtime_stats = ironcache_observe::RuntimeStats {
         maxclients: ctx.runtime.maxclients(),
         blocked_clients: rolled.blocked_clients,
+        tracking_clients: tracking.clients,
+        tracking_prefixes: tracking.prefixes,
         instantaneous_ops_per_sec,
         rejected_connections: ctx.conn_gate.rejected(),
     };

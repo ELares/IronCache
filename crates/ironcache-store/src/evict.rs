@@ -20,7 +20,7 @@
 //! rank go by the fixed-seed hash of their key.
 
 use crate::kvobj::Entry;
-use crate::{ShardStore, may_count, scan_hash};
+use crate::{Removal, ShardStore, may_count, scan_hash};
 use ironcache_config::{EventClass, notify};
 use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_storage::{
@@ -153,7 +153,7 @@ impl<A: AccountingHook> ShardStore<Policy, A> {
                 self.eviction.rank(entry.freq(), deadline) <= victim.rank
                     && (deadline.is_some() || !self.eviction.volatile_only())
             });
-        if !may_go || !self.remove_object(db, db_idx, key) {
+        if !may_go || !self.remove_object(db, db_idx, key, Removal::Due) {
             return false;
         }
         // Costs one flag test unless keyspace notifications are on (PROD-8).

@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What the store tells about changed keys ([`ironcache_storage::changes`], CLIENT_TRACKING.md). Clients
+//! that keep copies of values rely on it: after a change that they are not told about, they go on with the
+//! old value.
+
+use ironcache_eviction::Policy;
+use ironcache_storage::changes::{Changed, listen};
+use ironcache_storage::{
+    ActiveExpiry, Admit, CountingAccounting, ExpireWrite, Keyspace, MoveMode, NewValue,
+    NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+};
+use ironcache_store::ShardStore;
+use std::cell::RefCell;
+
+const NOW: UnixMillis = UnixMillis(1_000);
+const LATER: UnixMillis = UnixMillis(2_000);
+const MUCH_LATER: UnixMillis = UnixMillis(3_000);
+
+thread_local! {
+    static HEARD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn hear(changed: Changed<'_>) {
+    let heard = match changed {
+        Changed::Key(key) => key.escape_ascii().to_string(),
+        Changed::Dropped(key) => format!("dropped {}", key.escape_ascii()),
+        Changed::Everything => "everything".to_owned(),
+    };
+    HEARD.with_borrow_mut(|all| all.push(heard));
+}
+
+/// What has been heard since the last time.
+fn heard() -> Vec<String> {
+    HEARD.take()
+}
+
+/// A store with these keys in database 0. From now on, its changes are heard.
+fn store_with(keys: &[&str]) -> ShardStore {
+    listen(None);
+    let mut store = ShardStore::new(4).starting_at(NOW);
+    for key in keys {
+        set(&mut store, key, ExpireWrite::Clear);
+    }
+    listen(Some(hear));
+    heard();
+    store
+}
+
+fn set(store: &mut ShardStore, key: &str, expire: ExpireWrite) {
+    store.upsert(0, key.as_bytes(), NewValue::Bytes(b"v"), expire, NOW);
+}
+
+/// One step of a command on `key`.
+fn step(store: &mut ShardStore, key: &str, action: RmwAction, expire: ExpireWrite) {
+    store.rmw(0, key.as_bytes(), NOW, |_| RmwStep {
+        action,
+        expire,
+        reply: (),
+    });
+}
+
+#[test]
+fn every_write_of_a_command_is_told() {
+    let mut store = store_with(&[]);
+    set(&mut store, "s", ExpireWrite::Clear);
+    set(&mut store, "s", ExpireWrite::Clear);
+    assert_eq!(heard(), ["s", "s"], "also if the value is the same");
+    let list = || NewValueOwned::List(vec![b"1".to_vec()]);
+    step(
+        &mut store,
+        "l",
+        RmwAction::Insert(list()),
+        ExpireWrite::Clear,
+    );
+    step(
+        &mut store,
+        "l",
+        RmwAction::Replace(list()),
+        ExpireWrite::Clear,
+    );
+    assert_eq!(heard(), ["l", "l"]);
+    assert!(store.delete(0, b"s", NOW));
+    step(&mut store, "l", RmwAction::Delete, ExpireWrite::Unchanged);
+    assert_eq!(heard(), ["s", "l"]);
+
+    listen(None);
+    set(&mut store, "s", ExpireWrite::Clear);
+    assert_eq!(heard(), [""; 0]);
+}
+
+#[test]
+fn what_changes_nothing_is_not_told() {
+    let mut store = store_with(&["a", "b"]);
+    assert!(store.read(0, b"a", NOW).is_some());
+    assert!(!store.delete(0, b"missing", NOW));
+    step(&mut store, "a", RmwAction::Keep, ExpireWrite::Unchanged);
+    step(&mut store, "a", RmwAction::Keep, ExpireWrite::Clear);
+    step(
+        &mut store,
+        "missing",
+        RmwAction::Delete,
+        ExpireWrite::Unchanged,
+    );
+    store.move_object(0, b"a", 0, b"b", MoveMode::Rename, false, NOW);
+    store.move_object(0, b"missing", 0, b"b", MoveMode::Copy, true, NOW);
+    store.swap_db(1, 1);
+    assert_eq!(heard(), [""; 0]);
+}
+
+#[test]
+fn a_new_deadline_is_a_change() {
+    let mut store = store_with(&["a"]);
+    let deadline = ExpireWrite::Set(LATER);
+    step(&mut store, "a", RmwAction::Keep, deadline);
+    step(&mut store, "a", RmwAction::Keep, deadline);
+    step(&mut store, "a", RmwAction::Keep, ExpireWrite::Clear);
+    assert_eq!(heard(), ["a", "a", "a"]);
+}
+
+#[test]
+fn an_edit_in_place_is_told_once() {
+    let mut store = store_with(&[]);
+    let list = NewValueOwned::List(vec![b"1".to_vec(), b"2".to_vec()]);
+    step(&mut store, "l", RmwAction::Insert(list), ExpireWrite::Clear);
+    heard();
+    // The second one takes the last element, and then the key goes too.
+    for _ in 0..2 {
+        store.rmw_mut(0, b"l", NOW, |entry| {
+            let RmwEntry::OccupiedMut(mut entry) = entry else {
+                panic!("the list is there")
+            };
+            let list = entry.as_list_mut().expect("it is a list");
+            assert!(list.pop_front().is_some());
+            RmwStep {
+                action: RmwAction::Mutated,
+                expire: ExpireWrite::Unchanged,
+                reply: (),
+            }
+        });
+        assert_eq!(heard(), ["l"]);
+    }
+    assert!(!store.contains(0, b"l", NOW));
+}
+
+#[test]
+fn both_ends_of_a_move_are_told() {
+    let mut store = store_with(&["a", "taken"]);
+    let mut both = |from: &str, to: &str, mode| {
+        store.move_object(0, from.as_bytes(), 0, to.as_bytes(), mode, true, NOW);
+        let mut heard = heard();
+        heard.sort_unstable();
+        heard
+    };
+    assert_eq!(both("a", "b", MoveMode::Rename), ["a", "b"]);
+    assert_eq!(both("b", "taken", MoveMode::Rename), ["b", "taken"]);
+    assert_eq!(both("taken", "c", MoveMode::Copy), ["c"]);
+}
+
+#[test]
+fn a_key_whose_time_is_up_is_told_when_it_goes() {
+    let mut store = store_with(&[]);
+    for key in ["asked for", "left alone"] {
+        set(&mut store, key, ExpireWrite::Set(LATER));
+    }
+    heard();
+    assert!(store.read(0, b"asked for", MUCH_LATER).is_none());
+    assert_eq!(heard(), ["dropped asked for"]);
+    while store.has_overdue(MUCH_LATER) {
+        store.expire_due(MUCH_LATER, 10);
+    }
+    assert_eq!(heard(), ["dropped left alone"]);
+    assert_eq!(store.len(), 0);
+}
+
+/// It only hides such a key, and its primary says when to remove it.
+#[test]
+fn a_replica_tells_of_an_expired_key_when_it_is_told_to_remove_it() {
+    let mut store = store_with(&[]);
+    set(&mut store, "k", ExpireWrite::Set(LATER));
+    store.set_passive(true);
+    heard();
+    assert!(store.read(0, b"k", MUCH_LATER).is_none());
+    assert_eq!(heard(), [""; 0]);
+    assert!(store.delete(0, b"k", MUCH_LATER));
+    assert_eq!(heard(), ["k"]);
+}
+
+#[test]
+fn a_key_that_has_to_make_room_is_told() {
+    let accounting = CountingAccounting::new();
+    let mut store = ShardStore::with_hooks(1, Policy::cache_default(), accounting);
+    store.upsert(0, b"k", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
+    listen(Some(hear));
+    heard();
+    assert_eq!(store.evict_to_fit(0, NOW), 1);
+    assert_eq!(heard(), ["dropped k"]);
+}
+
+#[test]
+fn what_changes_all_keys_is_told_once() {
+    let mut store = store_with(&["a", "b"]);
+    assert_eq!(store.flush_db(0), 2);
+    assert_eq!(heard(), ["everything"]);
+    set(&mut store, "a", ExpireWrite::Clear);
+    heard();
+    assert_eq!(store.flush_all(), 1);
+    assert_eq!(heard(), ["everything"]);
+    store.swap_db(0, 1);
+    assert_eq!(heard(), ["everything"]);
+}
+
+#[test]
+fn keys_that_come_and_go_without_a_command_are_told() {
+    let mut store = store_with(&["a"]);
+    let mut copy = store.copy_object(0, b"a", NOW).expect("it is there");
+    copy.key = b"b".as_slice().into();
+    store.insert_object(1, copy);
+    assert_eq!(heard(), ["b"]);
+    assert_eq!(store.remove_keys_where(|key| key == b"a"), 1);
+    assert_eq!(heard(), ["dropped a"]);
+}

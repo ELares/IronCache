@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The clients that are connected to this node, as they see each other (ADMIN_COMMANDS.md): what
-//! `CLIENT LIST` tells about them, and how `CLIENT KILL`, `CLIENT UNBLOCK` and `CLIENT PAUSE` reach them.
+//! `CLIENT LIST` tells about them, how `CLIENT KILL`, `CLIENT UNBLOCK` and `CLIENT PAUSE` reach them, and
+//! how they learn which keys have changed (CLIENT_TRACKING.md).
 //!
 //! A connection belongs to one shard, and its state is only touched there (ADR-0002). What others may
 //! know, the connection copies to its [`ClientHandle`]: most of it after each batch of commands, with a
@@ -9,8 +10,10 @@
 //!
 //! The locks here are not on the way of a command. The one around the list is taken when a client
 //! connects or leaves, and by commands about clients. The one around the names is taken when they change.
-//! And a connection takes the one around its waker when it goes to sleep for the first time.
+//! A connection takes the one around its waker when it goes to sleep for the first time. And the one
+//! around a mailbox is only taken when there is something for a client that has asked for it.
 
+use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError}; // lint-allow: shared-nothing -- not taken by ordinary commands, see above.
@@ -104,6 +107,8 @@ pub mod flag {
     pub const NO_EVICT: u64 = 1 << 4;
     /// `CLIENT NO-TOUCH ON`.
     pub const NO_TOUCH: u64 = 1 << 5;
+    /// The client that was to get its invalidations is gone.
+    pub const REDIRECT_IS_GONE: u64 = 1 << 6;
 }
 
 /// What a client is called.
@@ -117,6 +122,82 @@ pub struct Names {
     pub lib_ver: String,
     /// The user it is logged in as.
     pub user: String,
+}
+
+/// Something that a client has asked to be told (`CLIENT TRACKING`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// This key may have changed. The client has read it.
+    Key(Bytes),
+    /// This key may have changed. It begins with something that the client listens for (`BCAST`).
+    Broadcast(Bytes),
+    /// Every key may have changed.
+    All,
+    /// The client with this number was to get the notices instead (`REDIRECT`), but it is gone.
+    RedirectIsGone(u64),
+}
+
+/// What is in the mailbox of a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mail {
+    /// What it says.
+    pub notice: Notice,
+    /// Whether it is about the keys of another client, which has its notices go to this one.
+    pub redirected: bool,
+}
+
+impl Mail {
+    /// The memory it takes. Several clients may share a key, but each of them pays for it.
+    fn size(&self) -> usize {
+        let key = match &self.notice {
+            Notice::Key(key) | Notice::Broadcast(key) => key.len(),
+            Notice::All | Notice::RedirectIsGone(_) => 0,
+        };
+        size_of::<Self>() + key
+    }
+}
+
+/// How much memory the mail for one client may take, in bytes.
+const MAILBOX_LIMIT: usize = 4 << 20;
+
+/// What there is for a client that its connection has not picked up yet.
+#[derive(Debug, Default)]
+struct Mailbox {
+    mail: Vec<Mail>,
+    /// The memory that takes.
+    size: usize,
+    /// The client is gone. Nobody looks in here any more.
+    is_closed: bool,
+}
+
+impl Mailbox {
+    fn put(&mut self, mail: Mail) {
+        // After a `FLUSHALL` this comes from each shard. Once is enough.
+        if mail.notice == Notice::All && self.mail.last() == Some(&mail) {
+            return;
+        }
+        self.size += mail.size();
+        self.mail.push(mail);
+        if self.size > MAILBOX_LIMIT {
+            self.shorten();
+        }
+    }
+
+    /// The client does not keep up with what it gets, or it does not read at all. So it is told that every
+    /// key may have changed, instead of which ones have.
+    fn shorten(&mut self) {
+        let mut short = Vec::new();
+        for mut mail in std::mem::take(&mut self.mail) {
+            if matches!(mail.notice, Notice::Key(_) | Notice::Broadcast(_)) {
+                mail.notice = Notice::All;
+            }
+            if !short.contains(&mail) {
+                short.push(mail);
+            }
+        }
+        self.size = short.iter().map(Mail::size).sum();
+        self.mail = short;
+    }
 }
 
 /// How to end the wait of a client that has nothing to get yet.
@@ -151,6 +232,9 @@ pub struct ClientHandle {
     killed: AtomicBool,
     /// Whether it has to wait before its next command can run or answer, and for what.
     waits: AtomicU8,
+    /// Whether there is something in the mailbox. Before each command the connection looks at this alone.
+    has_mail: AtomicBool,
+    mailbox: Mutex<Mailbox>, // lint-allow: shared-nothing -- only for clients that have asked for mail.
     /// Whether there has been a [`Self::nudge`] that the connection has not seen yet.
     nudged: AtomicBool,
     /// Wakes the task of the connection.
@@ -184,6 +268,8 @@ impl ClientHandle {
             names: Mutex::default(),
             killed: AtomicBool::new(false),
             waits: AtomicU8::new(DOES_NOT_WAIT),
+            has_mail: AtomicBool::new(false),
+            mailbox: Mutex::default(),
             nudged: AtomicBool::new(false),
             waker: Mutex::default(),
         }
@@ -253,10 +339,11 @@ impl ClientHandle {
         self.nudge();
     }
 
-    /// For the connection: the client waits in a blocking command until the guard is dropped.
+    /// For the connection: the client waits in a blocking command until the guard is dropped. What it
+    /// waits for has to be published before that.
     #[must_use]
     pub fn waits(&self) -> WaitGuard<'_> {
-        self.waits.store(WAITS, Ordering::Relaxed);
+        self.waits.store(WAITS, Ordering::Release);
         WaitGuard(self)
     }
 
@@ -264,14 +351,15 @@ impl ClientHandle {
     /// dropped. As in Redis, nobody can unblock it then.
     #[must_use]
     pub fn held_up(&self) -> WaitGuard<'_> {
-        self.waits.store(HELD_UP, Ordering::Relaxed);
+        self.waits.store(HELD_UP, Ordering::Release);
         WaitGuard(self)
     }
 
-    /// Whether the client waits in a blocking command or for the end of a `CLIENT PAUSE`.
+    /// Whether the client waits in a blocking command or for the end of a `CLIENT PAUSE`. Whoever looks at
+    /// this first, and then at its [`Self::activity`], sees what it waits for, and not the command before.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
-        self.waits.load(Ordering::Relaxed) != DOES_NOT_WAIT
+        self.waits.load(Ordering::Acquire) != DOES_NOT_WAIT
     }
 
     /// `CLIENT UNBLOCK`: end the wait of the client in a blocking command. Returns whether it was in one.
@@ -300,11 +388,55 @@ impl ClientHandle {
         }
     }
 
+    /// Tell the client something that it has asked for. Returns `false` if it is gone, or about to go
+    /// because somebody has killed it.
+    ///
+    /// When this returns, the connection finds it before its next command. So whoever has changed a key
+    /// and calls this first and replies then can be sure: a client that hears of the reply, and asks
+    /// something after that, is told about the key before it gets the answer.
+    pub fn tell(&self, notice: Notice, redirected: bool) -> bool {
+        if self.is_killed() {
+            return false;
+        }
+        {
+            let mut mailbox = self.mailbox();
+            if mailbox.is_closed {
+                return false;
+            }
+            mailbox.put(Mail { notice, redirected });
+            self.has_mail.store(true, Ordering::Relaxed);
+        }
+        self.nudge();
+        true
+    }
+
+    /// For the connection: whether [`Self::take_mail`] would find anything.
+    #[must_use]
+    pub fn has_mail(&self) -> bool {
+        self.has_mail.load(Ordering::Relaxed)
+    }
+
+    /// For the connection: empty the mailbox.
+    #[must_use]
+    pub fn take_mail(&self) -> Vec<Mail> {
+        let mut mailbox = self.mailbox();
+        self.has_mail.store(false, Ordering::Relaxed);
+        mailbox.size = 0;
+        std::mem::take(&mut mailbox.mail)
+    }
+
+    fn mailbox(&self) -> MutexGuard<'_, Mailbox> {
+        self.mailbox.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Have the connection look whether it may go on, if it waits for something: it may have been killed,
-    /// its user may be gone, or the server may be about to stop.
+    /// its user may be gone, there may be mail, or the server may be about to stop.
     pub fn nudge(&self) {
         // Not a plain store: whoever takes several nudges for one sees what came before each of them.
-        self.nudged.fetch_or(true, Ordering::Release);
+        if self.nudged.swap(true, Ordering::Release) {
+            // The connection has not seen the last one yet. It is awake, or about to be woken.
+            return;
+        }
         let waker = self.waker().clone();
         if let Some(waker) = waker {
             waker.wake();
@@ -410,7 +542,14 @@ impl ClientRegistry {
 
     /// The client has gone.
     pub fn deregister(&self, id: u64) {
-        self.clients().remove(&id);
+        let client = self.clients().remove(&id);
+        if let Some(client) = client {
+            let mut mailbox = client.mailbox();
+            *mailbox = Mailbox {
+                is_closed: true,
+                ..Mailbox::default()
+            };
+        }
     }
 
     /// How many clients there are.
@@ -629,6 +768,8 @@ mod tests {
         assert_eq!(woken.times(), 0, "that was another one");
         registry.nudge_all();
         assert_eq!(woken.times(), 1);
+        first.nudge();
+        assert_eq!(woken.times(), 1, "it is awake already");
         assert!(is_ready(waits.as_mut(), context));
 
         // These came before anybody waited, and count once.
@@ -657,6 +798,102 @@ mod tests {
         client.kill();
         assert_eq!((first.times(), second.times()), (1, 1));
         assert!(is_ready(killed.as_mut(), in_second));
+    }
+
+    fn key(name: &'static str) -> Notice {
+        Notice::Key(Bytes::from_static(name.as_bytes()))
+    }
+
+    fn mail(notice: Notice, redirected: bool) -> Mail {
+        Mail { notice, redirected }
+    }
+
+    #[test]
+    fn mail_waits_for_the_connection_and_wakes_it() {
+        let registry = ClientRegistry::new();
+        let client = connect(&registry, "1.1.1.1:1");
+        let mut nudges = Nudges::of(&client);
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(Arc::clone(&woken));
+        let context = &mut Context::from_waker(&waker);
+        assert!(!client.has_mail() && client.take_mail().is_empty());
+        let mut waits = pin!(nudges.wait());
+        assert!(!is_ready(waits.as_mut(), context));
+
+        assert!(client.tell(key("a"), false));
+        assert_eq!(woken.times(), 1);
+        assert!(client.tell(Notice::Broadcast(Bytes::from_static(b"b")), true));
+        assert!(client.tell(key("a"), false));
+        assert!(is_ready(waits.as_mut(), context));
+        assert!(client.has_mail());
+        let expected = [
+            mail(key("a"), false),
+            mail(Notice::Broadcast(Bytes::from_static(b"b")), true),
+            mail(key("a"), false),
+        ];
+        assert_eq!(client.take_mail(), expected);
+        assert!(!client.has_mail() && client.take_mail().is_empty());
+    }
+
+    #[test]
+    fn that_everything_has_changed_is_said_once_in_a_row() {
+        let client = ClientHandle::new(1, String::new(), String::new(), -1, 0);
+        for (notice, redirected) in [
+            (Notice::All, false),
+            (Notice::All, false),
+            (Notice::All, true),
+            (Notice::All, true),
+            (key("a"), false),
+            (Notice::All, false),
+        ] {
+            client.tell(notice, redirected);
+        }
+        let expected = [
+            mail(Notice::All, false),
+            mail(Notice::All, true),
+            mail(key("a"), false),
+            mail(Notice::All, false),
+        ];
+        assert_eq!(client.take_mail(), expected);
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_its_mail_is_told_that_everything_has_changed() {
+        let client = ClientHandle::new(1, String::new(), String::new(), -1, 0);
+        let long = Bytes::from(vec![b'k'; MAILBOX_LIMIT / 4]);
+        client.tell(Notice::RedirectIsGone(7), false);
+        for _ in 0..3 {
+            client.tell(Notice::Key(long.clone()), false);
+        }
+        assert_eq!(client.mailbox().mail.len(), 4, "there is room for these");
+        client.tell(Notice::Broadcast(long.clone()), true);
+        let short = [
+            mail(Notice::RedirectIsGone(7), false),
+            mail(Notice::All, false),
+            mail(Notice::All, true),
+        ];
+        assert_eq!(client.mailbox().mail, short);
+        assert_eq!(client.mailbox().size, 3 * size_of::<Mail>());
+
+        // From here on there is room again.
+        client.tell(Notice::Key(long.clone()), false);
+        let mail = client.take_mail();
+        assert_eq!((mail.len(), &mail[..3]), (4, &short[..]));
+        assert_eq!(client.mailbox().size, 0);
+    }
+
+    #[test]
+    fn a_client_that_is_gone_or_killed_gets_no_mail() {
+        let registry = ClientRegistry::new();
+        let clients = ["1.1.1.1:1", "1.1.1.1:2"].map(|a| connect(&registry, a));
+        assert!(clients.iter().all(|client| client.tell(key("a"), false)));
+        registry.deregister(1);
+        clients[1].kill();
+        for client in &clients {
+            assert!(!client.tell(key("b"), false));
+        }
+        assert!(clients[0].take_mail().is_empty());
+        assert_eq!(clients[1].take_mail(), [mail(key("a"), false)]);
     }
 
     #[test]

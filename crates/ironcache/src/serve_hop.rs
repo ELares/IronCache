@@ -3,17 +3,14 @@
 //! [`drain_deferred_hops`] FIFO drain. Both serve loops (tokio + io_uring) call
 //! [`drain_deferred_hops`] before every command that is not a hop itself, and at the end of a batch.
 //! The per-command hooks it fans out to (`record_command_stats`, `record_hotkeys`,
-//! `apply_client_tracking`, `consume_caching_flag`, `record_slow_command`) stay in `serve` and are
-//! reached here as `pub(crate)` (crate-internal, no wider exposure).
+//! `record_slow_command`) stay in `serve` and are reached here as `pub(crate)` (crate-internal, no wider
+//! exposure).
 
 use crate::coordinator;
 // The per-command hooks + the crate-local `ShardState` live in `serve` (widened to `pub(crate)` for
 // this sibling); the wire/context types come from their origin crates, exactly as `serve` imports
 // them.
-use crate::serve::{
-    ShardState, apply_client_tracking, consume_caching_flag, record_command_stats, record_hotkeys,
-    record_slow_command,
-};
+use crate::serve::{ShardState, record_command_stats, record_hotkeys, record_slow_command};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, ProtoVersion, Request, Value};
@@ -42,9 +39,6 @@ pub(crate) struct DeferredHop {
     pub(crate) request: Request,
     /// The monotonic start stamp for this command's elapsed-time (slowlog + commandstats).
     pub(crate) cmd_start: ironcache_env::Monotonic,
-    /// Tracking-state snapshot taken BEFORE dispatch (so the tracking hook sees an ON->OFF flip).
-    pub(crate) was_tracking: bool,
-    pub(crate) was_bcast: bool,
     /// The slowlog threshold snapshot (negative = disabled) for this command.
     pub(crate) slow_threshold: i64,
     /// The connection's negotiated proto, to encode the reply on the home core.
@@ -70,12 +64,11 @@ enum ShardResult {
 }
 
 /// Encode ONE resolved hop's reply into `out` and run its per-command hooks (commandstats, hotkeys,
-/// client-tracking, caching, slowlog) exactly as the inline path does. Shared by BOTH drain paths --
-/// the `pending.len() == 1` fast path and the coalesced multi-hop demux -- so a deferred hop is
+/// caching, slowlog) exactly as the inline path does. Shared by BOTH drain paths -- the
+/// `pending.len() == 1` fast path and the coalesced multi-hop demux -- so a deferred hop is
 /// observably identical however it was routed; only the reply is assembled here, still in order.
 /// `value` is the owner's reply (`None` = owner gone/errored -> encoded as the shard-unavailable
 /// error, exactly as the un-coalesced path did).
-#[allow(clippy::too_many_arguments)]
 fn encode_and_run_hooks(
     d: &DeferredHop,
     value: Option<Value>,
@@ -84,8 +77,6 @@ fn encode_and_run_hooks(
     conn: &mut ConnState,
     env: &Rc<RefCell<SystemEnv>>,
     state_rc: &Rc<RefCell<ShardState>>,
-    push_tx: &tokio::sync::mpsc::Sender<crate::pubsub::ServerPush>,
-    shed_flag: &std::sync::Arc<crate::pubsub::ShedSignal>,
 ) {
     let out_before = out.len();
     coordinator::encode_hop_reply(value, out, d.proto);
@@ -101,15 +92,7 @@ fn encode_and_run_hooks(
         let reply_bytes = u64::try_from(out.len().saturating_sub(out_before)).unwrap_or(u64::MAX);
         record_hotkeys(ctx, env, &d.request, cmd_elapsed_us, reply_bytes);
     }
-    apply_client_tracking(
-        conn,
-        push_tx,
-        shed_flag,
-        &d.request,
-        d.was_tracking,
-        d.was_bcast,
-    );
-    consume_caching_flag(conn, &d.request);
+    conn.end_caching(d.request.command());
     if d.slow_threshold >= 0 {
         record_slow_command(ctx, env, conn, &d.request, d.cmd_start, d.slow_threshold);
     }
@@ -119,12 +102,11 @@ fn encode_and_run_hooks(
 }
 
 /// Drain a run of [`DeferredHop`]s (in FIFO order) into `out`: send them, await + encode each reply,
-/// then run its per-command hooks (commandstats, hotkeys, client-tracking, caching, slowlog) exactly
-/// as the inline path does -- so a deferred remote command is observably identical to a
-/// non-deferred one, only its reply is assembled later (still in order). Called before every command
+/// then run its per-command hooks (commandstats, hotkeys, caching, slowlog) exactly as the inline path
+/// does -- so a deferred remote command is observably identical to a non-deferred one, only its reply
+/// is assembled later (still in order). Called before every command
 /// that is not a hop itself and at end of batch, so such a command sees the whole run applied and
 /// `out` stays strictly append-in-command-order (FIFO on the wire).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn drain_deferred_hops(
     pending: &mut Vec<DeferredHop>,
     out: &mut Vec<u8>,
@@ -132,8 +114,6 @@ pub(crate) async fn drain_deferred_hops(
     conn: &mut ConnState,
     env: &Rc<RefCell<SystemEnv>>,
     state_rc: &Rc<RefCell<ShardState>>,
-    push_tx: &tokio::sync::mpsc::Sender<crate::pubsub::ServerPush>,
-    shed_flag: &std::sync::Arc<crate::pubsub::ShedSignal>,
     inbox: &coordinator::Inbox,
 ) {
     if pending.is_empty() {
@@ -168,7 +148,7 @@ pub(crate) async fn drain_deferred_hops(
             Some(rx) => rx.await.ok().map(|r| r.value),
             None => None,
         };
-        encode_and_run_hooks(&d, value, out, ctx, conn, env, state_rc, push_tx, shed_flag);
+        encode_and_run_hooks(&d, value, out, ctx, conn, env, state_rc);
         return;
     }
 
@@ -226,6 +206,6 @@ pub(crate) async fn drain_deferred_hops(
             Some(ShardResult::Single(o)) => o.take().map(|r| r.value),
             Some(ShardResult::Gone) | None => None,
         };
-        encode_and_run_hooks(&d, value, out, ctx, conn, env, state_rc, push_tx, shed_flag);
+        encode_and_run_hooks(&d, value, out, ctx, conn, env, state_rc);
     }
 }

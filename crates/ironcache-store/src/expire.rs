@@ -16,7 +16,7 @@
 
 use crate::hash::TableHash;
 use crate::kvobj::Entry;
-use crate::{HashTable, ShardStore};
+use crate::{HashTable, Removal, ShardStore};
 use ironcache_config::{EventClass, notify};
 use ironcache_expiry::{Timer, TimingWheel};
 use ironcache_storage::{AccountingHook, ActiveExpiry, EvictionHook, MAX_TABLES, UnixMillis};
@@ -184,7 +184,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             let place = place(timer, keyspaces, slots);
             let hasher = self.hasher.clone();
             let is_it = |entry: &Entry| is_for(timer, entry, &hasher);
-            if let Some(entry) = self.remove_entry(place, timer.hash, is_it) {
+            if let Some(entry) = self.remove_entry(place, timer.hash, is_it, Removal::Due) {
                 removed += 1;
                 // Costs one flag test unless keyspace notifications are on (PROD-8).
                 notify::record(EventClass::Expired, "expired", entry.key(), place.0 as u32);

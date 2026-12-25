@@ -11,7 +11,9 @@ use ironcache_env::{Clock, SystemEnv};
 use ironcache_observe::{CounterSnapshot, KeyspaceDbLine, MemoryInfo};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, CounterDeltas, Request, UnixMillis, dispatch_with_cmd};
+use ironcache_server::{
+    ConnState, CounterDeltas, Request, UnixMillis, dispatch_with_cmd, tracking,
+};
 use ironcache_store::process_memory;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -411,10 +413,11 @@ pub(crate) fn drain_zc_sink(
 ///
 /// PARITY WITH `dispatch`. The command counter, the `keyspace_hits`/`keyspace_misses` fold, the
 /// per-command notify-flag snapshot (so a lazy-TTL `expired` event fired by `store.read` reads the
-/// CURRENT flags), and the lazy-expiry `expired_keys` drain are all reproduced so INFO + keyspace
-/// notifications stay identical. The WRONGTYPE and NULL replies reuse the EXACT `Value`s `cmd_get`
-/// returns (byte-identical). The router's post-dispatch wake + keyspace-event publish still run on
-/// the returned `close` flag, exactly as for the general path. Removing other keys that are due and
+/// CURRENT flags), the lazy-expiry `expired_keys` drain, and remembering the key for a client that has
+/// its keys tracked are all reproduced so INFO + keyspace notifications + tracking stay identical. The
+/// WRONGTYPE and NULL replies reuse the EXACT `Value`s `cmd_get` returns (byte-identical). The router's
+/// post-dispatch wake + keyspace-event publish still run on the returned `close` flag, exactly as for
+/// the general path. Removing other keys that are due and
 /// the rare maxmemory-policy hot-swap check are deliberately NOT reproduced here: neither affects a
 /// GET's reply bytes (they reap OTHER keys / swap the eviction policy), both are still driven by
 /// every non-GET command and the background reap timer, and skipping them on a read matches Redis's
@@ -512,6 +515,9 @@ fn get_home_by_ref(
     deltas.expired += lazy_expired;
     if deltas != CounterDeltas::default() {
         state_rc.borrow_mut().counters.apply(deltas);
+    }
+    if conn.tracking.is_some() {
+        tracking::on_behalf(conn.on_behalf(), || tracking::remember(ctx, [key]));
     }
     conn.should_close
 }

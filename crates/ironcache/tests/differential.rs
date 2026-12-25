@@ -1637,6 +1637,21 @@ fn waiting_clients_get_what_they_get_in_redis() {
     });
 }
 
+/// Clients that have their keys tracked. What they have to hear is written down in `common/tracking.rs`, and
+/// `client_tracking.rs` checks that ours do. This checks that it is what Redis does.
+#[test]
+fn clients_that_keep_copies_hear_in_redis_what_they_have_to_hear_in_ours() {
+    let Some(redis) =
+        redis_or_skip("clients_that_keep_copies_hear_in_redis_what_they_have_to_hear_in_ours")
+    else {
+        return;
+    };
+    common::run(async {
+        common::tracking::check(redis.port, 1).await;
+        common::tracking::check_redirection(redis.port, 1).await;
+    });
+}
+
 /// Two clients of one server.
 struct TwoClients {
     asking: common::Client,
@@ -1772,8 +1787,49 @@ const ABOUT_CLIENTS: &[&str] = &[
     "CLIENT TRACKINGINFO",
     "CLIENT TRACKING",
     "CLIENT TRACKING maybe",
+    "CLIENT TRACKING on BOGUS",
+    "CLIENT TRACKING off BOGUS",
+    "CLIENT TRACKING on REDIRECT",
+    "CLIENT TRACKING on REDIRECT x",
+    "CLIENT TRACKING on REDIRECT 99999",
+    "CLIENT TRACKING on PREFIX",
+    "CLIENT TRACKING on PREFIX a",
+    "CLIENT TRACKING on OPTIN OPTOUT",
+    "CLIENT TRACKING on BCAST OPTIN",
+    "CLIENT TRACKING on BCAST PREFIX a PREFIX ab",
     "CLIENT CACHING",
+    "CLIENT CACHING maybe",
     "CLIENT CACHING yes",
+    "CLIENT TRACKING on",
+    "CLIENT INFO",
+    "CLIENT TRACKINGINFO",
+    "CLIENT GETREDIR",
+    "CLIENT CACHING yes",
+    "CLIENT CACHING no",
+    "CLIENT CACHING maybe",
+    "CLIENT TRACKING on NOLOOP OPTIN",
+    "CLIENT CACHING no",
+    "CLIENT CACHING yes",
+    "CLIENT TRACKINGINFO",
+    "CLIENT TRACKING on OPTOUT",
+    "CLIENT TRACKING on BCAST",
+    "CLIENT TRACKINGINFO",
+    "CLIENT TRACKING off",
+    "CLIENT TRACKING on OPTOUT",
+    "CLIENT TRACKINGINFO",
+    "CLIENT CACHING no",
+    "CLIENT TRACKINGINFO",
+    "CLIENT TRACKING off",
+    "CLIENT TRACKING on BCAST PREFIX b PREFIX a PREFIX c",
+    "CLIENT TRACKING on BCAST PREFIX ab",
+    "CLIENT TRACKING on BCAST PREFIX d",
+    "CLIENT TRACKING on",
+    "CLIENT TRACKINGINFO",
+    "CLIENT INFO",
+    "CLIENT TRACKING off",
+    "CLIENT TRACKING off",
+    "CLIENT TRACKINGINFO",
+    "CLIENT GETREDIR",
     "CLIENT HELP x",
     "RESET",
     "CLIENT INFO",
