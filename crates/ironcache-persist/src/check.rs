@@ -396,7 +396,7 @@ mod tests {
     use super::*;
     use crate::{SaveMode, SnapshotDir};
     use ironcache_storage::{CountingAccounting, NullEviction, UnixMillis};
-    use ironcache_store::{KvObj, ShardStore};
+    use ironcache_store::{BeginsWith, KvObj, ShardStore};
     use std::slice;
 
     const NOW: UnixMillis = UnixMillis(1_000);
@@ -453,11 +453,11 @@ mod tests {
         for epoch in 1..=2 {
             let mut store: ShardStore<NullEviction, CountingAccounting> =
                 ShardStore::new(DATABASES);
-            store.enable_dirty_tracking();
+            let id = store.follow(BeginsWith::Everything);
             let key = format!("later-{epoch}");
             store.insert_object(0, KvObj::from_bytes(key.as_bytes(), b"value", None));
-            let changed: Vec<_> = store.take_dirty_keys().unwrap().into_iter().collect();
-            let frozen = store.begin_save();
+            let changed = store.take_news(id).unwrap().changed;
+            let frozen = store.freeze();
             let delta = crate::save_frozen_delta(&frozen, &changed, 1, (1, epoch), dir, NOW);
             deltas.push(delta.unwrap());
         }

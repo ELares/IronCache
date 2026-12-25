@@ -300,7 +300,7 @@ mod tests {
         assert!(b.node_memory().abs_diff(b.used_memory()) < REPORT_AT as u64);
         // What a save holds on to is told, and it is not part of the sum.
         let saved = b.used_memory();
-        let frozen = b.begin_save();
+        let frozen = b.freeze();
         fill(&mut b, "b", 3_000, false);
         gauge.publish(saved + b.used_memory(), 0);
         assert!(gauge.overhead() < 2 * REPORT_AT as u64);

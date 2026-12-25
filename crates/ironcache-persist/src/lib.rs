@@ -9,7 +9,7 @@
 //!
 //! ## How a save goes
 //!
-//! Every shard freezes its tables ([`ironcache_store::ShardStore::begin_save`], #576) and goes on serving.
+//! Every shard freezes its tables ([`ironcache_store::ShardStore::freeze`], #576) and goes on serving.
 //! A thread of its own writes what was in them at that moment to a file ([`save_frozen_shard`]). Then the
 //! manifest makes the files of all shards the snapshot ([`SnapshotDir::commit`]).
 //!
@@ -192,7 +192,7 @@ mod tests {
     use ironcache_storage::{
         CountingAccounting, EncodingThresholds, NewValueOwned, NullEviction, Store, UnixMillis,
     };
-    use ironcache_store::{KvObj, ShardStore};
+    use ironcache_store::{BeginsWith, ChangedKeys, FollowerId, KvObj, ShardStore};
 
     type TestStore = ShardStore<NullEviction, CountingAccounting>;
 
@@ -255,9 +255,9 @@ mod tests {
     }
 
     /// The keys that have changed since the last call.
-    fn changed_keys(store: &mut TestStore) -> Vec<(u32, Box<[u8]>)> {
-        let changed = store.take_dirty_keys().expect("they are being tracked");
-        changed.into_iter().collect()
+    fn changed_keys(store: &mut TestStore, id: FollowerId) -> ChangedKeys {
+        assert!(store.changed_keys(id).is_some());
+        store.take_news(id).unwrap().changed
     }
 
     /// Every type of value, with a deadline and without, in several databases, and on whichever of two shards
@@ -404,7 +404,7 @@ mod tests {
             stores[0].insert_object(1, KvObj::from_bytes(&key(i), value.as_bytes(), None));
         }
         let at_the_beginning = contents(&stores);
-        let frozen = stores[0].begin_save();
+        let frozen = stores[0].freeze();
         let mut at_the_end = at_the_beginning.clone();
         for i in 0..400 {
             let object = KvObj::from_bytes(&key(i), b"new", None);
@@ -421,7 +421,7 @@ mod tests {
             let save = scope.spawn(|| save_frozen_shard(frozen, 0, 1, &dir, now));
             save.join().unwrap().unwrap()
         });
-        stores[0].end_save();
+        stores[0].settle();
         assert_eq!(entry.keys, 400);
         write_manifest(&dir, 1, 0, vec![entry]).unwrap();
         assert_eq!(contents(&load_all(&dir, 1, now)), at_the_beginning);
@@ -437,14 +437,14 @@ mod tests {
         for key in ["same", "changed", "deleted", "expired"] {
             store.insert_object(0, KvObj::from_bytes(key.as_bytes(), b"before", None));
         }
-        store.enable_dirty_tracking();
+        let id = store.follow(BeginsWith::Everything);
         store.insert_object(0, KvObj::from_bytes(b"changed", b"after", None));
         store.insert_object(0, KvObj::from_bytes(b"new", b"value", None));
         store.insert_object(0, KvObj::from_bytes(b"expired", b"v", Some(UnixMillis(5))));
         store.insert_object(2, KvObj::from_bytes(b"new", b"value", None));
         assert!(store.delete(0, b"deleted", now));
-        let changed = changed_keys(&mut store);
-        let frozen = store.begin_save();
+        let changed = changed_keys(&mut store, id);
+        let frozen = store.freeze();
         let delta = save_frozen_delta(&frozen, &changed, 3, (5, 2), &dir, now).unwrap();
         assert_eq!(delta.file, "dump-shard-3-5-delta-2.icsd");
         assert_eq!((delta.puts, delta.tombstones), (3, 2));
@@ -462,9 +462,9 @@ mod tests {
         .unwrap();
         let expected = [
             (0, "changed", true),
-            (0, "deleted", false),
-            (0, "expired", false),
             (0, "new", true),
+            (0, "expired", false),
+            (0, "deleted", false),
             (2, "new", true),
         ];
         assert_eq!(
@@ -488,6 +488,7 @@ mod tests {
             (random >> 33) % below
         };
         let (mut entries, mut deltas) = (Vec::new(), Vec::new());
+        let ids = [0, 1].map(|shard| stores[shard].follow(BeginsWith::Everything));
         let mut now = UnixMillis(0);
         for epoch in 0..=u64::from(MAX_DELTAS_PER_BASE) {
             for step in 0..200 {
@@ -505,18 +506,15 @@ mod tests {
                 }
                 now.0 += 1;
             }
-            for (store, shard) in stores.iter_mut().zip(0..) {
+            for ((store, id), shard) in stores.iter_mut().zip(ids).zip(0..) {
+                let changed = changed_keys(store, id);
                 if epoch == 0 {
                     entries.push(save_shard_to_dir(store, shard, 7, &dir, now).unwrap());
-                    store.enable_dirty_tracking();
                     continue;
                 }
-                let changed = changed_keys(store);
-                let frozen = store.begin_save();
+                let frozen = store.freeze();
                 let id = (7, epoch);
                 deltas.push(save_frozen_delta(&frozen, &changed, shard, id, &dir, now).unwrap());
-                drop(frozen);
-                store.end_save();
             }
             write_manifest_v2(&dir, 7, 0, entries.clone(), deltas.clone()).unwrap();
             now.0 += 50;
@@ -550,18 +548,16 @@ mod tests {
         let mut other = TestStore::new(DBS);
         set(&mut other, "c", "full");
         entries.push(save_shard_to_dir(&other, 1, 1, &dir, now).unwrap());
-        store.enable_dirty_tracking();
+        let id = store.follow(BeginsWith::Everything);
         let mut deltas = Vec::new();
         for epoch in 1..=3 {
             let value = epoch.to_string();
             set(&mut store, "a", &value);
             set(&mut store, &format!("new-{epoch}"), &value);
-            let changed = changed_keys(&mut store);
-            let frozen = store.begin_save();
+            let changed = changed_keys(&mut store, id);
+            let frozen = store.freeze();
             let delta = save_frozen_delta(&frozen, &changed, 0, (1, epoch), &dir, now);
             deltas.push(delta.unwrap());
-            drop(frozen);
-            store.end_save();
         }
         write_manifest_v2(&dir, 1, 0, entries, deltas).unwrap();
         let snapshot = check_snapshot(&dir, DBS, |_| 0);

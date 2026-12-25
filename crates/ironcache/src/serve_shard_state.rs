@@ -250,6 +250,9 @@ pub(crate) fn spawn_expire_task(
 /// This is SYNCHRONOUS, like the other steps of [`spawn_expire_task`], and releases every borrow
 /// before it returns.
 pub(crate) fn housekeeping_tick(store_rc: &Rc<RefCell<ShardStoreImpl>>) {
+    // Find out which tables a save or a live upgrade is done with. The next step asks how much memory
+    // the others take.
+    store_rc.borrow_mut().settle();
     // What is known of the process's memory comes from here, OFF the command hot path: read the
     // jemalloc `(allocated, resident)` pair once and publish it, so that the `maxmemory` gate knows
     // what the node uses beyond what the shards count. A no-op when the gauge is unadopted.

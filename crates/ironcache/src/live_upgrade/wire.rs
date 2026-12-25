@@ -11,6 +11,7 @@
 //! | old | `[1]` `[db u32]` `[record]`: a key with its value |
 //! | old | `[2]` `[db u32]` `[key]`: a key that is gone |
 //! | old | `[3]`, `[4]` or `[5]`: [`Question::Stage`], [`Question::Cutover`] or [`Question::Commit`] |
+//! | old | `[6]` `[db u32]`: all keys of this database are gone |
 //! | new | `[1]`: done |
 //! | new | `[2]`: not done yet |
 //! | new | `[3]` `[text]`: why it gives up |
@@ -31,8 +32,9 @@ use ironcache_store::{Entry, KvObj};
 /// What both sides begin with.
 const GREETING: [u8; 4] = *b"ICHO";
 
-/// The version of everything that comes after the greetings. Version 1 had a socket for each shard.
-const VERSION: u16 = 2;
+/// The version of everything that comes after the greetings. Version 1 had a socket for each shard, and version 2
+/// had no [`EMPTIED`].
+const VERSION: u16 = 3;
 
 // What the old process sends.
 const PUT: u8 = 1;
@@ -40,6 +42,7 @@ const GONE: u8 = 2;
 const STAGE: u8 = 3;
 const CUTOVER: u8 = 4;
 const COMMIT: u8 = 5;
+const EMPTIED: u8 = 6;
 
 // What the new one answers.
 const DONE: u8 = 1;
@@ -128,11 +131,24 @@ pub fn gone(out: &mut impl Write, db: u32, key: &[u8]) -> io::Result<()> {
     write_string(out, key)
 }
 
+/// Write to `out` that there is nothing in the database `db`.
+///
+/// # Errors
+///
+/// Those of `out`.
+pub fn emptied(out: &mut impl Write, db: u32) -> io::Result<()> {
+    out.write_all(&[EMPTIED])?;
+    out.write_all(&db.to_le_bytes())
+}
+
 fn write_string(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     let len = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidData)?;
     out.write_all(&len.to_le_bytes())?;
     out.write_all(bytes)
 }
+
+/// Why the new process does not answer, if it has gone without a word.
+pub const CLOSED: &str = "the new process has closed the connection";
 
 /// Wait until the new process is done with a question.
 ///
@@ -144,7 +160,7 @@ pub fn wait_for_answer(source: &mut impl Read) -> Result<(), String> {
         let mut tag = [0];
         if let Err(e) = source.read_exact(&mut tag) {
             return Err(if is_closed(&e) {
-                "the new process has closed the connection".into()
+                CLOSED.into()
             } else {
                 format!("cannot read from the new process: {e}")
             });
@@ -215,6 +231,8 @@ pub enum Message {
     Put(u32, KvObj),
     /// There is nothing at this key of this database now.
     Gone(u32, Box<[u8]>),
+    /// There is nothing in this database now.
+    Emptied(u32),
     /// [`Question::Stage`]
     Stage,
     /// [`Question::Cutover`]
@@ -297,6 +315,7 @@ impl<R: Read> Reader<R> {
                 Message::Put(db, head.read_value(self)?)
             }
             GONE => Message::Gone(self.take_u32()?, self.take_string()?.into()),
+            EMPTIED => Message::Emptied(self.take_u32()?),
             STAGE => Message::Stage,
             CUTOVER => Message::Cutover,
             COMMIT => Message::Commit,
@@ -432,6 +451,7 @@ mod tests {
         }
         Question::Stage.write(&mut out).unwrap();
         gone(&mut out, 7, b"no more").unwrap();
+        emptied(&mut out, 3).unwrap();
         Question::Cutover.write(&mut out).unwrap();
         Question::Commit.write(&mut out).unwrap();
         out
@@ -455,6 +475,7 @@ mod tests {
         let after = [
             Message::Stage,
             Message::Gone(7, b"no more".as_slice().into()),
+            Message::Emptied(3),
             Message::Cutover,
             Message::Commit,
         ];
@@ -497,8 +518,8 @@ mod tests {
         let places = (0..sent.len()).filter(|&at| is_near(at) || at % 997 == 0);
         let found: Vec<usize> = places.map(|at| messages(&sent[..at])).collect();
         assert!(found.is_sorted());
-        assert_eq!((found[0], found.last()), (0, Some(&10)));
-        assert_eq!(messages(&sent), 11);
+        assert_eq!((found[0], found.last()), (0, Some(&11)));
+        assert_eq!(messages(&sent), 12);
     }
 
     #[test]
@@ -506,11 +527,11 @@ mod tests {
         let mut sent = conversation();
         sent[4] = 9;
         let error = Reader::new(&sent[..]).greeting().unwrap_err();
-        assert!(error.contains("version 9") && error.contains("version 2"));
+        assert!(error.contains("version 9") && error.contains("version 3"));
 
         for not_ours in [
-            &b"HELO\x02\x00\x00"[..],
-            b"ICHO\x02\x00\x01\x01\x00\x00\x00a\x63",
+            &b"HELO\x03\x00\x00"[..],
+            b"ICHO\x03\x00\x01\x01\x00\x00\x00a\x63",
         ] {
             assert!(Reader::new(not_ours).greeting().is_err());
         }

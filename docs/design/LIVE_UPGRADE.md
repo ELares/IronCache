@@ -49,12 +49,13 @@ one has a connection to shard `n` of the new one, over the unix socket.
 3. **Compare.** The new process refuses if the number of shards or databases, the address, the port, or the way the
    keys are divided among the shards is not the same. The number of shards is always that of the old process,
    also if there is another one in the configuration.
-4. **Copy.** Each shard freezes its tables, as it does for a snapshot, and sends what is in them, from a thread
-   of its own. From that moment on the shard has a list of the keys that change. The new process puts
-   everything into its store, and then writes it to files.
+4. **Copy.** Each shard sends its tables, one after the other, from a thread of its own. As long as a table is on
+   its way it is frozen, as for a snapshot. From that moment on, the shard has a list of the keys in this table
+   that change. The new process puts everything into its store, and then writes it to files.
 5. **Rounds.** Each shard sends what is on its list and begins a new one. This is done again as long as it gets
    faster, at most 10 times. So how much changes meanwhile does not matter, only how much changes during the last
-   round.
+   round. If a whole database has changed (`SWAPDB`), or if the list has become too long, a round also sends the
+   tables of that database again.
 6. **Last round.** No connections are taken from now on; they wait in the queue of the system. Each shard lets what
    has begun come to its end, refuses writes, and sends the rest. The new process writes that to files, too.
 7. **Take over.** The new process makes its files the snapshot, answers, and waits for the end of the
@@ -65,9 +66,11 @@ Time matters in step 6 and 7 only.
 
 ## Why nothing gets lost
 
-- What the new process has after step 4 is the state of one moment, because the tables were frozen without anything
-  in between. Every later change of a key is on the list, whatever the reason was: a command, a key that has
-  expired or was evicted, `FLUSHALL`, `SWAPDB`.
+- Every key is in one table, always the same. What happens to it before that table is frozen is in the table, and
+  every later change is on the list, whatever the reason was: a command, a key that has expired or was evicted. So
+  after step 4 the new process lacks nothing that is not on the list.
+- When a database is emptied, the new process hears that, and empties it, too. Only then does it get what has come
+  into that database since. After a `SWAPDB` it empties both databases, and gets them once more.
 - A round sends for each key on the list what it is *now*, or that it is gone. So the order of the changes does not
   matter, and a key that changes a thousand times is sent once.
 - Before the last round each shard waits until nobody has a lock on any of its keys (TRANSACTIONS.md). From then
@@ -101,9 +104,9 @@ full one.
 
 It may take long to write everything, so this must not be a part of the time without writes. Each shard writes a
 full file after the copy, and a small one with the changes after a round if there are at least 1,000 of them. That
-leaves only the rest for the last round. They are the same kinds of files as those of `snapshot-deltas`, and the
-manifest that makes them the snapshot is replaced in step 7 (PERSISTENCE.md). The old snapshot stays until then, so
-the disk needs room for two.
+leaves only the rest for the last round. If a whole database was emptied or swapped, the shard writes its full file
+again. They are the same kinds of files as those of `snapshot_deltas`, and the manifest that makes them the snapshot
+is replaced in step 7 (PERSISTENCE.md). The old snapshot stays until then, so the disk needs room for two.
 
 If this fails in the last moment, that is no reason to give up: the new process has the data, and it saves again at
 once.
@@ -140,7 +143,7 @@ server can create files.
 
 - **A log of all changes, sent in order.** We had that. It had room for 65,536 writes for each shard, so a live
   upgrade of a busy server always failed, and it encoded every value once more for each write. A list of keys
-  needs only the names, and never overflows.
+  needs only the names. If it gets too long after all, the tables are sent again, so there is no need to give up.
 - **Hold writes back instead of refusing them.** They would have to go to the new process with their connections,
   or fail after they had waited. Clients know what to do with `-LOADING`.
 - **Hand over the connections of clients.** Everything that a connection can be in the middle of would have to move

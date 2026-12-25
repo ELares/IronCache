@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::UnixMillis;
-use ironcache_store::FrozenSlot;
+use ironcache_store::{BeginsWith, FollowerId, FrozenSlot, News};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::yield_now;
 
 use super::wire::{self, Question};
 use crate::coordinator::this_shards_store;
@@ -24,7 +25,7 @@ use crate::serve::set_shard_loading;
 /// What has changed is sent in pieces of about this size.
 const PIECE: usize = 64 * 1024;
 
-/// So many of them can wait for the thread of the connection.
+/// So many of them can wait for the thread of the connection, or so many tables.
 const PIECES: usize = 4;
 
 /// How far an upgrade is. The main thread decides that ([`super::old`]), and every shard does its part of it.
@@ -73,7 +74,11 @@ impl Task {
     /// Do it. This has to run on the shard. It comes to an end if the upgrade is called off: otherwise the process
     /// ends.
     pub async fn run(mut self, ctx: ServerContext) {
-        if let Err(why) = self.hand_over(&ctx).await {
+        let store = this_shards_store(&ctx);
+        let follower = store.borrow_mut().follow(BeginsWith::Nothing);
+        let handed_over = self.hand_over(&ctx, follower).await;
+        store.borrow_mut().unfollow(follower);
+        if let Err(why) = handed_over {
             let _ = self
                 .reports
                 .send(Err(format!("shard {}: {why}", self.shard)));
@@ -84,26 +89,16 @@ impl Task {
             .wait_for(|phase| *phase == Phase::CalledOff)
             .await;
         set_shard_loading(false);
-        // With `snapshot-deltas` it had such a list before.
-        if !ctx.boot.snapshot_deltas {
-            this_shards_store(&ctx)
-                .borrow_mut()
-                .disable_dirty_tracking();
-        }
     }
 
     /// Do one phase after the other, until the upgrade is called off or something goes wrong.
-    async fn hand_over(&mut self, ctx: &ServerContext) -> Result<(), String> {
+    async fn hand_over(&mut self, ctx: &ServerContext, follower: FollowerId) -> Result<(), String> {
         self.ask(Question::Hello(super::settings(ctx))).await?;
         loop {
             let phase = *self.phases.borrow_and_update();
             match phase {
-                Phase::Copy => {
-                    self.copy(ctx).await;
-                    self.ask(Question::Stage).await?;
-                }
-                Phase::Round => {
-                    self.send_changes(ctx).await?;
+                Phase::Copy | Phase::Round => {
+                    self.send_news(ctx, follower).await?;
                     self.ask(Question::Stage).await?;
                 }
                 Phase::LastRound => {
@@ -111,7 +106,7 @@ impl Task {
                     let turn = locks::take(LockSet::whole(Access::Read)).await;
                     set_shard_loading(true);
                     drop(turn);
-                    self.send_changes(ctx).await?;
+                    self.send_news(ctx, follower).await?;
                     self.ask(Question::Cutover).await?;
                 }
                 Phase::Commit => self.ask(Question::Commit).await?,
@@ -124,42 +119,47 @@ impl Task {
         }
     }
 
-    /// Send everything that is there now. From here on the store has a list of what changes.
-    async fn copy(&self, ctx: &ServerContext) {
+    /// Send everything that the new process does not have yet. The clients of this shard are served in between.
+    async fn send_news(&self, ctx: &ServerContext, follower: FollowerId) -> Result<(), String> {
         let store = this_shards_store(ctx);
-        let tables = {
-            let mut store = store.borrow_mut();
-            store.enable_dirty_tracking();
-            let _ = store.take_dirty_keys();
-            // As for a snapshot: what is in these stays the same, whatever the clients do.
-            store.begin_save()
-        };
-        let (sent, all_sent) = oneshot::channel();
-        self.do_later(Job::Copy(tables, now(), sent)).await;
-        let _ = all_sent.await;
-        store.borrow_mut().end_save();
-    }
-
-    /// Send what is on the list.
-    async fn send_changes(&self, ctx: &ServerContext) -> Result<(), String> {
-        let store = this_shards_store(ctx);
-        let changed = store.borrow_mut().take_dirty_keys().unwrap_or_default();
-        let now = now();
         let mut piece = Vec::new();
-        for (db, key) in changed {
-            let written = match store.borrow().peek(db, &key) {
-                Some(entry) if !entry.is_expired(now) => wire::put(&mut piece, db, entry),
-                _ => wire::gone(&mut piece, db, &key),
+        loop {
+            let news = store.borrow_mut().take_news(follower);
+            let Some(News {
+                emptied,
+                table,
+                changed,
+            }) = news
+            else {
+                return Err("its data was replaced".to_owned());
             };
-            written.map_err(|e| cannot_send(&e))?;
-            if piece.len() >= PIECE {
+            let now = now();
+            for db in emptied {
+                wire::emptied(&mut piece, db).map_err(|e| cannot_send(&e))?;
+            }
+            let is_last = table.is_none();
+            if let Some(table) = table {
+                // As for a snapshot: what is in it stays the same, whatever the clients do.
                 self.do_later(Job::Send(take(&mut piece))).await;
-                // The clients of this shard want something, too.
-                tokio::task::yield_now().await;
+                self.do_later(Job::Table(table, now)).await;
+                yield_now().await;
+            }
+            for (db, key) in changed.iter() {
+                let written = match store.borrow().peek(db, key) {
+                    Some(entry) if !entry.is_expired(now) => wire::put(&mut piece, db, entry),
+                    _ => wire::gone(&mut piece, db, key),
+                };
+                written.map_err(|e| cannot_send(&e))?;
+                if piece.len() >= PIECE {
+                    self.do_later(Job::Send(take(&mut piece))).await;
+                    yield_now().await;
+                }
+            }
+            if is_last {
+                self.do_later(Job::Send(piece)).await;
+                return Ok(());
             }
         }
-        self.do_later(Job::Send(piece)).await;
-        Ok(())
     }
 
     /// Ask the new process, and wait until it is done with that.
@@ -172,7 +172,9 @@ impl Task {
 
     /// Give the thread of the connection something to do. If it is gone, the next question has no answer.
     async fn do_later(&self, job: Job) {
-        let _ = self.line.send(job).await;
+        if !matches!(&job, Job::Send(bytes) if bytes.is_empty()) {
+            let _ = self.line.send(job).await;
+        }
     }
 }
 
@@ -186,9 +188,8 @@ fn cannot_send(error: &io::Error) -> String {
 
 /// What the thread of a connection has to do.
 pub enum Job {
-    /// Send what is in these tables, except for what has expired by then, and let go of them. Whoever holds the other
-    /// end hears when that is done.
-    Copy(Vec<FrozenSlot>, UnixMillis, oneshot::Sender<()>),
+    /// Send what is in this table, except for what has expired by then, and let go of it.
+    Table(FrozenSlot, UnixMillis),
     /// Send this.
     Send(Vec<u8>),
     /// Ask this, and pass on the answer.
@@ -232,10 +233,7 @@ impl Line {
     fn run(mut self, mut jobs: mpsc::Receiver<Job>) {
         while let Some(job) = jobs.blocking_recv() {
             match job {
-                Job::Copy(tables, now, sent) => {
-                    self.write(|out| send_tables(out, tables, now));
-                    let _ = sent.send(());
-                }
+                Job::Table(table, now) => self.write(|out| send_table(out, &table, now)),
                 Job::Send(bytes) => self.write(|out| out.write_all(&bytes)),
                 Job::Ask(question, tell) => {
                     let _ = tell.send(self.ask(&question));
@@ -271,15 +269,9 @@ impl Line {
     }
 }
 
-/// Send what is in `tables`, and let go of each as soon as that is done: until then, the shard has to copy a table
-/// before it can change something in it.
-fn send_tables(out: &mut impl Write, tables: Vec<FrozenSlot>, now: UnixMillis) -> io::Result<()> {
-    for table in tables {
-        for entry in table.entries().filter(|entry| !entry.is_expired(now)) {
-            wire::put(out, table.db(), entry)?;
-        }
-    }
-    Ok(())
+fn send_table(out: &mut impl Write, table: &FrozenSlot, now: UnixMillis) -> io::Result<()> {
+    let mut entries = table.entries().filter(|entry| !entry.is_expired(now));
+    entries.try_for_each(|entry| wire::put(out, table.db(), entry))
 }
 
 /// A connection that counts what goes through.
@@ -318,26 +310,27 @@ mod tests {
     use super::*;
     use crate::coordinator::run_transaction;
     use crate::live_upgrade::new::receive;
+    use crate::live_upgrade::save::TakeoverSave;
     use crate::live_upgrade::settings;
     use crate::live_upgrade::wire::{Answer, Message, Reader};
+    use crate::persist::PersistState;
     use crate::serve::{ShardStoreImpl, fresh_shard_store, is_shard_closed};
     use crate::test_support::context_of;
     use ironcache_config::Config;
+    use ironcache_persist::{check_snapshot, load_shard};
     use ironcache_protocol::{Request, Value};
     use ironcache_repl::encode_kvobj;
     use ironcache_storage::{ExpireWrite, Keyspace as _, NewValue, Store as _};
     use ironcache_store::Entry;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
     use std::thread::JoinHandle;
     use tokio::sync::mpsc::error::TryRecvError;
-    use tokio::task::{LocalSet, spawn_local, yield_now};
+    use tokio::task::{LocalSet, spawn_local};
 
     /// Run `test` on a thread of its own. That is the only shard of a server with two databases, and has no
     /// data yet.
-    fn on_a_shard<F: Future<Output = ()>>(
-        snapshot_deltas: bool,
-        test: impl FnOnce(ServerContext) -> F + Send + 'static,
-    ) {
+    fn on_a_shard<F: Future<Output = ()>>(test: impl FnOnce(ServerContext) -> F + Send + 'static) {
         let shard = move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -346,7 +339,6 @@ mod tests {
             let ctx = context_of(Config {
                 shards: 1,
                 databases: 2,
-                snapshot_deltas,
                 ..Config::default()
             });
             LocalSet::new().block_on(&runtime, test(ctx));
@@ -442,6 +434,33 @@ mod tests {
         }
     }
 
+    /// A new process that takes everything and saves it to `dir`. In the end it says what it has, and what a start
+    /// would find in the files.
+    fn takes_and_saves(
+        ctx: ServerContext,
+        dir: PathBuf,
+    ) -> impl FnOnce(UnixStream) -> [Contents; 2] {
+        move |link| {
+            std::fs::create_dir_all(&dir).unwrap();
+            let persist = Arc::new(PersistState::in_dir(dir.clone()));
+            let save = TakeoverSave::begin(&persist).unwrap();
+            let empty = || fresh_shard_store(ctx.databases, "noeviction", 0);
+            let (mut store, mut loaded) = (empty(), empty());
+            let of_shard = Some(save.of_shard(0));
+            receive(&link, &mut store, &settings(&ctx), of_shard).unwrap();
+            assert_eq!(store.followers(), 0);
+            save.commit(now());
+            Answer::Done.write(&mut &link).unwrap();
+            save.end();
+            let checked = check_snapshot(&dir, ctx.databases, |_| 0);
+            assert_eq!(checked.problems, []);
+            let found = load_shard(&mut loaded, &dir, &checked, 0, now(), |_| 0);
+            assert_eq!(found.problems, []);
+            std::fs::remove_dir_all(&dir).ok();
+            [contents(&store), contents(&loaded)]
+        }
+    }
+
     /// Run a command. Returns `None` if the shard refuses it, and otherwise whether it is not an error.
     fn run(ctx: &ServerContext, db: u32, command: &str) -> Option<bool> {
         let words = command.split(' ');
@@ -503,10 +522,15 @@ mod tests {
 
         fn write(&mut self) {
             let mut form = COMMANDS[self.below(COMMANDS.len())];
-            let is_rare = matches!(form, "FLUSHDB" | "SWAPDB") && self.below(5) > 0;
+            // After one of these, everything has to be sent again.
+            let is_rare = matches!(form, "FLUSHDB" | "SWAPDB") && self.below(20) > 0;
             if is_rare || (form == "FLUSHDB" && !self.may_flush) {
                 form = COMMANDS[0];
             }
+            self.send(form);
+        }
+
+        fn send(&mut self, form: &'static str) {
             let mut command = String::new();
             for (i, part) in form.split('#').enumerate() {
                 if i > 0 {
@@ -540,7 +564,7 @@ mod tests {
     #[test]
     fn whatever_clients_do_meanwhile_the_new_process_has_the_same_in_the_end() {
         for seed in 1..=8 {
-            on_a_shard(false, move |ctx| async move {
+            on_a_shard(move |ctx| async move {
                 let mut clients = Clients {
                     ctx: ctx.clone(),
                     random: seed,
@@ -556,10 +580,17 @@ mod tests {
                     assert_eq!(run(&ctx, n % 2, &format!("SET {n} {n}")), Some(true));
                 }
 
-                let mut transfer = Transfer::begin(&ctx, takes_all(ctx.clone()));
+                let dir = format!("ic-upgrade-send-{seed}-{}", std::process::id());
+                let dir = std::env::temp_dir().join(dir);
+                let mut transfer = Transfer::begin(&ctx, takes_and_saves(ctx.clone(), dir));
                 let copied = transfer.report(|| clients.write()).await;
                 assert_eq!(copied, Some(Ok(())));
-                for _ in 0..3 {
+                for round in 0..3 {
+                    if round == seed % 3 {
+                        clients.send("SWAPDB");
+                    } else if clients.may_flush {
+                        clients.send("FLUSHDB");
+                    }
                     transfer.next(Phase::Round);
                     let sent = transfer.report(|| clients.write()).await;
                     assert_eq!(sent, Some(Ok(())));
@@ -583,18 +614,19 @@ mod tests {
                 let has_taken_over = transfer.report(|| clients.write()).await;
                 assert_eq!(has_taken_over, Some(Ok(())));
 
-                let theirs = transfer.new.join().unwrap().unwrap();
-                let differences = differences(&ours, &theirs);
-                assert!(differences.is_empty(), "seed {seed}: {differences:?}");
-                assert!(clients.may_flush || theirs.len() >= 2_000);
+                for theirs in transfer.new.join().unwrap() {
+                    let differences = differences(&ours, &theirs);
+                    assert!(differences.is_empty(), "seed {seed}: {differences:?}");
+                    assert!(clients.may_flush || theirs.len() >= 2_000);
+                }
             });
         }
     }
 
-    /// A list of the changes can't be too long, and no value too large.
+    /// Here they change so much that everything is sent again, and one value is larger than a piece.
     #[test]
     fn clients_can_change_as_much_as_they_like_meanwhile() {
-        on_a_shard(false, |ctx| async move {
+        on_a_shard(|ctx| async move {
             let (store, time) = (this_shards_store(&ctx), now());
             let set = |key: usize, value: &[u8]| {
                 let (key, value) = (key.to_string(), NewValue::Bytes(value));
@@ -606,6 +638,8 @@ mod tests {
             }
             let mut transfer = Transfer::begin(&ctx, takes_all(ctx.clone()));
             assert_eq!(transfer.report(|| ()).await, Some(Ok(())));
+            store.borrow_mut().settle();
+            assert!(!store.borrow().is_lending(), "no table is shared any more");
             for n in 10_000..100_000 {
                 set(n, b"after");
             }
@@ -626,33 +660,33 @@ mod tests {
 
     #[test]
     fn a_shard_is_as_it_was_when_the_upgrade_is_called_off() {
-        for snapshot_deltas in [false, true] {
-            for last in [Phase::Copy, Phase::Round, Phase::LastRound] {
-                on_a_shard(snapshot_deltas, move |ctx| async move {
-                    let mut transfer = Transfer::begin(&ctx, takes_all(ctx.clone()));
+        for last in [Phase::Copy, Phase::Round, Phase::LastRound] {
+            on_a_shard(move |ctx| async move {
+                let store = this_shards_store(&ctx);
+                let snapshot = store.borrow_mut().follow(BeginsWith::Everything);
+                let mut transfer = Transfer::begin(&ctx, takes_all(ctx.clone()));
+                assert_eq!(transfer.report(|| ()).await, Some(Ok(())));
+                if last != Phase::Copy {
+                    transfer.next(last);
                     assert_eq!(transfer.report(|| ()).await, Some(Ok(())));
-                    if last != Phase::Copy {
-                        transfer.next(last);
-                        assert_eq!(transfer.report(|| ()).await, Some(Ok(())));
-                    }
-                    let is_refused = run(&ctx, 0, "SET key 1").is_none();
-                    assert_eq!(is_refused, last == Phase::LastRound);
+                }
+                let is_refused = run(&ctx, 0, "SET key 1").is_none();
+                assert_eq!(is_refused, last == Phase::LastRound);
 
-                    let theirs = transfer.call_off().await;
-                    let error = theirs.unwrap_err();
-                    assert_eq!(error, "the old process has closed the connection");
-                    assert_eq!(run(&ctx, 0, "SET key 2"), Some(true));
-                    let store = this_shards_store(&ctx);
-                    let has_list = store.borrow().dirty_key_count().is_some();
-                    assert_eq!(has_list, snapshot_deltas);
-                });
-            }
+                let theirs = transfer.call_off().await;
+                let error = theirs.unwrap_err();
+                assert_eq!(error, "the old process has closed the connection");
+                assert_eq!(run(&ctx, 0, "SET key 2"), Some(true));
+                let store = store.borrow();
+                assert_eq!(store.followers(), 1, "that is the snapshot");
+                assert_eq!(store.changed_keys(snapshot), Some(1));
+            });
         }
     }
 
     #[test]
     fn a_shard_passes_on_why_the_new_process_gives_up() {
-        on_a_shard(false, |ctx| async move {
+        on_a_shard(|ctx| async move {
             // More than the connection can hold.
             for n in 0..50 {
                 let set = format!("SET {n} {}", "x".repeat(100_000));
