@@ -10,6 +10,10 @@
 //! them form a cluster, slot 0 moves from the node that the configuration gives it to (node 0) to node 2, and then all
 //! of them are killed and started again, several times.
 
+mod common;
+
+use common::ports_for_nodes;
+use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -23,13 +27,6 @@ const ID2: &str = "2222222222222222222222222222222222222222";
 /// How often all of them are killed. Whether the next leader looks at the wrong moment is a matter of luck. (That it
 /// does no harm then is also tested with certainty, in `config_sm.rs`.)
 const COLD_RESTART_CYCLES: usize = 4;
-
-/// Grab a free TCP port (bind ephemeral, read it, drop). A brief TOCTOU window before the binary
-/// rebinds; fine on loopback for a test.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// A throwaway per-node data dir (durable Raft log lives here, so a restart recovers it).
 fn node_data_dir(tag: &str, idx: usize) -> PathBuf {
@@ -103,8 +100,11 @@ fn port_for_id(id: &str, ports: [u16; 3]) -> u16 {
 
 /// Spawn the REAL compiled `ironcache` binary with the given TOML config. The config carries the
 /// bind/port/topology, so only `--config` is passed. `IRONCACHE_*` env is cleared so a stray env
-/// (or the conventional /etc path) cannot leak in.
+/// (or the conventional /etc path) cannot leak in. What it logs is added to the file next to its config.
 fn spawn_node(config_path: &Path) -> Child {
+    let log = config_path.with_extension("log");
+    let log = OpenOptions::new().create(true).append(true).open(log);
+    let log = log.unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ironcache"));
     cmd.arg("server")
         .arg("--config")
@@ -117,8 +117,8 @@ fn spawn_node(config_path: &Path) -> Child {
         .env_remove("IRONCACHE_CLUSTER_MODE")
         .env_remove("IRONCACHE_CLUSTER_ENABLED")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
     cmd.spawn().expect("failed to spawn ironcache binary")
 }
 
@@ -159,35 +159,37 @@ const CONVERGE_ATTEMPTS: usize = 400;
 const ROUTE_ATTEMPTS: usize = 300;
 
 /// Poll every node's `CLUSTER INFO` until all three report ok + 16384 slots + 3 known nodes, or the
-/// attempt budget is exhausted. Reconnects per poll so a node still coming up does not wedge the
-/// loop. Bounds the wait by an ATTEMPT COUNT (not a wall-clock deadline) per the determinism
-/// invariant (ADR-0003).
-fn wait_for_turnkey_convergence(ports: [u16; 3]) -> bool {
+/// attempt budget is exhausted. Then the error is what the first node says that does not. Reconnects per
+/// poll so a node still coming up does not wedge the loop. Bounds the wait by an ATTEMPT COUNT (not a
+/// wall-clock deadline) per the determinism invariant (ADR-0003).
+fn wait_for_turnkey_convergence(ports: [u16; 3]) -> Result<(), String> {
+    let mut last = String::new();
     for _ in 0..CONVERGE_ATTEMPTS {
         let mut all_ok = true;
-        for p in ports {
+        for (node, p) in ports.into_iter().enumerate() {
             let info = match TcpStream::connect(("127.0.0.1", p)) {
                 Ok(mut s) => {
                     let _ = s.set_nodelay(true);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                     send_cmd(&mut s, &["CLUSTER", "INFO"])
                 }
-                Err(_) => String::new(),
+                Err(why) => why.to_string(),
             };
             if !(info.contains("cluster_state:ok")
                 && info.contains("cluster_slots_assigned:16384")
                 && info.contains("cluster_known_nodes:3"))
             {
+                last = format!("node {node}: {info}");
                 all_ok = false;
                 break;
             }
         }
         if all_ok {
-            return true;
+            return Ok(());
         }
         std::thread::sleep(POLL_SLEEP);
     }
-    false
+    Err(last)
 }
 
 /// Poll `GET key` on `s` until the reply starts with `expect`, or the attempt budget is exhausted.
@@ -221,7 +223,7 @@ fn clean_dirs(dirs: &[PathBuf]) {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn runtime_slot_migration_survives_a_no_snapshot_restart_no_turnkey_clobber() {
-    let ports = [free_port(), free_port(), free_port()];
+    let ports: [u16; 3] = ports_for_nodes(3).try_into().unwrap();
     let dirs = [
         node_data_dir("dirs", 0),
         node_data_dir("dirs", 1),
@@ -238,10 +240,9 @@ fn runtime_slot_migration_survives_a_no_snapshot_restart_no_turnkey_clobber() {
     // Run the body in a closure so we ALWAYS tear down the children + dirs, even on a panic.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // ---- (1) TURNKEY CONVERGENCE.
-        assert!(
-            wait_for_turnkey_convergence(ports),
+        wait_for_turnkey_convergence(ports).expect(
             "TURNKEY: a fresh cluster from the shipped static topology must reach cluster_state:ok + \
-             16384 slots + 3 known nodes with NO manual MEET/ADDSLOTS"
+             16384 slots + 3 known nodes with NO manual MEET/ADDSLOTS",
         );
 
         // ---- (2) RUNTIME MIGRATION. Move slot 0 (in node0's DECLARED block [0,5460]) to node2,
@@ -285,11 +286,12 @@ fn runtime_slot_migration_survives_a_no_snapshot_restart_no_turnkey_clobber() {
             }
 
             // The cold-restarted cluster must converge again to ok/16384/3.
-            assert!(
-                wait_for_turnkey_convergence(ports),
-                "cycle {cycle}: the cold-restarted cluster must re-converge to ok + 16384 slots + 3 \
-                 known nodes"
-            );
+            if let Err(last) = wait_for_turnkey_convergence(ports) {
+                panic!(
+                    "cycle {cycle}: the cold-restarted cluster must re-converge to ok + 16384 slots + 3 \
+                     known nodes, but {last}"
+                );
+            }
 
             // NO-CLOBBER: the runtime migration of slot 0 to node2 must SURVIVE the cold restart,
             // observed from node0 (slot 0's DECLARED owner) AND node1. A node knows of it a moment
@@ -330,6 +332,12 @@ fn runtime_slot_migration_survives_a_no_snapshot_restart_no_turnkey_clobber() {
     // Tear down every surviving child + the data dirs, then resurface a panic.
     for child in children.into_iter().flatten() {
         kill_hard(child);
+    }
+    if result.is_err() {
+        for config in &configs {
+            let log = std::fs::read_to_string(config.with_extension("log"));
+            println!("{}:\n{}", config.display(), log.unwrap());
+        }
     }
     clean_dirs(&dirs);
 

@@ -54,9 +54,8 @@ fn free_port() -> u16 {
 }
 
 /// The shared 3-node raft topology: ids ID0/ID1/ID2 on the given ports, all advertised on
-/// 127.0.0.1. In raft-mode the `slots` ranges are IGNORED (ownership is established at runtime
-/// through committed proposals), so they are empty; the topology supplies only the voter set +
-/// the peer cluster-bus addresses.
+/// 127.0.0.1. Nobody has any slots in it, so the cluster begins without any, and the tests give them
+/// out with commands; the topology supplies only the voter set + the peer cluster-bus addresses.
 fn three_node_topology(ports: [u16; 3]) -> ClusterTopology {
     ClusterTopology {
         nodes: vec![

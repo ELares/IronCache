@@ -125,8 +125,8 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
-/// The shared 3-node raft topology: ids ID0/ID1/ID2 on the given ports, all on 127.0.0.1. In
-/// raft-mode the `slots` ranges are IGNORED (ownership is established at runtime), so they are empty.
+/// The shared 3-node raft topology: ids ID0/ID1/ID2 on the given ports, all on 127.0.0.1. Nobody has
+/// any slots in it, so the cluster begins without any, and the test gives them out with commands.
 fn three_node_topology(ports: [u16; 3]) -> ClusterTopology {
     let node = |id: &str, port| ClusterNode {
         id: id.to_owned(),
