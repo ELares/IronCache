@@ -182,8 +182,7 @@ fn a_replica_tells_of_an_expired_key_when_it_is_told_to_remove_it() {
     heard();
     assert!(store.read(0, b"k", MUCH_LATER).is_none());
     assert_eq!(heard(), [""; 0]);
-    // The primary removes keys by the time at which it did so.
-    assert!(store.delete(0, b"k", NOW));
+    assert!(store.delete(0, b"k", MUCH_LATER));
     assert_eq!(heard(), ["k"]);
 }
 

@@ -14,7 +14,7 @@ use crate::conn::ConnState;
 use crate::memory::{MemoryLimit, admit, room_needed};
 use crate::{
     cmd_bitmap, cmd_cluster, cmd_config, cmd_dump, cmd_expire, cmd_hash, cmd_hll, cmd_introspect,
-    cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_txn, cmd_zset,
+    cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_txn, cmd_zset, tracking,
 };
 use ironcache_config::{ClusterMode, Config, RuntimeConfig};
 use ironcache_env::{Env, Rng};
