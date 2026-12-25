@@ -70,7 +70,7 @@ pub mod cluster_upgrade_driver;
 pub mod cluster_upgrade_inventory;
 pub mod pubsub;
 pub mod raft_boot;
-/// HA-7d LIVE per-shard replica attach. Reached ONLY in raft-mode once an `AssignReplica`
+/// HA-7d LIVE per-shard replica attach. Reached ONLY in raft-mode once a `SetPrimary`
 /// naming this node is committed; the default static path never touches it. `pub(crate)`:
 /// internal serve wiring, not a client surface.
 pub(crate) mod replica_attach;

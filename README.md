@@ -110,11 +110,12 @@ approaches, and adversarially verify every load-bearing claim before trusting it
   the Raft log; only the cluster control state does.
 - **Slot routing**: CRC16 slot hashing (Redis-identical), with `-MOVED` and `-ASK`
   redirects exactly like Redis Cluster.
-- **Replication**: asynchronous per-slot replication with a forkless full-sync, plus
-  bounded-staleness **read-replicas** (a `READONLY` client reads a replica only while
-  it is within the lag bound, otherwise the read `MOVED`s to the owner).
+- **Replication**: asynchronous, with a forkless full-sync. A replica has a copy of
+  everything that its primary has, and serves bounded-staleness **replica reads** (a
+  `READONLY` client reads a replica only while it is within the lag bound, otherwise the
+  read `MOVED`s to the owner).
 - **Automatic failover**: an in-sync replica is promoted through a committed
-  `PromoteReplica` entry (a stale replica is never promoted); the committed apply is
+  `FailOver` entry (a stale replica is never promoted); the committed apply is
   the fence, so a promotion never creates two owners.
 - **Online slot migration**: `MIGRATING` / `IMPORTING` + `ASK` / `ASKING` + a single
   committed ownership flip, with zero downtime and exactly one owner at the flip

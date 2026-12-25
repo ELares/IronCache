@@ -1521,7 +1521,7 @@ fn ha7d_replica_is_passive_note() {
 #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
 fn raft_mode_replica_read_staleness_bound_moves_when_link_drops() {
     // This is the LIVE, deterministic half of HA-8 over real TCP: the replica-read staleness gate.
-    // (The PROMOTION half -- a committed PromoteReplica transferring ownership and the old primary
+    // (The PROMOTION half -- a committed FailOver transferring ownership and the old primary
     // losing owns() on apply -- is proven exhaustively by the DST split-brain gate
     // `ironcache_raft::tests::failover_split_brain_gate` over 1000+ partition/heal timelines, and
     // by the production wiring's in-crate unit tests; it is NOT re-driven over real sockets here

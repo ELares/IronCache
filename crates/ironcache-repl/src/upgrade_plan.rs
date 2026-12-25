@@ -15,7 +15,7 @@
 //! guardrail it consumes is [`crate::lag::safe_to_promote`] (the #392 lag gate + quorum, computed by
 //! the driver from the live repl state); keeping the SAFETY judgement in the driver and the STATE
 //! TRANSITION here (pure) is the clean split that makes the sequence unit-testable to a truth table
-//! rather than on a live cluster. The actual binary swap, the raft `PromoteReplica` commit, and the
+//! rather than on a live cluster. The actual binary swap, the raft `FailOver` commit, and the
 //! redirect are the clustered/Linux layer the driver performs; this module decides WHAT to do next
 //! and in what ORDER (replicas first, primary last), never HOW.
 //!
@@ -39,7 +39,7 @@ use crate::lag::PromotionSafety;
 /// Why the rolling upgrade cannot safely make progress right now (it must wait, not force ahead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockReason {
-    /// The config-plane raft lacks a majority quorum, so the `PromoteReplica` fence cannot be
+    /// The config-plane raft lacks a majority quorum, so the `FailOver` fence cannot be
     /// committed. Wait for quorum to return.
     NoQuorum,
     /// No upgraded replica is currently in sync enough to promote without losing acknowledged writes
@@ -159,7 +159,7 @@ pub enum UpgradeReport {
 
 /// The CLUSTER OPERATIONS the rolling-upgrade DRIVER invokes (#392 Phase 3). The live impl drives the
 /// single-node self-updater per node, waits for re-attach/in-sync, and triggers the committed raft
-/// `PromoteReplica` fence; it is unit-tested with a simulated-cluster mock. Splitting the cluster
+/// `FailOver` fence; it is unit-tested with a simulated-cluster mock. Splitting the cluster
 /// ACTIONS behind this trait from the pure [`upgrade_step`] DECISION keeps the driver's SEQUENCING
 /// testable without a live cluster (the live actions are the clustered layer).
 pub trait UpgradeActions {
@@ -175,7 +175,7 @@ pub trait UpgradeActions {
     /// The [`safe_to_promote`](crate::lag::safe_to_promote) verdict for the chosen upgraded in-sync
     /// candidate (the lag gate + quorum).
     fn promotion_safety(&self) -> PromotionSafety;
-    /// Has the `PromoteReplica` committed, so the old primary is now a replica?
+    /// Has the `FailOver` committed, so the old primary is now a replica?
     fn primary_demoted(&self) -> bool;
     /// Is the demoted old primary now on the new version?
     fn old_primary_upgraded(&self) -> bool;
@@ -190,7 +190,7 @@ pub trait UpgradeActions {
     /// # Errors
     /// The cluster action's error if the replica upgrade cannot be started/completed.
     fn upgrade_next_replica(&mut self) -> Result<(), Self::Error>;
-    /// Promote the chosen upgraded in-sync replica (the committed raft `PromoteReplica` fence).
+    /// Promote the chosen upgraded in-sync replica (the committed raft `FailOver` fence).
     ///
     /// # Errors
     /// The cluster action's error if the promotion cannot be committed.
@@ -363,7 +363,7 @@ mod tests {
         }
         fn promote_candidate(&mut self) -> Result<(), ()> {
             self.actions_log.push("promote");
-            self.demoted = true; // the PromoteReplica fence committed
+            self.demoted = true; // the FailOver fence committed
             Ok(())
         }
         fn upgrade_old_primary(&mut self) -> Result<(), ()> {

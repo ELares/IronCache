@@ -104,6 +104,9 @@ const CFG_SET_SLOT_IMPORTING: u8 = 8;
 const CFG_SET_SLOT_STABLE: u8 = 9;
 // UNASSIGN slots (mirror the wire codec's discriminant, continuing from 9).
 const CFG_UNASSIGN_SLOTS: u8 = 10;
+// Replicas of whole nodes (mirror the wire codec's discriminants).
+const CFG_SET_PRIMARY: u8 = 11;
+const CFG_FAIL_OVER: u8 = 12;
 
 // The fixed frame header: a u32 body length followed by a u32 CRC of the body.
 const FRAME_HEADER_LEN: usize = 8;
@@ -301,6 +304,16 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             out.push(CFG_SET_CONFIG_EPOCH);
             put_u64(out, *epoch);
         }
+        ConfigCmd::SetPrimary { node, primary } => {
+            out.push(CFG_SET_PRIMARY);
+            put_str(out, node);
+            put_str(out, primary);
+        }
+        ConfigCmd::FailOver { from, to } => {
+            out.push(CFG_FAIL_OVER);
+            put_str(out, from);
+            put_str(out, to);
+        }
         ConfigCmd::AssignReplica { node, slots } => {
             out.push(CFG_ASSIGN_REPLICA);
             put_str(out, node);
@@ -310,9 +323,7 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             }
         }
         ConfigCmd::PromoteReplica { slots, new_primary } => {
-            // HA-8 failover; slots-then-node order (matches the wire codec + the variant's field
-            // order). Must round-trip through the fsync log so a committed promotion survives a
-            // restart (Figure-8: a new leader cannot lose it).
+            // Slots-then-node order (matches the wire codec + the variant's field order).
             out.push(CFG_PROMOTE_REPLICA);
             put_u64(out, slots.len() as u64);
             for slot in slots {
@@ -492,6 +503,14 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
             }
             Some(ConfigCmd::UnassignSlots { slots })
         }
+        CFG_SET_PRIMARY => Some(ConfigCmd::SetPrimary {
+            node: cur.string()?,
+            primary: cur.string()?,
+        }),
+        CFG_FAIL_OVER => Some(ConfigCmd::FailOver {
+            from: cur.string()?,
+            to: cur.string()?,
+        }),
         CFG_ASSIGN_REPLICA => {
             let node = cur.string()?;
             let count = usize::try_from(cur.u64()?).ok()?;
@@ -1418,31 +1437,38 @@ mod tests {
     }
 
     #[test]
-    fn promote_replica_entry_survives_fsync_log_reopen() {
-        // HA-8 crash-survival: a committed `PromoteReplica` (the failover ownership transfer) MUST
-        // round-trip through the fsync log codec so a node that crashes mid-promotion replays the
-        // committed entry on restart and converges to the NEW owner (it must NOT resurrect the old
-        // one). The fsync log is a SEPARATE codec from the wire codec, so it is proven separately
-        // here. Covers the empty-slots edge and a multi-slot batch (incl. the boundary slot).
-        let path = fresh_path("promote_replica_entry_survives_fsync_log_reopen");
-        let entries = vec![
-            LogEntry {
-                term: 4,
-                index: 1,
-                payload: EntryPayload::Config(ConfigCmd::PromoteReplica {
-                    slots: vec![0, 1, 16_383],
-                    new_primary: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
-                }),
+    fn entries_about_replicas_survive_fsync_log_reopen() {
+        // A node that crashes in the middle of a failover must read the committed entry again after its
+        // restart and come to the NEW owner (it must NOT resurrect the old one). The fsync log is a SEPARATE
+        // codec from the wire codec, so it is proven separately here. The last two are entries of versions
+        // that had replicas of single slots.
+        let path = fresh_path("entries_about_replicas_survive_fsync_log_reopen");
+        let commands = [
+            ConfigCmd::SetPrimary {
+                node: "a".repeat(40),
+                primary: "b".repeat(40),
             },
-            LogEntry {
-                term: 4,
-                index: 2,
-                payload: EntryPayload::Config(ConfigCmd::PromoteReplica {
-                    slots: vec![],
-                    new_primary: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                }),
+            ConfigCmd::FailOver {
+                from: "b".repeat(40),
+                to: "a".repeat(40),
+            },
+            ConfigCmd::AssignReplica {
+                node: "c".repeat(40),
+                slots: vec![],
+            },
+            ConfigCmd::PromoteReplica {
+                slots: vec![0, 1, 16_383],
+                new_primary: "c".repeat(40),
             },
         ];
+        let entries: Vec<LogEntry> = (1..)
+            .zip(commands)
+            .map(|(index, command)| LogEntry {
+                term: 4,
+                index,
+                payload: EntryPayload::Config(command),
+            })
+            .collect();
         {
             let mut s = FileStorage::open(&path).expect("open fresh");
             for e in &entries {
@@ -1450,14 +1476,7 @@ mod tests {
             }
         }
         let s = FileStorage::open(&path).expect("reopen recovers");
-        assert_eq!(s.last_log_index(), 2);
-        for e in &entries {
-            assert_eq!(
-                s.entry_at(e.index).as_ref(),
-                Some(e),
-                "the committed PromoteReplica must replay byte-identical after a reopen"
-            );
-        }
+        assert_eq!(s.last_log_index(), 4);
         assert_eq!(s.entries_from(1), entries);
         cleanup(&path);
     }

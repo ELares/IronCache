@@ -155,6 +155,17 @@ impl RaftHandle {
         }
     }
 
+    /// Waits until THIS node has applied the entry `index` to its own state machine. That may be a little
+    /// after [`propose`](RaftHandle::propose) has said that it is committed: a follower that has forwarded a
+    /// proposal learns of the commit with the next message of the leader.
+    ///
+    /// It has no time limit of its own. `false`: the control plane has stopped before that.
+    pub async fn applied(&self, index: u64) -> bool {
+        let mut status = self.inner.status.clone();
+        let applied = status.wait_for(|now| now.last_applied >= index).await;
+        applied.is_ok()
+    }
+
     /// This node's Raft [`NodeId`] (HA-prod-membership). The operator-membership path uses it to
     /// avoid registering / removing SELF and to know which voter the FORGET removal names.
     #[must_use]

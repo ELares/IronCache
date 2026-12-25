@@ -208,9 +208,9 @@ pub struct CandidateReplica {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromotionSafety {
     /// Both guardrails hold: the candidate is in sync and the config-plane raft has quorum, so the
-    /// synchronous `PromoteReplica` fence can be committed with no acknowledged-write loss.
+    /// synchronous `FailOver` fence can be committed with no acknowledged-write loss.
     Safe,
-    /// The config-plane raft lacks a majority quorum, so the `PromoteReplica` log entry cannot be
+    /// The config-plane raft lacks a majority quorum, so the `FailOver` log entry cannot be
     /// COMMITTED; the ownership move would not be durable. Defer until quorum returns.
     NoQuorum,
     /// The candidate replica is not in sync (link down, or lag above the bound). Promoting it would
@@ -223,7 +223,7 @@ pub enum PromotionSafety {
 /// proceed to take its current primary down for upgrade). Encodes the two guardrails the issue names,
 /// composing the existing per-replica [`replica_is_in_sync`] lag gate with the cluster quorum signal:
 ///
-/// 1. QUORUM: the config-plane raft must have a majority to COMMIT the `PromoteReplica` entry. The
+/// 1. QUORUM: the config-plane raft must have a majority to COMMIT the `FailOver` entry. The
 ///    ownership fence is only durable once committed, so without quorum the promotion must not be
 ///    attempted (checked first, since it is a cluster-wide precondition independent of the candidate).
 /// 2. LAG GATE (RPO=0): the candidate must be in sync (link up AND lag within `max_lag`). Because

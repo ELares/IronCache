@@ -61,8 +61,8 @@ HISTOGRAM`, `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an em
   transaction it is in. If there are two reasons, the other one may be named: a client that has to log in
   hears of nothing else ([PROTOCOL.md](design/PROTOCOL.md)).
 - **`COMMAND` and the ACL categories** describe each command and subcommand as Redis 7.4 does: words,
-  flags, places of the keys, categories. A `CLUSTER REPLICATE` takes the slots after the node, and a
-  client may start a subscription when the memory is full.
+  flags, places of the keys, categories. A `CLUSTER REPLICATE` can also have slots after the node, and
+  a client may start a subscription when the memory is full.
 - **A client may send any number of commands before it reads the first reply.** But if it gets more
   than `query-buffer-limit` (1 GiB) ahead of its replies, its connection is closed. Redis goes on, and
   keeps all the replies in memory. A single command may have 1,048,576 words, and in Redis 7.4 any

@@ -229,43 +229,47 @@ pub enum ConfigCmd {
     /// on a fresh, alone node). Used to pin a starting epoch; ordinary ownership
     /// changes advance the epoch via `SlotMap::bump_epoch` instead.
     SetConfigEpoch(u64),
-    /// Assign `node` as a REPLICA of every slot in `slots` (HA-7d; drives
-    /// `SlotMap::set_slot_replica` per slot). This is the COMMITTED-log analog of "this
-    /// node now replicates these slots from their primary": once committed, every node's
-    /// config state machine records `node` in the slot's replica set (a NEW parallel
-    /// structure, NOT the hot `owns()` bitmap), and the named node, seeing itself in a
-    /// committed replica assignment, attaches its shards to the slot OWNER's primary
-    /// (full-sync + tail) and serves READONLY reads. The named node MUST already be known
-    /// (a prior committed [`ConfigCmd::AddNode`]); the committed-log order guarantees that.
-    /// Advances the config epoch ONCE on apply (like [`ConfigCmd::AssignSlots`]).
-    AssignReplica {
-        /// The id of the node that should REPLICATE every slot in `slots`.
+    /// `node` is a replica of `primary` from now on (drives `SlotMap::set_primary`): it gets a copy of
+    /// everything that `primary` has, whatever slots that are, and has no slots of its own (ADR-0036). Both
+    /// must be known (a prior committed [`ConfigCmd::AddNode`]). Without effect if `primary` is a replica
+    /// itself or `node` has slots. Advances the config epoch once on apply, like every config entry.
+    SetPrimary {
+        /// The id of the replica.
         node: String,
-        /// The slots `node` should replicate, applied in order.
+        /// The id of the node that it copies.
+        primary: String,
+    },
+    /// A failover (drives `SlotMap::fail_over`): `to`, a replica of `from`, takes its place. It gets all slots
+    /// that `from` has, and `from` and its other replicas are replicas of `to` from now on.
+    ///
+    /// This is the only way in which slots move without the consent of their owner, and it is one entry of
+    /// the log. So no two nodes ever own a slot at the same committed epoch: once the old primary has applied
+    /// the entry it owns nothing any more and redirects its clients (`MOVED`).
+    ///
+    /// Without effect if `to` is no replica of `from` by the time it is applied: of two replicas that want to
+    /// take over at the same time the second one comes too late.
+    FailOver {
+        /// The id of the primary so far.
+        from: String,
+        /// The id of the replica that takes over.
+        to: String,
+    },
+    /// A replica of single slots, as versions before ADR-0036 knew it. Nobody proposes it any more; it is
+    /// read from the logs of those versions, and makes `node` a replica of the node that owns the first of
+    /// these slots.
+    AssignReplica {
+        /// The id of the replica.
+        node: String,
+        /// The slots it was to copy.
         slots: Vec<u16>,
     },
-    /// PROMOTE `new_primary` to be the OWNER of every slot in `slots` (HA-8 failover; drives
-    /// `SlotMap::set_slot_node` per slot, then `SlotMap::clear_slot_replica`). This is the SOLE
-    /// ownership-transfer-on-failover path, and because it flows through the committed log it is
-    /// atomic + crash-safe: Figure-8 commit safety guarantees a new leader can never lose a
-    /// committed promotion.
-    ///
-    /// On apply (in committed-log order, on EVERY node), each slot's `owner` flips to
-    /// `new_primary` (its `mine[]` bitmap kept in lockstep by the same `set_slot_node` path the
-    /// other ownership commands use) and `new_primary` is CLEARED from the slot's replica set (it
-    /// is now the owner, not a replica). The config epoch advances once on apply.
-    ///
-    /// THE SPLIT-BRAIN FENCE: when this committed entry applies on the OLD primary (once it
-    /// rejoins and catches its Raft log up), the old primary's `owner[slot]` becomes
-    /// `new_primary`, so its `mine[slot]` is false -> `owns()` is false -> it serves MOVED to the
-    /// new owner. There is therefore NEVER a committed state in which two nodes both `owns()` a
-    /// slot. The named node MUST already be known (a prior committed [`ConfigCmd::AddNode`]);
-    /// IDEMPOTENT: re-applying yields the same owner. Advances the epoch ONCE on apply (like
-    /// [`ConfigCmd::AssignSlots`]).
+    /// A failover of single slots, as versions before ADR-0036 knew it. Nobody proposes it any more; it is
+    /// read from the logs of those versions. The slots go to `new_primary`, and a node that is left without
+    /// slots by that becomes its replica.
     PromoteReplica {
-        /// The slots whose ownership transfers to `new_primary`, applied in order.
+        /// The slots that change hands.
         slots: Vec<u16>,
-        /// The id of the in-sync replica being promoted to OWNER of every slot in `slots`.
+        /// The id of their new owner.
         new_primary: String,
     },
     /// Tag `slot` MIGRATING toward `dest` (HA-6 online slot migration; drives
@@ -295,8 +299,8 @@ pub enum ConfigCmd {
     /// cluster a BYSTANDER (a third node that is neither `src` nor the real `dest`) was ALSO tagged
     /// IMPORTING(src) -- which, combined with a leaked one-shot `ASKING`, would serve a key on a
     /// wrong-owner node (a lost write on migration abort). Apply now gates the IMPORTING tag on
-    /// `SlotMap::is_self(dest)` (an endpoint compare against `me()`, mirroring how `set_slot_node` /
-    /// `is_replica_of_self` recognize self under the dual announce-id / synth-id identity). MIGRATING
+    /// `SlotMap::is_self(dest)` (an endpoint compare against `me()`, mirroring how `set_slot_node`
+    /// recognizes self under the dual announce-id / synth-id identity). MIGRATING
     /// stays gated on `owns(slot)`, which is uniquely the source, so it needs no dest.
     ///
     /// Both `src` and `dest` MUST already be known (prior committed [`ConfigCmd::AddNode`]s). Advances

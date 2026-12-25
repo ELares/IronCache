@@ -2336,8 +2336,8 @@ const ONLY_OURS: &[&str] = &[
 
 /// What Redis says about a command and is not so here: its name, their word, and ours.
 const DESCRIBED_OTHERWISE: &[(&str, &str, &str)] = &[
-    // The slots come after the node.
-    ("cluster|replicate", ":3", ":-4"),
+    // Slots may come after the node.
+    ("cluster|replicate", ":3", ":-3"),
     // It has one key, and that is always in the same place.
     ("sort_ro", "+movablekeys", ""),
     // A client that only wants to listen may do so when the memory is full.

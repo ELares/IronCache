@@ -85,6 +85,9 @@ const CFG_SET_SLOT_IMPORTING: u8 = 8;
 const CFG_SET_SLOT_STABLE: u8 = 9;
 // UNASSIGN slots (CLUSTER DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS): the next free discriminant.
 const CFG_UNASSIGN_SLOTS: u8 = 10;
+// Replicas of whole nodes (ADR-0036).
+const CFG_SET_PRIMARY: u8 = 11;
+const CFG_FAIL_OVER: u8 = 12;
 
 // ---------------------------------------------------------------------------
 // Encoding.
@@ -349,6 +352,16 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             out.push(CFG_SET_CONFIG_EPOCH);
             put_u64(out, *epoch);
         }
+        ConfigCmd::SetPrimary { node, primary } => {
+            out.push(CFG_SET_PRIMARY);
+            put_str(out, node);
+            put_str(out, primary);
+        }
+        ConfigCmd::FailOver { from, to } => {
+            out.push(CFG_FAIL_OVER);
+            put_str(out, from);
+            put_str(out, to);
+        }
         ConfigCmd::AssignReplica { node, slots } => {
             // Same shape as AssignSlots (node string + length-prefixed slot list); a distinct
             // discriminant keeps the two unambiguous on the wire.
@@ -360,7 +373,7 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             }
         }
         ConfigCmd::PromoteReplica { slots, new_primary } => {
-            // HA-8 failover. Encoded length-prefixed-slots-then-node (the slots lead here, vs the
+            // Encoded length-prefixed-slots-then-node (the slots lead here, vs the
             // node-then-slots shape of AssignSlots/AssignReplica, matching the variant's field
             // order); a distinct discriminant keeps it unambiguous on the wire + in the log.
             out.push(CFG_PROMOTE_REPLICA);
@@ -668,6 +681,14 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
             }
             Some(ConfigCmd::UnassignSlots { slots })
         }
+        CFG_SET_PRIMARY => Some(ConfigCmd::SetPrimary {
+            node: cur.string()?,
+            primary: cur.string()?,
+        }),
+        CFG_FAIL_OVER => Some(ConfigCmd::FailOver {
+            from: cur.string()?,
+            to: cur.string()?,
+        }),
         CFG_ASSIGN_REPLICA => {
             let node = cur.string()?;
             let count = usize::try_from(cur.u64()?).ok()?;

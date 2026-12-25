@@ -1991,9 +1991,9 @@ mod tests {
         });
         assert_round_trips(&RaftMsg::ForwardPropose {
             corr: 7,
-            payload: EntryPayload::Config(ConfigCmd::PromoteReplica {
-                slots: vec![0, 100, 16_383],
-                new_primary: "abababababababababababababababababababab".to_owned(),
+            payload: EntryPayload::Config(ConfigCmd::FailOver {
+                from: "abababababababababababababababababababab".to_owned(),
+                to: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".to_owned(),
             }),
         });
 
@@ -2175,7 +2175,7 @@ mod tests {
                 term: 9,
                 index: 15,
                 payload: EntryPayload::Config(ConfigCmd::PromoteReplica {
-                    // HA-8 failover: slots-then-node wire shape must round-trip byte-for-byte.
+                    // The slots-then-node wire shape must round-trip byte-for-byte.
                     slots: vec![0, 1, 2, 100, 8191, 8192, 16_383],
                     new_primary: "8888888888888888888888888888888888888888".to_owned(),
                 }),
@@ -2232,31 +2232,48 @@ mod tests {
                     slots: vec![],
                 }),
             },
+            // Two ids each: different ones, so that a mix-up would show.
+            LogEntry {
+                term: 10,
+                index: 22,
+                payload: EntryPayload::Config(ConfigCmd::SetPrimary {
+                    node: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+                    primary: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+                }),
+            },
+            LogEntry {
+                term: 10,
+                index: 23,
+                payload: EntryPayload::Config(ConfigCmd::FailOver {
+                    from: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+                    to: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+                }),
+            },
             // HA-3d: a LogEntry of every MembershipChange shape inside a ConfigChange
             // payload, exercising the new wire discriminant + the one-NodeId tail.
             LogEntry {
                 term: 11,
-                index: 22,
+                index: 24,
                 payload: EntryPayload::ConfigChange(MembershipChange::AddVoter(NodeId(5))),
             },
             LogEntry {
                 term: 11,
-                index: 23,
+                index: 25,
                 payload: EntryPayload::ConfigChange(MembershipChange::RemoveVoter(NodeId(3))),
             },
             LogEntry {
                 term: 12,
-                index: 24,
+                index: 26,
                 payload: EntryPayload::ConfigChange(MembershipChange::AddLearner(NodeId(8))),
             },
             LogEntry {
                 term: 12,
-                index: 25,
+                index: 27,
                 payload: EntryPayload::ConfigChange(MembershipChange::PromoteLearner(NodeId(8))),
             },
             LogEntry {
                 term: 12,
-                index: 26,
+                index: 28,
                 payload: EntryPayload::ConfigChange(MembershipChange::RemoveLearner(NodeId(8))),
             },
         ]

@@ -4,6 +4,7 @@
 //! Each test file is a program of its own and uses some of this, hence the `allow`.
 #![allow(dead_code)]
 
+pub mod cluster;
 pub mod figures;
 pub mod made_up;
 pub mod made_up_waits;
@@ -31,12 +32,14 @@ pub fn run(test: impl Future<Output = ()>) {
     LocalSet::new().block_on(&runtime, test);
 }
 
+/// A port that nobody uses now.
+pub fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
 pub fn boot(shards: usize) -> (ShardSet, u16) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     (run_server_for_test(port, shards), port)
 }
 

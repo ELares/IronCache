@@ -29,6 +29,7 @@ peer of `docs/RUNBOOK.md` (symptom-to-action) and `DEPLOY.md` (install / config)
 | One node + `data_dir` + `ironcache.socket` | socket-activation handoff | [Single node](#single-node-rolling-upgrade) -- zero refused connections, warm restart |
 | One node that cannot wait until its data is loaded again, and has memory for it twice | a second process | [Live upgrade](#live-upgrade-sigusr1), with or without a `data_dir` |
 | A raft cluster (`cluster_mode = raft`) with replicas | replica failover | [HA cluster](#ha-cluster-rolling-upgrade) -- ownership moves off the node before you touch it |
+| Such a cluster, but of a release before 2026.1224 | none: all nodes stop | [All nodes at once](#from-an-older-release-all-nodes-at-once) |
 | A Kubernetes StatefulSet (the Helm chart) | per-node availability gap (no-replica default), or out-of-band failover-freeze | [Kubernetes](#kubernetes-helm-rolling-upgrades) -- the native rollout has no failover-before-drain hook |
 
 `cluster_mode` and `data_dir` are config keys (`Config::cluster_mode` / `Config::data_dir`
@@ -296,8 +297,8 @@ After its SAVE it switches off the old server's save policy (`CONFIG SET save ""
 back if the upgrade is called off. If the server refuses that, the upgrade stops before the
 swap. Such an old server takes up to 5 seconds longer to stop while clients are connected.
 
-`--cluster` runs the installed binary on each node. That is fine there: a node is restarted as
-a replica, and then copies everything from its primary again.
+`--cluster` cannot upgrade a cluster of such a release. Its nodes are upgraded
+[all at once](#from-an-older-release-all-nodes-at-once).
 
 **By hand**, also for packages and images:
 
@@ -419,18 +420,19 @@ over.
 
 ## HA cluster rolling upgrade
 
-In a raft-governance cluster (`cluster_mode = raft`) one node OWNS a set of slots (serves
-reads and writes) and others may be committed as its REPLICAS, mirroring the owner and
-serving READONLY reads (`crates/ironcache/src/replica_attach.rs`). Replica assignment and
-promotion go through the Raft control plane, NOT a `REPLICAOF`/`SLAVEOF` command (those do
-not exist in IronCache). The operator levers are the raft-mode `CLUSTER` mutators, handled
-by `try_raft_cluster_mutator` (`crates/ironcache/src/serve.rs`):
+In a raft-governance cluster (`cluster_mode = raft`) some nodes OWN slots, and serve their reads
+and writes. Others are REPLICAS: a replica has a copy of everything that one other node, its
+primary, has, no slots of its own, and serves READONLY reads
+(`crates/ironcache/src/replica_attach.rs`). Who copies whom is decided through the Raft control
+plane, NOT with a `REPLICAOF`/`SLAVEOF` command (those do not exist in IronCache). The operator
+levers are the raft-mode `CLUSTER` mutators, handled by `try_raft_cluster_mutator`
+(`crates/ironcache/src/serve_cluster_cmd.rs`):
 
-- `CLUSTER REPLICATE <node-id> <slot> [slot ...]` assigns a node as a replica of the
-  listed slots (commits `AssignReplica`; `build_replicate` in `serve.rs`).
-- `CLUSTER FAILOVER` promotes THIS in-sync replica to owner of the slots it replicates
-  (commits `PromoteReplica`, which atomically transfers ownership and bumps the config
-  epoch; `build_failover` in `serve.rs`).
+- `CLUSTER REPLICATE <node-id>` makes the node that gets the command a replica of the other one
+  (commits `SetPrimary`; `build_replicate`). As in Redis, it must have neither slots nor keys.
+- `CLUSTER FAILOVER`, sent to an in-sync replica, gives it all slots of its primary, and makes the
+  old primary and its other replicas copy from it. That is one entry in the Raft log, which also
+  bumps the config epoch (commits `FailOver`; `build_failover`).
 
 The strategy: **move ownership off a node before you upgrade it.**
 
@@ -438,6 +440,25 @@ You can drive that whole sequence AUTOMATICALLY with `ironcache upgrade --cluste
 ([Automated](#automated-ironcache-upgrade---cluster)), or perform it BY HAND with the
 per-node commands ([Manual](#1-confirm-the-topology-and-write-safety)). The automated path
 runs the same steps the manual sections describe, with the added failover-freeze fence.
+
+### From an older release: all nodes at once
+
+Releases before 2026.1224 cannot read what a newer node writes into the Raft log when a replica
+is named or takes over. So a cluster of such a release that has replicas is not upgraded node by
+node:
+
+1. Stop the replicas first, so that none of them takes over in the next step.
+2. On every node that owns slots, take the steps [by hand](#from-an-older-release-or-by-hand), up
+   to the stop.
+3. When all nodes have stopped, copy the `data_dir` of each of them, in case you want to go back:
+   the older version cannot read the Raft log any more when a newer one has written to it. Then
+   replace the binaries, and start all nodes. The cluster has the members and the slots that it
+   had, because this version reads the Raft log and the snapshots of the older ones.
+4. Look at `CLUSTER NODES`. A node of theirs could own slots and also be the replica of others.
+   Now it only has its own slots, and is a `master`. What it was the replica of needs another one:
+   a node without slots (DEPLOY.md, section 9).
+
+Without replicas, each node can be upgraded like a single one.
 
 ### Automated: `ironcache upgrade --cluster`
 
@@ -591,22 +612,21 @@ redis-cli -h <replica-host> -p <replica-port> CLUSTER FAILOVER
 ```
 
 `CLUSTER FAILOVER` REFUSES (so you cannot promote an unsafe node) when
-(`build_failover` in `crates/ironcache/src/serve.rs`):
+(`build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs`):
 
-- the node is not an in-sync replica (not a replica, its link is down, or its lag exceeds
-  the bound) -> `CLUSTER FAILOVER refused: this node is not an in-sync replica ...`;
-- there is no cluster slot map -> `CLUSTER FAILOVER requires cluster mode with a slot map`;
-- it replicates no slots -> `CLUSTER FAILOVER refused: this node replicates no slots to
-  take over`;
+- the node is not a replica -> `You should send CLUSTER FAILOVER to a replica`;
+- it is not in sync (its link is down, or its lag exceeds the bound) -> `CLUSTER FAILOVER
+  refused: this replica is not in sync ...`;
 - you passed `FORCE`/`TAKEOVER` (those bypass the safety gates and are unsupported) ->
   use a bare `CLUSTER FAILOVER`.
 
 On a single-node cluster `CLUSTER FAILOVER` / `CLUSTER REPLICATE` return
 `... is not supported on a single-node cluster` (`crates/ironcache-server/src/cmd_cluster.rs`).
 
-After the promotion commits, ownership has transferred (the config epoch bumped). Now
-upgrade the demoted old owner as an ordinary node with the single-node flow, and verify it
-rejoins (`CLUSTER NODES`, `/readyz` green).
+When it says OK, the replica has all slots of the old owner (the config epoch bumped), and the
+old owner is a replica of it, as its other replicas are. Now upgrade the old owner with the
+single-node flow, like any other replica, and verify it rejoins (`CLUSTER NODES`, `/readyz`
+green).
 
 ### Unplanned failover (what happens if a node just dies)
 
@@ -658,13 +678,13 @@ NOT the PodDisruptionBudget -- is what paces the roll). **The native rollout has
 failover-before-drain hook**, so what an image bump costs a slot-owner depends entirely on
 whether that slot has an in-sync replica.
 
-### Case A -- the default chart (no per-slot replicas)
+### Case A -- the chart (no replicas)
 
-Out of the box the chart's static topology assigns each of the `replicas` nodes a slot range
-as its **sole owner, with no replica** (`cluster.minReplicasToWrite: 0`; replicas are a
-runtime-only, opt-in thing -- Case B). So there is **nothing to fail over to**: when the
-rollout deletes a primary pod, its slots are **unavailable for the duration of that pod's
-graceful restart** -- SIGTERM and a last save, pod recreated with the new image, snapshot +
+The chart's static topology assigns each of the `replicas` nodes a slot range as its **sole
+owner, with no replica** (`cluster.minReplicasToWrite: 0`): the pods are replicas of the
+StatefulSet, not of each other. So there is **nothing to fail over to**: when the rollout
+deletes a primary pod, its slots are **unavailable for the duration of that pod's graceful
+restart** -- SIGTERM and a last save, pod recreated with the new image, snapshot +
 raft-log reload from the **retained** PVC, then `/readyz` passes.
 
 - **RPO = 0** -- *provided persistence is on* (`persistence.enabled: true`, the default).
@@ -685,9 +705,11 @@ rolled. For many caches that is acceptable; if it is not, use Case B.
 
 ### Case B -- a replicated (HA) cluster
 
-If you have assigned in-sync replicas (`CLUSTER REPLICATE <node-id> <slot>...` puts a replica
-of a slot on another node -- see [HA cluster](#ha-cluster-rolling-upgrade)), a slot can fail
-over instead of going dark. But note **how** it fails over under a bare `helm upgrade`:
+If the owner of a slot has an in-sync replica (see [HA cluster](#ha-cluster-rolling-upgrade)),
+the slot can fail over instead of going dark. The chart does not deploy such a cluster: every one
+of its nodes has slots, and a replica is a node without any. It takes manifests of your own, with
+more nodes in the topology than there are slot ranges. And note **how** a slot fails over when
+the StatefulSet rolls:
 
 - **Bare rollout = UNPLANNED failover.** Deleting a primary pod is an ungraceful owner loss
   from the cluster's view: an in-sync replica self-proposes promotion only after
@@ -720,11 +742,11 @@ upgrade of a replicated cluster you must run the controlled failover **out of ba
 
 ### RPO knob
 
-`cluster.minReplicasToWrite` (`min_replicas_to_write`) is 0 by default, so a write is
-acknowledged without waiting for any replica. With the default no-replica topology (Case A)
-it MUST stay 0 -- `>= 1` would fail every write `-NOREPLICAS`. Once you have assigned runtime
-replicas (Case B), raising it to `>= 1` makes an acknowledged write survive that many node
-losses (bounding RPO under an ungraceful failover), at a write-latency cost.
+`cluster.minReplicasToWrite` (`min_replicas_to_write`) is 0 by default, so writes are accepted
+whether or not there are replicas. With the chart's topology (Case A) it MUST stay 0 -- `>= 1`
+would fail every write `-NOREPLICAS`. Where the owners have replicas (Case B), `>= 1` makes an
+owner refuse writes while fewer of them than that are in sync, so that a failover can only lose
+the writes of the last moment. It does not wait for them: `WAIT` does.
 
 ---
 
@@ -859,8 +881,9 @@ rot as the code moves; symbols are greppable.
 | `/metrics` hop counters + inbox depth (#556) | `render_prometheus` / `render_inbox_depth` in `crates/ironcache-observe/src/lib.rs` |
 | `/metrics` `ironcache_uptime_seconds`, repl gauges (#549) | `render_prometheus` in `crates/ironcache-observe/src/lib.rs` |
 | `/readyz` / `/livez` semantics | `ReadyState` in `crates/ironcache/src/metrics_http.rs` |
-| `CLUSTER REPLICATE` -> `AssignReplica` | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve.rs` |
-| `CLUSTER FAILOVER` -> `PromoteReplica` + refusals | `try_raft_cluster_mutator` / `build_failover` in `crates/ironcache/src/serve.rs` |
+| `CLUSTER REPLICATE` -> `SetPrimary` + refusals | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve_cluster_cmd.rs`; `SlotMap::may_replicate` in `crates/ironcache-cluster/src/lib.rs` |
+| `CLUSTER FAILOVER` -> `FailOver` + refusals | `try_raft_cluster_mutator` / `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs` |
+| Older releases cannot read the new entries of the Raft log, this one can read theirs | `get_config` in `codec.rs` and `storage.rs`, `ConfigSm::apply` in `config_sm.rs`, all in `crates/ironcache-raft-net/src/` |
 | `failover_timeout_secs` (5), `replica_max_lag` (256), `min_replicas_to_write` (0), `min_replicas_max_lag` (10) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
 | #530 error text | `Problem::TooNew` and `Checked::log` in `crates/ironcache-persist/src/check.rs` |
 | #530 fail-closed at boot | `BootSnapshot::choose` in `crates/ironcache/src/boot_snapshot.rs` |

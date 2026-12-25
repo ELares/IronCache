@@ -608,7 +608,7 @@ pub const FAILOVER_CONFIRM: &str = "FAILOVER";
 
 /// `POST /api/cluster/failover` (#361, the first MUTATING cluster action): issue a BARE
 /// `CLUSTER FAILOVER` to the configured node. In raft mode the engine proposes a
-/// committed `PromoteReplica` of this node's slots through the leader (#443).
+/// committed `FailOver` from its primary to this node through the leader (#443).
 ///
 /// SAFE BY ENGINE CONSTRUCTION: the engine refuses the failover unless THIS node is an
 /// in-sync replica (the exact promotion gate the automatic path uses, ADR-0026) and

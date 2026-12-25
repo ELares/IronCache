@@ -92,7 +92,7 @@ const CLIENT: &[SubcommandSpec] = &[
     sub(b"UNPAUSE", Exact(2), CONNECTION_ADMINS),
 ];
 
-/// `REBALANCE` is ours. `REPLICATE` names the slots too, so it takes more words than in Redis.
+/// `REBALANCE` is ours. `REPLICATE` takes more words than in Redis, too: `<node-id> <slot> [<slot> ...]`.
 const CLUSTER: &[SubcommandSpec] = &[
     sub(b"ADDSLOTS", Min(3), ADMINS),
     sub(b"ADDSLOTSRANGE", Min(4), ADMINS),
@@ -111,7 +111,7 @@ const CLUSTER: &[SubcommandSpec] = &[
     sub(b"MYID", Exact(2), ANYBODY),
     sub(b"NODES", Exact(2), ANYBODY),
     sub(b"REBALANCE", Min(2), ADMINS),
-    sub(b"REPLICATE", Min(4), ADMINS),
+    sub(b"REPLICATE", Min(3), ADMINS),
     sub(b"RESET", Min(2), ADMINS),
     sub(b"SET-CONFIG-EPOCH", Exact(3), ADMINS),
     sub(b"SETSLOT", Min(4), ADMINS),
