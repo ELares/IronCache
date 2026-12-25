@@ -53,7 +53,7 @@ use ironcache_raft_net::{
     ConfigSm, FileStorage, NodeHandle, RaftClusterBusNode, RaftHandle, run_listener_secure,
 };
 use ironcache_runtime::TokioRuntime;
-use ironcache_runtime::tokio_rt::bind_reuseport;
+use ironcache_runtime::tokio_rt::bind_exclusive;
 
 /// The fixed offset from a node's client TCP port to its cluster-bus (RAFTMSG listener) port,
 /// matching Redis's `cport = port + 10000` convention (the same offset `CLUSTER NODES` already
@@ -520,7 +520,7 @@ fn run_control_plane_thread(
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         // Bind the RAFTMSG listener inside the runtime (registers it with the reactor).
-        let listener = match bind_reuseport(listen_addr) {
+        let listener = match bind_exclusive(listen_addr) {
             Ok(l) => l,
             Err(e) => {
                 tracing::error!(%listen_addr, error = %e, "raft control plane: failed to bind");

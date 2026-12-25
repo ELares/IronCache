@@ -3,7 +3,7 @@
 //! (COORDINATOR.md #107).
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
-//! SO_REUSEPORT thread-per-core topology) and drive it over real sockets, so they
+//! thread-per-core topology) and drive it over real sockets, so they
 //! exercise the whole spanning path: classify -> command_keys -> no shard with all the keys ->
 //! group-by-owner -> fan_out_split -> per-shard sub-request (home LOCAL + remote drain) ->
 //! reassemble -> home-core encode.

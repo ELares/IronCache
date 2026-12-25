@@ -10,7 +10,7 @@ use ironcache_env::{Clock, SystemEnv};
 use ironcache_eviction::Policy;
 use ironcache_observe::{CounterSnapshot, MemoryInfo, ServerInfo};
 use ironcache_protocol::{DecodeOutcome, Limits, ProtoVersion, decode, encode_to_vec};
-use ironcache_runtime::tokio_rt::bind_reuseport;
+use ironcache_runtime::tokio_rt::bind_exclusive;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, CounterDeltas, UnixMillis, dispatch};
 use ironcache_storage::CountingAccounting;
@@ -171,7 +171,7 @@ fn ping_hello_select_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
 
@@ -246,7 +246,7 @@ fn data_commands_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -342,7 +342,7 @@ fn numeric_append_and_info_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -453,7 +453,7 @@ fn keyspace_commands_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -578,7 +578,7 @@ fn list_commands_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -688,7 +688,7 @@ fn hash_commands_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -805,7 +805,7 @@ fn set_commands_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -885,7 +885,7 @@ fn set_store_and_wrongtype_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -960,7 +960,7 @@ fn unknown_command_error_over_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -992,7 +992,7 @@ fn zset_commands_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -1130,7 +1130,7 @@ fn transactions_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -1286,7 +1286,7 @@ fn bitmap_commands_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         let acceptor = tokio::task::spawn_local(async move {
@@ -1466,7 +1466,7 @@ fn watch_multi_exec_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(addr.port(), None);
         // ONE shared store backs ALL connections (single-shard-per-connection).
@@ -1574,7 +1574,7 @@ fn cluster_disabled_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         // Default boot: cluster mode OFF.
         let server_ctx = ctx(addr.port(), None);
@@ -1643,7 +1643,7 @@ fn cluster_enabled_over_real_socket() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         // Boot in cluster-ENABLED mode (single-node cluster).
         let server_ctx = ctx_cfg(addr.port(), None, true);

@@ -2,7 +2,7 @@
 //! Pub/Sub acceptance tests (SERVER_PUSH.md #20, PR 91a exact channels + PR 91b glob patterns).
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
-//! SO_REUSEPORT thread-per-core topology + cross-shard coordinator) and drive it over real
+//! thread-per-core topology + cross-shard coordinator) and drive it over real
 //! sockets, so they exercise the whole path: the serve-layer pub/sub interception (SUBSCRIBE,
 //! PSUBSCRIBE, UNSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB), the per-shard subscription tables,
 //! the cross-shard `__ICPUBLISH` fan-out plus the `__ICPUBSUB` introspection gather, the
@@ -314,7 +314,7 @@ fn publish_counts_all_subscribers_and_zero_for_none() {
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
         let (_server, port) = boot(4);
-        // Three subscribers on the same channel (they spread across shards via SO_REUSEPORT).
+        // Three subscribers on the same channel (the shards get them in turn).
         let mut subs = Vec::new();
         for _ in 0..3 {
             let mut s = connect_retry(port).await;
@@ -816,8 +816,8 @@ fn run_pubsub_introspection(shards: usize) {
     local.block_on(&runtime, async {
         let (_server, port) = boot(shards);
 
-        // Several subscribers on a mix of channels + a pattern, spread across shards via
-        // SO_REUSEPORT. Keep the sockets alive for the lifetime of the introspection.
+        // Several subscribers on a mix of channels + a pattern, spread across the
+        // shards. Keep the sockets alive for the lifetime of the introspection.
         let mut held = Vec::new();
         // news.tech: two subscribers; news.sports: one; pattern news.* : two (distinct conns).
         for spec in [

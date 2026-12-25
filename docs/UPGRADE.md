@@ -70,6 +70,8 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    - The limit on open files has to cover what the server needs for itself: 64, and 8 for
      each shard. The check does not look at this one, because the limit is that of the
      service (`LimitNOFILE=`, `ulimit -n`).
+   - Nobody else may listen on the port. Two servers of theirs could have the same one, and each got
+     a part of the clients. The check does not look at this one either.
 
 2. **The last snapshot committed cleanly.** In a persisted deployment, confirm the most
    recent background save succeeded before you swap, so a warm restart reloads a good

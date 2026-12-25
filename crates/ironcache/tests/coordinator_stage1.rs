@@ -2,7 +2,7 @@
 //! Cross-shard coordinator Stage 1 (PASS 1) acceptance tests (COORDINATOR.md #107).
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
-//! SO_REUSEPORT thread-per-core topology, NOT a single hand-rolled serve loop) and drive
+//! thread-per-core topology, NOT a single hand-rolled serve loop) and drive
 //! it over real sockets, so they exercise the whole path: classify -> route ->
 //! enqueue -> cross-thread drain -> remote dispatch -> oneshot reply -> home-core encode.
 //!

@@ -100,7 +100,7 @@ anyhow = "1.0"
 # (epoch + stats.allocated) compiles in.
 tikv-jemallocator = { version = "0.6", features = ["background_threads", "stats", "profiling"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
-# SO_REUSEPORT and keepalive socket options (RUNTIME.md per-shard accept).
+# Options of sockets that the standard library does not have, like keepalive and the length of the queue.
 socket2 = { version = "0.6", features = ["all"] }
 # Embedded transport TLS (#105, docs/design/TLS.md). PURE-RUST: tokio-rustls drives the
 # handshake over a tokio stream, rustls is the TLS engine, and the `ring` crypto provider is

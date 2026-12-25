@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Test-only boot helpers, so integration tests can stand up the REAL multi-shard
-//! `run_server` (the SO_REUSEPORT thread-per-core topology + cross-shard coordinator)
+//! `run_server` (the thread-per-core topology + cross-shard coordinator)
 //! on an ephemeral port without reaching into private internals or duplicating config
 //! plumbing. Not part of the binary's runtime path.
 

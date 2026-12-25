@@ -192,8 +192,7 @@ echo "[perf] bytes_per_key: int=${BYTES_INT} embstr=${BYTES_EMBSTR} raw=${BYTES_
 # capture each rep's qps, kill the server.
 #
 # Server lifecycle mirrors run.sh/headtohead.sh: pre-launch /dev/tcp port-free check
-# (a stale ironcache would co-reside under SO_REUSEPORT and split the loadgen's
-# connections, mixing two servers' numbers), background launch, trap-kill by PID on
+# (or we would measure a stale ironcache), background launch, trap-kill by PID on
 # EXIT/INT/TERM (no orphan), redis-cli PING readiness (else a /dev/tcp connect) bounded
 # to ~10s.
 # ---------------------------------------------------------------------------
@@ -214,7 +213,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Pre-launch port-free check (a plain connect detects a listener a REUSEPORT bind hides).
+# Pre-launch port-free check (see above).
 if (exec 3<>"/dev/tcp/${HOST}/${PORT}") 2>/dev/null; then
   exec 3>&- 3<&- 2>/dev/null || true
   echo "error: ${HOST}:${PORT} is already in use (a stale ironcache?). Free it or set PORT=." >&2

@@ -3,7 +3,7 @@
 //! IronCache cluster over the real serve path, strictly behind `cluster_mode = raft`.
 //!
 //! It boots THREE real `run_server` nodes in RAFT-GOVERNANCE mode on the loopback (each on its
-//! own OS threads via the SO_REUSEPORT thread-per-core topology, each with its own Raft
+//! own OS threads via the thread-per-core topology, each with its own Raft
 //! control-plane thread + RAFTMSG listener, the same multi-node-on-loopback shape as
 //! `cluster_slice2.rs` and the HA-4a `loopback_cluster.rs` proof). It then drives the cluster
 //! OVER REAL CLIENT SOCKETS:

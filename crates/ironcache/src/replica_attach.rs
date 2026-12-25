@@ -156,8 +156,7 @@ const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 /// raft loopback tests) `repl_port(P+1) == bus_port(P)` -- the repl listener would land on a
 /// neighbor's bus port. A FIXED, LARGE offset of 20000 (well clear of the bus band) means an
 /// aliasing collision needs client ports 10000 apart, which ephemeral allocation never produces;
-/// combined with the EXCLUSIVE (non-`SO_REUSEPORT`) bind in [`run_primary_listener`], any residual
-/// collision FAILS the bind cleanly rather than silently stealing the other service's traffic.
+/// if there is one all the same, the bind in [`run_primary_listener`] fails.
 const REPL_PORT_OFFSET: u16 = 20_000;
 
 /// The repl-listener port for a client `port`, overflow-safe (mirrors
@@ -458,11 +457,6 @@ async fn run_primary_listener(
     min_replicas_max_lag: u64,
     security: Option<ClusterSecurity>,
 ) {
-    // EXCLUSIVE bind (NO SO_REUSEPORT): the repl listener is a single per-node socket that must
-    // never SHARE a port with another service. A reuseport bind would let the kernel load-balance
-    // traffic between this listener and any other reuseport socket on the same port (e.g. a
-    // neighbor node's Raft bus or client listener that aliased this port), silently stealing
-    // consensus / client traffic. An exclusive bind turns such a collision into a clean error.
     let listener = match bind_exclusive(listen_addr) {
         Ok(l) => l,
         Err(e) => {

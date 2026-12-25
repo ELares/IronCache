@@ -105,7 +105,7 @@ fn rt() -> (tokio::runtime::Runtime, tokio::task::LocalSet) {
 }
 
 /// (a) CROSS-SHARD KEYED PATH: a GET/SET on a key that hashes to a FOREIGN shard must be NOAUTH
-/// while unauthenticated. We do not know the connection's home shard (SO_REUSEPORT picks it), so we
+/// while unauthenticated. We do not know the connection's home shard (they get them in turn), so we
 /// sweep MANY keys spanning every shard: with 4 shards some are necessarily foreign,
 /// and EVERY one must reply NOAUTH (the bypass would have served the foreign-shard key). After AUTH
 /// the same SET/GET succeed end-to-end.

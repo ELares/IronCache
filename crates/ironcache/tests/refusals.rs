@@ -41,6 +41,21 @@ fn a_server_that_may_open_too_few_files_does_not_start() {
     assert!(said.contains("this process may open 100 files"), "{said}");
 }
 
+/// The system would give each of the two a part of the connections, and they do not have the same data.
+#[test]
+fn a_second_server_on_the_same_port_does_not_start() {
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = free.local_addr().unwrap();
+    drop(free);
+    let first = ironcache::test_support::run_server_for_test(address.port(), 1);
+    let port = address.port().to_string();
+    let start = ["server", "--shards", "1", "--metrics-addr", "off", "--port"];
+    let said = error_of(Command::new(PROGRAM).args(start).arg(&port));
+    let expected = format!("cannot listen on {address}");
+    assert!(said.contains(&expected), "{said}");
+    first.shutdown_and_join().unwrap();
+}
+
 #[test]
 fn a_config_file_that_is_named_has_to_exist() {
     let file = std::env::temp_dir().join("ironcache-there-is-no-such-file.toml");

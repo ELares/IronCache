@@ -189,7 +189,7 @@ async fn coordinator_hop_counters_increment_on_cross_shard_traffic() {
     let metrics_port = free_port();
     let set = run_server_with_metrics_for_test(resp_port, N_SHARDS, metrics_port);
 
-    // One connection homes on ONE shard (SO_REUSEPORT). A spread of 256 distinct keys divides ~evenly
+    // One connection homes on ONE shard. A spread of 256 distinct keys divides ~evenly
     // across the 4 owner shards, so whatever shard this homed on, some keys are LOCAL (no hop) and
     // most HOP to a peer -- both the hop and the no-hop path fire regardless of the home shard.
     let mut c = connect_retry(resp_port).await;

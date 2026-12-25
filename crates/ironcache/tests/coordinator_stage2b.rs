@@ -4,7 +4,7 @@
 //! #107, Stage 2b-1 + 2b-2 + 2b-3).
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
-//! SO_REUSEPORT thread-per-core topology) and drive it over real sockets, so they exercise
+//! thread-per-core topology) and drive it over real sockets, so they exercise
 //! the whole spanning path: `Place::of` -> `spanning_combine::combine` (each source read by its
 //! owner -> the combine of the single-shard handler -> for *STORE the result written by the dest
 //! owner) -> home-core encode.

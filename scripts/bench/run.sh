@@ -280,11 +280,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Fail fast if the port is already serving. The server binds every shard with
-# SO_REUSEPORT (and its own pre-flight bind is REUSEPORT too), so a stale ironcache on
-# this port would NOT be rejected at bind: it would silently co-reside and the OS would
-# split the loadgen's connections across both processes, mixing two servers' numbers. A
-# plain pre-launch connect detects an existing listener that a REUSEPORT bind hides.
+# Fail fast if the port is already serving. The server would refuse to start, but the
+# readiness check below would find the stale one and measure that. (Older versions of
+# IronCache even shared the port with it.)
 if (exec 3<>"/dev/tcp/${HOST}/${PORT}") 2>/dev/null; then
   echo "error: ${HOST}:${PORT} is already in use (a stale ironcache?). Free it or set PORT=." >&2
   exit 1

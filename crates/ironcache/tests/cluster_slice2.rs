@@ -165,7 +165,7 @@ async fn cluster_sub(client: &mut TcpStream, sub: &str) -> Vec<u8> {
 }
 
 /// Boot both nodes (single shard each), returning their handles + the chosen ports. The two
-/// nodes run on their OWN OS threads (the SO_REUSEPORT thread-per-core topology inside
+/// nodes run on their OWN OS threads (the thread-per-core topology inside
 /// `run_server`), so the test driver only needs a current-thread client runtime.
 fn boot_two_nodes() -> (ShardSet, ShardSet, u16, u16) {
     let port1 = free_port();

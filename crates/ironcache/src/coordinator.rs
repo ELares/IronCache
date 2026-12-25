@@ -4,8 +4,8 @@
 //! The server is shared-nothing thread-per-core (ADR-0002): each shard owns a
 //! PARTITION of the keyspace (by [`ironcache_server::Layout`]) and per-shard state
 //! (STORE/ENV/ShardState) lives in thread-local `Rc<RefCell<..>>` on that shard's
-//! single thread. A connection is pinned for life to the random "home" shard the kernel
-//! SO_REUSEPORT-routed it to. So a single-key command whose key is NOT home-owned must
+//! single thread. A connection stays for life on the "home" shard that
+//! got it from the acceptor. So a single-key command whose key is NOT home-owned must
 //! HOP to the owning shard, run there against that shard's partition, and return its
 //! reply for the home connection to encode.
 //!

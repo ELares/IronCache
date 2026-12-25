@@ -3,8 +3,7 @@
 //!
 //! The migration SOURCE's `-ASK` decision must classify each migrating-slot key present/absent
 //! against the shard that OWNS it (`ironcache_server::Layout`), which on a MULTI-shard node may
-//! be a SIBLING of the connection's accept shard (the kernel SO_REUSEPORT picks the accept shard at
-//! random). Before the cross-shard presence hop, the source read ONLY its accept-shard store, so a
+//! be a SIBLING of the connection's accept shard (the shards get the connections in turn). Before the cross-shard presence hop, the source read ONLY its accept-shard store, so a
 //! key that is PRESENT on a sibling shard could be mis-reported ABSENT and answered with a spurious
 //! `-ASK` whenever the connection homed to a non-owner shard.
 //!
@@ -191,8 +190,8 @@ async fn run_multishard_presence_body() {
         );
     }
 
-    // (3) GET the PRESENT key over MANY fresh connections, so the random SO_REUSEPORT accept shard
-    // spreads across all shards. With the cross-shard presence fix EVERY connection SERVES the value
+    // (3) GET the PRESENT key over MANY fresh connections, so that every shard
+    // gets some of them. With the cross-shard presence fix EVERY connection SERVES the value
     // (the source resolves presence on the owner shard); the OLD accept-shard-only read would
     // `-ASK` on every connection that homed to a shard other than `owner` (a present key mis-reported
     // absent). We make 40 attempts: on a 4-shard node the probability ALL 40 happen to home on the

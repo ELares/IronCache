@@ -29,7 +29,7 @@ use ironcache_repl::{
 };
 use ironcache_runtime::Runtime;
 use ironcache_runtime::TokioRuntime;
-use ironcache_runtime::tokio_rt::bind_reuseport;
+use ironcache_runtime::tokio_rt::bind_exclusive;
 
 const REPLICA_NODE: u64 = 2;
 
@@ -59,7 +59,7 @@ async fn poll_until(rt: &TokioRuntime, timeout: Duration, mut f: impl FnMut() ->
 /// Spawn the primary: a background ticker advancing the live offset (modeling the 7c
 /// per-write advance) plus the replication listener advertising it on each heartbeat.
 fn spawn_primary(addr: SocketAddr) -> Rc<Cell<u64>> {
-    let listener = bind_reuseport(addr).unwrap();
+    let listener = bind_exclusive(addr).unwrap();
     let replid = ReplId::from_bytes([0xCD; 20]);
     let offset = Rc::new(Cell::new(0u64));
 

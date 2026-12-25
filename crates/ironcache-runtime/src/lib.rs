@@ -428,7 +428,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
             let runtime = TokioRuntime::new();
-            let listener = tokio_rt::bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = tokio_rt::bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = listener.local_addr().unwrap();
 
             let server = tokio::task::spawn_local(async move {
@@ -464,7 +464,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
             let runtime = TokioRuntime::new();
-            let listener = tokio_rt::bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = tokio_rt::bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = listener.local_addr().unwrap();
 
             let server = tokio::task::spawn_local(async move {

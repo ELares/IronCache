@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! BLOCKING command acceptance tests (PROD-9): BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOPMIN/
-//! BZPOPMAX/BZMPOP/WAIT over REAL sockets against the REAL `run_server` (the actual SO_REUSEPORT
+//! BZPOPMAX/BZMPOP/WAIT over REAL sockets against the REAL `run_server` (the actual
 //! thread-per-core topology + cross-shard coordinator).
 //!
 //! These exercise the whole PROD-9 path end to end: the serve-layer blocking interception, the

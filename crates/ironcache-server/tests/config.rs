@@ -20,7 +20,7 @@ use ironcache_env::SystemEnv;
 use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_observe::{CounterDeltas, CounterSnapshot, MemoryInfo, ServerInfo, ShardCounters};
 use ironcache_protocol::{DecodeOutcome, Limits, ProtoVersion, Value, decode, encode_to_vec};
-use ironcache_runtime::tokio_rt::bind_reuseport;
+use ironcache_runtime::tokio_rt::bind_exclusive;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, UnixMillis, dispatch};
 use ironcache_storage::CountingAccounting;
@@ -206,8 +206,8 @@ fn maxmemory_policy_hot_swap_reaches_all_shards() {
         let runtime = RuntimeConfig::from_config(&boot);
 
         // Two listeners, two shards, each with its own store built from the boot policy.
-        let la = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
-        let lb = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let la = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
+        let lb = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr_a = la.local_addr().unwrap();
         let addr_b = lb.local_addr().unwrap();
 
@@ -318,7 +318,7 @@ fn maxmemory_hot_set_changes_the_admission_budget() {
             ..Config::default()
         };
         let runtime = RuntimeConfig::from_config(&boot);
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(Arc::clone(&runtime), boot.clone());
         let acc = tokio::task::spawn_local(async move {
@@ -392,8 +392,8 @@ fn requirepass_gates_new_connections() {
         let runtime = RuntimeConfig::from_config(&boot);
         // Two listeners so the admin connection (no auth at boot) can set requirepass,
         // then a fresh connection observes the gate.
-        let l1 = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
-        let l2 = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l1 = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l2 = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr1 = l1.local_addr().unwrap();
         let addr2 = l2.local_addr().unwrap();
         let ctx = ctx(runtime, boot);
@@ -475,7 +475,7 @@ fn config_resetstat_and_info_reflect_set() {
             ..Config::default()
         };
         let runtime = RuntimeConfig::from_config(&boot);
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_ctx = ctx(Arc::clone(&runtime), boot.clone());
         let acc = tokio::task::spawn_local(async move {
