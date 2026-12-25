@@ -136,7 +136,7 @@ io_uring operation goes on when nobody waits for it any more. So the loop relies
 
 - **To give up receiving loses nothing.** Otherwise what the client sends next would end up in a buffer
   that nobody looks at. A read that is on its way belongs to the stream, and to receive again means to wait
-  for the same one. With multishot, what has arrived stays in the queue of the connection.
+  for the same one. With multishot, what has arrived stays with the connection.
 - **A stream that is dropped is closed at once.** An operation that is on its way keeps its socket open,
   until the client sends something or leaves. That is why a stream calls `shutdown(2)` first, which ends
   them all; what has been sent before still arrives. The raw backend also gives the kernel what is in its
@@ -145,6 +145,18 @@ io_uring operation goes on when nobody waits for it any more. So the loop relies
 
 A CI job (`io-uring` in `.github/workflows/rust.yml`) builds the first backend and tests it by itself. The
 job `test (ubuntu-latest)` tests both, also with whole servers.
+
+### The shared receive buffers of the raw backend
+
+The kernel takes a whole buffer for each arrival, even for a single byte, and there are 256 of them for all
+connections of a shard. So they are only kept until the completion is looked at: what has arrived is copied
+to the connection, and the kernel gets the buffer back. A client that sends more than the server takes can't
+use them up in this way, and nobody else has to wait.
+
+- If nobody takes what has arrived for a connection, the kernel is told to stop at 64 KiB
+  (`RECEIVED_LIMIT`). The rest waits in the socket until the connection receives again.
+- If very many clients send at the same moment, the buffers can still run out for an instant. A connection
+  that gets none reads once into a buffer of its own, and goes on with multishot after that.
 
 ## References
 

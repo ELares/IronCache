@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What both io_uring backends promise the serve loop ([`BatchedRecvSend`]), checked for both, and for the
-//! raw one also the way it receives on a kernel without multishot.
+//! raw one also the ways it receives on a kernel without multishot, and if no shared buffer is free.
 
 use crate::{BatchedRecvSend, addresses};
 use core::future::{Future, poll_fn};
@@ -12,10 +12,10 @@ use std::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 /// How long something may take that has to happen.
-const DEADLINE: Duration = Duration::from_secs(20);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(20);
 
 /// Enough for the kernel to begin with something.
-const MOMENT: Duration = Duration::from_millis(20);
+pub(crate) const MOMENT: Duration = Duration::from_millis(20);
 
 /// More bytes than fit between a server and a client that doesn't read.
 const TOO_MUCH: usize = 64 << 20;
@@ -56,6 +56,22 @@ macro_rules! check_each_backend {
                     let check = super::$check(RawIoUringRuntime::new(), RawUringTcpStream::from_std);
                     raw_uring_start(async {
                         without_multishot();
+                        check.await;
+                    });
+                }
+            )*
+        }
+
+        #[cfg(feature = "io_uring_raw")]
+        mod raw_backend_without_a_free_buffer {
+            use crate::io_uring_raw_rt::without_buffers;
+            use crate::{RawIoUringRuntime, RawUringTcpStream, raw_uring_start};
+            $(
+                #[test]
+                fn $check() {
+                    let check = super::$check(RawIoUringRuntime::new(), RawUringTcpStream::from_std);
+                    raw_uring_start(async {
+                        without_buffers();
                         check.await;
                     });
                 }
