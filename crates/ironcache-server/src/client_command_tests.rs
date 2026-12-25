@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::command_spec::subcommands_of;
+use crate::tracking::Tracking;
 use ironcache_env::Clock;
 use ironcache_observe::ClientHandle;
 use ironcache_observe::clients::{Activity, Buffers, Unblock};
@@ -212,6 +213,7 @@ fn a_client_is_shown_as_in_redis() {
          omem=0 tot-mem=0 events=r cmd=client|info user=default redir=-1 resp=2 lib-name= lib-ver=\n"
     );
 
+    let target = server.connect("0.0.0.0:6379", "default");
     let conn = &mut server.conn;
     conn.proto = ProtoVersion::Resp3;
     conn.db = 3;
@@ -236,9 +238,12 @@ fn a_client_is_shown_as_in_redis() {
     conn.watch = vec![watched.clone(); 2];
     conn.watch_elsewhere = vec![(1, watched); 3];
     conn.readonly = true;
-    conn.tracking_on = true;
-    conn.tracking_bcast = true;
-    conn.tracking_redirect = 9;
+    conn.track(Some(Tracking {
+        bcast: true,
+        redirect: Some(target),
+        redirect_is_gone: true,
+        ..Tracking::default()
+    }));
     let client = Arc::clone(&conn.client);
     client.touch(4000);
     client.sends(50);
@@ -252,19 +257,192 @@ fn a_client_is_shown_as_in_redis() {
     assert_eq!(server.ask("CLIENT NO-EVICT on"), "OK");
     assert_eq!(server.ask("CLIENT NO-TOUCH on"), "OK");
     let line = format!(
-        "id=1 addr=1.1.1.1:1 laddr=0.0.0.0:6379 fd=7 name= age=5 idle=1 flags=PxbtBreT db=3 sub=1 \
+        "id=1 addr=1.1.1.1:1 laddr=0.0.0.0:6379 fd=7 name= age=5 idle=1 flags=PxbtRBreT db=3 sub=1 \
          psub=2 ssub=3 multi=4 watch=5 qbuf=10 qbuf-free=200 argv-mem=0 multi-mem={queued} rbs=30000 \
-         rbp=77 obl=50 oll=0 omem=0 tot-mem={} events=rw cmd=client|list user=default redir=9 resp=3 \
+         rbp=77 obl=50 oll=0 omem=0 tot-mem={} events=rw cmd=client|list user=default redir=2 resp=3 \
          lib-name= lib-ver=\n",
         10 + 200 + queued + 30_000
     );
-    assert_eq!(server.ask("CLIENT LIST"), line);
+    assert_eq!(server.ask("CLIENT LIST ID 1"), line);
 
     // What it does not do any more is gone.
     assert_eq!(server.ask("CLIENT NO-EVICT off"), "OK");
     assert_eq!(server.ask("CLIENT NO-TOUCH OFF"), "OK");
     let info = server.ask("CLIENT INFO");
-    assert!(info.contains(" flags=PxbtBr "), "{info}");
+    assert!(info.contains(" flags=PxbtRBr "), "{info}");
+}
+
+#[test]
+fn tracking_goes_from_one_state_to_the_next_as_in_redis() {
+    let mut server = Server::new();
+    server.connect("0.0.0.0:6379", "default");
+    let overlap = "Prefixes for a single client must not overlap.";
+    let another_mode = "before disabling tracking for this client, and then re-enabling it with a \
+                        different mode.";
+    let refused = |problem: String| format!("-ERR {problem}");
+    let ok = || "OK".to_owned();
+    // What the client sends, the answer, and what CLIENT TRACKINGINFO says after that.
+    for (command, answer, info) in [
+        ("TRACKING OFF", ok(), "[off] redirect -1 prefixes []"),
+        ("TRACKING ON", ok(), "[on] redirect 0 prefixes []"),
+        (
+            "TRACKING on NoLoop REDIRECT 2",
+            ok(),
+            "[on noloop] redirect 2 prefixes []",
+        ),
+        (
+            "TRACKING ON OPTIN",
+            ok(),
+            "[on optin] redirect 0 prefixes []",
+        ),
+        (
+            "CACHING yes",
+            ok(),
+            "[on optin caching-yes] redirect 0 prefixes []",
+        ),
+        (
+            "TRACKING ON OPTOUT",
+            refused(format!("You can't switch OPTIN/OPTOUT mode {another_mode}")),
+            "[on optin caching-yes] redirect 0 prefixes []",
+        ),
+        (
+            "TRACKING ON BCAST",
+            refused(format!("You can't switch BCAST mode on/off {another_mode}")),
+            "[on optin caching-yes] redirect 0 prefixes []",
+        ),
+        (
+            "CACHING NO",
+            refused(
+                "CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode."
+                    .to_owned(),
+            ),
+            "[on optin caching-yes] redirect 0 prefixes []",
+        ),
+        ("TRACKING ON", ok(), "[on] redirect 0 prefixes []"),
+        (
+            "CACHING YES",
+            refused(
+                "CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode."
+                    .to_owned(),
+            ),
+            "[on] redirect 0 prefixes []",
+        ),
+        // There has been no other command since the CACHING, so it still counts.
+        (
+            "TRACKING ON OPTOUT",
+            ok(),
+            "[on optout caching-no] redirect 0 prefixes []",
+        ),
+        ("TRACKING OFF", ok(), "[off] redirect -1 prefixes []"),
+        (
+            "TRACKING ON BCAST PREFIX b PREFIX a",
+            ok(),
+            "[on bcast] redirect 0 prefixes [a b]",
+        ),
+        (
+            "TRACKING ON BCAST PREFIX c NOLOOP REDIRECT 1",
+            ok(),
+            "[on bcast noloop] redirect 1 prefixes [a b c]",
+        ),
+        (
+            "TRACKING ON BCAST PREFIX x PREFIX bc",
+            refused(format!(
+                "Prefix 'bc' overlaps with an existing prefix 'b'. {overlap}"
+            )),
+            "[on bcast noloop] redirect 1 prefixes [a b c]",
+        ),
+        (
+            "TRACKING ON BCAST",
+            ok(),
+            "[on bcast] redirect 0 prefixes [ a b c]",
+        ),
+        (
+            "TRACKING ON BCAST PREFIX b2",
+            refused(format!(
+                "Prefix 'b2' overlaps with an existing prefix ''. {overlap}"
+            )),
+            "[on bcast] redirect 0 prefixes [ a b c]",
+        ),
+        ("TRACKING OFF", ok(), "[off] redirect -1 prefixes []"),
+        (
+            "TRACKING ON BCAST",
+            ok(),
+            "[on bcast] redirect 0 prefixes []",
+        ),
+    ] {
+        assert_eq!(
+            server.ask(&format!("CLIENT {command}")),
+            answer,
+            "{command}"
+        );
+        let is = server.ask("CLIENT TRACKINGINFO");
+        assert_eq!(is, format!("[flags {info}]"), "{command}");
+        let redirect = info.split(' ').skip_while(|word| *word != "redirect");
+        let redirect = redirect.skip(1).next().unwrap();
+        assert_eq!(server.ask("CLIENT GETREDIR"), redirect, "{command}");
+    }
+
+    // The other shards have to hear of a change, and only of a change.
+    let conn = &mut server.conn;
+    assert!(std::mem::take(&mut conn.tracking_changed));
+    conn.reset(false);
+    assert!(std::mem::take(&mut conn.tracking_changed));
+    conn.reset(false);
+    assert!(!conn.tracking_changed);
+    assert_eq!(server.ask("CLIENT GETREDIR"), "-1");
+}
+
+#[test]
+fn wrong_options_of_tracking_get_the_errors_of_redis() {
+    let syntax = "syntax error";
+    let no_client = "The client ID you want redirect to does not exist";
+    let not_tracked = "CLIENT CACHING can be called only when the client is in tracking mode with \
+                       OPTIN or OPTOUT mode enabled";
+    for (command, error) in [
+        ("TRACKING maybe", syntax),
+        ("TRACKING maybe REDIRECT 9", no_client),
+        ("TRACKING OFF BOGUS", syntax),
+        ("TRACKING ON BOGUS", syntax),
+        ("TRACKING ON REDIRECT", syntax),
+        ("TRACKING ON BCAST PREFIX", syntax),
+        (
+            "TRACKING ON REDIRECT x",
+            "value is not an integer or out of range",
+        ),
+        ("TRACKING ON REDIRECT 0", no_client),
+        ("TRACKING ON REDIRECT -1", no_client),
+        (
+            "TRACKING ON REDIRECT 1 REDIRECT x",
+            "A client can only redirect to a single other client",
+        ),
+        (
+            "TRACKING ON OPTIN OPTOUT PREFIX a",
+            "PREFIX option requires BCAST mode to be enabled",
+        ),
+        (
+            "TRACKING ON OPTIN OPTOUT BCAST",
+            "OPTIN and OPTOUT are not compatible with BCAST",
+        ),
+        (
+            "TRACKING ON OPTOUT OPTIN",
+            "You can't specify both OPTIN mode and OPTOUT mode",
+        ),
+        (
+            "TRACKING ON BCAST PREFIX ab PREFIX x PREFIX a",
+            "Prefix 'ab' overlaps with another provided prefix 'a'. Prefixes for a single client \
+             must not overlap.",
+        ),
+        ("CACHING yes", not_tracked),
+        ("CACHING maybe", not_tracked),
+    ] {
+        let mut server = Server::new();
+        let error = format!("-ERR {error}");
+        assert_eq!(server.ask(&format!("CLIENT {command}")), error, "{command}");
+        assert!(server.conn.tracking.is_none(), "{command}");
+    }
+    let mut server = Server::new();
+    assert_eq!(server.ask("CLIENT TRACKING ON OPTIN"), "OK");
+    assert_eq!(server.ask("CLIENT CACHING maybe"), "-ERR syntax error");
 }
 
 #[test]

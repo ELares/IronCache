@@ -15,6 +15,8 @@ mod extreme_arguments;
 mod hash_deadlines;
 #[path = "keyspace_event_tests.rs"]
 mod keyspace_events;
+#[path = "tracked_reads_tests.rs"]
+mod tracked_reads;
 
 /// The store type the dispatch tests drive: the concrete per-shard store wired
 /// with a real eviction policy (so it satisfies the `Admit` bound dispatch now
@@ -183,7 +185,7 @@ fn text(value: &Value) -> String {
             String::from_utf8_lossy(bytes).into_owned()
         }
         Value::Null | Value::BulkString(None) | Value::Array(None) => "nil".to_owned(),
-        Value::Array(Some(items)) => list(items),
+        Value::Array(Some(items)) | Value::Set(items) => list(items),
         Value::Map(pairs) => {
             let items = pairs.iter().flat_map(|(field, value)| [field, value]);
             list(&items.cloned().collect::<Vec<_>>())

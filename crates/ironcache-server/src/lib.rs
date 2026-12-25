@@ -41,6 +41,7 @@ pub mod glob;
 pub mod memory;
 pub mod rdb;
 pub mod route;
+pub mod tracking;
 
 // The ACL engine (#106): the runtime-mutable user registry + the user model + the rule
 // parser + the per-command/key/channel category map. `AclState` is carried by
