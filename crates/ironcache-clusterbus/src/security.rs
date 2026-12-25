@@ -13,10 +13,10 @@
 //!
 //! * TLS (rustls, the `ring` provider, reusing `ironcache-runtime`'s client-TLS infra) on the dial
 //!   and the listener, so the link is encrypted + integrity-protected.
-//! * A shared CLUSTER SECRET handshake (a constant-time compare right after the TLS handshake) that
-//!   AUTHENTICATES the peer: a party lacking the secret is dropped even if it can reach the port and
-//!   complete a TLS handshake. This is the v1 peer-auth; mTLS with a cluster CA (client-cert
-//!   verification) is the documented stronger follow-up.
+//! * A shared CLUSTER SECRET: right after the TLS handshake, both ends prove to each other that they
+//!   know it, without ever sending it (`ironcache_runtime::peer_auth`). A party lacking the secret is
+//!   dropped even if it can reach the port and complete a TLS handshake. mTLS with a cluster CA
+//!   (client-cert verification) is the documented stronger follow-up.
 //!
 //! ## Determinism boundary (ADR-0003)
 //!
@@ -30,7 +30,7 @@
 use ironcache_runtime::{RecvResult, Runtime};
 
 #[cfg(feature = "tls")]
-use ironcache_runtime::{SecretError, SecureStream};
+use ironcache_runtime::{End, SecretError, SecureStream};
 #[cfg(feature = "tls")]
 use std::sync::Arc;
 #[cfg(feature = "tls")]
@@ -57,12 +57,12 @@ pub struct ClusterSecurity {
     /// The rustls SERVER acceptor for the LISTENER side (wraps an accepted `TcpStream`). `None` when
     /// TLS is off. Built from the same cluster cert/key as the connector verifies against.
     acceptor: Option<TlsAcceptor>,
-    /// The shared cluster secret, sent + verified (constant-time) right after the TLS handshake on
-    /// BOTH sides. `None` is permitted only when TLS is on with mTLS-style CA verification in a
+    /// The shared cluster secret. Both sides prove right after the TLS handshake that they know it.
+    /// `None` is permitted only when TLS is on with mTLS-style CA verification in a
     /// future follow-up; in v1 the secret is always present when a `ClusterSecurity` exists.
     ///
     /// ZEROIZE-ON-DROP (#145, the in-memory secret-lifetime defense-in-depth): the plaintext secret
-    /// is held for the PROCESS LIFETIME (the handshake compares it against the peer's, so unlike a
+    /// is held for the PROCESS LIFETIME (it is the key for the proofs, so unlike a
     /// password it cannot be reduced to a hash at rest). It is wrapped in a [`Zeroizing<Vec<u8>>`] so
     /// the backing bytes are scrubbed (a volatile write the optimizer may not elide) when the LAST
     /// `Arc` to the [`ClusterSecurity`] drops, so a core dump / memory disclosure of a torn-down node
@@ -110,7 +110,7 @@ impl ClusterSecurity {
             Some(connector) => ironcache_runtime::connect_tls(connector, tcp).await?,
             None => SecureStream::plain(tcp),
         };
-        self.run_secret_handshake(&mut stream).await?;
+        self.check_secret(&mut stream, End::Dialer).await?;
         Ok(stream)
     }
 
@@ -128,26 +128,17 @@ impl ClusterSecurity {
             Some(acceptor) => ironcache_runtime::accept_cluster_tls(acceptor, tcp).await?,
             None => SecureStream::plain(tcp),
         };
-        self.run_secret_handshake(&mut stream).await?;
+        self.check_secret(&mut stream, End::Listener).await?;
         Ok(stream)
     }
 
-    /// Run the shared-secret peer-authentication handshake on `stream` if a secret is configured
-    /// (send OUR secret, read + constant-time-verify the PEER's). A [`SecretError`] is mapped to a
-    /// [`std::io::Error`] so the dial / accept paths surface one error type. When no secret is
-    /// configured the handshake is skipped (TLS-only; not the v1 default but supported).
-    ///
-    /// BOUNDED by `HANDSHAKE_TIMEOUT` (SECURITY, PROD-3 slow-loris fix): the secret exchange runs
-    /// AFTER the (already bounded) TLS handshake but had NO timeout of its own, so a peer that
-    /// completed TLS then stalled sending its secret would pin this serve / dial task FOREVER. The
-    /// bound lives in [`ironcache_runtime::authenticate_peer_bounded`] (the runtime crate owns the
-    /// tokio time seam + the timeout const); it drops a stalled exchange (an
-    /// `io::ErrorKind::TimedOut`), freeing the task.
-    async fn run_secret_handshake(&self, stream: &mut SecureStream) -> std::io::Result<()> {
+    /// If a secret is configured, find out whether the node at the other end knows it, too, and prove to it
+    /// that this one does (`ironcache_runtime::peer_auth`). `end` is the end of this node. Without a
+    /// secret there is nothing to check (TLS-only; not the v1 default but supported). A peer that does
+    /// not answer in time cannot pin this task.
+    async fn check_secret(&self, stream: &mut SecureStream, end: End) -> std::io::Result<()> {
         if let Some(secret) = &self.secret {
-            // `Zeroizing<Vec<u8>>` derefs to `[u8]`; pass the bytes by slice so the handshake read is
-            // byte-identical to the pre-zeroize `Arc<Vec<u8>>` path (no copy, no behavior change).
-            ironcache_runtime::authenticate_peer_bounded(stream, secret.as_slice())
+            ironcache_runtime::authenticate_peer(stream, end, secret.as_slice())
                 .await
                 .map_err(secret_error_to_io)?;
         }

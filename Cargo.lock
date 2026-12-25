@@ -624,6 +624,7 @@ dependencies = [
  "io-uring",
  "ironcache-env",
  "libc",
+ "ring",
  "rustls-pki-types",
  "slab",
  "socket2 0.6.4",

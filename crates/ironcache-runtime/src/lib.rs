@@ -219,14 +219,17 @@ pub use tls::{
     build_acceptor, build_server_config,
 };
 // Intra-cluster transport security (PROD-3): the node-to-node secure stream + the client-side
-// handshake + the shared-secret peer auth + the forged-length frame bound, reused by the Raft
-// cluster-bus and the replication transports. Behind the same `tls` feature (default ON).
+// handshake + the shared-secret peer auth, reused by the Raft cluster-bus and the replication
+// transports. Behind the same `tls` feature (default ON).
 #[cfg(feature = "tls")]
 pub use tls::{
-    CLUSTER_TLS_SERVER_NAME, MAX_SECRET_LEN, SecretError, SecureStream, accept_cluster_tls,
-    authenticate_peer, authenticate_peer_bounded, build_cluster_client_config, connect_tls,
-    constant_time_eq, read_peer_secret, send_secret,
+    CLUSTER_TLS_SERVER_NAME, SecureStream, accept_cluster_tls, build_cluster_client_config,
+    connect_tls, constant_time_eq,
 };
+#[cfg(feature = "tls")]
+pub mod peer_auth;
+#[cfg(feature = "tls")]
+pub use peer_auth::{End, SecretError, authenticate_peer};
 
 // Sending to a client that goes on sending, for every kind of connection of the serve loop.
 #[cfg(any(

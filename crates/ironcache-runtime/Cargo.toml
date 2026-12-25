@@ -33,7 +33,7 @@ workspace = true
 # build).
 default = ["tokio", "tls"]
 tokio = ["dep:tokio", "dep:socket2"]
-tls = ["tokio", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:arc-swap"]
+tls = ["tokio", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:ring", "dep:arc-swap"]
 io_uring = ["tokio", "dep:tokio-uring", "dep:io-uring"]
 # The RAW io_uring backend (#682): a Runtime impl built DIRECTLY on the `io-uring` crate (NOT
 # tokio-uring), so it cross-builds for static-musl (where tokio-uring fails on libc statx types) and
@@ -63,6 +63,8 @@ socket2 = { workspace = true, optional = true }
 # OPTIONAL: the plaintext build pulls neither.
 tokio-rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
+# How the nodes of a cluster prove to each other that they know the cluster secret (`peer_auth`).
+ring = { workspace = true, optional = true }
 # Lock-free atomic Arc publish holding the CURRENT client-listener rustls `ServerConfig`, so a
 # SIGHUP-triggered hot cert reload (#563, `ReloadableAcceptor`) can atomically swap in a freshly
 # parsed config that the NEXT handshake reads while in-flight connections keep theirs. Behind the
