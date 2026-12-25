@@ -147,6 +147,9 @@ fn write_string(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     out.write_all(bytes)
 }
 
+/// Why the new process does not answer, if it has gone without a word.
+pub const CLOSED: &str = "the new process has closed the connection";
+
 /// Wait until the new process is done with a question.
 ///
 /// # Errors
@@ -157,7 +160,7 @@ pub fn wait_for_answer(source: &mut impl Read) -> Result<(), String> {
         let mut tag = [0];
         if let Err(e) = source.read_exact(&mut tag) {
             return Err(if is_closed(&e) {
-                "the new process has closed the connection".into()
+                CLOSED.into()
             } else {
                 format!("cannot read from the new process: {e}")
             });

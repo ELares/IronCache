@@ -22,6 +22,7 @@ use tokio::time::{interval, sleep, timeout};
 
 use super::send::{Phase, Task, open_line};
 use super::start::{self, Door, Program};
+use super::wire;
 use crate::coordinator::{Inbox, ShardWork};
 use crate::persist::{PersistState, SaveGuard, wait_to_begin_save};
 use crate::serve::{BootHandles, Signals};
@@ -37,6 +38,9 @@ const SHORT: Duration = Duration::from_millis(20);
 
 /// Why there is no upgrade, if nobody has said more about it.
 const GONE: &str = "the new process is gone";
+
+/// If a shard only knows that its connection is closed, another one may know why. It has this long to say so.
+const BETTER_REASON: Duration = Duration::from_millis(200);
 
 /// How long things may take.
 #[derive(Debug, Clone, Copy)]
@@ -406,9 +410,33 @@ impl Shards {
     async fn all_done(&mut self) -> Result<(), String> {
         for _ in 0..self.count {
             let report = self.reports.recv().await;
-            report.unwrap_or_else(|| Err("the shards are gone".into()))?;
+            if let Err(why) = report.unwrap_or_else(|| Err("the shards are gone".into())) {
+                return Err(self.better_reason(why).await);
+            }
         }
         Ok(())
+    }
+
+    /// A new process that gives up tells one of the shards why, and then it closes all connections. So if `why` is
+    /// only that, another shard may know more.
+    async fn better_reason(&mut self, why: String) -> String {
+        if !why.ends_with(wire::CLOSED) {
+            return why;
+        }
+        let told = async {
+            while let Some(report) = self.reports.recv().await {
+                let other = report.err().filter(|other| !other.ends_with(wire::CLOSED));
+                if other.is_some() {
+                    return other;
+                }
+            }
+            None
+        };
+        timeout(BETTER_REASON, told)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(why)
     }
 
     /// Wait until every shard is as it was before.
@@ -657,6 +685,22 @@ mod tests {
             server.is_as_before();
         }
         server.end();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_reason_comes_from_the_shard_that_knows_it() {
+        let mut shards = Shards::new(3);
+        let (report, reports) = mpsc::unbounded_channel();
+        shards.reports = reports;
+        let closed = |shard: usize| Err(format!("shard {shard}: {}", wire::CLOSED));
+        let told = Err("shard 0: the new process says: no room".to_owned());
+        for said in [Ok(()), closed(2), Ok(()), closed(1), told.clone()] {
+            report.send(said).unwrap();
+        }
+        assert_eq!(shards.all_done().await, told);
+        // Nobody knows more this time.
+        report.send(closed(1)).unwrap();
+        assert_eq!(shards.all_done().await, closed(1));
     }
 
     #[tokio::test(flavor = "current_thread")]

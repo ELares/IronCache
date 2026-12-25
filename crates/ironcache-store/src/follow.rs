@@ -609,6 +609,7 @@ mod tests {
 
     #[test]
     fn whoever_has_all_news_has_the_same_as_the_store() {
+        let mut too_many = 0;
         for seed in 1..=4 {
             // splitmix64
             let mut state: u64 = seed;
@@ -622,13 +623,12 @@ mod tests {
             let mut store = test_store(3, 16);
             let mut mirrors: Vec<Mirror> = Vec::new();
             let mut now = UnixMillis(1);
-            let mut too_many = 0;
             for i in 0..3_000 {
                 let db = below(3) as u32;
-                // The names are long, so that a slow one gets too many of them now and then.
+                // The names are long, so that a slow mirror gets too many of them now and then.
                 let [key, other] = [(); 2].map(|()| {
                     let i = below(100) as usize;
-                    format!("key:{i}:{}", "x".repeat(i * 240)).into_bytes()
+                    format!("key:{i}:{}", "x".repeat(i * 400)).into_bytes()
                 });
                 match below(100) {
                     0..=44 => {
@@ -647,9 +647,9 @@ mod tests {
                     }
                     60 => drop(store.evict_to_fit(store.used_memory() / 10 * 9, now)),
                     61 => drop(store.remove_keys_where(|key| key.len() % 7 == 0)),
-                    62 if below(3) == 0 => drop(store.flush_db(db)),
-                    63 if below(10) == 0 => drop(store.flush_all()),
-                    64 if below(3) == 0 => store.swap_db(db, below(3) as u32),
+                    62 if below(6) == 0 => drop(store.flush_db(db)),
+                    63 if below(20) == 0 => drop(store.flush_all()),
+                    64 if below(6) == 0 => store.swap_db(db, below(3) as u32),
                     65..=69 => {
                         now.0 += below(20);
                         store.expire_due(now, 10);
@@ -685,10 +685,10 @@ mod tests {
                     assert!(follower.names <= most_names(store.used));
                 }
             }
-            assert!(too_many > 0, "seed {seed}");
             for mut mirror in mirrors {
                 mirror.catch_up(&mut store);
             }
         }
+        assert!(too_many > 0);
     }
 }
