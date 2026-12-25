@@ -28,7 +28,7 @@
 //! compiled per-command allow bitset (see [`super::perms`]). So the cost of this table
 //! is paid at rule-compile time, not on the data path.
 
-use crate::command_spec::{self, CommandClass};
+use crate::command_spec::{self, CommandClass, KeySpecKind};
 
 /// The ACL categories IronCache recognizes: all the Redis ones, so an aclfile written for Redis
 /// loads here. `@geo`, `@stream` and `@scripting` hold no command, because IronCache has none. Each is
@@ -644,10 +644,12 @@ pub fn category_bits(cmd_upper: &[u8]) -> CategorySet {
     // a keyed command that is NOT a write (a keyed read). A non-keyed admin/connection
     // command is neither @read nor @write, matching Redis.
     if let Some(spec) = command_spec::spec_of(cmd_upper) {
-        let keyed = matches!(
+        let has_keys = matches!(
             spec.class,
             CommandClass::KeyedSingle | CommandClass::KeyedMulti
         );
+        // Only one form of MEMORY and DEBUG reads a key. That is no reason to allow the others.
+        let keyed = has_keys && !matches!(spec.key_spec, KeySpecKind::Arg2After(_));
         // F3 (PFCOUNT @write parity): real Redis marks PFCOUNT `@write` (its `write` command flag
         // is set) because it MAY rewrite the cached cardinality on the key, even though IronCache's
         // ROUTING keeps it `is_write == false` (so replica-read / denyoom / MOVED routing are
@@ -802,6 +804,9 @@ mod tests {
         // MEMORY / LATENCY are @admin but NOT @dangerous (Redis parity).
         assert!(!category_bits(b"MEMORY").contains(Category::Dangerous));
         assert!(!category_bits(b"LATENCY").contains(Category::Dangerous));
+        // MEMORY USAGE and DEBUG OBJECT read a key, but `+@read` is not meant for MEMORY and DEBUG.
+        assert!(!category_bits(b"MEMORY").contains(Category::Read));
+        assert!(!category_bits(b"DEBUG").contains(Category::Read));
     }
 
     #[test]

@@ -72,6 +72,7 @@ fn a_command_that_only_reads_counts_for_all_its_keys() {
         ("EXISTS b c", "b c"),
         ("TTL a", "a"),
         ("OBJECT ENCODING a", "a"),
+        ("MEMORY USAGE a", "a"),
         ("SINTERCARD 2 b c LIMIT 1", "b c"),
         ("SORT_RO b", "b"),
         ("PFCOUNT b c", "b c"),
@@ -83,6 +84,8 @@ fn a_command_that_only_reads_counts_for_all_its_keys() {
         ("WATCH a", ""),
         ("UNWATCH", ""),
         ("KEYS a", ""),
+        ("MEMORY STATS", ""),
+        ("DEBUG OBJECT a", ""), // This is for no client that keeps copies.
         ("BOGUS a", ""),
     ] {
         shard.read(command);

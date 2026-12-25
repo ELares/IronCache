@@ -43,8 +43,10 @@
 
 use crate::coordinator::{self, Inbox, ShardReply};
 use ironcache_env::{Env, Rng};
+use ironcache_observe::KeyspaceDbLine;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ProtoVersion, Request, ScanCursor, Value};
+use std::collections::BTreeMap;
 
 /// MERGE the per-shard `DBSIZE` partials into one Integer: SUM the per-shard counts, or the
 /// error of a shard (a wrong arity, or the shard is gone, because the server is shutting down).
@@ -132,49 +134,60 @@ pub fn merge_randomkey(replies: Vec<(usize, ShardReply)>, pick: u64) -> Value {
     candidates.swap_remove(idx)
 }
 
-/// SUM the per-shard `__ICINFOKEYSPACE <databases>` partials into the NODE-WIDE per-db key counts
-/// (#531): each shard replied an Array of `databases` Integers (`[db_len(0), db_len(1), ...]`);
-/// fold them element-wise so `totals[db]` is the whole node's DBSIZE for `db` -- EXACTLY the sum
-/// the cross-shard DBSIZE merge ([`merge_dbsize`]) produces per db, since each shard reports the
-/// SAME `db_len` its DBSIZE partial does. Unlike there, a shard that answers with an error (it is
-/// gone, because the server is shutting down) counts as empty: `INFO` still has a lot to say
+/// Add up what the shards have answered to `__ICINFOKEYSPACE`. The number of keys is the one that each shard
+/// gives for DBSIZE, so the sums are those of [`merge_dbsize`]. Unlike there, a shard that answers with an
+/// error (it is gone, because the server is shutting down) counts as empty: `INFO` still has a lot to say
 /// without these numbers.
 #[must_use]
-pub fn merge_keyspace_counts(replies: Vec<(usize, ShardReply)>, databases: usize) -> Vec<u64> {
-    let mut totals = vec![0u64; databases];
-    for (_, r) in replies {
-        // A non-Array reply (a shard-unavailable Error, or an out-of-shape reply that cannot occur)
-        // contributes nothing; only the per-db Integer array is summed.
-        if let Value::Array(Some(items)) = r.value {
-            for (db, item) in items.into_iter().enumerate() {
-                if db >= databases {
-                    break;
-                }
-                if let Value::Integer(n) = item {
-                    totals[db] = totals[db].saturating_add(u64::try_from(n).unwrap_or(0));
-                }
-            }
+pub fn merge_keyspace_lines(replies: &[(usize, ShardReply)]) -> Vec<KeyspaceDbLine> {
+    // For each database its keys, those with a deadline, and the sum of the deadlines.
+    let mut sums: BTreeMap<u32, (u64, u64, u128)> = BTreeMap::new();
+    for (_, reply) in replies {
+        let Value::Array(Some(numbers)) = &reply.value else {
+            continue;
+        };
+        for line in numbers.chunks(4) {
+            let &[
+                Value::Integer(db),
+                Value::Integer(keys),
+                Value::Integer(expires),
+                Value::Integer(deadline),
+            ] = line
+            else {
+                break;
+            };
+            let (all_keys, all_expires, deadlines) = sums.entry(db as u32).or_default();
+            *all_keys += keys as u64;
+            *all_expires += expires as u64;
+            *deadlines += u128::from(expires as u64) * u128::from(deadline as u64);
         }
     }
-    totals
+    let lines = sums.into_iter();
+    lines
+        .map(|(db, (keys, expires, deadlines))| KeyspaceDbLine {
+            db,
+            keys,
+            expires,
+            deadline: (deadlines / u128::from(expires).max(1)) as u64,
+        })
+        .collect()
 }
 
 /// Gather the NODE-WIDE INFO `# Keyspace` lines (#531): fan `__ICINFOKEYSPACE <databases>` out to
 /// EVERY shard (the SAME scatter-gather DBSIZE uses -- the home shard's partial runs LOCALLY +
-/// synchronously via the `local` closure, the rest via their drain loops), SUM the per-db partials
-/// with [`merge_keyspace_counts`], then build one [`KeyspaceDbLine`] per NON-EMPTY db (Redis omits
-/// empty DBs). The result feeds INFO's keyspace section so its `dbN:keys=...` counts equal DBSIZE
-/// on a multi-shard node. Called ONLY for INFO on a >1-shard node whose reply includes the keyspace
-/// section (a cold, rare command), never on the data hot path; `db` is the issuing connection's
-/// selected DB (threaded to the fan-out purely as the `ShardWork.db`, ignored by the per-db gather).
+/// synchronously via the `local` closure, the rest via their drain loops), and add the answers up
+/// with [`merge_keyspace_lines`]. The result feeds INFO's keyspace section so its `dbN:keys=...`
+/// counts equal DBSIZE on a multi-shard node. Called ONLY for INFO on a >1-shard node whose reply
+/// includes the keyspace section (a cold, rare command), never on the data hot path; `db` is the
+/// issuing connection's selected DB (threaded to the fan-out purely as the `ShardWork.db`, ignored by
+/// the per-db gather).
 pub async fn gather_node_keyspace(
     inbox: &Inbox,
     ctx: &ServerContext,
     databases: u32,
     db: u32,
     home: usize,
-) -> Vec<ironcache_observe::KeyspaceDbLine> {
-    // The internal broadcast request carries the db COUNT so every shard reports db_len(0..databases).
+) -> Vec<KeyspaceDbLine> {
     let request = Request {
         args: vec![
             bytes::Bytes::from_static(ironcache_server::ICINFOKEYSPACE),
@@ -185,16 +198,7 @@ pub async fn gather_node_keyspace(
         coordinator::run_local_whole_keyspace(ctx, &request, db)
     })
     .await;
-    merge_keyspace_counts(replies, databases as usize)
-        .into_iter()
-        .enumerate()
-        .filter(|&(_, keys)| keys > 0)
-        .map(|(db, keys)| ironcache_observe::KeyspaceDbLine {
-            db: db as u32,
-            keys,
-            expires: 0,
-        })
-        .collect()
+    merge_keyspace_lines(&replies)
 }
 
 /// The `<count>` limit of an `__ICGETKEYSINSLOT <slot> <count>` internal request: `args[2]` as a
@@ -517,6 +521,28 @@ mod tests {
             (2, reply(Value::Integer(0))),
         ];
         assert_eq!(merge_dbsize(replies), Value::Integer(8));
+    }
+
+    #[test]
+    fn the_databases_of_the_shards_are_added_up() {
+        let part = |numbers: &[i64]| {
+            let numbers = numbers.iter().map(|&n| Value::Integer(n));
+            reply(Value::Array(Some(numbers.collect())))
+        };
+        let gone = ErrorReply::err(coordinator::SHARD_UNAVAILABLE_MSG);
+        let lines = merge_keyspace_lines(&[
+            (0, part(&[0, 5, 1, 1_000, 3, 2, 0, 0])),
+            (1, part(&[0, 4, 3, 2_000])),
+            (2, part(&[])),
+            (3, reply(Value::error(gone))),
+        ]);
+        let line = |db, keys, expires, deadline| KeyspaceDbLine {
+            db,
+            keys,
+            expires,
+            deadline,
+        };
+        assert_eq!(lines, [line(0, 9, 4, 1_750), line(3, 2, 0, 0)]);
     }
 
     #[test]

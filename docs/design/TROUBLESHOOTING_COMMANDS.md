@@ -29,7 +29,8 @@ CLIENT/COMMAND family (#150).
   reports the compressed stored bytes (COMPRESSION.md #52), since that is what
   occupies RAM. A collection keeps its own size, so nothing has to be sampled:
   `SAMPLES` is accepted and has no effect. The reply is an integer byte count in the
-  Redis shape so existing tooling parses it.
+  Redis shape so existing tooling parses it. The command runs on the shard that has
+  the key, like any other command that reads one.
 
 ### MEMORY STATS
 

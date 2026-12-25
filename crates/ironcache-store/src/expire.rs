@@ -78,6 +78,52 @@ impl Timers {
     }
 }
 
+/// How many keys have a deadline, and what the deadlines add up to.
+#[derive(Debug)]
+pub(crate) struct Deadlines {
+    /// The keys with a deadline in all databases.
+    keys: usize,
+    /// For each database its keys with a deadline, and the sum of the deadlines.
+    of_db: Vec<(usize, u128)>,
+}
+
+impl Deadlines {
+    pub(crate) fn new(databases: usize) -> Self {
+        Deadlines {
+            keys: 0,
+            of_db: vec![(0, 0); databases],
+        }
+    }
+
+    /// The deadline of a key in the database `db` was `old` and is `new` now.
+    #[inline]
+    pub(crate) fn change(&mut self, db: usize, old: Option<UnixMillis>, new: Option<UnixMillis>) {
+        if let Some(UnixMillis(new)) = new {
+            self.keys += 1;
+            let (keys, sum) = &mut self.of_db[db];
+            *keys += 1;
+            *sum += u128::from(new);
+        }
+        if let Some(UnixMillis(old)) = old {
+            self.keys -= 1;
+            let (keys, sum) = &mut self.of_db[db];
+            *keys -= 1;
+            *sum -= u128::from(old);
+        }
+    }
+
+    pub(crate) fn swap_dbs(&mut self, a: usize, b: usize) {
+        self.of_db.swap(a, b);
+    }
+
+    /// How many keys of the database `db` have a deadline, and the average of these deadlines.
+    pub(crate) fn of_db(&self, db: usize) -> (usize, UnixMillis) {
+        let (keys, sum) = self.of_db[db];
+        let average = sum / (keys as u128).max(1);
+        (keys, UnixMillis(average as u64))
+    }
+}
+
 /// Which keyspace each database shows. SWAPDB exchanges two of them, and the timers for their keys,
 /// which may be millions, should not have to be changed for that. So a timer names the keyspace.
 /// Until the first swap, each database shows the keyspace with its own number.
@@ -250,13 +296,9 @@ impl<E: EvictionHook, A: AccountingHook> ActiveExpiry for ShardStore<E, A> {
         !self.passive && self.timers.wheel.is_behind(now)
     }
 
-    fn keys_with_deadline(&self) -> usize {
-        self.deadlines
-    }
-
     #[inline]
     fn trim_timers(&mut self, looks: usize) {
-        let keys = self.deadlines;
+        let keys = self.deadlines.keys;
         if keys == 0 {
             // All of them are old. After a FLUSHALL, for example.
             self.timers.wheel.clear();

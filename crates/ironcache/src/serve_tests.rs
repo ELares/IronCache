@@ -23,7 +23,6 @@ fn timer_fixtures() -> TimerFixtures {
     let store = Rc::new(RefCell::new(store));
     let state = Rc::new(RefCell::new(ShardState {
         counters: ShardCounters::new(),
-        command_stats: ironcache_observe::CommandStats::default(),
         last_policy_generation: 0,
     }));
     (env, store, state)

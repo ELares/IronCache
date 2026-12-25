@@ -1652,6 +1652,16 @@ fn clients_that_keep_copies_hear_in_redis_what_they_have_to_hear_in_ours() {
     });
 }
 
+/// What a server says about itself and its keys. It is written down in `common/figures.rs`, and
+/// `info_node_wide.rs` checks ours. This checks that it is what Redis says.
+#[test]
+fn redis_describes_itself_the_way_ours_has_to() {
+    let Some(redis) = redis_or_skip("redis_describes_itself_the_way_ours_has_to") else {
+        return;
+    };
+    common::run(common::figures::check(redis.port, 1));
+}
+
 /// Two clients of one server.
 struct TwoClients {
     asking: common::Client,

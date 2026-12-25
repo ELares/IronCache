@@ -140,15 +140,16 @@ pub(crate) fn remember_reads(ctx: &ServerContext, cmd_upper: &[u8], request: &Re
 }
 
 /// Whether the keys that a command names are read, and nothing else. This is what Redis goes by, too,
-/// so `EXISTS`, `TTL` or `OBJECT ENCODING` count, and `GETEX` does not. Nor does a command with a wrong
-/// number of arguments, since it does not run at all.
+/// so `EXISTS`, `TTL` or `OBJECT ENCODING` count, and `GETEX` and `DEBUG OBJECT` do not. Nor does a command
+/// with a wrong number of arguments, since it does not run at all.
 fn reads_its_keys(cmd_upper: &[u8], request: &Request) -> bool {
     spec_of(cmd_upper).is_some_and(|spec| {
         let has_keys = matches!(
             spec.class,
             CommandClass::KeyedSingle | CommandClass::KeyedMulti
         );
-        has_keys && !spec.is_write && spec.arity.accepts(request.args.len())
+        let reads = !spec.is_write && cmd_upper != b"DEBUG";
+        has_keys && reads && spec.arity.accepts(request.args.len())
     })
 }
 

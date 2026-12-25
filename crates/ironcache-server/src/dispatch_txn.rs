@@ -6,9 +6,9 @@
 use super::{ServerContext, acl_enforce, acl_resolve_if_stale, ascii_upper, dispatch_inner};
 use crate::conn::ConnState;
 use crate::memory::{admit, room_needed};
-use crate::{CmdStatsFn, KeyspaceFn, RollupFn};
+use crate::{KeyspaceFn, MemoryFn, RollupFn};
 use ironcache_env::Env;
-use ironcache_observe::{CounterDeltas, MemoryInfo};
+use ironcache_observe::CounterDeltas;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{ActiveExpiry, Admit, Keyspace, PolicySwap, Store, UnixMillis, Watch};
 
@@ -127,9 +127,8 @@ pub(crate) fn exec_transaction<
     store: &mut S,
     now: UnixMillis,
     rollup: RollupFn<'_>,
-    cmdstats: CmdStatsFn<'_>,
     keyspace: KeyspaceFn<'_>,
-    mem: MemoryInfo,
+    mem: MemoryFn<'_>,
     deltas: &mut CounterDeltas,
     req: &Request,
 ) -> Value {
@@ -218,7 +217,7 @@ pub(crate) fn exec_transaction<
             Value::error(deny)
         } else {
             dispatch_inner(
-                ctx, state, env, store, now, rollup, cmdstats, keyspace, mem, deltas, q, &qcmd,
+                ctx, state, env, store, now, rollup, keyspace, mem, deltas, q, &qcmd,
             )
         };
         replies.push(reply);

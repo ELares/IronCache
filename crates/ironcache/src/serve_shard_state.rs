@@ -443,7 +443,6 @@ pub(crate) fn shard_state() -> Rc<RefCell<ShardState>> {
             });
             *b = Some(Rc::new(RefCell::new(ShardState {
                 counters,
-                command_stats: ironcache_observe::CommandStats::default(),
                 // Start at 0 (the RuntimeConfig generation also starts at 0): the first
                 // CONFIG SET maxmemory-policy bumps it, and this shard notices on its
                 // next command.

@@ -112,7 +112,7 @@ None are P0 or P1. In rough priority order:
 - **overflow-checks in the release profile (item 26).** Cheap defense-in-depth, still off in release.
 - **run_id / redis_mode honesty (item 27).** A placeholder run_id and hardwired `standalone` mode mislead exporters. MONITOR is intentionally unimplemented (returns "not supported") and README's redaction note covers SLOWLOG/INFO/logs, not MONITOR, so there is no doc mismatch there.
 - ~~**Shard-thread mid-run liveness (item 29).** A serving-time shard exit may leave /livez latched true, masking a limping node.~~ *[UPDATE 2026-12-24: DONE, see item 29.]*
-- **Minor INFO parity residuals.** total_net_input/output_bytes are not emitted and the per-command COMMANDSTATS table is not cross-shard-aggregated (documented follow-ups to items 15 and 4).
+- ~~**Minor INFO parity residuals.** total_net_input/output_bytes are not emitted and the per-command COMMANDSTATS table is not cross-shard-aggregated (documented follow-ups to items 15 and 4).~~ *[UPDATE 2026-12-24: DONE. The first two with #527; ERRORSTATS and the `expires`/`avg_ttl` of the keyspace lines are about all shards now, too.]*
 
 ---
 

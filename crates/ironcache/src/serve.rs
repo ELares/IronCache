@@ -128,7 +128,7 @@ pub(crate) use serve_tracking::{add_mail, stop_tracking, tell_shards};
 // #625: the per-command observability hooks (COMMANDSTATS/LATENCY, HOTKEYS, SLOWLOG). `pub(crate)`
 // re-export so the serve loop resolves them unchanged.
 pub(crate) use serve_hooks::{
-    code_of, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
+    code_of, count_error, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
 };
 // #625: which commands are handled apart from the others + the internal-verb reply. `pub(crate)`
 // re-export so the spine still in `serve` (route_and_dispatch, handle_request) resolves them unchanged.
@@ -299,11 +299,6 @@ pub(crate) type ShardStoreImpl = ShardStore<Policy, ShardAccounting>;
 /// counter deltas into the OWNING shard's counters (the data lives there).
 pub(crate) struct ShardState {
     pub(crate) counters: ShardCounters,
-    /// Per-shard command + error execution stats for INFO COMMANDSTATS / ERRORSTATS (#413).
-    /// Home-shard-local (INFO reads the serving shard's table, the same scope the other INFO
-    /// counters use); the serve loop records each executed command here, `CONFIG RESETSTAT`
-    /// clears it.
-    pub(crate) command_stats: ironcache_observe::CommandStats,
     /// The last runtime-config GENERATION this shard observed (PR-4b). Dispatch compares
     /// the shared `RuntimeConfig::generation()` against this once per command (a relaxed
     /// atomic load + integer compare, NO lock when unchanged) and, on a change, rebuilds

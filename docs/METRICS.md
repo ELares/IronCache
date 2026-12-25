@@ -79,6 +79,7 @@ monotonic; graph them with `rate()`.
 | `ironcache_expired_keys_total`         | counter | (none) | Keys reclaimed because their TTL passed. |
 | `ironcache_keyspace_hits_total`        | counter | (none) | Read commands that found a live key. |
 | `ironcache_keyspace_misses_total`      | counter | (none) | Read commands that found no live key. |
+| `ironcache_error_replies_total`        | counter | (none) | Errors sent to clients. `INFO errorstats` shows which. |
 | `ironcache_hops_sent_total`            | counter | (none) | Cross-shard requests dispatched to a peer shard (the hop paid) (#556, the #517 zero-hop measurement harness). |
 | `ironcache_hops_served_total`          | counter | (none) | Cross-shard requests received and served for a peer shard. |
 | `ironcache_local_served_total`         | counter | (none) | Keyed requests served locally (owner is the home shard, no hop). |
@@ -88,6 +89,7 @@ monotonic; graph them with `rate()`.
 | Series | Type | Labels | Meaning |
 |--------|------|--------|---------|
 | `ironcache_connected_clients`                    | gauge | (none) | Currently-open client connections. |
+| `ironcache_blocked_clients`                      | gauge | (none) | Clients that wait in a blocking command. |
 | `ironcache_keyspace_keys`                        | gauge | (none) | Live keys held across all shards and databases (eventually-consistent; published off the hot path). |
 | `ironcache_uptime_seconds`                       | gauge | (none) | Seconds since the process started serving. |
 | `ironcache_shards`                               | gauge | (none) | Configured shard (thread-per-core) count. |
@@ -169,7 +171,7 @@ The depth is SAMPLED from the channel length at scrape time (`render_inbox_depth
 `crates/ironcache-observe/src/lib.rs`), so the gauge costs the cross-shard hop path
 nothing; the hop COUNTERS above are the monotonic view of the same coordinator traffic.
 
-That is the complete set: 39 metric families -- 9 node counters, 11 node gauges, the 4
+That is the complete set: 41 metric families -- 10 node counters, 12 node gauges, the 4
 `ironcache_raft_*` gauges (raft-governance mode ONLY; a standalone node emits none), the
 2 inbox-depth gauges, 9 per-shard counters, 2 per-shard gauges, and the 2 latency
 histograms. Everything except the raft gauges is always emitted.
@@ -199,6 +201,7 @@ IronCache actually emits are listed.
 | `# Stats`        | `instantaneous_ops_per_sec` | Recent commands-per-second rate (#549). |
 | `# Stats`        | `expired_keys` / `evicted_keys` | Match the `*_keys_total` counters. |
 | `# Stats`        | `keyspace_hits` / `keyspace_misses` | Match the `ironcache_keyspace_*_total` counters. |
+| `# Stats`        | `total_error_replies` | Matches the `ironcache_error_replies_total` counter. |
 | `# Stats`        | `tracking_total_keys` / `tracking_total_items` / `tracking_total_prefixes` | Keys that the node remembers for clients with `CLIENT TRACKING`, the same with each key counted once for each of its readers, and the prefixes of clients with `BCAST`. |
 | `# Replication`  | `role` | `master` or `replica`. |
 | `# Replication`  | `connected_slaves` / `slaveN` | Replica count and per-replica `ip/port/state/offset/lag`. |
@@ -207,7 +210,8 @@ IronCache actually emits are listed.
 | `# Cluster`      | `cluster_enabled` | `1` when clustering is enabled. |
 | `CLUSTER INFO`   | `cluster_state` | `ok` / `fail` (NOT a `/metrics` series; see the commented rule in the alerts file). |
 | `# Commandstats` | `cmdstat_<cmd>` | Per-command `calls,usec,usec_per_call,rejected_calls,failed_calls`. |
-| `# Errorstats`   | `errorstat_<CODE>` | Per error-code `count`. |
+| `# Errorstats`   | `errorstat_<CODE>` | Per error-code `count`, of all errors that clients were sent, those inside the reply to an `EXEC` included. |
+| `# Keyspace`     | `db<N>` | Per database `keys,expires,avg_ttl`: its keys, how many of them have a TTL, and how many milliseconds those have left on average. |
 
 ## PromQL recipes
 
