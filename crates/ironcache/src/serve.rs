@@ -81,15 +81,15 @@ pub(crate) use serve_conn_loop::serve_connection;
 // #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch), the
 // transactions and the clients that wait (redirect_elsewhere, write_guardrail) resolve them unchanged.
 pub(crate) use serve_routing::{
-    RoutePlan, redirect_elsewhere, replica_read_in_sync, route_and_dispatch,
-    shard_owner_announce_host, write_guardrail,
+    RoutePlan, moved_if_unowned, redirect_elsewhere, route_and_dispatch, shard_owner_announce_host,
+    write_guardrail,
 };
 // These router helpers are referenced ONLY by the routing unit tests in `serve_tests.rs` (via
 // `use super::*`), so their re-exports are `#[cfg(test)]`.
 #[cfg(test)]
 pub(crate) use serve_routing::{
     MigrationCtx, cluster_redirect, consume_one_shot_asking, redirect_for_keys,
-    write_guardrail_decision, xshard_presence_keys,
+    xshard_presence_keys,
 };
 #[cfg(test)]
 pub(crate) use serve_wait::request_is_client_unpause;
@@ -135,20 +135,21 @@ pub(crate) use serve_hooks::{
 };
 // #625: the per-shard core-local state accessors + lifecycle flags. `pub(crate)` re-export so the
 // spine still in `serve` (serve loops, routing), every sibling submodule, and external callers
-// (`crate::coordinator`, `crate::replica_attach`, `crate::upgrade`, INFO) resolve them unchanged.
+// (`crate::coordinator`, `crate::replication`, `crate::upgrade`, INFO) resolve them unchanged.
 pub(crate) use serve_shard_state::{
     STORE_SLOTS_PER_DB, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge, begin_steps,
-    ensure_shard_started, fresh_shard_store, is_shard_closed, is_shard_loading, scan_reserved_bits,
-    set_shard_loading, shard_env, shard_pubsub, shard_started_at, shard_state, shard_store,
+    ensure_shard_started, is_shard_closed, is_shard_loading, scan_reserved_bits, set_shard_loading,
+    shard_env, shard_pubsub, shard_started_at, shard_state, shard_store,
 };
-// These shard-state items are referenced ONLY by the shard-state unit tests in `serve_tests.rs`
-// (via `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal
+// These shard-state items are referenced ONLY by unit tests (those in `serve_tests.rs` via
+// `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal
 // test-only re-exports below): the expiry-tick internals + the reap interval the expiry test drives.
 #[cfg(test)]
 use ironcache_server::{EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, TIMERS_PER_CYCLE};
 #[cfg(test)]
 pub(crate) use serve_shard_state::{
-    evict_cycle_tick, expire_cycle_tick, housekeeping_tick, spawn_expire_task,
+    evict_cycle_tick, expire_cycle_tick, fresh_shard_store, housekeeping_tick, make_way_tick,
+    spawn_expire_task,
 };
 // #625: `encode_into` (reply-encoder shim, ~28 call sites) + `ascii_upper` (routing-token
 // uppercaser, also used by `crate::coordinator` as `crate::serve::ascii_upper`). `pub(crate)` so the
@@ -252,26 +253,6 @@ fn node_id_hex(rng: &mut impl Rng) -> String {
     // 64 + 64 + 32 = 160 bits = 40 hex nibbles. `{:016x}` and `{:08x}` zero-pad to the
     // full nibble width so the id is always exactly 40 chars.
     format!("{a:016x}{b:016x}{:08x}", c as u32)
-}
-
-/// Draw a PER-BOOT replication HISTORY token: 20 random bytes (a [`ReplId`]) from the determinism
-/// seam, NEW on every process boot. This is the RESUME identity, distinct from the STABLE
-/// `cluster_node_id` (the cluster-mode replid was the announce id, UNCHANGED across restarts), so a
-/// primary restart yields a fresh token and a reconnecting replica's remembered (old) token
-/// mismatches -> a full re-sync (the fence against silent divergence: a restarted primary resets its
-/// offset space to 0 yet kept the stable cluster id). Like [`node_id_hex`] it is PURE: the only
-/// entropy comes through the `ironcache-env` RNG the caller owns (ADR-0003, no `rand` outside
-/// `ironcache-env`), drawn ONCE at boot. 160 bits = 20 bytes = the full [`ReplId`] width.
-fn repl_history_token(rng: &mut impl Rng) -> ironcache_server::ReplId {
-    let a = rng.next_u64().to_be_bytes();
-    let b = rng.next_u64().to_be_bytes();
-    let c = rng.next_u64().to_be_bytes();
-    let mut raw = [0u8; 20];
-    raw[0..8].copy_from_slice(&a);
-    raw[8..16].copy_from_slice(&b);
-    // 64 + 64 + 32 = 160 bits; take the low 4 bytes of the third draw for the final 32 bits.
-    raw[16..20].copy_from_slice(&c[4..8]);
-    ironcache_server::ReplId::from_bytes(raw)
 }
 
 /// The concrete per-shard store the binary wires: the `ShardStore` over the
@@ -664,10 +645,13 @@ pub fn run_server_observed(
     // projection read committed state with NO change to those readers) AND the config state
     // machine's map, then spawn the per-node control-plane task. A CLUSTER mutator then PROPOSES a
     // ConfigCmd through the log; on commit every node applies the same change into its shared map.
+    let mut replication_setup = None;
     let raft: Option<ironcache_server::RaftHandle> = if config.cluster_enabled
         && config.cluster_mode == ironcache_config::ClusterMode::Raft
         && config.cluster_topology.is_some()
     {
+        // Something may be wrong with this. Then the others should not see this node at all.
+        replication_setup = Some(Arc::new(crate::replication::Setup::new(config)?));
         // The shared map the control plane WRITES (via apply) and the shards READ. Seeded
         // empty_self for THIS node; the topology only supplies the voter set + peer bus addrs
         // (slot ownership is established at runtime through committed proposals, not the static
@@ -696,45 +680,12 @@ pub fn run_server_observed(
         None
     };
 
-    // The NODE-LEVEL replication status cell (HA-7e): one per node, shared by `Arc` onto every
-    // shard's context. `Some` ONLY in raft-governance mode (the same gate as `raft`), so the
-    // default static path carries `None` and INFO/CLUSTER SHARDS render the byte-compatible
-    // standalone posture. The repl tasks (installed only in raft-mode by `replica_attach`)
-    // publish role / offsets / link state here; the serve layer reads a snapshot for INFO /
-    // CLUSTER SHARDS, and HA-8's gate reads `is_in_sync`. It is cold node-level state (atomics,
-    // no hot-path lock), never touched per stored key.
-    let repl_status: Option<Arc<ironcache_server::ReplNodeStatus>> = if raft.is_some() {
-        Some(Arc::new(ironcache_server::ReplNodeStatus::new()))
-    } else {
-        None
-    };
-
-    // The SOURCE-SIDE in-sync-replica COUNT (ADR-0026, the WRITE-SIDE `min-replicas-to-write`
-    // guardrail): one per node, shared by `Arc` onto every shard's context AND into the primary's
-    // per-replica serve tasks (which maintain it with lock-free per-connection deltas). `Some` ONLY
-    // in raft-governance mode (the same gate as `repl_status`), so the default static path carries
-    // `None` and the write path never even has a cell to read. It is a single `AtomicUsize` (no
-    // hot-path lock), node-level cold state, never touched per stored key. The WRITE path reads it
-    // ONLY when `min_replicas_to_write > 0`, so the default-disabled guardrail is byte-unchanged.
-    let in_sync_replicas: Option<Arc<ironcache_server::InSyncReplicas>> = if raft.is_some() {
-        Some(Arc::new(ironcache_server::InSyncReplicas::new()))
-    } else {
-        None
-    };
-
-    // The PER-BOOT replication HISTORY token (the resume identity): drawn ONCE here from the SAME
-    // boot RNG seam `cluster_node_id` used (ADR-0003), so it is a NEW value on every restart while
-    // the stable cluster id is unchanged. `Some` ONLY in raft-governance mode (the only mode that
-    // serves the live incremental resume, the same gate as `repl_status`/`in_sync_replicas`); the
-    // default static path carries `None` (it never serves the resume, so a first-connect replica
-    // always full-syncs and the path is byte-unchanged). Carried in the `ServerContext` to the repl
-    // tasks: the primary advertises it in `FullSync`, the replica remembers + re-advertises it, and
-    // a resume happens ONLY on an exact match (a restart -> a NEW token -> a full re-sync).
-    let repl_history_id: Option<ironcache_server::ReplId> = if raft.is_some() {
-        Some(repl_history_token(boot_env.rng()))
-    } else {
-        None
-    };
+    // Who has a copy of this node, and whose copy it is itself ([`crate::replication`]). Only in raft mode the nodes
+    // agree on that.
+    let replication = raft.as_ref().map(|_| {
+        let shards = config.shards.max(1);
+        Arc::new(ironcache_repl::status::Replication::new(run_id, shards))
+    });
 
     // PERSISTENCE node-level state (#58): `Some` ONLY when a `data_dir` is configured (the single
     // enable switch). Created BEFORE the server context so the context can carry the SHARED
@@ -809,6 +760,7 @@ pub fn run_server_observed(
             // process boot (drawn above from the same env seam as `cluster_node_id`).
             run_id,
             cluster_enabled: config.cluster_enabled,
+            replication_protocol: ironcache_repl::wire::VERSION,
         },
         // The boot-resolved static slot map (None unless cluster mode + a topology). Shared
         // by Arc-clone into every shard's context (immutable after boot in static mode; the
@@ -818,22 +770,7 @@ pub fn run_server_observed(
         // `None` (the default static path). Cloned by value onto every shard's context; the
         // clone is the cheap `Send` inbox/status handle, not the `!Send` engine.
         raft: raft.clone(),
-        // The node-level replication status cell (HA-7e), `Some` only in raft-mode. Cloned by
-        // Arc onto every shard's context so any shard serving INFO / CLUSTER SHARDS reads the
-        // same cell the repl tasks publish to.
-        repl_status: repl_status.clone(),
-        // The source-side in-sync-replica count (ADR-0026 write-side guardrail), `Some` only in
-        // raft-mode. Cloned by Arc onto every shard's context (the write path reads it) AND handed
-        // to the per-replica serve tasks (which maintain it); the same cell, lock-free.
-        in_sync_replicas: in_sync_replicas.clone(),
-        // The PER-BOOT replication history token (the resume identity), `Some` only in raft-mode (the
-        // only mode that serves the live incremental resume). Generated ONCE at boot through the
-        // determinism seam (drawn from `boot_env`'s RNG, ADR-0003), so it is a NEW value on every
-        // restart while `cluster_node_id` (the stable identity) is unchanged. The primary advertises
-        // it in `FullSync`; a reconnecting replica re-advertises the token it last synced under, and
-        // the primary resumes ONLY on an exact match -> a restart forces a full re-sync (no silent
-        // divergence). `None` on the default static path (it never serves the live resume).
-        repl_history_id,
+        replication: replication.clone(),
         // The per-shard metrics registry (OBSERVABILITY.md, #152). NOW ALWAYS `Some` (#531): built
         // above whether or not the `/metrics` endpoint is enabled, so every shard adopts its
         // REGISTERED counter cell and INFO's node-wide rollup (`aggregate()`) sums the whole node.
@@ -958,7 +895,7 @@ pub fn run_server_observed(
     // drain loop can LOAD this shard's snapshot file at boot (#58) and shard 0 can host the periodic
     // save timer.
     let drain = {
-        let (inbox, arrival) = (inbox.clone(), arrival.clone());
+        let (inbox, arrival, setup) = (inbox.clone(), arrival.clone(), replication_setup);
         // The readiness countdown (OBSERVABILITY.md, #152): MOVED into the drain closure (then cloned
         // per shard via the closure's own `Clone`) so each shard signals one unit AFTER its
         // load-on-boot completes. `None` when the metrics endpoint is off (byte-identical: the drain
@@ -970,12 +907,14 @@ pub fn run_server_observed(
             let inbox = inbox.clone();
             let persist = persist.clone();
             let ready = ready.clone();
-            let arrival = arrival.clone();
+            let (arrival, setup) = (arrival.clone(), setup.clone());
             // The shutdown flag (the SAME one the signal handler flips) lets shard 0's drain loop
             // save (#139) when a SIGTERM/SIGINT-triggered stop begins, and the others help. `ready`
             // is the per-shard readiness countdown (#152): this shard decrements it once its
             // load-on-boot has finished, so `/readyz` flips to 200 only after EVERY shard loaded.
-            coordinator::run_drain_loop(index, rx, ctx, inbox, persist, shutdown, ready, arrival)
+            coordinator::run_drain_loop(
+                index, rx, ctx, inbox, persist, shutdown, ready, arrival, setup,
+            )
         }
     };
 
@@ -1119,7 +1058,7 @@ pub fn run_server_observed(
         tcp_port: config.port,
         shards: config.shards,
         cluster: cluster.clone(),
-        repl_status: repl_status.clone(),
+        replication,
     };
 
     Ok(BootHandles {

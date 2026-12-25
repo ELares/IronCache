@@ -25,7 +25,7 @@ use crate::session::{Part, Refusal, Session};
 use crate::shards::Shards;
 use bytes::Bytes;
 use ironcache_env::SystemEnv;
-use ironcache_protocol::ErrorReply;
+use ironcache_protocol::{ErrorCode, ErrorReply};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_util::UpperToken;
 use ironcache_server::dispatch::ServerContext;
@@ -82,10 +82,8 @@ pub(crate) async fn route_in_multi(
         redirect_elsewhere(home, conn, class, cmd_upper, request, conn.txn_asking).await
     {
         Some(error)
-    } else if home.ctx.boot.min_replicas_to_write > 0 {
-        write_guardrail(home.ctx, class, cmd_upper, request)
     } else {
-        None
+        write_guardrail(home.ctx, class, cmd_upper, request)
     };
     if let Some(error) = refused {
         home.state_rc.borrow_mut().counters.on_command();
@@ -181,6 +179,7 @@ impl From<Refusal> for Refused {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Changed => Refused::Changed,
+            Refusal::Elsewhere(error) => Refused::Elsewhere(error),
             refusal => Refused::Because(refusal.into_error()),
         }
     }
@@ -389,7 +388,12 @@ impl HomeShard<'_> {
             if let Some(error) =
                 redirect_elsewhere(self, conn, class, &cmd_upper, request, conn.txn_asking).await
             {
-                return Some(Refused::Elsewhere(error));
+                // On a replica, a command that changes everything is no reason to go to another node.
+                return Some(if error.code() == ErrorCode::ReadOnly {
+                    Refused::Because(error)
+                } else {
+                    Refused::Elsewhere(error)
+                });
             }
             if guarded && too_few_replicas.is_none() {
                 too_few_replicas = write_guardrail(self.ctx, class, &cmd_upper, request);
@@ -411,8 +415,7 @@ impl HomeShard<'_> {
             set.add_watched(&conn.watch);
             set
         };
-        let turn = coordinator::turn(touches).await;
-        let turn = turn.map_err(Refused::Because)?;
+        let turn = coordinator::turn(self.ctx, touches).await?;
         self.dispatch(conn, b"EXEC", request, out);
         coordinator::follow_up(self.ctx, self.inbox, self.id.index, turn.as_ref());
         drop(turn);
@@ -584,7 +587,7 @@ impl HomeShard<'_> {
         match cmd_upper {
             b"PUBLISH" => return handle_publish(conn, inbox, id, request, out).await,
             b"SPUBLISH" => return handle_spublish(conn, inbox, id, request, out).await,
-            b"PUBSUB" => return handle_pubsub(conn, inbox, id, request, out).await,
+            b"PUBSUB" => return handle_pubsub(ctx, conn, inbox, id, request, out).await,
             b"ACL" => return handle_acl_command(ctx, conn, self.env, request, out),
             b"CLUSTER" if ctx.raft.is_some() => {
                 let state = self.state_rc;

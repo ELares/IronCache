@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
+use crate::test_support::{PRIMARY, REPLICA, one_of_two};
 use ironcache_server::{ProtoVersion, parse_block};
 use std::pin::pin;
 use std::task::Poll;
@@ -213,6 +214,29 @@ fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Option<F::Output> {
         Poll::Ready(output) => Some(output),
         Poll::Pending => None,
     }
+}
+
+/// Whatever a client waits for, only the primary gets it. So nobody can wait at a node that is a replica now.
+#[test]
+fn a_replica_sends_those_away_who_wait() {
+    let ctx = one_of_two(PRIMARY);
+    let (mut waiting, client, spec) = a_client("BLPOP a 0");
+    line_up(LAYOUT, HERE, 0, &spec, Arc::clone(&client));
+    send_away(&ctx);
+    assert_eq!(poll(pin!(waiting.answer())), None);
+
+    let map = ctx.cluster.as_ref().unwrap();
+    map.fail_over(PRIMARY, REPLICA).unwrap();
+    // Another shard may have something for it at this moment.
+    client.status.take().unwrap();
+    send_away(&ctx);
+    assert_eq!(poll(pin!(waiting.answer())), None);
+    assert!(client.status.give_back());
+    send_away(&ctx);
+    let moved = ErrorReply::moved(15495, "10.0.0.5:7005");
+    let expected = Outcome::Reply(Value::error(moved));
+    assert_eq!(poll(pin!(waiting.answer())), Some(expected));
+    assert_nobody_waits();
 }
 
 #[test]

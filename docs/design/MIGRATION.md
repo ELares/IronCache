@@ -6,8 +6,8 @@ handshake), ADR-0011 (single-node-first, slot-ready per-slot dictionaries),
 ADR-0002 (shared-nothing single-writer per shard). Related: #72 (the slot-
 granularity decision ADR-0025 records), SNAPSHOT.md (#60, the forkless per-slot
 iterator and diskless stream this reuses), CONTROL_PLANE.md (#73, the Raft slot
-map that owns the ownership flip), REPLICATION.md (#77, the offset stream the
-mutation channel is modeled on), DISTRIBUTION.md (#68, clustering umbrella),
+map that owns the ownership flip), REPLICATION.md (#77, whose connections bring a
+slot to its new node today), DISTRIBUTION.md (#68, clustering umbrella),
 #148 (rebalancing policy, out of scope here), #70 (client MOVED/ASK contract).
 
 ## Goal and scope
@@ -82,8 +82,8 @@ clean point-in-time cut under concurrent writes.
 While the snapshot drains, A also feeds B a per-slot mutation stream: every write
 that lands in S after the epoch cut is appended to a per-slot channel and shipped
 to B. This is the relaxed (post-image or diff) variant of the SNAPSHOT.md stream,
-scoped to one slot, and it carries the same offset-cursor shape as the
-replication stream in REPLICATION.md so the two share framing. Streaming, not
+scoped to one slot. (What is built sends the names of changed keys instead, over the
+same connections as for a replica: REPLICATION.md, ADR-0037.) Streaming, not
 re-scanning, is what lets the transfer converge: a re-scan of deltas can never
 catch up under sustained write load, whereas a tailing stream's residual shrinks
 to whatever arrives during the fence. B reports its apply offset back to A;

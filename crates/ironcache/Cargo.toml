@@ -56,11 +56,8 @@ ironcache-cluster = { workspace = true }
 # types the boot wiring names; `ironcache-raft-net` the adapter + FileStorage + ConfigSm + handle.
 ironcache-raft = { workspace = true }
 ironcache-raft-net = { workspace = true }
-# The replication data plane (HA-7). In raft-governance mode a node that becomes a committed
-# REPLICA of some slots attaches its shard to the slot OWNER's primary: it installs a
-# ReplObserver on its store + serves replica connections (the primary side), and dials the
-# owner to full-sync + tail (the replica side). The DEFAULT static path never reaches this
-# module, so the dependency adds no cost there. Mirrors the `ironcache-cluster` leaf line.
+# How a node copies another one (`cluster_mode = "raft"`): what their shards say to each other, and how far each
+# copy is. The copying itself is in `src/replication`.
 ironcache-repl = { workspace = true }
 # The inter-node transport (HA-1). A raft-mode `CLUSTER MEET <host> <port>` LEARNS the MEET'd
 # peer's REAL announce id by dialing the peer's RESP client port and reading `CLUSTER MYID`
@@ -86,11 +83,7 @@ tokio-rustls = { workspace = true }
 ring = { version = "0.17", default-features = false }
 clap = { workspace = true }
 anyhow = { workspace = true }
-# The `ironcache upgrade --cluster` static actuation-map inventory (#392 slice 4): the operator
-# supplies a small TOML file (per-node resp_addr / auth / ssh_target / upgrade_source + the observe
-# seeds) that parses into the driver's `Inventory` / `Vec<ActuationTarget>`. `toml` + `serde` are
-# ALREADY workspace dependencies (the config stack uses them), so declaring them here adds NO new
-# crate to Cargo.lock; only the derive path over the small inventory structs is exercised.
+# The inventory of `ironcache upgrade --cluster` is a TOML file. The configuration needs both of them anyway.
 toml = { workspace = true }
 serde = { workspace = true }
 # Typed errors for the `ironcache upgrade` self-updater (#387): the Verifier/Source/Swap/Service/

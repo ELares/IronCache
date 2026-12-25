@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Replicas in a cluster: who copies whom, and a replica that takes the place of its primary.
+//! What a node of a cluster copies from another one: a replica everything that its primary has, and any node the slots
+//! that are about to move to it.
 
 mod common;
 
-use common::cluster::{Cluster, id, view};
-use common::{DEADLINE, run};
+use common::cluster::{Cluster, change, id, view};
+use common::made_up::{Like, Script, everything};
+use common::{Client, DEADLINE, run};
 use ironcache::raft_boot::bus_port;
 use ironcache_config::{Config, TlsMode};
+use ironcache_protocol::key_slot;
+use std::cell::Cell;
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio::task::spawn_local;
+use tokio::time::{sleep, timeout};
 
 #[test]
 fn who_may_become_a_replica_of_whom() {
@@ -30,13 +38,13 @@ fn who_may_become_a_replica_of_whom() {
 
         // Without its slot, but with the key that it has in there.
         nodes[1].ask_well("SET a 1").await;
-        nodes[1].ask_well("CLUSTER DELSLOTS 15495").await;
+        change(&mut nodes[1], "CLUSTER DELSLOTS 15495").await;
         assert_eq!(nodes[1].ask(copy(0)).await, not_empty);
         nodes[1].ask_well("FLUSHALL").await;
-        nodes[1].ask_well(copy(0)).await;
+        change(&mut nodes[1], copy(0)).await;
         let expected = "0 has 0-15494 15496-16383, 1 copies 0, 2 has nothing";
         assert_eq!(view(&mut nodes[1]).await, expected, "it knows it at once");
-        nodes[1].ask_well(copy(0)).await;
+        change(&mut nodes[1], copy(0)).await;
 
         cluster.until(expected).await;
         let no_primary = "-ERR I can only replicate a master, not a replica.";
@@ -55,14 +63,47 @@ fn who_may_become_a_replica_of_whom() {
         assert_eq!(nodes[1].ask(copy("15495")).await, nobodys);
         let reply = nodes[1].ask(copy("5 15495")).await;
         assert!(reply.starts_with("-ERR These slots do not belong to one node"));
-        nodes[1].ask_well(copy("5 16383")).await;
-        nodes[0].ask_well("CLUSTER ADDSLOTS 15495").await;
+        change(&mut nodes[1], copy("5 16383")).await;
+        change(&mut nodes[0], "CLUSTER ADDSLOTS 15495").await;
         let all = "0 has 0-16383, 1 copies 0, 2 copies 0";
         cluster.until(all).await;
 
         drop(nodes);
         cluster.stop();
     });
+}
+
+/// Send this again and again until the reply is the right one.
+async fn until(client: &mut Client, command: &str, expected: &str) {
+    let mut reply = String::new();
+    let asking = async {
+        while reply != expected {
+            sleep(Duration::from_millis(20)).await;
+            reply = client.ask(command).await;
+        }
+    };
+    let in_time = timeout(DEADLINE, asking).await.is_ok();
+    assert!(in_time, "{command} is not {expected}, but {reply}");
+}
+
+/// Let this replica take the place of its primary as soon as it can.
+async fn take_over(replica: &mut Client) {
+    let mut reply = String::new();
+    let mut is_uncertain = false;
+    let asking = async {
+        loop {
+            reply = replica.ask("CLUSTER FAILOVER").await;
+            // It may have worked although the cluster has lost its leader at that moment.
+            let is_primary = is_uncertain && reply.ends_with("to a replica");
+            if reply == "+OK" || is_primary {
+                break;
+            }
+            is_uncertain |= reply.starts_with("-CLUSTERDOWN");
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let in_time = timeout(DEADLINE, asking).await.is_ok();
+    assert!(in_time, "it cannot take over: {reply}");
 }
 
 /// Two replicas copy from a node, and one of them takes its place, in a cluster with this `setting`.
@@ -72,33 +113,42 @@ fn fail_over(setting: impl Fn(&mut Config)) {
         let mut nodes = cluster.clients().await;
         for replica in [1, 2] {
             let copy = format!("CLUSTER REPLICATE {}", id(0));
-            nodes[replica].ask_well(copy).await;
+            change(&mut nodes[replica], copy).await;
         }
         let nobody = "-ERR You should send CLUSTER FAILOVER to a replica";
         assert_eq!(nodes[0].ask("CLUSTER FAILOVER").await, nobody);
 
         nodes[0].ask_well("SET a 1").await;
         nodes[1].ask_well("READONLY").await;
-        let until = async |node: &mut common::Client, command: &str, expected: &str| {
-            let asking = async {
-                while node.ask(command).await != expected {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            };
-            let in_time = tokio::time::timeout(DEADLINE, asking).await.is_ok();
-            assert!(in_time, "{command} is not {expected}");
-        };
         until(&mut nodes[1], "GET a", "$1").await;
-        until(&mut nodes[1], "CLUSTER FAILOVER", "+OK").await;
+
+        // These clients are in the middle of something when node 0 becomes a replica.
+        let mut waiting = Client::connect(cluster.ports[0]).await;
+        waiting.send(["BLPOP b 0"]).await;
+        nodes[0].until_waiting(1).await;
+        let mut queueing = Client::connect(cluster.ports[0]).await;
+        for command in ["MULTI", "SET a 3"] {
+            queueing.ask_well(command).await;
+        }
+        let mut emptying = Client::connect(cluster.ports[0]).await;
+        for command in ["MULTI", "FLUSHALL"] {
+            emptying.ask_well(command).await;
+        }
+
+        take_over(&mut nodes[1]).await;
         let expected = "0 copies 1, 1 has 0-16383, 2 copies 1";
         assert_eq!(view(&mut nodes[1]).await, expected, "it knows it at once");
         assert_eq!(nodes[1].ask("GET a").await, "$1");
         nodes[1].ask_well("SET a 2").await;
         cluster.until(expected).await;
-        let moved = format!("-MOVED 15495 127.0.0.1:{}", cluster.ports[1]);
-        assert_eq!(nodes[0].ask("SET a 3").await, moved);
+        let moved = |slot| format!("-MOVED {slot} 127.0.0.1:{}", cluster.ports[1]);
+        assert_eq!(nodes[0].ask("SET a 3").await, moved(15495));
+        assert_eq!(waiting.reply().await, moved(3300));
+        assert_eq!(queueing.ask("EXEC").await, moved(15495));
+        let discarded = "-EXECABORT Transaction discarded because of: READONLY You can't write against a read only replica.";
+        assert_eq!(emptying.ask("EXEC").await, discarded);
 
-        drop(nodes);
+        drop((nodes, waiting, queueing, emptying));
         cluster.stop();
     });
 }
@@ -106,6 +156,241 @@ fn fail_over(setting: impl Fn(&mut Config)) {
 #[test]
 fn a_replica_takes_the_place_of_its_primary() {
     fail_over(|_| ());
+}
+
+/// Commands about one key each. In a cluster, several keys have to be in the same slot.
+const FORMS: &[&str] = &[
+    "RPUSH {list} {element} {element} {element}",
+    "LPUSH {list} {element} {word}",
+    "[LPOP|RPOP] {list}",
+    "LTRIM {list} 0 20",
+    "SADD {set} {element} {element} {element}",
+    "[SPOP {set}|SREM {set} {element}]",
+    "ZADD {zset} {score} {element} {score} {word}",
+    "[ZPOPMIN {zset}|ZREM {zset} {element}]",
+    "SET {string} [{element}|{word}][| EX 5000]",
+    "APPEND {string} {word}",
+    "INCRBY {string} {element}",
+    "PFADD {hll} {element} {element} {word}",
+    "HSET {hash} field {element} {word} {element}",
+    "HDEL {hash} field",
+    "[EXPIRE {any} 3000|PERSIST {any}|DEL {any}]",
+    "SELECT [0|1]",
+];
+
+/// Write to the node at `port` until it is time to `stop`, and at least for so many `rounds`. Whatever is written, the
+/// two keys `{pair}:1` and `{pair}:2` in the database 0 have the same value: a number, which goes up.
+async fn write(port: u16, rounds: Range<usize>, stop: Rc<Cell<bool>>) {
+    let mut client = Client::connect(port).await;
+    let mut script = Script::new(rounds.start as u64, Like::OneShard);
+    for n in rounds.start.. {
+        if n >= rounds.end && stop.get() {
+            return;
+        }
+        let mut commands: Vec<String> = (0..10).map(|_| script.command(FORMS)).collect();
+        // These are on several shards.
+        commands.push("MULTI".to_owned());
+        commands.extend((0..4).map(|_| script.command(FORMS)));
+        for command in ["EXEC", "SELECT 0", "MULTI"] {
+            commands.push(command.to_owned());
+        }
+        if n == rounds.start + 100 {
+            commands.push("FLUSHALL".to_owned());
+        }
+        commands.extend((1..3).map(|key| format!("SET {{pair}}:{key} {n}")));
+        commands.push("EXEC".to_owned());
+        client.send(&commands).await;
+        for command in commands {
+            let reply = client.reply().await;
+            let is_elsewhere = ["-MOVED", "-CROSSSLOT", "-CLUSTERDOWN", "-EXECABORT"]
+                .iter()
+                .any(|error| reply.starts_with(error));
+            assert!(!is_elsewhere, "{command}: {reply}");
+        }
+    }
+}
+
+/// Look at the pair of [`write`] in the node at `port` until it is time to `stop`. Returns its last value.
+async fn read(port: u16, stop: Rc<Cell<bool>>) -> Option<usize> {
+    let mut client = Client::connect(port).await;
+    client.ask_well("READONLY").await;
+    let mut latest = None;
+    while !stop.get() {
+        sleep(Duration::from_millis(1)).await;
+        let reply = client.ask("MGET {pair}:1 {pair}:2").await;
+        // A replica that does not have everything yet sends its clients to the primary.
+        if reply.starts_with("-MOVED ") {
+            continue;
+        }
+        let values = reply.trim_matches(['[', ']']).split_once(' ');
+        let (one, other) = values.expect("two values");
+        assert_eq!(one, other, "half of a transaction");
+        // What removes the pair writes it again, too. So when it is there, it stays.
+        let value = one[1..].parse().ok();
+        assert!(value >= latest, "{value:?} after {latest:?}");
+        latest = value;
+    }
+    latest
+}
+
+/// For [`Cluster::start`]: so many shards has each node.
+fn with_shards(shards: &[usize]) -> impl Fn(&mut Config) {
+    move |config| {
+        let id = config.cluster_announce_id.as_ref().unwrap();
+        config.shards = shards[usize::from_str_radix(&id[..1], 16).unwrap()];
+    }
+}
+
+#[test]
+fn replicas_have_what_their_primary_has() {
+    run(async {
+        let slots: [&[[u16; 2]]; 3] = [&[[0, 16383]], &[], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 3, 4])).await;
+        let mut nodes = cluster.clients().await;
+        for node in &mut nodes {
+            node.ask_well("READONLY").await;
+        }
+        // More than fits into one message.
+        for n in 5..12 {
+            let large = "x".repeat(100_000);
+            nodes[0].ask_well(format!("SET string:{n} {large}")).await;
+        }
+
+        let is_over = Rc::new(Cell::new(false));
+        let ports = cluster.ports.iter();
+        let readers = ports.map(|&port| spawn_local(read(port, Rc::clone(&is_over))));
+        let readers: Vec<_> = readers.collect();
+        // Every node is the primary once.
+        for primary in 0..3 {
+            if primary > 0 {
+                take_over(&mut nodes[primary]).await;
+                let view = [0, 1, 2].map(|node| {
+                    if node == primary {
+                        format!("{node} has 0-16383")
+                    } else {
+                        format!("{node} copies {primary}")
+                    }
+                });
+                cluster.until(&view.join(", ")).await;
+            }
+            let stop = Rc::new(Cell::new(false));
+            let first = primary * 1_000_000;
+            let writing = write(cluster.ports[primary], first..first + 300, Rc::clone(&stop));
+            let writing = spawn_local(writing);
+            if primary == 0 {
+                for replica in [1, 2] {
+                    let copy = format!("CLUSTER REPLICATE {}", id(0));
+                    change(&mut nodes[replica], copy).await;
+                    let wait = format!("WAIT {replica} 15000");
+                    assert_eq!(nodes[0].ask(wait).await, format!(":{replica}"));
+                }
+            }
+            stop.set(true);
+            writing.await.unwrap();
+
+            assert_eq!(nodes[primary].ask("WAIT 2 15000").await, ":2");
+            let expected = everything(&mut nodes[primary], Like::OneShard).await;
+            assert!(expected.len() > 30, "{expected:?}");
+            for node in &mut nodes {
+                assert_eq!(everything(node, Like::OneShard).await, expected);
+            }
+            // A key whose time is up goes from all of them.
+            let size = nodes[primary].ask("DBSIZE").await;
+            nodes[primary].ask_well("SET soon 1 PX 100").await;
+            assert_eq!(nodes[primary].ask("WAIT 2 15000").await, ":2");
+            for node in &mut nodes {
+                until(node, "DBSIZE", &size).await;
+            }
+        }
+        is_over.set(true);
+        for reader in readers {
+            assert!(reader.await.unwrap().is_some());
+        }
+
+        drop(nodes);
+        cluster.stop();
+    });
+}
+
+/// Wait until the last key of each of these slots has this value in the node that they are about to move to.
+async fn until_copied(node: &mut Client, tags: &[(u16, String)], value: &str) {
+    for (slot, tag) in tags {
+        let copied = async {
+            loop {
+                node.ask_well("ASKING").await;
+                if node.ask(format!("GET {{{tag}}}:9")).await == value {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let in_time = timeout(DEADLINE, copied).await.is_ok();
+        assert!(in_time, "the slot {slot} does not come");
+    }
+}
+
+#[test]
+fn slots_move_with_all_their_keys() {
+    run(async {
+        let slots: [&[[u16; 2]]; 2] = [&[[0, 16383]], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 3])).await;
+        let mut nodes = cluster.clients().await;
+        // Ten keys in each of these slots. In both nodes they are on all shards.
+        let tags = (100..112).map(|slot| {
+            let mut tags = (0..).map(|n: u32| n.to_string());
+            let tag = tags.find(|tag| key_slot(tag.as_bytes()) == slot);
+            (slot, tag.unwrap())
+        });
+        let tags: Vec<(u16, String)> = tags.collect();
+        for (_, tag) in &tags {
+            for n in 0..10 {
+                nodes[0].ask_well(format!("SET {{{tag}}}:{n} old")).await;
+            }
+        }
+        let [source, destination] = [0, 1].map(id);
+        for (slot, _) in &tags {
+            for (state, node) in [("MIGRATING", &destination), ("IMPORTING", &source)] {
+                let set = format!("CLUSTER SETSLOT {slot} {state} {node}");
+                change(&mut nodes[0], set).await;
+            }
+        }
+        // As long as there are new slots, the copy begins again.
+        until_copied(&mut nodes[1], &tags, "$old").await;
+        // What is there is still changed in its old place.
+        for (_, tag) in &tags {
+            assert_eq!(nodes[0].ask(format!("DEL {{{tag}}}:0")).await, ":1");
+            for n in 1..10 {
+                nodes[0].ask_well(format!("SET {{{tag}}}:{n} new")).await;
+            }
+        }
+        until_copied(&mut nodes[1], &tags, "$new").await;
+        // The last one stays after all.
+        let (stays, moves) = tags.split_last().unwrap();
+        for (slot, _) in moves {
+            let set = format!("CLUSTER SETSLOT {slot} NODE {destination}");
+            change(&mut nodes[0], set).await;
+        }
+        let set = format!("CLUSTER SETSLOT {} STABLE", stays.0);
+        change(&mut nodes[0], set).await;
+        cluster.until("0 has 0-99 111-16383, 1 has 100-110").await;
+        let count = format!(":{}", moves.len() * 9);
+        until(&mut nodes[1], "DBSIZE", &count).await;
+        for (place, tags) in [(1, moves), (0, std::slice::from_ref(stays))] {
+            for (slot, tag) in tags {
+                let node = &mut nodes[place];
+                assert_eq!(node.ask(format!("GET {{{tag}}}:0")).await, "$-1");
+                for n in 1..10 {
+                    assert_eq!(node.ask(format!("GET {{{tag}}}:{n}")).await, "$new");
+                }
+                let port = cluster.ports[place];
+                let elsewhere = nodes[1 - place].ask(format!("GET {{{tag}}}:1")).await;
+                assert_eq!(elsewhere, format!("-MOVED {slot} 127.0.0.1:{port}"));
+            }
+        }
+
+        drop(nodes);
+        cluster.stop();
+    });
 }
 
 /// All nodes know the same secret.

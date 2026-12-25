@@ -46,9 +46,11 @@
 
 use crate::cmd_util::{ascii_upper, parse_i64};
 use crate::dispatch::ServerContext;
+use crate::replication::replication_info;
 use crate::subcommands::{help, no_such, split, syntax_error};
 use bytes::Bytes;
 use ironcache_cluster::{Member, NodeEntry};
+use ironcache_observe::ReplicationInfo;
 use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
 use std::fmt::Write as _;
 
@@ -786,20 +788,17 @@ fn cluster_shards(ctx: &ServerContext) -> Value {
     match &ctx.cluster {
         Some(map) => {
             let members = map.members();
-            // The offset and the health of THIS node are the real ones; what the other nodes have, it
-            // does not know. It is found by the id that the map has for it.
-            let own_status = ctx.repl_status.as_ref().map(|s| s.snapshot());
+            let info = replication_info(ctx.cluster.as_deref(), ctx.replication.as_deref());
             let my_id = map.me().id;
-            let entry = |member: &Member, role: ShardRole| {
-                let status = node_status_for(&member.node, &my_id, own_status.as_ref());
-                shard_node_entry(&member.node, role, status)
+            let entry = |member: &Member, role| {
+                shard_node_entry(&member.node, role, state_of(member, &my_id, &info))
             };
             let owners = members.iter().filter(|member| !member.slots.is_empty());
             let shards = owners.map(|owner| {
                 let ends = owner.slots.iter().flat_map(|&(first, last)| [first, last]);
                 let slots = ends.map(|slot| Value::Integer(i64::from(slot))).collect();
-                let mut nodes = vec![entry(owner, ShardRole::Master)];
-                nodes.extend(replicas_of(&members, owner).map(|r| entry(r, ShardRole::Replica)));
+                let mut nodes = vec![entry(owner, "master")];
+                nodes.extend(replicas_of(&members, owner).map(|r| entry(r, "replica")));
                 Value::Map(vec![
                     (Value::bulk_str("slots"), Value::Array(Some(slots))),
                     (Value::bulk_str("nodes"), Value::Array(Some(nodes))),
@@ -811,81 +810,38 @@ fn cluster_shards(ctx: &ServerContext) -> Value {
     }
 }
 
-/// The role a node plays WITHIN a CLUSTER SHARDS shard map (HA-7e): the shard's master, or one of
-/// its replicas. Distinct from the node's globally-observed [`ironcache_repl::ReplRole`]; here it
-/// is the structural position in the projection (the owner is the master, its replicas are replicas).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShardRole {
-    Master,
-    Replica,
+/// What `CLUSTER SHARDS` says about how a node is.
+#[derive(Clone, Copy)]
+struct NodeState {
+    /// How many changes the node has made, or has got from its primary.
+    offset: u64,
+    /// Whether it has a complete copy of the data, and a connection for the changes. A node that has the data itself
+    /// has all that.
+    is_up: bool,
 }
 
-/// The REAL replication offset + health a node reports in CLUSTER SHARDS (HA-7e). For THIS node it
-/// comes from the live repl status; for a peer (no live data) it is the projection default
-/// (offset 0, online).
-#[derive(Debug, Clone, Copy)]
-struct NodeShardStatus {
-    /// The node's replication offset (CLUSTER SHARDS `replication-offset`).
-    offset: i64,
-    /// The node's health (`online` | `loading` | `fail`).
-    health: &'static str,
-}
-
-impl NodeShardStatus {
-    /// The projection DEFAULT for a node this server has no live repl data for (a peer, or any
-    /// node in static mode): offset 0, online. This is the byte-compatible slice-2/3 value.
-    fn default_online() -> Self {
-        NodeShardStatus {
-            offset: 0,
-            health: "online",
+/// How `member` is, as far as the node `my_id` knows that: it knows itself and its own replicas (`info`). The others are
+/// taken to be fine.
+fn state_of(member: &Member, my_id: &str, info: &ReplicationInfo) -> NodeState {
+    let node = &member.node;
+    let is_me = *node.id == *my_id;
+    let is_my_replica = member.primary.as_deref() == Some(my_id);
+    let (offset, is_up) = match info {
+        ReplicationInfo::Primary { offset, .. } | ReplicationInfo::Replica { offset, .. }
+            if is_me =>
+        {
+            (*offset, info.is_up())
         }
-    }
-}
-
-/// Resolve a node's CLUSTER SHARDS replication status (HA-7e): the node's REAL offset + health
-/// when it is THIS node (from the live repl snapshot), else the projection default (offset 0,
-/// online), since a node has live replication state only for itself.
-///
-/// For self as a MASTER: offset = its head, health online. For self as a REPLICA: offset = its
-/// applied offset; health is `online` while the master link is up, `loading` while it is down (it
-/// is re-syncing / catching up), matching Redis's `loading` health for a replica that is not
-/// caught up. (`fail` is reserved for a node believed down by the cluster, which the single-node
-/// repl status cannot determine alone; a master-believed-down judgment is HA-8 territory.)
-fn node_status_for(
-    node: &NodeEntry,
-    self_id: &str,
-    self_status: Option<&ironcache_repl::ReplStatusSnapshot>,
-) -> NodeShardStatus {
-    // Only THIS node's entry gets real status; match by node id.
-    if node.id.as_ref() != self_id {
-        return NodeShardStatus::default_online();
-    }
-    let Some(snap) = self_status else {
-        return NodeShardStatus::default_online();
+        ReplicationInfo::Primary { replicas, .. } if is_my_replica => {
+            let line = replicas
+                .iter()
+                .find(|line| *line.ip == *node.host && line.port == node.port);
+            // One without a connection does not get the changes.
+            line.map_or((0, false), |line| (line.offset, line.is_complete))
+        }
+        _ => (0, true),
     };
-    match snap.role {
-        ironcache_repl::ReplRole::Master => NodeShardStatus {
-            offset: offset_to_i64(snap.node_offset.0),
-            health: "online",
-        },
-        ironcache_repl::ReplRole::Replica => NodeShardStatus {
-            offset: offset_to_i64(snap.node_offset.0),
-            // A replica is `online` once its link is up + applying; `loading` while the link is
-            // down (re-dialing / re-syncing, not yet caught up).
-            health: if snap.master_link.is_up() {
-                "online"
-            } else {
-                "loading"
-            },
-        },
-    }
-}
-
-/// Clamp a `u64` replication offset to the `i64` the RESP Integer carries (saturating at
-/// `i64::MAX`, an offset never reached in practice). CLUSTER SHARDS `replication-offset` is a
-/// signed integer in the Redis reply.
-fn offset_to_i64(offset: u64) -> i64 {
-    i64::try_from(offset).unwrap_or(i64::MAX)
+    NodeState { offset, is_up }
 }
 
 /// The slice-1 single-node `CLUSTER SHARDS`: one shard owning `[0, 16383]` served by self.
@@ -908,19 +864,9 @@ fn cluster_shards_singlenode(ctx: &ServerContext) -> Value {
     Value::Array(Some(vec![shard]))
 }
 
-/// A `CLUSTER SHARDS` node map for a node ENTRY (HA-7e): the `role` (master | replica), the REAL
-/// `replication-offset`, and the `health` (online | loading | fail) supplied in `status`. The
-/// field set AND order are byte-faithful to Redis's `addNodeDetailsToShardReply`: id, port,
-/// tls-port, ip, endpoint, role, replication-offset, health. `tls-port` is `0` (TLS off); `ip`
-/// and `endpoint` are both the advertised host.
-///
-/// A master with `status = NodeShardStatus::default_online()` renders EXACTLY the slice-2/3 bytes
-/// (role master, replication-offset 0, health online), so the static-mode projection is unchanged.
-fn shard_node_entry(node: &NodeEntry, role: ShardRole, status: NodeShardStatus) -> Value {
-    let role_str = match role {
-        ShardRole::Master => "master",
-        ShardRole::Replica => "replica",
-    };
+/// What `CLUSTER SHARDS` shows of a node, with the fields of Redis (`addNodeDetailsToShardReply`) in their order. There is
+/// no other port for TLS, and the node is reached under the host that it announces.
+fn shard_node_entry(node: &NodeEntry, role: &str, state: NodeState) -> Value {
     Value::Map(vec![
         (
             Value::bulk_str("id"),
@@ -930,7 +876,6 @@ fn shard_node_entry(node: &NodeEntry, role: ShardRole, status: NodeShardStatus) 
             Value::bulk_str("port"),
             Value::Integer(i64::from(node.port)),
         ),
-        // tls-port: 0 (TLS off). Real Redis emits this right after `port`.
         (Value::bulk_str("tls-port"), Value::Integer(0)),
         (
             Value::bulk_str("ip"),
@@ -940,26 +885,30 @@ fn shard_node_entry(node: &NodeEntry, role: ShardRole, status: NodeShardStatus) 
             Value::bulk_str("endpoint"),
             Value::bulk(node.host.as_bytes().to_vec()),
         ),
-        (Value::bulk_str("role"), Value::bulk_str(role_str)),
+        (Value::bulk_str("role"), Value::bulk_str(role)),
         (
             Value::bulk_str("replication-offset"),
-            Value::Integer(status.offset),
+            Value::Integer(i64::try_from(state.offset).unwrap_or(i64::MAX)),
         ),
-        (Value::bulk_str("health"), Value::bulk_str(status.health)),
+        (
+            Value::bulk_str("health"),
+            Value::bulk_str(if state.is_up { "online" } else { "loading" }),
+        ),
     ])
 }
 
-/// The single-node `CLUSTER SHARDS` node map: a master at `0` replication offset, `health:
-/// online`. Builds an owned [`NodeEntry`] from the `(host, port, id)` triple and delegates to
-/// [`shard_node_entry`] with the default-online status, so the single-node bytes match Redis (and
-/// the multi-node master-default path) exactly.
+/// The same for a server without a topology, which has no replicas.
 fn shard_node_map(host: &str, port: u16, id: &str) -> Value {
     let node = NodeEntry {
         id: id.into(),
         host: host.into(),
         port,
     };
-    shard_node_entry(&node, ShardRole::Master, NodeShardStatus::default_online())
+    let state = NodeState {
+        offset: 0,
+        is_up: true,
+    };
+    shard_node_entry(&node, "master", state)
 }
 
 /// `CLUSTER NODES` -> a RESP3 verbatim string (txt) with one line for each node, in the Redis gossip text
@@ -1215,6 +1164,8 @@ mod tests {
     use ironcache_config::{Config, RuntimeConfig};
     use ironcache_env::Monotonic;
     use ironcache_observe::ServerInfo;
+    use ironcache_repl::pairing::Pairing;
+    use ironcache_repl::status::Replication;
 
     const TEST_NODE_ID: &str = "abcdef0123456789abcdef0123456789abcdef01";
 
@@ -1236,6 +1187,7 @@ mod tests {
                 cluster_node_id: TEST_NODE_ID,
                 run_id: TEST_NODE_ID,
                 cluster_enabled: boot.cluster_enabled,
+                replication_protocol: 1,
             },
             // No slot map: the single-node-owns-all fallback (slice-1 behavior). The
             // projection tests below use `ctx_with_map` to supply a real multi-node map.
@@ -1243,9 +1195,7 @@ mod tests {
             // No raft handle: the cmd_cluster unit tests exercise the STATIC path only (the
             // raft-mode proposal interception lives in serve.rs, tested over real sockets).
             raft: None,
-            repl_status: None,
-            in_sync_replicas: None,
-            repl_history_id: None,
+            replication: None,
             metrics_registry: None,
             persist_stats: None,
             process_memory: std::sync::Arc::new(ironcache_observe::ProcessMemoryGauge::new()),
@@ -1840,153 +1790,83 @@ mod tests {
         ));
     }
 
-    /// HA-7e: with a node-level repl status cell present and THIS node (ID1) advertising a real
-    /// MASTER head, its CLUSTER SHARDS node entry reports that REAL replication-offset (not the
-    /// hard-coded 0) + health online. The OTHER nodes (no live data) keep the offset-0 default.
-    #[test]
-    fn shards_reports_real_master_offset_for_self() {
-        let mut c = ctx_with_map(); // self == ID1, the middle shard
-        let status = std::sync::Arc::new(ironcache_repl::ReplNodeStatus::new());
-        status.set_master_head(ironcache_repl::ReplOffset(4242));
-        c.repl_status = Some(status);
-
-        let Value::Array(Some(shards)) = run(&c, &[b"CLUSTER", b"SHARDS"]) else {
-            panic!("expected an array");
+    /// All nodes in `CLUSTER SHARDS`: the first digit of the id, the role, the offset and the health of each.
+    fn nodes_in_shards(ctx: &ServerContext) -> Vec<String> {
+        let Value::Array(Some(shards)) = run(ctx, &[b"CLUSTER", b"SHARDS"]) else {
+            panic!("a list of shards");
         };
-        // ID1 (self) reports the real offset 4242 + online; ID0/ID2 stay at the default 0.
-        let nodes_of = |shard: &Value| -> Vec<Value> {
-            let Value::Map(s) = shard else { panic!() };
-            let Value::Array(Some(ns)) = &s
-                .iter()
-                .find(|(k, _)| *k == Value::bulk_str("nodes"))
-                .unwrap()
-                .1
-            else {
-                panic!()
+        let nodes = shards.iter().flat_map(|shard| {
+            let Some(Value::Array(Some(nodes))) = node_field(shard, "nodes") else {
+                panic!("a shard has nodes");
             };
-            ns.clone()
-        };
-        let self_node = &nodes_of(&shards[1])[0];
-        assert_eq!(node_field(self_node, "id"), Some(Value::bulk_str(MAP_ID1)));
-        assert_eq!(
-            node_field(self_node, "role"),
-            Some(Value::bulk_str("master"))
-        );
-        assert_eq!(
-            node_field(self_node, "replication-offset"),
-            Some(Value::Integer(4242))
-        );
-        assert_eq!(
-            node_field(self_node, "health"),
-            Some(Value::bulk_str("online"))
-        );
-        // A PEER (ID0) keeps the offset-0 default (this node has no live data for it).
-        let peer = &nodes_of(&shards[0])[0];
-        assert_eq!(
-            node_field(peer, "replication-offset"),
-            Some(Value::Integer(0))
-        );
+            nodes
+        });
+        let shown = nodes.map(|node| {
+            let field = |name| match node_field(&node, name) {
+                Some(Value::BulkString(Some(text))) => String::from_utf8(text.to_vec()).unwrap(),
+                Some(Value::Integer(number)) => number.to_string(),
+                other => panic!("{name}: {other:?}"),
+            };
+            let (id, role) = (field("id"), field("role"));
+            let (offset, health) = (field("replication-offset"), field("health"));
+            format!("{} {role} {offset} {health}", &id[..1])
+        });
+        shown.collect()
     }
 
-    /// HA-7e: when THIS node (ID1) is a REPLICA of another node AND its repl
-    /// status says role=replica, the replica appears as a `role => replica` node entry under the
-    /// owning master's shard, reporting its applied offset + health (online while the link is up,
-    /// loading while down). The master entry stays a master. This exercises the
-    /// raft-mode-with-a-replica projection (the static-mode byte shape is unchanged: no replicas
-    /// assigned -> one node per shard).
+    /// For a node with one shard, which has had so many changes.
+    fn replication_at(head: u64) -> std::sync::Arc<Replication> {
+        let replication = Replication::new("a run", 1);
+        replication.set_head(0, std::sync::Arc::new(head.into()));
+        std::sync::Arc::new(replication)
+    }
+
     #[test]
-    fn shards_reports_replica_node_entry_with_offset_and_health() {
-        let c = ctx_with_map(); // self == ID1
-        // ID1 copies ID0, which owns the 0-5460 shard, exactly as the ConfigSm apply does it. For that
-        // it must not have slots of its own.
+    fn shards_shows_how_far_the_replicas_of_this_node_are() {
+        let mut c = ctx_with_map();
         let map = c.cluster.as_ref().unwrap();
-        map.flush_slots();
-        map.set_primary(MAP_ID1, MAP_ID0).unwrap();
-
-        // Publish this node's REPLICA status: attached to ID0's endpoint, link up, applied 77.
-        let mut c = c;
-        let status = std::sync::Arc::new(ironcache_repl::ReplNodeStatus::new());
-        status.set_replica_attached("10.0.0.10", 7000, ironcache_repl::ReplOffset(70));
-        status.set_observed_master_head(ironcache_repl::ReplOffset(80));
-        status.set_replica_applied(ironcache_repl::ReplOffset(77));
-        c.repl_status = Some(status);
-
-        let Value::Array(Some(shards)) = run(&c, &[b"CLUSTER", b"SHARDS"]) else {
-            panic!("expected an array");
+        let slots: Vec<u16> = (10923..CLUSTER_SLOTS).collect();
+        map.give_slots(&slots, MAP_ID1).unwrap();
+        map.set_primary(MAP_ID2, MAP_ID1).unwrap();
+        let replication = replication_at(4242);
+        c.replication = Some(replication.clone());
+        let nodes = |replica: &str| {
+            let of_others = "0 master 0 online".to_owned();
+            vec![
+                of_others,
+                "1 master 4242 online".to_owned(),
+                replica.to_owned(),
+            ]
         };
-        // Find the shard owned by ID0 (slots [0, 5460]); it now has a master (ID0) + a replica
-        // (ID1, self).
-        let id0_shard = shards
-            .iter()
-            .find(|sh| {
-                let Value::Map(s) = sh else { return false };
-                let Value::Array(Some(ns)) = &s
-                    .iter()
-                    .find(|(k, _)| *k == Value::bulk_str("nodes"))
-                    .unwrap()
-                    .1
-                else {
-                    return false;
-                };
-                node_field(&ns[0], "id") == Some(Value::bulk_str(MAP_ID0))
-            })
-            .expect("ID0's shard");
-        let Value::Map(s) = id0_shard else { panic!() };
-        let Value::Array(Some(nodes)) = &s
-            .iter()
-            .find(|(k, _)| *k == Value::bulk_str("nodes"))
-            .unwrap()
-            .1
-        else {
-            panic!()
-        };
-        assert_eq!(nodes.len(), 2, "the master + its one replica");
-        // The master entry: ID0, role master.
-        assert_eq!(node_field(&nodes[0], "id"), Some(Value::bulk_str(MAP_ID0)));
-        assert_eq!(
-            node_field(&nodes[0], "role"),
-            Some(Value::bulk_str("master"))
-        );
-        // The replica entry: ID1 (self), role replica, applied offset 77, health online (link up).
-        let rep = &nodes[1];
-        assert_eq!(node_field(rep, "id"), Some(Value::bulk_str(MAP_ID1)));
-        assert_eq!(node_field(rep, "role"), Some(Value::bulk_str("replica")));
-        assert_eq!(
-            node_field(rep, "replication-offset"),
-            Some(Value::Integer(77))
-        );
-        assert_eq!(node_field(rep, "health"), Some(Value::bulk_str("online")));
+        assert_eq!(nodes_in_shards(&c), nodes("2 replica 0 loading"));
+        let pairing = Pairing::new(1, 1).unwrap();
+        let link = replication.link_to_replica(MAP_ID2, pairing, (0, 0));
+        assert_eq!(nodes_in_shards(&c), nodes("2 replica 0 loading"));
+        link.complete(4200, replication.now());
+        assert_eq!(nodes_in_shards(&c), nodes("2 replica 4200 online"));
+        drop(link);
+        assert_eq!(nodes_in_shards(&c), nodes("2 replica 0 loading"));
+    }
 
-        // When the link drops, the replica reports `loading` (re-syncing, not caught up).
-        let mut c2 = c;
-        let status2 = std::sync::Arc::new(ironcache_repl::ReplNodeStatus::new());
-        status2.set_replica_attached("10.0.0.10", 7000, ironcache_repl::ReplOffset(70));
-        status2.set_replica_applied(ironcache_repl::ReplOffset(77));
-        status2.set_master_link_down();
-        c2.repl_status = Some(status2);
-        let Value::Array(Some(shards2)) = run(&c2, &[b"CLUSTER", b"SHARDS"]) else {
-            panic!();
+    #[test]
+    fn shards_shows_how_far_this_node_is_as_a_replica() {
+        let mut c = ctx_as_a_replica();
+        let role = c.cluster.as_ref().unwrap().role_number();
+        let replication = replication_at(5);
+        c.replication = Some(replication.clone());
+        let nodes = |me: &str| {
+            let others = ["0 master 0 online", "2 master 0 online"];
+            vec![others[0].to_owned(), others[1].to_owned(), me.to_owned()]
         };
-        let id0_shard2 = shards2
-            .iter()
-            .find_map(|sh| {
-                let Value::Map(s) = sh else { return None };
-                let Value::Array(Some(ns)) = &s
-                    .iter()
-                    .find(|(k, _)| *k == Value::bulk_str("nodes"))
-                    .unwrap()
-                    .1
-                else {
-                    return None;
-                };
-                (node_field(&ns[0], "id") == Some(Value::bulk_str(MAP_ID0))).then(|| ns.clone())
-            })
-            .expect("ID0's shard");
-        assert_eq!(
-            node_field(&id0_shard2[1], "health"),
-            Some(Value::bulk_str("loading")),
-            "a replica with a down link reports loading"
-        );
+        assert_eq!(nodes_in_shards(&c), nodes("1 replica 0 loading"));
+        let pairing = Pairing::new(1, 1).unwrap();
+        let link = replication.link_to_primary(role, MAP_ID2, pairing, (0, 0));
+        let link = link.unwrap();
+        assert_eq!(nodes_in_shards(&c), nodes("1 replica 0 loading"));
+        link.complete(77, replication.now());
+        assert_eq!(nodes_in_shards(&c), nodes("1 replica 77 online"));
+        drop(link);
+        assert_eq!(nodes_in_shards(&c), nodes("1 replica 77 loading"));
     }
 
     /// The map of `ctx_with_map`, but ID2 has the slots of ID1 as well, and ID1 copies it.

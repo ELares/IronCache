@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A cluster with Raft, all of its nodes in the process of the test.
 
-use super::{Client, free_port};
+use super::{Client, ports_for_nodes};
 use ironcache::raft_boot::{bus_port, raft_log_path};
 use ironcache::test_support::{raft_config_for_test, run_config_for_test};
 use ironcache_config::{ClusterNode, ClusterTopology, Config};
@@ -9,7 +9,7 @@ use ironcache_runtime::bootstrap::ShardSet;
 use std::time::Duration;
 
 /// How long the nodes may take to agree. They need a moment for an election, and a busy machine much longer.
-const AGREEMENT: Duration = Duration::from_secs(60);
+pub const AGREEMENT: Duration = Duration::from_secs(60);
 
 /// What the cluster calls the node with this number.
 pub fn id(node: usize) -> String {
@@ -25,7 +25,7 @@ impl Cluster {
     /// Start one node for each element of `slots`, which says what slots it has at first, and wait until all
     /// of them know that. `setting` may change the configuration of each.
     pub async fn start(slots: &[&[[u16; 2]]], setting: impl Fn(&mut Config)) -> Self {
-        let ports: Vec<u16> = slots.iter().map(|_| free_port()).collect();
+        let ports = ports_for_nodes(slots.len());
         let nodes = std::iter::zip(slots, &ports).enumerate();
         let nodes = nodes.map(|(node, (slots, &port))| ClusterNode {
             id: id(node),
@@ -93,6 +93,29 @@ impl Cluster {
     }
 }
 
+/// Send a command that changes the cluster. If the cluster has no leader at that moment, or has just lost it, nobody can
+/// say whether the change is made, so the command is sent again. Then a node may say that there is nothing to change.
+pub async fn change(client: &mut Client, command: impl AsRef<str>) {
+    let command = command.as_ref();
+    let mut reply = String::new();
+    let mut is_uncertain = false;
+    let asking = async {
+        loop {
+            reply = client.ask(command).await;
+            if !reply.starts_with("-CLUSTERDOWN") {
+                break;
+            }
+            is_uncertain = true;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let in_time = tokio::time::timeout(AGREEMENT, asking).await.is_ok();
+    assert!(
+        in_time && (is_uncertain || reply == "+OK"),
+        "{command}: {reply}"
+    );
+}
+
 /// How the node of this client sees the cluster, for example `0 has 0-100 102, 1 copies 0, 2 has nothing`.
 pub async fn view(client: &mut Client) -> String {
     let nodes = client.ask("CLUSTER NODES").await;
@@ -115,7 +138,7 @@ pub async fn view(client: &mut Client) -> String {
 }
 
 /// How a primary with these slots is written in a [`view`].
-fn with_slots(node: usize, slots: &[[u16; 2]]) -> String {
+pub fn with_slots(node: usize, slots: &[[u16; 2]]) -> String {
     let runs = slots.iter().map(|&[first, last]| {
         if first == last {
             format!("{first}")

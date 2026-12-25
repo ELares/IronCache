@@ -23,6 +23,8 @@
 
 use std::sync::Arc;
 
+use ironcache_observe::ReplicationInfo;
+use ironcache_repl::status::Replication;
 use ironcache_server::RaftHandle;
 
 /// The highest cluster slot index (slots are `0..=16383`).
@@ -45,10 +47,8 @@ pub struct TopologyHandle {
     /// The slot-ownership map, `Some` only when a cluster topology is configured; `None` is
     /// standalone, where a coherent single-node answer is synthesized.
     pub cluster: Option<Arc<ironcache_cluster::SlotMap>>,
-    /// The live node-level replication status cell (`Some` in raft-governance mode). Snapshotted at
-    /// render time for the real `replication` object (role + per-replica/master endpoint, #365);
-    /// `None` renders the standalone `role:master` default.
-    pub repl_status: Option<Arc<ironcache_server::ReplNodeStatus>>,
+    /// Who has a copy of this node, and whose copy it is itself. `Some` in raft-governance mode.
+    pub replication: Option<Arc<Replication>>,
 }
 
 impl TopologyHandle {
@@ -63,7 +63,7 @@ impl TopologyHandle {
             tcp_port,
             shards,
             cluster: None,
-            repl_status: None,
+            replication: None,
         }
     }
 }
@@ -237,69 +237,62 @@ fn render_migrations(o: &mut String, h: &TopologyHandle) {
     o.push(']');
 }
 
-/// Render the `replication` object (#365). With no status cell (standalone) it is the
-/// byte-compatible `{"role":"master"}`. A REPLICA reports its master endpoint + link; a MASTER
-/// reports one entry per connected replica (N-replica), each with its resolved endpoint + offset +
-/// lag. Pure: reads the status snapshot + the slot map, mutates nothing.
+/// Render the `replication` object (#365). Without replication it is `{"role":"master"}`. A replica reports its primary,
+/// and whether it has a connection and a complete copy. A primary reports its replicas: where they are, how many
+/// changes they have (`offset`), and how many are missing there (`lag`).
 fn render_replication(o: &mut String, h: &TopologyHandle) {
     use core::fmt::Write as _;
-    let Some(status) = h.repl_status.as_ref() else {
+    if h.replication.is_none() {
         o.push_str("{\"role\":\"master\"}");
         return;
-    };
-    let snap = status.snapshot();
-    match snap.role {
-        ironcache_repl::ReplRole::Replica => {
-            o.push_str("{\"role\":\"replica\"");
-            if let Some((host, port)) = &snap.master_endpoint {
-                o.push_str(",\"master_host\":");
-                json_str(o, host);
-                let _ = write!(o, ",\"master_port\":{port}");
-            }
-            let _ = write!(o, ",\"master_link\":\"{}\"}}", snap.master_link.as_str());
-        }
-        ironcache_repl::ReplRole::Master => {
+    }
+    let info = ironcache_server::replication_info(h.cluster.as_deref(), h.replication.as_deref());
+    match &info {
+        ReplicationInfo::Primary { replicas, .. } => {
             o.push_str("{\"role\":\"master\",\"replicas\":[");
-            // One entry per connected replica (#365 N-replica), each with its resolved endpoint +
-            // offset + lag.
-            for (i, r) in snap.replicas.iter().enumerate() {
+            for (i, replica) in replicas.iter().enumerate() {
                 if i > 0 {
                     o.push(',');
                 }
-                let lag = snap.slave_lag_of(r.acked).lag().unwrap_or(0);
-                let (host, port) =
-                    resolve_replica_endpoint(h, r.node_id).unwrap_or((String::new(), 0));
                 o.push_str("{\"host\":");
-                json_str(o, &host);
+                json_str(o, &replica.ip);
                 let _ = write!(
                     o,
                     ",\"port\":{},\"offset\":{},\"lag\":{}}}",
-                    port, r.acked.0, lag
+                    replica.port, replica.offset, replica.missing
                 );
             }
             o.push_str("]}");
         }
+        ReplicationInfo::Replica { host, port, .. } => {
+            let link = if info.is_up() { "up" } else { "down" };
+            o.push_str("{\"role\":\"replica\",\"master_host\":");
+            json_str(o, host);
+            let _ = write!(o, ",\"master_port\":{port},\"master_link\":\"{link}\"}}");
+        }
     }
-}
-
-/// Resolve a connected replica's endpoint from its captured `NodeId` via the slot map (#365): find
-/// the member whose announce id derives to the `NodeId` (`node_id_from_announce`, the same reverse
-/// lookup `dispatch.rs` uses for INFO). `None` when the id is unset (`0`), there is no cluster, or no
-/// member matches. O(members) on the rare `/topology` read.
-fn resolve_replica_endpoint(h: &TopologyHandle, slave_id: u64) -> Option<(String, u16)> {
-    if slave_id == 0 {
-        return None;
-    }
-    let map = h.cluster.as_ref()?;
-    map.nodes().into_iter().find_map(|n| {
-        (crate::raft_boot::node_id_from_announce(&n.id).0 == slave_id)
-            .then(|| (n.host.to_string(), n.port))
-    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two};
+    use ironcache_repl::pairing::Pairing;
+    use ironcache_server::dispatch::ServerContext;
+    use std::sync::atomic::AtomicU64;
+
+    /// The node of `ctx`.
+    pub(crate) fn handle_of(ctx: &ServerContext) -> TopologyHandle {
+        TopologyHandle {
+            node_id: ctx.info.cluster_node_id,
+            cluster_enabled: true,
+            raft_mode: false,
+            tcp_port: 7001,
+            shards: ctx.shards,
+            cluster: ctx.cluster.clone(),
+            replication: ctx.replication.clone(),
+        }
+    }
 
     #[test]
     fn standalone_is_a_coherent_single_node_answer_not_an_error() {
@@ -333,103 +326,44 @@ mod tests {
         );
     }
 
-    /// #365: a MASTER with a connected replica reports the replica's REAL resolved endpoint +
-    /// offset + lag in the `replication.replicas` array (not a placeholder).
     #[test]
-    fn topology_replication_resolves_a_connected_replica() {
-        let replica_id = "aaaaaaaaaaaaaaaa000000000000000000000000";
-        let node_id = crate::raft_boot::node_id_from_announce(replica_id).0;
-        let self_id = "1111111111111111111111111111111111111111";
-        let map = ironcache_cluster::SlotMap::build(
-            vec![
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: self_id.into(),
-                        host: "10.0.0.1".into(),
-                        port: 7001,
-                    },
-                    vec![[0, 16383]],
-                ),
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: replica_id.into(),
-                        host: "10.0.0.5".into(),
-                        port: 7005,
-                    },
-                    vec![],
-                ),
-            ],
-            self_id,
-        )
-        .unwrap();
-        let status = Arc::new(ironcache_server::ReplNodeStatus::new());
-        status.set_master_head(ironcache_repl::ReplOffset(200));
-        status.set_replica(node_id, ironcache_repl::ReplOffset(190)); // lag 10
-        let h = TopologyHandle {
-            node_id: self_id,
-            cluster_enabled: true,
-            raft_mode: false,
-            tcp_port: 7001,
-            shards: 1,
-            cluster: Some(Arc::new(map)),
-            repl_status: Some(status),
+    fn a_primary_shows_its_replicas() {
+        let h = handle_of(&one_of_two(PRIMARY));
+        let shows = |replicas: &str| {
+            let json = render_topology_json(&h, None);
+            let expected =
+                format!("\"replication\":{{\"role\":\"master\",\"replicas\":[{replicas}]}}");
+            assert!(json.contains(&expected), "{json}");
+            let count = |c| json.matches(c).count();
+            assert_eq!(count('{'), count('}'), "{json}");
         };
-        let json = render_topology_json(&h, None);
-        assert!(
-            json.contains(
-                "\"replication\":{\"role\":\"master\",\"replicas\":[{\"host\":\"10.0.0.5\",\"port\":7005,\"offset\":190,\"lag\":10}]}"
-            ),
-            "{json}"
-        );
-        assert_eq!(
-            json.matches('{').count(),
-            json.matches('}').count(),
-            "{json}"
-        );
+        shows("");
+        let replication = h.replication.as_ref().unwrap();
+        replication.set_head(0, Arc::new(AtomicU64::new(200)));
+        let link = replication.link_to_replica(REPLICA, Pairing::new(1, 1).unwrap(), (0, 0));
+        link.complete(190, replication.now());
+        shows("{\"host\":\"10.0.0.5\",\"port\":7005,\"offset\":190,\"lag\":10}");
     }
 
-    /// #365: a REPLICA reports its master endpoint + link in the `replication` object.
     #[test]
-    fn topology_replication_reports_the_master_for_a_replica() {
-        let status = Arc::new(ironcache_server::ReplNodeStatus::new());
-        status.set_replica_attached("10.0.0.9", 6400, ironcache_repl::ReplOffset(50));
-        let h = TopologyHandle {
-            node_id: "nodeB",
-            cluster_enabled: false,
-            raft_mode: false,
-            tcp_port: 6379,
-            shards: 1,
-            cluster: None,
-            repl_status: Some(status),
+    fn a_replica_shows_its_primary() {
+        let ctx = one_of_two(REPLICA);
+        let h = handle_of(&ctx);
+        let shows = |link: &str| {
+            let json = render_topology_json(&h, None);
+            let expected = format!(
+                "\"replication\":{{\"role\":\"replica\",\"master_host\":\"10.0.0.1\",\"master_port\":7001,\
+                 \"master_link\":\"{link}\"}}"
+            );
+            assert!(json.contains(&expected), "{json}");
         };
-        let json = render_topology_json(&h, None);
-        assert!(
-            json.contains(
-                "\"replication\":{\"role\":\"replica\",\"master_host\":\"10.0.0.9\",\"master_port\":6400,\"master_link\":\"up\"}"
-            ),
-            "{json}"
-        );
-    }
-
-    /// #365: a MASTER with NO connected replica reports an empty `replicas` array.
-    #[test]
-    fn topology_replication_master_with_no_replica_is_empty_array() {
-        let status = Arc::new(ironcache_server::ReplNodeStatus::new());
-        status.set_master_head(ironcache_repl::ReplOffset(5));
-        let h = TopologyHandle {
-            node_id: "nodeC",
-            cluster_enabled: false,
-            raft_mode: false,
-            tcp_port: 6379,
-            shards: 1,
-            cluster: None,
-            repl_status: Some(status),
-        };
-        let json = render_topology_json(&h, None);
-        assert!(
-            json.contains("\"replication\":{\"role\":\"master\",\"replicas\":[]}"),
-            "{json}"
-        );
+        shows("down");
+        let link = link_to_primary(&ctx);
+        shows("down");
+        link.complete(50, h.replication.as_ref().unwrap().now());
+        shows("up");
+        drop(link);
+        shows("down");
     }
 
     /// #354: a slot actively migrating out of this node appears in the `migrations` array with its
@@ -481,7 +415,7 @@ mod tests {
                 )
                 .unwrap(),
             )),
-            repl_status: None,
+            replication: None,
         };
         assert!(
             render_topology_json(&h0, None).contains("\"migrations\":[]"),
@@ -497,7 +431,7 @@ mod tests {
             tcp_port: 7001,
             shards: 1,
             cluster: Some(Arc::new(map)),
-            repl_status: None,
+            replication: None,
         };
         let json = render_topology_json(&h, None);
         assert!(
@@ -545,7 +479,7 @@ mod tests {
             tcp_port: 7000,
             shards: 1,
             cluster: Some(map),
-            repl_status: None,
+            replication: None,
         };
         let json = render_topology_json(&h, None);
         assert!(json.contains("\"mode\":\"static\""), "{json}");

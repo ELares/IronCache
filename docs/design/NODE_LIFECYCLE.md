@@ -40,11 +40,12 @@ slot-migration mechanics (#75) are owned elsewhere and only invoked here.
   the slot map linearizable. Voter promotion is a control-plane role change, not
   a data assignment.
 - Becoming a slot owner is the last and separate step: the control plane assigns
-  slots and, for a replica being promoted toward ownership, applies a
-  replication-lag gate before the node is eligible, since replication is async
-  (ADR-0026). Replica handoff reuses PSYNC2-style secondary-replid resync so
-  promotion does not force a full resync [redis-psync2-secondary-replid]. Slot
-  movement itself runs through migration (#75) under MOVED/ASK.
+  slots. A replica that takes the place of its primary needs a complete copy, and
+  can be held to a limit of missing changes, since replication is async (ADR-0026).
+  The other replicas then make a new copy (REPLICATION.md). Redis avoids that with a
+  second replication id [redis-psync2-secondary-replid]; something with the same
+  effect is planned. Slot movement itself runs through migration (#75) under
+  MOVED/ASK.
 
 ### Add/remove-node operator surface
 

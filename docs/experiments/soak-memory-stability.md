@@ -51,7 +51,7 @@ multi-day run under realistic churn, which requires four things that do not
 exist yet:
 
 - The benchmark and load harness (#8) to drive sustained mixed churn (set, get,
-  expire, evict, defrag, CSC tracking, replication backlog) at a controlled
+  expire, evict, defrag, CSC tracking, replicas that are behind) at a controlled
   rate for hours to days, with the ADR-0006 allocator-introspection memory model
   so resident bytes are read from the allocator, not summed from logical sizes.
 - A build profile under AddressSanitizer plus LeakSanitizer (ASan/LSan) so an
@@ -64,7 +64,7 @@ exist yet:
   tracking-table size and key count, sampled on a fixed cadence into a
   time-series the trend check consumes.
 - Working implementations of the three subsystems under test (#43, #51, #21)
-  plus the replication path that produces backlog pressure.
+  plus replicas, for which a primary keeps the names of changed keys.
 
 Until the harness can sustain churn for the full horizon and the metric surface
 emits a sampled time-series, any leak or drift claim is an assertion, not a
@@ -102,9 +102,10 @@ design profile, not a measured result):
 - A CLIENT TRACKING stream that registers, invalidates, and churns tracked keys
   past the table cap so spurious-invalidation eviction fires repeatedly, testing
   that the tracked-key table count and bytes settle at the cap (#21).
-- A replication-backlog phase that holds a replica behind far enough to grow the
-  backlog, then lets it drain, asserting the backlog buffer and any per-replica
-  state return to baseline rather than ratcheting upward.
+- A phase in which a replica is held behind, so that its primary has to remember the
+  names of more and more changed keys, up to the limit at which it gives up on them
+  (REPLICATION.md). Then the replica catches up, and the names and all other state for
+  it must be gone rather than ratcheting upward.
 
 Sampled on a fixed cadence into a time-series:
 

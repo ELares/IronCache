@@ -97,14 +97,15 @@ serialization format) which `MIGRATE` uses to move a key's value and is not buil
 ### Slice 5: replication (#77, XL)
 
 Primary/replica with the async default ([REPLICATION.md](REPLICATION.md),
-ADR-0026). A replication stream (PSYNC-like) over the inter-node transport.
-Depends on: inter-node networking. This is the HA tier.
+ADR-0026). Built: a replica copies a whole node (ADR-0036), shard by shard, and gets
+what has changed (ADR-0037).
 
 ### Slice 6: failover + replica reads (#147/#149, XL)
 
 Failure detection, replica promotion/election, and replica-read routing
-([REPLICA_READ.md](REPLICA_READ.md), [NODE_LIFECYCLE.md](NODE_LIFECYCLE.md)).
-Depends on: slice 5 + membership/failure-detection (#74).
+([REPLICA_READ.md](REPLICA_READ.md), [NODE_LIFECYCLE.md](NODE_LIFECYCLE.md)). Built:
+a replica takes over when it hears nothing from its primary any more, and the Raft
+log decides ([REPLICATION.md](REPLICATION.md)).
 
 ## Why the line is drawn here
 

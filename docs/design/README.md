@@ -189,8 +189,8 @@ Specs added as the M1 milestone progresses.
   staircase umbrella binding ADR-0011/0012/0025/0026 (#68).
 - [MIGRATION.md](MIGRATION.md): atomic, snapshot-streamed online slot migration
   without write freeze (single Raft SETSLOT flip, fence cutover) (#75).
-- [REPLICATION.md](REPLICATION.md): offset-based async replication with adaptive
-  disk-spillable backlog and partial resync (#77).
+- [REPLICATION.md](REPLICATION.md): how a replica copies its primary, shard by shard:
+  it gets what has changed, not a log of writes. Also failover, and what can be lost (#77).
 - [REBALANCING.md](REBALANCING.md): rebalancing policy and orchestration (trigger,
   hot-partition detection, throttle, drain/decommission) (#148).
 - [TROUBLESHOOTING_COMMANDS.md](TROUBLESHOOTING_COMMANDS.md): diagnostic commands

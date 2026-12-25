@@ -595,7 +595,10 @@ mod tests {
     /// Do what a shard of the new process has to do, as long as it `is_done` with the questions.
     fn play(link: &UnixStream, mut is_done: impl FnMut(&Question, &UnixStream) -> bool) {
         let mut reader = Reader::new(link);
-        reader.greeting().unwrap();
+        if reader.greeting().is_err() {
+            // Another shard was faster, and with what it said it is all over already.
+            return;
+        }
         while Answer::Done.write(&mut &*link).is_ok() {
             let question = loop {
                 match reader.message() {

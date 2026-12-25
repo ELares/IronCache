@@ -14,7 +14,8 @@
 //!    cluster-enabled node owning zero slots, exactly like the slice-3 no-topology boot). This
 //!    Arc is BOTH `ctx.cluster` (so routing + the CLUSTER projection read committed state with
 //!    NO change to those readers) AND the [`ConfigSm`]'s map (which applies committed entries
-//!    into it). The control-plane task is the sole writer; the shards read concurrently.
+//!    into it, as soon as this node has caught up: [`ConfigSm::held_back`]). The control-plane
+//!    task is the sole writer; the shards read concurrently.
 //! 3. Build the engine ([`RaftNode`]) with [`FileStorage`] (durable, fsync-backed), the
 //!    [`ConfigSm`] over the shared map, the voter set, and the peer bus-address map.
 //! 4. Spawn a DEDICATED OS thread with its own current-thread tokio runtime + `LocalSet`
@@ -180,10 +181,8 @@ fn node_id_map(topo: &ironcache_config::ClusterTopology) -> BTreeMap<String, Nod
 /// client-listener TLS boot, which also fails boot loudly on a bad cert rather than starting a
 /// listener that rejects every peer.
 ///
-/// `pub(crate)`: the replication transport (`crate::replica_attach`) reuses the SAME handle for its
-/// source listener (accept) + the replica/importer dials, so the repl link gets identical TLS +
-/// shared-secret peer authentication to the bus from the same `cluster_tls`/`cluster_secret`/cert/
-/// key/CA config (no new knobs).
+/// `pub(crate)`: the connections over which nodes copy each other's data ([`crate::replication`]) are protected
+/// in the same way as the bus, from the same `cluster_tls`/`cluster_secret`/cert/key/CA config.
 pub(crate) fn build_cluster_security(
     config: &Config,
 ) -> Result<Option<ClusterSecurity>, BootError> {
@@ -580,7 +579,7 @@ fn run_control_plane_thread(
             voters,
             storage,
             raft_config,
-            ConfigSm::new(cluster),
+            ConfigSm::held_back(cluster),
         );
 
         // F1 NODE-ID-SCHEME GUARD: refuse to boot on an in-place upgrade onto state persisted under

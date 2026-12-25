@@ -34,11 +34,11 @@ use dispatch_introspect::{
     cmd_hotkeys, cmd_info, cmd_latency, cmd_memory, cmd_slowlog, keyspace_lines, memory_usage,
 };
 // #625: the connection + server-admin command handlers, relocated verbatim. `dispatch_inner` calls
-// the entrypoints; `ShutdownMode` / `parse_shutdown` / `in_sync_replica_count` are re-exported `pub`
+// the entrypoints; `ShutdownMode` / `parse_shutdown` / `replicas_up_to_date` are re-exported `pub`
 // so the crate root's `pub use dispatch::{...}` keeps resolving them.
 #[path = "dispatch_conn_cmd.rs"]
 mod dispatch_conn_cmd;
-pub use dispatch_conn_cmd::{ShutdownMode, in_sync_replica_count, parse_bgsave, parse_shutdown};
+pub use dispatch_conn_cmd::{ShutdownMode, parse_bgsave, parse_shutdown, replicas_up_to_date};
 use dispatch_conn_cmd::{
     cmd_auth, cmd_bgsave_fallback, cmd_echo, cmd_hello, cmd_lolwut, cmd_persist_lastsave_fallback,
     cmd_ping, cmd_save_fallback, cmd_select, cmd_shutdown_fallback, cmd_wait_fallback,
@@ -147,42 +147,9 @@ pub struct ServerContext {
     /// shared `cluster` map. The handle is the clonable `Send` inbox/status handle, NOT the
     /// `!Send` engine (which lives on its own control-plane thread).
     pub raft: Option<ironcache_raft_net::RaftHandle>,
-    /// The NODE-LEVEL replication status cell (HA-7e), present ONLY in raft-governance mode
-    /// (`raft.is_some()`); `None` for the DEFAULT static path (and every standalone / slice-2/3
-    /// node), so INFO reports the byte-compatible standalone `role:master`/`connected_slaves:0`
-    /// posture and CLUSTER SHARDS the unchanged single-master-at-offset-0-online projection.
-    ///
-    /// When `Some`, the repl tasks (the primary per-replica serve task + the replica control/tail
-    /// task, each a SINGLE WRITER for its half) publish the current role / offsets / link state
-    /// here on the replication cadence (per attach / per shipped batch / per applied op), and the
-    /// serve layer reads a `ReplStatusSnapshot` to render the INFO `# Replication` section +
-    /// CLUSTER SHARDS health/offset. It is a small bag of ATOMICS (no hot-path lock) shared as an
-    /// `Arc`; it is NODE-LEVEL cold state, NEVER touched per stored key, so the data hot path and
-    /// `bytes_per_key` are unaffected. HA-8's promotion gate consumes `ReplNodeStatus::is_in_sync`
-    /// off the same cell.
-    pub repl_status: Option<Arc<ironcache_repl::ReplNodeStatus>>,
-    /// The SOURCE-SIDE in-sync-replica COUNT (ADR-0026, the WRITE-SIDE `min-replicas-to-write`
-    /// guardrail), present ONLY in raft-governance mode (the same gate as `repl_status`); `None`
-    /// for the DEFAULT static path. The primary's per-replica serve tasks maintain it with
-    /// lock-free per-connection deltas (in sync <-> out of sync, on attach / disconnect, behind the
-    /// `min_replicas_max_lag` lag gate); the WRITE path reads it with ONE relaxed atomic load, and
-    /// ONLY when `min_replicas_to_write > 0`, so the default-disabled guardrail leaves the write
-    /// hot path byte-unchanged. It is NODE-LEVEL cold state (one `AtomicUsize`), never touched per
-    /// stored key, so `bytes_per_key` is unaffected.
-    pub in_sync_replicas: Option<Arc<ironcache_repl::InSyncReplicas>>,
-    /// The PER-BOOT replication HISTORY token (the resume identity, distinct from the STABLE
-    /// [`crate::ServerInfo::cluster_node_id`]). Generated ONCE at boot through the determinism seam
-    /// (ADR-0003: drawn from the binary's `SystemEnv` RNG in `serve::run_server`), so it is a NEW
-    /// value on every process restart while the cluster identity stays the same. The primary
-    /// advertises it in the `FullSync` frame; a reconnecting replica REMEMBERS the exact token it
-    /// last synced under and re-advertises it, and the primary RESUMES the incremental tail ONLY on
-    /// an EXACT token match (else a full re-sync). This is the fence against silent divergence: a
-    /// restarted primary resets its offset space to 0 yet kept the stable cluster id, so without a
-    /// per-boot token a replica would resume against a DIFFERENT history and silently keep stale
-    /// data. `None` outside raft-governance mode (the default static path never serves the live
-    /// resume) and in tests that do not exercise the resume gate, where a first-connect replica
-    /// always full-syncs. NODE-LEVEL cold state, never touched per stored key.
-    pub repl_history_id: Option<ironcache_repl::ReplId>,
+    /// What this node knows about its copies: those that its replicas have, and the one that it has of its primary.
+    /// Only a node with [`Self::raft`] has this, since no other one can have replicas.
+    pub replication: Option<Arc<ironcache_repl::status::Replication>>,
     /// The process-wide per-shard metrics registry (OBSERVABILITY.md, #152), present ONLY when
     /// the out-of-band `/metrics` endpoint is enabled (`--metrics-addr` set); `None` on the
     /// DEFAULT path. When `Some`, each shard ADOPTS its pre-allocated cell at boot (so its
@@ -280,6 +247,12 @@ impl ServerContext {
     #[must_use]
     pub fn cluster_mode(&self) -> ClusterMode {
         self.boot.cluster_mode
+    }
+
+    /// Whether this node is a replica. Then only its primary changes its data.
+    #[must_use]
+    pub fn is_replica(&self) -> bool {
+        self.cluster.as_ref().is_some_and(|map| map.is_replica())
     }
 
     /// Which shard of this node has which keys. A node of a cluster has only some of the slots, so its shards
@@ -787,12 +760,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // which owns the runtime + the drain). A documented minor divergence from Redis, which would
         // exit; the serve-layer interception is the live path for every non-MULTI SHUTDOWN.
         b"SHUTDOWN" => cmd_shutdown_fallback(req),
-        // WAIT numreplicas timeout (PROD-9): the LIVE path (block until the replica ack quorum or
-        // the timeout) is handled in the serve layer (it reads the runtime in-sync replica count +
-        // the timer seam). This arm is the EXEC-replay / direct-dispatch fallback: it validates
-        // arity + the integer args and replies the CURRENT in-sync replica count IMMEDIATELY (no
-        // block), which on a single node / no replicas is `:0`. The serve-layer interception is the
-        // live path for every non-MULTI WAIT.
+        // The serve layer can wait. In a transaction, nobody does.
         b"WAIT" => cmd_wait_fallback(ctx, req),
         // Every OTHER command is a KEYED-DATA command (or an unknown token): it touches
         // only store/db/now (+ env for the RNG-drawing members), NO ConnState. The

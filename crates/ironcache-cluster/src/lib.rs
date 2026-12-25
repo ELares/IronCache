@@ -123,6 +123,16 @@ pub struct NodeEntry {
     pub port: u16,
 }
 
+/// What this node is to the others ([`SlotMap::role`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Role {
+    /// Whenever this node gets another primary, or has none any more, it has a role with a higher number. So
+    /// two roles with the same number are one, and it was nothing else in between. A replica has an odd one.
+    pub number: u64,
+    /// The primary of this node, if it is a replica.
+    pub primary: Option<NodeEntry>,
+}
+
 /// The node table and what it knows of each node, behind one lock so a node's addition / removal
 /// (MEET / FORGET), its epoch and its primary are mutated together atomically.
 #[derive(Debug, Clone, Default)]
@@ -137,6 +147,8 @@ struct NodeTable {
     /// For each node that is a replica the id of its primary, parallel to `nodes`. By id, because FORGET
     /// moves the nodes behind the one that it removes. A primary is never a replica itself.
     primaries: Vec<Option<Box<str>>>,
+    /// The id of the primary of THIS node, as it was when the present role began ([`SlotMap::note_role`]).
+    my_primary: Option<Box<str>>,
 }
 
 impl NodeTable {
@@ -272,6 +284,8 @@ pub struct SlotMap {
     /// FORGET exactly like `owner` (an index above the removed shifts down; an index equal to
     /// the removed clears the migration). NEVER read by `owns()`.
     migration_peer: Box<[AtomicU16; CLUSTER_SLOTS as usize]>,
+    /// The number of the role that this node has ([`Role::number`]). Written with `table`.
+    role: AtomicU64,
     /// The index into `table.nodes` of THIS node. An atomic because FORGET can shift indices.
     /// Used ONLY on the cold projection / MOVED / mutation paths; [`owns`](Self::owns) does not
     /// read it (it reads `mine` instead).
@@ -832,6 +846,7 @@ impl SlotMap {
                 nodes: entries,
                 config_epochs,
                 primaries,
+                my_primary: None,
             }),
             mine,
             // A static topology has no replicas.
@@ -841,6 +856,7 @@ impl SlotMap {
             // static routing is byte-unchanged until a SETSLOT MIGRATING/IMPORTING commits.
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
+            role: AtomicU64::new(0),
             self_idx: AtomicU16::new(self_idx_u16),
             my_epoch: AtomicU64::new(0),
             current_epoch: AtomicU64::new(0),
@@ -866,6 +882,7 @@ impl SlotMap {
                 }],
                 config_epochs: vec![0u64],
                 primaries: vec![None],
+                my_primary: None,
             }),
             // A fresh node owns ZERO slots, so the self-ownership bitmap is all-false.
             mine: new_bitmap(),
@@ -875,6 +892,7 @@ impl SlotMap {
             // No migration at boot (HA-6); the cold redirect path stays inert (see the field docs).
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
+            role: AtomicU64::new(0),
             self_idx: AtomicU16::new(0),
             my_epoch: AtomicU64::new(0),
             current_epoch: AtomicU64::new(0),
@@ -945,9 +963,31 @@ impl SlotMap {
     /// The primary of THIS node, if it is a replica.
     #[must_use]
     pub fn my_primary(&self) -> Option<NodeEntry> {
+        self.role().primary
+    }
+
+    /// What this node is to the others.
+    #[must_use]
+    pub fn role(&self) -> Role {
         let table = self.table.lock().expect("slot-map node lock poisoned");
         let me = self.self_idx.load(Ordering::Acquire) as usize;
-        table.primary_of(me).map(|its| table.nodes[its].clone())
+        Role {
+            number: self.role_number(),
+            primary: table.primary_of(me).map(|its| table.nodes[its].clone()),
+        }
+    }
+
+    /// The number of that role, without a lock. Whoever has found that this node [`owns`](Self::owns) a slot
+    /// finds here that it is no replica any more, if it was one before that.
+    #[must_use]
+    pub fn role_number(&self) -> u64 {
+        self.role.load(Ordering::Acquire)
+    }
+
+    /// Whether this node is a replica. This takes no lock, so every command can ask.
+    #[must_use]
+    pub fn is_replica(&self) -> bool {
+        self.role_number() % 2 == 1
     }
 
     /// The id of the primary of the node `node_id`, or `None` if that one is no replica (or not known).
@@ -1422,6 +1462,7 @@ impl SlotMap {
         table.nodes = new_nodes;
         table.config_epochs = new_epochs;
         self.self_idx.store(0, Ordering::Release);
+        self.note_role(&mut table);
         let shares = self.shares(&table);
         for slot in 0..n_slots {
             self.store_owner(slot, owner_of[slot], &shares);
@@ -1606,6 +1647,20 @@ impl SlotMap {
         (0..table.nodes.len()).map(share_of).collect()
     }
 
+    /// Gives the role of this node another number if it has another primary now than before. For whoever holds
+    /// the lock, before the slots change ([`Self::store_owner`], and see [`Self::role_number`]).
+    fn note_role(&self, table: &mut NodeTable) {
+        let me = self.self_idx.load(Ordering::Acquire) as usize;
+        let primary = table.primary_of(me).map(|its| table.nodes[its].id.clone());
+        if primary != table.my_primary {
+            // The next number that is odd for a replica, and even for a node without a primary.
+            let pairs = self.role.load(Ordering::Acquire) / 2 + 1;
+            let number = 2 * pairs + u64::from(primary.is_some());
+            table.my_primary = primary;
+            self.role.store(number, Ordering::Release);
+        }
+    }
+
     /// Stores who owns `slot` ([`UNASSIGNED`]: nobody) and what follows from it for this node. For whoever
     /// holds the lock; `shares` is [`Self::shares`] of the table as it is now.
     ///
@@ -1731,6 +1786,7 @@ impl SlotMap {
         let node = table.find(node_id)?;
         if table.primary_of(node).is_some() && !slots.is_empty() {
             table.stop_copying(node);
+            self.note_role(&mut table);
             self.share_out(&table);
         }
         let shares = self.shares(&table);
@@ -1804,6 +1860,7 @@ impl SlotMap {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let (node, primary) = self.replica_and_primary(&table, node_id, primary_id)?;
         table.copy_from(node, primary);
+        self.note_role(&mut table);
         self.share_out(&table);
         Ok(())
     }
@@ -1827,6 +1884,7 @@ impl SlotMap {
         }
         table.stop_copying(to);
         table.copy_from(from, to);
+        self.note_role(&mut table);
         let shares = self.shares(&table);
         for slot in 0..CLUSTER_SLOTS {
             let owner = self.owner[slot as usize].load(Ordering::Acquire);
@@ -1949,6 +2007,7 @@ impl SlotMap {
         if me > removed {
             self.self_idx.store((me - 1) as u16, Ordering::Release);
         }
+        self.note_role(&mut table);
         Ok(())
     }
 
@@ -2930,6 +2989,68 @@ mod tests {
         // It may choose another one.
         map.set_primary(ID0, ID2).unwrap();
         assert_eq!(copied(&map), [5]);
+    }
+
+    #[test]
+    fn a_role_ends_when_the_primary_is_another_one() {
+        let map = four_nodes(ID0);
+        map.give_slots(&[5, 6], ID1).unwrap();
+        // The number, and whose replica this node is.
+        let role = || {
+            let role = map.role();
+            assert_eq!(role.number, map.role_number());
+            assert_eq!(role.primary, map.my_primary());
+            assert_eq!(role.primary.is_some(), map.is_replica());
+            let primary = role.primary.map_or("-".to_owned(), |its| its.id.into());
+            (role.number, primary)
+        };
+        let first = role();
+        assert_eq!(first.1, "-");
+        // What others are does not matter, and neither do slots.
+        map.set_primary(ID3, ID1).unwrap();
+        map.give_slots(&[7], ID0).unwrap();
+        map.clear_slot_owner(7);
+        map.forget(ID3).unwrap();
+        assert_eq!(role(), first);
+
+        map.set_primary(ID0, ID1).unwrap();
+        let of_id1 = role();
+        assert!(of_id1.0 > first.0 && of_id1.1 == ID1);
+        map.set_primary(ID0, ID1).unwrap();
+        map.give_slots(&[8], ID1).unwrap();
+        assert_eq!(role(), of_id1);
+        // The snapshot of a leader says the same as the map.
+        map.restore_committed(&map.serialize_committed());
+        assert_eq!(role(), of_id1);
+
+        // It takes over, and is a replica of the same node again after that. This is another role.
+        map.fail_over(ID1, ID0).unwrap();
+        let primary = role();
+        assert!(primary.0 > of_id1.0 && primary.1 == "-");
+        let before = map.serialize_committed();
+        map.fail_over(ID0, ID1).unwrap();
+        let again = role();
+        assert!(again.0 > primary.0 && again.1 == ID1);
+
+        // It gets slots of its own.
+        map.give_slots(&[9], ID0).unwrap();
+        let with_slots = role();
+        assert!(with_slots.0 > again.0 && with_slots.1 == "-");
+        map.clear_slot_owner(9);
+        map.set_primary(ID0, ID1).unwrap();
+        map.restore_committed(&before);
+        let restored = role();
+        assert!(restored.0 > with_slots.0 + 1 && restored.1 == "-");
+
+        // The primary goes away, without slots.
+        map.fail_over(ID0, ID1).unwrap();
+        for slot in 0..CLUSTER_SLOTS {
+            map.clear_slot_owner(slot);
+        }
+        let last = role();
+        assert_eq!(last.1, ID1);
+        map.forget(ID1).unwrap();
+        assert!(role().0 > last.0 && role().1 == "-");
     }
 
     #[test]

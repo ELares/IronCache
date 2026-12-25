@@ -62,9 +62,10 @@ three fixed routes. Semantics are in `crates/ironcache/src/metrics_http.rs`.
 |-------|-------------|---------|
 | `GET /livez` | `200` `OK` | Process is up and serving, with all its shards. Set once at end of boot; never flips back. |
 | `GET /livez` | `503` `starting` | Process is still booting (has not reached "ready" in `main`). |
-| `GET /readyz` | `200` `OK` | Load-on-boot is complete for EVERY shard AND (raft mode) a leader is recognized. |
+| `GET /readyz` | `200` `OK` | Load-on-boot is complete for EVERY shard AND (raft mode) a leader is recognized and the node knows the state of the cluster. |
 | `GET /readyz` | `503` `not ready: load-on-boot incomplete` | At least one shard has not finished restoring its snapshot. |
 | `GET /readyz` | `503` `not ready: raft: no leader recognized` | Raft mode: the node has not yet joined a formed cluster / an election is unresolved. |
+| `GET /readyz` | `503` `not ready: raft: the state of the cluster is not known yet` | Raft mode: there is a leader, but this node has not heard from it yet which slots it has. Until then it refuses every key. This only takes a moment after a start. |
 | `GET /metrics` | `200` | Prometheus exposition (see [Key metrics](#key-metrics-to-watch)). |
 | `GET /topology` | `200` (JSON) | Structured membership/slots/epoch/raft state (read-only). |
 
@@ -143,8 +144,9 @@ histogram_quantile(0.99, sum(rate(ironcache_command_duration_seconds_bucket[5m])
 ```
 
 Note: replication is exported both ways. `/metrics` carries `ironcache_replication_link_up`
-(1 healthy / 0 down) and `ironcache_replication_lag_offset` (lag in logical write offsets),
-added in #549; `INFO replication` (below) carries the same signal in RESP form.
+(on a replica: 1 = it is connected with its primary, and has everything) and
+`ironcache_replication_lag_offset` (how many changes a replica lacks); `INFO replication` (below) has
+the same in RESP form.
 
 ### `INFO` sections (RESP)
 
@@ -178,11 +180,14 @@ Load-bearing fields per section:
   `total_error_replies`, `tracking_total_keys`, `tracking_total_items`, `tracking_total_prefixes`.
   When `tracking_total_keys` is at `tracking-table-max-keys`, clients are told to drop copies that
   are still good.
-- `# Replication`: master side `role:master`, `connected_slaves`, and one
-  `slaveN:ip=..,port=..,state=online,offset=..,lag=..` line per replica (the `lag` is the
-  master's `head - replica_acked` view); replica side `role:replica`, `master_host`,
-  `master_port`, `master_link_status` (`up`/`down`), `slave_read_only:1`,
-  `slave_repl_offset`. `master_repl_offset` is reported in both roles.
+- `# Replication`, with the fields of Redis. On a primary: `role:master`, `connected_slaves`, and one line
+  `slaveN:ip=..,port=..,state=..,offset=..,lag=..` per replica. `state` is `online` when the replica has a
+  complete copy (`send_bulk` before that), and `lag` is the age of its copy in seconds.
+  `master_repl_offset` counts the changes of all shards; the `offset` of a replica is the same if it
+  lacks nothing. `min_slaves_good_slaves` is there with `min-replicas-to-write`.
+  On a replica: `role:slave`, `master_host`, `master_port`, `master_link_status` (`up`: it is connected, and
+  has everything), `master_sync_in_progress` (`1` during the first copy), `master_last_io_seconds_ago`,
+  `slave_repl_offset`, `slave_read_only:1`.
 - `# Errorstats`: `errorstat_<CODE>:count=<n>` for each kind of error that clients were sent, such as
   `WRONGTYPE`, `OOM` or `NOPERM`; `ERR` is all that has no kind of its own.
 - `# Keyspace`: `dbN:keys=<n>,expires=<m>,avg_ttl=<ms>` per non-empty DB: its keys, how many of them
@@ -326,9 +331,10 @@ leading token, so the spelling is fixed. The catalog lives in
 | `-ASK <slot> <ip:port>` | Transient migration redirect: the key already moved to the destination while the slot is migrating. Client sends `ASKING` then the command once to the destination. | Expected during an online slot migration; transient. |
 | `-TRYAGAIN Multiple keys request during rehashing of slot` | A multi-key command hit a migrating slot whose keys are split across source and destination. | Transient; the client retries as the migration converges. |
 | `-CROSSSLOT Keys in request don't hash to the same slot` | A multi-key command's keys do not all hash to one slot (cluster mode). | Application must group keys with hash tags `{...}` so multi-key ops stay in one slot. |
-| `-CLUSTERDOWN Hash slot not served` | The addressed slot has no owner (the cluster is not fully covered). | The slot map has a gap; a complete static map is required. `CLUSTER SLOTS` / `CLUSTER INFO`. |
+| `-CLUSTERDOWN Hash slot not served` | The addressed slot has no owner, as far as this node knows. | From one node only (raft mode): it has just started, or cannot reach the others; look at its `/readyz`. From all nodes: the slot map has a gap, see `CLUSTER SLOTS` / `CLUSTER INFO`; `CLUSTER ADDSLOTS` gives the slots to a node. |
 | `-CLUSTERDOWN NOTLEADER <message>` | Raft mode: a change of the cluster was not confirmed. Nobody has led the cluster for 3 seconds, or the leader was lost just now. | It may have been made all the same, so look at `CLUSTER NODES` before you send it again. If it goes on, see [Lost raft quorum](#lost-raft-quorum-no-leader). |
-| `-NOREPLICAS Not enough good replicas to write.` | `min-replicas-to-write` is unmet: fewer in-sync replicas than required. | `INFO replication` (`connected_slaves`, per-replica `lag`). A replica is down or lagging past `min-replicas-max-lag`; recover the replica or relax the guard. |
+| `-NOREPLICAS Not enough good replicas to write.` | Fewer replicas than `min-replicas-to-write` have a recent copy. | `INFO replication`: `connected_slaves`, and `state` and `lag` of each. A replica is away, has not copied everything yet, or its copy is older than `min-replicas-max-lag` seconds; recover it or relax the guard. |
+| `-READONLY You can't write against a read only replica.` | A command for the whole database, such as `FLUSHALL`, was sent to a replica. | Send it to the primary (`INFO replication`, `master_host`). |
 | `-ERR This instance has cluster support disabled` | A CLUSTER mutator (MEET/ADDSLOTS/SETSLOT/...) was run on a `cluster-enabled no` node. | Expected on a standalone node; the CLUSTER introspection verbs still work. |
 
 ### Internal degradation
@@ -480,12 +486,22 @@ indexed below with the file that emits them. Message text is verbatim.
 - INFO `ironcache: the new cluster has the nodes and slots of the configuration now` -> once in the life
   of a cluster, on the node that leads it at that moment.
 
-### Replication link (`crates/ironcache/src/replica_attach.rs`)
-- ERROR `replica-attach: failed to bind repl listener` (fields `listen_addr`, `error`).
-- WARN `replica-attach: repl source rejected a connection that failed the TLS/secret
-  handshake` / `repl source TLS/secret handshake failed` / `repl dial TLS/secret handshake
-  failed` -> a replica could not authenticate the replication link: the shared cluster
-  secret or the TLS material differs between nodes.
+### Replication (`crates/ironcache/src/replication/`)
+- INFO `ironcache: this shard begins to copy from another node`, later `ironcache: this shard has a
+  complete copy now` (fields `shard`, `node`) -> a replica copies everything: it is new, or its
+  primary has been restarted or was away for too long. While it copies, it serves no reads and cannot
+  take over.
+- WARN `ironcache: this shard can't copy from the other node now, and tries again` (fields `shard`,
+  `node`, `why`) -> it does not reach the replication port of its primary (its port + 20000), or that
+  one refuses it. It goes on trying, and says so again only if the reason changes.
+- WARN `ironcache: a node could not connect to copy from this one` (fields `from`, `error`) -> the same,
+  seen by the primary. The cluster secret or the TLS files of the two are different, or somebody
+  else tries to connect.
+- WARN `ironcache: the primary has not said anything for too long, so this replica wants to take its
+  place` (fields `node`, `seconds`) -> an automatic failover. `CLUSTER NODES` shows whether most of the
+  nodes have agreed.
+- The server does not start: `the port for the replicas of this node: ...` -> somebody else uses the port
+  + 20000.
 
 ### Metrics endpoint (`metrics_http.rs`)
 - WARN `metrics: accept error; backing off` (field `error`) -- a transient accept error
@@ -631,7 +647,7 @@ Symptom: clients see constant `-MOVED <slot> <ip:port>` redirects and throughput
 3. If ownership is unstable (a migration or a leadership flap), let it converge; `-ASK` /
    `-TRYAGAIN` during a migration are expected and transient.
 4. If a slot is unowned you will see `-CLUSTERDOWN Hash slot not served` -- the map has a
-   gap; a complete map is required.
+   gap, or the node has just started and does not know the map yet.
 
 ### Lost raft quorum (no leader)
 Symptom: `/readyz` returns `not ready: raft: no leader recognized`, and CLUSTER mutators
@@ -643,7 +659,12 @@ return `-CLUSTERDOWN <message>`.
    `handshake` points at a node with another `cluster_secret`, another `cluster_tls` or another
    version). The cluster bus is the client port + 10000.
 4. Reads/writes on the data path continue where allowed, but config changes wait for a
-   leader; restore the down voters to regain quorum.
+   leader; restore the down voters to regain quorum. Do not restart the nodes that still work:
+   a node that starts without a quorum cannot know whether its slots are still its own, so it
+   refuses every key with `-CLUSTERDOWN Hash slot not served` until it has one.
+5. If the other voters are gone for good, take the data out of the nodes that are left. The `data_dir`
+   of a node has what it saved last, so send it `SAVE` first if it still runs. A server that is started
+   with a copy of that folder and without cluster mode (`cluster_enabled = false`) has all of these keys.
 
 ### Raft node refuses to boot: incompatible node-id scheme (fresh-cluster-only)
 Symptom: after an in-place binary upgrade, a raft-mode node exits at boot with

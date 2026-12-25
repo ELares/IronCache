@@ -61,7 +61,7 @@ pub struct Join {
 }
 
 /// What a shard says to that.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Answer {
     /// The locks are taken, and no watched key has changed.
     Ready,
@@ -72,12 +72,16 @@ enum Answer {
 }
 
 /// Why a transaction cannot run, or a command that needs several shards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// A key the client watches has changed.
     Changed,
     /// A shard takes no writes at the moment.
     Loading,
+    /// Another node has one of the keys now. This is what sends the client there.
+    Elsewhere(ErrorReply),
+    /// It would change all the data of a replica.
+    ReadOnly,
     /// The server is over its memory limit, and a shard that the transaction adds data to can evict
     /// nothing.
     OutOfMemory,
@@ -90,6 +94,8 @@ impl Refusal {
     pub(crate) fn into_error(self) -> ErrorReply {
         match self {
             Refusal::Loading => ErrorReply::loading(),
+            Refusal::Elsewhere(error) => error,
+            Refusal::ReadOnly => ErrorReply::read_only(),
             Refusal::OutOfMemory => ErrorReply::oom(),
             // Without watched keys, nothing has changed.
             Refusal::Unavailable | Refusal::Changed => shard_unavailable_error(),
@@ -151,7 +157,7 @@ impl Session {
             answers.push(answer_of(answer).await);
         }
         if let Some(refusal) = answers.iter().find_map(|answer| match answer {
-            Answer::Refused(refusal) => Some(*refusal),
+            Answer::Refused(refusal) => Some(refusal.clone()),
             Answer::Ready | Answer::Busy => None,
         }) {
             return Err(refusal);
@@ -220,12 +226,11 @@ impl Seats {
 
     /// Take part with the locks `held` on the client's own shard, if it got them.
     fn sit_down_here(&mut self, ctx: &ServerContext, part: &Part, held: Option<Held>) -> Answer {
-        let Some(held) = held else {
+        if held.is_none() {
             return Answer::Busy;
-        };
-        let answer = check(ctx, &held, &part.watched, part.room);
-        self.here = Some(held);
-        answer
+        }
+        self.here = held;
+        check(ctx, part)
     }
 
     /// Ask another shard to take part. Returns where its answer will arrive.
@@ -269,9 +274,9 @@ async fn answer_of(answered: oneshot::Receiver<Answer>) -> Answer {
         .unwrap_or(Answer::Refused(Refusal::Unavailable))
 }
 
-/// Whether a transaction that has its locks on this shard can go ahead.
-fn check(ctx: &ServerContext, held: &Held, watched: &[WatchEntry], room: u64) -> Answer {
-    match coordinator::let_in(ctx, || held.writes(), || room, watched) {
+/// Whether a transaction that has the locks for its `part` on this shard can go ahead.
+fn check(ctx: &ServerContext, part: &Part) -> Answer {
+    match coordinator::let_in(ctx, || part.locks.clone(), || part.room, &part.watched) {
         Ok(()) => Answer::Ready,
         Err(refusal) => Answer::Refused(refusal),
     }
@@ -298,10 +303,11 @@ pub(crate) fn join(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, join:
         } = join;
         let held = match held {
             Some(held) => held,
-            None => locks::take(part.locks).await,
+            None => locks::take(part.locks.clone()).await,
         };
-        let ready = check(&ctx, &held, &part.watched, part.room);
-        if answer.send(ready).is_ok() && ready == Answer::Ready {
+        let ready = check(&ctx, &part);
+        let goes_ahead = ready == Answer::Ready;
+        if answer.send(ready).is_ok() && goes_ahead {
             while let Some(work) = work.recv().await {
                 coordinator::run_shard_work(&ctx, &inbox, shard_index, work, None, true);
             }

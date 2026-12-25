@@ -157,23 +157,19 @@ pub(crate) fn cmd_shutdown_fallback(req: &Request) -> Value {
     }
 }
 
-/// The CURRENT number of in-sync replicas (PROD-9 WAIT): the runtime quorum count the WAIT
-/// command reports + the serve layer blocks on. `ctx.in_sync_replicas` is `Some` only in
-/// raft-governance mode; on a single node / standalone (the default), it is `None`, so the
-/// count is `0` (no replica has acknowledged anything), exactly the value `WAIT N timeout`
-/// returns once it times out with no replicas.
+/// How many replicas have everything that has changed by now.
 #[must_use]
-pub fn in_sync_replica_count(ctx: &ServerContext) -> i64 {
-    ctx.in_sync_replicas
-        .as_ref()
-        .map_or(0, |c| i64::try_from(c.count()).unwrap_or(i64::MAX))
+pub fn replicas_up_to_date(ctx: &ServerContext) -> i64 {
+    let replication = ctx.replication.as_ref();
+    let count = replication.map_or(0, |replication| replication.count_up_to_date());
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
-/// `WAIT numreplicas timeout` where it does not wait: in a transaction. As in Redis it replies with the
-/// CURRENT count of in-sync replicas. (Anywhere else the serve layer handles it, which can wait.)
+/// `WAIT numreplicas timeout` where it does not wait: in a transaction. As in Redis it replies with how many replicas
+/// there are now that have everything. (Anywhere else the serve layer handles it, which can wait.)
 pub(crate) fn cmd_wait_fallback(ctx: &ServerContext, req: &Request) -> Value {
-    match crate::cmd_block::parse_wait(req) {
-        Ok(_) => Value::Integer(in_sync_replica_count(ctx)),
+    match crate::cmd_block::parse_wait(req, ctx.is_replica()) {
+        Ok(_) => Value::Integer(replicas_up_to_date(ctx)),
         Err(error) => Value::error(error),
     }
 }

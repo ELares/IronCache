@@ -128,6 +128,18 @@ impl LockSet {
         self.keys.iter().map(|(key, _)| key.as_ref())
     }
 
+    /// The same, each with what happens to it.
+    pub(crate) fn uses(&self) -> impl Iterator<Item = (&[u8], Access)> {
+        self.keys
+            .iter()
+            .map(|(key, access)| (key.as_ref(), *access))
+    }
+
+    /// Whether the whole shard is locked for writing.
+    pub(crate) fn changes_everything(&self) -> bool {
+        self.whole == Some(Access::Write)
+    }
+
     /// Whether there is nothing to lock.
     pub(crate) fn is_empty(&self) -> bool {
         self.whole.is_none() && self.keys.is_empty()
@@ -135,7 +147,7 @@ impl LockSet {
 
     /// Whether anything in the set is locked for writing.
     pub(crate) fn writes(&self) -> bool {
-        self.whole == Some(Access::Write) || self.writes_a_key()
+        self.changes_everything() || self.writes_a_key()
     }
 
     fn writes_a_key(&self) -> bool {
@@ -439,13 +451,6 @@ thread_local! {
 pub(crate) struct Held {
     request: u64,
     set: LockSet,
-}
-
-impl Held {
-    /// Whether anything is locked for writing.
-    pub(crate) fn writes(&self) -> bool {
-        self.set.writes()
-    }
 }
 
 impl Drop for Held {

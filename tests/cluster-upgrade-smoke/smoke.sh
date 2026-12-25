@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # #630 CLUSTER ROLLING-UPGRADE DOCKER SMOKE: proves `ironcache upgrade --cluster` end to end on a
-# live 3-node raft cluster under write load -- replica-first, RPO=0 failover-freeze, primary LAST.
+# live 3-node raft cluster under write load, with containers and two different versions.
 #
-# It asserts the four properties the decomposed CI + DST cannot (they stub the live signals):
-#   1. the driver reports SUCCESS,
+#   1. the command reports SUCCESS,
 #   2. EVERY node (incl. the OLD PRIMARY) actually reaches the target version (regression gate for
 #      #733: the old primary must not be silently left on the old binary),
 #   3. ZERO acked-write loss across the roll (RPO=0),
-#   4. ZERO writer outages during the roll (zero-downtime).
+#   4. at most a short pause for the writer.
 #
 # Prereqs: a Linux docker engine + `./build.sh` already run (populates bin/). On Apple Silicon use
 # colima/lima and set IC_DOCKER_BIN to your docker-CLI dir if it is not already on PATH.
@@ -56,15 +55,15 @@ echo "== starting the load writer =="
 docker run -d --name ic630-load --network "$NET" -e DURATION="${DURATION:-90}" \
   -v "$HERE/load.sh":/load.sh -v "$HERE/out":/out redis:7-alpine sh /load.sh >/dev/null
 
-# --- 4. RUN THE ROLL: ironcache upgrade --cluster, in-network, via the CommandUpgrader actuator ---
-echo "== running: ironcache upgrade --cluster (v1 -> v2, replica-first, RPO=0 fence) =="
+# --- 4. RUN THE ROLL: ironcache upgrade --cluster, in-network; recreate.sh replaces a container ---
+echo "== running: ironcache upgrade --cluster (v1 -> v2) =="
 driver_rc=0
 docker run --rm --network "$NET" \
   -v /var/run/docker.sock:/var/run/docker.sock -v "$HERE":"$HERE" \
   -v "$HERE/bin/ironcache-v2":/usr/local/bin/ironcache -w "$HERE" \
   ic630-driver ironcache upgrade --cluster --inventory inventory.toml --to 2.0.0 \
     --actuator-command "bash $HERE/recreate.sh {target}" || driver_rc=$?
-[ "$driver_rc" = 0 ] || fail "the driver exited non-zero ($driver_rc)"
+[ "$driver_rc" = 0 ] || fail "the command exited non-zero ($driver_rc)"
 
 # --- 5. stop the writer, verify zero loss --------------------------------------------------------
 docker wait ic630-load >/dev/null 2>&1 || true
@@ -77,23 +76,25 @@ lost=$(printf '%s' "$verify_line" | sed -n 's/.*lost=\([0-9]*\).*/\1/p')
 echo "  $verify_line"
 
 # --- 6. assert the properties --------------------------------------------------------------------
-# The RPO=0 GUARANTEE is zero acked-write LOSS. It is NOT zero write-outage: the failover-freeze
-# fence deliberately CLIENT PAUSE WRITEs the old primary for the drain window, and this single-entry
-# writer additionally blips when its entry node (node-1) is recreated as the last upgrade step. So a
-# BRIEF, BOUNDED write-pause is expected + correct; a SUSTAINED outage (a large fraction of writes)
-# would mean the cluster went unavailable, which is the real failure to catch.
+# The RPO=0 GUARANTEE is zero acked-write LOSS. It is NOT zero write-outage: writes wait while a
+# replica takes over (CLIENT PAUSE), and this single-entry writer additionally blips when its entry
+# node (node-1) is recreated as the last upgrade step. So a BRIEF, BOUNDED write-pause is expected +
+# correct; a SUSTAINED outage (a large fraction of writes) would mean the cluster went unavailable,
+# which is the real failure to catch.
 v1=$(rc ironcache-1 INFO server | sed -n 's/.*ironcache_version:\([0-9.]*\).*/\1/p' | tr -d '\r')
+v2=$(rc ironcache-2 INFO server | sed -n 's/.*ironcache_version:\([0-9.]*\).*/\1/p' | tr -d '\r')
 v3=$(rc ironcache-3 INFO server | sed -n 's/.*ironcache_version:\([0-9.]*\).*/\1/p' | tr -d '\r')
 acked=$(wc -l < out/acked.txt | tr -d ' ')
-echo "== post-roll: node-1=$v1 node-3=$v3 acked=$acked lost=${lost:-?} outages=${outages:-?} =="
+echo "== post-roll: node-1=$v1 node-2=$v2 node-3=$v3 acked=$acked lost=${lost:-?} outages=${outages:-?} =="
 [ "$v1" = 2.0.0 ] || fail "node-1 (old primary) not on target: $v1 (regression of #733)"
+[ "$v2" = 2.0.0 ] || fail "node-2 (no data) not on target: $v2"
 [ "$v3" = 2.0.0 ] || fail "node-3 not on target: $v3"
 [ "${lost:-1}" = 0 ] || fail "acked-write loss: lost=$lost (RPO>0)"
 # Sanity bound on the write-pause: outages must be a small fraction of acked writes (< 5%), i.e. a
 # brief pause, not a sustained outage. (Zero data loss is asserted above; this only rules out a
 # cluster-down window.)
 if [ "${outages:-1}" -gt "$(( (acked + 1) / 20 ))" ]; then
-  fail "write-pause too long: outages=$outages vs acked=$acked (> 5%: looks like a sustained outage, not the failover freeze)"
+  fail "write-pause too long: outages=$outages vs acked=$acked (> 5%: looks like a sustained outage, not a failover)"
 fi
 
 echo "SMOKE PASS: rolling upgrade v1->v2 complete -- every node on target, 0 acked-write loss, brief write-pause (outages=${outages:-0}/${acked})."

@@ -100,8 +100,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 - **Save policy**: `save_interval_secs` + `save_min_changes` (the Redis
   `save <seconds> <changes>` cadence), with a final save on graceful shutdown.
 - **Write-side durability bound** in a cluster: `min-replicas-to-write` /
-  `min-replicas-max-lag` (Redis-style, default off) refuses a write (`-NOREPLICAS`)
-  unless enough replicas are in sync, bounding the failover loss window.
+  `min-replicas-max-lag` (as in Redis, off by default) refuses a write (`-NOREPLICAS`)
+  unless enough replicas have a recent copy, bounding the failover loss window.
 
 ### Clustering and high availability (opt-in)
 
@@ -110,13 +110,14 @@ approaches, and adversarially verify every load-bearing claim before trusting it
   the Raft log; only the cluster control state does.
 - **Slot routing**: CRC16 slot hashing (Redis-identical), with `-MOVED` and `-ASK`
   redirects exactly like Redis Cluster.
-- **Replication**: asynchronous, with a forkless full-sync. A replica has a copy of
-  everything that its primary has, and serves bounded-staleness **replica reads** (a
-  `READONLY` client reads a replica only while it is within the lag bound, otherwise the
-  read `MOVED`s to the owner).
-- **Automatic failover**: an in-sync replica is promoted through a committed
-  `FailOver` entry (a stale replica is never promoted); the committed apply is
-  the fence, so a promotion never creates two owners.
+- **Replication**: asynchronous, without a fork. A replica has a copy of everything that
+  its primary has. Each shard gets its data straight from the shards of the primary that
+  have it, and after a broken connection only what has changed meanwhile. A replica serves
+  **reads** to clients that have sent `READONLY`, as long as its copy is recent; otherwise
+  it sends them to the primary (`-MOVED`).
+- **Automatic failover**: when a primary says nothing any more, a replica with a complete
+  copy takes its place through a committed `FailOver` entry. The committed apply is the
+  fence, so there are never two owners of a slot.
 - **Online slot migration**: `MIGRATING` / `IMPORTING` + `ASK` / `ASKING` + a single
   committed ownership flip, with zero downtime and exactly one owner at the flip
   boundary.
@@ -125,10 +126,9 @@ approaches, and adversarially verify every load-bearing claim before trusting it
   `cluster_state:ok` with no operator `CLUSTER MEET` / `ADDSLOTS`; the auto-apply is
   fresh-only and idempotent, so a restart never re-bootstraps.
 - **Robustness**: Pre-Vote and check-quorum, a chunked `InstallSnapshot` path to
-  catch up a far-behind or newly added node, a disk-backed (spillable) replication
-  backlog with incremental resume, runtime voter-set reconfiguration with learners,
-  and leader-hint forwarding (a follower forwards a cluster proposal to the leader and
-  relays the commit).
+  catch up a far-behind or newly added node, runtime voter-set reconfiguration with
+  learners, and leader-hint forwarding (a follower forwards a cluster proposal to the
+  leader and relays the commit).
 - **Split-brain fence**: slot ownership moves only through the committed Raft log, and
   every change bumps a monotonic config epoch, so there is never a committed state
   with two owners of a slot. The failure-prone paths are proven in a deterministic
@@ -192,8 +192,8 @@ full contract.
 - **Three upgrade shapes**: the in-place single-node upgrade above (fed from a local
   release archive (`--binary`), a `--from-url` tarball, or `--to <TAG>|latest` fetched from GitHub
   Releases); a whole-cluster rolling upgrade (`ironcache upgrade --cluster
-  --inventory <FILE> --to <TAG>`: replicas first, promote an in-sync replica behind
-  the failover freeze, old primary last, `--dry-run` to preview the plan); and a
+  --inventory <FILE> --to <TAG>`: before a primary is restarted, a replica takes its
+  place, and no confirmed write is lost; `--dry-run` shows all steps); and a
   **live upgrade**: after a `SIGUSR1`, a server with a `handoff_socket` starts a new
   process and hands everything over to it while it goes on serving its clients. They have
   to connect again once, and writes are refused for some milliseconds. The operator runbook

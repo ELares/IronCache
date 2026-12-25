@@ -1835,10 +1835,9 @@ fn figure_8_commit_safety() {
 // does; a single voter commits on append; and an uncommitted entry overwritten by a
 // new leader is detectable (so the adapter can fail its parked ack).
 
-/// N=1: a single-voter leader is its own majority, so a proposed entry commits the
+/// N=1: a single-voter leader is its own majority, so an entry commits the
 /// instant it is appended, and `propose` returns the assigned index with the same
-/// step recording `committed_through == index` (the adapter resolves promptly, the
-/// same observable timing as before this change).
+/// step recording `committed_through == index` (the adapter resolves promptly).
 #[test]
 fn single_voter_commits_on_append() {
     let voters: BTreeSet<NodeId> = [NodeId(1)].into_iter().collect();
@@ -1848,37 +1847,24 @@ fn single_voter_commits_on_append() {
     let now = Monotonic::from_since_origin(Duration::ZERO);
 
     // Time out -> become candidate -> self-elect (a 1-voter majority is itself). The
-    // election appends a term no-op at index 1 but does NOT run the commit rule on the
-    // winning step (maybe_become_leader broadcasts + arms heartbeat only), so nothing
-    // is committed yet -- exactly the pre-existing engine behaviour, unchanged here.
+    // election appends a term no-op at index 1, and that commits at once, too: nobody is
+    // going to answer, so there is no later step that could do it.
     let mut out = Effects::new();
     node.on_timer(now, &mut rng, ELECTION_TIMEOUT, &mut out);
     assert!(node.is_leader(), "the lone voter self-elects");
-    assert_eq!(
-        node.commit_index(),
-        0,
-        "the election step runs no commit rule"
-    );
-    assert_eq!(
-        out.committed_through, None,
-        "no commit advanced on the winning step"
-    );
+    assert_eq!(node.commit_index(), 1, "N=1 commits its own no-op");
+    assert_eq!(out.committed_through, Some(1));
 
     // A client proposal commits ON APPEND: propose() runs maybe_advance_commit, and a
     // single voter is its own majority, so the proposal (index 2) commits within THIS
-    // step -- carrying the index-1 no-op with it -- so commit jumps to 2 and the step
-    // records committed_through == 2. The parked ack therefore resolves promptly, the
-    // same observable timing as the old commit-on-append behaviour for N=1.
+    // step, and the step records committed_through == 2. The parked ack therefore
+    // resolves promptly.
     let mut out = Effects::new();
     let index = node
         .propose(payload(7), now, &mut rng, &mut out)
         .expect("leader accepts the proposal");
     assert_eq!(index, 2, "the proposal lands at index 2");
-    assert_eq!(
-        node.commit_index(),
-        2,
-        "N=1 commits the proposal (and the no-op below it) on append"
-    );
+    assert_eq!(node.commit_index(), 2, "N=1 commits the proposal on append");
     assert_eq!(
         out.committed_through,
         Some(2),
@@ -2592,7 +2578,11 @@ fn log_terms(node: &RaftNode<MemStorage>) -> Vec<u64> {
 /// Used by the legacy hand-driven election unit tests so they reach candidacy without
 /// each having to spell out the pre-vote handshake. (Single-voter clusters self-promote
 /// straight through, so they do not need this.)
-fn time_out_to_candidate(node: &mut RaftNode<MemStorage>, granter: NodeId, now: Monotonic) {
+fn time_out_to_candidate<M: StateMachine>(
+    node: &mut RaftNode<MemStorage, M>,
+    granter: NodeId,
+    now: Monotonic,
+) {
     let mut rng = ZeroRng;
     node.on_timer(now, &mut rng, ELECTION_TIMEOUT, &mut Effects::new());
     // The pre-vote round targets current_term + 1; grant it from one peer to reach quorum.
@@ -2850,6 +2840,30 @@ fn leader_id_tracks_accept_and_clears_on_election_start() {
         None,
         "starting an election clears the recognized leader"
     );
+}
+
+#[test]
+fn a_node_that_is_cut_off_knows_no_leader() {
+    let heartbeat = |node: &mut RaftNode<MemStorage>, term| {
+        let (mut rng, mut out) = (ZeroRng, Effects::new());
+        let (now, leader) = (Monotonic::ZERO, NodeId(1));
+        node.on_append_entries(now, &mut rng, term, leader, 0, 0, Vec::new(), 0, &mut out);
+    };
+    let mut node = follower_with_log(2, 5, &[]);
+    heartbeat(&mut node, 5);
+    assert_eq!(node.leader_id(), Some(NodeId(1)));
+
+    // It hears nothing for a while, and asks the others whether they would vote for it. Nobody answers.
+    for _ in 0..3 {
+        let (mut rng, mut out) = (ZeroRng, Effects::new());
+        node.on_timer(Monotonic::ZERO, &mut rng, ELECTION_TIMEOUT, &mut out);
+        assert_eq!(count_pre_votes(&out), 2);
+        assert_eq!((node.current_term(), node.leader_id()), (5, None));
+    }
+
+    // The leader is back.
+    heartbeat(&mut node, 5);
+    assert_eq!(node.leader_id(), Some(NodeId(1)));
 }
 
 #[test]
@@ -4353,10 +4367,9 @@ fn slot_ownership_under_partition() {
 // DATA LOSS (promoting a stale replica). These scenarios prove the APPLY-side
 // fence: across an entire partition/heal failover timeline, NO two nodes ever
 // `owns()` a slot at the SAME committed state, and the epoch advances on the
-// promotion. The pure engine here has no replication link, so it always feeds an
+// promotion. The pure engine here has no replication, so it always feeds an
 // in-sync candidate; the DATA-LOSS half (a too-stale replica is NEVER proposed)
-// is the LAG GATE, proven directly where it lives by the unit test
-// `ironcache::replica_attach::tests::promotion_proposal_lag_gate_refuses_a_stale_replica`.
+// is proven where it lives, by the unit tests of `ironcache::replication::control`.
 // =====================================================================
 
 /// THE SPLIT-BRAIN ASSERTION (the merge-blocker): NO two nodes ever have
@@ -4473,13 +4486,10 @@ fn run_to_leader_in_group(
 /// (`assert_at_most_one_owner_per_slot`) and the epoch-monotonic checker run at
 /// EVERY quiescent step throughout.
 ///
-/// The lag gate is modeled at the DECISION LEVEL: the pure engine has no
-/// replication link, so the test plays the role of HA-8's failover controller and
-/// promotes ONLY the replica it has marked in-sync (`in_sync_replica`); it asserts
-/// a too-stale replica (`stale_replica`) is NEVER named in a promotion. This is the
-/// same gate `replica_is_in_sync` enforces in production (the controller proposes
-/// FailOver only for an in-sync candidate); here we prove the COMMITTED
-/// PROMOTION itself is split-brain-safe given that gate.
+/// The engine knows nothing of how much a replica has. In a server only a replica with a complete copy proposes
+/// itself (`replication/control.rs` of the `ironcache` crate). So the test does the same: it proposes only
+/// `in_sync_replica`, never `stale_replica`, and proves that the COMMITTED PROMOTION itself is split-brain-safe
+/// then.
 #[allow(clippy::too_many_lines)]
 fn run_failover_split_brain_gate(
     seed: u64,
@@ -4695,16 +4705,6 @@ fn failover_split_brain_gate() {
         }
     }
 }
-
-// THE LAG GATE (no data loss): a too-stale replica is NEVER promoted. The gate
-// PREDICATE itself (`ironcache_repl::replica_is_in_sync`: link up AND lag <=
-// max_lag, the only promotion-eligible state) is unit-tested in
-// `ironcache-repl/src/lag.rs` (`in_sync_true_only_when_up_and_within_lag`), and is
-// NOT re-tested here to keep the pure engine crate free of an `ironcache-repl`
-// dependency. The split-brain DST gate above models that gate at the DECISION level
-// -- the failover controller (the test) promotes ONLY the in-sync replica and
-// asserts it never names the stale one -- which is exactly how the production
-// controller consumes the predicate before proposing a `FailOver`.
 
 // =====================================================================
 // HA-6: ONLINE SLOT MIGRATION -- THE CRASH-AT-FLIP GATE.
@@ -6413,4 +6413,199 @@ fn leader_slices_snapshot_into_bounded_chunks() {
         Some(4),
         "the next chunk continues from the acked offset"
     );
+}
+
+// =====================================================================
+// After a start: when has a node applied everything that was committed before it?
+// =====================================================================
+
+/// Notes which entries it is given, and when it is told that these were all.
+#[derive(Debug, Default)]
+struct Told(Vec<String>);
+
+impl StateMachine for Told {
+    fn apply(&mut self, entry: &LogEntry) {
+        self.0.push(entry.index.to_string());
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.0.join(" ").into_bytes()
+    }
+
+    fn restore(&mut self, data: &[u8]) {
+        self.0 = vec![String::from_utf8(data.to_vec()).unwrap()];
+    }
+
+    fn caught_up(&mut self) {
+        self.0.push("all".to_owned());
+    }
+}
+
+/// The node `id` of a cluster of `voters` nodes, just started. `terms` are those of the entries in its log.
+fn started_again(id: u64, voters: u64, terms: &[u64]) -> RaftNode<MemStorage, Told> {
+    let mut storage = MemStorage::new();
+    storage.set_current_term(terms.last().copied().unwrap_or_default());
+    for (index, &term) in (1..).zip(terms) {
+        storage.append(noop(term, index));
+    }
+    let voters = (1..=voters).map(NodeId).collect();
+    let config = RaftConfig::default();
+    RaftNode::with_state_machine(NodeId(id), voters, storage, config, Told::default())
+}
+
+/// What the state machine was told so far.
+fn told(node: &RaftNode<MemStorage, Told>) -> String {
+    let told = &node.state_machine().0;
+    assert_eq!(node.has_caught_up(), told.contains(&"all".to_owned()));
+    told.join(" ")
+}
+
+/// Node 1 leads in term 3. It sends the entries after `last` (index and term), and says up to where they are
+/// committed.
+fn hear_from_the_leader(
+    node: &mut RaftNode<MemStorage, Told>,
+    last: (u64, u64),
+    entries: Vec<LogEntry>,
+    committed: u64,
+) {
+    node.on_append_entries(
+        Monotonic::ZERO,
+        &mut ZeroRng,
+        3,
+        NodeId(1),
+        last.0,
+        last.1,
+        entries,
+        committed,
+        &mut Effects::new(),
+    );
+}
+
+#[test]
+fn a_follower_has_caught_up_once_it_has_what_the_leader_has_committed_in_its_term() {
+    // The leader has been started again, too, and does not know of any commit. Then its own first entry is committed.
+    let mut node = started_again(2, 3, &[1, 1, 2]);
+    hear_from_the_leader(&mut node, (3, 2), vec![noop(3, 4)], 0);
+    assert_eq!(told(&node), "");
+    hear_from_the_leader(&mut node, (4, 3), vec![], 4);
+    assert_eq!(told(&node), "1 2 3 4 all");
+    // It is told only once.
+    hear_from_the_leader(&mut node, (4, 3), vec![noop(3, 5)], 5);
+    assert_eq!(told(&node), "1 2 3 4 all 5");
+
+    // The leader was a follower before. It knows that the second entry is committed, but not yet that the third is.
+    let mut node = started_again(2, 3, &[1, 1, 2]);
+    hear_from_the_leader(&mut node, (3, 2), vec![noop(3, 4)], 2);
+    assert_eq!(told(&node), "1 2");
+    hear_from_the_leader(&mut node, (4, 3), vec![], 4);
+    assert_eq!(told(&node), "1 2 3 4 all");
+}
+
+#[test]
+fn a_follower_that_lacks_entries_has_not_caught_up() {
+    let mut node = started_again(2, 3, &[1]);
+    hear_from_the_leader(&mut node, (1, 1), vec![noop(1, 2), noop(3, 3)], 5);
+    assert_eq!(told(&node), "1 2 3");
+    hear_from_the_leader(&mut node, (3, 3), vec![noop(3, 4), noop(3, 5)], 5);
+    assert_eq!(told(&node), "1 2 3 4 5 all");
+
+    // Here the leader does not have the next entry in its log any more. The snapshot has everything up to the eighth,
+    // but only the leader's next message says whether that is all.
+    let mut node = started_again(2, 3, &[1]);
+    let snapshot = RaftMsg::InstallSnapshot {
+        term: 3,
+        leader_id: NodeId(1),
+        last_included_index: 8,
+        last_included_term: 3,
+        offset: 0,
+        data: b"1 to 8".to_vec(),
+        done: true,
+        voters: BTreeSet::new(),
+        learners: BTreeSet::new(),
+    };
+    let mut out = Effects::new();
+    node.on_message(Monotonic::ZERO, &mut ZeroRng, NodeId(1), snapshot, &mut out);
+    assert_eq!(told(&node), "1 to 8");
+    hear_from_the_leader(&mut node, (8, 3), vec![noop(3, 9)], 9);
+    assert_eq!(told(&node), "1 to 8 9 all");
+}
+
+#[test]
+fn a_leader_has_caught_up_once_an_entry_of_its_term_is_committed() {
+    let mut node = started_again(1, 3, &[1, 1, 2]);
+    let now = Monotonic::ZERO;
+    time_out_to_candidate(&mut node, NodeId(2), now);
+    let term = node.current_term();
+    let vote = RaftMsg::RequestVoteResp {
+        term,
+        vote_granted: true,
+    };
+    node.on_message(now, &mut ZeroRng, NodeId(2), vote, &mut Effects::new());
+    assert!(node.is_leader());
+    assert_eq!(told(&node), "");
+    // Another node has the third entry. That is a majority, but it proves nothing for an entry of an older term.
+    for (match_index, expected) in [(3, ""), (4, "1 2 3 4 all")] {
+        let answer = RaftMsg::AppendEntriesResp {
+            term,
+            success: true,
+            match_index,
+        };
+        node.on_message(now, &mut ZeroRng, NodeId(2), answer, &mut Effects::new());
+        assert_eq!(told(&node), expected);
+    }
+}
+
+/// Nobody answers a node that is alone in its cluster. It is a majority by itself.
+#[test]
+fn a_node_that_is_alone_has_caught_up_when_it_is_elected() {
+    let mut node = started_again(1, 1, &[1, 1, 2]);
+    assert_eq!(told(&node), "");
+    let mut out = Effects::new();
+    node.on_timer(Monotonic::ZERO, &mut ZeroRng, ELECTION_TIMEOUT, &mut out);
+    assert!(node.is_leader());
+    assert_eq!(told(&node), "1 2 3 4 all");
+}
+
+/// A node that joined later is not among the voters with which it starts, only in its log. After a start of the whole
+/// cluster it does not know at first that this entry is committed. If it is elected, that must not look as if it had
+/// been removed.
+#[test]
+fn a_node_that_joined_later_stays_the_leader_after_a_start_of_the_whole_cluster() {
+    let mut storage = MemStorage::new();
+    storage.set_current_term(1);
+    storage.append(noop(1, 1));
+    storage.append(LogEntry {
+        term: 1,
+        index: 2,
+        payload: EntryPayload::ConfigChange(MembershipChange::AddVoter(NodeId(4))),
+    });
+    let others = (1..=3).map(NodeId).collect();
+    let mut node = RaftNode::new(NodeId(4), others, storage, RaftConfig::default());
+    assert_eq!(node.voters().len(), 4);
+
+    let now = Monotonic::ZERO;
+    time_out_to_candidate(&mut node, NodeId(1), now);
+    let mut hear = |from: u64, msg: RaftMsg| {
+        node.on_message(now, &mut ZeroRng, NodeId(from), msg, &mut Effects::new());
+        (node.is_leader(), node.commit_index())
+    };
+    let pre_vote = RaftMsg::PreVoteResp {
+        term: 2,
+        vote_granted: true,
+    };
+    assert_eq!(hear(2, pre_vote), (false, 0));
+    let vote = RaftMsg::RequestVoteResp {
+        term: 2,
+        vote_granted: true,
+    };
+    assert_eq!(hear(1, vote.clone()), (false, 0));
+    assert_eq!(hear(2, vote), (true, 0));
+    // Two of four have the leader's own entry, the third one. That is no majority. With the next one it is.
+    let answer = RaftMsg::AppendEntriesResp {
+        term: 2,
+        success: true,
+        match_index: 3,
+    };
+    assert_eq!(hear(1, answer.clone()), (true, 0));
+    assert_eq!(hear(2, answer), (true, 3));
 }

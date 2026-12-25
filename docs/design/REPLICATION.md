@@ -1,29 +1,25 @@
-# Design: Offset-based async replication with an adaptive disk-spillable backlog
+# Design: Replicas that get what has changed
 
-Issue: #77. Decisions: ADR-0026 (asynchronous primary/replica is the default, WAIT
-is a bounded durability floor not a consistency mode; the loss window is named and
-guardrails ship on), ADR-0036 (a replica copies a whole node). Related: #76 (the
-consistency-model decision ADR-0026 records), SNAPSHOT.md (#60, the forkless
-diskless full-sync stream this reuses as its bulk channel), CONTROL_PLANE.md (#73,
-where consensus and failover live, out of scope here), MIGRATION.md (#75, whose
-per-slot mutation stream shares this offset-cursor shape), DISTRIBUTION.md (#68,
-clustering umbrella), #147 (replica-read contract), #78 (the opt-in
-strongly-consistent tier layered on this baseline).
+Issues: #77 (replication), #365 (what a primary knows about its replicas).
+Decisions: ADR-0026 (replication is asynchronous, and `WAIT` limits what can be lost
+without being strong consistency), ADR-0036 (a replica copies a whole node), ADR-0037
+(it gets what has changed, not a log of writes). Related: REPLICA_READ.md (#147, reading
+from a replica), CONTROL_PLANE.md (#73, the Raft log, which says who copies whom),
+MIGRATION.md (#75), LIVE_UPGRADE.md (a new process copies the old one in much the same
+way), #78 (an opt-in tier with strong consistency, which is not built).
 
 ## Goal and scope
 
-Primary-to-replica replication that survives a brief disconnect without forcing a
-full resync, sizes its catch-up buffer to the write rate instead of a fixed RAM
-cap, and shares one streaming path with the forkless snapshot. Concretely: a
-(replid, byte-offset) stream with partial resync on reconnect, an adaptive
-backlog ring that spills to disk past a RAM cap, a PSYNC2-generalized checkpoint
-ring so promotion does not cascade full resyncs, and an opt-in diskless
-dual-channel full-sync that reuses the SNAPSHOT.md stream. Scope is asynchronous
-replication only, which ADR-0026 fixes as the default; the model is best-effort,
-not CP, and acknowledged-but-unreplicated writes can be lost on failover
-[redis-cluster-async-replication]. Consensus, failover, and the
-strong-consistency tier are out of scope (CONTROL_PLANE.md #73, #78), as is the
-read contract (#147).
+In a cluster with Raft (`cluster_mode = "raft"`), a node can be the replica of another
+one. It has a copy of all its data, which is a moment old, and it can take its place. This
+document is about how the copy is made and kept up to date, how the nodes know how far it
+is, and what can be lost. The same connections bring slots to a node that they are about
+to move to.
+
+This is what the code does (`crates/ironcache/src/replication/`, `crates/ironcache-repl`,
+and `follow.rs` in `crates/ironcache-store`). An earlier version of this document described
+a log of writes with a ring buffer that goes to disk. ADR-0037 says why there is none. How
+to set up and run replicas is in DEPLOY.md and UPGRADE.md.
 
 ## Design
 
@@ -36,133 +32,224 @@ owner, also after the slot has moved. Two entries of the Raft log change it: `Se
 makes a node the replica of another one, and `FailOver` gives all slots of a node to one of
 its replicas, which its other replicas and the node itself then copy.
 
-### Stream identity: (replid, byte-offset)
+The slot map counts the roles of a node: each time that its primary changes, there is a new
+number. Whatever a node does as a replica belongs to one of these numbers, and stops when
+there is another one.
 
-The replication stream is identified by a (replid, byte-offset) cursor: replid
-names the history lineage, offset is the byte position in that lineage. This is
-the PSYNC2 cursor model [redis-psync2-secondary-replid], adopted so existing
-Redis replication tooling and any PSYNC2-aware client reason about IronCache
-unchanged. A logical operation-sequence number is rejected: it is simpler but
-breaks resume compatibility with the byte-offset semantics tooling expects. A
-replica that reconnects presents its (replid, offset); if that offset is still
-covered by the primary's backlog the primary replies with a partial resync and
-streams only the missing tail, avoiding a full transfer.
+### Pairs of shards
 
-### Adaptive, disk-spillable backlog ring
+Every shard has its data for itself (ADR-0002), and a node gives the slots to its shards in
+turn: slot 0 to shard 0, slot 1 to shard 1, and so on. The two nodes can have different
+numbers of shards. With `g` as the greatest common divisor of both numbers, shard `i` of the
+primary and shard `j` of the replica have slots in common if `i` and `j` leave the same
+remainder when they are divided by `g`. Each of these pairs has a connection of its own.
 
-Redis ships a fixed in-RAM replication backlog ring whose default size is 1mb
-[redis-repl-backlog-size-default], freed by a TTL after the last replica detaches
-whose default is 3600 seconds [redis-repl-backlog-ttl-default]. That fixed ring is
-rejected on both ends of the load curve: under a high write rate 1mb covers far
-too short an offset window, so a replica that blinks falls off it and pays a full
-resync; under idle it pins RAM that nothing needs. IronCache keeps the offset
-semantics and the detach-TTL idea but makes the ring adaptive: it grows with the
-write rate so the covered offset window stays useful under load, and past a RAM
-cap it spills older ring segments to disk rather than dropping them, so the
-partial-resync window is bounded by disk, not by a small RAM constant. The cost is
-a disk-spill path to maintain, accepted because it is what eliminates avoidable
-full resyncs. The adaptive sizing inputs (write throughput, replica RTT, or both)
-and the spill segment format (reuse the snapshot block format or a dedicated
-segment file) are open questions below.
+| Primary | Replica | Connections |
+|---|---|---|
+| 4 shards | 4 shards | 4, one for each shard |
+| 2 shards | 4 shards | 4: 0-0, 0-2, 1-1, 1-3 |
+| 2 shards | 3 shards | 6, every shard with every other one |
 
-### PSYNC2-generalized checkpoint ring for promotion
+No shard waits for another one, and nobody has to put in line what they send. So there is no
+order between the connections either, and the shards of a replica can show different moments.
 
-When a replica is promoted it must keep serving its own downstream replicas
-without forcing them into full resync. Redis solves the one-step case by keeping a
-secondary replication id so a promoted replica and its old primary share history
-[redis-psync2-secondary-replid]. IronCache generalizes that single prior id into
-an N-entry checkpoint ring of (replid, offset) handoff points, so a chain of
-failovers stays resumable rather than only the most recent one. A downstream
-replica presenting an offset under any retained checkpoint gets a partial resync
-across the promotion boundary. The cost is a few bytes of metadata per retained
-checkpoint; the ring depth (how many historical replids to keep) is an open
-question. A single prior replid is rejected as the design point because it cannot
-survive chained promotions.
+The shard that copies opens the connection. The other node listens on its client port plus
+20,000 (minus 20,000 if the client port is above 45,535). The first 18 bytes only say which
+shard the connection is for, and it is given to that one. Everything after them is encrypted
+with `cluster_tls`, and with a `cluster_secret` both ends prove that they know it, before one
+of them says anything else. Then the shard says who it is and what it wants. It gets that if
+the slot map of the other node says that it is a replica of this one, or if the node has the
+slots that the other one asks for. The messages are described in
+`crates/ironcache-repl/src/wire.rs`.
 
-### Diskless dual-channel full-sync reuses the snapshot path
+A replica does not know how many shards its primary has when it connects for the first time,
+or after the primary was started again with another number. So the answer has that number, and
+the replica connects again with what it has learnt.
 
-When a replica is too far behind for partial resync it takes a full sync, and that
-full sync reuses the forkless diskless streaming path of SNAPSHOT.md (#60) rather
-than staging an RDB to disk. The snapshot is the bulk channel; live writes that
-arrive during the transfer accumulate on the backlog channel keyed to the
-snapshot's end offset; when the bulk channel finishes the replica switches to
-tailing the offset stream from that end offset with no second copy of the data.
-This is the dual-channel split Valkey ships disabled by default
-[valkey-dual-channel-default-off] but which measurably shortens full sync by
-carrying snapshot bulk and backlog in parallel [valkey-dual-channel-syncgain];
-IronCache implements the two-channel split and keeps it opt-in, with the default
-(on or off) an open question. A disk-staged RDB is rejected as the default
-transport: it adds a disk write-then-read on the critical sync path. On the
-receiver side IronCache inherits the SNAPSHOT.md design that loads into a separate
-arena with a hard memory cap and an atomic pointer switch, deliberately avoiding
-the Redis receiver defaults where diskless load is disabled because swapdb doubles
-memory and an IO error aborts [redis-repl-diskless-load-default-disabled].
+### Names of keys, not a log
 
-### Overload protection
+The store does not keep a list of the writes for its replicas. For each shard that copies from
+it, it keeps the names of the keys that have changed since that one last had everything. What
+is at a key is looked up when it is sent.
 
-Under CPU saturation the primary sheds replication load rather than stalling
-foreground traffic, borrowing KeyDB's CPU-based load-shedding signal
-[keydb-fastsync-overload]. A shed replica may drop to a partial (or, if it falls
-off the window, full) resync once headroom returns, which is preferable to letting
-replication starve the request-serving core. Unbounded buffering is rejected: it
-trades a stall for an eventual memory spike. The CPU threshold and the hysteresis
-that prevents flapping between shedding and resuming are open questions.
+- A key that is written to a thousand times in the meantime is sent once, with its last value.
+- A replica that is slow or far away costs its primary a list of names, and nothing else.
+- If the names take more than an eighth of the memory that the shard uses (at least 1 MB, at
+  most 64 MB), the shard forgets them and sends this database from scratch.
+- `FLUSHALL` is one message for each database.
+- A replica removes no key on its own. When the time of a key is up, the replica does not show
+  it any more, and the primary removes it and says so. Only the primary evicts keys, so a
+  replica needs as much memory as its primary.
 
-### Defaults
+A key is sent in the format that it has in a snapshot, with its encoding and its deadline.
 
-Starting defaults track the pinned upstream values so operators porting from Redis
-find familiar behavior: ping-replica period 10 seconds
-[redis-repl-ping-replica-period-default], diskless-sync on, matching the Redis 7.0
-default [redis-repl-diskless-sync-default-rrc], and a diskless-sync delay of 5
-seconds to batch multiple joining replicas into one transfer
-[redis-repl-diskless-sync-delay-default]. The async default itself, the WAIT
-durability floor, and the three guardrails (replica-read-only, min-replicas-to-
-write, min-replicas-max-lag) are fixed by ADR-0026 and inherited here rather than
-re-decided [redis-cluster-async-replication]; the numeric guardrail defaults live
-with that ADR.
+### Units
+
+What is sent belongs to a unit: some keys, and then a mark that says "with this you have
+everything up to the change number *n*". The replica applies a unit as a whole. Its clients
+see what was there before it or what is there after it, which are two states that the shard of
+the primary had at some moment. Transactions are never there by halves as far as they are
+about this shard: the last keys of a unit are looked up in one go, while no transaction is
+halfway.
+
+There is one unit on its way at a time. The next one begins when the replica has confirmed
+it, and after a pause that is ten times as long as the clients of the primary had to wait for
+the last one, at least 1 and at most 100 ms. Nobody pauses while a client waits in `WAIT` for
+what is missing.
+
+A lot may have changed since the last unit. Then only a part of the keys is looked up in one
+go: 256 KB at first, and twice as much each time that this was not enough, up to 16 MB. The
+rest is sent while clients go on writing, and after that the keys that have changed in the
+meantime, which are mostly fewer.
+
+A replica keeps up to 8 MB of a unit in memory until it is complete. If there is more, it
+applies the unit piece by piece, and nobody can read from it until that is over.
+
+If there is nothing new, there is an empty unit every second. A replica that has heard nothing
+for 10 seconds connects again. A primary that has heard nothing for 30 seconds closes the
+connection.
+
+### The first copy
+
+A replica that has nothing yet removes whatever it has. Then it gets the tables of the store,
+one after the other. (By default, every database of a shard has 256.) They are read by a thread of
+their own while the shard goes on, in the way in which snapshots are made: a write to a table
+that is being read makes a copy of this table first. The names of keys that change meanwhile
+wait until the last table is done. So the first copy ends, however much clients write.
+
+Until then, the replica sends its clients to the primary, and it does not save anything: `SAVE`
+and `BGSAVE` answer `-LOADING`, and the last snapshot stays on the disk, since it has more than
+the memory at this time. The replica never needs memory for two copies.
+
+### When a connection breaks
+
+The shard of the primary goes on remembering names for a replica that is away, and knows which
+of them were on their way. If the replica comes back within five minutes, it gets these again, and
+then everything that has changed since.
+
+It begins from scratch if one of the two was started again, if it has another number of shards
+now, or if more was on its way than names: a whole table, or more than 64 MB of them.
+
+### How far a replica is
+
+Every shard counts its changes, and a replica says up to which one it has everything. All
+figures come from that, and none of them from what was sent:
+
+- `WAIT n ms` takes the numbers of all shards at this moment, and returns when `n` replicas have
+  confirmed all of them. In Redis only the writes of this client count. Here those of others
+  count, too, so it never promises too much, but it may wait for a little longer.
+- `INFO replication` has the fields of Redis. The offset of a primary is the sum of the numbers of
+  its shards, that of a replica is as much less as there are changes missing. `lag` is the time
+  since the copy was up to date, in seconds.
+- `min_replicas_to_write` counts the replicas whose copy is complete and at most
+  `min_replicas_max_lag` seconds old. With fewer of them, writes get `-NOREPLICAS`.
+- `/topology`, the metrics (METRICS.md) and `CLUSTER SHARDS` show the same.
+
+### What clients can do on a replica
+
+Reading is described in REPLICA_READ.md. Commands that write to a key get `-MOVED` with the
+address of the primary, others that write, such as `FLUSHALL`, get `-READONLY`.
+
+This is checked twice. The first time is when the command comes in. But it may have to wait for a
+lock, or on its way to another shard, and the node may become a replica in that time. What it
+changed then would be lost without a word. So the shard asks again at the moment when it runs the
+command. When a node becomes a replica, clients that wait in a blocking command get the answer
+that they would get for the same command now.
+
+### When a primary fails
+
+**Planned.** `CLUSTER FAILOVER` at a replica lets it take the place of its primary, if it has all
+of its connections and its copy is at most two seconds old. The primary does not know of this
+before the nodes have agreed on it, so what it takes in the last moment is lost. The command
+`ironcache upgrade --cluster` avoids that: it holds writes back with `CLIENT PAUSE`, waits with
+`WAIT` until all replicas have everything, and only then asks the replica.
+
+**Unplanned.** One shard of each replica watches the primary. If nothing has come from it for
+`failover_timeout_secs` (5), the replica proposes to take its place. Three things have to be true
+for that:
+
+- Its copy is complete. How old it is does not matter, unless `replica_max_lag` says so. That is a
+  number of changes that may be missing, and 0, the default, means that there is no limit.
+- The node could see a Raft leader for all of this time. Otherwise it may be the one that is cut
+  off, and not the primary.
+- It was awake itself: only the time counts in which it looked.
+
+If several replicas do that, the first entry in the log is the one that counts, since the others are
+no replicas of this primary any more when their turn comes.
+
+**The old primary** becomes a replica as soon as it hears of that, removes its data and copies the new
+one. A node that was cut off hears of all changes in a row, and may have been a replica for a moment
+only. So it waits for a second before it removes anything because of its role.
+
+### Slots that move
+
+`CLUSTER SETSLOT <slot> IMPORTING <node>` makes the shards of the destination open such connections,
+too, but only for these slots. What comes is added to what is there. When the nodes agree that a slot
+belongs to the destination, nothing is applied to it any more from this moment on. If they agree that
+it stays where it is, its keys are removed from the destination a second later.
+
+## What can be lost, and other limits
+
+- **Writes that the replica did not have yet when its primary failed.** That is what asynchronous means
+  (ADR-0026) [redis-cluster-async-replication]. With `WAIT`, a client knows that a write is not one of
+  them.
+- **Writes to a primary that is cut off.** It does not know that another one has its place, and takes
+  writes until it hears from the others again. A primary that stops by itself when it has not seen the
+  majority for a while is planned. Until then, `min_replicas_to_write` can limit this to
+  `min_replicas_max_lag` seconds.
+- **Parts of a transaction over several shards.** A replica gets every shard for itself. After a failover,
+  what the transaction did on one shard may be there, and what it did on another one may not.
+- **Two slots of a replica can show different moments,** if they are on different shards. Two keys of the
+  same slot cannot.
+- A value is sent as a whole when something in it has changed. With lists or sets of many megabytes that
+  change all the time, this is a lot.
+- After a failover, all replicas of the new primary make a new copy. So does a replica whose primary was
+  started again.
+- If a primary fails for good before the first copy was complete, the replica cannot take its place, and
+  has only its last snapshot. A start brings that back.
+- Both nodes need the same number of databases.
+- There are no keyspace events on a replica for changes that come from its primary.
+
+| What | How much |
+|---|---|
+| Messages in one piece, and work on a shard before its clients have their turn | 256 KB or 1 ms |
+| Keys that are looked up in one go at the end of a unit | 256 KB to 16 MB |
+| Pause between two units | 10 times the wait for clients, 1 to 100 ms |
+| Part of a unit that a replica keeps in memory | 8 MB |
+| Names of changed keys for one connection | 1/8 of the memory of the shard, 1 to 64 MB |
+| Names that are on their way and could be sent again | 64 MB |
+| Signs of life | every second |
+| Silence before a replica connects again, or a primary closes the connection | 10 s, 30 s |
+| How long a primary remembers a shard that is away | 300 s |
+| Connections of a node that have only just begun | 256 |
 
 ## Open questions
 
-- Backlog disk-spill format: reuse the SNAPSHOT.md block format or a dedicated
-  segment file.
-- Checkpoint-ring depth: how many historical (replid, offset) checkpoints to
-  retain for chained-failover resume.
-- Adaptive backlog sizing inputs: write throughput, replica RTT, or both, and the
-  RAM cap at which spill begins.
-- Default for dual-channel diskless sync: on or off for IronCache (Valkey ships
-  off [valkey-dual-channel-default-off]).
-- CPU threshold and hysteresis for load shedding [keydb-fastsync-overload].
+- Large collections: which changes can be sent as such, instead of the whole value.
+- A unit does not end if clients change more than can be sent in the same time. The rounds get shorter only
+  up to a point. It could be ended with frozen tables, as a snapshot is.
+- A primary that has not heard from the majority for some seconds should stop taking writes, and the leader
+  should ask itself whether the primary is gone before it lets a replica take over.
+- A planned failover that needs nobody to hold writes back: the primary could do so itself, and give the rest
+  to the replica.
+- Going on without a new copy after a failover or a restart, if a replica had everything.
+- A key that is deleted while a slot begins to move can come back at the destination, because what comes is
+  added to what is there.
 
 ## Acceptance and test hooks
 
-- Partial resync succeeds for any disconnect whose offset is still inside the
-  adaptive backlog window; the replica streams only the missing tail and takes no
-  full transfer.
-- Under sustained writes the backlog grows and spills to disk past its RAM cap
-  without dropping the offset window, so a reconnect that would have fallen off a
-  fixed 1mb ring [redis-repl-backlog-size-default] still partial-resyncs.
-- After a chain of promotions, downstream replicas resume via the checkpoint ring
-  and avoid full resync across each promotion boundary
-  [redis-psync2-secondary-replid].
-- Diskless full-sync shares the #60 streaming path with no disk staging and loads
-  into a separate arena under a hard memory cap, aborting cleanly on IO error
-  without corrupting the live dataset [redis-repl-diskless-load-default-disabled].
-- Defaults are wired: ping-replica period [redis-repl-ping-replica-period-default],
-  diskless-sync [redis-repl-diskless-sync-default-rrc], diskless-sync delay
-  [redis-repl-diskless-sync-delay-default].
-- Under CPU saturation the primary sheds replication load and foreground latency
-  is protected rather than stalled [keydb-fastsync-overload].
-- The async loss window of ADR-0026 is honored and surfaced: an acknowledged write
-  not yet replicated can be lost on failover, and WAIT bounds but does not close
-  the window [redis-cluster-async-replication].
+- `replication/source.rs`, `replication/target.rs`: each end of a connection against one that the test plays.
+  Whatever breaks, and whatever clients do meanwhile, the copy has the same as the shard in the end, byte for
+  byte, and at the end of every unit it has what the shard had at one moment.
+- `replication/control.rs`: when a replica takes over. `replication/import.rs`: slots that come, and stay away.
+- `tests/replicas.rs`: whole nodes with different numbers of shards, each of which is the primary once. Readers
+  never see half of a transaction, and no value goes back.
+- `tests/cluster_processes.rs`: nodes that crash, stand still, or are upgraded one after the other while clients
+  write. Nothing that was confirmed with `WAIT` is lost in a failover, and nothing at all in an upgrade.
+- `ironcache-store/src/follow.rs`: whoever passes on all news has the same as the store.
 
 ## References
 
-- ADR-0026; issues #77, #60, #68, #73, #76, #147, #78; specs SNAPSHOT.md,
-  CONTROL_PLANE.md, MIGRATION.md, DISTRIBUTION.md.
-- Claims: [redis-repl-backlog-size-default], [redis-repl-backlog-ttl-default],
-  [redis-psync2-secondary-replid], [redis-repl-ping-replica-period-default],
-  [redis-repl-diskless-sync-default-rrc], [redis-repl-diskless-sync-delay-default],
-  [valkey-dual-channel-default-off], [valkey-dual-channel-syncgain],
-  [keydb-fastsync-overload], [redis-repl-diskless-load-default-disabled],
-  [redis-cluster-async-replication].
+- ADR-0002, ADR-0026, ADR-0036, ADR-0037; issues #77, #365, #147, #73, #75, #78; specs REPLICA_READ.md,
+  CONTROL_PLANE.md, MIGRATION.md, LIVE_UPGRADE.md.
+- Claims: [redis-cluster-async-replication].

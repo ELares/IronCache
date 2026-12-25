@@ -261,8 +261,10 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     /// (through the production adapter's status watch) WHICH peer to forward a proposal
     /// to. Because it feeds no decision and changes no effect, every DST scenario
     /// replays byte-identically with it present. Set when a current-term AppendEntries
-    /// is accepted, set to self on becoming leader, cleared on starting an election
-    /// (Candidate) and on the higher-term step-down (the new leader is not yet known).
+    /// is accepted, set to self on becoming leader, cleared as soon as the election timer
+    /// runs out (nothing has come from the leader for that long, so with pre-vote also
+    /// before there is an election) and on the higher-term step-down (the new leader is not
+    /// yet known). So a node that is cut off from the others knows no leader.
     leader_id: Option<NodeId>,
     /// Timing parameters.
     config: RaftConfig,
@@ -290,6 +292,8 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     /// that `last_applied` moved) and is kept in lockstep with the real
     /// [`StateMachine`] apply below. Exposed via [`RaftNode::applied_count`].
     applied_count: u64,
+    /// Whether the state machine has been told that it is up to date ([`StateMachine::caught_up`]).
+    has_caught_up: bool,
     /// PROD-9 chunked InstallSnapshot, LEADER state: the per-peer byte OFFSET of the NEXT
     /// snapshot chunk to send that peer (Raft Figure 13's per-follower snapshot progress).
     /// Set to `0` when the leader first decides to snapshot a peer (a fresh transfer starts
@@ -401,6 +405,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // snapshot did not stream entries through `apply`, so it starts at 0 (it is
             // a per-run hook-ran witness, not a persisted count).
             applied_count: 0,
+            has_caught_up: false,
             sm,
         };
         // Adopt the configuration the SURVIVING LOG implies: the baseline plus every
@@ -485,6 +490,13 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     #[must_use]
     pub fn applied_count(&self) -> u64 {
         self.applied_count
+    }
+
+    /// Whether this node has applied everything that was committed before it started
+    /// ([`StateMachine::caught_up`]).
+    #[must_use]
+    pub fn has_caught_up(&self) -> bool {
+        self.has_caught_up
     }
 
     /// Borrow the state machine (3e), for test inspection of the applied config
@@ -739,6 +751,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // only counts this round if a real `PreVoteResp` arrives, so a fully isolated node
         // (which gets none) never term-bumps and so never disrupts a standing leader on heal.
         self.pre_vote_round_responded = false;
+        // There may still be a leader, but not one that this node could forward anything to (HA-9
+        // passive record). The next AppendEntries sets it again.
+        self.leader_id = None;
 
         let last_log_index = self.storage.last_log_index();
         let last_log_term = self.storage.last_log_term();
@@ -1167,6 +1182,15 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 self.apply_committed();
             }
         }
+        // A new leader does not know yet which of the older entries are committed. It does once it has committed one
+        // of its own term, because they are all below that one (section 5.4.2). Then `leader_commit` tells what this
+        // node needs.
+        if !self.has_caught_up
+            && self.commit_index >= leader_commit
+            && self.storage.term_at(leader_commit) == current
+        {
+            self.note_caught_up();
+        }
 
         out.send(
             leader,
@@ -1465,6 +1489,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // Replicate (the no-op plus any backlog) to every peer and start heartbeats.
         self.broadcast_heartbeat(out);
         out.set_timer(HEARTBEAT, self.config.heartbeat_interval);
+        // Alone it is a majority already, and nobody is going to answer. Without this it would not know what is in
+        // its own log until somebody proposes something.
+        self.maybe_advance_commit(out);
     }
 
     /// Broadcast a replication `AppendEntries` to every other voter AND learner (Figure
@@ -1671,6 +1698,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // so it can resolve a parked propose ack on TRUE COMMIT. Additive, no I/O.
             out.note_committed_through(new_commit);
             self.apply_committed();
+            // That was an entry of this term, so there is no older one above it.
+            self.note_caught_up();
         }
 
         // HA-3d LEADER SELF-REMOVAL STEP-DOWN (Raft section 6): a leader that has
@@ -1681,7 +1710,13 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // never before (it could otherwise step down while still needed to commit the very
         // removal entry on the new-config majority). With a static cluster the leader is
         // always in its committed voters, so this never fires (default path unchanged).
-        if self.role == Role::Leader && !self.committed_config_contains_self() {
+        //
+        // The committed config alone does not tell. After a start it can also lack a node that joined later, until
+        // the entry with which it joined is known to be committed again. The whole log has that entry.
+        if self.role == Role::Leader
+            && !self.voters.contains(&self.id)
+            && !self.committed_config_contains_self()
+        {
             self.step_down_to_follower(out);
             // Re-arm the election timer like any step-down: the node is now a plain
             // follower (out of the cluster, but a leftover follower until the adapter
@@ -1770,6 +1805,15 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         }
         // Raft section 7: once the applied prefix is large enough, snapshot + compact.
         self.maybe_compact();
+    }
+
+    /// Everything that was committed before this node started has been applied: the state machine gets to know that,
+    /// once.
+    fn note_caught_up(&mut self) {
+        if !self.has_caught_up {
+            self.has_caught_up = true;
+            self.sm.caught_up();
+        }
     }
 
     /// THE COMPACTION TRIGGER (Raft section 7). When the number of log entries ABOVE

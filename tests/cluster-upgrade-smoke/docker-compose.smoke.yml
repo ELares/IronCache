@@ -1,12 +1,12 @@
 # #630 live-composition rolling-upgrade smoke: a REPLICATED 3-node IronCache raft
 # cluster on a thin debian base. Each node bind-mounts a VERSIONED ironcache binary
 # (bin/ironcache-${IC_VER_N}); the "upgrade" of node N is `IC_VER_N=v2 docker compose
-# up -d --force-recreate --wait ironcache-N`, which the driver's --actuator-command
-# runs (via recreate.sh). No image build: the version swap is a bind-mount swap.
+# up -d --force-recreate --wait ironcache-N`, which the --actuator-command runs (via
+# recreate.sh). No image build: the version swap is a bind-mount swap.
 #
-# This is a MASTER + in-sync-REPLICA topology (node-1 owns all slots; node-2/3 attach
-# as replicas at runtime), which is what a replica-first-then-promote rolling upgrade
-# needs -- distinct from the 3-way SHARDED deploy/compose/docker-compose.cluster.yml.
+# Node 1 owns all slots, node 3 becomes its replica at runtime, and node 2 only votes:
+# every primary needs a replica for this. That is distinct from the 3-way SHARDED
+# deploy/compose/docker-compose.cluster.yml.
 # Populate bin/ with `./build.sh` first; run the whole smoke with `./smoke.sh`.
 name: ic630
 

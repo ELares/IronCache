@@ -50,23 +50,26 @@ the write path (#76).
 
 ### Bounded staleness surfaced to clients
 
-- Each replica tracks its replication lag against the primary using the same
-  in-sync signal ADR-0026 bounds with min-replicas-max-lag. A replica whose lag
-  exceeds the configured staleness bound stops serving read-only reads for its
-  slots and returns MOVED, so a client never silently reads beyond the bound.
-- The bound is observable, not just enforced: it is exposed through INFO
-  replication fields and the CLUSTER SHARDS health/role projection (#70), so a
-  client or operator can reason about the worst-case staleness of any replica
-  read. This makes the best-effort-not-CP property of ADR-0026 legible at the
-  read path rather than hidden.
+- Each replica knows how old its copy is: the time since it had everything that its
+  primary had (REPLICATION.md). It serves reads while that is not more than twice the
+  time after which it would take the place of its primary (`failover_timeout_secs`, 5
+  seconds unless it is set, and at least 2). With `replica_max_lag` there is a second
+  limit: so many changes may be missing at most. It is off by default. A replica whose
+  copy is too old, or not complete yet, returns MOVED, so a client never silently
+  reads beyond the bound.
+- The bound is observable, not just enforced: `INFO replication` has the offsets and
+  the seconds of each replica, and the CLUSTER SHARDS health/role projection (#70) shows
+  it, so a client or operator can reason about the worst-case staleness of any replica
+  read. This makes the best-effort-not-CP property of ADR-0026 legible at the read path
+  rather than hidden.
+- What a replica shows is what a shard of the primary had at one moment, so two keys of
+  one slot always fit together. Keys on different shards can be from different moments.
 
 ## Open questions
 
 - Whether to expose an Envoy-style per-request ReadPolicy hint
   (PREFER_REPLICA/PREFER_MASTER) beyond the binary READONLY/READWRITE bit
   [envoy-redis-readpolicy], or keep the Redis-native pair only for v1.
-- The exact default staleness bound, and whether it is derived from
-  min-replicas-max-lag (ADR-0026) or set independently per keyspace.
 - How a replica that crosses the staleness bound interacts with the #70 ASK
   path during an in-flight slot migration.
 
@@ -75,7 +78,8 @@ the write path (#76).
 - A READONLY connection reads from a replica for a replicated slot; the same
   connection after READWRITE gets MOVED to the primary for that slot.
 - A replica past its staleness bound returns MOVED for read-only reads and its
-  lag is visible in INFO/CLUSTER SHARDS before and after crossing the bound.
+  lag is visible in INFO/CLUSTER SHARDS before and after crossing the bound
+  (`replication/serving.rs`, `tests/raft_cluster.rs`, `tests/replicas.rs`).
 - Unmodified redis-cli, go-redis, lettuce, and ioredis route replica reads via
   READONLY without errors, matching the #70 contract.
 

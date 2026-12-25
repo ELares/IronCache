@@ -3,9 +3,8 @@
 #
 # The two binaries come from ONE source tree and differ ONLY by the compile-time
 # IRONCACHE_BUILD_VERSION stamp (v1=1.0.0, v2=2.0.0) -- so we build from source instead of
-# committing ~130MB artifacts. v2 also carries the `ironcache upgrade --cluster` driver used to
-# roll the cluster. Both are Linux ELF (the compose runs debian:bookworm-slim), so they are built
-# inside a rust container; warm named volumes make the 2nd build a near-instant relink.
+# committing ~130MB artifacts. Both are Linux ELF (the compose runs debian:bookworm-slim), so they are
+# built inside a rust container; warm named volumes make the 2nd build a near-instant relink.
 #
 # Prereqs: a Linux docker engine (on Apple Silicon, colima/lima -- point IC_DOCKER_BIN at your
 # docker-CLI dir if it is not already on PATH). Run from this directory: ./build.sh

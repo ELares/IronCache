@@ -1,0 +1,689 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What two nodes say to each other if the one copies the data of the other.
+//!
+//! Every [pair of shards](crate::pairing) has a connection of its own. The *target* opens it, the shard that
+//! wants to have a copy. The *source* is the one that has the data.
+//!
+//! | from | what |
+//! |---|---|
+//! | target | a [`Preamble`]. It says which shard of the source has to take the connection |
+//! | both | with `cluster_tls` the TLS handshake, and with a `cluster_secret` the proofs that both know it |
+//! | target | a [`Hello`]: who it is and what it wants |
+//! | source | an [`Answer`] |
+//! | source | `[1]` `[db u32]` `[length u64]` `[record]`: a key with its value |
+//! | source | `[2]` `[db u32]` `[key]`: a key that is gone |
+//! | source | `[3]` `[db u32]`: all keys of this database are gone |
+//! | source | `[4]` `[position u64]`: with this the target has everything up to that change |
+//! | source | `[5]` `[position u64]`: there is more to come, and the source is at that change |
+//! | target | `[1]` `[position u64]`: it has everything up to that change |
+//!
+//! The source sends a *unit*: some keys, and then the `[4]`, which completes it. The next unit does not begin
+//! before the target has answered that. A target that applies a unit as a whole always has what was in the
+//! shard at one moment. If there is nothing new, there is an empty unit every second, so that both know that
+//! the other one is alive. During a long unit the target says once in a while where it is.
+//!
+//! Numbers are little-endian. A key is its length as a u32 and then its bytes. A record is what a snapshot has
+//! for a key, too ([`crate::kvcodec`]).
+//!
+//! **Another version.** The preamble has the newest version that the target understands, the answer has the one
+//! that the source goes on with, which is the older one of both. A [`Hello`] and an [`Answer`] begin with their
+//! length, and a later version may add something at the end of them. Everything else in this table can only
+//! change with [`VERSION`].
+
+use std::io::{self, Write};
+
+use ironcache_store::{Entry, KvObj};
+
+use crate::kvcodec::{RecordSource, decode_kvobj, record_len, write_entry};
+
+/// The version of the messages after the [`Answer`].
+pub const VERSION: u16 = 1;
+
+/// What a [`Preamble`] begins with.
+const GREETING: [u8; 4] = *b"ICRP";
+
+/// No [`Hello`] and no [`Answer`] is longer than this.
+pub const LONGEST_BLOCK: u32 = 64 * 1024;
+
+/// The number of slots of a cluster.
+const SLOTS: u16 = 16 * 1024;
+
+// What the source sends.
+const PUT: u8 = 1;
+const GONE: u8 = 2;
+const EMPTIED: u8 = 3;
+const COMPLETE: u8 = 4;
+const PING: u8 = 5;
+
+// What the target sends.
+const ACK: u8 = 1;
+
+/// How the target begins a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preamble {
+    /// The newest version that it understands.
+    pub version: u16,
+    /// Which one of its shards this is for.
+    pub target: u32,
+    /// How many shards it has.
+    pub targets: u32,
+    /// Which shard of the source it wants: number `k` of those that have keys for it
+    /// ([`crate::pairing::Pairing::source`]). The number 0 is always there, so this works without knowing how
+    /// many shards the source has.
+    pub k: u32,
+}
+
+impl Preamble {
+    /// Its length.
+    pub const LEN: usize = 18;
+
+    /// What it looks like.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; Self::LEN] {
+        let mut bytes = [0; Self::LEN];
+        bytes[..4].copy_from_slice(&GREETING);
+        bytes[4..6].copy_from_slice(&self.version.to_le_bytes());
+        let numbers = [self.target, self.targets, self.k];
+        for (to, number) in bytes[6..].chunks_exact_mut(4).zip(numbers) {
+            to.copy_from_slice(&number.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// `None`: this is something else.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; Self::LEN]) -> Option<Self> {
+        let source = &mut &bytes[..];
+        if source.take_bytes(GREETING.len())? != GREETING {
+            return None;
+        }
+        Some(Preamble {
+            version: take_u16(source)?,
+            target: source.take_u32()?,
+            targets: source.take_u32()?,
+            k: source.take_u32()?,
+        })
+    }
+}
+
+/// A set of slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotSet(Box<[u8]>);
+
+impl SlotSet {
+    /// The slots are bits, the first one is the lowest bit of the first byte.
+    const LEN: usize = SLOTS as usize / 8;
+
+    /// Whether `slot` is in it.
+    #[must_use]
+    pub fn has(&self, slot: u16) -> bool {
+        let byte = self.0.get(usize::from(slot / 8));
+        byte.is_some_and(|&byte| byte & (1 << (slot % 8)) != 0)
+    }
+
+    /// All slots that are in it, in order.
+    pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        (0..SLOTS).filter(|&slot| self.has(slot))
+    }
+
+    /// Whether there is no slot in it.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&byte| byte == 0)
+    }
+}
+
+impl FromIterator<u16> for SlotSet {
+    fn from_iter<I: IntoIterator<Item = u16>>(slots: I) -> Self {
+        let mut bytes = vec![0; Self::LEN];
+        for slot in slots {
+            if let Some(byte) = bytes.get_mut(usize::from(slot / 8)) {
+                *byte |= 1 << (slot % 8);
+            }
+        }
+        SlotSet(bytes.into())
+    }
+}
+
+/// What the target wants to have a copy of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wants {
+    /// Everything. It is a replica of the source.
+    Everything,
+    /// These slots, which are about to move to it.
+    Slots(SlotSet),
+}
+
+/// What a source remembers about a target, so that they can go on after the connection has broken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// The run of the source, which is another one after every start (`run_id` in `INFO`).
+    pub run: String,
+    /// The number of the session in this run.
+    pub number: u64,
+}
+
+/// Who the target is, and what it wants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    /// The [`Preamble`] once more. Now it is known who has sent it.
+    pub preamble: Preamble,
+    /// The id of the node.
+    pub node: String,
+    /// How many databases it has.
+    pub databases: u32,
+    /// How many shards the source has, as far as it knows. 0: it does not know that yet.
+    pub sources: u32,
+    /// What it wants.
+    pub wants: Wants,
+    /// It has everything that this session has completed, and wants to go on with it.
+    pub session: Option<Session>,
+}
+
+impl Hello {
+    /// What it looks like, with its length in front of it.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        block(|out| {
+            out.extend_from_slice(&self.preamble.to_bytes());
+            put_string(out, self.node.as_bytes());
+            out.extend_from_slice(&self.databases.to_le_bytes());
+            out.extend_from_slice(&self.sources.to_le_bytes());
+            match &self.wants {
+                Wants::Everything => put_string(out, &[]),
+                Wants::Slots(slots) => put_string(out, &slots.0),
+            }
+            out.push(u8::from(self.session.is_some()));
+            if let Some(session) = &self.session {
+                put_session(out, session);
+            }
+        })
+    }
+
+    /// The same without the length. `None`: this is something else.
+    #[must_use]
+    pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
+        let source = &mut bytes;
+        Some(Hello {
+            preamble: Preamble::from_bytes(source.take_bytes(Preamble::LEN)?.try_into().ok()?)?,
+            node: take_text(source)?,
+            databases: source.take_u32()?,
+            sources: source.take_u32()?,
+            wants: match source.take_string()? {
+                [] => Wants::Everything,
+                slots if slots.len() == SlotSet::LEN => Wants::Slots(SlotSet(slots.into())),
+                _ => return None,
+            },
+            session: match source.take_u8()? {
+                0 => None,
+                _ => Some(take_session(source)?),
+            },
+        })
+    }
+}
+
+/// What the source says to a [`Hello`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// The version that it goes on with.
+    pub version: u16,
+    /// How many shards it has.
+    pub sources: u32,
+    /// What comes next, or why nothing does.
+    pub outcome: Result<Welcome, String>,
+}
+
+/// The source sends what the target wants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Welcome {
+    /// The target can go on with this if the connection breaks.
+    pub session: Session,
+    /// It goes on with the session that the target has asked for. Otherwise it sends everything from scratch.
+    pub goes_on: bool,
+}
+
+impl Answer {
+    /// What it looks like, with its length in front of it.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        block(|out| {
+            out.extend_from_slice(&self.version.to_le_bytes());
+            out.extend_from_slice(&self.sources.to_le_bytes());
+            out.push(u8::from(self.outcome.is_ok()));
+            match &self.outcome {
+                Ok(welcome) => {
+                    put_session(out, &welcome.session);
+                    out.push(u8::from(welcome.goes_on));
+                }
+                Err(why) => put_string(out, why.as_bytes()),
+            }
+        })
+    }
+
+    /// The same without the length. `None`: this is something else.
+    #[must_use]
+    pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
+        let source = &mut bytes;
+        Some(Answer {
+            version: take_u16(source)?,
+            sources: source.take_u32()?,
+            outcome: match source.take_u8()? {
+                0 => Err(take_text(source)?),
+                _ => Ok(Welcome {
+                    session: take_session(source)?,
+                    goes_on: source.take_u8()? != 0,
+                }),
+            },
+        })
+    }
+}
+
+/// What `write` writes, with its length in front of it.
+fn block(write: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut out = vec![0; 4];
+    write(&mut out);
+    let len = (out.len() - 4) as u32;
+    out[..4].copy_from_slice(&len.to_le_bytes());
+    out
+}
+
+fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    // Nothing here is as long as 4 GiB: a request, and so a key, is not longer than 1 GiB.
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn put_session(out: &mut Vec<u8>, session: &Session) {
+    put_string(out, session.run.as_bytes());
+    out.extend_from_slice(&session.number.to_le_bytes());
+}
+
+fn take_u16(source: &mut &[u8]) -> Option<u16> {
+    let bytes = source.take_bytes(2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+fn take_text(source: &mut &[u8]) -> Option<String> {
+    let bytes = source.take_string()?;
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn take_session(source: &mut &[u8]) -> Option<Session> {
+    Some(Session {
+        run: take_text(source)?,
+        number: source.take_u64()?,
+    })
+}
+
+/// Write to `out` what is at a key of the database `db`, piece by piece.
+///
+/// # Errors
+///
+/// Those of `out`, and those of [`record_len`] before anything is written.
+pub fn put(out: &mut impl Write, db: u32, entry: &Entry) -> io::Result<()> {
+    let len = record_len(entry)?;
+    out.write_all(&[PUT])?;
+    out.write_all(&db.to_le_bytes())?;
+    out.write_all(&len.to_le_bytes())?;
+    write_entry(out, entry)
+}
+
+/// Add to `out` that there is nothing at `key` in the database `db`.
+pub fn gone(out: &mut Vec<u8>, db: u32, key: &[u8]) {
+    begin(out, GONE, db);
+    put_string(out, key);
+}
+
+/// Add to `out` that there is nothing in the database `db`.
+pub fn emptied(out: &mut Vec<u8>, db: u32) {
+    begin(out, EMPTIED, db);
+}
+
+/// Add to `out` that the target has everything up to the change `position` with this.
+pub fn complete(out: &mut Vec<u8>, position: u64) {
+    out.push(COMPLETE);
+    out.extend_from_slice(&position.to_le_bytes());
+}
+
+/// Add to `out` that there is more to come, and that the source is at the change `position`.
+pub fn ping(out: &mut Vec<u8>, position: u64) {
+    out.push(PING);
+    out.extend_from_slice(&position.to_le_bytes());
+}
+
+fn begin(out: &mut Vec<u8>, tag: u8, db: u32) {
+    out.push(tag);
+    out.extend_from_slice(&db.to_le_bytes());
+}
+
+/// The length of what the target sends.
+pub const ACK_LEN: usize = 9;
+
+/// The target has everything up to the change `position`.
+#[must_use]
+pub fn ack(position: u64) -> [u8; ACK_LEN] {
+    let mut bytes = [ACK; ACK_LEN];
+    bytes[1..].copy_from_slice(&position.to_le_bytes());
+    bytes
+}
+
+/// The position in an [`ack`]. `None`: this is something else.
+#[must_use]
+pub fn acked([tag, position @ ..]: [u8; ACK_LEN]) -> Option<u64> {
+    (tag == ACK).then(|| u64::from_le_bytes(position))
+}
+
+/// What the source sends after its [`Answer`].
+#[derive(Debug)]
+pub enum Message {
+    /// Something in its copy is not the same any more.
+    Change(Change),
+    /// The unit is over ([`complete`]).
+    Complete(u64),
+    /// It is not over yet ([`ping`]).
+    Ping(u64),
+}
+
+/// What is new in a copy.
+#[derive(Debug)]
+pub enum Change {
+    /// This is at a key of this database now ([`put`]).
+    Put(u32, KvObj),
+    /// There is nothing at this key of this database now ([`gone`]).
+    Gone(u32, Box<[u8]>),
+    /// There is nothing in this database now ([`emptied`]).
+    Emptied(u32),
+}
+
+impl Change {
+    /// The database.
+    #[must_use]
+    pub fn db(&self) -> u32 {
+        match self {
+            Change::Put(db, _) | Change::Gone(db, _) | Change::Emptied(db) => *db,
+        }
+    }
+}
+
+/// Puts together the messages of the source, which come in pieces of any size.
+#[derive(Debug, Default)]
+pub struct Decoder {
+    bytes: Vec<u8>,
+    /// Those before this place are done with.
+    at: usize,
+    /// How long all messages were up to there.
+    taken: u64,
+}
+
+impl Decoder {
+    /// There is always room for so many bytes at once.
+    const ROOM: usize = 64 * 1024;
+
+    /// What comes next has to be added to this.
+    pub fn room(&mut self) -> &mut Vec<u8> {
+        // What is left is the beginning of one message.
+        self.bytes.drain(..self.at);
+        self.at = 0;
+        if self.bytes.len() < Self::ROOM && self.bytes.capacity() > 16 * Self::ROOM {
+            // There was a large one before it.
+            self.bytes.shrink_to(2 * Self::ROOM);
+        }
+        self.bytes.reserve(Self::ROOM);
+        &mut self.bytes
+    }
+
+    /// The next message, or `None` if it is not all there yet.
+    ///
+    /// # Errors
+    ///
+    /// Nobody knows what this is. There is no way to go on after that.
+    pub fn message(&mut self) -> io::Result<Option<Message>> {
+        let mut rest = &self.bytes[self.at..];
+        let before = rest.len();
+        let message = take_message(&mut rest)?;
+        if message.is_some() {
+            let len = before - rest.len();
+            self.at += len;
+            self.taken += len as u64;
+        }
+        Ok(message)
+    }
+
+    /// How many bytes all messages had so far.
+    #[must_use]
+    pub fn taken(&self) -> u64 {
+        self.taken
+    }
+}
+
+fn take_message(rest: &mut &[u8]) -> io::Result<Option<Message>> {
+    let Some(tag) = rest.take_u8() else {
+        return Ok(None);
+    };
+    Ok(match tag {
+        PUT => {
+            let Some((db, record)) = take_record(rest) else {
+                return Ok(None);
+            };
+            let object = decode_kvobj(record).ok_or_else(unknown)?;
+            Some(Message::Change(Change::Put(db, object)))
+        }
+        GONE => take_gone(rest).map(Message::Change),
+        EMPTIED => {
+            let db = rest.take_u32();
+            db.map(|db| Message::Change(Change::Emptied(db)))
+        }
+        COMPLETE => rest.take_u64().map(Message::Complete),
+        PING => rest.take_u64().map(Message::Ping),
+        _ => return Err(unknown()),
+    })
+}
+
+fn take_record<'a>(rest: &mut &'a [u8]) -> Option<(u32, &'a [u8])> {
+    let db = rest.take_u32()?;
+    let len = usize::try_from(rest.take_u64()?).ok()?;
+    let (record, after) = rest.split_at_checked(len)?;
+    *rest = after;
+    Some((db, record))
+}
+
+fn take_gone(rest: &mut &[u8]) -> Option<Change> {
+    let db = rest.take_u32()?;
+    Some(Change::Gone(db, rest.take_string()?.into()))
+}
+
+fn unknown() -> io::Error {
+    let why = "the other node has sent something that this version does not know";
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kvcodec::encode_kvobj;
+    use ironcache_storage::{EncodingThresholds, NewValueOwned, UnixMillis};
+    use ironcache_store::ShardStore;
+
+    fn hello(wants: Wants, session: Option<Session>) -> Hello {
+        Hello {
+            preamble: Preamble {
+                version: VERSION,
+                target: 3,
+                targets: 8,
+                k: 1,
+            },
+            node: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            databases: 16,
+            sources: 4,
+            wants,
+            session,
+        }
+    }
+
+    fn session() -> Session {
+        Session {
+            run: "f00d".to_owned(),
+            number: 1 << 40,
+        }
+    }
+
+    #[test]
+    fn a_connection_begins_as_it_always_has() {
+        let preamble = Preamble {
+            version: 0x0201,
+            target: 3,
+            targets: 0x0a0b,
+            k: 5,
+        };
+        let bytes = *b"ICRP\x01\x02\x03\0\0\0\x0b\x0a\0\0\x05\0\0\0";
+        assert_eq!(preamble.to_bytes(), bytes);
+        assert_eq!(Preamble::from_bytes(bytes), Some(preamble));
+        assert_eq!(Preamble::from_bytes(*b"PING\r\nPING\r\nPING\r\n"), None);
+    }
+
+    #[test]
+    fn who_a_target_is_and_what_it_gets_come_through() {
+        let slots: SlotSet = [0, 7, 8, 16_383].into_iter().collect();
+        let hellos = [
+            hello(Wants::Everything, None),
+            hello(Wants::Everything, Some(session())),
+            hello(Wants::Slots(slots), Some(session())),
+        ];
+        for hello in hellos {
+            let bytes = hello.to_bytes();
+            let (len, block) = bytes.split_first_chunk().unwrap();
+            assert_eq!(u32::from_le_bytes(*len) as usize, block.len());
+            assert!(block.len() < LONGEST_BLOCK as usize);
+            assert_eq!(Hello::from_bytes(block).as_ref(), Some(&hello));
+            // A later version may say more.
+            let more = [block, b"more"].concat();
+            assert_eq!(Hello::from_bytes(&more).as_ref(), Some(&hello));
+            for len in 0..block.len() {
+                assert_eq!(Hello::from_bytes(&block[..len]), None, "{len}");
+            }
+        }
+        let welcome = |goes_on| Welcome {
+            session: session(),
+            goes_on,
+        };
+        for outcome in [Ok(welcome(true)), Ok(welcome(false)), Err("no".to_owned())] {
+            let answer = Answer {
+                version: VERSION,
+                sources: 4,
+                outcome,
+            };
+            let bytes = answer.to_bytes();
+            let block = &bytes[4..];
+            assert_eq!(Answer::from_bytes(block).as_ref(), Some(&answer));
+            for len in 0..block.len() {
+                assert_eq!(Answer::from_bytes(&block[..len]), None, "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_set_has_the_slots_that_were_put_into_it() {
+        let slots: SlotSet = [16_383, 5, 5, 8, 16_384].into_iter().collect();
+        assert_eq!(slots.iter().collect::<Vec<_>>(), [5, 8, 16_383]);
+        assert!(slots.has(8) && !slots.has(9) && !slots.has(16_384));
+        assert!(!slots.is_empty());
+        assert!(SlotSet::from_iter([]).is_empty());
+    }
+
+    /// One of each kind of message, and what they say.
+    fn messages() -> (Vec<u8>, Vec<String>) {
+        let mut store = ShardStore::new(1);
+        let limits = EncodingThresholds::defaults();
+        let bytes = |text: &str| text.as_bytes().to_vec();
+        let elements = (0..200)
+            .map(|i| format!("element {i}").into_bytes())
+            .collect();
+        let values = [
+            NewValueOwned::Bytes(bytes("a value").into()),
+            NewValueOwned::Bytes(vec![b'x'; 100_000].into()),
+            NewValueOwned::Int(-5),
+            NewValueOwned::list(elements),
+            NewValueOwned::set(vec![bytes("one"), bytes("two")]),
+        ];
+        let (mut out, mut expected) = (Vec::new(), Vec::new());
+        for (i, value) in (0_u64..).zip(values) {
+            let key = format!("key {i}");
+            let deadline = (i % 2 == 0).then_some(UnixMillis(1000 + i));
+            let object = KvObj::from_new_owned(key.as_bytes(), value, deadline, &limits);
+            expected.push(format!("put {i} {:?}", encode_kvobj(&object)));
+            store.insert_object(0, object);
+            put(&mut out, i as u32, store.peek(0, key.as_bytes()).unwrap()).unwrap();
+        }
+        gone(&mut out, 7, b"a key");
+        gone(&mut out, 8, b"");
+        emptied(&mut out, 9);
+        ping(&mut out, 1 << 33);
+        complete(&mut out, u64::MAX);
+        let others = [
+            "gone 7 a key",
+            "gone 8 ",
+            "emptied 9",
+            "ping 8589934592",
+            "complete 18446744073709551615",
+        ];
+        expected.extend(others.map(str::to_owned));
+        (out, expected)
+    }
+
+    fn text(message: &Message) -> String {
+        match message {
+            Message::Change(change) => {
+                let db = change.db();
+                match change {
+                    Change::Put(_, object) => format!("put {db} {:?}", encode_kvobj(object)),
+                    Change::Gone(_, key) => format!("gone {db} {}", String::from_utf8_lossy(key)),
+                    Change::Emptied(_) => format!("emptied {db}"),
+                }
+            }
+            Message::Complete(position) => format!("complete {position}"),
+            Message::Ping(position) => format!("ping {position}"),
+        }
+    }
+
+    #[test]
+    fn messages_come_through_in_pieces_of_any_size() {
+        let (bytes, expected) = messages();
+        for size in [1, 7, 1000, 70_000, bytes.len()] {
+            let mut decoder = Decoder::default();
+            let mut found = Vec::new();
+            for piece in bytes.chunks(size) {
+                decoder.room().extend_from_slice(piece);
+                while let Some(message) = decoder.message().unwrap() {
+                    found.push(text(&message));
+                }
+            }
+            assert!(found == expected, "in pieces of {size} bytes");
+            assert_eq!(decoder.taken(), bytes.len() as u64);
+            assert!(decoder.room().is_empty());
+        }
+    }
+
+    #[test]
+    fn what_nobody_knows_is_an_error() {
+        // Another kind of message, and a record that is none.
+        let mut wrong = vec![PUT, 0, 0, 0, 0];
+        wrong.extend_from_slice(&3_u64.to_le_bytes());
+        wrong.extend_from_slice(b"???");
+        for bytes in [&[6][..], &[0][..], &wrong[..]] {
+            let mut decoder = Decoder::default();
+            complete(decoder.room(), 1);
+            decoder.room().extend_from_slice(bytes);
+            assert!(matches!(decoder.message(), Ok(Some(Message::Complete(1)))));
+            let error = decoder.message().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn the_target_says_where_it_is() {
+        for position in [0, 1, u64::MAX] {
+            assert_eq!(acked(ack(position)), Some(position));
+        }
+        assert_eq!(acked([0; ACK_LEN]), None);
+    }
+}

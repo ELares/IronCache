@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! HA-7d CARRY-FORWARD 2: a PASSIVE replica reports a due key as absent on read but does NOT
-//! physically remove it. Removal on a replica comes ONLY from the replication stream (the
-//! primary's StreamDel), matching real-Redis replica semantics, so a READONLY read can never
-//! self-remove a key the primary still holds (which would pre-empt the primary's expiry and
-//! double-count `expired_keys`). The default (non-passive) path is unchanged.
+//! A store that is the copy of another one does not show a key whose time is up, but the key stays until the other
+//! store has removed it. So a read on a replica changes nothing, and `expired_keys` counts each key once.
 
 use ironcache_storage::{ActiveExpiry, ExpireWrite, NewValue, Store, UnixMillis};
 use ironcache_store::ShardStore;

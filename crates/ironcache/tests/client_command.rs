@@ -396,11 +396,15 @@ fn a_client_gets_messages_while_it_waits() {
             assert_eq!(client.reply().await, "[$list $1]");
             assert_eq!(client.reply().await, "+PONG");
 
-            // Nobody can publish anything during a pause, but the time goes on.
+            // Nobody can publish anything during a pause, and nothing expires on its own. But whoever asks for a key
+            // finds that its time is up.
             other.ask_well("SET key 1 PX 200").await;
             other.ask_well("CLIENT PAUSE 60000 WRITE").await;
             client.send(["SET key 2"]).await;
             until_it_waits(&mut other, &id).await;
+            while other.ask("GET key").await != "$-1" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let message = format!("[> $message ${expired} $key]");
             assert_eq!(client.reply().await, message);
             other.ask_well("CLIENT UNPAUSE").await;

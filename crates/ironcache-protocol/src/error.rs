@@ -81,8 +81,7 @@ error_codes! {
     /// in cluster mode (CLUSTER_CONTRACT.md #70, slice 2) rather than scattered.
     CrossSlot = "CROSSSLOT",
     /// `-CLUSTERDOWN ...` a slot is unassigned / not served (the cluster is not fully
-    /// covered). Slice-2 validation requires a complete static map, so this is reachable only
-    /// on a (currently rejected) partial map; the constructor exists for completeness.
+    /// covered), or a change of the cluster cannot be made now.
     ClusterDown = "CLUSTERDOWN",
     /// `-ASK <slot> <ip:port>` the TRANSIENT cluster redirection (HA-6 online slot migration):
     /// the slot is MIGRATING and the requested key has already moved to the destination. UNLIKE
@@ -107,6 +106,8 @@ error_codes! {
     Loading = "LOADING",
     /// `-UNBLOCKED ...` a client that waited in a blocking command has to go on without what it waited for.
     Unblocked = "UNBLOCKED",
+    /// `-READONLY ...` this node is a replica, and only its primary changes its data.
+    ReadOnly = "READONLY",
 }
 
 /// The codes of the errors in an encoded reply. That is the reply itself, or some of the replies in that to
@@ -1180,10 +1181,8 @@ impl ErrorReply {
     }
 
     /// `-CLUSTERDOWN Hash slot not served` - the reply a node returns when the addressed slot
-    /// has no owner (the cluster is not fully covered). Slice-2 validation requires a COMPLETE
-    /// static map (a gap hard-fails boot), so this is reachable only on a partial map; the
-    /// constructor exists so the slot lookup has a faithful error to return if a gap is ever
-    /// permitted.
+    /// has no owner as far as it knows: before `CLUSTER ADDSLOTS`, after `CLUSTER DELSLOTS`, and
+    /// on a node that has just started, until it has heard from the others.
     ///
     /// Byte-exact to redis/redis `src/cluster.c` (`"-CLUSTERDOWN Hash slot not served"`).
     #[must_use]
@@ -1202,10 +1201,10 @@ impl ErrorReply {
     }
 
     /// `-NOREPLICAS Not enough good replicas to write.` - the WRITE-SIDE replication guardrail
-    /// reply (Redis `min-replicas-to-write`, ADR-0026): an owner rejects a write because fewer
-    /// than `min-replicas-to-write` replicas are currently in sync (lag within
-    /// `min-replicas-max-lag`), so an acknowledged write is known to be on at least that many
-    /// replicas (bounding the failover loss window).
+    /// reply (Redis `min-replicas-to-write`, ADR-0026): a primary rejects a write because fewer
+    /// than `min-replicas-to-write` replicas have a complete copy and were heard of within the last
+    /// `min-replicas-max-lag` seconds. So a primary that has lost its replicas soon takes no more
+    /// writes, which bounds what a failover can lose.
     ///
     /// Byte-exact to redis/redis `src/server.c` (`shared.noreplicaserr`,
     /// `"-NOREPLICAS Not enough good replicas to write."`): the leading NOREPLICAS token and the
@@ -1213,6 +1212,17 @@ impl ErrorReply {
     #[must_use]
     pub fn no_replicas() -> Self {
         ErrorReply::new(ErrorCode::NoReplicas, "Not enough good replicas to write.")
+    }
+
+    /// `-READONLY You can't write against a read only replica.`: what a replica says to a command that would change
+    /// its data, if there is no key by which it could send the client to its primary (`src/server.c`,
+    /// `shared.roslaveerr`).
+    #[must_use]
+    pub fn read_only() -> Self {
+        ErrorReply::new(
+            ErrorCode::ReadOnly,
+            "You can't write against a read only replica.",
+        )
     }
 
     /// `-LOADING server is loading the dataset in memory` - the transient reply the server returns
@@ -1519,6 +1529,16 @@ mod tests {
         assert_eq!(e.line(), "-NOREPLICAS Not enough good replicas to write.");
         assert_eq!(e.code(), ErrorCode::NoReplicas);
         assert_eq!(ErrorCode::NoReplicas.token(), "NOREPLICAS");
+    }
+
+    #[test]
+    fn read_only_is_byte_exact() {
+        let e = ErrorReply::read_only();
+        assert_eq!(
+            e.line(),
+            "-READONLY You can't write against a read only replica."
+        );
+        assert_eq!(e.code(), ErrorCode::ReadOnly);
     }
 
     #[test]

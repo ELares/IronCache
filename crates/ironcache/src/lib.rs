@@ -21,6 +21,8 @@ pub mod affinity;
 /// relatives), and how they get it.
 pub mod blocking;
 pub mod boot_snapshot;
+/// `ironcache upgrade --cluster`: all nodes of a cluster get a new version, one after the other.
+pub mod cluster_upgrade;
 /// What the serve loop needs of the connection to a client, with tokio or io_uring.
 mod connection;
 pub mod coordinator;
@@ -50,30 +52,10 @@ pub mod persist;
 // headroom (tmpfs is RAM -- a too-big snapshot would OOM), else the durable data_dir. Pure decision +
 // a Linux MemAvailable read; the OOM-prevention guard is the correctness core.
 pub mod handoff;
-// The live rolling-upgrade OBSERVERS (#392 Phase 3): translate a cluster snapshot (ClusterView) into
-// the ironcache-repl upgrade_step inputs + pick the promotion candidate. The pure observe/decision
-// layer of the live UpgradeActions impl; the wire I/O (fetch /topology + INFO, CLUSTER FAILOVER, the
-// per-node upgrade) is a following slice.
-pub mod cluster_upgrade;
-// The LIVE clustered rolling-upgrade DRIVER (#392 Phase 3): the `impl UpgradeActions` (LiveCluster)
-// that assembles a per-tick ClusterView from the authenticated RESP surface (INFO / CLUSTER SHARDS /
-// CLUSTER INFO), drives the three act methods over the wire, and implements the failover-freeze fence
-// (CLIENT PAUSE WRITE on the old primary -> drain the candidate to lag 0 -> CLUSTER FAILOVER, fail
-// closed on a drain timeout) as the load-bearing RPO=0 mechanism. The per-node binary swap is behind
-// the NodeUpgrader trait (prod: SSH-invoke the single-node `ironcache upgrade`); the CLI wiring + the
-// live 3-node acceptance test are following slices.
-pub mod cluster_upgrade_driver;
-// The `ironcache upgrade --cluster` TOML actuation-map INVENTORY + the `--dry-run` plan preview (#392
-// slice 4): parses the operator's static per-node map (resp_addr / auth / ssh_target / upgrade_source
-// + observe seeds) into the driver's Inventory, and derives the ordered no-action plan (a pure seam
-// over a single observed ClusterView) that `--dry-run` prints instead of acting.
-pub mod cluster_upgrade_inventory;
 pub mod pubsub;
 pub mod raft_boot;
-/// HA-7d LIVE per-shard replica attach. Reached ONLY in raft-mode once a `SetPrimary`
-/// naming this node is committed; the default static path never touches it. `pub(crate)`:
-/// internal serve wiring, not a client surface.
-pub(crate) mod replica_attach;
+/// Copies of the data of one node on another one.
+pub mod replication;
 pub mod serve;
 /// What a transaction runs in when it needs more than one shard: locks on all of them.
 mod session;
@@ -82,6 +64,8 @@ mod shards;
 mod spanning_combine;
 mod spanning_move;
 mod spanning_sort;
+#[cfg(test)]
+mod test_shard;
 pub mod test_support;
 /// The structured topology read endpoint (#365): the versioned JSON `/topology` document the
 /// console reads membership/slots/epoch/raft state from, coherent in standalone mode.

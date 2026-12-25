@@ -28,7 +28,7 @@ dedicated port (`--metrics-addr`). It serves four fixed routes:
 |--------------|---------------------------------------|---------|
 | `GET /metrics`  | `text/plain; version=0.0.4`        | Prometheus text exposition (all `ironcache_*` series below). |
 | `GET /livez`    | `text/plain`                       | Liveness: `200` once the process is serving, else `503`. |
-| `GET /readyz`   | `text/plain`                       | Readiness: `200` when load-on-boot is done and (raft mode) a leader is recognized, else `503`. |
+| `GET /readyz`   | `text/plain`                       | Readiness: `200` when load-on-boot is done and (raft mode) a leader is recognized and the node knows the state of the cluster, else `503`. |
 | `GET /topology` | `application/json`                 | Structured membership/slots/epoch (the console reads this instead of parsing text). |
 
 ### Default-on (localhost)
@@ -100,8 +100,8 @@ monotonic; graph them with `rate()`.
 | `ironcache_persistence_last_save_ok`             | gauge | (none) | `0` when the last save failed, `1` when it was committed or there was none yet. |
 | `ironcache_persistence_rdb_changes_since_save`   | gauge | (none) | Changes since the last save (the dirty counter; `0` when persistence is off). |
 | `ironcache_persistence_snapshots_set_aside`      | gauge | (none) | Damaged snapshots that are kept in the data dir until somebody deletes them (as of the start or the last save). |
-| `ironcache_replication_link_up`                  | gauge | (none) | `1` when this node's replication link is up (a replica's link to its master; a master/standalone is `1`). |
-| `ironcache_replication_lag_offset`               | gauge | (none) | Replication lag in LOGICAL WRITE OFFSETS (a replica's own lag; a master's worst replica; `0` when caught up / standalone / link down). |
+| `ironcache_replication_link_up`                  | gauge | (none) | `1` when a replica is connected with its primary and has a complete copy, so it is `0` during its first copy. Always `1` on a primary, and on a node that has nothing to do with replication. |
+| `ironcache_replication_lag_offset`               | gauge | (none) | How many changes a replica does not have yet, as far as it knows: without a connection this is what it heard last. On a primary, that of the worst replica that is connected. |
 
 ### Node rollup -- raft control plane (raft-governance mode only)
 
@@ -207,10 +207,10 @@ IronCache actually emits are listed.
 | `# Stats`        | `keyspace_hits` / `keyspace_misses` | Match the `ironcache_keyspace_*_total` counters. |
 | `# Stats`        | `total_error_replies` | Matches the `ironcache_error_replies_total` counter. |
 | `# Stats`        | `tracking_total_keys` / `tracking_total_items` / `tracking_total_prefixes` | Keys that the node remembers for clients with `CLIENT TRACKING`, the same with each key counted once for each of its readers, and the prefixes of clients with `BCAST`. |
-| `# Replication`  | `role` | `master` or `replica`. |
-| `# Replication`  | `connected_slaves` / `slaveN` | Replica count and per-replica `ip/port/state/offset/lag`. |
-| `# Replication`  | `master_link_status` (replica) | `up` / `down` of the link to the master (drives `ironcache_replication_link_up`). |
-| `# Replication`  | `master_repl_offset` / `slave_repl_offset` | Logical write offsets (drive `ironcache_replication_lag_offset`). |
+| `# Replication`  | `role` | `master` or `slave`. |
+| `# Replication`  | `connected_slaves` / `slaveN` | The replicas that are connected, and `ip/port/state/offset/lag` of each. The `lag` is the age of its copy in seconds. |
+| `# Replication`  | `master_link_status` (replica) | `up` if it is connected and has a complete copy (matches `ironcache_replication_link_up`). |
+| `# Replication`  | `master_repl_offset` / `slave_repl_offset` | How many changes there were, and how many of them the replica has. On a replica the difference is `ironcache_replication_lag_offset`. |
 | `# Cluster`      | `cluster_enabled` | `1` when clustering is enabled. |
 | `CLUSTER INFO`   | `cluster_state` | `ok` / `fail` (NOT a `/metrics` series; see the commented rule in the alerts file). |
 | `# Commandstats` | `cmdstat_<cmd>`, `cmdstat_<cmd>\|<sub>` | Per command, and per subcommand of those that have some, `calls,usec,usec_per_call,rejected_calls,failed_calls`. What was refused before it ran is in `rejected_calls` only, what was answered with an error after that in `calls` and `failed_calls`. |

@@ -1,0 +1,911 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The end of a connection that makes the copy.
+//!
+//! A shard has a connection to each shard of the other node that has keys for it ([`ironcache_repl::pairing`]). What
+//! comes belongs to units ([`ironcache_repl::wire`]), and a unit is applied as a whole, so that clients see what the
+//! other shard had at one moment. There are two exceptions, in which it is applied piece by piece as it comes: the
+//! unit with which a copy begins, and one that is too large to be kept in memory. Clients can't read from the copy
+//! until it is over ([`ironcache_repl::status::Replication::may_read`]).
+//!
+//! What a node has to copy can change at any moment, for example if it is a primary now. So whatever changes the data
+//! of the shard first looks at the slot map. That happens under a lock on the whole shard, which no client gets past.
+
+use std::convert::Infallible;
+use std::io;
+use std::mem::take;
+use std::rc::Rc;
+use std::time::Duration;
+
+use ironcache_cluster::SlotMap;
+use ironcache_clusterbus::PeerEndpoint;
+use ironcache_env::Monotonic;
+use ironcache_protocol::key_slot;
+use ironcache_repl::pairing::Pairing;
+use ironcache_repl::status::Link;
+use ironcache_repl::wire::{
+    self, Answer, Change, Decoder, Hello, Message, Preamble, Session, SlotSet, VERSION, Wants,
+    Welcome,
+};
+use ironcache_runtime::{SecureStream, TokioRuntime};
+use ironcache_storage::{Keyspace as _, Store as _, UnixMillis};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio::task::{JoinSet, yield_now};
+use tokio::time::sleep;
+
+use super::import::is_importing;
+use super::listener::port_for;
+use super::{
+    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, TURN, closed, in_time, read_block, unix_now,
+    unknown,
+};
+use crate::locks::{self, Access, Held, LockSet};
+use crate::serve::ShardStoreImpl;
+
+/// A unit of up to so many bytes is kept in memory until it is complete.
+const MOST_KEPT: u64 = 8 * 1024 * 1024;
+
+/// After so many signs of life that did not come, the other node is gone.
+const SILENT: u32 = 10;
+
+/// How long to wait before trying to connect again: this at first, and every time twice as long.
+const SHORTEST_PAUSE: Duration = Duration::from_millis(100);
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+
+/// What this node copies.
+#[derive(Debug, Clone)]
+pub(super) enum What {
+    /// Everything that its primary has.
+    Everything {
+        /// The id of that node.
+        primary: Box<str>,
+        /// The number of the role of this node (`SlotMap::role`). If that is another one, this is over.
+        role: u64,
+    },
+    /// Slots that are about to move to this node, as long as they are.
+    Slots {
+        /// The id of the node that has them.
+        owner: Box<str>,
+        slots: SlotSet,
+    },
+}
+
+impl What {
+    /// The id of the node that has it.
+    fn node(&self) -> &str {
+        match self {
+            What::Everything { primary, .. } => primary,
+            What::Slots { owner, .. } => owner,
+        }
+    }
+
+    /// Whether this node still has to copy it.
+    fn is_wanted(&self, map: &SlotMap) -> bool {
+        match self {
+            What::Everything { role, .. } => map.role_number() == *role,
+            What::Slots { slots, .. } => slots.iter().any(|slot| is_importing(map, slot)),
+        }
+    }
+
+    /// What to ask for.
+    fn wants(&self, map: &SlotMap) -> Wants {
+        match self {
+            What::Everything { .. } => Wants::Everything,
+            What::Slots { slots, .. } => {
+                let left = slots.iter().filter(|&slot| is_importing(map, slot));
+                Wants::Slots(left.collect())
+            }
+        }
+    }
+
+    /// Whether what happens to a key in `slot` is part of it.
+    fn has(&self, map: &SlotMap, slot: u16) -> bool {
+        match self {
+            What::Everything { .. } => true,
+            What::Slots { slots, .. } => slots.has(slot) && is_importing(map, slot),
+        }
+    }
+}
+
+/// Copy the part of `what` that belongs to this shard, until `stop` says that this is over, or the slot map. When this
+/// returns, nothing of it is going on any more.
+pub(super) async fn copy(shard: Rc<Shard>, what: What, mut stop: watch::Receiver<bool>) {
+    // The other node says how many shards it has when somebody asks for the first of them.
+    let mut sources = 0;
+    loop {
+        let pairing = Pairing::new(sources, shard.count());
+        let streams = pairing.map_or(1, Pairing::sources_of_each);
+        let stop_these = watch::Sender::new(false);
+        let mut running = JoinSet::new();
+        for k in 0..streams {
+            let stream = Stream {
+                shard: Rc::clone(&shard),
+                what: what.clone(),
+                k,
+                sources,
+                stop: stop_these.subscribe(),
+                session: None,
+            };
+            running.spawn_local(stream.run());
+        }
+        let mut other_count = None;
+        let mut is_over = false;
+        loop {
+            tokio::select! {
+                () = until(&mut stop), if !is_over => {
+                    is_over = true;
+                    stop_these.send_replace(true);
+                }
+                ended = running.join_next() => match ended {
+                    None => break,
+                    Some(Ok(Some(count))) => {
+                        other_count = Some(count);
+                        stop_these.send_replace(true);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        match other_count {
+            Some(count) if !is_over => sources = count,
+            _ => return,
+        }
+    }
+}
+
+/// Wait until this says that it is over.
+async fn until(stop: &mut watch::Receiver<bool>) {
+    // If there is nobody any more who could say so, it is over, too.
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// What one shard of the other node has for this one.
+struct Stream {
+    shard: Rc<Shard>,
+    what: What,
+    /// Which one of those shards of the other node that have keys for this one ([`Pairing::source`]).
+    k: u32,
+    /// How many shards the other node has. 0: this node does not know it yet.
+    sources: u32,
+    stop: watch::Receiver<bool>,
+    /// This is what the other shard has sent with this session, up to that change.
+    session: Option<(Session, u64)>,
+}
+
+/// Why a connection is over.
+enum End {
+    /// Nobody needs it any more.
+    Stopped,
+    /// The other node has so many shards, and not as many as this one thought.
+    OtherCount(u32),
+    /// Something is wrong with it. The next one may be better.
+    Broken(io::Error),
+}
+
+impl From<io::Error> for End {
+    fn from(error: io::Error) -> Self {
+        End::Broken(error)
+    }
+}
+
+/// The other shard has agreed to send what this one wants.
+struct Agreement {
+    stream: SecureStream,
+    welcome: Welcome,
+    pairing: Pairing,
+    /// The number of the other shard.
+    source: u32,
+    /// Others can see here how far this copy is, if it is one of the primary.
+    link: Option<Link>,
+}
+
+impl Stream {
+    /// Connect again and again, until this is over. If the answer is a number, the other node has so many shards, and
+    /// there have to be other streams.
+    async fn run(mut self) -> Option<u32> {
+        let mut pause = SHORTEST_PAUSE;
+        // Why it did not work the last time.
+        let mut reason = String::new();
+        loop {
+            let mut stop = self.stop.clone();
+            let agreement = tokio::select! {
+                biased;
+                () = until(&mut stop) => return None,
+                agreement = self.connect() => agreement,
+            };
+            let end = match agreement {
+                Ok(agreement) => {
+                    pause = SHORTEST_PAUSE;
+                    reason.clear();
+                    self.copy_from(agreement).await
+                }
+                Err(end) => end,
+            };
+            match end {
+                End::Stopped => return None,
+                End::OtherCount(count) => return Some(count),
+                End::Broken(why) => {
+                    let why = why.to_string();
+                    if why != reason {
+                        let (shard, node) = (self.shard.index, self.what.node());
+                        tracing::warn!(shard, node, %why, "ironcache: this shard can't copy from the other node now, and tries again");
+                        reason = why;
+                    }
+                }
+            }
+            tokio::select! {
+                () = until(&mut stop) => return None,
+                () = sleep(pause) => {}
+            }
+            pause = LONGEST_PAUSE.min(2 * pause);
+        }
+    }
+
+    /// Ask the other node for the data. Nothing has changed if this is not over yet.
+    async fn connect(&self) -> Result<Agreement, End> {
+        let map = &self.shard.map;
+        if !self.what.is_wanted(map) {
+            return Err(End::Stopped);
+        }
+        let mut nodes = map.nodes().into_iter();
+        let node = nodes.find(|node| *node.id == *self.what.node());
+        let node = node.ok_or_else(|| io::Error::other("no node has this id"))?;
+        let endpoint = PeerEndpoint::new(node.host, port_for(node.port));
+        let address = endpoint.resolve(&TokioRuntime::new()).await;
+        let address = address.map_err(io::Error::other)?;
+        let mut tcp = in_time(PATIENCE, TcpStream::connect(address)).await?;
+        tcp.set_nodelay(true)?;
+
+        let preamble = Preamble {
+            version: VERSION,
+            target: self.shard.index,
+            targets: self.shard.count(),
+            k: self.k,
+        };
+        tcp.write_all(&preamble.to_bytes()).await?;
+        let mut stream = match &self.shard.security {
+            Some(security) => security.dial(tcp).await?,
+            None => SecureStream::plain(tcp),
+        };
+        let hello = Hello {
+            preamble,
+            node: map.me().id.into(),
+            databases: self.shard.ctx.databases,
+            sources: self.sources,
+            wants: self.what.wants(map),
+            session: self.session.as_ref().map(|(session, _)| session.clone()),
+        };
+        stream.write_all(&hello.to_bytes()).await?;
+        stream.flush().await?;
+        let answer = in_time(PATIENCE, read_block(&mut stream)).await?;
+        self.agree(stream, Answer::from_bytes(&answer))
+    }
+
+    fn agree(&self, stream: SecureStream, answer: Option<Answer>) -> Result<Agreement, End> {
+        let Answer {
+            version,
+            sources,
+            outcome,
+        } = answer.ok_or_else(unknown)?;
+        let pairing = Pairing::new(sources, self.shard.count());
+        let pairing = pairing.filter(|_| version > 0 && version <= VERSION);
+        let pairing = pairing.filter(|_| sources <= MOST_SHARDS);
+        let pairing = pairing.ok_or_else(unknown)?;
+        if let What::Everything { role, .. } = &self.what {
+            // Even if it refuses: the primary is still there.
+            let replication = &self.shard.replication;
+            if let Some(copy) = replication.own(*role) {
+                copy.heard(replication.now());
+            }
+        }
+        // One stream is enough for the first question, but maybe not for the answer.
+        let is_enough = self.sources == 0 && pairing.sources_of_each() == 1;
+        let welcome = match outcome {
+            Ok(welcome) => welcome,
+            Err(_) if sources != self.sources && !is_enough => {
+                return Err(End::OtherCount(sources));
+            }
+            Err(why) => return Err(io::Error::other(why).into()),
+        };
+        let target = self.shard.index;
+        let source = pairing.source(target, self.k).ok_or_else(unknown)?;
+        let link = match &self.what {
+            What::Everything { primary, role } => {
+                let replication = &self.shard.replication;
+                let shards = (source, target);
+                let link = replication.link_to_primary(*role, primary, pairing, shards);
+                Some(link.ok_or(End::Stopped)?)
+            }
+            What::Slots { .. } => None,
+        };
+        Ok(Agreement {
+            stream,
+            welcome,
+            pairing,
+            source,
+            link,
+        })
+    }
+}
+
+impl Stream {
+    /// Copy what the other shard sends, until the connection is over.
+    async fn copy_from(&mut self, agreement: Agreement) -> End {
+        let Agreement {
+            stream,
+            welcome,
+            pairing,
+            source,
+            link,
+        } = agreement;
+        self.sources = pairing.sources();
+        if !welcome.goes_on {
+            self.session = None;
+        }
+        let (reader, writer) = tokio::io::split(stream);
+        let copying = Copying {
+            said_at: self.shard.replication.now(),
+            stream: self,
+            link,
+            pairing,
+            source,
+            writer,
+            session: welcome.session,
+            unit: Vec::new(),
+            applied: 0,
+        };
+        let Err(end) = copying.run(reader, welcome.goes_on).await;
+        end
+    }
+}
+
+/// What this shard does with a connection.
+struct Copying<'a> {
+    stream: &'a mut Stream,
+    link: Option<Link>,
+    pairing: Pairing,
+    /// The number of the other shard.
+    source: u32,
+    writer: WriteHalf<SecureStream>,
+    session: Session,
+    /// This has come of the current unit, but it is not applied yet.
+    unit: Vec<Change>,
+    /// So many bytes had come up to there.
+    applied: u64,
+    /// When this shard has said for the last time where it is.
+    said_at: Monotonic,
+}
+
+impl Copying<'_> {
+    async fn run(
+        mut self,
+        mut reader: ReadHalf<SecureStream>,
+        goes_on: bool,
+    ) -> Result<Infallible, End> {
+        if !goes_on {
+            self.begin().await?;
+        }
+        let mut decoder = Decoder::default();
+        let mut silent = 0;
+        // Clients had their turn after so many bytes.
+        let mut rested = 0;
+        loop {
+            let read = tokio::select! {
+                biased;
+                () = until(&mut self.stream.stop) => return Err(End::Stopped),
+                read = reader.read_buf(decoder.room()) => Some(read?),
+                () = sleep(SIGN_OF_LIFE) => None,
+            };
+            let now = self.now();
+            match read {
+                Some(0) => return Err(closed().into()),
+                Some(_) => {
+                    silent = 0;
+                    if let Some(link) = &self.link {
+                        link.heard(now);
+                    }
+                    self.take_in(&mut decoder, now).await?;
+                }
+                None => {
+                    silent += 1;
+                    if silent == SILENT {
+                        let why = "nothing has come from the other node for a while";
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, why).into());
+                    }
+                }
+            }
+            if self.now().saturating_duration_since(self.said_at) >= SIGN_OF_LIFE {
+                self.say_position().await?;
+            }
+            if decoder.taken() - rested >= STEP as u64 {
+                rested = decoder.taken();
+                yield_now().await;
+            }
+        }
+    }
+
+    fn now(&self) -> Monotonic {
+        self.stream.shard.replication.now()
+    }
+
+    /// Wait until nobody else does anything with the shard, and see whether this copy is still wanted. As long as the
+    /// answer is there, nobody comes in between.
+    async fn turn(&self) -> Result<Held, End> {
+        let turn = locks::take(LockSet::whole(Access::Write)).await;
+        let is_wanted = self.stream.what.is_wanted(&self.stream.shard.map);
+        is_wanted.then_some(turn).ok_or(End::Stopped)
+    }
+
+    /// The copy begins from scratch.
+    async fn begin(&self) -> Result<(), End> {
+        let shard = &self.stream.shard;
+        let (index, node) = (shard.index, self.stream.what.node());
+        tracing::info!(
+            shard = index,
+            node,
+            "ironcache: this shard begins to copy from another node"
+        );
+        let Some(link) = &self.link else {
+            // Slots that move get here key by key, and there may be new ones already that clients have written here.
+            return Ok(());
+        };
+        // Whatever is here is worth nothing from now on, so nobody reads it or saves it any more.
+        let turn = self.turn().await?;
+        link.begin();
+        drop(turn);
+        if !self.is_alone() {
+            let is_wanted = || self.stream.what.is_wanted(&shard.map);
+            let is_done = shard.remove_keys(is_wanted, |key| self.has(key)).await;
+            return is_done.then_some(()).ok_or(End::Stopped);
+        }
+        for db in 0..shard.ctx.databases {
+            let turn = self.turn().await?;
+            shard.store().borrow_mut().flush_db(db);
+            shard.follow_up(&turn);
+            drop(turn);
+            yield_now().await;
+        }
+        Ok(())
+    }
+
+    /// Whether all keys of this shard come from the other one.
+    fn is_alone(&self) -> bool {
+        let is_replica = matches!(self.stream.what, What::Everything { .. });
+        is_replica && self.pairing.sources_of_each() == 1
+    }
+
+    /// Whether what is at `key` is what the other shard says.
+    fn has(&self, key: &[u8]) -> bool {
+        if self.is_alone() {
+            return true;
+        }
+        let slot = key_slot(key);
+        let is_its_own = u32::from(slot) % self.pairing.sources() == self.source;
+        is_its_own && self.stream.what.has(&self.stream.shard.map, slot)
+    }
+
+    /// Take all messages that are there. They have come at the time `now`.
+    async fn take_in(&mut self, decoder: &mut Decoder, now: Monotonic) -> Result<(), End> {
+        while let Some(message) = decoder.message()? {
+            match message {
+                Message::Change(change) if change.db() >= self.stream.shard.ctx.databases => {
+                    return Err(unknown().into());
+                }
+                Message::Change(change) => self.unit.push(change),
+                Message::Complete(position) => {
+                    self.apply(true).await?;
+                    self.applied = decoder.taken();
+                    self.complete(position, now);
+                    self.say_position().await?;
+                }
+                Message::Ping(position) => {
+                    if let Some(link) = &self.link {
+                        link.set_head(position);
+                    }
+                    self.say_position().await?;
+                }
+            }
+        }
+        // As long as nobody reads from the copy, there is no reason to wait for the end of the unit.
+        let most = match self.stream.session {
+            Some(_) => MOST_KEPT,
+            None => STEP as u64,
+        };
+        if decoder.taken() - self.applied >= most {
+            self.apply(false).await?;
+            self.applied = decoder.taken();
+        }
+        Ok(())
+    }
+
+    /// Apply what has come of the unit. Clients see the shard as it was before that, or as it is afterwards. `is_all`:
+    /// the unit is complete with this.
+    async fn apply(&mut self, is_all: bool) -> Result<(), End> {
+        let unit = take(&mut self.unit);
+        if unit.is_empty() {
+            return Ok(());
+        }
+        let turn = self.turn().await?;
+        if let Some(link) = self.link.as_ref().filter(|_| !is_all) {
+            // From now on until the end of the unit, this is not what the other shard had at any moment.
+            if unit
+                .iter()
+                .any(|change| matches!(change, Change::Emptied(_)))
+            {
+                link.begin();
+            } else {
+                link.is_getting_mixed();
+            }
+        }
+        let shard = &self.stream.shard;
+        let (store, now) = (shard.store(), unix_now());
+        let (mut began, count) = (self.now(), unit.len() as u64);
+        for (i, change) in unit.into_iter().enumerate() {
+            self.apply_one(&mut store.borrow_mut(), change, now);
+            if i % 16 == 15 && self.now().saturating_duration_since(began) >= TURN {
+                yield_now().await;
+                began = self.now();
+            }
+        }
+        shard.follow_up(&turn);
+        if let Some(persist) = &shard.persist {
+            persist.note_writes(count);
+        }
+        Ok(())
+    }
+
+    fn apply_one(&self, store: &mut ShardStoreImpl, change: Change, now: UnixMillis) {
+        match change {
+            Change::Put(db, object) => {
+                if self.has(&object.key) {
+                    store.insert_object(db, object);
+                }
+            }
+            Change::Gone(db, key) => {
+                if self.has(&key) {
+                    store.delete(db, &key, now);
+                }
+            }
+            Change::Emptied(db) => {
+                if self.is_alone() {
+                    store.flush_db(db);
+                    return;
+                }
+                for table in 0..store.tables() {
+                    store.remove_from_table(db, table, |key| self.has(key));
+                }
+            }
+        }
+    }
+
+    /// The copy has everything up to the change `position`, which was the last one at the time `at`.
+    fn complete(&mut self, position: u64, at: Monotonic) {
+        if let Some(link) = &self.link {
+            link.complete(position, at);
+        }
+        if let Some((_, its)) = &mut self.stream.session {
+            *its = position;
+            return;
+        }
+        self.stream.session = Some((self.session.clone(), position));
+        let (shard, node) = (self.stream.shard.index, self.stream.what.node());
+        tracing::info!(shard, node, "ironcache: this shard has a complete copy now");
+    }
+
+    /// Tell the other shard how far the copy is.
+    async fn say_position(&mut self) -> io::Result<()> {
+        let session = self.stream.session.as_ref();
+        let position = session.map_or(0, |&(_, position)| position);
+        self.writer.write_all(&wire::ack(position)).await?;
+        self.writer.flush().await?;
+        self.said_at = self.now();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::made_up::{
+        Source, complete, emptied, gone, held, ping, put, session, with_a_primary, write,
+    };
+    use super::super::{is_current, is_incomplete, may_read};
+    use super::*;
+    use crate::test_shard::{LONG, until};
+    use crate::test_support::{PRIMARY, REPLICA};
+    use ironcache_repl::status::NodeCopy;
+    use std::sync::Arc;
+    use tokio::task::{JoinHandle, spawn_local};
+    use tokio::time::timeout;
+
+    /// Begin to copy the primary. That goes on as long as the sender is there.
+    fn begin(shard: &Rc<Shard>) -> (watch::Sender<bool>, JoinHandle<()>) {
+        let what = What::Everything {
+            primary: PRIMARY.into(),
+            role: shard.map.role_number(),
+        };
+        let stop = watch::Sender::new(false);
+        let copying = copy(Rc::clone(shard), what, stop.subscribe());
+        (stop, spawn_local(copying))
+    }
+
+    /// The copy that the shard is part of.
+    fn own(shard: &Shard) -> Arc<NodeCopy> {
+        shard.replication.own(shard.map.role_number()).unwrap()
+    }
+
+    #[test]
+    fn a_unit_is_there_as_a_whole_or_not_at_all() {
+        with_a_primary(|shard, primary| async move {
+            write(&shard, "old");
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            let hello = &source.hello;
+            assert_eq!((&*hello.node, hello.databases), (REPLICA, 16));
+            assert_eq!((hello.sources, hello.preamble.k), (0, 0));
+            assert_eq!((&hello.wants, &hello.session), (&Wants::Everything, &None));
+            assert_eq!(held(&shard), ["old=0"], "nobody has agreed yet");
+
+            source.welcome(1, 7, false).await;
+            until(|| held(&shard).is_empty()).await;
+            assert!(is_incomplete(&shard.ctx));
+            let unit = [put("a", "1"), put("b", "1"), complete(5)];
+            source.send(&unit).await;
+            source.arrives(5).await;
+            assert_eq!(held(&shard), ["a=1", "b=1"]);
+            assert!(!is_incomplete(&shard.ctx));
+            assert!(is_current(&shard.ctx, shard.map.role_number()));
+
+            let half = [gone("a"), put("b", "2"), put("c", "1"), ping(9)];
+            source.send(&half).await;
+            let own = own(&shard);
+            until(|| own.lag() == 4).await;
+            assert_eq!(held(&shard), ["a=1", "b=1"]);
+            source.send(&[complete(9)]).await;
+            source.arrives(9).await;
+            assert_eq!(held(&shard), ["b=2", "c=1"]);
+            assert_eq!((own.position(), own.lag()), (9, 0));
+
+            let unit = [emptied(0), put("d", "1"), complete(12)];
+            source.send(&unit).await;
+            source.arrives(12).await;
+            assert_eq!(held(&shard), ["d=1"]);
+        });
+    }
+
+    #[test]
+    fn a_copy_goes_on_after_the_connection_was_broken() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            source.send(&[put("a", "1"), complete(5)]).await;
+            source.arrives(5).await;
+            source.send(&[gone("a"), put("b", "1")]).await;
+            drop(source);
+
+            // The primary does not want to at first.
+            let mut source = primary.accept().await;
+            assert_eq!(source.hello.session, Some(session(7)));
+            source.refuse(1, "not now").await;
+            let mut source = primary.accept().await;
+            assert_eq!(source.hello.session, Some(session(7)));
+            source.welcome(1, 7, true).await;
+            source.send(&[put("c", "1"), complete(8)]).await;
+            source.arrives(8).await;
+            assert_eq!(held(&shard), ["a=1", "c=1"], "half a unit is nothing");
+
+            // It was started again, and knows nothing of this session.
+            drop(source);
+            let mut source = primary.accept().await;
+            source.welcome(1, 1, false).await;
+            until(|| held(&shard).is_empty()).await;
+            assert!(is_incomplete(&shard.ctx));
+            source.send(&[put("d", "1"), complete(2)]).await;
+            source.arrives(2).await;
+            assert_eq!(held(&shard), ["d=1"]);
+            assert_eq!(own(&shard).position(), 2);
+            drop(source);
+            let source = primary.accept().await;
+            assert_eq!(source.hello.session, Some(session(1)));
+        });
+    }
+
+    #[test]
+    fn nobody_reads_while_half_of_a_large_unit_is_there() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            source.send(&[put("a", "1"), complete(1)]).await;
+            source.arrives(1).await;
+            let own = own(&shard);
+            // The slot of `a`.
+            let may_read = || may_read(&shard.ctx, 15495);
+            assert!(may_read());
+
+            // This fits into memory.
+            let large = "x".repeat(3_000_000);
+            source.send(&[put("b", &large), put("c", &large)]).await;
+            source.send(&[ping(4)]).await;
+            until(|| own.lag() == 3).await;
+            assert!(may_read());
+            assert_eq!(held(&shard), ["a=1"]);
+            source.send(&[put("d", &large)]).await;
+            until(|| held(&shard).len() == 4).await;
+            assert!(!may_read());
+            assert!(!is_incomplete(&shard.ctx), "every key is as it was once");
+            source.send(&[gone("a"), complete(4)]).await;
+            source.arrives(4).await;
+            assert!(may_read());
+            assert_eq!(held(&shard), ["b=xxxxx", "c=xxxxx", "d=xxxxx"]);
+
+            // Here, most of the data is missing for a while.
+            source.send(&[emptied(0)]).await;
+            for key in ["e", "f", "g"] {
+                source.send(&[put(key, &large)]).await;
+            }
+            until(|| is_incomplete(&shard.ctx)).await;
+            assert!(!may_read());
+            source.send(&[complete(8)]).await;
+            source.arrives(8).await;
+            assert!(may_read() && !is_incomplete(&shard.ctx));
+            assert_eq!(held(&shard), ["e=xxxxx", "f=xxxxx", "g=xxxxx"]);
+        });
+    }
+
+    #[test]
+    fn a_shard_copies_from_all_shards_that_have_its_keys() {
+        with_a_primary(|shard, primary| async move {
+            // One key of each shard of the primary, if it has three.
+            let keys = [0, 1, 2].map(|source| {
+                let mut keys = (0..).map(|n: u32| n.to_string());
+                let is_its_own = |key: &String| key_slot(key.as_bytes()) % 3 == source;
+                keys.find(is_its_own).unwrap()
+            });
+            let all = |values: [u32; 3]| {
+                let keys = keys.iter().zip(values);
+                let mut all: Vec<String> = keys.map(|(key, n)| format!("{key}={n}")).collect();
+                all.sort_unstable();
+                all
+            };
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.refuse(3, "this node has 3 shards").await;
+            let mut sources: Vec<Source> = Vec::new();
+            for _ in 0..3 {
+                sources.push(primary.accept().await);
+            }
+            sources.sort_unstable_by_key(|source| source.hello.preamble.k);
+            for ((i, source), key) in (0..).zip(&mut sources).zip(&keys) {
+                assert_eq!((source.hello.sources, source.hello.preamble.k), (3, i));
+                source.welcome(3, 7, false).await;
+                assert!(i == 0 || is_incomplete(&shard.ctx));
+                let position = 10 + u64::from(i);
+                source.send(&[put(key, "1"), complete(position)]).await;
+                source.arrives(position).await;
+            }
+            assert_eq!(held(&shard), all([1, 1, 1]));
+            assert!(!is_incomplete(&shard.ctx));
+            assert_eq!(own(&shard).position(), 10 + 11 + 12);
+
+            // Each of them only has a say in its own keys.
+            let [first, second, third] = &keys;
+            let unit = [
+                emptied(0),
+                put(first, "2"),
+                put(second, "2"),
+                gone(third),
+                complete(20),
+            ];
+            sources[0].send(&unit).await;
+            sources[0].arrives(20).await;
+            assert_eq!(held(&shard), all([2, 1, 1]));
+
+            // It was started again with one shard.
+            drop(sources);
+            let mut source = loop {
+                let mut source = primary.accept().await;
+                if source.hello.sources == 1 {
+                    break source;
+                }
+                source.refuse(1, "this node has 1 shards").await;
+            };
+            assert_eq!(source.hello.session, None);
+            source.welcome(1, 1, false).await;
+            source.send(&[put("a", "1"), complete(1)]).await;
+            source.arrives(1).await;
+            assert_eq!(held(&shard), ["a=1"]);
+        });
+    }
+
+    #[test]
+    fn nothing_is_applied_any_more_when_the_role_is_over() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            source.send(&[put("a", "1"), complete(5)]).await;
+            source.arrives(5).await;
+            shard.map.fail_over(PRIMARY, REPLICA).unwrap();
+            source.send(&[gone("a"), complete(9)]).await;
+            source.until_closed().await;
+            timeout(LONG, copying).await.unwrap().unwrap();
+            assert_eq!(held(&shard), ["a=1"]);
+        });
+        with_a_primary(|shard, primary| async move {
+            let (stop, copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            source.send(&[put("a", "1"), complete(5)]).await;
+            source.arrives(5).await;
+            stop.send_replace(true);
+            timeout(LONG, copying).await.unwrap().unwrap();
+            source.until_closed().await;
+        });
+    }
+
+    #[test]
+    fn slots_that_move_here_are_added_to_what_is_here() {
+        with_a_primary(|shard, primary| async move {
+            // These are the slots of `a`, `b` and `c`. The last one does not move any more.
+            let (a, b, c) = (15495, 3300, 7365);
+            for slot in [a, b] {
+                shard.map.set_importing(slot, PRIMARY).unwrap();
+            }
+            write(&shard, "b");
+            let what = What::Slots {
+                owner: PRIMARY.into(),
+                slots: [a, b, c].into_iter().collect(),
+            };
+            let stop = watch::Sender::new(false);
+            let copying = copy(Rc::clone(&shard), what, stop.subscribe());
+            let copying = spawn_local(copying);
+            let mut source = primary.accept().await;
+            let expected = Wants::Slots([a, b].into_iter().collect());
+            assert_eq!(source.hello.wants, expected);
+            source.welcome(1, 7, false).await;
+            let unit = [put("a", "1"), put("c", "1"), complete(3)];
+            source.send(&unit).await;
+            source.arrives(3).await;
+            assert_eq!(held(&shard), ["a=1", "b=0"]);
+
+            // This slot is here now, so the other node has no say in it any more.
+            shard.map.give_slots(&[a], REPLICA).unwrap();
+            source.send(&[gone("a"), gone("b"), complete(4)]).await;
+            source.arrives(4).await;
+            assert_eq!(held(&shard), ["a=1"]);
+            shard.map.clear_migration(b);
+            source.send(&[put("b", "1"), complete(5)]).await;
+            source.until_closed().await;
+            timeout(LONG, copying).await.unwrap().unwrap();
+            assert_eq!(held(&shard), ["a=1"]);
+        });
+    }
+
+    #[test]
+    fn a_shard_connects_again_if_something_is_wrong_with_the_other_one() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            source.send(&[put("a", "1"), complete(5)]).await;
+            source.arrives(5).await;
+            // There is no such database, and no such message.
+            for nonsense in [emptied(16), b"HTTP/1.1".to_vec()] {
+                source.send(&[gone("a"), nonsense, complete(6)]).await;
+                source.until_closed().await;
+                source = primary.accept().await;
+                assert_eq!(source.hello.session, Some(session(7)));
+                source.welcome(1, 7, true).await;
+            }
+            // Now it says nothing at all.
+            let began = shard.replication.now();
+            source.until_closed().await;
+            let lasted = shard.replication.now().saturating_duration_since(began);
+            assert!(lasted >= Duration::from_secs(9), "{lasted:?}");
+            assert_eq!(held(&shard), ["a=1"]);
+            primary.accept().await;
+        });
+    }
+}

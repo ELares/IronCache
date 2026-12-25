@@ -42,15 +42,32 @@ mechanics (#75).
   that Raft has not committed. The epoch is the tie-breaker for stale clients: a
   MOVED carries the destination at the committing epoch.
 
+### After a start
+
+- The commit index is not stored, as in the Raft paper. So a node that has just started knows its log, but not
+  which entries of it are committed. When it learns that from the leader, it applies all of them again, and so it
+  goes through every role that it has ever had. Nobody may act on those. The slot map that the shards look at
+  therefore stays as it was at the start until the node has caught up (`ConfigSm::held_back`): it has no slots and
+  knows nobody else.
+- It has caught up once it has applied what its leader says is committed, if that includes an entry of the leader's
+  own term. A new leader does not know at first which of the older entries are committed, and says so by its commit
+  index: that is 0 if the leader has just started, too. With the first entry of its own term it knows all.
+- Until then the node refuses every key with `-CLUSTERDOWN Hash slot not served`, and `/readyz` says that it is not
+  ready. So a node that cannot reach the others when it starts takes no write that would be lost: they may have
+  given its slots to another node. A node that is alone in its cluster knows everything as soon as it has elected
+  itself.
+
 ### Membership and promotion go only through Raft
 
 - Adding, removing, or promoting a node is a Raft proposal, not a gossip event.
   This replaces the eventually-consistent, "last failover wins" posture of an
   external Sentinel quorum [redis-sentinel-quorum-vs-majority]: one quorum, one
-  source of truth, and no second arbiter to disagree. A replica is eligible for
-  promotion only when the leader records its replication offset as within a
-  configured lag bound; promotion is a committed entry that flips the role and
-  bumps the epoch atomically.
+  source of truth, and no second arbiter to disagree. A replica proposes to take the
+  place of its primary when it has heard nothing from it for too long and has a
+  complete copy, or when an operator asks it to (REPLICATION.md). That is one
+  committed entry, which gives it all slots of the primary and bumps the epoch, and
+  which has no effect if it is no replica of this primary any more when its turn
+  comes.
 
 ### The beginning of a cluster
 

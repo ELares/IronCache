@@ -46,16 +46,10 @@ pub use hotkeys::{DEFAULT_HOTKEYS_COUNT, Hotkeys, HotkeysConfig, HotkeysSnapshot
 ///
 /// Prefers the compile-time `IRONCACHE_BUILD_VERSION` (the tagged / rolling-release stamp set in
 /// `release.yml` / `rolling-release.yml`), falling back to `CARGO_PKG_VERSION` (dev / CI, pinned at
-/// `0.0.0`). This MUST match `ironcache::cli::BUILD_VERSION` (the `--version` banner), so `INFO`, the
-/// CLI, and the cluster rolling-upgrade driver's version-completion check all agree on the SAME
-/// string.
-///
-/// Before this, `INFO` hardcoded `CARGO_PKG_VERSION` and so reported `ironcache_version:0.0.0` on
-/// EVERY release (releases stamp `IRONCACHE_BUILD_VERSION`, never `CARGO_PKG_VERSION`). Because the
-/// `ironcache upgrade --cluster` driver observes each node's `ironcache_version` and only completes
-/// once every node reports the `--to <TAG>` target, a roll on real release binaries could never see
-/// any node as upgraded and would stall (`StalledAfterBudget`). `build.rs` emits
-/// `rerun-if-env-changed=IRONCACHE_BUILD_VERSION` so a version change rebuilds this crate.
+/// `0.0.0`). It has to be the same as `ironcache::cli::BUILD_VERSION` (what `--version` says):
+/// `ironcache upgrade --cluster` goes by what `INFO` says, and is done when that is the version it was
+/// told for every node. `build.rs` emits `rerun-if-env-changed=IRONCACHE_BUILD_VERSION`, so another
+/// version builds this crate again.
 pub const SERVER_VERSION: &str = match option_env!("IRONCACHE_BUILD_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
@@ -1043,15 +1037,10 @@ pub struct MetricsGauges {
     pub last_save_ok: bool,
     /// How many damaged snapshots are kept in the data dir ([`PersistRuntime::snapshots_set_aside`]).
     pub snapshots_set_aside: u64,
-    /// REPLICATION (#549): whether this node's replication link is healthy. A REPLICA reports the
-    /// link to its master (`master_link_status:up`); a MASTER / standalone reports `true` (it has no
-    /// upstream link to lose). Rendered as `ironcache_replication_link_up 1|0` so a replica losing
-    /// its master is visible on a scrape.
+    /// Whether nothing stands between this node and the data ([`ReplicationInfo::is_up`]). So whoever reads
+    /// `ironcache_replication_link_up` sees when a replica has lost its primary.
     pub repl_link_up: bool,
-    /// REPLICATION (#549): the replication lag in LOGICAL WRITE OFFSETS (IronCache tracks a logical
-    /// write offset, not a time delta, so the honest unit is offsets, not seconds). A REPLICA reports
-    /// its own lag (`master_offset - node_offset`); a MASTER reports its worst connected replica's
-    /// lag; `0` when caught up, standalone, or the link is down (unknown). Rendered as
+    /// How many changes a copy does not have ([`ReplicationInfo::missing`]), as
     /// `ironcache_replication_lag_offset`.
     pub repl_lag_offset: u64,
     /// The raft control-plane gauges, `Some` only in raft-governance mode.
@@ -1206,17 +1195,15 @@ pub fn render_prometheus(counters: CounterSnapshot, gauges: MetricsGauges) -> St
         gauges.snapshots_set_aside,
     );
 
-    // REPLICATION gauges (#549): a replica falling behind (or losing its master) is otherwise
-    // invisible. `link_up` is 1 when this node's replication link is healthy (a replica's link to its
-    // master; a master/standalone is trivially up); `lag_offset` is the lag in logical write offsets.
+    // A replica that falls behind, or that has lost its primary, is otherwise invisible.
     gauge(
         "ironcache_replication_link_up",
-        "1 when this node's replication link is up (a replica's link to its master; a master is 1).",
+        "1 when a replica has a connection to its master and a complete copy. Always 1 on a master.",
         u64::from(gauges.repl_link_up),
     );
     gauge(
         "ironcache_replication_lag_offset",
-        "Replication lag in logical write offsets (a replica's own lag; a master's worst replica; 0 when caught up / standalone / link down).",
+        "How many changes a replica does not have yet, as far as it knows. On a master, that of the worst connected replica.",
         gauges.repl_lag_offset,
     );
 
@@ -1618,6 +1605,9 @@ pub struct ServerInfo {
     /// `false` in practice; the field is sourced from config so a later slice can flip it. It ALSO
     /// drives the INFO `# Server` `redis_mode` field (`cluster` when set, else `standalone`).
     pub cluster_enabled: bool,
+    /// The version of the protocol with which a replica copies its primary. Two nodes can only do that if it is the
+    /// same (INFO's `replication_protocol`).
+    pub replication_protocol: u16,
 }
 
 /// A memory snapshot for the INFO `memory` section (ADR-0006, OBSERVABILITY.md).
@@ -1637,58 +1627,90 @@ pub struct MemoryInfo {
     pub used_memory_rss: u64,
 }
 
-/// One connected replica's line in a master's INFO `# Replication` section (HA-7e): the
-/// `slaveN:ip=..,port=..,state=online,offset=..,lag=..` entry Redis emits per connected slave.
+/// A replica of this node, as its INFO shows it (`slave0:ip=..,port=..,state=..,offset=..,lag=..`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaLine {
-    /// The replica's advertised IP/host.
+    /// Where clients reach it.
     pub ip: String,
-    /// The replica's advertised client port.
+    /// The port for that.
     pub port: u16,
-    /// The replica's last-acked replication offset.
+    /// Whether it has had everything at some moment. Otherwise it still copies the data for the first time.
+    pub is_complete: bool,
+    /// How many changes of this node it has.
     pub offset: u64,
-    /// The replica's lag in logical writes (the master's `head - replica_acked`).
+    /// How many more there are.
+    pub missing: u64,
+    /// How many seconds ago it had everything.
     pub lag: u64,
 }
 
-/// The replication facts INFO's `# Replication` section renders (HA-7e), translated by the serve
-/// layer from the node-level replication status (`ironcache_repl::ReplStatusSnapshot`).
-///
-/// This is a PLAIN POD with NO dependency on the replication crate, so `ironcache-observe` stays
-/// a leaf: the server crate (which DOES know the repl status) fills it in. The DEFAULT
-/// ([`ReplicationInfo::standalone`]) is a master with no slaves at offset 0, byte-compatible with
-/// a standalone Redis's `# Replication` section, which is what the default static path reports.
+/// What a node says about replication, in INFO and elsewhere. Whoever knows the replication fills it in, since this
+/// crate does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplicationInfo {
-    /// `true` if this node is a master, `false` if it is a replica.
-    pub is_master: bool,
-    /// The node's own replication offset (`master_repl_offset` on a master; the replica's
-    /// applied offset is reported separately as `slave_repl_offset`).
-    pub master_repl_offset: u64,
-    /// MASTER side: the connected replicas (each rendered as a `slaveN:` line). Empty on a master
-    /// with no slaves and on a replica.
-    pub slaves: Vec<ReplicaLine>,
-    /// REPLICA side: `Some((host, port))` the master endpoint when this node is a replica.
-    pub master_endpoint: Option<(String, u16)>,
-    /// REPLICA side: whether the link to the master is up (`master_link_status:up|down`).
-    pub master_link_up: bool,
-    /// REPLICA side: this replica's own applied offset (`slave_repl_offset`).
-    pub slave_repl_offset: u64,
+pub enum ReplicationInfo {
+    /// The node has the data itself, and others may have copies of it.
+    Primary {
+        /// How many changes there were so far.
+        offset: u64,
+        /// The replicas that have a connection.
+        replicas: Vec<ReplicaLine>,
+        /// How many of them are good enough for `min-replicas-to-write`. `None` if that is not in use.
+        good_replicas: Option<usize>,
+    },
+    /// The node has a copy of the data of another one.
+    Replica {
+        /// Where clients reach that one.
+        host: String,
+        /// The port for that.
+        port: u16,
+        /// Whether there is a connection for every part of the copy.
+        is_linked: bool,
+        /// Whether the copy has had everything at some moment.
+        is_complete: bool,
+        /// How many changes of the primary the copy has.
+        offset: u64,
+        /// How many more there are, as far as the primary has said that.
+        missing: u64,
+        /// For how many seconds nothing has come from the primary. `None`: there was no connection yet.
+        silence: Option<u64>,
+    },
 }
 
 impl ReplicationInfo {
-    /// The standalone/default `# Replication` posture: a master with no slaves at offset 0. This
-    /// is byte-compatible with a standalone Redis and is what the DEFAULT static path reports
-    /// (no replication status cell present).
+    /// Without replication: a primary that has no replicas, as Redis shows a server on its own.
     #[must_use]
     pub fn standalone() -> Self {
-        ReplicationInfo {
-            is_master: true,
-            master_repl_offset: 0,
-            slaves: Vec::new(),
-            master_endpoint: None,
-            master_link_up: false,
-            slave_repl_offset: 0,
+        ReplicationInfo::Primary {
+            offset: 0,
+            replicas: Vec::new(),
+            good_replicas: None,
+        }
+    }
+
+    /// Whether a replica has its connection and a complete copy, so that no more than the latest changes can be
+    /// missing. A primary needs nobody for its data.
+    #[must_use]
+    pub fn is_up(&self) -> bool {
+        match self {
+            ReplicationInfo::Primary { .. } => true,
+            ReplicationInfo::Replica {
+                is_linked,
+                is_complete,
+                ..
+            } => *is_linked && *is_complete,
+        }
+    }
+
+    /// How many changes the copy of a replica does not have. For a primary, this is about the replica that has the
+    /// fewest.
+    #[must_use]
+    pub fn missing(&self) -> u64 {
+        match self {
+            ReplicationInfo::Primary { replicas, .. } => {
+                let missing = replicas.iter().map(|replica| replica.missing);
+                missing.max().unwrap_or(0)
+            }
+            ReplicationInfo::Replica { missing, .. } => *missing,
         }
     }
 }
@@ -1836,7 +1858,12 @@ impl PersistRuntime {
 
     /// Bump the dirty counter by one (a successful write while persistence is enabled), relaxed.
     pub fn note_write(&self) {
-        self.dirty.fetch_add(1, Ordering::Relaxed);
+        self.note_writes(1);
+    }
+
+    /// The same for several of them.
+    pub fn note_writes(&self, writes: u64) {
+        self.dirty.fetch_add(writes, Ordering::Relaxed);
     }
 
     /// A committed save has `writes` of the dirty ones: those that were counted before it began. The writes
@@ -2237,6 +2264,8 @@ pub fn build_info<C: Clock>(
         out.push_str("# Server\r\n");
         out.push_str("redis_version:7.4.0\r\n"); // compatibility version tag for clients/exporters
         let _ = write!(out, "ironcache_version:{SERVER_VERSION}\r\n");
+        let protocol = server.replication_protocol;
+        let _ = write!(out, "replication_protocol:{protocol}\r\n");
         // `redis_mode` honesty (#527): report `cluster` when this node booted in a clustered mode
         // (raft governance / a static shard-owner topology -- both set `cluster_enabled`), else
         // `standalone`. Matches Redis's field semantics (a node started with `cluster-enabled yes`
@@ -2368,7 +2397,7 @@ pub fn build_info<C: Clock>(
         out.push_str("\r\n");
     }
     if want("replication") {
-        push_replication_section(&mut out, replication);
+        push_replication_section(&mut out, server.run_id, replication);
     }
     if want("cluster") {
         // The `# Cluster` section (CLUSTER_CONTRACT.md #70). Redis emits this section
@@ -2475,60 +2504,76 @@ fn push_keyspace_section(out: &mut String, keyspace: &[KeyspaceDbLine], now_ms: 
     out.push_str("\r\n");
 }
 
-/// Append the INFO `# Replication` section (HA-7e) to `out`, matching Redis's field names + shape
-/// so existing parsers / `redis_exporter` read it. A MASTER reports `role:master`,
-/// `connected_slaves`, and one `slaveN:` line per connected replica; a REPLICA additionally
-/// reports its `master_host`/`master_port`/`master_link_status`/`slave_repl_offset`/
-/// `slave_read_only`. In the DEFAULT static (standalone) posture this is `role:master` with 0
-/// slaves at offset 0, byte-compatible with a standalone Redis.
-fn push_replication_section(out: &mut String, replication: &ReplicationInfo) {
+/// Append INFO's `# Replication` to `out`, with the fields of Redis. `run_id` names this run of the server, and with it
+/// the history that its offsets belong to. There is no backlog here, so the fields about that are missing.
+fn push_replication_section(out: &mut String, run_id: &str, replication: &ReplicationInfo) {
     use core::fmt::Write as _;
     out.push_str("# Replication\r\n");
-    if replication.is_master {
-        out.push_str("role:master\r\n");
-        let _ = write!(out, "connected_slaves:{}\r\n", replication.slaves.len());
-        for (i, s) in replication.slaves.iter().enumerate() {
-            // slaveN:ip=<ip>,port=<port>,state=online,offset=<offset>,lag=<lag>
+    match replication {
+        ReplicationInfo::Primary {
+            offset,
+            replicas,
+            good_replicas,
+        } => {
             let _ = write!(
                 out,
-                "slave{i}:ip={},port={},state=online,offset={},lag={}\r\n",
-                s.ip, s.port, s.offset, s.lag
+                "role:master\r\nconnected_slaves:{}\r\n",
+                replicas.len()
+            );
+            if let Some(count) = good_replicas {
+                let _ = write!(out, "min_slaves_good_slaves:{count}\r\n");
+            }
+            for (i, replica) in replicas.iter().enumerate() {
+                let state = if replica.is_complete {
+                    "online"
+                } else {
+                    "send_bulk"
+                };
+                let _ = write!(
+                    out,
+                    "slave{i}:ip={},port={},state={state},offset={},lag={}\r\n",
+                    replica.ip, replica.port, replica.offset, replica.lag
+                );
+            }
+            let _ = write!(
+                out,
+                "master_failover_state:no-failover\r\nmaster_replid:{run_id}\r\nmaster_replid2:{:040}\r\n\
+                 master_repl_offset:{offset}\r\nsecond_repl_offset:-1\r\n",
+                0
             );
         }
-    } else {
-        out.push_str("role:replica\r\n");
-        // The master endpoint: host/port the replica is attached to (empty strings / 0 if not yet
-        // resolved, matching Redis's pre-attach placeholders).
-        let (mhost, mport) = replication
-            .master_endpoint
-            .clone()
-            .unwrap_or_else(|| (String::new(), 0));
-        let _ = write!(out, "master_host:{mhost}\r\n");
-        let _ = write!(out, "master_port:{mport}\r\n");
-        let _ = write!(
-            out,
-            "master_link_status:{}\r\n",
-            if replication.master_link_up {
-                "up"
-            } else {
-                "down"
+        ReplicationInfo::Replica {
+            host,
+            port,
+            is_linked,
+            is_complete,
+            offset,
+            missing,
+            silence,
+        } => {
+            // As in Redis, that is only so once the first copy is complete.
+            let is_up = replication.is_up();
+            let silence = silence.map_or(-1, |seconds| seconds as i64);
+            let _ = write!(
+                out,
+                "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\nmaster_link_status:{}\r\n\
+                 master_last_io_seconds_ago:{}\r\nmaster_sync_in_progress:{}\r\n\
+                 slave_read_repl_offset:{offset}\r\nslave_repl_offset:{offset}\r\n",
+                if is_up { "up" } else { "down" },
+                if *is_linked { silence } else { -1 },
+                u8::from(*is_linked && !is_complete),
+            );
+            if !is_up {
+                let _ = write!(out, "master_link_down_since_seconds:{silence}\r\n");
             }
-        );
-        // A replica is read-only by default (HA-7d passive replica): slave_read_only:1.
-        out.push_str("slave_read_only:1\r\n");
-        let _ = write!(
-            out,
-            "slave_repl_offset:{}\r\n",
-            replication.slave_repl_offset
-        );
+            let _ = write!(
+                out,
+                "slave_priority:100\r\nslave_read_only:1\r\nreplica_announced:1\r\nconnected_slaves:0\r\n\
+                 master_failover_state:no-failover\r\nmaster_repl_offset:{}\r\nsecond_repl_offset:-1\r\n",
+                offset + missing
+            );
+        }
     }
-    // master_repl_offset is reported in BOTH roles (Redis does too): the master's head, or the
-    // master offset a replica last observed.
-    let _ = write!(
-        out,
-        "master_repl_offset:{}\r\n",
-        replication.master_repl_offset
-    );
     out.push_str("\r\n");
 }
 
@@ -2802,6 +2847,7 @@ mod tests {
             // from the env seam; here we only assert the field renders through).
             run_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
             cluster_enabled: false,
+            replication_protocol: 3,
         }
     }
 
@@ -2863,7 +2909,9 @@ mod tests {
         assert!(body.contains("tcp_port:6379\r\n"));
         assert!(body.contains("connected_clients:0\r\n"));
         assert!(body.contains("mem_allocator:jemalloc\r\n"));
-        assert!(body.contains(&format!("ironcache_version:{SERVER_VERSION}\r\n")));
+        assert!(body.contains(&format!(
+            "ironcache_version:{SERVER_VERSION}\r\nreplication_protocol:3\r\n"
+        )));
         // #527: a non-cluster node reports `redis_mode:standalone`.
         assert!(body.contains("redis_mode:standalone\r\n"), "{body}");
         // #527: the `run_id` renders the real per-boot id from `ServerInfo`, NOT the old 40-zero
@@ -3315,124 +3363,92 @@ mod tests {
         assert!(body.contains("uptime_in_seconds:90\r\n"), "{body}");
     }
 
-    /// A master with NO slaves renders the byte-compatible standalone `# Replication` posture:
-    /// role:master, connected_slaves:0, master_repl_offset:0, and NO slaveN lines.
-    #[test]
-    fn info_replication_master_no_slaves_matches_standalone() {
-        let env = TestEnv::new(1);
-        let body = build_info(
-            &env,
-            &server(),
-            CounterSnapshot::default(),
-            MemoryInfo::default(),
-            eff(),
-            &ReplicationInfo::standalone(),
-            &PersistenceInfo::disabled(),
-            &[],
-            RuntimeStats::default(),
-            &only("replication"),
-        );
-        assert!(body.contains("# Replication\r\n"), "{body}");
-        assert!(body.contains("role:master\r\n"), "{body}");
-        assert!(body.contains("connected_slaves:0\r\n"), "{body}");
-        assert!(body.contains("master_repl_offset:0\r\n"), "{body}");
-        assert!(!body.contains("slave0:"), "{body}");
-        // A standalone reports neither master_host nor slave_read_only (those are replica-only).
-        assert!(!body.contains("master_host:"), "{body}");
-        assert!(!body.contains("slave_read_only:"), "{body}");
+    /// INFO's `# Replication` for a node with this run id, without its heading.
+    fn replication_section(replication: &ReplicationInfo) -> String {
+        let mut out = String::new();
+        push_replication_section(&mut out, "4d1c", replication);
+        let lines = out.strip_prefix("# Replication\r\n").unwrap();
+        lines.strip_suffix("\r\n\r\n").unwrap().to_owned()
     }
 
-    /// A master WITH a connected slave renders `connected_slaves:1` and a `slave0:` line carrying
-    /// the slave's offset + lag, plus its own master_repl_offset.
     #[test]
-    fn info_replication_master_with_slave_reports_offset_and_lag() {
-        let env = TestEnv::new(1);
-        let repl = ReplicationInfo {
-            is_master: true,
-            master_repl_offset: 100,
-            slaves: vec![ReplicaLine {
-                ip: "10.0.0.2".to_owned(),
-                port: 6380,
-                offset: 95,
-                lag: 5,
-            }],
-            master_endpoint: None,
-            master_link_up: false,
-            slave_repl_offset: 0,
+    fn info_shows_the_replicas_of_a_primary() {
+        let history = "master_failover_state:no-failover\r\nmaster_replid:4d1c\r\n\
+                       master_replid2:0000000000000000000000000000000000000000\r\n";
+        assert_eq!(
+            replication_section(&ReplicationInfo::standalone()),
+            format!(
+                "role:master\r\nconnected_slaves:0\r\n{history}\
+                 master_repl_offset:0\r\nsecond_repl_offset:-1"
+            )
+        );
+        let replica = |port, is_complete, offset, lag| ReplicaLine {
+            ip: "10.0.0.2".to_owned(),
+            port,
+            is_complete,
+            offset,
+            missing: 100 - offset,
+            lag,
         };
-        let body = build_info(
-            &env,
-            &server(),
-            CounterSnapshot::default(),
-            MemoryInfo::default(),
-            eff(),
-            &repl,
-            &PersistenceInfo::disabled(),
-            &[],
-            RuntimeStats::default(),
-            &only("replication"),
+        let primary = ReplicationInfo::Primary {
+            offset: 100,
+            replicas: vec![replica(6380, true, 95, 1), replica(6381, false, 0, 0)],
+            good_replicas: Some(1),
+        };
+        assert_eq!((primary.is_up(), primary.missing()), (true, 100));
+        assert_eq!(
+            replication_section(&primary),
+            format!(
+                "role:master\r\nconnected_slaves:2\r\nmin_slaves_good_slaves:1\r\n\
+                 slave0:ip=10.0.0.2,port=6380,state=online,offset=95,lag=1\r\n\
+                 slave1:ip=10.0.0.2,port=6381,state=send_bulk,offset=0,lag=0\r\n{history}\
+                 master_repl_offset:100\r\nsecond_repl_offset:-1"
+            )
         );
-        assert!(body.contains("role:master\r\n"), "{body}");
-        assert!(body.contains("connected_slaves:1\r\n"), "{body}");
-        assert!(
-            body.contains("slave0:ip=10.0.0.2,port=6380,state=online,offset=95,lag=5\r\n"),
-            "{body}"
-        );
-        assert!(body.contains("master_repl_offset:100\r\n"), "{body}");
     }
 
-    /// A replica renders `role:replica`, its master endpoint + link status, `slave_read_only:1`,
-    /// its own `slave_repl_offset`, and the master's `master_repl_offset`.
     #[test]
-    fn info_replication_replica_reports_master_link_and_offsets() {
-        let env = TestEnv::new(1);
-        let repl = ReplicationInfo {
-            is_master: false,
-            master_repl_offset: 100, // the master's head as observed
-            slaves: Vec::new(),
-            master_endpoint: Some(("10.0.0.1".to_owned(), 6379)),
-            master_link_up: true,
-            slave_repl_offset: 98, // this replica's applied offset
+    fn info_shows_how_far_a_replica_is() {
+        // (is there a connection, has it had everything, for how long it has heard nothing)
+        let section = |is_linked, is_complete, silence| {
+            replication_section(&ReplicationInfo::Replica {
+                host: "10.0.0.1".to_owned(),
+                port: 6379,
+                is_linked,
+                is_complete,
+                offset: 98,
+                missing: 2,
+                silence,
+            })
         };
-        let body = build_info(
-            &env,
-            &server(),
-            CounterSnapshot::default(),
-            MemoryInfo::default(),
-            eff(),
-            &repl,
-            &PersistenceInfo::disabled(),
-            &[],
-            RuntimeStats::default(),
-            &only("replication"),
+        assert_eq!(
+            section(true, true, Some(0)),
+            "role:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:up\r\n\
+             master_last_io_seconds_ago:0\r\nmaster_sync_in_progress:0\r\n\
+             slave_read_repl_offset:98\r\nslave_repl_offset:98\r\n\
+             slave_priority:100\r\nslave_read_only:1\r\nreplica_announced:1\r\nconnected_slaves:0\r\n\
+             master_failover_state:no-failover\r\nmaster_repl_offset:100\r\nsecond_repl_offset:-1"
         );
-        assert!(body.contains("role:replica\r\n"), "{body}");
-        assert!(body.contains("master_host:10.0.0.1\r\n"), "{body}");
-        assert!(body.contains("master_port:6379\r\n"), "{body}");
-        assert!(body.contains("master_link_status:up\r\n"), "{body}");
-        assert!(body.contains("slave_read_only:1\r\n"), "{body}");
-        assert!(body.contains("slave_repl_offset:98\r\n"), "{body}");
-        assert!(body.contains("master_repl_offset:100\r\n"), "{body}");
-        // A replica reports no connected_slaves line / no slaveN entries.
-        assert!(!body.contains("connected_slaves:"), "{body}");
-        // A down link reports master_link_status:down.
-        let down = ReplicationInfo {
-            master_link_up: false,
-            ..repl
-        };
-        let body = build_info(
-            &env,
-            &server(),
-            CounterSnapshot::default(),
-            MemoryInfo::default(),
-            eff(),
-            &down,
-            &PersistenceInfo::disabled(),
-            &[],
-            RuntimeStats::default(),
-            &only("replication"),
-        );
-        assert!(body.contains("master_link_status:down\r\n"), "{body}");
+        for (section, lines) in [
+            (
+                section(true, false, Some(1)),
+                "status:down\r\nmaster_last_io_seconds_ago:1\r\nmaster_sync_in_progress:1",
+            ),
+            (
+                section(false, true, Some(7)),
+                "status:down\r\nmaster_last_io_seconds_ago:-1\r\nmaster_sync_in_progress:0",
+            ),
+            (
+                section(false, true, Some(7)),
+                "master_link_down_since_seconds:7",
+            ),
+            (
+                section(false, false, None),
+                "master_link_down_since_seconds:-1",
+            ),
+        ] {
+            assert!(section.contains(lines), "{lines} is not in {section}");
+        }
     }
 
     /// The `# Replication` section is gated by the section filter (a server-only INFO omits it; a

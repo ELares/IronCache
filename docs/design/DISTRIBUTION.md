@@ -7,7 +7,7 @@ not CP, WAIT as a durability floor). Related: #69 (single-node-first roadmap),
 #70/CLUSTER_CONTRACT.md (client wire contract), #71/#72 (internal partition
 count, resolved in ADR-0025), #73/CONTROL_PLANE.md (Raft slot map), #74/
 MEMBERSHIP.md (SWIM + Lifeguard), #75 (atomic slot migration), #76 (replication
-model, resolved in ADR-0026), #77 (offset-based async replication), #78
+model, resolved in ADR-0026), #77 (async replication, REPLICATION.md), #78
 (opt-in per-shard Raft tier), #79/#163 (opt-in active-active CRDT), #80
 (internal placement study), #147/REPLICA_READ.md (replica-read contract), #148
 (rebalancing policy), #149/NODE_LIFECYCLE.md (bootstrap and node lifecycle), #1

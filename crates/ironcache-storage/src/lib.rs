@@ -1678,12 +1678,9 @@ pub trait Store {
     /// (the lazy backstop, EXPIRATION.md).
     fn read(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<ValueRef<'_>>;
 
-    /// Whether this store is a PASSIVE replica (HA-7d): it serves reads but must NEVER
-    /// expire data on its own (key-level and hash-field-level), because the authoritative
-    /// removal arrives only through the replication stream. The default is `false` (an active
-    /// primary / standalone). A command that lazily reaps must consult this before physically
-    /// removing anything, so a replica never pre-empts the primary's expiry or diverges its
-    /// local accounting. See [`ironcache_store::ShardStore::is_passive`] for the concrete flag.
+    /// Whether this store is the copy of another node's data. Then neither keys nor fields of hashes go because
+    /// their time is up, only because they are gone in the other one. Until then a reader does not get to see
+    /// them. A command that would remove something on its way has to ask this first.
     fn is_passive(&self) -> bool {
         false
     }

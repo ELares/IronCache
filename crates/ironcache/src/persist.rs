@@ -78,6 +78,7 @@ use ironcache_server::{Layout, Request, Value};
 
 use crate::boot_snapshot::BootSnapshot;
 use crate::coordinator::{self, Inbox};
+use crate::replication;
 
 /// The INTERNAL cross-shard SAVE verb (mirrors `__ICEXISTS` / `__ICPUBLISH`): the home core
 /// sends an `__ICSAVE` to every shard via the coordinator inbox; each shard
@@ -272,6 +273,11 @@ impl PersistState {
     /// command when persistence is enabled. The single allowed hot-adjacent atomic increment.
     pub fn note_write(&self) {
         self.stats.note_write();
+    }
+
+    /// A replica has applied so many changes of its primary.
+    pub fn note_writes(&self, writes: u64) {
+        self.stats.note_writes(writes);
     }
 
     /// Try to ACQUIRE the save latch, returning a [`SaveGuard`] RAII handle if this caller won it
@@ -742,6 +748,12 @@ async fn save_all_to_dir(
     // (the chain reached the cap). And a shard can find out that a delta is not enough
     // (`SaveReply::NeedsBase`).
     let mut deltas = durable && ctx.boot.snapshot_deltas && !persist.needs_base();
+    // As long as a replica has only a part of what its primary has, the snapshot from before is worth more. The number
+    // comes first, so that a copy that begins at this moment is noticed in any case.
+    let begun = replication::copies_begun(ctx);
+    if replication::is_incomplete(ctx) {
+        return Err("this replica does not have everything from its primary yet".to_owned());
+    }
     // A write is counted just before it is made. These have the time of the next step for it, so they are
     // in the snapshot. Later ones may not be, and stay unsaved for the save policy.
     let writes = persist.dirty();
@@ -775,6 +787,10 @@ async fn save_all_to_dir(
             // delta chain) for the decided mode, with the fail-loud chain-integrity guard (pure).
             let (save_id, entries, deltas) =
                 assemble_commit(plan.mode, plan.prior.as_ref(), base_entries, delta_entries)?;
+            if replication::copies_begun(ctx) != begun {
+                let why = "this node has begun to copy its primary meanwhile, so something may be missing";
+                return Err(why.to_owned());
+            }
             // COMMIT: write the manifest LAST (the atomic commit point).
             with_snapshots(ctx, snapshots, move |snapshots| {
                 snapshots.commit(save_id, save_unix_secs, entries, deltas)

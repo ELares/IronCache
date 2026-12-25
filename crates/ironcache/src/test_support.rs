@@ -93,12 +93,11 @@ pub(crate) fn context_of(boot: Config) -> ironcache_server::dispatch::ServerCont
             cluster_node_id: NO_ID,
             run_id: NO_ID,
             cluster_enabled: boot.cluster_enabled,
+            replication_protocol: 1,
         },
         cluster: None,
         raft: None,
-        repl_status: None,
-        in_sync_replicas: None,
-        repl_history_id: None,
+        replication: None,
         metrics_registry: None,
         persist_stats: None,
         process_memory: Arc::new(ironcache_observe::ProcessMemoryGauge::new()),
@@ -109,6 +108,63 @@ pub(crate) fn context_of(boot: Config) -> ironcache_server::dispatch::ServerCont
         hotkeys: Arc::new(ironcache_observe::Hotkeys::new()),
         boot,
     }
+}
+
+/// The ids of the nodes of [`one_of_two`].
+#[cfg(test)]
+pub(crate) const PRIMARY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+#[cfg(test)]
+pub(crate) const REPLICA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// The same as [`context_of`], but for the node `me` of a cluster: [`PRIMARY`] (10.0.0.1:7001) has all slots, and
+/// [`REPLICA`] (10.0.0.5:7005) is its replica. Each of them has one shard.
+#[cfg(test)]
+pub(crate) fn one_of_two(me: &'static str) -> ironcache_server::dispatch::ServerContext {
+    one_of_two_at("10.0.0.1", 7001, me)
+}
+
+/// The same with [`PRIMARY`] at another address.
+#[cfg(test)]
+pub(crate) fn one_of_two_at(
+    host: &str,
+    port: u16,
+    me: &'static str,
+) -> ironcache_server::dispatch::ServerContext {
+    use ironcache_cluster::{NodeEntry, SlotMap};
+    let node = |id: &str, host: &str, port| NodeEntry {
+        id: id.into(),
+        host: host.into(),
+        port,
+    };
+    let nodes = vec![
+        (node(PRIMARY, host, port), vec![[0, 16383]]),
+        (node(REPLICA, "10.0.0.5", 7005), vec![]),
+    ];
+    let map = SlotMap::build(nodes, me).unwrap();
+    map.set_primary(REPLICA, PRIMARY).unwrap();
+    let mut ctx = context_of(Config {
+        shards: 1,
+        cluster_enabled: true,
+        cluster_mode: ClusterMode::Raft,
+        ..Config::default()
+    });
+    ctx.info.cluster_node_id = me;
+    ctx.cluster = Some(Arc::new(map));
+    let replication = ironcache_repl::status::Replication::new("a run", 1);
+    ctx.replication = Some(Arc::new(replication));
+    ctx
+}
+
+/// The node of `ctx`, which is [`REPLICA`], has a connection to its primary as long as the answer is there.
+#[cfg(test)]
+pub(crate) fn link_to_primary(
+    ctx: &ironcache_server::dispatch::ServerContext,
+) -> ironcache_repl::status::Link {
+    let role = ctx.cluster.as_ref().unwrap().role_number();
+    let one_shard = ironcache_repl::pairing::Pairing::new(1, 1).unwrap();
+    let replication = ctx.replication.as_ref().unwrap();
+    let link = replication.link_to_primary(role, PRIMARY, one_shard, (0, 0));
+    link.unwrap()
 }
 
 /// Boot a real server on `127.0.0.1:port` across `shards` shards WITH the out-of-band metrics
@@ -717,8 +773,8 @@ pub fn run_raft_node_for_test(port: u16, topology: ClusterTopology, announce_id:
     run_config_for_test(&raft_config_for_test(port, 1, topology, announce_id))
 }
 
-/// Like [`run_raft_node_for_test`], but writes need `min_replicas_to_write` replicas (ADR-0026). Any replica
-/// that is attached counts, however far it is behind.
+/// Like [`run_raft_node_for_test`], but writes need `min_replicas_to_write` replicas (ADR-0026). Each one with a
+/// complete copy counts, however old that is.
 ///
 /// # Panics
 ///

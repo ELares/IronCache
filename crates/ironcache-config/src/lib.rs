@@ -645,39 +645,33 @@ pub struct Config {
     /// (then auto-promote `PromoteLearner`) entry replicates to it after an operator `CLUSTER MEET`.
     /// Defaults to `false` (a normal boot voter), so the established boot path is byte-unchanged.
     pub cluster_raft_joining: bool,
-    /// The replication-lag bound, in LOGICAL WRITES, that gates BOTH (a) HA-8 promotion
-    /// eligibility (a replica is promotable only when its link is up AND its lag is
-    /// `<= replica_max_lag`, ADR-0026, so a stale replica is never promoted -> no data
-    /// loss beyond the async-replication window) and (b) the HA-8 replica-read staleness
-    /// bound (a READONLY read is served by a replica only while within this lag bound;
-    /// past it the read returns MOVED to the owner). Meaningful ONLY in raft-governance
-    /// mode (the default static path never reads it). Defaults to
-    /// [`DEFAULT_REPLICA_MAX_LAG`].
+    /// How many changes a replica may lack, as far as its primary has told it, and still show its copy to clients
+    /// (`READONLY`), or take the place of its primary on its own (ADR-0026). `0`, the default, means that the number
+    /// does not matter, as in Redis: on a busy node a thousand changes are a moment, and a replica that lacks them
+    /// is better than none when its primary is gone. How old the copy is matters in any case, see
+    /// [`Self::failover_timeout_secs`]. Meaningful ONLY in raft-governance mode. TOML (`replica_max_lag = N`) + the
+    /// `IRONCACHE_REPLICA_MAX_LAG` env var.
     pub replica_max_lag: u64,
-    /// How long (in SECONDS) a replica's link to its master must be CONTINUOUSLY DOWN
-    /// before the replica PROPOSES its own promotion (HA-8 failover detection). A larger
-    /// value tolerates longer transient master blips before failing over; a smaller one
-    /// fails over faster (at the cost of more spurious-but-safe promotions). Meaningful
-    /// ONLY in raft-governance mode. Defaults to [`DEFAULT_FAILOVER_TIMEOUT_SECS`].
+    /// How long (in SECONDS) a replica must have heard nothing from its primary before it proposes to take its place
+    /// (HA-8). A primary says every second that it is still there, so less than 2 seconds count as 2. A larger value
+    /// tolerates longer blips, a smaller one fails over faster. Clients can read from a replica (`READONLY`) as
+    /// long as its copy is not older than twice this time. Meaningful ONLY in raft-governance mode. Defaults to
+    /// [`DEFAULT_FAILOVER_TIMEOUT_SECS`]. TOML (`failover_timeout_secs = N`) + the
+    /// `IRONCACHE_FAILOVER_TIMEOUT_SECS` env var.
     pub failover_timeout_secs: u64,
-    /// The WRITE-SIDE replication guardrail (Redis `min-replicas-to-write`, ADR-0026): the
-    /// minimum number of IN-SYNC replicas an owner must have before it ACCEPTS a write to a
-    /// slot it owns. When the count of in-sync replicas drops below this, the owner REJECTS the
-    /// write with `-NOREPLICAS Not enough good replicas to write.`, so an ACKNOWLEDGED write is
-    /// known to be on at least this many replicas -- bounding how many writes a failover can lose
-    /// to the async-replication window (the READ side is already bounded by [`replica_max_lag`]).
+    /// The WRITE-SIDE replication guardrail (Redis `min-replicas-to-write`, ADR-0026): the minimum number of replicas
+    /// with a recent copy ([`Self::min_replicas_max_lag`]) that a primary must have to ACCEPT a write. With fewer it
+    /// answers `-NOREPLICAS Not enough good replicas to write.`, so a failover can only lose the writes of the last
+    /// moment. It does not wait until the replicas have a write: `WAIT` does.
     ///
-    /// DEFAULT 0 = DISABLED (the Redis default): the write hot path is BYTE-UNCHANGED -- the
-    /// guardrail is a single `> 0` short-circuit that never reads the in-sync count. Meaningful
-    /// ONLY in raft-governance mode (the default static path never reads it). TOML
+    /// DEFAULT 0 = DISABLED (the Redis default): then nobody counts the replicas, and a write costs no more than a
+    /// comparison. Meaningful ONLY in raft-governance mode (nodes have no replicas in the others). TOML
     /// (`min_replicas_to_write = N`) + the `IRONCACHE_MIN_REPLICAS_TO_WRITE` env var.
     pub min_replicas_to_write: u32,
-    /// The lag bound (in LOGICAL WRITES) for the [`min_replicas_to_write`] guardrail: a replica
-    /// counts toward the in-sync quorum ONLY while its link is up AND its lag is `<= this` (the
-    /// same offset-lag semantics as [`replica_max_lag`], which Redis expresses in seconds as
-    /// `min-replicas-max-lag`). Meaningful ONLY when `min_replicas_to_write > 0` (and in
-    /// raft-governance mode). Defaults to [`DEFAULT_MIN_REPLICAS_MAX_LAG`]. TOML
-    /// (`min_replicas_max_lag = N`) + the `IRONCACHE_MIN_REPLICAS_MAX_LAG` env var.
+    /// How old (in SECONDS) the copy of a replica may be to count for [`Self::min_replicas_to_write`], as in Redis
+    /// (`min-replicas-max-lag`). `0` switches that guardrail off, as in Redis. Defaults to
+    /// [`DEFAULT_MIN_REPLICAS_MAX_LAG`]. TOML (`min_replicas_max_lag = N`) + the `IRONCACHE_MIN_REPLICAS_MAX_LAG`
+    /// env var.
     pub min_replicas_max_lag: u64,
     /// The HA-3c Raft-log compaction threshold: once the number of committed-and-applied
     /// log entries ABOVE the last snapshot exceeds this, the raft control plane snapshots
@@ -700,16 +694,10 @@ pub struct Config {
     /// ONLY in raft-governance mode. TOML (`raft_snapshot_chunk_bytes = N`) + the
     /// `IRONCACHE_RAFT_SNAPSHOT_CHUNK_BYTES` env var.
     pub raft_snapshot_chunk_bytes: usize,
-    /// The HA-7e DISK-BACKED replication backlog size, in BYTES: the bound on the on-disk spill of
-    /// the per-shard replication tail. When a replica falls behind the IN-MEMORY backlog ring, a
-    /// non-zero value lets it catch up INCREMENTALLY from disk (a wider resume window) instead of
-    /// forcing a full snapshot re-sync; the oldest on-disk segments are evicted past this bound.
-    ///
-    /// DEFAULT 0 = DISABLED: the replication path is BYTE-IDENTICAL to the in-memory-only backlog
-    /// (nothing is spilled, the hot path is unchanged). REQUIRES a [`Self::data_dir`] (the spill
-    /// lives under `<data_dir>/repl-backlog`); with no `data_dir` the knob is inert even if set.
-    /// Meaningful ONLY in raft-governance mode (the default static path runs no replication tail).
-    /// TOML (`repl_backlog_disk_bytes = 268435456`) + the `IRONCACHE_REPL_BACKLOG_DISK_BYTES` env var.
+    /// WITHOUT EFFECT. It was the size of a file with the last changes, for replicas that had been away for a while.
+    /// Now a primary remembers which keys have changed instead (REPLICATION.md), and needs no file for that. The
+    /// setting is still accepted, so that a configuration that has it does not keep the server from starting. TOML
+    /// (`repl_backlog_disk_bytes = N`) + the `IRONCACHE_REPL_BACKLOG_DISK_BYTES` env var.
     pub repl_backlog_disk_bytes: u64,
     /// The durable data directory for the Raft log (and future on-disk state). When set, a
     /// raft-mode node persists its committed Raft log at `<data_dir>/ironcache-raft-<bus-port>.log`,
@@ -975,9 +963,8 @@ impl Default for Config {
             // never reads them, so they do not perturb the default posture).
             replica_max_lag: DEFAULT_REPLICA_MAX_LAG,
             failover_timeout_secs: DEFAULT_FAILOVER_TIMEOUT_SECS,
-            // The WRITE-SIDE guardrail is DISABLED by default (min_replicas_to_write = 0, the
-            // Redis default): the write hot path is byte-unchanged. The lag bound carries a sane
-            // default but is only read when the guardrail is enabled. Meaningful only in raft-mode.
+            // The WRITE-SIDE guardrail is DISABLED by default, as in Redis. How old a copy may be is only read
+            // when it is enabled. Meaningful only in raft-mode.
             min_replicas_to_write: 0,
             min_replicas_max_lag: DEFAULT_MIN_REPLICAS_MAX_LAG,
             // A NON-ZERO production compaction cadence (the engine's own default is 0 =
@@ -985,9 +972,7 @@ impl Default for Config {
             // node compacts once its log grows this far past the last snapshot.
             raft_snapshot_threshold: DEFAULT_RAFT_SNAPSHOT_THRESHOLD,
             raft_snapshot_chunk_bytes: DEFAULT_RAFT_SNAPSHOT_CHUNK_BYTES,
-            // HA-7e disk-backed replication backlog: DISABLED by default (0), so replication is
-            // byte-identical to the in-memory-only backlog -- nothing spills to disk. A non-zero
-            // value (with a data_dir) widens the incremental-resync window. Opt-in.
+            // Without effect, whatever it is.
             repl_backlog_disk_bytes: 0,
             // No data directory by default: the Raft log lands under the OS temp dir
             // (byte-unchanged pre-existing behavior). Setting it makes the log durable
@@ -1101,22 +1086,14 @@ pub const DEFAULT_SLOWLOG_MAX_LEN: u64 = 128;
 /// (PERSISTENCE.md). It is still there so that a `CONFIG SET save-backpressure-percent` does not fail.
 pub const DEFAULT_SAVE_BACKPRESSURE_PERCENT: u64 = 100;
 
-/// Default HA-8 replication-lag bound (logical writes) for promotion eligibility + the
-/// replica-read staleness gate. A modest window: a replica more than this many writes
-/// behind is neither promotable nor allowed to serve a (stale) READONLY read.
-pub const DEFAULT_REPLICA_MAX_LAG: u64 = 256;
+/// Default [`Config::replica_max_lag`]: how many changes a replica lacks does not matter, as in Redis.
+pub const DEFAULT_REPLICA_MAX_LAG: u64 = 0;
 
-/// Default HA-8 failover timeout (seconds): how long a replica's master link must be
-/// continuously down before the replica proposes its own promotion. Comfortably above
-/// the replication poll cadence so a single missed poll does not trigger a failover.
+/// Default [`Config::failover_timeout_secs`]: a primary may miss a few of its signs of life, one per second, before a
+/// replica takes its place.
 pub const DEFAULT_FAILOVER_TIMEOUT_SECS: u64 = 5;
 
-/// Default lag bound (logical writes) for the `min-replicas-to-write` guardrail's in-sync
-/// quorum: a replica counts toward the write-side quorum only while within this many writes of
-/// the master. A modest window (10) consistent with Redis's small `min-replicas-max-lag` default
-/// (10 seconds): a replica more than this far behind is not counted, so an accepted write is on
-/// at least `min_replicas_to_write` replicas that were recently current. Only read when the
-/// guardrail is enabled (`min_replicas_to_write > 0`), so the default path never touches it.
+/// Default [`Config::min_replicas_max_lag`] (seconds), the same as in Redis.
 pub const DEFAULT_MIN_REPLICAS_MAX_LAG: u64 = 10;
 
 /// Default HA-3c Raft-log compaction threshold (entries above the last snapshot). A
@@ -1924,22 +1901,22 @@ pub struct ConfigOverlay {
     /// stateful set). `None` leaves the lower layer (default `false`, a normal boot voter). See
     /// [`Config::cluster_raft_joining`].
     pub cluster_raft_joining: Option<bool>,
-    /// HA-8 replication-lag bound (logical writes) for promotion + replica-read staleness.
-    /// TOML (`replica_max_lag = N`) + the `IRONCACHE_REPLICA_MAX_LAG` env var. `None` leaves
-    /// the lower layer (default [`DEFAULT_REPLICA_MAX_LAG`]).
+    /// How many changes a replica may lack to be read from or to take over ([`Config::replica_max_lag`]). TOML
+    /// (`replica_max_lag = N`) + the `IRONCACHE_REPLICA_MAX_LAG` env var. `None` leaves the lower layer (default
+    /// [`DEFAULT_REPLICA_MAX_LAG`], no limit).
     pub replica_max_lag: Option<u64>,
-    /// HA-8 failover timeout (seconds): link-down duration before a replica self-proposes
-    /// promotion. TOML (`failover_timeout_secs = N`) + the `IRONCACHE_FAILOVER_TIMEOUT_SECS`
-    /// env var. `None` leaves the lower layer (default [`DEFAULT_FAILOVER_TIMEOUT_SECS`]).
+    /// How long (seconds) a replica hears nothing from its primary before it proposes to take its place
+    /// ([`Config::failover_timeout_secs`]). TOML (`failover_timeout_secs = N`) + the
+    /// `IRONCACHE_FAILOVER_TIMEOUT_SECS` env var. `None` leaves the lower layer (default
+    /// [`DEFAULT_FAILOVER_TIMEOUT_SECS`]).
     pub failover_timeout_secs: Option<u64>,
-    /// The WRITE-SIDE replication guardrail `min-replicas-to-write` (ADR-0026): minimum in-sync
-    /// replicas before an owner accepts a write. TOML (`min_replicas_to_write = N`) + the
-    /// `IRONCACHE_MIN_REPLICAS_TO_WRITE` env var. `None` leaves the lower layer (default 0 =
-    /// DISABLED, the write hot path byte-unchanged).
+    /// The WRITE-SIDE replication guardrail `min-replicas-to-write` (ADR-0026): how many replicas with a recent copy
+    /// a primary needs to accept a write. TOML (`min_replicas_to_write = N`) + the
+    /// `IRONCACHE_MIN_REPLICAS_TO_WRITE` env var. `None` leaves the lower layer (default 0 = DISABLED).
     pub min_replicas_to_write: Option<u32>,
-    /// The lag bound (logical writes) for the `min-replicas-to-write` quorum. TOML
-    /// (`min_replicas_max_lag = N`) + the `IRONCACHE_MIN_REPLICAS_MAX_LAG` env var. `None` leaves
-    /// the lower layer (default [`DEFAULT_MIN_REPLICAS_MAX_LAG`]).
+    /// How old (seconds) a copy may be to count for `min-replicas-to-write`. TOML (`min_replicas_max_lag = N`) + the
+    /// `IRONCACHE_MIN_REPLICAS_MAX_LAG` env var. `None` leaves the lower layer (default
+    /// [`DEFAULT_MIN_REPLICAS_MAX_LAG`]).
     pub min_replicas_max_lag: Option<u64>,
     /// HA-3c Raft-log compaction threshold (entries above the last snapshot). TOML
     /// (`raft_snapshot_threshold = N`) + the `IRONCACHE_RAFT_SNAPSHOT_THRESHOLD` env var.
@@ -1950,9 +1927,8 @@ pub struct ConfigOverlay {
     /// plus the `IRONCACHE_RAFT_SNAPSHOT_CHUNK_BYTES` env var. `None` leaves the lower layer
     /// (default [`DEFAULT_RAFT_SNAPSHOT_CHUNK_BYTES`]); `0` sends the whole snapshot in one chunk.
     pub raft_snapshot_chunk_bytes: Option<usize>,
-    /// HA-7e disk-backed replication backlog size (bytes). TOML (`repl_backlog_disk_bytes = N`)
-    /// plus the `IRONCACHE_REPL_BACKLOG_DISK_BYTES` env var. `None` leaves the lower layer (default
-    /// `0` = DISABLED, byte-identical in-memory-only backlog).
+    /// Without effect ([`Config::repl_backlog_disk_bytes`]). TOML (`repl_backlog_disk_bytes = N`) plus the
+    /// `IRONCACHE_REPL_BACKLOG_DISK_BYTES` env var.
     pub repl_backlog_disk_bytes: Option<u64>,
     /// The durable data directory for the Raft log (and future on-disk state). TOML
     /// (`data_dir = "/var/lib/ironcache"`, a string path) + the `IRONCACHE_DATA_DIR` env var.
@@ -2464,7 +2440,7 @@ impl ConfigOverlay {
                 reason: format!("not a number: {v}"),
             })?);
         }
-        // HA-7e disk-backed replication backlog size (bytes); a single scalar, env-encodable.
+        // This one has no effect any more, but it must not stop the start of a server that has it.
         if let Ok(v) = env_var("IRONCACHE_REPL_BACKLOG_DISK_BYTES") {
             o.repl_backlog_disk_bytes = Some(v.parse().map_err(|_| ConfigError::Invalid {
                 field: "repl-backlog-disk-bytes",

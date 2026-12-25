@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Clusters whose nodes are stopped and started again, one after the other or all at once, and some that crash.
+
+mod common;
+
+use common::cluster::{AGREEMENT, change, id};
+use common::processes::{Node, PROGRAM, Processes};
+use common::{Client, run};
+use ironcache::cluster_upgrade::inventory::{self, Target};
+use ironcache::cluster_upgrade::nodes::{Seen, Servers, World, normalize_version};
+use ironcache::cluster_upgrade::programs::Installer;
+use ironcache::cluster_upgrade::roll::{Limits, Roll};
+use ironcache::upgrade::resp::AskError;
+use ironcache_env::Monotonic;
+use ironcache_observe::SERVER_VERSION;
+use ironcache_protocol::key_slot;
+use std::cell::Cell;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::task::{spawn_blocking, spawn_local};
+use tokio::time::{sleep, timeout};
+
+/// Half of all slots, and the others.
+const LOW: &[[u16; 2]] = &[[0, 8191]];
+const HIGH: &[[u16; 2]] = &[[8192, 16383]];
+
+/// What a node says that does not know yet what slots it has.
+const NOT_SERVED: &str = "-CLUSTERDOWN Hash slot not served";
+
+#[test]
+fn a_cluster_of_one_node_goes_on_after_a_restart() {
+    run(async {
+        let mut cluster = Processes::new("one", "", &[(2, &[[0, 16383]])]);
+        cluster.start().await;
+        let node = &mut cluster.nodes[0];
+        assert_eq!(node.client().await.ask("SET a 1").await, "+OK");
+        node.stop();
+
+        node.start();
+        let mut client = node.client().await;
+        let asking = async {
+            loop {
+                let reply = client.ask("GET a").await;
+                if reply != NOT_SERVED {
+                    return reply;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        // It never says that there is no such key.
+        let reply = timeout(AGREEMENT, asking).await;
+        assert_eq!(reply.expect("it does not know its slots"), "$1");
+    });
+}
+
+#[test]
+fn a_node_serves_nothing_before_it_has_heard_from_the_others() {
+    run(async {
+        let mut cluster = Processes::new("two", "", &[(2, LOW), (2, HIGH)]);
+        cluster.start().await;
+        let keys = [(0, "b"), (1, "a")];
+        for (node, key) in keys {
+            let mut client = cluster.nodes[node].client().await;
+            assert_eq!(client.ask(format!("SET {key} 1")).await, "+OK");
+        }
+        for node in &mut cluster.nodes {
+            node.stop();
+        }
+
+        // For all that it knows, another node may have its slots now.
+        cluster.nodes[0].start();
+        let mut client = cluster.nodes[0].client().await;
+        for _ in 0..50 {
+            for command in ["GET b", "SET b 2", "GET a"] {
+                assert_eq!(client.ask(command).await, NOT_SERVED, "{command}");
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let readiness = cluster.nodes[0].readiness().await;
+        assert!(readiness.starts_with("HTTP/1.1 503 "), "{readiness}");
+
+        cluster.nodes[1].start();
+        cluster.until("0 has 0-8191, 1 has 8192-16383").await;
+        for (node, key) in keys {
+            let mut client = cluster.nodes[node].client().await;
+            assert_eq!(client.ask(format!("GET {key}")).await, "$1");
+        }
+    });
+}
+
+/// A primary does not work any more, after which one of its replicas has to take its place. When it works again, it is
+/// a replica itself.
+fn a_replica_takes_over(name: &str, fail: fn(&mut Node), recover: fn(&mut Node)) {
+    run(async {
+        let nodes: [(usize, &[[u16; 2]]); 3] = [(2, &[[0, 16383]]), (1, &[]), (3, &[])];
+        let mut cluster = Processes::new(name, "failover_timeout_secs = 4", &nodes);
+        cluster.start().await;
+        for replica in &cluster.nodes[1..] {
+            let replicate = format!("CLUSTER REPLICATE {}", id(0));
+            change(&mut replica.client().await, replicate).await;
+        }
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+
+        fail(&mut cluster.nodes[0]);
+        let views = [
+            "0 copies 1, 1 has 0-16383, 2 copies 1",
+            "0 copies 2, 1 copies 2, 2 has 0-16383",
+        ];
+        let which = cluster.until_one_of(1..3, &views).await;
+        let mut client = cluster.nodes[which + 1].client().await;
+        check_all(&mut client, 0).await;
+        set_all(&mut client, 1_000_000).await;
+
+        recover(&mut cluster.nodes[0]);
+        cluster.until(views[which]).await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        for node in &cluster.nodes {
+            let mut client = node.client().await;
+            client.ask_well("READONLY").await;
+            check_all(&mut client, 1_000_000).await;
+        }
+    });
+}
+
+/// How many keys [`set_all`] writes.
+const COUNT: usize = 1_000;
+
+/// Write keys with the names 0, 1 and so on. The value of each is so much more than its name.
+async fn set_all(client: &mut Client, more: usize) {
+    let commands = (0..COUNT).map(|n| format!("SET {n} {}", n + more));
+    client.send(commands).await;
+    for _ in 0..COUNT {
+        assert_eq!(client.reply().await, "+OK");
+    }
+}
+
+/// Check that this node has them, and nothing else.
+async fn check_all(client: &mut Client, more: usize) {
+    client.send((0..COUNT).map(|n| format!("GET {n}"))).await;
+    for n in 0..COUNT {
+        assert_eq!(client.reply().await, format!("${}", n + more));
+    }
+    assert_eq!(client.ask("DBSIZE").await, format!(":{COUNT}"));
+}
+
+#[test]
+fn a_replica_takes_over_after_a_crash() {
+    a_replica_takes_over("crash", Node::kill, Node::start);
+}
+
+#[test]
+fn a_replica_takes_over_from_a_primary_that_says_nothing() {
+    a_replica_takes_over("frozen", Node::freeze, Node::thaw);
+}
+
+#[test]
+fn an_upgrade_of_a_cluster_loses_nothing() {
+    run(async {
+        // Two primaries, a replica of each, and a node that only votes. On a slow machine a primary may be busy for
+        // some seconds, but in this test no replica takes over because of that.
+        let settings = "failover_timeout_secs = 60";
+        let nodes: [(usize, &[[u16; 2]]); 5] = [(2, LOW), (2, HIGH), (3, &[]), (3, &[]), (1, &[])];
+        let mut cluster = Processes::new("upgrade", settings, &nodes);
+        cluster.start().await;
+        for (replica, primary) in [(2, 0), (3, 1)] {
+            let replicate = format!("CLUSTER REPLICATE {}", id(primary));
+            change(&mut cluster.nodes[replica].client().await, replicate).await;
+            wait_for_the_replica(&cluster, primary).await;
+        }
+        let before = "0 has 0-8191, 1 has 8192-16383, 2 copies 0, 3 copies 1, 4 has nothing";
+        cluster.until(before).await;
+
+        // What the command would do.
+        let inventory = cluster.dir.join("inventory.toml");
+        write_inventory(&inventory, &cluster);
+        let version = normalize_version(SERVER_VERSION);
+        let expected = format!(
+            "1. upgrade 4 (now {version})\n\
+             2. upgrade 2 (now {version})\n\
+             3. wait until 2 has everything from 0\n\
+             4. upgrade 3 (now {version})\n\
+             5. wait until 3 has everything from 1\n\
+             6. let 2 take the place of 0\n\
+             7. wait until 0 has everything from 2\n\
+             8. upgrade 0 (now {version})\n\
+             9. wait until 0 has everything from 2\n\
+             10. let 3 take the place of 1\n\
+             11. wait until 1 has everything from 3\n\
+             12. upgrade 1 (now {version})\n\
+             13. wait until 1 has everything from 3\n\
+             Nothing was changed. After 13 steps all nodes would have v99.0.0.\n"
+        );
+        let dry_run = ["--to", "v99.0.0", "--dry-run"];
+        assert_eq!(upgrade_cluster(&inventory, &dry_run), expected);
+
+        // The same in earnest, while clients write all the time.
+        let ports: Rc<[u16]> = cluster.nodes.iter().map(|node| node.port).collect();
+        let stop = Rc::new(Cell::new(false));
+        let writers = ['a', 'b', 'c', 'd'].map(|writer| {
+            let writing = write(writer, Rc::clone(&ports), Rc::clone(&stop));
+            (writer, spawn_local(writing))
+        });
+        let targets = inventory::load(&inventory).unwrap();
+        let roll = spawn_blocking(move || restart_all(cluster, targets));
+        let (cluster, mut steps) = roll.await.unwrap();
+        steps.retain(|step| !step.starts_with("wait until "));
+        assert_eq!(
+            steps,
+            [
+                "upgrade 4 (now old)",
+                "upgrade 2 (now old)",
+                "upgrade 3 (now old)",
+                "let 2 take the place of 0",
+                "upgrade 0 (now old)",
+                "let 3 take the place of 1",
+                "upgrade 1 (now old)",
+            ]
+        );
+        let after = "0 copies 2, 1 copies 3, 2 has 0-8191, 3 has 8192-16383, 4 has nothing";
+        cluster.until(after).await;
+
+        stop.set(true);
+        for (writer, writing) in writers {
+            let done = writing.await.unwrap();
+            for (node, slots) in [(2, LOW), (3, HIGH)] {
+                check(writer, done, slots, &mut cluster.nodes[node].client().await).await;
+            }
+        }
+        for (primary, replica) in [(2, 0), (3, 1)] {
+            wait_for_the_replica(&cluster, primary).await;
+            let mut primary = cluster.nodes[primary].client().await;
+            let mut replica = cluster.nodes[replica].client().await;
+            assert_eq!(replica.ask("DBSIZE").await, primary.ask("DBSIZE").await);
+        }
+
+        // Nothing is left to do for the command.
+        let said = upgrade_cluster(&inventory, &["--to", SERVER_VERSION]);
+        let end =
+            format!("All nodes have {SERVER_VERSION}, and all replicas have a complete copy.\n");
+        assert!(said.ends_with(&end), "{said}");
+    });
+}
+
+/// Wait until the replica of this primary has everything.
+async fn wait_for_the_replica(cluster: &Processes, primary: usize) {
+    let mut client = cluster.nodes[primary].client().await;
+    assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+}
+
+/// The file with all of these nodes for `ironcache upgrade --cluster`.
+fn write_inventory(path: &Path, cluster: &Processes) {
+    let mut lines = String::new();
+    for (node, port) in cluster.nodes.iter().map(|node| node.port).enumerate() {
+        let id = id(node);
+        write!(
+            lines,
+            "[[node]]\nid = {id:?}\nresp_addr = \"127.0.0.1:{port}\"\nssh_target = \"-\"\nupgrade_source = \"-\"\n"
+        )
+        .unwrap();
+    }
+    std::fs::write(path, lines).unwrap();
+}
+
+/// Run `ironcache upgrade --cluster`. Returns what it prints ([`short`]).
+fn upgrade_cluster(inventory: &Path, more: &[&str]) -> String {
+    let mut command = Command::new(PROGRAM);
+    command
+        .args(["upgrade", "--cluster", "--inventory"])
+        .arg(inventory)
+        .args(more);
+    let output = command.output().unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}");
+    short(&String::from_utf8(output.stdout).unwrap())
+}
+
+/// `text` with the numbers of the nodes instead of their ids.
+fn short(text: &str) -> String {
+    let nodes = 0..5;
+    nodes.fold(text.to_owned(), |text, node| {
+        text.replace(&id(node), &node.to_string())
+    })
+}
+
+/// Upgrade all nodes, which only means that they are started again. Returns the steps as well ([`short`]).
+fn restart_all(cluster: Processes, targets: Vec<Target>) -> (Processes, Vec<String>) {
+    let patience = Duration::from_secs(30);
+    let limits = Limits {
+        most_missing: 0,
+        last_changes: Duration::from_secs(20),
+        least_hold: Duration::ZERO,
+        looks: 240,
+    };
+    let mut restarts = Restarts {
+        servers: Servers::new(patience, Installer::Ssh).unwrap(),
+        cluster,
+        is_new: [false; 5],
+    };
+    let mut steps = Vec::new();
+    let mut roll = Roll::new(&mut restarts, targets, "new", limits);
+    roll.run(&mut |step| steps.push(short(step))).unwrap();
+    (restarts.cluster, steps)
+}
+
+/// The real nodes, but the version of each is "old" until it has been started again.
+struct Restarts {
+    servers: Servers,
+    cluster: Processes,
+    is_new: [bool; 5],
+}
+
+fn number(node: &Target) -> usize {
+    usize::from_str_radix(&node.id[..1], 16).unwrap()
+}
+
+impl World for &mut Restarts {
+    fn look(&mut self, node: &Target) -> Result<Seen, AskError> {
+        let is_new = self.is_new[number(node)];
+        let mut seen = self.servers.look(node)?;
+        seen.version = String::from(if is_new { "new" } else { "old" });
+        Ok(seen)
+    }
+
+    fn upgrade(&mut self, node: &Target) -> Result<(), String> {
+        let number = number(node);
+        self.cluster.nodes[number].stop();
+        self.cluster.nodes[number].start();
+        self.is_new[number] = true;
+        Ok(())
+    }
+
+    fn hold_writes(&mut self, node: &Target, time: Duration) -> Result<(), AskError> {
+        self.servers.hold_writes(node, time)
+    }
+
+    fn release_writes(&mut self, node: &Target) -> Result<(), AskError> {
+        self.servers.release_writes(node)
+    }
+
+    fn wait_for_replicas(
+        &mut self,
+        node: &Target,
+        count: usize,
+        time: Duration,
+    ) -> Result<usize, AskError> {
+        self.servers.wait_for_replicas(node, count, time)
+    }
+
+    fn take_over(&mut self, node: &Target, time: Duration) -> Result<(), AskError> {
+        self.servers.take_over(node, time)
+    }
+
+    fn now(&self) -> Monotonic {
+        self.servers.now()
+    }
+
+    fn sleep(&mut self, time: Duration) {
+        self.servers.sleep(time);
+    }
+}
+
+/// The command number `n` of a writer: it writes one key after the other, and removes some of them right away.
+fn command(writer: char, n: usize) -> String {
+    if n % 4 == 3 {
+        format!("DEL {writer}:{}", n - 1)
+    } else {
+        format!("SET {writer}:{n} {n}")
+    }
+}
+
+/// Send the commands of this writer to a cluster with these ports, until one is done after it is time to `stop`.
+/// Returns how many are done.
+///
+/// If there is no answer, or the cluster is changing, the same command is sent again, to a node that may know more.
+async fn write(writer: char, ports: Rc<[u16]>, stop: Rc<Cell<bool>>) -> usize {
+    let mut clients: Vec<Option<Client>> = ports.iter().map(|_| None).collect();
+    let (mut node, mut done, mut tries) = (0, 0, 0);
+    loop {
+        if clients[node].is_none() {
+            clients[node] = Client::connect_if_open(ports[node]).await;
+        }
+        let reply = match &mut clients[node] {
+            Some(client) => client.ask_if_open(command(writer, done)).await,
+            None => None,
+        };
+        let reply = reply.as_deref().unwrap_or("nothing");
+        if reply == "+OK" || reply.starts_with(':') {
+            (done, tries) = (done + 1, 0);
+            if stop.get() {
+                return done;
+            }
+        } else if let Some(place) = reply.strip_prefix("-MOVED ") {
+            let mut others = ports.iter();
+            let other = others.position(|port| place.ends_with(&format!(":{port}")));
+            node = other.expect("a node of this cluster");
+        } else {
+            if reply == "nothing" {
+                clients[node] = None;
+            }
+            let is_changing = ["nothing", "-CLUSTERDOWN ", "-LOADING ", "-READONLY "]
+                .iter()
+                .any(|error| reply.starts_with(error));
+            assert!(is_changing, "{}: {reply}", command(writer, done));
+            node = (node + 1) % ports.len();
+        }
+        // This is half a minute or more.
+        tries += 1;
+        assert!(tries < 30_000, "{}: {reply}", command(writer, done));
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Check that a node with these slots has what is left after so many commands of this writer.
+async fn check(writer: char, done: usize, slots: &[[u16; 2]], client: &mut Client) {
+    let [first, last] = slots[0];
+    let is_here = |n: &usize| {
+        let slot = key_slot(format!("{writer}:{n}").as_bytes());
+        (first..=last).contains(&slot)
+    };
+    let numbers: Vec<usize> = (0..done).filter(is_here).collect();
+    for numbers in numbers.chunks(1_000) {
+        let reads = numbers.iter().map(|n| format!("GET {writer}:{n}"));
+        client.send(reads).await;
+        for &n in numbers {
+            let is_removed = n % 4 == 2 && n + 1 < done;
+            let expected = match n % 4 {
+                0..=2 if !is_removed => format!("${n}"),
+                _ => "$-1".to_owned(),
+            };
+            assert_eq!(client.reply().await, expected, "{writer}:{n} of {done}");
+        }
+    }
+}

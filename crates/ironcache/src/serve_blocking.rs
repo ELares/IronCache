@@ -16,9 +16,10 @@ use crate::shards::{Here, Shards};
 use ironcache_env::{Clock, Monotonic};
 use ironcache_observe::clients::Unblock;
 use ironcache_protocol::ErrorReply;
+use ironcache_repl::status::{Replication, Waiter};
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::{
-    BlockOp, BlockSpec, ConnState, Request, Value, in_sync_replica_count, parse_block, parse_wait,
+    BlockOp, BlockSpec, ConnState, Request, Value, parse_block, parse_wait, replicas_up_to_date,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -68,10 +69,10 @@ pub(crate) async fn begin_blocking(
     request: &Request,
 ) -> Result<First, ErrorReply> {
     if cmd_upper == b"WAIT" {
-        let (enough, timeout_ms) = parse_wait(request)?;
-        let in_sync = in_sync_replica_count(home.ctx);
-        return Ok(if in_sync >= enough {
-            First::Reply(Value::Integer(in_sync))
+        let (enough, timeout_ms) = parse_wait(request, home.ctx.is_replica())?;
+        let count = replicas_up_to_date(home.ctx);
+        return Ok(if count >= enough {
+            First::Reply(Value::Integer(count))
         } else {
             let until = from_now(home, timeout_ms);
             First::Waits(BlockPark::Replicas { enough, until })
@@ -93,6 +94,15 @@ fn from_now(home: HomeShard<'_>, timeout_ms: Option<u64>) -> Option<Monotonic> {
     timeout_ms.map(|ms| now.saturating_add(Duration::from_millis(ms)))
 }
 
+/// Is over at this time. Without one it never is.
+async fn time_is_up(home: HomeShard<'_>, until: Option<Monotonic>) {
+    let Some(until) = until else {
+        return std::future::pending().await;
+    };
+    let left = until.saturating_duration_since(home.env.borrow().now());
+    TokioRuntime::new().timer(left).await;
+}
+
 /// All the keys are on the shard of the connection.
 async fn begin_here(
     home: HomeShard<'_>,
@@ -101,7 +111,7 @@ async fn begin_here(
     request: &Request,
     until: Option<Monotonic>,
 ) -> Result<First, ErrorReply> {
-    let turn = home.inbox.turn(request).await?;
+    let turn = home.inbox.turn(home.ctx, request).await?;
     let pop = || try_now(home.ctx, conn.db, request, spec);
     let first = home.inbox.on_behalf(pop).map(|popped| {
         popped.map_or_else(
@@ -219,9 +229,6 @@ async fn line_up_on_each(
     Ok(waiting)
 }
 
-/// How often `WAIT` looks how many replicas have got everything. Nobody tells it when one has.
-const LOOK_AT_REPLICAS_EVERY: Duration = Duration::from_millis(50);
-
 /// A connection whose client waits in a blocking command.
 pub(crate) struct Parked<'a, C> {
     pub(crate) home: HomeShard<'a>,
@@ -239,15 +246,8 @@ impl<C: Connection> Parked<'_, C> {
 
     async fn for_element(mut self, mut waiting: Waiting) -> Option<Value> {
         let home = self.home;
-        let HomeShard { id, inbox, env, .. } = home;
-        let until = waiting.until;
-        let mut time_is_up = std::pin::pin!(async move {
-            let Some(until) = until else {
-                return std::future::pending().await;
-            };
-            let left = until.saturating_duration_since(env.borrow().now());
-            TokioRuntime::new().timer(left).await;
-        });
+        let HomeShard { id, inbox, .. } = home;
+        let mut time_is_up = std::pin::pin!(time_is_up(home, waiting.until));
         // An answer always counts, also if the connection has to be closed: the element is out of its list.
         // And the places are given up before the reply is sent, which can take its time.
         let outcome = loop {
@@ -277,24 +277,37 @@ impl<C: Connection> Parked<'_, C> {
     }
 
     async fn for_replicas(mut self, enough: i64, until: Option<Monotonic>) -> Option<Value> {
-        let rt = TokioRuntime::new();
+        let home = self.home;
+        // Without replication there will never be a replica. But the client has said how long it wants to wait.
+        let waiter = home.ctx.replication.as_deref();
+        let waiter = waiter.map(Replication::wait_for_acks);
+        let up_to_date = || waiter.as_ref().map_or(0, |waiter| waiter.count() as i64);
+        let mut time_is_up = std::pin::pin!(time_is_up(home, until));
         loop {
-            let in_sync = in_sync_replica_count(self.home.ctx);
-            let now = self.home.env.borrow().now();
-            let left = until.map_or(LOOK_AT_REPLICAS_EVERY, |until| {
-                until.saturating_duration_since(now)
-            });
-            if in_sync >= enough || left.is_zero() {
-                return Some(Value::Integer(in_sync));
+            // What comes after this is not missed.
+            let news = waiter.as_ref().map(Waiter::news);
+            let count = up_to_date();
+            if count >= enough {
+                return Some(Value::Integer(count));
             }
+            let news = async {
+                match news {
+                    Some(news) => news.await,
+                    None => std::future::pending().await,
+                }
+            };
             let event = tokio::select! {
-                () = rt.timer(left.min(LOOK_AT_REPLICAS_EVERY)) => Event::Nudge,
+                biased;
+                () = &mut time_is_up => Event::End(End::Unblocked(Unblock::TimeOut)),
+                () = news => Event::Nudge,
                 event = self.side.event() => event,
             };
             match self.side.is_the_end(event).await {
                 None => {}
                 Some(End::Close) => return None,
-                Some(End::Unblocked(Unblock::TimeOut)) => return Some(Value::Integer(in_sync)),
+                Some(End::Unblocked(Unblock::TimeOut)) => {
+                    return Some(Value::Integer(up_to_date()));
+                }
                 Some(End::Unblocked(Unblock::Fail)) => return Some(unblocked()),
             }
         }

@@ -58,18 +58,10 @@ mod key_set;
 pub mod kvobj;
 pub mod ready;
 
-/// Re-export the per-shard table value type at the crate root so the store-public
-/// [`WriteObserver`] trait (HA-5a) can name its `on_put` post-image argument with a
-/// root-accessible path and external implementors (serve/repl) can reference the same
-/// type. Purely additive: `kvobj::Entry` is unchanged and still reachable by its module
-/// path.
-pub use kvobj::Entry;
-/// Re-export [`kvobj::KvObj`] at the crate root: the public, owned builder/transfer type
-/// the forkless SNAPSHOT iterator (HA-5b #60) yields per entry and a replica replays via
-/// [`ShardStore::insert_object`]. Purely additive.
-pub use kvobj::KvObj;
+/// A key with its value as it is in a table, and the same on its own ([`ShardStore::insert_object`]).
+pub use kvobj::{Entry, KvObj};
 
-pub use follow::{BeginsWith, ChangedKeys, FollowerId, News};
+pub use follow::{BeginsWith, ChangedKeys, FollowerId, News, Wanted};
 pub use freeze::FrozenSlot;
 pub use hash::seed_hashes;
 
@@ -111,6 +103,7 @@ use ironcache_storage::{
 };
 use std::hash::BuildHasher;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 /// Why a key is removed. Clients that track it are told accordingly ([`changes`]).
 #[derive(Debug, Clone, Copy)]
@@ -297,15 +290,8 @@ fn scan_plan<'a>(
     ScanPlan { examined, next }
 }
 
-/// The per-shard store: one `hashbrown::HashMap` per logical database, plus the
-/// eviction and accounting hooks fired from inside the primitives.
-///
-/// Generic over the hook types so that the eviction policy and the accounting can be
-/// swapped without touching the waist. The server plugs in `ironcache_eviction::Policy`; the
-/// defaults are [`NullEviction`] and [`CountingAccounting`].
 /// A boxed ring-drain callback for the #515 zero-copy fence, wrapped so it satisfies the
-/// `#[derive(Debug)]` on [`ShardStore`] (a closure is not `Debug`, unlike the `WriteObserver: Debug`
-/// bound the observer uses). Prints opaquely.
+/// `#[derive(Debug)]` on [`ShardStore`] (a closure is not `Debug`). Prints opaquely.
 struct ZcDrainCallback(Box<dyn FnMut()>);
 
 impl std::fmt::Debug for ZcDrainCallback {
@@ -351,6 +337,12 @@ impl ZcPin {
     }
 }
 
+/// The per-shard store: the tables of each logical database, plus the eviction and accounting hooks fired
+/// from inside the primitives.
+///
+/// Generic over the hook types so that the eviction policy and the accounting can be
+/// swapped without touching the waist. The server plugs in `ironcache_eviction::Policy`; the
+/// defaults are [`NullEviction`] and [`CountingAccounting`].
 #[derive(Debug)]
 pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = CountingAccounting> {
     /// Per-database, per-SLOT SwissTables (#570), each storing a single-allocation
@@ -471,33 +463,11 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// one goes in and cleared when the hand finds none, so that a `volatile-*` policy does not
     /// search a large keyspace again and again for keys that are not there.
     may_expire: Vec<Vec<bool>>,
-    /// The OPTIONAL data-plane WRITE OBSERVER (HA-5a): a background sink that observes
-    /// EVERY applied write to this shard (create/overwrite/in-place edit/TTL change ->
-    /// [`WriteObserver::on_put`]; delete/expiry/flush/eviction -> [`WriteObserver::on_remove`]).
-    /// It is the FOUNDATION reused by replication (HA-7) and migration (HA-6): the
-    /// observer turns the store's in-process write funnel into a replayable write stream.
-    ///
-    /// It is a DYNAMIC, shard-local, single-threaded field (the shard is owned by one core
-    /// and touched as `&mut self`, so the observer is called `&mut`, with NO lock and NO
-    /// atomic, ADR-0002/0005). It is `None` by default; serve/repl installs one later via
-    /// [`Self::set_write_observer`]. Adding it does NOT reopen the frozen `Store` waist:
-    /// it is store-internal, fired from the same write-funnel attach points the funnel doc
-    /// reserves for the OnWrite hook (STORAGE_API.md).
-    repl_observer: Option<Box<dyn WriteObserver>>,
-    /// The FAST-PATH gate for the write-observer fire (the exact sibling of
-    /// [`Self::watched_count`]). `false` by default (no observer installed: the static
-    /// datastore path and the raft control plane never observe), in which case EACH write
-    /// funnel site does a SINGLE bool test and proceeds with NO further work, NO box
-    /// dereference, and NO observer call: the same cost profile as the shipped
-    /// `watched_count == 0` WATCH gate. Set `true` only while an observer is installed
-    /// (kept in lockstep with `repl_observer.is_some()`), so the funnel can branch on a
-    /// plain bool with no `Option` probe on the non-observing hot path.
-    repl_active: bool,
     /// Those who keep a copy of this shard somewhere else, and what each of them does not know yet
-    /// ([`follow`]). Every change comes to them through [`Self::observe_put`] and
-    /// [`Self::observe_remove`], except for a flush, a swap and [`Self::remove_keys_where`], which tell
-    /// them on their own.
+    /// ([`follow`]).
     followers: Vec<follow::Follower>,
+    /// The number of changes that the followers were told of, or would have been ([`Self::changes`]).
+    changes: Arc<AtomicU64>,
     /// ZERO-COPY GET in-flight count (#515 P2, INERT/default-off): the number of GET replies whose
     /// value SEGMENT is a raw `(ptr,len)` pointing DIRECTLY at a live entry's inline value blob and
     /// whose `writev` send has been SUBMITTED but not yet reaped (the pin window). A value pointee is
@@ -506,7 +476,7 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// reaps the outstanding send(s) BEFORE the free so the kernel never reads freed bytes. A plain
     /// `u32` (single-writer-per-shard, ADR-0002/0005), `0` at boot and while no caller pins, so
     /// `drain_barrier` is a single `!= 0` compare on the write hot path (the same cost profile as the
-    /// `repl_active` / `watched_count == 0` gates). Nothing sets it yet (P4 wires the flush), so the
+    /// `watched_count == 0` gate). Nothing sets it yet (P4 wires the flush), so the
     /// fence is fully INERT.
     inflight_zc: u32,
     /// The installed ring-DRAIN callback (#515 P2, INERT/default-off): a `FnMut()` that SYNCHRONOUSLY
@@ -516,13 +486,8 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// [`Self::drain_barrier`] only when `inflight_zc != 0`, then the count is reset to 0. `None` by
     /// default and no caller installs it yet, so the fence never fires (INERT until P4).
     zc_drain_callback: Option<ZcDrainCallback>,
-    /// PASSIVE-REPLICA mode (HA-7d, CARRY-FORWARD 2): when `true`, this shard is a replica
-    /// that mirrors a primary, so it removes keys ONLY from the replication stream (the
-    /// primary's `StreamDel`), never on its own. A due key is reported as logically expired
-    /// (absent) on read but is NOT physically removed, matching real-Redis replica semantics:
-    /// physical removal waits for the master's DEL, so the replica stays in lockstep with the
-    /// primary and does not pre-empt the primary's expiry or double-count `expired_keys`.
-    /// Default `false`; the only mutator is [`Self::set_passive`].
+    /// Whether this is the copy of another node's data. Then keys go only when they are gone there, as in Redis.
+    /// One whose time is up is not shown any more, but it stays until then.
     passive: bool,
     /// The LIVE collection-encoding thresholds snapshot (#40, the runtime `*-max-listpack-*` /
     /// `set-max-intset-entries`). The store reads these at the encoding-transition decision (via the
@@ -535,48 +500,6 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// compiled-constant behavior. Default [`EncodingThresholds::defaults`] so a store built without
     /// an explicit snapshot (every existing test fixture) behaves exactly as the compiled defaults.
     encoding_thresholds: EncodingThresholds,
-}
-
-/// The data-plane WRITE OBSERVER (HA-5a): a background sink the per-shard store calls on
-/// EVERY applied write, so a replication (HA-7) or migration (HA-6) task can mirror the
-/// shard's mutations as a replayable stream. It is the hot-path-safe observation seam: it
-/// is installed via [`ShardStore::set_write_observer`] and is gated OFF by default (the
-/// non-observing path pays at most one bool branch, see [`ShardStore::repl_active`]).
-///
-/// The store calls the observer AFTER the table mutation has been applied, so each call
-/// carries the POST-IMAGE (the committed new state), which is what a replication stream
-/// replays to reconstruct the write:
-///
-/// - [`Self::on_put`] fires for a create / overwrite / in-place collection edit / TTL-only
-///   change, with `new` borrowing the COMMITTED post-write [`Entry`] (its value bytes,
-///   data type, encoding and deadline are all readable through the entry's accessors).
-/// - [`Self::on_remove`] fires for a delete / expiry (lazy backstop + active reaper) /
-///   FLUSHDB / FLUSHALL / eviction / a RENAME's source removal / an in-place edit that
-///   drains a collection to empty, with the `(db, key)` that left the keyspace.
-///
-/// SINGLE-THREADED: the store is shard-local and owned by one core, so the observer is
-/// called `&mut self` with no synchronization (ADR-0002/0005). DETERMINISM (ADR-0003): the
-/// store passes the observer no clock and no RNG; the observer sees only the `(db, key)`
-/// and the post-image, and any timestamp it needs comes from the caller's `now`, never the
-/// store. An implementor MUST NOT block or panic on the hot path (it runs inline on the
-/// owning core); the intended shape is an enqueue onto a shard-local ring the background
-/// repl/migration task drains.
-///
-/// Requires [`std::fmt::Debug`] so the boxed observer fits the `#[derive(Debug)]` on
-/// [`ShardStore`] (the same reason the store's hook generics are `Debug`); a trivial
-/// `#[derive(Debug)]` on the implementor satisfies it.
-pub trait WriteObserver: std::fmt::Debug {
-    /// A key was created or overwritten (or edited in place, or had its TTL changed):
-    /// `new` is the POST-IMAGE, the committed new [`Entry`] as it now sits in the table.
-    /// Read the value bytes via [`Entry::str_value_bytes`], the type via
-    /// [`Entry::data_type`], the encoding via [`Entry::encoding`], and the deadline via
-    /// [`Entry::expire_at`] (the post-image carries everything needed to reconstruct the
-    /// write). Fired AFTER the table mutation, so `new` is the value a replica would store.
-    fn on_put(&mut self, db: u32, key: &[u8], new: &Entry);
-    /// A key was removed from `db` (an explicit delete, a lazy/active expiry, a FLUSHDB /
-    /// FLUSHALL, an eviction, a RENAME's source removal, or an in-place edit that emptied a
-    /// collection). Fired AFTER the entry has left the table.
-    fn on_remove(&mut self, db: u32, key: &[u8]);
 }
 
 /// One WATCH per-key version slot (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Held in
@@ -662,14 +585,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             victims: Vec::new(),
             // Filled in step with `dbs`, on each DB's first write.
             may_expire: vec![Vec::new(); n],
-            // No write observer at boot (HA-5a): the static datastore path and the raft
-            // control plane never observe. The fast-path gate `repl_active` is `false`, so
-            // every write funnel site does a single bool test and proceeds (the same cost
-            // profile as the `watched_count == 0` WATCH gate). serve/repl installs an
-            // observer later via `set_write_observer`.
-            repl_observer: None,
-            repl_active: false,
             followers: Vec::new(),
+            changes: Arc::default(),
             // No zero-copy GET send in flight at boot (#515 P2): `0` is the fast-path gate, so
             // `drain_barrier` is a single compare-and-return at each write-funnel free site. Nothing
             // pins a value yet (the flush wires it in P4), so the fence is fully INERT.
@@ -978,63 +895,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
     }
 
-    /// Fire the write observer's `on_put` POST-IMAGE for `(db, key)` (HA-5a write-funnel
-    /// fire). Called from the write funnel AFTER the table mutation, so the entry it borrows
-    /// is the COMMITTED new value: a replication stream replays the post-image.
-    ///
-    /// FAST PATH: gated behind `repl_active` (the exact sibling of the `watched_count` WATCH
-    /// gate). When no observer is installed (the default, the static datastore + raft control
-    /// plane) this is a single bool compare and an immediate return: no box dereference, no
-    /// table probe, no observer call. Only when an observer is installed does it re-find the
-    /// post-write entry in `db_idx`'s table and hand the observer a borrow of it.
-    ///
-    /// The entry is re-found (rather than threaded through every funnel site) so the fire is
-    /// a self-contained gated helper, mirroring `touch_watch`; the re-find is OFF the
-    /// non-observing hot path (gated by `repl_active` above) and the table lookup is the same
-    /// O(1) probe the funnel already pays. The split borrow (`repl_observer` mutable,
-    /// `dbs` immutable) is taken by destructuring the distinct fields of `self`, so there is
-    /// no double-borrow of `self`. A key that is somehow absent post-write (it never is on
-    /// the put paths) is a no-op.
-    fn observe_put(&mut self, db: u32, db_idx: usize, key: &[u8]) {
-        // The followers are told in any case. They are independent of the observer.
-        self.tell_followers(db_idx, key);
-        // FAST PATH: no observer installed -> one branch, no probe, no box deref.
-        if !self.repl_active {
-            return;
-        }
-        // Split the borrow across the two distinct fields (no `&mut self` method call that
-        // would borrow the whole store). The observer is `&mut`; the table is read-only.
-        let Some(observer) = self.repl_observer.as_mut() else {
-            return;
-        };
-        let h = self.hasher.hash_one(key);
-        if let Some(obj) = self
-            .dbs
-            .get(db_idx)
-            .and_then(|d| d.get(slot_index(key, self.slots)))
-            .and_then(|t| t.find(h, |e| e.key() == key))
-        {
-            observer.on_put(db, key, obj);
-        }
-    }
-
-    /// Fire the write observer's `on_remove` for `(db, key)` (HA-5a write-funnel fire), after telling the
-    /// followers, as [`Self::observe_put`] does.
-    /// Called from the remove funnel AFTER the entry has left the table. Gated behind the
-    /// `repl_active` fast path exactly like [`Self::observe_put`]: one bool branch and an
-    /// immediate return when no observer is installed (the default), so the non-observing
-    /// hot path pays the same ~one-branch cost as the `watched_count == 0` WATCH gate.
-    fn observe_remove(&mut self, db: u32, key: &[u8]) {
-        self.tell_followers(self.db_index(db), key);
-        // FAST PATH: no observer installed -> one branch, no box deref.
-        if !self.repl_active {
-            return;
-        }
-        if let Some(observer) = self.repl_observer.as_mut() {
-            observer.on_remove(db, key);
-        }
-    }
-
     /// Charge `bytes` to both the accounting hook and the running total.
     #[inline]
     fn account_add(&mut self, bytes: usize) {
@@ -1132,13 +992,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             .and_then(|t| t.find(h, |e| e.key() == key))
             .is_some_and(|o| o.is_expired(now));
         if due {
-            // PASSIVE REPLICA (HA-7d, CARRY-FORWARD 2): a replica reports a due key as
-            // logically expired (absent) but does NOT physically remove it. Removal comes
-            // ONLY from the replication stream (the primary's StreamDel), so the replica
-            // never pre-empts the primary's own expiry, never double-counts `expired_keys`,
-            // and never fires account_sub for an expiry the primary owns. A
-            // re-SET on the primary before its reaper fires arrives as a StreamPut and
-            // overwrites the still-resident entry; the eventual StreamDel removes it.
+            // On a replica the key only seems to be gone (see the field).
             if self.passive {
                 return false;
             }
@@ -1240,13 +1094,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         if let (Some(deadline), Some(number)) = (deadline, number) {
             self.start_timer((db_idx, slot), h, number, deadline);
         }
-        // Write observer (HA-5a): a create or overwrite of `key` is an applied write. Fire
-        // the post-image AFTER the table mutation + accounting (so the entry the observer
-        // borrows is the committed new value), gated behind the `repl_active` fast path
-        // inside `observe_put` (one bool branch when no observer is installed). This covers
-        // every put-funnel caller: blind upsert, the rmw/rmw_mut Insert/Replace arms, a
-        // RENAME/COPY destination write, and the test/collection `insert_object` seam.
-        self.observe_put(db, db_idx, key);
+        // Everything that puts a key in its place comes through here, only edits in place do not.
+        self.tell_followers(db_idx, key);
         // Clients that are blocked wait for a list or a sorted set to appear.
         if matches!(data_type, DataType::List | DataType::ZSet)
             && old.as_ref().is_none_or(|old| old.data_type() != data_type)
@@ -1295,12 +1144,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             Removal::Asked => changes::tell(Changed::Key(entry.key())),
             Removal::Due => changes::tell(Changed::Dropped(entry.key())),
         }
-        // Write observer (HA-5a): a removal is an applied write. Fire AFTER the entry has
-        // left the table, gated behind `repl_active`. Because EVERY removal of a single key
-        // funnels through here (explicit delete, the rmw Delete arm, the lazy expiry backstop
-        // and the active reaper, eviction, and a RENAME's source removal), this one fire covers
-        // them all.
-        self.observe_remove(db, entry.key());
+        // Every single key that goes comes through here, whoever removes it.
+        self.tell_followers(place.0, entry.key());
         Some(entry)
     }
 
@@ -1315,11 +1160,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.drain_barrier();
         self.touch_watches_where(|store, of, key| of == db && store.peek(db, key).is_some());
         self.tell_followers_of_flush(db_idx);
-        if let Some(observer) = &mut self.repl_observer {
-            for entry in self.dbs[db_idx].iter().flat_map(|table| table.iter()) {
-                observer.on_remove(db, entry.key());
-            }
-        }
         let mut removed = 0;
         for slot in 0..self.dbs[db_idx].len() {
             let bytes = full_table_bytes(&self.dbs[db_idx][slot]);
@@ -1348,7 +1188,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// [`Store::delete`] records nothing. It also takes away what goes for another reason, such as the
     /// source of a `RENAME`, or a key that the primary has removed.
     fn remove_for_step(&mut self, db: u32, db_idx: usize, key: &[u8]) {
-        // This also tells those who WATCH or track the key, and the write observer.
+        // This also tells those who WATCH, track or copy the key.
         if self.remove_object(db, db_idx, key, Removal::Asked) {
             ironcache_config::notify::record(ironcache_config::EventClass::Generic, "del", key, db);
         }
@@ -1371,8 +1211,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
         if new != old {
             self.set_entry_expire(db_idx, key, new);
-            // The deadline changes in place, without `put_object`, so the write observer is told here.
-            self.observe_put(db, db_idx, key);
+            // The deadline changes in place, without `put_object`.
+            self.tell_followers(db_idx, key);
         }
     }
 
@@ -1578,8 +1418,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         self.touch(db_idx, key).map(Self::view_of)
     }
 
-    // The Store-trait view of the passive-replica flag (HA-7d), so generic command handlers
-    // can gate their lazy field reaping on it exactly as the key-level path gates `expire_if_due`.
+    // For the commands on hashes, which do the same with fields whose time is up.
     fn is_passive(&self) -> bool {
         self.passive
     }
@@ -1665,7 +1504,6 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                 // it. NOT a reconstruction (that path goes through KvObj::from_new_owned with the
                 // unlimited thresholds + a forced encoding), so the live thresholds are correct here.
                 let obj = Entry::from_new_owned(key, v, new_deadline, &self.encoding_thresholds);
-                // put_object fires the write observer (on_put post-image).
                 self.put_object(db, db_idx, key, obj);
             }
             RmwAction::Delete => {
@@ -1785,7 +1623,6 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                 // it. NOT a reconstruction (that path goes through KvObj::from_new_owned with the
                 // unlimited thresholds + a forced encoding), so the live thresholds are correct here.
                 let obj = Entry::from_new_owned(key, v, new_deadline, &self.encoding_thresholds);
-                // put_object fires the write observer (on_put post-image).
                 self.put_object(db, db_idx, key, obj);
             }
             RmwAction::Delete => {
@@ -1810,13 +1647,8 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                         if new_deadline != old_deadline {
                             self.set_entry_expire(db_idx, key, new_deadline);
                         }
-                        // Write observer (HA-5a): a non-emptying in-place collection edit
-                        // (LPUSH/SADD/HSET/ZADD...) is an applied write that NEVER funnels
-                        // through put_object/remove_object on this path, so fire it here --
-                        // AFTER the encoding recompute + TTL apply, so the post-image the
-                        // observer borrows is the fully-committed edited entry. Gated behind
-                        // `repl_active`. (In the emptied branch above, the removal told it.)
-                        self.observe_put(db, db_idx, key);
+                        // An edit in place does not come through `put_object`.
+                        self.tell_followers(db_idx, key);
                     }
                 }
             }
@@ -2081,10 +1913,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             changes::tell(Changed::Everything);
             ready::tell(ready::Created::Databases(a, b));
             // No key goes through the write funnel here, but none of them is where it was.
-            for follower in &mut self.followers {
-                follower.start_over(ai);
-                follower.start_over(bi);
-            }
+            self.tell_followers_of_swap([ai, bi]);
         }
     }
 }
@@ -2240,51 +2069,14 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.version_clock
     }
 
-    /// Install the data-plane WRITE OBSERVER (HA-5a). After this, EVERY applied write to
-    /// the shard is reported to `observer` (create/overwrite/in-place edit/TTL change ->
-    /// [`WriteObserver::on_put`] with the committed post-image; delete/expiry/flush/
-    /// eviction/RENAME-source/emptied-collection -> [`WriteObserver::on_remove`]). Flips the
-    /// `repl_active` fast-path gate ON, so the funnel sites begin firing.
-    ///
-    /// Store-public so serve/repl installs it on the owning core when replication (HA-7) or
-    /// migration (HA-6) starts for this shard. Replaces any previously-installed observer
-    /// (the prior box is dropped). The shard is single-threaded, so this is a plain `&mut`
-    /// field write with no synchronization (ADR-0002/0005).
-    pub fn set_write_observer(&mut self, observer: Box<dyn WriteObserver>) {
-        self.repl_observer = Some(observer);
-        self.repl_active = true;
-    }
-
-    /// Clear the data-plane write observer (HA-5a): drop the installed box and flip the
-    /// `repl_active` fast-path gate back OFF, so the funnel sites return to the default
-    /// single-bool-branch cost profile (identical to a store that never had an observer).
-    /// Store-public so serve/repl tears it down when replication/migration stops. A no-op
-    /// (beyond clearing the already-`false` flag) if no observer was installed.
-    pub fn clear_write_observer(&mut self) {
-        self.repl_observer = None;
-        self.repl_active = false;
-    }
-
-    /// Whether a write observer is currently installed (the `repl_active` fast-path gate,
-    /// HA-5a). `false` by default and after [`Self::clear_write_observer`]; `true` between a
-    /// [`Self::set_write_observer`] and the next clear. Test/introspection helper: the
-    /// HOT-PATH test asserts this stays `false` on the default path, proving the funnel
-    /// fires no observer work when none is installed. Not a waist method.
-    #[must_use]
-    pub fn write_observer_active(&self) -> bool {
-        self.repl_active
-    }
-
-    /// Mark this shard a PASSIVE REPLICA (HA-7d, CARRY-FORWARD 2) or clear it. When passive,
-    /// the shard removes keys ONLY from the replication stream: a due key is reported absent
-    /// on read but not physically removed (see [`Self::expire_if_due`]). The caller (the
-    /// replica-attach path) sets this `true` right after swapping in the full-synced store,
-    /// and the active-expiry/eviction reapers are never invoked on it. Default `false`.
+    /// Whether this is the copy of another node's data from now on. Then a key only goes when somebody deletes it.
+    /// One whose time is up is not shown any more, but it stays. (The timers and the eviction leave such a store
+    /// alone, too.)
     pub fn set_passive(&mut self, passive: bool) {
         self.passive = passive;
     }
 
-    /// Whether this shard is a passive replica (removal only via the replication stream).
+    /// Whether this is the copy of another node's data ([`Self::set_passive`]).
     #[must_use]
     pub fn is_passive(&self) -> bool {
         self.passive
@@ -2340,264 +2132,60 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.put_object(db, db_idx, &key, entry);
     }
 
-    /// Remove EVERY live key (across all databases) for which `pred(key)` is true, returning the
-    /// count removed. A LOCAL-CLEANUP primitive (HA-6 M2): when an aborted / un-won slot import
-    /// ends, the importer purges the partially-merged slot's keys (`pred = |k| key_slot(k) ==
-    /// slot`, the slot predicate supplied by the caller, which owns the protocol `key_slot` -- the
-    /// store stays slot-agnostic). Without this an aborted migration LEAKS the merged keys (memory,
-    /// and a future un-migrated re-assignment of that slot to this node would resurface stale data).
+    /// Remove all keys for which `pred` is true, in all databases, and return how many those were. This is for
+    /// keys that this node has no right to have (any more), such as those of a slot that it has not got in the
+    /// end.
     ///
-    /// Unlike [`Store::delete`] this does NOT fire the write observer: the purged keys belong to a
-    /// slot this node never OWNED and never replicated out, so a downstream HA-7 replica must NOT be
-    /// told to delete them (it correctly never had them). Accounting IS
-    /// credited (the bytes really leave the store) and a watched key's version IS bumped (a removal
-    /// is a modification), keeping every other invariant intact.
+    /// Whoever WATCHes, tracks or copies such a key is told that it is gone.
     ///
-    /// Two phases per database so no table borrow is held across the mutation: COLLECT the matching
-    /// keys (a bounded owned `Vec`), then remove each via the crediting removal path.
+    /// A large store takes a while for this. [`Self::remove_from_table`] does it piece by piece.
     pub fn remove_keys_where<P: Fn(&[u8]) -> bool>(&mut self, pred: P) -> usize {
-        // #515 P2 fence: this purge frees value pointees via a DIRECT `take_entry` that BYPASSES
-        // `remove_object` (the sole such bypass), so it needs its own fence: reap any in-flight
-        // zero-copy send before freeing. Once, before the removal phase (the drain clears the count).
-        // INERT until P4 (a single `== 0` compare here).
+        let (databases, tables) = (self.dbs.len() as u32, self.tables());
+        let all = (0..databases).flat_map(|db| (0..tables).map(move |table| (db, table)));
+        all.map(|(db, table)| self.remove_from_table(db, table, &pred))
+            .sum()
+    }
+
+    /// How many tables each database has, for [`Self::remove_from_table`].
+    #[must_use]
+    pub fn tables(&self) -> usize {
+        self.slots
+    }
+
+    /// [`Self::remove_keys_where`] for one of the tables of the database `db`. A key is always in the same one.
+    pub fn remove_from_table<P: Fn(&[u8]) -> bool>(
+        &mut self,
+        db: u32,
+        table: usize,
+        pred: P,
+    ) -> usize {
+        let db_idx = self.db_index(db);
+        // A database that nobody has written to has no tables yet.
+        let keys = self.dbs[db_idx].get(table).into_iter();
+        let keys = keys.flat_map(|table| table.iter()).map(Entry::key);
+        let victims: Vec<Box<[u8]>> = keys.filter(|key| pred(key)).map(Box::from).collect();
+        if victims.is_empty() {
+            return 0;
+        }
+        // #515 P2 fence: `take_entry` frees the value without `remove_object`, which would do this.
         self.drain_barrier();
-        let mut removed = 0usize;
-        for db_idx in 0..self.dbs.len() {
-            // Phase 1: collect the matching keys across every slot table of the DB (#570),
-            // releasing the table borrow before mutating.
-            let victims: Vec<Box<[u8]>> = self.dbs[db_idx]
-                .iter()
-                .flat_map(|t| t.iter())
-                .filter(|e| pred(e.key()))
-                .map(|e| e.key().to_vec().into_boxed_slice())
-                .collect();
-            // Phase 2: remove each, crediting accounting + the watch version,
-            // WITHOUT firing the write observer (this is local cleanup, not a replicated write).
-            for key in victims {
-                let db = db_idx as u32;
-                self.touch_watch(db, &key);
-                changes::tell(Changed::Dropped(&key));
-                let place = (db_idx, slot_index(&key, self.slots));
-                let hash = self.key_hash(&key);
-                if self.take_entry(place, hash, |e| e.key() == &*key).is_some() {
-                    // The followers are told of it all the same. Otherwise a snapshot would still have
-                    // the key.
-                    self.tell_followers(db_idx, &key);
-                    removed += 1;
-                }
+        let mut removed = 0;
+        for key in victims {
+            self.touch_watch(db, &key);
+            changes::tell(Changed::Dropped(&key));
+            let hash = self.key_hash(&key);
+            let place = (db_idx, table);
+            if self.take_entry(place, hash, |e| e.key() == &*key).is_some() {
+                self.tell_followers(db_idx, &key);
+                removed += 1;
             }
         }
         removed
     }
 }
 
-/// One snapshot entry (HA-5b #60): the `(db, key, value)` triple the SNAPSHOT iterator
-/// yields, where `value` is an OWNED, borrow-free [`KvObj`] reconstruction a replica
-/// replays via [`ShardStore::insert_object`]. A type alias so the chunk return type stays
-/// readable (and clippy's `type_complexity` lint is satisfied) at every call site.
-pub type SnapshotEntry = (u32, Box<[u8]>, KvObj);
-
-/// A RESUMABLE snapshot cursor (HA-5b #60): the position of a chunked snapshot iteration
-/// across the shard's keyspace. It encodes WHICH database is being scanned (`db_index`,
-/// iterated 0, 1, 2, ... in turn) and WHERE in that database's `scan_hash` order the next
-/// chunk resumes (`scan`, an inner [`ScanCursor`]).
-///
-/// The caller starts at [`SnapshotCursor::START`], passes the returned cursor to the next
-/// [`ShardStore::snapshot_chunk`] call, and stops when [`SnapshotCursor::is_done`] is true.
-/// Between chunks the cursor is a plain `Copy` value the caller can hold while it releases
-/// the store borrow and awaits (e.g. shipping the chunk to a replica), then resumes -- this
-/// is what makes the iteration CONSTANT-MEMORY (a bounded chunk per call, never a
-/// full-keyspace materialization) and FORKLESS (no copy-on-write of the table).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SnapshotCursor {
-    /// The database currently being scanned (0-based). When it reaches the database count
-    /// the iteration is COMPLETE (no more databases to visit); see [`Self::is_done`]. The
-    /// store advances it to the next database once a database's inner scan completes.
-    db_index: u32,
-    /// The inner per-database SCAN resume position (the same resize-stable `scan_hash`
-    /// cursor SCAN uses). [`ScanCursor::START`] means "start this database from the
-    /// beginning"; a non-start value is the `scan_hash` threshold to resume at.
-    scan: ScanCursor,
-}
-
-impl SnapshotCursor {
-    /// The start-of-iteration cursor: database 0, inner scan at the start.
-    pub const START: SnapshotCursor = SnapshotCursor {
-        db_index: 0,
-        scan: ScanCursor::START,
-    };
-
-    /// Whether the iteration is COMPLETE for a store with `databases` databases: every
-    /// database has been fully scanned (`db_index` has advanced past the last one). The
-    /// caller loops `while !cursor.is_done(n)`.
-    #[must_use]
-    pub fn is_done(self, databases: usize) -> bool {
-        self.db_index as usize >= databases
-    }
-
-    /// The database this cursor is positioned at (introspection / tests).
-    #[must_use]
-    pub fn db_index(self) -> u32 {
-        self.db_index
-    }
-}
-
 impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
-    /// Pull ONE bounded chunk of a SNAPSHOT of this shard (HA-5b #60), resuming at
-    /// `cursor`. Returns the chunk (each entry as `(db, key, KvObj)`, an owned borrow-free
-    /// reconstruction the replica replays via [`Self::insert_object`]) and the NEXT cursor
-    /// to pass back. The iteration is COMPLETE once the returned cursor
-    /// [`SnapshotCursor::is_done`] is true.
-    ///
-    /// ## What the snapshot IS: the bulk base of a snapshot+stream protocol
-    ///
-    /// The snapshot is a resumable, constant-memory SCAN DUMP that emits `(db, key,
-    /// current-value)` for EVERY live key, AT-LEAST-ONCE. It is NOT a strict point-in-time
-    /// copy and carries NO per-key version. Correctness comes from LAST-WRITE-WINS via the
-    /// HA-5a mutation stream: a replica/importer loads the snapshot, THEN applies the stream
-    /// from the offset captured at snapshot-begin. The stream is authoritative + idempotent,
-    /// so:
-    /// - a key NOT modified after begin -> its snapshot value IS its current value (correct);
-    /// - a key modified/created/deleted after begin -> the stream carries that write (offset
-    ///   > begin) and the replica applies it AFTER the snapshot (correct, last-write-wins);
-    /// - a key the SCAN emits redundantly (also in the stream) -> idempotent.
-    ///
-    /// So emitting ALL current keys, UNFILTERED, is correct; the point-in-time-ness is
-    /// provided by the stream-from-begin-offset (HA-7), NOT by this snapshot. There is no
-    /// `cut` parameter and no version filter -- adding either would only narrow the dump,
-    /// which the stream already reconciles. (The begin-OFFSET coupling is the replication
-    /// offset counter, which does not exist yet; it is HA-7's job.)
-    ///
-    /// ## Constant memory + resumability (the chunked pull)
-    ///
-    /// The chunk EXAMINES at most `max` keys (`max == 0` is treated as 1 so progress is
-    /// always made), so the returned `Vec` and the per-entry clones are BOUNDED by `max`,
-    /// NEVER a full-keyspace materialization. The caller takes the store borrow per chunk,
-    /// collects the bounded batch, releases the borrow, awaits (ships the batch), then
-    /// resumes with the returned cursor.
-    ///
-    /// ## Resize tolerance + at-least-once
-    ///
-    /// The per-database walk REUSES the SCAN cursor core ([`scan_plan`]) over the
-    /// resize-stable `scan_hash` order, with `band_bits == 0` (this is a shard-local
-    /// iteration, not the cross-shard composite SCAN, so it wants the exact next-key cursor,
-    /// not a band floor). Because `scan_hash` is invariant across a `hashbrown` resize,
-    /// iteration is TOTAL across concurrent table growth between chunks: a key present
-    /// throughout the snapshot is visited at least once. SCAN's AT-LEAST-ONCE guarantee is
-    /// fine here -- the replica applies each `(db, key, value)` idempotently, so a key
-    /// emitted twice is harmless.
-    ///
-    /// ## Per-database progression
-    ///
-    /// Database 0 is scanned to completion, then database 1, etc. (the cursor encodes
-    /// `(db_index, scan)`). A chunk may SPAN a database boundary: when a database's inner
-    /// scan completes with budget left, the walk advances to the next database and keeps
-    /// filling the same chunk, so empty databases never waste a round-trip and an empty
-    /// shard terminates in a single call.
-    ///
-    /// `now` is the caller's clock (ADR-0003: the store reads no clock): a lazily-expired
-    /// entry is SKIPPED (the snapshot never ships a logically-dead key, no
-    /// tombstones-as-live), matching SCAN.
-    #[must_use]
-    pub fn snapshot_chunk(
-        &self,
-        cursor: SnapshotCursor,
-        max: usize,
-        now: UnixMillis,
-    ) -> (Vec<SnapshotEntry>, SnapshotCursor) {
-        let databases = self.dbs.len();
-        let budget = max.max(1);
-        let mut out: Vec<SnapshotEntry> = Vec::new();
-        let mut db_index = cursor.db_index;
-        let mut scan = cursor.scan;
-
-        // Walk databases in order, filling the chunk up to `budget` EXAMINED keys. A chunk
-        // may span a database boundary so empty dbs do not waste round-trips.
-        while (db_index as usize) < databases {
-            let db_idx = db_index as usize;
-            // Remaining examine-budget for this chunk (bounds the total keys touched, so the
-            // chunk and its clones stay constant-memory regardless of keyspace size).
-            let remaining = budget - out.len().min(budget);
-            if remaining == 0 {
-                break;
-            }
-            let (next_scan, examined) = self.snapshot_scan_db(db_idx, scan, remaining);
-            // Emit each examined key's CURRENT value, reconstructed as an owned KvObj
-            // transfer value. No version filter (correctness comes from the stream); only a
-            // lazy-expiry skip so a logically-dead key is never shipped as live.
-            for key in examined {
-                let h = self.hasher.hash_one(&*key);
-                if let Some(obj) = self
-                    .slot_table(db_idx, &key)
-                    .and_then(|t| t.find(h, |e| e.key() == &*key))
-                {
-                    if obj.is_expired(now) {
-                        continue;
-                    }
-                    let kv = obj.to_kvobj();
-                    out.push((db_index, key, kv));
-                }
-            }
-            if next_scan.is_start() {
-                // This database is fully scanned: advance to the next, resetting the inner
-                // scan to the start. The outer loop continues filling the same chunk.
-                db_index += 1;
-                scan = ScanCursor::START;
-            } else {
-                // More of this database remains: stop here with the resume position. (The
-                // budget is spent or this database is not yet exhausted.)
-                scan = next_scan;
-                break;
-            }
-        }
-
-        (out, SnapshotCursor { db_index, scan })
-    }
-
-    /// One bounded SCAN step over database `db_idx`'s table for the snapshot walk: returns
-    /// the next inner [`ScanCursor`] and the EXAMINED keys (owned, so the table borrow is
-    /// released before the caller re-finds + reconstructs each). It is the snapshot's reuse
-    /// of the SCAN cursor core ([`scan_plan`]) with `band_bits == 0` (shard-local exact
-    /// cursor). Separated so the borrow of `self.dbs[db_idx]` is scoped to building the
-    /// sorted order + the plan, then dropped before the caller re-borrows `self` to
-    /// reconstruct values.
-    fn snapshot_scan_db(
-        &self,
-        db_idx: usize,
-        cursor: ScanCursor,
-        count: usize,
-    ) -> (ScanCursor, Vec<Box<[u8]>>) {
-        let Some(slots) = self.dbs.get(db_idx) else {
-            return (ScanCursor::START, Vec::new());
-        };
-        // The sorted (scan_hash, key) view over EVERY slot table of the DB (#570), identical
-        // in spirit to `scan_step`: `scan_hash` is recomputed from the key bytes, so the
-        // order is stable across calls AND across a hashbrown resize between chunks (writes
-        // continue during the snapshot), and it is slot-independent (the merged order equals
-        // the pre-#570 single table's), so the inner cursor is unchanged.
-        let mut order: Vec<(u64, &[u8])> = slots
-            .iter()
-            .flat_map(|t| t.iter())
-            .map(|e| (scan_hash(e.key()), e.key()))
-            .collect();
-        if order.is_empty() {
-            return (ScanCursor::START, Vec::new());
-        }
-        order.sort_unstable();
-        // band_bits == 0: the snapshot is shard-local, so it wants the EXACT next-key
-        // cursor (no cross-shard band rounding). The plan EXAMINES up to `count` keys.
-        let plan = scan_plan(&order, cursor, count, 0);
-        let examined: Vec<Box<[u8]>> = plan
-            .examined
-            .iter()
-            .map(|&k| k.to_vec().into_boxed_slice())
-            .collect();
-        (plan.next, examined)
-    }
-}
-
-impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
-    /// All entries with their databases, for a save that has the store to itself until it is done.
+    /// All entries with their databases, for whoever has the store to itself until it is done.
     /// Expired ones are among them ([`Entry::is_expired`]).
     pub fn entries(&self) -> impl Iterator<Item = (u32, &Entry)> + '_ {
         let databases = (0u32..).zip(&self.dbs);
@@ -3126,54 +2714,6 @@ mod policy_swap_tests {
         // A predicate matching nothing is a no-op returning 0.
         assert_eq!(store.remove_keys_where(|_| false), 0);
         assert_eq!(store.len(), 2);
-    }
-
-    /// M2 invariant: the purge is OBSERVER-SILENT (a local cleanup of never-owned import data is
-    /// NOT a replicated write). With an observer installed, removing keys via `remove_keys_where`
-    /// enqueues NOTHING onto the replication ring, whereas an ordinary `delete` does.
-    #[test]
-    fn remove_keys_where_does_not_fire_the_write_observer() {
-        use core::cell::RefCell as StdRefCell;
-        use std::rc::Rc;
-
-        // A tiny capturing observer: counts on_remove calls.
-        #[derive(Debug, Default)]
-        struct Counter {
-            removes: Rc<StdRefCell<usize>>,
-        }
-        impl WriteObserver for Counter {
-            fn on_put(&mut self, _db: u32, _key: &[u8], _new: &Entry) {}
-            fn on_remove(&mut self, _db: u32, _key: &[u8]) {
-                *self.removes.borrow_mut() += 1;
-            }
-        }
-
-        let mut store = store_with("noeviction");
-        let now = UnixMillis(0);
-        let removes = Rc::new(StdRefCell::new(0usize));
-        store.set_write_observer(Box::new(Counter {
-            removes: Rc::clone(&removes),
-        }));
-
-        store.upsert(0, b"d-one", NewValue::Bytes(b"x"), ExpireWrite::Clear, now);
-        store.upsert(0, b"k-one", NewValue::Bytes(b"a"), ExpireWrite::Clear, now);
-
-        // The purge fires NO observer removal (silent local cleanup).
-        let purged = store.remove_keys_where(|key| key.starts_with(b"d-"));
-        assert_eq!(purged, 1);
-        assert_eq!(
-            *removes.borrow(),
-            0,
-            "remove_keys_where is observer-silent (no StreamDel shipped)"
-        );
-
-        // A normal delete, by contrast, DOES fire the observer (one removal observed).
-        assert!(store.delete(0, b"k-one", now));
-        assert_eq!(
-            *removes.borrow(),
-            1,
-            "an ordinary delete still fires the observer"
-        );
     }
 }
 

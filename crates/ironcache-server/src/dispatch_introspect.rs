@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Introspection command handlers split out of `dispatch.rs` (#625): SLOWLOG, HOTKEYS, MEMORY,
-//! LATENCY, and INFO (plus the replication-info + endpoint helpers INFO renders). Each is a
+//! LATENCY, and INFO. Each is a
 //! self-contained `cmd_*` returning a RESP `Value`, driven by the dispatch engine. Behavior-
 //! preserving relocation: the bodies are byte-identical to their former in-`dispatch.rs` definitions.
 
 use super::{ServerContext, ascii_upper};
 use crate::cmd_util::{parse_i64, parse_i64_strict};
 use crate::command_stats::{render_command_stats, render_error_stats};
+use crate::replication::replication_info;
 use crate::subcommands::{help, no_such, split, syntax_error};
 use crate::{KeyspaceFn, MemoryFn, RollupFn};
 use ironcache_env::Clock;
 use ironcache_observe::{
-    EffectiveMemoryConfig, KeyspaceDbLine, MemoryInfo, PersistenceInfo, ReplicaLine,
-    ReplicationInfo, Sections, build_info,
+    EffectiveMemoryConfig, KeyspaceDbLine, MemoryInfo, PersistenceInfo, Sections, build_info,
 };
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{Keyspace, Store, UnixMillis};
@@ -535,10 +535,7 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
         maxmemory: ctx.runtime.maxmemory(),
         maxmemory_policy: &policy,
     };
-    // The `# Replication` section facts (HA-7e): translate the node-level repl status snapshot to
-    // the observe POD. `None` (the default static path, no status cell) -> the byte-compatible
-    // standalone master-at-offset-0 posture.
-    let replication = replication_info(ctx);
+    let replication = replication_info(ctx.cluster.as_deref(), ctx.replication.as_deref());
     // The `# Persistence` section facts (durability footgun fix #5): the last-save time + dirty
     // counter from the shared persistence-stats cell (`None` -> the honest persistence-disabled
     // section), and the LIVE save policy from the runtime overlay (so a `CONFIG SET save` is
@@ -624,75 +621,4 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
         body.push_str("\r\n");
     }
     Value::bulk(body.into_bytes())
-}
-
-/// Build the INFO `# Replication` facts (HA-7e) from `ctx`'s node-level replication status. When
-/// no status cell is present (the DEFAULT static path / standalone), returns
-/// [`ReplicationInfo::standalone`] -- a master with no slaves at offset 0, byte-compatible with a
-/// standalone Redis. In raft-mode it reads a [`ReplStatusSnapshot`] and maps it to Redis's field
-/// shape: a master reports its head + a `slaveN:` line (with the per-replica lag) per connected
-/// replica; a replica reports its master endpoint, link status, and applied offset.
-/// Resolve a connected replica's advertised endpoint from the `NodeId` it captured at attach
-/// (#365 stage 3): find the cluster slot-map member whose announce id DERIVES to that `NodeId`
-/// (`node_id_from_announce`, the SAME mapping the leader-hint resolution and the slot-map use), and
-/// return its advertised `(host, port)`. `None` when there is no cluster (standalone), the id is
-/// unset (`0`, no replica advertised), or no member matches (a replica not yet in this node's map).
-///
-/// O(M) over the members on the rare INFO read (off the data path). With a single modeled replica
-/// today this is one scan; the N-replica follow-up should derive each member's id once into a map.
-fn resolve_replica_endpoint(ctx: &ServerContext, slave_id: u64) -> Option<(String, u16)> {
-    if slave_id == 0 {
-        return None;
-    }
-    let map = ctx.cluster.as_ref()?;
-    map.nodes().into_iter().find_map(|n| {
-        (ironcache_raft_net::node_id_from_announce(&n.id).0 == slave_id)
-            .then(|| (n.host.to_string(), n.port))
-    })
-}
-
-fn replication_info(ctx: &ServerContext) -> ReplicationInfo {
-    let Some(status) = ctx.repl_status.as_ref() else {
-        return ReplicationInfo::standalone();
-    };
-    let snap = status.snapshot();
-    match snap.role {
-        ironcache_repl::ReplRole::Master => {
-            // One `slaveN:` line PER connected replica (#365 N-replica): the transport serves N
-            // replicas, each its own entry. The lag is the master's view (`head - replica_acked`),
-            // known while connected; the endpoint is resolved from the replica's advertised `NodeId`
-            // via the cluster slot map (`("", 0)` when standalone / id unset / not yet a member; the
-            // offset + lag, the load-bearing fields, are always real).
-            let mut slaves = Vec::with_capacity(snap.replicas.len());
-            for r in &snap.replicas {
-                let lag = snap.slave_lag_of(r.acked).lag().unwrap_or(0);
-                let (ip, port) =
-                    resolve_replica_endpoint(ctx, r.node_id).unwrap_or((String::new(), 0));
-                slaves.push(ReplicaLine {
-                    ip,
-                    port,
-                    offset: r.acked.0,
-                    lag,
-                });
-            }
-            ReplicationInfo {
-                is_master: true,
-                master_repl_offset: snap.node_offset.0,
-                slaves,
-                master_endpoint: None,
-                master_link_up: false,
-                slave_repl_offset: 0,
-            }
-        }
-        ironcache_repl::ReplRole::Replica => ReplicationInfo {
-            is_master: false,
-            // master_repl_offset on a replica = the master's head as last observed on the link.
-            master_repl_offset: snap.master_offset.0,
-            slaves: Vec::new(),
-            master_endpoint: snap.master_endpoint.clone(),
-            master_link_up: snap.master_link.is_up(),
-            // slave_repl_offset = this replica's own applied offset.
-            slave_repl_offset: snap.node_offset.0,
-        },
-    }
 }

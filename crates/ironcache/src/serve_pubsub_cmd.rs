@@ -9,6 +9,7 @@ use super::{ShardState, encode_into, shard_pubsub};
 use crate::coordinator;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
+use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::{help, no_such, split, syntax_error};
 use ironcache_server::{ConnState, ProtoVersion, Request, Value};
 use std::cell::RefCell;
@@ -32,6 +33,7 @@ use std::rc::Rc;
 /// PING returns `None` so the normal `cmd_ping` arm handles it unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_handle_pubsub(
+    ctx: &ServerContext,
     conn: &mut ConnState,
     home: ShardId,
     inbox: &coordinator::Inbox,
@@ -48,7 +50,7 @@ pub(crate) async fn try_handle_pubsub(
         b"PSUBSCRIBE" => handle_psubscribe(conn, push_tx, shed_flag, request, out),
         b"PUNSUBSCRIBE" => handle_punsubscribe(conn, request, out),
         // The next two and SPUBLISH ask all shards.
-        b"PUBSUB" => handle_pubsub(conn, inbox, home, request, out).await,
+        b"PUBSUB" => handle_pubsub(ctx, conn, inbox, home, request, out).await,
         b"PUBLISH" => handle_publish(conn, inbox, home, request, out).await,
         // -- Sharded Pub/Sub (#410): the SSUBSCRIBE / SUNSUBSCRIBE / SPUBLISH analogs of
         // SUBSCRIBE / UNSUBSCRIBE / PUBLISH, over the separate SHARD-channel namespace. --
@@ -369,6 +371,7 @@ fn handle_punsubscribe(conn: &mut ConnState, request: &Request, out: &mut Vec<u8
 ///
 /// `SHARDCHANNELS` and `SHARDNUMSUB` (#410) are the same for sharded channels.
 pub(crate) async fn handle_pubsub(
+    ctx: &ServerContext,
     conn: &ConnState,
     inbox: &coordinator::Inbox,
     home: ShardId,
@@ -379,7 +382,7 @@ pub(crate) async fn handle_pubsub(
     let reply = match (sub.as_slice(), args) {
         (b"CHANNELS" | b"SHARDCHANNELS", [] | [_])
         | (b"NUMSUB" | b"SHARDNUMSUB", _)
-        | (b"NUMPAT", []) => coordinator::fan_out_pubsub(inbox, request, home.index).await,
+        | (b"NUMPAT", []) => coordinator::fan_out_pubsub(ctx, inbox, request, home.index).await,
         (b"HELP", []) => pubsub_help(),
         (b"CHANNELS" | b"SHARDCHANNELS", _) => Value::error(syntax_error(request)),
         _ => Value::error(no_such(request)),

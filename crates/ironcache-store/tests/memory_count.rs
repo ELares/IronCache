@@ -18,7 +18,7 @@ use ironcache_storage::{
     NewValue, NewValueOwned, OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, Store,
     UnixMillis, ZAddFlags, allocated_size,
 };
-use ironcache_store::{FrozenSlot, ShardStore, SnapshotCursor, seed_hashes};
+use ironcache_store::{FrozenSlot, ShardStore, seed_hashes};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -209,11 +209,11 @@ impl Bench {
             }
             78..=82 => {
                 // As from a snapshot, a primary, or RESTORE.
-                let from = SnapshotCursor::START;
-                let (chunk, _) = self.store.snapshot_chunk(from, 200, now);
-                if !chunk.is_empty() {
-                    let at = self.rng.below(chunk.len() as u64) as usize;
-                    let (_, _, mut object) = chunk.into_iter().nth(at).unwrap();
+                let at = self.rng.below(200) as usize;
+                let mut alive = self.store.entries().filter(|(_, e)| !e.is_expired(now));
+                let some = alive.nth(at).map(|(_, entry)| entry.to_kvobj());
+                drop(alive);
+                if let Some(mut object) = some {
                     object.key = key.into();
                     self.store.insert_object(db, object);
                 }
@@ -322,13 +322,11 @@ impl Bench {
 
     /// What the store says about the deadlines must be right, too. Returns how many there are.
     fn check_deadlines(&mut self) -> usize {
-        let (from, all) = (SnapshotCursor::START, UnixMillis(0));
-        let (keys, _) = self.store.snapshot_chunk(from, 1_000, all);
         let mut found = 0;
         for db in 0..DATABASES {
-            let of_db = keys.iter().filter(|(of, _, _)| *of == db);
+            let of_db = self.store.entries().filter(|(of, _)| *of == db);
             let deadlines: Vec<u64> = of_db
-                .filter_map(|(_, _, key)| Some(key.expire_at?.0))
+                .filter_map(|(_, entry)| Some(entry.expire_at()?.0))
                 .collect();
             let average = deadlines.iter().sum::<u64>() / (deadlines.len() as u64).max(1);
             let expected = (deadlines.len(), UnixMillis(average));

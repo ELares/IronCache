@@ -8,9 +8,8 @@
 //!
 //! It is a single entry ([`ConfigCmd::Form`]), so a cluster has all of it or nothing, whoever is lost in the middle.
 //! And it has an effect only if it is the first decision about the cluster. The nodes see that when they carry it out,
-//! all of them the same way, so nothing here has to be certain that the cluster is new. A leader that has just been
-//! started again, and has not heard yet what is decided, may propose it once more, and so may the next leader if the
-//! first one was lost in the first moments. Nothing that was changed since then is ever taken back by it.
+//! all of them the same way, so nothing here has to be certain that the cluster is new. It does no harm if two leaders
+//! propose it one after the other, and nothing that was changed since then is ever taken back by it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,7 +47,9 @@ fn founding_nodes(topology: &ClusterTopology) -> Vec<FoundingNode> {
 async fn form(cluster: Arc<SlotMap>, raft: RaftHandle, nodes: Vec<FoundingNode>) {
     // The epoch counts the decisions.
     while cluster.current_epoch() == 0 {
-        if raft.is_leader() {
+        // A node that has been started again hears a moment later what is decided already.
+        let status = raft.status();
+        if status.is_leader() && status.has_caught_up {
             let nodes = nodes.clone();
             let outcome = raft.propose(ConfigCmd::Form { nodes }).await;
             if matches!(outcome, ProposeOutcome::Committed(_)) && cluster.current_epoch() == 1 {
