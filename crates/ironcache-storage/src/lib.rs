@@ -1613,8 +1613,9 @@ pub trait AccountingHook {
     /// Subtract `bytes` from the accounted total (saturating at zero).
     fn sub(&mut self, bytes: usize);
 
-    /// A save still reads `bytes` of data that the shard has replaced or deleted since the save
-    /// began. This is not in the accounted total, because the shard cannot free it.
+    /// Another thread still reads `bytes` of data that the shard has lent to it (to save it, for
+    /// example), and that the shard has replaced or deleted since. This is not in the accounted total,
+    /// because the shard cannot free it.
     fn set_held(&mut self, bytes: usize) {
         let _ = bytes;
     }

@@ -2027,9 +2027,9 @@ impl ConnectionGate {
 ///
 /// While a save reads the tables, a shard that changes one gets a copy and leaves the old one to
 /// the save. What the save holds on to like this is real memory, but it is neither counted nor part
-/// of the overhead: no eviction frees it before the save ends, and evicting from a table that the
-/// save still needs would even make another copy. Room for it has to be left outside `maxmemory`,
-/// as for the copy-on-write pages of a forked Redis.
+/// of the overhead: no eviction frees it before the save is done with it, and evicting from a table that
+/// the save still needs would even make another copy. Room for it has to be left outside `maxmemory`,
+/// as for the copy-on-write pages of a forked Redis. The same goes for a live upgrade.
 ///
 /// ## Cost
 ///

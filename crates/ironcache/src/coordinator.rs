@@ -47,7 +47,8 @@ use ironcache_server::{
     dispatch_remote_keyed, dispatch_remote_whole_keyspace, maybe_hot_swap_policy, room_needed,
 };
 use ironcache_storage::{Admit, Store, Watch, WatchEntry};
-use std::cell::RefCell;
+use ironcache_store::{BeginsWith, ChangedKeys, FollowerId};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -1655,14 +1656,14 @@ fn parse_icsave(request: &Request) -> Result<IcsaveParsed, Value> {
 }
 
 /// Write ONE shard's save file for the decided mode (#676): the whole frozen keyspace as a BASE file, or
-/// ONLY the drained dirty keys (each a PUT of the frozen value or a TOMBSTONE) as a DELTA file. Returns the
+/// ONLY the changed keys (each a PUT of the frozen value or a TOMBSTONE) as a DELTA file. Returns the
 /// manifest reply the home core collects. Runs ON the persist thread (the caller wraps it in
 /// `catch_unwind`); touches only the frozen `Arc`s + the filesystem. The `Arc`s are released when it
 /// returns, or when it panics.
 fn write_shard_save(
     mode: SaveMode,
     frozen: Vec<ironcache_store::FrozenSlot>,
-    dirty_for_delta: &[(u32, Box<[u8]>)],
+    changed: &ChangedKeys,
     shard_index: u32,
     now: UnixMillis,
     dir: &std::path::Path,
@@ -1677,15 +1678,40 @@ fn write_shard_save(
             delta_epoch,
         } => {
             let id = (base_epoch, delta_epoch);
-            ironcache_persist::save_frozen_delta(
-                &frozen,
-                dirty_for_delta,
-                shard_index,
-                id,
-                dir,
-                now,
-            )
-            .map(crate::persist::SaveReply::Delta)
+            ironcache_persist::save_frozen_delta(&frozen, changed, shard_index, id, dir, now)
+                .map(crate::persist::SaveReply::Delta)
+        }
+    }
+}
+
+thread_local! {
+    /// Who follows the store of this shard for the sake of the snapshot (#676), if there are deltas. Its news
+    /// are what has changed since the save before.
+    static SNAPSHOT_FOLLOWER: Cell<Option<FollowerId>> = const { Cell::new(None) };
+}
+
+/// The keys that belong in the file of a save of this shard, apart from what is in its tables: for a delta,
+/// those that have changed since the save before. In any case the next delta begins here. `None` if a delta
+/// is not enough ([`crate::persist::SaveReply::NeedsBase`]).
+fn begin_snapshot(
+    store: &mut ShardStoreImpl,
+    mode: SaveMode,
+    snapshot_deltas: bool,
+) -> Option<ChangedKeys> {
+    let follower = SNAPSHOT_FOLLOWER.get();
+    match mode {
+        SaveMode::Base { .. } => {
+            if let Some(id) = follower {
+                store.unfollow(id);
+            }
+            let id = snapshot_deltas.then(|| store.follow(BeginsWith::Everything));
+            SNAPSHOT_FOLLOWER.set(id);
+            Some(ChangedKeys::default())
+        }
+        SaveMode::Delta { .. } => {
+            let id = follower?;
+            store.changed_keys(id)?;
+            Some(store.take_news(id)?.changed)
         }
     }
 }
@@ -1697,10 +1723,9 @@ fn write_shard_save(
 ///
 /// ## The shard goes on serving (#576)
 ///
-/// - FREEZE: the shard calls [`ShardStore::begin_save`](ironcache_store::ShardStore::begin_save), which
+/// - FREEZE: the shard calls [`ShardStore::freeze`](ironcache_store::ShardStore::freeze), which
 ///   takes an `Arc` clone of every non-empty slot table (O(slots) atomic refcount bumps, NOT an
-///   O(N-keys) copy) and flips the store's `saving` flag. Returns a `Vec<FrozenSlot>`. A SHORT
-///   `borrow_mut`, dropped immediately.
+///   O(N-keys) copy). Returns a `Vec<FrozenSlot>`. A SHORT `borrow_mut`, dropped immediately.
 /// - HAND OFF: the frozen slots move to a DEDICATED persist thread (`std::thread`, `ic-persist-<n>`),
 ///   which does ALL the O(N) work OFF the serving core: it encodes the entries one after the other and
 ///   writes them to the file through a small buffer ([`ironcache_persist::save_frozen_shard`]), so it needs
@@ -1713,11 +1738,9 @@ fn write_shard_save(
 ///   pointee the persist thread reads. That thread lets go of each slot as soon as it has written it. From
 ///   then on a write to it needs no copy, and the old version of a copied one is freed.
 /// - END: once the result arrives (success OR error -- both mean that the persist thread has let go of all
-///   its `FrozenSlot`s), the shard clears the `saving` flag via
-///   [`ShardStore::end_save`](ironcache_store::ShardStore::end_save). It is cleared ONLY here
-///   (not on task cancellation): if this task is cancelled at shutdown the flag stays set, which is the
-///   SAFE direction (the datapath keeps COWing + skips freq bumps, never racing the still-running
-///   persist thread) on an already-exiting process.
+///   its `FrozenSlot`s), the shard takes note of that
+///   ([`ShardStore::settle`](ironcache_store::ShardStore::settle)). From then on it counts uses of keys
+///   everywhere again. It looks from time to time anyway, so nothing depends on it that this task gets here.
 ///
 /// ## Consistency (#576): a per-shard POINT-IN-TIME as of the freeze
 ///
@@ -1753,57 +1776,25 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
     // `now` from THIS shard's wall clock (ADR-0003), a short borrow dropped immediately.
     let now = UnixMillis(env.borrow().now_unix_millis());
 
-    // FREEZE (#576): Arc-clone every non-empty slot table (O(slots), no O(N-keys) copy) and set the
-    // store's `saving` flag, so the datapath COWs a frozen slot on its first write and skips the shared
-    // freq bump for the save window. A SHORT `borrow_mut`, dropped at the end of this block -- no
-    // store borrow is held across the await below.
-    //
-    // #676 EPOCH CUT: when incremental delta snapshots are configured, take the dirty set AT the
-    // freeze instant, in the SAME borrow -- ensure per-shard dirty tracking is armed, then drain the
-    // keys mutated since the last save. On a DELTA save this drained set IS the delta's key list
-    // (encoded below); on a BASE save it is discarded (the base re-reads the whole frozen store), but
-    // draining STILL resets the "since" point so the NEXT delta captures only writes after this cut.
-    // When the flag is off (the default) this is skipped entirely and the save is a plain base.
-    let (frozen, dirty_at_cut, live_keys) = {
+    // FREEZE (#576): Arc-clone every non-empty slot table (O(slots), no O(N-keys) copy), so the datapath
+    // COWs a frozen slot on its first write. In the SAME borrow, take the names of the keys that have changed
+    // since the save before, if this is a delta (#676): that way the two belong together. A SHORT
+    // `borrow_mut`, dropped at the end of this block -- no store borrow is held across the await below.
+    let (frozen, changed) = {
         let mut store = store_rc.borrow_mut();
-        let frozen: Vec<ironcache_store::FrozenSlot> = store.begin_save();
-        let dirty = if ctx.boot.snapshot_deltas {
-            store.enable_dirty_tracking();
-            store.take_dirty_keys()
-        } else {
-            None
+        let Some(changed) = begin_snapshot(&mut store, mode, ctx.boot.snapshot_deltas) else {
+            return crate::persist::encode_save_reply(&crate::persist::SaveReply::NeedsBase);
         };
-        // The live key count, only when metering (the fraction's denominator).
-        let live = dirty.as_ref().map(|_| store.len() as u64);
-        (frozen, dirty, live)
-    };
-    if let (Some(dirty), Some(live)) = (&dirty_at_cut, live_keys) {
-        // Real-server #676 telemetry (INFO, so an operator who opted into snapshot_deltas actually
-        // sees it): distinct keys changed since the last save (the delta's size) vs the live count --
-        // the dirty FRACTION that the go/no-go turned on. Once per save per shard, opt-in only.
-        tracing::info!(
-            shard = shard_index,
-            dirty_keys = dirty.len(),
-            live_keys = live,
-            "#676 snapshot epoch cut"
-        );
-    }
-
-    // For a DELTA save, the drained dirty set IS the delta's key list -- move it (owned) to the
-    // persist thread. A delta requested with NO dirty set (tracking was never armed) would silently
-    // encode an EMPTY delta and drop those writes on reload; fail the save loudly instead. On a base
-    // save the set (if any) is simply dropped here.
-    let dirty_for_delta: Vec<(u32, Box<[u8]>)> = if matches!(mode, SaveMode::Delta { .. }) {
-        let Some(dirty) = dirty_at_cut else {
-            store_rc.borrow_mut().end_save();
-            return Value::error(ironcache_protocol::ErrorReply::err(
-                "delta __ICSAVE with no armed dirty set",
-            ));
-        };
-        dirty.into_iter().collect()
-    } else {
-        drop(dirty_at_cut);
-        Vec::new()
+        if matches!(mode, SaveMode::Delta { .. }) {
+            // For an operator who wants to know whether deltas are worth it.
+            tracing::info!(
+                shard = shard_index,
+                changed_keys = changed.len(),
+                all_keys = store.len(),
+                "ironcache: this save writes only what has changed"
+            );
+        }
+        (store.freeze(), changed)
     };
 
     // The oneshot carries the persist thread's save result (a BASE or DELTA manifest entry) back to
@@ -1835,16 +1826,9 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
             // observably broken.
             //
             // The frozen `Arc`s move into it, so in any case they are released BEFORE the send below: by
-            // the time the shard clears `saving` every live slot is back to strong_count 1.
+            // the time the shard hears of the result, every live slot is back to strong_count 1.
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                write_shard_save(
-                    mode,
-                    frozen,
-                    &dirty_for_delta,
-                    shard_index,
-                    now,
-                    &dir_for_thread,
-                )
+                write_shard_save(mode, frozen, &changed, shard_index, now, &dir_for_thread)
             })) {
                 Ok(r) => r,
                 Err(panic) => {
@@ -1868,9 +1852,8 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
             let _ = done_tx.send(result);
         });
     if let Err(e) = spawned {
-        // The spawn consumed + dropped `frozen` (releasing the frozen `Arc`s), but the `saving` flag is
-        // still set: clear it so the datapath resumes its fast path, then surface the failure.
-        store_rc.borrow_mut().end_save();
+        // The spawn consumed + dropped `frozen` (releasing the frozen `Arc`s).
+        store_rc.borrow_mut().settle();
         return Value::error(ironcache_protocol::ErrorReply::err(format!(
             "save failed: cannot spawn persist thread: {e}"
         )));
@@ -1880,11 +1863,9 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
     // serving throughout: reads share the frozen `Arc`s, writes COW. A `RecvError` (the result sender
     // dropped) means the persist thread panicked -- surfaced as a failed save, not a hang.
     let result = done_rx.await;
-    // END (#576): clear the `saving` flag. All three arms below mean the persist thread's closure has
-    // FULLY exited (it dropped `frozen` and its `done_tx` before/at return), so its reads are complete
-    // and no freq bump resuming here can race them. Cleared only on this normal-completion path (a
-    // cancelled task never reaches here -- the flag then safely stays set on an exiting process).
-    store_rc.borrow_mut().end_save();
+    // END (#576). All three arms below mean the persist thread's closure has FULLY exited (it dropped
+    // `frozen` and its `done_tx` before/at return).
+    store_rc.borrow_mut().settle();
     match result {
         Ok(Ok(reply)) => crate::persist::encode_save_reply(&reply),
         Ok(Err(e)) => Value::error(ironcache_protocol::ErrorReply::err(format!(

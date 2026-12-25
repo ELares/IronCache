@@ -17,7 +17,7 @@
 //! A node runs `shards` per-core stores (ADR-0002, shared-nothing). A save FANS OUT an internal
 //! `__ICSAVE` verb to every shard via the coordinator ([`coordinator::fan_out_save`]). Each shard
 //!
-//! 1. FREEZES its store in O(slots) `Arc` refcount bumps (`ShardStore::begin_save`, #576). It copies no
+//! 1. FREEZES its store in O(slots) `Arc` refcount bumps (`ShardStore::freeze`, #576). It copies no
 //!    keys.
 //! 2. hands the frozen slot tables to a DEDICATED OS thread (`ic-persist-<n>`), which writes
 //!    `<data_dir>/dump-shard-<n>-<save id>.icss` ATOMICALLY (tmp -> fsync -> rename), entry by entry
@@ -455,13 +455,16 @@ pub enum SaveReply {
     Base(ironcache_persist::ShardManifestEntry),
     /// A delta file appended to the shard's chain.
     Delta(ironcache_persist::DeltaManifestEntry),
+    /// No file. It was to be a delta, but this shard has more to say than which keys have changed: a
+    /// database was emptied, for example (`ironcache_store::ShardStore::changed_keys`).
+    NeedsBase,
 }
 
 /// Encode one shard's save result into the `__ICSAVE` reply Value, TAGGED so the home core knows
 /// whether the shard wrote a base or a delta (#676). Base: `*5 [:0 $file :shard :keys :crc]`. Delta: `*8
-/// [:1 $file :shard :puts :tombstones :crc :base_epoch :delta_epoch]`. Every number is a u32/u64 widened
-/// to an i64 RESP integer (lossless for realistic key counts / epochs). A shard that FAILED to write its
-/// file replies an `Error` instead, which the home core surfaces as a failed SAVE.
+/// [:1 $file :shard :puts :tombstones :crc :base_epoch :delta_epoch]`. If it needs a base: `*1 [:2]`. Every
+/// number is a u32/u64 widened to an i64 RESP integer (lossless for realistic key counts / epochs). A shard
+/// that FAILED to write its file replies an `Error` instead, which the home core surfaces as a failed SAVE.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)]
 pub fn encode_save_reply(reply: &SaveReply) -> Value {
@@ -483,6 +486,7 @@ pub fn encode_save_reply(reply: &SaveReply) -> Value {
             Value::Integer(d.base_epoch as i64),
             Value::Integer(d.delta_epoch as i64),
         ])),
+        SaveReply::NeedsBase => Value::Array(Some(vec![Value::Integer(2)])),
     }
 }
 
@@ -494,6 +498,9 @@ pub fn decode_save_reply(value: &Value) -> Option<SaveReply> {
     let Value::Array(Some(items)) = value else {
         return None;
     };
+    if matches!(items.as_slice(), [Value::Integer(2)]) {
+        return Some(SaveReply::NeedsBase);
+    }
     let [
         Value::Integer(tag),
         Value::BulkString(Some(file)),
@@ -733,45 +740,55 @@ async fn save_all_to_dir(
     // is configured, and NEVER when a base is owed (`needs_base`: post-boot/handoff, before dirty
     // tracking is re-armed with the base as the "since" point). `decide_snapshot_mode` additionally
     // forces a base on the first save (no prior) and on compaction (the chain reached the cap).
-    let deltas = durable && ctx.boot.snapshot_deltas && !persist.needs_base();
+    let mut deltas = durable && ctx.boot.snapshot_deltas && !persist.needs_base();
     // A write is counted just before it is made. These have the time of the next step for it, so they are
     // in the snapshot. Later ones may not be, and stay unsaved for the save policy.
     let writes = persist.dirty();
     let dir = lock(snapshots).path().to_path_buf();
-    let stats = Arc::clone(&persist.stats);
-    let plan = with_snapshots(ctx, snapshots, move |snapshots| {
-        let plan = snapshots.begin(deltas);
-        if durable {
-            stats.set_snapshots_set_aside(snapshots.set_aside().len() as u64);
-        }
-        plan
-    })
-    .await
-    .map_err(|e| format!("cannot use the snapshot dir {}: {e}", dir.display()))?;
-    let saved = async {
-        let (base_entries, delta_entries) = save_shards(
-            persist,
-            inbox,
-            ctx,
-            home,
-            db,
-            save_unix_secs,
-            &dir,
-            plan.mode,
-        )
-        .await?;
-        // Assemble the committed manifest contents (base-generation id + final base entries + final
-        // delta chain) for the decided mode, with the fail-loud chain-integrity guard (pure).
-        let (save_id, entries, deltas) =
-            assemble_commit(plan.mode, plan.prior.as_ref(), base_entries, delta_entries)?;
-        // COMMIT: write the manifest LAST (the atomic commit point).
-        with_snapshots(ctx, snapshots, move |snapshots| {
-            snapshots.commit(save_id, save_unix_secs, entries, deltas)
+    let saved = loop {
+        let stats = Arc::clone(&persist.stats);
+        let plan = with_snapshots(ctx, snapshots, move |snapshots| {
+            let plan = snapshots.begin(deltas);
+            if durable {
+                stats.set_snapshots_set_aside(snapshots.set_aside().len() as u64);
+            }
+            plan
         })
         .await
-        .map_err(|e| format!("cannot commit the snapshot: {e}"))
-    }
-    .await;
+        .map_err(|e| format!("cannot use the snapshot dir {}: {e}", dir.display()))?;
+        let saved: Result<bool, String> = async {
+            let written = save_shards(
+                persist,
+                inbox,
+                ctx,
+                home,
+                db,
+                save_unix_secs,
+                &dir,
+                plan.mode,
+            );
+            let Some((base_entries, delta_entries)) = written.await? else {
+                return Ok(false);
+            };
+            // Assemble the committed manifest contents (base-generation id + final base entries + final
+            // delta chain) for the decided mode, with the fail-loud chain-integrity guard (pure).
+            let (save_id, entries, deltas) =
+                assemble_commit(plan.mode, plan.prior.as_ref(), base_entries, delta_entries)?;
+            // COMMIT: write the manifest LAST (the atomic commit point).
+            with_snapshots(ctx, snapshots, move |snapshots| {
+                snapshots.commit(save_id, save_unix_secs, entries, deltas)
+            })
+            .await
+            .map_err(|e| format!("cannot commit the snapshot: {e}"))?;
+            Ok(true)
+        }
+        .await;
+        if saved != Ok(false) {
+            break saved;
+        }
+        // A delta is not enough. Write everything. (The deltas of the other shards go first.)
+        deltas = false;
+    };
     if saved.is_err() {
         // What it has written would only take up space.
         let _ = with_snapshots(ctx, snapshots, |snapshots| {
@@ -790,11 +807,12 @@ async fn save_all_to_dir(
         // forced (set after the fan-out): the next durable save re-bases.
         persist.record_handoff_committed(save_unix_secs);
     }
-    saved
+    saved.map(|_| ())
 }
 
 /// Let every shard write its file for a save, and collect their manifest entries. Under a BASE mode every
-/// shard replies Base; under a DELTA mode every shard replies Delta.
+/// shard replies Base; under a DELTA mode every shard replies Delta, or this returns `None` because one of them
+/// needs a base.
 #[allow(clippy::too_many_arguments)]
 async fn save_shards(
     persist: &Arc<PersistState>,
@@ -806,10 +824,10 @@ async fn save_shards(
     dir: &Path,
     mode: SaveMode,
 ) -> Result<
-    (
+    Option<(
         Vec<ironcache_persist::ShardManifestEntry>,
         Vec<ironcache_persist::DeltaManifestEntry>,
-    ),
+    )>,
     String,
 > {
     // One `__ICSAVE` sub-request per shard, each carrying its own shard index + the whole-save mode
@@ -819,24 +837,28 @@ async fn save_shards(
         .collect();
     let replies = coordinator::fan_out_save(ctx, inbox, home, db, subreqs).await;
 
-    // The epoch cut in EVERY shard's `__ICSAVE` DRAINED its per-shard dirty set (unconditionally when
-    // `snapshot_deltas` is on), advancing the delta "since" point PAST the drained writes. A base is
-    // now OWED until THIS save DURABLY commits: if it fails, tears mid-fan-out, or is only an ephemeral
-    // handoff, the drained writes live in NO durable snapshot, so the next durable save MUST re-base to
+    // The epoch cut in EVERY shard's `__ICSAVE` TOOK what the shard has noted about changed keys
+    // (unconditionally when `snapshot_deltas` is on), advancing the delta "since" point PAST these writes.
+    // A base is now OWED until THIS save DURABLY commits: if it fails, tears mid-fan-out, or is only an
+    // ephemeral handoff, they live in NO durable snapshot, so the next durable save MUST re-base to
     // recapture them (else a later delta silently drops them and a warm-start resurrects stale state).
-    // Set the flag FAIL-SAFE here (the drain already happened); ONLY a committed durable save clears
-    // it. This covers every error return, a failed/aborted handoff, and a partial fan-out failure.
+    // Set the flag FAIL-SAFE here (the shards have forgotten them already); ONLY a committed durable save
+    // clears it. This covers every error return, a failed/aborted handoff, and a partial fan-out failure.
     if ctx.boot.snapshot_deltas {
         persist.force_needs_base();
     }
 
     let mut base_entries = Vec::with_capacity(replies.len());
     let mut delta_entries: Vec<ironcache_persist::DeltaManifestEntry> = Vec::new();
+    let mut needs_base = false;
     for (shard, reply) in replies {
         match decode_save_reply(&reply.value) {
             Some(SaveReply::Base(e)) => base_entries.push(e),
             Some(SaveReply::Delta(d)) => delta_entries.push(d),
-            None => {
+            Some(SaveReply::NeedsBase) if matches!(mode, SaveMode::Delta { .. }) => {
+                needs_base = true;
+            }
+            Some(SaveReply::NeedsBase) | None => {
                 let detail = match &reply.value {
                     Value::Error(e) => e.message().to_owned(),
                     _ => "unexpected reply".to_owned(),
@@ -845,7 +867,7 @@ async fn save_shards(
             }
         }
     }
-    Ok((base_entries, delta_entries))
+    Ok((!needs_base).then_some((base_entries, delta_entries)))
 }
 
 /// PERFORM the `ironcache upgrade` HANDOFF save (#390): stage the snapshot on tmpfs (`/dev/shm`,
@@ -1006,6 +1028,9 @@ mod tests {
             delta_epoch: 3,
         });
         assert_eq!(decode_save_reply(&encode_save_reply(&delta)), Some(delta));
+
+        let encoded = encode_save_reply(&SaveReply::NeedsBase);
+        assert_eq!(decode_save_reply(&encoded), Some(SaveReply::NeedsBase));
         // A shard error / an untagged / a wrong-arity reply -> None (a failed save).
         assert!(decode_save_reply(&Value::Integer(1)).is_none());
         assert!(

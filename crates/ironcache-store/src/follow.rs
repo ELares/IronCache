@@ -11,7 +11,8 @@
 //!
 //! **A copy from scratch.** A follower that has nothing yet gets the tables one after the other. While it
 //! is at it, nothing has to be remembered about a key in a table that it has not got yet: when its turn
-//! comes, the table has the key as it is then.
+//! comes, the table has the key as it is then. The names of changed keys mostly wait for the last table,
+//! because a key that is written to all the time would be passed on with every table otherwise.
 //!
 //! **Many changes at once.** `FLUSHDB` and `FLUSHALL` are one mark for each database, not a name for each
 //! key. After a `SWAPDB`, the two databases are passed on from scratch. The same happens to a database if
@@ -48,7 +49,8 @@ pub struct News {
     pub emptied: Vec<u32>,
     /// Then it has to add those in this table. If there is no table here, it has got them all.
     pub table: Option<FrozenSlot>,
-    /// Then it has to look up what is at these keys now. None of them is in `table`.
+    /// Then it has to look up what is at these keys now. None of them is in `table`. As long as there are
+    /// tables, they are only here if they get too many.
     pub changed: ChangedKeys,
 }
 
@@ -195,19 +197,22 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// with news without a table, and nothing has changed since.
     pub fn take_news(&mut self, id: FollowerId) -> Option<News> {
         let at = self.position(id)?;
+        let table = self.next_table(at);
+        let follower = &mut self.followers[at];
+        let with_names = table.is_none() || follower.names > most_names(self.used) / 2;
         let mut emptied = Vec::new();
         let mut changed = ChangedKeys::default();
-        let follower = &mut self.followers[at];
         for (db, progress) in (0..).zip(&mut follower.of_db) {
             if take(&mut progress.emptied) {
                 emptied.push(db);
             }
-            if !progress.changed.is_empty() {
+            if with_names && !progress.changed.is_empty() {
                 changed.of_db.push((db, take(&mut progress.changed)));
             }
         }
-        follower.names = 0;
-        let table = self.next_table(at);
+        if with_names {
+            follower.names = 0;
+        }
         Some(News {
             emptied,
             table: table.map(|(db_idx, slot)| self.lend(db_idx, slot)),
@@ -221,6 +226,13 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     #[must_use]
     pub fn changed_keys(&self, id: FollowerId) -> Option<usize> {
         self.followers[self.position(id)?].changed_keys(self.slots)
+    }
+
+    /// How many followers there are. For tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn followers(&self) -> usize {
+        self.followers.len()
     }
 
     fn position(&self, id: FollowerId) -> Option<usize> {
@@ -439,9 +451,9 @@ mod tests {
         }
         let changed = vec![(1, "changed".to_owned())];
         let expected = [
-            (vec![0, 2], true, changed),
+            (vec![0, 2], true, vec![]),
             (vec![], true, vec![]),
-            (vec![], false, vec![]),
+            (vec![], false, changed),
         ];
         assert_eq!(news, expected);
     }
@@ -449,23 +461,21 @@ mod tests {
     #[test]
     fn a_table_that_is_still_to_come_has_no_changed_keys() {
         let mut store = test_store(1, 8);
-        for i in 0..100 {
-            put(&mut store, 0, &i.to_string());
-        }
         let id = store.follow(BeginsWith::Nothing);
-        for passed_on in 0..8 {
+        for _ in 0..8 {
             for i in 0..100 {
                 put(&mut store, 0, &i.to_string());
             }
             let news = store.take_news(id).unwrap();
-            assert!(news.table.is_some());
-            for (_, key) in news.changed.iter() {
-                assert!(slot_index(key, 8) < passed_on);
-            }
-            assert_eq!(news.changed.is_empty(), passed_on == 0);
+            assert!(news.table.is_some() && news.changed.is_empty());
         }
-        assert_eq!(store.changed_keys(id), Some(0));
-        assert!(store.take_news(id).unwrap().table.is_none());
+        // Those in the last table have not changed since.
+        let is_last = |i: &i32| slot_index(i.to_string().as_bytes(), 8) == 7;
+        let changed = 100 - (0..100).filter(is_last).count();
+        assert_eq!(store.changed_keys(id), Some(changed));
+        let news = store.take_news(id).unwrap();
+        assert!(news.table.is_none());
+        assert_eq!(news.changed.len(), changed);
     }
 
     #[test]
@@ -511,10 +521,33 @@ mod tests {
         assert_eq!(store.changed_keys(mirror.id), None);
         mirror.ask(&mut store);
         // The other database is not concerned.
-        let changed = vec![(1, "after".to_owned())];
-        let news = mirror.news.as_ref().unwrap();
-        assert_eq!(summary(news), (vec![0], true, changed));
+        assert_eq!(mirror.news.as_ref().unwrap().emptied, [0]);
         mirror.catch_up(&mut store);
+    }
+
+    /// Otherwise a store with many writes would begin again and again, and never get to the last table.
+    #[test]
+    fn many_changed_keys_do_not_wait_for_the_last_table() {
+        let mut store = test_store(1, 64);
+        for i in 0..200_000 {
+            put(&mut store, 0, &i.to_string());
+        }
+        let id = store.follow(BeginsWith::Nothing);
+        let (mut tables, mut names) = (0, 0);
+        loop {
+            let news = store.take_news(id).unwrap();
+            assert!(news.emptied.is_empty());
+            names += news.changed.len();
+            if news.table.is_none() {
+                break;
+            }
+            tables += 1;
+            for i in 0..5_000 {
+                put(&mut store, 0, &(tables * 5_000 % 200_000 + i).to_string());
+            }
+        }
+        assert_eq!(tables, 64);
+        assert!(names > 100_000, "{names}");
     }
 
     /// How many databases some follower has to pass on again.
