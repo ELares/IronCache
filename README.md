@@ -74,8 +74,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 - **Thread-per-core, shared-nothing**: each shard is owned by one pinned core and
   mutated by it alone, so there are no hot-path locks. Rust ownership makes the "one
   core owns one shard" rule a compile-time guarantee.
-- **Per-shard accept** via `SO_REUSEPORT`, with a cross-shard coordinator for
-  multi-key, whole-keyspace, and pub/sub commands.
+- **One acceptor** that gives the connections to the shards in turn, with a cross-shard
+  coordinator for multi-key, whole-keyspace, and pub/sub commands.
 - **A swappable Runtime seam**: the data path is written against a `Runtime` trait,
   with a portable tokio (epoll/kqueue) implementation and an **optional io_uring
   datapath** on Linux (default-off, opt-in; see [Build features](#build-features))

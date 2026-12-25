@@ -2,7 +2,7 @@
 //! Embedded transport-TLS acceptance tests (#105, docs/design/TLS.md).
 //!
 //! These boot the REAL multi-shard `run_server` with `tls = on` on an ephemeral port (the actual
-//! SO_REUSEPORT thread-per-core topology + the rustls accept-path handshake) and drive it over a
+//! thread-per-core topology + the rustls accept-path handshake) and drive it over a
 //! real tokio-rustls CLIENT, so they exercise the whole client-TLS path end to end: the boot-time
 //! acceptor build from the checked-in cert/key, the per-connection rustls handshake before the
 //! RESP loop, and RESP commands flowing over the encrypted `ClientStream::Tls`. A companion test

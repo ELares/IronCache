@@ -98,28 +98,26 @@ impl Runtime for TokioRuntime {
     }
 }
 
-/// Bind a `std` TCP listener with `SO_REUSEPORT`, WITHOUT requiring a tokio
-/// reactor. Use this for a pre-flight bind probe in synchronous (non-async)
-/// context; convert to a tokio listener inside the shard's runtime with
-/// [`bind_reuseport`].
+/// Listen on `addr`. Nobody else can have the same port at the same time: a second server that somebody starts by
+/// mistake would get a part of the connections of the first one. This does not need a tokio runtime; in one,
+/// [`bind_exclusive`] is the same.
 ///
-/// On platforms without `SO_REUSEPORT` (e.g. Windows) only one shard can bind;
-/// callers fall back to a single accept loop. macOS and Linux both support it.
-pub fn bind_reuseport_std(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
-    let domain = if addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
+/// # Errors
+///
+/// The port is in use, for example. The error says which one it is.
+pub fn bind_exclusive_std(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    let listen = || -> io::Result<std::net::TcpListener> {
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        // The system remembers the connections of a server that has ended for a while. The next one does not have to
+        // wait for that. (On Windows this would mean something else.)
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        socket.listen(1024)?;
+        Ok(socket.into())
     };
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_reuse_address(true)?;
-    // set_reuse_port exists on unix; on unsupported targets this is a no-op shim.
-    #[cfg(unix)]
-    socket.set_reuse_port(true)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&addr.into())?;
-    socket.listen(1024)?;
-    Ok(socket.into())
+    listen().map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {addr}: {e}")))
 }
 
 /// Adopt an INHERITED listening-socket fd (systemd socket-activation, #389 Phase 2a) as a `std`
@@ -135,7 +133,7 @@ pub fn bind_reuseport_std(addr: SocketAddr) -> io::Result<std::net::TcpListener>
 /// # Errors
 ///
 /// Returns `InvalidInput` if the fd is not a TCP stream socket, or the underlying `io::Error` if the
-/// `SO_TYPE` query fails (e.g. a non-socket fd). The caller falls back to [`bind_reuseport_std`]
+/// `SO_TYPE` query fails (e.g. a non-socket fd). The caller falls back to [`bind_exclusive_std`]
 /// rather than failing the boot.
 #[cfg(unix)]
 pub fn adopt_listener_fd(fd: std::os::fd::RawFd) -> io::Result<std::net::TcpListener> {
@@ -176,7 +174,7 @@ fn handed_over_listener() -> Option<std::os::fd::RawFd> {
 /// Choose the RESP listener: ADOPT the one that the old process of a live upgrade has handed to this
 /// one ([`HANDOFF_LISTEN_FD_ENV`]), else ADOPT a systemd socket-activation inherited fd if one was
 /// passed (`LISTEN_FDS`, #389 -- the listen queue survives an upgrade restart, no `ECONNREFUSED`),
-/// else SELF-BIND `addr` with `SO_REUSEPORT`.
+/// else SELF-BIND `addr` ([`bind_exclusive_std`]).
 ///
 /// FAIL-OPEN: not socket-activated, a malformed `LISTEN_*` environment, or an unusable inherited fd
 /// all fall back to self-bind, so a non-socket-activated boot is byte-unchanged. The binary emits
@@ -217,18 +215,18 @@ pub fn listener_for(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
                     "socket-activation: inherited fd {fd} could not be adopted ({e}); FELL BACK to \
                      self-binding {addr}"
                 );
-                bind_reuseport_std(addr)
+                bind_exclusive_std(addr)
             })
         }
         // Not socket-activated (or a malformed/foreign LISTEN_* env): self-bind, unchanged behavior.
-        _ => bind_reuseport_std(addr),
+        _ => bind_exclusive_std(addr),
     }
 }
 
 /// Non-Unix fallback: socket-activation is a Unix/systemd feature, so always self-bind.
 #[cfg(not(unix))]
 pub fn listener_for(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
-    bind_reuseport_std(addr)
+    bind_exclusive_std(addr)
 }
 
 /// Apply `SO_KEEPALIVE` with `secs` idle time to a connection at ACCEPT (Redis `tcp-keepalive`),
@@ -267,32 +265,13 @@ pub fn addresses(stream: &impl AsFd) -> (String, String) {
     (text(socket.peer_addr()), text(socket.local_addr()))
 }
 
-/// Bind a tokio TCP listener with `SO_REUSEPORT` so every shard can bind the same
-/// address and the kernel load-balances accepts across them (RUNTIME.md
-/// per-shard accept). MUST be called inside a tokio runtime (it registers the
-/// listener with the reactor); use [`bind_reuseport_std`] for a non-async probe.
-pub fn bind_reuseport(addr: SocketAddr) -> io::Result<TcpListener> {
-    TcpListener::from_std(bind_reuseport_std(addr)?)
-}
-
-/// Bind a tokio TCP listener EXCLUSIVELY (plain `bind`, NO `SO_REUSEPORT`), so a second
-/// binder of the same address FAILS with `EADDRINUSE` instead of silently SHARING the port
-/// and having the kernel load-balance traffic across both sockets.
+/// Listen on `addr`, and nobody else can ([`bind_exclusive_std`]). This has to be called in a tokio runtime.
 ///
-/// This is the right primitive for a SINGLE per-node listener that must NOT alias any other
-/// service's port (HA-7d's replication listener): with `SO_REUSEPORT` two listeners on the
-/// same address co-exist and the kernel splits incoming connections between them, so a repl
-/// listener that happened to land on another service's port (e.g. the Raft cluster-bus port
-/// of an adjacent ephemeral test port) would STEAL half that service's traffic. A plain
-/// exclusive bind turns such a collision into a clean, observable bind error the caller can
-/// log and degrade on, never a silent cross-wiring. MUST be called inside a tokio runtime.
+/// # Errors
+///
+/// The port is in use, for example. The error says which one it is.
 pub fn bind_exclusive(addr: SocketAddr) -> io::Result<TcpListener> {
-    let std_listener = std::net::TcpListener::bind(addr)?;
-    // tokio's `from_std` requires a NONBLOCKING listener (a blocking one would stall the reactor);
-    // `std::net::TcpListener::bind` returns a blocking socket, so flip it here (the reuseport
-    // helper sets this via socket2; we must do the same for the plain path).
-    std_listener.set_nonblocking(true)?;
-    TcpListener::from_std(std_listener)
+    TcpListener::from_std(bind_exclusive_std(addr)?)
 }
 
 #[cfg(test)]
@@ -300,19 +279,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reuseport_bind_allows_two_listeners_same_addr() {
-        // from_std registers with the tokio reactor, so run inside a runtime.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let l1 = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
-            let addr = l1.local_addr().unwrap();
-            // Binding the same concrete addr again must succeed under SO_REUSEPORT.
-            let l2 = bind_reuseport(addr);
-            assert!(l2.is_ok(), "SO_REUSEPORT second bind failed: {l2:?}");
-        });
+    fn nobody_else_gets_the_same_port() {
+        let first = bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = first.local_addr().unwrap();
+        let error = bind_exclusive_std(addr).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(error.to_string().contains(&addr.to_string()), "{error}");
+
+        // This side is the first one to close the connection, so the system remembers it.
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        first.set_nonblocking(false).unwrap();
+        drop(first.accept().unwrap());
+        assert_eq!(std::io::Read::read(&mut client, &mut [0]).unwrap(), 0);
+        drop((client, first));
+        bind_exclusive_std(addr).unwrap();
     }
 
     /// Area C: `set_keepalive` enables SO_KEEPALIVE with a non-zero idle time and DISABLES it with
@@ -327,7 +307,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = listener.local_addr().unwrap();
             let _client = TcpStream::connect(addr).await.unwrap();
             let (server, _peer) = listener.accept().await.unwrap();
@@ -353,7 +333,7 @@ mod tests {
     #[test]
     fn adopt_listener_fd_takes_over_a_real_listening_socket() {
         use std::os::fd::IntoRawFd;
-        let original = bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
+        let original = bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = original.local_addr().unwrap();
         // A dup'd fd `adopt` can own exclusively (the original stays valid + drops normally).
         let fd = original.try_clone().unwrap().into_raw_fd();
@@ -379,7 +359,7 @@ mod tests {
     fn inherited_listener_serves_backlog_without_rst() {
         use std::io::{Read as _, Write as _};
         use std::os::fd::IntoRawFd;
-        let original = bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
+        let original = bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
         original.set_nonblocking(false).unwrap();
         let addr = original.local_addr().unwrap();
         // A client queued in the backlog BEFORE the flip (the OLD never accepts it).

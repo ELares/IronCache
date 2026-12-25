@@ -22,7 +22,7 @@ use ironcache_repl::{
 };
 use ironcache_runtime::Runtime;
 use ironcache_runtime::TokioRuntime;
-use ironcache_runtime::tokio_rt::bind_reuseport;
+use ironcache_runtime::tokio_rt::bind_exclusive;
 use ironcache_storage::{
     ExpireWrite, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
@@ -129,7 +129,7 @@ fn full_sync_over_loopback_matches_primary() {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-        let listener = bind_reuseport(addr).unwrap();
+        let listener = bind_exclusive(addr).unwrap();
 
         // Build the primary and capture its expected fingerprint before moving it into the
         // server task.

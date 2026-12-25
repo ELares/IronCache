@@ -250,7 +250,7 @@ In the output directory:
 | `<name>-bgsave.log` (SNAPSHOT mode) | Each background `BGSAVE` fire's UTC timestamp + redis-cli reply, the audit trail behind the `SNAPSHOT CONFIRMED FIRED` line. |
 
 ONE server runs at a time on the same port. A pre-launch `/dev/tcp` port-free check
-rejects a stale listener (which `SO_REUSEPORT` would otherwise hide), and each server is
+rejects a stale listener, and each server is
 killed by PID and its port verified free before the next boots, so no orphan survives.
 IronCache does not implement `SHUTDOWN`; servers are stopped by signaling their PID.
 

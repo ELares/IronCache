@@ -31,7 +31,7 @@ use ironcache_repl::{
 };
 use ironcache_runtime::Runtime;
 use ironcache_runtime::TokioRuntime;
-use ironcache_runtime::tokio_rt::bind_reuseport;
+use ironcache_runtime::tokio_rt::bind_exclusive;
 use ironcache_storage::{ExpireWrite, NewValue, Store, UnixMillis};
 use ironcache_store::{ShardStore, SnapshotCursor};
 
@@ -126,7 +126,7 @@ fn stream_tail_over_loopback_converges_and_resumes_after_reconnect() {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-        let listener = bind_reuseport(addr).unwrap();
+        let listener = bind_exclusive(addr).unwrap();
 
         // The primary store + observer ring on this single core. A generous cap so the resume
         // window survives the mid-tail kill (so the reconnect RESUMES, not full-resyncs).

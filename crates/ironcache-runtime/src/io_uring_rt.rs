@@ -184,7 +184,7 @@ mod tests {
         tokio_uring::start(async {
             let runtime = IoUringRuntime::new();
             let std_listener =
-                crate::tokio_rt::bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
+                crate::tokio_rt::bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = std_listener.local_addr().unwrap();
             let listener = TcpListener::from_std(std_listener);
 

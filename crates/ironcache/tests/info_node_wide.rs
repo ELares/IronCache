@@ -216,8 +216,8 @@ fn info_stats_are_node_wide_not_per_shard() {
         let port = free_port();
         let _server = run_server_for_test(port, SHARDS);
 
-        // The WRITER drives all the traffic; two READERS (which the kernel SO_REUSEPORT-homes on
-        // their own accept shards, likely different from the writer's) read INFO independently.
+        // The WRITER drives all the traffic; two READERS (on other shards than the
+        // writer, because the shards get the connections in turn) read INFO independently.
         let mut writer = connect_retry(port).await;
         let mut reader_a = connect_retry(port).await;
         let mut reader_b = connect_retry(port).await;

@@ -33,7 +33,7 @@ use ironcache_env::{Clock, SystemEnv};
 use ironcache_raft::{EntryPayload, LogEntry, MemStorage, NodeId, RaftConfig, RaftNode};
 use ironcache_raft_net::{NodeHandle, RaftClusterBusNode, RecordingSm, Status, run_listener};
 use ironcache_runtime::TokioRuntime;
-use ironcache_runtime::tokio_rt::bind_reuseport;
+use ironcache_runtime::tokio_rt::bind_exclusive;
 use tokio::sync::{mpsc, oneshot};
 
 // The three node ids and the voter set they share.
@@ -45,9 +45,8 @@ fn voters() -> BTreeSet<NodeId> {
     [N1, N2, N3].into_iter().collect()
 }
 
-/// A free loopback port (bind to :0, read the assigned port, drop the listener). The
-/// node re-binds it under `SO_REUSEPORT` immediately after; the brief gap is fine on
-/// loopback for a test.
+/// A port that is free at the moment. The node opens it right after this, and it is not likely that somebody
+/// else is faster.
 fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
@@ -102,7 +101,7 @@ fn spawn_node(id: NodeId, addr: SocketAddr, peers: BTreeMap<NodeId, PeerEndpoint
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
             // Bind the listener inside the runtime (registers with the reactor).
-            let listener = bind_reuseport(addr).unwrap();
+            let listener = bind_exclusive(addr).unwrap();
 
             // Build the pure engine: fresh MemStorage, default timing, a RecordingSm
             // that mirrors applied entries to the test's collector.

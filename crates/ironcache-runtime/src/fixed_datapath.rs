@@ -278,7 +278,7 @@ mod tests {
     fn recv_batch_appends_after_carryover_then_reports_eof() {
         tokio_uring::start(async {
             let std_listener =
-                tokio_rt::bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
+                tokio_rt::bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = std_listener.local_addr().unwrap();
             let listener = TcpListener::from_std(std_listener);
 
@@ -319,7 +319,7 @@ mod tests {
         const LEN: usize = 40 * 1024;
         tokio_uring::start(async {
             let std_listener =
-                tokio_rt::bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
+                tokio_rt::bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = std_listener.local_addr().unwrap();
             let listener = TcpListener::from_std(std_listener);
 
@@ -361,7 +361,7 @@ mod tests {
     fn fixed_ring_recv_reads_a_request_into_the_registered_slab() {
         tokio_uring::start(async {
             let std_listener =
-                tokio_rt::bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
+                tokio_rt::bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = std_listener.local_addr().unwrap();
             let listener = TcpListener::from_std(std_listener);
 
@@ -407,7 +407,7 @@ mod tests {
     fn fixed_ring_recv_and_send_round_trip_over_the_registered_slab() {
         tokio_uring::start(async {
             let std_listener =
-                tokio_rt::bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
+                tokio_rt::bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = std_listener.local_addr().unwrap();
             let listener = TcpListener::from_std(std_listener);
 
@@ -459,7 +459,7 @@ mod tests {
     fn fixed_send_of_a_short_reply_after_a_longer_recv_leaks_no_stale_bytes() {
         tokio_uring::start(async {
             let std_listener =
-                tokio_rt::bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
+                tokio_rt::bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = std_listener.local_addr().unwrap();
             let listener = TcpListener::from_std(std_listener);
 
@@ -525,7 +525,7 @@ mod tests {
     fn send_batch_round_trips_small_and_oversize_byte_identical() {
         tokio_uring::start(async {
             let std_listener =
-                tokio_rt::bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
+                tokio_rt::bind_exclusive_std("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = std_listener.local_addr().unwrap();
             let listener = TcpListener::from_std(std_listener);
 

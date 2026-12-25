@@ -3,7 +3,7 @@
 //!
 //! The crate ships as one binary (`src/main.rs`), but the server wiring lives in this
 //! library half so integration tests (`tests/`) can boot the REAL `run_server` (the
-//! actual SO_REUSEPORT thread-per-core topology + the cross-shard coordinator), rather
+//! actual thread-per-core topology + the cross-shard coordinator), rather
 //! than reimplementing a serve loop. `main.rs` consumes the same modules.
 //!
 //! Determinism / shared-nothing invariants (ADR-0002/0003) are unchanged: this is the

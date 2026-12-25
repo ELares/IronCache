@@ -413,9 +413,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# port_free: true when nothing is listening on HOST:PORT. A plain /dev/tcp connect
-# detects a listener that a SO_REUSEPORT bind would otherwise hide (a stale server would
-# silently co-reside and split the loadgen's connections, mixing two servers' numbers).
+# port_free: true when nothing is listening on HOST:PORT. If a stale server were still there,
+# we would measure that one, or, with an older version of IronCache, a mix of both.
 port_free() {
   if (exec 3<>"/dev/tcp/${HOST}/${PORT}") 2>/dev/null; then
     exec 3>&- 3<&- 2>/dev/null || true

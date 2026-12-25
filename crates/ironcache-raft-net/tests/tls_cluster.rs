@@ -31,7 +31,7 @@ use ironcache_raft_net::{
     NodeHandle, RaftClusterBusNode, RecordingSm, Status, run_listener_secure,
 };
 use ironcache_runtime::TokioRuntime;
-use ironcache_runtime::tokio_rt::bind_reuseport;
+use ironcache_runtime::tokio_rt::bind_exclusive;
 use tokio::sync::oneshot;
 
 const TEST_CERT: &str = include_str!("tls/cert.pem");
@@ -112,7 +112,7 @@ fn dial_verifying_against_a_ca_rejects_a_non_ca_signed_peer() {
         let (ca_cert, _ca_key) = write_cert_key(TEST_CERT, TEST_KEY);
         let (other_cert, other_key) = write_cert_key(OTHER_CERT, OTHER_KEY);
 
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
 
         // The impostor server accepts a TLS connection presenting the WRONG (non-CA-signed) cert.
@@ -192,7 +192,7 @@ fn spawn_node(
             .unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
-            let listener = bind_reuseport(addr).unwrap();
+            let listener = bind_exclusive(addr).unwrap();
             let raft = RaftNode::with_state_machine(
                 id,
                 voters(),
@@ -379,7 +379,7 @@ fn plaintext_dialer_to_a_tls_bus_port_is_rejected() {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_exclusive("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let security = build_security(CLUSTER_SECRET);
         // Run the secure listener; an inbox no one reads is fine (no valid frame ever arrives).

@@ -3,7 +3,7 @@
 //! cross-shard atomicity slice).
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
-//! SO_REUSEPORT thread-per-core topology) and drive it over real sockets, with keys CHOSEN
+//! thread-per-core topology) and drive it over real sockets, with keys CHOSEN
 //! to hash to DIFFERENT internal shards (via `ironcache_server::Layout`) so the spanning
 //! path is genuinely exercised, not just the co-located fast path.
 //!

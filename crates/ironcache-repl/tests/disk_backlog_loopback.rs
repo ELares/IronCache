@@ -35,7 +35,7 @@ use ironcache_repl::{
 };
 use ironcache_runtime::Runtime;
 use ironcache_runtime::TokioRuntime;
-use ironcache_runtime::tokio_rt::bind_reuseport;
+use ironcache_runtime::tokio_rt::bind_exclusive;
 use ironcache_storage::{ExpireWrite, NewValue, Store, UnixMillis};
 use ironcache_store::{ShardStore, SnapshotCursor};
 
@@ -184,7 +184,7 @@ fn replica_resumes_incrementally_from_disk_backlog_no_full_resync() {
     let dir2 = dir.clone();
     local.block_on(&rt, async move {
         let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-        let listener = bind_reuseport(addr).unwrap();
+        let listener = bind_exclusive(addr).unwrap();
 
         let (primary, ring, snapshot_cut, head) = build_primary(&dir2);
         // The disk backlog must actually hold the bulk of the tail (its oldest recoverable offset is
@@ -466,7 +466,7 @@ fn primary_restart_forces_full_resync_no_silent_divergence() {
     let dir2 = dir.clone();
     local.block_on(&rt, async move {
         let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-        let listener = bind_reuseport(addr).unwrap();
+        let listener = bind_exclusive(addr).unwrap();
 
         // P1: the ORIGINAL primary (history token T1). A handful of keys + a SHORT tail so the replica
         // ends session 0 at a non-zero applied offset.

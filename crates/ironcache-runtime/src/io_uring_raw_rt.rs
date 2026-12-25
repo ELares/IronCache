@@ -774,8 +774,7 @@ pub struct RawUringTcpListener {
 }
 
 impl RawUringTcpListener {
-    /// Adopt an already-bound std listener (the bootstrap binds with `SO_REUSEPORT` on the host and
-    /// hands the fd here, mirroring the tokio-uring listener adoption).
+    /// Adopt a std listener that somebody else has bound already, like the tokio-uring one does.
     #[must_use]
     pub fn from_std(listener: std::net::TcpListener) -> Self {
         RawUringTcpListener {
