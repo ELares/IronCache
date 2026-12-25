@@ -100,13 +100,10 @@ error_codes! {
     /// number of replicas are currently in sync. Verified against redis/redis `src/server.c`
     /// (`shared.noreplicaserr`, `"-NOREPLICAS Not enough good replicas to write."`).
     NoReplicas = "NOREPLICAS",
-    /// `-LOADING <message>` the server is loading the dataset in memory and cannot serve the
-    /// command right now (Redis 6+ `shared.loadingerr`). IronCache emits it during the streamed
-    /// live-cutover upgrade (#391): while a shard is quiescing writes for the final delta cut, a
-    /// client MUTATOR is rejected with `-LOADING` so no write is acked past the cut offset. Clients
-    /// pattern-match the leading `LOADING` token to retry transiently, so the token is part of the
-    /// contract. Added at the END of the enum so no existing discriminant churns (the freeze-point
-    /// rule above).
+    /// `-LOADING <message>` the server cannot do this right now, but soon ([`ErrorReply::loading`],
+    /// Redis 6+ `shared.loadingerr`). Clients pattern-match the leading `LOADING` token to try it again,
+    /// so the token is part of the contract. Added at the END of the enum so no existing discriminant
+    /// churns (the freeze-point rule above).
     Loading = "LOADING",
     /// `-UNBLOCKED ...` a client that waited in a blocking command has to go on without what it waited for.
     Unblocked = "UNBLOCKED",
@@ -1220,9 +1217,9 @@ impl ErrorReply {
 
     /// `-LOADING server is loading the dataset in memory` - the transient reply the server returns
     /// when it cannot serve a command because it is loading the dataset (Redis 6+ `shared.loadingerr`,
-    /// `"-LOADING Redis is loading the dataset in memory\r\n"`). IronCache emits it during the
-    /// streamed live-cutover upgrade (#391): a shard quiescing writes for the final delta cut rejects
-    /// every client MUTATOR with this reply so no write is acknowledged past the cut offset. The
+    /// `"-LOADING Redis is loading the dataset in memory\r\n"`). IronCache says that to a write for the
+    /// moment in which a new process takes over in a live upgrade, and while it saves before it ends. Either
+    /// way the client can try it again soon, and until then nobody has done it. The
     /// leading `server` (rather than a product name) keeps the reply free of any deployment specifics
     /// while preserving the byte-exact `LOADING` token clients pattern-match to retry. The encoder
     /// appends the trailing CRLF, so [`Self::line`] returns the reply without it.
@@ -1439,7 +1436,7 @@ mod tests {
 
     #[test]
     fn loading_is_byte_exact() {
-        // #391 streamed live-cutover quiesce. The `LOADING` token mirrors Redis 6+
+        // The `LOADING` token mirrors Redis 6+
         // `shared.loadingerr` byte-for-byte except the leading `server` (in place of a product
         // name), so a client's transient-retry pattern-match on the token still works. `line()` is
         // the reply WITHOUT the trailing CRLF (the encoder appends it).
@@ -1453,8 +1450,7 @@ mod tests {
             ErrorReply::unblocked_by_client().line(),
             "-UNBLOCKED client unblocked via CLIENT UNBLOCK"
         );
-        // The FULL on-wire line (with the encoder's CRLF) is byte-exact -- this is what the
-        // dispatch quiesce gate writes to the client.
+        // The FULL on-wire line (with the encoder's CRLF) is byte-exact.
         let mut wire = Vec::new();
         crate::encode::encode(
             &mut wire,

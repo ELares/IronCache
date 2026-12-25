@@ -37,6 +37,13 @@ ExecStart=/usr/local/bin/ironcache server --metrics-addr 127.0.0.1:9121
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
+# For a live upgrade (docs/UPGRADE.md): after a SIGUSR1 the server starts a new process, which takes over from
+# it, and tells systemd that this is the main process now. Without NotifyAccess= systemd would not listen to
+# that, and stop the new one together with the old one. The folder is for the socket between the two. A
+# server only does this if it knows where that is, so also uncomment the last line if you want it.
+NotifyAccess=main
+RuntimeDirectory=ironcache
+# Environment=IRONCACHE_HANDOFF_SOCKET=/run/ironcache/upgrade.sock
 # With a data_dir the server saves when it is stopped, for up to `shutdown_save_timeout_secs`
 # (45 by default). This has to be longer; some distributions have a default of only 45s.
 TimeoutStopSec=90s

@@ -19,6 +19,8 @@ This is the post-verification refresh (each status re-checked against the code +
 
 *[UPDATE 2026-07-15: most of that residual paragraph has since shipped. The live cluster rolling-upgrade driver is real (`ironcache upgrade --cluster --inventory ... --to ...`; `UpgradeArgs` in `crates/ironcache/src/cli.rs`, `cmd_upgrade_cluster` in `crates/ironcache/src/main.rs`; documented in `docs/UPGRADE.md`), the #391 streamed live cutover mechanism + in-server SIGUSR1 trigger landed (`receive_shard_into` in `crates/ironcache/src/coordinator.rs`; two-process acceptance in `crates/ironcache/tests/upgrade_streamed_sigusr1.rs`), mixed-version compatibility CI exists (`.github/workflows/mixed-version-compat.yml`: HEAD must forward-load the latest release's snapshot), and the differential oracle is now PINNED (an exact `REDIS_ORACLE_VERSION` built from source in `.github/workflows/differential.yml`). Coverage is still unmeasured and the P3 polish items stand as written.]*
 
+*[UPDATE 2026-12-25: with the default settings that live cutover never came to its end, because the metrics port was still in use, and on a server with many writes it was always called off. There is a new mechanism in its place (`docs/design/LIVE_UPGRADE.md`), and its tests with two processes (`crates/ironcache/tests/live_upgrade.rs`) run in CI.]*
+
 ---
 
 ## 2. Scorecard

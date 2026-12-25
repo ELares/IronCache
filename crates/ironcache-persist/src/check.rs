@@ -671,7 +671,7 @@ mod tests {
     /// Save an empty shard.
     fn save(snapshots: &mut SnapshotDir) -> io::Result<()> {
         let store: ShardStore<NullEviction, CountingAccounting> = ShardStore::new(DATABASES);
-        let plan = snapshots.begin(false)?.unwrap();
+        let plan = snapshots.begin(false)?;
         let SaveMode::Base { save_id } = plan.mode else {
             panic!("{plan:?}")
         };

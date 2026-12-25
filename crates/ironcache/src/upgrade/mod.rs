@@ -22,7 +22,8 @@
 //!   node-wide `CLIENT PAUSE <ms> WRITE` (the [`pause`] seam) and lets in-flight writes drain, so the
 //!   snapshot captures a state after which NO acknowledged write is lost across the restart. It is
 //!   default-ON (losslessness is the point) with a `--no-freeze` escape hatch that restores v1's
-//!   SAVE-first-only behavior. The streamed/handoff (zero-downtime) lossless variant is Phase 2.
+//!   SAVE-first-only behavior. A server can also be replaced while it runs, without any of this
+//!   ([`crate::live_upgrade`]).
 //!
 //! ## Not a server surface
 //!
@@ -32,30 +33,14 @@
 //! via [`std::process::Command`] from THIS short-lived process (not the server), which is NOT a
 //! `fork` syscall and respects the no-fork invariant (invariant 4).
 
-/// The receiver-authoritative cross-process COMMIT (#391 PR-4): the write-authority transfer at the
-/// streamed live cutover. New `Prepared`/`Commit`/`Served`/`BulkStaged` frames + the per-shard
-/// commit state machine + Refinement A staging fsync (bulk early / delta in-outage) + the atomic
-/// staging -> data_dir promote, wired to the PR-3 quiesce and closing the W5 internal-mutator window.
-pub mod commit;
-/// The #638 per-shard cutover COORDINATION (slice 2): a `Send`-clean [`cutover_coord::CutoverCoord`]
-/// (a report channel shard->host carrying only `Copy`/`Send` offsets + errors, plus a `watch<Phase>`
-/// host->shards) + the per-shard `spawn_local` cutover TASK that runs the tested per-shard sender
-/// primitives on a live server's `!Send` thread-local store/ring + the `Send`-only host coordinator
-/// that folds the gathered `Prepared` results through [`commit::decide_cutover`]. Lets the streamed
-/// live cutover run across a live server's per-shard threads without the `!Send` store/ring/stream
-/// ever crossing a thread.
-pub mod cutover_coord;
-pub mod drive;
 pub mod fetch;
 pub mod health;
 pub mod minisign;
-pub mod orchestrator;
 pub mod pause;
 pub mod proc;
 pub mod save;
 pub mod service;
 pub mod source;
-pub mod stream;
 pub mod swap;
 pub mod verify;
 

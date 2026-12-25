@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-shard core-local state split out of `serve.rs` (#625): the `thread_local!` shard-state block
-//! (store / replication ring / env / pub-sub registry / metrics cells /
-//! lifecycle flags) and every `shard_*` accessor + the passive/loading/serving/
-//! quiesce flags + the lazy background-expiry task + the metrics-cell adoption helpers. Shared-nothing
+//! (store / env / pub-sub registry / metrics cells / lifecycle flags) and every `shard_*` accessor + the
+//! loading flag + the lazy background-expiry task + the metrics-cell adoption helpers. Shared-nothing
 //! (ADR-0002): each item is core-local and never crosses threads.
 
 use super::{ShardState, ShardStoreImpl};
@@ -55,17 +54,6 @@ thread_local! {
     // concrete ShardStore implements the Store + Admit waist traits the generic
     // dispatch runs against.
     static STORE: RefCell<Option<Rc<RefCell<ShardStoreImpl>>>> = const { RefCell::new(None) };
-    // The shard's per-shard replication tail RING (#391/#638), the delta buffer the store's write
-    // observer feeds. Held as Rc<RefCell<..>> exactly like STORE, symmetric and core-local (per
-    // shard, shared-nothing ADR-0002); the SAME Rc is shared by the store's boxed observer and any
-    // reader (the raft repl listener, or the streamed live-cutover sender). `None` on the DEFAULT
-    // serving path: a non-raft, non-cutover shard installs NO observer, so this stays empty and the
-    // hot path is byte-unchanged. It becomes `Some` when a ring is installed -- by
-    // [`crate::replica_attach`] in raft mode (which stashes here) or by [`ensure_shard_ring`] at
-    // cutover start -- and [`shard_ring`] reads it back so a second install can REUSE the existing
-    // ring instead of clobbering the live observer.
-    static RING: RefCell<Option<Rc<RefCell<ironcache_repl::ReplRing>>>> =
-        const { RefCell::new(None) };
     // One SystemEnv per shard thread (the sanctioned real-time boundary). It is
     // wrapped in a RefCell so the determinism seam's RNG half is REACHABLE: the
     // shard is single-threaded (current-thread runtime, !Send tasks), so clock
@@ -82,17 +70,9 @@ thread_local! {
     // expired memory with no further commands. A plain Cell suffices (single-threaded
     // per shard; shared-nothing ADR-0002).
     static EXPIRE_TASK_SPAWNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    // Whether THIS shard is mid-QUIESCE for a streamed live-cutover final delta cut (#391,
-    // Decision 2 Option C). While `true`, the dispatch write gate rejects every client MUTATOR with
-    // `-LOADING` BEFORE the write is assigned a ring offset / appended to the ring, so the final cut
-    // ships a consistent tail: no mutation is acked at an offset above the latched cut offset E.
-    // Reads are still served during the quiesce. Core-local (per shard, shared-nothing ADR-0002), a
-    // plain `Cell<bool>` -- deliberately NOT a shared atomic: a
-    // cross-thread atomic would RACE the E-latch (the on-thread quiesce sets this flag and reads
-    // `ring.head()` in ONE uninterrupted critical section, which a shared flag cannot guarantee). Set
-    // by [`quiesce_shard`] (with the E-latch, one on-thread step), cleared by [`unquiesce_shard`]
-    // (the abort/resume path). DEFAULTS `false`: the non-cutover hot path pays a single
-    // predictable-not-taken bool load per command and is byte-unchanged.
+    // Whether a live upgrade has stopped the writes of THIS shard ([`crate::live_upgrade`]): the last changes are on
+    // their way to the new process, and nothing may be added to them. Reads go on. Core-local like the rest
+    // (ADR-0002), so whoever sets it knows that no command of this shard is half done.
     static LOADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // The node's persistence state, so that [`is_shard_loading`] can ask it whether writes are refused
     // because the process is about to end. Empty without a data_dir.
@@ -109,16 +89,8 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Set THIS shard's core-local `-LOADING` write-quiesce flag (#391, Decision 2 Option C).
-///
-/// `pub(crate)` so the quiesce/unquiesce entries below (and, in a later PR, the on-shard-thread
-/// `ShardWork` control message that drives the live cutover) flip it. A plain `Cell` write on the
-/// shard's own thread; NOT a shared atomic (that would race the E-latch, see [`quiesce_shard`]).
-///
-/// `dead_code`-allowed: this + [`quiesce_shard`] + [`unquiesce_shard`] are the quiesce ENTRY the
-/// PR-4 cutover coordinator wires (there is no live caller yet; the dispatch gate uses the separate
-/// [`is_shard_loading`] read, which IS live). Covered by the PR-3 quiesce unit test.
-#[allow(dead_code)]
+/// Stop the writes of THIS shard for a live upgrade, or allow them again. Whoever stops them must have the locks of
+/// the whole shard ([`crate::locks`]), or a transaction could be cut in half.
 pub(crate) fn set_shard_loading(loading: bool) {
     LOADING.with(|c| c.set(loading));
 }
@@ -130,8 +102,8 @@ pub(crate) fn adopt_persist(persist: &Arc<crate::persist::PersistState>) {
     });
 }
 
-/// Whether THIS shard refuses writes at the moment: it is quiescing for a streamed-cutover final delta
-/// cut (#391), or the node makes the save before the end of the process
+/// Whether THIS shard refuses writes at the moment: a new process is about to take over
+/// ([`set_shard_loading`]), or the node makes the save before the end of the process
 /// ([`crate::final_save::FinalSave::refuses_writes`]).
 ///
 /// This is the HOT-PATH read the dispatch write gate ([`route_and_dispatch`]) and the cross-shard
@@ -162,46 +134,6 @@ pub(crate) fn begin_steps() -> Result<Option<crate::final_save::Steps>, ()> {
         Some(persist) => crate::final_save::Steps::begin(persist).map(Some).ok_or(()),
         None => Ok(None),
     })
-}
-
-/// QUIESCE THIS shard for a streamed live-cutover final delta cut and return the cut offset `E`
-/// (#391, Decision 2 Option C). The clean entry the PR-4 cutover coordinator calls, ON this shard's
-/// thread (via the existing inbox), to stop acking writes and latch the tail.
-///
-/// The two statements below are ONE uninterrupted on-shard-thread critical section: there is no
-/// `.await` and no cross-thread hop between setting the core-local `loading` flag and latching
-/// `E = ring.head()`, so nothing else runs in between on this single-threaded, shared-nothing shard
-/// (ADR-0002). The instant `loading` is set, the dispatch write gate rejects every client MUTATOR
-/// with `-LOADING` BEFORE it is assigned a ring offset (the offset is assigned only inside the
-/// store's write funnel, downstream of the gate), so no write can be appended above the `E` captured
-/// here. That structurally guarantees "a client write is acked only if its offset <= E" and closes
-/// the E-latch TOCTOU window (W1) WITHOUT a lock or a cross-thread atomic. Reads keep flowing.
-///
-/// `ring` is the shard's always-on replication observer ring (the same ring the write path appends
-/// to and the cutover sender drains); it is threaded in explicitly, exactly as
-/// [`crate::upgrade::stream::send_cutover`] takes it, rather than read from a thread-local -- so the
-/// quiesce and the delta ship agree on one ring. Idempotent: re-quiescing simply re-latches the head.
-///
-/// `dead_code`-allowed: the PR-4 cutover coordinator is the (single) live caller (it invokes this on
-/// the shard thread via the inbox, then ships `ring[F+1..=E]` with the returned `E`). Exercised now
-/// by the PR-3 quiesce unit test.
-#[allow(dead_code)]
-pub(crate) fn quiesce_shard(
-    ring: &Rc<RefCell<ironcache_repl::ReplRing>>,
-) -> ironcache_repl::ReplOffset {
-    set_shard_loading(true);
-    ring.borrow().head()
-}
-
-/// UNQUIESCE THIS shard: clear the `-LOADING` flag so it resumes acking writes (#391). The
-/// ABORT/RESUME path -- a failed or aborted cutover leaves every shard fully serving again. Runs on
-/// the shard's own thread (like [`quiesce_shard`]); idempotent (a no-op when not quiescing).
-///
-/// `dead_code`-allowed: the PR-4 cutover coordinator calls this on the abort edge. Exercised now by
-/// the PR-3 quiesce unit test.
-#[allow(dead_code)]
-pub(crate) fn unquiesce_shard() {
-    set_shard_loading(false);
 }
 
 /// The shard's per-shard Pub/Sub subscription table handle (SERVER_PUSH.md #20, PR 91a),
@@ -355,7 +287,7 @@ pub(crate) fn evict_cycle_tick(
     state_rc: &Rc<RefCell<ShardState>>,
     runtime: &ironcache_config::RuntimeConfig,
 ) -> bool {
-    // A shard that is being handed over must not change any more, as in `expire_cycle_tick`.
+    // As in `expire_cycle_tick`.
     if is_shard_loading() {
         return false;
     }
@@ -396,15 +328,8 @@ pub(crate) fn expire_cycle_tick(
     state_rc: &Rc<RefCell<ShardState>>,
     runtime: &ironcache_config::RuntimeConfig,
 ) -> bool {
-    // #391 PR-4 (W5, internal-mutator suspension): while THIS shard is QUIESCING for a streamed
-    // live-cutover final delta cut, nothing is removed here. A removal during the outage would go
-    // through the write funnel and append a StreamDel at a ring offset ABOVE the latched cut `E`; the
-    // bounded delta ship stops at `E`, so that removal would be MISSED by the receiver and the OLD
-    // would diverge from the E-consistent cut the receiver committed. Suspending it here -- together
-    // with the store's passive lazy-expiry the cutover driver sets alongside the quiesce (so a read
-    // during the outage reports a due key as absent WITHOUT physically removing it) -- means NO
-    // internal mutation is acked above `E`, so `bulk UNION delta(F, E]` stays EXACTLY the acked
-    // keyspace as of `E`.
+    // A shard that is handed over must not change any more: the new process has its last changes already. The
+    // same goes for the save before the end.
     if is_shard_loading() {
         return false;
     }
@@ -537,82 +462,6 @@ pub(crate) fn scan_reserved_bits(total_shards: usize) -> u32 {
 pub(crate) static STORE_SLOTS_PER_DB: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(ironcache_store::DEFAULT_SLOTS_PER_DB);
 
-/// The process-GLOBAL client SERVE gate (#391 PR-5): whether THIS process may serve client commands
-/// yet. `true` on every normal (non-handoff) boot, so the default datapath is byte-unchanged and the
-/// hot-path read ([`is_serving`], at the top of [`route_and_dispatch`]) is a single relaxed load that
-/// is NEVER taken. Set to `false` ONCE at boot (in [`run_server_observed`]) when this process is the
-/// streamed-handoff RECEIVER (`handoff_role == receiver` + a socket): the NEW must NOT serve any
-/// client command until the cross-shard cutover has COMMITTED across ALL shards, so a client never
-/// reads a half-loaded or not-yet-committed store. Flipped back to `true` EXACTLY ONCE, on the
-/// receiver-authoritative `Committed` transition (PR-4 [`crate::upgrade::commit::begin_serving_on_commit`]).
-///
-/// This is a SINGLE process-global (deliberately NOT a per-shard thread-local like [`LOADING`]): one
-/// bool for the whole node makes the client-visible flip ALL-OR-NOTHING with no per-shard stagger --
-/// the cross-shard barrier already decided all-or-nothing before this flips, so every shard reads the
-/// one flag and starts serving in the same instant. Relaxed ordering suffices: the boot store
-/// happens-before every shard spawn, and the commit flip is a single monotonic `false -> true` edge
-/// gating a RETRYABLE `-LOADING`, not a data dependency (the durable store was promoted BEFORE the
-/// flip, so a stale read racing the flip at worst returns one more retryable `-LOADING`).
-static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// The test-only serialization for PROCESS-GLOBAL gate mutations (#391 PR-5): `SERVING`
-/// is one bool per process, so tests in DIFFERENT modules that flip it (the upgrade hero
-/// suites in `commit.rs` and `orchestrator.rs`) must not interleave with one another --
-/// a test asserting the exact `false -> true` transition would otherwise observe a
-/// sibling test's flip. `#[cfg(test)]`, so production pays nothing; sync tests use
-/// `blocking_lock`, async tests `.lock().await`.
-#[cfg(test)]
-pub(crate) static SERVING_GATE_TEST_LOCK: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
-
-/// Whether THIS process may serve client commands yet (#391 PR-5): the HOT-PATH read the global serve
-/// gate at the top of [`route_and_dispatch`] consults. A single relaxed [`SERVING`] load, `true` on
-/// every non-handoff boot, so the default datapath pays one predictable-not-taken branch per command
-/// and is byte-unchanged. `pub(crate)` for the dispatch gate.
-#[must_use]
-pub(crate) fn is_serving() -> bool {
-    SERVING.load(Ordering::Relaxed)
-}
-
-/// Flip the process-GLOBAL serve gate (#391 PR-5). Two callers, both OFF the hot path:
-/// [`run_server_observed`] sets it `false` at boot in the RECEIVER role (the NEW must not serve until
-/// commit), and the receiver-authoritative COMMIT path
-/// ([`crate::upgrade::commit::begin_serving_on_commit`]) sets it `true` EXACTLY ONCE on the PR-4
-/// `Committed` transition -- the all-or-nothing client-visible flip. A single relaxed store; the gate
-/// read is [`is_serving`].
-pub(crate) fn set_serving(serving: bool) {
-    SERVING.store(serving, Ordering::Relaxed);
-}
-
-/// The #638 slice-4 RECEIVER-side cross-shard FLIP barrier (process-global). Installed ONCE at boot,
-/// ONLY in the streamed-handoff RECEIVER role, with N = the shard count. Each shard, on its OWN
-/// successful cutover commit (adopt), reports to it; the barrier flips [`SERVING`] to `true` EXACTLY
-/// ONCE, on the Nth (all shards) report -- so the multi-shard sibling begins serving ALL-OR-NOTHING,
-/// never on the FIRST shard's commit while a sibling shard is still not committed. `None` (absent) on
-/// every normal (non-receiver) boot, so the default datapath never touches it.
-static RECEIVER_FLIP_BARRIER: std::sync::OnceLock<
-    std::sync::Arc<crate::upgrade::commit::ReceiverFlipBarrier>,
-> = std::sync::OnceLock::new();
-
-/// Install the process-global receiver FLIP barrier for a streamed-handoff RECEIVER boot (#638 slice
-/// 4), sized to `total` shards. Called ONCE at boot (in [`run_server_observed`]) right where the
-/// receiver serve gate is set `false`, BEFORE any shard spawns. Idempotent via [`std::sync::OnceLock`]
-/// (a second call is ignored); a non-receiver boot never calls it, so the barrier stays absent.
-pub(crate) fn install_receiver_flip_barrier(total: usize) {
-    let _ = RECEIVER_FLIP_BARRIER.set(std::sync::Arc::new(
-        crate::upgrade::commit::ReceiverFlipBarrier::new(total),
-    ));
-}
-
-/// Report THIS shard's own cutover commit to the process-global receiver FLIP barrier (#638 slice 4):
-/// the LAST shard to commit performs the single all-or-nothing [`set_serving`]`(true)` flip. A no-op
-/// when no barrier is installed (every non-receiver boot), so the default path is byte-unchanged.
-pub(crate) fn report_receiver_shard_committed() {
-    if let Some(barrier) = RECEIVER_FLIP_BARRIER.get() {
-        barrier.report_committed();
-    }
-}
-
 /// Build a FRESH [`ShardStoreImpl`] with this shard's configured eviction policy, accounting,
 /// and scan-band width, WITHOUT caching it in the thread-local (unlike [`shard_store`], which
 /// builds-once-and-caches the LIVE store).
@@ -668,89 +517,6 @@ pub(crate) fn shard_store(
         }
         Rc::clone(b.as_ref().unwrap())
     })
-}
-
-/// This shard's replication tail ring, if one is installed (#391/#638). Symmetric with
-/// [`shard_store`] but a pure READ: it returns the ring [`crate::replica_attach`] (raft mode) or
-/// [`ensure_shard_ring`] (cutover start) stashed into the [`RING`] thread-local, and `None` on the
-/// DEFAULT serving path where no write observer is installed (so a caller can tell "no ring yet"
-/// from "ring present" without touching the store). Cheap: one thread-local borrow + an `Rc` clone.
-///
-/// `dead_code`-allowed: the PR-4 cutover task is the (single) live caller (via [`ensure_shard_ring`]);
-/// exercised now by the PR-1 unit tests.
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn shard_ring() -> Option<Rc<RefCell<ironcache_repl::ReplRing>>> {
-    RING.with(|cell| cell.borrow().clone())
-}
-
-/// Record `ring` as THIS shard's installed replication tail ring in the [`RING`] thread-local.
-///
-/// Called on the shard thread right after a write observer feeding `ring` is set on the store, so
-/// [`shard_ring`] / [`ensure_shard_ring`] can later find and REUSE it instead of installing a second
-/// observer (which would drop the live observer box and break replication). Two installers stash
-/// here: [`crate::replica_attach`] in raft mode, and [`ensure_shard_ring`] for the streamed cutover.
-pub(crate) fn stash_shard_ring(ring: Rc<RefCell<ironcache_repl::ReplRing>>) {
-    RING.with(|cell| *cell.borrow_mut() = Some(ring));
-}
-
-/// Idempotently ensure THIS shard has an always-on replication tail ring, returning it (#638 PR-1).
-///
-/// The streamed live-cutover's `freeze_cut` needs the shard's write observer active BEFORE it
-/// latches the cut, so every post-freeze write lands in the ring at an offset above the cut. On a
-/// non-raft node there is NO ring on the default serving path; this installs one ON DEMAND, at
-/// cutover start only, so the steady-state serving path pays nothing (no observer, byte-unchanged).
-///
-/// Idempotent + raft-safe:
-/// - If a ring is ALREADY stashed ([`shard_ring`] is `Some`) -- a prior `ensure_shard_ring`, or the
-///   raft/replica attach ([`crate::replica_attach`], which stashes at install) -- REUSE it and return
-///   the SAME `Rc`. Never install a second observer over a live one.
-/// - Otherwise build a fresh DISK-BACKED ring (the [`crate::replica_attach::build_disk_backlog`]
-///   config, so a long Phase-1 bulk under sustained write load cannot overflow the delta window and
-///   force an abort), set it as the store's write observer, stash it, and return it. The
-///   [`ShardStore::write_observer_active`] guard makes the `set_write_observer` a no-op-if-already-active
-///   belt-and-braces against clobbering, even though the `shard_ring` reuse above already covers the
-///   production installers.
-///
-/// Runs on the shard thread (the thread-local store + ring are `!Send`); call it as the FIRST
-/// synchronous action of a shard's cutover task, before any await.
-///
-/// `dead_code`-allowed: the PR-4 cutover task is the (single) live caller; exercised now by the PR-1
-/// unit tests (idempotency, raft-reuse, and post-install ring advance).
-#[allow(dead_code)]
-pub(crate) fn ensure_shard_ring(
-    ctx: &ServerContext,
-    shard_index: usize,
-) -> Rc<RefCell<ironcache_repl::ReplRing>> {
-    // Reuse an already-installed ring (raft/replica attach stashes here; so does a prior ensure).
-    if let Some(existing) = shard_ring() {
-        return existing;
-    }
-    let store = shard_store(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        scan_reserved_bits(ctx.shards),
-    );
-    // A DISK-backed ring so the (F, E] delta window cannot overflow under sustained write load during
-    // a long bulk phase (the same config the raft primary observer uses); `None` disk (no data_dir /
-    // the size knob at 0) degrades to the in-memory-only tail, exactly like the raft path.
-    let disk = crate::replica_attach::build_disk_backlog(ctx, shard_index);
-    let ring = ironcache_repl::ReplRing::with_disk(
-        crate::replica_attach::TAIL_RING_CAP,
-        ironcache_repl::ReplOffset::ZERO,
-        disk,
-    );
-    {
-        let mut s = store.borrow_mut();
-        // Defense in depth: only flip the observer on when the store has none. In production an
-        // active observer always has a stashed ring (handled by the reuse above), so this is reached
-        // with no observer; the guard makes a double-install impossible regardless.
-        if !s.write_observer_active() {
-            s.set_write_observer(ironcache_repl::ReplObserver::boxed(Rc::clone(&ring)));
-        }
-    }
-    stash_shard_ring(Rc::clone(&ring));
-    ring
 }
 
 pub(crate) fn shard_env() -> Rc<RefCell<SystemEnv>> {

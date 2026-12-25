@@ -9,7 +9,6 @@ use ironcache_store::ShardStore;
 
 use crate::check::{Checked, FileProblem, Problem};
 use crate::data::{self, Change, DataFile};
-use crate::format::ShardManifestEntry;
 
 /// What [`load_shard`] has done.
 #[derive(Debug, Default)]
@@ -61,20 +60,6 @@ pub fn load_shard<E: EvictionHook, A: AccountingHook>(
         keys: store.len() as u64,
         problems,
     }
-}
-
-/// Load a single file of a full save into an empty `store`, with all its keys. Returns how many there are now,
-/// or 0 if the file is damaged or missing.
-pub fn load_shard_from_dir<E: EvictionHook, A: AccountingHook>(
-    store: &mut ShardStore<E, A>,
-    dir: &Path,
-    entry: &ShardManifestEntry,
-    now: UnixMillis,
-) -> u64 {
-    if load_files(store, dir, &[DataFile::Shard(entry)], now, |_| true).is_err() {
-        store.flush_all();
-    }
-    store.len() as u64
 }
 
 /// Load `files` one after the other. If there is a problem with one of them, returns which one it is. Then it

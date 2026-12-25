@@ -70,8 +70,8 @@ pub use format::{
     DeltaManifestEntry, MANIFEST_VERSION_BASE, MANIFEST_VERSION_DELTA, Manifest, ManifestError,
     ShardManifestEntry, crc32, delta_file_name, manifest_path, shard_file_name,
 };
-pub use load::{Loaded, load_shard, load_shard_from_dir};
-pub use save::{save_frozen_delta, save_frozen_shard, save_shard_to_dir};
+pub use load::{Loaded, load_shard};
+pub use save::{save_entries, save_frozen_delta, save_frozen_shard, save_shard_to_dir};
 
 use std::io;
 use std::path::Path;
@@ -384,12 +384,9 @@ mod tests {
         ] {
             let entry = save_shard_to_dir(&store, 0, 1, &dir, UnixMillis(saved_at)).unwrap();
             assert_eq!(entry.keys, saved, "{saved_at}");
-            write_manifest(&dir, 1, 0, vec![entry.clone()]).unwrap();
+            write_manifest(&dir, 1, 0, vec![entry]).unwrap();
             let stores = load_all(&dir, 1, UnixMillis(loaded_at));
             assert_eq!(stores[0].len(), loaded, "{saved_at} {loaded_at}");
-            let mut store = TestStore::new(DBS);
-            let keys = load_shard_from_dir(&mut store, &dir, &entry, UnixMillis(loaded_at));
-            assert_eq!(keys, loaded as u64);
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -617,30 +614,12 @@ mod tests {
             &[&[("a", "3"), ("c", "full")][..], &new].concat(),
             &["dump-shard-0-1.icss is damaged (keys: 2)"],
         );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_single_file_is_loaded_as_a_whole_or_not_at_all() {
-        let now = UnixMillis(1_000);
-        let dir = temp_dir("single");
-        let mut store = TestStore::new(DBS);
-        for i in 0..100 {
-            let key = format!("key-{i}");
-            store.insert_object(i % DBS, KvObj::from_bytes(key.as_bytes(), b"value", None));
-        }
-        let entry = save_shard_to_dir(&store, 5, 1, &dir, now).unwrap();
-        let mut loaded = TestStore::new(DBS);
-        assert_eq!(load_shard_from_dir(&mut loaded, &dir, &entry, now), 100);
-
-        let path = dir.join(&entry.file);
-        let whole = std::fs::read(&path).unwrap();
-        std::fs::write(&path, &whole[..whole.len() - 1]).unwrap();
-        let mut loaded = TestStore::new(DBS);
-        assert_eq!(load_shard_from_dir(&mut loaded, &dir, &entry, now), 0);
-        assert!(loaded.is_empty());
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(load_shard_from_dir(&mut loaded, &dir, &entry, now), 0);
+        std::fs::remove_file(dir.join("dump-shard-1-1.icss")).unwrap();
+        expect(
+            &["dump-shard-0-1.icss"],
+            &[&[("a", "3"), ("b", "full")][..], &new].concat(),
+            &["dump-shard-1-1.icss is missing (keys: 1)"],
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -813,7 +792,7 @@ mod tests {
         // Every save is one of a new process, as it is after a crash.
         let begin = || {
             let mut dir = SnapshotDir::open(&path);
-            match dir.begin(false).unwrap().unwrap().mode {
+            match dir.begin(false).unwrap().mode {
                 SaveMode::Base { save_id } => (dir, save_id),
                 delta @ SaveMode::Delta { .. } => panic!("{delta:?}"),
             }

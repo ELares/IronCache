@@ -23,8 +23,7 @@
 //! one ring per shard, no buffer or completion crossing a core (RUNTIME.md, ADR-0002).
 //! So this backend is a NEW `Runtime` impl, not a rewrite of the engine/serve logic: the
 //! engine compiles against the unchanged trait, and the per-shard io_uring boot
-//! ([`run_shards_uring`]) reuses the same shared-nothing acceptor + per-shard-thread shape
-//! the tokio bootstrap uses.
+//! ([`run_shards_uring`]) shares everything but the event loop with the tokio one.
 //!
 //! ## Owned-buffer model (RUNTIME_ABSTRACTION.md)
 //!
@@ -46,12 +45,15 @@
 
 #![allow(clippy::module_name_repetitions)]
 
+use crate::bootstrap::{ShardConfig, ShardId, ShardLife, ShardSet, start_shards};
 use crate::uring_stream::UringTcpStream;
 use crate::{RecvResult, Runtime};
 use core::future::Future;
 use core::time::Duration;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio_uring::net::{TcpListener, TcpStream};
 
 /// The io_uring runtime backend. Zero-sized, exactly like [`crate::TokioRuntime`]: it
@@ -134,263 +136,37 @@ impl Runtime for IoUringRuntime {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-shard io_uring bootstrap (the shared-nothing thread-per-core boot, ADR-0002).
-// ---------------------------------------------------------------------------
-
-pub use uring_bootstrap::run_shards_uring;
-
-mod uring_bootstrap {
-    use super::{IoUringRuntime, UringTcpStream};
-    use crate::bootstrap::{ShardConfig, ShardId, ShardSet};
-    use crate::tokio_rt::listener_for;
-    use std::cell::Cell;
-    use std::future::Future;
-    use std::rc::Rc;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    /// A core-local count of in-flight connection tasks on one shard (mirrors the tokio
-    /// bootstrap's `LiveTasks`): a plain `Rc<Cell<_>>` suffices (single-threaded per shard,
-    /// no atomics; shared-nothing ADR-0002).
-    type LiveTasks = Rc<Cell<usize>>;
-
-    /// RAII guard decrementing the shard's live-task count when a connection task ends,
-    /// including on panic, so the bounded drain count stays accurate.
-    struct LiveGuard(LiveTasks);
-    impl Drop for LiveGuard {
-        fn drop(&mut self) {
-            self.0.set(self.0.get().saturating_sub(1));
-        }
-    }
-
-    /// Run the shard set on the io_uring backend (the Linux, `runtime = io_uring`,
-    /// PLAINTEXT path). It mirrors the tokio [`crate::bootstrap::run_shards`] topology
-    /// exactly -- ONE bound listener + a single userspace acceptor thread that round-robins
-    /// accepted `std::net::TcpStream`s to per-shard channels (portable load balancing,
-    /// shared-nothing ADR-0002) -- but each shard thread runs a `tokio_uring` current-thread
-    /// runtime (one io_uring per shard) instead of a plain tokio current-thread runtime, and
-    /// adopts each accepted connection onto ITS ring via [`UringTcpStream::from_std`].
-    ///
-    /// `serve` is invoked per connection with the shard's [`IoUringRuntime`], the adopted
-    /// [`UringTcpStream`], and the [`ShardId`]; it returns a `'static` future
-    /// (the connection task). `inboxes` + `drain` mirror the tokio bootstrap's per-shard
-    /// inbox/drain wiring (COORDINATOR.md #107). This is intentionally NOT generic over the
-    /// `Runtime` trait at the bootstrap level (the trait has no listener-bind/adopt surface);
-    /// it is the io_uring sibling of `run_shards`, sharing the acceptor + drain shape.
-    pub fn run_shards_uring<S, Fut, I, D, DFut>(
-        cfg: &ShardConfig,
-        serve: S,
-        inboxes: Vec<I>,
-        drain: D,
-    ) -> std::io::Result<ShardSet>
-    where
-        S: Fn(IoUringRuntime, UringTcpStream, ShardId, Arc<AtomicBool>) -> Fut
-            + Clone
-            + Send
-            + 'static,
-        Fut: Future<Output = ()> + 'static,
-        I: Send + 'static,
-        D: Fn(usize, I, Arc<AtomicBool>) -> DFut + Clone + Send + 'static,
-        DFut: Future<Output = ()> + 'static,
-    {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let total = cfg.shards.max(1);
-        assert_eq!(
-            inboxes.len(),
-            total,
-            "run_shards_uring: one inbox per shard required (got {}, need {total})",
-            inboxes.len()
-        );
-
-        // Obtain the ONE listening socket up front so a bind failure surfaces here, not inside a
-        // spawned thread (same as the tokio bootstrap). `listener_for` adopts a systemd socket-
-        // activation inherited fd if one was passed (#389), else self-binds. The acceptor thread
-        // owns it.
-        let listener = listener_for(cfg.bind)?;
-
-        // One connection channel per shard: the acceptor sends accepted std streams, the
-        // shard receives them. Unbounded so the synchronous acceptor never blocks on a
-        // shard's ring; the channel carries only the raw socket (shared-nothing intact).
-        let mut conn_senders = Vec::with_capacity(total);
-        let mut conn_receivers = Vec::with_capacity(total);
-        for _ in 0..total {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<std::net::TcpStream>();
-            conn_senders.push(tx);
-            conn_receivers.push(rx);
-        }
-
-        let mut handles = Vec::with_capacity(total + 1);
-
-        // The ACCEPTOR thread: identical to the tokio bootstrap's (a plain blocking std
-        // accept loop with a shutdown-aware non-blocking poll), reused here so the io_uring
-        // path inherits the exact same portable, round-robin connection spread.
-        {
-            let shutdown = Arc::clone(&shutdown);
-            let acceptor = std::thread::Builder::new()
-                .name("ironcache-acceptor-uring".to_string())
-                .spawn(move || acceptor_loop(&listener, &conn_senders, &shutdown))?;
-            handles.push(acceptor);
-        }
-
-        for ((index, inbox), conn_rx) in inboxes.into_iter().enumerate().zip(conn_receivers) {
-            let shutdown = Arc::clone(&shutdown);
-            let drain_shutdown = Arc::clone(&shutdown);
-            let (serve, drain, cfg) = (serve.clone(), drain.clone(), cfg.clone());
-            let shard = ShardId { index, total };
-            let handle = std::thread::Builder::new()
-                .name(format!("ironcache-shard-uring-{index}"))
-                .spawn(move || {
-                    // Catch a panic escaping the serve loop so the thread logs it before
-                    // exiting, then resume so `join()` still surfaces it (mirrors the tokio
-                    // bootstrap's panic handling).
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        // ONE io_uring runtime per shard thread (one ring per shard). All of
-                        // the shard's tasks run on its `LocalSet`, interleaved never parallel,
-                        // so the shard-local `RefCell`s stay single-threaded (ADR-0002).
-                        tokio_uring::start(async move {
-                            let drain_task =
-                                tokio_uring::spawn(drain(index, inbox, drain_shutdown));
-                            serve_loop(conn_rx, &serve, shard, &shutdown).await;
-                            // Bounded graceful join of the drain task (SHUTDOWN.md): the drain
-                            // loop returns promptly on a flagged stop; this is the same final
-                            // backstop bound the tokio bootstrap applies (the SHORT cutover grace
-                            // on a committed streamed-cutover exit, else `drain_task_grace`).
-                            let drain_grace = tokio::time::sleep(cfg.active_drain_task_grace());
-                            tokio::pin!(drain_grace);
-                            tokio::select! {
-                                _ = drain_task => {}
-                                () = &mut drain_grace => {
-                                    tracing::warn!(
-                                        "shard {index} (io_uring): drain task did not finish \
-                                         within the grace window; proceeding with shutdown"
-                                    );
-                                }
-                            }
-                        });
-                    }));
-                    if let Err(panic) = result {
-                        let shard_died: u64 = 1;
-                        tracing::error!(
-                            "shard {index} (io_uring): serve loop panicked \
-                             (shard_died={shard_died}); shard thread exiting"
-                        );
-                        std::panic::resume_unwind(panic);
-                    }
-                })?;
-            handles.push(handle);
-        }
-
-        Ok(ShardSet::from_parts(shutdown, handles))
-    }
-
-    /// The single acceptor's loop: accept on the one listener and round-robin each
-    /// connection to a shard's channel. A copy of the tokio bootstrap's acceptor (it has no
-    /// tokio-runtime dependency: a blocking std accept with a non-blocking shutdown poll),
-    /// kept private here so the io_uring boot is self-contained.
-    fn acceptor_loop(
-        listener: &std::net::TcpListener,
-        conn_senders: &[tokio::sync::mpsc::UnboundedSender<std::net::TcpStream>],
-        shutdown: &Arc<AtomicBool>,
-    ) {
-        if let Err(e) = listener.set_nonblocking(true) {
-            tracing::warn!(
-                "acceptor (io_uring): set_nonblocking failed: {e}; shutdown may be delayed"
-            );
-        }
-        let poll = Duration::from_millis(1);
-        let mut next: usize = 0;
-        let n = conn_senders.len().max(1);
-        while !shutdown.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _peer)) => {
-                    let _ = stream.set_nodelay(true);
-                    let target = next % n;
-                    next = next.wrapping_add(1);
-                    if let Err(e) = conn_senders[target].send(stream) {
-                        tracing::warn!("acceptor (io_uring): shard {target} channel closed: {e}");
-                    }
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(poll);
-                }
-                Err(e) => {
-                    tracing::warn!("acceptor (io_uring): accept error: {e}");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-    }
-
-    /// The shard's serve loop: await the connection channel for std streams, adopt each onto
-    /// THIS shard's io_uring via [`UringTcpStream::from_std`], and spawn `serve` per connection on
-    /// the shard-local `LocalSet`. Mirrors the tokio bootstrap's serve loop + bounded drain.
-    async fn serve_loop<S, Fut>(
-        mut conn_rx: tokio::sync::mpsc::UnboundedReceiver<std::net::TcpStream>,
-        serve: &S,
-        shard: ShardId,
-        shutdown: &Arc<AtomicBool>,
-    ) where
-        S: Fn(IoUringRuntime, UringTcpStream, ShardId, Arc<AtomicBool>) -> Fut + Clone + 'static,
-        Fut: Future<Output = ()> + 'static,
-    {
-        let live: LiveTasks = Rc::new(Cell::new(0));
-
-        while !shutdown.load(Ordering::Relaxed) {
-            tokio::select! {
-                maybe = conn_rx.recv() => {
-                    match maybe {
-                        Some(std_stream) => {
-                            // Adopt onto THIS shard's ring. The socket non-blocking flag is
-                            // irrelevant for io_uring submissions (the ring drives readiness),
-                            // unlike the tokio reactor path.
-                            let stream = UringTcpStream::from_std(std_stream);
-                            // Hand the per-connection serve closure a clone of the SAME shutdown
-                            // flag the acceptor + drain loop watch (#543), mirroring the tokio
-                            // bootstrap: a parked subscriber idle-wait races it and closes promptly
-                            // on a graceful stop instead of lingering until the drain grace.
-                            let fut =
-                                serve(IoUringRuntime::new(), stream, shard, Arc::clone(shutdown));
-                            live.set(live.get() + 1);
-                            let guard = LiveGuard(Rc::clone(&live));
-                            tokio_uring::spawn(async move {
-                                let _guard = guard;
-                                fut.await;
-                            });
-                        }
-                        None => break,
-                    }
-                }
-                () = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
-        }
-
-        drain_live_tasks(&live, shard).await;
-    }
-
-    /// Await the shard's in-flight connection tasks until the live count reaches zero or the
-    /// grace window elapses (SHUTDOWN.md bounded drain), polling on a short tick. Mirrors the
-    /// tokio bootstrap's `drain_live_tasks`.
-    async fn drain_live_tasks(live: &LiveTasks, shard: ShardId) {
-        if live.get() == 0 {
-            return;
-        }
-        let deadline = tokio::time::Instant::now() + crate::bootstrap::active_drain_grace();
-        let tick = Duration::from_millis(20);
-        while live.get() > 0 {
-            if tokio::time::Instant::now() >= deadline {
-                tracing::warn!(
-                    "shard {} (io_uring): drain grace elapsed with {} connection task(s) still \
-                     live; proceeding with shutdown",
-                    shard.index,
-                    live.get()
-                );
-                break;
-            }
-            tokio::time::sleep(tick).await;
-        }
-    }
+/// Run the shard set on the io_uring backend (Linux, `runtime = io_uring`, PLAINTEXT). It is
+/// [`crate::bootstrap::run_shards`], but the event loop of each shard is a `tokio_uring` runtime, so each
+/// has a ring of its own, and each connection is adopted onto it with [`UringTcpStream::from_std`].
+///
+/// # Errors
+///
+/// As those of [`crate::bootstrap::run_shards`]. A shard whose ring can't be set up panics; the boot
+/// looks first whether the kernel has io_uring at all ([`crate::uring_probe`]).
+pub fn run_shards_uring<S, Fut, I, D, DFut>(
+    cfg: &ShardConfig,
+    serve: S,
+    inboxes: Vec<I>,
+    drain: D,
+) -> io::Result<ShardSet>
+where
+    S: Fn(IoUringRuntime, UringTcpStream, ShardId, Arc<AtomicBool>) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+    I: Send + 'static,
+    D: Fn(usize, I, Arc<AtomicBool>) -> DFut + Clone + Send + 'static,
+    DFut: Future<Output = ()> + 'static,
+{
+    start_shards(
+        cfg,
+        |total| Ok(vec![tokio_uring::start::<ShardLife>; total]),
+        move |connection, shard, shutdown| {
+            let stream = UringTcpStream::from_std(connection);
+            Ok(serve(IoUringRuntime::new(), stream, shard, shutdown))
+        },
+        inboxes,
+        drain,
+    )
 }
 
 #[cfg(test)]

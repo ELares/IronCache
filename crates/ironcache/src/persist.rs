@@ -108,8 +108,6 @@ pub struct PersistState {
     pub dir: PathBuf,
     /// What the saves know about [`Self::dir`]. Only for a save that holds the latch.
     snapshots: Arc<Mutex<SnapshotDir>>,
-    /// The first save of a process that takes over from another one.
-    takeover: Mutex<Takeover>,
     /// The resolved tmpfs BASE for the upgrade HANDOFF snapshot (#390), or `None` when tmpfs staging
     /// is unavailable (non-Linux, no `/dev/shm`, or a configured base that is not a tmpfs mount).
     /// The handoff staging dir is `ironcache::handoff::handoff_staging_dir(base)`; `None` makes the
@@ -175,7 +173,6 @@ impl PersistState {
     pub(crate) fn in_dir(dir: PathBuf) -> PersistState {
         PersistState {
             snapshots: Arc::new(Mutex::new(SnapshotDir::open(&dir))),
-            takeover: Mutex::default(),
             handoff_base: None,
             boot: OnceLock::new(),
             dir,
@@ -215,8 +212,18 @@ impl PersistState {
         })
     }
 
+    /// Whether a shard does not have all of its data yet, because this process has just started.
+    pub(crate) fn is_loading(&self) -> bool {
+        self.shards_pending_load.load(Ordering::Acquire) > 0
+    }
+
+    /// What the saves know about the data dir. Only for whoever holds the latch ([`Self::try_begin_save`]).
+    pub(crate) fn snapshots(&self) -> MutexGuard<'_, SnapshotDir> {
+        lock(&self.snapshots)
+    }
+
     /// Show in INFO and `/metrics` how many damaged snapshots are kept in the data dir.
-    fn count_set_aside(&self, snapshots: &SnapshotDir) {
+    pub(crate) fn count_set_aside(&self, snapshots: &SnapshotDir) {
         let folders = snapshots.set_aside().len();
         self.stats.set_snapshots_set_aside(folders as u64);
     }
@@ -327,11 +334,6 @@ impl PersistState {
         self.needs_base.store(true, Ordering::Relaxed);
     }
 
-    /// Another process has taken over the data of this one ([`SnapshotDir::hand_over`]).
-    pub fn hand_over(&self) {
-        lock(&self.snapshots).hand_over();
-    }
-
     /// Record a FAILED save (#549): log it, and mark the last-save outcome as `err` so INFO
     /// `rdb_last_bgsave_status` reports the failure (the canonical "last save failed" alert). The
     /// last-save TIME + dirty counter are left untouched (the prior committed snapshot stays valid).
@@ -420,85 +422,10 @@ impl PersistState {
             }
         }
     }
-
-    /// Save what `shard` has taken over from another process, before that one hears that it can stop.
-    /// Each of the `shards` shards writes its file, and the last one makes them the snapshot.
-    ///
-    /// A failure is logged and counts as a failed save. It is no reason to give up: the other process has
-    /// stopped serving, and the next save writes everything again.
-    pub fn save_takeover<E, A>(
-        self: &Arc<Self>,
-        store: &ironcache_store::ShardStore<E, A>,
-        shard: u32,
-        shards: usize,
-        now: ironcache_storage::UnixMillis,
-    ) where
-        E: ironcache_storage::EvictionHook,
-        A: ironcache_storage::AccountingHook,
-    {
-        let save_id = match lock(&self.takeover)
-            .begun
-            .get_or_insert_with(|| self.begin_takeover())
-        {
-            Ok((_, save_id)) => Ok(*save_id),
-            Err(e) => Err(e.clone()),
-        };
-        let written = save_id.clone().and_then(|save_id| {
-            ironcache_persist::save_shard_to_dir(store, shard, save_id, &self.dir, now)
-                .map_err(|e| format!("shard {shard}: {e}"))
-        });
-        let takeover = {
-            let mut takeover = lock(&self.takeover);
-            takeover.written.push(written);
-            if takeover.written.len() < shards {
-                return;
-            }
-            // The save latch is in here, and stays until the end.
-            std::mem::take(&mut *takeover)
-        };
-        let save_unix_secs = now.0 / 1_000;
-        let mut snapshots = lock(&self.snapshots);
-        let entries: Result<Vec<_>, String> = takeover.written.into_iter().collect();
-        let saved = entries.and_then(|entries| {
-            snapshots
-                .commit(save_id?, save_unix_secs, entries, Vec::new())
-                .map_err(|e| e.to_string())
-        });
-        if let Err(error) = saved {
-            snapshots.remove_leftovers();
-            self.record_save_failed(&format!(
-                "could not save the data taken over from the old process: {error}"
-            ));
-        } else {
-            // Clients could not write yet.
-            self.record_committed(save_unix_secs, self.dirty());
-        }
-    }
-
-    fn begin_takeover(self: &Arc<Self>) -> Result<(SaveGuard, u64), String> {
-        let guard = self.try_begin_save().ok_or("another save is running")?;
-        let mut snapshots = lock(&self.snapshots);
-        // The old process may have saved since this one has started.
-        *snapshots = SnapshotDir::open(&self.dir);
-        let plan = snapshots.begin(false).map_err(|e| e.to_string())?;
-        match plan.map(|plan| plan.mode) {
-            Some(SaveMode::Base { save_id }) => Ok((guard, save_id)),
-            _ => Err("not a full save".to_owned()),
-        }
-    }
-}
-
-/// The first save of a process that takes over from another one ([`PersistState::save_takeover`]).
-#[derive(Debug, Default)]
-struct Takeover {
-    /// The save latch and the id of the save, once the first shard has begun it.
-    begun: Option<Result<(SaveGuard, u64), String>>,
-    /// The files of the shards that are done.
-    written: Vec<Result<ironcache_persist::ShardManifestEntry, String>>,
 }
 
 /// A panic while it was locked has not left anything half done that matters here.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -821,10 +748,6 @@ async fn save_all_to_dir(
     })
     .await
     .map_err(|e| format!("cannot use the snapshot dir {}: {e}", dir.display()))?;
-    let Some(plan) = plan else {
-        tracing::info!("ironcache: the process that has taken over has already saved everything");
-        return Ok(());
-    };
     let saved = async {
         let (base_entries, delta_entries) = save_shards(
             persist,
@@ -1299,7 +1222,7 @@ mod tests {
         };
         let set_aside = |state: &PersistState| {
             let mut snapshots = lock(&state.snapshots);
-            snapshots.begin(false).unwrap().unwrap();
+            snapshots.begin(false).unwrap();
             snapshots.set_aside().len()
         };
         std::fs::create_dir_all(&dir).unwrap();

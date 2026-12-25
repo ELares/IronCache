@@ -411,6 +411,17 @@ indexed below with the file that emits them. Message text is verbatim.
   during a stop ended the process at once. With `unsaved=true` the save was not done, and
   the exit code is 1.
 
+### Live upgrade (`crates/ironcache/src/live_upgrade/`)
+- ERROR `ironcache: no live upgrade, this process goes on as before` (field `why`) -- somebody has sent SIGUSR1,
+  and the new process could not take over. Clients are served as before, and there is no hurry. What there is
+  to do is in `why`: free some memory, set `handoff_socket`, add `NotifyAccess=main` to the unit, or look at what
+  the new process has logged right before. `docs/UPGRADE.md`, "Live upgrade", has the rules.
+- INFO `ironcache: the new process has taken over -> exit 0` -- the end of the old process. The next line is from the
+  new one: `ironcache: this process has taken over from the old one`.
+- WARN `ironcache: live upgrade: refused another process` (field `peer`) -- a process that the server has not started
+  has connected to its `handoff_socket`. It got nothing. Find out what it is (`ps -p <peer>`), and whether the
+  folder of the socket is one that others can write to.
+
 ### Raft / cluster (`crates/ironcache/src/raft_boot.rs`)
 - ERROR `persisted raft state at <log> uses an incompatible node-id scheme; this build
   derives node ids from cluster_announce_id. Start a FRESH cluster (remove <log>,

@@ -23,8 +23,6 @@ pub struct SnapshotDir {
     manifest: Option<Vec<u8>>,
     /// The id of the last full save that we have begun.
     last_id: u64,
-    /// Another process has taken over our data and saves here, too.
-    handed_over: bool,
     /// Why the snapshot has to be set aside before it may be replaced.
     problems: Vec<Problem>,
 }
@@ -47,7 +45,6 @@ impl SnapshotDir {
             manifest: read_manifest_bytes(&path).unwrap_or(None),
             path,
             last_id: 0,
-            handed_over: false,
             problems: Vec::new(),
         }
     }
@@ -103,23 +100,25 @@ impl SnapshotDir {
         &self.path
     }
 
-    /// Another process has taken over the data of this one. As soon as it has saved, a save of ours does
-    /// nothing, because it could only bring back something older.
-    pub fn hand_over(&mut self) {
-        self.handed_over = true;
+    /// Another process has saved our data here, or has tried to, and is gone now. Go on with the snapshot that
+    /// there is, and delete what it has left behind.
+    ///
+    /// # Errors
+    ///
+    /// The manifest cannot be read. The next save takes the snapshot for that of another server.
+    pub fn take_back(&mut self) -> io::Result<()> {
+        self.manifest = read_manifest_bytes(&self.path)?;
+        self.remove_leftovers();
+        Ok(())
     }
 
     /// Prepare the next save. It adds a delta if `deltas` allows that and there is something to add to.
-    /// `None` means that nothing is left to save ([`Self::hand_over`]).
     ///
     /// # Errors
     ///
     /// The directory cannot be used, or it has a damaged snapshot that cannot be set aside.
-    pub fn begin(&mut self, deltas: bool) -> io::Result<Option<SavePlan>> {
+    pub fn begin(&mut self, deltas: bool) -> io::Result<SavePlan> {
         std::fs::create_dir_all(&self.path)?;
-        if self.handed_over && read_manifest_bytes(&self.path)? != self.manifest {
-            return Ok(None);
-        }
         let start_over = match check::open_manifest(&self.path) {
             Ok(manifest) => manifest.is_none(),
             // It may still be a good one, and there may be another time when it can be read.
@@ -149,7 +148,7 @@ impl SnapshotDir {
         if let SaveMode::Base { save_id } = mode {
             self.last_id = save_id;
         }
-        Ok(Some(SavePlan { mode, prior }))
+        Ok(SavePlan { mode, prior })
     }
 
     /// The id for a full save: higher than all that are or were in use here, so that no file is there yet
@@ -171,9 +170,27 @@ impl SnapshotDir {
     ///
     /// # Errors
     ///
+    /// Those of [`Self::replace`].
+    pub fn commit(
+        &mut self,
+        save_id: u64,
+        save_unix_secs: u64,
+        entries: Vec<ShardManifestEntry>,
+        deltas: Vec<DeltaManifestEntry>,
+    ) -> io::Result<()> {
+        self.replace(save_id, save_unix_secs, entries, deltas)?;
+        self.remove_leftovers();
+        Ok(())
+    }
+
+    /// Make the files in `entries` and `deltas` the snapshot. To delete those that it replaces can take a
+    /// while, so whoever is in a hurry calls [`Self::remove_leftovers`] later.
+    ///
+    /// # Errors
+    ///
     /// The snapshot is still the one from before. Only if the disk failed in the very last step, it may
     /// be either of the two after a crash, and the files of both stay.
-    pub fn commit(
+    pub fn replace(
         &mut self,
         save_id: u64,
         save_unix_secs: u64,
@@ -189,17 +206,12 @@ impl SnapshotDir {
         }
         let found = read_manifest_bytes(&self.path)?;
         if found.is_some() && found != self.manifest {
-            if self.handed_over {
-                return Ok(());
-            }
             tracing::warn!(
                 dir = %self.path.display(),
                 "ironcache: another server has saved to this directory; its snapshot is replaced by ours"
             );
         }
-        self.write_manifest(&manifest)?;
-        self.remove_leftovers();
-        Ok(())
+        self.write_manifest(&manifest)
     }
 
     fn write_manifest(&mut self, manifest: &Manifest) -> io::Result<()> {
@@ -322,7 +334,7 @@ mod tests {
 
     /// Begin a save that has to be a full one, and return its id.
     fn begin_full(dir: &mut SnapshotDir) -> u64 {
-        match dir.begin(false).unwrap().expect("something to save").mode {
+        match dir.begin(false).unwrap().mode {
             SaveMode::Base { save_id } => save_id,
             delta @ SaveMode::Delta { .. } => panic!("{delta:?}"),
         }
@@ -424,7 +436,7 @@ mod tests {
         let mut dir = SnapshotDir::open(&path);
         save(&mut dir);
         for epoch in 1..=u64::from(MAX_DELTAS_PER_BASE) {
-            let plan = dir.begin(true).unwrap().unwrap();
+            let plan = dir.begin(true).unwrap();
             let expected = SaveMode::Delta {
                 base_epoch: 1,
                 delta_epoch: epoch,
@@ -436,7 +448,7 @@ mod tests {
             dir.commit(1, 100, prior.entries, deltas).unwrap();
             assert_eq!(names_in(&path).len() as u64, 2 + epoch);
         }
-        let plan = dir.begin(true).unwrap().unwrap();
+        let plan = dir.begin(true).unwrap();
         assert_eq!(plan.mode, SaveMode::Base { save_id: 2 }, "enough deltas");
         let entry = write_full(&path, 2);
         dir.commit(2, 100, vec![entry], Vec::new()).unwrap();
@@ -444,7 +456,7 @@ mod tests {
 
         // Not to a snapshot that another server has written: we do not know what is in it.
         write_manifest(&path, 5, 100, vec![write_full(&path, 5)]).unwrap();
-        let plan = dir.begin(true).unwrap().unwrap();
+        let plan = dir.begin(true).unwrap();
         assert_eq!(plan.mode, SaveMode::Base { save_id: 6 });
         std::fs::remove_dir_all(&path).ok();
     }
@@ -464,21 +476,29 @@ mod tests {
         std::fs::remove_dir_all(&path).ok();
     }
 
-    /// The old process of a live upgrade saves until the new one has, and never afterwards.
+    /// A live upgrade that is called off: the new process may have saved, and it may not have finished.
     #[test]
-    fn a_server_that_has_handed_over_does_not_replace_the_snapshot_of_the_next_one() {
-        let path = temp_dir("handed-over");
+    fn a_server_can_go_on_with_the_snapshot_of_another_process() {
+        let path = temp_dir("take-back");
         let mut old = SnapshotDir::open(&path);
         save(&mut old);
-        old.hand_over();
-        assert_eq!(save(&mut old), 2, "the new process has nothing on disk yet");
 
-        let id = begin_full(&mut old);
-        let too_late = write_full(&path, id);
-        let new = save(&mut SnapshotDir::open(&path));
-        old.commit(id, 300, vec![too_late], Vec::new()).unwrap();
-        assert_eq!(read_manifest(&path).unwrap().save_id, new);
-        assert!(old.begin(false).unwrap().is_none(), "nothing left to do");
+        let mut new = SnapshotDir::open(&path);
+        assert_eq!(begin_full(&mut new), 2);
+        write_full(&path, 2);
+        old.take_back().unwrap();
+        assert_eq!(names_in(&path), ["dump-shard-0-1.icss", "dump.manifest"]);
+
+        assert_eq!(save(&mut SnapshotDir::open(&path)), 2);
+        old.take_back().unwrap();
+        assert_eq!(names_in(&path), ["dump-shard-0-2.icss", "dump.manifest"]);
+        let plan = old.begin(true).unwrap();
+        let expected = SaveMode::Delta {
+            base_epoch: 2,
+            delta_epoch: 1,
+        };
+        assert_eq!(plan.mode, expected, "it is ours now");
+        assert_eq!(save(&mut old), 3);
         std::fs::remove_dir_all(&path).ok();
     }
 }

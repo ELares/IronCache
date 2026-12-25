@@ -58,8 +58,24 @@ pub fn save_shard_to_dir<E: EvictionHook, A: AccountingHook>(
     dir: &Path,
     now: UnixMillis,
 ) -> io::Result<ShardManifestEntry> {
+    save_entries(store.entries(), shard, save_id, dir, now)
+}
+
+/// The same as [`save_shard_to_dir`], but the caller goes through the store ([`ShardStore::entries`]), so it can
+/// see how far this is.
+///
+/// # Errors
+///
+/// Those of the disk. There is no such file then.
+pub fn save_entries<'a>(
+    entries: impl IntoIterator<Item = (u32, &'a Entry)>,
+    shard: u32,
+    save_id: u64,
+    dir: &Path,
+    now: UnixMillis,
+) -> io::Result<ShardManifestEntry> {
     let mut file = ShardFile::create(shard, save_id, dir, now)?;
-    for (db, entry) in store.entries() {
+    for (db, entry) in entries {
         file.put(db, entry)?;
     }
     file.finish()

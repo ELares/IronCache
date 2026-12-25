@@ -82,7 +82,7 @@ pass `--metrics-addr off`.
 | `save_min_changes` | `IRONCACHE_SAVE_MIN_CHANGES` | min writes before a periodic save fires |
 | `shutdown_save_timeout_secs` | `IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS` | how long the save on a graceful stop may take (default 45; 0 = no limit), see section 8 |
 | `persist_cpu` | `IRONCACHE_PERSIST_CPU` | dedicate a core to the persist thread: `off` (default) / `auto` / a cpu list (`8`, `6-7`); Linux-only, see below |
-| `handoff_socket` | `IRONCACHE_HANDOFF_SOCKET` | opt-in streamed live-cutover socket for upgrades (see `docs/UPGRADE.md`) |
+| `handoff_socket` | `IRONCACHE_HANDOFF_SOCKET` | the path of a unix socket for live upgrades (unset by default, then there are none); see `docs/UPGRADE.md`, "Live upgrade" |
 | `refuse_empty_start_on_version_mismatch` | `IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH` | refuse to boot if nothing of the snapshot can be loaded (too new, damaged), instead of a loud empty start |
 | `cluster_enabled` | `IRONCACHE_CLUSTER_ENABLED` | turn on cluster mode (boot-only) |
 | `cluster_mode` | `IRONCACHE_CLUSTER_MODE` | `static` (default), `raft`, or `shard-owners` (see note below) |

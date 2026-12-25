@@ -24,11 +24,15 @@
 //! The per-connection serve logic is supplied by the caller as an async closure
 //! over the shard's [`crate::Runtime`], keeping this layer free of any protocol or
 //! command knowledge.
+//!
+//! The starts for io_uring only differ in the event loop that a shard gets, and in how a connection gets onto
+//! it. Everything else is in `start_shards`, for all of them.
 
 use core::time::Duration;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::io;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 /// A shard identity: which shard (`index`) of how many (`total`). Used for
 /// per-shard counters (OBSERVABILITY.md) and for the `k = HASH(KEY) % N` routing
@@ -39,6 +43,38 @@ pub struct ShardId {
     pub index: usize,
     /// The total number of shards `N`.
     pub total: usize,
+}
+
+/// Whether a server takes new connections. While it doesn't, they wait in the queue of its listening socket,
+/// and nobody is refused.
+///
+/// A live upgrade needs this: for a while two processes have the same listening socket, and whoever connects
+/// should only meet the one that serves.
+#[derive(Debug, Clone)]
+pub struct AcceptGate(Arc<AtomicBool>);
+
+impl AcceptGate {
+    /// A gate that is open or closed for now.
+    #[must_use]
+    pub fn new(is_open: bool) -> Self {
+        AcceptGate(Arc::new(AtomicBool::new(is_open)))
+    }
+
+    /// Take new connections, also those that have been waiting.
+    pub fn open(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Let new connections wait. One that comes at this very moment may still be taken.
+    pub fn close(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether new connections are taken.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// How many shards to run and where to bind. The shard count defaults to the
@@ -60,20 +96,9 @@ pub struct ShardConfig {
     pub shard_owner_ports: bool,
     /// How long a stopping shard waits for its drain task once its connections are done, before it
     /// leaves without it: [`DRAIN_GRACE`], or longer if the drain task has something to finish first.
-    /// After a committed cutover it is [`CUTOVER_DRAIN_GRACE`] in any case.
     pub drain_task_grace: Duration,
-}
-
-impl ShardConfig {
-    /// The [`Self::drain_task_grace`] that this stop should use.
-    #[must_use]
-    pub(crate) fn active_drain_task_grace(&self) -> Duration {
-        if is_cutover_exit() {
-            CUTOVER_DRAIN_GRACE
-        } else {
-            self.drain_task_grace
-        }
-    }
+    /// Closed, it keeps the server from taking new connections. The caller has a clone of it.
+    pub accept_gate: AcceptGate,
 }
 
 /// A handle to a running set of shards, used to signal graceful shutdown and join.
@@ -81,16 +106,8 @@ impl ShardConfig {
 pub struct ShardSet {
     shutdown: Arc<AtomicBool>,
     handles: Vec<std::thread::JoinHandle<()>>,
-    /// The RESP client listener raw fd(s) captured at bind time (#638, streamed live-cutover): the
-    /// single round-robin acceptor's listener (one fd), or in shard-owner mode (#517) one fd per
-    /// shard in shard order. Exposed via [`Self::client_listener_fds`] so the in-server cutover host
-    /// can pass the listen socket to the spawned receiver sibling for the inherited-listener no-RST
-    /// handoff ([`crate::tokio_rt::command_inherit_listener`]). This is a NON-owning record (an
-    /// integer per listener): the acceptor thread(s) keep the listener(s) open for the process
-    /// lifetime, so these fds stay valid; nothing here ever closes them. Empty on the io_uring boot
-    /// ([`Self::from_parts`]) until that path captures its listeners too.
-    #[cfg(unix)]
-    client_listener_fds: Vec<std::os::fd::RawFd>,
+    /// The listening sockets for clients. The acceptors have them open for as long as they run.
+    listeners: Vec<Weak<TcpListener>>,
 }
 
 /// The grace window a shard waits for its in-flight connection tasks to finish
@@ -98,72 +115,7 @@ pub struct ShardSet {
 /// drain). Kept here so the bound is one constant; the binary may make it a knob.
 pub const DRAIN_GRACE: Duration = Duration::from_secs(5);
 
-/// The SHORT drain grace used ONLY on a committed streamed-cutover exit (#638). A cutover is a
-/// HANDOFF, not a leisurely shutdown: once the flip has COMMITTED (writes are quiesced past the cut
-/// E, write authority is released to the NEW, and the NEW is already serving the data), the OLD must
-/// close its client connections PROMPTLY so a client retrying `-LOADING` reconnects to the NEW
-/// immediately, instead of the OLD holding the quiesced connection open for the full [`DRAIN_GRACE`].
-/// It is a few hundred ms -- long enough to flush the final in-flight replies, short enough to keep
-/// the client-visible write stall sub-second. Data-safe: no acked write can be lost (writes are
-/// already quiesced at E), and any idempotent in-flight READ dropped on close simply retries on the
-/// NEW.
-pub const CUTOVER_DRAIN_GRACE: Duration = Duration::from_millis(200);
-
-/// Set once, by the binary, IMMEDIATELY before it flips the shutdown flag on a COMMITTED streamed
-/// cutover (#638). It selects the [`CUTOVER_DRAIN_GRACE`] fast drain (below) instead of
-/// [`DRAIN_GRACE`], and lets shard 0 SKIP the redundant final save (the NEW already
-/// durably promoted state@E). A process-global because the process is exiting immediately after a
-/// commit and the flag is never cleared; the normal SIGINT/SIGTERM shutdown NEVER sets it, so that
-/// path keeps the full [`DRAIN_GRACE`] byte-for-byte.
-static CUTOVER_EXIT: AtomicBool = AtomicBool::new(false);
-
-/// Mark this shutdown as a COMMITTED streamed-cutover handoff (#638): the drain paths use the SHORT
-/// [`CUTOVER_DRAIN_GRACE`] and shard 0 skips the redundant final save. Called by the binary on
-/// the committed-cutover branch ONLY, before it flips the shutdown flag.
-pub fn mark_cutover_exit() {
-    CUTOVER_EXIT.store(true, Ordering::SeqCst);
-}
-
-/// Whether this process is exiting on a COMMITTED streamed cutover ([`mark_cutover_exit`]). `false`
-/// on the normal SIGINT/SIGTERM graceful shutdown (which keeps the full [`DRAIN_GRACE`]).
-#[must_use]
-pub fn is_cutover_exit() -> bool {
-    CUTOVER_EXIT.load(Ordering::Relaxed)
-}
-
-/// The drain grace this stop should use: the SHORT [`CUTOVER_DRAIN_GRACE`] on a committed cutover
-/// handoff, else the full [`DRAIN_GRACE`] (the unchanged SIGINT/SIGTERM behavior).
-#[must_use]
-pub fn active_drain_grace() -> Duration {
-    if is_cutover_exit() {
-        CUTOVER_DRAIN_GRACE
-    } else {
-        DRAIN_GRACE
-    }
-}
-
 impl ShardSet {
-    /// Construct a [`ShardSet`] from its shared shutdown flag and the spawned thread
-    /// handles. Used by an alternate per-shard bootstrap (the io_uring boot,
-    /// [`crate::io_uring_rt::run_shards_uring`]) that builds the same shutdown-flag +
-    /// acceptor + per-shard-thread shape as [`run_shards`] but on a different per-thread
-    /// runtime, so it can return the SAME `ShardSet` the binary joins on shutdown. The
-    /// fields stay private; this is the one sanctioned constructor outside `run_shards`.
-    #[must_use]
-    pub fn from_parts(
-        shutdown: Arc<AtomicBool>,
-        handles: Vec<std::thread::JoinHandle<()>>,
-    ) -> Self {
-        ShardSet {
-            shutdown,
-            handles,
-            // The io_uring boot does not (yet) capture its client-listener fd(s) here; the streamed
-            // cutover host is gated to the tokio boot for now (#638), so an empty record is correct.
-            #[cfg(unix)]
-            client_listener_fds: Vec::new(),
-        }
-    }
-
     /// Signal all shards to stop accepting and drain, then wait for their threads.
     ///
     /// Each shard performs a BOUNDED drain (see [`DRAIN_GRACE`]): it stops
@@ -196,18 +148,22 @@ impl ShardSet {
         Arc::clone(&self.shutdown)
     }
 
-    /// The RESP client listener raw fd(s) captured at bind time (#638, streamed live-cutover).
+    /// Another handle of the listening socket for clients. In a live upgrade the new process gets it. A
+    /// connection that waits there to be taken is not lost when this process ends.
     ///
-    /// In the DEFAULT single-acceptor mode this is exactly one fd (the round-robin listener); in
-    /// shard-owner mode (#517) it is one fd per shard, in shard order. The streamed live-cutover host
-    /// passes these to the receiver-sibling spawn so the listen socket is INHERITED (dup2'd) across
-    /// the flip for the no-RST handoff -- the acceptor thread(s) keep the listener(s) OPEN for the
-    /// process lifetime, so the fds are valid at spawn time and the caller must NOT close them (it is
-    /// a non-owning copy). Empty on the io_uring boot path until it captures its listeners too.
-    #[cfg(unix)]
-    #[must_use]
-    pub fn client_listener_fds(&self) -> Vec<std::os::fd::RawFd> {
-        self.client_listener_fds.clone()
+    /// # Errors
+    ///
+    /// There is more than one such socket (shard-owners mode, #517), or it is closed because the server stops.
+    pub fn listener(&self) -> io::Result<TcpListener> {
+        let [listener] = &self.listeners[..] else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "each shard has a listening socket of its own",
+            ));
+        };
+        let listener = listener.upgrade();
+        let is_closed = || io::Error::other("the server does not take connections any more");
+        listener.ok_or_else(is_closed)?.try_clone()
     }
 }
 
@@ -219,30 +175,28 @@ pub fn available_shards() -> usize {
 }
 
 #[cfg(feature = "tokio")]
-mod tokio_bootstrap {
-    use super::{
-        Arc, AtomicBool, Duration, Ordering, ShardConfig, ShardId, ShardSet, active_drain_grace,
-    };
+mod start {
+    use super::{AcceptGate, DRAIN_GRACE, ShardConfig, ShardId, ShardSet};
     use crate::TokioRuntime;
     use crate::tokio_rt::listener_for;
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::time::Duration;
     use std::cell::Cell;
-    use std::future::Future;
+    use std::io;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-    /// A core-local count of in-flight connection tasks on one shard. Incremented
-    /// when a connection task starts and decremented when it completes (even on
-    /// panic, via the drop guard). Single-threaded per shard, so a plain
-    /// `Rc<Cell<_>>` suffices (no atomics; shared-nothing ADR-0002).
-    type LiveTasks = Rc<Cell<usize>>;
+    /// All that a shard does from its start to its end. It runs on the event loop of the shard, inside of a
+    /// `LocalSet`.
+    pub(crate) type ShardLife = Pin<Box<dyn Future<Output = ()>>>;
 
-    /// RAII guard that decrements the shard's live-task count when a connection
-    /// task ends, including on panic (so the drain count stays accurate).
-    struct LiveGuard(LiveTasks);
-    impl Drop for LiveGuard {
-        fn drop(&mut self) {
-            self.0.set(self.0.get().saturating_sub(1));
-        }
-    }
+    /// How often an acceptor looks whether there is something new: a connection, the gate, or the end.
+    const POLL: Duration = Duration::from_millis(1);
 
     /// Run the shard set. ONE listener is bound up front and a single dedicated
     /// ACCEPTOR thread round-robins accepted connections to the shards over a
@@ -275,6 +229,9 @@ mod tokio_bootstrap {
     /// (no `ShardWork`/`Receiver` naming leaks here); the binary supplies both. A
     /// length mismatch (`inboxes.len() != total`) is a wiring bug and panics.
     ///
+    /// `drain` gets the index of its shard, the same as in the [`ShardId`] that `serve` gets, and the
+    /// shutdown flag: a drain task can save its shard (#139) before the shard's thread ends.
+    ///
     /// Returns a [`ShardSet`] for shutdown/join.
     ///
     /// # Errors
@@ -287,7 +244,7 @@ mod tokio_bootstrap {
         serve: S,
         inboxes: Vec<I>,
         drain: D,
-    ) -> std::io::Result<ShardSet>
+    ) -> io::Result<ShardSet>
     where
         S: Fn(TokioRuntime, tokio::net::TcpStream, ShardId, Arc<AtomicBool>) -> Fut
             + Clone
@@ -295,234 +252,127 @@ mod tokio_bootstrap {
             + 'static,
         Fut: Future<Output = ()> + 'static,
         I: Send + 'static,
-        // The drain closure receives THIS shard's index (0-based), its inbox, AND the shared
-        // shutdown flag, so a per-shard background task (the cross-shard drain loop, and #58
-        // persistence load/save) can name its own shard (e.g. its snapshot
-        // snapshot file) AND observe a graceful stop. The shutdown flag is the SAME `Arc<AtomicBool>`
-        // [`ShardSet::shutdown_flag`] hands the signal handler, so the drain loops can save (#139,
-        // SHUTDOWN.md) when a signal flips it, before the shard threads join. The index is the same `ShardId.index` the serve closure sees, so the two agree.
         D: Fn(usize, I, Arc<AtomicBool>) -> DFut + Clone + Send + 'static,
         DFut: Future<Output = ()> + 'static,
     {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let total = cfg.shards.max(1);
-        assert_eq!(
-            inboxes.len(),
-            total,
-            "run_shards: one inbox per shard required (got {}, need {total})",
-            inboxes.len()
-        );
+        start_shards(
+            cfg,
+            tokio_event_loops,
+            move |connection, shard, shutdown| {
+                // From here on the shard's reactor watches it, and that needs a socket that doesn't block.
+                connection.set_nonblocking(true)?;
+                let stream = tokio::net::TcpStream::from_std(connection)?;
+                Ok(serve(TokioRuntime::new(), stream, shard, shutdown))
+            },
+            inboxes,
+            drain,
+        )
+    }
 
-        // What can fail comes first, SYNCHRONOUSLY in this call and before any thread is there, so that
-        // a failure surfaces as an error here. The LISTENERS: `listener_for` ADOPTS a systemd
-        // socket-activation inherited fd when one was passed (LISTEN_FDS, #389 -- the listen queue
-        // then survives an upgrade restart with no connection-refused window), else self-binds with
-        // SO_REUSEPORT. They are owned by the acceptor thread(s) later; the shards never bind.
-        let listeners = if cfg.shard_owner_ports {
-            // SHARD-OWNER MODE (#517): ONE listener PER shard at `bind.port() + i`, all N of them or
-            // none. It rejects the socket-activation combo.
-            bind_shard_owner_listeners(cfg.bind, total)?
-        } else {
-            vec![listener_for(cfg.bind)?]
+    /// The event loops of `total` shards: a current-thread runtime for each.
+    fn tokio_event_loops(total: usize) -> io::Result<Vec<impl FnOnce(ShardLife) + Send + 'static>> {
+        let event_loop = |index: usize| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let event_loop = runtime.map(|runtime| {
+                move |life: ShardLife| tokio::task::LocalSet::new().block_on(&runtime, life)
+            });
+            event_loop.map_err(|e| {
+                let why = format!("cannot start the event loop of shard {index} of {total}: {e}");
+                io::Error::new(e.kind(), why)
+            })
         };
-        // The RESP client listener raw fd(s), captured BEFORE the listeners are moved into their
-        // acceptor threads (#638): the streamed-cutover host reads these back via
-        // [`ShardSet::client_listener_fds`] to hand the listen socket to a receiver sibling (no-RST
-        // inherited-listener handoff). The acceptors keep the listeners OPEN, so the fds stay valid;
-        // these are non-owning integer copies, never closed here.
-        #[cfg(unix)]
-        let client_listener_fds = listeners
-            .iter()
-            .map(std::os::fd::AsRawFd::as_raw_fd)
-            .collect();
-        // And the event loop of each shard. If one of them were missing, its keys could not be used and
-        // the node would never become ready, but it would look alive to an orchestrator.
-        let runtimes = build_runtimes(total)?;
+        (0..total).map(event_loop).collect()
+    }
 
-        // One connection channel per shard: the acceptor sends accepted
-        // `std::net::TcpStream`s, the shard receives them. Unbounded so the
-        // (synchronous, non-async) acceptor can hand off without blocking on a
-        // shard's reactor; the hand-off is just a queued pointer, and a shard
-        // that is momentarily busy buffers a few connections rather than stalling
-        // the acceptor (and thus every other shard). These channels carry only the
-        // raw socket, no per-key/hot-path data (shared-nothing ADR-0002 intact).
-        let mut conn_senders = Vec::with_capacity(total);
-        let mut conn_receivers = Vec::with_capacity(total);
-        for _ in 0..total {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<std::net::TcpStream>();
-            conn_senders.push(tx);
-            conn_receivers.push(rx);
-        }
+    /// What [`run_shards`] does, for any kind of event loop.
+    ///
+    /// `event_loops` makes one for each shard, which then runs in the shard's thread. `serve` is called there
+    /// for each connection: it takes the connection in, and returns what serves it.
+    pub(crate) fn start_shards<L, S, Fut, I, D, DFut>(
+        cfg: &ShardConfig,
+        event_loops: impl FnOnce(usize) -> io::Result<Vec<L>>,
+        serve: S,
+        inboxes: Vec<I>,
+        drain: D,
+    ) -> io::Result<ShardSet>
+    where
+        L: FnOnce(ShardLife) + Send + 'static,
+        S: Fn(TcpStream, ShardId, Arc<AtomicBool>) -> io::Result<Fut> + Clone + Send + 'static,
+        Fut: Future<Output = ()> + 'static,
+        I: Send + 'static,
+        D: Fn(usize, I, Arc<AtomicBool>) -> DFut + Clone + Send + 'static,
+        DFut: Future<Output = ()> + 'static,
+    {
+        let total = cfg.shards.max(1);
+        assert_eq!(inboxes.len(), total, "each shard needs an inbox of its own");
 
-        let mut handles = Vec::with_capacity(total + 1);
-
-        // THE ACCEPTOR(S). A plain OS thread (no tokio runtime): a blocking `std` accept loop with a
-        // shutdown-aware poll. `tokio::sync::mpsc::UnboundedSender::send` does not require a runtime,
-        // so the hand-off is valid from this sync context.
-        if cfg.shard_owner_ports {
-            // SHARD-OWNER MODE (#517): each listener homes its accepted connections on ITS shard
-            // (its own `conn_senders[i]`), so a cluster-aware client that dials the owner's port
-            // lands on the key's owner shard -- no internal hop.
-            for (index, (listener, sender)) in listeners.into_iter().zip(conn_senders).enumerate() {
-                let shutdown = Arc::clone(&shutdown);
-                let acceptor = std::thread::Builder::new()
-                    .name(format!("ironcache-acceptor-{index}"))
-                    .spawn(move || single_shard_acceptor_loop(&listener, &sender, &shutdown))?;
-                handles.push(acceptor);
-            }
+        // What can fail comes first, before any thread is there, so that it is an error of this call: the
+        // listening sockets, and the event loop of each shard. If one of those were missing, its keys could
+        // not be used and the node would never become ready, but it would look alive to an orchestrator.
+        let listeners: Vec<Arc<TcpListener>> = if cfg.shard_owner_ports {
+            let listeners = bind_shard_owner_listeners(cfg.bind, total)?;
+            listeners.into_iter().map(Arc::new).collect()
         } else {
-            // DEFAULT: one listener, round-robin each accepted connection to the next shard's channel.
-            let shutdown = Arc::clone(&shutdown);
-            let acceptor = std::thread::Builder::new()
-                .name("ironcache-acceptor".to_string())
-                .spawn(move || acceptor_loop(&listeners[0], &conn_senders, &shutdown))?;
-            handles.push(acceptor);
-        }
+            vec![Arc::new(listener_for(cfg.bind)?)]
+        };
+        let event_loops = event_loops(total)?;
+        let weak_listeners = listeners.iter().map(Arc::downgrade).collect();
 
-        // Hand each shard its own inbox by moving items OUT of the vec by index. The
-        // vec is consumed (into_iter) so each `I` is owned by exactly one shard thread.
-        let of_shards = conn_receivers.into_iter().zip(runtimes);
-        for ((index, inbox), (conn_rx, rt)) in inboxes.into_iter().enumerate().zip(of_shards) {
-            let shutdown = Arc::clone(&shutdown);
-            // A second clone of the same flag for the drain loop, which saves (#139) on a graceful
-            // stop, alongside the serve loop's own watch.
-            let drain_shutdown = Arc::clone(&shutdown);
-            let (serve, drain, cfg) = (serve.clone(), drain.clone(), cfg.clone());
+        // A channel for the connections of each shard. It has no limit, so that a shard which is busy for a
+        // moment does not keep the acceptor from the others.
+        let (senders, receivers): (Vec<_>, Vec<_>) =
+            (0..total).map(|_| unbounded_channel::<TcpStream>()).unzip();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut handles = start_acceptors(cfg, listeners, &senders, &shutdown)?;
+
+        let of_shards = inboxes.into_iter().zip(receivers).zip(event_loops);
+        for (index, ((inbox, accepted), event_loop)) in of_shards.enumerate() {
             let shard = ShardId { index, total };
-            let handle = std::thread::Builder::new()
-                .name(format!("ironcache-shard-{index}"))
-                .spawn(move || {
-                    let local = tokio::task::LocalSet::new();
-                    // Catch a panic escaping the serve loop so the thread logs it
-                    // (and bumps a per-shard shard_died counter for future
-                    // OBSERVABILITY wiring) before it exits, instead of unwinding
-                    // silently. The panic is then resumed so `join()` still surfaces
-                    // it to `shutdown_and_join` (which no longer discards it).
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        local.block_on(&rt, async move {
-                            // Spawn the cross-shard DRAIN LOOP on this shard's LocalSet
-                            // BEFORE the serve loop (COORDINATOR.md #107): a shard can
-                            // own keys and must service remote work even if it never
-                            // accepts a connection. The serve loop below then runs for
-                            // the shard's lifetime; the drain loop runs concurrently on
-                            // the same single-threaded LocalSet (interleaved, never
-                            // parallel, so the shard-local RefCells stay single-threaded).
-                            let drain_task =
-                                tokio::task::spawn_local(drain(index, inbox, drain_shutdown));
-                            serve_loop(conn_rx, &serve, shard, &shutdown).await;
-                            // GRACEFUL DRAIN-TASK JOIN (#139, SHUTDOWN.md): the serve loop has
-                            // returned, so the shard is stopping. AWAIT the drain task before this
-                            // `block_on` returns (which would otherwise DROP the fire-and-forget drain
-                            // task the instant the serve loop ends, cancelling a half-run save-on-exit
-                            // on shard 0). The drain loop now watches the shutdown flag and RETURNS
-                            // promptly on a graceful stop: once the save is over, or after a brief
-                            // bounded drain if there is none. It is still BOUNDED by
-                            // `drain_task_grace` as a final backstop: a wedged drain task can never trap
-                            // shutdown -- on the deadline we proceed and the drop cancels whatever is
-                            // left. On a committed cutover exit (#638) this is the SHORT
-                            // `CUTOVER_DRAIN_GRACE` (the NEW already promoted state@E).
-                            let drain_grace = tokio::time::sleep(cfg.active_drain_task_grace());
-                            tokio::pin!(drain_grace);
-                            tokio::select! {
-                                _ = drain_task => {}
-                                () = &mut drain_grace => {
-                                    tracing::warn!(
-                                        "shard {index}: drain task did not finish within the grace \
-                                         window; proceeding with shutdown"
-                                    );
-                                }
-                            }
-                        });
-                    }));
-                    if let Err(panic) = result {
-                        // shard_died counter: PR-1 has no metrics registry yet, so
-                        // this is a local tally logged on the way out; the registry
-                        // wiring (OBSERVABILITY.md #152) reads it later.
-                        let shard_died: u64 = 1;
-                        tracing::error!(
-                            "shard {index}: serve loop panicked (shard_died={shard_died}); \
-                             shard thread exiting"
+            let (serve, drain, cfg) = (serve.clone(), drain.clone(), cfg.clone());
+            let shutdown = Arc::clone(&shutdown);
+            let life = move || -> ShardLife {
+                Box::pin(async move {
+                    // The drain task comes first: a shard may own keys and never get a connection. The two
+                    // take turns on this thread, they never run side by side.
+                    let drain_task = drain(index, inbox, Arc::clone(&shutdown));
+                    let drain_task = tokio::task::spawn_local(drain_task);
+                    serve_loop(accepted, &serve, shard, &shutdown).await;
+                    // It sees the shutdown flag, too, and ends when it has finished what it has to do, the
+                    // final save for example. That would be lost if this didn't wait. But no task may keep
+                    // the server from stopping.
+                    let grace = cfg.drain_task_grace;
+                    if tokio::time::timeout(grace, drain_task).await.is_err() {
+                        tracing::warn!(
+                            "shard {index}: drain task did not finish within the grace window; \
+                             proceeding with shutdown"
                         );
-                        std::panic::resume_unwind(panic);
                     }
-                })?;
-            handles.push(handle);
+                })
+            };
+            let thread = std::thread::Builder::new().name(format!("ironcache-shard-{index}"));
+            handles.push(thread.spawn(move || run_shard(index, event_loop, life))?);
         }
 
         Ok(ShardSet {
             shutdown,
             handles,
-            #[cfg(unix)]
-            client_listener_fds,
+            listeners: weak_listeners,
         })
     }
 
-    /// Build the event loops of `total` shards: a current-thread runtime for each.
-    fn build_runtimes(total: usize) -> std::io::Result<Vec<tokio::runtime::Runtime>> {
-        let build = |index: usize| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            runtime.map_err(|e| {
-                let why = format!("cannot start the event loop of shard {index} of {total}: {e}");
-                std::io::Error::new(e.kind(), why)
-            })
-        };
-        (0..total).map(build).collect()
-    }
-
-    /// The single acceptor's loop: accept on the one listener and round-robin each
-    /// connection to a shard's channel. Runs on a dedicated OS thread with NO tokio
-    /// runtime (plain blocking `std` accept).
-    ///
-    /// The listener is set non-blocking so the loop can observe the shutdown flag
-    /// between polls instead of parking forever in `accept()` while no connection
-    /// arrives: on `WouldBlock` it sleeps briefly (a 1ms poll, not a hot spin) and
-    /// re-checks shutdown. On shutdown it stops accepting and returns, which drops
-    /// every shard sender; each shard's `recv()` then observes channel-closed and
-    /// proceeds to drain (SHUTDOWN.md).
-    fn acceptor_loop(
-        listener: &std::net::TcpListener,
-        conn_senders: &[tokio::sync::mpsc::UnboundedSender<std::net::TcpStream>],
-        shutdown: &Arc<AtomicBool>,
+    /// Run a shard in its thread. If it panics, that is logged, and whoever joins the thread gets the panic.
+    fn run_shard(
+        index: usize,
+        event_loop: impl FnOnce(ShardLife),
+        life: impl FnOnce() -> ShardLife,
     ) {
-        // Non-blocking so a quiet listener cannot keep us from seeing shutdown.
-        if let Err(e) = listener.set_nonblocking(true) {
-            tracing::warn!("acceptor: set_nonblocking failed: {e}; shutdown may be delayed");
+        let run = std::panic::AssertUnwindSafe(|| event_loop(life()));
+        if let Err(panic) = std::panic::catch_unwind(run) {
+            tracing::error!("shard {index}: it panicked; its thread ends");
+            std::panic::resume_unwind(panic);
         }
-        let poll = Duration::from_millis(1);
-        let mut next: usize = 0;
-        let n = conn_senders.len().max(1);
-        while !shutdown.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _peer)) => {
-                    // Disable Nagle here so it is set regardless of which shard
-                    // adopts the socket; request/reply caches want low latency.
-                    let _ = stream.set_nodelay(true);
-                    // Round-robin to the next shard. A plain integer counter (NOT
-                    // rand): deterministic spread, no entropy needed.
-                    let target = next % n;
-                    next = next.wrapping_add(1);
-                    // If a shard thread is gone (its receiver dropped) the send
-                    // fails; skip that connection rather than crash the acceptor.
-                    if let Err(e) = conn_senders[target].send(stream) {
-                        tracing::warn!("acceptor: shard {target} channel closed: {e}");
-                    }
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // No pending connection: nap briefly, then re-check shutdown.
-                    std::thread::sleep(poll);
-                }
-                Err(e) => {
-                    // Transient accept errors (e.g. EMFILE) should not kill the
-                    // acceptor; back off briefly and continue.
-                    tracing::warn!("acceptor: accept error: {e}");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-        // Returning drops `conn_senders`, closing every shard channel so the shard
-        // serve loops observe channel-closed and move on to drain.
     }
 
     /// SHARD-OWNER binding (#517): bind ONE listener per shard at `bind.port() + i`, in shard order.
@@ -536,16 +386,13 @@ mod tokio_bootstrap {
     /// fundamentally incompatible, so reject the combo loudly (mirroring the io_uring guard in
     /// `Config::validate`). A malformed activation env -> `Err` -> treated as inactive, and
     /// `listener_for` then self-binds, which is correct here.
-    fn bind_shard_owner_listeners(
-        bind: std::net::SocketAddr,
-        total: usize,
-    ) -> std::io::Result<Vec<std::net::TcpListener>> {
+    fn bind_shard_owner_listeners(bind: SocketAddr, total: usize) -> io::Result<Vec<TcpListener>> {
         if crate::listen_fds::from_env()
             .map(|fds| !fds.is_empty())
             .unwrap_or(false)
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
                 "shard-owners mode is incompatible with systemd socket activation (LISTEN_FDS): it \
                  needs N distinct self-bound ports, but activation supplies one inherited socket for \
                  one port",
@@ -554,11 +401,11 @@ mod tokio_bootstrap {
         let mut listeners = Vec::with_capacity(total);
         for index in 0..total {
             let offset = u16::try_from(index).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "shard index exceeds u16")
+                io::Error::new(io::ErrorKind::InvalidInput, "shard index exceeds u16")
             })?;
             let port = bind.port().checked_add(offset).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
                     format!(
                         "shard-owner port {} + shard {index} overflows u16 (lower the base port or \
                          the shard count)",
@@ -566,159 +413,157 @@ mod tokio_bootstrap {
                     ),
                 )
             })?;
-            listeners.push(listener_for(std::net::SocketAddr::new(bind.ip(), port))?);
+            listeners.push(listener_for(SocketAddr::new(bind.ip(), port))?);
         }
         Ok(listeners)
     }
 
-    /// SHARD-OWNER acceptor (#517): owns ONE per-shard listener and hands EVERY accepted connection
-    /// to a SINGLE shard's channel (no round-robin) -- so a connection dialed to shard `i`'s port
-    /// homes on shard `i`. Otherwise identical to [`acceptor_loop`] (blocking `std` accept with a
-    /// shutdown-aware poll, Nagle off, back-off on transient errors). When `sender` is gone (the shard
-    /// thread exited) the send fails and the connection is dropped rather than crashing the acceptor.
-    fn single_shard_acceptor_loop(
-        listener: &std::net::TcpListener,
-        sender: &tokio::sync::mpsc::UnboundedSender<std::net::TcpStream>,
+    /// Start the threads that accept connections, one for each listening socket. A shard-owner's one hands all
+    /// of its connections to that shard, so a client that dials the port of a key's owner lands there. Else
+    /// there is one for all shards, which get the connections in turn.
+    ///
+    /// They are plain threads without an event loop. Only they have the `shards` for long: a shard sees by
+    /// its channel being closed that there is no acceptor any more.
+    fn start_acceptors(
+        cfg: &ShardConfig,
+        listeners: Vec<Arc<TcpListener>>,
+        shards: &[UnboundedSender<TcpStream>],
         shutdown: &Arc<AtomicBool>,
+    ) -> io::Result<Vec<JoinHandle<()>>> {
+        let mut handles = Vec::with_capacity(listeners.len());
+        let shards = shards.chunks(shards.len() / listeners.len());
+        for (index, (listener, shards)) in listeners.into_iter().zip(shards).enumerate() {
+            let (shards, gate) = (shards.to_vec(), cfg.accept_gate.clone());
+            let shutdown = Arc::clone(shutdown);
+            let thread = std::thread::Builder::new().name(format!("ironcache-acceptor-{index}"));
+            handles.push(thread.spawn(move || accept_loop(&listener, &shards, &gate, &shutdown))?);
+        }
+        Ok(handles)
+    }
+
+    /// Accept connections until the server stops, and hand them to the `shards` in turn.
+    ///
+    /// It never waits in `accept`, because it has to see the end and the gate as well. A nap of 1 ms is far
+    /// from a busy loop, and only makes the first connection after a quiet moment wait.
+    fn accept_loop(
+        listener: &TcpListener,
+        shards: &[UnboundedSender<TcpStream>],
+        gate: &AcceptGate,
+        shutdown: &AtomicBool,
     ) {
         if let Err(e) = listener.set_nonblocking(true) {
-            tracing::warn!(
-                "shard-owner acceptor: set_nonblocking failed: {e}; shutdown may be delayed"
-            );
+            tracing::warn!("acceptor: set_nonblocking failed: {e}; shutdown may be delayed");
         }
-        let poll = Duration::from_millis(1);
+        // A plain counter and no chance: an even spread needs no more.
+        let mut turns = (0..shards.len()).cycle();
         while !shutdown.load(Ordering::Relaxed) {
+            if !gate.is_open() {
+                std::thread::sleep(POLL);
+                continue;
+            }
             match listener.accept() {
-                Ok((stream, _peer)) => {
-                    let _ = stream.set_nodelay(true);
-                    if let Err(e) = sender.send(stream) {
-                        tracing::warn!("shard-owner acceptor: shard channel closed: {e}");
+                Ok((connection, _peer)) => {
+                    // Whoever asks and waits for the answer wants no delay by Nagle's algorithm.
+                    let _ = connection.set_nodelay(true);
+                    let shard = turns.next().unwrap_or(0);
+                    // A shard that has died can't have it. That is no reason to die as well.
+                    if let Err(e) = shards[shard].send(connection) {
+                        tracing::warn!("acceptor: shard {shard} channel closed: {e}");
                     }
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(poll);
-                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(POLL),
+                // Too many open files for example: that may be over soon.
                 Err(e) => {
-                    tracing::warn!("shard-owner acceptor: accept error: {e}");
+                    tracing::warn!("acceptor: accept error: {e}");
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }
-        // Returning drops `sender`, closing this shard's channel so its serve loop drains.
     }
 
-    /// The shard's serve loop: instead of accepting, it AWAITS its connection
-    /// channel for `std::net::TcpStream`s handed over by the acceptor, adopts each
-    /// onto THIS shard's tokio reactor, and spawns `serve` per connection on the
-    /// shard-local `LocalSet`. Runs concurrently with the drain loop on the same
-    /// single-threaded executor.
+    /// How many connections a shard has. Only its own thread counts, so this needs no atomics (ADR-0002).
+    type LiveTasks = Rc<Cell<usize>>;
+
+    /// Counts a connection for as long as its task is there, whichever way that ends.
+    struct LiveGuard(LiveTasks);
+
+    impl LiveGuard {
+        fn new(live: &LiveTasks) -> Self {
+            live.set(live.get() + 1);
+            LiveGuard(Rc::clone(live))
+        }
+    }
+
+    impl Drop for LiveGuard {
+        fn drop(&mut self) {
+            self.0.set(self.0.get().saturating_sub(1));
+        }
+    }
+
+    /// Serve the connections that the acceptor hands to this shard, until the server stops. Each lives its
+    /// whole life on this thread (ADR-0002).
     async fn serve_loop<S, Fut>(
-        mut conn_rx: tokio::sync::mpsc::UnboundedReceiver<std::net::TcpStream>,
+        mut accepted: UnboundedReceiver<TcpStream>,
         serve: &S,
         shard: ShardId,
         shutdown: &Arc<AtomicBool>,
     ) where
-        S: Fn(TokioRuntime, tokio::net::TcpStream, ShardId, Arc<AtomicBool>) -> Fut
-            + Clone
-            + 'static,
+        S: Fn(TcpStream, ShardId, Arc<AtomicBool>) -> io::Result<Fut>,
         Fut: Future<Output = ()> + 'static,
     {
-        // Core-local count of in-flight connection tasks, for the bounded drain.
-        let live: LiveTasks = Rc::new(Cell::new(0));
-
+        let live = LiveTasks::default();
         while !shutdown.load(Ordering::Relaxed) {
-            // Race the channel recv against a short timer so a shutdown is observed
-            // even when no new connection arrives (the acceptor also closes the
-            // channel on shutdown, which `recv()` reports as `None`).
-            tokio::select! {
-                maybe = conn_rx.recv() => {
-                    match maybe {
-                        Some(std_stream) => {
-                            // Adopt the connection onto THIS shard's reactor: the
-                            // socket must be non-blocking for tokio, then `from_std`
-                            // registers it with this thread's runtime so all of its
-                            // I/O readiness lives on this core (ADR-0002). That
-                            // registration is the whole point of the userspace
-                            // hand-off: it distributes connections across cores.
-                            if let Err(e) = std_stream.set_nonblocking(true) {
-                                tracing::warn!("shard {}: set_nonblocking failed: {e}; dropping connection", shard.index);
-                                continue;
-                            }
-                            let stream = match tokio::net::TcpStream::from_std(std_stream) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    tracing::warn!("shard {}: from_std failed: {e}; dropping connection", shard.index);
-                                    continue;
-                                }
-                            };
-                            // Hand the per-connection serve closure a clone of the SAME shutdown
-                            // flag the acceptor + drain loop watch (#543), so a serve loop that
-                            // parks (e.g. a subscriber idle-waiting on its push channel) can race
-                            // it and close promptly on a graceful stop rather than lingering until
-                            // the drain grace elapses.
-                            let fut = serve(TokioRuntime::new(), stream, shard, Arc::clone(shutdown));
-                            // Track this connection for the drain: bump the live
-                            // count, and decrement via a drop guard when the task
-                            // ends (including on panic).
-                            live.set(live.get() + 1);
-                            let guard = LiveGuard(Rc::clone(&live));
-                            // Pin to this shard's LocalSet: the connection lives
-                            // its whole life on this core (ADR-0002).
-                            tokio::task::spawn_local(async move {
-                                let _guard = guard;
-                                fut.await;
-                            });
-                        }
-                        None => {
-                            // The acceptor dropped its sender (shutdown). Stop taking
-                            // new connections and fall through to the drain.
-                            break;
-                        }
-                    }
+            // It also has to see the end when nobody connects.
+            let connection = tokio::select! {
+                connection = accepted.recv() => connection,
+                () = tokio::time::sleep(Duration::from_millis(100)) => continue,
+            };
+            // The acceptor is gone: the server stops.
+            let Some(connection) = connection else { break };
+            match serve(connection, shard, Arc::clone(shutdown)) {
+                Ok(serving) => {
+                    let guard = LiveGuard::new(&live);
+                    tokio::task::spawn_local(async move {
+                        let _guard = guard;
+                        serving.await;
+                    });
                 }
-                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                Err(e) => tracing::warn!(
+                    "shard {}: cannot take in a connection, so it is closed: {e}",
+                    shard.index
+                ),
             }
         }
-
-        // Shutdown observed: stop taking new connections (loop exited) and drain
-        // in-flight connection tasks up to the grace deadline. We poll the live
-        // count on a short tick rather than collecting JoinHandles, which keeps this
-        // O(1) in bookkeeping and works with the fire-and-forget spawn_local model.
         drain_live_tasks(&live, shard).await;
     }
 
-    /// Await the shard's in-flight connection tasks until the live count reaches
-    /// zero or the active drain grace window elapses, then return. Bounded by design
-    /// (SHUTDOWN.md): a slow/stuck client cannot block shutdown forever. On a normal
-    /// SIGINT/SIGTERM stop the window is the full [`DRAIN_GRACE`] (unchanged); on a
-    /// COMMITTED streamed-cutover exit (#638) it is the SHORT `CUTOVER_DRAIN_GRACE`, so
-    /// the OLD closes its (already-quiesced) client connections promptly and a client
-    /// retrying `-LOADING` reconnects to the NEW immediately (sub-second write stall).
+    /// Give the connections that are still there time to finish (SHUTDOWN.md): until all of them are gone,
+    /// but no longer than [`DRAIN_GRACE`], because a slow client must not keep the server from stopping.
     async fn drain_live_tasks(live: &LiveTasks, shard: ShardId) {
-        if live.get() == 0 {
-            return;
-        }
-        let deadline = tokio::time::Instant::now() + active_drain_grace();
-        let tick = Duration::from_millis(20);
-        while live.get() > 0 {
-            if tokio::time::Instant::now() >= deadline {
-                tracing::warn!(
-                    "shard {}: drain grace elapsed with {} connection task(s) still live; \
-                     proceeding with shutdown",
-                    shard.index,
-                    live.get()
-                );
-                break;
+        let all_gone = async {
+            while live.get() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            // Yield to the LocalSet so the in-flight connection tasks make progress
-            // and their drop guards decrement the live count.
-            tokio::time::sleep(tick).await;
+        };
+        let in_time = tokio::time::timeout(DRAIN_GRACE, all_gone).await;
+        if in_time.is_err() {
+            tracing::warn!(
+                "shard {}: drain grace elapsed with {} connection task(s) still live; proceeding with \
+                 shutdown",
+                shard.index,
+                live.get()
+            );
         }
     }
 }
 
 #[cfg(feature = "tokio")]
-pub use tokio_bootstrap::run_shards;
+pub use start::run_shards;
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "io_uring", feature = "io_uring_raw")
+))]
+pub(crate) use start::{ShardLife, start_shards};
 
 #[cfg(test)]
 mod tests {
@@ -736,47 +581,76 @@ mod tests {
         assert_eq!(s.total, 4);
     }
 
-    /// #638 PR-1: [`ShardSet::client_listener_fds`] exposes the RESP client listener fd captured at
-    /// bind time, and the listener is STILL ALIVE (adoptable) -- the acceptor keeps it open, so a
-    /// later cutover host can hand it to a receiver sibling for the no-RST inherited-listener handoff.
+    /// A server that greets everybody who connects.
+    #[cfg(all(unix, feature = "tokio"))]
+    macro_rules! greeting_server {
+        ($run_shards:path) => {
+            |cfg| {
+                $run_shards(
+                    cfg,
+                    |rt, stream, _, _| greet(rt, stream),
+                    vec![(), ()],
+                    |_, (), _| async {},
+                )
+            }
+        };
+    }
+
+    #[cfg(all(unix, feature = "tokio"))]
+    async fn greet<R: crate::Runtime<Buf = Vec<u8>>>(rt: R, mut stream: R::Stream) {
+        let _ = rt.send(&mut stream, b"hello".to_vec()).await;
+    }
+
     #[cfg(all(unix, feature = "tokio"))]
     #[test]
-    fn client_listener_fds_exposes_a_live_listener() {
-        use crate::TokioRuntime;
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    fn connections_wait_while_the_gate_is_closed() {
+        check_the_gate(greeting_server!(run_shards));
+    }
 
-        // Bind an ephemeral loopback port (0) so the test never collides with a fixed port.
-        let cfg = ShardConfig {
-            shards: 1,
-            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    #[cfg(all(target_os = "linux", feature = "io_uring"))]
+    #[test]
+    fn connections_wait_while_the_gate_is_closed_with_io_uring() {
+        check_the_gate(greeting_server!(crate::run_shards_uring));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "io_uring_raw"))]
+    #[test]
+    fn connections_wait_while_the_gate_is_closed_with_raw_io_uring() {
+        check_the_gate(greeting_server!(crate::run_shards_raw_uring));
+    }
+
+    #[cfg(all(unix, feature = "tokio"))]
+    fn check_the_gate(start: impl FnOnce(&ShardConfig) -> std::io::Result<ShardSet>) {
+        use std::io::Read as _;
+        use std::net::TcpStream;
+
+        let gate = AcceptGate::new(false);
+        let set = start(&ShardConfig {
+            shards: 2,
+            bind: "127.0.0.1:0".parse().unwrap(),
             shard_owner_ports: false,
             drain_task_grace: DRAIN_GRACE,
+            accept_gate: gate.clone(),
+        })
+        .unwrap();
+        let address = set.listener().unwrap().local_addr().unwrap();
+
+        let is_greeted_within = |mut client: &TcpStream, limit: Duration| {
+            client.set_read_timeout(Some(limit)).unwrap();
+            client.read_exact(&mut [0; 5]).is_ok()
         };
-        let serve = |_rt: TokioRuntime,
-                     _s: tokio::net::TcpStream,
-                     _shard: ShardId,
-                     _sd: Arc<AtomicBool>| async {};
-        let drain = |_idx: usize, _inbox: (), _sd: Arc<AtomicBool>| async {};
-        let set = run_shards(&cfg, serve, vec![()], drain).expect("run_shards binds one listener");
-
-        let fds = set.client_listener_fds();
-        assert_eq!(
-            fds.len(),
-            1,
-            "the default single-acceptor mode exposes exactly one client listener fd"
-        );
-        let fd = fds[0];
-        assert!(fd >= 0, "the exposed value is a real file descriptor");
-        // The listener is STILL ALIVE / adoptable: the acceptor thread holds it open, so F_GETFD
-        // succeeds on the fd we handed out (a closed fd would return EBADF, i.e. < 0).
-        // SAFETY: F_GETFD only reads the descriptor's flags; it neither takes ownership of the fd
-        // nor mutates the socket, so it cannot disturb the acceptor that owns it.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        assert!(
-            flags >= 0,
-            "the exposed client-listener fd is live (F_GETFD ok), so a sibling can inherit it"
-        );
-
-        set.shutdown_and_join().expect("clean shutdown");
+        for _ in 0..2 {
+            // Nobody is refused.
+            let clients = [(); 4].map(|()| TcpStream::connect(address).unwrap());
+            assert!(!is_greeted_within(&clients[0], Duration::from_millis(100)));
+            gate.open();
+            for client in &clients {
+                assert!(is_greeted_within(client, Duration::from_secs(20)));
+            }
+            gate.close();
+            // The acceptor may have been past the gate already.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        set.shutdown_and_join().unwrap();
     }
 }

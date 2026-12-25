@@ -7,9 +7,8 @@
 use super::{
     BlockPark, First, HomeShard, Place, ShardState, ShardStoreImpl, ascii_upper, begin_blocking,
     deregister_all_subscriptions, encode_into, handle_acl_command, handle_persist_command,
-    handle_request, handle_shutdown_command, is_serving, is_shard_loading, node_keyspace,
-    route_in_multi, run_by_itself, try_handle_pubsub, try_raft_cluster_mutator,
-    watch_across_shards,
+    handle_request, handle_shutdown_command, is_shard_loading, node_keyspace, route_in_multi,
+    run_by_itself, try_handle_pubsub, try_raft_cluster_mutator, watch_across_shards,
 };
 use crate::coordinator;
 use ironcache_env::{Clock, Monotonic, SystemEnv};
@@ -719,20 +718,6 @@ fn refusal(
     request: &Request,
     planned: Option<ErrorReply>,
 ) -> Option<(ErrorReply, bool)> {
-    // -- THE GLOBAL SERVE GATE (#391 PR-5 streamed live-cutover). Until THIS process has COMMITTED the
-    // cross-shard cutover, a client must not read a half-loaded or not-yet-committed store. `is_serving`
-    // is a single process-global relaxed load that is `true` on every normal (non-handoff) boot; it is
-    // `false` ONLY on a streamed-handoff RECEIVER boot, and flips to `true` EXACTLY ONCE, atomically for
-    // all shards (one global bool, no per-shard stagger), on the PR-4 `Committed` transition
-    // (`upgrade::commit::begin_serving_on_commit`). That flip happens only AFTER the OLD released write
-    // authority (permanent quiesce, PR-4), so no write is ever double-acked across the cutover. The
-    // connection stays OPEN so the client retries against whichever process ends up authoritative. In
-    // production the orchestrator (PR-6) keeps the NEW's acceptor closed until the flip, so this gate is
-    // defense-in-depth that never fires on the normal path.
-    if !is_serving() {
-        return Some((ErrorReply::loading(), false));
-    }
-
     // -- LOGIN. The plan has asked this already, before it looked at any key. It is asked again, because the
     // parked hops may have taken a moment since then, and somebody may have set a password meanwhile.
     if ironcache_server::must_log_in(ctx, conn, cmd_upper) {
@@ -768,19 +753,14 @@ fn refusal(
         return Some((error, false));
     }
 
-    // -- THE `-LOADING` WRITE-QUIESCE GATE (#391 streamed live-cutover, Decision 2 Option C).
-    // While THIS shard is quiescing for the final delta cut, reject every client MUTATOR HERE, and so
-    // BEFORE the store's write funnel assigns the write a ring offset. That is what makes "a client
-    // write is acked only if its offset <= E" structural: the write never reaches the ring, so it
-    // can never land above the latched cut offset. Reads (and admin like PING/INFO) flow straight
-    // through. The write classifier is the SAME [`ironcache_server::request_is_write_for_pause`] the
-    // CLIENT PAUSE gate uses, so the MULTI/EXEC convention matches exactly: a command merely being
-    // QUEUED inside a MULTI is not a write here (it is held at its EXEC), and an EXEC whose staged
-    // batch contains any write IS a write (so the whole transaction is rejected, never partially
-    // applied above E). DEFAULT (not quiescing) is near-free: `is_shard_loading`
-    // is a single core-local `Cell<bool>` load that short-circuits the `&&`. This is DELIBERATELY not
-    // CLIENT PAUSE: a paused write applies AFTER the window (at an offset > E, lost by the cut), whereas
-    // this REJECTS it so the client retries against whichever process ends up authoritative.
+    // -- NO WRITES AT THE MOMENT: a new process is about to take over from this one ([`crate::live_upgrade`]),
+    // or the save before the end has begun. What changes now would be in neither, so a client must not hear that
+    // it was done. Reads (and admin like PING/INFO) go on. The write classifier is the SAME
+    // [`ironcache_server::request_is_write_for_pause`] the CLIENT PAUSE gate uses: a command merely being QUEUED
+    // inside a MULTI is not a write here (it is held at its EXEC), and an EXEC whose staged batch contains any
+    // write IS a write, so the whole transaction is refused. Normally this is a core-local `Cell<bool>` load and
+    // one relaxed load that short-circuit the `&&`. This is DELIBERATELY not CLIENT PAUSE: a paused write would
+    // be done later, by a process that has nothing to say any more.
     let is_held = is_shard_loading()
         && ironcache_server::request_is_write_for_pause(cmd_upper, conn.in_multi, &conn.queued);
     is_held.then(|| (ErrorReply::loading(), false))
