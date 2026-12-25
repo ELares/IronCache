@@ -189,16 +189,18 @@ fn reference_console_aclfile_loads_and_enforces_least_privilege() {
             vec!["KEYS", "*"],
             vec!["SWAPDB", "0", "1"],
             vec!["DEBUG", "SLEEP", "0"],
-            vec!["MIGRATE", "127.0.0.1", "6399", "k", "0", "50"],
             vec!["RESTORE", "k", "0", "x"],
-            vec!["MOVE", "k", "1"],
-            vec!["HOTKEYS"],
+            vec!["SORT", "k"],
+            vec!["HOTKEYS", "GET"],
+            vec!["LATENCY", "RESET"],
+            vec!["PFDEBUG", "TODENSE", "k"],
             vec!["CLIENT", "KILL", "ID", "1"], // may LIST clients, not KILL
             vec!["SLOWLOG", "RESET"],          // +slowlog|get does not include the log wipe
             vec!["CONFIG", "REWRITE"],         // +config|get|set does not include REWRITE
             vec!["CLUSTER", "ADDSLOTS", "1"],  // destructive slot mutator, not granted
             vec!["CLUSTER", "RESET", "HARD"],  // hard cluster reset, not granted
             vec!["ACL", "SETUSER", "x", "on", "+@all"], // no +acl: cannot self-escalate
+            vec!["ACL", "LIST"],               // shows the digests of all passwords
         ] {
             let reply = cmd(&mut adm, &denied).await;
             assert!(

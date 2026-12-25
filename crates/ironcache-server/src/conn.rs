@@ -47,8 +47,8 @@ pub struct ConnState {
     pub proto: ProtoVersion,
     /// The selected logical database index.
     pub db: u32,
-    /// Its last command, for [`Activity::cmd`].
-    pub last_command: u64,
+    /// The [`command_number`](crate::command_stats::command_number) of its last command.
+    pub last_command: usize,
     /// `CLIENT REPLY`: which replies the client wants.
     pub reply_mode: ReplyMode,
     /// `CLIENT NO-EVICT ON`.
@@ -297,7 +297,7 @@ impl ConnState {
             redir: tracking
                 .and_then(|tracking| tracking.redirect.as_ref())
                 .map_or(0, |target| target.id),
-            cmd: self.last_command,
+            cmd: self.last_command as u64,
         });
     }
 

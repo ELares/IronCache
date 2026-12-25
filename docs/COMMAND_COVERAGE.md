@@ -13,7 +13,7 @@ file), which is also what a live server projects through introspection:
 
 ```sh
 redis-cli -p 6379 COMMAND COUNT   # the number of client-facing commands (207)
-redis-cli -p 6379 COMMAND LIST    # the full name list
+redis-cli -p 6379 COMMAND LIST    # the full name list, with all subcommands
 redis-cli -p 6379 COMMAND INFO GET
 ```
 
@@ -51,8 +51,18 @@ hottest keys; `MSETEX` is a multi-set with a shared expiry; `DELIFEQ` is a compa
 The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 commands, and `HGETEX` /
 `HGETDEL` / `HSETEX` those of Redis 8.
 
+Some subcommands of Redis 7.4 are missing: `ACL DRYRUN` and `LOG`, `CLUSTER COUNT-FAILURE-REPORTS`,
+`LINKS`, `MYSHARDID`, `REPLICAS`, `SAVECONFIG` and `SLAVES`, `COMMAND GETKEYSANDFLAGS`, `LATENCY
+HISTOGRAM`, `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an empty map.
+
 ## Notable behavior notes
 
+- **What cannot run is refused in the words of Redis**, before it has done anything, and dooms the
+  transaction it is in. If there are two reasons, the other one may be named: a client that has to log in
+  hears of nothing else ([PROTOCOL.md](design/PROTOCOL.md)).
+- **`COMMAND` and the ACL categories** describe each command and subcommand as Redis 7.4 does: words,
+  flags, places of the keys, categories. A `CLUSTER REPLICATE` takes the slots after the node, and a
+  client may start a subscription when the memory is full.
 - **Transactions take any keys of a node.** The keys of a `MULTI`/`EXEC` block and of its `WATCH` may
   be on any shard, and neither another transaction nor a command about a single key sees only some
   of its changes ([TRANSACTIONS.md](design/TRANSACTIONS.md)). In cluster mode the node has to own all

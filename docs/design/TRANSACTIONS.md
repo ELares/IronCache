@@ -28,9 +28,10 @@ mechanics themselves (COORDINATOR.md #29).
   staged batch as one atomic unit with no interleaving from other connections; the
   late apply keeps the queue cheap and holds no keys until commit. DISCARD drops
   the queue and leaves transaction state without applying anything.
-- A command that fails validation at queue time (unknown command, wrong arity)
-  marks the transaction dirty; EXEC then refuses the whole batch with an error and
-  applies nothing, faithful to Redis. This is distinct from a runtime error below.
+- A command that is refused at queue time, for whatever reason (PROTOCOL.md, "What can
+  refuse a command": unknown command, wrong arity, no right to it, ...), marks the
+  transaction dirty; EXEC then refuses the whole batch with an error and applies
+  nothing, faithful to Redis. This is distinct from a runtime error below.
 
 ### No rollback on runtime errors
 
@@ -109,6 +110,8 @@ way without a `MULTI` (COORDINATOR.md, "Commands with several keys").
   shards that it adds data to first evict what the policy lets them. Once it runs it is not
   refused any more, however much it adds.
 - A shard that does not answer, which happens only while the server shuts down, refuses too.
+- An `EXEC` that is refused itself (`EXEC now` has a word too many) gets `EXECABORT Transaction
+  discarded because of: ` and the reason, too, and the transaction is over.
 - The rights of the user are checked again as well. A command they no longer allow gets
   `NOPERM` as its reply, and the others run.
 

@@ -7,7 +7,7 @@ use super::{ShardState, ascii_upper, is_subscribe_command};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_protocol::{ErrorReply, errors_in};
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, Request, command_code};
+use ironcache_server::{ConnState, Request, command_number, was_refused};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -17,14 +17,14 @@ use std::rc::Rc;
 /// command's measured micros (shared with the slowlog timing read). A few relaxed atomic adds, no lock
 /// and no allocation.
 ///
-/// Returns the command for [`ConnState::last_command`].
+/// Returns the number of the command, for [`ConnState::last_command`].
 pub(crate) fn record_command_stats(
     state_rc: &Rc<RefCell<ShardState>>,
     request: &Request,
     out_before: usize,
     out: &[u8],
     elapsed_us: u64,
-) -> u64 {
+) -> usize {
     let state = state_rc.borrow();
     let counters = &state.counters;
     // LATENCY HISTOGRAM (#546): the operator-facing tail-latency view (p99/p99.9 graphable from
@@ -43,25 +43,22 @@ pub(crate) fn record_command_stats(
             counters.on_error(code as usize);
         }
     }
-    // An unknown command has no name to be counted under.
-    let index = ironcache_server::command_stat_index(&cmd_upper);
-    index.map_or(0, |index| {
-        counters.on_command_stat(index, elapsed_us, failed);
-        command_code(index, &cmd_upper, request)
-    })
+    let number = command_number(&cmd_upper, request);
+    // What does not exist has no name to be counted under.
+    if number != 0 {
+        if failed && was_refused(&cmd_upper, request, reply) {
+            counters.on_command_refused(number);
+        } else {
+            counters.on_command_stat(number, elapsed_us, failed);
+        }
+    }
+    number
 }
 
 /// Count an error that a client is sent for another reason than a command that has just run.
 pub(crate) fn count_error(state_rc: &Rc<RefCell<ShardState>>, error: &ErrorReply) {
     let kind = error.code() as usize;
     state_rc.borrow().counters.on_error(kind);
-}
-
-/// `request` for [`ConnState::last_command`], if it has not run yet.
-pub(crate) fn code_of(request: &Request) -> u64 {
-    let cmd_upper = ascii_upper(request.command());
-    let index = ironcache_server::command_stat_index(&cmd_upper);
-    index.map_or(0, |index| command_code(index, &cmd_upper, request))
 }
 
 /// Whether the client does not want the reply to `request`, which is `reply` (`CLIENT REPLY`). This has to be

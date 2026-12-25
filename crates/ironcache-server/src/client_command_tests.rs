@@ -2,10 +2,11 @@
 //! `CLIENT` on a connection that sees others. What it does to their connections is in
 //! `crates/ironcache/tests/client_command.rs`.
 //!
-//! The answers are those of Redis 7.4.9, except for a subcommand that does not exist.
+//! The answers are those of Redis 7.4.9.
 
 use super::*;
-use crate::command_spec::subcommands_of;
+use crate::command_spec::{Arity, check};
+use crate::subcommands::subcommands_of;
 use crate::tracking::Tracking;
 use ironcache_env::Clock;
 use ironcache_observe::ClientHandle;
@@ -49,30 +50,26 @@ impl Server {
     /// The answer to a command, as text.
     fn ask(&mut self, command: &str) -> String {
         let command: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
-        text(&cmd_client(
-            &self.ctx,
-            &mut self.conn,
-            &self.env,
-            &req(&command),
-        ))
+        let command = req(&command);
+        text(&match check(b"CLIENT", &command) {
+            Ok(_) => cmd_client(&self.ctx, &mut self.conn, &self.env, &command),
+            Err(error) => Value::error(error),
+        })
     }
 }
 
 #[test]
-fn the_acl_knows_the_subcommands_that_there_are() {
-    for spec in subcommands_of(b"CLIENT").unwrap() {
-        let name = String::from_utf8_lossy(spec.name);
-        let is_there = (0..3).any(|count| {
-            let command = format!("CLIENT {name}{}", " 1".repeat(count));
-            let answer = Server::new().ask(&command);
-            !answer.contains("unknown subcommand") && !answer.contains("wrong number of arguments")
-        });
-        assert!(is_there, "{name}");
+fn every_subcommand_has_an_answer_and_a_line_of_help() {
+    for sub in subcommands_of(b"CLIENT") {
+        let name = String::from_utf8_lossy(sub.name);
+        let (Arity::Exact(words) | Arity::Min(words)) = sub.arity;
+        let answer = Server::new().ask(&format!("CLIENT {name}{}", " 1".repeat(words - 2)));
+        assert!(!answer.contains("unknown subcommand"), "{name}: {answer}");
         assert!(Server::new().ask("CLIENT HELP").contains(&*name), "{name}");
     }
     assert_eq!(
         Server::new().ask("CLIENT BOGUS"),
-        "-ERR unknown subcommand or wrong number of arguments for 'BOGUS'. Try CLIENT HELP."
+        "-ERR unknown subcommand 'BOGUS'. Try CLIENT HELP."
     );
 }
 

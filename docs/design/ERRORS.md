@@ -52,7 +52,9 @@ because clients pattern-match them:
 
 - `WRONGTYPE Operation against a key holding the wrong kind of value`
 - `ERR unknown command '<name>', with args beginning with: ...`
-- `ERR wrong number of arguments for '<command>' command`
+- `ERR wrong number of arguments for '<command>' command`, with a subcommand written as in
+  `config|get`
+- `ERR unknown subcommand '<name>'. Try <COMMAND> HELP.`
 - `EXECABORT Transaction discarded because of previous errors.`
 - `NOPROTO` uses the EMITTED server string [hello-noproto-error], which is
   `NOPROTO unsupported protocol version` (from helloCommand in

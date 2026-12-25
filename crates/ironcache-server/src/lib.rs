@@ -20,6 +20,7 @@ pub mod cmd_bitmap;
 pub mod cmd_block;
 pub mod cmd_client;
 pub mod cmd_cluster;
+pub mod cmd_command;
 pub mod cmd_config;
 pub mod cmd_dump;
 pub mod cmd_expire;
@@ -31,16 +32,17 @@ pub mod cmd_list;
 pub mod cmd_set;
 pub mod cmd_sort;
 pub mod cmd_string;
-pub mod cmd_txn;
 pub mod cmd_util;
 pub mod cmd_zset;
 pub mod command_spec;
+pub mod command_stats;
 pub mod conn;
 pub mod dispatch;
 pub mod glob;
 pub mod memory;
 pub mod rdb;
 pub mod route;
+pub mod subcommands;
 pub mod tracking;
 
 // The ACL engine (#106): the runtime-mutable user registry + the user model + the rule
@@ -70,18 +72,19 @@ pub use cmd_block::{
 };
 pub use cmd_sort::{sort_patterns_stay, sort_reads_unnamed_keys};
 // The #89 single-source-of-truth command registry. `CommandClass` is also re-exported via
-// `route` (its legacy path) below; `Arity` is re-exported via `cmd_txn` (its legacy path).
+// `route` (its legacy path) below.
 pub use command_spec::{
     Arity, CommandSpec, ICCOUNTKEYSINSLOT, ICEXISTS, ICGETKEYSINSLOT, ICINFOKEYSPACE, ICPUBLISH,
-    ICPUBSUB, ICSPUBLISH, KeySpecKind, command_code, command_stat_index, is_write,
-    request_is_write_for_pause, spec_of,
+    ICPUBSUB, ICSPUBLISH, KeySpecKind, check, is_write, request_is_write_for_pause, spec_of,
 };
+pub use command_stats::{command_number, was_refused};
 pub use conn::{ConnState, with_its_own_memory};
 pub use dispatch::{
     EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE, MemoryFn,
     RollupFn, ServerContext, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce, acl_resolve_if_stale,
-    command_allowed_pre_auth, dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace,
-    dispatch_with_cmd, exec_denies, in_sync_replica_count, maybe_hot_swap_policy, parse_shutdown,
+    dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace, dispatch_with_cmd,
+    exec_denies, in_sync_replica_count, look_up, maybe_hot_swap_policy, must_log_in,
+    parse_shutdown, refuse, subscription_denies,
 };
 pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room, room_needed};
 pub use route::{

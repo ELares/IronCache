@@ -80,6 +80,31 @@ every mainstream client against the ~240-command expectation
   invalidation uses the `__redis__:invalidate` channel [resp2-invalidation-channel].
   The push delivery mechanism is detailed with the server-push design (#20).
 
+### What can refuse a command
+
+A command is refused before it has begun if
+
+1. the client still has to log in (`NOAUTH`),
+2. there is no such command or subcommand, or it has the wrong number of words,
+3. the user has no right to it (`NOPERM`, ACL.md),
+4. the client has subscribed to something under RESP2, and would take the reply for a message,
+5. it writes, and the server takes no more writes, because it is about to stop (`LOADING`),
+6. it cannot be in a transaction and there is one (`SAVE`, `SHUTDOWN`, the `SUBSCRIBE` family),
+7. the slots of its keys are on another node (`MOVED`, `ASK`, `CROSSSLOT`, `CLUSTERDOWN`),
+8. it writes, and too few replicas are up to date (`NOREPLICAS`),
+9. it adds data, and the memory is full (`OOM`, ADMISSION.md).
+
+If there are several reasons, the client hears of the first one in this order. Redis may name another.
+That the login comes first is on purpose: whoever has not logged in learns nothing else.
+
+A command that is refused has done nothing. It counts as rejected in `INFO commandstats`, and not as a
+call. In a `MULTI` it dooms the transaction, and an `EXEC` that is refused itself ends it
+(TRANSACTIONS.md). For the first two reasons a `CLIENT PAUSE` does not hold the refusal up.
+
+A line of a web request, `POST` or `Host:` in the place of a command, closes the connection without a
+reply, as in Redis. A web page can make the browser of somebody inside the network send a request to this
+port, and its body would be taken for commands otherwise.
+
 ## Open questions
 
 - Exact `RESET` semantics (what connection state it clears) pending the admin
@@ -95,6 +120,10 @@ every mainstream client against the ~240-command expectation
 - The differential oracle (#96/#97) diffs framing and reply shapes against pinned
   Valkey [valkey-resp-identical] in both proto modes.
 - Parser fuzzing and the hardening limits (#138) are merge-gating for this crate.
+- What will not run is refused in the words of Redis, inside a transaction and outside of
+  one (`tests/differential.rs`, `what_will_not_run_is_refused_as_in_redis`), without
+  waiting for the end of a pause, and a web request ends the connection
+  (`tests/command_table.rs`).
 
 ## References
 

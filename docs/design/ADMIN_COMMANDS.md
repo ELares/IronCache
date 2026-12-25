@@ -69,7 +69,7 @@ It also resolves the RESET semantics #15 left open.
   | `argv-mem`, `oll`, `omem` | always 0, since there is nothing here that they could be about |
   | `tot-mem` | the sum of `qbuf`, `qbuf-free`, `multi-mem` and `rbs` |
   | `events` | `r`, or `rw` while something is being sent |
-  | `cmd` | the last command, with its subcommand for `CLIENT`, `CLUSTER`, `CONFIG` and `SLOWLOG`. For a client that waits, the command that it waits for |
+  | `cmd` | the last command, with its subcommand if it has one (`config\|get`), or `NULL` if there is no such command. For a client that waits, the command that it waits for |
 
 - In a transaction Redis shows the state in the middle of it (`flags=x`, `cmd=exec`). Here
   the transaction has been taken from the connection by then, and `CLIENT INFO` in a
@@ -150,18 +150,19 @@ It also resolves the RESET semantics #15 left open.
   COUNT` returns an integer; `COMMAND GETKEYS` returns the array of keys a given
   full invocation would touch; `COMMAND DOCS` returns a map of command name to its
   documentation. A non-existent command yields `nil` in its `COMMAND INFO` slot.
-- The table is generated from one in-binary command-spec registry (the per-command
-  semantics owned by #128/#129): arity, flags, and the key-spec
-  (first-key/last-key/step) are the single source `COMMAND INFO`, `COMMAND
-  GETKEYS`, and the dispatcher's own arity check all read, so client-side arity
-  validation matches server-side enforcement by construction. `COMMAND GETKEYS`
-  computes keys from the same key-spec, which is also what the cluster slot router
-  (CLUSTER_CONTRACT #70) uses, so key extraction is consistent across the
-  introspection and routing paths. `COMMAND DOCS` ships a real table for the
-  supported tiers (ADR-0009) and omits unsupported commands rather than faking
-  them, keeping the introspection surface honest with the compatibility map. This
-  supersedes the Tier 0 `COMMAND DOCS`/`COUNT` startup stubs PROTOCOL.md (#15)
-  carried.
+- Everything comes from the tables that the server itself works with (the per-command
+  semantics are owned by #128/#129): the arity and the subcommands are those that a
+  command is checked against before it runs, the flags and the categories those that the
+  permission check and the memory limit go by, and `COMMAND GETKEYS` finds keys as the
+  cluster slot router (CLUSTER_CONTRACT #70) does. So what a client concludes from
+  `COMMAND` is what the server does, by construction.
+- The subcommands are listed with their command and can be asked for by name (`COMMAND INFO
+  config|get`). Two parts of an entry are empty: the tips, and the detailed key
+  specifications, of which first-key, last-key and step are the short form. The flags that
+  only matter for scripts, or while a server loads its snapshot, are not shown.
+- `COMMAND DOCS` returns an empty map so far. There are no summaries in the tables, and
+  clients can do without. This supersedes the Tier 0 `COMMAND DOCS`/`COUNT` startup stubs
+  PROTOCOL.md (#15) carried.
 
 ### RESET semantics (resolving the #15 open question)
 
@@ -202,6 +203,9 @@ It also resolves the RESET semantics #15 left open.
   SET k v` returns `[k]`, and `COMMAND DOCS` returns a map; an unmodified client
   that validates arity from `COMMAND INFO` connects and runs unchanged (a
   client-startup test) [redis-command-introspection].
+- What `COMMAND` says about each command and subcommand is what Redis 7.4 says, apart from a
+  short list in the test (`tests/differential.rs`, `commands_are_described_as_in_redis`), and
+  there is an answer to everything that it lists (`tests/command_table.rs`).
 - `RESET` returns `+RESET` and clears MULTI/WATCH, proto, auth, name, DB,
   tracking, CLIENT REPLY and NO-EVICT/NO-TOUCH to defaults without closing the
   connection (a RESET state-clear test), confirming the #15 resolution.

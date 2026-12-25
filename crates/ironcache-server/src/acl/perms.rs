@@ -31,6 +31,7 @@
 
 use super::categories::{Category, CategorySet, category_bits, subcommand_category_bits};
 use crate::glob::glob_match;
+use crate::subcommands::{subcommand_spec, subcommands_of};
 
 /// One command-permission RULE, in the order the operator wrote it. Authorization replays
 /// the rules in order; a LATER rule overrides an earlier one (Redis ACL "last match
@@ -205,18 +206,18 @@ impl CommandPerms {
         self.allows_sub(cmd_upper, None)
     }
 
-    /// Whether `(cmd_upper, sub_upper)` is allowed. When `sub_upper` is `Some` AND the
-    /// `(cmd, sub)` pair is a recognized subcommand (in the command-spec table), the EFFECTIVE
-    /// category set is the SUBCOMMAND's tags ([`subcommand_category_bits`]) so a read subcommand
-    /// (CLUSTER SLOTS = `@slow`) is judged independently of its container's `@admin`/`@dangerous`;
-    /// otherwise the effective set is the whole-command's [`category_bits`] (so an unknown
-    /// subcommand inherits the container's categories, and a `None` caller is unchanged). Then the
-    /// rule list is replayed last-match-wins.
+    /// Whether `(cmd_upper, sub_upper)` is allowed. The rules about categories look at those of the
+    /// subcommand if there is one ([`subcommand_category_bits`]), and at those of the whole command
+    /// otherwise ([`category_bits`]). A subcommand that does not exist is allowed to nobody:
+    /// [`crate::command_spec::check`] refuses it before it comes this far.
     #[must_use]
     pub fn allows_sub(&self, cmd_upper: &[u8], sub_upper: Option<&[u8]>) -> bool {
         let eff_cat = match sub_upper {
-            Some(sub) if crate::command_spec::subcommand_spec(cmd_upper, sub).is_some() => {
-                subcommand_category_bits(cmd_upper, sub)
+            Some(sub) if !subcommands_of(cmd_upper).is_empty() => {
+                match subcommand_spec(cmd_upper, sub) {
+                    Some(spec) => subcommand_category_bits(spec),
+                    None => return false,
+                }
             }
             _ => category_bits(cmd_upper),
         };
@@ -305,9 +306,10 @@ impl KeyPerms {
         self.patterns.clear();
     }
 
-    /// Add a `~pattern` glob. A no-op once `allkeys` is set (every key is already allowed).
+    /// Add a `~pattern` glob. A no-op once `allkeys` is set (every key is already allowed), or if it is
+    /// there: many a script gives its user the same rules over and over.
     pub fn add_pattern(&mut self, pat: &[u8]) {
-        if !self.allkeys {
+        if !self.allkeys && !self.patterns.iter().any(|p| p == pat) {
             self.patterns.push(pat.to_vec());
         }
     }
@@ -376,9 +378,9 @@ impl ChannelPerms {
         self.patterns.clear();
     }
 
-    /// Add a `&pattern` glob.
+    /// Add a `&pattern` glob. A no-op like that of the keys.
     pub fn add_pattern(&mut self, pat: &[u8]) {
-        if !self.allchannels {
+        if !self.allchannels && !self.patterns.iter().any(|p| p == pat) {
             self.patterns.push(pat.to_vec());
         }
     }
@@ -680,40 +682,48 @@ mod tests {
         p.deny_category(Category::Dangerous);
         assert!(p.allows(b"GET"));
         assert!(p.allows(b"SET"));
-        // FLUSHALL is @dangerous -> denied; CONFIG too.
+        // FLUSHALL is @dangerous -> denied; CONFIG SET too.
         assert!(!p.allows(b"FLUSHALL"));
-        assert!(!p.allows(b"CONFIG"));
+        assert!(!p.allows_sub(b"CONFIG", Some(b"SET")));
         // No longer the absolute allcommands shortcut.
         assert!(!p.is_allcommands());
     }
 
     #[test]
-    fn deny_admin_denies_operability_commands() {
-        // PROD-7: a `+@all -@admin` user is denied the operability/introspection admin commands
-        // (SLOWLOG / MEMORY / LATENCY) and the existing CLIENT/CONFIG, but can still run data
-        // commands. The enforcement layer derives the deny from `category_bits` (tested separately);
-        // here we prove the compiled allow-set denies them.
-        let mut admin = CommandPerms::allcommands();
-        admin.deny_category(Category::Admin);
-        assert!(admin.allows(b"GET"));
-        for cmd in [
-            b"SLOWLOG".as_slice(),
-            b"MEMORY",
-            b"LATENCY",
-            b"CLIENT",
-            b"CONFIG",
-        ] {
-            assert!(!admin.allows(cmd), "{cmd:?} must be denied under -@admin");
+    fn without_admin_or_dangerous_nobody_runs_the_server() {
+        // Both `+@all -@admin` and `+@all -@dangerous`, the usual ways to lock an application down.
+        for denied in [Category::Admin, Category::Dangerous] {
+            let mut p = CommandPerms::allcommands();
+            p.deny_category(denied);
+            assert!(p.allows(b"GET"));
+            for (command, sub) in [
+                (&b"SLOWLOG"[..], &b"RESET"[..]),
+                (b"SLOWLOG", b"GET"),
+                (b"LATENCY", b"RESET"),
+                (b"CLIENT", b"KILL"),
+                (b"CLIENT", b"LIST"),
+                (b"CONFIG", b"SET"),
+                (b"ACL", b"SETUSER"),
+                (b"ACL", b"LIST"),
+                (b"CLUSTER", b"FORGET"),
+            ] {
+                let name = String::from_utf8_lossy(command);
+                assert!(!p.allows_sub(command, Some(sub)), "{name} {sub:?}");
+            }
+            for command in [&b"DEBUG"[..], b"SHUTDOWN", b"SAVE"] {
+                assert!(!p.allows(command), "{command:?}");
+            }
+            // What is only about the client itself, or harmless.
+            for (command, sub) in [
+                (&b"CLIENT"[..], &b"SETNAME"[..]),
+                (b"ACL", b"WHOAMI"),
+                (b"MEMORY", b"USAGE"),
+                (b"CONFIG", b"HELP"),
+            ] {
+                let name = String::from_utf8_lossy(command);
+                assert!(p.allows_sub(command, Some(sub)), "{name} {sub:?}");
+            }
         }
-        // A `+@all -@dangerous` user is denied SLOWLOG (its RESET wipes the log) + CLIENT + CONFIG,
-        // but MEMORY / LATENCY (admin but NOT dangerous) remain allowed.
-        let mut dangerous = CommandPerms::allcommands();
-        dangerous.deny_category(Category::Dangerous);
-        assert!(!dangerous.allows(b"SLOWLOG"));
-        assert!(!dangerous.allows(b"CLIENT"));
-        assert!(!dangerous.allows(b"CONFIG"));
-        assert!(dangerous.allows(b"MEMORY"));
-        assert!(dangerous.allows(b"LATENCY"));
     }
 
     #[test]
@@ -813,7 +823,7 @@ mod tests {
         p.deny_category(Category::Dangerous);
         assert!(p.allows_sub(b"CLUSTER", Some(b"SLOTS")));
         assert!(!p.allows_sub(b"CLUSTER", Some(b"ADDSLOTS")));
-        // An unrecognized subcommand inherits the container's @dangerous tag -> denied.
+        // One that does not exist is allowed to nobody.
         assert!(!p.allows_sub(b"CLUSTER", Some(b"BOGUS")));
     }
 

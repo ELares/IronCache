@@ -10,11 +10,13 @@
 //! in PR-2.
 
 use crate::cmd_client::cmd_client;
+use crate::command_spec::{CommandSpec, check, spec_of};
 use crate::conn::ConnState;
 use crate::memory::{MemoryLimit, admit, room_needed};
+use crate::subcommands::name_of;
 use crate::{
     cmd_bitmap, cmd_cluster, cmd_config, cmd_dump, cmd_expire, cmd_hash, cmd_hll, cmd_introspect,
-    cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_txn, cmd_zset, tracking,
+    cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_zset, tracking,
 };
 use ironcache_config::{ClusterMode, Config, RuntimeConfig};
 use ironcache_env::{Env, Rng};
@@ -37,20 +39,21 @@ use dispatch_introspect::{
 mod dispatch_conn_cmd;
 pub use dispatch_conn_cmd::{ShutdownMode, in_sync_replica_count, parse_shutdown};
 use dispatch_conn_cmd::{
-    cmd_auth, cmd_command, cmd_echo, cmd_hello, cmd_lolwut, cmd_persist_bgsave_fallback,
+    cmd_auth, cmd_echo, cmd_hello, cmd_lolwut, cmd_persist_bgsave_fallback,
     cmd_persist_lastsave_fallback, cmd_persist_save_fallback, cmd_ping, cmd_select,
     cmd_shutdown_fallback, cmd_wait_fallback,
 };
 // #625: WATCH/UNWATCH/EXEC transaction handling; `dispatch_inner` calls the entrypoints.
 #[path = "dispatch_txn.rs"]
 mod dispatch_txn;
-pub use dispatch_txn::exec_denies;
-use dispatch_txn::{cmd_unwatch, cmd_watch, exec_transaction};
+use dispatch_txn::{cmd_unwatch, cmd_watch, end_transaction, exec_transaction};
+pub use dispatch_txn::{exec_denies, refuse};
 // #625: the ACL / pre-auth gating. The dispatch engine + the serve router both call these; they are
 // re-exported `pub` so the crate root's `pub use dispatch::{...}` keeps resolving them.
 #[path = "dispatch_acl.rs"]
 mod dispatch_acl;
-pub use dispatch_acl::{acl_enforce, acl_resolve_if_stale, command_allowed_pre_auth};
+pub(crate) use dispatch_acl::command_allowed_pre_auth;
+pub use dispatch_acl::{acl_enforce, acl_resolve_if_stale, must_log_in};
 
 /// The number of expired keys that a command removes at most before it runs
 /// ([`ActiveExpiry::expire_due`], EXPIRATION.md "bounded reclamation"). A small cap keeps
@@ -388,6 +391,51 @@ fn max_bulk_len(ctx: &ServerContext) -> usize {
     usize::try_from(ctx.runtime.proto_max_bulk_len()).unwrap_or(usize::MAX)
 }
 
+/// What the client asks for with `req`, if it can run at all ([`check`]). Everybody who takes a command from a
+/// client asks this first. `cmd` is the command in upper case.
+///
+/// # Errors
+///
+/// The reply if it cannot, for [`refuse`]. Whoever still has to log in learns nothing else.
+pub fn look_up(
+    ctx: &ServerContext,
+    state: &ConnState,
+    cmd: &[u8],
+    req: &Request,
+) -> Result<&'static CommandSpec, ErrorReply> {
+    if must_log_in(ctx, state, cmd) {
+        return Err(ErrorReply::noauth());
+    }
+    check(cmd, req)
+}
+
+/// Why a client that has subscribed to something may not run `cmd`, if that is so (SERVER_PUSH.md #20).
+///
+/// With RESP2 it could not tell the reply from a message, so it may only start and end subscriptions and use
+/// `PING`, `QUIT` and `RESET`. Anything else gets the byte-exact Redis "allowed in this context" error. With
+/// RESP3 (`HELLO 3`) there is no restriction.
+#[must_use]
+pub fn subscription_denies(state: &ConnState, cmd: &[u8], req: &Request) -> Option<ErrorReply> {
+    let is_limited = state.is_subscriber() && state.proto == ProtoVersion::Resp2;
+    if !is_limited
+        || matches!(
+            cmd,
+            b"SUBSCRIBE"
+                | b"UNSUBSCRIBE"
+                | b"PSUBSCRIBE"
+                | b"PUNSUBSCRIBE"
+                | b"SSUBSCRIBE"
+                | b"SUNSUBSCRIBE"
+                | b"PING"
+                | b"QUIT"
+                | b"RESET"
+        )
+    {
+        return None;
+    }
+    Some(ErrorReply::subscribe_mode(&name_of(cmd, req)))
+}
+
 /// Dispatch one CLIENT command: the top-of-command work that must run ONCE per
 /// command from the wire, then either QUEUE it (inside a transaction) or run it.
 ///
@@ -406,8 +454,7 @@ fn max_bulk_len(ctx: &ServerContext) -> usize {
 /// 2. the `maxmemory-policy` hot-swap generation check (CONFIG.md, PR-4b);
 /// 3. removing a few expired keys (EXPIRATION.md #51);
 /// 4. the auth gate (NOAUTH before authenticating);
-/// 5. THE QUEUE GATE (PR-10a): when inside `MULTI`, validate + stage the command and
-///    reply `+QUEUED`, OR reply a queue-time error now and dirty the transaction;
+/// 5. THE QUEUE GATE (PR-10a): when inside `MULTI`, stage the command and reply `+QUEUED`;
 /// 6. the `maxmemory` admission gate. `EXEC` has one for all queued commands together, and
 ///    is refused as a whole, as in Redis.
 #[allow(clippy::too_many_arguments)]
@@ -424,11 +471,14 @@ pub fn dispatch<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwap 
     deltas: &mut CounterDeltas,
     req: &Request,
 ) -> Value {
-    // Uppercase the command ONCE here, then delegate. This is the entry every test /
-    // EXEC re-dispatch path uses; the cross-shard serve loop instead calls
-    // [`dispatch_with_cmd`] DIRECTLY with the command it already uppercased for routing,
-    // so the home hot path uppercases exactly once (FIX 5).
+    // Uppercase the command ONCE here, then delegate. This is the entry every test uses;
+    // the serve loop instead calls [`dispatch_with_cmd`] DIRECTLY with the command it
+    // already uppercased and looked up for routing.
     let cmd = ascii_upper(req.command());
+    if let Err(error) = look_up(ctx, state, &cmd, req) {
+        *deltas = CounterDeltas::default();
+        return refuse(state, store, &cmd, error);
+    }
     dispatch_with_cmd(
         ctx,
         state,
@@ -449,9 +499,8 @@ pub fn dispatch<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwap 
 /// cross-shard serve loop computes `cmd_upper` once for routing
 /// ([`crate::route::classify`]) and passes the SAME slice here, so the hottest path (a
 /// home-owned single-key command) does NOT re-uppercase + re-allocate the command per
-/// command. The body is byte-for-byte identical to the prior `dispatch`; only the source
-/// of `cmd` changed (param instead of a local `ascii_upper`). `cmd` MUST equal
-/// `ascii_upper(req.command())` (the contract the two callers uphold).
+/// command. `cmd` MUST equal `ascii_upper(req.command())`, and [`look_up`] must have found it
+/// (the contract the two callers uphold).
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_with_cmd<
     E: Env,
@@ -507,51 +556,26 @@ pub fn dispatch_with_cmd<
     // cross-shard fan-out / CLUSTER-mutator path -- which is why a foreign-shard key, a
     // whole-keyspace fan-out, or a CLUSTER mutator can no longer reach execution unauth.
     // This local gate is kept as a redundant backstop for any direct `dispatch` caller
-    // (tests, EXEC re-dispatch) that does NOT come through the router; it shares the EXACT
-    // `command_allowed_pre_auth` predicate, so it can never diverge from the hoisted gate
+    // (tests, EXEC re-dispatch) that does NOT come through the router; it asks the same
+    // [`must_log_in`], so it can never diverge from the hoisted gate
     // and never double-replies NOAUTH (the router already short-circuited the unauth case
     // before this runs). Runs once per client command; queued commands at EXEC time are
     // already past auth (you cannot MULTI before authenticating).
-    if ctx.requires_auth() && !state.authenticated && !command_allowed_pre_auth(cmd) {
+    if must_log_in(ctx, state, cmd) {
         return Value::error(ErrorReply::noauth());
     }
 
-    // THE SUBSCRIBE-MODE GATE (SERVER_PUSH.md #20, PR 91a). A RESP2 connection in SUBSCRIBE
-    // mode may run ONLY the pub/sub control set + PING/QUIT/RESET; anything else is rejected
-    // with the byte-exact Redis "allowed in this context" error. RESP3 has NO restriction (a
-    // RESP3 subscriber may run any command, per HELLO 3 semantics), so this gate is RESP2-only.
-    //
-    // The pub/sub commands themselves (SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/PUBLISH)
-    // are intercepted in the SERVE layer (`route_and_dispatch`) BEFORE dispatch -- registration
-    // needs the per-connection push sender + the per-shard table, which live there -- so this
-    // gate never sees them; it only sees the non-pubsub commands a subscriber tries to run.
-    // PING/QUIT/RESET DO reach dispatch and must stay allowed (Redis allows them in this mode),
-    // so they are in the allow set here. PSUBSCRIBE/PUNSUBSCRIBE are listed for forward
-    // compatibility (PR 91b) so the allow set is the full Redis set even before they are wired.
-    if state.is_subscriber()
-        && state.proto == ProtoVersion::Resp2
-        && !matches!(
-            cmd,
-            b"SUBSCRIBE"
-                | b"UNSUBSCRIBE"
-                | b"PSUBSCRIBE"
-                | b"PUNSUBSCRIBE"
-                | b"PING"
-                | b"QUIT"
-                | b"RESET"
-        )
-    {
-        let name = String::from_utf8_lossy(cmd).to_ascii_lowercase();
-        return Value::error(ErrorReply::subscribe_mode(&name));
+    // THE SUBSCRIBE-MODE GATE (SERVER_PUSH.md #20, PR 91a). The serve router asks this before it
+    // handles the pub/sub commands, so here it is a backstop like the one above.
+    if let Some(error) = subscription_denies(state, cmd, req) {
+        return Value::error(error);
     }
 
     // THE QUEUE GATE (TRANSACTIONS.md "queue then apply", PR-10a). While inside a
     // transaction, every command EXCEPT the control commands MULTI/EXEC/DISCARD (and
     // RESET/QUIT, which act on the connection itself) is QUEUED rather than executed:
-    //   - validate it against the command table (known command + table arity). On a
-    //     queue-time error (unknown command / wrong arity), reply the error NOW and
-    //     mark the transaction dirty, so EXEC returns -EXECABORT and applies nothing.
-    //   - otherwise stage a CLONE of the request and reply +QUEUED.
+    // stage a CLONE of the request and reply +QUEUED. (One that cannot run at all, because it
+    // is unknown or has the wrong number of words, does not get here: see [`refuse`].)
     // The control commands fall through to their arms in `dispatch_inner`.
     //
     // WATCH (PR-10b) is SPECIAL: WATCH inside MULTI is rejected with `-ERR WATCH inside
@@ -566,19 +590,11 @@ pub fn dispatch_with_cmd<
     // registry ([`command_spec::spec_of`]): the 6 control verbs (MULTI/EXEC/DISCARD/RESET/
     // QUIT/WATCH) carry `control: true` and NOTHING else does (asserted by
     // `command_spec::tests::control_set_is_exactly_the_six_queue_gate_verbs`), so this reads
-    // the registry instead of an inline `matches!`. An unknown command (not in the registry)
-    // is NOT control, so it correctly falls through to `queue_validate` (which rejects it
-    // with the unknown-command error and dirties the txn), exactly as before.
-    if state.in_multi && !crate::command_spec::spec_of(cmd).is_some_and(|s| s.control) {
-        return match cmd_txn::queue_validate(cmd, &req.args) {
-            Ok(()) => match state.queue(req, ctx.runtime.query_buffer_limit()) {
-                Ok(()) => Value::simple("QUEUED"),
-                Err(e) => Value::error(e),
-            },
-            Err(e) => {
-                state.dirty_exec = true;
-                Value::error(e)
-            }
+    // the registry instead of an inline `matches!`.
+    if state.in_multi && !spec_of(cmd).is_some_and(|s| s.control) {
+        return match state.queue(req, ctx.runtime.query_buffer_limit()) {
+            Ok(()) => Value::simple("QUEUED"),
+            Err(e) => Value::error(e),
         };
     }
 
@@ -639,13 +655,8 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
     cmd: &[u8],
 ) -> Value {
     let db = state.db;
-    // The arms below are HAND-SYNCED with the queue-time arity table in
-    // [`cmd_txn::arity_of`] (every dispatch arm has a table entry, and vice versa). The
-    // sync is guarded by the bidirectional + count cross-check
-    // `cmd_txn::tests::table_covers_every_dispatch_arm`; if you add or remove a command
-    // arm here, update that table (and its hand-listed `dispatch_arms`) too. A true
-    // single-source-of-truth table that removes the hand-sync is the tracked follow-up
-    // (#89).
+    // Every command of the table ([`spec_of`]) has an arm here or in [`dispatch_keyed_data`], except for
+    // those that the serve loop runs itself (`tests/command_table.rs` asks a server for all of them).
     match cmd {
         b"PING" => cmd_ping(req),
         b"ECHO" => cmd_echo(req),
@@ -670,18 +681,12 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // READONLY / READWRITE (REPLICA_READ.md #147, HA-7d): set / clear the per-connection
         // read-only bit. On a REPLICA the bit lets a keyed READ for a replicated slot be served
         // locally; on any node it always replies +OK (Redis: these are accepted unconditionally,
-        // the bit only changes routing). Each takes exactly the command token (arity 1).
+        // the bit only changes routing).
         b"READONLY" => {
-            if req.args.len() != 1 {
-                return Value::error(ErrorReply::wrong_arity("readonly"));
-            }
             state.readonly = true;
             Value::ok()
         }
         b"READWRITE" => {
-            if req.args.len() != 1 {
-                return Value::error(ErrorReply::wrong_arity("readwrite"));
-            }
             state.readonly = false;
             Value::ok()
         }
@@ -689,11 +694,8 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // SERVE path this is intercepted by the router (which consumes the flag for the next
         // command); this home arm is the fallback (a non-cluster node, or any path that reaches
         // dispatch directly) so the command is never an unknown-command error and the flag is set
-        // consistently. Arity 1, like READONLY/READWRITE.
+        // consistently.
         b"ASKING" => {
-            if req.args.len() != 1 {
-                return Value::error(ErrorReply::wrong_arity("asking"));
-            }
             state.asking = true;
             Value::ok()
         }
@@ -703,18 +705,6 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // queueing); UNWATCH is a normal queued command inside MULTI and reaches here
         // either directly (outside MULTI) or replayed by EXEC. --
         b"MULTI" => {
-            // MULTI takes exactly the command token. A wrong-arity MULTI issued INSIDE a
-            // transaction DIRTIES it (Redis runs commandCheckArity BEFORE the MULTI queue
-            // block, so an arity failure on ANY verb, control verbs included, calls
-            // flagTransaction -> CLIENT_DIRTY_EXEC). The txn stays OPEN + dirty, so a later
-            // clean EXEC returns EXECABORT. When NOT in_multi this is just a plain
-            // wrong-arity error.
-            if req.args.len() != 1 {
-                if state.in_multi {
-                    state.dirty_exec = true;
-                }
-                return Value::error(ErrorReply::wrong_arity("multi"));
-            }
             if state.in_multi {
                 return Value::error(ErrorReply::multi_nested());
             }
@@ -722,34 +712,18 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
             Value::ok()
         }
         b"DISCARD" => {
-            // A wrong-arity DISCARD issued INSIDE a transaction DIRTIES it (arity is
-            // checked before the queue block; see the MULTI arm), leaving the txn open so a
-            // later clean EXEC returns EXECABORT. NOT exiting MULTI on this path matches
-            // Redis (the dirty bit is set, the queue is untouched).
-            if req.args.len() != 1 {
-                if state.in_multi {
-                    state.dirty_exec = true;
-                }
-                return Value::error(ErrorReply::wrong_arity("discard"));
-            }
             if !state.in_multi {
                 return Value::error(ErrorReply::discard_without_multi());
             }
-            // Drop the queue + leave transaction state, applying nothing. DISCARD also
-            // clears the WATCH set (TRANSACTIONS.md, PR-10b): deregister from the store,
-            // then clear the connection-side list, then drop the queue (clear_txn).
-            store.unwatch(&state.watch);
-            state.clear_watch();
-            state.clear_txn();
+            // Nothing of it is applied. The WATCH set ends too (TRANSACTIONS.md, PR-10b).
+            end_transaction(state, store);
             Value::ok()
         }
         b"WATCH" => cmd_watch(state, store, now, req),
-        b"UNWATCH" => cmd_unwatch(state, store, req),
-        b"EXEC" => exec_transaction(
-            ctx, state, env, store, now, rollup, keyspace, mem, deltas, req,
-        ),
+        b"UNWATCH" => cmd_unwatch(state, store),
+        b"EXEC" => exec_transaction(ctx, state, env, store, now, rollup, keyspace, mem, deltas),
         b"CLIENT" => cmd_client(ctx, state, env, req),
-        b"COMMAND" => cmd_command(req),
+        b"COMMAND" => crate::cmd_command::cmd_command(req),
         // SLOWLOG GET/LEN/RESET/HELP (PROD-7 operability). Reads/resets the node-level ring in
         // `ctx.slowlog`; the per-command timing HOOK that POPULATES the ring lives in the serve
         // layer (it needs the client addr/name + the Env clock). AlwaysHome, no key.
@@ -1130,7 +1104,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"PFCOUNT" => cmd_hll::cmd_pfcount(store, db, now, req),
         b"PFMERGE" => cmd_hll::cmd_pfmerge(store, db, now, req),
         // -- PFDEBUG GETREG/ENCODING/TODENSE (#242 part 3): HLL introspection, key at args[2]
-        // (routed like OBJECT via ObjectArg2). --
+        // (routed like OBJECT via Arg2). --
         b"PFDEBUG" => cmd_hll::cmd_pfdebug(store, db, now, req),
         // -- Generic SORT / SORT_RO (cmd_sort). SORT sorts the elements of a list/set/zset
         // (numeric or ALPHA) with LIMIT/ASC/DESC/BY/GET/STORE; SORT_RO is the read-only form

@@ -177,12 +177,11 @@ fn nondefault_user_command_and_key_enforcement() {
             "GET other:1 must be NOPERM (key denied), got {other:?}"
         );
 
-        // The narrowed app user has no @admin, so the ACL command itself is denied (the ACL family
-        // is gated at the command granularity -- a `+get`-only user cannot introspect/mutate ACLs).
+        // It may only GET, so it cannot even ask who it is. A subcommand is called by its full name.
         let acl_self = cmd(&mut a, &["ACL", "WHOAMI"]).await;
         assert!(
-            acl_self.starts_with("-NOPERM") && acl_self.contains("run the 'acl' command"),
-            "app (no @admin) must be NOPERM on ACL, got {acl_self:?}"
+            acl_self.starts_with("-NOPERM") && acl_self.contains("run the 'acl|whoami' command"),
+            "app must be NOPERM on ACL WHOAMI, got {acl_self:?}"
         );
 
         // The default (admin) connection sees the narrowed user via WHOAMI of its own identity.
@@ -550,14 +549,14 @@ fn setuser_getuser_deluser_round_trip() {
             "+OK\r\n"
         );
 
-        // GETUSER returns a non-empty array (the compact flags/passwords/commands/keys/channels).
+        // GETUSER returns a map (flags, passwords, commands, keys, channels, selectors).
         let getuser = cmd(&mut c, &["ACL", "GETUSER", "app"]).await;
         assert!(
             getuser.starts_with('*') && getuser.contains("commands"),
             "GETUSER app must be a populated map-array, got {getuser:?}"
         );
-        // GETUSER of an absent user is a null array.
-        assert_eq!(cmd(&mut c, &["ACL", "GETUSER", "nope"]).await, "*-1\r\n");
+        // GETUSER of an absent user is null.
+        assert_eq!(cmd(&mut c, &["ACL", "GETUSER", "nope"]).await, "$-1\r\n");
 
         // USERS lists default + app.
         let users = cmd(&mut c, &["ACL", "USERS"]).await;
@@ -578,10 +577,7 @@ fn setuser_getuser_deluser_round_trip() {
 
         // An unknown subcommand is rejected.
         let bogus = cmd(&mut c, &["ACL", "NOPE"]).await;
-        assert!(
-            bogus.starts_with("-ERR"),
-            "unknown ACL subcommand must error, got {bogus:?}"
-        );
+        assert_eq!(bogus, "-ERR unknown subcommand 'NOPE'. Try ACL HELP.\r\n");
 
         drop(c);
         server.shutdown_and_join().unwrap();

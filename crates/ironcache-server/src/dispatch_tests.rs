@@ -534,99 +534,6 @@ fn reset_clears_state() {
 }
 
 #[test]
-fn command_stubs_well_formed() {
-    let c = ctx(None);
-    let mut s = state(&c);
-    // Bare COMMAND now returns the REAL command table (one flat entry per client command), not
-    // an empty array (#158: cluster clients build their key-routing table from this).
-    let table = run(&c, &mut s, &[b"COMMAND"]);
-    let Value::Array(Some(entries)) = table else {
-        panic!("COMMAND must be a non-null array, got {table:?}");
-    };
-    assert!(
-        entries.len() > 100,
-        "COMMAND table looks truncated: {} entries",
-        entries.len()
-    );
-    // COUNT now reports the real count (matching the table length), not 0.
-    assert_eq!(
-        run(&c, &mut s, &[b"COMMAND", b"COUNT"]),
-        Value::Integer(crate::command_spec::CLIENT_COMMAND_NAMES.len() as i64)
-    );
-    // DOCS stays an empty (well-formed) map.
-    assert!(matches!(
-        run(&c, &mut s, &[b"COMMAND", b"DOCS"]),
-        Value::Map(_)
-    ));
-}
-
-/// #158: a COMMAND INFO entry carries the key positions a cluster client routes from. GET is a
-/// single-key readonly command at (first=1, last=1, step=1); MGET is variadic (1, -1, 1); MSET
-/// strides by 2 (1, -1, 2). A wrong shape here re-breaks cluster-client MOVED-routing.
-#[test]
-fn command_info_carries_key_positions_for_routing() {
-    let c = ctx(None);
-    let mut s = state(&c);
-    // Helper: pull the (arity, first, last, step) ints from a COMMAND INFO <name> entry.
-    let probe = |conn: &mut ConnState, name: &[u8]| -> (i64, i64, i64, i64) {
-        let reply = run(&c, conn, &[b"COMMAND", b"INFO", name]);
-        let Value::Array(Some(items)) = reply else {
-            panic!("COMMAND INFO must be an array, got {reply:?}");
-        };
-        assert_eq!(items.len(), 1, "one requested name -> one entry");
-        let Value::Array(Some(entry)) = &items[0] else {
-            panic!("entry must be an array, got {:?}", items[0]);
-        };
-        let int = |idx: usize| match &entry[idx] {
-            Value::Integer(num) => *num,
-            other => panic!("field {idx} must be an integer, got {other:?}"),
-        };
-        // [name, arity, flags, first, last, step, ...]
-        (int(1), int(3), int(4), int(5))
-    };
-    assert_eq!(probe(&mut s, b"GET"), (2, 1, 1, 1));
-    assert_eq!(probe(&mut s, b"MGET"), (-2, 1, -1, 1));
-    assert_eq!(probe(&mut s, b"MSET"), (-3, 1, -1, 2));
-    // An unknown command -> a NULL array element (Redis parity).
-    let v = run(&c, &mut s, &[b"COMMAND", b"INFO", b"NOSUCHCMD"]);
-    assert!(
-        matches!(&v, Value::Array(Some(items)) if items.len() == 1 && matches!(items[0], Value::Array(None))),
-        "unknown COMMAND INFO name must be a null element, got {v:?}"
-    );
-}
-
-/// #158: COMMAND GETKEYS extracts the routable keys via the registry's key-spec (the cluster
-/// client's movable-key fallback). MSET strides; ZUNIONSTORE resolves numkeys; GET yields one.
-#[test]
-fn command_getkeys_extracts_routable_keys() {
-    let c = ctx(None);
-    let mut s = state(&c);
-    let keys = |s: &mut ConnState, args: &[&[u8]]| -> Vec<String> {
-        let mut full: Vec<&[u8]> = vec![b"COMMAND", b"GETKEYS"];
-        full.extend_from_slice(args);
-        match run(&c, s, &full) {
-            Value::Array(Some(items)) => items
-                .iter()
-                .map(|i| match i {
-                    Value::BulkString(Some(b)) => String::from_utf8_lossy(b).into_owned(),
-                    other => panic!("key must be a bulk string, got {other:?}"),
-                })
-                .collect(),
-            other => panic!("GETKEYS must be an array, got {other:?}"),
-        }
-    };
-    assert_eq!(keys(&mut s, &[b"GET", b"foo"]), vec!["foo"]);
-    assert_eq!(
-        keys(&mut s, &[b"MSET", b"k1", b"v1", b"k2", b"v2"]),
-        vec!["k1", "k2"]
-    );
-    assert_eq!(
-        keys(&mut s, &[b"ZUNIONSTORE", b"dst", b"2", b"a", b"b"]),
-        vec!["dst", "a", "b"]
-    );
-}
-
-#[test]
 fn info_delegates_and_includes_port() {
     let c = ctx(None);
     let mut s = state(&c);
@@ -3632,7 +3539,7 @@ fn object_help_and_unknown_subcommand() {
     let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
-    // HELP -> a non-empty array of bulk strings.
+    // HELP -> some lines of text.
     match run_on(&c, &mut s, &mut st, t, &[b"OBJECT", b"HELP"]) {
         Value::Array(Some(items)) => assert!(!items.is_empty()),
         other => panic!("expected help array, got {other:?}"),

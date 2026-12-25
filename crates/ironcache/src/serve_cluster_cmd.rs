@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Raft-mode CLUSTER command handling split out of `serve.rs` (#625, CONTROL_PLANE.md): the
 //! `CLUSTER` mutator -> `ConfigCmd` proposal path (ADDSLOTS/DELSLOTS/SETSLOT/SET-CONFIG-EPOCH/MEET/
-//! FORGET/FAILOVER/REPLICATE/FLUSHSLOTS/RESET), the membership-intent apply, and the slot/MEET-id
-//! parse + build helpers. Behavior-preserving relocation: the bodies are byte-identical.
+//! FORGET/FAILOVER/REPLICATE/FLUSHSLOTS), the membership-intent apply, and how MEET learns the id of
+//! the other node. The words are read by the same functions as without Raft (`cmd_cluster`).
 
 use super::{ShardState, ascii_upper, encode_into, replica_read_in_sync};
+use bytes::Bytes;
+use ironcache_protocol::ErrorReply;
+use ironcache_raft::ConfigCmd;
 use ironcache_runtime::{Runtime, TokioRuntime};
+use ironcache_server::cmd_cluster::{
+    parse_address, parse_config_epoch, parse_slot_list, parse_slot_ranges, parse_slot_strict,
+    setslot_error,
+};
 use ironcache_server::dispatch::ServerContext;
+use ironcache_server::subcommands::split;
 use ironcache_server::{ConnState, Request};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Handle a raft-mode `CLUSTER` MUTATOR by proposing the matching [`ConfigCmd`](ironcache_raft::ConfigCmd)
+/// Handle a raft-mode `CLUSTER` MUTATOR by proposing the matching [`ConfigCmd`]
 /// through the control plane (HA-4c). Returns `Some(close)` (always `Some(false)`) when the
 /// subcommand WAS a mutator (a reply has been written to `out`), or `None` for a non-mutator
 /// subcommand (the caller falls through to the unchanged home dispatch, which reads the committed
@@ -39,15 +47,9 @@ pub(crate) async fn try_raft_cluster_mutator(
     request: &Request,
     out: &mut Vec<u8>,
 ) -> Option<bool> {
-    use ironcache_protocol::ErrorReply;
     use ironcache_server::Value;
 
-    // A bare `CLUSTER` (no subcommand) is not a mutator: let the home dispatch emit the arity
-    // error (byte-identical to the static path).
-    if request.args.len() < 2 {
-        return None;
-    }
-    let sub = ascii_upper(&request.args[1]);
+    let (sub, args) = split(request);
 
     // Build the ConfigCmd SEQUENCE for a recognized mutator, or return the appropriate immediate
     // error / None (non-mutator). `Err(reply)` is a validation error to send WITHOUT proposing;
@@ -58,47 +60,59 @@ pub(crate) async fn try_raft_cluster_mutator(
     // `empty_self` knowing only itself; MEET is leader -> peer). Committing `AddNode{self}` FIRST
     // teaches every node the leader's id+endpoint, so the following `AssignSlots{self}` applies
     // (and MOVED resolves) on every node. AddNode is idempotent on the leader's own table.
-    let built: Option<Result<Vec<ironcache_raft::ConfigCmd>, ErrorReply>> = match sub.as_slice() {
-        b"ADDSLOTS" => Some(build_self_assign(ctx, request, parse_addslots_slots)),
-        b"ADDSLOTSRANGE" => Some(build_self_assign(ctx, request, parse_addslotsrange_slots)),
-        b"SETSLOT" => Some(build_setslot(ctx, request).map(|c| vec![c])),
+    let built: Result<Vec<ConfigCmd>, ErrorReply> = match (sub.as_slice(), args) {
+        (b"ADDSLOTS", slots) => parse_slot_list(slots).map(|slots| build_self_assign(ctx, slots)),
+        (b"ADDSLOTSRANGE", ranges) => parse_slot_ranges(ranges, "cluster|addslotsrange")
+            .map(|slots| build_self_assign(ctx, slots)),
+        (b"SETSLOT", [slot, action, node @ ..]) => {
+            build_setslot(ctx, slot, action, node).map(|c| vec![c])
+        }
         // MEET LEARNS the peer's REAL announce id over the cluster bus (item-7 id-reconciliation),
         // which is real I/O (a bounded `CLUSTER MYID` fetch through the Runtime seam), so it is the
         // one builder that is `async`. On a reachable peer the committed `AddNode { id: real_id }`
         // COINCIDES with the peer's self-added announce entry (meet is idempotent on a duplicate
         // id), so no synth/announce duplicate inflates `cluster_known_nodes`; on an unreachable peer
         // it falls back to the synth id so the cluster still forms. See `build_meet`.
-        b"MEET" => Some(build_meet(request).await.map(|c| vec![c])),
-        b"FORGET" => Some(build_forget(request).map(|c| vec![c])),
-        b"SET-CONFIG-EPOCH" => Some(build_set_config_epoch(request).map(|c| vec![c])),
+        (b"MEET", [host, port]) => build_meet(host, port, None).await,
+        (b"MEET", [host, port, bus_port]) => build_meet(host, port, Some(bus_port)).await,
+        (b"FORGET", [id]) => {
+            let id = String::from_utf8_lossy(id).into_owned();
+            Ok(vec![ConfigCmd::RemoveNode { id }])
+        }
+        (b"SET-CONFIG-EPOCH", [epoch]) => {
+            parse_config_epoch(epoch).map(|epoch| vec![ConfigCmd::SetConfigEpoch(epoch)])
+        }
         // HA-7d: `CLUSTER REPLICATE <node-id> <slot> [slot ...]` assigns `<node-id>` as a REPLICA
         // of the listed slots (drives `AssignReplica`). The named node must already be known (a
         // prior MEET / AddNode); the committed log order guarantees that, and the replica node
         // then attaches to each slot OWNER's primary (full-sync + tail) and serves READONLY reads.
-        b"REPLICATE" => Some(build_replicate(request).map(|c| vec![c])),
+        (b"REPLICATE", [node, slots @ ..]) => parse_slot_list(slots).map(|slots| {
+            let node = String::from_utf8_lossy(node).into_owned();
+            vec![ConfigCmd::AssignReplica { node, slots }]
+        }),
         // HA-8 / #371: `CLUSTER FAILOVER` promotes THIS in-sync replica to owner of the slots it
         // replicates via a committed `PromoteReplica` (the operator entry point to the same path the
         // automatic failover uses). The in-sync gate (the data-safety crux) lives in `build_failover`.
-        b"FAILOVER" => Some(build_failover(ctx, request)),
+        (b"FAILOVER", how) => build_failover(ctx, how),
         // DELSLOTS / DELSLOTSRANGE UN-assign the parsed / range-expanded slots (the inverse of
         // ADDSLOTS / ADDSLOTSRANGE; the SAME slot-parse helpers). FLUSHSLOTS UN-assigns every slot
         // THIS node owns in the committed map. Each commits an `UnassignSlots` ConfigCmd, so the
         // slots become owned by nobody on every node (cluster_slots_assigned drops by that many).
-        b"DELSLOTS" => Some(build_unassign(request, parse_addslots_slots)),
-        b"DELSLOTSRANGE" => Some(build_unassign(request, parse_addslotsrange_slots)),
-        b"FLUSHSLOTS" => Some(build_flushslots(ctx, request)),
+        (b"DELSLOTS", slots) => parse_slot_list(slots).map(build_unassign),
+        (b"DELSLOTSRANGE", ranges) => {
+            parse_slot_ranges(ranges, "cluster|delslotsrange").map(build_unassign)
+        }
+        (b"FLUSHSLOTS", []) => Ok(build_flushslots(ctx)),
         // #371: `CLUSTER REBALANCE APPLY` ARMS the planned slot migrations (a committed
         // MIGRATING + IMPORTING per move, driving HA-6's auto-copy); the DRYRUN / default form is a
-        // read-only plan handled by the home dispatch (falls through the `_ => None` arm below).
-        b"REBALANCE" if request.args.len() >= 3 && ascii_upper(&request.args[2]) == b"APPLY" => {
-            Some(build_rebalance_apply(ctx))
-        }
-        // Any other subcommand (the introspection set, BUMPEPOCH, HELP, unknown, ...) is NOT a
+        // read-only plan handled by the home dispatch.
+        (b"REBALANCE", [mode]) if ascii_upper(mode) == b"APPLY" => build_rebalance_apply(ctx),
+        // Any other subcommand (the introspection set, BUMPEPOCH, HELP, ...) is NOT a
         // mutator: fall through to the unchanged home dispatch.
-        _ => None,
+        _ => return None,
     };
 
-    let cmds = match built? {
+    let cmds = match built {
         Ok(cmds) => cmds,
         Err(reply) => {
             // A validation error (bad slot / arity / node id): reply now, do not propose.
@@ -117,7 +131,7 @@ pub(crate) async fn try_raft_cluster_mutator(
     // below; the membership change is proposed after), each correct on its own.
     let membership_intent = match sub.as_slice() {
         b"MEET" => cmds.iter().find_map(|c| match c {
-            ironcache_raft::ConfigCmd::AddNode { id, host, port } => Some(MembershipIntent::Add {
+            ConfigCmd::AddNode { id, host, port } => Some(MembershipIntent::Add {
                 id: id.clone(),
                 host: host.clone(),
                 client_port: *port,
@@ -125,9 +139,7 @@ pub(crate) async fn try_raft_cluster_mutator(
             _ => None,
         }),
         b"FORGET" => cmds.iter().find_map(|c| match c {
-            ironcache_raft::ConfigCmd::RemoveNode { id } => {
-                Some(MembershipIntent::Remove { id: id.clone() })
-            }
+            ConfigCmd::RemoveNode { id } => Some(MembershipIntent::Remove { id: id.clone() }),
             _ => None,
         }),
         _ => None,
@@ -210,7 +222,7 @@ pub(crate) async fn try_raft_cluster_mutator(
 }
 
 /// The Raft-membership side of a raft-mode `CLUSTER MEET` / `FORGET` (HA-prod-membership), captured
-/// from the built [`ConfigCmd`](ironcache_raft::ConfigCmd) batch so the voter / learner set is
+/// from the built [`ConfigCmd`] batch so the voter / learner set is
 /// driven ALONGSIDE the node table.
 enum MembershipIntent {
     /// MEET: stage the node in as a non-voting LEARNER (it catches up, then auto-promotes to voter).
@@ -339,27 +351,19 @@ async fn apply_membership_intent(
     }
 }
 
-/// Build the `AssignSlots { node: self, slots }` ConfigCmd for raft-mode `CLUSTER ADDSLOTS`
-/// (HA-4c). Build the SELF-ASSIGN batch for `CLUSTER ADDSLOTS` / `ADDSLOTSRANGE`: a self-`AddNode`
+/// Build the SELF-ASSIGN batch for `CLUSTER ADDSLOTS` / `ADDSLOTSRANGE` (HA-4c): a self-`AddNode`
 /// (so every node learns this node's id+endpoint before the assignment references it; idempotent
-/// on self) FOLLOWED by `AssignSlots { node: self, slots }`. `parse_slots` extracts the slot list
-/// from the request (the per-verb arity + slot validation, mirroring the static `cmd_cluster`
-/// Redis error shapes).
-fn build_self_assign(
-    ctx: &ServerContext,
-    request: &Request,
-    parse_slots: impl Fn(&Request) -> Result<Vec<u16>, ironcache_protocol::ErrorReply>,
-) -> Result<Vec<ironcache_raft::ConfigCmd>, ironcache_protocol::ErrorReply> {
-    let slots = parse_slots(request)?;
+/// on self) FOLLOWED by `AssignSlots { node: self, slots }`.
+fn build_self_assign(ctx: &ServerContext, slots: Vec<u16>) -> Vec<ConfigCmd> {
     let (id, host, port) = self_node_endpoint(ctx);
-    Ok(vec![
-        ironcache_raft::ConfigCmd::AddNode {
+    vec![
+        ConfigCmd::AddNode {
             id: id.clone(),
             host,
             port,
         },
-        ironcache_raft::ConfigCmd::AssignSlots { node: id, slots },
-    ])
+        ConfigCmd::AssignSlots { node: id, slots },
+    ]
 }
 
 /// Build the committed `ConfigCmd` for a manual `CLUSTER FAILOVER` (#371): promote THIS node from
@@ -379,11 +383,11 @@ fn build_self_assign(
 /// REFUSED: the only supported form is the safe, gated, committed failover.
 pub(crate) fn build_failover(
     ctx: &ServerContext,
-    request: &Request,
-) -> Result<Vec<ironcache_raft::ConfigCmd>, ironcache_protocol::ErrorReply> {
+    how: &[Bytes],
+) -> Result<Vec<ConfigCmd>, ErrorReply> {
     // FORCE / TAKEOVER would bypass the safety gates; not supported (do not bypass, per #371).
-    if request.args.len() > 2 {
-        return Err(ironcache_protocol::ErrorReply::err(
+    if !how.is_empty() {
+        return Err(ErrorReply::err(
             "CLUSTER FAILOVER FORCE/TAKEOVER is not supported (it would bypass the in-sync + \
              committed-consensus safety gates); use a bare CLUSTER FAILOVER",
         ));
@@ -391,13 +395,13 @@ pub(crate) fn build_failover(
     // THE DATA-SAFETY GATE: only an in-sync replica may take over (the SAME gate the automatic
     // promotion uses). A non-replica / link-down / lagging node is refused here, never promoted.
     if !replica_read_in_sync(ctx) {
-        return Err(ironcache_protocol::ErrorReply::err(
+        return Err(ErrorReply::err(
             "CLUSTER FAILOVER refused: this node is not an in-sync replica (not a replica, link \
              down, or lagging past replica_max_lag); promoting it would risk losing committed writes",
         ));
     }
     let Some(map) = ctx.cluster.as_ref() else {
-        return Err(ironcache_protocol::ErrorReply::err(
+        return Err(ErrorReply::err(
             "CLUSTER FAILOVER requires cluster mode with a slot map",
         ));
     };
@@ -406,109 +410,43 @@ pub(crate) fn build_failover(
         .filter(|&s| map.is_replica_of_self(s))
         .collect();
     if slots.is_empty() {
-        return Err(ironcache_protocol::ErrorReply::err(
+        return Err(ErrorReply::err(
             "CLUSTER FAILOVER refused: this node replicates no slots to take over",
         ));
     }
     let (id, _host, _port) = self_node_endpoint(ctx);
-    Ok(vec![ironcache_raft::ConfigCmd::PromoteReplica {
+    Ok(vec![ConfigCmd::PromoteReplica {
         slots,
         new_primary: id,
     }])
 }
 
 /// Build the `UnassignSlots { slots }` ConfigCmd for raft-mode `CLUSTER DELSLOTS` / `DELSLOTSRANGE`
-/// (the inverse of [`build_self_assign`]). `parse_slots` is the SAME per-verb slot parser ADDSLOTS /
-/// ADDSLOTSRANGE use (`parse_addslots_slots` / `parse_addslotsrange_slots`), so the arity + slot +
-/// range validation (and the Redis error shapes) match the add path exactly. UN-assign needs no
+/// (the inverse of [`build_self_assign`]). UN-assign needs no
 /// `AddNode` prefix (it references no node) and clears the slots on EVERY node (the committed map is
 /// shared), so a single `UnassignSlots` entry is the whole proposal.
-pub(crate) fn build_unassign(
-    request: &Request,
-    parse_slots: impl Fn(&Request) -> Result<Vec<u16>, ironcache_protocol::ErrorReply>,
-) -> Result<Vec<ironcache_raft::ConfigCmd>, ironcache_protocol::ErrorReply> {
-    let slots = parse_slots(request)?;
-    Ok(vec![ironcache_raft::ConfigCmd::UnassignSlots { slots }])
+fn build_unassign(slots: Vec<u16>) -> Vec<ConfigCmd> {
+    vec![ConfigCmd::UnassignSlots { slots }]
 }
 
 /// Build the `UnassignSlots { slots }` ConfigCmd for raft-mode `CLUSTER FLUSHSLOTS` (Redis clears
-/// the node's OWN slots). Arity is exactly 2 (the Redis FLUSHSLOTS form; a wrong argc is the
-/// addReplySubcommandSyntaxError class, mirroring the static path). The slot set is every slot THIS
+/// the node's OWN slots). The slot set is every slot THIS
 /// node currently owns in the committed map (read via `owns()`), so the proposal UN-assigns exactly
 /// the running node's slots; an empty set (the node owns nothing) is a valid, degenerate batch.
 ///
 /// DOCUMENTED DIVERGENCE (same as the static `cluster_flushslots`): Redis errors `DB must be empty
 /// to perform CLUSTER FLUSHSLOTS.` when the keyspace is non-empty; IronCache has no per-slot key
 /// count index yet, so it cannot test DB-emptiness and proposes unconditionally.
-pub(crate) fn build_flushslots(
-    ctx: &ServerContext,
-    request: &Request,
-) -> Result<Vec<ironcache_raft::ConfigCmd>, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply};
-    if request.args.len() != 2 {
-        // Wrong argc: the addReplySubcommandSyntaxError class (Redis parity), not wrong-arity.
-        return Err(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&request.args[1]),
-        ));
-    }
+pub(crate) fn build_flushslots(ctx: &ServerContext) -> Vec<ConfigCmd> {
     // The committed map is always installed as ctx.cluster in raft-mode (the caller established
     // cluster_mode == Raft); collect the slots this node owns. If, defensively, no map is present,
     // there are no owned slots to clear, so the batch is empty (a harmless no-op proposal).
-    let slots: Vec<u16> = match ctx.cluster.as_deref() {
-        Some(map) => (0..CLUSTER_SLOTS).filter(|&s| map.owns(s)).collect(),
+    build_unassign(match ctx.cluster.as_deref() {
+        Some(map) => (0..ironcache_protocol::CLUSTER_SLOTS)
+            .filter(|&s| map.owns(s))
+            .collect(),
         None => Vec::new(),
-    };
-    Ok(vec![ironcache_raft::ConfigCmd::UnassignSlots { slots }])
-}
-
-/// Parse the slot list of `CLUSTER ADDSLOTS <slot>...` (arity Min(3); each slot strictly
-/// validated, mirroring the static path's Redis error shapes).
-pub(crate) fn parse_addslots_slots(
-    request: &Request,
-) -> Result<Vec<u16>, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::ErrorReply;
-    if request.args.len() < 3 {
-        return Err(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&request.args[1]),
-        ));
-    }
-    let mut slots = Vec::with_capacity(request.args.len() - 2);
-    for a in &request.args[2..] {
-        slots.push(parse_slot_strict(a)?);
-    }
-    Ok(slots)
-}
-
-/// Parse + expand the `<start> <end>` pairs of `CLUSTER ADDSLOTSRANGE` (even, non-empty arg count;
-/// each slot strictly validated, `start <= end`).
-pub(crate) fn parse_addslotsrange_slots(
-    request: &Request,
-) -> Result<Vec<u16>, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::ErrorReply;
-    let pairs = &request.args[2..];
-    if pairs.is_empty() {
-        return Err(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&request.args[1]),
-        ));
-    }
-    if pairs.len() % 2 != 0 {
-        return Err(ErrorReply::wrong_arity("cluster|addslotsrange"));
-    }
-    let mut slots = Vec::new();
-    for pair in pairs.chunks_exact(2) {
-        let start = parse_slot_strict(&pair[0])?;
-        let end = parse_slot_strict(&pair[1])?;
-        if start > end {
-            return Err(ErrorReply::err(format!(
-                "start slot number {start} is greater than end slot number {end}"
-            )));
-        }
-        slots.extend(start..=end);
-    }
-    Ok(slots)
+    })
 }
 
 /// Build the SETSLOT ConfigCmd for raft-mode `CLUSTER SETSLOT` (HA-4c + HA-6). Four forms:
@@ -517,8 +455,7 @@ pub(crate) fn parse_addslotsrange_slots(
 /// - `<slot> IMPORTING <id>` -> [`ConfigCmd::SetSlotImporting`] (destination-side handshake, HA-6).
 /// - `<slot> STABLE`         -> [`ConfigCmd::SetSlotStable`]    (clear/abort, HA-6).
 ///
-/// NODE/MIGRATING/IMPORTING take a node id (argc == 5); STABLE takes none (argc == 4). Any other
-/// action or a known action at the wrong argc is the single Redis SETSLOT error.
+/// NODE/MIGRATING/IMPORTING take a node id; STABLE takes none.
 ///
 /// HA-6 (Finding 2): the `IMPORTING <src>` proposal carries an explicit `dest` so apply tags
 /// IMPORTING on EXACTLY the destination node (via `SlotMap::is_self`), never on a bystander
@@ -533,31 +470,22 @@ pub(crate) fn parse_addslotsrange_slots(
 /// running node, matching the standalone Redis-style case.
 fn build_setslot(
     ctx: &ServerContext,
-    request: &Request,
-) -> Result<ironcache_raft::ConfigCmd, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::ErrorReply;
-    let setslot_err = || {
-        ErrorReply::err("Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP")
-    };
-    // The shortest form (STABLE) is 4 args; a node-id form is 5.
-    if request.args.len() < 4 {
-        return Err(setslot_err());
-    }
-    let slot = parse_slot_strict(&request.args[2])?;
-    let action = ascii_upper(&request.args[3]);
-    let node = |request: &Request| String::from_utf8_lossy(&request.args[4]).into_owned();
-    match action.as_slice() {
-        b"NODE" if request.args.len() == 5 => Ok(ironcache_raft::ConfigCmd::SetSlotOwner {
+    slot: &[u8],
+    action: &[u8],
+    node: &[Bytes],
+) -> Result<ConfigCmd, ErrorReply> {
+    let slot = parse_slot_strict(slot)?;
+    let name = |node: &Bytes| String::from_utf8_lossy(node).into_owned();
+    match (ascii_upper(action).as_slice(), node) {
+        (b"NODE", [node]) => Ok(ConfigCmd::SetSlotOwner {
             slot,
-            node: node(request),
+            node: name(node),
         }),
-        b"MIGRATING" if request.args.len() == 5 => {
-            Ok(ironcache_raft::ConfigCmd::SetSlotMigrating {
-                slot,
-                dest: node(request),
-            })
-        }
-        b"IMPORTING" if request.args.len() == 5 => {
+        (b"MIGRATING", [dest]) => Ok(ConfigCmd::SetSlotMigrating {
+            slot,
+            dest: name(dest),
+        }),
+        (b"IMPORTING", [src]) => {
             // The dest is the node this slot is MIGRATING toward (the recorded migration peer the
             // prior committed MIGRATING step set), so apply tags IMPORTING on EXACTLY that node --
             // never on the leader (which proposes every mutator) or a bystander non-owner. Fall back
@@ -568,17 +496,14 @@ fn build_setslot(
                 .as_deref()
                 .and_then(|m| m.migration_peer_id(slot))
                 .unwrap_or_else(|| self_node_endpoint(ctx).0);
-            Ok(ironcache_raft::ConfigCmd::SetSlotImporting {
+            Ok(ConfigCmd::SetSlotImporting {
                 slot,
-                src: node(request),
+                src: name(src),
                 dest,
             })
         }
-        b"STABLE" if request.args.len() == 4 => {
-            Ok(ironcache_raft::ConfigCmd::SetSlotStable { slot })
-        }
-        // Unknown action, or a known action at the wrong argc.
-        _ => Err(setslot_err()),
+        (b"STABLE", []) => Ok(ConfigCmd::SetSlotStable { slot }),
+        _ => Err(setslot_error()),
     }
 }
 
@@ -602,10 +527,7 @@ const MAX_REBALANCE_APPLY_MOVES: usize = 128;
 /// already migrating and arms the NEXT batch, so a big rebalance is driven over repeated calls (the
 /// operator flips caught-up slots in between, which lets `rebalance_moves` recompute). An empty batch
 /// (already balanced, or every move already in flight) commits nothing and replies `+OK`.
-fn build_rebalance_apply(
-    ctx: &ServerContext,
-) -> Result<Vec<ironcache_raft::ConfigCmd>, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::ErrorReply;
+fn build_rebalance_apply(ctx: &ServerContext) -> Result<Vec<ConfigCmd>, ErrorReply> {
     let map = ctx
         .cluster
         .as_deref()
@@ -620,7 +542,7 @@ fn build_rebalance_apply(
 pub(crate) fn rebalance_apply_cmds(
     map: &ironcache_cluster::SlotMap,
     max_moves: usize,
-) -> Vec<ironcache_raft::ConfigCmd> {
+) -> Vec<ConfigCmd> {
     let mut cmds = Vec::new();
     for mv in map.rebalance_moves() {
         if cmds.len() >= max_moves * 2 {
@@ -630,11 +552,11 @@ pub(crate) fn rebalance_apply_cmds(
         if map.migration_state(mv.slot) != ironcache_cluster::MigrationState::None {
             continue;
         }
-        cmds.push(ironcache_raft::ConfigCmd::SetSlotMigrating {
+        cmds.push(ConfigCmd::SetSlotMigrating {
             slot: mv.slot,
             dest: mv.dst_node_id.clone(),
         });
-        cmds.push(ironcache_raft::ConfigCmd::SetSlotImporting {
+        cmds.push(ConfigCmd::SetSlotImporting {
             slot: mv.slot,
             src: mv.src_node_id,
             dest: mv.dst_node_id,
@@ -681,36 +603,19 @@ const MEET_ID_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_mil
 /// redundant. The only gap raft-mode MEET had was learning a peer's stable IDENTITY at join time,
 /// which one bounded `CLUSTER MYID` fetch closes; ongoing liveness stays Raft's job.
 ///
-/// The `request` is the validated `CLUSTER MEET` frame; the runtime is a fresh zero-sized
+/// The runtime is a fresh zero-sized
 /// [`TokioRuntime`] (the dial is one short-lived outbound connection over the seam, like the
 /// expire task's runtime; no shard state is touched and no hot-path lock is taken).
 async fn build_meet(
-    request: &Request,
-) -> Result<ironcache_raft::ConfigCmd, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::ErrorReply;
-    if request.args.len() != 4 && request.args.len() != 5 {
-        return Err(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&request.args[1]),
-        ));
-    }
-    let host = String::from_utf8_lossy(&request.args[2]).into_owned();
-    let port_arg = String::from_utf8_lossy(&request.args[3]).into_owned();
-    let Some(port) = ironcache_server::cmd_util::parse_i64(&request.args[3]) else {
-        return Err(ErrorReply::err(format!(
-            "Invalid base port specified: {port_arg}"
-        )));
-    };
-    if !(1..=65535).contains(&port) {
-        return Err(ErrorReply::err(format!(
-            "Invalid node address specified: {host}:{port_arg}"
-        )));
-    }
-    let port = port as u16;
+    host: &[u8],
+    port: &[u8],
+    bus_port: Option<&Bytes>,
+) -> Result<Vec<ConfigCmd>, ErrorReply> {
+    let (host, port) = parse_address(host, port, bus_port)?;
     // Learn the peer's REAL announce id over the bus (bounded); fall back to the synth id when the
     // peer is unreachable so the cluster still forms.
     let id = learn_or_synth_meet_id(&host, port).await;
-    Ok(ironcache_raft::ConfigCmd::AddNode { id, host, port })
+    Ok(vec![ConfigCmd::AddNode { id, host, port }])
 }
 
 /// Resolve the node id to commit for a raft-mode `CLUSTER MEET <host> <port>`: the peer's REAL
@@ -766,69 +671,6 @@ pub(crate) fn is_valid_node_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Build the `RemoveNode { id }` ConfigCmd for raft-mode `CLUSTER FORGET <id>` (HA-4c).
-fn build_forget(
-    request: &Request,
-) -> Result<ironcache_raft::ConfigCmd, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::ErrorReply;
-    if request.args.len() != 3 {
-        return Err(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&request.args[1]),
-        ));
-    }
-    Ok(ironcache_raft::ConfigCmd::RemoveNode {
-        id: String::from_utf8_lossy(&request.args[2]).into_owned(),
-    })
-}
-
-/// Build the `SetConfigEpoch(epoch)` ConfigCmd for raft-mode `CLUSTER SET-CONFIG-EPOCH <epoch>`
-/// (HA-4c). A negative epoch is the Redis invalid-epoch error.
-fn build_set_config_epoch(
-    request: &Request,
-) -> Result<ironcache_raft::ConfigCmd, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::ErrorReply;
-    if request.args.len() != 3 {
-        return Err(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&request.args[1]),
-        ));
-    }
-    let Some(epoch) = ironcache_server::cmd_util::parse_i64(&request.args[2]) else {
-        return Err(ErrorReply::not_an_integer());
-    };
-    if epoch < 0 {
-        return Err(ErrorReply::err(format!(
-            "Invalid config epoch specified: {epoch}"
-        )));
-    }
-    Ok(ironcache_raft::ConfigCmd::SetConfigEpoch(epoch as u64))
-}
-
-/// Build the `AssignReplica { node, slots }` ConfigCmd for raft-mode `CLUSTER REPLICATE <node-id>
-/// <slot> [slot ...]` (HA-7d). The first arg after the subcommand is the node id that should
-/// REPLICATE the listed slots; the rest are strictly-validated slots. Arity is Min(4) (the verb,
-/// REPLICATE, the node id, and at least one slot). The committed entry records `node` as the
-/// replica of each slot in the shared map; the named node then attaches to each slot owner's
-/// primary and serves READONLY reads.
-fn build_replicate(
-    request: &Request,
-) -> Result<ironcache_raft::ConfigCmd, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::ErrorReply;
-    if request.args.len() < 4 {
-        return Err(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&request.args[1]),
-        ));
-    }
-    let node = String::from_utf8_lossy(&request.args[2]).into_owned();
-    let mut slots = Vec::with_capacity(request.args.len() - 3);
-    for a in &request.args[3..] {
-        slots.push(parse_slot_strict(a)?);
-    }
-    Ok(ironcache_raft::ConfigCmd::AssignReplica { node, slots })
-}
-
 /// THIS node's committed identity `(id, host, port)` for a self-`AddNode` / `AssignSlots`,
 /// read from the shared map's self entry (the advertised endpoint a MOVED redirect points at).
 /// Falls back to the boot node id + bind/port if the map is somehow absent (unreachable in
@@ -844,16 +686,6 @@ fn self_node_endpoint(ctx: &ServerContext) -> (String, String, u16) {
             ctx.boot.bind.to_string(),
             ctx.info.tcp_port,
         ),
-    }
-}
-
-/// Parse + bounds-check a slot the way Redis's `getSlotOrReply` does for the mutator paths: a
-/// non-integer OR an out-of-range value is the single `Invalid or out of range slot` error.
-fn parse_slot_strict(arg: &[u8]) -> Result<u16, ironcache_protocol::ErrorReply> {
-    use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply};
-    match ironcache_server::cmd_util::parse_i64(arg) {
-        Some(n) if (0..i64::from(CLUSTER_SLOTS)).contains(&n) => Ok(n as u16),
-        _ => Err(ErrorReply::err("Invalid or out of range slot")),
     }
 }
 

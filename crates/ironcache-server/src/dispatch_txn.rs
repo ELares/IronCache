@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Transaction command handling split out of `dispatch.rs` (#625): WATCH / UNWATCH (per-key
-//! dirty-CAS registration) and the EXEC transaction runner. Behavior-preserving relocation: the
-//! bodies are byte-identical to their former in-`dispatch.rs` definitions.
+//! Transactions (TRANSACTIONS.md) on one shard: WATCH / UNWATCH (per-key dirty-CAS registration), the EXEC
+//! transaction runner, and what a refused command means for the open transaction.
+//!
+//! Redis transactions are not transactions in the rollback sense (ADR-0010, "queue then apply"): `MULTI`
+//! opens a per-connection queue, each command after it that could run replies `+QUEUED` rather than
+//! executing, and `EXEC` applies the staged batch in order, collecting a per-command reply array. There is
+//! NO rollback: a per-command runtime error at EXEC time (WRONGTYPE, a not-an-integer INCR) becomes an Error
+//! ELEMENT in the array and the batch continues [multi-exec-no-rollback].
 
 use super::{ServerContext, acl_enforce, acl_resolve_if_stale, ascii_upper, dispatch_inner};
 use crate::conn::ConnState;
 use crate::memory::{admit, room_needed};
+use crate::subcommands::name_of;
 use crate::{KeyspaceFn, MemoryFn, RollupFn};
 use ironcache_env::Env;
 use ironcache_observe::CounterDeltas;
@@ -17,15 +23,10 @@ use ironcache_storage::{ActiveExpiry, Admit, Keyspace, PolicySwap, Store, UnixMi
 /// the key's current version + present/absent status into a [`WatchEntry`] pushed onto
 /// `state.watch`. Replies `+OK`.
 ///
-/// A WELL-FORMED WATCH inside MULTI is rejected with `-ERR WATCH inside MULTI is not
+/// WATCH inside MULTI is rejected with `-ERR WATCH inside MULTI is not
 /// allowed` WITHOUT dirtying the transaction (the txn stays open + clean, so a following
 /// EXEC still runs): the queue gate excludes WATCH from queueing, and this arm returns the
-/// error when `in_multi`. WATCH is arity -2 (the command token + at least one key); the
-/// queue-gate arity table holds the same value, but WATCH outside MULTI is validated here
-/// too (the gate only runs inside MULTI), so check it explicitly. The arity check runs
-/// BEFORE the in-MULTI rejection (matching the MULTI/DISCARD/EXEC arms and Redis's
-/// pre-queue commandCheckArity -> flagTransaction), so a MALFORMED WATCH (no keys) inside
-/// MULTI DIRTIES the transaction (`dirty_exec`), and a later clean EXEC returns EXECABORT.
+/// error when `in_multi`.
 ///
 /// Every key here is on this connection's accept shard: the serve loop sends the keys of other shards
 /// there.
@@ -35,18 +36,6 @@ pub(crate) fn cmd_watch<S: Store + Watch>(
     now: UnixMillis,
     req: &Request,
 ) -> Value {
-    // Arity -2: command token + >= 1 key. Checked FIRST (matching the MULTI/DISCARD/EXEC
-    // arms): Redis runs commandCheckArity -> flagTransaction at the pre-queue arity check,
-    // so a malformed WATCH issued INSIDE a transaction DIRTIES it (a later clean EXEC then
-    // returns EXECABORT). Only AFTER arity passes does the WATCH-inside-MULTI rejection
-    // apply (a well-formed WATCH inside MULTI is the legal-but-disallowed case that leaves
-    // the txn OPEN + CLEAN).
-    if req.args.len() < 2 {
-        if state.in_multi {
-            state.dirty_exec = true;
-        }
-        return Value::error(ErrorReply::wrong_arity("watch"));
-    }
     // WATCH inside MULTI: error, txn left OPEN + CLEAN (no dirty_exec).
     if state.in_multi {
         return Value::error(ErrorReply::watch_inside_multi());
@@ -62,19 +51,44 @@ pub(crate) fn cmd_watch<S: Store + Watch>(
 /// `UNWATCH` (TRANSACTIONS.md, PR-10b). Flushes the connection's watch set: deregister
 /// every snapshot from the store ([`Watch::unwatch`]), then clear the connection-side
 /// list. Always replies `+OK` (UNWATCH never errors; an empty watch set is a clean
-/// no-op). Arity is exactly 1.
+/// no-op).
 ///
 /// UNWATCH is a NORMAL command (NOT control-flow): inside MULTI it QUEUES like any other
 /// and is REPLAYED at EXEC, where it runs as a no-op-ish (the dirty-CAS already cleared
 /// the watches at EXEC entry, so `state.watch` is already empty). Outside MULTI it runs
 /// here directly. Either way it just clears whatever watch set is present.
-pub(crate) fn cmd_unwatch<S: Watch>(state: &mut ConnState, store: &mut S, req: &Request) -> Value {
-    if req.args.len() != 1 {
-        return Value::error(ErrorReply::wrong_arity("unwatch"));
-    }
+pub(crate) fn cmd_unwatch<S: Watch>(state: &mut ConnState, store: &mut S) -> Value {
     store.unwatch(&state.watch);
     state.clear_watch();
     Value::ok()
+}
+
+/// End the transaction of the client, if it has one, and its watches, whether it has run or not. This shard
+/// forgets them right away. The serve loop tells the others about theirs.
+pub(crate) fn end_transaction<S: Watch>(state: &mut ConnState, store: &mut S) {
+    store.unwatch(&state.watch);
+    state.clear_watch();
+    state.clear_txn();
+}
+
+/// Refuse the command `cmd` because of `error`, before it has begun. Returns the reply.
+///
+/// Inside a `MULTI` the client has to learn at `EXEC` that part of its transaction is missing. And an `EXEC`
+/// that is refused itself ends the transaction, as in Redis. The client thinks so too: it would be surprised
+/// to get `QUEUED` for whatever it sends next.
+#[must_use]
+pub fn refuse<S: Watch>(
+    state: &mut ConnState,
+    store: &mut S,
+    cmd: &[u8],
+    error: ErrorReply,
+) -> Value {
+    if cmd == b"EXEC" {
+        end_transaction(state, store);
+        return Value::error(ErrorReply::exec_abort_because(&error));
+    }
+    state.dirty_exec |= state.in_multi;
+    Value::error(error)
 }
 
 /// Why the user of the connection may not run `req`, a command that `EXEC` is about to run, if that is
@@ -89,7 +103,7 @@ pub fn exec_denies(
     req: &Request,
 ) -> Option<ErrorReply> {
     if user_is_gone {
-        let name = String::from_utf8_lossy(cmd_upper).to_ascii_lowercase();
+        let name = name_of(cmd_upper, req);
         return Some(ErrorReply::noperm_command(&state.acl_user_name, &name));
     }
     acl_enforce(state.acl_user.as_deref(), cmd_upper, req)
@@ -130,28 +144,15 @@ pub(crate) fn exec_transaction<
     keyspace: KeyspaceFn<'_>,
     mem: MemoryFn<'_>,
     deltas: &mut CounterDeltas,
-    req: &Request,
 ) -> Value {
-    if req.args.len() != 1 {
-        // In Redis every EXEC that is refused ends the transaction and the watches, this one too.
-        store.unwatch(&state.watch);
-        state.clear_watch();
-        state.clear_txn();
-        return Value::error(ErrorReply::exec_abort_because(&ErrorReply::wrong_arity(
-            "exec",
-        )));
-    }
     if !state.in_multi {
         return Value::error(ErrorReply::exec_without_multi());
     }
     if state.dirty_exec {
         // A queue-time error dirtied the batch: refuse the whole thing and apply
-        // nothing (clear_txn drops the queue + exits MULTI). EXEC clears the WATCH set on
-        // EVERY exit path (TRANSACTIONS.md, PR-10b), the EXECABORT path included:
-        // deregister the watches from the store, then clear the connection-side list.
-        store.unwatch(&state.watch);
-        state.clear_watch();
-        state.clear_txn();
+        // nothing. EXEC clears the WATCH set on EVERY exit path (TRANSACTIONS.md, PR-10b),
+        // the EXECABORT path included.
+        end_transaction(state, store);
         return Value::error(ErrorReply::exec_abort());
     }
     // This comes before the check of the watched keys, as in Redis: they may be evicted here.
@@ -159,10 +160,7 @@ pub(crate) fn exec_transaction<
         let queued = state.queued.iter();
         let room = queued.map(|q| room_needed(&ascii_upper(q.command()), q));
         if let Err(oom) = admit(ctx, store, now, room.sum(), deltas) {
-            store.unwatch(&state.watch);
-            state.clear_watch();
-            state.clear_txn();
-            return Value::error(ErrorReply::exec_abort_because(&oom));
+            return refuse(state, store, b"EXEC", oom);
         }
     }
     // WATCH dirty-CAS check (TRANSACTIONS.md per-key dirty-CAS, PR-10b), BEFORE running
@@ -175,23 +173,19 @@ pub(crate) fn exec_transaction<
     // cleared (EXEC always clears watches) and the transaction exits. The check is
     // O(watched keys), each a version compare + a present/absent probe.
     if state.watch.iter().any(|e| store.watch_is_dirty(e, now)) {
-        store.unwatch(&state.watch);
-        state.clear_watch();
-        state.clear_txn();
+        end_transaction(state, store);
         return Value::Array(None);
     }
-    // The CAS passed: the watches have served their purpose. Deregister + clear them
-    // BEFORE running the batch (EXEC clears the watch set on the run path too), so the
-    // batch's own writes do not re-trigger a watch and a queued UNWATCH at EXEC is a
-    // clean no-op against an already-empty set.
-    store.unwatch(&state.watch);
-    state.clear_watch();
     // Take the queue OUT of `state` so we can pass `&mut state` to `dispatch_inner` per
     // command without aliasing `state.queued`. Exit the transaction NOW (before running)
     // so a queued RESET/MULTI/etc. sees a clean post-EXEC connection state, matching
     // Redis (EXEC ends the transaction, then runs the batch).
+    //
+    // The CAS passed: the watches have served their purpose. They end here too, so the
+    // batch's own writes do not re-trigger a watch and a queued UNWATCH at EXEC is a
+    // clean no-op against an already-empty set.
     let queued = std::mem::take(&mut state.queued);
-    state.clear_txn();
+    end_transaction(state, store);
     // F1 (live revocation, EXEC sub-case): bring the connection's cached ACL identity up to date
     // BEFORE replaying the batch, then RE-CHECK ACL per queued command below. This closes the race
     // where an EXTERNAL `ACL SETUSER` / `DELUSER` revokes a permission BETWEEN `MULTI` and `EXEC`:

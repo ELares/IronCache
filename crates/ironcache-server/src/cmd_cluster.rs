@@ -14,8 +14,8 @@
 //!   `CLUSTER` subcommand at the top of `clusterCommand` with
 //!   `-ERR This instance has cluster support disabled` (src/cluster.c, the
 //!   `server.cluster_enabled == 0` gate). There is NO per-subcommand carve-out; even
-//!   KEYSLOT/INFO/SLOTS are rejected. We do the same: after the arity check, a disabled
-//!   instance returns that error for ALL subcommands.
+//!   KEYSLOT/INFO/SLOTS are rejected. We do the same: a disabled instance returns that
+//!   error for ALL subcommands that there are.
 //!
 //! * cluster-ENABLED (`cluster-enabled yes`): the introspection subcommands (KEYSLOT /
 //!   MYID / INFO / SLOTS / SHARDS / NODES / COUNTKEYSINSLOT / GETKEYSINSLOT / HELP) reply,
@@ -46,6 +46,8 @@
 
 use crate::cmd_util::{ascii_upper, parse_i64};
 use crate::dispatch::ServerContext;
+use crate::subcommands::{help, no_such, split, syntax_error};
+use bytes::Bytes;
 use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
 
 /// `CLUSTER <subcommand> [args]` (CLUSTER_CONTRACT.md #70, slice 1). Matches on the
@@ -56,10 +58,9 @@ use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
 /// cluster-enabled flag), so it takes neither the store nor any connection state.
 ///
 /// The dispatch order matches Redis's `clusterCommand`:
-///   1. wrong arity (`CLUSTER` with no subcommand) -> the wrong-arity error;
-///   2. cluster DISABLED -> `-ERR This instance has cluster support disabled` for EVERY
+///   1. cluster DISABLED -> `-ERR This instance has cluster support disabled` for EVERY
 ///      subcommand (the `server.cluster_enabled == 0` gate, NO per-subcommand carve-out);
-///   3. cluster ENABLED -> the introspection subcommands reply with single-node values and
+///   2. cluster ENABLED -> the introspection subcommands reply with single-node values and
 ///      the topology-mutation subcommands return the single-node "not supported" error.
 ///
 /// Slice-1 single-node simplification (documented in the module header and
@@ -67,13 +68,7 @@ use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
 /// cluster-enabled Redis owns none until `CLUSTER ADDSLOTS`.
 #[must_use]
 pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
-    // 1. `CLUSTER` with no subcommand is the wrong-arity error (the registry arity is
-    // Min(2): the token plus a subcommand). Matches Redis's container-command arity.
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("cluster"));
-    }
-
-    // 2. Cluster-disabled gate (Redis parity). A real Redis with `cluster-enabled no`
+    // 1. Cluster-disabled gate (Redis parity). A real Redis with `cluster-enabled no`
     // rejects EVERY CLUSTER subcommand at the top of clusterCommand with
     // `-ERR This instance has cluster support disabled` (src/cluster.c, the
     // `server.cluster_enabled == 0` gate). There is NO introspection carve-out, so KEYSLOT,
@@ -83,65 +78,52 @@ pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
         return Value::error(ErrorReply::cluster_disabled());
     }
 
-    // 3. Cluster-ENABLED: the introspection subcommands reply with single-node values.
-    //
-    // ===================== CO-EDIT CONTRACT with the PER-SUBCOMMAND ACL =====================
-    // These match arms are the AUTHORITATIVE list of CLUSTER subcommands and the READ-vs-MUTATE
-    // split. Per-subcommand ACL (`+cluster|slots`) mirrors this split in
-    // `command_spec::CLUSTER_SUBCOMMANDS` (the @admin/@dangerous flags) and pins it in the
-    // `command_spec::tests::cluster_subcommand_table_matches_dispatch_arms` test. If you ADD,
-    // REMOVE, or RECLASSIFY (read <-> mutator) an arm here, you MUST update BOTH of those in the
-    // same change. SECURITY: an arm that MUTATES the slot map / node table but is tagged
-    // `admin/dangerous: false` (a "read") in CLUSTER_SUBCOMMANDS would let a `-@dangerous`
-    // user run it -- a silent ACL escalation. The pin test cannot read these arms at runtime,
-    // so this co-edit is a human obligation.
-    // =======================================================================================
-    let sub = ascii_upper(&req.args[1]);
-    match sub.as_slice() {
-        // -- READ / introspection arms (CLUSTER_SUBCOMMANDS: admin=false, dangerous=false).
-        b"KEYSLOT" => cluster_keyslot(req),
-        b"MYID" => cluster_myid(ctx, req),
-        b"INFO" => cluster_info(ctx, req),
-        b"SLOTS" => cluster_slots(ctx, req),
-        b"SHARDS" => cluster_shards(ctx, req),
-        b"NODES" => cluster_nodes(ctx, req),
-        b"COUNTKEYSINSLOT" => cluster_countkeysinslot(req),
-        b"GETKEYSINSLOT" => cluster_getkeysinslot(req),
-        b"HELP" => cluster_help(),
-        // -- MUTATOR + deferred arms (CLUSTER_SUBCOMMANDS: admin=true, dangerous=true).
+    // 2. Cluster-ENABLED: the introspection subcommands reply with single-node values.
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
+        // -- These only look, so everybody may use them (`crate::subcommands`).
+        // A pure projection, CLUSTER_CONTRACT.md #70.
+        (b"KEYSLOT", [key]) => Value::Integer(i64::from(key_slot(key))),
+        (b"MYID", []) => cluster_myid(ctx),
+        (b"INFO", []) => cluster_info(ctx),
+        (b"SLOTS", []) => cluster_slots(ctx),
+        (b"SHARDS", []) => cluster_shards(ctx),
+        (b"NODES", []) => cluster_nodes(ctx),
+        (b"COUNTKEYSINSLOT", [slot]) => cluster_countkeysinslot(slot),
+        (b"GETKEYSINSLOT", [slot, count]) => cluster_getkeysinslot(slot, count),
+        (b"HELP", []) => cluster_help(),
+        // -- These change the cluster, so they are for admins.
         // Slice-3 topology-mutation subcommands: each drives a `SlotMap` mutator (the real
         // local self-formation surface). Inter-node SYNC of these is slice 3b; here a node
         // mutates only its OWN view. Cluster mode is enabled (the gate above), so `ctx.cluster`
         // is `Some` per the slice-3 boot wiring; the `None` arm is a defensive fallback.
-        b"ADDSLOTS" => cluster_addslots(ctx, req),
-        b"DELSLOTS" => cluster_delslots(ctx, req),
-        b"ADDSLOTSRANGE" => cluster_addslotsrange(ctx, req),
-        b"DELSLOTSRANGE" => cluster_delslotsrange(ctx, req),
-        b"SETSLOT" => cluster_setslot(ctx, req),
-        b"FLUSHSLOTS" => cluster_flushslots(ctx, req),
-        b"MEET" => cluster_meet(ctx, req),
-        b"FORGET" => cluster_forget(ctx, req),
-        b"BUMPEPOCH" => cluster_bumpepoch(ctx, req),
-        b"SET-CONFIG-EPOCH" => cluster_set_config_epoch(ctx, req),
+        (b"ADDSLOTS", slots) => cluster_addslots(ctx, slots),
+        (b"DELSLOTS", slots) => cluster_delslots(ctx, slots),
+        (b"ADDSLOTSRANGE", ranges) => cluster_addslotsrange(ctx, ranges),
+        (b"DELSLOTSRANGE", ranges) => cluster_delslotsrange(ctx, ranges),
+        (b"SETSLOT", [slot, action, node @ ..]) => cluster_setslot(ctx, slot, action, node),
+        (b"FLUSHSLOTS", []) => cluster_flushslots(ctx),
+        (b"MEET", [host, port]) => cluster_meet(ctx, host, port, None),
+        (b"MEET", [host, port, bus_port]) => cluster_meet(ctx, host, port, Some(bus_port)),
+        (b"FORGET", [node_id]) => cluster_forget(ctx, node_id),
+        (b"BUMPEPOCH", []) => cluster_bumpepoch(ctx),
+        (b"SET-CONFIG-EPOCH", [epoch]) => cluster_set_config_epoch(ctx, epoch),
         // REBALANCE (#371) is a READ-ONLY planner here: it computes the balanced slot target per
         // node and reports the per-node move count for an operator to inspect. It mutates nothing;
         // the slot-moving APPLY driver is a tracked follow-up and is rejected below.
-        b"REBALANCE" => cluster_rebalance(ctx, req),
+        (b"REBALANCE", []) => cluster_rebalance(ctx, None),
+        (b"REBALANCE", [mode]) => cluster_rebalance(ctx, Some(mode)),
         // In RAFT-governance mode, REPLICATE and FAILOVER (#371) are handled BEFORE this point by
         // the serve-layer raft mutator (`try_raft_cluster_mutator` proposes the committed
         // `AssignReplica` / `PromoteReplica`), so they only reach here on a NON-raft single node,
         // where there are no replicas / no consensus path: keep the not-supported reply. RESET is
         // still deferred.
-        b"REPLICATE" | b"FAILOVER" | b"RESET" => Value::error(ErrorReply::err(format!(
+        (b"REPLICATE" | b"FAILOVER" | b"RESET", _) => Value::error(ErrorReply::err(format!(
             "{} is not supported on a single-node cluster",
             String::from_utf8_lossy(&sub)
         ))),
-        // An unrecognized subcommand is the same unknown-subcommand error CONFIG/CLIENT
-        // use (byte-exact to Redis addReplySubcommandSyntaxError).
-        _ => Value::error(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&req.args[1]),
-        )),
+        (b"MEET" | b"REBALANCE", _) => Value::error(syntax_error(req)),
+        _ => Value::error(no_such(req)),
     }
 }
 
@@ -251,24 +233,9 @@ fn mut_err(e: &ironcache_cluster::SlotMutError) -> Value {
     Value::error(ErrorReply::err(e.to_string()))
 }
 
-/// The Redis `addReplySubcommandSyntaxError` reply for a CLUSTER subcommand whose token matched but
-/// whose argument count is too small (Redis returns this class, NOT a bare wrong-arity, for an
-/// under-arity mutator subcommand). Uses the raw subcommand token from `req.args[1]`, matching the
-/// `_ =>` unknown-subcommand arm's call style.
-fn cluster_subcommand_syntax_error(req: &Request) -> Value {
-    Value::error(ErrorReply::unknown_subcommand(
-        "CLUSTER",
-        &String::from_utf8_lossy(&req.args[1]),
-    ))
-}
-
-/// `CLUSTER ADDSLOTS <slot> [<slot> ...]` -> claim each slot for self. Arity Min(3).
-fn cluster_addslots(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() < 3 {
-        // Under-arity: the addReplySubcommandSyntaxError class (Redis parity), not wrong-arity.
-        return cluster_subcommand_syntax_error(req);
-    }
-    let slots = match parse_slot_list(&req.args[2..]) {
+/// `CLUSTER ADDSLOTS <slot> [<slot> ...]` -> claim each slot for self.
+fn cluster_addslots(ctx: &ServerContext, slots: &[Bytes]) -> Value {
+    let slots = match parse_slot_list(slots) {
         Ok(s) => s,
         Err(e) => return Value::error(e),
     };
@@ -282,13 +249,9 @@ fn cluster_addslots(ctx: &ServerContext, req: &Request) -> Value {
     }
 }
 
-/// `CLUSTER DELSLOTS <slot> [<slot> ...]` -> release each slot. Arity Min(3).
-fn cluster_delslots(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() < 3 {
-        // Under-arity: the addReplySubcommandSyntaxError class (Redis parity), not wrong-arity.
-        return cluster_subcommand_syntax_error(req);
-    }
-    let slots = match parse_slot_list(&req.args[2..]) {
+/// `CLUSTER DELSLOTS <slot> [<slot> ...]` -> release each slot.
+fn cluster_delslots(ctx: &ServerContext, slots: &[Bytes]) -> Value {
+    let slots = match parse_slot_list(slots) {
         Ok(s) => s,
         Err(e) => return Value::error(e),
     };
@@ -303,10 +266,10 @@ fn cluster_delslots(ctx: &ServerContext, req: &Request) -> Value {
 }
 
 /// `CLUSTER ADDSLOTSRANGE <start> <end> [<start> <end> ...]` -> claim each inclusive range for
-/// self. The args after the subcommand must come in pairs (even count, >= 2). Each `start`/`end`
+/// self. The args after the subcommand must come in pairs. Each `start`/`end`
 /// is a valid slot and `start <= end`; the full expanded slot set is added all-or-nothing.
-fn cluster_addslotsrange(ctx: &ServerContext, req: &Request) -> Value {
-    let slots = match parse_slot_ranges(&req.args, "cluster|addslotsrange") {
+fn cluster_addslotsrange(ctx: &ServerContext, ranges: &[Bytes]) -> Value {
+    let slots = match parse_slot_ranges(ranges, "cluster|addslotsrange") {
         Ok(s) => s,
         Err(e) => return Value::error(e),
     };
@@ -321,8 +284,8 @@ fn cluster_addslotsrange(ctx: &ServerContext, req: &Request) -> Value {
 }
 
 /// `CLUSTER DELSLOTSRANGE <start> <end> [<start> <end> ...]` -> release each inclusive range.
-fn cluster_delslotsrange(ctx: &ServerContext, req: &Request) -> Value {
-    let slots = match parse_slot_ranges(&req.args, "cluster|delslotsrange") {
+fn cluster_delslotsrange(ctx: &ServerContext, ranges: &[Bytes]) -> Value {
+    let slots = match parse_slot_ranges(ranges, "cluster|delslotsrange") {
         Ok(s) => s,
         Err(e) => return Value::error(e),
     };
@@ -338,81 +301,70 @@ fn cluster_delslotsrange(ctx: &ServerContext, req: &Request) -> Value {
 
 /// `CLUSTER SETSLOT <slot> <NODE|MIGRATING|IMPORTING> <node-id>` / `<slot> STABLE` -> flip the
 /// slot's owner (NODE) or drive the HA-6 online-migration state machine (MIGRATING / IMPORTING /
-/// STABLE) on the LOCAL static slot map. NODE/MIGRATING/IMPORTING take a node id (argc == 5); STABLE
-/// takes none (argc == 4). In RAFT mode these become committed proposals (handled in the serve
+/// STABLE) on the LOCAL static slot map. NODE/MIGRATING/IMPORTING take a node id; STABLE
+/// takes none. In RAFT mode these become committed proposals (handled in the serve
 /// router, not here); this static-path arm mutates the node-local view directly (slice 3 semantics),
 /// now extended with the migration verbs since the `SlotMap` carries the (additive, owns()-inert)
 /// migration state.
-fn cluster_setslot(ctx: &ServerContext, req: &Request) -> Value {
-    // SETSLOT <slot> <subcmd> ... : the shortest form (STABLE) is 4 args.
-    if req.args.len() < 4 {
-        // Under-arity base guard: the addReplySubcommandSyntaxError class (Redis parity).
-        return cluster_subcommand_syntax_error(req);
-    }
-    let slot = match parse_slot_strict(&req.args[2]) {
+fn cluster_setslot(ctx: &ServerContext, slot: &[u8], action: &[u8], node: &[Bytes]) -> Value {
+    let slot = match parse_slot_strict(slot) {
         Ok(s) => s,
         Err(e) => return Value::error(e),
-    };
-    let setsub = ascii_upper(&req.args[3]);
-    // Any unmatched action OR a matched action at the WRONG argc is the single Redis message
-    // (cluster_legacy.c SETSLOT: `Invalid CLUSTER SETSLOT action or number of arguments.`).
-    let setslot_err = || {
-        Value::error(ErrorReply::err(
-            "Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP",
-        ))
     };
     let map = match cluster_map(ctx, "SETSLOT") {
         Ok(m) => m,
         Err(v) => return v,
     };
-    match setsub.as_slice() {
-        b"NODE" if req.args.len() == 5 => {
+    match (ascii_upper(action).as_slice(), node) {
+        (b"NODE", [node_id]) => {
             // The committed FLIP (also clears any in-flight migration on the slot, in the SlotMap).
-            let node_id = String::from_utf8_lossy(&req.args[4]);
+            let node_id = String::from_utf8_lossy(node_id);
             match map.set_slot_node(slot, &node_id) {
                 Ok(()) => Value::ok(),
                 Err(e) => mut_err(&e),
             }
         }
-        b"MIGRATING" if req.args.len() == 5 => {
+        (b"MIGRATING", [dest]) => {
             // HA-6 source-side: tag the slot MIGRATING toward the named dest (additive state, never
             // touches owns()). The dest must be a known node.
-            let dest = String::from_utf8_lossy(&req.args[4]);
+            let dest = String::from_utf8_lossy(dest);
             match map.set_migrating(slot, &dest) {
                 Ok(()) => Value::ok(),
                 Err(e) => mut_err(&e),
             }
         }
-        b"IMPORTING" if req.args.len() == 5 => {
+        (b"IMPORTING", [src]) => {
             // HA-6 destination-side: tag the slot IMPORTING from the named src. The src must be
             // known.
-            let src = String::from_utf8_lossy(&req.args[4]);
+            let src = String::from_utf8_lossy(src);
             match map.set_importing(slot, &src) {
                 Ok(()) => Value::ok(),
                 Err(e) => mut_err(&e),
             }
         }
-        b"STABLE" if req.args.len() == 4 => {
+        (b"STABLE", []) => {
             // HA-6: clear the slot's migration state (the abort path; always succeeds, idempotent).
             map.clear_migration(slot);
             Value::ok()
         }
-        // Unknown action, or a known action at the wrong argc (incl. NODE with argc != 5).
-        _ => setslot_err(),
+        _ => Value::error(setslot_error()),
     }
 }
 
-/// `CLUSTER FLUSHSLOTS` -> release every slot THIS node owns. Arity exactly 2.
+/// The reply to an unknown action of `CLUSTER SETSLOT` as well as to a known one with a word too many or
+/// too few: both have the same text in Redis.
+#[must_use]
+pub fn setslot_error() -> ErrorReply {
+    ErrorReply::err("Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP")
+}
+
+/// `CLUSTER FLUSHSLOTS` -> release every slot THIS node owns.
 ///
 /// DOCUMENTED DIVERGENCE from Redis 7.4: Redis errors `DB must be empty to perform CLUSTER
 /// FLUSHSLOTS.` when the keyspace is non-empty. IronCache has no per-slot / per-DB key-count index
 /// yet (the same gap COUNTKEYSINSLOT documents), so it cannot test DB-emptiness and always returns
 /// `+OK`. The emptiness gate lands with the cross-shard slot index in a later slice.
-fn cluster_flushslots(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 2 {
-        // Wrong argc: the addReplySubcommandSyntaxError class (Redis parity), not wrong-arity.
-        return cluster_subcommand_syntax_error(req);
-    }
+fn cluster_flushslots(ctx: &ServerContext) -> Value {
     let map = match cluster_map(ctx, "FLUSHSLOTS") {
         Ok(m) => m,
         Err(v) => return v,
@@ -422,59 +374,55 @@ fn cluster_flushslots(ctx: &ServerContext, req: &Request) -> Value {
 }
 
 /// `CLUSTER MEET <ip> <port> [<bus-port>]` -> add the named node to this node's table. Slice 3
-/// records the node locally (no handshake / gossip yet, slice 3b). Arity 4 or 5 (the optional
-/// cluster-bus port is accepted but unused). The new node's id is unknown until gossip, so a
+/// records the node locally (no handshake / gossip yet, slice 3b). The optional
+/// cluster-bus port is accepted but unused. The new node's id is unknown until gossip, so a
 /// deterministic placeholder id is synthesized from the endpoint so the entry is addressable by
 /// `SETSLOT` / `FORGET` in this slice (documented divergence).
-fn cluster_meet(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 4 && req.args.len() != 5 {
-        // Wrong argc: the addReplySubcommandSyntaxError class (Redis parity), not wrong-arity.
-        return cluster_subcommand_syntax_error(req);
-    }
-    let host = String::from_utf8_lossy(&req.args[2]).into_owned();
-    let port_arg = String::from_utf8_lossy(&req.args[3]).into_owned();
-    // Non-parseable base port -> Redis `Invalid base port specified: %s` (uses the raw arg).
-    let Some(port) = parse_i64(&req.args[3]) else {
-        return Value::error(ErrorReply::err(format!(
-            "Invalid base port specified: {port_arg}"
-        )));
+fn cluster_meet(ctx: &ServerContext, host: &[u8], port: &[u8], bus_port: Option<&Bytes>) -> Value {
+    let (host, port) = match parse_address(host, port, bus_port) {
+        Ok(address) => address,
+        Err(e) => return Value::error(e),
     };
-    // The optional cluster-bus port (arg 4) is parsed for validity but unused (no bus yet).
-    // Non-parseable bus port -> Redis `Invalid bus port specified: %s` (uses the raw arg).
-    if req.args.len() == 5 && parse_i64(&req.args[4]).is_none() {
-        let bus_arg = String::from_utf8_lossy(&req.args[4]).into_owned();
-        return Value::error(ErrorReply::err(format!(
-            "Invalid bus port specified: {bus_arg}"
-        )));
-    }
-    // Out-of-range base port (or any otherwise-invalid address/port) -> Redis
-    // `Invalid node address specified: %s:%s` (the ip:port).
-    if !(1..=65535).contains(&port) {
-        return Value::error(ErrorReply::err(format!(
-            "Invalid node address specified: {host}:{port_arg}"
-        )));
-    }
     let map = match cluster_map(ctx, "MEET") {
         Ok(m) => m,
         Err(v) => return v,
     };
-    let id = synth_node_id(&host, port as u16);
+    let id = synth_node_id(&host, port);
     map.meet(ironcache_cluster::NodeEntry {
         id: id.into_boxed_str(),
         host: host.into_boxed_str(),
-        port: port as u16,
+        port,
     });
     Value::ok()
 }
 
-/// `CLUSTER FORGET <node-id>` -> remove the node from this node's table (reindexing ownership).
-/// Arity exactly 3.
-fn cluster_forget(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        // Wrong argc: the addReplySubcommandSyntaxError class (Redis parity), not wrong-arity.
-        return cluster_subcommand_syntax_error(req);
+/// The host and the port that `CLUSTER MEET` names. The optional cluster-bus port has to be a number, but
+/// nobody uses it: ours always is the port + 10000.
+pub fn parse_address(
+    host: &[u8],
+    port: &[u8],
+    bus_port: Option<&Bytes>,
+) -> Result<(String, u16), ErrorReply> {
+    let invalid = |what: &str| Err(ErrorReply::err(format!("Invalid {what}")));
+    let host = String::from_utf8_lossy(host).into_owned();
+    let as_sent = String::from_utf8_lossy(port);
+    // The three texts are Redis's.
+    let Some(number) = parse_i64(port) else {
+        return invalid(&format!("base port specified: {as_sent}"));
+    };
+    if let Some(bus_port) = bus_port.filter(|port| parse_i64(port).is_none()) {
+        let as_sent = String::from_utf8_lossy(bus_port);
+        return invalid(&format!("bus port specified: {as_sent}"));
     }
-    let node_id = String::from_utf8_lossy(&req.args[2]);
+    match u16::try_from(number) {
+        Ok(port) if port != 0 => Ok((host, port)),
+        _ => invalid(&format!("node address specified: {host}:{as_sent}")),
+    }
+}
+
+/// `CLUSTER FORGET <node-id>` -> remove the node from this node's table (reindexing ownership).
+fn cluster_forget(ctx: &ServerContext, node_id: &[u8]) -> Value {
+    let node_id = String::from_utf8_lossy(node_id);
     let map = match cluster_map(ctx, "FORGET") {
         Ok(m) => m,
         Err(v) => return v,
@@ -487,16 +435,8 @@ fn cluster_forget(ctx: &ServerContext, req: &Request) -> Value {
 
 /// `CLUSTER BUMPEPOCH` -> conditionally advance the config epoch (Redis's
 /// `clusterBumpConfigEpochWithoutConsensus`): `+BUMPED <epoch>` on a real bump, `+STILL <epoch>`
-/// when the epoch was already the cluster max. Arity exactly 2.
-fn cluster_bumpepoch(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 2 {
-        // Under-arity: the addReplySubcommandSyntaxError class, not a bare wrong-arity (Redis
-        // parity for a matched-but-malformed CLUSTER subcommand).
-        return Value::error(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&req.args[1]),
-        ));
-    }
+/// when the epoch was already the cluster max.
+fn cluster_bumpepoch(ctx: &ServerContext) -> Value {
     let map = match cluster_map(ctx, "BUMPEPOCH") {
         Ok(m) => m,
         Err(v) => return v,
@@ -509,63 +449,44 @@ fn cluster_bumpepoch(ctx: &ServerContext, req: &Request) -> Value {
 }
 
 /// `CLUSTER SET-CONFIG-EPOCH <epoch>` -> set this node's config epoch (only when fresh and
-/// alone). Arity exactly 3. A negative epoch is the Redis `Invalid config epoch specified:`
-/// error.
-fn cluster_set_config_epoch(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        // Wrong argc: the addReplySubcommandSyntaxError class (Redis parity), not wrong-arity.
-        return cluster_subcommand_syntax_error(req);
-    }
-    let Some(epoch) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::not_an_integer());
+/// alone). A negative epoch is the Redis `Invalid config epoch specified:` error.
+fn cluster_set_config_epoch(ctx: &ServerContext, epoch: &[u8]) -> Value {
+    let epoch = match parse_config_epoch(epoch) {
+        Ok(epoch) => epoch,
+        Err(e) => return Value::error(e),
     };
-    if epoch < 0 {
-        // Redis: `addReplyErrorFormat(c,"Invalid config epoch specified: %lld",epoch)`.
-        return Value::error(ErrorReply::err(format!(
-            "Invalid config epoch specified: {epoch}"
-        )));
-    }
     let map = match cluster_map(ctx, "SET-CONFIG-EPOCH") {
         Ok(m) => m,
         Err(v) => return v,
     };
-    match map.set_config_epoch(epoch as u64) {
+    match map.set_config_epoch(epoch) {
         Ok(()) => Value::ok(),
         Err(e) => mut_err(&e),
     }
+}
+
+/// The epoch of `CLUSTER SET-CONFIG-EPOCH`.
+pub fn parse_config_epoch(epoch: &[u8]) -> Result<u64, ErrorReply> {
+    let epoch = parse_i64(epoch).ok_or_else(ErrorReply::not_an_integer)?;
+    // Redis: `addReplyErrorFormat(c,"Invalid config epoch specified: %lld",epoch)`.
+    u64::try_from(epoch)
+        .map_err(|_| ErrorReply::err(format!("Invalid config epoch specified: {epoch}")))
 }
 
 /// Parse a list of slot arguments for the MUTATOR paths (ADDSLOTS / DELSLOTS), each
 /// `parse_slot_strict`-validated (the single `Invalid or out of range slot` message Redis's
 /// `getSlotOrReply` emits for both a non-integer and an out-of-range value). Returns the first
 /// error encountered, matching Redis's left-to-right validation.
-fn parse_slot_list(args: &[bytes::Bytes]) -> Result<Vec<u16>, ErrorReply> {
+pub fn parse_slot_list(args: &[Bytes]) -> Result<Vec<u16>, ErrorReply> {
     args.iter().map(|a| parse_slot_strict(a)).collect()
 }
 
 /// Parse the `<start> <end> [<start> <end> ...]` pairs of ADDSLOTSRANGE / DELSLOTSRANGE into the
-/// expanded, deduplicated-by-position slot list. The args after the subcommand must be a non-empty
-/// EVEN count (>= 2). Each `start`/`end` is a valid slot (strict getSlotOrReply parse) and
-/// `start <= end`. `cmd` is the wrong-arity command label (e.g. `cluster|addslotsrange`).
-///
-/// Two distinct argc errors, matching Redis (cluster_legacy.c ADDSLOTSRANGE/DELSLOTSRANGE):
-/// * UNDER-arity (fewer than the 4-arg minimum `CLUSTER <sub> <start> <end>`, i.e. no pair at all)
-///   -> the `addReplySubcommandSyntaxError` class (a matched-but-malformed subcommand), like the
-///   other under-arity mutator guards;
-/// * an ODD number of range args while >= 4 (`c->argc % 2 == 1`) -> Redis calls `addReplyErrorArity`
-///   (a real wrong-arity), so this case keeps `wrong_arity(cmd)`.
-fn parse_slot_ranges(args: &[bytes::Bytes], cmd: &str) -> Result<Vec<u16>, ErrorReply> {
-    // args[0]=CLUSTER, args[1]=subcommand; the range pairs start at args[2].
-    let pairs = &args[2..];
-    if pairs.is_empty() {
-        // Under-arity (no <start> <end> pair): the subcommand-syntax-error class.
-        return Err(ErrorReply::unknown_subcommand(
-            "CLUSTER",
-            &String::from_utf8_lossy(&args[1]),
-        ));
-    }
+/// expanded, deduplicated-by-position slot list. Each `start`/`end` is a valid slot (strict
+/// getSlotOrReply parse) and `start <= end`. An odd number of them is a wrong number of arguments for
+/// `cmd` (e.g. `cluster|addslotsrange`), as in Redis.
+pub fn parse_slot_ranges(pairs: &[Bytes], cmd: &str) -> Result<Vec<u16>, ErrorReply> {
     if pairs.len() % 2 != 0 {
-        // >= 4 args but an odd count: Redis's addReplyErrorArity (a real wrong-arity).
         return Err(ErrorReply::wrong_arity(cmd));
     }
     let mut out = Vec::new();
@@ -609,26 +530,13 @@ pub fn synth_node_id(host: &str, port: u16) -> String {
     id
 }
 
-/// `CLUSTER KEYSLOT <key>` -> the integer slot `CRC16(hash_tag(key)) % 16384`. Works
-/// regardless of cluster mode (it is a pure projection, CLUSTER_CONTRACT.md #70). Arity is
-/// exactly 3 (`CLUSTER KEYSLOT <key>`); anything else is the wrong-arity error.
-fn cluster_keyslot(req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("cluster|keyslot"));
-    }
-    Value::Integer(i64::from(key_slot(&req.args[2])))
-}
-
-/// `CLUSTER MYID` -> the 40-hex node id (a bulk string). Arity exactly 2.
+/// `CLUSTER MYID` -> the 40-hex node id (a bulk string).
 ///
 /// In cluster-map mode the id comes from the map (`map.me().id`), which equals
 /// `ctx.info.cluster_node_id` after the boot-time node-id reconciliation (the announce id);
 /// without a map it is `ctx.info.cluster_node_id` (the slice-1 random/boot id). Both agree, so
 /// this is belt-and-suspenders.
-fn cluster_myid(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 2 {
-        return Value::error(ErrorReply::wrong_arity("cluster|myid"));
-    }
+fn cluster_myid(ctx: &ServerContext) -> Value {
     match &ctx.cluster {
         Some(map) => Value::bulk(map.me().id.as_bytes().to_vec()),
         None => Value::bulk_str(ctx.info.cluster_node_id),
@@ -641,7 +549,7 @@ fn cluster_myid(ctx: &ServerContext, req: &Request) -> Value {
 // `ranges()` read so the two stay self-consistent.
 
 /// `CLUSTER INFO` -> the cluster status as a RESP3 verbatim string (txt) with the exact
-/// `field:value` lines a real Redis emits (each `\r\n`-terminated). Arity exactly 2.
+/// `field:value` lines a real Redis emits (each `\r\n`-terminated).
 ///
 /// Reachable only when cluster mode is ENABLED (the disabled gate in [`cmd_cluster`] runs first).
 /// The counts/epochs/state come from the live map (slice 3: always present when cluster mode is on):
@@ -655,10 +563,7 @@ fn cluster_myid(ctx: &ServerContext, req: &Request) -> Value {
 /// THIS node recognizes as the raft leader (or `cluster_raft_leader:none` while an election is in
 /// progress), so a client can DISCOVER the leader from INFO. The line is added ONLY when a raft
 /// handle is present; the single-node / static paths keep the byte-identical Redis-parity body.
-fn cluster_info(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 2 {
-        return Value::error(ErrorReply::wrong_arity("cluster|info"));
-    }
+fn cluster_info(ctx: &ServerContext) -> Value {
     // Map-driven counts/epochs/state when a map is present (slice 3: always present when cluster
     // mode is enabled); else the slice-1 single-node-owns-all picture with `None` epochs.
     let info = match &ctx.cluster {
@@ -745,9 +650,9 @@ fn cluster_info_body(f: &ClusterInfoFields) -> String {
 /// A single-node cluster (cluster enabled, the cluster-disabled gate runs upstream, but no
 /// multi-node `SlotMap` installed) auto-owns the whole space and is trivially balanced (one entry,
 /// zero moves), matching the other single-node CLUSTER projections.
-fn cluster_rebalance(ctx: &ServerContext, req: &Request) -> Value {
-    // Arity: CLUSTER REBALANCE [DRYRUN|APPLY]. DRYRUN is the default and the only supported mode.
-    match req.args.get(2).map(|a| ascii_upper(a)) {
+fn cluster_rebalance(ctx: &ServerContext, mode: Option<&Bytes>) -> Value {
+    // DRYRUN is the default and the only supported mode.
+    match mode.map(|mode| ascii_upper(mode)) {
         None => {}
         Some(mode) if mode.as_slice() == b"DRYRUN" => {}
         Some(mode) if mode.as_slice() == b"APPLY" => {
@@ -758,9 +663,6 @@ fn cluster_rebalance(ctx: &ServerContext, req: &Request) -> Value {
         Some(_) => {
             return Value::error(ErrorReply::syntax_error());
         }
-    }
-    if req.args.len() > 3 {
-        return Value::error(ErrorReply::wrong_arity("cluster|rebalance"));
     }
     if let Some(map) = &ctx.cluster {
         let plan = map
@@ -805,15 +707,11 @@ fn rebalance_target_map(node_id: &str, current: u32, target: u32) -> Value {
 
 /// `CLUSTER SLOTS` -> an array with ONE slot range, `[0, 16383, [ip, port, node_id]]`,
 /// because the single-node cluster owns the entire slot space (slice-1 simplification).
-/// Arity exactly 2.
 ///
 /// Each range is `[start, end, [host, port, node_id], ...]` per Redis; we emit exactly one
 /// served-by triple (self). The host/port come from the boot config and the node id from
 /// `ctx.info`.
-fn cluster_slots(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 2 {
-        return Value::error(ErrorReply::wrong_arity("cluster|slots"));
-    }
+fn cluster_slots(ctx: &ServerContext) -> Value {
     match &ctx.cluster {
         Some(map) => {
             // ONE owned snapshot of the node table, paired with ONE ranges() read; the
@@ -873,15 +771,12 @@ fn served_by_triple_str(host: &str, port: u16, id: &str) -> Value {
 }
 
 /// `CLUSTER SHARDS` -> an array with ONE shard owning the whole slot space (single-node
-/// cluster, slice-1 simplification). Arity exactly 2.
+/// cluster, slice-1 simplification).
 ///
 /// Each shard is a map `{slots => [start, end], nodes => [<node-map>]}`; the one node is
 /// self, a master at `0` replication offset reporting `health: online`, exactly the fields
 /// Redis populates in `clusterReplyShards`.
-fn cluster_shards(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 2 {
-        return Value::error(ErrorReply::wrong_arity("cluster|shards"));
-    }
+fn cluster_shards(ctx: &ServerContext) -> Value {
     match &ctx.cluster {
         Some(map) => {
             // One shard map per slot-OWNING node. Collect each node's coalesced ranges from
@@ -1117,7 +1012,7 @@ fn shard_node_map(host: &str, port: u16, id: &str) -> Value {
 /// `CLUSTER NODES` -> a RESP3 verbatim string (txt) with ONE line for self, owning the full
 /// `0-16383` slot range, in the Redis gossip text format
 /// `<id> <ip>:<port>@<cport> myself,master - 0 0 0 connected 0-16383\n` where
-/// `cport = port + 10000`. Arity exactly 2.
+/// `cport = port + 10000`.
 ///
 /// The listen `ip:port` comes from the boot config (`ctx.boot.bind`/`ctx.info.tcp_port`);
 /// self is `myself,master`, `connected`, owning the whole slot space (single-node cluster,
@@ -1128,10 +1023,7 @@ fn shard_node_map(host: &str, port: u16, id: &str) -> Value {
 /// flag (e.g. `myself,master,leader` / `master,leader`) so a client can DISCOVER the leader from the
 /// introspection without trial-and-error. The flag is ADDED only when a raft leader is recognized
 /// and resolves to a table node; the single-node / static / no-leader paths are byte-identical.
-fn cluster_nodes(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() != 2 {
-        return Value::error(ErrorReply::wrong_arity("cluster|nodes"));
-    }
+fn cluster_nodes(ctx: &ServerContext) -> Value {
     let Some(map) = &ctx.cluster else {
         return cluster_nodes_singlenode(ctx);
     };
@@ -1206,8 +1098,7 @@ fn verbatim_txt(data: &[u8]) -> Value {
     }
 }
 
-/// `CLUSTER COUNTKEYSINSLOT <slot>` -> the number of keys in `<slot>` as an integer. Arity
-/// exactly 3.
+/// `CLUSTER COUNTKEYSINSLOT <slot>` -> the number of keys in `<slot>` as an integer.
 ///
 /// The slot arg is parsed as an integer FIRST (a non-integer is Redis's default
 /// `-ERR value is not an integer or out of range`), THEN range-checked to `[0, 16384)`
@@ -1217,11 +1108,8 @@ fn verbatim_txt(data: &[u8]) -> Value {
 /// cross-shard slot index (a slot -> key-count map maintained as keys are written), which
 /// is a later slice (slice 2, alongside real slot ownership). Slice 1 keeps no such index,
 /// so it returns 0 rather than silently pretending an accurate count.
-fn cluster_countkeysinslot(req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("cluster|countkeysinslot"));
-    }
-    if let Err(e) = parse_slot(&req.args[2]) {
+fn cluster_countkeysinslot(slot: &[u8]) -> Value {
+    if let Err(e) = parse_slot(slot) {
         return Value::error(e);
     }
     // Placeholder: no per-slot index in slice 1 (see the doc comment above).
@@ -1229,7 +1117,7 @@ fn cluster_countkeysinslot(req: &Request) -> Value {
 }
 
 /// `CLUSTER GETKEYSINSLOT <slot> <count>` -> the (up to `<count>`) keys in `<slot>` as an
-/// array. Arity exactly 4.
+/// array.
 ///
 /// Both args are parsed as integers FIRST (a non-integer is Redis's default
 /// `-ERR value is not an integer or out of range`). Then a bad slot OR a negative count is
@@ -1239,15 +1127,12 @@ fn cluster_countkeysinslot(req: &Request) -> Value {
 ///
 /// DOCUMENTED PLACEHOLDER: the result is always EMPTY for the same reason as
 /// COUNTKEYSINSLOT (no cross-shard slot index in slice 1).
-fn cluster_getkeysinslot(req: &Request) -> Value {
-    if req.args.len() != 4 {
-        return Value::error(ErrorReply::wrong_arity("cluster|getkeysinslot"));
-    }
+fn cluster_getkeysinslot(slot: &[u8], count: &[u8]) -> Value {
     // Parse both as integers first (non-integer -> the default not-an-integer error).
-    let Some(slot) = parse_i64(&req.args[2]) else {
+    let Some(slot) = parse_i64(slot) else {
         return Value::error(ErrorReply::not_an_integer());
     };
-    let Some(count) = parse_i64(&req.args[3]) else {
+    let Some(count) = parse_i64(count) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     // A bad slot OR a negative count is the one Redis error (no separate count string).
@@ -1258,11 +1143,9 @@ fn cluster_getkeysinslot(req: &Request) -> Value {
     Value::Array(Some(Vec::new()))
 }
 
-/// `CLUSTER HELP` -> an array of bulk-string help lines summarizing the supported
-/// subcommands (like Redis `addReplyHelp`).
+/// `CLUSTER HELP`.
 fn cluster_help() -> Value {
-    let lines: &[&str] = &[
-        "CLUSTER <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    let lines = [
         "INFO",
         "    Return information about the cluster.",
         "MYID",
@@ -1309,10 +1192,8 @@ fn cluster_help() -> Value {
         "    Advance this node's config epoch.",
         "SET-CONFIG-EPOCH <epoch>",
         "    Set this node's config epoch.",
-        "HELP",
-        "    Print this help.",
     ];
-    Value::Array(Some(lines.iter().map(|l| Value::bulk_str(l)).collect()))
+    help("CLUSTER", &lines)
 }
 
 /// Parse and bounds-check a slot argument the way Redis's `getSlotOrReply` does: parse the
@@ -1352,14 +1233,14 @@ pub enum SlotScan {
 /// a fanned-out command is exactly one those handlers would have answered (vs the placeholder).
 #[must_use]
 pub fn parse_slot_scan(req: &Request) -> Option<SlotScan> {
-    let sub = ascii_upper(req.args.get(1)?);
-    match sub.as_slice() {
-        b"COUNTKEYSINSLOT" if req.args.len() == 3 => Some(SlotScan::Count {
-            slot: parse_slot(&req.args[2]).ok()?,
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
+        (b"COUNTKEYSINSLOT", [slot]) => Some(SlotScan::Count {
+            slot: parse_slot(slot).ok()?,
         }),
-        b"GETKEYSINSLOT" if req.args.len() == 4 => {
-            let slot = parse_slot(&req.args[2]).ok()?;
-            let count = parse_i64(&req.args[3])?;
+        (b"GETKEYSINSLOT", [slot, count]) => {
+            let slot = parse_slot(slot).ok()?;
+            let count = parse_i64(count)?;
             let count = usize::try_from(count).ok()?; // rejects a negative count.
             Some(SlotScan::Get { slot, count })
         }
@@ -1372,7 +1253,7 @@ pub fn parse_slot_scan(req: &Request) -> Option<SlotScan> {
 /// COUNTKEYSINSLOT / GETKEYSINSLOT path), Redis's `getSlotOrReply` returns the SINGLE message
 /// `Invalid or out of range slot` for BOTH a non-integer arg AND an out-of-range value (it does
 /// `getLongLongFromObject ... || slot < 0 || slot >= CLUSTER_SLOTS` and replies once).
-fn parse_slot_strict(arg: &[u8]) -> Result<u16, ErrorReply> {
+pub fn parse_slot_strict(arg: &[u8]) -> Result<u16, ErrorReply> {
     match parse_i64(arg) {
         Some(n) if (0..i64::from(CLUSTER_SLOTS)).contains(&n) => Ok(n as u16),
         // Non-integer OR out of range -> the one getSlotOrReply error.
@@ -1383,7 +1264,6 @@ fn parse_slot_strict(arg: &[u8]) -> Result<u16, ErrorReply> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use ironcache_config::{Config, RuntimeConfig};
     use ironcache_env::Monotonic;
     use ironcache_observe::ServerInfo;
@@ -1524,27 +1404,13 @@ mod tests {
 
     /// With cluster mode DISABLED, a real Redis rejects EVERY CLUSTER subcommand at the top
     /// of clusterCommand (the `server.cluster_enabled == 0` gate) with the same error. There
-    /// is NO introspection carve-out, so KEYSLOT/INFO/SLOTS/MYID and an unknown subcommand
-    /// all return `-ERR This instance has cluster support disabled`.
+    /// is NO introspection carve-out, so KEYSLOT/INFO/SLOTS/MYID all return
+    /// `-ERR This instance has cluster support disabled`.
     #[test]
     fn disabled_rejects_every_subcommand() {
         let c = disabled();
-        for sub in [
-            b"KEYSLOT".as_slice(),
-            b"INFO",
-            b"SLOTS",
-            b"SHARDS",
-            b"NODES",
-            b"MYID",
-            b"COUNTKEYSINSLOT",
-            b"GETKEYSINSLOT",
-            b"HELP",
-            b"MEET",
-            b"ADDSLOTS",
-            b"SETSLOT",
-            b"FORGET",
-            b"BOGUS",
-        ] {
+        for sub in crate::subcommands::subcommands_of(b"CLUSTER") {
+            let sub = sub.name;
             // Include a key/arg so a would-be introspection reply is well-formed; the gate
             // must fire regardless of args.
             match cmd_cluster(&c, &req(&[b"CLUSTER", sub, b"foo"])) {
@@ -1556,28 +1422,6 @@ mod tests {
                 ),
                 other => panic!("expected cluster-disabled for {sub:?}, got {other:?}"),
             }
-        }
-    }
-
-    /// `CLUSTER` with no subcommand is the wrong-arity error EVEN when disabled (arity is
-    /// checked before the cluster-disabled gate, matching Redis's argument-count path).
-    #[test]
-    fn cluster_alone_is_wrong_arity_in_both_modes() {
-        match cmd_cluster(&disabled(), &req(&[b"CLUSTER"])) {
-            Value::Error(e) => assert!(
-                e.line().contains("wrong number of arguments"),
-                "got {}",
-                e.line()
-            ),
-            other => panic!("expected wrong-arity, got {other:?}"),
-        }
-        match cmd_cluster(&enabled(6390), &req(&[b"CLUSTER"])) {
-            Value::Error(e) => assert!(
-                e.line().contains("wrong number of arguments"),
-                "got {}",
-                e.line()
-            ),
-            other => panic!("expected wrong-arity, got {other:?}"),
         }
     }
 
@@ -2041,7 +1885,7 @@ mod tests {
             run(&c, &[b"CLUSTER", b"REBALANCE", b"SIDEWAYS"]),
             Value::Error(_)
         ));
-        // Too many arguments is a wrong-arity error.
+        // So are too many arguments.
         assert!(matches!(
             run(&c, &[b"CLUSTER", b"REBALANCE", b"DRYRUN", b"EXTRA"]),
             Value::Error(_)
@@ -2477,37 +2321,19 @@ mod tests {
         );
     }
 
-    /// FINDING 3: an under-arity mutator subcommand (token matches, argc too small) is the
-    /// addReplySubcommandSyntaxError class, NOT a bare wrong-arity. Redis:
-    /// `unknown subcommand or wrong number of arguments for '<sub>'. Try CLUSTER HELP.`
     #[test]
-    fn under_arity_mutator_subcommands_are_subcommand_syntax_errors() {
-        let (c, _map) = ctx_empty_self();
-        // Each of these matches its token but is one arg short of the minimum.
-        let cases: &[&[&[u8]]] = &[
-            &[b"CLUSTER", b"ADDSLOTS"],
-            &[b"CLUSTER", b"DELSLOTS"],
-            &[b"CLUSTER", b"SETSLOT", b"0"], // base guard: argc < 4
-            &[b"CLUSTER", b"FLUSHSLOTS", b"extra"], // argc != 2
-            &[b"CLUSTER", b"MEET", b"127.0.0.1"], // argc not 4/5
-            &[b"CLUSTER", b"FORGET"],        // argc != 3
-            &[b"CLUSTER", b"BUMPEPOCH", b"extra"], // argc != 2
-            &[b"CLUSTER", b"SET-CONFIG-EPOCH"], // argc != 3
-            &[b"CLUSTER", b"ADDSLOTSRANGE"], // no pair at all
-            &[b"CLUSTER", b"DELSLOTSRANGE"], // no pair at all
-        ];
-        for parts in cases {
-            let line = err_line(&run(&c, parts));
-            assert!(
-                line.contains("unknown subcommand or wrong number of arguments")
-                    && line.contains("Try CLUSTER HELP."),
-                "{parts:?} should be a subcommand-syntax error, got {line:?}"
-            );
-        }
+    fn slots_and_ranges_of_slots_are_read_in_order() {
+        let words = |line: &str| req(&line.split(' ').map(str::as_bytes).collect::<Vec<_>>()).args;
+        let slots = parse_slot_list(&words("16383 0 100"));
+        assert_eq!(slots, Ok(vec![16_383, 0, 100]));
+        let slots = parse_slot_ranges(&words("0 2 10 11 7 7"), "cluster|delslotsrange");
+        assert_eq!(slots, Ok(vec![0, 1, 2, 10, 11, 7]));
+        let odd = parse_slot_ranges(&words("0 2 10"), "cluster|delslotsrange");
+        assert_eq!(odd, Err(ErrorReply::wrong_arity("cluster|delslotsrange")));
     }
 
-    /// FINDING 3 EXCEPTION: ADDSLOTSRANGE / DELSLOTSRANGE with >= 4 args but an ODD count is a
-    /// REAL wrong-arity (Redis addReplyErrorArity), not the subcommand-syntax error.
+    /// ADDSLOTSRANGE / DELSLOTSRANGE with enough args but an ODD count is a wrong-arity
+    /// (Redis addReplyErrorArity).
     #[test]
     fn odd_range_args_are_real_wrong_arity() {
         let (c, _map) = ctx_empty_self();

@@ -6,9 +6,10 @@
 //! and the order of the checks are those of Redis 7.4.
 
 use crate::cmd_util::{ascii_upper, parse_i64_strict};
-use crate::command_spec::{command_code, command_name, command_stat_index, subcommand_spec};
+use crate::command_stats::{command_name, command_number};
 use crate::conn::{ConnState, ReplyMode};
 use crate::dispatch::ServerContext;
+use crate::subcommands::{self, no_such, split, syntax_error};
 use crate::tracking::Tracking;
 use bytes::Bytes;
 use ironcache_env::Clock;
@@ -34,77 +35,50 @@ fn run<E: Clock>(
     env: &E,
     req: &Request,
 ) -> Result<Value, ErrorReply> {
-    let Some(sub) = req.args.get(1) else {
-        return Err(ErrorReply::wrong_arity("client"));
-    };
-    let unknown = || ErrorReply::unknown_subcommand("CLIENT", &String::from_utf8_lossy(sub));
-    let sub_upper = ascii_upper(sub);
-    // Who may use a subcommand is decided with the table, so one that is missing there does not exist.
-    if subcommand_spec(b"CLIENT", &sub_upper).is_none() {
-        return Err(unknown());
-    }
-    let args = &req.args[2..];
-    if !takes(&sub_upper, args.len()) {
-        let sub_lower = String::from_utf8_lossy(sub).to_lowercase();
-        return Err(ErrorReply::wrong_arity(&format!("client|{sub_lower}")));
-    }
-    if matches!(sub_upper.as_slice(), b"INFO" | b"KILL" | b"LIST") {
+    let (sub, args) = split(req);
+    if matches!(sub.as_slice(), b"INFO" | b"KILL" | b"LIST") {
         // These look at the client that has sent them, too. What it has told the others about itself is
         // from before the commands that came along with this one.
-        if let Some(index) = command_stat_index(b"CLIENT") {
-            state.last_command = command_code(index, b"CLIENT", req);
-        }
+        state.last_command = command_number(b"CLIENT", req);
         state.publish();
     }
-    match sub_upper.as_slice() {
-        b"CACHING" => caching(state, &args[0]),
-        b"GETNAME" => Ok(name_of(state)),
-        b"GETREDIR" => Ok(Value::Integer(redirection(state))),
-        b"HELP" => Ok(help()),
-        b"ID" => Ok(Value::Integer(state.id as i64)),
-        b"INFO" => {
+    match (sub.as_slice(), args) {
+        (b"CACHING", [answer]) => caching(state, answer),
+        (b"GETNAME", []) => Ok(name_of(state)),
+        (b"GETREDIR", []) => Ok(Value::Integer(redirection(state))),
+        (b"HELP", []) => Ok(help()),
+        (b"ID", []) => Ok(Value::Integer(state.id as i64)),
+        (b"INFO", []) => {
             let mut line = String::new();
             describe(&mut line, &state.client, env.now().as_millis());
             Ok(text(line))
         }
-        b"KILL" => kill(ctx, state, env.now().as_millis(), args),
-        b"LIST" => list(ctx, env.now().as_millis(), args),
-        b"NO-EVICT" => {
-            state.no_evict = is_on(&args[0])?;
+        (b"KILL", [_, ..]) => kill(ctx, state, env.now().as_millis(), args),
+        (b"LIST", _) => list(ctx, env.now().as_millis(), args),
+        (b"NO-EVICT", [switch]) => {
+            state.no_evict = is_on(switch)?;
             Ok(Value::ok())
         }
-        b"NO-TOUCH" => {
-            state.no_touch = is_on(&args[0])?;
+        (b"NO-TOUCH", [switch]) => {
+            state.no_touch = is_on(switch)?;
             Ok(Value::ok())
         }
-        b"PAUSE" if args.len() <= 2 => pause(ctx, env, args),
-        b"REPLY" => reply(state, &args[0]),
-        b"SETINFO" => set_info(state, &args[0], &args[1]),
-        b"SETNAME" => {
-            state.client.names().name = client_name(&args[0])?;
+        (b"PAUSE", [ms, mode @ ..]) if mode.len() < 2 => pause(ctx, env, ms, mode.first()),
+        (b"REPLY", [mode]) => reply(state, mode),
+        (b"SETINFO", [option, value]) => set_info(state, option, value),
+        (b"SETNAME", [name]) => {
+            state.client.names().name = client_name(name)?;
             Ok(Value::ok())
         }
-        b"TRACKING" => tracking(ctx, state, args),
-        b"TRACKINGINFO" => Ok(tracking_info(state)),
-        b"UNBLOCK" if args.len() <= 2 => unblock(ctx, args),
-        b"UNPAUSE" => {
+        (b"TRACKING", [switch, options @ ..]) => tracking(ctx, state, switch, options),
+        (b"TRACKINGINFO", []) => Ok(tracking_info(state)),
+        (b"UNBLOCK", [id, how @ ..]) if how.len() < 2 => unblock(ctx, id, how.first()),
+        (b"UNPAUSE", []) => {
             ctx.clients.unpause();
             Ok(Value::ok())
         }
-        _ => Err(unknown()),
-    }
-}
-
-/// Whether a subcommand can have this many arguments.
-fn takes(sub_upper: &[u8], args: usize) -> bool {
-    match sub_upper {
-        b"GETNAME" | b"GETREDIR" | b"HELP" | b"ID" | b"INFO" | b"TRACKINGINFO" | b"UNPAUSE" => {
-            args == 0
-        }
-        b"CACHING" | b"NO-EVICT" | b"NO-TOUCH" | b"REPLY" | b"SETNAME" => args == 1,
-        b"SETINFO" => args == 2,
-        b"KILL" | b"PAUSE" | b"TRACKING" | b"UNBLOCK" => args >= 1,
-        _ => true,
+        (b"PAUSE" | b"UNBLOCK", _) => Err(syntax_error(req)),
+        _ => Err(no_such(req)),
     }
 }
 
@@ -310,7 +284,7 @@ fn describe(lines: &mut String, client: &ClientHandle, now_ms: u64) {
         unsent,
         memory,
         if unsent > 0 { "rw" } else { "r" },
-        command_name(activity.cmd),
+        command_name(activity.cmd as usize),
         names.user,
         redir,
         if has(flag::RESP3) { 3 } else { 2 },
@@ -437,8 +411,8 @@ fn kill(
 }
 
 /// `CLIENT UNBLOCK <id> [TIMEOUT|ERROR]`.
-fn unblock(ctx: &ServerContext, args: &[Bytes]) -> Result<Value, ErrorReply> {
-    let how = args.get(1).map(|how| ascii_upper(how));
+fn unblock(ctx: &ServerContext, id: &[u8], how: Option<&Bytes>) -> Result<Value, ErrorReply> {
+    let how = how.map(|how| ascii_upper(how));
     let how = match how.as_deref() {
         None | Some(b"TIMEOUT") => Unblock::TimeOut,
         Some(b"ERROR") => Unblock::Fail,
@@ -447,20 +421,25 @@ fn unblock(ctx: &ServerContext, args: &[Bytes]) -> Result<Value, ErrorReply> {
             return Err(ErrorReply::err(message));
         }
     };
-    let id = parse_i64_strict(&args[0]).ok_or_else(ErrorReply::not_an_integer)?;
+    let id = parse_i64_strict(id).ok_or_else(ErrorReply::not_an_integer)?;
     let was_waiting = by_id(ctx, id).is_some_and(|client| client.unblock(how));
     Ok(Value::Integer(i64::from(was_waiting)))
 }
 
 /// `CLIENT PAUSE <milliseconds> [WRITE|ALL]`.
-fn pause<E: Clock>(ctx: &ServerContext, env: &E, args: &[Bytes]) -> Result<Value, ErrorReply> {
-    let mode = args.get(1).map(|mode| ascii_upper(mode));
+fn pause<E: Clock>(
+    ctx: &ServerContext,
+    env: &E,
+    ms: &[u8],
+    mode: Option<&Bytes>,
+) -> Result<Value, ErrorReply> {
+    let mode = mode.map(|mode| ascii_upper(mode));
     let writes_only = match mode.as_deref() {
         None | Some(b"ALL") => false,
         Some(b"WRITE") => true,
         Some(_) => return Err(ErrorReply::err("CLIENT PAUSE mode must be WRITE or ALL")),
     };
-    let ms = parse_i64_strict(&args[0])
+    let ms = parse_i64_strict(ms)
         .ok_or_else(|| ErrorReply::err("timeout is not an integer or out of range"))?;
     let Ok(ms) = u64::try_from(ms) else {
         return Err(ErrorReply::err("timeout is negative"));
@@ -476,7 +455,6 @@ fn pause<E: Clock>(ctx: &ServerContext, env: &E, args: &[Bytes]) -> Result<Value
 /// `CLIENT HELP`.
 fn help() -> Value {
     let lines = [
-        "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         "CACHING (YES|NO)",
         "    Enable/disable tracking of the keys for next command in OPTIN/OPTOUT modes.",
         "GETREDIR",
@@ -534,10 +512,8 @@ fn help() -> Value {
         "    Protect current client connection from eviction. No connection is ever evicted here.",
         "NO-TOUCH (ON|OFF)",
         "    Accepted and shown in CLIENT LIST, but without an effect so far.",
-        "HELP",
-        "    Print this help.",
     ];
-    Value::Array(Some(lines.iter().map(|line| Value::simple(line)).collect()))
+    subcommands::help("CLIENT", &lines)
 }
 
 /// The options of `CLIENT TRACKING`, and the prefixes among them.
@@ -669,10 +645,11 @@ fn overlapping<'a>(prefixes: &'a BTreeSet<Bytes>, prefix: &[u8]) -> Option<&'a B
 fn tracking(
     ctx: &ServerContext,
     state: &mut ConnState,
-    args: &[Bytes],
+    switch: &[u8],
+    options: &[Bytes],
 ) -> Result<Value, ErrorReply> {
-    let (options, prefixes) = tracking_options(ctx, &args[1..])?;
-    let tracking = if is_on(&args[0])? {
+    let (options, prefixes) = tracking_options(ctx, options)?;
+    let tracking = if is_on(switch)? {
         let before = state.tracking.as_deref();
         Some(tracked_with(options, prefixes, before)?)
     } else {

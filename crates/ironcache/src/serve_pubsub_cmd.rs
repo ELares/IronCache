@@ -3,13 +3,14 @@
 //! live in the SERVE layer (not `dispatch_inner`) because registration needs the per-connection push
 //! SENDER + the per-shard subscription table (`shard_pubsub()`, a serve thread-local): SUBSCRIBE /
 //! UNSUBSCRIBE / PSUBSCRIBE / PUNSUBSCRIBE / the #410 sharded trio / subscribed PING / PUBLISH /
-//! PUBSUB, plus the close-path subscription deregistration. Behavior-preserving relocation: the
-//! bodies are byte-identical to their former in-`serve.rs` definitions.
+//! PUBSUB, plus the close-path subscription deregistration.
 
-use super::{ShardState, ascii_upper, encode_into, shard_pubsub};
+use super::{ShardState, encode_into, shard_pubsub};
 use crate::coordinator;
+use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
-use ironcache_server::{ConnState, ProtoVersion, Request};
+use ironcache_server::subcommands::{help, no_such, split, syntax_error};
+use ironcache_server::{ConnState, ProtoVersion, Request, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -26,16 +27,10 @@ use std::rc::Rc;
 /// stays small.
 ///
 /// `commands_processed` is bumped here for every handled command (matching every other reply
-/// path's single count). SUBSCRIBE / PSUBSCRIBE / PUBLISH validate arity inline (the registry
-/// arity, mirroring the dispatch arity path); UNSUBSCRIBE / PUNSUBSCRIBE accept zero args
-/// (unsubscribe-all); PUBSUB validates its subcommand inline. PING is intercepted ONLY when the
+/// path's single count). PING is intercepted ONLY when the
 /// connection is a RESP2 subscriber (the `["pong", ...]` array shape); a non-subscriber / RESP3
 /// PING returns `None` so the normal `cmd_ping` arm handles it unchanged.
-// `too_many_lines` allowed: this is the pub/sub command DISPATCH (one arm per SUBSCRIBE /
-// UNSUBSCRIBE / PSUBSCRIBE / PUNSUBSCRIBE / PUBLISH / PUBSUB / the #410 sharded trio / subscribed
-// PING), each a thin arity-check + handler call. Splitting it would scatter the single
-// pub/sub interception point that mirrors the serve router's one entry.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_handle_pubsub(
     conn: &mut ConnState,
     home: ShardId,
@@ -48,135 +43,58 @@ pub(crate) async fn try_handle_pubsub(
     out: &mut Vec<u8>,
 ) -> Option<bool> {
     match cmd_upper {
-        b"SUBSCRIBE" => {
-            state_rc.borrow_mut().counters.on_command();
-            // Arity (>= 2) is the registry's; a bare SUBSCRIBE with no channel is a wrong-arity
-            // error, mirroring the dispatch arity path for the other serve-routed commands.
-            if request.args.len() >= 2 {
-                handle_subscribe(conn, push_tx, shed_flag, request, out);
-            } else {
-                encode_into(
-                    out,
-                    &ironcache_server::Value::error(ironcache_protocol::ErrorReply::wrong_arity(
-                        "subscribe",
-                    )),
-                    conn.proto,
-                );
-            }
-            Some(false)
-        }
-        b"UNSUBSCRIBE" => {
-            state_rc.borrow_mut().counters.on_command();
-            handle_unsubscribe(conn, request, out);
-            Some(false)
-        }
-        b"PSUBSCRIBE" => {
-            state_rc.borrow_mut().counters.on_command();
-            // Arity (>= 2) is the registry's; a bare PSUBSCRIBE with no pattern is a
-            // wrong-arity error, mirroring SUBSCRIBE's inline arity path.
-            if request.args.len() >= 2 {
-                handle_psubscribe(conn, push_tx, shed_flag, request, out);
-            } else {
-                encode_into(
-                    out,
-                    &ironcache_server::Value::error(ironcache_protocol::ErrorReply::wrong_arity(
-                        "psubscribe",
-                    )),
-                    conn.proto,
-                );
-            }
-            Some(false)
-        }
-        b"PUNSUBSCRIBE" => {
-            state_rc.borrow_mut().counters.on_command();
-            handle_punsubscribe(conn, request, out);
-            Some(false)
-        }
-        b"PUBSUB" => {
-            state_rc.borrow_mut().counters.on_command();
-            // PUBSUB <subcommand> [args]: a cross-shard introspection GATHER (CHANNELS /
-            // NUMSUB / NUMPAT). Like PUBLISH it lives in the serve layer (it reads the
-            // per-shard subscription tables) and fans out via the coordinator's inbox.
-            handle_pubsub(conn, inbox, home, request, out).await;
-            Some(false)
-        }
-        b"PUBLISH" => {
-            state_rc.borrow_mut().counters.on_command();
-            if request.args.len() == 3 {
-                handle_publish(conn, inbox, home, request, out).await;
-            } else {
-                encode_into(
-                    out,
-                    &ironcache_server::Value::error(ironcache_protocol::ErrorReply::wrong_arity(
-                        "publish",
-                    )),
-                    conn.proto,
-                );
-            }
-            Some(false)
-        }
+        b"SUBSCRIBE" => handle_subscribe(conn, push_tx, shed_flag, request, out),
+        b"UNSUBSCRIBE" => handle_unsubscribe(conn, request, out),
+        b"PSUBSCRIBE" => handle_psubscribe(conn, push_tx, shed_flag, request, out),
+        b"PUNSUBSCRIBE" => handle_punsubscribe(conn, request, out),
+        // The next two and SPUBLISH ask all shards.
+        b"PUBSUB" => handle_pubsub(conn, inbox, home, request, out).await,
+        b"PUBLISH" => handle_publish(conn, inbox, home, request, out).await,
         // -- Sharded Pub/Sub (#410): the SSUBSCRIBE / SUNSUBSCRIBE / SPUBLISH analogs of
         // SUBSCRIBE / UNSUBSCRIBE / PUBLISH, over the separate SHARD-channel namespace. --
-        b"SSUBSCRIBE" => {
-            state_rc.borrow_mut().counters.on_command();
-            if request.args.len() >= 2 {
-                handle_ssubscribe(conn, push_tx, shed_flag, request, out);
-            } else {
-                encode_into(
-                    out,
-                    &ironcache_server::Value::error(ironcache_protocol::ErrorReply::wrong_arity(
-                        "ssubscribe",
-                    )),
-                    conn.proto,
-                );
-            }
-            Some(false)
-        }
-        b"SUNSUBSCRIBE" => {
-            state_rc.borrow_mut().counters.on_command();
-            handle_sunsubscribe(conn, request, out);
-            Some(false)
-        }
-        b"SPUBLISH" => {
-            state_rc.borrow_mut().counters.on_command();
-            if request.args.len() == 3 {
-                handle_spublish(conn, inbox, home, request, out).await;
-            } else {
-                encode_into(
-                    out,
-                    &ironcache_server::Value::error(ironcache_protocol::ErrorReply::wrong_arity(
-                        "spublish",
-                    )),
-                    conn.proto,
-                );
-            }
-            Some(false)
-        }
+        b"SSUBSCRIBE" => handle_ssubscribe(conn, push_tx, shed_flag, request, out),
+        b"SUNSUBSCRIBE" => handle_sunsubscribe(conn, request, out),
+        b"SPUBLISH" => handle_spublish(conn, inbox, home, request, out).await,
         b"PING" if conn.is_subscriber() && conn.proto == ProtoVersion::Resp2 => {
-            // PING while subscribed (RESP2): the `["pong", <arg>]` array shape, NOT `+PONG`. Bump
-            // commands_processed like the dispatch path would, then encode the array. PING arity
-            // is Min(1); a >2-arg PING is a wrong-arity error (Redis), matching `cmd_ping`.
-            state_rc.borrow_mut().counters.on_command();
+            // Like `cmd_ping`, but with the `["pong", <arg>]` array shape instead of `+PONG`.
             let reply = if request.args.len() <= 2 {
                 ping_subscribed_reply(request)
             } else {
-                ironcache_server::Value::error(ironcache_protocol::ErrorReply::wrong_arity("ping"))
+                Value::error(ErrorReply::wrong_arity("ping"))
             };
             encode_into(out, &reply, conn.proto);
-            Some(false)
         }
-        _ => None,
+        _ => return None,
     }
+    state_rc.borrow_mut().counters.on_command();
+    Some(false)
+}
+
+/// Whether `cmd_upper` starts or ends a subscription (SERVER_PUSH.md #20).
+///
+/// Their confirmations are pushes, one for each channel, and not a reply. So they cannot be queued in a
+/// `MULTI`: there is no place for them among the replies of the `EXEC`.
+pub(crate) fn is_subscribe_command(cmd_upper: &[u8]) -> bool {
+    matches!(
+        cmd_upper,
+        b"SUBSCRIBE"
+            | b"UNSUBSCRIBE"
+            | b"PSUBSCRIBE"
+            | b"PUNSUBSCRIBE"
+            // Sharded Pub/Sub (#410).
+            | b"SSUBSCRIBE"
+            | b"SUNSUBSCRIBE"
+    )
 }
 
 /// Append a `["subscribe", channel, count]` confirmation (one per channel; SERVER_PUSH.md). It
 /// is rendered through [`ironcache_protocol::Value::Push`], so the encoder writes RESP3 `>` /
 /// RESP2 `*` from the connection proto (ADR-0019), matching Redis's subscribe-confirmation shape.
-fn push_confirm(kind: &str, channel: &[u8], count: i64) -> ironcache_server::Value {
-    ironcache_server::Value::Push(vec![
-        ironcache_server::Value::bulk_str(kind),
-        ironcache_server::Value::bulk(bytes::Bytes::copy_from_slice(channel)),
-        ironcache_server::Value::Integer(count),
+fn push_confirm(kind: &str, channel: &[u8], count: i64) -> Value {
+    Value::Push(vec![
+        Value::bulk_str(kind),
+        Value::bulk(bytes::Bytes::copy_from_slice(channel)),
+        Value::Integer(count),
     ])
 }
 
@@ -222,7 +140,9 @@ fn handle_subscribe(
 /// `UNSUBSCRIBE [channel ...]` (SERVER_PUSH.md #20, PR 91a). With channel args, unsubscribe each
 /// named channel; with NO args, unsubscribe ALL currently-subscribed channels. Reply one
 /// `["unsubscribe", channel, running_count]` per AFFECTED channel; the no-args-and-none-subscribed
-/// edge replies a single `["unsubscribe", nil, 0]` (matching Redis). Deregister each from THIS
+/// edge replies a single `["unsubscribe", nil, running_count]` (matching Redis). The count matters there,
+/// too: clients take a zero for the end of all subscriptions, and there may be patterns left. Deregister
+/// each from THIS
 /// shard's subscription table (the connection's subscriptions are home-shard-local).
 fn handle_unsubscribe(conn: &mut ConnState, request: &Request, out: &mut Vec<u8>) {
     let pubsub = shard_pubsub();
@@ -237,10 +157,10 @@ fn handle_unsubscribe(conn: &mut ConnState, request: &Request, out: &mut Vec<u8>
         // No args AND nothing subscribed: Redis replies a single nil-channel confirmation.
         encode_into(
             out,
-            &ironcache_server::Value::Push(vec![
-                ironcache_server::Value::bulk_str("unsubscribe"),
-                ironcache_server::Value::Null,
-                ironcache_server::Value::Integer(0),
+            &Value::Push(vec![
+                Value::bulk_str("unsubscribe"),
+                Value::Null,
+                Value::Integer(running_count(conn)),
             ]),
             conn.proto,
         );
@@ -315,10 +235,10 @@ fn handle_sunsubscribe(conn: &mut ConnState, request: &Request, out: &mut Vec<u8
     if targets.is_empty() {
         encode_into(
             out,
-            &ironcache_server::Value::Push(vec![
-                ironcache_server::Value::bulk_str("sunsubscribe"),
-                ironcache_server::Value::Null,
-                ironcache_server::Value::Integer(0),
+            &Value::Push(vec![
+                Value::bulk_str("sunsubscribe"),
+                Value::Null,
+                Value::Integer(0),
             ]),
             conn.proto,
         );
@@ -359,7 +279,7 @@ pub(crate) async fn handle_spublish(
         home.index,
     )
     .await;
-    encode_into(out, &ironcache_server::Value::Integer(total), conn.proto);
+    encode_into(out, &Value::Integer(total), conn.proto);
 }
 
 /// `PSUBSCRIBE pattern [pattern ...]` (SERVER_PUSH.md #20, PR 91b). For EACH pattern: insert it
@@ -399,7 +319,7 @@ fn handle_psubscribe(
 /// `PUNSUBSCRIBE [pattern ...]` (SERVER_PUSH.md #20, PR 91b). With pattern args, unsubscribe each
 /// named pattern; with NO args, unsubscribe ALL currently-subscribed patterns. Reply one
 /// `["punsubscribe", pattern, running_count]` per AFFECTED pattern; the no-args-and-none-subscribed
-/// edge replies a single `["punsubscribe", nil, 0]` (matching Redis). Deregister each from THIS
+/// edge replies a single `["punsubscribe", nil, running_count]` (matching Redis). Deregister each from THIS
 /// shard's subscription `patterns` table (the connection's subscriptions are home-shard-local).
 fn handle_punsubscribe(conn: &mut ConnState, request: &Request, out: &mut Vec<u8>) {
     let pubsub = shard_pubsub();
@@ -414,10 +334,10 @@ fn handle_punsubscribe(conn: &mut ConnState, request: &Request, out: &mut Vec<u8
         // No args AND nothing subscribed: Redis replies a single nil-pattern confirmation.
         encode_into(
             out,
-            &ironcache_server::Value::Push(vec![
-                ironcache_server::Value::bulk_str("punsubscribe"),
-                ironcache_server::Value::Null,
-                ironcache_server::Value::Integer(0),
+            &Value::Push(vec![
+                Value::bulk_str("punsubscribe"),
+                Value::Null,
+                Value::Integer(running_count(conn)),
             ]),
             conn.proto,
         );
@@ -447,14 +367,7 @@ fn handle_punsubscribe(conn: &mut ConnState, request: &Request, out: &mut Vec<u8
 /// the pattern names and counts the DISTINCT total. `commands_processed` was already bumped by
 /// the caller.
 ///
-/// Per-subcommand ARITY is validated here, byte-exact to Redis `pubsubCommand` (verified against
-/// redis/redis src/pubsub.c): CHANNELS accepts `argc == 2 || argc == 3` (at MOST one pattern arg,
-/// FIX H), NUMPAT accepts EXACTLY `argc == 2` (NO args, FIX H), NUMSUB accepts `argc >= 2` (any
-/// number of channels). A bare `PUBSUB` (no subcommand) is a WRONG-ARITY error (FIX G; the
-/// registry arity is min-2, and Redis returns wrong-arity for a missing subcommand). Every other
-/// invalid case -- an unknown subcommand, OR a known subcommand with the wrong arg count -- is the
-/// Redis `addReplySubcommandSyntaxError` (our [`ErrorReply::unknown_subcommand`], byte-identical:
-/// `ERR unknown subcommand or wrong number of arguments for '<sub>'. Try PUBSUB HELP.`).
+/// `SHARDCHANNELS` and `SHARDNUMSUB` (#410) are the same for sharded channels.
 pub(crate) async fn handle_pubsub(
     conn: &ConnState,
     inbox: &coordinator::Inbox,
@@ -462,45 +375,34 @@ pub(crate) async fn handle_pubsub(
     request: &Request,
     out: &mut Vec<u8>,
 ) {
-    // FIX G: a bare `PUBSUB` (no subcommand) is WRONG-ARITY (not unknown-subcommand). The registry
-    // arity is min-2; Redis rejects a missing subcommand with the wrong-arity error.
-    let Some(sub_raw) = request.args.get(1) else {
-        encode_into(
-            out,
-            &ironcache_server::Value::error(ironcache_protocol::ErrorReply::wrong_arity("pubsub")),
-            conn.proto,
-        );
-        return;
+    let (sub, args) = split(request);
+    let reply = match (sub.as_slice(), args) {
+        (b"CHANNELS" | b"SHARDCHANNELS", [] | [_])
+        | (b"NUMSUB" | b"SHARDNUMSUB", _)
+        | (b"NUMPAT", []) => coordinator::fan_out_pubsub(inbox, request, home.index).await,
+        (b"HELP", []) => pubsub_help(),
+        (b"CHANNELS" | b"SHARDCHANNELS", _) => Value::error(syntax_error(request)),
+        _ => Value::error(no_such(request)),
     };
-    let sub_upper = ascii_upper(sub_raw.as_ref());
-    let argc = request.args.len();
-    // Each known subcommand carries its own arg-count rule (FIX H), byte-exact to Redis
-    // pubsubCommand. A present-but-unrecognized subcommand OR a recognized subcommand with a bad
-    // arg count both fall to the same subcommand-syntax error (Redis's addReplySubcommandSyntaxError).
-    let valid = match sub_upper.as_slice() {
-        // CHANNELS [pattern] / the sharded SHARDCHANNELS [pattern] (#410): at most one pattern
-        // -> argc 2 or 3.
-        b"CHANNELS" | b"SHARDCHANNELS" => argc == 2 || argc == 3,
-        // NUMSUB [channel ...] / the sharded SHARDNUMSUB [channel ...] (#410): any number of
-        // channels -> argc >= 2 (no upper bound).
-        b"NUMSUB" | b"SHARDNUMSUB" => argc >= 2,
-        // NUMPAT: takes NO args -> argc exactly 2.
-        b"NUMPAT" => argc == 2,
-        _ => false,
-    };
-    if !valid {
-        encode_into(
-            out,
-            &ironcache_server::Value::error(ironcache_protocol::ErrorReply::unknown_subcommand(
-                "pubsub",
-                &String::from_utf8_lossy(sub_raw.as_ref()),
-            )),
-            conn.proto,
-        );
-        return;
-    }
-    let merged = coordinator::fan_out_pubsub(inbox, request, home.index).await;
-    encode_into(out, &merged, conn.proto);
+    encode_into(out, &reply, conn.proto);
+}
+
+/// `PUBSUB HELP`, in the words of Redis.
+fn pubsub_help() -> Value {
+    let lines = [
+        "CHANNELS [<pattern>]",
+        "    Return the currently active channels matching a <pattern> (default: '*').",
+        "NUMPAT",
+        "    Return number of subscriptions to patterns.",
+        "NUMSUB [<channel> ...]",
+        "    Return the number of subscribers for the specified channels, excluding",
+        "    pattern subscriptions(default: no channels).",
+        "SHARDCHANNELS [<pattern>]",
+        "    Return the currently active shard level channels matching a <pattern> (default: '*').",
+        "SHARDNUMSUB [<shardchannel> ...]",
+        "    Return the number of subscribers for the specified shard level channel(s)",
+    ];
+    help("PUBSUB", &lines)
 }
 
 /// `PUBLISH channel payload` (SERVER_PUSH.md #20, PR 91a) -> the total number of receivers across
@@ -524,7 +426,7 @@ pub(crate) async fn handle_publish(
         home.index,
     )
     .await;
-    encode_into(out, &ironcache_server::Value::Integer(total), conn.proto);
+    encode_into(out, &Value::Integer(total), conn.proto);
 }
 
 /// The PING reply for a connection in SUBSCRIBE mode under RESP2 (SERVER_PUSH.md #20, PR 91a).
@@ -533,15 +435,12 @@ pub(crate) async fn handle_publish(
 /// the PONG apart from a pushed message. RESP3 and non-subscriber PING are unchanged (handled by
 /// the normal `cmd_ping` dispatch arm). The reply is a plain `Array` (NOT a push frame): Redis
 /// sends it as a normal multi-bulk reply.
-fn ping_subscribed_reply(request: &Request) -> ironcache_server::Value {
+fn ping_subscribed_reply(request: &Request) -> Value {
     let second = request
         .args
         .get(1)
         .map_or_else(|| bytes::Bytes::from_static(b""), bytes::Bytes::clone);
-    ironcache_server::Value::Array(Some(vec![
-        ironcache_server::Value::bulk_str("pong"),
-        ironcache_server::Value::bulk(second),
-    ]))
+    Value::Array(Some(vec![Value::bulk_str("pong"), Value::bulk(second)]))
 }
 
 /// Deregister EVERY subscription a connection holds from THIS shard's subscription table

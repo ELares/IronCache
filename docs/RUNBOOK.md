@@ -218,9 +218,15 @@ for a lossless swap); `CLIENT UNPAUSE` releases early.
 
 ### INFO
 `INFO [section ...]` -- sections above. `INFO all` (or an explicit `commandstats`) adds
-`# Commandstats` (per-command counts). Together with `# Errorstats` that pinpoints WHICH command or
-WHICH error is spiking. A command in a transaction is counted when it is queued, and with the time that
-takes; what it costs to run is part of `EXEC`.
+`# Commandstats`, with a line for each command and each subcommand (`cmdstat_config|get`) that was
+sent. Together with `# Errorstats` that pinpoints WHICH command or WHICH error is spiking:
+- `calls`, `usec`: how often it ran, and how long that took;
+- `failed_calls`: how many of those calls were answered with an error (`WRONGTYPE`, a syntax error);
+- `rejected_calls`: how often it was refused before it ran, which is not among the calls. It had the
+  wrong number of words, the user has no right to it, the memory is full, the key is on another node.
+
+A command in a transaction is counted when it is queued, and with the time that takes; what it costs to
+run is part of `EXEC`. A command that does not exist only shows up in `# Errorstats`.
 
 ### MEMORY
 `MEMORY USAGE <key> [SAMPLES n]` (what the key and its value count towards `maxmemory` in

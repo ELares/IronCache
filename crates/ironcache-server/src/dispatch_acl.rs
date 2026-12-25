@@ -5,24 +5,30 @@
 
 use super::{ServerContext, ascii_upper};
 use crate::conn::ConnState;
+use crate::subcommands::{name_of, subcommands_of};
 use ironcache_protocol::{ErrorReply, Request};
 
 /// The PRE-AUTH ALLOW-LIST (Redis: `HELLO`, `AUTH`, `QUIT`, `RESET`). With `requirepass`
 /// configured, a connection that has NOT yet authenticated may run ONLY these commands;
 /// every other command (data, admin, whole-keyspace, CLUSTER mutators, persistence,
 /// SHUTDOWN, the cross-shard fan-outs) is `-NOAUTH`. This is the SINGLE SOURCE OF TRUTH
-/// for that allow-list: both the downstream `dispatch_with_cmd` gate AND the hoisted
-/// serve-layer router chokepoint (`crate::serve::route_and_dispatch`) call it, so the two
-/// gates can NEVER diverge on which commands are allowed before auth. `cmd` MUST be the
-/// uppercased command token (the only form the callers hold).
+/// for that allow-list. `cmd` MUST be the uppercased command token (the only form the callers hold).
 ///
 /// Keep this list IDENTICAL to Redis (`ACLCheckAllPerm` allow-set: HELLO/AUTH/RESET +
 /// QUIT, which is connection teardown): do NOT add or remove a command here without a
 /// deliberate parity change -- it is the security boundary.
 #[inline]
 #[must_use]
-pub fn command_allowed_pre_auth(cmd: &[u8]) -> bool {
+pub(crate) fn command_allowed_pre_auth(cmd: &[u8]) -> bool {
     matches!(cmd, b"AUTH" | b"HELLO" | b"QUIT" | b"RESET")
+}
+
+/// Whether the client has to log in before it may run `cmd`.
+#[inline]
+#[must_use]
+pub fn must_log_in(ctx: &ServerContext, conn: &ConnState, cmd: &[u8]) -> bool {
+    // Without a password to ask for this is one relaxed load.
+    ctx.requires_auth() && !conn.authenticated && !command_allowed_pre_auth(cmd)
 }
 
 /// LIVE-REVOCATION RE-RESOLVE (F1): bring a connection's cached ACL identity up to date with the
@@ -124,27 +130,15 @@ pub fn acl_enforce(
         return None;
     }
 
-    // (a) COMMAND permission. For a CONTAINER command (CLUSTER today) that carries a SUBCOMMAND,
-    // the PER-SUBCOMMAND grant decides (so CLUSTER SLOTS, tagged @slow only, is allowed for a
-    // `-@dangerous` user while CLUSTER ADDSLOTS, tagged @admin+@dangerous, is NOPERM). The
-    // subcommand is uppercased with the SAME `ascii_upper` cmd_cluster.rs uses to dispatch, so ACL
-    // and dispatch agree on case. Every other command keeps the whole-command check unchanged --
-    // this is the only behavioral change, and it fires only for a narrowed (non-None) user (the
-    // acl_user==None default short-circuited above).
-    if crate::command_spec::subcommands_of(cmd_upper).is_some() && req.args.len() >= 2 {
-        let sub = ascii_upper(&req.args[1]);
-        if !user.can_run_command_sub(cmd_upper, Some(&sub)) {
-            // NOPERM names the `cmd|sub` pair (lowercased, pipe), Redis 7 parity.
-            let cmd_lc = String::from_utf8_lossy(cmd_upper).to_ascii_lowercase();
-            let sub_lc = String::from_utf8_lossy(&sub).to_ascii_lowercase();
-            return Some(ErrorReply::noperm_command(
-                &user.name,
-                &format!("{cmd_lc}|{sub_lc}"),
-            ));
-        }
-    } else if !user.can_run_command(cmd_upper) {
-        let cmd_lc = String::from_utf8_lossy(cmd_upper).to_ascii_lowercase();
-        return Some(ErrorReply::noperm_command(&user.name, &cmd_lc));
+    // (a) COMMAND permission. If the command has subcommands, the one that is asked for decides: whoever
+    // is not in @dangerous may ask for CLUSTER SLOTS, but not for CLUSTER ADDSLOTS.
+    let sub = match req.args.get(1) {
+        Some(word) if !subcommands_of(cmd_upper).is_empty() => Some(ascii_upper(word)),
+        _ => None,
+    };
+    if !user.can_run_command_sub(cmd_upper, sub.as_deref()) {
+        let name = name_of(cmd_upper, req);
+        return Some(ErrorReply::noperm_command(&user.name, &name));
     }
 
     // (b) CHANNEL permission. Leaving a channel needs none, as in Redis.

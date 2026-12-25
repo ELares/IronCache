@@ -46,6 +46,7 @@ mod common;
 use common::made_up::{Like, compare as compare_made_up};
 use common::made_up_waits::compare as compare_waits;
 use ironcache::test_support::run_server_for_test;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -1959,6 +1960,425 @@ fn clients_are_told_and_shown_the_same_as_in_redis() {
             };
             same(&mut sides, &commands.join(", "), what).await;
         }
+        drop(sides);
+        iron.shutdown_and_join().expect("ironcache shutdown");
+    });
+}
+
+/// Requests that are refused, or that the command itself can do nothing with.
+///
+/// No `ACL SETUSER` with a password that is wrong is among them: Redis repeats it, and ours do not.
+const CANNOT_BE_DONE: &[&str] = &[
+    "NOSUCH",
+    "NoSuch a b",
+    "config|get port",
+    "GET",
+    "GET a b",
+    "SET a",
+    "MULTI 1",
+    "DISCARD",
+    "DISCARD 1",
+    "WATCH",
+    "UNWATCH 1",
+    "EXEC",
+    "EXEC 1",
+    "SAVE 1",
+    "SHUTDOWN 1",
+    "CONFIG",
+    "CONFIG NOSUCH",
+    "Config noSUCH a b",
+    "CONFIG GET",
+    "cOnFig gEt",
+    "CONFIG SET a",
+    "CONFIG SET maxmemory 1 b",
+    "CONFIG RESETSTAT x",
+    "CONFIG HELP x",
+    "MEMORY",
+    "MEMORY NOSUCH",
+    "MEMORY USAGE",
+    "MEMORY USAGE nokey",
+    "MEMORY USAGE nokey SAMPLES",
+    "MEMORY DOCTOR x",
+    "OBJECT",
+    "OBJECT NOSUCH a",
+    "OBJECT ENCODING",
+    "OBJECT ENCODING a b",
+    "OBJECT ENCODING nokey",
+    "OBJECT HELP x",
+    "PFDEBUG",
+    "PFDEBUG ENCODING",
+    "PFDEBUG ENCODING nokey",
+    "LATENCY",
+    "LATENCY NOSUCH",
+    "LATENCY HISTORY",
+    "LATENCY HISTORY nosuch",
+    "LATENCY GRAPH",
+    "LATENCY LATEST x",
+    "LATENCY RESET nosuch",
+    "SLOWLOG",
+    "SLOWLOG NOSUCH",
+    "SLOWLOG GET 1 2",
+    "SLOWLOG GET x",
+    "SLOWLOG GET -2",
+    "SLOWLOG LEN x",
+    "PUBSUB",
+    "PUBSUB NOSUCH",
+    "PUBSUB CHANNELS a b",
+    "PUBSUB SHARDCHANNELS a b",
+    "PUBSUB NUMPAT x",
+    "PUBSUB NUMSUB",
+    "ACL",
+    "ACL NOSUCH",
+    "ACL WHOAMI x",
+    "ACL SETUSER",
+    "ACL SETUSER a nosuch",
+    "ACL SETUSER a +nosuch",
+    "ACL SETUSER a +config|nosuch",
+    "ACL SETUSER a +@nosuch",
+    "ACL SETUSER a ~* ~b",
+    "ACL SETUSER a &* &b",
+    "ACL DELUSER",
+    "ACL DELUSER default",
+    "ACL DELUSER nosuch",
+    "ACL GETUSER",
+    "ACL GETUSER nosuch",
+    "ACL CAT a b",
+    "ACL CAT nosuch",
+    "ACL GENPASS a b",
+    "ACL GENPASS x",
+    "ACL GENPASS 0",
+    "ACL GENPASS 4097",
+    "ACL LOAD",
+    "ACL SAVE",
+    "COMMAND NOSUCH",
+    "COMMAND COUNT x",
+    "COMMAND INFO nosuch config|nosuch get|x",
+    "COMMAND DOCS nosuch",
+    "COMMAND LIST x",
+    "COMMAND LIST FILTERBY x",
+    "COMMAND LIST FILTERBY nosuch x",
+    "COMMAND LIST FILTERBY MODULE nosuch",
+    "COMMAND LIST FILTERBY ACLCAT nosuch",
+    "COMMAND LIST FILTERBY PATTERN nosuch",
+    "COMMAND GETKEYS",
+    "COMMAND GETKEYS nosuch a",
+    "COMMAND GETKEYS object nosuch a",
+    "COMMAND GETKEYS object encoding a",
+    "COMMAND GETKEYS object encoding",
+    "COMMAND GETKEYS object",
+    "COMMAND GETKEYS memory usage a samples 5",
+    "COMMAND GETKEYS config get a",
+    "COMMAND GETKEYS debug object a",
+    "COMMAND GETKEYS ping a b c",
+    "COMMAND GETKEYS spublish a b",
+    "COMMAND GETKEYS get",
+    "COMMAND GETKEYS get a b",
+    "COMMAND GETKEYS get a",
+    "COMMAND GETKEYS mset a 1 b 2",
+    "COMMAND GETKEYS zunion x a",
+    "COMMAND GETKEYS zunionstore a 2 b c weights 1 2",
+    "COMMAND GETKEYS sort a by b get c store d",
+    "COMMAND GETKEYS blmpop 0 2 a b left",
+    "CLUSTER",
+    "CLUSTER NOSUCH",
+    "CLUSTER KEYSLOT",
+    "CLUSTER KEYSLOT a",
+    "CLUSTER INFO x",
+    "CLUSTER INFO",
+    "CLIENT NOSUCH",
+    "CLIENT ID x",
+];
+
+/// Who asks for something that is not allowed, and for what. The first commands make somebody of the client.
+const NOT_FOR_YOU: &[(&[&str], &[&str])] = &[
+    // Only these may be used while there is a subscription.
+    (
+        &["SUBSCRIBE news"],
+        &[
+            "GET a",
+            "GET",
+            "NOSUCH",
+            "CONFIG GET maxmemory",
+            "CONFIG NOSUCH",
+            "ACL WHOAMI",
+            "SAVE",
+            "SHUTDOWN NOSAVE",
+            "PUBLISH a b",
+            "HELLO 3",
+            "MULTI",
+            "EXEC",
+            "EXEC 1",
+            "PING",
+            "PING a",
+            "PSUBSCRIBE a*",
+            "UNSUBSCRIBE",
+            "UNSUBSCRIBE",
+            "GET a",
+            "PUNSUBSCRIBE",
+            "GET a",
+        ],
+    ),
+    (
+        &["AUTH reader x"],
+        &[
+            "GET a",
+            "GET b",
+            "GET",
+            "SET a 1",
+            "SET",
+            "NOSUCH",
+            "CONFIG",
+            "CONFIG NOSUCH",
+            "CONFIG GET maxmemory",
+            "CONFIG SET maxmemory 1",
+            "CONFIG SET",
+            "CLIENT ID x",
+            "CLIENT GETNAME",
+            "CLIENT KILL ID 1",
+            "MEMORY USAGE a",
+            "ACL WHOAMI",
+            "PUBLISH a b",
+            "PUBLISH news b",
+            "EXEC",
+        ],
+    ),
+    (
+        &["AUTH nobody x"],
+        &["GET a", "PING", "ACL WHOAMI", "MULTI", "EXEC", "RESET"],
+    ),
+];
+
+/// Each command that will not run gets the words of Redis, and dooms a transaction where it does so there.
+#[test]
+fn what_will_not_run_is_refused_as_in_redis() {
+    let Some(redis) = redis_or_skip("what_will_not_run_is_refused_as_in_redis") else {
+        return;
+    };
+    // The replies to `commands` of a client that is new, but has done this `before`.
+    let replies = async |port: u16, before: &[&str], commands: &[&str]| {
+        let mut client = common::Client::connect(port).await;
+        for command in before {
+            client.ask_well(command).await;
+        }
+        let mut replies = Vec::new();
+        for command in commands {
+            replies.push(client.ask(command).await);
+        }
+        replies
+    };
+    common::run(async {
+        for shards in [1, 4] {
+            let (iron, port) = common::boot(shards);
+            let mut different = Vec::new();
+            let mut compare = async |before: &[&str], commands: &[&str]| {
+                let ours = replies(port, before, commands).await;
+                let theirs = replies(redis.port, before, commands).await;
+                for ((command, ours), theirs) in commands.iter().zip(ours).zip(theirs) {
+                    if ours != theirs {
+                        let before = before.join(", ");
+                        different.push(format!("{before} {command}: {ours} instead of {theirs}"));
+                    }
+                }
+            };
+            for &command in CANNOT_BE_DONE {
+                compare(&[], &[command]).await;
+                compare(&["MULTI"], &[command, "GET a", "EXEC"]).await;
+            }
+            let rights = [
+                "ACL SETUSER reader reset on nopass ~a &news* +get +memory|usage +publish +config|get \
+                 +client -client|kill",
+                "ACL SETUSER nobody reset on nopass",
+            ];
+            compare(&[], &rights).await;
+            for &(before, commands) in NOT_FOR_YOU {
+                compare(before, commands).await;
+            }
+            // Until the client logs in.
+            compare(&[], &["CONFIG SET requirepass secret"]).await;
+            let commands = [
+                "GET a",
+                "CONFIG GET maxmemory",
+                "SUBSCRIBE a",
+                "MULTI",
+                "EXEC",
+                "AUTH x",
+                "RESET",
+            ];
+            compare(&[], &commands).await;
+            let commands = ["CONFIG SET requirepass ", "ACL DELUSER reader nobody"];
+            compare(&["AUTH secret"], &commands).await;
+            assert!(
+                different.is_empty(),
+                "{shards} shards:\n{}",
+                different.join("\n")
+            );
+            iron.shutdown_and_join().expect("ironcache shutdown");
+        }
+    });
+}
+
+/// The commands that Redis does not have.
+const ONLY_OURS: &[&str] = &[
+    "cluster|rebalance",
+    "delifeq",
+    "hgetdel",
+    "hgetex",
+    "hotkeys",
+    "hotkeys|get",
+    "hotkeys|help",
+    "hotkeys|reset",
+    "hotkeys|start",
+    "hotkeys|stop",
+    "hsetex",
+    "msetex",
+];
+
+/// What Redis says about a command and is not so here: its name, their word, and ours.
+const DESCRIBED_OTHERWISE: &[(&str, &str, &str)] = &[
+    // The slots come after the node.
+    ("cluster|replicate", ":3", ":-4"),
+    // It has one key, and that is always in the same place.
+    ("sort_ro", "+movablekeys", ""),
+    // A client that only wants to listen may do so when the memory is full.
+    ("subscribe", "+denyoom", ""),
+    ("psubscribe", "+denyoom", ""),
+    ("ssubscribe", "+denyoom", ""),
+];
+
+/// What our help says and that of Redis does not, because something is different here.
+const OWN_HELP: &[&str] = &[
+    "CLIENT +    * ADDR <ip:port>",
+    "CLIENT +    * LADDR <ip:port>",
+    "CLIENT +    * ID <client-id> [<client-id> ...]",
+    "CLIENT +      Return the clients with these ids.",
+    "CLIENT +    Protect current client connection from eviction. No connection is ever evicted here.",
+    "CLIENT +    Accepted and shown in CLIENT LIST, but without an effect so far.",
+    "LATENCY +    Accepted, but nothing is drawn so far.",
+    "MEMORY +    Return memory in bytes used by <key> and its value. Nothing is sampled, so <count>",
+    "MEMORY +    has no effect.",
+];
+
+/// Put what `COMMAND` says about one command, and about its subcommands, into `all`. Flags are left out that
+/// ours never has: they are about scripts, and about a server that is still reading its snapshot.
+fn collect_descriptions(entry: &common::Reply, all: &mut BTreeMap<String, Vec<String>>) {
+    const NOT_HERE: &[&str] = &[
+        "+allow_busy",
+        "+asking",
+        "+loading",
+        "+no_async_loading",
+        "+no_mandatory_keys",
+        "+noscript",
+        "+skip_monitor",
+        "+skip_slowlog",
+        "+stale",
+    ];
+    let common::Reply::Array(parts) = entry else {
+        panic!("{entry} is no list");
+    };
+    let [
+        name,
+        _arity,
+        _flags,
+        _first,
+        _last,
+        _step,
+        _categories,
+        _tips,
+        _keys,
+        subcommands,
+    ] = &parts[..]
+    else {
+        panic!("{entry}");
+    };
+    // The tips and the detailed places of the keys are empty in ours.
+    let words = parts[1..7].iter().flat_map(|part| match part {
+        common::Reply::One(word) => vec![word.clone()],
+        common::Reply::Array(words) => words.iter().map(ToString::to_string).collect(),
+    });
+    let words = words.filter(|word| !NOT_HERE.contains(&word.as_str()));
+    all.insert(name.to_string().replace('$', ""), words.collect());
+    // Without any this is an empty set, which is shown as `[~]`.
+    if let common::Reply::Array(subcommands) = subcommands {
+        for sub in subcommands.iter().filter(|sub| sub.to_string() != "~") {
+            collect_descriptions(sub, all);
+        }
+    }
+}
+
+/// A cluster client reads this to find the node for a command, and rules like `+@read` go by the categories.
+#[test]
+fn commands_are_described_as_in_redis() {
+    let Some(redis) = redis_or_skip("commands_are_described_as_in_redis") else {
+        return;
+    };
+    common::run(async {
+        let (iron, port) = common::boot(2);
+        let mut both = Vec::new();
+        for port in [port, redis.port] {
+            let mut client = common::Client::connect(port).await;
+            // Here a set can be told apart from a list.
+            client.ask_well("HELLO 3").await;
+            client.send(["COMMAND"]).await;
+            let common::Reply::Array(entries) = client.value().await else {
+                panic!("no list");
+            };
+            let mut all = BTreeMap::new();
+            for entry in &entries {
+                collect_descriptions(entry, &mut all);
+            }
+            both.push(all);
+        }
+        let [ours, theirs] = &mut both[..] else {
+            unreachable!("there are two");
+        };
+        let only_ours: Vec<_> = ours
+            .keys()
+            .filter(|name| !theirs.contains_key(*name))
+            .collect();
+        assert_eq!(only_ours, ONLY_OURS);
+        for (name, word, instead) in DESCRIBED_OTHERWISE {
+            let words = theirs.get_mut(*name).expect("Redis has it");
+            let place = words
+                .iter()
+                .position(|w| w == word)
+                .expect("it still says so");
+            words[place] = (*instead).to_owned();
+            words.retain(|word| !word.is_empty());
+        }
+        let different: Vec<_> = ours
+            .iter()
+            .filter_map(|(name, ours)| Some((name, ours, theirs.get(name)?)))
+            .filter(|(_, ours, theirs)| ours != theirs)
+            .map(|(name, ours, theirs)| {
+                format!("{name}: {} instead of {}", ours.join(" "), theirs.join(" "))
+            })
+            .collect();
+        assert!(different.is_empty(), "{}", different.join("\n"));
+
+        // The help is that of Redis as well, without what is missing.
+        let mut sides = [
+            common::Client::connect(port).await,
+            common::Client::connect(redis.port).await,
+        ];
+        let mut only_ours = Vec::new();
+        for command in [
+            "ACL", "CLIENT", "CLUSTER", "COMMAND", "CONFIG", "LATENCY", "MEMORY", "OBJECT",
+            "PUBSUB", "SLOWLOG",
+        ] {
+            let mut lines = Vec::new();
+            for side in &mut sides {
+                side.send([format!("{command} HELP")]).await;
+                lines.push(match side.value().await {
+                    common::Reply::Array(lines) => lines,
+                    error @ common::Reply::One(_) => vec![error],
+                });
+            }
+            let theirs = lines.pop().expect("the lines of Redis");
+            let ours = lines.pop().expect("our lines");
+            let ours = ours.iter().filter(|line| !theirs.contains(line));
+            only_ours.extend(ours.map(|line| format!("{command} {line}")));
+        }
+        assert_eq!(only_ours, OWN_HELP);
         drop(sides);
         iron.shutdown_and_join().expect("ironcache shutdown");
     });

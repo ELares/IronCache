@@ -81,6 +81,8 @@ pub fn apply_rule(user: &mut User, rule: &[u8]) -> Result<(), AclParseError> {
     // `+`/`-`), else on the whole keyword (`on`/`off`/`nopass`/`reset`/...).
     let rule_str = String::from_utf8_lossy(rule);
     match rule.first() {
+        // Redis does not mind it.
+        None => Ok(()),
         Some(b'>') => {
             // >cleartext: hash to SHA-256 hex at rest, add it, and disable nopass.
             let pw = &rule[1..];
@@ -94,8 +96,7 @@ pub fn apply_rule(user: &mut User, rule: &[u8]) -> Result<(), AclParseError> {
         Some(b'<') => {
             // <cleartext: remove the password whose digest matches.
             let digest = ironcache_config::sha256_hex(&rule[1..]);
-            user.passwords.retain(|d| d != &digest);
-            Ok(())
+            remove_password(user, &digest, &rule_str)
         }
         Some(b'#') => {
             // #hexdigest: add an already-hashed password digest (must be valid sha-256 hex).
@@ -110,8 +111,7 @@ pub fn apply_rule(user: &mut User, rule: &[u8]) -> Result<(), AclParseError> {
         Some(b'!') => {
             // !hexdigest: remove a password digest.
             let digest = validate_hex_digest(&rule[1..], &rule_str)?;
-            user.passwords.retain(|d| d != &digest);
-            Ok(())
+            remove_password(user, &digest, &rule_str)
         }
         Some(b'~' | b'&') if !fits_aclfile(&rule_str) => Err(AclParseError::new(
             &rule_str,
@@ -121,6 +121,8 @@ pub fn apply_rule(user: &mut User, rule: &[u8]) -> Result<(), AclParseError> {
             // ~pattern / ~* (allkeys).
             if rule == b"~*" {
                 user.keys.set_allkeys();
+            } else if user.keys.is_allkeys() {
+                return Err(without_effect(&rule_str, "keys", "patterns"));
             } else {
                 user.keys.add_pattern(&rule[1..]);
             }
@@ -135,6 +137,8 @@ pub fn apply_rule(user: &mut User, rule: &[u8]) -> Result<(), AclParseError> {
             // &pattern / &* (allchannels).
             if rule == b"&*" {
                 user.channels.set_allchannels();
+            } else if user.channels.is_allchannels() {
+                return Err(without_effect(&rule_str, "channels", "channels"));
             } else {
                 user.channels.add_pattern(&rule[1..]);
             }
@@ -148,6 +152,36 @@ pub fn apply_rule(user: &mut User, rule: &[u8]) -> Result<(), AclParseError> {
         Some(b'-') => apply_command_rule(user, &rule[1..], false, &rule_str),
         _ => apply_keyword_rule(user, rule, &rule_str),
     }
+}
+
+/// Take the password with this digest away from the user. If they do not have it, that is an error, as in
+/// Redis: whoever takes back a password that has leaked, and mistypes it, has to hear that it still works.
+fn remove_password(user: &mut User, digest: &str, rule_str: &str) -> Result<(), AclParseError> {
+    let Some(place) = user.passwords.iter().position(|d| d == digest) else {
+        return Err(AclParseError::new(
+            rule_str,
+            "The password you are trying to remove from the user does not exist",
+        ));
+    };
+    user.passwords.remove(place);
+    Ok(())
+}
+
+/// The error for a pattern that is added when all keys or all channels are allowed already. Whoever does that
+/// wants to allow less, and has to hear that it does not work like this.
+fn without_effect(rule_str: &str, all: &str, listed: &str) -> AclParseError {
+    AclParseError::new(
+        rule_str,
+        format!(
+            "Adding a pattern after the * pattern (or the 'all{all}' flag) is not valid and does not have \
+             any effect. Try 'reset{all}' to start with an empty list of {listed}"
+        ),
+    )
+}
+
+/// The error for a rule about a command, a subcommand or a category that does not exist.
+fn unknown_name(rule_str: &str) -> AclParseError {
+    AclParseError::new(rule_str, "Unknown command or category name in ACL")
 }
 
 /// Apply a `+`/`-` command or category rule (the `+`/`-` already stripped). `allow` is the
@@ -171,10 +205,7 @@ fn apply_command_rule(
         }
         let name = String::from_utf8_lossy(cat_name);
         let Some(cat) = Category::from_name(&name) else {
-            return Err(AclParseError::new(
-                rule_str,
-                format!("unknown command category '@{name}'"),
-            ));
+            return Err(unknown_name(rule_str));
         };
         if allow {
             user.commands.allow_category(cat);
@@ -184,21 +215,14 @@ fn apply_command_rule(
         return Ok(());
     }
     // PER-SUBCOMMAND rule (`+cluster|slots` / `-cluster|addslots`): a container command plus one
-    // of its subcommands. Split on the FIRST `|`, uppercase both halves, validate the container is
-    // a known command AND the subcommand is one the container's command-spec table recognizes,
-    // then record an allow/deny on the exact `(cmd, sub)` pair. (The `(...)` command-SELECTOR form
+    // of its subcommands. Split on the FIRST `|`, uppercase both halves, validate that there is such
+    // a subcommand, then record an allow/deny on the exact `(cmd, sub)` pair. (The `(...)` command-SELECTOR form
     // stays rejected, above, in `apply_rule`.)
     if let Some(pipe) = body.iter().position(|&b| b == b'|') {
         let cmd_upper = body[..pipe].to_ascii_uppercase();
         let sub_upper = body[pipe + 1..].to_ascii_uppercase();
-        // The container must be a real command, and the subcommand
-        // must be in the container's spec table; either miss is the Redis-style ACL error.
-        let cmd_known = crate::command_spec::spec_of(&cmd_upper).is_some();
-        if !cmd_known || crate::command_spec::subcommand_spec(&cmd_upper, &sub_upper).is_none() {
-            return Err(AclParseError::new(
-                rule_str,
-                "Unknown command or category name in ACL",
-            ));
+        if crate::subcommands::subcommand_spec(&cmd_upper, &sub_upper).is_none() {
+            return Err(unknown_name(rule_str));
         }
         if allow {
             user.commands.allow_subcommand(&cmd_upper, &sub_upper);
@@ -210,14 +234,8 @@ fn apply_command_rule(
     // Single command rule: validate the command is one the server implements (Redis
     // rejects an unknown command in a +cmd rule).
     let cmd_upper = body.to_ascii_uppercase();
-    if crate::command_spec::spec_of(&cmd_upper).is_none() {
-        return Err(AclParseError::new(
-            rule_str,
-            format!(
-                "unknown command '{}'",
-                String::from_utf8_lossy(body).to_ascii_lowercase()
-            ),
-        ));
+    if crate::command_spec::client_spec(&cmd_upper).is_none() {
+        return Err(unknown_name(rule_str));
     }
     if allow {
         user.commands.allow_command(&cmd_upper);
@@ -250,15 +268,13 @@ fn apply_keyword_rule(user: &mut User, rule: &[u8], rule_str: &str) -> Result<()
         b"resetchannels" => user.channels.reset(),
         b"allcommands" => user.commands.allow_all(),
         b"nocommands" => user.commands.deny_all(),
-        b"sanitize-payload" | b"nosanitize-payload" => {
-            // Accepted as a no-op (IronCache has no RESTORE payload sanitizer); harmless.
-        }
-        _ => {
-            return Err(AclParseError::new(
-                rule_str,
-                "syntax error: unknown ACL rule",
-            ));
-        }
+        // A file from a Redis may have these. There is nothing here that they could change: what RESTORE
+        // is given is always checked, and there are no selectors.
+        b"sanitize-payload"
+        | b"skip-sanitize-payload"
+        | b"nosanitize-payload"
+        | b"clearselectors" => {}
+        _ => return Err(AclParseError::new(rule_str, "Syntax error")),
     }
     Ok(())
 }
@@ -270,13 +286,14 @@ fn reset_user(user: &mut User) {
     *user = fresh;
 }
 
-/// Validate a hex digest token (`#`/`!` body): exactly 64 lowercase hex chars (a SHA-256
+/// Validate a hex digest token (`#`/`!` body): exactly 64 hex chars (a SHA-256
 /// hex). Returns the lowercased digest string. Rejects a malformed digest loudly.
 fn validate_hex_digest(hex: &[u8], rule_str: &str) -> Result<String, AclParseError> {
     if hex.len() != 64 || !hex.iter().all(u8::is_ascii_hexdigit) {
         return Err(AclParseError::new(
             rule_str,
-            "Error in ACL SETUSER: a password hash must be exactly 64 hex characters",
+            "The password hash must be exactly 64 characters and contain only lowercase hexadecimal \
+             characters",
         ));
     }
     Ok(String::from_utf8_lossy(hex).to_ascii_lowercase())
@@ -346,7 +363,57 @@ mod tests {
         assert!(u.verify_password(b"pw"));
         // A bad-length hash is rejected.
         let err = build_user("app", &[b"#deadbeef"]).unwrap_err();
-        assert!(err.reason.contains("64 hex"));
+        assert!(err.reason.contains("exactly 64 characters"));
+    }
+
+    #[test]
+    fn a_password_that_is_not_there_cannot_be_removed() {
+        let digest = ironcache_config::sha256_hex;
+        let mut user = build_user("app", &[b"on", b">old", b">new", b">third"]).expect("ok");
+        for mistyped in ["<odl".to_owned(), format!("!{}", digest(b"odl"))] {
+            let error = apply_rules_to(&mut user, &[mistyped.as_bytes()]).unwrap_err();
+            assert!(error.reason.ends_with("does not exist"), "{}", error.reason);
+        }
+        let third = format!("!{}", digest(b"third"));
+        apply_rules_to(&mut user, &[b"<old", third.as_bytes()]).expect("they are there");
+        assert_eq!(user.passwords, [digest(b"new")]);
+    }
+
+    #[test]
+    fn a_pattern_cannot_narrow_what_is_allowed_already() {
+        for (rules, reset) in [
+            ([&b"~*"[..], b"~app:*"], "resetkeys"),
+            ([b"allkeys", b"~app:*"], "resetkeys"),
+            ([b"&*", b"&news"], "resetchannels"),
+            ([b"allchannels", b"&news"], "resetchannels"),
+        ] {
+            let error = build_user("app", &rules).unwrap_err();
+            assert_eq!(error.rule.as_bytes(), rules[1]);
+            assert!(error.reason.contains(reset), "{}", error.reason);
+            // It works after that, and so does a second `all`.
+            let rules = [rules[0], rules[0], reset.as_bytes(), rules[1]];
+            let user = build_user("app", &rules).expect("ok");
+            assert!(!user.keys.is_allkeys() && !user.channels.is_allchannels());
+        }
+    }
+
+    #[test]
+    fn a_pattern_is_there_once() {
+        let rules: [&[u8]; 6] = [b"~a", b"~b", b"~a", b"&c", b"&d", b"&c"];
+        let user = build_user("app", &rules).expect("ok");
+        assert_eq!(user.keys.describe(), "~a ~b");
+        assert_eq!(user.channels.describe(), "&c &d");
+    }
+
+    #[test]
+    fn what_a_file_from_redis_says_beyond_the_rights_changes_nothing() {
+        let rules: [&[u8]; 4] = [
+            b"",
+            b"sanitize-payload",
+            b"SKIP-sanitize-payload",
+            b"clearselectors",
+        ];
+        assert_eq!(build_user("app", &rules).expect("ok"), User::new("app"));
     }
 
     #[test]
@@ -400,7 +467,7 @@ mod tests {
 
     #[test]
     fn unknown_subcommand_and_unknown_container_rejected() {
-        // An unknown subcommand of a real container is rejected with the Redis-style wording.
+        // An unknown subcommand of a real container is rejected with the words of Redis.
         let err = build_user("svc", &[b"+cluster|bogus"]).unwrap_err();
         assert!(
             err.reason

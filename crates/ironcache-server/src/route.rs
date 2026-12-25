@@ -154,7 +154,7 @@ pub fn classify(cmd_upper: &[u8]) -> CommandClass {
 /// Returns `None` only for a malformed request that lacks `args[1]` (a 1-element
 /// request). The caller has already classified the command as `KeyedSingle`, so on a
 /// well-formed command this is always `Some`; a `None` makes the caller fall back to the
-/// home path (where the handler returns the proper wrong-arity error), so a malformed
+/// home path (where the handler returns the proper error), so a malformed
 /// keyed command is never mis-routed.
 #[must_use]
 pub fn single_key(req: &Request) -> Option<&[u8]> {

@@ -631,7 +631,7 @@ mod tests {
         assert!(u.can_run_command(b"GET"));
         assert!(u.can_run_command(b"SET"));
         assert!(!u.can_run_command(b"FLUSHALL"));
-        assert!(!u.can_run_command(b"CONFIG"));
+        assert!(!u.can_run_command_sub(b"CONFIG", Some(b"SET")));
         assert!(!u.can_run_command(b"SHUTDOWN"));
     }
 }

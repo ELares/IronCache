@@ -6,43 +6,22 @@
 
 use super::{
     BlockPark, First, HomeShard, Place, ShardState, ShardStoreImpl, ascii_upper, begin_blocking,
-    deregister_all_subscriptions, discard, encode_into, handle_acl_command, handle_persist_command,
-    handle_request, handle_shutdown_command, is_serving, is_shard_loading, is_subscribe_command,
-    node_keyspace, reject_internal_verb, route_in_multi, run_by_itself, subscriber_gate_blocks,
-    try_handle_pubsub, try_raft_cluster_mutator, watch_across_shards,
+    deregister_all_subscriptions, encode_into, handle_acl_command, handle_persist_command,
+    handle_request, handle_shutdown_command, is_serving, is_shard_loading, node_keyspace,
+    route_in_multi, run_by_itself, try_handle_pubsub, try_raft_cluster_mutator,
+    watch_across_shards,
 };
 use crate::coordinator;
-use ironcache_env::{Clock, SystemEnv};
+use ironcache_env::{Clock, Monotonic, SystemEnv};
+use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, Request, UnixMillis, route};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
-/// The cluster slot-ownership decision for one command (CLUSTER_CONTRACT.md #70, slice 2):
-/// returns `Some(error)` when the command must be REDIRECTED (`-MOVED`) or REJECTED
-/// (`-CROSSSLOT`) because its key(s) are not served by THIS node, else `None` (proceed to the
-/// normal local / internal-shard routing). It is a PURE function of `(map, route, cmd, request)`
-/// and is the SINGLE source of the cluster redirect rule, reused by both the live command path
-/// ([`route_and_dispatch`]) and the MULTI queue-time hook ([`route_in_multi`]).
-///
-/// The rules (matching Redis `getNodeByQuery` in src/cluster.c):
-/// - KEYLESS / ADMIN commands carry no slot, so [`route::CommandClass::AlwaysHome`] and
-///   [`route::CommandClass::WholeKeyspace`] are NEVER redirected (`-> None`). Only `KeyedSingle`
-///   / `KeyedMulti` reach the slot logic.
-/// - The CLIENT-VISIBLE slot is [`ironcache_protocol::key_slot`] (CRC16/XMODEM + the hash-tag
-///   rule), NOT `route::hash64` (the internal FNV-1a shard hash): they answer different
-///   questions (which NODE owns the wire slot vs which of MY shards owns the key).
-/// - For a multi-key command, ALL keys must hash to ONE slot; if they SPAN slots the reply is
-///   `-CROSSSLOT` and this is checked BEFORE ownership (a cross-slot command is CROSSSLOT even
-///   when none of its slots is local, matching Redis), so cluster mode never scatters a
-///   cross-slot multi-key command.
-/// - A single resolved slot NOT owned by this node yields `-MOVED <slot> <owner host:port>`;
-///   an owned (or co-located + owned) slot yields `None` and falls through unchanged.
-///
-/// A malformed / short request that yields no key ([`route::KeySpec::None`]) returns `None`, so
-/// the home handler emits the proper wrong-arity error rather than a redirect.
 /// Whether THIS node's replica link is currently IN SYNC within the configured
 /// `replica_max_lag` (HA-8 replica-read staleness bound): the HA-7e `is_in_sync` signal off
 /// `ctx.repl_status` (link up AND lag <= max_lag). Returns `false` when there is no repl-status
@@ -107,9 +86,32 @@ pub(crate) fn shard_owner_home(ctx: &ServerContext, home: ShardId) -> Option<Sha
     (ctx.cluster_mode() == ironcache_config::ClusterMode::ShardOwners).then_some(home)
 }
 
-// The cluster redirect predicate takes many orthogonal inputs (the map, the command's class + key
-// spec, two read-gate flags, the migration context, and the shard-owner home). Bundling them would
-// obscure more than it clarifies, so allow the extra parameter.
+/// The cluster slot-ownership decision for one command (CLUSTER_CONTRACT.md #70, slice 2):
+/// returns `Some(error)` when the command must be REDIRECTED (`-MOVED`) or REJECTED
+/// (`-CROSSSLOT`) because its key(s) are not served by THIS node, else `None` (proceed to the
+/// normal local / internal-shard routing). It is a PURE function of `(map, route, cmd, request)`
+/// and is the SINGLE source of the cluster redirect rule, reused by both the live command path
+/// ([`route_and_dispatch`]) and the MULTI queue-time hook ([`route_in_multi`]).
+///
+/// The rules (matching Redis `getNodeByQuery` in src/cluster.c):
+/// - KEYLESS / ADMIN commands carry no slot, so [`route::CommandClass::AlwaysHome`] and
+///   [`route::CommandClass::WholeKeyspace`] are NEVER redirected (`-> None`). Only `KeyedSingle`
+///   / `KeyedMulti` reach the slot logic.
+/// - The CLIENT-VISIBLE slot is [`ironcache_protocol::key_slot`] (CRC16/XMODEM + the hash-tag
+///   rule), NOT `route::hash64` (the internal FNV-1a shard hash): they answer different
+///   questions (which NODE owns the wire slot vs which of MY shards owns the key).
+/// - For a multi-key command, ALL keys must hash to ONE slot; if they SPAN slots the reply is
+///   `-CROSSSLOT` and this is checked BEFORE ownership (a cross-slot command is CROSSSLOT even
+///   when none of its slots is local, matching Redis), so cluster mode never scatters a
+///   cross-slot multi-key command.
+/// - A single resolved slot NOT owned by this node yields `-MOVED <slot> <owner host:port>`;
+///   an owned (or co-located + owned) slot yields `None` and falls through unchanged.
+///
+/// A malformed / short request that yields no key ([`route::KeySpec::None`]) returns `None`, so
+/// the home handler emits the proper error rather than a redirect.
+// It takes many orthogonal inputs (the map, the command's class + key spec, two read-gate flags, the
+// migration context, and the shard-owner home). Bundling them would obscure more than it clarifies, so
+// allow the extra parameter.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cluster_redirect(
     map: &ironcache_cluster::SlotMap,
@@ -557,41 +559,6 @@ fn moved_if_unowned(
     ))
 }
 
-/// ROUTE + DISPATCH one decoded request (COORDINATOR.md #107, Stage 1), appending its
-/// encoded reply to `out` and returning whether the connection should close (QUIT). Split
-/// out of the serve loop so the connection loop stays small; the routing decision is:
-///
-/// - KEYED (single/multi) command whose key(s) ALL resolve to ONE shard -> that shard:
-///   the LOCAL fast path (sync `handle_request`) when it is home, else a single remote HOP,
-///   which the serve loop sends ([`coordinator::HopOutcome::Deferred`]). A key-SPANNING
-///   multi-key command stays HOME (the documented Stage 2 fan-out gap).
-/// - WHOLE-KEYSPACE (KEYS/SCAN/DBSIZE/FLUSHALL/FLUSHDB/RANDOMKEY) -> SCATTER-GATHER across
-///   ALL shards so it covers the WHOLE keyspace (not just the home shard's ~1/N): SCAN is a
-///   single-shard-per-call COMPOSITE-cursor walk ([`crate::whole_keyspace::scan_cross_shard`]),
-///   the rest broadcast + merge ([`crate::whole_keyspace::fan_out_and_merge`]).
-/// - AlwaysHome (control/conn/txn, SWAPDB, unknown) -> HOME (sync `handle_request`).
-///
-/// With shards == 1 every key is home-owned and the fan-out degenerates to the single local
-/// call, so the whole path is byte-identical (no channel) to before this layer.
-///
-/// The per-connection `commands_processed` is bumped here for the remote / fan-out paths
-/// (matching the bump `handle_request` does on the home path), so every command is counted
-/// exactly once regardless of route.
-///
-/// The router enforces a STRICT ORDER for the pub/sub-related gates (the root-cause fix for the
-/// adversarial-review findings): the internal-verb gate (FIX F), then the in-MULTI pub/sub REJECT
-/// (FIX C), then the RESP2 subscribe-mode gate (FIX B, MOVED to run BEFORE pub/sub interception so
-/// a RESP2 subscriber's PUBLISH/PUBSUB is rejected), then RESET interception (FIX A, deregisters
-/// subscriptions + swaps the push channel), then `try_handle_pubsub`. The previous order ran the
-/// pub/sub interception BEFORE both the in-MULTI gate and the subscribe-mode gate, so pub/sub
-/// commands BYPASSED both; the order below closes that hole.
-///
-/// `too_many_lines` is allowed: this is the connection's central ROUTING HUB (the internal-verb
-/// gate, the in-MULTI pub/sub reject, the subscribe-mode gate, RESET interception, the pub/sub
-/// interception, the in-MULTI/WATCH guards, then the keyed / multikey / spanning / whole-keyspace
-/// / home branches), each a documented decision the router must make in one place; splitting it
-/// further would scatter the routing contract. The same precedent as `dispatch_inner` /
-/// `command_spec::spec_of`.
 /// HA-6: consume the one-shot `ASKING` flag for THIS command and return whether it was set.
 ///
 /// `ASKING` itself just SETS the flag (handled in the router) and must NOT consume the flag it is
@@ -683,24 +650,17 @@ fn request_is_client_pause(cmd_upper: &[u8], request: &Request) -> bool {
             .is_some_and(|sub| sub.eq_ignore_ascii_case(b"PAUSE"))
 }
 
-/// Whether the client has to log in before it may run the command.
-fn must_log_in(ctx: &ServerContext, conn: &ConnState, cmd_upper: &[u8]) -> bool {
-    // Without a password to ask for this is one relaxed load.
-    ctx.requires_auth()
-        && !conn.authenticated
-        && !ironcache_server::command_allowed_pre_auth(cmd_upper)
-}
-
 /// Where one decoded command runs, worked out ONCE, before any of it executes. The serve loop reads
 /// it first, to decide whether the command joins the run of parked hops or must wait for it
 /// ([`RoutePlan::joins_hop_run`]); [`route_and_dispatch`] then routes by the same answer.
 pub(crate) struct RoutePlan {
     /// The uppercased command token (stack-backed for every real command).
-    cmd_upper: ironcache_server::cmd_util::UpperToken,
+    pub(crate) cmd_upper: ironcache_server::cmd_util::UpperToken,
     /// How the command registry says it is routed.
     class: route::CommandClass,
-    /// The client has to log in before it may run this command, so it will be refused.
-    pub(crate) needs_login: bool,
+    /// Why it will not run, if that is clear already: there is no such command, it has the wrong number of
+    /// words, or the client has to log in.
+    pub(crate) refusal: Option<ErrorReply>,
     /// Where it runs. A command that will be refused stays at home, and nobody looks at its keys.
     pub(crate) place: Place,
 }
@@ -715,17 +675,18 @@ impl RoutePlan {
         home: ShardId,
     ) -> Self {
         let cmd_upper = ascii_upper(request.command());
-        let needs_login = must_log_in(ctx, conn, &cmd_upper);
-        let class = route::classify(&cmd_upper);
-        let place = if needs_login {
-            Place::Home
-        } else {
-            Place::of(ctx, home, class, &cmd_upper, request)
-        };
+        let (class, refusal, place) =
+            match ironcache_server::look_up(ctx, conn, &cmd_upper, request) {
+                Ok(spec) => {
+                    let place = Place::of(ctx, home, spec.class, &cmd_upper, request);
+                    (spec.class, None, place)
+                }
+                Err(error) => (route::CommandClass::AlwaysHome, Some(error), Place::Home),
+            };
         RoutePlan {
             cmd_upper,
             class,
-            needs_login,
+            refusal,
             place,
         }
     }
@@ -747,6 +708,133 @@ impl RoutePlan {
     }
 }
 
+/// Why the command of a client will not run, if that can be said before it has begun, and whether the
+/// connection is closed as well. `planned` is what [`RoutePlan::new`] has found out.
+///
+/// This is the one place that decides it. Every command that a client sends comes by here before anything else
+/// is done about it: before it is queued in a `MULTI`, sent to another shard or to all of them, proposed to
+/// the cluster, or handled by this router itself. So there is no way around a login or around the rights of a
+/// user (#106).
+fn refusal(
+    ctx: &ServerContext,
+    conn: &mut ConnState,
+    cmd_upper: &[u8],
+    request: &Request,
+    planned: Option<ErrorReply>,
+) -> Option<(ErrorReply, bool)> {
+    // -- THE GLOBAL SERVE GATE (#391 PR-5 streamed live-cutover). Until THIS process has COMMITTED the
+    // cross-shard cutover, a client must not read a half-loaded or not-yet-committed store. `is_serving`
+    // is a single process-global relaxed load that is `true` on every normal (non-handoff) boot; it is
+    // `false` ONLY on a streamed-handoff RECEIVER boot, and flips to `true` EXACTLY ONCE, atomically for
+    // all shards (one global bool, no per-shard stagger), on the PR-4 `Committed` transition
+    // (`upgrade::commit::begin_serving_on_commit`). That flip happens only AFTER the OLD released write
+    // authority (permanent quiesce, PR-4), so no write is ever double-acked across the cutover. The
+    // connection stays OPEN so the client retries against whichever process ends up authoritative. In
+    // production the orchestrator (PR-6) keeps the NEW's acceptor closed until the flip, so this gate is
+    // defense-in-depth that never fires on the normal path.
+    if !is_serving() {
+        return Some((ErrorReply::loading(), false));
+    }
+
+    // -- LOGIN. The plan has asked this already, before it looked at any key. It is asked again, because the
+    // parked hops may have taken a moment since then, and somebody may have set a password meanwhile.
+    if ironcache_server::must_log_in(ctx, conn, cmd_upper) {
+        return Some((ErrorReply::noauth(), false));
+    }
+
+    // -- LIVE-REVOCATION RE-RESOLVE (#106, F1). So a mid-session `ACL SETUSER` / `ACL DELUSER` / `ACL
+    // LOAD` reaches this already-AUTHed connection on its VERY NEXT command, as in Redis. HOT PATH: one
+    // relaxed atomic load + integer compare of the registry generation against the connection's cached
+    // generation. ONLY when the generation MOVED (rare) does it take the registry lock to re-resolve the
+    // connection's user by name. A `false` return means the connection's user was DELUSER'd, or lost a
+    // channel it is subscribed to: CLOSE it (Redis kills such a client too).
+    if !ironcache_server::acl_resolve_if_stale(ctx, conn) {
+        return Some((ErrorReply::noauth(), true));
+    }
+
+    // Whatever has changed since the plan was made, it did not look at the keys then.
+    if let Some(error) = planned {
+        return Some((error, false));
+    }
+
+    // -- THE RIGHTS OF THE USER (#106): per-command + per-key + per-channel. The connection's authenticated
+    // ACL identity (`conn.acl_user`, `None` == the implicit all-permissive default) was cached at AUTH
+    // time, so this check is LOCK-FREE: it reads the cached `Arc<User>`, never the ACL registry. Without
+    // ACL users it is a single test.
+    let user = conn.acl_user.as_deref();
+    if let Some(error) = ironcache_server::acl_enforce(user, cmd_upper, request) {
+        return Some((error, false));
+    }
+
+    // -- A SUBSCRIBER THAT SPEAKS RESP2 (SERVER_PUSH.md #20) can hardly do anything else.
+    if let Some(error) = ironcache_server::subscription_denies(conn, cmd_upper, request) {
+        return Some((error, false));
+    }
+
+    // -- THE `-LOADING` WRITE-QUIESCE GATE (#391 streamed live-cutover, Decision 2 Option C).
+    // While THIS shard is quiescing for the final delta cut, reject every client MUTATOR HERE, and so
+    // BEFORE the store's write funnel assigns the write a ring offset. That is what makes "a client
+    // write is acked only if its offset <= E" structural: the write never reaches the ring, so it
+    // can never land above the latched cut offset. Reads (and admin like PING/INFO) flow straight
+    // through. The write classifier is the SAME [`ironcache_server::request_is_write_for_pause`] the
+    // CLIENT PAUSE gate uses, so the MULTI/EXEC convention matches exactly: a command merely being
+    // QUEUED inside a MULTI is not a write here (it is held at its EXEC), and an EXEC whose staged
+    // batch contains any write IS a write (so the whole transaction is rejected, never partially
+    // applied above E). DEFAULT (not quiescing) is near-free: `is_shard_loading`
+    // is a single core-local `Cell<bool>` load that short-circuits the `&&`. This is DELIBERATELY not
+    // CLIENT PAUSE: a paused write applies AFTER the window (at an offset > E, lost by the cut), whereas
+    // this REJECTS it so the client retries against whichever process ends up authoritative.
+    let is_held = is_shard_loading()
+        && ironcache_server::request_is_write_for_pause(cmd_upper, conn.in_multi, &conn.queued);
+    is_held.then(|| (ErrorReply::loading(), false))
+}
+
+/// Whether this is no command, but a line of a web request.
+///
+/// So it is a browser that talks to this server, or something else that does not know what it talks to. As in
+/// Redis, the connection ends here, and nothing of the rest of the request is taken for a command.
+fn is_web_request(cmd_upper: &[u8]) -> bool {
+    matches!(cmd_upper, b"POST" | b"HOST:")
+}
+
+/// Log that `conn` has sent a web request, but at most once a minute.
+fn log_web_request(env: &SystemEnv, conn: &ConnState) {
+    thread_local! {
+        static LOGGED: Cell<Option<Monotonic>> = const { Cell::new(None) };
+    }
+    let now = env.now();
+    let is_recent = |at| now.saturating_duration_since(at) < Duration::from_secs(60);
+    if !LOGGED.get().is_some_and(is_recent) {
+        LOGGED.set(Some(now));
+        tracing::warn!(
+            client = %conn.client.addr,
+            "closed a connection that sent a web request instead of commands"
+        );
+    }
+}
+
+/// ROUTE + DISPATCH one decoded request (COORDINATOR.md #107, Stage 1), appending its
+/// encoded reply to `out` and returning whether the connection should close (QUIT). Split
+/// out of the serve loop so the connection loop stays small. What will not run is refused first
+/// ([`refusal`]). Then the routing decision is:
+///
+/// - KEYED (single/multi) command whose key(s) ALL resolve to ONE shard -> that shard:
+///   the LOCAL fast path (sync `handle_request`) when it is home, else a single remote HOP,
+///   which the serve loop sends ([`coordinator::HopOutcome::Deferred`]).
+/// - What needs several shards ([`Place::Spanning`]) -> [`run_by_itself`].
+/// - AlwaysHome (control/conn/txn) -> HOME (sync `handle_request`).
+///
+/// With shards == 1 every key is home-owned, and nothing is sent to another shard.
+///
+/// The per-connection `commands_processed` is bumped here for the remote / fan-out paths
+/// (matching the bump `handle_request` does on the home path), so every command is counted
+/// exactly once regardless of route.
+///
+/// `too_many_lines` is allowed: this is the connection's central ROUTING HUB (the commands that need
+/// the whole server or the connection, the pub/sub interception, the blocking commands, the open
+/// transaction, the cluster, then the spanning / remote / home branches), each a documented decision
+/// the router must make in one place; splitting it further would scatter the routing contract. The same
+/// precedent as `dispatch_inner` / `command_spec::spec_of`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn route_and_dispatch(
     ctx: &ServerContext,
@@ -770,33 +858,10 @@ pub(crate) async fn route_and_dispatch(
     // concurrently (the owner drains the run FIFO) rather than as N serialized round-trips.
     deferred_hop: &mut coordinator::HopOutcome,
 ) -> bool {
-    // -- THE GLOBAL SERVE GATE (#391 PR-5 streamed live-cutover). Until THIS process has COMMITTED the
-    // cross-shard cutover, reject EVERY client command with `-LOADING` -- BEFORE the command name is
-    // even classified -- so a client never reads a half-loaded or not-yet-committed store. `is_serving`
-    // is a single process-global relaxed load that is `true` on every normal (non-handoff) boot, so the
-    // default datapath pays one predictable-not-taken branch and is BYTE-UNCHANGED; it is `false` ONLY
-    // on a streamed-handoff RECEIVER boot, and flips to `true` EXACTLY ONCE, atomically for all shards
-    // (one global bool, no per-shard stagger), on the PR-4 `Committed` transition
-    // (`upgrade::commit::begin_serving_on_commit`). That flip happens only AFTER the OLD released write
-    // authority (permanent quiesce, PR-4), so no write is ever double-acked across the cutover. This
-    // reuses PR-3's retryable `-LOADING` (`ErrorReply::loading`); the connection stays OPEN (returns
-    // `false`) so the client retries against whichever process ends up authoritative. In production the
-    // orchestrator (PR-6) keeps the NEW's acceptor closed until the flip, so this gate is
-    // defense-in-depth that never fires on the normal path.
-    if !is_serving() {
-        state_rc.borrow_mut().counters.on_command();
-        encode_into(
-            out,
-            &ironcache_server::Value::error(ironcache_protocol::ErrorReply::loading()),
-            conn.proto,
-        );
-        return false;
-    }
-
     let RoutePlan {
         cmd_upper,
         class,
-        needs_login,
+        refusal: planned,
         place,
     } = plan;
 
@@ -806,116 +871,16 @@ pub(crate) async fn route_and_dispatch(
     // SET would write a key that nobody finds again. Only the redirect looks at `asking`.
     let asking = consume_one_shot_asking(&cmd_upper, conn);
 
-    // -- THE HOISTED NOAUTH CHOKEPOINT (production security fix). This is the SINGLE earliest
-    // point after the command name is known but BEFORE any interception, cross-shard fan-out,
-    // CLUSTER-mutator proposal, persistence/shutdown handling, MULTI queueing, or local dispatch.
-    // EVERY client command reaches dispatch THROUGH this router, so gating here closes -- in one
-    // place -- the whole class of auth-bypass holes that existed when the gate lived DOWNSTREAM in
-    // `dispatch_inner` (which the router's early-returning forks never reach):
-    //   * a GET/SET on a FOREIGN-shard key (the remote hop below),
-    //   * the whole-keyspace fan-outs (KEYS/SCAN/DBSIZE/FLUSHDB/FLUSHALL/RANDOMKEY),
-    //   * the multi-key + spanning-combine scatter-gather fan-outs,
-    //   * the CLUSTER topology mutators (MEET/FORGET/ADDSLOTS/SETSLOT/DELSLOTS/REPLICATE/
-    //     SET-CONFIG-EPOCH, whether handled synchronously by `cmd_cluster` or proposed via Raft),
-    //   * SAVE/BGSAVE/LASTSAVE + SHUTDOWN (previously point-fixed inline; now gated here too),
-    //   * a command issued INSIDE a MULTI (the `route_in_multi` queue path is downstream of here,
-    //     so a queued command from an unauth client is rejected, never staged -- Redis parity).
-    // The pre-auth allow-list is the EXACT shared `command_allowed_pre_auth` predicate the
-    // downstream `dispatch_with_cmd` gate uses (AUTH/HELLO/QUIT/RESET), so the two can never
-    // diverge and AUTH / HELLO AUTH still work pre-auth unchanged.
-    //
-    // The plan has already checked it, before it looked at any key. The reply is the IDENTICAL
-    // `-NOAUTH` the dispatch gate emits.
-    // It is asked again, because the parked hops may have taken a moment since then, and somebody may have
-    // set a password meanwhile. The plan's own refusal stands either way: it did not look at the keys.
-    if needs_login || must_log_in(ctx, conn, &cmd_upper) {
+    if let Some((error, close)) = refusal(ctx, conn, &cmd_upper, request, planned) {
         state_rc.borrow_mut().counters.on_command();
-        encode_into(
-            out,
-            &ironcache_server::Value::error(ironcache_protocol::ErrorReply::noauth()),
-            conn.proto,
-        );
-        return false;
-    }
-
-    // -- LIVE-REVOCATION RE-RESOLVE (#106, F1). Run ONCE per command right BEFORE the ACL
-    // enforcement chokepoint, so a mid-session `ACL SETUSER` / `ACL DELUSER` / `ACL LOAD` reaches
-    // this already-AUTHed connection on its VERY NEXT command (was fail-open until reconnect,
-    // diverging from Redis which revokes live). HOT PATH: one relaxed atomic load + integer
-    // compare of the registry generation against the connection's cached generation; on the no-ACL
-    // path (and whenever no `ACL` admin verb has run since this connection cached its user) the
-    // generations match and this returns immediately -- byte-unchanged. ONLY when the generation
-    // MOVED (rare) does it take the registry lock to re-resolve the connection's user by name. A
-    // `false` return means the connection's user was DELUSER'd, or lost a channel it is subscribed
-    // to: reply NOAUTH and CLOSE it (Redis kills such a client too).
-    if !ironcache_server::acl_resolve_if_stale(ctx, conn) {
-        state_rc.borrow_mut().counters.on_command();
-        encode_into(
-            out,
-            &ironcache_server::Value::error(ironcache_protocol::ErrorReply::noauth()),
-            conn.proto,
-        );
-        return true;
-    }
-
-    // -- THE HOISTED ACL ENFORCEMENT CHOKEPOINT (#106). Immediately AFTER the NOAUTH gate and
-    // BEFORE any interception / cross-shard fan-out / CLUSTER-mutator / persistence / MULTI
-    // queueing / local dispatch, so per-command + per-key + per-channel authorization covers
-    // EVERY command path in ONE place (the same reason the NOAUTH gate is hoisted here). The
-    // connection's authenticated ACL identity (`conn.acl_user`, `None` == the implicit all-
-    // permissive default) was cached at AUTH time, so this check is LOCK-FREE: it reads the
-    // cached `Arc<User>`, never the ACL registry.
-    //
-    // DEFAULT (no ACL config) is BYTE-UNCHANGED + adds at most ~two bool tests: `acl_user` is
-    // `None` for every connection on the no-ACL path, so `acl_enforce` returns `None` after a
-    // single match.
-    // Only an ACL-governed connection (a narrowed `Some(user)`) pays for the command/key/
-    // channel checks. A DENY short-circuits with the `-NOPERM` reply, exactly like the NOAUTH
-    // gate above, and never reaches routing / dispatch.
-    if let Some(mut deny) =
-        ironcache_server::acl_enforce(conn.acl_user.as_deref(), &cmd_upper, request)
-    {
-        if cmd_upper == b"EXEC" {
-            // The transaction ends all the same, as in Redis.
-            discard(store_rc, conn);
-            deny = ironcache_protocol::ErrorReply::exec_abort_because(&deny);
+        if is_web_request(&cmd_upper) {
+            log_web_request(&env.borrow(), conn);
+            return true;
         }
-        // Inside a MULTI the client has to learn at EXEC that part of its transaction is missing.
-        conn.dirty_exec |= conn.in_multi;
-        state_rc.borrow_mut().counters.on_command();
-        encode_into(out, &ironcache_server::Value::error(deny), conn.proto);
-        return false;
-    }
-
-    // -- THE `-LOADING` WRITE-QUIESCE GATE (#391 streamed live-cutover, Decision 2 Option C).
-    // While THIS shard is quiescing for the final delta cut, reject every client MUTATOR with
-    // `-LOADING` HERE -- BEFORE routing, MULTI queueing, cross-shard hop, or local dispatch, and so
-    // BEFORE the store's write funnel assigns the write a ring offset. That is what makes "a client
-    // write is acked only if its offset <= E" structural: the write never reaches the ring, so it
-    // can never land above the latched cut offset. Reads (and admin like PING/INFO) flow straight
-    // through. The write classifier is the SAME [`ironcache_server::request_is_write_for_pause`] the
-    // CLIENT PAUSE gate uses, so the MULTI/EXEC convention matches exactly: a command merely being
-    // QUEUED inside a MULTI is not a write here (it is held at its EXEC), and an EXEC whose staged
-    // batch contains any write IS a write (so the whole transaction is rejected, never partially
-    // applied above E; Redis answers `-EXECABORT` then, and forgets the transaction). DEFAULT (not
-    // quiescing) is BYTE-UNCHANGED and near-free: `is_shard_loading`
-    // is a single core-local `Cell<bool>` load that short-circuits the `&&`, so the classifier never
-    // runs and this is one predictable-not-taken branch. This is DELIBERATELY not CLIENT PAUSE: a
-    // paused write applies AFTER the window (at an offset > E, lost by the cut), whereas this REJECTS
-    // it so the client retries against whichever process ends up authoritative.
-    if is_shard_loading()
-        && ironcache_server::request_is_write_for_pause(&cmd_upper, conn.in_multi, &conn.queued)
-    {
-        state_rc.borrow_mut().counters.on_command();
-        let mut error = ironcache_protocol::ErrorReply::loading();
-        if cmd_upper == b"EXEC" {
-            // This ends the transaction like any other EXEC. The client thinks so too, and would get
-            // QUEUED for whatever it sends next.
-            discard(store_rc, conn);
-            error = ironcache_protocol::ErrorReply::exec_abort_because(&error);
-        }
-        encode_into(out, &ironcache_server::Value::error(error), conn.proto);
-        return false;
+        let mut store = store_rc.borrow_mut();
+        let reply = ironcache_server::refuse(conn, &mut *store, &cmd_upper, error);
+        encode_into(out, &reply, conn.proto);
+        return close;
     }
 
     // HA-6 ASKING-IN-MULTI: carry the PRE-MULTI one-shot ASKING into the transaction it opens. The
@@ -932,79 +897,6 @@ pub(crate) async fn route_and_dispatch(
     // bool write and the default path is byte-unchanged.
     if cmd_upper == b"MULTI" && !conn.in_multi {
         conn.txn_asking = asking;
-    }
-
-    // -- INTERNAL-VERB CLIENT GATE (COORDINATOR.md #107). The coordinator has a few verbs of its own,
-    // which it sends to the shards. They must be UNREACHABLE from clients. A CLIENT socket only ever
-    // reaches dispatch THROUGH this router, so rejecting them here -- before any routing or queueing --
-    // makes a client that sends one (in or out of MULTI) get the standard unknown-command error, while
-    // the coordinator's internal path is untouched.
-    if cmd_upper == ironcache_server::ICPUBLISH
-        // `__ICPUBLISH` is the INTERNAL cross-shard PUBLISH fan-out verb (SERVER_PUSH.md #20, PR
-        // 91a): in the registry so the cross-check stays exact, but client-unreachable -- only
-        // the coordinator issues it (via the inbox).
-        // `__ICSPUBLISH` is the INTERNAL cross-shard SHARDED-PUBLISH fan-out verb (#410): the same
-        // gate as `__ICPUBLISH` -- registry-present (cross-check exact) but client-unreachable; only
-        // the coordinator issues it.
-        || cmd_upper == ironcache_server::ICSPUBLISH
-        // `__ICPUBSUB` is the INTERNAL cross-shard PUBSUB-introspection gather verb (SERVER_PUSH.md
-        // #20, PR 91b): the same gate -- registry-present (cross-check exact) but client-
-        // unreachable; only the coordinator issues it (via the inbox per shard).
-        || cmd_upper == ironcache_server::ICPUBSUB
-        // `__ICEXISTS` is the INTERNAL cross-shard KEY-PRESENCE query (HA-6 multi-shard migration,
-        // COORDINATOR.md #107): the same gate -- client-unreachable; only the coordinator issues it
-        // (via `coordinator::presence_via` to the key's owner shard). It is NOT in the `spec_of`
-        // registry (it is dispatched directly, never classified), so a client sending it would
-        // already fall to the unknown-command home arm; rejecting it HERE keeps the contract
-        // explicit and uniform with the other internal verbs.
-        || cmd_upper == ironcache_server::ICEXISTS
-        // `__ICSAVE` is the INTERNAL cross-shard SAVE fan-out verb (#58 persistence): the same gate
-        // -- client-unreachable; only the home core issues it (via `do_save_all`'s `fan_out_save`
-        // to each shard's drain loop, which dumps that shard's partition, yielding between chunks).
-        // Like `__ICEXISTS` it is
-        // NOT in the `spec_of` registry (dispatched directly by the coordinator), so a client
-        // sending it would already get unknown-command; rejecting it HERE keeps the contract uniform.
-        || cmd_upper == crate::persist::ICSAVE
-        // `__ICCOUNTKEYSINSLOT` / `__ICGETKEYSINSLOT` are the INTERNAL #371 slot-scan whole-keyspace
-        // verbs the serve loop rewrites a cluster-mode `CLUSTER COUNTKEYSINSLOT`/`GETKEYSINSLOT` into;
-        // a client must never reach them directly. Like `__ICEXISTS`/`__ICSAVE` they are not in
-        // `spec_of` (a client sending one already gets unknown-command via the home arm), but gating
-        // them here keeps the contract explicit and uniform.
-        || cmd_upper == ironcache_server::ICCOUNTKEYSINSLOT
-        || cmd_upper == ironcache_server::ICGETKEYSINSLOT
-    {
-        // FIX F: when a client issues an internal verb INSIDE a MULTI, dirty the transaction in
-        // addition to replying the unknown-command error, so EXEC returns -EXECABORT exactly as
-        // a genuine unknown command would (the queue gate dirties an unknown command at queue
-        // time; this router intercepts the internal verb BEFORE that gate, so it must dirty here).
-        reject_internal_verb(conn, state_rc, request, out);
-        if conn.in_multi {
-            conn.dirty_exec = true;
-        }
-        return false;
-    }
-
-    // -- MONITOR HONESTY INTERCEPTION (#527). MONITOR (stream every executed command to the
-    // subscribed client) is NOT implemented: a correct implementation needs a fan-out from the
-    // command choke point to a set of monitor connections, which this build does not have. Rather
-    // than let it fall through to the generic `unknown command` reply (which would suggest it is
-    // merely unrecognized) OR silently mis-behave, reply a CLEAR, honest `-ERR MONITOR is not
-    // supported`. It is intentionally NOT registered in the command spec, so `COMMAND` does not
-    // advertise it (we do not claim a capability we lack -- the same honesty that removed the
-    // MONITOR mention from the README secret-hygiene note). Gated `!conn.in_multi` like the other
-    // serve-layer rejects: inside a MULTI it is an unregistered token, so the queue gate rejects it
-    // with the standard unknown-command error and dirties the transaction. A non-MONITOR command
-    // never enters this block (one byte-compare), so the hot path is byte-unchanged.
-    if !conn.in_multi && cmd_upper == b"MONITOR" {
-        state_rc.borrow_mut().counters.on_command();
-        encode_into(
-            out,
-            &ironcache_server::Value::error(ironcache_protocol::ErrorReply::err(
-                "MONITOR is not supported",
-            )),
-            conn.proto,
-        );
-        return false;
     }
 
     // -- GRACEFUL SHUTDOWN INTERCEPTION (#139, SHUTDOWN.md): SHUTDOWN [NOSAVE|SAVE]. The process
@@ -1061,39 +953,6 @@ pub(crate) async fn route_and_dispatch(
         }
     }
 
-    // -- NO SUBSCRIBING IN A MULTI (SERVER_PUSH.md #20, FIX C). A DOCUMENTED DIVERGENCE from Redis, which
-    // queues the (S|P)SUBSCRIBE family and runs it at EXEC. Its confirmations are pushes of their own,
-    // not a reply, so they have no place among the replies of an EXEC here. Refuse it loudly, and the
-    // transaction with it. The other pub/sub commands (PUBLISH, SPUBLISH, PUBSUB) do have a reply, and
-    // are queued like anything else.
-    if conn.in_multi && is_subscribe_command(&cmd_upper) {
-        state_rc.borrow_mut().counters.on_command();
-        conn.dirty_exec = true;
-        let name = String::from_utf8_lossy(&cmd_upper).into_owned();
-        encode_into(
-            out,
-            &ironcache_server::Value::error(
-                ironcache_protocol::ErrorReply::not_allowed_in_transactions(&name),
-            ),
-            conn.proto,
-        );
-        return false;
-    }
-
-    // -- SUBSCRIBE-MODE GATE (SERVER_PUSH.md #20, FIX B). MOVED to run BEFORE the pub/sub
-    // interception: a RESP2 subscriber may run ONLY the (P)SUBSCRIBE / (P)UNSUBSCRIBE control set
-    // + PING/QUIT/RESET; PUBLISH and PUBSUB are NOT allowed. The previous order intercepted
-    // PUBLISH/PUBSUB before this gate, so a RESP2 subscriber wrongly executed them. The gate's
-    // allowlist still passes the subscribe-family + PING/QUIT/RESET through to interception (so
-    // SUBSCRIBE while subscribed, the subscribed PING array, etc. still work); only PUBLISH/PUBSUB
-    // (and any other non-pub/sub command) get the subscribe-mode error. RESP3 has NO restriction.
-    // The check + reply live in `subscriber_gate_blocks` (kept out of this router so it stays
-    // small); it returns true (and has written the error) when the command is blocked. See that
-    // helper for WHY the gate is ALSO in `dispatch` (a remote keyed hop bypasses the dispatch gate).
-    if subscriber_gate_blocks(conn, state_rc, &cmd_upper, out) {
-        return false;
-    }
-
     // -- RESET INTERCEPTION (SERVER_PUSH.md #20, FIX A). RESET goes through the home dispatch path
     // (`dispatch_inner`'s RESET arm), which clears `conn.sub_channels` / `sub_patterns` but CANNOT
     // reach the per-shard subscription table (the push senders live in this serve layer). Without
@@ -1124,9 +983,7 @@ pub(crate) async fn route_and_dispatch(
     // -- PUB/SUB SERVE-LAYER INTERCEPTION (SERVER_PUSH.md #20, PR 91a). SUBSCRIBE / UNSUBSCRIBE /
     // PUBLISH (and PING-while-subscribed under RESP2) are handled HERE because registration needs
     // the per-connection push sender + the per-shard subscription table that live in this serve
-    // layer (the server crate has no tokio dep). By the time we reach here the in-MULTI reject and
-    // the RESP2 subscribe-mode gate have already run (FIX C / FIX B), so a pub/sub command that
-    // arrives here is (if a RESP2 subscriber) in the allowed control set. In a MULTI they are queued.
+    // layer (the server crate has no tokio dep). In a MULTI they are queued or refused.
     // When `try_handle_pubsub` handled the command it returns `Some(close)`; every other command
     // (`None`) falls through to the normal routing + dispatch. Split out so this router stays small.
     if !conn.in_multi {
@@ -1182,18 +1039,8 @@ pub(crate) async fn route_and_dispatch(
     // through to the home dispatch, but intercepting it here keeps the one-shot lifetime tight.
     if cmd_upper == b"ASKING" {
         state_rc.borrow_mut().counters.on_command();
-        if request.args.len() == 1 {
-            conn.asking = true;
-            encode_into(out, &ironcache_server::Value::ok(), conn.proto);
-        } else {
-            encode_into(
-                out,
-                &ironcache_server::Value::error(ironcache_protocol::ErrorReply::wrong_arity(
-                    "asking",
-                )),
-                conn.proto,
-            );
-        }
+        conn.asking = true;
+        encode_into(out, &ironcache_server::Value::ok(), conn.proto);
         return false;
     }
 
@@ -1252,7 +1099,7 @@ pub(crate) async fn route_and_dispatch(
         // unchanged home dispatch.
     }
 
-    // WATCH of keys on other shards. (A malformed one stays here, where it gets its error.)
+    // WATCH of keys on other shards.
     if cmd_upper == b"WATCH"
         && request.args[1..]
             .iter()
