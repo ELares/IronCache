@@ -120,6 +120,9 @@ pub trait Runtime {
 
     /// Read from `stream` into the owned `buf`, appending to its existing
     /// contents, and return the buffer plus the byte count (0 = peer closed).
+    ///
+    /// This has to be waited for to the end. Given up, it takes `buf` along, and on some
+    /// backends also what the peer sends next.
     fn recv(
         &self,
         stream: &mut Self::Stream,
@@ -156,12 +159,12 @@ pub trait Runtime {
 pub mod tokio_rt;
 #[cfg(feature = "tokio")]
 pub use tokio_rt::TokioRuntime;
-// `tcp-keepalive` (Area B/C): apply SO_KEEPALIVE at accept on a tokio stream via socket2 (no fd
-// dance / `unsafe`, which the `ironcache` crate forbids). The serve loop calls this on the raw
+// `tcp-keepalive` (Area B/C): apply SO_KEEPALIVE at accept on the stream of any backend via socket2
+// (no fd dance / `unsafe`, which the `ironcache` crate forbids). The serve loop calls this on the raw
 // accepted stream before the TLS wrap, reading the live overlay so a `CONFIG SET tcp-keepalive`
-// applies to newly-accepted connections.
+// applies to newly-accepted connections. `addresses` is for `CLIENT LIST`.
 #[cfg(feature = "tokio")]
-pub use tokio_rt::set_keepalive;
+pub use tokio_rt::{addresses, set_keepalive};
 
 // The OPTIONAL Linux io_uring backend (PROD-10 / #28, docs/design/IOURING_DATAPATH.md): a
 // SECOND `Runtime` impl behind the default-OFF `io_uring` feature, gated to Linux so the
@@ -172,27 +175,35 @@ pub use tokio_rt::set_keepalive;
 #[cfg(all(target_os = "linux", feature = "io_uring"))]
 pub mod io_uring_rt;
 #[cfg(all(target_os = "linux", feature = "io_uring"))]
-pub use io_uring_rt::{IoUringRuntime, peer_local_addrs, run_shards_uring, set_keepalive_uring};
+pub use io_uring_rt::{IoUringRuntime, run_shards_uring};
+// Its connections. The `ironcache` serve loop names the type (`ironcache_runtime::UringTcpStream`)
+// WITHOUT a direct dependency on `tokio-uring`: the low-level binding stays an implementation detail
+// of this runtime crate.
+#[cfg(all(target_os = "linux", feature = "io_uring"))]
+mod uring_stream;
+#[cfg(all(target_os = "linux", feature = "io_uring"))]
+pub use uring_stream::UringTcpStream;
 
 // The RAW io_uring backend (#682): a `Runtime` impl built DIRECTLY on the `io-uring` crate, so it
 // cross-builds for static-musl (tokio-uring fails musl on libc statx types) and can reach
 // provided-buffer rings + multishot (#513). ADDITIVE + default-OFF + Linux-gated; it coexists with
-// `io_uring` (introduces NO alias, not wired into serve in P1), so both features may be on at once.
+// `io_uring` (introduces NO alias), so both features may be on at once.
 // The raw ring runs inside a tokio current-thread runtime, driven by `AsyncFd` on the ring fd; ALL
 // `unsafe` (SQE push, buffer pointers, fd lifecycle) is confined to this module. See its module doc.
 #[cfg(all(target_os = "linux", feature = "io_uring_raw"))]
 pub mod io_uring_raw_rt;
 #[cfg(all(target_os = "linux", feature = "io_uring_raw"))]
 pub use io_uring_raw_rt::{
-    RawIoUringRuntime, RawUringTcpListener, RawUringTcpStream, peer_local_addrs_raw,
-    raw_uring_start, run_shards_raw_uring, set_keepalive_raw,
+    RawIoUringRuntime, RawUringTcpListener, RawUringTcpStream, raw_uring_start,
+    run_shards_raw_uring,
 };
-// Re-export the io_uring transport stream type so the `ironcache` serve loop can name it
-// (`ironcache_runtime::UringTcpStream`) WITHOUT taking a direct dependency on `tokio-uring`: the
-// low-level binding stays an implementation detail of this runtime crate, mirroring how
-// `IoUringRuntime` is the public handle. Linux + `io_uring`-feature only, same as the backend.
-#[cfg(all(target_os = "linux", feature = "io_uring"))]
-pub use tokio_uring::net::TcpStream as UringTcpStream;
+// What both io_uring backends promise the serve loop, checked for both.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(feature = "io_uring", feature = "io_uring_raw")
+))]
+mod uring_tests;
 
 // The embedded rustls CLIENT-listener TLS layer (#105, docs/design/TLS.md): the
 // `ClientStream` enum the serve loop reads/writes (plain TcpStream OR a rustls
@@ -253,26 +264,30 @@ pub mod uring_probe;
 // compiles + is functionally tested only on the io_uring path (a real ring).
 #[cfg(all(target_os = "linux", feature = "io_uring"))]
 pub mod fixed_datapath;
-#[cfg(all(target_os = "linux", feature = "io_uring"))]
-pub use fixed_datapath::{recv_batch, send_batch};
 
-/// Batched recv/send for the io_uring serve loop, provided PER BACKEND so ONE generic serve loop
-/// (the `ironcache` crate's `serve_connection_generic`, #682 P2) serves both io_uring backends
-/// without losing the tokio-uring fixed-buffer optimization:
+/// Batched recv/send for the serve loop of the `ironcache` crate, provided PER BACKEND so that the ONE
+/// loop serves both io_uring backends without losing what each does best:
 ///
 /// * [`IoUringRuntime`] stages through its per-shard REGISTERED fixed-buffer slab (the OneShotFixed
 ///   fast path, #284) when the kernel selected it, else the owned recv/send.
-/// * [`RawIoUringRuntime`] uses the plain owned recv/send (its registered/multishot fast path is
-///   #513 / P3).
+/// * [`RawIoUringRuntime`] receives with one multishot operation per connection when the kernel has it
+///   (#513), else with the owned recv, and sends large values straight out of the store (#515).
 ///
-/// The serve loop bounds `R: BatchedRecvSend`; the fixed-vs-owned choice is thus a static per-type
-/// dispatch, no `dyn`.
+/// The choice is a static per-type dispatch, no `dyn`.
+///
+/// The connection of a stream is closed at once when the stream is dropped, whatever the kernel is still
+/// doing for it.
 #[cfg(all(
     target_os = "linux",
     any(feature = "io_uring", feature = "io_uring_raw")
 ))]
-pub trait BatchedRecvSend: Runtime<Buf = Vec<u8>, Error = std::io::Error> {
+pub trait BatchedRecvSend:
+    Runtime<Buf = Vec<u8>, Error = std::io::Error, Stream: std::os::fd::AsFd>
+{
     /// Read the next batch, APPENDING into `read_buf`; returns bytes read (`0` = clean peer close).
+    ///
+    /// This can be given up at any time, and nothing gets lost: what the kernel receives in the meantime
+    /// is there for the next call.
     fn recv_batch(
         &self,
         stream: &mut Self::Stream,
@@ -280,6 +295,9 @@ pub trait BatchedRecvSend: Runtime<Buf = Vec<u8>, Error = std::io::Error> {
     ) -> impl Future<Output = std::io::Result<usize>>;
 
     /// Write the reply `data` in full, RETURNING the owned buffer for the serve loop to reuse.
+    ///
+    /// If this or one of the other sends is given up, nobody knows how much the peer has got. All that can
+    /// be done with the stream then is to drop it.
     fn send_batch(
         &self,
         stream: &mut Self::Stream,

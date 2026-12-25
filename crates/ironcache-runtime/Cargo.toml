@@ -38,7 +38,7 @@ io_uring = ["tokio", "dep:tokio-uring", "dep:io-uring"]
 # The RAW io_uring backend (#682): a Runtime impl built DIRECTLY on the `io-uring` crate (NOT
 # tokio-uring), so it cross-builds for static-musl (where tokio-uring fails on libc statx types) and
 # can reach provided-buffer rings + multishot (#513). ADDITIVE + default-OFF + coexists with
-# `io_uring`: it introduces no alias and is not wired into serve in P1, so both features can be on.
+# `io_uring`: it introduces no alias, so both features can be on.
 # Pulls tokio (for the current-thread runtime + AsyncFd readiness + timer/spawn), io-uring, and slab.
 io_uring_raw = ["tokio", "dep:io-uring", "dep:slab"]
 
