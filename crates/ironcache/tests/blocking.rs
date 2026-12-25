@@ -21,6 +21,34 @@ use tokio::net::TcpStream;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+ironcache::also_with_io_uring!(
+    blpop_on_a_non_empty_list_returns_immediately,
+    blpop_parks_then_wakes_on_a_push_from_another_connection,
+    blpop_timeout_returns_nil_array,
+    fifo_fairness_first_blocker_wins_the_single_push,
+    every_element_of_one_push_goes_to_a_waiting_client,
+    a_client_that_keeps_talking_does_not_jump_the_queue,
+    a_list_that_a_move_or_a_rename_fills_wakes_its_waiting_client,
+    a_client_that_does_not_read_its_element_holds_nobody_up,
+    a_waiting_client_that_sends_without_pause_is_served,
+    a_client_that_waits_for_two_lists_does_not_jump_the_queue_of_either,
+    blmove_parks_then_moves_on_a_push,
+    bzpopmin_parks_then_wakes_on_a_zadd,
+    bzpopmin_timeout_returns_nil_array,
+    wait_zero_returns_immediately,
+    wait_for_replicas_times_out_to_the_current_count,
+    a_command_that_waited_is_answered_exactly_once,
+    commands_that_arrive_during_a_wait_run_after_it,
+    a_waiting_client_cannot_make_the_server_buffer_without_limit,
+    blpop_inside_multi_does_not_block,
+    a_closed_parked_connection_deregisters_cleanly,
+    pipelined_set_then_blpop_does_not_hang_under_concurrent_push,
+    multi_key_blpop_serves_the_named_non_empty_key,
+    multi_key_blpop_parks_then_wakes_on_the_second_key,
+    client_kill_unblocks_a_forever_parked_blocker,
+    blocking_parse_errors_are_immediate,
+);
+
 fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()

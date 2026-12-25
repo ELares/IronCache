@@ -416,11 +416,15 @@ indexed below with the file that emits them. Message text is verbatim.
   `docs/UPGRADE.md` for the full rolling-upgrade + rollback procedure.
 
 ### Runtime backend fallback (`serve.rs`)
-- WARN `runtime = io_uring requested with TLS on; the io_uring datapath does not support
+- WARN `runtime = io_uring[_raw] requested with TLS on; the io_uring datapath does not support
   TLS in v1 -- falling back to the tokio backend for this node`.
-- WARN `runtime = io_uring requested, but this build is not a Linux build with the
-  `io_uring` feature; falling back to the tokio backend`. -> The io_uring request was
-  ignored; the node runs on tokio. Expected on macOS / non-feature builds.
+- WARN `runtime = io_uring[_raw] requested, but this kernel cannot provide io_uring (<reason>);
+  falling back to the tokio backend for this node`. -> The kernel is too old, or io_uring is
+  forbidden, as it is by default in Docker containers.
+- WARN `runtime = io_uring[_raw] requested, but this build/target/kernel cannot provide it;
+  falling back to the tokio backend for this node`. -> The node runs on tokio. Expected on macOS,
+  after the warning above, and for `io_uring` with a published binary: that has only
+  `io_uring_raw`.
 
 ### Replication link (`crates/ironcache/src/replica_attach.rs`)
 - ERROR `replica-attach: failed to bind repl listener` (fields `listen_addr`, `error`).

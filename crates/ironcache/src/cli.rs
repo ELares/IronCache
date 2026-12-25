@@ -67,8 +67,9 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "N")]
     pub shards: Option<usize>,
 
-    /// Per-shard async I/O backend: `tokio` (default, portable) or `io_uring` (PROD-10 / #28,
-    /// Linux-only + requires the `io_uring` build feature; falls back to tokio otherwise).
+    /// Per-shard async I/O backend: `tokio` (default, portable), or on Linux `io_uring_raw` (in the
+    /// published binaries) or `io_uring`. Each of these requires the build feature of its name and
+    /// TLS off, and falls back to tokio otherwise.
     #[arg(long, global = true, value_name = "BACKEND")]
     pub runtime: Option<String>,
 

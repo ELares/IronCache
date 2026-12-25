@@ -10,7 +10,9 @@
 //! data_dir) are driven IN-PROCESS against `run_server` (the server must stay up), mirroring the
 //! persistence integration tests.
 
-use ironcache::test_support::{run_persist_server_with_auth_for_test, run_server_for_test};
+use ironcache::test_support::{
+    run_persist_server_with_auth_for_test, run_server_for_test, runtime,
+};
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream as StdTcpStream;
 use std::process::{Child, Command, Stdio};
@@ -21,6 +23,11 @@ use tokio::net::TcpStream;
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+ironcache::also_with_io_uring!(
+    shutdown_is_bounded_with_active_subscribers,
+    writes_that_were_acknowledged_during_a_stop_are_saved,
+);
 
 /// Grab a free TCP port by binding an ephemeral listener and dropping it.
 fn free_port() -> u16 {
@@ -235,6 +242,7 @@ fn binary_with_shards(
         // ops-port bind conflict (a bind failure is a hard boot error).
         .arg("--metrics-addr")
         .arg("off")
+        .env("IRONCACHE_RUNTIME", runtime().name())
         // Do not read the conventional /etc config path in CI.
         .env_remove("IRONCACHE_DATA_DIR")
         .stdin(Stdio::null())

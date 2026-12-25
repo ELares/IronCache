@@ -8,6 +8,7 @@
 use super::serve_wait::{ClientSide, End, Event};
 use super::{HomeShard, Place, add_parts};
 use crate::blocking::{Outcome, Tried, Wait, Waiting, line_up, try_now};
+use crate::connection::Connection;
 use crate::coordinator::{self, ShardWork, shard_unavailable_error};
 use crate::locks::LockSet;
 use crate::session::{Refusal, Session};
@@ -45,15 +46,12 @@ pub(crate) enum BlockPark {
 }
 
 impl BlockPark {
-    /// Do not wait. Returns what to reply, or `None` if the connection has to be closed.
-    pub(crate) async fn give_up(self, home: HomeShard<'_>) -> Option<Value> {
-        match self {
-            BlockPark::Replicas { .. } => Some(Value::Integer(in_sync_replica_count(home.ctx))),
-            BlockPark::Element(waiting) => {
-                let outcome = waiting.stop(home.id, home.inbox).await;
-                it_is_over(home);
-                outcome.unwrap_or_else(Outcome::nothing).into_reply()
-            }
+    /// Do not wait after all: the connection has to be closed.
+    pub(crate) async fn give_up(self, home: HomeShard<'_>) {
+        if let BlockPark::Element(waiting) = self {
+            // Nobody can be told any more what it may have got by now.
+            let _ = waiting.stop(home.id, home.inbox).await;
+            it_is_over(home);
         }
     }
 }
@@ -225,12 +223,12 @@ async fn line_up_on_each(
 const LOOK_AT_REPLICAS_EVERY: Duration = Duration::from_millis(50);
 
 /// A connection whose client waits in a blocking command.
-pub(crate) struct Parked<'a> {
+pub(crate) struct Parked<'a, C> {
     pub(crate) home: HomeShard<'a>,
-    pub(crate) side: ClientSide<'a>,
+    pub(crate) side: ClientSide<'a, C>,
 }
 
-impl Parked<'_> {
+impl<C: Connection> Parked<'_, C> {
     /// Wait for the reply. `None` if the connection has to be closed.
     pub(crate) async fn wait(self, park: BlockPark) -> Option<Value> {
         match park {

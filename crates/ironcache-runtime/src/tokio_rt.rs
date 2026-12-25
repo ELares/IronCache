@@ -14,6 +14,7 @@ use core::time::Duration;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::AsFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -283,18 +284,18 @@ pub fn command_inherit_listener(
     }
 }
 
-/// Apply `SO_KEEPALIVE` with `secs` idle time to a tokio [`TcpStream`] at ACCEPT (Redis
-/// `tcp-keepalive`). `secs == 0` DISABLES keepalive (the option is left off). This borrows the
-/// stream's fd via [`socket2::SockRef`] WITHOUT taking ownership (no fd dance / `unsafe`), so the
-/// tokio stream remains the sole owner. Errors are ignored to match the `set_nodelay` posture (a
-/// connection still functions without the keepalive probe); a failure is non-fatal and merely means
-/// a dead peer is not actively reaped on this connection.
+/// Apply `SO_KEEPALIVE` with `secs` idle time to a connection at ACCEPT (Redis `tcp-keepalive`),
+/// whichever backend it belongs to. `secs == 0` DISABLES keepalive (the option is left off). This
+/// borrows the stream's fd via [`socket2::SockRef`] WITHOUT taking ownership (no fd dance /
+/// `unsafe`), so the stream remains the sole owner. Errors are ignored to match the `set_nodelay`
+/// posture (a connection still functions without the keepalive probe); a failure is non-fatal and
+/// merely means a dead peer is not actively reaped on this connection.
 ///
 /// The keepalive RETRY count / interval are left at the OS defaults (Redis sets only the idle time
 /// portably; the retry tuning is platform-specific). This is read from the runtime overlay AT
 /// ACCEPT, so a `CONFIG SET tcp-keepalive` applies to newly-accepted connections (an established
 /// connection keeps the option it was accepted with, matching Redis).
-pub fn set_keepalive(stream: &TcpStream, secs: u64) {
+pub fn set_keepalive(stream: &impl AsFd, secs: u64) {
     let sock = socket2::SockRef::from(stream);
     if secs == 0 {
         let _ = sock.set_keepalive(false);
@@ -305,6 +306,18 @@ pub fn set_keepalive(stream: &TcpStream, secs: u64) {
     // clamping of the duration; best-effort (errors are ignored, like the other socket opts).
     let idle = Duration::from_secs(secs);
     let _ = sock.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle));
+}
+
+/// The addresses of the two ends of a connection, the way `CLIENT LIST` shows them: the client's, and the
+/// server's. One that can't be found out is left empty.
+#[must_use]
+pub fn addresses(stream: &impl AsFd) -> (String, String) {
+    let socket = socket2::SockRef::from(stream);
+    let text = |address: io::Result<socket2::SockAddr>| {
+        let address = address.ok().and_then(|address| address.as_socket());
+        address.map_or_else(String::new, |address| address.to_string())
+    };
+    (text(socket.peer_addr()), text(socket.local_addr()))
 }
 
 /// Bind a tokio TCP listener with `SO_REUSEPORT` so every shard can bind the same

@@ -5,11 +5,72 @@
 //! plumbing. Not part of the binary's runtime path.
 
 use crate::serve::run_server;
+pub use ironcache_config::RuntimeBackend;
 use ironcache_config::{ClusterMode, ClusterTopology, Config, TlsMode};
 use ironcache_runtime::bootstrap::ShardSet;
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+thread_local! {
+    static RUNTIME: Cell<RuntimeBackend> = const { Cell::new(RuntimeBackend::Tokio) };
+}
+
+/// Have the servers that this thread starts from now on use `runtime`. Like any server, they use tokio
+/// instead if this build or the kernel does not have it.
+pub fn use_runtime(runtime: RuntimeBackend) {
+    RUNTIME.set(runtime);
+}
+
+/// What [`use_runtime`] has chosen, for a test that starts the program itself.
+#[must_use]
+pub fn runtime() -> RuntimeBackend {
+    RUNTIME.get()
+}
+
+/// Runs the tests named here once more with each io_uring backend that this build has: no client may notice
+/// what it is served with.
+#[macro_export]
+macro_rules! also_with_io_uring {
+    ($($test:ident),+ $(,)?) => {
+        #[cfg(all(target_os = "linux", feature = "io_uring"))]
+        mod with_io_uring {
+            use $crate::test_support::{RuntimeBackend, use_runtime};
+            $(
+                #[test]
+                fn $test() {
+                    use_runtime(RuntimeBackend::IoUring);
+                    super::$test();
+                }
+            )+
+        }
+
+        #[cfg(all(target_os = "linux", feature = "io_uring_raw"))]
+        mod with_io_uring_raw {
+            use $crate::test_support::{RuntimeBackend, use_runtime};
+            $(
+                #[test]
+                fn $test() {
+                    use_runtime(RuntimeBackend::IoUringRaw);
+                    super::$test();
+                }
+            )+
+        }
+    };
+}
+
+/// What the servers of all tests have in common.
+fn test_config(port: u16, shards: usize) -> Config {
+    Config {
+        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port,
+        shards,
+        databases: 16,
+        runtime: runtime(),
+        ..Config::default()
+    }
+}
 
 /// Boot a real server on `127.0.0.1:port` across `shards` shards WITH the out-of-band metrics
 /// endpoint (OBSERVABILITY.md, #152) bound on `127.0.0.1:metrics_port`, returning the running
@@ -25,13 +86,7 @@ pub fn run_server_with_metrics_for_test(port: u16, shards: usize, metrics_port: 
     use crate::metrics_http::{self, MetricsState, ReadyState};
     use ironcache_observe::MetricsRegistry;
 
-    let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
-        ..Config::default()
-    };
+    let config = test_config(port, shards);
     let registry = MetricsRegistry::new(shards);
     let live = Arc::new(AtomicBool::new(false));
     // Readiness sized to the shard count: each shard signals its load-on-boot completion through the
@@ -77,73 +132,8 @@ pub fn run_server_with_metrics_for_test(port: u16, shards: usize, metrics_port: 
 /// wants to surface immediately.
 #[must_use]
 pub fn run_server_for_test(port: u16, shards: usize) -> ShardSet {
-    let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
-        ..Config::default()
-    };
+    let config = test_config(port, shards);
     run_server(&config).expect("test server failed to bind")
-}
-
-/// Boot a real server on `127.0.0.1:port` across `shards` shards on the LINUX io_uring DATAPATH
-/// (PROD-10 / #28, [`RuntimeBackend::IoUring`](ironcache_config::RuntimeBackend::IoUring)) and return
-/// the running [`ShardSet`]. Identical to [`run_server_for_test`] except `runtime = io_uring`, so an
-/// integration test can drive the io_uring serve loop ([`crate::serve::serve_connection_uring`]) over
-/// real sockets and assert its reply ordering (#514, the cross-shard hop overlap).
-///
-/// Cfg-gated to a Linux build with the `io_uring` feature and NO TLS -- the ONLY case in which the
-/// io_uring backend is honored (in every other case [`crate::serve::run_server`] silently falls back
-/// to the tokio backend). Under this exact cfg the boot uses the io_uring datapath, so a test built
-/// here never silently exercises tokio instead. The CLIENT side is unchanged (plaintext RESP); only
-/// the server's per-connection datapath differs from [`run_server_for_test`].
-///
-/// # Panics
-///
-/// Panics if the server fails to bind (e.g. the port is already in use), which a test wants to
-/// surface immediately.
-#[cfg(all(target_os = "linux", feature = "io_uring"))]
-#[must_use]
-pub fn run_server_io_uring_for_test(port: u16, shards: usize) -> ShardSet {
-    let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
-        runtime: ironcache_config::RuntimeBackend::IoUring,
-        ..Config::default()
-    };
-    run_server(&config).expect("test io_uring server failed to bind")
-}
-
-/// Boot a real server on `127.0.0.1:port` across `shards` shards on the RAW io_uring datapath (#682,
-/// [`RuntimeBackend::IoUringRaw`](ironcache_config::RuntimeBackend::IoUringRaw)) and return the
-/// running [`ShardSet`]. Identical to [`run_server_io_uring_for_test`] except `runtime = io_uring_raw`
-/// so the serve loop uses the RAW backend's real vectored `send_zc` -- the write submits `iovec`s that
-/// point straight at the pinned store memory, which the kernel reads at COMPLETION time. That is the
-/// exact surface the #515 zero-copy GET must keep valid, so an integration test built here drives the
-/// true splice (not the copying materialize fallback the tokio-uring backend uses).
-///
-/// Cfg-gated to a Linux build with the `io_uring_raw` feature and NO TLS -- the only case in which the
-/// raw backend is honored (every other case silently falls back to tokio; see [`crate::serve::run_server`]).
-///
-/// # Panics
-///
-/// Panics if the server fails to bind (e.g. the port is already in use), which a test wants to
-/// surface immediately.
-#[cfg(all(target_os = "linux", feature = "io_uring_raw"))]
-#[must_use]
-pub fn run_server_io_uring_raw_for_test(port: u16, shards: usize) -> ShardSet {
-    let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
-        runtime: ironcache_config::RuntimeBackend::IoUringRaw,
-        ..Config::default()
-    };
-    run_server(&config).expect("test raw io_uring server failed to bind")
 }
 
 /// Boot a real server on `127.0.0.1:port` across `shards` shards with the CONNECTION-SAFETY limits
@@ -165,14 +155,10 @@ pub fn run_server_with_limits_for_test(
     output_buffer_limit: u64,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         maxclients,
         timeout_secs,
         output_buffer_limit,
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config.validate().expect("test limits config must validate");
     run_server(&config).expect("test limits server failed to bind")
@@ -195,12 +181,8 @@ pub fn run_server_with_query_buffer_limit_for_test(
     query_buffer_limit: u64,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         query_buffer_limit,
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config
         .validate()
@@ -222,13 +204,9 @@ pub fn run_server_with_query_buffer_limit_for_test(
 #[must_use]
 pub fn run_server_with_auth_for_test(port: u16, shards: usize, password: &str) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         // The runtime auth overlay reads the requirepass as the SHA-256 hex digest AT REST (#65).
         requirepass: Some(ironcache_config::sha256_hex(password.as_bytes())),
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config.validate().expect("test auth config must validate");
     run_server(&config).expect("test auth server failed to bind")
@@ -247,12 +225,8 @@ pub fn run_server_with_auth_for_test(port: u16, shards: usize, password: &str) -
 #[must_use]
 pub fn run_server_with_aclfile_for_test(port: u16, shards: usize, aclfile: PathBuf) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         aclfile: Some(aclfile),
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config
         .validate()
@@ -278,15 +252,11 @@ pub fn run_cluster_node_with_auth_for_test(
     password: &str,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         cluster_enabled: true,
         cluster_topology: Some(topology),
         cluster_announce_id: Some(announce_id.to_owned()),
         requirepass: Some(ironcache_config::sha256_hex(password.as_bytes())),
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config
         .validate()
@@ -313,14 +283,10 @@ pub fn run_persist_server_for_test(
     save_min_changes: u64,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         data_dir: Some(data_dir),
         save_interval_secs,
         save_min_changes,
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config
         .validate()
@@ -344,13 +310,9 @@ pub fn run_persist_server_with_deltas_for_test(
     data_dir: PathBuf,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         data_dir: Some(data_dir),
         snapshot_deltas: true,
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config
         .validate()
@@ -374,14 +336,10 @@ pub fn run_persist_server_with_deltas_and_handoff_for_test(
     upgrade_handoff_dir: Option<PathBuf>,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         data_dir: Some(data_dir),
         upgrade_handoff_dir,
         snapshot_deltas: true,
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config
         .validate()
@@ -406,13 +364,9 @@ pub fn run_persist_server_with_handoff_for_test(
     upgrade_handoff_dir: Option<PathBuf>,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         data_dir: Some(data_dir),
         upgrade_handoff_dir,
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config
         .validate()
@@ -437,14 +391,10 @@ pub fn run_persist_server_with_auth_for_test(
     password: &str,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         data_dir: Some(data_dir),
         // The runtime auth overlay reads the requirepass as the SHA-256 hex digest AT REST (#65).
         requirepass: Some(ironcache_config::sha256_hex(password.as_bytes())),
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config
         .validate()
@@ -468,14 +418,10 @@ pub fn run_tls_server_for_test(
     key_path: PathBuf,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         tls: TlsMode::On,
         tls_cert_path: Some(cert_path),
         tls_key_path: Some(key_path),
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config.validate().expect("test TLS config must validate");
     run_server(&config).expect("test TLS server failed to bind")
@@ -499,14 +445,10 @@ pub fn run_tls_server_with_reload_for_test(
     key_path: PathBuf,
 ) -> (ShardSet, crate::serve::TlsReloadHandle) {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         tls: TlsMode::On,
         tls_cert_path: Some(cert_path),
         tls_key_path: Some(key_path),
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config.validate().expect("test TLS config must validate");
     let handles = crate::serve::run_server_observed(&config, None, None)
@@ -534,14 +476,10 @@ pub fn run_cluster_node_for_test(
     announce_id: &str,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards: 1,
-        databases: 16,
         cluster_enabled: true,
         cluster_topology: Some(topology),
         cluster_announce_id: Some(announce_id.to_owned()),
-        ..Config::default()
+        ..test_config(port, 1)
     };
     config
         .validate()
@@ -566,14 +504,10 @@ pub fn run_cluster_node_for_test_shards(
     announce_id: &str,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards,
-        databases: 16,
         cluster_enabled: true,
         cluster_topology: Some(topology),
         cluster_announce_id: Some(announce_id.to_owned()),
-        ..Config::default()
+        ..test_config(port, shards)
     };
     config
         .validate()
@@ -596,13 +530,9 @@ pub fn run_shard_owners_node_for_test(shards: usize) -> (ShardSet, u16) {
     for _ in 0..64 {
         let base = free_contiguous_ports(shards);
         let config = Config {
-            bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            port: base,
-            shards,
-            databases: 16,
             cluster_enabled: true,
             cluster_mode: ClusterMode::ShardOwners,
-            ..Config::default()
+            ..test_config(base, shards)
         };
         config
             .validate()
@@ -637,13 +567,9 @@ pub fn run_shard_owners_node_with_metrics_for_test(
     for _ in 0..64 {
         let base = free_contiguous_ports(shards);
         let config = Config {
-            bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            port: base,
-            shards,
-            databases: 16,
             cluster_enabled: true,
             cluster_mode: ClusterMode::ShardOwners,
-            ..Config::default()
+            ..test_config(base, shards)
         };
         config
             .validate()
@@ -745,15 +671,11 @@ pub fn run_raft_node_for_test_with(
     failover_timeout_secs: Option<u64>,
 ) -> ShardSet {
     let mut config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards: 1,
-        databases: 16,
         cluster_enabled: true,
         cluster_mode: ClusterMode::Raft,
         cluster_topology: Some(topology),
         cluster_announce_id: Some(announce_id.to_owned()),
-        ..Config::default()
+        ..test_config(port, 1)
     };
     if let Some(secs) = failover_timeout_secs {
         config.failover_timeout_secs = secs;
@@ -787,15 +709,11 @@ pub fn run_raft_node_with_handle(
     announce_id: &str,
 ) -> (ShardSet, Option<ironcache_server::RaftHandle>) {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards: 1,
-        databases: 16,
         cluster_enabled: true,
         cluster_mode: ClusterMode::Raft,
         cluster_topology: Some(topology),
         cluster_announce_id: Some(announce_id.to_owned()),
-        ..Config::default()
+        ..test_config(port, 1)
     };
     config
         .validate()
@@ -817,16 +735,12 @@ pub fn run_raft_joining_node_with_handle(
     announce_id: &str,
 ) -> (ShardSet, Option<ironcache_server::RaftHandle>) {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards: 1,
-        databases: 16,
         cluster_enabled: true,
         cluster_mode: ClusterMode::Raft,
         cluster_topology: Some(topology),
         cluster_announce_id: Some(announce_id.to_owned()),
         cluster_raft_joining: true,
-        ..Config::default()
+        ..test_config(port, 1)
     };
     config
         .validate()
@@ -851,16 +765,12 @@ pub fn run_raft_joining_node_for_test(
     announce_id: &str,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards: 1,
-        databases: 16,
         cluster_enabled: true,
         cluster_mode: ClusterMode::Raft,
         cluster_topology: Some(topology),
         cluster_announce_id: Some(announce_id.to_owned()),
         cluster_raft_joining: true,
-        ..Config::default()
+        ..test_config(port, 1)
     };
     config
         .validate()
@@ -876,10 +786,6 @@ pub fn run_raft_node_for_test_min_replicas(
     min_replicas_to_write: u32,
 ) -> ShardSet {
     let config = Config {
-        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        shards: 1,
-        databases: 16,
         cluster_enabled: true,
         cluster_mode: ClusterMode::Raft,
         cluster_topology: Some(topology),
@@ -887,10 +793,66 @@ pub fn run_raft_node_for_test_min_replicas(
         min_replicas_to_write,
         // A generous lag bound so a caught-up replica is counted in-sync quickly.
         min_replicas_max_lag: 1_000_000,
-        ..Config::default()
+        ..test_config(port, 1)
     };
     config
         .validate()
         .expect("test raft cluster topology must validate");
     run_server(&config).expect("test raft cluster node failed to bind")
+}
+
+/// A server uses tokio where it cannot have io_uring. Where these tests run it must have it, or what runs
+/// [`also_with_io_uring!`](crate::also_with_io_uring) shows nothing.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(feature = "io_uring", feature = "io_uring_raw")
+))]
+mod tests {
+    use super::{RuntimeBackend, run_server_for_test, use_runtime};
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    /// How many rings this program has.
+    fn rings() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|file| std::fs::read_link(file.ok()?.path()).ok())
+            .filter(|target| target.as_os_str() == "anon_inode:[io_uring]")
+            .count()
+    }
+
+    fn check(runtime: RuntimeBackend) {
+        const SHARDS: usize = 2;
+        use_runtime(runtime);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let server = run_server_for_test(addr.port(), SHARDS);
+        // Each of them is with another shard. One that answers has its ring.
+        for _ in 0..SHARDS {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let limit = Some(Duration::from_secs(20));
+            client.set_read_timeout(limit).unwrap();
+            client.write_all(b"PING\r\n").unwrap();
+            let mut reply = [0; 7];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"+PONG\r\n");
+        }
+        assert!(rings() >= SHARDS, "{} is not used", runtime.name());
+        server.shutdown_and_join().unwrap();
+    }
+
+    #[cfg(feature = "io_uring")]
+    #[test]
+    fn io_uring_is_really_used() {
+        check(RuntimeBackend::IoUring);
+    }
+
+    #[cfg(feature = "io_uring_raw")]
+    #[test]
+    fn raw_io_uring_is_really_used() {
+        check(RuntimeBackend::IoUringRaw);
+    }
 }

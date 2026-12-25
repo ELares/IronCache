@@ -2,6 +2,7 @@
 
 use super::*;
 use ironcache_env::{Clock, Env, Rng};
+use ironcache_runtime::TokioRuntime;
 use ironcache_storage::{ExpireWrite, NewValue, Store};
 
 /// The per-shard handles that the steps of the background task work on.

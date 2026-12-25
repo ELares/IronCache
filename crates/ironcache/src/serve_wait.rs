@@ -8,11 +8,12 @@
 //! again every now and then: who changes something nudges the connection ([`ClientHandle::nudge`]).
 
 use super::{ShardState, add_mail, ascii_upper, encode_into};
+use crate::connection::{Connection, LargeValues};
 use crate::pubsub::{ServerPush, ShedSignal};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_observe::ClientHandle;
 use ironcache_observe::clients::{Buffers, Nudges, Unblock};
-use ironcache_runtime::{ClientStream, Runtime, TokioRuntime};
+use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, Request, acl_resolve_if_stale, request_is_write_for_pause};
 use std::cell::RefCell;
@@ -46,11 +47,11 @@ pub(crate) enum End {
 }
 
 /// The side of a connection where the client is.
-pub(crate) struct ClientSide<'a> {
+pub(crate) struct ClientSide<'a, C> {
     pub(crate) ctx: &'a ServerContext,
     pub(crate) env: &'a Rc<RefCell<SystemEnv>>,
     pub(crate) state_rc: &'a Rc<RefCell<ShardState>>,
-    pub(crate) stream: &'a mut ClientStream,
+    pub(crate) stream: &'a mut C,
     pub(crate) conn: &'a mut ConnState,
     pub(crate) nudges: &'a mut Nudges,
     /// What others have for the client.
@@ -65,7 +66,7 @@ pub(crate) struct ClientSide<'a> {
     pub(crate) out: &'a mut Vec<u8>,
 }
 
-impl ClientSide<'_> {
+impl<C: Connection> ClientSide<'_, C> {
     /// Wait until the client has sent something. `false` if the connection has to be closed.
     pub(crate) async fn idle(&mut self) -> bool {
         loop {
@@ -147,6 +148,7 @@ impl ClientSide<'_> {
                 self.env,
                 self.state_rc,
                 self.out,
+                LargeValues::default(),
             )
             .await
     }
@@ -155,7 +157,7 @@ impl ClientSide<'_> {
 /// Put `push` behind what is in `out`. `false` if the client must not have it, because its user or a right
 /// of that user is gone. The connection has to be closed then. Redis does the same, and does not send what
 /// it has for the client either.
-pub(crate) fn add_push(
+fn add_push(
     ctx: &ServerContext,
     conn: &mut ConnState,
     push: &ServerPush,
@@ -216,25 +218,27 @@ pub(crate) fn publish(conn: &ConnState, read_buf: &Vec<u8>, out: &Vec<u8>) {
     });
 }
 
-/// Send what is in `out`, and leave that empty. `false` if the connection has to be closed: it is broken, or
-/// somebody has killed the client in the meantime. One that does not read what it gets could otherwise stay
-/// for ever.
-pub(crate) async fn send_out(
-    stream: &mut ClientStream,
+/// Send what is in `out`, together with `large`, and leave it empty. `false` if the connection has to be
+/// closed: it is broken, or somebody has killed the client in the meantime. One that does not read what it
+/// gets could otherwise stay for ever.
+pub(crate) async fn send_out<C: Connection>(
+    stream: &mut C,
     client: &ClientHandle,
     nudges: &mut Nudges,
     env: &Rc<RefCell<SystemEnv>>,
     state_rc: &Rc<RefCell<ShardState>>,
     out: &mut Vec<u8>,
+    large: LargeValues,
 ) -> bool {
+    // Around each large value there is something in `out`, too.
     if out.is_empty() {
         return true;
     }
-    let bytes = out.len();
+    let bytes = out.len() + large.bytes();
     client.sends(bytes);
     let returned = tokio::select! {
         biased;
-        returned = stream.send(std::mem::take(out)) => returned,
+        returned = stream.send(std::mem::take(out), large) => returned,
         () = nudges.killed() => return false,
     };
     let Ok(returned) = returned else { return false };
@@ -245,7 +249,7 @@ pub(crate) async fn send_out(
 
 /// Take note of `bytes` more in `read_buf`. `false` if the connection has to be closed, because there is
 /// nothing (the client has gone away), or more than a connection may keep (#528).
-pub(crate) fn has_arrived(
+fn has_arrived(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     state_rc: &Rc<RefCell<ShardState>>,
@@ -261,7 +265,7 @@ pub(crate) fn has_arrived(
 }
 
 /// Take note that `bytes` were sent to the client.
-pub(crate) fn has_gone(
+fn has_gone(
     client: &ClientHandle,
     env: &Rc<RefCell<SystemEnv>>,
     state_rc: &Rc<RefCell<ShardState>>,
@@ -277,7 +281,7 @@ pub(crate) fn has_gone(
 /// It has to be closed if somebody has killed the client, its user is gone, it has been idle for too long, or
 /// it listens but did not keep up. That the server is about to stop is only a reason if the client listens,
 /// or waits for something that may never come. One that sends commands may go on until the very end.
-pub(crate) fn has_ended(
+fn has_ended(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     conn: &mut ConnState,
@@ -298,7 +302,7 @@ pub(crate) fn has_ended(
 
 /// Returns when something may have changed about [`has_ended`]. This can be given up at any time, and it does
 /// not miss what has changed before.
-pub(crate) async fn woken(
+async fn woken(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     conn: &ConnState,

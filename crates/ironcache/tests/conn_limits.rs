@@ -38,6 +38,16 @@ use tokio::net::TcpStream;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+ironcache::also_with_io_uring!(
+    maxclients_rejects_connections_over_the_cap,
+    idle_timeout_closes_idle_connection_but_not_an_active_one,
+    output_buffer_limit_closes_a_connection_over_the_cap,
+    query_buffer_limit_closes_a_slow_dribble_multibulk,
+    query_buffer_limit_is_config_settable_and_then_closes_a_dribble,
+    output_buffer_limit_cuts_off_a_pipelined_batch_mid_batch,
+    defaults_do_not_reject_or_close_legitimate_connections,
+);
+
 /// Grab a free TCP port by binding an ephemeral listener and dropping it.
 fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

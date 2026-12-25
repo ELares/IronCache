@@ -9,12 +9,12 @@
 //! The connection loop decodes RESP, dispatches Tier-0 commands, and writes the
 //! encoded reply.
 
+use crate::connection::{Connection, take_in};
 use crate::coordinator;
 use ironcache_config::{Config, RuntimeConfig};
 use ironcache_env::{Env, Rng, SystemEnv};
 use ironcache_eviction::Policy;
 use ironcache_observe::{ServerInfo, ShardCounters};
-use ironcache_runtime::TokioRuntime;
 use ironcache_runtime::bootstrap::{ShardConfig, ShardId, ShardSet};
 use ironcache_server::ProtoVersion;
 use ironcache_server::ShardAccounting;
@@ -73,12 +73,8 @@ mod serve_util;
 mod serve_wait;
 
 use serve_hop::{DeferredHop, MAX_PARKED_HOPS, drain_deferred_hops};
-// #625: the per-connection serve loops. `serve_connection` is spawned by `run_server_observed`
-// (below); `subscriber_gate_blocks` is used by the router. The io_uring loop wrappers are cfg-gated.
-#[cfg(all(target_os = "linux", feature = "io_uring_raw"))]
-pub(crate) use serve_conn_loop::serve_connection_raw_uring;
-#[cfg(all(target_os = "linux", feature = "io_uring"))]
-pub(crate) use serve_conn_loop::serve_connection_uring;
+// #625: the per-connection serve loop. `serve_connection` is spawned by `run_server_observed`
+// (below); `subscriber_gate_blocks` is used by the router.
 pub(crate) use serve_conn_loop::{serve_connection, subscriber_gate_blocks};
 // #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch), the
 // transactions and the clients that wait (redirect_elsewhere, write_guardrail) resolve them unchanged.
@@ -103,14 +99,7 @@ pub(crate) use serve_txn::{
 };
 // Blocking commands.
 pub(crate) use serve_blocking::{BlockPark, First, Parked, begin_blocking};
-// #625: the home-shard command dispatch (handle_request + get_home_by_ref + the #515 zero-copy sink).
-// `handle_request` + the INFO-keyspace gate re-export to the router; the zero-copy sink type/
-// thread-local/drain are used ONLY by the io_uring serve loop, so those re-exports are cfg-gated.
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-))]
-pub(crate) use serve_home_dispatch::{ZC_SINK, ZcSink, drain_zc_sink};
+// #625: the home-shard command dispatch and the INFO-keyspace gate, for the router.
 pub(crate) use serve_home_dispatch::{
     dispatch_at_home, handle_request, info_reply_includes_keyspace, node_keyspace,
 };
@@ -137,7 +126,7 @@ pub(crate) use serve_pubsub_cmd::{
 // CLIENT TRACKING.
 pub(crate) use serve_tracking::{add_mail, stop_tracking, tell_shards};
 // #625: the per-command observability hooks (COMMANDSTATS/LATENCY, HOTKEYS, SLOWLOG). `pub(crate)`
-// re-export so the serve loops resolve them unchanged.
+// re-export so the serve loop resolves them unchanged.
 pub(crate) use serve_hooks::{
     code_of, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
 };
@@ -224,6 +213,33 @@ struct ClientRegistryGuard {
 impl Drop for ClientRegistryGuard {
     fn drop(&mut self) {
         self.registry.deregister(self.id);
+    }
+}
+
+/// What every connection is served with, whatever kind it is.
+#[derive(Clone)]
+struct Service {
+    ctx: ServerContext,
+    default_proto: ProtoVersion,
+    inbox: coordinator::Inbox,
+    /// `Some` only when a data_dir is configured (#58).
+    persist: Option<Arc<crate::persist::PersistState>>,
+}
+
+impl Service {
+    fn serve<C: Connection>(
+        self,
+        stream: C,
+        shard: ShardId,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+    ) -> impl Future<Output = ()> {
+        let Self {
+            ctx,
+            default_proto,
+            inbox,
+            persist,
+        } = self;
+        serve_connection(stream, shard, ctx, default_proto, inbox, persist, shutdown)
     }
 }
 
@@ -921,20 +937,13 @@ pub fn run_server_observed(
     // itself is cloned into the serve/drain closures below.
     let persist_for_handles = persist.clone();
 
-    // Clones for the OPTIONAL io_uring serve closure (PROD-10 / #28), captured BEFORE the tokio
-    // `serve` closure moves `ctx_template` in. These feed the io_uring per-connection serve loop
-    // when (and only when) the io_uring backend is selected at the bootstrap-selection branch
-    // below; on the default / non-Linux / no-feature build they are an extra cheap clone bound to
-    // `_` there (no behavior change to the tokio path).
-    let ctx_template_for_uring = ctx_template.clone();
-    let inbox_for_uring = inbox.clone();
-    let persist_for_uring = persist.clone();
-    // A SECOND clone set for the RAW io_uring serve closure (#682 P2): io_uring and io_uring_raw are
-    // separate cfg branches that would each `move` the captures, so the raw branch needs its own set
-    // (only one backend runs; the unused set is bound to `_` in the tokio fallback below).
-    let ctx_template_for_raw_uring = ctx_template.clone();
-    let inbox_for_raw_uring = inbox.clone();
-    let persist_for_raw_uring = persist.clone();
+    // The chosen backend gets this, and clones it for each connection.
+    let service = Service {
+        ctx: ctx_template,
+        default_proto,
+        inbox: inbox.clone(),
+        persist: persist.clone(),
+    };
 
     // EMBEDDED TRANSPORT TLS for the CLIENT listener (#105, docs/design/TLS.md). Build the rustls
     // acceptor ONCE at boot when `tls = on`, from the configured cert/key PEM, and clone the cheap
@@ -984,42 +993,6 @@ pub fn run_server_observed(
         (None, None)
     };
 
-    let serve = {
-        let inbox = inbox.clone();
-        let persist = persist.clone();
-        // `run_shards` hands the shard's `TokioRuntime` backend; the per-connection serve loop
-        // drives data I/O through the `ClientStream` (plain or TLS), and the shard's background
-        // timer task constructs its own zero-sized backend, so this connection path no longer
-        // needs the handle directly (the underscore keeps the run_shards closure shape).
-        move |_rt: TokioRuntime,
-              stream: tokio::net::TcpStream,
-              shard: ShardId,
-              shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>| {
-            let ctx = ctx_template.clone();
-            let inbox = inbox.clone();
-            // Clone the cheap acceptor handle (Arc inside) per connection; `None` when tls = off,
-            // in which case the serve loop takes the plaintext fast path.
-            let tls_acceptor = tls_acceptor.clone();
-            // The node-level persistence state (#58), `Some` only when a data_dir is configured.
-            let persist = persist.clone();
-            async move {
-                serve_connection(
-                    stream,
-                    shard,
-                    ctx,
-                    default_proto,
-                    inbox,
-                    tls_acceptor,
-                    persist,
-                    // The shared shutdown flag (#543): the subscribe-mode idle wait races it so a
-                    // PARKED subscriber closes promptly on a graceful stop.
-                    shutdown,
-                )
-                .await;
-            }
-        }
-    };
-
     // The per-shard drain closure: turn a shard's (index, receiver) into its drain-loop future.
     // run_shards spawns it on each shard's LocalSet alongside the accept loop, BEFORE accepting
     // (a shard can own keys without ever accepting a connection). The shard INDEX is passed so the
@@ -1061,16 +1034,15 @@ pub fn run_server_observed(
 
     // RUNTIME BACKEND SELECTION (PROD-10 / #28). The DEFAULT (`runtime = tokio`, and the only
     // option in the default no-feature build / off Linux) drives the per-shard bootstrap on the
-    // portable tokio backend, byte-unchanged. `runtime = io_uring` is honored ONLY when ALL of:
-    //   * the binary was built `--features io_uring`,
-    //   * the target is Linux, and
+    // portable tokio backend, byte-unchanged. `runtime = io_uring[_raw]` is honored ONLY when ALL of:
+    //   * the binary was built with the feature of the same name,
+    //   * the target is Linux, and its kernel can do it, and
     //   * TLS is OFF (rustls does not compose with io_uring in v1; see below),
     // are true; in every other case we LOG a one-line fallback and use the tokio backend, so
-    // selecting io_uring can never fail to start a node. The io_uring path uses a dedicated,
-    // seam-driven plaintext serve loop ([`serve_connection_uring`]) that REUSES the same
-    // route+dispatch engine through the `Runtime` owned-buffer recv/send. The selection is inline
-    // (not a helper fn) so the concrete `serve` / `drain` closures keep their inferred opaque
-    // types and need no nameable trait alias.
+    // selecting io_uring can never fail to start a node. Whichever it is, a connection is served in the
+    // same way ([`serve_connection`]). Only how it receives and sends is different
+    // ([`crate::connection::Connection`]). The selection is inline (not a helper fn) so the concrete
+    // `drain` closure keeps its inferred opaque type and needs no nameable trait alias.
     let want_io_uring = config.runtime == ironcache_config::RuntimeBackend::IoUring;
     let want_raw_uring = config.runtime == ironcache_config::RuntimeBackend::IoUringRaw;
 
@@ -1119,32 +1091,16 @@ pub fn run_server_observed(
     let set = if io_uring_ok {
         #[cfg(all(target_os = "linux", feature = "io_uring"))]
         {
-            tracing::info!(
-                "runtime = io_uring: using the Linux io_uring datapath (plaintext); the \
-                 registered-buffer / multishot fast path and a perf benchmark are deferred to a \
-                 Linux soak (no throughput claim made)"
-            );
-            let uring_serve =
-                {
-                    let ctx_template = ctx_template_for_uring;
-                    let inbox = inbox_for_uring;
-                    let persist = persist_for_uring;
-                    move |rt: ironcache_runtime::IoUringRuntime,
-                      stream: ironcache_runtime::UringTcpStream,
-                      shard: ShardId,
-                      shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>| {
-                    let ctx = ctx_template.clone();
-                    let inbox = inbox.clone();
-                    let persist = persist.clone();
-                    async move {
-                        serve_connection_uring(
-                            rt, stream, shard, ctx, default_proto, inbox, persist, shutdown,
-                        )
-                        .await;
-                    }
-                }
-                };
-            ironcache_runtime::run_shards_uring(&shard_cfg, uring_serve, rxs, drain)?
+            tracing::info!("runtime = io_uring: using the Linux io_uring datapath (plaintext)");
+            ironcache_runtime::run_shards_uring(
+                &shard_cfg,
+                move |backend, stream, shard, shutdown| {
+                    let stream = crate::connection::UringConnection::new(backend, stream);
+                    service.clone().serve(stream, shard, shutdown)
+                },
+                rxs,
+                drain,
+            )?
         }
         #[cfg(not(all(target_os = "linux", feature = "io_uring")))]
         {
@@ -1154,31 +1110,17 @@ pub fn run_server_observed(
         #[cfg(all(target_os = "linux", feature = "io_uring_raw"))]
         {
             tracing::info!(
-                "runtime = io_uring_raw: using the Linux RAW io_uring datapath (plaintext, #682); \
-                 it cross-builds on static-musl and reaches multishot (deferred to a Linux soak; no \
-                 throughput claim made)"
+                "runtime = io_uring_raw: using the Linux RAW io_uring datapath (plaintext, #682)"
             );
-            let raw_serve =
-                {
-                    let ctx_template = ctx_template_for_raw_uring;
-                    let inbox = inbox_for_raw_uring;
-                    let persist = persist_for_raw_uring;
-                    move |rt: ironcache_runtime::RawIoUringRuntime,
-                      stream: ironcache_runtime::RawUringTcpStream,
-                      shard: ShardId,
-                      shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>| {
-                    let ctx = ctx_template.clone();
-                    let inbox = inbox.clone();
-                    let persist = persist.clone();
-                    async move {
-                        serve_connection_raw_uring(
-                            rt, stream, shard, ctx, default_proto, inbox, persist, shutdown,
-                        )
-                        .await;
-                    }
-                }
-                };
-            ironcache_runtime::run_shards_raw_uring(&shard_cfg, raw_serve, rxs, drain)?
+            ironcache_runtime::run_shards_raw_uring(
+                &shard_cfg,
+                move |backend, stream, shard, shutdown| {
+                    let stream = crate::connection::UringConnection::new(backend, stream);
+                    service.clone().serve(stream, shard, shutdown)
+                },
+                rxs,
+                drain,
+            )?
         }
         #[cfg(not(all(target_os = "linux", feature = "io_uring_raw")))]
         {
@@ -1199,17 +1141,19 @@ pub fn run_server_observed(
                  it; falling back to the tokio backend for this node"
             );
         }
-        // Bind the OPTIONAL io_uring serve captures to `_` so an arm/build that did not consume them
-        // has no dead-code warning (they are cheap clones prepared unconditionally above).
-        let _ = (
-            &ctx_template_for_uring,
-            &inbox_for_uring,
-            &persist_for_uring,
-            &ctx_template_for_raw_uring,
-            &inbox_for_raw_uring,
-            &persist_for_raw_uring,
-        );
-        ironcache_runtime::bootstrap::run_shards(&shard_cfg, serve, rxs, drain)?
+        ironcache_runtime::bootstrap::run_shards(
+            &shard_cfg,
+            move |_, tcp, shard, shutdown| {
+                let (service, tls_acceptor) = (service.clone(), tls_acceptor.clone());
+                async move {
+                    if let Some(stream) = take_in(tcp, tls_acceptor).await {
+                        service.serve(stream, shard, shutdown).await;
+                    }
+                }
+            },
+            rxs,
+            drain,
+        )?
     };
 
     // The structured-topology read state (#365), captured from the finalized cluster map + node

@@ -447,12 +447,12 @@ pub enum HandoffRole {
 ///
 /// * [`Tokio`](RuntimeBackend::Tokio) (DEFAULT): the cross-platform tokio current-thread,
 ///   per-core-pinned backend (RUNTIME.md, ADR-0002). The only backend on macOS/Windows/BSD and
-///   the only one in the default build (the `io_uring` Cargo feature is off by default).
-/// * [`IoUring`](RuntimeBackend::IoUring) (OPT-IN, LINUX-ONLY): the io_uring datapath. It takes
-///   effect ONLY when the binary was built `--features io_uring` AND is running on Linux AND TLS
-///   is off; in EVERY other case the boot SILENTLY FALLS BACK to `Tokio` (with a one-line log),
-///   so requesting it can never fail to start a node. The full registered-buffer / multishot
-///   fast path is deferred to a Linux soak (no throughput claim is made at v1).
+///   the only one in the default build (the Cargo features of the others are off by default).
+/// * [`IoUring`](RuntimeBackend::IoUring) and [`IoUringRaw`](RuntimeBackend::IoUringRaw) (OPT-IN,
+///   LINUX-ONLY): the io_uring datapath. It takes effect ONLY when the binary was built with the
+///   feature of the same name AND is running on a Linux that has io_uring AND TLS is off; in EVERY
+///   other case the boot FALLS BACK to `Tokio` and logs it. So requesting it does not keep a node
+///   from starting, except with [`ClusterMode::ShardOwners`], where it is refused.
 ///
 /// TOML (`runtime = "io_uring"`) + the `IRONCACHE_RUNTIME` env var + the `--runtime` CLI flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -467,6 +467,18 @@ pub enum RuntimeBackend {
     /// built directly on the `io-uring` crate (cross-builds on static-musl, reaches multishot). Same
     /// fallback rules as [`IoUring`] (tokio off-Linux / no `io_uring_raw` feature / TLS on).
     IoUringRaw,
+}
+
+impl RuntimeBackend {
+    /// Its name in the configuration.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            RuntimeBackend::Tokio => "tokio",
+            RuntimeBackend::IoUring => "io_uring",
+            RuntimeBackend::IoUringRaw => "io_uring_raw",
+        }
+    }
 }
 
 /// The fully-resolved, effective configuration the server boots from.
@@ -775,9 +787,9 @@ pub struct Config {
     pub tls_key_path: Option<PathBuf>,
     /// WHICH async I/O backend the per-shard runtime uses (PROD-10 / #28). Defaults to
     /// [`RuntimeBackend::Tokio`] (the portable epoll/kqueue backend, byte-unchanged on every
-    /// platform). [`RuntimeBackend::IoUring`] is honored ONLY on a Linux build with the
-    /// `io_uring` Cargo feature AND TLS off; otherwise the boot falls back to `Tokio`. TOML
-    /// (`runtime = "io_uring"`) + the `IRONCACHE_RUNTIME` env var + the `--runtime` CLI flag.
+    /// platform). The io_uring ones are honored ONLY on a Linux build with the Cargo feature of the
+    /// same name AND TLS off; otherwise the boot falls back to `Tokio`. TOML
+    /// (`runtime = "io_uring_raw"`) + the `IRONCACHE_RUNTIME` env var + the `--runtime` CLI flag.
     pub runtime: RuntimeBackend,
     /// The PERIODIC SAVE INTERVAL in SECONDS (#58 persistence save policy): when non-zero AND a
     /// [`Self::data_dir`] is set, the server triggers a background save every `save_interval_secs`
@@ -1991,10 +2003,9 @@ pub struct ConfigOverlay {
     /// Path to the PEM private key for the TLS listener (#105). TOML (`tls_key_path = "..."`) +
     /// the `IRONCACHE_TLS_KEY_PATH` env var. `None` leaves the lower layer (default `None`).
     pub tls_key_path: Option<PathBuf>,
-    /// The per-shard runtime backend (PROD-10 / #28). TOML (`runtime = "io_uring"`) + the
+    /// The per-shard runtime backend (PROD-10 / #28). TOML (`runtime = "io_uring_raw"`) + the
     /// `IRONCACHE_RUNTIME` env var + the `--runtime` CLI flag. `None` leaves the lower layer
-    /// (default [`RuntimeBackend::Tokio`]). `io_uring` is honored only on a Linux build with the
-    /// `io_uring` feature + TLS off; otherwise the boot falls back to tokio.
+    /// (default [`RuntimeBackend::Tokio`]). See [`Config::runtime`].
     pub runtime: Option<RuntimeBackend>,
     /// The periodic save interval in seconds (#58 persistence save policy). TOML
     /// (`save_interval_secs = 900`) + the `IRONCACHE_SAVE_INTERVAL_SECS` env var. `None` leaves the
@@ -2528,15 +2539,17 @@ impl ConfigOverlay {
         if let Ok(v) = env_var("IRONCACHE_TLS_KEY_PATH") {
             o.tls_key_path = Some(PathBuf::from(v));
         }
-        // The per-shard RUNTIME backend (PROD-10 / #28): a single tokio/io_uring token
+        // The per-shard RUNTIME backend (PROD-10 / #28): a single tokio/io_uring/io_uring_raw token
         // (case-insensitive), env-encodable for per-pod injection; an unrecognized token hard-fails
-        // boot (mirrors the `tls` / `cluster_mode` knobs). Requesting `io_uring` on a non-Linux /
+        // boot (mirrors the `tls` / `cluster_mode` knobs). Requesting io_uring on a non-Linux /
         // no-feature / TLS build is NOT an error here -- it falls back to tokio at boot.
         if let Ok(v) = env_var("IRONCACHE_RUNTIME") {
             o.runtime = Some(
                 parse_runtime_backend(&v).ok_or_else(|| ConfigError::Invalid {
                     field: "runtime",
-                    reason: format!("not a runtime backend (expected tokio/io_uring): {v}"),
+                    reason: format!(
+                        "not a runtime backend (expected tokio/io_uring/io_uring_raw): {v}"
+                    ),
                 })?,
             );
         }
@@ -2890,12 +2903,12 @@ pub fn parse_cluster_mode(s: &str) -> Option<ClusterMode> {
     }
 }
 
-/// Parse a runtime-backend token (PROD-10 / #28), accepting `tokio` and `io_uring` (also
-/// `io-uring` / `iouring` / `uring` as friendly aliases) case-insensitively with surrounding
-/// whitespace trimmed. Returns `None` on any other token (the caller maps it to a config
-/// error). Used by the `IRONCACHE_RUNTIME` env var and the `--runtime` CLI flag; TOML
-/// deserializes [`RuntimeBackend`] directly (snake_case-renamed serde, so `runtime =
-/// "io_uring"`).
+/// Parse a runtime-backend token (PROD-10 / #28), accepting `tokio`, `io_uring` (also
+/// `io-uring` / `iouring` / `uring` as friendly aliases) and `io_uring_raw` (with aliases of the
+/// same kind) case-insensitively with surrounding whitespace trimmed. Returns `None` on any other
+/// token (the caller maps it to a config error). Used by the `IRONCACHE_RUNTIME` env var and the
+/// `--runtime` CLI flag; TOML deserializes [`RuntimeBackend`] directly (snake_case-renamed serde,
+/// so `runtime = "io_uring_raw"`).
 #[must_use]
 pub fn parse_runtime_backend(s: &str) -> Option<RuntimeBackend> {
     match s.trim().to_ascii_lowercase().as_str() {

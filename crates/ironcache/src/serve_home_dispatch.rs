@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The HOME-shard command dispatch split out of `serve.rs` (#625): `handle_request` (the sync home
 //! path that runs Tier-0 commands + the #511 GET-by-reference fast path), `get_home_by_ref` (the
-//! by-ref GET encoder + the #515 zero-copy splice decision), the per-shard-thread zero-copy GET sink
-//! (`ZcSink` / `ZC_SINK` / `zc_sink_active` / `push_zc_bulk` / `drain_zc_sink`, io_uring-only), and
-//! the INFO-keyspace gate. Behavior-preserving relocation: the bodies are byte-identical.
+//! by-ref GET encoder, which also decides whether a value is sent right out of the store, #515), and
+//! the INFO-keyspace gate.
 
 use super::{ShardState, ShardStoreImpl, encode_into};
+use crate::connection::LargeValues;
 use crate::coordinator::Inbox;
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_observe::{CounterSnapshot, KeyspaceDbLine, MemoryInfo};
@@ -261,139 +261,24 @@ pub(crate) fn dispatch_at_home(
     conn.should_close
 }
 
-/// The per-shard-thread ZERO-COPY GET sink (#515 P4c). See [`ZC_SINK`] / [`push_zc_bulk`].
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-))]
-#[derive(Default)]
-pub(crate) struct ZcSink {
-    /// The ordered value SPLICES (offset in `out` + pinned `(ptr, len)`) for this batch's flush.
-    inserts: Vec<ironcache_runtime::ZcInsert>,
-    /// The frozen-slot handles (type-erased [`ironcache_store::ZcPin`]s) backing those splices; the
-    /// io_uring `send_zc` takes ownership of these until its CQE so the bytes outlive the write.
-    pins: Vec<Box<dyn core::any::Any>>,
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-))]
-thread_local! {
-    /// ZERO-COPY GET sink for THIS shard thread (#515 P4c). The io_uring serve loop
-    /// ([`serve_connection_generic`]) installs one (`Some`) on its shard thread; [`get_home_by_ref`]
-    /// pushes a large String hit's frozen-value pin + splice offset here INSTEAD of copying the bytes
-    /// into `out`, and the loop DRAINS it (via [`drain_zc_sink`]) into the flush's `zc_inserts`/
-    /// `zc_pins` immediately after every `route_and_dispatch` returns.
-    ///
-    /// SOUNDNESS of the shared thread-local across the connections multiplexed on this shard thread:
-    /// the ONLY pusher ([`get_home_by_ref`]) is fully SYNCHRONOUS, and `route_and_dispatch`'s
-    /// home-GET path has NO `.await` between that push and the loop's drain (the post-dispatch
-    /// blocking-wake + keyspace-publish are both sync, and a GET wakes/publishes nothing). So the sink
-    /// is always drained back to empty before the loop's next yield -- no other connection can ever
-    /// observe another's pins at an await boundary. The TOKIO serve loop never installs a sink, so
-    /// `get_home_by_ref` there finds `None` and copies via `encode_bulk_ref` (byte-identical to #511).
-    pub(crate) static ZC_SINK: core::cell::RefCell<Option<ZcSink>> = const { core::cell::RefCell::new(None) };
-}
-
-/// Is a zero-copy GET sink installed on THIS thread (i.e. are we on an io_uring serve loop)? A single
-/// thread-local borrow + `is_some`. On a non-io_uring build there is no sink type, so this is a
-/// compile-time `false` and every GET takes the copy path.
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-))]
-fn zc_sink_active() -> bool {
-    ZC_SINK.with(|c| c.borrow().is_some())
-}
-#[cfg(not(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-)))]
-const fn zc_sink_active() -> bool {
-    false
-}
-
-/// PIN a present large String value for a zero-copy send and frame it into `out` (#515 P4c). Called
-/// ONLY after [`zc_sink_active`] returned true and the by-ref classify saw a String hit at/above the
-/// live `zero-copy-get-threshold`, so the sink IS installed and the key IS live (same synchronous `borrow_mut`
-/// scope, no await, no other code interleaves). Frames `$<len>\r\n` then the SPLICE POINT then `\r\n`
-/// -- the value bytes are NOT copied into `out`; the send interleaves them from the pin at that
-/// offset. Returns `true` on success. Returns `false` (leaving `out` UNTOUCHED) only in the
-/// unreachable-in-practice case that the re-probe misses or the sink vanished, so the caller can fall
-/// back to a copy and never desync the reply.
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-))]
-fn push_zc_bulk(
+/// Answer a `GET` of `key` with a large value that stays in the store (#515, [`LargeValues`]): only what goes
+/// around it is put into `out`. `false` if there is no such value. Then `out` is as it was.
+fn answer_from_store(
     store: &ShardStoreImpl,
     db: u32,
     key: &[u8],
     now: UnixMillis,
     out: &mut Vec<u8>,
 ) -> bool {
-    // Re-probe under the SAME `borrow_mut` to obtain the slot-`Arc`-backed pin. `pin_value_frozen`
-    // holds a clone of the value's slot `Arc`, so any later (or concurrent) write to that key COWs
-    // the live slot and this frozen clone keeps the ORIGINAL bytes valid + immutable until dropped
-    // (the #576 mechanism) -- no fence, no copy. `None` is unreachable here (we just read the key as a
-    // live String in this same scope), so a `None` cleanly declines to the caller's copy fallback.
-    let Some(pin) = store.pin_value_frozen(db, key, now) else {
+    // From now on a write to its slot is made in a copy of the table (#576). This one stays as it is until
+    // the value has been sent.
+    let Some(value) = store.pin_value_frozen(db, key, now) else {
         return false;
     };
-    ZC_SINK.with(|c| {
-        let mut g = c.borrow_mut();
-        let Some(sink) = g.as_mut() else {
-            // Unreachable (the caller checked `zc_sink_active`, and nothing uninstalls the sink);
-            // decline WITHOUT having written the header, so `out` is pristine for the copy fallback.
-            return false;
-        };
-        // Header, then the splice offset (`at` = where the value logically goes: after `out[..at]`,
-        // before the trailing CRLF), then the trailing CRLF. `send_zc` splices the pinned bytes at
-        // `at`, reproducing exactly `encode_bulk_ref`'s `$<len>\r\n<bytes>\r\n` on the wire.
-        ironcache_protocol::encode_bulk_len_prefix(out, pin.len());
-        let at = out.len();
-        sink.inserts.push(ironcache_runtime::ZcInsert {
-            at,
-            ptr: pin.as_ptr(),
-            len: pin.len(),
-        });
-        sink.pins.push(Box::new(pin));
-        out.extend_from_slice(b"\r\n");
-        true
-    })
-}
-#[cfg(not(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-)))]
-fn push_zc_bulk(_: &ShardStoreImpl, _: u32, _: &[u8], _: UnixMillis, _: &mut Vec<u8>) -> bool {
-    // No io_uring send_zc on this target; `zc_sink_active()` is a const `false`, so this is never
-    // reached. Present only so `get_home_by_ref` compiles identically across targets.
-    false
-}
-
-/// DRAIN this shard thread's zero-copy sink into the flush's insert/pin lists (#515 P4c). Called by
-/// the io_uring serve loop immediately after each `route_and_dispatch` returns -- a window with NO
-/// `.await`, so the sink holds exactly THIS command's splices (a home GET may have pushed one) and no
-/// other multiplexed connection can have raced it (see [`ZC_SINK`]). Moves the elements out (leaving
-/// the sink empty for the next command); a no-op fast path when the command pinned nothing.
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-))]
-pub(crate) fn drain_zc_sink(
-    inserts: &mut Vec<ironcache_runtime::ZcInsert>,
-    pins: &mut Vec<Box<dyn core::any::Any>>,
-) {
-    ZC_SINK.with(|c| {
-        if let Some(sink) = c.borrow_mut().as_mut() {
-            if !sink.inserts.is_empty() {
-                inserts.append(&mut sink.inserts);
-                pins.append(&mut sink.pins);
-            }
-        }
-    });
+    ironcache_protocol::encode_bulk_len_prefix(out, value.len());
+    LargeValues::stays_in_store(out.len(), value);
+    out.extend_from_slice(b"\r\n");
+    true
 }
 
 /// #511 GET-BY-REFERENCE HOME FAST PATH. Answer a plain 2-arg `GET` served on its home shard by
@@ -452,22 +337,25 @@ fn get_home_by_ref(
         // For the #515 ZERO-COPY path we only DECIDE here (`true`): the value is pinned AFTER `v`'s
         // borrow of `store` ends (below), because `pin_value_frozen` also borrows `store` (`&self`)
         // and must not overlap the `read` borrow.
-        let defer_zc = match store.read(conn.db, key, now) {
+        let stays_in_store = match store.read(conn.db, key, now) {
             Some(v) if v.data_type() == DataType::String => {
                 deltas.keyspace_hits += 1;
                 let bytes = v.as_bytes();
-                // #515 ZERO-COPY GET: a value at/above the live `zero-copy-get-threshold` on the
-                // io_uring serve loop is SPLICED into the socket write straight from the store -- its
+                // #515 ZERO-COPY GET: a value at/above the live `zero-copy-get-threshold` on an
+                // io_uring connection is SPLICED into the socket write straight from the store -- its
                 // bytes are NEVER copied into `out`. A smaller value, a `0` threshold (zero-copy
-                // disabled), or any value on the tokio loop (`zc_sink_active()` is a const `false` off
-                // io_uring), takes the by-ref COPY fast path (#511): frame `$<len>\r\n<bytes>\r\n`
-                // straight from the stored bytes into `out` -- no `Bytes::copy_from_slice`, no
-                // `Value::BulkString`. `out` is a distinct buffer from `store`, so `v.as_bytes()` (a
-                // borrow into the store) and `&mut out` do not alias; the borrow ends at the arm
-                // boundary, inside the store scope. The threshold is one relaxed atomic load per home
-                // GET (config-tunable, hot-reloadable via `CONFIG SET zero-copy-get-threshold`).
+                // disabled), or any value on an ordinary connection, takes the by-ref COPY fast path
+                // (#511): frame `$<len>\r\n<bytes>\r\n` straight from the stored bytes into `out` --
+                // no `Bytes::copy_from_slice`, no `Value::BulkString`. `out` is a distinct buffer from
+                // `store`, so `v.as_bytes()` (a borrow into the store) and `&mut out` do not alias; the
+                // borrow ends at the arm boundary, inside the store scope. The threshold is one relaxed
+                // atomic load per home GET (config-tunable, hot-reloadable via `CONFIG SET
+                // zero-copy-get-threshold`).
                 let zc_threshold = ctx.runtime.zero_copy_get_threshold();
-                if zc_threshold != 0 && bytes.len() as u64 >= zc_threshold && zc_sink_active() {
+                if zc_threshold != 0
+                    && bytes.len() as u64 >= zc_threshold
+                    && LargeValues::may_stay_in_store()
+                {
                     true
                 } else {
                     ironcache_protocol::encode_bulk_ref(out, bytes);
@@ -493,11 +381,11 @@ fn get_home_by_ref(
             }
         };
         // `v` (and its borrow of `store`) is now dropped, so `store` is free to pin. Frame the large
-        // value's reply via the zero-copy splice. `push_zc_bulk` re-probes under this SAME synchronous
-        // `borrow_mut` (no await, nothing else runs), so it is guaranteed to find the still-live key;
-        // its `false` return is the unreachable-in-practice defensive fallback (re-read + copy) so a
-        // missed pin can never desync the reply.
-        if defer_zc && !push_zc_bulk(&store, conn.db, key, now, out) {
+        // value's reply via the zero-copy splice. `answer_from_store` re-probes under this SAME
+        // synchronous `borrow_mut` (no await, nothing else runs), so it is guaranteed to find the
+        // still-live key; its `false` return is the unreachable-in-practice defensive fallback (re-read +
+        // copy) so a missed pin can never desync the reply.
+        if stays_in_store && !answer_from_store(&store, conn.db, key, now, out) {
             match store.read(conn.db, key, now) {
                 Some(v) if v.data_type() == DataType::String => {
                     ironcache_protocol::encode_bulk_ref(out, v.as_bytes());

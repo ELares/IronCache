@@ -10,8 +10,8 @@
 //! them IN PLACE. No buffer ever leaves the shard, matching the shared-nothing model (ADR-0002).
 //!
 //! [`FixedRing`] wraps `tokio-uring`'s `FixedBufPool` (which does the index bookkeeping for this
-//! high-level tier). The raw-io_uring MULTISHOT tier (provided-buffer rings, which tokio-uring does
-//! not expose) is a following slice and uses the lower-level [`crate::buffer_pool`] ledger instead.
+//! high-level tier). The MULTISHOT tier needs provided buffers, which tokio-uring does not expose. Only
+//! the raw backend has it.
 //!
 //! Whole-module gated to `#[cfg(all(target_os = "linux", feature = "io_uring"))]` at the `pub mod`
 //! in `lib.rs`, so it compiles + is functionally tested only on the io_uring path (a real ring).
@@ -23,9 +23,10 @@ use tokio_uring::buf::fixed::{FixedBuf, FixedBufPool};
 use tokio_uring::buf::{BoundedBuf, IoBufMut};
 use tokio_uring::net::TcpStream;
 
-use crate::Runtime;
 use crate::io_uring_rt::IoUringRuntime;
 use crate::uring_probe::{DataPath, probe_uring_caps, select_datapath};
+use crate::uring_stream::UringTcpStream;
+use crate::{BatchedRecvSend, Runtime};
 
 /// A per-shard REGISTERED fixed-buffer group for the OneShotFixed datapath: `count` buffers of
 /// `buf_size` bytes, registered once with the shard's ring.
@@ -34,8 +35,8 @@ use crate::uring_probe::{DataPath, probe_uring_caps, select_datapath};
 /// thread's ring). Because it is per-shard and single-threaded, it carries no synchronization.
 ///
 /// `Clone` is a cheap `Rc` clone of the same underlying pool (tokio-uring's `FixedBufPool` is
-/// `Rc`-backed): a clone shares the one registered slab, so [`recv_batch`] can clone it out of the
-/// per-shard thread-local and hold it across the recv `await` without holding the thread-local borrow.
+/// `Rc`-backed): a clone shares the one registered slab, so a read can clone it out of the
+/// per-shard thread-local and hold it across its `await` without holding the thread-local borrow.
 #[derive(Clone)]
 pub struct FixedRing {
     pool: FixedBufPool<Vec<u8>>,
@@ -169,13 +170,11 @@ fn shard_fixed_ring() -> Option<FixedRing> {
         if matches!(*cell.borrow(), ShardDatapath::Unresolved) {
             // First use on this shard: decide the datapath + (maybe) register the slab, ONCE.
             let resolved = match probe_uring_caps() {
-                // Any registered-buffer tier -> register this shard's slab. NOTE: for now BOTH
-                // non-owned tiers (OneShotFixed and MultishotProvided) run the SAME one-shot
-                // `read_fixed` path here -- the multishot provided-buffer-ring datapath is an
-                // unimplemented following slice -- so the tier distinction is coarse today; it is
-                // safe because READ_FIXED (5.1) is available whenever any newer tier is. A
-                // registration failure (e.g. RLIMIT_MEMLOCK) degrades to the owned path rather than
-                // failing the shard.
+                // Any registered-buffer tier -> register this shard's slab. BOTH non-owned tiers
+                // (OneShotFixed and MultishotProvided) run the SAME one-shot `read_fixed` path here,
+                // since tokio-uring has no multishot receives. That is safe because READ_FIXED (5.1) is
+                // available whenever any newer tier is. A registration failure (e.g. RLIMIT_MEMLOCK)
+                // degrades to the owned path rather than failing the shard.
                 Ok(caps) if select_datapath(caps) != DataPath::OneShotOwned => {
                     match FixedRing::register(FIXED_RING_COUNT, FIXED_RING_BUF_SIZE) {
                         Ok(ring) => ShardDatapath::Fixed(ring),
@@ -195,109 +194,47 @@ fn shard_fixed_ring() -> Option<FixedRing> {
     })
 }
 
-/// Read the next command batch into `read_buf`, APPENDING to any partial-frame carryover, using this
-/// shard's REGISTERED fixed buffer when the kernel selected a registered-buffer datapath, else the
-/// owned recv. Returns the bytes read (`0` = clean peer close / EOF).
-///
-/// The `read_buf` accumulator + partial-frame pipelining are IDENTICAL to the owned path: the fixed
-/// read lands in a pre-registered buffer (no per-request page-pin -- the registered-read win) and its
-/// bytes are appended to `read_buf`, exactly as the owned recv appends into `read_buf`'s spare
-/// capacity. (A zero-copy parse-IN-PLACE from the registered buffer is a further optimization; this
-/// slice keeps the accumulator model unchanged so the wiring is provably behavior-preserving.) If the
-/// group is momentarily drained, this read falls back to the owned recv rather than stalling.
-///
-/// # Errors
-///
-/// Returns the underlying `io::Error` from the recv (a dead/broken peer); the caller closes.
-pub async fn recv_batch(
-    rt: &IoUringRuntime,
-    stream: &mut TcpStream,
-    read_buf: &mut Vec<u8>,
-) -> io::Result<usize> {
-    if let Some(ring) = shard_fixed_ring() {
-        match recv_fixed(stream, &ring).await {
-            Some((Ok(n), buf)) => {
-                read_buf.extend_from_slice(&buf[..n]);
-                return Ok(n);
-            }
-            Some((Err(e), _)) => return Err(e),
-            // Drained (all buffers checked out by other in-flight reads on this shard): fall through
-            // to the owned recv for this one read rather than blocking.
-            None => {}
-        }
-    }
-    // Owned datapath (or drained fall-back): the io_uring owned-buffer recv into a FRESH buffer, then
-    // APPEND. Drop-safe -- the subscriber idle-wait's `select!` can cancel this without losing
-    // `read_buf`'s partial-frame carryover (a `mem::take(read_buf)` would strand it in the cancelled
-    // op). The registered-buffer fast path above already appends; this matches it on the cold path.
-    let res = rt.recv(stream, Vec::new()).await?;
-    read_buf.extend_from_slice(&res.buf[..res.n]);
-    Ok(res.n)
-}
-
-/// Send a complete reply batch, staging it through this shard's REGISTERED fixed buffer when the
-/// kernel selected a registered-buffer datapath AND the reply fits one buffer, else the owned send:
-/// the OneShotFixed WRITE tier, the reply-side analogue of [`recv_batch`]. It is the missing half of
-/// the OneShotFixed win -- [`recv_fixed`] already lands reads in the pre-registered slab, but replies
-/// were flushed via the owned [`IoUringRuntime::send`], which pins the reply buffer with the kernel
-/// per write. Staging through a pre-registered buffer removes that per-send pin (one memcpy into the
-/// slab replaces the per-write registration).
-///
-/// BEHAVIOR-PRESERVING: the output is byte-identical either way ([`send_fixed`] writes EXACTLY
-/// `data.len()` bytes; the stale-`init_len` hazard is handled there and regression-tested). It takes
-/// the owned buffer and hands it BACK for reuse exactly like [`IoUringRuntime::send`], so the fixed
-/// path adds no allocation and the owned fallback reuses the SAME buffer with no extra copy. A reply
-/// larger than one fixed buffer (`> ring.buf_size()`), or a momentarily drained slab, transparently
-/// falls back to the owned send.
-///
-/// # Errors
-///
-/// Returns the underlying `io::Error` from the write (a dead/broken peer); the caller closes.
-pub async fn send_batch(
-    rt: &IoUringRuntime,
-    stream: &mut TcpStream,
-    data: Vec<u8>,
-) -> io::Result<Vec<u8>> {
-    if let Some(ring) = shard_fixed_ring() {
-        match send_fixed(stream, &ring, &data).await {
-            // Fixed write done: hand the reply buffer back so the serve loop reuses its allocation.
-            Some(Ok(())) => return Ok(data),
-            Some(Err(e)) => return Err(e),
-            // Oversize (> one fixed buffer) or drained slab: fall through to the owned send with the
-            // SAME buffer (no extra allocation/copy), rather than staging.
-            None => {}
-        }
-    }
-    // Owned datapath (or fixed fall-back): the owned-buffer write, which hands the buffer back.
-    rt.send(stream, data).await
-}
-
-/// The tokio-uring backend's [`crate::BatchedRecvSend`]: delegate to the free `recv_batch`/
-/// `send_batch` above, which stage through the per-shard REGISTERED fixed-buffer slab (the
-/// OneShotFixed fast path) when the kernel selected it, else the owned recv/send.
-impl crate::BatchedRecvSend for IoUringRuntime {
-    fn recv_batch(
+/// The tokio-uring backend's batches go through this shard's REGISTERED fixed buffers when the
+/// kernel selected a registered-buffer datapath (the OneShotFixed fast path), else through owned
+/// buffers. What the client gets and what the serve loop sees is the same either way.
+impl BatchedRecvSend for IoUringRuntime {
+    /// A fixed read lands in a pre-registered buffer (no per-request page-pin -- the registered-read
+    /// win), and its bytes are appended to `read_buf`, so the partial-frame pipelining is that of the
+    /// other backends. (A zero-copy parse-IN-PLACE from the registered buffer is a further
+    /// optimization.) If the group is momentarily drained, this read falls back to an owned buffer
+    /// rather than stalling.
+    async fn recv_batch(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut UringTcpStream,
         read_buf: &mut Vec<u8>,
-    ) -> impl std::future::Future<Output = io::Result<usize>> {
-        recv_batch(self, stream, read_buf)
+    ) -> io::Result<usize> {
+        stream.receive(shard_fixed_ring(), read_buf).await
     }
 
-    fn send_batch(
-        &self,
-        stream: &mut TcpStream,
-        data: Vec<u8>,
-    ) -> impl std::future::Future<Output = io::Result<Vec<u8>>> {
-        send_batch(self, stream, data)
+    /// The reply is staged through a registered buffer if it fits one: that removes the per-send pin
+    /// (one memcpy into the slab replaces the per-write registration). The output is byte-identical
+    /// either way ([`send_fixed`] writes EXACTLY `data.len()` bytes; the stale-`init_len` hazard is
+    /// handled there and regression-tested). The owned buffer is handed BACK for reuse exactly like
+    /// [`IoUringRuntime::send`], so the fixed path adds no allocation. A reply larger than one fixed
+    /// buffer (`> ring.buf_size()`), or a momentarily drained slab, falls back to the owned send of
+    /// the SAME buffer.
+    async fn send_batch(&self, stream: &mut UringTcpStream, data: Vec<u8>) -> io::Result<Vec<u8>> {
+        if let Some(ring) = shard_fixed_ring() {
+            match send_fixed(stream.socket(), &ring, &data).await {
+                Some(Ok(())) => return Ok(data),
+                Some(Err(e)) => return Err(e),
+                None => {}
+            }
+        }
+        self.send(stream, data).await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FixedRing, recv_batch, recv_fixed, send_fixed};
+    use super::{FixedRing, recv_fixed, send_fixed};
     use crate::io_uring_rt::IoUringRuntime;
-    use crate::{Runtime, tokio_rt};
+    use crate::{BatchedRecvSend, Runtime, tokio_rt};
     use tokio_uring::net::TcpListener;
 
     /// `recv_batch` APPENDS successive reads onto `read_buf` (preserving a partial-frame carryover)
@@ -320,7 +257,7 @@ mod tests {
                 read_buf.extend_from_slice(b"CARRY");
                 // Read until the peer closes (EOF), appending every batch.
                 loop {
-                    let n = recv_batch(&rt, &mut stream, &mut read_buf).await.unwrap();
+                    let n = rt.recv_batch(&mut stream, &mut read_buf).await.unwrap();
                     if n == 0 {
                         break; // clean EOF
                     }
@@ -358,7 +295,7 @@ mod tests {
                 let (mut stream, _peer) = rt.accept(&listener).await.unwrap();
                 let mut read_buf = Vec::new();
                 loop {
-                    let n = recv_batch(&rt, &mut stream, &mut read_buf).await.unwrap();
+                    let n = rt.recv_batch(&mut stream, &mut read_buf).await.unwrap();
                     if n == 0 {
                         break;
                     }
@@ -400,7 +337,7 @@ mod tests {
                 let (stream, _peer) = runtime.accept(&listener).await.unwrap();
                 // Register a small per-shard fixed-buffer group and read the request INTO it.
                 let ring = FixedRing::register(8, 4096).unwrap();
-                let (res, buf) = recv_fixed(&stream, &ring)
+                let (res, buf) = recv_fixed(stream.socket(), &ring)
                     .await
                     .expect("a buffer was available (pool not drained)");
                 let n = res.unwrap();
@@ -446,7 +383,8 @@ mod tests {
                 let (stream, _peer) = runtime.accept(&listener).await.unwrap();
                 let ring = FixedRing::register(8, 4096).unwrap();
 
-                let (res, buf) = recv_fixed(&stream, &ring).await.expect("buffer available");
+                let received = recv_fixed(stream.socket(), &ring).await;
+                let (res, buf) = received.expect("buffer available");
                 let n = res.unwrap();
                 assert_eq!(&buf[..n], b"PING\r\n");
                 drop(buf);
@@ -454,12 +392,12 @@ mod tests {
                 // A reply that does NOT fit one buffer -> None (caller falls back to owned send).
                 let too_big = vec![b'x'; ring.buf_size() + 1];
                 assert!(
-                    send_fixed(&stream, &ring, &too_big).await.is_none(),
+                    send_fixed(stream.socket(), &ring, &too_big).await.is_none(),
                     "oversized reply must signal owned-send fall-back"
                 );
 
                 // The fitting reply is written from the registered slab.
-                send_fixed(&stream, &ring, b"+PONG\r\n")
+                send_fixed(stream.socket(), &ring, b"+PONG\r\n")
                     .await
                     .expect("fits + not drained")
                     .unwrap();
@@ -496,7 +434,8 @@ mod tests {
                 // ONE buffer: send_fixed necessarily reuses the buffer recv_fixed just filled, whose
                 // retained init_len is 20 -- the exact grow-only trap.
                 let ring = FixedRing::register(1, 4096).unwrap();
-                let (res, buf) = recv_fixed(&stream, &ring).await.expect("buffer available");
+                let received = recv_fixed(stream.socket(), &ring).await;
+                let (res, buf) = received.expect("buffer available");
                 let n = res.unwrap();
                 assert_eq!(
                     n, 20,
@@ -504,7 +443,7 @@ mod tests {
                 );
                 drop(buf);
                 // A 5-byte reply through that same buffer: must be exactly 5 bytes on the wire.
-                send_fixed(&stream, &ring, b"+OK\r\n")
+                send_fixed(stream.socket(), &ring, b"+OK\r\n")
                     .await
                     .expect("fits + not drained")
                     .unwrap();
@@ -549,7 +488,6 @@ mod tests {
     /// either path must satisfy the exact byte-for-byte flush contract the serve loop depends on.
     #[test]
     fn send_batch_round_trips_small_and_oversize_byte_identical() {
-        use super::send_batch;
         tokio_uring::start(async {
             let std_listener =
                 tokio_rt::bind_reuseport_std("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -566,12 +504,12 @@ mod tests {
                 let rt = IoUringRuntime::new();
                 let (mut stream, _peer) = rt.accept(&listener).await.unwrap();
                 // The returned buffer is handed back for reuse (like the owned send).
-                let reused = send_batch(&rt, &mut stream, small_c).await.unwrap();
+                let reused = rt.send_batch(&mut stream, small_c).await.unwrap();
                 assert_eq!(
                     reused, b"+PONG\r\n",
                     "send_batch hands the buffer back unmodified"
                 );
-                send_batch(&rt, &mut stream, big_c).await.unwrap();
+                rt.send_batch(&mut stream, big_c).await.unwrap();
             });
 
             let client = IoUringRuntime::new();

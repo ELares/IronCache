@@ -10,8 +10,8 @@
 //! the migration's foundation (#682, sub-slice 1a): a `Runtime` impl over the raw ring, proven by a
 //! round-trip + a cancel-safety test, cross-building for aarch64-musl. It is ADDITIVE + default-OFF
 //! (`io_uring_raw` feature) + Linux-gated, and it COEXISTS with the `io_uring` (tokio-uring) backend:
-//! it introduces no shared alias and is NOT wired into the serve loop in this slice (serve-loop
-//! wiring is a later slice), so both features may be enabled together.
+//! it introduces no shared alias, so both features may be enabled together. A server uses it when it is
+//! started with `runtime = io_uring_raw`.
 //!
 //! ## The async model (musl-clean, no blocking submit_and_wait)
 //!
@@ -31,12 +31,21 @@
 //! buffer; if it is dropped BEFORE its CQE, the buffer is NOT freed -- it is moved into the op's slab
 //! slot as [`Lifecycle::Ignored`], which owns it until the CQE lands and `complete` drops it. So a
 //! cancelled recv/send can never free memory the kernel still references (no use-after-free). This
-//! reproduces `tokio-uring`'s proven `Ignored` lifecycle, so the serve loop's cancel-on-drop
-//! assumptions stay true when the raw backend is later wired in.
+//! reproduces `tokio-uring`'s proven `Ignored` lifecycle.
+//!
+//! What a cancelled recv has got by then is lost. So the serve loop, which gives up waiting for a client
+//! whenever there is something else to do, receives with [`crate::BatchedRecvSend::recv_batch`]: there the
+//! connection keeps what comes, and an operation that is on its way.
+//!
+//! ## Closing a socket
+//!
+//! An operation names its socket by number, and the kernel only looks at the number when it takes the
+//! operation out of the queue. Once a socket is closed, the next connection gets its number. So before a
+//! [`RawUringTcpStream`] closes its socket, it hands over what is still in the queue.
 
 #![allow(clippy::module_name_repetitions)]
 
-use crate::{IoBuf, RecvResult, Runtime};
+use crate::{RecvResult, Runtime};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -45,7 +54,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
@@ -707,9 +716,19 @@ fn with_driver<R>(f: impl FnOnce(&mut Driver) -> R) -> R {
     })
 }
 
+/// Hand over to the kernel what is in the queue of this thread's driver, if it has one.
+fn flush_driver() {
+    DRIVER.with(|cell| {
+        if let Some(rc) = cell.borrow().as_ref() {
+            rc.borrow_mut().flush();
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // The op-future: push an SQE, park until the CQE, hand back the owned resource + result.
 // ---------------------------------------------------------------------------
+#[derive(Debug)]
 struct OpFuture<B: 'static> {
     idx: usize,
     /// The owned resource whose memory the SQE references (a buffer, a sockaddr box, ...). Held
@@ -880,17 +899,25 @@ pub struct RawUringTcpStream {
     /// The multishot recv `user_data` once `recv_batch` armed one for this connection (#513); `None`
     /// on the single-shot / not-yet-armed path. On drop, an armed multishot op is cancelled.
     mshot_ud: Option<u64>,
+    /// On a kernel without multishot: the read of `recv_batch` that is on its way.
+    reading: Option<OpFuture<Vec<u8>>>,
 }
 
 impl RawUringTcpStream {
+    /// `fd` must be a connected socket that nobody else owns.
+    fn new(fd: RawFd) -> Self {
+        RawUringTcpStream {
+            fd,
+            mshot_ud: None,
+            reading: None,
+        }
+    }
+
     /// Adopt an already-connected std socket (the acceptor hands off accepted sockets by fd, the
     /// same adoption the tokio-uring bootstrap does).
     #[must_use]
     pub fn from_std(stream: std::net::TcpStream) -> Self {
-        RawUringTcpStream {
-            fd: stream.into_raw_fd(),
-            mshot_ud: None,
-        }
+        Self::new(stream.into_raw_fd())
     }
 }
 
@@ -900,18 +927,32 @@ impl AsRawFd for RawUringTcpStream {
     }
 }
 
+impl AsFd for RawUringTcpStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: the socket stays open as long as `self` is there, and the result is gone by then.
+        unsafe { BorrowedFd::borrow_raw(self.fd) }
+    }
+}
+
 impl Drop for RawUringTcpStream {
     fn drop(&mut self) {
-        // Cancel an armed multishot recv BEFORE closing the fd (#513): its persistent slot lives in
-        // the Driver keyed by `mshot_ud`, and any buffers it still holds must return to the shared
-        // group. Cancel is keyed by user_data (not fd), so closing the fd next is safe -- the kernel
-        // terminates the op and `complete_multishot` reclaims its buffers on the terminal CQE.
+        // Cancel an armed multishot recv (#513): its persistent slot lives in the Driver keyed by
+        // `mshot_ud`, and any buffers it still holds must return to the shared group. Cancel is keyed
+        // by user_data (not fd), so closing the fd next is safe -- the kernel terminates the op and
+        // `complete_multishot` reclaims its buffers on the terminal CQE.
         if let Some(ud) = self.mshot_ud {
             with_driver(|d| d.cancel_multishot(ud));
         }
+        // A read cancels itself.
+        self.reading = None;
+        // Now the queue holds these cancellations, and possibly operations that name the socket. They
+        // have to be with the kernel before another connection can get the number.
+        flush_driver();
         // SAFETY: sole ownership of `fd` (adopted via `from_std`/accept, never duplicated), closed
-        // exactly once here. Matches the fd lifecycle of the tokio-uring backend's stream.
+        // exactly once here. The shutdown ends what could not be cancelled, and tells the peer: as long
+        // as an operation is under way, the socket stays open in the kernel.
         unsafe {
+            libc::shutdown(self.fd, libc::SHUT_RDWR);
             libc::close(self.fd);
         }
     }
@@ -1064,6 +1105,35 @@ fn set_nodelay_raw(fd: RawFd) {
     }
 }
 
+/// Start to read from the socket `fd` into the spare capacity of `buf`, STARTING AT its current length.
+fn start_read(fd: RawFd, mut buf: Vec<u8>) -> OpFuture<Vec<u8>> {
+    let start = buf.len();
+    buf.reserve(READ_WINDOW);
+    let cap = buf.capacity();
+    // SAFETY: `start <= len <= cap` after the reserve, so `add(start)` is in-bounds of the
+    // allocation and `cap - start` bytes there are owned, uninitialized spare capacity. The
+    // pointer is into the heap allocation, which does NOT move when `buf` (the Vec header) is
+    // moved into the op-future below, so it stays valid for the whole kernel read.
+    let ptr = unsafe { buf.as_mut_ptr().add(start) };
+    #[allow(clippy::cast_possible_truncation)]
+    let len = (cap - start) as u32;
+    let sqe = opcode::Read::new(types::Fd(fd), ptr, len).build();
+    OpFuture::submit(sqe, buf)
+}
+
+/// Make what came with a read that is done part of its buffer. Returns the buffer, and how many bytes that
+/// were.
+fn finish_read(res: io::Result<i32>, mut buf: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
+    let n = res? as usize; // Not negative, that would be an error.
+    // SAFETY: the kernel wrote exactly `n` bytes (the CQE result IS the byte count) into the spare
+    // capacity that `start_read` gave it, which began right after what was in the buffer. So those bytes
+    // are now initialized.
+    unsafe {
+        buf.set_len(buf.len() + n);
+    }
+    Ok((buf, n))
+}
+
 // ---------------------------------------------------------------------------
 // The Runtime impl.
 // ---------------------------------------------------------------------------
@@ -1109,7 +1179,7 @@ impl Runtime for RawIoUringRuntime {
         // Adopt the accepted fd into an OWNING stream BEFORE the fallible peer parse: if
         // `to_socket_addr` errors (a non-IP family), the early return then closes the fd via the
         // stream's Drop rather than leaking it. Match the other backends: disable Nagle.
-        let stream = RawUringTcpStream { fd, mshot_ud: None };
+        let stream = RawUringTcpStream::new(fd);
         let peer = owned.to_socket_addr()?;
         set_nodelay_raw(stream.fd);
         Ok((stream, peer))
@@ -1142,39 +1212,17 @@ impl Runtime for RawIoUringRuntime {
         // Transfer sole ownership of the connected fd from the op state to the stream.
         let connected_fd = owned.sock.into_raw_fd();
         set_nodelay_raw(connected_fd);
-        Ok(RawUringTcpStream {
-            fd: connected_fd,
-            mshot_ud: None,
-        })
+        Ok(RawUringTcpStream::new(connected_fd))
     }
 
     async fn recv(
         &self,
         stream: &mut Self::Stream,
-        mut buf: Self::Buf,
+        buf: Self::Buf,
     ) -> Result<RecvResult<Self::Buf>, Self::Error> {
-        // Owned-buffer APPEND, identical framing to the tokio + tokio-uring backends: read into the
-        // buffer's spare capacity STARTING AT its current length.
-        let start = IoBuf::len(&buf);
-        buf.reserve(READ_WINDOW);
-        let cap = buf.capacity();
-        // SAFETY: `start <= len <= cap` after the reserve, so `add(start)` is in-bounds of the
-        // allocation and `cap - start` bytes there are owned, uninitialized spare capacity. The
-        // pointer is into the heap allocation, which does NOT move when `buf` (the Vec header) is
-        // moved into the op-future below, so it stays valid for the whole kernel read.
-        let ptr = unsafe { buf.as_mut_ptr().add(start) };
-        #[allow(clippy::cast_possible_truncation)]
-        let len = (cap - start) as u32;
-        let sqe = opcode::Read::new(types::Fd(stream.fd), ptr, len).build();
-        let (res, mut buf) = OpFuture::submit(sqe, buf).await;
-        let n = res?;
-        #[allow(clippy::cast_sign_loss)] // `res?` already rejected negatives.
-        let n = n as usize;
-        // SAFETY: the kernel wrote exactly `n` bytes into `[start, start + n)` (the CQE result IS
-        // the byte count), and `start + n <= cap`, so those bytes are now initialized.
-        unsafe {
-            buf.set_len(start + n);
-        }
+        // Owned-buffer APPEND, identical framing to the tokio + tokio-uring backends.
+        let (res, buf) = start_read(stream.fd, buf).await;
+        let (buf, n) = finish_read(res, buf)?;
         Ok(RecvResult { buf, n })
     }
 
@@ -1233,8 +1281,8 @@ impl Runtime for RawIoUringRuntime {
 /// Run `fut` to completion on a fresh raw io_uring runtime pinned to the CURRENT thread: build a
 /// tokio current-thread runtime + `LocalSet`, install this thread's [`Driver`] (one ring), spawn the
 /// completion-drain task, register the submit-on-park flush, and block on `fut`. This is the raw
-/// analog of `tokio_uring::start`; the per-shard serve loop runs inside it (in a later slice). The
-/// caller must be on a thread with no other tokio runtime.
+/// analog of `tokio_uring::start`; the per-shard serve loop runs inside it. The caller must be on a
+/// thread with no other tokio runtime.
 ///
 /// # Panics
 ///
@@ -1278,13 +1326,7 @@ pub fn raw_uring_start<F: Future>(fut: F) -> F::Output {
         // reach it through the thread-local (a captured `Rc<RefCell<Driver>>` is `!Send`, which the
         // `on_thread_park` bound forbids). Before install (an early park ahead of the first poll)
         // there is nothing to flush -- no-op.
-        .on_thread_park(|| {
-            DRIVER.with(|cell| {
-                if let Some(rc) = cell.borrow().as_ref() {
-                    rc.borrow_mut().flush();
-                }
-            });
-        })
+        .on_thread_park(flush_driver)
         .build()
         .expect("failed to build the raw io_uring current-thread runtime");
 
@@ -1334,49 +1376,6 @@ pub fn raw_uring_start<F: Future>(fut: F) -> F::Output {
     });
     drop(driver);
     out
-}
-
-// ---------------------------------------------------------------------------
-// Stream socket-option / address helpers (the raw analogs of the tokio-uring backend's
-// `set_keepalive_uring` / `peer_local_addrs`). `RawUringTcpStream` exposes only its fd, so borrow it
-// through a temporary std stream and `into_raw_fd` it back to AVOID closing the fd the raw stream
-// still owns. These live here (not in `ironcache`) because the borrow needs `unsafe`, which the
-// `ironcache` crate forbids.
-// ---------------------------------------------------------------------------
-
-/// Apply `SO_KEEPALIVE` (idle `secs`; `0` DISABLES) to a raw stream at accept, without taking
-/// ownership of its fd. Mirrors [`crate::io_uring_rt::set_keepalive_uring`]. Errors ignored.
-pub fn set_keepalive_raw(stream: &RawUringTcpStream, secs: u64) {
-    let raw = stream.fd;
-    // SAFETY: `raw` is the valid open TCP socket fd owned by `stream` for this borrow; the std
-    // stream is `into_raw_fd`'d back so it does NOT close the fd the raw stream still owns.
-    let s = unsafe { std::net::TcpStream::from_raw_fd(raw) };
-    {
-        let sock = socket2::SockRef::from(&s);
-        if secs == 0 {
-            let _ = sock.set_keepalive(false);
-        } else {
-            let _ = sock.set_keepalive(true);
-            let _ = sock.set_tcp_keepalive(
-                &socket2::TcpKeepalive::new().with_time(std::time::Duration::from_secs(secs)),
-            );
-        }
-    }
-    let _ = s.into_raw_fd();
-}
-
-/// Read the `(peer, local)` addresses of a raw stream as display strings (for `CLIENT INFO`),
-/// without taking ownership of its fd. Mirrors [`crate::io_uring_rt::peer_local_addrs`]. A failure
-/// yields an empty string (the addresses are cosmetic).
-#[must_use]
-pub fn peer_local_addrs_raw(stream: &RawUringTcpStream) -> (String, String) {
-    let raw = stream.fd;
-    // SAFETY: as in `set_keepalive_raw` -- borrow only, `into_raw_fd` relinquishes without closing.
-    let s = unsafe { std::net::TcpStream::from_raw_fd(raw) };
-    let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let local = s.local_addr().map(|a| a.to_string()).unwrap_or_default();
-    let _ = s.into_raw_fd();
-    (peer, local)
 }
 
 /// The owned resource for an in-flight `writev` (#515 P1): the iovec ARRAY (whose base pointer the
@@ -1507,13 +1506,17 @@ impl crate::BatchedRecvSend for RawIoUringRuntime {
             })
             .await;
         }
-        // Fallback (older kernel, no multishot): single-shot owned recv into a FRESH buffer, then
-        // APPEND. This is DROP-SAFE -- the subscriber idle-wait's `select!` can cancel this recv
-        // without losing `read_buf`'s partial-frame carryover (a `mem::take(read_buf)` would strand
-        // the carryover in the cancelled op). One copy on this cold path; the fast paths never take it.
-        let res = self.recv(stream, Vec::new()).await?;
-        read_buf.extend_from_slice(&res.buf[..res.n]);
-        Ok(res.n)
+        // Fallback (older kernel, no multishot): a single-shot read into a FRESH buffer, then APPEND. One
+        // that was given up is still on its way, and this goes on with it.
+        let fd = stream.fd;
+        let reading = stream
+            .reading
+            .get_or_insert_with(|| start_read(fd, Vec::new()));
+        let (res, buf) = reading.await;
+        stream.reading = None;
+        let (buf, n) = finish_read(res, buf)?;
+        read_buf.extend_from_slice(&buf);
+        Ok(n)
     }
 
     async fn send_batch(
@@ -1631,7 +1634,6 @@ mod raw_uring_bootstrap {
     use crate::tokio_rt::listener_for;
     use std::cell::Cell;
     use std::future::Future;
-    use std::os::fd::{FromRawFd, IntoRawFd};
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1803,14 +1805,8 @@ mod raw_uring_bootstrap {
                 maybe = conn_rx.recv() => {
                     match maybe {
                         Some(std_stream) => {
-                            // Adopt onto THIS shard's ring. Round-trip the fd so exactly one owner
-                            // closes it (the raw stream); the socket's non-blocking flag is
+                            // Adopt onto THIS shard's ring. The socket's non-blocking flag is
                             // irrelevant to io_uring submissions (the ring drives readiness).
-                            let raw = std_stream.into_raw_fd();
-                            // SAFETY: `raw` is a valid open TCP socket fd just handed off by the
-                            // acceptor and retained nowhere else; the rewrap transfers sole
-                            // ownership to the raw stream.
-                            let std_stream = unsafe { std::net::TcpStream::from_raw_fd(raw) };
                             let stream = RawUringTcpStream::from_std(std_stream);
                             let fut = serve(
                                 RawIoUringRuntime::new(),
@@ -1857,6 +1853,12 @@ mod raw_uring_bootstrap {
     }
 }
 
+/// Receive like on a kernel without multishot, from now on.
+#[cfg(test)]
+pub(crate) fn without_multishot() {
+    with_driver(|d| d.multishot_ok = false);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1864,7 +1866,6 @@ mod tests {
     };
     use crate::Runtime;
     use std::io::{Read, Write};
-    use std::os::fd::{FromRawFd, IntoRawFd};
 
     /// A connected loopback socket PAIR without a listener/accept: bind a std listener, connect to
     /// it from a helper thread, accept the peer, and return the two ends. Lets the recv/send tests
@@ -1876,12 +1877,7 @@ mod tests {
         let (server, _peer) = listener.accept().unwrap();
         // The server end is driven by the raw runtime; the client end stays a plain std socket the
         // test reads/writes synchronously from the main thread.
-        let server_fd = server.into_raw_fd();
-        // SAFETY: `server_fd` is a freshly-accepted, sole-owned socket fd; adopt it as the raw
-        // stream (which becomes its sole owner + closer).
-        let raw =
-            unsafe { RawUringTcpStream::from_std(std::net::TcpStream::from_raw_fd(server_fd)) };
-        (raw, client)
+        (RawUringTcpStream::from_std(server), client)
     }
 
     /// recv APPENDS after a carryover prefix (proving `set_len(start + n)`, not `set_len(n)`), and
@@ -2214,6 +2210,27 @@ mod tests {
                 "all concurrent recvs completed (no submit starvation)"
             );
             drop(clients);
+        });
+    }
+
+    /// The next connection can get the number of a socket as soon as that is closed. So by then nothing
+    /// may be left in the queue that names it.
+    #[test]
+    fn a_socket_is_closed_with_an_empty_queue() {
+        use crate::BatchedRecvSend;
+        use crate::uring_tests::begin;
+        raw_uring_start(async {
+            let rt = RawIoUringRuntime::new();
+            let (mut server, mut client) = socket_pair();
+            begin(rt.recv_batch(&mut server, &mut Vec::new())).await;
+            begin(rt.send(&mut server, b"the end".to_vec())).await;
+            assert!(with_driver(|d| !d.ring.submission().is_empty()));
+            drop(server);
+            assert!(with_driver(|d| d.ring.submission().is_empty()));
+            // The client may or may not have got the message.
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).unwrap();
+            assert!(b"the end".starts_with(&received));
         });
     }
 

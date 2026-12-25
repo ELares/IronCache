@@ -16,8 +16,9 @@
 //!   channel; back-pressure is await-on-full).
 //! - [`run_drain_loop`]: the per-shard consumer the bootstrap spawns on each shard's
 //!   LocalSet; it runs each unit of remote work against THIS shard's thread-locals.
-//! - [`dispatch_via`]: the home-core side that enqueues work to the owning shard and
-//!   awaits the oneshot reply, then encodes on the home core with the home proto.
+//! - [`dispatch_via_send_owned`], [`dispatch_batch_send`]: the home-core side that enqueues work to
+//!   the owning shard. The serve loop awaits the oneshot replies, then encodes them on the home core
+//!   with the home proto ([`encode_hop_reply`]).
 //!
 //! ## Borrow discipline (critical, ADR-0002/0005)
 //!
@@ -68,7 +69,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// The bounded depth of each shard's cross-shard inbound queue (COORDINATOR.md #107).
 ///
 /// A bounded channel gives back-pressure for free: when a shard's queue is full, the
-/// enqueuing home core AWAITS in [`dispatch_via`] until the owning shard drains one,
+/// enqueuing home core AWAITS in [`Inbox::send`] until the owning shard drains one,
 /// rather than growing an unbounded backlog under a cross-shard hot-key flood. 1024 is a
 /// deliberate first cut: deep enough that a momentary burst does not serialize home
 /// cores, shallow enough to bound memory. A fast `-BUSY`-style rejection threshold (fail
@@ -338,8 +339,7 @@ pub(crate) async fn turn(touches: impl Fn() -> LockSet) -> Result<Option<Held>, 
     Ok(held)
 }
 
-/// The receiver end of a single deferred cross-shard hop (from [`dispatch_via_send`]); the serve
-/// loop parks a run of these and drains them together via [`finish_hop`].
+/// The receiver end of a single cross-shard hop (from [`dispatch_via_send_owned`]).
 pub type HopReceiver = oneshot::Receiver<ShardReply>;
 
 /// The out-param `route_and_dispatch` sets to tell the serve loop whether the command was DEFERRED
@@ -418,7 +418,7 @@ pub fn build_cutover_control(
 /// This is the SAMPLING side of the inbox-depth gauge: it is read ONLY at `/metrics` scrape time
 /// (the cold observability path), NEVER on the hop hot path. The tokio mpsc channel already tracks
 /// its own length, so this needs no per-enqueue/dequeue atomic and adds ZERO cost to
-/// [`dispatch_via_send`] / [`run_drain_loop`] -- the reason inbox depth is SAMPLED rather than
+/// [`Inbox::send`] / [`run_drain_loop`] -- the reason inbox depth is SAMPLED rather than
 /// counted (the four-series design in #556). `capacity()` counts free slots (queued items plus any
 /// outstanding reserved permits); the coordinator only ever uses plain `send().await` (no long-lived
 /// permits), so `max_capacity - capacity` equals the queued-item count in practice.
@@ -1270,60 +1270,18 @@ pub fn run_local_whole_keyspace(ctx: &ServerContext, request: &Request, db: u32)
     }
 }
 
-/// The HOME-CORE side of a cross-shard hop (COORDINATOR.md #107): enqueue `request` to
-/// the shard that owns its key, await the reply, and encode it on the home core with the
-/// home connection's `proto`.
-///
-/// Build a oneshot, send the [`ShardWork`] to `inbox[target]` (AWAITS if that shard's
-/// queue is full -- the back-pressure), then await the reply. If the send fails or the
-/// oneshot errs (the owning shard's drain loop is gone, e.g. during shutdown), encode a
-/// proto-shaped error so the connection gets a well-formed reply rather than a hang.
-///
-/// The home core does NOT re-apply `reply.deltas` (the owning shard already folded the
-/// data deltas into its own counters); attributing the issuing connection's
-/// `commands_processed` is the serve loop's job (it does so the same way for the local
-/// fast path), so this function only produces the encoded reply bytes.
-pub async fn dispatch_via(
-    inbox: &Inbox,
-    target: usize,
-    request: &Request,
-    db: u32,
-    out: &mut Vec<u8>,
-    proto: ProtoVersion,
-) {
-    // The full hop = the SEND half then the AWAIT half, back to back (the non-pipelined path).
-    let rx = dispatch_via_send(inbox, target, request, db).await;
-    finish_hop(rx, out, proto).await;
-}
-
 /// The SEND half of a cross-shard hop (COORDINATOR.md #107): build the oneshot, enqueue the
 /// [`ShardWork`] to `inbox[target]`, and return the reply receiver WITHOUT awaiting it -- so a
 /// PIPELINE of hops can be issued back-to-back (the owner is a single FIFO consumer that drains the
-/// whole run) and their replies awaited together in [`finish_hop`], collapsing N serialized
-/// round-trips into one. This is the same enqueue-all-then-await-all shape [`fan_out_all`] already
-/// uses. Returns `None` if the owning shard's receiver is gone (shutdown / shard died); the caller
-/// records that and [`finish_hop`] encodes the shard-unavailable error IN ORDER at assembly time.
+/// whole run) and their replies awaited together, collapsing N serialized round-trips into one. This is
+/// the same enqueue-all-then-await-all shape [`fan_out_all`] already uses. Returns `None` if the owning
+/// shard's receiver is gone (shutdown / shard died); the caller answers the hop with the
+/// shard-unavailable error then ([`encode_hop_reply`]), rather than hang.
 ///
-/// `send().await` still applies the bounded-queue back-pressure (suspends only if the owner's queue
-/// is full), exactly as the non-pipelined path did.
-pub async fn dispatch_via_send(
-    inbox: &Inbox,
-    target: usize,
-    request: &Request,
-    db: u32,
-) -> Option<oneshot::Receiver<ShardReply>> {
-    let (tx, rx) = oneshot::channel::<ShardReply>();
-    let work = ShardWork::Single {
-        // Clone is cheap: Request is Vec<Bytes> (refcounted buffers).
-        request: request.clone(),
-        db,
-        reply: tx,
-    };
-    inbox.send(target, work).await.then_some(rx)
-}
-
-/// As [`dispatch_via_send`] but takes the request BY VALUE (no clone) -- used by the #674 drain, which
-/// already owns the request clone it grouped into a per-shard bucket. `None` = owner gone at send.
+/// `send().await` applies the bounded-queue back-pressure (suspends only if the owner's queue is full).
+///
+/// The home core does NOT re-apply the reply's deltas (the owning shard already folded them into its own
+/// counters); attributing the issuing connection's `commands_processed` is the router's job.
 pub async fn dispatch_via_send_owned(
     inbox: &Inbox,
     target: usize,
@@ -1359,38 +1317,13 @@ pub async fn dispatch_batch_send(
     inbox.send(target, work).await.then_some(rx)
 }
 
-/// The AWAIT half of a cross-shard hop: await the reply from [`dispatch_via_send`] and encode it
-/// into `out` with the home connection's `proto`. A `None` receiver (owner already gone at send) or
-/// an oneshot error (owner died mid-flight) both encode the proto-shaped shard-unavailable error --
-/// byte-identical to the fused [`dispatch_via`]. The home core deliberately does NOT re-apply
-/// `reply.deltas` (the owning shard already folded those data counters into its own `ShardState`;
-/// applying them here too would double-count); the issuing connection's `commands_processed` is
-/// bumped by the serve loop, matching the local fast path.
-pub async fn finish_hop(
-    rx: Option<oneshot::Receiver<ShardReply>>,
-    out: &mut Vec<u8>,
-    proto: ProtoVersion,
-) {
-    match rx {
-        Some(rx) => match rx.await {
-            Ok(reply) => {
-                let _ = &reply.deltas;
-                encode_into(out, &reply.value, proto);
-            }
-            Err(_) => encode_into(out, &Value::error(shard_unavailable_error()), proto),
-        },
-        None => encode_into(out, &Value::error(shard_unavailable_error()), proto),
-    }
-}
-
 /// The receiver for a coalesced [`ShardWork::Batch`] (#674): one [`ShardReply`] per request, in order.
 pub type BatchReceiver = oneshot::Receiver<Vec<ShardReply>>;
 
 /// Encode ONE already-awaited, demuxed hop reply into `out` (the #674 coalescing drain): `Some(value)`
 /// encodes it with `proto`; `None` (the owning shard was gone, or a short batch reply) encodes the
-/// proto-shaped shard-unavailable error IN ORDER -- byte-identical to [`finish_hop`]'s paths. The
-/// caller has already awaited the (batched) reply and pulled this hop's `Value` out of it in wire
-/// order, so this is the pure encode step.
+/// proto-shaped shard-unavailable error IN ORDER. The caller has already awaited the (batched) reply
+/// and pulled this hop's `Value` out of it in wire order, so this is the pure encode step.
 pub fn encode_hop_reply(value: Option<Value>, out: &mut Vec<u8>, proto: ProtoVersion) {
     match value {
         Some(v) => encode_into(out, &v, proto),
@@ -1405,7 +1338,7 @@ pub fn encode_hop_reply(value: Option<Value>, out: &mut Vec<u8>, proto: ProtoVer
 /// encoding. On a send/await failure (the owning shard's drain loop is gone) it returns
 /// the shard-unavailable error [`Value`] so the caller still produces a well-formed reply.
 ///
-/// Like [`dispatch_via`], the home core does NOT re-apply the reply's deltas (the owning
+/// Like for every hop, the home core does NOT re-apply the reply's deltas (the owning
 /// shard already folded them); the serve loop bumps the issuing connection's
 /// `commands_processed` separately.
 pub async fn dispatch_one_value(inbox: &Inbox, target: usize, request: &Request, db: u32) -> Value {
@@ -1457,7 +1390,7 @@ pub async fn run_on_owner(
 /// shard's drain loop runs on a SEPARATE LocalSet / core and answers `__ICEXISTS` in [`run_remote`]
 /// (a synchronous `contains_live` read that holds no borrow across an `.await`), so the awaiting
 /// source shard never blocks the owner's progress and the owner never re-enters the source. This is
-/// byte-for-byte the [`dispatch_via`] / [`dispatch_one_value`] pattern that Stage 1 routing already
+/// byte-for-byte the [`dispatch_one_value`] pattern that Stage 1 routing already
 /// proved deadlock-free; the presence verb is just a different, side-effect-free unit of work.
 ///
 /// On a dead owner shard (send error / cancelled oneshot, only at shutdown or a shard panic) it
@@ -1489,7 +1422,7 @@ pub async fn presence_via(inbox: &Inbox, target: usize, key: &[u8], db: u32) -> 
 /// command across ALL `n_shards` shards and gather the per-shard replies, paired by shard
 /// index (COORDINATOR.md #107, the whole-keyspace fan-out). The home core MERGES the
 /// returned partials per command (DBSIZE sums, KEYS concatenates, FLUSH all-OK, RANDOMKEY
-/// picks one); SCAN uses the single-target [`dispatch_via`] instead (it hops to ONE shard
+/// picks one); SCAN uses the single-target [`dispatch_one_value`] instead (it hops to ONE shard
 /// per call, so fan-out is overkill for it).
 ///
 /// The HOME shard (`home`) runs LOCALLY and SYNCHRONOUSLY via the `local` closure (the

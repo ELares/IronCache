@@ -31,8 +31,7 @@ use crate::{IoBuf, RecvResult};
 use arc_swap::ArcSwap;
 use rustls_pki_types::pem::PemObject;
 use std::io;
-use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -319,40 +318,6 @@ impl ClientStream {
         ClientStream::Plain(tcp)
     }
 
-    /// The peer (client) address, for `CLIENT INFO`. Mirrors `TcpStream::peer_addr` on
-    /// both variants (the TLS variant reads it off the wrapped TCP socket).
-    ///
-    /// # Errors
-    ///
-    /// Propagates the underlying socket error.
-    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        match self {
-            ClientStream::Plain(s) => s.peer_addr(),
-            ClientStream::Tls(s) => s.get_ref().0.peer_addr(),
-        }
-    }
-
-    /// The local (server) address, for `CLIENT INFO`. Mirrors `TcpStream::local_addr`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the underlying socket error.
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        match self {
-            ClientStream::Plain(s) => s.local_addr(),
-            ClientStream::Tls(s) => s.get_ref().0.local_addr(),
-        }
-    }
-
-    /// The number of the socket, for `CLIENT INFO`.
-    #[must_use]
-    pub fn fd(&self) -> i32 {
-        match self {
-            ClientStream::Plain(s) => s.as_raw_fd(),
-            ClientStream::Tls(s) => s.get_ref().0.as_raw_fd(),
-        }
-    }
-
     /// Wait for what the peer sends next, add it to `buf`, and return how many bytes that were. 0 means
     /// that the peer has closed the connection.
     ///
@@ -387,6 +352,16 @@ impl ClientStream {
         }
         buf.clear();
         Ok(buf)
+    }
+}
+
+/// The TCP connection, also below TLS.
+impl AsFd for ClientStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            ClientStream::Plain(s) => s.as_fd(),
+            ClientStream::Tls(s) => s.get_ref().0.as_fd(),
+        }
     }
 }
 
@@ -969,12 +944,9 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let (ready, server_waits) = tokio::sync::oneshot::channel();
             let server = tokio::task::spawn_local(async move {
-                let (tcp, _peer) = listener.accept().await.unwrap();
+                let (tcp, peer) = listener.accept().await.unwrap();
                 let mut s = ClientStream::plain(tcp);
-                assert!(s.fd() >= 0);
-                // peer/local addr work on the plain variant.
-                assert!(s.peer_addr().is_ok());
-                assert!(s.local_addr().is_ok());
+                assert_eq!(crate::addresses(&s), (peer.to_string(), addr.to_string()));
                 // What is there already stays, and nothing gets lost if we stop waiting.
                 let mut buf = b"rest of ".to_vec();
                 let waited = tokio::time::timeout(Duration::from_millis(1), s.receive(&mut buf));
@@ -1050,6 +1022,9 @@ mod tests {
                 accept_tls(&acceptor, accept().await).await
             });
             let mut server = server.unwrap();
+            let client_addr = client.get_ref().0.local_addr().unwrap();
+            let both_ends = (client_addr.to_string(), addr.to_string());
+            assert_eq!(crate::addresses(&server), both_ends);
             let both = async { tokio::join!(server.send(vec![7; LEN]), read_slowly(client, LEN)) };
             let (sent, ()) = tokio::time::timeout(patience, both)
                 .await

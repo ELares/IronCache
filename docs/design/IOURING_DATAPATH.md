@@ -96,57 +96,55 @@ low-level binding is the `io-uring` crate [io-uring-crate-version].
 - A benchmark shows reduced syscalls/op versus the epoll baseline (#26 host
   sensitivity, runtime-bakeoff.md).
 
-## Implementation status (PROD-10 v1)
+## Implementation status
 
-The OPTIONAL io_uring backend has landed as an ADDITIVE, DEFAULT-OFF Linux path behind the
-`io_uring` Cargo feature (in `ironcache-runtime`, target-gated to Linux) plus a `runtime =
-"tokio" | "io_uring"` config knob (TOML / `IRONCACHE_RUNTIME` / `--runtime`, default `tokio`):
+There are two backends, both for Linux only. Each needs a Cargo feature of its name, which is off by
+default, and has to be chosen at boot: `runtime = "io_uring"` or `"io_uring_raw"` in the configuration
+(also `IRONCACHE_RUNTIME` and `--runtime`). The default is `tokio`.
 
-- A new `Runtime` impl `ironcache_runtime::io_uring_rt::IoUringRuntime` over `tokio-uring`
-  (one current-thread io_uring per shard thread), satisfying the SAME `Runtime` trait the tokio
-  backend does. The owned-buffer `recv`/`send` map directly onto `tokio_uring`'s owned-buffer
-  `read`/`write_all`; `recv` APPENDS via `buf.slice(start..)` so it matches the tokio backend's
-  framing. The pure engine + the determinism Env seam + the DST are UNTOUCHED (io_uring is purely
-  a production `Runtime` impl).
-- A per-shard io_uring bootstrap `run_shards_uring` mirroring the tokio bootstrap's shared-nothing
-  topology (one userspace acceptor round-robins accepted sockets to per-shard channels; each shard
-  thread runs `tokio_uring::start` and adopts its connections onto its own ring).
-- Boot selection (in the binary's `run_server_observed`): `runtime = io_uring` is honored ONLY on
-  a Linux build with the feature AND with TLS off; in every other case the boot logs a one-line
-  fallback and uses the tokio backend, so the default build + non-Linux + TLS are byte-unchanged
-  and selecting io_uring can never fail to start a node.
-- The default (no-feature) build never pulls `tokio-uring`/`io-uring`; the pure-Rust `io-uring`
-  binding needs no liburing/C library, so the static-musl default artifact is unaffected.
+| | `io_uring` (#28, #284) | `io_uring_raw` (#682) |
+|---|---|---|
+| Built on | `tokio-uring` | the `io-uring` crate, with a driver of its own |
+| In the released Linux binaries and images | no, it does not build with musl | yes |
+| Receives | one read at a time, into 64 registered buffers of 16 KiB per shard | multishot, into 256 provided buffers of 16 KiB per shard (#513) |
+| If the kernel cannot do that | one read at a time, into other memory | the same |
+| Large values that a `GET` finds (#515) | are put into the reply when it is sent | are sent right out of the store |
 
-Deferred to a Linux soak (NOT in v1, no throughput claim made): the registered fixed-buffer slab +
-buffer groups, multishot accept/recv with the startup probe and one-shot fallback, the shared
-persistence write path, and the epoll-vs-io_uring benchmark.
+- If the binary or the kernel does not have what was chosen, or with TLS, the server uses tokio and logs
+  why. So the choice does not keep a node from starting. Only the mode `shard-owners` is refused with it,
+  because the io_uring servers listen on a single port.
+- Each shard has a ring of its own. One thread accepts the connections and hands them to the shards in
+  turn, as with tokio.
+- [COALESCING_REBENCH.md](../bench/COALESCING_REBENCH.md) compares all three. io_uring is ahead of tokio
+  with very deep pipelines (+37% at depth 32) and behind it otherwise (about 8% without pipelining).
 
-The io_uring serve loop's per-connection behavior is now at parity with the tokio loop except where
-explicitly noted, and every path is SAFE (a defined reply, no hang, no silent drop, close-on-shed):
+Not built: multishot accept, TLS over io_uring, parsing a request where the kernel has put it (it is
+copied into the connection's buffer once), and the shared write path for persistence.
 
-- PUB/SUB push-while-idle: FULLY WIRED. A subscriber's idle wait `select!`s the per-connection push
-  channel alongside the io_uring `recv`, so a published message is delivered PROMPTLY mid-idle (not
-  silently dropped, not deferred to the next command). Queued pushes coalesce into one write; the
-  publisher's SHED back-pressure signal is observed both in the idle `select!` and at the post-batch
-  top of the loop, so a flooded subscriber is CLOSED rather than accumulating forever.
-- Blocking commands (BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOPMIN/BZPOPMAX/BZMPOP/WAIT): the
-  io_uring loop replies IMMEDIATELY rather than parking. The non-blocking attempt runs; if it would
-  block (every key empty / WAIT quorum not yet met) the loop writes the command's immediate
-  non-blocking reply (the BLPOP-family nil-array, WAIT's current in-sync replica count) instead of
-  leaving the output empty -- so the client never hangs. LIMITATION: true block-until-data (parking
-  past the first attempt) is NOT yet supported on the io_uring path; it is a documented follow-up
-  (it needs a `select!` over the io_uring `recv` future whose cancel-on-drop semantics want a Linux
-  soak to validate). On the tokio path clients wait (BLOCKING_COMMANDS.md).
-- CLIENT KILL, CLIENT UNPAUSE, the idle `timeout` and the stop of the server reach a connection at once,
-  whatever it waits for, as in the tokio loop.
-- CLIENT PAUSE: holds up the same commands as in the tokio loop. LIMITATION: the connection does not
-  read during the pause, since giving up a `recv` could lose what it has received. So if the client
-  leaves in the meantime, the command that was held up still runs when the pause is over.
+### One loop serves every connection
 
-A CI job (`io-uring` in `.github/workflows/rust.yml`, ubuntu) builds + clippy-lints + tests the
-feature; the io_uring serve loop additionally cross-compile-checks against an aarch64-linux target
-during development since it cannot run on macOS.
+`serve_connection` is the same for all of them. They only differ in how they receive and send
+(`Connection` in `crates/ironcache/src/connection.rs`): there is one kind for tokio, with and without TLS,
+and one for both io_uring backends. So messages, blocking commands, `CLIENT PAUSE`, `CLIENT KILL`, the
+limits of a connection and the stop of the server work in the same way, and the tests for them run with
+each backend (`also_with_io_uring!`).
+
+While a connection waits for its client, something else can come first: a message, an element for a
+blocking command, or the end of a pause. The loop then gives up receiving, and begins again later. But an
+io_uring operation goes on when nobody waits for it any more. So the loop relies on two things
+(`BatchedRecvSend`):
+
+- **To give up receiving loses nothing.** Otherwise what the client sends next would end up in a buffer
+  that nobody looks at. A read that is on its way belongs to the stream, and to receive again means to wait
+  for the same one. With multishot, what has arrived stays in the queue of the connection.
+- **A stream that is dropped is closed at once.** An operation that is on its way keeps its socket open,
+  until the client sends something or leaves. That is why a stream calls `shutdown(2)` first, which ends
+  them all; what has been sent before still arrives. The raw backend also gives the kernel what is in its
+  queue before that. The operations in there only have the number of the socket, and the next connection
+  can get the same one.
+
+A CI job (`io-uring` in `.github/workflows/rust.yml`) builds the first backend and tests it by itself. The
+job `test (ubuntu-latest)` tests both, also with whole servers.
 
 ## References
 

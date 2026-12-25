@@ -562,9 +562,9 @@ fn moved_if_unowned(
 /// out of the serve loop so the connection loop stays small; the routing decision is:
 ///
 /// - KEYED (single/multi) command whose key(s) ALL resolve to ONE shard -> that shard:
-///   the LOCAL fast path (sync `handle_request`) when it is home, else a single remote HOP
-///   ([`coordinator::dispatch_via`]). A key-SPANNING multi-key command stays HOME (the
-///   documented Stage 2 fan-out gap).
+///   the LOCAL fast path (sync `handle_request`) when it is home, else a single remote HOP,
+///   which the serve loop sends ([`coordinator::HopOutcome::Deferred`]). A key-SPANNING
+///   multi-key command stays HOME (the documented Stage 2 fan-out gap).
 /// - WHOLE-KEYSPACE (KEYS/SCAN/DBSIZE/FLUSHALL/FLUSHDB/RANDOMKEY) -> SCATTER-GATHER across
 ///   ALL shards so it covers the WHOLE keyspace (not just the home shard's ~1/N): SCAN is a
 ///   single-shard-per-call COMPOSITE-cursor walk ([`crate::whole_keyspace::scan_cross_shard`]),
@@ -765,13 +765,9 @@ pub(crate) async fn route_and_dispatch(
     plan: RoutePlan,
     out: &mut Vec<u8>,
     block_request: &mut Option<BlockPark>,
-    // CROSS-SHARD HOP OVERLAP (#8): when `defer_hops` is true (the tokio serve loop opts in), a
-    // single-target remote hop ENQUEUES its ShardWork and returns the reply receiver via
-    // `deferred_hop` INSTEAD of awaiting it inline -- so a pipeline of hops runs concurrently (the
-    // owner drains the run FIFO) rather than N serialized round-trips. The caller parks the receiver
-    // and drains it in order. When `defer_hops` is false (io_uring loop, or any non-pipelined caller)
-    // the hop is awaited inline exactly as before and `deferred_hop` stays `None` -- byte-identical.
-    defer_hops: bool,
+    // CROSS-SHARD HOP OVERLAP (#8): a single-target remote hop is not sent here. It is only noted in
+    // this, and the caller parks it and sends the whole run together -- so a pipeline of hops runs
+    // concurrently (the owner drains the run FIFO) rather than as N serialized round-trips.
     deferred_hop: &mut coordinator::HopOutcome,
 ) -> bool {
     // -- THE GLOBAL SERVE GATE (#391 PR-5 streamed live-cutover). Until THIS process has COMMITTED the
@@ -816,7 +812,7 @@ pub(crate) async fn route_and_dispatch(
     // EVERY client command reaches dispatch THROUGH this router, so gating here closes -- in one
     // place -- the whole class of auth-bypass holes that existed when the gate lived DOWNSTREAM in
     // `dispatch_inner` (which the router's early-returning forks never reach):
-    //   * a GET/SET on a FOREIGN-shard key (the `coordinator::dispatch_via` remote hop below),
+    //   * a GET/SET on a FOREIGN-shard key (the remote hop below),
     //   * the whole-keyspace fan-outs (KEYS/SCAN/DBSIZE/FLUSHDB/FLUSHALL/RANDOMKEY),
     //   * the multi-key + spanning-combine scatter-gather fan-outs,
     //   * the CLUSTER topology mutators (MEET/FORGET/ADDSLOTS/SETSLOT/DELSLOTS/REPLICATE/
@@ -1278,28 +1274,24 @@ pub(crate) async fn route_and_dispatch(
             false
         }
         Place::Shard(target) => {
-            // REMOTE keyed hop: enqueue to the owning shard, encode its reply here. The owning shard
-            // folded the data counters; here we only attribute commands_processed.
+            // REMOTE keyed hop: the owning shard runs it and folds the data counters; here we only
+            // attribute commands_processed.
             // What the command does to the data is followed up there too (`coordinator::follow_up`).
             state_rc.borrow_mut().counters.on_command();
             // COORDINATOR HOP OBSERVABILITY (#556, the #517 zero-hop measurement harness): THIS shard is
             // about to DISPATCH a single-target cross-shard keyed hop to `target` -- the hop it PAYS.
-            // Count it here (covering BOTH the deferred #8-overlap enqueue and the fused `dispatch_via`),
-            // ONE relaxed atomic on this already-taken remote branch. hop-rate = hops_sent / (hops_sent +
-            // local_served); in shard-owners mode a client dialing owner ports never reaches this branch,
-            // so `hops_sent` trends to ~0 -- the #517 property, now MEASURABLE instead of merely claimed.
+            // Count it here, ONE relaxed atomic on this already-taken remote branch. hop-rate = hops_sent
+            // / (hops_sent + local_served); in shard-owners mode a client dialing owner ports never reaches
+            // this branch, so `hops_sent` trends to ~0 -- the #517 property, now MEASURABLE instead of
+            // merely claimed.
             state_rc.borrow().counters.on_hop_sent();
-            if defer_hops {
-                // #8 OVERLAP + #674 COALESCING: RECORD the owning shard; do NOT send yet. The serve loop
-                // parks this as a `DeferredHop` and `drain_deferred_hops` groups the whole run's hops per
-                // shard, sending ONE coalesced `ShardWork::Batch` per shard with >= 2 hops (a `Single` for
-                // a lone hop) and demuxing the replies in wire order. `out` is left UNTOUCHED (the reply is
-                // encoded later, in order, at drain). Deferring the send to drain is what enables the
-                // coalescing; the decode-overlap it trades away is negligible (decode is not the cost).
-                *deferred_hop = coordinator::HopOutcome::Deferred(target);
-                return false;
-            }
-            coordinator::dispatch_via(inbox, target, request, conn.db, out, conn.proto).await;
+            // #8 OVERLAP + #674 COALESCING: RECORD the owning shard; do NOT send yet. The serve loop
+            // parks this as a `DeferredHop` and `drain_deferred_hops` groups the whole run's hops per
+            // shard, sending ONE coalesced `ShardWork::Batch` per shard with >= 2 hops (a `Single` for
+            // a lone hop) and demuxing the replies in wire order. `out` is left UNTOUCHED (the reply is
+            // encoded later, in order, at drain). Deferring the send to drain is what enables the
+            // coalescing; the decode-overlap it trades away is negligible (decode is not the cost).
+            *deferred_hop = coordinator::HopOutcome::Deferred(target);
             false
         }
         Place::Home => {
