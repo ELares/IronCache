@@ -58,7 +58,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::commit::{decide_cutover, quiesce_old_shard, resume_old_shard};
 use super::orchestrator::{SenderDecision, SenderShard, sender_phase1_bulk};
-use super::stream::{self, CutoverState, HandoffError};
+use super::stream::{self, CutoverState, HandoffError, Shape};
 use crate::locks::{self, Access, LockSet};
 
 /// The host's cross-shard DECISION, carried on the `watch` to every shard on the Commit/Abort edge.
@@ -313,6 +313,7 @@ async fn finish_shard<E, A, S>(
 pub async fn run_shard_cutover_task<E, A, S, F>(
     coord: Arc<CutoverCoord>,
     shard: u32,
+    shape: Shape,
     stream: S,
     ensure: F,
     replid: ReplId,
@@ -333,6 +334,7 @@ pub async fn run_shard_cutover_task<E, A, S, F>(
         store,
         ring,
         shard,
+        shape,
     };
     let mut phase = coord.phase_watch();
 
@@ -480,6 +482,7 @@ mod tests {
     use super::*;
     use crate::upgrade::commit::{Staging, promote, receive_shard_to_prepared, reconstruct_shard};
     use ironcache_repl::{ReplObserver, encode_kvobj};
+    use ironcache_server::Layout;
     use ironcache_storage::{ExpireWrite, NewValue, Store};
     use ironcache_store::{ShardStore, SnapshotCursor};
     use std::collections::HashMap;
@@ -488,6 +491,7 @@ mod tests {
 
     const NOW: UnixMillis = UnixMillis(1_000);
     const DBS: u32 = 4;
+    const SHAPE: Shape = Shape::new(DBS, Layout::ranges(3));
     const CHUNK: usize = 64;
 
     /// A live OLD shard's store + always-on ring handle pair.
@@ -577,7 +581,7 @@ mod tests {
         // PHASE 1: bulk-load + fsync + BulkStaged, per shard (all before any delta).
         let mut staged = Vec::new();
         for s in streams.iter_mut() {
-            let (store, shard, floor) = stream::recv_bulk(s, &mut make_store, DBS, NOW)
+            let (store, shard, floor) = stream::recv_bulk(s, &mut make_store, SHAPE, NOW)
                 .await
                 .expect("recv bulk");
             let entry = staging.stage_bulk(&store, shard, NOW).expect("stage bulk");
@@ -667,6 +671,7 @@ mod tests {
         let s0 = run_shard_cutover_task(
             Arc::clone(&coord),
             i0,
+            SHAPE,
             a0,
             move || (st0, rg0),
             replid(),
@@ -676,6 +681,7 @@ mod tests {
         let s1 = run_shard_cutover_task(
             Arc::clone(&coord),
             i1,
+            SHAPE,
             a1,
             move || (st1, rg1),
             replid(),
@@ -685,6 +691,7 @@ mod tests {
         let s2 = run_shard_cutover_task(
             Arc::clone(&coord),
             i2,
+            SHAPE,
             a2,
             move || (st2, rg2),
             replid(),
@@ -779,6 +786,7 @@ mod tests {
         let s0 = run_shard_cutover_task(
             Arc::clone(&coord),
             i0,
+            SHAPE,
             a0,
             move || (st0, rg0),
             replid(),
@@ -788,6 +796,7 @@ mod tests {
         let s1 = run_shard_cutover_task(
             Arc::clone(&coord),
             i1,
+            SHAPE,
             a1,
             move || (st1, rg1),
             replid(),
@@ -797,6 +806,7 @@ mod tests {
         let s2 = run_shard_cutover_task(
             Arc::clone(&coord),
             i2,
+            SHAPE,
             a2,
             move || (st2, rg2),
             replid(),
@@ -815,9 +825,9 @@ mod tests {
         let recv_fut = async {
             drop(b1); // crash shard 1: its sender's HELLO/ack read hits EOF -> Phase-1 abort.
             let r0 =
-                receive_shard_to_prepared(&mut b0, || ShardStore::new(DBS), DBS, NOW, &staging);
+                receive_shard_to_prepared(&mut b0, || ShardStore::new(DBS), SHAPE, NOW, &staging);
             let r2 =
-                receive_shard_to_prepared(&mut b2, || ShardStore::new(DBS), DBS, NOW, &staging);
+                receive_shard_to_prepared(&mut b2, || ShardStore::new(DBS), SHAPE, NOW, &staging);
             let _ = tokio::join!(r0, r2);
         };
         let (_s0, _s1, _s2, host_res, ()) = tokio::join!(s0, s1, s2, host_fut, recv_fut);
@@ -1136,6 +1146,7 @@ mod tests {
                 let task = tokio::task::spawn_local(run_shard_cutover_task(
                     coord,
                     shard,
+                    SHAPE,
                     stream,
                     ensure,
                     replid(),

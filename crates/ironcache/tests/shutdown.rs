@@ -634,7 +634,7 @@ fn a_stop_in_the_middle_of_a_transaction_saves_all_of_it_or_nothing() {
     let key = |shard: usize, prefix: &str| {
         (0..u32::MAX)
             .map(|i| format!("{prefix}{i}"))
-            .find(|key| ironcache_server::route::owner_shard(key.as_bytes(), 2) == shard)
+            .find(|key| ironcache_server::Layout::ranges(2).shard_of(key.as_bytes()) == shard)
             .unwrap()
     };
     // The first two transactions both set the first of these, so the second one has to wait.

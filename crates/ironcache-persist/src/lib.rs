@@ -59,13 +59,11 @@
 //! loaded -- a restart loads a fully-committed (if fuzzy) snapshot or the prior one, never a
 //! half-written file.
 //!
-//! ## Re-shard on load (correct across a shard-count change)
+//! ## A snapshot loads into any number of shards
 //!
-//! The per-shard files were partitioned by the shard count AT SAVE TIME. The loading node may have
-//! a DIFFERENT shard count, so load does NOT blindly replay file-i into shard-i (that would lose
-//! keys when the count shrinks and misroute every GET when it grows). Instead each shard reads
-//! EVERY manifest file and keeps only the keys it OWNS under the current count, using the router's
-//! own `owner_shard` hash (passed in as `route`). See [`load_shard_resharded`] / [`load_all`].
+//! Each shard writes a file with its keys. The server that loads them may have another number of shards, or
+//! give them other keys. So its shards don't each read one file: every shard reads all of them, and keeps
+//! the keys that the router is going to look for there. See [`load_shard_resharded`].
 //!
 //! ## Default-off (the hot path + boot path are byte-unchanged)
 //!
@@ -549,9 +547,8 @@ pub fn read_manifest(dir: &Path) -> Option<Manifest> {
 ///
 /// A missing file (the manifest references a file that is not present) loads nothing.
 ///
-/// NOTE: this is the SAME-SHARD-COUNT helper used by the persist crate's own tests; the binary's
-/// boot path uses [`load_all`], which RE-SHARDS every key by `route(key, shard_count)` and is
-/// therefore correct across a shard-count change (see [`load_all`]).
+/// This takes every key of the file. The start of the server uses [`load_shard_resharded`], for the keys may
+/// belong on other shards now.
 pub fn load_shard_from_dir<E: EvictionHook, A: AccountingHook>(
     store: &mut ShardStore<E, A>,
     dir: &Path,
@@ -565,68 +562,45 @@ pub fn load_shard_from_dir<E: EvictionHook, A: AccountingHook>(
     load_records_into(store, &body, now, |_key| true)
 }
 
-/// LOAD this shard's slice of a committed snapshot, RE-SHARDING across a shard-count change (the
-/// C1 fix). `this_shard` / `shard_count` are the CURRENT (loading-node) shard index + total; the
-/// boot path calls this once per shard, EACH shard reading the WHOLE snapshot and keeping only the
-/// keys it now owns. Returns the keys loaded into THIS shard's `store`.
+/// Load a shard's part of the snapshot in `dir` into its `store`.
 ///
-/// ## Correct across a shard-count change
+/// A key may be in the file of any shard: the snapshot can come from a server with another number of shards,
+/// or with other keys on them. So this reads all the files, and keeps the keys for which `is_here` is true.
+/// That has to be the same answer as the router's, or nobody finds them. When every shard has done this,
+/// all the keys are there, each of them once. Every file is read as often as there are shards, but only at
+/// the start of the server.
 ///
-/// The snapshot's per-shard files were partitioned by the shard count AT SAVE TIME
-/// (`manifest.shards`). The loading node may have a DIFFERENT count (`shard_count`): a key in
-/// file-i at save time is NOT necessarily owned by shard-i now. So load does NOT blindly replay
-/// file-i into shard-i (which would SILENTLY LOSE keys when the count shrinks, and MISROUTE every
-/// GET when it grows). Instead THIS shard reads EVERY manifest shard file, decodes each key, and
-/// inserts ONLY the keys where `route(key, shard_count) == this_shard` -- the SAME owner-shard hash
-/// the router uses, so a reloaded key lives exactly where a fresh client write would put it. Every
-/// shard doing this reconstructs the full keyspace for ANY N->M change; with N == M each shard's
-/// own file is the only file that contributes keys it owns, so the result equals a per-file replay.
-/// (Per-shard reads-all-files = boot-time read amplification, accepted.)
-///
-/// `route` MUST be the router's owner-shard function (`ironcache_server::owner_shard`); passing a
-/// different hash would scatter keys to the wrong shards.
-///
-/// A torn / CRC-bad / missing shard file is skipped (its keys are absent), never corrupt-loaded, and is in
-/// [`Loaded::problems`]. `now` drops an already-expired key on load.
-pub fn load_shard_resharded<E: EvictionHook, A: AccountingHook, R: Fn(&[u8], usize) -> usize>(
+/// A file that is missing or damaged is left out as a whole, and is in [`Loaded::problems`]. A key that has
+/// expired by `now` is left out too.
+pub fn load_shard_resharded<E: EvictionHook, A: AccountingHook>(
     store: &mut ShardStore<E, A>,
     dir: &Path,
-    this_shard: usize,
-    shard_count: usize,
     now: UnixMillis,
-    route: R,
+    is_here: impl Fn(&[u8]) -> bool,
 ) -> Loaded {
     let mut loaded = Loaded::default();
     let manifest = match check::open_manifest(dir) {
-        Ok(Some(manifest)) if shard_count > 0 => manifest,
-        Ok(_) => return loaded,
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return loaded,
         Err(problem) => {
             loaded.problems.push(problem);
             return loaded;
         }
     };
-    // Read EVERY manifest shard file once (boot-time read amplification, accepted) and keep only the
-    // keys this shard now owns under the CURRENT shard count.
     for entry in &manifest.entries {
         match check::read_shard_file(dir, entry) {
             Ok(body) => {
-                loaded.keys += load_records_into(store, &body, now, |key| {
-                    route(key, shard_count) == this_shard
-                });
+                loaded.keys += load_records_into(store, &body, now, &is_here);
             }
             Err(what) => loaded.problems.push(Problem::shard_file(entry, what)),
         }
     }
-    // v2 DELTA CHAIN (#676): apply the deltas ON TOP of the base, re-sharded by the SAME route.
-    // Distinct save-time shards cover disjoint keysets, so folding all the good bodies together is
-    // safe; the load-time reshard filter then keeps only the keys THIS shard now owns.
+    // The deltas come on top of that (#676). No key is in those of two shards, so they can be taken together.
     let (deltas, problems) = check::read_deltas(dir, &manifest);
     loaded.problems.extend(problems);
     if !deltas.is_empty() {
         let bodies: Vec<&[u8]> = deltas.iter().map(|(_, body)| body.as_slice()).collect();
-        let net = apply_delta_chain(store, &bodies, now, |key| {
-            route(key, shard_count) == this_shard
-        });
+        let net = apply_delta_chain(store, &bodies, now, &is_here);
         loaded.keys = loaded.keys.saturating_add_signed(net);
     }
     loaded
@@ -639,31 +613,6 @@ pub struct Loaded {
     pub keys: u64,
     /// The files that it could not use, so that keys are missing.
     pub problems: Vec<Problem>,
-}
-
-/// LOAD the WHOLE committed snapshot in `dir` into `stores` (one mutable store per shard, in
-/// shard-index order), RE-SHARDING every key into its OWNING shard for the CURRENT shard count.
-/// This is the all-stores convenience wrapper around [`load_shard_resharded`] (it loops the shards
-/// for the caller); the binary's boot path instead calls [`load_shard_resharded`] per shard because
-/// each shard owns its store on its own thread. Returns the total keys loaded, or `0` when there is
-/// no loadable snapshot. See [`load_shard_resharded`] for the re-shard correctness argument.
-///
-/// `route` MUST be the router's owner-shard function (`ironcache_server::owner_shard`).
-pub fn load_all<E: EvictionHook, A: AccountingHook, R: Fn(&[u8], usize) -> usize + Copy>(
-    stores: &mut [&mut ShardStore<E, A>],
-    dir: &Path,
-    now: UnixMillis,
-    route: R,
-) -> u64 {
-    let n = stores.len();
-    if n == 0 {
-        return 0;
-    }
-    let mut total = 0u64;
-    for (shard, store) in stores.iter_mut().enumerate() {
-        total += load_shard_resharded(store, dir, shard, n, now, route).keys;
-    }
-    total
 }
 
 /// Decode every record in a shard file `body` and insert each into `store` under its recorded db,
@@ -775,14 +724,8 @@ mod tests {
     /// The DATABASE count for every test store (the `ShardStore::new` arg; unrelated to shards).
     const DBS: u32 = 4;
 
-    // A STAND-IN owner-shard hash (FNV-1a 64-bit) used ONLY to exercise this crate's GENERIC
-    // read-all-then-filter reshard algorithm (`load_shard_resharded`) with an arbitrary pure route
-    // function. NOTE: this is NOT the live router anymore -- as of #517 `ironcache_server::owner_shard`
-    // is slot-based (`slot_to_shard(key_slot(key), n)`), not this FNV. Production reload stays correct
-    // because the binary passes the REAL `ironcache_server::owner_shard` (see `crate::persist`); this
-    // crate has no dependency on `ironcache-server`, so the test just needs SOME deterministic route
-    // fn to prove the reshard mechanism, and any pure fn (FNV here) suffices. The reshard is
-    // route-fn-agnostic: whatever `owner_shard` is at load time, every key is re-homed by it.
+    // Which shard has a key. The server does that in another way (`ironcache_server::Layout`), but here any
+    // will do: this is FNV-1a.
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     fn test_hash64(key: &[u8]) -> u64 {
@@ -796,6 +739,17 @@ mod tests {
     fn test_owner_shard(key: &[u8], n_shards: usize) -> usize {
         let n = n_shards.max(1) as u64;
         usize::try_from(test_hash64(key) % n).expect("modulo fits usize")
+    }
+
+    /// Load the snapshot in `dir` into the stores of all the shards. Returns the number of keys.
+    fn load_all(stores: &mut [&mut TestStore], dir: &Path, now: UnixMillis) -> u64 {
+        let shards = stores.len();
+        let each = stores.iter_mut().enumerate().map(|(shard, store)| {
+            load_shard_resharded(store, dir, now, |key| {
+                test_owner_shard(key, shards) == shard
+            })
+        });
+        each.map(|loaded| loaded.keys).sum()
     }
 
     /// Load a single shard file body into one store with NO re-shard filter (the test helper for the
@@ -1221,9 +1175,9 @@ mod tests {
         format::write_file_atomic(&format::manifest_path(&dir), &manifest.encode())
             .expect("write v2 manifest");
 
-        // LOAD into a fresh single-shard store (route always 0).
+        // LOAD into a fresh store, which takes every key.
         let mut dst: TestStore = ShardStore::new(1);
-        let loaded = load_shard_resharded(&mut dst, &dir, 0, 1, now, |_k, _n| 0).keys;
+        let loaded = load_shard_resharded(&mut dst, &dir, now, |_| true).keys;
         assert_eq!(loaded, 2, "base 2 + delta (new +1, del -1) = 2 live keys");
         assert!(dst.contains_live(0, b"keep", now));
         assert!(dst.contains_live(0, b"new", now));
@@ -1335,7 +1289,7 @@ mod tests {
         format::write_file_atomic(&format::manifest_path(&dir), &manifest.encode()).unwrap();
 
         let mut dst: TestStore = ShardStore::new(1);
-        let loaded = load_shard_resharded(&mut dst, &dir, 0, 1, now, |_k, _n| 0).keys;
+        let loaded = load_shard_resharded(&mut dst, &dir, now, |_| true).keys;
         assert_eq!(
             loaded, 2,
             "base a+b = 2; d1 overwrote a (0), d2 truncated (0)"
@@ -1545,7 +1499,7 @@ mod tests {
         let mut d0: TestStore = ShardStore::new(2);
         let mut d1: TestStore = ShardStore::new(2);
         let mut stores: Vec<&mut TestStore> = vec![&mut d0, &mut d1];
-        let total = load_all(&mut stores, &dir, now, test_owner_shard);
+        let total = load_all(&mut stores, &dir, now);
         assert_eq!(total, 3);
         for (k, v) in keyvals {
             let owner = test_owner_shard(k, 2);
@@ -1592,7 +1546,7 @@ mod tests {
         for &load_shards in &[2usize, 8usize] {
             let mut dst: Vec<TestStore> = (0..load_shards).map(|_| ShardStore::new(DBS)).collect();
             let mut refs: Vec<&mut TestStore> = dst.iter_mut().collect();
-            let loaded = load_all(&mut refs, &dir, now, test_owner_shard) as usize;
+            let loaded = load_all(&mut refs, &dir, now) as usize;
             assert_eq!(
                 loaded, total_keys,
                 "all {total_keys} keys re-shard into {load_shards} shards (none lost)"
@@ -1619,10 +1573,7 @@ mod tests {
         let mut stores: Vec<&mut TestStore> = vec![&mut d0];
         // No save has happened: read_manifest is None, load_all loads nothing (start-empty).
         assert!(read_manifest(&dir).is_none());
-        assert_eq!(
-            load_all(&mut stores, &dir, UnixMillis(1), test_owner_shard),
-            0
-        );
+        assert_eq!(load_all(&mut stores, &dir, UnixMillis(1)), 0);
         assert!(d0.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1649,7 +1600,7 @@ mod tests {
         let expect = |value: &[u8], after: &str| {
             let mut stores: [TestStore; 2] = [ShardStore::new(1), ShardStore::new(1)];
             let mut refs: Vec<&mut TestStore> = stores.iter_mut().collect();
-            let loaded = load_all(&mut refs, &path, now, test_owner_shard);
+            let loaded = load_all(&mut refs, &path, now);
             assert_eq!(loaded as usize, KEYS, "keys after {after}");
             for key in (0..KEYS).map(key) {
                 let store = &mut stores[test_owner_shard(&key, 2)];

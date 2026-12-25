@@ -35,7 +35,7 @@
 //! `serve::tests::resolve_signal_maps_each_arm` for the SIGUSR1 -> Cutover arm). This test's unique
 //! value is the real-binary + real-signal + real-listener-inheritance integration.
 //!
-//! ## STATUS: BOTH tests PASS (the commit-path bug this capstone surfaced is FIXED)
+//! ## STATUS: the tests PASS (the commit-path bug this capstone surfaced is FIXED)
 //!
 //! `sigusr1_streamed_cutover_aborts_keeps_serving_zero_loss` passes (the host fail-safe: an unusable
 //! handoff socket aborts the cutover and the OLD keeps serving with zero loss and never exits).
@@ -225,7 +225,14 @@ fn wait_exit(child: &mut Child, attempts: usize) -> Option<std::process::ExitSta
 /// shards, a temp `data_dir`, and a `handoff_socket`. `IRONCACHE_HANDOFF_ROLE` is REMOVED so it boots
 /// as the normal sender/server; metrics are off so the sibling's re-exec does not collide on an ops
 /// port. stdout/stderr go to `log_path` (the inherited sibling appends there too) for diagnosis.
-fn spawn_old(port: u16, data_dir: &Path, handoff_socket: &Path, log_path: &Path) -> Child {
+/// `more` are more arguments.
+fn spawn_old(
+    port: u16,
+    data_dir: &Path,
+    handoff_socket: &Path,
+    log_path: &Path,
+    more: &[&str],
+) -> Child {
     let log = std::fs::File::create(log_path).expect("create the server log file");
     let log_err = log.try_clone().expect("clone the log fd for stderr");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ironcache"));
@@ -238,6 +245,7 @@ fn spawn_old(port: u16, data_dir: &Path, handoff_socket: &Path, log_path: &Path)
         .arg(SHARDS.to_string())
         .arg("--metrics-addr")
         .arg("off")
+        .args(more)
         .env("IRONCACHE_DATA_DIR", data_dir)
         .env("IRONCACHE_HANDOFF_SOCKET", handoff_socket)
         // Boot as the SENDER (the running server), not a receiver sibling.
@@ -422,15 +430,39 @@ fn cleanup(port: u16, old: &mut Child, dirs: &[&Path]) {
 
 #[test]
 #[ignore = "real two-process SIGUSR1 cutover: Linux/colima on demand (scratchpad/streamed-cutover-smoke.sh)"]
-#[allow(clippy::too_many_lines)]
 fn sigusr1_streamed_cutover_commits_zero_loss_no_rst() {
-    let port = free_port();
-    let data_dir = temp_path("commit-data");
-    let handoff = temp_path("commit-handoff.sock");
-    let log = temp_path("commit.log");
-    std::fs::create_dir_all(&data_dir).unwrap();
+    commits_zero_loss_no_rst("commit", free_port(), "");
+}
 
-    let mut old = spawn_old(port, &data_dir, &handoff, &log);
+/// The shards of such a node have other keys than those of a server that is alone.
+#[test]
+#[ignore = "real two-process SIGUSR1 cutover: Linux/colima on demand (scratchpad/streamed-cutover-smoke.sh)"]
+fn sigusr1_streamed_cutover_of_a_cluster_node_commits_zero_loss_no_rst() {
+    let (port, id) = (free_port(), "1".repeat(40));
+    let config = format!(
+        "cluster_enabled = true\n\
+         cluster_announce_id = \"{id}\"\n\
+         [[cluster_topology.nodes]]\n\
+         id = \"{id}\"\n\
+         host = \"127.0.0.1\"\n\
+         port = {port}\n\
+         slots = [[0, 16383]]\n"
+    );
+    commits_zero_loss_no_rst("cluster", port, &config);
+}
+
+/// `config` is what the configuration file of the server says.
+#[allow(clippy::too_many_lines)]
+fn commits_zero_loss_no_rst(name: &str, port: u16, config: &str) {
+    let data_dir = temp_path(&format!("{name}-data"));
+    let handoff = temp_path(&format!("{name}-handoff.sock"));
+    let log = temp_path(&format!("{name}.log"));
+    let file = temp_path(&format!("{name}.toml"));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(&file, config).unwrap();
+
+    let more = ["--config", file.to_str().unwrap()];
+    let mut old = spawn_old(port, &data_dir, &handoff, &log, &more);
     let old_pid = old.id() as i32;
 
     let shared = Arc::new(Shared {
@@ -539,7 +571,7 @@ fn sigusr1_streamed_cutover_commits_zero_loss_no_rst() {
         println!("SIGUSR1 cutover: verified {total} acked keys present on the NEW (zero loss)");
     }));
 
-    cleanup(port, &mut old, &[&data_dir, &handoff, &log]);
+    cleanup(port, &mut old, &[&data_dir, &handoff, &log, &file]);
     if let Err(p) = outcome {
         std::panic::resume_unwind(p);
     }
@@ -591,7 +623,7 @@ fn sigusr1_streamed_cutover_aborts_keeps_serving_zero_loss() {
     std::fs::create_dir_all(&data_dir).unwrap();
     let _ = std::fs::remove_dir_all(&missing_dir); // ensure the parent dir is absent.
 
-    let mut old = spawn_old(port, &data_dir, &handoff, &log);
+    let mut old = spawn_old(port, &data_dir, &handoff, &log, &[]);
     let old_pid = old.id() as i32;
 
     let shared = Arc::new(Shared {
@@ -684,7 +716,7 @@ fn sigusr1_streamed_cutover_survives_a_crash_of_the_new_process() {
     let log = temp_path("crash.log");
     std::fs::create_dir_all(&data_dir).unwrap();
 
-    let mut old = spawn_old(port, &data_dir, &handoff, &log);
+    let mut old = spawn_old(port, &data_dir, &handoff, &log, &[]);
     let old_pid = old.id() as i32;
     let mut restarted = None;
 
@@ -735,7 +767,7 @@ fn sigusr1_streamed_cutover_survives_a_crash_of_the_new_process() {
             std::thread::sleep(POLL);
         }
 
-        restarted = Some(spawn_old(port, &data_dir, &handoff, &log));
+        restarted = Some(spawn_old(port, &data_dir, &handoff, &log, &[]));
         wait_serving(port);
         let mut c = connect_blocking(port);
         assert_eq!(do_get(&mut c, "later").unwrap().as_deref(), Some("1"));

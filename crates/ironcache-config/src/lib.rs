@@ -389,7 +389,7 @@ pub enum ClusterMode {
     /// Opt-in (#517): a SINGLE node exposes its N INTERNAL shards as N hashslot owners, each on its
     /// own port (`shard_base_port + i`), so a cluster-aware client routes each key straight to the
     /// shard that owns it -- eliminating the internal cross-shard hop. The slot->owner partition is
-    /// the same `slot_to_shard` the router uses, so the connection homes on the key's owner. Mutually
+    /// the same one that the router uses, so the connection homes on the key's owner. Mutually
     /// exclusive with `Raft` (which governs ownership across PHYSICAL nodes). TOML
     /// `cluster_mode = "shard-owners"` / `IRONCACHE_CLUSTER_MODE=shard-owners`.
     #[serde(rename = "shard-owners", alias = "shardowners")]

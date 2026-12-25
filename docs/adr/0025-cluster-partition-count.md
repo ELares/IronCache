@@ -121,3 +121,25 @@ unlikely to scale beyond about 1000 master nodes [redis-cluster-why-16384].
   shows 16384 too coarse for the per-core execution shard, a superseding ADR may
   reintroduce a configurable P, leaving this decision's single-unit commitment
   intact until measured.
+
+## Amendment (2026-12-24): which shard has which partition
+
+The decision left open whether shard `i` of `N` has the partitions with `p mod N = i` or a contiguous
+range. The code used ranges everywhere. On a node of a cluster that wastes shards: the partitions of such
+a node are usually a contiguous range themselves, so only the shards whose ranges overlap with it had any
+keys. With three nodes and eight shards each, that was three or four of the eight. The others had nothing to
+do, and because each shard may use the same part of `maxmemory`, the node evicted keys while more than half
+of its memory was free. So this depends on the node now (`Layout` in
+`crates/ironcache-server/src/route.rs`):
+
+- **A node of a cluster (`cluster_mode` `static` or `raft`) gives its partitions to the shards in turn,
+  `p mod N`.** Any range of partitions is spread evenly over all shards then.
+- **A server that is alone has contiguous ranges, as before.** It has all partitions, so ranges are just as
+  even.
+- **`shard-owners` has ranges as well.** There the clients see which shard has which slots, and one range for
+  each keeps `CLUSTER SLOTS` short.
+
+A partition is still on exactly one shard, and clients still see only the slot. Snapshots do not depend on
+this, because each shard takes its keys from all files of a snapshot when the server starts. Only the
+live upgrade does: shard `i` of the old process hands its keys to shard `i` of the new one. So the two
+processes compare how their shards have the keys first, and if that differs, the old one goes on.

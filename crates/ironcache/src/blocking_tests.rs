@@ -4,7 +4,9 @@ use ironcache_server::{ProtoVersion, parse_block};
 use std::pin::pin;
 use std::task::Poll;
 
-const HERE: ShardId = ShardId { index: 0, total: 1 };
+/// The only shard.
+const HERE: usize = 0;
+const LAYOUT: Layout = Layout::ranges(1);
 
 /// A client that has sent `command`, and what it waits for.
 fn a_client(command: &str) -> (Waiting, Arc<Client>, BlockSpec) {
@@ -23,7 +25,7 @@ fn a_client(command: &str) -> (Waiting, Arc<Client>, BlockSpec) {
 /// Have a client wait here that has sent `command` in the database `db`. Returns its place.
 fn wait_for(command: &str, db: u32) -> u64 {
     let (_, client, spec) = a_client(command);
-    line_up(HERE, db, &spec, client)
+    line_up(LAYOUT, HERE, db, &spec, client)
 }
 
 fn name(db: u32, data_type: DataType, key: &'static str) -> Name {
@@ -151,18 +153,19 @@ fn any_key_of_two_databases_may_appear_when_they_change_places() {
 #[test]
 fn a_client_waits_at_a_shard_for_the_keys_of_that_shard() {
     let keys: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
-    let of_shard = |index| {
-        let mine = |key: &&String| owner_shard(key.as_bytes(), 2) == index;
+    let layout = Layout::ranges(2);
+    let of_shard = |shard| {
+        let mine = |key: &&String| layout.shard_of(key.as_bytes()) == shard;
         keys.iter().filter(mine).collect::<Vec<_>>()
     };
     let [zero, one] = [0, 1].map(of_shard);
     assert!(zero.len() >= 2 && one.len() >= 2);
-    let here = ShardId { index: 1, total: 2 };
+    let here = 1;
     let waiter = |place| LINES.with_borrow(|lines| Rc::clone(&lines.waiting[&place]));
 
     let command = format!("BLPOP {} {} {} {} 0", zero[0], one[1], zero[1], one[0]);
     let (_, client, spec) = a_client(&command);
-    let place = line_up(here, 0, &spec, client);
+    let place = line_up(layout, here, 0, &spec, client);
     let pops = waiter(place);
     let mine = [one[1], one[0]].map(|key| key.clone().into_bytes());
     assert_eq!(pops.spec.keys, mine);
@@ -174,10 +177,10 @@ fn a_client_waits_at_a_shard_for_the_keys_of_that_shard() {
 
     for (to, away) in [(&zero[0], true), (&one[0], false)] {
         let (_, client, spec) = a_client(&format!("BRPOPLPUSH {} {to} 0", one[1]));
-        let place = line_up(here, 0, &spec, client);
+        let place = line_up(layout, here, 0, &spec, client);
         let moves = waiter(place);
         assert_eq!(moves.spec.keys, spec.keys);
-        assert_eq!(moves.moves_away_from(here), away);
+        assert_eq!(moves.moves_away_from(here, layout), away);
         leave(place);
     }
     assert_nobody_waits();
@@ -218,7 +221,7 @@ fn a_client_that_gives_up_still_gets_what_a_shard_has_for_it() {
     let home = ShardId { index: 0, total: 2 };
     let start = || {
         let (mut waiting, client, spec) = a_client("BLPOP k 0");
-        let place = line_up(HERE, 0, &spec, Arc::clone(&client));
+        let place = line_up(LAYOUT, HERE, 0, &spec, Arc::clone(&client));
         waiting.is_in_line(0, place);
         waiting.is_in_line(1, 7);
         (waiting, client)

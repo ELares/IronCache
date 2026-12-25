@@ -55,7 +55,7 @@ use ironcache_store::ShardStore;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::commit::{ReceiverFlipBarrier, Staging, decide_cutover, promote, resume_old_shard};
-use super::stream::{self, CutoverState, HandoffError, LoadedShard, PreparedShard};
+use super::stream::{self, CutoverState, HandoffError, LoadedShard, PreparedShard, Shape};
 
 /// The environment variable naming the streamed-handoff ROLE of a spawned process
 /// (`receiver`). The default (unset / `sender`) process is the OLD one already running; only the
@@ -152,6 +152,8 @@ pub struct SenderShard<E: EvictionHook, A: AccountingHook, S> {
     pub ring: Rc<RefCell<ReplRing>>,
     /// The shard index carried in the HELLO.
     pub shard: u32,
+    /// The shape of this process, carried in the HELLO.
+    pub shape: Shape,
 }
 
 /// The OLD process's terminal decision for a streamed cutover, returned by [`run_sender_cutover`].
@@ -274,7 +276,6 @@ where
     A: AccountingHook,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let databases = u32::try_from(s.store.borrow().databases()).unwrap_or(u32::MAX);
     let (frozen, floor) = {
         let mut store = s.store.borrow_mut();
         stream::freeze_cut(&mut store, &s.ring)
@@ -284,7 +285,7 @@ where
             &mut s.stream,
             &frozen,
             s.shard,
-            databases,
+            s.shape,
             replid,
             floor,
             now,
@@ -350,7 +351,7 @@ pub enum ReceiverOutcome<E: EvictionHook, A: AccountingHook> {
 pub async fn run_receiver_cutover<E, A, S, M>(
     streams: &mut [S],
     mut make_store: M,
-    expected_databases: u32,
+    shape: Shape,
     now: UnixMillis,
     staging: &Staging,
     data_dir: &Path,
@@ -367,7 +368,7 @@ where
         Vec::with_capacity(streams.len());
     for stream_io in streams.iter_mut() {
         let (store, shard, floor) =
-            stream::recv_bulk(stream_io, &mut make_store, expected_databases, now).await?;
+            stream::recv_bulk(stream_io, &mut make_store, shape, now).await?;
         let entry = staging.stage_bulk(&store, shard, now)?;
         stream::send_bulk_staged(stream_io).await?;
         staged.push((store, shard, floor, entry));
@@ -453,6 +454,7 @@ pub fn handoff_socket_from_env() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use ironcache_repl::{ReplObserver, encode_kvobj};
+    use ironcache_server::Layout;
     use ironcache_storage::{ExpireWrite, NewValue, Store};
     use ironcache_store::{ShardStore, SnapshotCursor};
     use std::collections::HashMap;
@@ -460,6 +462,7 @@ mod tests {
 
     const NOW: UnixMillis = UnixMillis(1_000);
     const DBS: u32 = 4;
+    const SHAPE: Shape = Shape::new(DBS, Layout::ranges(3));
 
     /// A live OLD shard's store + always-on ring handle pair.
     type ShardHandles = (Rc<RefCell<ShardStore>>, Rc<RefCell<ReplRing>>);
@@ -549,6 +552,7 @@ mod tests {
                 store: Rc::clone(&store),
                 ring: Rc::clone(&ring),
                 shard,
+                shape: SHAPE,
             });
             recv_streams.push(b);
             keepalive.push((store, ring));
@@ -559,7 +563,7 @@ mod tests {
         let receiver = run_receiver_cutover(
             &mut recv_streams,
             || ShardStore::new(DBS),
-            DBS,
+            SHAPE,
             NOW,
             &staging,
             &data_dir,
@@ -638,6 +642,7 @@ mod tests {
                 store: Rc::clone(&store),
                 ring: Rc::clone(&ring),
                 shard,
+                shape: SHAPE,
             });
             recv_streams.push(b);
             keepalive.push((store, ring));
@@ -660,14 +665,14 @@ mod tests {
             let good0 = crate::upgrade::commit::receive_shard_to_prepared(
                 &mut s0,
                 || ShardStore::new(DBS),
-                DBS,
+                SHAPE,
                 NOW,
                 &staging,
             );
             let good2 = crate::upgrade::commit::receive_shard_to_prepared(
                 &mut s2,
                 || ShardStore::new(DBS),
-                DBS,
+                SHAPE,
                 NOW,
                 &staging,
             );
@@ -731,6 +736,7 @@ mod tests {
                 store: Rc::clone(&store),
                 ring: Rc::clone(&ring),
                 shard,
+                shape: SHAPE,
             });
             recv_streams.push(b);
             writer_stores.push(Rc::clone(&store));
@@ -807,7 +813,7 @@ mod tests {
         let receiver = run_receiver_cutover(
             &mut recv_streams,
             || ShardStore::new(DBS),
-            DBS,
+            SHAPE,
             NOW,
             &staging,
             &data_dir,
@@ -899,6 +905,7 @@ mod tests {
             store: Rc::clone(&store),
             ring: Rc::clone(&ring),
             shard: 0,
+            shape: SHAPE,
         }];
         let mut recv_streams = vec![b];
 
@@ -931,7 +938,7 @@ mod tests {
         let receiver = run_receiver_cutover(
             &mut recv_streams,
             || ShardStore::new(DBS),
-            DBS,
+            SHAPE,
             NOW,
             &staging,
             &data_dir,

@@ -42,8 +42,8 @@ pub(crate) fn replica_read_in_sync(ctx: &ServerContext) -> bool {
 /// raft-without-migration, and the WATCH guard) makes the redirect byte-identical to pre-HA-6: the
 /// migration arms are reached ONLY when a slot is actually tagged MIGRATING/IMPORTING.
 ///
-/// MULTI-SHARD EXACTNESS (COORDINATOR.md #107): the resolver is now EXACT on a multi-shard node. A
-/// migrating-slot key lives on the shard it FNV-hashes to ([`route::owner_shard`]), which on a
+/// MULTI-SHARD EXACTNESS (COORDINATOR.md #107): the resolver is now EXACT on a multi-shard node. The
+/// keys of a migrating slot live on the shard that has the slot ([`route::Layout`]), which on a
 /// multi-shard node may be a SIBLING of the accept shard. The serve path pre-resolves any such
 /// non-home key on its owner shard via the coordinator presence hop ([`coordinator::presence_via`])
 /// and feeds the EXACT owner-shard answer here, so the source ASKs only for genuinely absent keys
@@ -97,9 +97,8 @@ pub(crate) fn shard_owner_home(ctx: &ServerContext, home: ShardId) -> Option<Sha
 /// - KEYLESS / ADMIN commands carry no slot, so [`route::CommandClass::AlwaysHome`] and
 ///   [`route::CommandClass::WholeKeyspace`] are NEVER redirected (`-> None`). Only `KeyedSingle`
 ///   / `KeyedMulti` reach the slot logic.
-/// - The CLIENT-VISIBLE slot is [`ironcache_protocol::key_slot`] (CRC16/XMODEM + the hash-tag
-///   rule), NOT `route::hash64` (the internal FNV-1a shard hash): they answer different
-///   questions (which NODE owns the wire slot vs which of MY shards owns the key).
+/// - The slot is [`ironcache_protocol::key_slot`] (CRC16/XMODEM + the hash-tag rule). It says which NODE
+///   has the key. Which of this node's shards has it is another question ([`route::Layout`]).
 /// - For a multi-key command, ALL keys must hash to ONE slot; if they SPAN slots the reply is
 ///   `-CROSSSLOT` and this is checked BEFORE ownership (a cross-slot command is CROSSSLOT even
 ///   when none of its slots is local, matching Redis), so cluster mode never scatters a
@@ -384,19 +383,16 @@ impl MigrationDecision {
 /// - at least one key is NOT home-owned (a key on a SIBLING shard, where the accept-shard read
 ///   could be wrong). When EVERY key is home-owned, the local read is exact and we return `None`.
 ///
-/// When it returns `Some`, the vec holds EVERY non-home key of the migrating slot (deduplicated)
-/// paired with its FNV `owner_shard` -- the SAME hash the coordinator routes a single-key op with,
-/// so the presence hop lands on the shard that actually stores the key. Home-owned keys are
-/// deliberately OMITTED (the caller resolves them locally), so a co-located subset still uses the
-/// zero-hop local read. The migrating slot's keys all share ONE client-visible slot (CROSSSLOT is
-/// enforced upstream) but may map to DIFFERENT internal FNV shards, so the multi-key case can yield
-/// several owners -- one presence hop each (mirroring the coordinator's per-owner multi-key gather).
+/// When it returns `Some`, the vec holds EVERY key of the command (deduplicated), paired with the shard
+/// that has it by `layout`, the same one that the command itself would go to. All the keys have the same
+/// slot (CROSSSLOT is enforced upstream), so that is one shard for all of them.
 pub(crate) fn xshard_presence_keys(
     map: &ironcache_cluster::SlotMap,
     route: route::CommandClass,
     cmd_upper: &[u8],
     request: &Request,
     home: ShardId,
+    layout: route::Layout,
 ) -> Option<Vec<(Vec<u8>, usize)>> {
     use ironcache_cluster::MigrationState;
     // FIRST gate: a single-shard node never needs a cross-shard hop (every key is home-owned).
@@ -441,7 +437,7 @@ pub(crate) fn xshard_presence_keys(
     // caller uses the pure local resolver (no cross-shard work at all).
     let mut remote: Vec<(Vec<u8>, usize)> = Vec::new();
     for &k in &keys {
-        let owner = route::owner_shard(k, home.total);
+        let owner = layout.shard_of(k);
         if owner != home.index && !remote.iter().any(|(existing, _)| existing.as_slice() == k) {
             remote.push((k.to_vec(), owner));
         }
@@ -530,13 +526,13 @@ fn moved_if_unowned(
 ) -> Option<ironcache_protocol::ErrorReply> {
     // SHARD-OWNERS (#517 PR4): the projection map has N nodes (one per shard), but every shard shares
     // ONE `ctx.cluster`, so `map.owns(slot)` (which asks the SINGLE self-node) cannot tell shard i
-    // from shard j. Instead this shard owns `slot` iff the CONTIGUOUS partition maps it here --
-    // `slot_to_shard(slot, N) == home.index` -- the SAME predicate the internal hop uses, so when a
+    // from shard j. Instead this shard owns `slot` iff it is in its range of slots -- the SAME
+    // predicate the internal hop uses (`ServerContext::layout`), so when a
     // client dialed the right owner port (homed here) it serves locally with neither MOVED nor hop.
     // A foreign slot is MOVED to its owner's advertised `host:base+owner` (resolved from the N-node
     // map). Replica reads do not apply in shard-owners mode (no replication), so that leg is skipped.
     if let Some(home) = home_owner {
-        if route::slot_to_shard(slot, home.total) == home.index {
+        if route::Layout::ranges(home.total).shard_of_slot(slot) == home.index {
             return None;
         }
         let (host, port) = map.moved_target(slot)?;
@@ -611,8 +607,9 @@ pub(crate) async fn redirect_elsewhere(
     // `xshard_presence_keys` returns `None` unless a command is about such a slot.
     let db = conn.db;
     let mut elsewhere: Vec<(Vec<u8>, bool)> = Vec::new();
+    let layout = ctx.layout();
     for (key, owner) in
-        xshard_presence_keys(map, class, cmd_upper, request, home).unwrap_or_default()
+        xshard_presence_keys(map, class, cmd_upper, request, home, layout).unwrap_or_default()
     {
         let present = coordinator::presence_via(here.inbox, owner, &key, db).await;
         elsewhere.push((key, present));
@@ -1103,7 +1100,7 @@ pub(crate) async fn route_and_dispatch(
     if cmd_upper == b"WATCH"
         && request.args[1..]
             .iter()
-            .any(|key| route::owner_shard(key, home.total) != home.index)
+            .any(|key| ctx.layout().shard_of(key) != home.index)
     {
         state_rc.borrow_mut().counters.on_command();
         let reply = watch_across_shards(ctx, home, inbox, conn, &request.args[1..]).await;

@@ -9,7 +9,7 @@ mod common;
 
 use common::tracking::{changed_keys, check, check_redirection, told, told_until_replied, tracked};
 use common::{Client, DEADLINE, boot, keys_of_each_shard, run};
-use ironcache_server::route::owner_shard;
+use ironcache_server::Layout;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -63,7 +63,7 @@ async fn until_told(client: &mut Client, commands: &str, count: usize) -> Vec<St
 
 #[test]
 fn it_makes_no_difference_where_the_clients_and_the_keys_are() {
-    let mut shards = KEYS.map(|key| owner_shard(key.as_bytes(), SHARDS));
+    let mut shards = KEYS.map(|key| Layout::ranges(SHARDS).shard_of(key.as_bytes()));
     shards.sort_unstable();
     assert_eq!(shards, [0, 1, 2, 3]);
     run(async {

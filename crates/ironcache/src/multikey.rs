@@ -29,13 +29,13 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_list::parse_mpop_args;
 use ironcache_server::cmd_string::{SetAll, set_pairs};
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ProtoVersion, Request, UnixMillis, Value, owner_shard, parse_block};
+use ironcache_server::{Layout, ProtoVersion, Request, UnixMillis, Value, parse_block};
 use std::collections::BTreeMap;
 
 /// One key's routing fact: its OWNER shard and its ORIGINAL position in the command's key
 /// list (the index used to place its reply back in the requested order, MGET's invariant).
 struct KeyAt {
-    /// The shard that owns this key (`owner_shard(key, n_shards)`).
+    /// The shard that owns this key.
     shard: usize,
     /// The key's 0-based position among the command's KEYS (not its arg index): for MGET
     /// `MGET k0 k1 k2` these are 0,1,2, i.e. the output-array slot the value belongs in.
@@ -61,7 +61,7 @@ struct KeyAt {
 fn group_by_owner(
     verb: &[u8],
     keys: &[bytes::Bytes],
-    n_shards: usize,
+    layout: Layout,
 ) -> (Vec<(usize, Request)>, Vec<Vec<usize>>) {
     // Bucket each key into its owner shard, preserving original position. Using a Vec of
     // (shard, pos) then a stable partition keeps the per-shard key order = original order.
@@ -69,7 +69,7 @@ fn group_by_owner(
         .iter()
         .enumerate()
         .map(|(pos, k)| KeyAt {
-            shard: owner_shard(k, n_shards),
+            shard: layout.shard_of(k),
             pos,
         })
         .collect();
@@ -106,11 +106,11 @@ fn group_by_owner(
 /// but carries the value alongside each key so the pair stays together on its owner shard.
 /// Pairs are bucketed in original relative order (deterministic). `pairs` are the flat
 /// `[k0, v0, k1, v1, ...]` args (the caller has validated an even count).
-fn group_pairs_by_owner(pairs: &[bytes::Bytes], n_shards: usize) -> Vec<(usize, Request)> {
+fn group_pairs_by_owner(pairs: &[bytes::Bytes], layout: Layout) -> Vec<(usize, Request)> {
     // The owner of each PAIR is the owner of its key (pairs[2i]).
     let n_pairs = pairs.len() / 2;
     let owners: Vec<usize> = (0..n_pairs)
-        .map(|i| owner_shard(&pairs[2 * i], n_shards))
+        .map(|i| layout.shard_of(&pairs[2 * i]))
         .collect();
 
     let mut shard_order: Vec<usize> = Vec::new();
@@ -234,13 +234,13 @@ pub async fn fan_out_multikey(
     out: &mut Vec<u8>,
     proto: ProtoVersion,
 ) {
-    let n_shards = inbox.len();
+    let layout = ctx.layout();
 
     let merged = match cmd_upper {
         b"MGET" => {
             // Keys are args[1..]; one sub-MGET per owning shard, reassembled to original order.
             let keys = &request.args[1..];
-            let (subreqs, positions) = group_by_owner(b"MGET", keys, n_shards);
+            let (subreqs, positions) = group_by_owner(b"MGET", keys, layout);
             let replies =
                 coordinator::fan_out_split(inbox, home, db, clone_subreqs(&subreqs), |r| {
                     coordinator::run_local_keyed(inbox, ctx, r, db)
@@ -251,7 +251,7 @@ pub async fn fan_out_multikey(
         b"MSET" => {
             // Pairs are args[1..]; group by owner(key), one sub-MSET per owning shard.
             let pairs = &request.args[1..];
-            let subreqs = group_pairs_by_owner(pairs, n_shards);
+            let subreqs = group_pairs_by_owner(pairs, layout);
             let replies = coordinator::fan_out_split(inbox, home, db, subreqs, |r| {
                 coordinator::run_local_keyed(inbox, ctx, r, db)
             })
@@ -262,7 +262,7 @@ pub async fn fan_out_multikey(
         // SUM the integer replies.
         b"DEL" | b"EXISTS" | b"UNLINK" | b"TOUCH" => {
             let keys = &request.args[1..];
-            let (subreqs, _positions) = group_by_owner(cmd_upper, keys, n_shards);
+            let (subreqs, _positions) = group_by_owner(cmd_upper, keys, layout);
             let replies = coordinator::fan_out_split(inbox, home, db, subreqs, |r| {
                 coordinator::run_local_keyed(inbox, ctx, r, db)
             })
@@ -401,9 +401,9 @@ mod tests {
     fn group_by_owner_partitions_keys_and_records_positions() {
         // Over n shards, keys are bucketed to their owner and each sub-request carries the
         // keys in original relative order with matching positions.
-        let n = 4usize;
+        let layout = Layout::ranges(4);
         let keys = bytes(&[b"a", b"b", b"c", b"d", b"e"]);
-        let (subreqs, positions) = group_by_owner(b"MGET", &keys, n);
+        let (subreqs, positions) = group_by_owner(b"MGET", &keys, layout);
         // Every original key appears exactly once across the sub-requests, and the verb
         // leads each sub-request.
         let mut seen_positions: Vec<usize> = Vec::new();
@@ -413,7 +413,7 @@ mod tests {
             for (j, &orig) in pos_list.iter().enumerate() {
                 // The j-th key in the sub-request is keys[orig], and orig's owner is shard.
                 assert_eq!(req.args[1 + j], keys[orig]);
-                assert_eq!(owner_shard(&keys[orig], n), *shard);
+                assert_eq!(layout.shard_of(&keys[orig]), *shard);
                 seen_positions.push(orig);
             }
         }
@@ -499,10 +499,10 @@ mod tests {
 
     #[test]
     fn group_pairs_by_owner_keeps_pairs_on_their_key_owner() {
-        let n = 4usize;
+        let layout = Layout::ranges(4);
         // MSET k1 v1 k2 v2 k3 v3
         let pairs = bytes(&[b"k1", b"v1", b"k2", b"v2", b"k3", b"v3"]);
-        let subreqs = group_pairs_by_owner(&pairs, n);
+        let subreqs = group_pairs_by_owner(&pairs, layout);
         let mut seen_keys: Vec<Vec<u8>> = Vec::new();
         for (shard, req) in &subreqs {
             assert_eq!(req.args[0].as_ref(), b"MSET");
@@ -512,7 +512,11 @@ mod tests {
             let mut i = 1;
             while i + 1 < req.args.len() {
                 let key = &req.args[i];
-                assert_eq!(owner_shard(key, n), *shard, "pair lives on its key's owner");
+                assert_eq!(
+                    layout.shard_of(key),
+                    *shard,
+                    "pair lives on its key's owner"
+                );
                 seen_keys.push(key.to_vec());
                 i += 2;
             }

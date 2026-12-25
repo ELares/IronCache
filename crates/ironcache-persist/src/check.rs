@@ -531,7 +531,7 @@ mod tests {
             // Load leaves out the same files. It does not count keys that it cannot use.
             let mut store: ShardStore<NullEviction, CountingAccounting> =
                 ShardStore::new(DATABASES);
-            let loaded = crate::load_shard_resharded(&mut store, &dir, 0, 1, NOW, |_, _| 0);
+            let loaded = crate::load_shard_resharded(&mut store, &dir, NOW, |_| true);
             let mut unusable = checked.problems;
             unusable.retain(|p| {
                 !matches!(

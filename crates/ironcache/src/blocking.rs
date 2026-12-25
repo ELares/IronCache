@@ -35,8 +35,8 @@ use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::tracking::{self, OnBehalf};
 use ironcache_server::{
-    AclResolution, BlockOp, BlockSpec, CommandClass, ConnState, Request, UnixMillis, User, Value,
-    acl_enforce, block_timeout_reply, owner_shard, room_needed, try_block_op, with_its_own_memory,
+    AclResolution, BlockOp, BlockSpec, CommandClass, ConnState, Layout, Request, UnixMillis, User,
+    Value, acl_enforce, block_timeout_reply, room_needed, try_block_op, with_its_own_memory,
 };
 use ironcache_storage::{DataType, Store};
 use ironcache_store::ready::{self, Created};
@@ -298,7 +298,7 @@ impl Wait {
         };
         let tried = tried.map(|popped| match popped {
             Some(popped) => Tried::Reply(popped),
-            None => Tried::InLine(line_up(here, db, &spec, client)),
+            None => Tried::InLine(line_up(ctx.layout(), here.index, db, &spec, client)),
         });
         if let Err(Ok(Tried::InLine(place))) = reply.send(tried) {
             // The connection is gone.
@@ -354,9 +354,8 @@ impl Waiter {
     }
 
     /// Whether the element goes to another shard than `here`.
-    fn moves_away_from(&self, here: ShardId) -> bool {
-        matches!(self.spec.op, BlockOp::Move { .. })
-            && owner_shard(&self.spec.keys[1], here.total) != here.index
+    fn moves_away_from(&self, here: usize, layout: Layout) -> bool {
+        matches!(self.spec.op, BlockOp::Move { .. }) && layout.shard_of(&self.spec.keys[1]) != here
     }
 }
 
@@ -467,8 +466,14 @@ fn appeared(created: Created<'_>) {
 }
 
 /// Put a client in line on the shard `here`, for those of its keys that are there. Returns its place.
-pub(crate) fn line_up(here: ShardId, db: u32, spec: &BlockSpec, client: Arc<Client>) -> u64 {
-    let is_here = |key: &[u8]| owner_shard(key, here.total) == here.index;
+pub(crate) fn line_up(
+    layout: Layout,
+    here: usize,
+    db: u32,
+    spec: &BlockSpec,
+    client: Arc<Client>,
+) -> u64 {
+    let is_here = |key: &[u8]| layout.shard_of(key) == here;
     let mut touches = LockSet::default();
     let cmd_upper = ascii_upper(client.request.command());
     for (key, access) in locks::keys_of(&cmd_upper, &client.request) {
@@ -583,7 +588,7 @@ fn serve_line(
         }
         let outcome = match client.refused(ctx) {
             Some(refused) => refused,
-            None if waiter.moves_away_from(here) => {
+            None if waiter.moves_away_from(here.index, ctx.layout()) => {
                 start_move(ctx, inbox, here, place, waiter);
                 return false;
             }

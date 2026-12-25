@@ -87,9 +87,7 @@ pub use dispatch::{
     parse_bgsave, parse_shutdown, refuse, subscription_denies,
 };
 pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room, room_needed};
-pub use route::{
-    CommandClass, KeySpec, classify, command_keys, owner_shard, owner_shard_set, single_key,
-};
+pub use route::{CommandClass, KeySpec, Layout, classify, command_keys, single_key};
 
 // Re-export the Raft control-plane handle (HA-4c) carried by `ServerContext::raft`, so the
 // serve layer can name it via `ironcache_server::RaftHandle` without taking its own raft-net

@@ -612,7 +612,7 @@ pub fn run_server_observed(
     {
         // SHARD-OWNERS (#517 PR4): build the N-SHARD PROJECTION -- N synthetic cluster nodes, node i
         // at `(advertised_host, base_port + i)` owning the CONTIGUOUS slot range `shard_slot_range(i,
-        // n)`, the SAME partition the internal router uses (`owner_shard = slot_to_shard(key_slot)`).
+        // n)`, the SAME partition the internal router uses (`ServerContext::layout`).
         // A cluster-aware client reads this via CLUSTER SLOTS and dials each key's owner PORT, so the
         // connection homes on the owning shard (PR3's per-shard listeners) and the internal cross-
         // shard hop is ELIMINATED; a mis-routed key gets a MOVED to the owner's port (see

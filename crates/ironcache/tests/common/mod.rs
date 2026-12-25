@@ -12,7 +12,7 @@ pub mod tracking;
 
 use ironcache::test_support::run_server_for_test;
 use ironcache_runtime::bootstrap::ShardSet;
-use ironcache_server::route::owner_shard;
+use ironcache_server::Layout;
 use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::time::Duration;
@@ -44,7 +44,7 @@ pub fn boot(shards: usize) -> (ShardSet, u16) {
 pub fn keys_of_each_shard(shards: usize, count: usize) -> Vec<String> {
     let of_shard = |shard| {
         let names = (0..u32::MAX).map(|n| format!("key:{n}"));
-        names.filter(move |key| owner_shard(key.as_bytes(), shards) == shard)
+        names.filter(move |key| Layout::ranges(shards).shard_of(key.as_bytes()) == shard)
     };
     (0..shards)
         .flat_map(|shard| of_shard(shard).take(count))

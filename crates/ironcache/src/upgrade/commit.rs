@@ -69,11 +69,12 @@ use std::rc::Rc;
 
 use ironcache_persist::{ShardManifestEntry, crc32};
 use ironcache_repl::{Frame, ReplId, ReplOffset, ReplRing, decode_kvobj};
+use ironcache_server::Layout;
 use ironcache_storage::{AccountingHook, EvictionHook, Store, UnixMillis};
 use ironcache_store::ShardStore;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::stream::{self, CutoverBarrier, CutoverState, HandoffError, PreparedShard};
+use super::stream::{self, CutoverBarrier, CutoverState, HandoffError, PreparedShard, Shape};
 
 /// The OLD process's WRITE-AUTHORITY state across a streamed cutover -- the single most important
 /// state in the handoff. While [`WriteAuthority::Held`] the OLD still owns writes and an ABORT
@@ -570,6 +571,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let databases = u32::try_from(store.borrow().databases()).unwrap_or(u32::MAX);
+    let shape = Shape::new(databases, Layout::ranges(1));
     // PHASE 1: the atomic cut (F) + frozen bulk, then wait for the receiver's HEAVY bulk fsync so the
     // outage excludes it (Refinement A). The freeze is a brief borrow; the bulk ships a frozen view.
     let (frozen, floor) = {
@@ -577,10 +579,8 @@ where
         stream::freeze_cut(&mut s, ring)
     };
     let bulk = async {
-        stream::send_bulk_from_frozen(
-            stream, &frozen, shard, databases, replid, floor, now, chunk_max,
-        )
-        .await?;
+        stream::send_bulk_from_frozen(stream, &frozen, shard, shape, replid, floor, now, chunk_max)
+            .await?;
         stream::await_bulk_staged(stream).await
     }
     .await;
@@ -604,7 +604,7 @@ where
 pub async fn receive_shard_to_prepared<E, A, S, M>(
     stream: &mut S,
     make_store: M,
-    expected_databases: u32,
+    shape: Shape,
     now: UnixMillis,
     staging: &Staging,
 ) -> Result<(PreparedShard<E, A>, ShardManifestEntry), HandoffError>
@@ -614,8 +614,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     M: FnMut() -> ShardStore<E, A>,
 {
-    let (store, shard, floor) =
-        stream::recv_bulk(stream, make_store, expected_databases, now).await?;
+    let (store, shard, floor) = stream::recv_bulk(stream, make_store, shape, now).await?;
     // PHASE 1 (outside the outage): the HEAVY bulk fsync, THEN tell the sender it may quiesce.
     let entry = staging.stage_bulk(&store, shard, now)?;
     stream::send_bulk_staged(stream).await?;
@@ -643,6 +642,7 @@ mod tests {
     /// the deadline round-trips VERBATIM (no rebase) through bulk + delta + staging.
     const TTL_AT: UnixMillis = UnixMillis(NOW.0 + 10_000_000);
     const DBS: u32 = 4;
+    const SHAPE: Shape = Shape::new(DBS, Layout::ranges(1));
 
     fn replid() -> ReplId {
         ReplId::from_bytes([0x5A; 20])
@@ -854,7 +854,7 @@ mod tests {
         let writer = hammer(&store, RESERVED, PRE);
         let sender = send_shard_to_prepared(&mut a, &store, &ring, 0, replid(), NOW, 4);
         let receiver =
-            receive_shard_to_prepared(&mut b, || ShardStore::new(DBS), DBS, NOW, &staging);
+            receive_shard_to_prepared(&mut b, || ShardStore::new(DBS), SHAPE, NOW, &staging);
         let (writer_ops, s_res, r_res) = tokio::join!(writer, sender, receiver);
 
         let e = s_res.expect("sender reached PREPARED");
@@ -1025,7 +1025,7 @@ mod tests {
         let writer = hammer(&store, RESERVED, PRE);
         let sender = send_shard_to_prepared(&mut a, &store, &ring, 0, replid(), NOW, 4);
         let receiver =
-            receive_shard_to_prepared(&mut b, || ShardStore::new(DBS), DBS, NOW, &staging);
+            receive_shard_to_prepared(&mut b, || ShardStore::new(DBS), SHAPE, NOW, &staging);
         let (writer_ops, s_res, r_res) = tokio::join!(writer, sender, receiver);
         let e = s_res.expect("sender reached PREPARED");
         let (prepared, entry) = r_res.expect("receiver reached PREPARED");
@@ -1226,7 +1226,7 @@ mod tests {
             )
         };
         let receiver =
-            receive_shard_to_prepared(&mut b, || ShardStore::new(DBS), DBS, NOW, &staging);
+            receive_shard_to_prepared(&mut b, || ShardStore::new(DBS), SHAPE, NOW, &staging);
         let (_ops, (s_res,), r_res) = tokio::join!(writer, sender, receiver);
 
         let e = s_res.expect("the sender reached PREPARED before the crash");
@@ -1297,7 +1297,7 @@ mod tests {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let (store, shard, floor) =
-            stream::recv_bulk(stream_io, || ShardStore::new(DBS), DBS, now).await?;
+            stream::recv_bulk(stream_io, || ShardStore::new(DBS), SHAPE, now).await?;
         stream::send_bulk_staged(stream_io).await?;
         stream::recv_prepare_only(stream_io, store, shard, floor, now, |_s, _d| {
             Err(HandoffError::Io("injected staging failure".to_owned()))
@@ -1341,7 +1341,7 @@ mod tests {
             let w = hammer(&store0, RESERVED, PER);
             let snd = send_shard_to_prepared(&mut a0, &store0, &ring0, 0, replid(), NOW, 4);
             let rcv =
-                receive_shard_to_prepared(&mut b0, || ShardStore::new(DBS), DBS, NOW, &staging);
+                receive_shard_to_prepared(&mut b0, || ShardStore::new(DBS), SHAPE, NOW, &staging);
             let (_o, s, r) = tokio::join!(w, snd, rcv);
             (s, r.ok().map(|(p, _e)| p))
         };
@@ -1356,7 +1356,7 @@ mod tests {
             let w = hammer(&store2, RESERVED, PER);
             let snd = send_shard_to_prepared(&mut a2, &store2, &ring2, 2, replid(), NOW, 4);
             let rcv =
-                receive_shard_to_prepared(&mut b2, || ShardStore::new(DBS), DBS, NOW, &staging);
+                receive_shard_to_prepared(&mut b2, || ShardStore::new(DBS), SHAPE, NOW, &staging);
             let (_o, s, r) = tokio::join!(w, snd, rcv);
             (s, r.ok().map(|(p, _e)| p))
         };

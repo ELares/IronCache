@@ -6,7 +6,7 @@ Issue: #371 (the rebalance-APPLY foundation). Decisions: ADR-0002 (shared-nothin
 thread-per-core), ADR-0003 (determinism / Env seam). Related: CLUSTER_CONTRACT.md
 (the CRC16 slot hash + the slot map), COORDINATOR.md (the cross-shard scatter-gather
 fan-out, `dispatch_remote_whole_keyspace`), `crates/ironcache-server/src/cmd_cluster.rs`
-(the current placeholders), `crates/ironcache-server/src/route.rs` (`owner_shard`,
+(the current placeholders), `crates/ironcache-server/src/route.rs` (`Layout`,
 `CommandClass`).
 
 ## Goal and scope
@@ -29,21 +29,20 @@ path, the routing, or the byte layout of any value. It MUST add ZERO cost to the
 standalone deployment (the only path the perf gate and the competitor head-to-head
 measure).
 
-## Why this is not trivial: a slot's keys span every internal shard
-
-Two independent hashes are in play, and conflating them is the trap:
+## Why this is not trivial: the slot's keys are on another shard
 
 - The CLIENT-visible CLUSTER SLOT is `CRC16(key) % 16384` with the `{hashtag}` rule
   (CLUSTER_CONTRACT.md). It decides which NODE owns the key.
-- The INTERNAL OWNER SHARD is `owner_shard(key) = hash64(key) % n_shards` (FNV-1a,
-  `route.rs`). It decides which thread-per-core SHARD inside a node holds the key.
+- The slot also decides which thread-per-core SHARD inside that node holds the key (`Layout`
+  in `route.rs`, ADR-0025). So all keys of a slot are on ONE shard, which is seldom the one
+  that the client is connected to.
 
-These are DIFFERENT functions of the key, so the keys of one slot are spread across ALL
-`n_shards` internal shards with no correlation. There is no shard that "owns" a slot.
-Therefore any honest `COUNTKEYSINSLOT` must aggregate across every shard, and any
-`GETKEYSINSLOT` must gather from every shard. This cross-shard aggregation, from a
-command that is otherwise connection-local, is exactly why the commands were left as
-placeholders ("a later slice, alongside real slot ownership").
+When this was designed, the shard came from a hash of its own (FNV-1a of the whole key), so
+the keys of one slot were spread across ALL internal shards. That is why both commands ask
+every shard and put the answers together. They still do that, and the shards without the slot
+answer that they have found nothing. This gathering across shards, from a command that is
+otherwise connection-local, is exactly why the commands were left as placeholders ("a later
+slice, alongside real slot ownership").
 
 ## Two candidate mechanisms
 
@@ -55,9 +54,8 @@ Keep a `[u32; 16384]` per shard, incremented on insert and decremented on delete
 Rejected as the primary mechanism because it taxes the WRITE HOT PATH for a rarely-used
 admin command:
 
-- Every insert/delete must compute `CRC16(key)` (a second hash beyond `owner_shard`'s
-  FNV) and touch a counter. CRC16 over the key bytes is not free at the qps this engine
-  targets.
+- Every insert/delete must compute `CRC16(key)` once more, inside of the store, and touch a
+  counter. CRC16 over the key bytes is not free at the qps this engine targets.
 - It adds a fixed `4 * 16384 = 64 KiB` per shard of resident memory that exists even
   when no one ever calls `COUNTKEYSINSLOT`.
 - ADR-0002's thread-per-core posture means this is per-shard state maintained on the
@@ -192,8 +190,8 @@ committed `SETSLOT` orchestration are the APPLY driver's own slices, sequenced a
 2. The cross-shard wiring (one of the two routing options above) so
    `CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` fan out, sum/concatenate, and truncate. An
    integration test over a real multi-shard `run_server` (the `coordinator_spanning_move`
-   harness pattern) that seeds keys known to span shards and asserts the aggregate count and
-   the bounded, deterministic key list.
+   harness pattern) that seeds the keys of a slot and asserts the count and the bounded,
+   deterministic key list.
 3. Drop the placeholder docs/returns in `cmd_cluster.rs`; update the differential-oracle
    expectations so a pinned redis-server and IronCache agree on the count/keys for a seeded
    slot.
@@ -205,7 +203,7 @@ single process).
 ## Non-goals
 
 - No write-path index (mechanism A) in this work; the scan is the contract.
-- No change to `owner_shard`, the CRC16 slot hash, or any value byte layout.
+- No change to which shard has a key, the CRC16 slot hash, or any value byte layout.
 - Not the rebalance-APPLY driver itself (the committed `SETSLOT` sequence + per-key ship);
   this is its read-side foundation.
 - No per-slot key ship / cross-node `MIGRATE` primitive; that is the APPLY driver's slice.

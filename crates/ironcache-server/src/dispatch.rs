@@ -13,6 +13,7 @@ use crate::cmd_client::cmd_client;
 use crate::command_spec::{CommandSpec, check, spec_of};
 use crate::conn::ConnState;
 use crate::memory::{MemoryLimit, admit, room_needed};
+use crate::route::Layout;
 use crate::subcommands::name_of;
 use crate::{
     cmd_bitmap, cmd_cluster, cmd_config, cmd_dump, cmd_expire, cmd_hash, cmd_hll, cmd_introspect,
@@ -279,6 +280,17 @@ impl ServerContext {
     #[must_use]
     pub fn cluster_mode(&self) -> ClusterMode {
         self.boot.cluster_mode
+    }
+
+    /// Which shard of this node has which keys. A node of a cluster has only some of the slots, so its shards
+    /// get them in turn. In shard-owners mode, the shards are the nodes, and this server has all the slots.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        if self.cluster.is_some() && self.cluster_mode() != ClusterMode::ShardOwners {
+            Layout::in_turn(self.shards)
+        } else {
+            Layout::ranges(self.shards)
+        }
     }
 }
 
@@ -1125,8 +1137,8 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
 /// on the shard that OWNS its key(s), after a cross-thread hop (COORDINATOR.md
 /// #107). This is the REMOTE counterpart of the home [`dispatch`] fast path: the coordinator's
 /// per-shard drain loop calls it on the OWNING shard with that shard's OWN store/env,
-/// so a `SET k v` issued on a connection homed on shard 0 lands in shard `owner_shard(k)`'s
-/// partition and a later `GET k` (or `DEL k`) on any connection finds it.
+/// so a `SET k v` issued on a connection homed on shard 0 lands in the partition of the shard that
+/// has `k`, and a later `GET k` (or `DEL k`) on any connection finds it.
 ///
 /// It runs the SAME keyed-arm bodies the home path does (via the shared
 /// [`dispatch_keyed_data`], so the two cannot diverge), preceded by the three per-command

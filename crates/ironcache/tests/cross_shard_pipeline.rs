@@ -273,7 +273,7 @@ async fn pipelined_select_barrier_takes_effect_before_next_command() {
 fn key_on(tag: &str, shard: usize, shards: usize) -> String {
     (0..u32::MAX)
         .map(|i| format!("{tag}{i}"))
-        .find(|k| ironcache_server::route::owner_shard(k.as_bytes(), shards) == shard)
+        .find(|k| ironcache_server::Layout::ranges(shards).shard_of(k.as_bytes()) == shard)
         .unwrap()
 }
 

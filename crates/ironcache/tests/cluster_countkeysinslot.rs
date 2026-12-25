@@ -2,15 +2,10 @@
 //! #371 `CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` acceptance (SLOT_KEY_ENUMERATION.md, slice 2):
 //! a single CLUSTER-ENABLED node with MULTIPLE internal shards, with keys placed (via a shared
 //! `{hashtag}`) into ONE cluster slot. The client CRC16 slot is the same for every `{t}i` (the
-//! hashtag rule). NOTE (post-#517): the internal `owner_shard` is now derived from that SAME cluster
-//! slot (`slot_to_shard(key_slot(key), n)`), so all same-`{hashtag}` keys now CO-LOCATE on ONE
-//! internal shard -- a cluster slot lives entirely on one shard. So this test no longer STRESSES the
-//! cross-shard COUNTKEYSINSLOT/GETKEYSINSLOT aggregation (that fan-out -> merge path is now a no-op
-//! for a single slot: exactly one shard holds the keys); it verifies the count / key list is CORRECT
-//! (the aggregation over one populated shard + zero-others still returns the right total). Before
-//! #517 the internal FNV owner differed per full key, so the slot's keys landed on different shards
-//! and the aggregation was genuinely exercised. The server is driven over real sockets, so the
-//! serve-loop rewrite -> whole-keyspace fan-out -> merge path is still executed end to end.
+//! hashtag rule). All keys of a slot are on ONE internal shard, which is almost never the one that the
+//! client is connected to. So this verifies that every shard is asked and that the count and the list
+//! of keys are the right ones. The server is driven over real sockets, so the serve-loop rewrite ->
+//! whole-keyspace fan-out -> merge path is executed end to end.
 
 use ironcache::test_support::run_cluster_node_for_test_shards;
 use ironcache_config::{ClusterNode, ClusterTopology};
@@ -112,8 +107,8 @@ fn with_runtime<F: std::future::Future<Output = ()>>(body: F) {
     local.block_on(&rt, body);
 }
 
-/// Seed `n` keys that all hash to ONE slot (shared `{tag}`) but spread across internal shards, plus
-/// a few keys in a SECOND slot. Returns `(slot_a, slot_b)` (asserted distinct).
+/// Seed `n_a` keys that all hash to ONE slot (shared `{tag}`), plus a few keys in a SECOND slot.
+/// Returns `(slot_a, slot_b)` (asserted distinct).
 async fn seed(c: &mut TcpStream, tag_a: &str, n_a: usize, tag_b: &str, n_b: usize) -> (u16, u16) {
     let slot_a = key_slot(format!("{{{tag_a}}}0").as_bytes());
     let slot_b = key_slot(format!("{{{tag_b}}}0").as_bytes());
@@ -139,16 +134,13 @@ fn empty_slot(a: u16, b: u16) -> u16 {
 fn countkeysinslot_aggregates_the_count_across_internal_shards() {
     with_runtime(async {
         let port = free_port();
-        // 4 shards: pre-#517 a single slot's keys spanned shards (FNV owner per full key); post-#517
-        // slot-aligned ownership co-locates them on ONE shard, so this asserts the count is still
-        // CORRECT (single populated shard) through the same fan-out/merge path, now a no-op aggregation.
         let _node: ShardSet =
             run_cluster_node_for_test_shards(port, 4, one_node_topology(port), ID);
         let mut c = connect_retry(port).await;
 
         let (slot_a, slot_b) = seed(&mut c, "alpha", 12, "beta", 5).await;
 
-        // The aggregate count is the FULL 12 (not the ~3 a single home shard would hold).
+        // The count is the one of the shard that has the slot, whichever the client is connected to.
         let r = cmd(&mut c, &["CLUSTER", "COUNTKEYSINSLOT", &slot_a.to_string()]).await;
         assert_eq!(
             as_integer(&r),
@@ -176,13 +168,13 @@ fn getkeysinslot_returns_the_bounded_keys_across_internal_shards() {
 
         let (slot_a, slot_b) = seed(&mut c, "alpha", 12, "beta", 5).await;
 
-        // A generous count returns ALL 12 keys in slot_a (aggregated across shards).
+        // A generous count returns ALL 12 keys in slot_a.
         let r = cmd(
             &mut c,
             &["CLUSTER", "GETKEYSINSLOT", &slot_a.to_string(), "100"],
         )
         .await;
-        assert_eq!(array_len(&r), 12, "all of slot_a's keys, across shards");
+        assert_eq!(array_len(&r), 12, "all of slot_a's keys");
 
         // The count BOUNDS the returned key list: exactly 3 of the slot's keys.
         let r = cmd(

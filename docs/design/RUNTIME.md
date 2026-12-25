@@ -31,7 +31,7 @@ fallback, and the Env seam for determinism. Out of scope: the concrete store
 ### Connection-to-shard routing
 
 - Accept distributes connections across cores. A command's key selects its shard
-  by `k = HASH(KEY) % N` (the glossary shard rule). Inline-on-the-receiving-core
+  by its hash slot (the glossary shard rule). Inline-on-the-receiving-core
   processing with no hand-off is mandatory for an own-core key
   [garnet-inline-io-thread-processing]: a single-key command whose key maps to
   the connection's own core runs inline with no hop; a command whose key belongs

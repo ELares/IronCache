@@ -13,7 +13,7 @@ use crate::shards::{Shards, command};
 use bytes::Bytes;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, Request, SlotScan, Value, is_blocking_pop, route};
+use ironcache_server::{ConnState, Layout, Request, SlotScan, Value, is_blocking_pop, route};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a command runs.
@@ -38,6 +38,7 @@ impl Place {
         cmd_upper: &[u8],
         request: &Request,
     ) -> Self {
+        let layout = ctx.layout();
         let on = |shard| {
             if shard == home.index {
                 Place::Home
@@ -48,8 +49,8 @@ impl Place {
         // A command that lacks its keys stays here too, where its handler says what is wrong with it.
         let by_keys = || {
             let keys = route::command_keys(cmd_upper, request);
-            match route::owner_shard_set(&keys, home.total) {
-                Some(shard) if leads_elsewhere(cmd_upper, request, shard, home) => {
+            match layout.shard_of_all(&keys) {
+                Some(shard) if leads_elsewhere(cmd_upper, request, shard, layout) => {
                     Place::Spanning(Spanning::Sort)
                 }
                 Some(shard) => on(shard),
@@ -60,8 +61,9 @@ impl Place {
             }
         };
         match class {
-            route::CommandClass::KeyedSingle => route::single_key(request)
-                .map_or(Place::Home, |key| on(route::owner_shard(key, home.total))),
+            route::CommandClass::KeyedSingle => {
+                route::single_key(request).map_or(Place::Home, |key| on(layout.shard_of(key)))
+            }
             route::CommandClass::KeyedMulti => by_keys(),
             route::CommandClass::WholeKeyspace => Place::Spanning(Spanning::WholeKeyspace),
             route::CommandClass::AlwaysHome if is_blocking_pop(cmd_upper) => by_keys(),
@@ -83,11 +85,11 @@ impl Place {
 
 /// Whether this is a `SORT` that may read keys on other shards than `shard`, which has all the keys that
 /// it names: a `BY` or `GET` pattern can lead anywhere.
-fn leads_elsewhere(cmd_upper: &[u8], request: &Request, shard: usize, home: ShardId) -> bool {
-    home.total > 1
+fn leads_elsewhere(cmd_upper: &[u8], request: &Request, shard: usize, layout: Layout) -> bool {
+    layout.shards() > 1
         && matches!(cmd_upper, b"SORT" | b"SORT_RO")
         && !ironcache_server::sort_patterns_stay(request, |slot| {
-            route::slot_to_shard(slot, home.total) == shard
+            layout.shard_of_slot(slot) == shard
         })
 }
 
@@ -182,10 +184,11 @@ pub(crate) fn add_parts(
     cmd_upper: &[u8],
     request: &Request,
 ) {
+    let layout = ctx.layout();
     let room = ironcache_server::room_needed(cmd_upper, request);
     let mut grow = BTreeSet::new();
     for (key, access) in locks::keys_of(cmd_upper, request) {
-        let shard = route::owner_shard(key, home.total);
+        let shard = layout.shard_of(key);
         let part = parts.entry(shard).or_default();
         part.locks.add_key(key.clone(), access);
         if room > 0 && access == Access::Write && grow.insert(shard) {

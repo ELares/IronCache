@@ -13,7 +13,7 @@
 //! `i` (asserted via per-port liveness).
 //!
 //! PR4 (the hop-elimination milestone): the N shards are projected as N cluster nodes, node `i` at
-//! `base + i` owning the contiguous slot range `slot_to_shard` assigns it. A cluster-aware client
+//! `base + i` owning the contiguous slot range that `Layout::ranges` gives it. A cluster-aware client
 //! that dials a key's owner port is served LOCALLY (no MOVED; internally owner == home so no hop); a
 //! mis-routed key gets `-MOVED <slot> host:owner_port`, so clients converge to zero hops.
 

@@ -4,7 +4,7 @@
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
 //! SO_REUSEPORT thread-per-core topology) and drive it over real sockets, with keys CHOSEN
-//! to hash to DIFFERENT internal shards (via `ironcache_server::owner_shard`) so the spanning
+//! to hash to DIFFERENT internal shards (via `ironcache_server::Layout`) so the spanning
 //! path is genuinely exercised, not just the co-located fast path.
 //!
 //! The headline guards (the bug PROD-9 closes is a SILENT home-subset partial-apply):
@@ -20,7 +20,7 @@
 //! `spanning_commands.rs` compares all the commands with several keys on one shard and on several.
 
 use ironcache::test_support::run_server_for_test;
-use ironcache_server::owner_shard;
+use ironcache_server::Layout;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -147,11 +147,11 @@ async fn roundtrip(client: &mut TcpStream, buf: &mut Vec<u8>, parts: &[&[u8]]) -
 // ---------------------------------------------------------------------------
 
 /// A key `<prefix>:<n>` whose owner under `SHARDS` is `shard`. Panics if none is found in a
-/// generous search (the FNV hash spreads, so a few hundred candidates always cover 4 shards).
+/// generous search (the hash spreads, so a few hundred candidates always cover 4 shards).
 fn key_on_shard(prefix: &str, shard: usize) -> String {
     for n in 0..100_000 {
         let k = format!("{prefix}:{n}");
-        if owner_shard(k.as_bytes(), SHARDS) == shard {
+        if Layout::ranges(SHARDS).shard_of(k.as_bytes()) == shard {
             return k;
         }
     }
@@ -163,8 +163,8 @@ fn spanning_pair() -> (String, String) {
     let a = key_on_shard("src", 0);
     let b = key_on_shard("dst", 1);
     assert_ne!(
-        owner_shard(a.as_bytes(), SHARDS),
-        owner_shard(b.as_bytes(), SHARDS),
+        Layout::ranges(SHARDS).shard_of(a.as_bytes()),
+        Layout::ranges(SHARDS).shard_of(b.as_bytes()),
         "the chosen pair must span shards"
     );
     (a, b)
@@ -175,8 +175,8 @@ fn colocated_pair() -> (String, String) {
     let a = key_on_shard("c", 2);
     let b = key_on_shard("c2", 2);
     assert_eq!(
-        owner_shard(a.as_bytes(), SHARDS),
-        owner_shard(b.as_bytes(), SHARDS)
+        Layout::ranges(SHARDS).shard_of(a.as_bytes()),
+        Layout::ranges(SHARDS).shard_of(b.as_bytes())
     );
     (a, b)
 }
@@ -509,8 +509,8 @@ fn colocated_moves_are_unchanged() {
         let mk0 = key_on_shard("co", 2);
         let mk1 = key_on_shard("co2", 2);
         assert_eq!(
-            owner_shard(mk0.as_bytes(), SHARDS),
-            owner_shard(mk1.as_bytes(), SHARDS)
+            Layout::ranges(SHARDS).shard_of(mk0.as_bytes()),
+            Layout::ranges(SHARDS).shard_of(mk1.as_bytes())
         );
         let ok = roundtrip(
             &mut c,

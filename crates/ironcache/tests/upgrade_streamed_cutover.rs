@@ -39,13 +39,16 @@ use ironcache::upgrade::orchestrator::{
     HANDOFF_LISTEN_FD_ENV, HANDOFF_ROLE_ENV, HANDOFF_SOCKET_ENV, ReceiverOutcome, SenderDecision,
     SenderShard, run_receiver_cutover, run_sender_cutover, spawn_receiver_sibling,
 };
+use ironcache::upgrade::stream::Shape;
 use ironcache_repl::{ReplId, ReplObserver, ReplOffset, ReplRing};
 use ironcache_runtime::tokio_rt::adopt_listener_fd;
+use ironcache_server::Layout;
 use ironcache_storage::{ExpireWrite, NewValue, Store, UnixMillis};
 use ironcache_store::ShardStore;
 
 const NOW: UnixMillis = UnixMillis(1_000);
 const DBS: u32 = 4;
+const SHAPE: Shape = Shape::new(DBS, Layout::ranges(1));
 const KEYS: u32 = 2_000;
 
 fn replid() -> ReplId {
@@ -103,7 +106,7 @@ fn child_receiver_main() -> ! {
             run_receiver_cutover(
                 &mut streams,
                 || ShardStore::new(DBS),
-                DBS,
+                SHAPE,
                 NOW,
                 &staging,
                 &data_dir,
@@ -283,6 +286,7 @@ fn streamed_cutover_real_two_process_no_rst_zero_loss() {
             store: std::rc::Rc::clone(&store),
             ring: std::rc::Rc::clone(&ring),
             shard: 0,
+            shape: SHAPE,
         }];
         run_sender_cutover(&mut shards, replid(), NOW, 256)
             .await

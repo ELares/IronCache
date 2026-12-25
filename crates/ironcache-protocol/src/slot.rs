@@ -8,11 +8,8 @@
 //! variant (poly 0x1021, init 0x0000, no reflection, no output XOR)
 //! [redis-cluster-crc16-xmodem], over the 16384-slot space [redis-cluster-16384-slots].
 //!
-//! It is INDEPENDENT of the internal FNV-1a shard hash (`route::hash64`): this is the
-//! WIRE contract a client observes, not how IronCache partitions data internally
-//! (ADR-0025). In slice 1 (cluster-disabled) nothing routes by these functions; they
-//! back the read-only `CLUSTER KEYSLOT` introspection and are the foundation later
-//! slices build slot routing on.
+//! This is the WIRE contract a client observes. IronCache also divides the keys of a node among its shards
+//! by their slots (ADR-0025, `ironcache_server::Layout`).
 //!
 //! The crate is `no`-OS-time and `no`-rand by construction (a pure codec); these
 //! functions are pure deterministic functions of their byte input, so they satisfy the

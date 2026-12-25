@@ -753,16 +753,17 @@ fn rreq(parts: &[&[u8]]) -> Request {
 fn only_a_command_that_becomes_a_hop_may_follow_parked_hops() {
     let (total, index) = (4, 0);
     let home = ShardId { index, total };
+    let mut ctx = guardrail_ctx(0, 0);
+    ctx.shards = total;
     let key_on = |shard: usize, tag: &str| {
         (0..u32::MAX)
             .map(|i| format!("{tag}{i}"))
-            .find(|k| route::owner_shard(k.as_bytes(), total) == shard)
+            .find(|k| ctx.layout().shard_of(k.as_bytes()) == shard)
             .unwrap()
     };
     let (mine, theirs, other) = (key_on(0, "a"), key_on(1, "b"), key_on(2, "c"));
     let (mine, theirs, other) = (mine.as_bytes(), theirs.as_bytes(), other.as_bytes());
     let mut conn = ConnState::new(1, ProtoVersion::Resp2, false, String::new(), String::new());
-    let ctx = guardrail_ctx(0, 0);
     let plan = |conn: &ConnState, parts: &[&[u8]]| RoutePlan::new(&ctx, conn, &rreq(parts), home);
     let joins = |conn: &ConnState, parts: &[&[u8]]| plan(conn, parts).joins_hop_run(conn);
 
@@ -809,7 +810,8 @@ async fn a_shard_hears_when_a_watch_of_its_keys_is_over() {
     use crate::coordinator::{ShardWork, build_inboxes, watch_here};
     let (total, index) = (3, 0);
     let home = ShardId { index, total };
-    let ctx = guardrail_ctx(0, 0);
+    let mut ctx = guardrail_ctx(0, 0);
+    ctx.shards = total;
     let (inbox, mut queues) = build_inboxes(total);
     let mut conn = ConnState::new(1, ProtoVersion::Resp2, false, String::new(), String::new());
     let keys: Vec<bytes::Bytes> = (0..20).map(|n| format!("key:{n}").into()).collect();
@@ -821,10 +823,8 @@ async fn a_shard_hears_when_a_watch_of_its_keys_is_over() {
             let Some(ShardWork::Watch { db, keys, reply }) = queue.recv().await else {
                 panic!("shard {shard} was not asked to watch");
             };
-            assert!(
-                keys.iter()
-                    .all(|key| route::owner_shard(key, total) == shard)
-            );
+            let is_there = |key: &bytes::Bytes| ctx.layout().shard_of(key) == shard;
+            assert!(keys.iter().all(is_there));
             let entries = watch_here(&ctx, db, &keys);
             watched.push(entries.clone());
             reply.send(entries).unwrap();
@@ -1746,7 +1746,14 @@ fn xshard_presence_single_shard_is_always_none() {
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
     assert_eq!(
-        xshard_presence_keys(&map, route, b"GET", &req, home(0, 1)),
+        xshard_presence_keys(
+            &map,
+            route,
+            b"GET",
+            &req,
+            home(0, 1),
+            route::Layout::in_turn(1)
+        ),
         None,
         "a single-shard node never needs a cross-shard presence hop"
     );
@@ -1760,17 +1767,24 @@ fn xshard_presence_non_migrating_slot_is_none() {
     let key = key_in_slot_range(0, 8191); // self-owned, NOT migrating
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
-    // 8 shards: the key's FNV owner is almost surely not the accept shard we pass, but the slot
+    // 8 shards: the key is almost surely not on the accept shard we pass, but the slot
     // is not migrating, so it does not matter.
     assert_eq!(
-        xshard_presence_keys(&map, route, b"GET", &req, home(0, 8)),
+        xshard_presence_keys(
+            &map,
+            route,
+            b"GET",
+            &req,
+            home(0, 8),
+            route::Layout::in_turn(8)
+        ),
         None,
         "a non-migrating slot never consults presence, so no hop"
     );
 }
 
 /// MIGRATING slot, key on a SIBLING shard: returns Some([(key, owner)]) so the caller hops to the
-/// FNV owner shard for an EXACT presence read. This is the multi-shard case the fix targets.
+/// shard that has it for an EXACT presence read. This is the multi-shard case the fix targets.
 #[test]
 fn xshard_presence_migrating_sibling_key_returns_owner_hop() {
     let map = redirect_map();
@@ -1779,16 +1793,16 @@ fn xshard_presence_migrating_sibling_key_returns_owner_hop() {
     map.set_migrating(slot, RID_B).expect("B is known");
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
-    let total = 8;
-    let owner = route::owner_shard(key.as_bytes(), total);
-    // Accept on a DIFFERENT shard than the FNV owner (a sibling): the local read would be wrong.
+    let (total, layout) = (8, route::Layout::in_turn(8));
+    let owner = layout.shard_of(key.as_bytes());
+    // Accept on a DIFFERENT shard than that one (a sibling): the local read would be wrong.
     let accept = (owner + 1) % total;
-    let got = xshard_presence_keys(&map, route, b"GET", &req, home(accept, total))
+    let got = xshard_presence_keys(&map, route, b"GET", &req, home(accept, total), layout)
         .expect("a migrating-slot key on a sibling shard needs a presence hop");
     assert_eq!(
         got,
         vec![(key.as_bytes().to_vec(), owner)],
-        "the hop targets the key's FNV owner shard"
+        "the hop goes to the shard that has the key"
     );
 }
 
@@ -1802,11 +1816,11 @@ fn xshard_presence_migrating_home_key_is_none() {
     map.set_migrating(slot, RID_B).expect("B is known");
     let req = rreq(&[b"GET", key.as_bytes()]);
     let route = route::classify(b"GET");
-    let total = 8;
-    let owner = route::owner_shard(key.as_bytes(), total);
-    // Accept ON the FNV owner shard: the key is home, so the local read is exact -> no hop.
+    let (total, layout) = (8, route::Layout::in_turn(8));
+    let owner = layout.shard_of(key.as_bytes());
+    // Accept ON that shard: the key is home, so the local read is exact -> no hop.
     assert_eq!(
-        xshard_presence_keys(&map, route, b"GET", &req, home(owner, total)),
+        xshard_presence_keys(&map, route, b"GET", &req, home(owner, total), layout),
         None,
         "a home-owned key uses the exact local read, no cross-shard hop"
     );

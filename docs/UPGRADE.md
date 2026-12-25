@@ -348,6 +348,11 @@ await `Commit`/`Abort` -> `Served`; only a COMMITTED shard is ever installed).
   state (`PersistState::save_takeover`). The OLD waits for a running save before it starts the
   cutover, and does not save during it. If that save is not over within 30 s, there is no
   cutover, and the OLD keeps serving.
+- A node of a cluster (`cluster_mode` `static` or `raft`) has to run 2026.1224 or later
+  already. Before that, its shards had other keys than now (ADR-0025), and a shard hands its keys to
+  the one with the same number. The NEW refuses them and logs `the old and the new process divide
+  the keys among their shards in different ways, so this upgrade needs a restart`. The OLD keeps
+  serving. A server without a cluster can be upgraded from an older version.
 - Unix only (the handoff rides an AF_UNIX socket + fork/exec), and the single-listener
   default acceptor; the shard-owners N-listener fd-array inherit is a documented follow-up
   (`start_cutover` in `crates/ironcache/src/main.rs` passes the FIRST client listener fd).

@@ -9,93 +9,115 @@
 //! hopped to its owning shard (the remote path). It has no async, no I/O, and no
 //! shared state, so it is unit-testable in isolation.
 //!
-//! ## The internal shard owner is ALIGNED to the client-visible cluster slot (#517)
+//! ## A shard has whole cluster slots (#517)
 //!
-//! [`owner_shard`] maps a key to its owning shard via the SAME CRC16/XMODEM `{hashtag}`
-//! cluster slot a client observes (`key_slot`), partitioned CONTIGUOUSLY across shards by
-//! [`slot_to_shard`]. This alignment is deliberate (#517): a cluster-aware client that routes a
-//! key to the shard owning its slot then HOMES its connection on the owning shard, so
-//! `owner_shard(key) == home` and the internal cross-shard hop is skipped entirely (the hop
-//! remains only as the fallback for a misrouting client). It also co-locates hash-tagged keys
-//! (`{u}.a`, `{u}.b`) on one shard, shrinking the cross-shard fan-out surface.
-//!
-//! [`hash64`] (FNV-1a) is RETAINED as a pure, seedless byte hash but NO LONGER backs
-//! `owner_shard` (it predates the #517 alignment). Before #517 the internal owner was
-//! `hash64(key) % n`, deliberately independent of the cluster slot; #517 replaced that with the
-//! slot-based owner so the two coincide.
+//! A [`Layout`] maps a key to its shard by way of its slot, the CRC16 hash that the clients of a cluster
+//! know, too. So a slot is on one shard, and so are all the keys with the same `{tag}`. In shard-owners
+//! mode, a client that goes to the right node for a slot is on the right shard as well.
 //!
 //! ## Determinism (ADR-0003)
 //!
-//! `owner_shard` is a PURE function of the key bytes: `key_slot` (CRC16 over the hash-tag) is
-//! seedless, so a key's owning shard is stable across a seeded replay and two connections on
-//! different shards agree on where a key lives. (A randomly-seeded `DefaultHasher`/SipHash would
-//! route the same key to different shards on different boots, breaking replay determinism.)
+//! The shard of a key depends on nothing but the key and the [`Layout`]. So it is the same in a replay, and
+//! two connections on different shards agree on where a key lives. A `DefaultHasher` would not do: it has
+//! another seed at every start.
 
 use ironcache_protocol::Request;
 
-/// The FNV-1a 64-bit offset basis (the standard constant).
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-/// The FNV-1a 64-bit prime (the standard constant).
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Which shard of a node has which slots, and with them which keys (ADR-0025). This does not change while a
+/// server runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    shards: usize,
+    in_turn: bool,
+}
 
-/// Hash `key` with FNV-1a (64-bit), the INTERNAL, non-client-visible shard hash.
-///
-/// Deterministic and seedless (a pure function of the bytes), per ADR-0003: do NOT
-/// substitute `DefaultHasher`/SipHash, which are randomly seeded and would route the
-/// same key to different shards across boots. See the module docs for why this is NOT
-/// the client-visible CRC16 cluster hash (CLUSTER_CONTRACT.md).
-#[must_use]
-pub fn hash64(key: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET_BASIS;
-    for &b in key {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(FNV_PRIME);
+impl Layout {
+    /// Each shard has one range of slots ([`shard_slot_range`]). This is for a server that has all the
+    /// slots. In shard-owners mode (#517) it shows every shard to its clients as a node of its own, and a
+    /// node with one range is easy to describe.
+    #[must_use]
+    pub const fn ranges(shards: usize) -> Self {
+        Self::new(shards, false)
     }
-    hash
+
+    /// The shards get the slots in turn. This is for a node of a cluster. It has only some of the slots,
+    /// mostly a range of them, and this way every shard gets its share of those. If the shards had ranges,
+    /// most of them would have nothing to do, and the others would have to evict keys while the node still
+    /// has room.
+    #[must_use]
+    pub const fn in_turn(shards: usize) -> Self {
+        Self::new(shards, true)
+    }
+
+    const fn new(shards: usize, in_turn: bool) -> Self {
+        let shards = if shards == 0 { 1 } else { shards };
+        Layout { shards, in_turn }
+    }
+
+    /// The number of shards.
+    #[must_use]
+    pub const fn shards(self) -> usize {
+        self.shards
+    }
+
+    /// How many shards get the slots in turn, if they do.
+    #[must_use]
+    pub const fn turns(self) -> Option<u32> {
+        if self.in_turn {
+            Some(self.shards as u32)
+        } else {
+            None
+        }
+    }
+
+    /// The shard that has `slot`.
+    #[must_use]
+    pub fn shard_of_slot(self, slot: u16) -> usize {
+        if self.in_turn {
+            usize::from(slot) % self.shards
+        } else {
+            usize::from(slot) * self.shards / usize::from(ironcache_protocol::CLUSTER_SLOTS)
+        }
+    }
+
+    /// The shard that has `key`.
+    #[must_use]
+    pub fn shard_of(self, key: &[u8]) -> usize {
+        self.shard_of_slot(ironcache_protocol::key_slot(key))
+    }
+
+    /// The one shard that has all `keys` of a command, if there is one.
+    ///
+    /// The serve loop has the whole command run there. Without such a shard, it is either a matter for the
+    /// coordinator, or a command without keys, which stays on the client's shard.
+    #[must_use]
+    pub fn shard_of_all(self, keys: &KeySpec<'_>) -> Option<usize> {
+        match keys {
+            KeySpec::None => None,
+            KeySpec::One(key) => Some(self.shard_of(key)),
+            KeySpec::Many(keys) => {
+                let first = self.shard_of(keys.first()?);
+                let is_there = |key: &&[u8]| self.shard_of(key) == first;
+                keys.iter().all(is_there).then_some(first)
+            }
+        }
+    }
 }
 
-/// The internal shard that owns cluster hash `slot`, given `n_shards`, as a CONTIGUOUS partition:
-/// shard `i` owns the slot range `[i*16384/n, (i+1)*16384/n)`. Contiguity is deliberate (#517): it
-/// makes a shard's owned slots coalesce into exactly ONE range, so the single-node `CLUSTER SLOTS`
-/// projection is N clean ranges (a `slot % n` interleave would fragment each shard into ~16384/n
-/// ranges). Real Redis Cluster likewise advertises contiguous ranges per node.
-#[must_use]
-pub fn slot_to_shard(slot: u16, n_shards: usize) -> usize {
-    let n = n_shards.max(1);
-    // slot in [0, 16384); (slot*n)/16384 in [0, n). Widen to avoid overflow (16383 * n).
-    (slot as usize * n) / ironcache_protocol::CLUSTER_SLOTS as usize
-}
-
-/// The half-open slot range `[start, end)` that internal shard `i` owns under `slot_to_shard`
-/// (#517), for the single-node `CLUSTER SLOTS`/`SHARDS`/`NODES` projection. Together the N ranges
-/// partition `[0, 16384)` with no gap or overlap.
+/// The slots `[start, end)` that `shard` has if each of `n_shards` shards has a range ([`Layout::ranges`]).
+/// This is what `CLUSTER SLOTS` shows in shard-owners mode. Together, the ranges are all the slots, and no
+/// slot is in two of them.
 #[must_use]
 pub fn shard_slot_range(shard: usize, n_shards: usize) -> [u16; 2] {
     let n = n_shards.max(1) as u32;
     let slots = u32::from(ironcache_protocol::CLUSTER_SLOTS);
-    // ceil(shard*16384/n) .. ceil((shard+1)*16384/n): the inverse of the floor in slot_to_shard,
-    // so a slot maps to shard i iff it is in this range.
+    // The division in `shard_of_slot` rounds down. So a range starts at the first slot that gets there.
     let start = (shard as u32 * slots).div_ceil(n);
     let end = ((shard as u32 + 1) * slots).div_ceil(n);
     [
         u16::try_from(start).unwrap_or(0),
         u16::try_from(end.min(slots)).unwrap_or(ironcache_protocol::CLUSTER_SLOTS),
     ]
-}
-
-/// The shard that OWNS `key` given `n_shards`: the shard owning `key`'s cluster slot
-/// (`slot_to_shard(key_slot(key), n_shards)`).
-///
-/// As of #517 this is derived from the CLIENT-VISIBLE CRC16 cluster slot (`key_slot`, which applies
-/// the `{tag}` hash-tag rule), NOT the old raw-key FNV-1a. Two consequences: (1) hash-tagged keys
-/// (`{u}.a`, `{u}.b`) now CO-LOCATE on one internal shard, shrinking the cross-shard fan-out surface
-/// for multi-key / spanning commands and letting a hash-tagged `MULTI/EXEC` run home-only; (2) a
-/// cluster-aware client that routes `key` to the shard owning its slot HOMES on the owning shard, so
-/// the internal cross-shard hop is skipped (the hop remains only as the misroute fallback). Still a
-/// pure, seedless function (ADR-0003): `key_slot` is deterministic; the routing is never on the wire.
-#[must_use]
-pub fn owner_shard(key: &[u8], n_shards: usize) -> usize {
-    slot_to_shard(ironcache_protocol::key_slot(key), n_shards)
 }
 
 // How a command must be routed across shards (COORDINATOR.md #107). The enum lives in the
@@ -195,34 +217,6 @@ pub fn command_keys<'a>(cmd_upper: &[u8], req: &'a Request) -> KeySpec<'a> {
     }
 }
 
-/// The single owning shard of a command's [`KeySpec`], or `None` if it does not route to
-/// exactly one shard (COORDINATOR.md #107, Stage 1).
-///
-/// - [`KeySpec::None`] -> `None` (no routable key: keep home).
-/// - [`KeySpec::One`] -> `Some(owner_shard(key))`.
-/// - [`KeySpec::Many`] -> `Some(s)` IFF every key maps to the SAME shard `s`, else `None`.
-///
-/// The serve loop routes the WHOLE command to the returned shard (local fast path if it is
-/// home, else one remote hop). With a `None` it is either a matter for the coordinator, or a
-/// command without keys, which stays home.
-#[must_use]
-pub fn owner_shard_set(spec: &KeySpec<'_>, n_shards: usize) -> Option<usize> {
-    match spec {
-        KeySpec::None => None,
-        KeySpec::One(key) => Some(owner_shard(key, n_shards)),
-        KeySpec::Many(keys) => {
-            // Empty cannot occur (keys_at collapses 0 -> None, 1 -> One), but treat it as
-            // "no single owner" defensively rather than indexing.
-            let first = owner_shard(keys.first()?, n_shards);
-            if keys.iter().all(|k| owner_shard(k, n_shards) == first) {
-                Some(first)
-            } else {
-                None
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,125 +228,82 @@ mod tests {
         }
     }
 
+    /// Two processes that hand over their keys, shard by shard, have to agree on this. So do a server and
+    /// its next version.
     #[test]
-    fn hash64_matches_known_fnv1a_vectors() {
-        // Canonical FNV-1a 64-bit test vectors (the empty string is the offset basis).
-        assert_eq!(hash64(b""), FNV_OFFSET_BASIS);
-        assert_eq!(hash64(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(hash64(b"foobar"), 0x8594_4171_f739_67e8);
+    fn a_key_has_its_shard_forever() {
+        let keys = [b"a", b"b", b"c", b"d"];
+        let slots = keys.map(|key| ironcache_protocol::key_slot(key));
+        assert_eq!(slots, [15495, 3300, 7365, 11298]);
+        let shards = |layout: Layout| keys.map(|key| layout.shard_of(key));
+        assert_eq!(shards(Layout::ranges(8)), [7, 1, 3, 5]);
+        assert_eq!(shards(Layout::in_turn(8)), [7, 4, 5, 2]);
+        for layout in [Layout::ranges, Layout::in_turn] {
+            assert_eq!(layout(0), layout(1), "there is always a shard");
+            assert_eq!(shards(layout(1)), [0; 4]);
+        }
     }
 
+    /// How many of `slots` each shard has.
+    fn shares(layout: Layout, slots: std::ops::Range<u16>) -> Vec<usize> {
+        let mut shares = vec![0; layout.shards()];
+        for slot in slots {
+            shares[layout.shard_of_slot(slot)] += 1;
+        }
+        shares
+    }
+
+    /// Whether no two shards differ by more than one slot.
+    fn is_even(shares: &[usize]) -> bool {
+        shares.iter().max().unwrap() - shares.iter().min().unwrap() <= 1
+    }
+
+    /// 256 shards are the most that a server can have. 16384 are the limit of what the ranges can do.
     #[test]
-    fn owner_shard_is_deterministic() {
-        // The same key always routes to the same shard (seedless, ADR-0003). Hammer it
-        // so a randomly-seeded hash (the bug this guards) could not pass by luck.
-        for key in [b"foo".as_slice(), b"bar", b"a:b:c", b"", b"\x00\xff"] {
-            let first = owner_shard(key, 8);
-            for _ in 0..1000 {
-                assert_eq!(owner_shard(key, 8), first, "owner_shard not deterministic");
+    fn every_shard_has_its_share_of_the_slots() {
+        for n in [1, 2, 3, 4, 8, 15, 16, 256, 16384] {
+            for layout in [Layout::ranges(n), Layout::in_turn(n)] {
+                let shares = shares(layout, 0..ironcache_protocol::CLUSTER_SLOTS);
+                assert!(is_even(&shares), "{layout:?}");
             }
-            assert!(first < 8, "owner index in range");
-        }
-    }
-
-    #[test]
-    fn owner_shard_n_equals_one_is_always_zero() {
-        // shards=1: every key is owned by shard 0 (the byte-identical-to-today path).
-        for key in [b"foo".as_slice(), b"bar", b"baz", b""] {
-            assert_eq!(owner_shard(key, 1), 0);
-        }
-    }
-
-    #[test]
-    fn owner_shard_distribution_is_balanced_over_10k_keys() {
-        // 10k synthetic keys over n=8: each shard should land within ~50-150% of the
-        // mean (1250). FNV-1a spreads short distinct keys well; a badly-seeded or
-        // truncated hash would skew this.
-        let n = 8usize;
-        let total = 10_000usize;
-        let mut counts = vec![0usize; n];
-        for i in 0..total {
-            let key = format!("key:{i}");
-            counts[owner_shard(key.as_bytes(), n)] += 1;
-        }
-        let mean = total / n;
-        let lo = mean / 2; // 50%
-        let hi = mean + mean / 2; // 150%
-        for (shard, &c) in counts.iter().enumerate() {
-            assert!(
-                c >= lo && c <= hi,
-                "shard {shard} got {c} keys, expected within [{lo}, {hi}] (mean {mean})"
-            );
-        }
-    }
-
-    #[test]
-    fn owner_shard_is_the_slot_owner_and_respects_hash_tags() {
-        // #517: owner_shard is now derived from the CRC16 cluster slot, so it MUST equal
-        // slot_to_shard(key_slot(key), n) for every key, and it MUST apply the {tag} hash-tag rule
-        // (a key and its hash-tag share a slot -> the same owner shard).
-        let n = 8usize;
-        for key in [
-            b"user:1".as_slice(),
-            b"session:abc",
-            b"{u1}.name",
-            b"{u1}.email",
-            b"plainkey",
-        ] {
-            assert_eq!(
-                owner_shard(key, n),
-                slot_to_shard(ironcache_protocol::key_slot(key), n),
-                "owner_shard must equal the slot owner"
-            );
-        }
-        // HASH-TAG CO-LOCATION (the #517 bonus): keys sharing a `{tag}` land on ONE internal shard,
-        // so a hash-tagged multi-key command / MULTI-EXEC stays home-only (no cross-shard fan-out).
-        assert_eq!(
-            owner_shard(b"{acct42}.balance", n),
-            owner_shard(b"{acct42}.history", n),
-            "hash-tagged keys must co-locate on one shard"
-        );
-    }
-
-    #[test]
-    fn slot_to_shard_is_total_and_shard_slot_range_partitions_the_space() {
-        // Every slot in [0, 16384) maps to exactly one shard in [0, n), and the per-shard ranges
-        // partition the whole slot space with no gap or overlap -- the invariant the single-node
-        // CLUSTER SLOTS projection relies on.
-        // Real shard counts are capped at MAX_SHARDS (256), so 256 is the top production value; 16384
-        // (each shard owns exactly one slot) is included as a pure-math boundary check. The partition
-        // holds for every n up to 16384; beyond that some shards would own zero slots (never a real
-        // config).
-        for n in [1usize, 2, 3, 4, 8, 15, 16, 256, 16384] {
-            // Totality + in-range.
-            for slot in 0u16..ironcache_protocol::CLUSTER_SLOTS {
-                let s = slot_to_shard(slot, n);
-                assert!(s < n, "slot {slot} -> shard {s} out of range for n={n}");
-            }
-            // Ranges partition [0, 16384): range[i].end == range[i+1].start, cover the whole space,
-            // and a slot maps to shard i iff it is in range i.
-            let mut prev_end = 0u16;
-            for i in 0..n {
-                let [start, end] = shard_slot_range(i, n);
-                assert_eq!(start, prev_end, "gap/overlap at shard {i} for n={n}");
-                assert!(
-                    end >= start,
-                    "empty-or-inverted range at shard {i} for n={n}"
-                );
+            let mut slots = 0..ironcache_protocol::CLUSTER_SLOTS;
+            for shard in 0..n {
+                let [start, end] = shard_slot_range(shard, n);
                 for slot in start..end {
-                    assert_eq!(
-                        slot_to_shard(slot, n),
-                        i,
-                        "slot {slot} not owned by shard {i}"
-                    );
+                    assert_eq!(slots.next(), Some(slot), "shard {shard} of {n}");
+                    assert_eq!(Layout::ranges(n).shard_of_slot(slot), shard);
                 }
-                prev_end = end;
             }
-            assert_eq!(
-                prev_end,
-                ironcache_protocol::CLUSTER_SLOTS,
-                "ranges must cover 16384 for n={n}"
-            );
+            assert_eq!(slots.next(), None, "{n} shards");
+        }
+    }
+
+    #[test]
+    fn a_node_with_a_few_slots_uses_all_its_shards() {
+        for nodes in 2..=20 {
+            for node in 0..nodes {
+                let [start, end] = shard_slot_range(node, nodes);
+                for shards in [2, 3, 4, 8, 15, 64] {
+                    let shares = shares(Layout::in_turn(shards), start..end);
+                    assert!(is_even(&shares), "{nodes} nodes with {shards} shards");
+                }
+            }
+        }
+        // A server with ranges needs all the slots for that.
+        let third = shares(Layout::ranges(8), 0..5461);
+        assert_eq!(third, [2048, 2048, 1365, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn keys_spread_over_the_shards_and_those_with_the_same_tag_stay_together() {
+        for layout in [Layout::ranges(8), Layout::in_turn(8)] {
+            let mut keys = [0; 8];
+            for i in 0..10_000 {
+                keys[layout.shard_of(format!("key:{i}").as_bytes())] += 1;
+            }
+            assert!(keys.iter().all(|n| (1100..1400).contains(n)), "{keys:?}");
+            let [balance, history] = [b"{acct42}.balance", b"{acct42}.history"];
+            assert_eq!(layout.shard_of(balance), layout.shard_of(history));
         }
     }
 
@@ -579,48 +530,18 @@ mod tests {
     }
 
     #[test]
-    fn owner_shard_set_single_and_colocated_and_spanning() {
-        // A single key always routes to its owner.
-        let one = KeySpec::One(b"k");
-        assert_eq!(owner_shard_set(&one, 4), Some(owner_shard(b"k", 4)));
-        // None never routes.
-        assert_eq!(owner_shard_set(&KeySpec::None, 4), None);
-        // shards == 1: every KeySpec collapses to Some(0) (the byte-identical-to-today path).
-        assert_eq!(owner_shard_set(&KeySpec::One(b"a"), 1), Some(0));
-        assert_eq!(
-            owner_shard_set(&KeySpec::Many(vec![b"a", b"b", b"c"]), 1),
-            Some(0)
-        );
-        // Find two keys that LAND on the SAME shard (co-located) and two that SPAN shards,
-        // over n=8, then assert the all-same vs spanning behavior directly.
-        let n = 8usize;
-        let mut same: Option<(Vec<u8>, Vec<u8>)> = None;
-        let mut span: Option<(Vec<u8>, Vec<u8>)> = None;
-        for i in 0..200u32 {
-            for j in (i + 1)..200u32 {
-                let a = format!("ck:{i}").into_bytes();
-                let b = format!("ck:{j}").into_bytes();
-                if owner_shard(&a, n) == owner_shard(&b, n) {
-                    same.get_or_insert((a.clone(), b.clone()));
-                } else {
-                    span.get_or_insert((a.clone(), b.clone()));
-                }
-            }
+    fn a_command_goes_to_the_shard_that_has_all_its_keys() {
+        for layout in [Layout::ranges(8), Layout::in_turn(8)] {
+            assert_eq!(layout.shard_of_all(&KeySpec::None), None);
+            assert_eq!(layout.shard_of_all(&KeySpec::Many(vec![])), None);
+            assert_eq!(layout.shard_of_all(&KeySpec::One(b"a")), Some(7));
+            let together = KeySpec::Many(vec![b"a", b"{a}1", b"{a}2"]);
+            assert_eq!(layout.shard_of_all(&together), Some(7));
+            let apart = KeySpec::Many(vec![b"a", b"{a}1", b"b"]);
+            assert_eq!(layout.shard_of_all(&apart), None);
         }
-        let (a, b) = same.expect("two co-located keys exist over 200 keys / 8 shards");
-        let spec = KeySpec::Many(vec![a.as_slice(), b.as_slice()]);
-        assert_eq!(
-            owner_shard_set(&spec, n),
-            Some(owner_shard(&a, n)),
-            "co-located multi-key routes to the shared owner"
-        );
-        let (a, b) = span.expect("two spanning keys exist over 200 keys / 8 shards");
-        let spec = KeySpec::Many(vec![a.as_slice(), b.as_slice()]);
-        assert_eq!(
-            owner_shard_set(&spec, n),
-            None,
-            "keys on several shards have no single owner"
-        );
+        let apart = KeySpec::Many(vec![b"a", b"b", b"c"]);
+        assert_eq!(Layout::in_turn(1).shard_of_all(&apart), Some(0));
     }
 
     /// AUDIT (the cross-check the task asks for): every command this module classifies as
