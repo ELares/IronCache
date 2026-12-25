@@ -801,9 +801,10 @@ pub struct Config {
     /// `IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS` env var.
     pub shutdown_save_timeout_secs: u64,
     /// INCREMENTAL DELTA SNAPSHOTS (#676, the during-snapshot p99.9 tail lever). When `true`, each
-    /// shard tracks the keys mutated since its last save (a per-shard dirty set) and a save writes a
+    /// shard keeps a list of the keys that have changed since its last save, and a save writes a
     /// small DELTA (only those keys) instead of re-reading the whole keyspace, shrinking the
-    /// persist-thread READ that sets the during-snapshot tail. `false` (the DEFAULT) leaves the
+    /// persist-thread READ that sets the during-snapshot tail (PERSISTENCE.md says when it still
+    /// writes everything). `false` (the DEFAULT) leaves the
     /// full-base save behavior byte-unchanged and adds NO per-write tracking cost. TOML
     /// (`snapshot_deltas = true`) + the `IRONCACHE_SNAPSHOT_DELTAS` env var.
     pub snapshot_deltas: bool,

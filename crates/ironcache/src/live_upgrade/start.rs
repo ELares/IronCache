@@ -178,7 +178,8 @@ fn memory_obstacle(
     free: Option<u64>,
     limit: Option<u64>,
 ) -> Option<String> {
-    // The new process has buffers, and memory gets lost in between. This one keeps for a while what is changed.
+    // The new process has buffers, and memory gets lost in between. This one has a list of what changes, and copies
+    // the few tables that change while they are on their way.
     let needed = used + used / 4 + (64 << 20);
     let below_limit = limit.map(|limit| limit.saturating_sub(resident));
     let room = free.into_iter().chain(below_limit).min()?;

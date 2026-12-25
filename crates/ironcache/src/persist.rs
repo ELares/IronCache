@@ -134,12 +134,12 @@ pub struct PersistState {
     /// would-be concurrent save observes `true` and does nothing: SAVE and BGSAVE reply with an error,
     /// and the periodic save has its next turn. Node-level cold state.
     pub saving: std::sync::atomic::AtomicBool,
-    /// Force the NEXT durable save to be a BASE, not a delta (#676). Set TRUE at boot -- per-shard
-    /// dirty tracking is not armed until the FIRST save's epoch cut, so writes between boot/load and
+    /// Force the NEXT durable save to be a BASE, not a delta (#676). Set TRUE at boot -- the shards
+    /// do not note what changes until the FIRST save, so writes between boot/load and
     /// that first save are UNTRACKED and MUST be captured by a full base -- and set TRUE again after
-    /// any EPHEMERAL handoff save (which drains the per-shard dirty set without advancing the durable
-    /// base, so a subsequent delta's "since" point would otherwise skip the drained writes). Cleared
-    /// once a durable BASE save re-establishes the base as the dirty "since" point. Irrelevant (never
+    /// any EPHEMERAL handoff save (which takes what the shards have noted without advancing the durable
+    /// base, so a subsequent delta's "since" point would otherwise skip these writes). Cleared
+    /// once a durable BASE save re-establishes the base as the "since" point. Irrelevant (never
     /// read) when `snapshot_deltas` is off. Relaxed; node-level cold state.
     pub needs_base: std::sync::atomic::AtomicBool,
     /// Whether this process has staged a handoff snapshot on tmpfs that no durable save has replaced
@@ -179,8 +179,8 @@ impl PersistState {
             shards_pending_load: AtomicUsize::new(1),
             stats: Arc::new(ironcache_observe::PersistRuntime::new()),
             saving: std::sync::atomic::AtomicBool::new(false),
-            // A base is OWED at boot: dirty tracking arms only at the first save's epoch cut, so the
-            // first durable save must be a full base to capture the pre-tracking writes (#676).
+            // A base is OWED at boot: the shards note what changes only from the first save on, so
+            // that one must be a full base to capture the writes before it (#676).
             needs_base: std::sync::atomic::AtomicBool::new(true),
             handoff_staged: std::sync::atomic::AtomicBool::new(false),
             final_save: crate::final_save::FinalSave::default(),
@@ -321,14 +321,14 @@ impl PersistState {
         self.needs_base.load(Ordering::Relaxed)
     }
 
-    /// Clear the base-owed flag: a durable BASE save committed, so it is now the dirty "since" point
+    /// Clear the base-owed flag: a durable BASE save committed, so it is now the "since" point
     /// and subsequent durable saves MAY be deltas (#676). Relaxed.
     pub fn clear_needs_base(&self) {
         self.needs_base.store(false, Ordering::Relaxed);
     }
 
     /// Force the next durable save to be a full BASE (#676): called after an ephemeral handoff save
-    /// that drained the per-shard dirty set without advancing the durable base, so no write is
+    /// that took what the shards had noted without advancing the durable base, so no write is
     /// skipped by a delta whose "since" point moved past it. Relaxed.
     pub fn force_needs_base(&self) {
         self.needs_base.store(true, Ordering::Relaxed);
@@ -737,9 +737,10 @@ async fn save_all_to_dir(
     // #676: decide whether THIS whole-snapshot save is a BASE or a DELTA, purely from the PRIOR
     // committed manifest. Deltas apply ONLY to DURABLE saves (an ephemeral handoff is always a
     // self-contained base -- simpler + faster for the receiver to reload), ONLY when `snapshot_deltas`
-    // is configured, and NEVER when a base is owed (`needs_base`: post-boot/handoff, before dirty
-    // tracking is re-armed with the base as the "since" point). `decide_snapshot_mode` additionally
-    // forces a base on the first save (no prior) and on compaction (the chain reached the cap).
+    // is configured, and NEVER when a base is owed (`needs_base`: post-boot/handoff).
+    // `decide_snapshot_mode` additionally forces a base on the first save (no prior) and on compaction
+    // (the chain reached the cap). And a shard can find out that a delta is not enough
+    // (`SaveReply::NeedsBase`).
     let mut deltas = durable && ctx.boot.snapshot_deltas && !persist.needs_base();
     // A write is counted just before it is made. These have the time of the next step for it, so they are
     // in the snapshot. Later ones may not be, and stay unsaved for the save policy.
@@ -786,7 +787,7 @@ async fn save_all_to_dir(
         if saved != Ok(false) {
             break saved;
         }
-        // A delta is not enough. Write everything. (The deltas of the other shards go first.)
+        // So this writes everything. What the shards have written just now goes first.
         deltas = false;
     };
     if saved.is_err() {

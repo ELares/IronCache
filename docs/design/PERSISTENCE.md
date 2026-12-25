@@ -132,7 +132,7 @@ into a false sense of durability:
 ### How a save goes: frozen tables, a thread per shard, small buffers (#571, #588)
 
 1. **Freeze.** A shard keeps its keys in many small tables (256 for each database), each behind an `Arc`. A
-   save takes a reference to every one of them (`ShardStore::begin_save`). That copies no keys, so it is over
+   save takes a reference to every one of them (`ShardStore::freeze`). That copies no keys, so it is over
    at once.
 2. **Write.** Each shard has a thread for its save, `ic-persist-<n>`. It writes one key after the other to
    the file of the shard, through a buffer of 256 KB. As soon as it has written a table, it lets go of it.
@@ -159,6 +159,23 @@ the other: the database, a length, and the key with its value, encoding and dead
 replication sends it. The CRC of all that is in the manifest. A record of 4 GiB or more has `0xFFFFFFFF` for its
 length, and the real one in the next 8 bytes. A file with such a record has format version 2, which older versions
 do not read. All others have version 1.
+
+### Only what has changed: deltas (#676)
+
+With `snapshot_deltas` (off by default) most saves only write what has changed since the save before, so they are
+smaller and faster. Each shard writes the keys that have changed, with the value that they have now, or that they
+are gone. A start loads the last full save, and then the small ones that were built on it, one after the other.
+
+- **What has changed** is known to the store, because the save *follows* it (`ironcache-store/src/follow.rs`), as
+  a live upgrade does. It keeps a list of names for each follower. A save takes the list at the moment when it
+  freezes the tables, and writes what they have for these keys.
+- **`FLUSHALL`, `FLUSHDB` and `SWAPDB`** are more than such a list can say, so the next save is a full one. Only a
+  database that has less than an eighth of all keys is emptied key by key, because then a full save would be much
+  more work.
+- **The list is limited** to an eighth of the memory that the data takes, but at least 1 MB and at most 64 MB for
+  each shard, which is enough for about a million names. If it gets longer, the next save is a full one.
+- **The other full saves** are the first one after a start, the one after a save that has failed or was only for a
+  handoff, and every ninth one.
 
 ### Every save has its own files (ADR-0035)
 

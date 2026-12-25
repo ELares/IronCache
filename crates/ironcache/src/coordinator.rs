@@ -1685,14 +1685,13 @@ fn write_shard_save(
 }
 
 thread_local! {
-    /// Who follows the store of this shard for the sake of the snapshot (#676), if there are deltas. Its news
-    /// are what has changed since the save before.
+    /// Who follows the store of this shard for the next delta of the snapshot (#676).
     static SNAPSHOT_FOLLOWER: Cell<Option<FollowerId>> = const { Cell::new(None) };
 }
 
-/// The keys that belong in the file of a save of this shard, apart from what is in its tables: for a delta,
-/// those that have changed since the save before. In any case the next delta begins here. `None` if a delta
-/// is not enough ([`crate::persist::SaveReply::NeedsBase`]).
+/// The keys that a delta has to write: those that have changed since the save before. It is empty for a
+/// full save. In both cases the next delta begins here. `None` if a delta is not enough
+/// ([`crate::persist::SaveReply::NeedsBase`]).
 fn begin_snapshot(
     store: &mut ShardStoreImpl,
     mode: SaveMode,
@@ -1789,8 +1788,8 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
             // For an operator who wants to know whether deltas are worth it.
             tracing::info!(
                 shard = shard_index,
-                changed_keys = changed.len(),
-                all_keys = store.len(),
+                dirty_keys = changed.len(),
+                live_keys = store.len(),
                 "ironcache: this save writes only what has changed"
             );
         }

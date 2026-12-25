@@ -1435,6 +1435,61 @@ async fn a_damaged_snapshot_is_reported_and_kept() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A delta only says which keys have changed. After something that concerns a whole database, the next save
+/// writes everything, unless that database is small.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_or_a_swap_is_in_the_next_snapshot() {
+    // What happens, how many files with changes the next save writes, and how many keys there are in both
+    // databases in the end.
+    let cases = [
+        ("FLUSHALL", 0, [2, 0]),
+        ("FLUSHDB", 0, [2, 3]),
+        ("SWAPDB 0 1", 0, [5, 200]),
+        ("SELECT 1,FLUSHDB,SELECT 0", 3, [202, 0]),
+    ];
+    for (commands, files, keys) in cases {
+        let dir = temp_data_dir("delta-flush");
+        let port = free_port();
+        let server = run_persist_server_with_deltas_for_test(port, 3, dir.clone());
+        let mut c = connect_retry(port).await;
+        for i in 0..200 {
+            set(&mut c, &format!("large:{i}"), "v").await;
+        }
+        assert_eq!(cmd(&mut c, &["SELECT", "1"]).await, b"+OK\r\n");
+        for i in 0..3 {
+            set(&mut c, &format!("small:{i}"), "v").await;
+        }
+        assert_eq!(cmd(&mut c, &["SELECT", "0"]).await, b"+OK\r\n");
+        assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+        assert_eq!(count_delta_files(&dir), 0);
+
+        for command in commands.split(',') {
+            let words: Vec<&str> = command.split(' ').collect();
+            assert_eq!(cmd(&mut c, &words).await, b"+OK\r\n");
+        }
+        set(&mut c, "next", "v").await;
+        assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+        assert_eq!(count_delta_files(&dir), files, "{commands}");
+        // After that it goes on with deltas in any case.
+        set(&mut c, "last", "v").await;
+        assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+        assert_eq!(count_delta_files(&dir), files + 3, "{commands}");
+        drop(c);
+        server.shutdown_and_join().unwrap();
+
+        let server = run_persist_server_with_deltas_for_test(port, 3, dir.clone());
+        let mut c = connect_retry(port).await;
+        for (db, keys) in ["0", "1"].into_iter().zip(keys) {
+            assert_eq!(cmd(&mut c, &["SELECT", db]).await, b"+OK\r\n");
+            let size = String::from_utf8(cmd1(&mut c, "DBSIZE").await).unwrap();
+            assert_eq!(size, format!(":{keys}\r\n"), "{commands}, database {db}");
+        }
+        drop(c);
+        server.shutdown_and_join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// Count the committed delta files (`dump-shard-<n>-<base>-delta-<epoch>.icsd`) present in `dir`.
 fn count_delta_files(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir)
