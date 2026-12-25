@@ -717,9 +717,9 @@ It would never get ready, and the rollout would stand still. Stop all pods inste
 # 1. In every pod: the steps by hand ("From an older release, or by hand"), up to the stop.
 # 2. Stop them all. The volumes stay. Take snapshots of them now, in case you want to go back.
 kubectl scale statefulset ironcache --replicas=0
-# 3. Start them with the new image and a new secret. Put both into your values, too.
-helm upgrade ironcache <chart-ref> --reuse-values --set image.tag=<version> \
-  --set clusterSecret.value="$(openssl rand -hex 32)"
+# 3. Put the new image.tag and a new clusterSecret.value (openssl rand -hex 32) into your values.
+#    This starts all pods again.
+helm upgrade ironcache <chart-ref> -f values.yaml
 ```
 
 ### Case B -- a replicated (HA) cluster

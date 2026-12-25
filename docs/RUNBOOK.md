@@ -622,8 +622,7 @@ return `-CLUSTERDOWN <message>`.
    up to elect a leader. With N voters you need floor(N/2)+1 alive.
 2. `GET /topology` / `CLUSTER INFO` per node to see who is reachable.
 3. Check the cluster-bus connectivity and the shared secret (a `... handshake failed` WARN
-   points at a node with another `cluster_secret`, another `cluster_tls` or an older version;
-   the log says which).
+   points at a node with another `cluster_secret`, another `cluster_tls` or an older version).
 4. Reads/writes on the data path continue where allowed, but config changes wait for a
    leader; restore the down voters to regain quorum.
 

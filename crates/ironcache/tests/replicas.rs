@@ -5,7 +5,13 @@ mod common;
 
 use common::cluster::{Cluster, id, view};
 use common::{DEADLINE, run};
+use ironcache::raft_boot::bus_port;
+use ironcache_config::{Config, TlsMode};
+use std::io::ErrorKind;
+use std::path::Path;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 #[test]
 fn who_may_become_a_replica_of_whom() {
@@ -59,10 +65,10 @@ fn who_may_become_a_replica_of_whom() {
     });
 }
 
-#[test]
-fn a_replica_takes_the_place_of_its_primary() {
+/// Two replicas copy from a node, and one of them takes its place, in a cluster with this `setting`.
+fn fail_over(setting: impl Fn(&mut Config)) {
     run(async {
-        let cluster = Cluster::start(&[&[[0, 16383]], &[], &[]], |_| ()).await;
+        let cluster = Cluster::start(&[&[[0, 16383]], &[], &[]], setting).await;
         let mut nodes = cluster.clients().await;
         for replica in [1, 2] {
             let copy = format!("CLUSTER REPLICATE {}", id(0));
@@ -93,6 +99,56 @@ fn a_replica_takes_the_place_of_its_primary() {
         assert_eq!(nodes[0].ask("SET a 3").await, moved);
 
         drop(nodes);
+        cluster.stop();
+    });
+}
+
+#[test]
+fn a_replica_takes_the_place_of_its_primary() {
+    fail_over(|_| ());
+}
+
+/// All nodes know the same secret.
+fn with_a_secret(config: &mut Config) {
+    config.cluster_secret = Some("only the nodes know this".to_owned());
+}
+
+#[test]
+fn nodes_with_a_secret_talk_to_each_other() {
+    fail_over(with_a_secret);
+}
+
+#[test]
+fn nodes_with_a_secret_and_tls_talk_to_each_other() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ironcache-raft-net/tests/tls");
+    fail_over(|config| {
+        with_a_secret(config);
+        config.cluster_tls = TlsMode::On;
+        config.cluster_tls_cert_path = Some(folder.join("cert.pem"));
+        config.cluster_tls_key_path = Some(folder.join("key.pem"));
+        config.cluster_ca_path = Some(folder.join("cert.pem"));
+    });
+}
+
+#[test]
+fn nodes_with_a_secret_do_not_talk_to_anybody_else() {
+    run(async {
+        let cluster = Cluster::start(&[&[[0, 16383]]], with_a_secret).await;
+        let port = cluster.ports[0];
+        // Where the replicas connect (`repl_port`).
+        let for_replicas = port.checked_add(20_000).unwrap_or_else(|| port - 20_000);
+        for port in [bus_port(port), for_replicas] {
+            let mut stranger = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stranger.write_all(b"let me in").await.unwrap();
+            let mut heard = Vec::new();
+            let listening = stranger.read_to_end(&mut heard);
+            let read = tokio::time::timeout(DEADLINE, listening).await;
+            // Nobody has read all of what was sent, so it may end like this.
+            if let Err(e) = read.expect("the node has to close the connection") {
+                assert_eq!(e.kind(), ErrorKind::ConnectionReset);
+            }
+            assert_eq!(heard, b"", "port {port}");
+        }
         cluster.stop();
     });
 }
