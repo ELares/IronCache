@@ -73,6 +73,10 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
      service (`LimitNOFILE=`, `ulimit -n`).
    - Nobody else may listen on the port. Two servers of theirs could have the same one, and each got
      a part of the clients. The check does not look at this one either.
+   - With `cluster_mode = "raft"`, too, the `slots` in `cluster_topology` have to exist, and no two
+     nodes may have the same one. They did not look at that. A new cluster with a slot that does not
+     exist crashed at every start (it works again with this version, once the configuration is right),
+     and a slot that two nodes had went to the second of them.
 
 2. **The last snapshot committed cleanly.** In a persisted deployment, confirm the most
    recent background save succeeded before you swap, so a warm restart reloads a good

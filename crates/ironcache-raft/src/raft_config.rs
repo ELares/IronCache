@@ -13,7 +13,8 @@ use core::time::Duration;
 /// nodes time out at different instants and split votes resolve. The heartbeat
 /// interval must be comfortably below `base` so a live leader keeps followers from
 /// timing out; the defaults (election base / jitter 150ms each, heartbeat 50ms)
-/// satisfy `heartbeat << election_timeout`.
+/// satisfy `heartbeat << election_timeout`. They are for simulations and tests: a server gives
+/// its nodes more time (`raft_boot.rs` of the `ironcache` crate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RaftConfig {
     /// The minimum election timeout.

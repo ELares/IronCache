@@ -327,7 +327,7 @@ leading token, so the spelling is fixed. The catalog lives in
 | `-TRYAGAIN Multiple keys request during rehashing of slot` | A multi-key command hit a migrating slot whose keys are split across source and destination. | Transient; the client retries as the migration converges. |
 | `-CROSSSLOT Keys in request don't hash to the same slot` | A multi-key command's keys do not all hash to one slot (cluster mode). | Application must group keys with hash tags `{...}` so multi-key ops stay in one slot. |
 | `-CLUSTERDOWN Hash slot not served` | The addressed slot has no owner (the cluster is not fully covered). | The slot map has a gap; a complete static map is required. `CLUSTER SLOTS` / `CLUSTER INFO`. |
-| `-CLUSTERDOWN <message>` | Raft mode: this node is not the current leader, so it cannot commit a config change; retry against the leader. | Expected while a cluster forms or a leader changes. If persistent, see [Lost raft quorum](#lost-raft-quorum-no-leader). |
+| `-CLUSTERDOWN NOTLEADER <message>` | Raft mode: a change of the cluster was not confirmed. Nobody has led the cluster for 3 seconds, or the leader was lost just now. | It may have been made all the same, so look at `CLUSTER NODES` before you send it again. If it goes on, see [Lost raft quorum](#lost-raft-quorum-no-leader). |
 | `-NOREPLICAS Not enough good replicas to write.` | `min-replicas-to-write` is unmet: fewer in-sync replicas than required. | `INFO replication` (`connected_slaves`, per-replica `lag`). A replica is down or lagging past `min-replicas-max-lag`; recover the replica or relax the guard. |
 | `-ERR This instance has cluster support disabled` | A CLUSTER mutator (MEET/ADDSLOTS/SETSLOT/...) was run on a `cluster-enabled no` node. | Expected on a standalone node; the CLUSTER introspection verbs still work. |
 
@@ -461,6 +461,24 @@ indexed below with the file that emits them. Message text is verbatim.
   falling back to the tokio backend for this node`. -> The node runs on tokio. Expected on macOS,
   after the warning above, and for `io_uring` with a published binary: that has only
   `io_uring_raw`.
+
+### Between the nodes of a raft cluster (`crates/ironcache-raft-net/`)
+- INFO `raft: this node leads the cluster now` / `raft: another node leads the cluster now` (field
+  `leader`: the first 16 digits of its node id) / `raft: this node knows of no leader any more` (field
+  `term`: it goes up with every election). -> Normal at a start, and when a leader goes away: the
+  others elect a new one within a few seconds, and only changes of the cluster have to wait for it.
+  If this goes on all the time, the nodes often do not hear from each other for a second or more: look
+  for a lack of CPU or memory, a very slow disk (each node stores what it votes for before it
+  answers), or an unstable network.
+- WARN `raft cluster-bus: another node can't be reached` (fields `node`, `why`), later INFO `raft
+  cluster-bus: another node can be reached again` -> it is down, hangs, or is cut off, its name does not
+  resolve, or the `handshake` has failed: then the two have another `cluster_secret`, another
+  `cluster_tls`, or different versions. It is tried again all the time, and the log says so again only
+  when the reason changes.
+- WARN `raft cluster-bus: can't take the connection of another node` (field `why`) -> too many open files,
+  most likely; it tries again.
+- INFO `ironcache: the new cluster has the nodes and slots of the configuration now` -> once in the life
+  of a cluster, on the node that leads it at that moment.
 
 ### Replication link (`crates/ironcache/src/replica_attach.rs`)
 - ERROR `replica-attach: failed to bind repl listener` (fields `listen_addr`, `error`).
@@ -621,8 +639,9 @@ return `-CLUSTERDOWN <message>`.
 1. `ironcache_raft_voters` and `ironcache_raft_is_leader` across nodes -- a majority must be
    up to elect a leader. With N voters you need floor(N/2)+1 alive.
 2. `GET /topology` / `CLUSTER INFO` per node to see who is reachable.
-3. Check the cluster-bus connectivity and the shared secret (a WARN about a failed `handshake`
-   points at a node with another `cluster_secret`, another `cluster_tls` or an older version).
+3. Look for the WARN `another node can't be reached` in the logs: it says which node, and why (a failed
+   `handshake` points at a node with another `cluster_secret`, another `cluster_tls` or another
+   version). The cluster bus is the client port + 10000.
 4. Reads/writes on the data path continue where allowed, but config changes wait for a
    leader; restore the down voters to regain quorum.
 

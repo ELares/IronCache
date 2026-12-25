@@ -349,6 +349,36 @@ fn cluster_elects_commits_and_a_restarted_follower_catches_up() {
     }
 }
 
+/// One of three nodes takes every connection and never says anything, like a process that is stopped, or one on a
+/// machine that has no memory left. The other two are a majority, so they find a leader and decide things as if it was
+/// not there.
+#[test]
+fn a_node_that_says_nothing_holds_nobody_up() {
+    let timeout = Duration::from_secs(20);
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut addrs: BTreeMap<NodeId, SocketAddr> = [N1, N2]
+        .into_iter()
+        .map(|id| (id, format!("127.0.0.1:{}", free_port()).parse().unwrap()))
+        .collect();
+    addrs.insert(N3, silent.local_addr().unwrap());
+    let peers = peer_maps(&addrs);
+    let nodes = [N1, N2].map(|id| spawn_node(id, addrs[&id], peers[&id].clone()));
+
+    let leader = poll_until(timeout, || unique_leader(&nodes));
+    assert!(leader.is_some(), "the two that are well find no leader");
+    for number in 0..10 {
+        let payload = EntryPayload::Bytes(vec![number]);
+        // It is passed on to the leader, if this node is not the one.
+        let index = poll_until(timeout, || propose_on(&nodes[0].handle, payload.clone()));
+        let index = index.expect("the two that are well decide nothing");
+        let known = poll_until(timeout, || {
+            let known = |node: &RunningNode| node.status().last_applied >= index;
+            nodes.iter().all(known).then_some(())
+        });
+        assert!(known.is_some(), "one of them does not hear of it");
+    }
+}
+
 /// HA-prod-commit-ack over real TCP: a `propose()` resolves `Committed` only AFTER a MAJORITY
 /// commit, and a majority does NOT require ALL voters. We elect a 3-voter leader, STOP one
 /// follower (so only leader + 1 follower remain = 2 of 3 = a majority), then propose on the

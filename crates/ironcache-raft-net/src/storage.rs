@@ -65,7 +65,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use ironcache_raft::{
-    ConfigCmd, EntryPayload, LogEntry, MembershipChange, NodeId, RaftStorage, SnapshotMeta,
+    ConfigCmd, EntryPayload, FoundingNode, LogEntry, MembershipChange, NodeId, RaftStorage,
+    SnapshotMeta,
 };
 
 // Record-kind discriminants (the first body byte). Distinct value space from the wire
@@ -107,6 +108,8 @@ const CFG_UNASSIGN_SLOTS: u8 = 10;
 // Replicas of whole nodes (mirror the wire codec's discriminants).
 const CFG_SET_PRIMARY: u8 = 11;
 const CFG_FAIL_OVER: u8 = 12;
+// The beginning of a new cluster (mirrors the wire codec's discriminant).
+const CFG_FORM: u8 = 13;
 
 // The fixed frame header: a u32 body length followed by a u32 CRC of the body.
 const FRAME_HEADER_LEN: usize = 8;
@@ -265,9 +268,29 @@ fn put_membership(out: &mut Vec<u8>, change: MembershipChange) {
     put_u64(out, node.0);
 }
 
+/// The nodes of a new cluster: how many there are, then each with its id, its address and its ranges of slots
+/// (mirrors the wire codec).
+fn put_founding_nodes(out: &mut Vec<u8>, nodes: &[FoundingNode]) {
+    put_u64(out, nodes.len() as u64);
+    for node in nodes {
+        put_str(out, &node.id);
+        put_str(out, &node.host);
+        put_u16(out, node.port);
+        put_u64(out, node.slots.len() as u64);
+        for &[first, last] in &node.slots {
+            put_u16(out, first);
+            put_u16(out, last);
+        }
+    }
+}
+
 /// Append a [`ConfigCmd`] led by its discriminant byte (mirrors the wire codec).
 fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
     match cmd {
+        ConfigCmd::Form { nodes } => {
+            out.push(CFG_FORM);
+            put_founding_nodes(out, nodes);
+        }
         ConfigCmd::AddNode { id, host, port } => {
             out.push(CFG_ADD_NODE);
             put_str(out, id);
@@ -472,9 +495,31 @@ fn get_membership(cur: &mut Cursor<'_>) -> Option<MembershipChange> {
     }
 }
 
+/// Read what [`put_founding_nodes`] has written.
+fn get_founding_nodes(cur: &mut Cursor<'_>) -> Option<Vec<FoundingNode>> {
+    let mut nodes = Vec::new();
+    for _ in 0..cur.u64()? {
+        let (id, host, port) = (cur.string()?, cur.string()?, cur.u16()?);
+        let mut slots = Vec::new();
+        for _ in 0..cur.u64()? {
+            slots.push([cur.u16()?, cur.u16()?]);
+        }
+        nodes.push(FoundingNode {
+            id,
+            host,
+            port,
+            slots,
+        });
+    }
+    Some(nodes)
+}
+
 /// Read a [`ConfigCmd`] by its discriminant byte.
 fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
     match cur.u8()? {
+        CFG_FORM => Some(ConfigCmd::Form {
+            nodes: get_founding_nodes(cur)?,
+        }),
         CFG_ADD_NODE => Some(ConfigCmd::AddNode {
             id: cur.string()?,
             host: cur.string()?,
@@ -1432,6 +1477,35 @@ mod tests {
         }
         assert_eq!(s.entries_from(1), entries);
         assert_eq!(s.entries_from(2), entries[1..].to_vec());
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn the_beginning_of_a_cluster_survives_fsync_log_reopen() {
+        let path = fresh_path("the_beginning_of_a_cluster_survives_fsync_log_reopen");
+        let node = |digit: &str, port, slots: &[[u16; 2]]| FoundingNode {
+            id: digit.repeat(40),
+            host: format!("node-{digit}.example"),
+            port,
+            slots: slots.to_vec(),
+        };
+        let entry = LogEntry {
+            term: 1,
+            index: 1,
+            payload: EntryPayload::Config(ConfigCmd::Form {
+                nodes: vec![
+                    node("a", 6379, &[[0, 100], [102, 16_383]]),
+                    node("b", 6380, &[]),
+                    node("c", 6381, &[[101, 101]]),
+                ],
+            }),
+        };
+        FileStorage::open(&path)
+            .expect("open fresh")
+            .append(entry.clone());
+        let s = FileStorage::open(&path).expect("reopen recovers");
+        assert_eq!(s.entries_from(1), [entry]);
 
         cleanup(&path);
     }

@@ -36,6 +36,11 @@ pub use security::{BusStream, ClusterSecurity};
 /// `std::time` / `tokio::time` directly.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long another node may take to accept a connection. One whose machine is gone never says that it does
+/// not, and the system would go on trying for minutes. In this time it tries twice, which is enough for a
+/// packet that got lost, and whoever wants the connection tries again anyway.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// A peer's ADVERTISED dial address held as `host` + `port`, NOT a pre-resolved
 /// [`SocketAddr`] (k8s StatefulSet support).
 ///
@@ -206,6 +211,24 @@ pub enum BusError<E> {
     /// a peer that cannot complete the secure handshake is not a trusted cluster member. The string
     /// is the rendered cause for the dial-path log.
     Secure(String),
+    /// The peer has not done this in this time: "accepted the connection", for example.
+    NotInTime(&'static str, Duration),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for BusError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BusError::Io(e) => write!(f, "{e}"),
+            BusError::Eof => f.write_str("the other node has closed the connection"),
+            BusError::Protocol(why) => write!(f, "the answer makes no sense: {why}"),
+            BusError::Remote(why) => write!(f, "the other node says: {why}"),
+            BusError::Resolve(e) => write!(f, "{e}"),
+            BusError::Secure(why) => f.write_str(why),
+            BusError::NotInTime(what, time) => {
+                write!(f, "the other node has not {what} in {time:?}")
+            }
+        }
+    }
 }
 
 impl<E> BusError<E> {
@@ -240,11 +263,21 @@ where
 {
     /// Open a PLAINTEXT connection to `addr` over the runtime seam (the default, byte-unchanged).
     pub async fn connect(rt: &R, addr: SocketAddr) -> Result<Self, BusError<R::Error>> {
-        let stream = rt.connect(addr).await.map_err(BusError::Io)?;
+        let stream = Self::open(rt, addr).await?;
         Ok(Self {
             stream: BusStream::Runtime(stream),
             pending: Vec::new(),
         })
+    }
+
+    /// The bare connection, if the other node accepts it in time.
+    async fn open(rt: &R, addr: SocketAddr) -> Result<R::Stream, BusError<R::Error>> {
+        tokio::select! {
+            stream = rt.connect(addr) => stream.map_err(BusError::Io),
+            () = rt.timer(CONNECT_TIMEOUT) => {
+                Err(BusError::NotInTime("accepted the connection", CONNECT_TIMEOUT))
+            }
+        }
     }
 
     /// Open a connection to a peer by its advertised [`PeerEndpoint`] (host + port), RESOLVING the
@@ -282,7 +315,7 @@ where
         R::Stream: Into<tokio::net::TcpStream>,
     {
         let addr = endpoint.resolve(rt).await.map_err(BusError::Resolve)?;
-        let raw = rt.connect(addr).await.map_err(BusError::Io)?;
+        let raw = Self::open(rt, addr).await?;
         let stream = match security {
             None => BusStream::Runtime(raw),
             Some(sec) => {
@@ -306,11 +339,22 @@ where
     /// decodes from the pending buffer. Routed through [`BusStream`] so the plaintext
     /// (runtime-seam) and the secure (TLS/secret) variants share one request loop.
     pub async fn request(&mut self, rt: &R, args: &[&[u8]]) -> Result<Reply, BusError<R::Error>> {
-        let encoded = encode_command(args);
+        self.send(rt, encode_command(args)).await?;
+        self.reply(rt).await
+    }
+
+    /// Send commands that [`encode_command`] has written, as many as there are. The other node answers each of
+    /// them: one [`Self::reply`] after the other, in the same order.
+    pub async fn send(&mut self, rt: &R, commands: Vec<u8>) -> Result<(), BusError<R::Error>> {
         self.stream
-            .send(rt, encoded)
+            .send(rt, commands)
             .await
-            .map_err(BusError::from_write)?;
+            .map_err(BusError::from_write)
+    }
+
+    /// The next reply. Whoever gives up waiting for it has to give up the connection, too: a part of the reply
+    /// may be lost.
+    pub async fn reply(&mut self, rt: &R) -> Result<Reply, BusError<R::Error>> {
         loop {
             if let Some((reply, consumed)) =
                 parse_reply(&self.pending).map_err(BusError::Protocol)?
@@ -370,7 +414,8 @@ where
 }
 
 /// RESP-encode a command as an array of bulk strings (`*N\r\n$len\r\narg\r\n...`).
-fn encode_command(args: &[&[u8]]) -> Vec<u8> {
+#[must_use]
+pub fn encode_command(args: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     out.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
     for a in args {

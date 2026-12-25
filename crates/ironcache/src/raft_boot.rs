@@ -44,6 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
 use ironcache_config::{Config, TlsMode};
@@ -412,8 +413,17 @@ fn spawn_control_plane_inner(
     // raft-mode deployment must compact (HA-3c), so override it with the configured
     // `raft_snapshot_threshold` (default 1024, non-zero). PROD-9: the chunked-InstallSnapshot
     // chunk size comes from `raft_snapshot_chunk_bytes` (default 256 KiB, well under the bus
-    // frame bound). Everything else stays the engine default.
+    // frame bound).
+    //
+    // The engine's default TIMING is for simulations, where nobody ever waits for a processor or a
+    // disk. A node that has to wait for a few tenths of a second is nothing special, and it should
+    // neither lose the leadership then nor doubt that of another one: until there is a new leader,
+    // nothing can be decided. So a leader has at least a second to show up, and does so every tenth
+    // of a second.
     let raft_config = RaftConfig {
+        heartbeat_interval: Duration::from_millis(100),
+        election_timeout_base: Duration::from_secs(1),
+        election_timeout_jitter: Duration::from_secs(1),
         snapshot_threshold: config.raft_snapshot_threshold,
         snapshot_chunk_bytes: config.raft_snapshot_chunk_bytes,
         ..RaftConfig::default()

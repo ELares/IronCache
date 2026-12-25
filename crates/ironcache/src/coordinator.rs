@@ -521,16 +521,8 @@ pub async fn run_drain_loop(
             persist.clone(),
         );
     }
-    // TURNKEY cluster formation (PROD-turnkey): on SHARD 0 only (one driver per node, mirroring the
-    // periodic-save host) in raft-mode WITH a static topology, spawn the bootstrap driver. Once this
-    // node is the leader AND the committed config is still FRESH (a truly fresh cluster), it proposes
-    // the topology's declared node table + slot ownership through the unchanged Raft propose path, so
-    // a deploy from the shipped static topology converges to cluster_state:ok + full slot coverage
-    // WITHOUT a manual CLUSTER MEET / ADDSLOTS. It is fresh-only + idempotent (the guard goes false
-    // the instant the bootstrap commits, and a restart recovers a non-empty committed config), so it
-    // NEVER re-bootstraps / clobbers a committed config / runtime migration. A topology that declares
-    // no slots (e.g. the existing acceptance tests) makes the driver a no-op, leaving their manual
-    // MEET/ADDSLOTS flow untouched. The store handle is the SAME shard-0 LocalSet the driver pins to.
+    // A new cluster begins with the nodes and slots of the configuration, if it names any. One shard sees to
+    // that for the node.
     if shard_index == 0 {
         if let (Some(cluster), Some(raft), Some(topology)) = (
             ctx.cluster.clone(),

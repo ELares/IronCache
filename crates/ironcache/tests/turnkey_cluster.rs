@@ -12,11 +12,10 @@
 //! bootstrap.
 //!
 //! It also proves the IDEMPOTENT / NO-CLOBBER property two ways:
-//!   * STABILITY: after formation, the committed assignment is STABLE over several seconds (the
-//!     bootstrap driver stood down -- it does not re-propose and churn the committed config); and
+//!   * STABILITY: after formation, the committed assignment is STABLE over several seconds (nobody
+//!     proposes it again and again); and
 //!   * NO-CLOBBER OF A RUNTIME CHANGE: a runtime `CLUSTER SETSLOT <slot> NODE <peer>` (committed
-//!     through the SAME log) STICKS -- the turnkey driver, having already seen a non-fresh committed
-//!     config, never reverts it back to the declared owner.
+//!     through the SAME log) STICKS -- nothing reverts it back to the declared owner.
 //!
 //! This is the PRODUCTION path (not the deterministic DST suite), so it polls with generous
 //! real-time timeouts and discovers behavior over real sockets rather than asserting timing.
@@ -202,8 +201,8 @@ fn key_in_range(lo: u16, hi: u16) -> String {
 #[test]
 #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
 fn turnkey_fresh_cluster_auto_forms_ok_full_slots_without_manual_meet_or_addslots() {
-    // Generous bound: election base+jitter (150-300ms) + the leader's bootstrap proposals committing
-    // across three real TCP-connected nodes, ample even on a loaded CI machine.
+    // Generous bound: the election of a leader (1 to 2 s) + its proposal committing across three real
+    // TCP-connected nodes, ample even on a loaded CI machine.
     let timeout = Duration::from_secs(25);
 
     let ports = [free_port(), free_port(), free_port()];
@@ -318,10 +317,9 @@ fn turnkey_fresh_cluster_auto_forms_ok_full_slots_without_manual_meet_or_addslot
         );
 
         // ---- (4) NO-CLOBBER OF A RUNTIME CHANGE. Move a single slot (in ID0's declared block) to
-        // node1 via a runtime committed SETSLOT, then confirm it STICKS and the turnkey driver does
-        // NOT revert it to the declared owner (the driver saw a non-fresh committed config and stood
-        // down permanently). The SETSLOT is issued to node0 and forwarded to / committed by the
-        // leader (HA-9), so it succeeds from any node.
+        // node1 via a runtime committed SETSLOT, then confirm it STICKS and nothing reverts it to the
+        // declared owner. The SETSLOT is issued to node0 and forwarded to / committed by the leader
+        // (HA-9), so it succeeds from any node.
         let move_key = key_in_range(0, 0); // slot 0 is in node0's declared block
         let move_slot = key_slot(move_key.as_bytes());
         let start = env.now();

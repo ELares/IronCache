@@ -16,6 +16,7 @@ use ironcache_runtime::bootstrap::ShardSet;
 use ironcache_server::Layout;
 use std::fmt::{self, Write as _};
 use std::future::Future;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -36,6 +37,31 @@ pub fn run(test: impl Future<Output = ()>) {
 pub fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
+}
+
+/// Ports for so many nodes of a cluster. A node also uses the ports 10,000 and 20,000 above its own.
+///
+/// The system gives none of them to somebody who wants any port, so they are still free when a node that was stopped
+/// starts again.
+pub fn ports_for_nodes(count: usize) -> Vec<u16> {
+    /// How many this process has looked at already.
+    static LOOKED_AT: AtomicU16 = AtomicU16::new(0);
+    // Linux gives out ports from 32,768 on, and all others begin further up.
+    const FIRST: u16 = 10_000;
+    const COUNT: u16 = 2_700;
+    let is_free = |port: u16| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+    // Tests that run at the same time begin at different places.
+    let start = u16::try_from(std::process::id() % u32::from(COUNT / 10)).unwrap() * 10;
+    let next = || FIRST + (start + LOOKED_AT.fetch_add(1, Ordering::Relaxed)) % COUNT;
+    let ports = std::iter::repeat_with(next).take(usize::from(COUNT));
+    let ports = ports.filter(|port| {
+        [0_u16, 10_000, 20_000]
+            .iter()
+            .all(|more| is_free(port + more))
+    });
+    let ports: Vec<u16> = ports.take(count).collect();
+    assert_eq!(ports.len(), count, "not enough free ports");
+    ports
 }
 
 pub fn boot(shards: usize) -> (ShardSet, u16) {

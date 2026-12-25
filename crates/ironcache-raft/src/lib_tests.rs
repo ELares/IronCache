@@ -3563,6 +3563,19 @@ impl ConfigSm {
         &self.map
     }
 
+    /// Mirrors the production ConfigSm.
+    fn form(&self, nodes: &[FoundingNode]) {
+        for node in nodes {
+            self.map.meet(NodeEntry {
+                id: node.id.as_str().into(),
+                host: node.host.as_str().into(),
+                port: node.port,
+            });
+            let slots = node.slots.iter().flat_map(|&[first, last]| first..=last);
+            let _ = self.map.give_slots(&slots.collect::<Vec<u16>>(), &node.id);
+        }
+    }
+
     /// The monotonic, log-driven config epoch (count of applied config entries).
     fn config_epoch(&self) -> u64 {
         self.epoch
@@ -3589,6 +3602,11 @@ impl StateMachine for ConfigSm {
         // epoch (and trip the no-two-owners-per-epoch invariant).
         self.epoch += 1;
         match cmd {
+            ConfigCmd::Form { nodes } => {
+                if self.epoch == 1 {
+                    self.form(nodes);
+                }
+            }
             ConfigCmd::AddNode { id, host, port } => {
                 // Idempotent: a node applying AddNode for its OWN id (already in
                 // its empty_self table) is a no-op in the cluster crate.
@@ -4106,6 +4124,72 @@ fn config_applies_and_converges() {
         );
     }
     assert_no_two_owners_per_epoch(&cluster);
+}
+
+// -- the formation of a new cluster ----------------------------------------
+
+/// Whoever leads a new cluster proposes its nodes and slots, as long as nothing has been decided.
+fn form_if_new(cluster: &mut ConfigCluster, leader: NodeId) {
+    if cluster.current_epoch(leader) > 0 {
+        return;
+    }
+    let nodes = (0..).zip(&cluster.ids).map(|(nth, &id)| FoundingNode {
+        id: slot_id(id),
+        host: slot_host(id),
+        port: SLOT_PORT,
+        slots: vec![[nth * 5_000, nth * 5_000 + 4_999]],
+    });
+    let form = ConfigCmd::Form {
+        nodes: nodes.collect(),
+    };
+    cluster.propose(leader, form);
+}
+
+#[test]
+fn a_new_cluster_forms_whatever_happens_to_its_leader() {
+    let mut proposals = BTreeSet::new();
+    for seed in 0..48 {
+        let mut cluster = ConfigCluster::new(3, seed, RaftConfig::default());
+        let first = elect_config_leader(&mut cluster);
+        form_if_new(&mut cluster, first);
+        // Then the others lose it. In some runs they have not heard of the proposal by then, in some they have it, and
+        // in some it is decided.
+        cluster.run_steps(seed as usize % 12);
+        let others: Vec<SimId> = cluster
+            .ids
+            .iter()
+            .filter(|&&id| id != first)
+            .map(|&id| to_sim(id))
+            .collect();
+        cluster.net.partition(&[to_sim(first)], &others);
+        let second = (0..100_000).find_map(|_| {
+            cluster.run_steps(1);
+            cluster.leaders().into_iter().find(|&id| id != first)
+        });
+        form_if_new(&mut cluster, second.expect("the others have no leader"));
+        cluster.run_steps(2_000);
+        cluster.net.heal();
+        cluster.run_steps(20_000);
+
+        let expected: BTreeMap<u16, String> = (0..15_000)
+            .map(|slot| (slot, slot_id(cluster.ids[usize::from(slot / 5_000)])))
+            .collect();
+        let log = cluster.log(first);
+        for &id in &cluster.ids {
+            assert_eq!(cluster.map(id).known_nodes(), 3, "{id:?}, seed {seed}");
+            assert!(
+                cluster.owner_by_slot(id) == expected,
+                "{id:?} has other owners of the slots, seed {seed}"
+            );
+            assert_eq!(cluster.log(id), log, "{id:?}, seed {seed}");
+        }
+        let is_form = |entry: &&LogEntry| {
+            matches!(entry.payload, EntryPayload::Config(ConfigCmd::Form { .. }))
+        };
+        proposals.insert(log.iter().filter(is_form).count());
+    }
+    // Both leaders have proposed it in some of the runs, and it counted once.
+    assert_eq!(proposals, BTreeSet::from([1, 2]));
 }
 
 // -- scenario I: slot ownership under partition (THE headline gate) ---------

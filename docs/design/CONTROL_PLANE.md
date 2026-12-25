@@ -52,6 +52,34 @@ mechanics (#75).
   configured lag bound; promotion is a committed entry that flips the role and
   bumps the epoch atomically.
 
+### The beginning of a cluster
+
+- Every node starts with the same topology in its configuration. It says who votes, which all of them have to know
+  before anything can be decided. Which nodes the cluster has, and who owns which slots, is decided in the log, like
+  every later change of it, so at first it has none.
+- If the topology gives slots to somebody, the leader proposes all of it as one entry (`ConfigCmd::Form`). That has
+  an effect only if it is the first decision in the log. Each node sees this when it applies the entry, so nobody has
+  to find out beforehand whether the cluster is new: the next leader may propose the same again, and so may one that
+  has just been started and does not know yet what is committed.
+- It was a series of entries at first, and a leader looked at its own state before it began. If that leader was lost
+  in the middle, the next one saw a cluster that was not new any more, and left it as it was, without most of its
+  slots.
+
+### Between the nodes
+
+- The loop that runs the Raft engine never waits for the network (`crates/ironcache-raft-net/src/links.rs`). For each
+  of the other nodes there is a task with a connection of its own, which gets what there is to say to that node. A
+  leader that waited for a machine that has lost its power would say nothing to the others either, and in a cluster
+  of three nobody could take over from that machine: the two that are left are only a majority together.
+- What can't be delivered is dropped, since Raft says again whatever still matters. A node has 2 seconds to accept a
+  connection, and 2 seconds to confirm what it was sent.
+- A leader shows up every 100 ms. A node that has heard nothing for 1 to 2 seconds (each time another value in
+  between) wants a new election, and a leader that has not heard from a majority for 1 second steps down. So nothing
+  can be decided for 1 to 2 seconds when a leader is lost. Clients do not notice: a node needs no leader to serve
+  them, and a `CLUSTER` command that changes something waits for the next one. In return, a node that has to wait for
+  the processor or the disk for a moment stays the leader.
+- A node that votes alone leads its cluster at once.
+
 ### Node-id scheme and the fresh-cluster-only upgrade posture
 
 - A Raft `NodeId` is derived from the cluster announce id's top 64 bits, a value

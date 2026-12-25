@@ -152,6 +152,19 @@ pub enum MembershipChange {
     RemoveLearner(NodeId),
 }
 
+/// One of the nodes that a new cluster begins with ([`ConfigCmd::Form`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundingNode {
+    /// The node's stable 40-hex id (the `SlotMap` node identity).
+    pub id: String,
+    /// The advertised host clients dial.
+    pub host: String,
+    /// The advertised TCP port clients dial.
+    pub port: u16,
+    /// Its slots, as ranges with both ends included. There may be none.
+    pub slots: Vec<[u16; 2]>,
+}
+
 /// A committed cluster-configuration command (CONTROL_PLANE.md #73): the deltas
 /// that, replayed in committed-log order on every node, converge each node's
 /// `SlotMap` to one identical global ownership view.
@@ -171,6 +184,15 @@ pub enum MembershipChange {
 /// documents the fixed `NodeId(u64)` -> string mapping it uses (`tests::slot_id`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigCmd {
+    /// The beginning of a new cluster: these are its nodes, and this is how they share the slots.
+    ///
+    /// Without effect unless it is the first config entry of the log. So it does no harm if two leaders have
+    /// proposed it one after the other, or if somebody was faster with a `CLUSTER MEET`. And since it is a
+    /// single entry, a cluster is never half formed, whatever happens to its leader in this moment.
+    Form {
+        /// All nodes.
+        nodes: Vec<FoundingNode>,
+    },
     /// Add a node to the cluster's node table (drives `SlotMap::meet`). Must be
     /// committed BEFORE any [`ConfigCmd::SetSlotOwner`] / [`ConfigCmd::AssignSlots`]
     /// that names this node; the committed-log order guarantees that ordering.

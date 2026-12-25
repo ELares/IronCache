@@ -187,11 +187,11 @@ This is the reason horizontal scaling needs care (and, ultimately, an operator) 
 but it is **not** the "a restart silently corrupts my cluster" story it might
 first appear to be.
 
-**What is safe:** the **Raft log wins on restart.** The chart's turnkey bootstrap
-that applies the ConfigMap's slot layout runs **only on a genuinely fresh
-cluster** -- it is hard-gated on there being no persisted Raft log and a pristine
-committed config (`crates/ironcache/src/turnkey_bootstrap.rs`), with a regression
-test that a no-snapshot restart does **not** re-apply the layout. And a topology
+**What is safe:** the **Raft log wins on restart.** The ConfigMap's slot layout
+counts **only for a genuinely new cluster**: it is one entry in the Raft log, which
+has an effect only if it is the very first decision about the cluster
+(`crates/ironcache/src/turnkey_bootstrap.rs`), with a regression test that a
+restart does **not** re-apply the layout. And a topology
 that conflicts with committed membership makes a node **refuse to boot** rather
 than silently overwrite it. So a routine `helm upgrade`, `kubectl rollout
 restart`, or single-pod reschedule after an online reshard does **not** revert

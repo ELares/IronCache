@@ -36,7 +36,9 @@
 
 use std::collections::BTreeSet;
 
-use ironcache_raft::{ConfigCmd, EntryPayload, LogEntry, MembershipChange, NodeId, RaftMsg};
+use ironcache_raft::{
+    ConfigCmd, EntryPayload, FoundingNode, LogEntry, MembershipChange, NodeId, RaftMsg,
+};
 
 // Message discriminants (the outer `RaftMsg` variant tag).
 const MSG_REQUEST_VOTE: u8 = 1;
@@ -88,6 +90,8 @@ const CFG_UNASSIGN_SLOTS: u8 = 10;
 // Replicas of whole nodes (ADR-0036).
 const CFG_SET_PRIMARY: u8 = 11;
 const CFG_FAIL_OVER: u8 = 12;
+// The beginning of a new cluster.
+const CFG_FORM: u8 = 13;
 
 // ---------------------------------------------------------------------------
 // Encoding.
@@ -97,7 +101,7 @@ const CFG_FAIL_OVER: u8 = 12;
 ///
 /// The inverse of [`decode_raft_msg`]; the pair round-trips every variant
 /// byte-for-byte (the codec round-trip test is the gate). The output is a fresh
-/// `Vec<u8>` the adapter hands to [`ironcache_clusterbus::PeerConn::request`] as a
+/// `Vec<u8>` the adapter hands to [`ironcache_clusterbus::encode_command`] as a
 /// bulk-string argument.
 // One flat match arm per `RaftMsg` variant (PROD-9 added the two Pre-Vote arms), so the
 // function is long by construction; the per-variant layout is the clearest form and the
@@ -313,9 +317,28 @@ fn put_node_set(out: &mut Vec<u8>, set: &BTreeSet<NodeId>) {
     }
 }
 
+/// The nodes of a new cluster: how many there are, then each with its id, its address and its ranges of slots.
+fn put_founding_nodes(out: &mut Vec<u8>, nodes: &[FoundingNode]) {
+    put_u64(out, nodes.len() as u64);
+    for node in nodes {
+        put_str(out, &node.id);
+        put_str(out, &node.host);
+        put_u16(out, node.port);
+        put_u64(out, node.slots.len() as u64);
+        for &[first, last] in &node.slots {
+            put_u16(out, first);
+            put_u16(out, last);
+        }
+    }
+}
+
 /// Append a [`ConfigCmd`] led by its discriminant byte.
 fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
     match cmd {
+        ConfigCmd::Form { nodes } => {
+            out.push(CFG_FORM);
+            put_founding_nodes(out, nodes);
+        }
         ConfigCmd::AddNode { id, host, port } => {
             out.push(CFG_ADD_NODE);
             put_str(out, id);
@@ -650,9 +673,31 @@ fn get_node_set(cur: &mut Cursor<'_>) -> Option<BTreeSet<NodeId>> {
     Some(set)
 }
 
+/// Read what [`put_founding_nodes`] has written.
+fn get_founding_nodes(cur: &mut Cursor<'_>) -> Option<Vec<FoundingNode>> {
+    let mut nodes = Vec::new();
+    for _ in 0..cur.u64()? {
+        let (id, host, port) = (cur.string()?, cur.string()?, cur.u16()?);
+        let mut slots = Vec::new();
+        for _ in 0..cur.u64()? {
+            slots.push([cur.u16()?, cur.u16()?]);
+        }
+        nodes.push(FoundingNode {
+            id,
+            host,
+            port,
+            slots,
+        });
+    }
+    Some(nodes)
+}
+
 /// Read a [`ConfigCmd`] by its discriminant byte.
 fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
     match cur.u8()? {
+        CFG_FORM => Some(ConfigCmd::Form {
+            nodes: get_founding_nodes(cur)?,
+        }),
         CFG_ADD_NODE => Some(ConfigCmd::AddNode {
             id: cur.string()?,
             host: cur.string()?,

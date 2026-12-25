@@ -15,9 +15,10 @@
 //! - RANDOMNESS, the election-timeout jitter, drawn through the same `SystemEnv`'s
 //!   RNG and passed in as `&mut dyn RaftRng`. The engine never reaches an RNG.
 //! - TRANSPORT and TIMERS, both through the [`ironcache_runtime::Runtime`] seam: a
-//!   listener built on `Runtime::accept` feeds inbound messages in, outbound
-//!   [`ironcache_clusterbus::PeerConn`]s carry messages out, and every timer the
-//!   engine arms is realized as a `Runtime::timer` future.
+//!   listener built on `Runtime::accept` feeds inbound messages in, a task for each of
+//!   the other nodes carries messages out (the private module `links`; the loop itself
+//!   never waits for the network), and every timer the engine arms is realized as a
+//!   `Runtime::timer` future.
 //!
 //! ## What stays pure
 //!
@@ -54,11 +55,11 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ironcache_clusterbus::{PeerConn, PeerEndpoint, Reply};
+use ironcache_clusterbus::{PeerEndpoint, encode_command};
 use ironcache_env::{Clock, Env, SystemEnv};
 use ironcache_raft::{
-    Effects, EntryPayload, LogEntry, MembershipChange, RaftMsg, RaftNode, RaftRng, RaftStorage,
-    Role, StateMachine, TimerOp,
+    ELECTION_TIMEOUT, Effects, EntryPayload, LogEntry, MembershipChange, RaftMsg, RaftNode,
+    RaftRng, RaftStorage, Role, StateMachine, TimerOp,
 };
 // `NodeId` is part of this adapter's PUBLIC surface (`Status::leader_id`, `RaftHandle::node_id` /
 // `leader_id`, `node_id_from_announce`), so re-export it for downstream crates (the serve layer's
@@ -72,20 +73,18 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// How long a follower waits for a [`RaftMsg::ForwardProposeResult`] before giving up and
 /// resolving the proposal [`NotLeader`](raft_handle::ProposeOutcome::NotLeader) (HA-9
 /// leader-forwarding). The await MUST be bounded: a lost forward, a leader change mid-flight, or a
-/// partitioned leader would otherwise hang the caller forever. The bound is generous relative to
-/// the election timeout (base+jitter 150-300ms) so a healthy leader almost always answers well
-/// inside it; on expiry the caller (a CLUSTER mutator, or the replica promotion task) simply
+/// partitioned leader would otherwise hang the caller forever. A leader that is well needs a few
+/// milliseconds. On expiry the caller (a CLUSTER mutator, or the replica promotion task) simply
 /// retries, by which point it has re-learned the current leader. Measured through the
 /// [`Runtime::timer`] seam, never wall-clock (ADR-0003).
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a parked propose (local or forwarded) waits for its entry to COMMIT before the run loop
-/// resolves it `NotLeader` (HA-prod-commit-ack). Because the engine has no check-quorum leader
-/// lease, an isolated minority leader never advances commit and never sees a higher term, so without
-/// this bound a parked ack would hang the caller for the entire partition. Generous relative to a
-/// healthy commit (one replication round-trip, sub-millisecond) so it almost never fires on a live
-/// majority; on expiry the idempotent caller retries. Measured through the [`Runtime::timer`] seam,
-/// never wall-clock (ADR-0003).
+/// resolves it `NotLeader` (HA-prod-commit-ack). A leader that no longer hears from the majority
+/// steps down, and then nobody waits any more. This is for one that does hear from it and still
+/// cannot get the entry committed. Generous relative to a healthy commit (one replication
+/// round-trip) so it almost never fires on a live majority; on expiry the idempotent caller
+/// retries. Measured through the [`Runtime::timer`] seam, never wall-clock (ADR-0003).
 const PROPOSE_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the LEADER's auto-promote driver wakes to check whether any LEARNER has caught up
@@ -102,6 +101,9 @@ const MEMBERSHIP_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
 pub mod codec;
 pub use codec::{decode_raft_msg, encode_raft_msg};
+
+mod links;
+use links::Link;
 
 pub mod storage;
 pub use storage::FileStorage;
@@ -354,16 +356,6 @@ pub struct NodeHandle {
     /// hostname verbatim. `Arc` because the handle is `Clone` (the listener task and the serve path
     /// each hold one) and the map is immutable after boot.
     addrs: Arc<BTreeMap<NodeId, PeerEndpoint>>,
-    /// The engine's RECOVERED persisted-log last index, sampled ONCE at construction (PROD-turnkey).
-    /// This is a CONSTRUCTION-TIME FACT, NOT the live (growing) log index: a truly fresh node boots
-    /// with an empty persisted log (`0`); a node that RESTARTED onto persisted state recovers a
-    /// non-empty log (`> 0`) even with NO snapshot (the no-snapshot recovery path replays only the
-    /// raft membership, NOT the `ConfigSm` slots/epoch/nodes, so the shared `SlotMap` is transiently
-    /// pristine while the committed config tail is still un-applied). The turnkey driver consults
-    /// THIS immutable fact -- not the volatile shared-map projection -- to decide freshness, so a
-    /// restarted node NEVER re-bootstraps / clobbers runtime slot ownership. Immutable after boot
-    /// (every handle clone reads the same boot-time value).
-    recovered_last_log_index: u64,
 }
 
 impl NodeHandle {
@@ -396,21 +388,6 @@ impl NodeHandle {
     #[doc(hidden)]
     #[must_use]
     pub fn for_test(id: NodeId, leader_id: Option<NodeId>) -> Self {
-        // A fresh test node: an empty recovered persisted log (`0`), matching a truly fresh boot.
-        Self::for_test_recovered(id, leader_id, 0)
-    }
-
-    /// Like [`for_test`](NodeHandle::for_test) but with an explicit RECOVERED persisted-log last
-    /// index (PROD-turnkey), so a test can model a node that RESTARTED onto persisted state (a
-    /// non-zero `recovered_last_log_index`) and assert the turnkey driver refuses to re-bootstrap
-    /// it. `0` is a truly fresh node (the [`for_test`](NodeHandle::for_test) default).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn for_test_recovered(
-        id: NodeId,
-        leader_id: Option<NodeId>,
-        recovered_last_log_index: u64,
-    ) -> Self {
         let (inbox, _inbox_rx) = mpsc::unbounded_channel();
         let status = Status {
             role: if leader_id == Some(id) {
@@ -436,19 +413,7 @@ impl NodeHandle {
             status: status_rx,
             config: config_rx,
             addrs: Arc::new(BTreeMap::new()),
-            recovered_last_log_index,
         }
-    }
-
-    /// The engine's RECOVERED persisted-log last index, sampled ONCE at construction (PROD-turnkey).
-    /// A CONSTRUCTION-TIME FACT (not the live, growing index): `0` for a truly fresh node (empty
-    /// persisted log), `> 0` for a node that RESTARTED onto persisted state -- even with NO snapshot,
-    /// where the no-snapshot recovery path recovers raft membership but does NOT replay the
-    /// `ConfigSm` slots/epoch/nodes, leaving the shared `SlotMap` transiently pristine. The turnkey
-    /// driver reads this to refuse re-bootstrapping a restarted node.
-    #[must_use]
-    pub fn recovered_last_log_index(&self) -> u64 {
-        self.recovered_last_log_index
     }
 
     /// The current leader's cluster-bus `host:port`, resolved from the watched
@@ -590,8 +555,7 @@ where
     /// The static peer-address map: every OTHER voter's id to the [`PeerEndpoint`] (host + port) of
     /// its `RAFTMSG` listener. Held as host + port (NOT a pre-resolved `SocketAddr`) so a
     /// hostname-addressed peer is RE-RESOLVED on every (re)dial -- a restarted k8s pod that kept its
-    /// stable DNS name but got a NEW IP is reached at its new address. Used to (lazily) open an
-    /// outbound connection per peer.
+    /// stable DNS name but got a NEW IP is reached at its new address.
     peers: BTreeMap<NodeId, PeerEndpoint>,
     /// Pending follower-side forwards (HA-9): the correlation id of each in-flight
     /// [`RaftMsg::ForwardPropose`] to the one-shot that the originating
@@ -619,10 +583,8 @@ where
     /// NEVER random (ADR-0003): it only needs to be unique among this node's in-flight
     /// forwards, and uniqueness from a counter is deterministic.
     next_corr: u64,
-    /// Lazily-opened outbound connections, one per peer. A connection is opened on
-    /// first send to a peer and dropped on any I/O error (the next send reconnects);
-    /// a dropped `RaftMsg` is harmless because Raft re-sends on the next heartbeat.
-    conns: BTreeMap<NodeId, PeerConn<R>>,
+    /// The way to each of `peers`, from the first message for it on.
+    links: BTreeMap<NodeId, Link>,
     /// Per-token timer arm-epoch. Incremented on every (re)arm or cancel of a token;
     /// a fired [`Event::Timer`] whose `generation` is older than the current epoch for
     /// its token is a superseded timer and is dropped, so re-arming "resets" a timer
@@ -650,9 +612,9 @@ where
     /// the run loop (no lock).
     pending_membership: BTreeMap<u64, PendingMembership>,
     /// The optional intra-cluster transport SECURITY (PROD-3): the TLS connector + the shared
-    /// secret applied to every outbound `RAFTMSG` dial in [`Self::send_to_peer`]. `None` (the
-    /// default) is the plaintext bus, byte-unchanged. Cheap to clone onto each dial (the rustls
-    /// config + secret are behind `Arc`s).
+    /// secret applied to every outbound `RAFTMSG` dial. `None` (the default) is the plaintext bus,
+    /// byte-unchanged. Cheap to clone into each [`Link`] (the rustls config + secret are behind
+    /// `Arc`s).
     security: Option<ironcache_clusterbus::ClusterSecurity>,
 }
 
@@ -676,6 +638,8 @@ where
     // path never invokes the conversion, so a non-tokio runtime that ran the bus would only need
     // this bound to be SATISFIABLE (it is, for `TcpStream`); the bus is only ever driven by tokio.
     R::Stream: Into<tokio::net::TcpStream>,
+    // The log says why another node can't be reached.
+    R::Error: std::fmt::Display,
     S: RaftStorage,
     M: StateMachine,
 {
@@ -737,21 +701,12 @@ where
         // self-leader never redirects. Immutable after boot, shared by Arc with every handle clone.
         let addrs = Arc::new(peers.clone());
 
-        // The engine's RECOVERED persisted-log last index, captured ONCE here at construction
-        // (PROD-turnkey). A read-only call on the recovered engine -- no engine logic / no
-        // determinism change. A truly fresh node has `0` (empty log); a node that RESTARTED onto
-        // persisted state has `> 0` even with NO snapshot. The turnkey driver reads THIS immutable
-        // boot-time fact (not the volatile shared-map projection a no-snapshot restart leaves
-        // pristine) to refuse re-bootstrapping a restarted node.
-        let recovered_last_log_index = raft.storage().last_log_index();
-
         let handle = NodeHandle {
             id,
             inbox: inbox_tx.clone(),
             status: status_rx,
             config: config_rx,
             addrs,
-            recovered_last_log_index,
         };
         let node = RaftClusterBusNode {
             raft,
@@ -762,7 +717,7 @@ where
             pending_commits: BTreeMap::new(),
             pending_forward_results: BTreeMap::new(),
             next_corr: 0,
-            conns: BTreeMap::new(),
+            links: BTreeMap::new(),
             timer_gen: BTreeMap::new(),
             inbox_tx,
             inbox_rx: Some(inbox_rx),
@@ -781,13 +736,17 @@ where
     /// [`RaftNode::start`] to arm the initial election timer (draining the resulting
     /// effects), then loops: pull the next [`Event`] off the inbox, run the matching
     /// SYNC engine step into a fresh [`Effects`] set, then DRAIN those effects (arm
-    /// timers, send messages) and publish a fresh [`Status`]. The engine borrow of
-    /// the env ends before any I/O, so the engine never observes a clock mid-step and
+    /// timers, hand over messages) and publish a fresh [`Status`]. The engine borrow of
+    /// the env ends before any of that, so the engine never observes a clock mid-step and
     /// stays the DST-verified pure function.
     ///
+    /// The next event is all that this loop ever waits for. What takes time (the network)
+    /// has tasks of its own, so that a node that hangs can't keep this one from hearing
+    /// the others and talking to them.
+    ///
     /// Spawn this with [`Runtime::spawn_on_shard`] (or a `LocalSet`'s `spawn_local`):
-    /// it is `!Send` because the engine and `PeerConn`s are shard-local, matching the
-    /// shared-nothing model (ADR-0002).
+    /// it is `!Send` because the engine is shard-local, matching the shared-nothing model
+    /// (ADR-0002).
     pub async fn run(mut self) {
         let mut inbox = self
             .inbox_rx
@@ -801,10 +760,16 @@ where
             let now = self.env.now();
             let rng: &mut dyn RaftRng = self.env.rng();
             self.raft.start(now, rng, &mut effects);
+            // If there is no other voter, nobody else can lead the cluster, and there is no reason to wait and
+            // see whether somebody does.
+            let voters = self.raft.voters();
+            if voters.len() == 1 && voters.contains(&self.raft.id()) {
+                self.raft.on_timer(now, rng, ELECTION_TIMEOUT, &mut effects);
+            }
         }
         let committed_through = effects.committed_through;
-        self.drain_effects(effects).await;
-        self.resolve_pending_commits(committed_through).await;
+        self.drain_effects(effects);
+        self.resolve_pending_commits(committed_through);
         self.publish_status();
         self.publish_config();
 
@@ -858,7 +823,7 @@ where
                     self.raft.on_timer(now, rng, token, &mut effects);
                 }
                 Event::Propose { payload, ack } => {
-                    self.on_local_propose(payload, ack, &mut effects).await;
+                    self.on_local_propose(payload, ack, &mut effects);
                 }
                 Event::ForwardTimeout { corr } => {
                     // HA-9: a forward exceeded FORWARD_TIMEOUT. If still pending, resolve it
@@ -872,7 +837,7 @@ where
                     // HA-prod-commit-ack: a parked propose exceeded PROPOSE_COMMIT_TIMEOUT without
                     // committing (an isolated minority leader). Resolve it NotLeader if still parked
                     // under the same term. No engine step, so no effects.
-                    self.on_propose_commit_timeout(index, term).await;
+                    self.on_propose_commit_timeout(index, term);
                 }
                 Event::Membership { change, addr, ack } => {
                     // HA-prod-membership: an operator-driven grow / shrink of the voter / learner
@@ -891,8 +856,8 @@ where
             // the effects are drained (drain consumes them by value), then resolve any
             // parked propose acks the advance (or a leadership change) settles.
             let committed_through = effects.committed_through;
-            self.drain_effects(effects).await;
-            self.resolve_pending_commits(committed_through).await;
+            self.drain_effects(effects);
+            self.resolve_pending_commits(committed_through);
             self.publish_status();
             self.publish_config();
         }
@@ -919,7 +884,7 @@ where
     ///   untouched here; the bus send happens immediately below.
     /// - NO leader known (a candidate, or just after a step-down): ack `None` at once. The caller
     ///   retries, and by then a leader is usually known.
-    async fn on_local_propose(
+    fn on_local_propose(
         &mut self,
         payload: EntryPayload,
         ack: Option<oneshot::Sender<Option<u64>>>,
@@ -974,7 +939,7 @@ where
                 // Send the forward over the cluster bus (best-effort, like any send; on drop the
                 // timeout resolves NotLeader and the caller retries).
                 let msg = RaftMsg::ForwardPropose { corr, payload };
-                self.send_to_peer(leader, &msg).await;
+                self.send_to_peer(leader, &msg);
             }
             // A known leader that is not a configured peer (defensive), no leader at all, or no ack
             // channel: there is nothing to forward to / nobody to answer. Resolve NotLeader now.
@@ -1229,7 +1194,7 @@ where
     ///
     /// Monotone + leak-free: an entry is removed the first time either pass settles it, so
     /// each ack fires exactly once and the maps never retain a settled entry.
-    async fn resolve_pending_commits(&mut self, committed_through: Option<u64>) {
+    fn resolve_pending_commits(&mut self, committed_through: Option<u64>) {
         // Pass 1: COMMIT everything at-or-below the new high-water -- but ONLY if OUR entry
         // (the one we parked, identified by its term) is the entry that actually committed at
         // that index. A partition-heal can, in a SINGLE AppendEntries step, truncate our
@@ -1264,7 +1229,7 @@ where
                     corr: pending.corr,
                     outcome,
                 };
-                self.send_to_peer(pending.origin, &msg).await;
+                self.send_to_peer(pending.origin, &msg);
             }
             // OPERATOR membership changes (HA-prod-membership): same term-gated settlement, resolved
             // to a MembershipOutcome. A genuinely-still-ours committed entry -> Committed(index); an
@@ -1284,8 +1249,7 @@ where
 
         // Pass 2: FAIL anything that can no longer commit here (step-down or overwrite).
         let stepped_down = !self.raft.is_leader();
-        // Collect the indices to fail first (cannot mutate the maps while iterating, and
-        // the forward replies need an await outside the borrow).
+        // Collect the indices to fail first (cannot mutate the maps while iterating).
         let fail_local: Vec<u64> = self
             .pending_commits
             .iter()
@@ -1309,7 +1273,7 @@ where
                     corr: pending.corr,
                     outcome: None,
                 };
-                self.send_to_peer(pending.origin, &msg).await;
+                self.send_to_peer(pending.origin, &msg);
             }
         }
         // OPERATOR membership changes: a step-down or an overwrite of the uncommitted entry means it
@@ -1341,10 +1305,9 @@ where
 
     /// Arm the bounded [`PROPOSE_COMMIT_TIMEOUT`] for a freshly parked propose at `index` (appended
     /// under `term`). On expiry it posts [`Event::ProposeCommitTimeout`], which resolves the entry
-    /// `NotLeader` if it is still parked under the same term (HA-prod-commit-ack: the engine has no
-    /// check-quorum step-down, so an entry that never commits would otherwise hang the caller for the
-    /// whole partition). Mirrors the [`FORWARD_TIMEOUT`] arming; the closed-inbox / already-resolved
-    /// cases make the fire a harmless no-op.
+    /// `NotLeader` if it is still parked under the same term (HA-prod-commit-ack). Mirrors the
+    /// [`FORWARD_TIMEOUT`] arming; the closed-inbox / already-resolved cases make the fire a harmless
+    /// no-op.
     fn arm_propose_commit_timeout(&self, index: u64, term: u64) {
         let tx = self.inbox_tx.clone();
         let rt = self.rt.clone();
@@ -1359,7 +1322,7 @@ where
     /// new term in the meantime) resolve it `NotLeader`: locally by acking `None`, or for a forward by
     /// shipping `ForwardProposeResult { None }` to the origin. A term mismatch / absent entry (already
     /// settled) is a no-op.
-    async fn on_propose_commit_timeout(&mut self, index: u64, term: u64) {
+    fn on_propose_commit_timeout(&mut self, index: u64, term: u64) {
         if self
             .pending_commits
             .get(&index)
@@ -1379,7 +1342,7 @@ where
                     corr: pending.corr,
                     outcome: None,
                 };
-                self.send_to_peer(pending.origin, &msg).await;
+                self.send_to_peer(pending.origin, &msg);
             }
         }
         // HA-prod-membership: a parked operator membership change that never committed (an isolated
@@ -1398,9 +1361,8 @@ where
 
     /// Drain one step's [`Effects`]: arm/cancel timers first, then send messages
     /// (the engine's documented drain order). Timer ops update the per-token epoch
-    /// and spawn a [`Runtime::timer`] future per `Set`; sends ship the encoded
-    /// message over the peer's (lazily-opened) [`PeerConn`].
-    async fn drain_effects(&mut self, effects: Effects) {
+    /// and spawn a [`Runtime::timer`] future per `Set`; sends go to the peer's [`Link`].
+    fn drain_effects(&mut self, effects: Effects) {
         for op in effects.timer_ops {
             match op {
                 TimerOp::Set { token, after } => {
@@ -1425,7 +1387,7 @@ where
             }
         }
         for (to, msg) in effects.sends {
-            self.send_to_peer(to, &msg).await;
+            self.send_to_peer(to, &msg);
         }
     }
 
@@ -1437,78 +1399,21 @@ where
         *generation
     }
 
-    /// Ship one encoded [`RaftMsg`] to peer `to` over its [`PeerConn`], opening the
-    /// connection lazily and dropping it on any error so the next send reconnects.
-    ///
-    /// A send is best-effort: an unknown peer, a connect failure, or an I/O error is
-    /// logged-by-drop, not retried here. That is correct for Raft, which re-sends
-    /// state via the next heartbeat / election; a dropped control message never breaks
-    /// safety, only (briefly) liveness.
-    ///
-    /// RE-RESOLVE ON RECONNECT (k8s StatefulSet support): the peer is held as a [`PeerEndpoint`]
-    /// (host + port), NOT a pre-resolved `SocketAddr`, and a connection is opened via
-    /// [`PeerConn::connect_endpoint`], which resolves the host FRESH on each open. So when a peer's
-    /// connection drops (a restarted pod) the NEXT send re-runs DNS and dials the pod's NEW IP, never
-    /// a stale frozen address. A resolution failure (a DNS name not yet up) is LOGGED loudly and the
-    /// send is skipped (Raft re-sends on the next heartbeat); the peer is NEVER silently dropped from
-    /// the voter set.
-    async fn send_to_peer(&mut self, to: NodeId, msg: &ironcache_raft::RaftMsg) {
-        let Some(endpoint) = self.peers.get(&to).cloned() else {
+    /// Send `msg` to `to`. It goes its way in the background, and nobody hears whether it arrives:
+    /// Raft says again whatever still matters.
+    fn send_to_peer(&mut self, to: NodeId, msg: &RaftMsg) {
+        let Some(endpoint) = self.peers.get(&to) else {
             // Not a configured peer (e.g. a stray id); nothing to do.
             return;
         };
-
-        // Open the connection lazily if we do not hold one for this peer. RESOLVE the host fresh
-        // here (per dial), so a restarted peer's new IP is picked up; a resolution failure is logged,
-        // not a silent drop, and the next heartbeat retries.
-        if !self.conns.contains_key(&to) {
-            // SECURITY (PROD-3): dial with the configured cluster security. When `self.security` is
-            // Some the dialed TcpStream is TLS-wrapped + both ends prove that they know the shared secret
-            // before any RAFTMSG is sent; when None this is the plaintext dial, byte-unchanged. A
-            // secure-handshake failure (untrusted peer, wrong secret) is logged + skipped (Raft
-            // re-sends next heartbeat), exactly like an I/O failure -- never a silent voter drop.
-            match PeerConn::connect_endpoint_secure(&self.rt, &endpoint, self.security.as_ref())
-                .await
-            {
-                Ok(conn) => {
-                    self.conns.insert(to, conn);
-                }
-                Err(ironcache_clusterbus::BusError::Resolve(e)) => {
-                    // LOUD, never silent: a peer whose DNS does not (yet) resolve is reported so an
-                    // operator can diagnose it, then skipped this round (Raft re-sends next heartbeat).
-                    tracing::warn!("raft cluster-bus: cannot resolve peer {}: {e}", to.0);
-                    return;
-                }
-                Err(ironcache_clusterbus::BusError::Secure(e)) => {
-                    // A peer that failed the TLS / secret handshake is not a trusted cluster member
-                    // (or is misconfigured): logged loudly, skipped this round.
-                    tracing::warn!(
-                        "raft cluster-bus: peer {} failed secure handshake: {e}",
-                        to.0
-                    );
-                    return;
-                }
-                Err(_) => return, // reconnect on the next send
-            }
-        }
-
-        let encoded = encode_raft_msg(msg);
+        let link = self
+            .links
+            .entry(to)
+            .or_insert_with(|| Link::new(&self.rt, endpoint.clone(), self.security.clone()));
         // The RAFTMSG command: verb, OUR id as decimal, the encoded message bytes.
         let self_id = self.raft.id().0.to_string();
-        let args: [&[u8]; 3] = [RAFTMSG, self_id.as_bytes(), &encoded];
-
-        let conn = self
-            .conns
-            .get_mut(&to)
-            .expect("connection just inserted/present");
-        match conn.request(&self.rt, &args).await {
-            Ok(Reply::Simple(_)) => {} // +OK ack; the reply body is not needed.
-            // Any other reply kind, a remote error, or an I/O failure: drop the
-            // connection so the next send to this peer reconnects fresh.
-            _ => {
-                self.conns.remove(&to);
-            }
-        }
+        let encoded = encode_raft_msg(msg);
+        link.send(encode_command(&[RAFTMSG, self_id.as_bytes(), &encoded]));
     }
 
     /// Publish a fresh [`Status`] snapshot from the live engine to the watch channel.
@@ -1521,6 +1426,21 @@ where
             applied_count: self.raft.applied_count(),
             leader_id: self.raft.leader_id(),
         };
+        let leader_before = self.status_tx.borrow().leader_id;
+        if status.leader_id != leader_before {
+            let term = status.current_term;
+            match status.leader_id {
+                Some(leader) if leader == self.raft.id() => {
+                    tracing::info!(term, "raft: this node leads the cluster now");
+                }
+                Some(NodeId(leader)) => {
+                    // As CLUSTER NODES shows it: these are the first 16 digits of the node's id.
+                    let leader = format!("{leader:016x}");
+                    tracing::info!(leader, term, "raft: another node leads the cluster now");
+                }
+                None => tracing::info!(term, "raft: this node knows of no leader any more"),
+            }
+        }
         // A send error means every reader dropped; the node can still run, so ignore.
         let _ = self.status_tx.send(status);
     }
@@ -1562,8 +1482,7 @@ fn added_node(change: &MembershipChange) -> Option<NodeId> {
 // The RAFTMSG listener.
 // ---------------------------------------------------------------------------
 
-/// Bind `addr` and serve the inbound `RAFTMSG` stream into `inbox` until the
-/// listener errors or the process ends.
+/// Serve the inbound `RAFTMSG` stream of `listener` into `inbox` until the process ends.
 ///
 /// One dedicated listener per node. It accepts connections (each peer keeps one open
 /// for its outbound sends) and, per connection, recv-loops: it parses RESP command
@@ -1578,6 +1497,7 @@ where
     R: Runtime + Clone + 'static,
     R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
     R::Stream: Into<tokio::net::TcpStream>,
+    R::Error: std::fmt::Display,
 {
     run_listener_secure::<R>(rt, listener, inbox, None).await;
 }
@@ -1600,12 +1520,27 @@ pub async fn run_listener_secure<R>(
     R: Runtime + Clone + 'static,
     R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
     R::Stream: Into<tokio::net::TcpStream>,
+    R::Error: std::fmt::Display,
 {
+    let mut trouble = links::Trouble::default();
     loop {
-        let Ok((stream, _peer)) = rt.accept(&listener).await else {
-            // The listener socket failed; stop serving (the node is going away).
-            return;
+        let stream = match rt.accept(&listener).await {
+            Ok((stream, _peer)) => stream,
+            Err(why) => {
+                // There are too many open files, for example. That can be better again in a moment, and
+                // without this listener the node would be cut off from the others until its next start.
+                let why = why.to_string();
+                if trouble.note(&why) {
+                    tracing::warn!(
+                        why,
+                        "raft cluster-bus: can't take the connection of another node"
+                    );
+                }
+                rt.timer(links::PAUSE).await;
+                continue;
+            }
         };
+        trouble.end();
         // Each connection is served on its own shard-local task so a slow or stuck
         // peer cannot block accepting the others.
         let rt2 = rt.clone();
@@ -1661,8 +1596,8 @@ async fn serve_conn<R>(
                 if inbox.send(Event::Inbound { from, msg }).is_err() {
                     return;
                 }
-                // Acknowledge so the sender's `request` (which reads exactly one
-                // reply) completes and it can pipeline the next message.
+                // Acknowledge it: the sender waits for that before it sends more, and takes a
+                // node that confirms nothing for one that is gone.
                 let ok = b"+OK\r\n".to_vec();
                 if stream.send(rt, ok).await.is_err() {
                     return;
@@ -1878,9 +1813,12 @@ impl StateMachine for RecordingSm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::collections::BTreeSet;
+    use std::net::SocketAddr;
+    use std::rc::Rc;
 
-    use ironcache_raft::{ConfigCmd, MembershipChange, RaftMsg};
+    use ironcache_raft::{ConfigCmd, FoundingNode, MembershipChange, RaftMsg};
 
     /// A single round-trip assertion: encode then decode must reproduce the input
     /// byte-for-byte (PartialEq over the whole `RaftMsg`).
@@ -2097,6 +2035,12 @@ mod tests {
     // (it names the whole taxonomy in one place) and grows by one block per new variant.
     #[allow(clippy::too_many_lines)]
     fn every_payload_kind_entries() -> Vec<LogEntry> {
+        let founding_node = |digit: &str, port, slots: &[[u16; 2]]| FoundingNode {
+            id: digit.repeat(40),
+            host: format!("node-{digit}.example"),
+            port,
+            slots: slots.to_vec(),
+        };
         vec![
             LogEntry {
                 term: 5,
@@ -2249,31 +2193,48 @@ mod tests {
                     to: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
                 }),
             },
+            LogEntry {
+                term: 10,
+                index: 24,
+                payload: EntryPayload::Config(ConfigCmd::Form {
+                    // Nodes with several ranges of slots, with one and with none.
+                    nodes: vec![
+                        founding_node("a", 6379, &[[0, 100], [102, 16_383]]),
+                        founding_node("b", 6380, &[]),
+                        founding_node("c", 65_535, &[[101, 101]]),
+                    ],
+                }),
+            },
+            LogEntry {
+                term: 10,
+                index: 25,
+                payload: EntryPayload::Config(ConfigCmd::Form { nodes: vec![] }),
+            },
             // HA-3d: a LogEntry of every MembershipChange shape inside a ConfigChange
             // payload, exercising the new wire discriminant + the one-NodeId tail.
             LogEntry {
                 term: 11,
-                index: 24,
+                index: 26,
                 payload: EntryPayload::ConfigChange(MembershipChange::AddVoter(NodeId(5))),
             },
             LogEntry {
                 term: 11,
-                index: 25,
+                index: 27,
                 payload: EntryPayload::ConfigChange(MembershipChange::RemoveVoter(NodeId(3))),
             },
             LogEntry {
                 term: 12,
-                index: 26,
+                index: 28,
                 payload: EntryPayload::ConfigChange(MembershipChange::AddLearner(NodeId(8))),
             },
             LogEntry {
                 term: 12,
-                index: 27,
+                index: 29,
                 payload: EntryPayload::ConfigChange(MembershipChange::PromoteLearner(NodeId(8))),
             },
             LogEntry {
                 term: 12,
-                index: 28,
+                index: 30,
                 payload: EntryPayload::ConfigChange(MembershipChange::RemoveLearner(NodeId(8))),
             },
         ]
@@ -2435,11 +2396,11 @@ mod tests {
     // These drive the adapter's PARK-then-RESOLVE logic directly (no run loop / real
     // election needed), proving the propose ack resolves on TRUE COMMIT, fails NotLeader
     // on overwrite / step-down, and never leaks. They exercise the engine through the same
-    // entry points the run loop uses (on_local_propose / resolve_pending_commits), with a
-    // throwaway tokio runtime to drive the (rarely-awaiting) resolve.
+    // entry points the run loop uses (on_local_propose / resolve_pending_commits), on a
+    // throwaway tokio runtime for the timers that they start.
 
     use ironcache_raft::{ELECTION_TIMEOUT, MemStorage, RaftConfig, RaftNode, Role};
-    use ironcache_runtime::TokioRuntime;
+    use ironcache_runtime::{RecvResult, TokioRuntime};
 
     /// Build an adapter node over a 1-voter cluster (so it can self-elect deterministically
     /// without peers), with a no-peer address map (no real I/O needed for the local-ack
@@ -2470,8 +2431,8 @@ mod tests {
 
     /// SEAM / RE-RESOLVE-ON-RECONNECT (k8s StatefulSet support): the adapter stores each peer as a
     /// [`PeerEndpoint`] (HOST + PORT), NOT a pre-resolved `SocketAddr`. This is the structural
-    /// guarantee behind reconnect re-resolution: because `send_to_peer` dials via
-    /// [`PeerConn::connect_endpoint`], which resolves the stored host FRESH on each open, a restarted
+    /// guarantee behind reconnect re-resolution: because a [`Link`] looks up the stored host FRESH
+    /// for each connection, a restarted
     /// pod that kept its DNS name but got a new IP is re-resolved on the next dial. A frozen
     /// `SocketAddr` would dial the dead first IP forever. Here we assert the stored thing is the
     /// HOSTNAME verbatim (so resolution provably happens at dial time, not once at boot).
@@ -2493,7 +2454,7 @@ mod tests {
             RaftClusterBusNode::new(raft, SystemEnv::new(), TokioRuntime::new(), peers);
 
         // The stored endpoint is the HOSTNAME + port verbatim -- not resolved to a SocketAddr at
-        // boot. So the dial path (connect_endpoint) is what resolves it, and it re-resolves per dial.
+        // boot. So the dial path is what resolves it, and it re-resolves per dial.
         let stored = node
             .peers
             .get(&NodeId(2))
@@ -2528,8 +2489,7 @@ mod tests {
             // commits within this step, recording committed_through.
             let (tx, rx) = oneshot::channel();
             let mut effects = Effects::new();
-            node.on_local_propose(EntryPayload::Noop, Some(tx), &mut effects)
-                .await;
+            node.on_local_propose(EntryPayload::Noop, Some(tx), &mut effects);
             let committed_through = effects.committed_through;
             // The ack must be PARKED, not yet answered (resolution happens post-drain).
             assert!(
@@ -2538,7 +2498,7 @@ mod tests {
             );
 
             // Resolve: the entry is committed (N=1), so the parked ack fires Some(index).
-            node.resolve_pending_commits(committed_through).await;
+            node.resolve_pending_commits(committed_through);
             let index = rx
                 .await
                 .expect("the parked ack must resolve")
@@ -2576,7 +2536,7 @@ mod tests {
 
             // No commit advanced (committed_through None); pass 2 must FAIL the overwritten
             // entry None.
-            node.resolve_pending_commits(None).await;
+            node.resolve_pending_commits(None);
             let outcome = rx.await.expect("the parked ack must resolve");
             assert_eq!(
                 outcome, None,
@@ -2613,7 +2573,7 @@ mod tests {
             let (tx, rx) = oneshot::channel();
             node.pending_commits
                 .insert(999, PendingCommit { term: 7, ack: tx });
-            node.resolve_pending_commits(Some(999)).await;
+            node.resolve_pending_commits(Some(999));
             let outcome = rx.await.expect("the parked ack must resolve");
             assert_eq!(
                 outcome, None,
@@ -2647,14 +2607,14 @@ mod tests {
                 .insert(5, PendingCommit { term: 3, ack: tx });
 
             // A term-MISMATCHED timeout fire is a no-op (the slot was re-parked under a new term).
-            node.on_propose_commit_timeout(5, 99).await;
+            node.on_propose_commit_timeout(5, 99);
             assert!(
                 node.pending_commits.contains_key(&5),
                 "a term-mismatched timeout must not resolve the entry"
             );
 
             // The matching timeout resolves the parked ack NotLeader.
-            node.on_propose_commit_timeout(5, 3).await;
+            node.on_propose_commit_timeout(5, 3);
             let outcome = rx.await.expect("the parked ack must resolve on timeout");
             assert_eq!(
                 outcome, None,
@@ -2687,10 +2647,8 @@ mod tests {
             // (it resolves committed) so the maps are clean before we isolate step-down.
             let (tx, rx) = oneshot::channel();
             let mut effects = Effects::new();
-            node.on_local_propose(EntryPayload::Bytes(vec![1, 2, 3]), Some(tx), &mut effects)
-                .await;
-            node.resolve_pending_commits(effects.committed_through)
-                .await;
+            node.on_local_propose(EntryPayload::Bytes(vec![1, 2, 3]), Some(tx), &mut effects);
+            node.resolve_pending_commits(effects.committed_through);
             rx.await
                 .expect("the first ack resolves")
                 .expect("the 1-voter leader commits the first entry");
@@ -2727,8 +2685,7 @@ mod tests {
                 "a higher term steps us down"
             );
 
-            node.resolve_pending_commits(effects.committed_through)
-                .await;
+            node.resolve_pending_commits(effects.committed_through);
             let outcome = rx2.await.expect("the parked ack must resolve");
             assert_eq!(
                 outcome, None,
@@ -2770,8 +2727,7 @@ mod tests {
                     .contains_key(&node.raft.storage().last_log_index()),
                 "the membership ack is parked awaiting commit"
             );
-            node.resolve_pending_commits(effects.committed_through)
-                .await;
+            node.resolve_pending_commits(effects.committed_through);
             assert_eq!(
                 rx.await.expect("the membership ack resolves"),
                 MembershipOutcome::Committed(node.raft.commit_index()),
@@ -2919,8 +2875,7 @@ mod tests {
                 tx,
                 &mut effects,
             );
-            node.resolve_pending_commits(effects.committed_through)
-                .await;
+            node.resolve_pending_commits(effects.committed_through);
             assert_committed(&rx.await.expect("ack"));
             assert!(node.raft.learners().contains(&NodeId(2)));
             // On a quiet 1-voter leader the log is short and the freshly-seeded learner's
@@ -2935,8 +2890,7 @@ mod tests {
             // Tick: the caught-up learner is promoted (PromoteLearner proposed + committed at once).
             let mut tick_effects = Effects::new();
             node.on_membership_tick(&mut tick_effects);
-            node.resolve_pending_commits(tick_effects.committed_through)
-                .await;
+            node.resolve_pending_commits(tick_effects.committed_through);
             assert!(
                 node.raft.voters().contains(&NodeId(2)),
                 "the caught-up learner is auto-promoted to a voter"
@@ -2945,6 +2899,90 @@ mod tests {
                 !node.raft.learners().contains(&NodeId(2)),
                 "the promoted learner left the learner set"
             );
+        });
+    }
+
+    /// A runtime that can't accept a connection the first times.
+    #[derive(Clone)]
+    struct Stumbling(Rc<Cell<u32>>);
+
+    impl Runtime for Stumbling {
+        type Listener = tokio::net::TcpListener;
+        type Stream = tokio::net::TcpStream;
+        type Buf = Vec<u8>;
+        type Error = std::io::Error;
+
+        async fn accept(
+            &self,
+            listener: &Self::Listener,
+        ) -> Result<(Self::Stream, SocketAddr), Self::Error> {
+            if self.0.get() > 0 {
+                self.0.set(self.0.get() - 1);
+                return Err(std::io::Error::other("too many open files"));
+            }
+            TokioRuntime::new().accept(listener).await
+        }
+
+        async fn connect(&self, addr: SocketAddr) -> Result<Self::Stream, Self::Error> {
+            TokioRuntime::new().connect(addr).await
+        }
+
+        async fn recv(
+            &self,
+            stream: &mut Self::Stream,
+            buf: Self::Buf,
+        ) -> Result<RecvResult<Self::Buf>, Self::Error> {
+            TokioRuntime::new().recv(stream, buf).await
+        }
+
+        async fn send(
+            &self,
+            stream: &mut Self::Stream,
+            buf: Self::Buf,
+        ) -> Result<Self::Buf, Self::Error> {
+            TokioRuntime::new().send(stream, buf).await
+        }
+
+        async fn timer(&self, dur: Duration) {
+            TokioRuntime::new().timer(dur).await;
+        }
+
+        fn spawn_on_shard<F>(&self, task: F)
+        where
+            F: Future<Output = ()> + 'static,
+        {
+            TokioRuntime::new().spawn_on_shard(task);
+        }
+    }
+
+    #[test]
+    fn a_node_hears_the_others_again_after_it_could_not_take_their_connections() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (inbox, mut events) = mpsc::unbounded_channel();
+            let stumbling = Stumbling(Rc::new(Cell::new(2)));
+            tokio::task::spawn_local(run_listener(stumbling, listener, inbox));
+
+            let vote = RaftMsg::RequestVoteResp {
+                term: 3,
+                vote_granted: true,
+            };
+            let link = Link::new(
+                &TokioRuntime::new(),
+                PeerEndpoint::new("127.0.0.1", port),
+                None,
+            );
+            link.send(encode_command(&[RAFTMSG, b"7", &encode_raft_msg(&vote)]));
+            let event = tokio::time::timeout(Duration::from_secs(30), events.recv()).await;
+            let Ok(Some(Event::Inbound { from, msg })) = event else {
+                panic!("it does not hear the other node");
+            };
+            assert_eq!((from, msg), (NodeId(7), vote));
         });
     }
 
