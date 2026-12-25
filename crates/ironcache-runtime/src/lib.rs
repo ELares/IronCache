@@ -228,8 +228,6 @@ pub use tls::{
 };
 #[cfg(feature = "tls")]
 pub mod peer_auth;
-#[cfg(feature = "tls")]
-pub use peer_auth::{End, SecretError, authenticate_peer};
 
 // Sending to a client that goes on sending, for every kind of connection of the serve loop.
 #[cfg(any(

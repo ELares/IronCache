@@ -983,9 +983,9 @@ mod tests {
     #[test]
     fn build_cluster_client_config_requires_ca_unless_insecure() {
         // SECURITY (PROD-3 MITM fix): the DEFAULT (no CA, verification ON) is REJECTED so an
-        // unverified dialer is never built silently. With a CA pointing at the test cert -> the webpki-VERIFYING path builds (the
-        // RootCertStore is non-empty, accept-any is NOT used). Only the EXPLICIT insecure opt-out
-        // builds an accept-any connector.
+        // unverified dialer is never built silently. With a CA pointing at the test cert -> the
+        // webpki-VERIFYING path builds (the RootCertStore is non-empty, accept-any is NOT used). Only
+        // the EXPLICIT insecure opt-out builds an accept-any connector.
         let no_ca_default = build_cluster_client_config(None, false).map(|_| ());
         assert!(
             no_ca_default.is_err(),

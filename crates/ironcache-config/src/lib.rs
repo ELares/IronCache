@@ -1558,9 +1558,10 @@ impl Config {
     ///   cert/key is a LOUD boot error.
     /// * `cluster_tls = on` ALSO REQUIRES a `cluster_ca_path` (the CA/cert that signs peer certs) so
     ///   the dial VERIFIES the peer cert -- without it the dial would accept any cert, and only the
-    ///   `cluster_secret` would tell a node from an active man-in-the-middle. The one exception is the explicit `cluster_tls_insecure_skip_verify = true`
-    ///   opt-out (NOT recommended), which runs encrypted-but-unverified. A single shared self-signed
-    ///   cert may serve as its own CA (point `cluster_ca_path` at it).
+    ///   `cluster_secret` would tell a node from an active man-in-the-middle. The one exception is the
+    ///   explicit `cluster_tls_insecure_skip_verify = true` opt-out (NOT recommended), which runs
+    ///   encrypted-but-unverified. A single shared self-signed cert may serve as its own CA (point
+    ///   `cluster_ca_path` at it).
     /// * The optional `cluster_ca_path`, when set, must be readable (it is loaded into the dial's
     ///   peer-cert verifier). Setting it WITHOUT `cluster_tls = on` is rejected (a CA is only used by
     ///   the TLS dial, so it would silently do nothing).

@@ -30,7 +30,9 @@
 use ironcache_runtime::{RecvResult, Runtime};
 
 #[cfg(feature = "tls")]
-use ironcache_runtime::{End, SecretError, SecureStream};
+use ironcache_runtime::SecureStream;
+#[cfg(feature = "tls")]
+use ironcache_runtime::peer_auth::{End, SecretError, authenticate_peer};
 #[cfg(feature = "tls")]
 use std::sync::Arc;
 #[cfg(feature = "tls")]
@@ -138,7 +140,7 @@ impl ClusterSecurity {
     /// not answer in time cannot pin this task.
     async fn check_secret(&self, stream: &mut SecureStream, end: End) -> std::io::Result<()> {
         if let Some(secret) = &self.secret {
-            ironcache_runtime::authenticate_peer(stream, end, secret.as_slice())
+            authenticate_peer(stream, end, secret.as_slice())
                 .await
                 .map_err(secret_error_to_io)?;
         }
