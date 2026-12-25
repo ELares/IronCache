@@ -855,33 +855,31 @@ pub struct Config {
     /// (PROD-3). REQUIRED + readable when [`Self::cluster_tls`] is [`TlsMode::On`]; ignored when off.
     /// TOML (`cluster_tls_key_path = "..."`) + the `IRONCACHE_CLUSTER_TLS_KEY_PATH` env var.
     pub cluster_tls_key_path: Option<PathBuf>,
-    /// OPTIONAL path to the PEM cluster CA the intra-cluster DIAL verifies the PEER cert against
-    /// (PROD-3, the stronger posture). When set, a dialed peer presenting a cert NOT signed by this
-    /// CA fails the TLS handshake (standard webpki verification). When `None` (the default), the
-    /// dial uses an accept-the-cert verifier (the link is still ENCRYPTED) and peer AUTHENTICATION
-    /// relies on the [`Self::cluster_secret`] shared-secret handshake -- the pragmatic v1 for a
-    /// self-signed cluster cert. mTLS (client-cert verification) is the documented stronger
-    /// follow-up. TOML (`cluster_ca_path = "..."`) + the `IRONCACHE_CLUSTER_CA_PATH` env var.
+    /// Path to the PEM cluster CA the intra-cluster DIAL verifies the PEER cert against (PROD-3). A
+    /// dialed peer presenting a cert NOT signed by this CA fails the TLS handshake (standard webpki
+    /// verification). REQUIRED when [`Self::cluster_tls`] is on, unless
+    /// [`Self::cluster_tls_insecure_skip_verify`] is. mTLS (client-cert verification) is the documented
+    /// stronger follow-up. TOML (`cluster_ca_path = "..."`) + the `IRONCACHE_CLUSTER_CA_PATH` env var.
     pub cluster_ca_path: Option<PathBuf>,
-    /// The SHARED CLUSTER SECRET (PROD-3): a token every node holds and presents in a constant-time
-    /// handshake right after the TLS handshake (or right after the TCP connect when only a secret is
-    /// configured), on BOTH the bus and the repl link. A peer that does not present the correct
-    /// secret is DROPPED, so an attacker who reaches the port cannot join the bus, forge `RAFTMSG`,
-    /// or pull the replication stream even if they complete a TLS handshake. REQUIRED when
+    /// The SHARED CLUSTER SECRET (PROD-3): a token every node holds. The two ends of every connection
+    /// between nodes, on BOTH the bus and the repl link, prove to each other that they know it, right after
+    /// the TLS handshake (or right after the TCP connect when only a secret is configured). None of them
+    /// sends it. A peer that does not know the secret is DROPPED, so an attacker who reaches the port cannot
+    /// join the bus, forge `RAFTMSG`, or pull the replication stream even if they complete a TLS handshake.
+    /// It has to be long and random: whoever a node connects to can try guesses on its proof. REQUIRED when
     /// [`Self::cluster_tls`] is on; MAY also be set WITHOUT TLS to add peer authentication to a
-    /// plaintext bus (the secret travels in cleartext then, so TLS+secret is the recommended pairing
-    /// -- documented). `None` (the default) means NO secret check (the pre-PROD-3 behavior). TOML
-    /// (`cluster_secret = "..."`) + the `IRONCACHE_CLUSTER_SECRET` env var. Held in cleartext in the
-    /// long-lived `Config` (it is compared against the peer's, not stored hashed).
+    /// plaintext bus (what comes after the handshake can be read and changed on its way then, so TLS+secret
+    /// is the recommended pairing). `None` (the default) means NO secret check (the pre-PROD-3 behavior).
+    /// TOML (`cluster_secret = "..."`) + the `IRONCACHE_CLUSTER_SECRET` env var. Held in cleartext in the
+    /// long-lived `Config` (it is the key for the proofs, so a hash of it would not do).
     pub cluster_secret: Option<String>,
     /// EXPLICIT, NOT-RECOMMENDED opt-in to run the intra-cluster TLS dial WITHOUT verifying the peer
     /// certificate (PROD-3 security fix). When `cluster_tls = on`, the dial verifies the peer cert
     /// against [`Self::cluster_ca_path`] by default, which DEFEATS an active man-in-the-middle: an
-    /// attacker presenting its own cert is not signed by the cluster CA, so the TLS handshake fails
-    /// BEFORE the [`Self::cluster_secret`] is ever sent. Without a CA the secret would be exposed to
-    /// a MITM, so a CA is REQUIRED when TLS is on -- UNLESS this flag is `true`, which installs an
-    /// accept-any-cert verifier (the link is encrypted but UNAUTHENTICATED at the TLS layer, so an
-    /// active MITM can capture the `cluster_secret`). When `true` the server logs a LOUD boot-time
+    /// attacker presenting its own cert is not signed by the cluster CA, so the TLS handshake fails.
+    /// So a CA is REQUIRED when TLS is on -- UNLESS this flag is `true`, which installs an
+    /// accept-any-cert verifier (the link is encrypted but UNAUTHENTICATED at the TLS layer, and only
+    /// the [`Self::cluster_secret`] keeps strangers out). When `true` the server logs a LOUD boot-time
     /// warning. A shared self-signed cert pointed at by BOTH `cluster_tls_cert_path` AND
     /// `cluster_ca_path` verifies against itself, so this flag is NOT needed for the simple
     /// no-PKI-but-secure deployment -- prefer that. Defaults to `false`. TOML
@@ -1045,8 +1043,8 @@ impl Default for Config {
             cluster_tls_key_path: None,
             cluster_ca_path: None,
             cluster_secret: None,
-            // Peer-cert verification is ON by default when cluster TLS is on (a CA is required, so
-            // the secret is never exposed to a MITM). This insecure escape hatch is opt-in only.
+            // Peer-cert verification is ON by default when cluster TLS is on (a CA is required). This
+            // insecure escape hatch is opt-in only.
             cluster_tls_insecure_skip_verify: false,
             // A format-version-mismatched snapshot is NOT loaded (start empty) but is surfaced with a
             // LOUD boot error (#530); refusing to boot on it is the opt-in fail-closed posture, OFF by
@@ -1559,17 +1557,16 @@ impl Config {
     ///   cluster with no usable cert/key would reject every handshake, so a missing/unreadable
     ///   cert/key is a LOUD boot error.
     /// * `cluster_tls = on` ALSO REQUIRES a `cluster_ca_path` (the CA/cert that signs peer certs) so
-    ///   the dial VERIFIES the peer cert -- without it the dial would accept any cert and the
-    ///   `cluster_secret` would be sent to an active man-in-the-middle (the MITM secret-capture this
-    ///   fix closes). The one exception is the explicit `cluster_tls_insecure_skip_verify = true`
+    ///   the dial VERIFIES the peer cert -- without it the dial would accept any cert, and only the
+    ///   `cluster_secret` would tell a node from an active man-in-the-middle. The one exception is the explicit `cluster_tls_insecure_skip_verify = true`
     ///   opt-out (NOT recommended), which runs encrypted-but-unverified. A single shared self-signed
     ///   cert may serve as its own CA (point `cluster_ca_path` at it).
     /// * The optional `cluster_ca_path`, when set, must be readable (it is loaded into the dial's
     ///   peer-cert verifier). Setting it WITHOUT `cluster_tls = on` is rejected (a CA is only used by
     ///   the TLS dial, so it would silently do nothing).
     /// * A `cluster_secret` MAY be set WITHOUT TLS (plaintext-but-authenticated bus). This is
-    ///   allowed but the secret then travels in cleartext, so TLS+secret is the recommended pairing
-    ///   (documented on [`Config::cluster_secret`]).
+    ///   allowed, but nothing protects what comes after the handshake, so TLS+secret is the recommended
+    ///   pairing (documented on [`Config::cluster_secret`]).
     /// * An EMPTY `cluster_secret` is rejected (an operator who set the knob to "" almost certainly
     ///   meant to disable it -- unset it instead -- and an empty shared secret is no authentication).
     ///
@@ -1633,17 +1630,15 @@ impl Config {
             });
         }
         // SECURITY (PROD-3 MITM fix): a CA is REQUIRED when cluster_tls = on so the dial VERIFIES the
-        // peer cert. Without it the dial would accept ANY cert (an accept-any verifier) and then send
-        // the cluster_secret to whatever it connected to -- an active man-in-the-middle could present
-        // its own cert, pass the (non-)verification, and CAPTURE the secret (then forge RAFTMSG /
-        // hijack consensus). The ONLY way to run TLS-on without a CA is the explicit, loudly-warned
-        // cluster_tls_insecure_skip_verify opt-out.
+        // peer cert. Without it the dial would accept ANY cert, and only the cluster_secret would tell a
+        // node from an active man-in-the-middle. The ONLY way to run TLS-on without a CA is the explicit,
+        // loudly-warned cluster_tls_insecure_skip_verify opt-out.
         if self.cluster_ca_path.is_none() && !self.cluster_tls_insecure_skip_verify {
             return Err(ConfigError::Invalid {
                 field: "cluster_ca_path",
                 reason: "cluster_tls requires cluster_ca_path (the CA/cert that signs peer certs) \
-                         so peer certs are verified; without it the cluster_secret is exposed to an \
-                         active MITM. A single shared self-signed cert may serve as its own CA \
+                         so peer certs are verified; without it only the cluster_secret tells a node \
+                         from an active MITM. A single shared self-signed cert may serve as its own CA \
                          (point cluster_ca_path at it). To run encrypted-but-unverified anyway set \
                          cluster_tls_insecure_skip_verify=true (NOT recommended)."
                     .to_owned(),
@@ -3344,7 +3339,7 @@ mod tests {
     #[test]
     fn cluster_tls_requires_a_ca_unless_insecure_flag_is_set() {
         // SECURITY (PROD-3 MITM fix): cluster_tls = on must REQUIRE a cluster_ca_path so the dial
-        // VERIFIES the peer cert (otherwise the cluster_secret leaks to an active MITM). The ONLY
+        // VERIFIES the peer cert (otherwise only the cluster_secret stops an active MITM). The ONLY
         // escape is the explicit cluster_tls_insecure_skip_verify = true.
         let cert = temp_file("cert", "test-cert");
         let key = temp_file("key", "test-key");

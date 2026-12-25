@@ -621,8 +621,9 @@ return `-CLUSTERDOWN <message>`.
 1. `ironcache_raft_voters` and `ironcache_raft_is_leader` across nodes -- a majority must be
    up to elect a leader. With N voters you need floor(N/2)+1 alive.
 2. `GET /topology` / `CLUSTER INFO` per node to see who is reachable.
-3. Check the cluster-bus connectivity and the shared secret (a `repl ... handshake failed`
-   WARN points at a secret/TLS mismatch that also blocks the bus).
+3. Check the cluster-bus connectivity and the shared secret (a `... handshake failed` WARN
+   points at a node with another `cluster_secret`, another `cluster_tls` or an older version;
+   the log says which).
 4. Reads/writes on the data path continue where allowed, but config changes wait for a
    leader; restore the down voters to regain quorum.
 

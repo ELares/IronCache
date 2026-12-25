@@ -4,7 +4,7 @@
 //! This is the security analog of the plaintext `loopback_cluster.rs` proof. It boots a THREE-node
 //! `RaftClusterBusNode` cluster on real loopback TCP, but every node's RAFTMSG listener performs a
 //! rustls SERVER handshake on accept and every dial performs a rustls CLIENT handshake, and BOTH
-//! sides run a constant-time shared-secret handshake before any RAFTMSG byte. It asserts the three
+//! sides run the shared-secret handshake before any RAFTMSG byte. It asserts the three
 //! security properties (plus the default-off byte-identical posture is covered by the existing
 //! plaintext loopback test, which is unchanged):
 //!
@@ -59,8 +59,8 @@ fn free_port() -> u16 {
 /// Write the bundled test cert + key to temp files and build a [`ClusterSecurity`] with TLS (the
 /// acceptor presents the cert, the connector VERIFIES the peer cert against the cluster CA -- here
 /// the shared self-signed cert serving as its OWN CA, the secure no-PKI deployment) and the given
-/// `secret`. Exercising the VERIFYING dial path (not accept-any) is the PROD-3 MITM fix: the secret
-/// is only sent to a peer whose cert is CA-signed. The temp files persist for the process; tests are
+/// `secret`. Exercising the VERIFYING dial path (not accept-any) is the PROD-3 MITM fix: a node only
+/// talks to a peer whose cert is CA-signed. The temp files persist for the process; tests are
 /// short-lived.
 fn build_security(secret: &[u8]) -> ClusterSecurity {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,8 +74,8 @@ fn build_security(secret: &[u8]) -> ClusterSecurity {
     let acceptor =
         ironcache_runtime::build_acceptor(&cert.to_string_lossy(), &key.to_string_lossy()).unwrap();
     // The shared self-signed cert is its OWN CA: the connector verifies the peer cert against it
-    // (the default secure posture), so a peer presenting a non-CA-signed cert (a MITM) is rejected
-    // BEFORE the secret is sent. insecure_skip_verify = false (verification ON).
+    // (the default secure posture), so a peer presenting a non-CA-signed cert (a MITM) is rejected.
+    // insecure_skip_verify = false (verification ON).
     let connector =
         ironcache_runtime::build_cluster_client_config(Some(&cert.to_string_lossy()), false)
             .unwrap();
@@ -99,8 +99,8 @@ fn write_cert_key(cert_pem: &str, key_pem: &str) -> (std::path::PathBuf, std::pa
 fn dial_verifying_against_a_ca_rejects_a_non_ca_signed_peer() {
     // SECURITY (PROD-3 MITM fix): a dial that VERIFIES the peer cert against the cluster CA must
     // REJECT a server presenting a cert NOT signed by that CA -- this is the active man-in-the-middle
-    // who terminates TLS with its own cert. The handshake must FAIL (so the cluster_secret is never
-    // sent), as opposed to the old accept-any verifier that would have admitted the impostor.
+    // who terminates TLS with its own cert. The handshake must FAIL, as opposed to the old accept-any
+    // verifier that would have admitted the impostor.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -76,12 +76,12 @@ impl SecretError {
 impl fmt::Display for SecretError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SecretError::Io(e) => write!(f, "cannot check whether the other node knows the cluster_secret: {e}"),
+            SecretError::Io(e) => write!(f, "the check of the cluster_secret has failed: {e}"),
             SecretError::Malformed => f.write_str(
-                "the other end does not know how this version checks the cluster_secret (is it an older version, or \
-                 a node without a cluster_secret?)",
+                "the other end does not check the cluster_secret as this version does (do both nodes have \
+                 one, the same cluster_tls and the same version?)",
             ),
-            SecretError::Mismatch => f.write_str("the other node does not have the same cluster_secret"),
+            SecretError::Mismatch => f.write_str("the other node has another cluster_secret"),
         }
     }
 }

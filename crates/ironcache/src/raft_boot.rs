@@ -211,7 +211,7 @@ pub(crate) fn build_cluster_security(
             ironcache_runtime::build_acceptor(&cert.to_string_lossy(), &key.to_string_lossy())
                 .map_err(|e| BootError(format!("cluster TLS acceptor build failed: {e}")))?;
         // The connector (dial side) verifies the peer cert against the cluster CA (required when TLS
-        // is on -- Config::validate enforces it -- so the cluster secret is never exposed to a MITM).
+        // is on -- Config::validate enforces it).
         // The accept-any path is reachable only via the explicit cluster_tls_insecure_skip_verify
         // opt-out, which build_cluster_client_config gates + warns about loudly.
         let ca = config

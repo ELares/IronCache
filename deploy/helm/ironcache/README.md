@@ -51,7 +51,8 @@ cosign verify ghcr.io/elares/charts/ironcache:<chart-version> \
 
 Upgrades are `helm upgrade ironcache <chart-ref>` with a newer checkout or `--version`
 (OCI). `NOTES.txt` prints the endpoints and loud warnings (auto-generated cluster
-secret, auth off, cleartext bus without `clusterTls`) after install.
+secret, auth off, cleartext bus without `clusterTls`) after install. From image `0.1.0` to a
+later one all pods have to stop first: `docs/UPGRADE.md`, "Kubernetes (Helm) rolling upgrades".
 
 ## Key values
 
@@ -66,8 +67,8 @@ See `values.yaml` for the full commented surface. The ones that matter first:
 | `persistence.saveIntervalSecs` / `saveMinChanges` | `900` / `1` | The background-save cadence that bounds the RPO. |
 | `auth.enabled` | `false` | Client AUTH (`requirepass`) via a chart Secret (`auth.password`) or `auth.existingSecret` (key `requirepass`). STRONGLY recommended. |
 | `acl.existingSecret` | `""` | A Secret with an ACL file (key `aclfile`), for more users than the one with the password: the console, for example. |
-| `clusterSecret.value` / `existingSecret` | `""` | The shared bus/replication handshake secret. Auto-generated on first install and PRESERVED across `helm upgrade` (#747). Under GitOps / `helm template` / `--dry-run` the lookup is blind and it WOULD regenerate, so set an explicit value there. |
-| `clusterTls.enabled` | `false` | Encrypts the node-to-node bus + replication links. Without it the cluster secret travels in cleartext on the pod network. |
+| `clusterSecret.value` / `existingSecret` | `""` | The shared bus/replication secret: nodes only talk to each other if both know it. Image `0.1.0` sends it in the handshake, so set `networkPolicy.enabled` with that one. Auto-generated on first install and PRESERVED across `helm upgrade` (#747). Under GitOps / `helm template` / `--dry-run` the lookup is blind and it WOULD regenerate, so set an explicit value there. |
+| `clusterTls.enabled` | `false` | Encrypts the node-to-node bus + replication links. Without it the data travels in cleartext on the pod network. |
 | `clusterTls.ca` | `""` | Optional since #660: when empty the chart writes `cluster.ca` = the cert, so a self-signed cluster cert acts as its own CA. Set it only for a distinct external-PKI trust chain. |
 | `tls.enabled` | `false` | TLS on the PUBLIC client RESP listener (separate from `clusterTls`). |
 | `metrics.port` | `9121` | The chart passes `--metrics-addr 0.0.0.0:<port>`; probes and Prometheus scrape here. `metrics.serviceMonitor.enabled` renders a ServiceMonitor (needs the Prometheus Operator CRD). Its job is called `ironcache`, as the alert rules expect. |

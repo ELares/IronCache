@@ -146,7 +146,7 @@
     },
     "clusterSecret": {
       "type": "object",
-      "description": "Shared intra-cluster secret (cluster_secret) presented in the peer handshake on the bus + replication links.",
+      "description": "Shared intra-cluster secret (cluster_secret): two nodes only talk to each other on the bus + replication links if both know it.",
       "properties": {
         "value": {
           "type": "string",

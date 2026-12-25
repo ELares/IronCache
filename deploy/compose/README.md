@@ -69,7 +69,7 @@ docker compose -f docker-compose.cluster.yml down -v   # drop data
 
 ### Encrypting the bus (optional)
 
-Without TLS the `cluster_secret` travels in cleartext on the (private) compose
+Without TLS the nodes send each other the data in cleartext on the (private) compose
 network. To encrypt the bus + replication links, generate a self-signed cluster
 cert, mount it, and set `IRONCACHE_CLUSTER_TLS=on` plus the cert/key/CA paths on
 every service. See the commented block at the bottom of

@@ -31,13 +31,13 @@
 //!
 //! * the SOURCE LISTENER ([`serve_replica_conn`] + the accept loop): when security is configured it
 //!   runs [`ClusterSecurity::accept`] (the `HANDSHAKE_TIMEOUT`-bounded TLS server handshake + the
-//!   constant-time shared-secret peer check) on the accepted `TcpStream` BEFORE the first
+//!   shared-secret peer check) on the accepted `TcpStream` BEFORE the first
 //!   ReplConf/ImportReq; a TLS / secret failure drops the connection (logged) so an unauthenticated
 //!   party can never pull the keyspace, exactly like the bus listener.
 //! * the DIAL side (replica -> owner in [`attach_once`]; importer -> source in [`import_once`]):
 //!   [`ClusterSecurity::dial`] (the CA-verifying TLS client handshake + the secret) wraps the dialed
-//!   `TcpStream` BEFORE the ReplConf/ImportReq, so the dialer authenticates the owner AND presents
-//!   the secret.
+//!   `TcpStream` BEFORE the ReplConf/ImportReq, so the dialer authenticates the owner AND proves
+//!   that it knows the secret.
 //!
 //! The SAME `cluster_tls` / `cluster_secret` / cert / key / CA config drives both transports (no new
 //! knobs). When cluster TLS + secret are OFF (the DEFAULT), the repl link is
@@ -470,7 +470,7 @@ async fn run_primary_listener(
         rt.spawn_on_shard(async move {
             // SECURE THE ACCEPTED CONNECTION (PROD-3) BEFORE the first ReplConf/ImportReq byte:
             // when `security` is `Some` this runs the bus-proven TLS server handshake + the
-            // constant-time shared-secret peer check ([`ClusterSecurity::accept`]); a TLS / secret
+            // shared-secret peer check ([`ClusterSecurity::accept`]); a TLS / secret
             // failure (or a plaintext dialer to a TLS source) drops the connection here -- an
             // unauthenticated party can never reach the keyspace transfer. `None` (the default)
             // wraps the raw TcpStream as `SecureStream::Plain` (byte-identical plaintext).
@@ -519,7 +519,7 @@ async fn secure_accept(
 
 /// SECURE a freshly DIALED repl `TcpStream` for the replica / importer DIAL side (PROD-3), mirroring
 /// the bus `connect_endpoint_secure` dial path: with `security` `Some`, run [`ClusterSecurity::dial`]
-/// (the CA-verifying TLS client handshake + the shared-secret presentation) and return the
+/// (the CA-verifying TLS client handshake + the shared-secret peer check) and return the
 /// [`SecureStream`]; on a TLS / secret failure return `None` so the caller backs off + re-dials.
 /// With `None` (the default) wrap the raw stream as [`SecureStream::Plain`] (byte-identical
 /// plaintext).
