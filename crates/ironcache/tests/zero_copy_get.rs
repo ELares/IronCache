@@ -20,7 +20,7 @@
 //!    the frozen-slot-`Arc` pin (#576 COW) must make that impossible.
 
 use ironcache::test_support::run_server_for_test;
-use ironcache_server::route::owner_shard;
+use ironcache_server::Layout;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -200,7 +200,7 @@ fn zero_copy_get_pipelined_batch_keeps_order_and_bytes() {
 fn key_on(tag: &str, shard: usize, shards: usize) -> String {
     (0..u32::MAX)
         .map(|i| format!("{tag}{i}"))
-        .find(|key| owner_shard(key.as_bytes(), shards) == shard)
+        .find(|key| Layout::ranges(shards).shard_of(key.as_bytes()) == shard)
         .unwrap()
 }
 

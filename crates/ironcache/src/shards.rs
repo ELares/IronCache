@@ -20,7 +20,7 @@ use ironcache_env::Clock;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{CounterDeltas, Request, UnixMillis, Value, owner_shard, tracking};
+use ironcache_server::{CounterDeltas, Request, UnixMillis, Value, tracking};
 use ironcache_storage::Store;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -103,7 +103,7 @@ struct Batch {
 impl Shards<'_> {
     /// The shard that has `key`.
     pub(crate) fn owner(self, key: &[u8]) -> usize {
-        owner_shard(key, self.home.total)
+        self.ctx.layout().shard_of(key)
     }
 
     /// Run `request` on the shard that has `key`, and with it every other key the request names.

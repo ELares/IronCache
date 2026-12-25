@@ -3,7 +3,9 @@
 //! has its own part of `maxmemory`, its own policy and its own search for keys to evict, so what
 //! holds for one store has to hold for all of them at once.
 
-use ironcache::test_support::run_server_for_test;
+use ironcache::test_support::{run_cluster_node_for_test_shards, run_server_for_test};
+use ironcache_config::{ClusterNode, ClusterTopology};
+use ironcache_protocol::key_slot;
 use ironcache_runtime::bootstrap::ShardSet;
 use std::fmt::Write as _;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -101,14 +103,13 @@ fn set(key: &str) -> String {
     format!("SET {key} {}", "v".repeat(1_000))
 }
 
-/// A node that is full of keys, each of them read once.
-async fn full_node() -> (ShardSet, Client) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let node = run_server_for_test(port, SHARDS);
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Fill a node with `old`, which is more than it has room for, and read each of these keys once.
+async fn fill(port: u16, old: &[String]) -> Client {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await;
     for _ in 0..100 {
         if stream.is_ok() {
@@ -121,13 +122,39 @@ async fn full_node() -> (ShardSet, Client) {
     stream.set_nodelay(true).unwrap();
     let mut c = Client(BufReader::new(stream));
     c.send(&format!("CONFIG SET maxmemory {MAXMEMORY}")).await;
-    let old = names("old", 6_000);
     let sets: Vec<String> = old.iter().map(|key| set(key)).collect();
     c.pipe(&sets).await;
-    c.pipe(&each("GET", &old)).await;
+    c.pipe(&each("GET", old)).await;
     let stored = c.dbsize().await;
     assert!((4_500..5_300).contains(&stored), "{stored} keys stored");
-    (node, c)
+    c
+}
+
+async fn full_node() -> (ShardSet, Client) {
+    let port = free_port();
+    let node = run_server_for_test(port, SHARDS);
+    (node, fill(port, &names("old", 6_000)).await)
+}
+
+/// A quarter of the slots is on all shards, so there is as much room for its keys as for any others.
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_of_a_cluster_uses_all_its_shards() {
+    let port = free_port();
+    let node = |id: &str, port, slots| ClusterNode {
+        id: id.repeat(40),
+        host: "127.0.0.1".to_owned(),
+        port,
+        slots: vec![slots],
+    };
+    let nodes = vec![
+        node("1", port, [0, 4095]),
+        node("2", free_port(), [4096, 16383]),
+    ];
+    let topology = ClusterTopology { nodes };
+    let _node = run_cluster_node_for_test_shards(port, SHARDS, topology, &"1".repeat(40));
+    let mut mine = names("old", 40_000);
+    mine.retain(|key| key_slot(key.as_bytes()) < 4096);
+    fill(port, &mine[..6_000]).await;
 }
 
 #[tokio::test(flavor = "current_thread")]

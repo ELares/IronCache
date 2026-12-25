@@ -77,7 +77,7 @@ use ironcache_repl::{ReplId, ReplOffset, ReplRing};
 use ironcache_storage::{AccountingHook, EvictionHook, UnixMillis};
 use ironcache_store::ShardStore;
 
-use super::stream::{self, CutoverBarrier, CutoverState, HandoffError, LoadedShard};
+use super::stream::{self, CutoverBarrier, CutoverState, HandoffError, LoadedShard, Shape};
 
 /// The default per-leg deadline the wiring wraps each handoff phase in when the operator does not
 /// override it. Sized generously for a healthy multi-GB bulk stream over a local unix socket yet far
@@ -344,7 +344,7 @@ where
 pub async fn recv_bulk_timed<E, A, S, M>(
     stream: &mut S,
     make_store: M,
-    expected_databases: u32,
+    shape: Shape,
     now: UnixMillis,
     timeout: Duration,
 ) -> Result<(ShardStore<E, A>, u32, ReplOffset), HandoffError>
@@ -354,12 +354,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     M: FnMut() -> ShardStore<E, A>,
 {
-    match tokio::time::timeout(
-        timeout,
-        stream::recv_bulk(stream, make_store, expected_databases, now),
-    )
-    .await
-    {
+    match tokio::time::timeout(timeout, stream::recv_bulk(stream, make_store, shape, now)).await {
         Ok(res) => res,
         Err(_elapsed) => Err(HandoffError::Timeout { phase: "recv-bulk" }),
     }
@@ -438,7 +433,7 @@ where
 pub async fn recv_shard_timed<E, A, S, M>(
     stream: &mut S,
     make_store: M,
-    expected_databases: u32,
+    shape: Shape,
     now: UnixMillis,
     timeout: Duration,
 ) -> Result<LoadedShard<E, A>, HandoffError>
@@ -448,12 +443,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     M: FnMut() -> ShardStore<E, A>,
 {
-    match tokio::time::timeout(
-        timeout,
-        stream::recv_shard(stream, make_store, expected_databases, now),
-    )
-    .await
-    {
+    match tokio::time::timeout(timeout, stream::recv_shard(stream, make_store, shape, now)).await {
         Ok(res) => res,
         Err(_elapsed) => Err(HandoffError::Timeout {
             phase: "recv-shard",
@@ -582,10 +572,12 @@ mod tests {
 mod socket_tests {
     use super::*;
     use ironcache_repl::ReplObserver;
+    use ironcache_server::Layout;
     use ironcache_storage::{ExpireWrite, NewValue, Store};
 
     const NOW: UnixMillis = UnixMillis(1_000);
     const DBS: u32 = 4;
+    const SHAPE: Shape = Shape::new(DBS, Layout::ranges(1));
     /// A generous deadline for the success paths (a healthy local-socket handoff completes in ms;
     /// this is far above that so the timer never fires on a green run).
     const GENEROUS: Duration = Duration::from_secs(10);
@@ -663,7 +655,7 @@ mod socket_tests {
             let recv = recv_shard_timed(
                 &mut recv_stream,
                 || ShardStore::new(DBS),
-                DBS,
+                SHAPE,
                 NOW,
                 GENEROUS,
             );
@@ -722,7 +714,7 @@ mod socket_tests {
             let recv = recv_bulk_timed(
                 &mut recv_stream,
                 || ShardStore::new(DBS),
-                DBS,
+                SHAPE,
                 NOW,
                 GENEROUS,
             );

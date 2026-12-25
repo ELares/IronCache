@@ -4,7 +4,7 @@
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
 //! SO_REUSEPORT thread-per-core topology) and drive it over real sockets, so they
-//! exercise the whole spanning path: classify -> command_keys -> owner_shard_set==None ->
+//! exercise the whole spanning path: classify -> command_keys -> no shard with all the keys ->
 //! group-by-owner -> fan_out_split -> per-shard sub-request (home LOCAL + remote drain) ->
 //! reassemble -> home-core encode.
 //!
@@ -378,7 +378,7 @@ fn del_exists_unlink_touch_across_shards_sum_correctly() {
 fn co_located_multikey_still_works_via_stage1() {
     // Co-located: MGET / DEL with all keys on ONE shard still route via Stage 1 (the single
     // owner). We force co-location by using the SAME key repeated (trivially co-located) and
-    // by a single-key invocation, both of which owner_shard_set collapses to one shard.
+    // by a single-key invocation, both of which go to one shard.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

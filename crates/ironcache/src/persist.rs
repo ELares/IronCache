@@ -246,7 +246,7 @@ impl PersistState {
     }
 
     /// SEED the last-save time from a loaded snapshot's `dump.manifest` save timestamp on boot
-    /// (durability footgun fix #2): after `load_on_boot` restores a snapshot, `LASTSAVE` /
+    /// (durability footgun fix #2): after the start restores a snapshot, `LASTSAVE` /
     /// INFO `rdb_last_save_time` must report the snapshot's save time, not `0` -- otherwise external
     /// "snapshot stale" monitoring misfires the instant the node boots. Reads the committed manifest
     /// in `self.dir`; a missing / torn manifest (nothing was loaded) leaves the seed at `0`, the
@@ -1068,28 +1068,6 @@ pub async fn wait_to_begin_save(
         }
     }
     None
-}
-
-/// LOAD a committed snapshot into the per-shard stores at boot (#58 load-on-boot), RE-SHARDING every
-/// key into its OWNING shard for the CURRENT shard count (the C1 fix). Returns the total keys
-/// loaded, or `0` (loads nothing) when there is no loadable snapshot (no manifest / a torn
-/// manifest). EVERY manifest shard file is read and each key is inserted into the store for
-/// `ironcache_server::owner_shard(key, stores.len())` -- the SAME owner-shard hash the router uses --
-/// so a snapshot taken with a DIFFERENT shard count reconstructs the full keyspace correctly (no key
-/// lost when the count shrinks, no GET misrouted when it grows). A torn / CRC-bad / missing shard
-/// file is skipped (its keys are absent), never corrupt-loaded.
-///
-/// The binary's live boot path does NOT call this (each shard owns its store on its own thread, so
-/// it calls [`ironcache_persist::load_shard_resharded`] per shard via the drain loop); this
-/// all-stores wrapper is the single-thread convenience used where every store is reachable at once.
-///
-/// `now` is the boot wall-clock (the env Clock seam): an already-expired key is dropped on load.
-pub fn load_on_boot(
-    persist: &Arc<PersistState>,
-    stores: &mut [&mut crate::serve::ShardStoreImpl],
-    now: ironcache_storage::UnixMillis,
-) -> u64 {
-    ironcache_persist::load_all(stores, &persist.dir, now, ironcache_server::owner_shard)
 }
 
 #[cfg(test)]

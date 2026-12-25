@@ -5,9 +5,9 @@ disagree about what a term means, this file wins. Each term names the issue that
 owns its design. Companion to [INVARIANTS.md](INVARIANTS.md); both roll up to
 issue #3.
 
-- **shard**: the unit of keyspace partition inside one process. A key maps to a
-  shard by `k = HASH(KEY) % N`, where N is at most the core count
-  [dragonfly-shard-formula]. Distinct from a Redis-wire hash slot. Owner: #24.
+- **shard**: the unit of keyspace partition inside one process. The hash slot of a
+  key says which of the N shards has it (ADR-0025), where N is at most the core
+  count. Not the same as a Redis-wire hash slot. Owner: #24.
 - **slot**: a Redis Cluster hash slot (0 to 16383), a protocol-level concept for
   client routing and resharding. Many slots map onto one IronCache shard; the
   two are not interchangeable. Owner: #70.

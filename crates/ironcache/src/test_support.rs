@@ -489,7 +489,7 @@ pub fn run_cluster_node_for_test(
 
 /// Like [`run_cluster_node_for_test`] but across `shards` shards (HA-6 multi-shard online slot
 /// migration, COORDINATOR.md #107): the migration ASK decision must resolve a key's presence on the
-/// shard that OWNS it (the FNV `owner_shard`), which on a multi-shard node may be a SIBLING of the
+/// shard that OWNS it, which on a multi-shard node may be a SIBLING of the
 /// connection's accept shard. A static cluster node lets a test drive the migration state machine
 /// directly (`CLUSTER SETSLOT <slot> MIGRATING <dest>`) without standing up a full raft quorum.
 ///

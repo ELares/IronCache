@@ -16,11 +16,9 @@ use crate::shards::{Here, Shards};
 use ironcache_env::{Clock, Monotonic};
 use ironcache_observe::clients::Unblock;
 use ironcache_protocol::ErrorReply;
-use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::{
-    BlockOp, BlockSpec, ConnState, Request, Value, in_sync_replica_count, owner_shard, parse_block,
-    parse_wait,
+    BlockOp, BlockSpec, ConnState, Request, Value, in_sync_replica_count, parse_block, parse_wait,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -109,7 +107,9 @@ async fn begin_here(
         popped.map_or_else(
             || {
                 let (mut waiting, client) = Waiting::new(conn, request, until);
-                waiting.is_in_line(home.id.index, line_up(home.id, conn.db, spec, client));
+                let here = home.id.index;
+                let place = line_up(home.ctx.layout(), here, conn.db, spec, client);
+                waiting.is_in_line(here, place);
                 First::Waits(BlockPark::Element(waiting))
             },
             First::Reply,
@@ -204,13 +204,13 @@ async fn line_up_on_each(
     until: Option<Monotonic>,
 ) -> Result<Waiting, ErrorReply> {
     let (mut waiting, client) = Waiting::new(conn, request, until);
-    let (db, total) = (shards.db, shards.home.total);
+    let (db, layout) = (shards.db, shards.ctx.layout());
     let keys = spec.wait_keys().iter();
-    let at: BTreeSet<usize> = keys.map(|key| owner_shard(key, total)).collect();
-    let work = at.iter().map(|&index| {
+    let at: BTreeSet<usize> = keys.map(|key| layout.shard_of(key)).collect();
+    let work = at.iter().map(|&shard| {
         let (spec, client) = (spec.clone(), Arc::clone(&client));
-        let work = move |_: &mut Here<'_>| line_up(ShardId { index, total }, db, &spec, client);
-        (index, LockSet::default(), work)
+        let work = move |_: &mut Here<'_>| line_up(layout, shard, db, &spec, client);
+        (shard, LockSet::default(), work)
     });
     let places = shards.on_each(work).await?;
     for (&shard, place) in at.iter().zip(places) {

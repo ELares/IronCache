@@ -271,7 +271,7 @@ fn remote_round_trip_on_one_connection_covers_all_shards() {
         let (server, port) = boot(4);
         let mut client = connect_retry(port).await;
 
-        // 64 distinct keys: with 4 shards and FNV-1a routing, these span every shard, so
+        // 64 distinct keys: with 4 shards, these span every shard, so
         // both the local fast path and the remote hop are exercised on this one conn.
         for i in 0..64 {
             let key = format!("rt:key:{i}");
@@ -460,7 +460,7 @@ fn shard_spanning_multi_key_del_stays_home_well_formed_no_panic() {
         let mut c = connect_retry(port).await;
 
         // Try many key PAIRS until we find one that spans shards (different owners), then
-        // DEL both in one command. We do not know the FNV mapping here, so we just exercise
+        // DEL both in one command. We do not know the mapping here, so we just exercise
         // a spread of pairs; every reply must be a well-formed integer (`:`-prefixed CRLF).
         for i in 0..64 {
             let k1 = format!("span:a:{i}");
@@ -631,40 +631,6 @@ fn rapid_cross_shard_commands_do_not_panic_borrow_discipline() {
         // have panicked a shard thread, which shutdown_and_join surfaces as an Err.
         server.shutdown_and_join().unwrap();
     });
-}
-
-/// A focused unit-level guard that the routing decision is the LOCAL fast path for a
-/// home-owned key (no channel) and remote otherwise. This asserts the classify+owner_shard
-/// decision directly (the serve loop's branch condition), the cheapest "fast-path
-/// detection" the task asks for without a test-only send counter.
-#[test]
-fn home_owned_key_classifies_local_remote_otherwise() {
-    use bytes::Bytes;
-    use ironcache_protocol::Request;
-    use ironcache_server::route::{CommandClass, classify, owner_shard, single_key};
-
-    let n = 4usize;
-    // A SET command is KeyedSingle and routes on args[1].
-    let set_req = Request {
-        args: vec![
-            Bytes::from_static(b"SET"),
-            Bytes::from_static(b"some-key"),
-            Bytes::from_static(b"v"),
-        ],
-    };
-    assert_eq!(classify(b"SET"), CommandClass::KeyedSingle);
-    let key = single_key(&set_req).unwrap();
-    let owner = owner_shard(key, n);
-    // For the owner shard the serve loop takes the LOCAL fast path (target == home);
-    // for any other home it routes remote. Verify the split is exactly owner vs not.
-    for home in 0..n {
-        let is_local = owner == home;
-        assert_eq!(
-            is_local,
-            owner_shard(key, n) == home,
-            "fast-path decision must be owner_shard == home"
-        );
-    }
 }
 
 // ===========================================================================

@@ -109,6 +109,7 @@ use ironcache_repl::{
     ApplyOutcome, Frame, ReplId, ReplOffset, ReplRing, ReplicaApplier, StreamOp, decode_kvobj,
     encode_kvobj,
 };
+use ironcache_server::Layout;
 use ironcache_storage::{AccountingHook, EvictionHook, UnixMillis};
 use ironcache_store::{
     FrozenCursor, FrozenSlot, ShardStore, SnapshotCursor, frozen_snapshot_chunk,
@@ -204,6 +205,13 @@ pub enum HandoffError {
         /// The count the sender advertised.
         found: u32,
     },
+    /// The sender's shards have other keys than the receiver's. A key would end up on a shard where nobody
+    /// looks for it. Fail-closed: the old process goes on.
+    #[error(
+        "the old and the new process divide the keys among their shards in different ways, so this upgrade \
+         needs a restart"
+    )]
+    LayoutMismatch,
     /// The old process's delta ring OVERFLOWED during the transfer (more writes than the bounded
     /// buffer could retain), so the tail has a gap the receiver cannot fill. Abort (the operator
     /// retries, or falls back to the durable-snapshot reload of #390).
@@ -250,16 +258,51 @@ impl HandoffError {
     }
 }
 
+/// What two processes must have in common, so that each shard of one can hand its keys to the same shard of
+/// the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    databases: u32,
+    /// [`Layout::turns`]. This is the one part that older versions do not send. Their shards have ranges of
+    /// slots, which is `None` here. That is not sent either, so that they understand us too.
+    turns: Option<u32>,
+}
+
+impl Shape {
+    /// The shape of a process with so many databases, whose shards have the keys by `layout`.
+    #[must_use]
+    pub const fn new(databases: u32, layout: Layout) -> Self {
+        Shape {
+            databases,
+            turns: layout.turns(),
+        }
+    }
+
+    /// Refuse the keys of a process with another shape.
+    fn check(self, theirs: Shape) -> Result<(), HandoffError> {
+        if theirs.databases != self.databases {
+            return Err(HandoffError::DbMismatch {
+                expected: self.databases,
+                found: theirs.databases,
+            });
+        }
+        if theirs.turns != self.turns {
+            return Err(HandoffError::LayoutMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// A decoded handoff message. The data-bearing `Frame` variants reuse the reviewed repl codec; the
 /// handshake/control variants are the handoff's own tiny fixed payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HandoffMsg {
-    /// Receiver-directed handshake: which shard this stream carries + the sender's database count.
+    /// Receiver-directed handshake: which shard this stream carries + the shape of the sender.
     Hello {
         /// The shard index this stream transfers (0-based; one stream per shard).
         shard: u32,
-        /// The sender's database count (must match the receiver's for `insert_object` routing).
-        databases: u32,
+        /// It must be the same as the receiver's.
+        shape: Shape,
     },
     /// The receiver accepted the handshake and is ready to receive the bulk stream.
     HelloAck,
@@ -304,11 +347,10 @@ impl HandoffMsg {
     /// The `(kind, payload)` this message serializes to (the payload is the envelope body).
     fn to_payload(&self) -> (u8, Vec<u8>) {
         match self {
-            HandoffMsg::Hello { shard, databases } => {
-                let mut p = Vec::with_capacity(8);
-                p.extend_from_slice(&shard.to_le_bytes());
-                p.extend_from_slice(&databases.to_le_bytes());
-                (K_HELLO, p)
+            HandoffMsg::Hello { shard, shape } => {
+                let numbers = [Some(*shard), Some(shape.databases), shape.turns];
+                let numbers = numbers.into_iter().flatten();
+                (K_HELLO, numbers.flat_map(u32::to_le_bytes).collect())
             }
             HandoffMsg::HelloAck => (K_HELLO_ACK, Vec::new()),
             HandoffMsg::Frame(f) => (K_FRAME, f.encode()),
@@ -330,12 +372,17 @@ impl HandoffMsg {
     fn from_payload(kind: u8, payload: &[u8]) -> Result<HandoffMsg, HandoffError> {
         match kind {
             K_HELLO => {
-                if payload.len() != 8 {
+                if !matches!(payload.len(), 8 | 12) {
                     return Err(HandoffError::Malformed);
                 }
-                let shard = u32::from_le_bytes(payload[0..4].try_into().unwrap_or([0; 4]));
-                let databases = u32::from_le_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
-                Ok(HandoffMsg::Hello { shard, databases })
+                let mut numbers = payload
+                    .chunks_exact(4)
+                    .map(|n| u32::from_le_bytes([n[0], n[1], n[2], n[3]]));
+                let mut next = || numbers.next().ok_or(HandoffError::Malformed);
+                let (shard, databases) = (next()?, next()?);
+                let turns = next().ok();
+                let shape = Shape { databases, turns };
+                Ok(HandoffMsg::Hello { shard, shape })
             }
             K_HELLO_ACK => {
                 if !payload.is_empty() {
@@ -554,7 +601,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let databases = u32::try_from(store.databases()).unwrap_or(u32::MAX);
-    write_msg(stream, &HandoffMsg::Hello { shard, databases }).await?;
+    let shape = Shape::new(databases, Layout::ranges(1));
+    write_msg(stream, &HandoffMsg::Hello { shard, shape }).await?;
     match read_msg(stream).await? {
         HandoffMsg::HelloAck => {}
         HandoffMsg::Abort => return Err(HandoffError::Aborted),
@@ -952,8 +1000,8 @@ where
 /// bounded by `chunk_max` plus one frozen slot.
 ///
 /// The sender is READ-ONLY on the frozen view (and never touches the live store here); on ANY error
-/// the store is intact and the caller keeps the OLD process serving. `databases` is the sender's
-/// database count (`store.databases()`), advertised in the HELLO for `insert_object` routing.
+/// the store is intact and the caller keeps the OLD process serving. `shape` is the sender's, and goes into
+/// the HELLO.
 ///
 /// # Errors
 /// Any [`HandoffError`] on a socket failure, a rejected handshake, or a peer abort.
@@ -962,7 +1010,7 @@ pub async fn send_bulk_from_frozen<S>(
     stream: &mut S,
     frozen: &[FrozenSlot],
     shard: u32,
-    databases: u32,
+    shape: Shape,
     replid: ReplId,
     cut: ReplOffset,
     now: UnixMillis,
@@ -971,7 +1019,7 @@ pub async fn send_bulk_from_frozen<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    write_msg(stream, &HandoffMsg::Hello { shard, databases }).await?;
+    write_msg(stream, &HandoffMsg::Hello { shard, shape }).await?;
     match read_msg(stream).await? {
         HandoffMsg::HelloAck => {}
         HandoffMsg::Abort => return Err(HandoffError::Aborted),
@@ -1039,14 +1087,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let databases = u32::try_from(store.databases()).unwrap_or(u32::MAX);
+    let shape = Shape::new(databases, Layout::ranges(1));
     let (frozen, cut) = freeze_cut(store, ring);
     // Ship the frozen bulk then drain the delta tail; on ANY error the store stays intact. The
     // save is ended (frozen dropped first) in ALL cases so the `saving` flag never leaks.
     let result = async {
-        send_bulk_from_frozen(
-            stream, &frozen, shard, databases, replid, cut, now, chunk_max,
-        )
-        .await?;
+        send_bulk_from_frozen(stream, &frozen, shard, shape, replid, cut, now, chunk_max).await?;
         send_cutover(stream, ring, cut, chunk_max).await
     }
     .await;
@@ -1074,7 +1120,7 @@ pub struct LoadedShard<E: EvictionHook, A: AccountingHook> {
 
 /// RECEIVER, phase 1 (BULK): handshake into a FRESH store, then load the whole shard keyspace.
 ///
-/// Reads [`HandoffMsg::Hello`] (verifying the sender's database count matches `expected_databases`,
+/// Reads [`HandoffMsg::Hello`] (verifying that the sender has the same `shape` as this process,
 /// fail-closed), acks it, builds a fresh store via `make_store`, and applies each [`Frame::SyncKv`]
 /// via `insert_object` until [`Frame::SyncEnd`]. Returns the loaded store + the cut `end_offset` for
 /// [`recv_cutover`].
@@ -1083,11 +1129,11 @@ pub struct LoadedShard<E: EvictionHook, A: AccountingHook> {
 /// half-loaded store is never adopted and the new sibling exits.
 ///
 /// # Errors
-/// Any [`HandoffError`] on a socket failure, a bad frame, a db-count mismatch, or a peer abort.
+/// Any [`HandoffError`] on a socket failure, a bad frame, a sender with another shape, or a peer abort.
 pub async fn recv_bulk<E, A, S, M>(
     stream: &mut S,
     mut make_store: M,
-    expected_databases: u32,
+    shape: Shape,
     _now: UnixMillis,
 ) -> Result<(ShardStore<E, A>, u32, ReplOffset), HandoffError>
 where
@@ -1096,8 +1142,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     M: FnMut() -> ShardStore<E, A>,
 {
-    let (shard, databases) = match read_msg(stream).await? {
-        HandoffMsg::Hello { shard, databases } => (shard, databases),
+    let (shard, theirs) = match read_msg(stream).await? {
+        HandoffMsg::Hello { shard, shape } => (shard, shape),
         HandoffMsg::Abort => return Err(HandoffError::Aborted),
         other => {
             return Err(HandoffError::Unexpected {
@@ -1106,16 +1152,8 @@ where
             });
         }
     };
-    if databases != expected_databases {
-        // A db-count mismatch would mis-route `insert_object`: fail-closed, and tell the sender.
-        return Err(abort_with(
-            stream,
-            HandoffError::DbMismatch {
-                expected: expected_databases,
-                found: databases,
-            },
-        )
-        .await);
+    if let Err(mismatch) = shape.check(theirs) {
+        return Err(abort_with(stream, mismatch).await);
     }
     write_msg(stream, &HandoffMsg::HelloAck).await?;
 
@@ -1386,7 +1424,7 @@ where
 pub async fn recv_shard<E, A, S, M>(
     stream: &mut S,
     make_store: M,
-    expected_databases: u32,
+    shape: Shape,
     now: UnixMillis,
 ) -> Result<LoadedShard<E, A>, HandoffError>
 where
@@ -1395,7 +1433,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     M: FnMut() -> ShardStore<E, A>,
 {
-    let (store, shard, end_offset) = recv_bulk(stream, make_store, expected_databases, now).await?;
+    let (store, shard, end_offset) = recv_bulk(stream, make_store, shape, now).await?;
     recv_cutover(stream, store, shard, end_offset, now).await
 }
 
@@ -1479,7 +1517,11 @@ mod tests {
         vec![
             HandoffMsg::Hello {
                 shard: 3,
-                databases: 16,
+                shape: Shape::new(16, Layout::ranges(8)),
+            },
+            HandoffMsg::Hello {
+                shard: 3,
+                shape: Shape::new(16, Layout::in_turn(8)),
             },
             HandoffMsg::HelloAck,
             HandoffMsg::Frame(Frame::FullSync {
@@ -1654,6 +1696,7 @@ mod socket_tests {
 
     const NOW: UnixMillis = UnixMillis(1_000);
     const DBS: u32 = 4;
+    const SHAPE: Shape = Shape::new(DBS, Layout::ranges(8));
 
     fn replid() -> ReplId {
         ReplId::from_bytes([0xAB; 20])
@@ -1694,7 +1737,7 @@ mod socket_tests {
             let (mut a, mut b) = UnixStream::pair().expect("socketpair");
 
             let send = send_shard(&mut a, &src, &ring, shard, replid(), NOW, 4);
-            let recv = recv_shard(&mut b, || ShardStore::new(DBS), DBS, NOW);
+            let recv = recv_shard(&mut b, || ShardStore::new(DBS), SHAPE, NOW);
             let (sres, rres) = tokio::join!(send, recv);
 
             let final_off = sres.expect("send completes");
@@ -1740,7 +1783,7 @@ mod socket_tests {
         // Phase 1: BULK (concurrently). The cut is captured at the start of send_bulk.
         let (end_off, mut store) = {
             let send = send_bulk(&mut a, &src, &ring, 0, replid(), NOW, 4);
-            let recv = recv_bulk(&mut b, || ShardStore::new(DBS), DBS, NOW);
+            let recv = recv_bulk(&mut b, || ShardStore::new(DBS), SHAPE, NOW);
             let (s, r) = tokio::join!(send, recv);
             let end_s = s.expect("bulk send completes");
             let (store, _shard, end_r) = r.expect("bulk recv completes");
@@ -1809,7 +1852,12 @@ mod socket_tests {
 
         // The receiver expects a DIFFERENT database count than the sender advertises.
         let send = send_shard(&mut a, &src, &ring, 0, replid(), NOW, 4);
-        let recv = recv_shard(&mut b, || ShardStore::new(2), 2, NOW);
+        let recv = recv_shard(
+            &mut b,
+            || ShardStore::new(2),
+            Shape::new(2, Layout::ranges(8)),
+            NOW,
+        );
         let (sres, rres) = tokio::join!(send, recv);
 
         assert!(rres.is_err(), "the receiver fail-closes on the db mismatch");
@@ -1824,6 +1872,44 @@ mod socket_tests {
                 want.as_bytes(),
                 "old process still serves {key} after the aborted handoff"
             );
+        }
+    }
+
+    /// Older versions send two numbers, and refuse more than that. Their shards have ranges of slots.
+    #[test]
+    fn a_process_says_how_its_shards_have_the_keys() {
+        let payload = |layout| {
+            let shape = Shape::new(16, layout);
+            HandoffMsg::Hello { shard: 3, shape }.to_payload().1
+        };
+        assert_eq!(payload(Layout::ranges(8)), [3, 0, 0, 0, 16, 0, 0, 0]);
+        let in_turn = [3, 0, 0, 0, 16, 0, 0, 0, 8, 0, 0, 0];
+        assert_eq!(payload(Layout::in_turn(8)), in_turn);
+        for length in [0, 4, 7, 9, 11, 13, 16] {
+            let read = HandoffMsg::from_payload(K_HELLO, &vec![0; length]);
+            assert!(matches!(read, Err(HandoffError::Malformed)), "{length}");
+        }
+    }
+
+    /// A shard takes only keys that clients are going to look for there. Otherwise the old process goes on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_shard_takes_no_keys_of_another_layout() {
+        let (ranges, turns) = (Layout::ranges(8), Layout::in_turn(8));
+        for (theirs, ours) in [
+            (ranges, turns),
+            (turns, ranges),
+            (Layout::in_turn(4), turns),
+        ] {
+            let (mut src, ring) = populated(15, "l");
+            let (mut a, mut b) = UnixStream::pair().unwrap();
+            let [theirs, ours] = [theirs, ours].map(|layout| Shape::new(DBS, layout));
+            let (frozen, cut) = freeze_cut(&mut src, &ring);
+            let sender = send_bulk_from_frozen(&mut a, &frozen, 0, theirs, replid(), cut, NOW, 4);
+            let receiver = recv_bulk(&mut b, || ShardStore::new(DBS), ours, NOW);
+            let (sent, got) = tokio::join!(sender, receiver);
+            let refused = matches!(got, Err(HandoffError::LayoutMismatch));
+            assert!(refused, "{ours:?} takes the keys of {theirs:?}");
+            assert!(matches!(sent, Err(HandoffError::Aborted)), "{sent:?}");
         }
     }
 
@@ -1851,7 +1937,7 @@ mod socket_tests {
 
         let (mut a, mut b) = UnixStream::pair().expect("socketpair");
         let send = send_shard(&mut a, &src, &ring, 0, replid(), NOW, 4);
-        let recv = recv_shard(&mut b, || ShardStore::new(DBS), DBS, NOW);
+        let recv = recv_shard(&mut b, || ShardStore::new(DBS), SHAPE, NOW);
         let (sres, rres) = tokio::join!(send, recv);
 
         assert!(
@@ -2250,12 +2336,12 @@ mod socket_tests {
             async move {
                 // Small chunks so the scan spans many frames (many interleavings with the writer),
                 // maximizing the rehash-vs-scan race.
-                let r = send_bulk_from_frozen(&mut a, frozen, 0, DBS, replid(), f, NOW, 4).await;
+                let r = send_bulk_from_frozen(&mut a, frozen, 0, SHAPE, replid(), f, NOW, 4).await;
                 stop.set(true); // the bulk is done: release the writer.
                 (r, a)
             }
         };
-        let receiver = recv_bulk(&mut b, || ShardStore::new(DBS), DBS, NOW);
+        let receiver = recv_bulk(&mut b, || ShardStore::new(DBS), SHAPE, NOW);
 
         let (writer_ops, (send_res, mut a), recv_res) = tokio::join!(writer, sender, receiver);
         let bulk_end = send_res.expect("frozen bulk send completes");
@@ -2349,7 +2435,7 @@ mod socket_tests {
         let (mut a, mut b) = UnixStream::pair().expect("socketpair");
 
         let send = send_shard_from_frozen(&mut a, &mut src, &ring, 0, replid(), NOW, 4);
-        let recv = recv_shard(&mut b, || ShardStore::new(DBS), DBS, NOW);
+        let recv = recv_shard(&mut b, || ShardStore::new(DBS), SHAPE, NOW);
         let (sres, rres) = tokio::join!(send, recv);
 
         let final_off = sres.expect("frozen send_shard completes");

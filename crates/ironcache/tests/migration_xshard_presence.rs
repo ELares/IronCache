@@ -2,7 +2,7 @@
 //! HA-6 MULTI-SHARD online-slot-migration presence exactness (COORDINATOR.md #107).
 //!
 //! The migration SOURCE's `-ASK` decision must classify each migrating-slot key present/absent
-//! against the shard that OWNS it (the internal FNV `owner_shard`), which on a MULTI-shard node may
+//! against the shard that OWNS it (`ironcache_server::Layout`), which on a MULTI-shard node may
 //! be a SIBLING of the connection's accept shard (the kernel SO_REUSEPORT picks the accept shard at
 //! random). Before the cross-shard presence hop, the source read ONLY its accept-shard store, so a
 //! key that is PRESENT on a sibling shard could be mis-reported ABSENT and answered with a spurious
@@ -12,7 +12,7 @@
 //! (a second topology node is the migration DEST so `MIGRATING <dest>` resolves), writes a key,
 //! drives `CLUSTER SETSLOT <slot> MIGRATING <dest>`, then GETs the key over MANY fresh connections
 //! (so accept shards spread across all shards). With the fix EVERY connection SERVES the present key
-//! (never `-ASK`), because presence is resolved on the key's FNV owner shard. A genuinely ABSENT key
+//! (never `-ASK`), because presence is resolved on the key's owner shard. A genuinely ABSENT key
 //! in the migrating slot is `-ASK`'d to the dest (the redirect itself still works). The "many
 //! connections, never `-ASK` a present key" assertion is exactly what FAILS on the old
 //! accept-shard-only behavior (some connection homes to a sibling shard and mis-ASKs).
@@ -20,7 +20,7 @@
 use ironcache::test_support::run_cluster_node_for_test_shards;
 use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_protocol::key_slot;
-use ironcache_server::route::owner_shard;
+use ironcache_server::Layout;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -33,7 +33,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 const SRC_ID: &str = "1111111111111111111111111111111111111111";
 const DST_ID: &str = "2222222222222222222222222222222222222222";
 
-/// The number of serve shards on the source node. > 1 so a key's FNV owner shard can be a SIBLING
+/// The number of serve shards on the source node. > 1 so a key's owner shard can be a SIBLING
 /// of a connection's (random) accept shard -- the multi-shard topology the fix targets.
 const SHARDS: usize = 4;
 
@@ -108,19 +108,19 @@ async fn cmd_raw(client: &mut TcpStream, args: &[&str]) -> Vec<u8> {
     read_raw(client).await
 }
 
-/// Brute-force a short key whose FNV `owner_shard` is NOT shard 0 (so on a 4-shard node it lives on
+/// Brute-force a short key whose owner is NOT shard 0 (so on a 4-shard node it lives on
 /// a sibling of at least three of the four possible accept shards). The CRC16 slot is incidental
 /// (the source owns every slot), but is returned so the test can drive `SETSLOT MIGRATING` on it.
 fn key_owned_by_nonzero_shard() -> (String, u16, usize) {
     for i in 0..1_000_000u32 {
         let k = format!("k{i}");
-        let owner = owner_shard(k.as_bytes(), SHARDS);
+        let owner = Layout::in_turn(SHARDS).shard_of(k.as_bytes());
         if owner != 0 {
             let slot = key_slot(k.as_bytes());
             return (k, slot, owner);
         }
     }
-    panic!("no key found whose FNV owner shard is non-zero");
+    panic!("no key found whose owner shard is non-zero");
 }
 
 /// The single-node static topology: SRC (this node) owns the WHOLE slot space; DST is a second node
@@ -158,12 +158,12 @@ async fn run_multishard_presence_body() {
     let src =
         run_cluster_node_for_test_shards(src_port, SHARDS, topology(src_port, dst_port), SRC_ID);
 
-    // The key whose FNV owner shard is NOT shard 0 (so it can live on a sibling of a random accept
+    // The key whose owner shard is NOT shard 0 (so it can live on a sibling of a random accept
     // shard), plus its CRC16 slot (which the source owns and we tag MIGRATING).
     let (key, slot, owner) = key_owned_by_nonzero_shard();
     assert_ne!(owner, 0, "the test key must NOT be owned by shard 0");
 
-    // (1) Write the key. The SET is routed to the key's FNV owner shard by the coordinator
+    // (1) Write the key. The SET is routed to the key's owner shard by the coordinator
     // regardless of which shard this connection accepted on, so the value lands on `owner`.
     {
         let mut c = connect_retry(src_port).await;
@@ -193,7 +193,7 @@ async fn run_multishard_presence_body() {
 
     // (3) GET the PRESENT key over MANY fresh connections, so the random SO_REUSEPORT accept shard
     // spreads across all shards. With the cross-shard presence fix EVERY connection SERVES the value
-    // (the source resolves presence on the FNV owner shard); the OLD accept-shard-only read would
+    // (the source resolves presence on the owner shard); the OLD accept-shard-only read would
     // `-ASK` on every connection that homed to a shard other than `owner` (a present key mis-reported
     // absent). We make 40 attempts: on a 4-shard node the probability ALL 40 happen to home on the
     // single owner shard (and so never trip the old bug) is ~(1/4)^... negligible; in practice the
@@ -222,11 +222,11 @@ async fn run_multishard_presence_body() {
     // itself works; only the presence classification became exact). Find an absent key on a
     // sibling-owned slot, tag its slot MIGRATING, and confirm `-ASK <slot> 127.0.0.1:<dst_port>`.
     let (absent_key, absent_slot, absent_owner) = {
-        // A different key (never written) whose FNV owner is non-zero and whose slot differs.
+        // A different key (never written) whose owner is non-zero and whose slot differs.
         let mut chosen = None;
         for i in 1_000_000..2_000_000u32 {
             let k = format!("k{i}");
-            let o = owner_shard(k.as_bytes(), SHARDS);
+            let o = Layout::in_turn(SHARDS).shard_of(k.as_bytes());
             let s = key_slot(k.as_bytes());
             if o != 0 && s != slot {
                 chosen = Some((k, s, o));

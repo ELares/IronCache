@@ -217,13 +217,11 @@ asserts the identical property over a raw socket, and
 
 * **Why zero hops actually happens:** a cluster-aware client computes each key's slot with **CRC16
   (XMODEM) over the `{hashtag}`** and routes by the `CLUSTER SLOTS` map. IronCache's internal
-  shard owner is `owner_shard(key) = slot_to_shard(key_slot(key), N)` -- the **same** CRC16
-  `key_slot`, partitioned contiguously across the N shards (`route.rs`). The shard-owners projection
+  shard owner follows from the **same** CRC16 `key_slot`. In this mode the slots are partitioned
+  contiguously across the N shards (`Layout::ranges` in `route.rs`), and the shard-owners projection
   advertises exactly that partition (shard `i` at `base + i` owns `[i*16384/N, (i+1)*16384/N)`), so a
   client that dials the slot's owner PORT lands on the shard that owns the slot INTERNALLY: `owner ==
-  home`, no hop. The legacy FNV-1a hash (`fnv1a_shard`) is the pre-#517 internal owner; it is
-  **superseded** by the slot-based owner in every cluster mode so the client-visible slot and the
-  internal shard coincide. A misroute (dialing the wrong port) returns `MOVED` (no hop, no local
+  home`, no hop. A misroute (dialing the wrong port) returns `MOVED` (no hop, no local
   serve), so a correct client converges to zero hops after at most one redirect.
 * **Verified:** both go-redis and redis-py discovered all 4 shard owners and routed 60 keys with 0
   CROSSSLOT/MOVED-loop failures; the `hops_sent = 0` scrape confirms the alignment held for real

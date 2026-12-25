@@ -2,7 +2,7 @@
 //! The cross-shard coordinator substrate (COORDINATOR.md #107, PASS 1).
 //!
 //! The server is shared-nothing thread-per-core (ADR-0002): each shard owns a
-//! PARTITION of the keyspace (by [`ironcache_server::owner_shard`]) and per-shard state
+//! PARTITION of the keyspace (by [`ironcache_server::Layout`]) and per-shard state
 //! (STORE/ENV/ShardState) lives in thread-local `Rc<RefCell<..>>` on that shard's
 //! single thread. A connection is pinned for life to the random "home" shard the kernel
 //! SO_REUSEPORT-routed it to. So a single-key command whose key is NOT home-owned must
@@ -55,7 +55,7 @@ use tokio::sync::{mpsc, oneshot};
 // #391 PR-2 RECEIVER-role boot substitution. The streamed handoff rides an AF_UNIX socket, so the
 // receive path is unix-only; these types back the receive-load helpers + their socket-pair tests.
 #[cfg(unix)]
-use crate::upgrade::stream::HandoffError;
+use crate::upgrade::stream::{HandoffError, Shape};
 #[cfg(unix)]
 use ironcache_repl::ReplOffset;
 #[cfg(unix)]
@@ -731,6 +731,7 @@ fn spawn_shard_cutover(
     let replid = ctx
         .repl_history_id
         .unwrap_or_else(|| ironcache_repl::ReplId::from_bytes([0u8; 20]));
+    let shape = Shape::new(ctx.databases, ctx.layout());
     // Step 2: the ring-install seam, captured into the task (run as its FIRST synchronous action).
     let ensure_ctx = ctx.clone();
     let ensure = move || {
@@ -747,7 +748,7 @@ fn spawn_shard_cutover(
     // independently of the drain loop (dropping the handle does NOT cancel a spawned tokio task).
     drop(tokio::task::spawn_local(
         crate::upgrade::cutover_coord::run_shard_cutover_task(
-            coord, shard, stream, ensure, replid, now, chunk_max,
+            coord, shard, shape, stream, ensure, replid, now, chunk_max,
         ),
     ));
     tracing::info!(
@@ -1085,7 +1086,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     // INTERNAL `__ICEXISTS <key>` (HA-6 online slot migration on a MULTI-SHARD node,
     // COORDINATOR.md #107): the cross-shard PRESENCE query. The migration SOURCE shard's ASK
     // decision needs to know whether a migrating-slot key is still PRESENT on the shard that
-    // OWNS it (the FNV `owner_shard`), which on a multi-shard node may be a SIBLING of the
+    // OWNS it, which on a multi-shard node may be a SIBLING of the
     // accept shard. This runs a PURE `contains_live` read against THIS shard's store: it never
     // reaps the key, fires a hook, or folds a counter (so NO deltas, like the pub/sub verbs),
     // exactly the cold-redirect-safe semantics of the local `contains_live`. It reads `now` from
@@ -2109,17 +2110,13 @@ pub async fn run_local_save(ctx: &ServerContext, request: &Request) -> ShardRepl
     }
 }
 
-/// LOAD this shard's slice of the committed snapshot into its store at boot (#58 load-on-boot),
-/// RE-SHARDING across any shard-count change (the C1 fix). THIS shard reads EVERY manifest shard
-/// file and keeps only the keys it OWNS under the CURRENT shard count (`ctx.shards`), using the
-/// SAME `ironcache_server::owner_shard` hash the router routes a single-key command with. So a
-/// snapshot saved with N shards loads CORRECTLY into a node with M != N shards: with fewer shards
-/// no key is lost (every file is read), with more shards no GET misroutes (each key lands on its
-/// real owner). A missing manifest / a missing or torn shard file loads NOTHING for that file (the
-/// shard's keys from it are absent, never corrupt-loaded); [`crate::boot_snapshot`] reports that.
-/// Synchronous: the store borrow is taken + released here (no `.await` held across it), and `now` is read
-/// from THIS shard's Env clock (the determinism seam, ADR-0003: an already-expired key is dropped on
-/// load).
+/// Load this shard's keys from the snapshot into its store, when the server starts (#58): those that the
+/// router is going to look for here. They can be in any file of the snapshot, for this server may have
+/// another [`Layout`](ironcache_server::Layout) than the one that has written it. A file that is missing or
+/// damaged is left out, and [`crate::boot_snapshot`] reports that.
+///
+/// The store is borrowed and released here, without an `.await` in between. `now` comes from the clock of
+/// this shard's env (ADR-0003). A key that has expired by then is left out.
 fn load_shard_on_boot(
     ctx: &ServerContext,
     persist: &Arc<crate::persist::PersistState>,
@@ -2132,9 +2129,7 @@ fn load_shard_on_boot(
         crate::serve::scan_reserved_bits(ctx.shards),
     );
     let now = UnixMillis(env.borrow().now_unix_millis());
-    // The CURRENT shard count: the router computes owner_shard(key, shard_count), so re-shard with
-    // the SAME count + hash the live serve loop routes with.
-    let shard_count = ctx.shards.max(1);
+    let layout = ctx.layout();
     // Load from the dir THIS boot resolved (#390): the tmpfs upgrade-handoff staging dir when a
     // valid, fresher-or-equal handoff is present, else the durable `data_dir`. Resolved ONCE, by the
     // first shard that comes here, so every shard loads from the SAME source (no mid-boot flap).
@@ -2142,14 +2137,9 @@ fn load_shard_on_boot(
     let load_dir = &boot.dir;
     let (snapshot, evicted, over_budget) = {
         let mut store = store_rc.borrow_mut();
-        let snapshot = ironcache_persist::load_shard_resharded(
-            &mut store,
-            load_dir,
-            shard_index,
-            shard_count,
-            now,
-            ironcache_server::owner_shard,
-        );
+        let snapshot = ironcache_persist::load_shard_resharded(&mut store, load_dir, now, |key| {
+            layout.shard_of(key) == shard_index
+        });
         // MAXMEMORY ENFORCEMENT ON LOAD (durability footgun fix #4): a snapshot LARGER than
         // `maxmemory` would otherwise load fully and boot the node ALREADY over the ceiling (an OOM
         // risk the live admission path never gets a chance to prevent, since admission only runs on
@@ -2306,7 +2296,7 @@ async fn resolve_receive_role(
 /// The receiver dials the sender's node-local socket (retrying while it is not yet bound, bounded by
 /// the plan timeout), then drives the **PR-4 commit protocol** (bulk -> `BulkStaged` -> delta ->
 /// `Prepared` -> await `Commit`/`Abort` -> `Served`) via [`receive_shard_into`] into a FRESH store
-/// (offset-gated apply, `first == F+1` contiguity, `applied == final_offset`, CRC + db-count verified
+/// (offset-gated apply, `first == F+1` contiguity, `applied == final_offset`, CRC + [`Shape`] verified
 /// inside the transport). Only a COMMITTED result is installed; on ANY error/abort nothing is installed
 /// and the live store is untouched. `now` is read from THIS shard's Env clock (the determinism seam,
 /// ADR-0003), and `make_store` builds the SAME concrete [`ShardStoreImpl`] the live serve path uses, so
@@ -2353,7 +2343,7 @@ async fn receive_shard_from_handoff(
         &mut stream,
         &store_rc,
         move || crate::serve::fresh_shard_store(dbs, policy, reserved_bits),
-        dbs,
+        Shape::new(dbs, ctx.layout()),
         now,
         plan.timeout,
         &staging,
@@ -2398,7 +2388,7 @@ async fn receive_shard_into<E, A, S, M>(
     stream: &mut S,
     store_rc: &Rc<RefCell<ShardStore<E, A>>>,
     make_store: M,
-    expected_databases: u32,
+    shape: Shape,
     now: UnixMillis,
     timeout: Duration,
     staging: &crate::upgrade::commit::Staging,
@@ -2417,7 +2407,7 @@ where
     // bounded delta (fsync) -> Prepared. Bounded so a hung/wedged sender aborts rather than hangs.
     let (prepared, _entry) = match tokio::time::timeout(
         timeout,
-        receive_shard_to_prepared(stream, make_store, expected_databases, now, staging),
+        receive_shard_to_prepared(stream, make_store, shape, now, staging),
     )
     .await
     {
@@ -3048,6 +3038,7 @@ mod receiver_load_tests {
     }
 
     const DBS: u32 = 4;
+    const SHAPE: Shape = Shape::new(DBS, ironcache_server::Layout::ranges(1));
     const NOW: UnixMillis = UnixMillis(1_000);
     /// A far-future absolute TTL deadline, so no key lazily expires at [`NOW`] and the tests can assert
     /// the deadline round-trips VERBATIM (proving no rebase to load time).
@@ -3159,7 +3150,7 @@ mod receiver_load_tests {
             &mut b,
             &store_rc,
             || ShardStore::new(DBS),
-            DBS,
+            SHAPE,
             NOW,
             GENEROUS,
             &rs.staging,
@@ -3223,14 +3214,14 @@ mod receiver_load_tests {
         // BulkStaged reply cannot flush or the delta read hits EOF) and aborts -- adopting NOTHING.
         let sender = async move {
             let (frozen, cut) = freeze_cut(&mut src, &ring);
-            let _ = send_bulk_from_frozen(&mut a, &frozen, 0, DBS, replid(), cut, NOW, 1).await;
+            let _ = send_bulk_from_frozen(&mut a, &frozen, 0, SHAPE, replid(), cut, NOW, 1).await;
             // `a` drops here (no delta / Commit) -> the receiver's read hits EOF mid-stream.
         };
         let receiver = receive_shard_into(
             &mut b,
             &store_rc,
             || ShardStore::new(DBS),
-            DBS,
+            SHAPE,
             NOW,
             GENEROUS,
             &rs.staging,
@@ -3289,7 +3280,7 @@ mod receiver_load_tests {
             &mut b,
             &store_rc,
             || ShardStore::new(DBS * 2),
-            DBS * 2,
+            Shape::new(DBS * 2, ironcache_server::Layout::ranges(1)),
             NOW,
             GENEROUS,
             &rs.staging,
@@ -3324,7 +3315,7 @@ mod receiver_load_tests {
             &mut b,
             &store,
             || ShardStore::new(DBS),
-            DBS,
+            SHAPE,
             NOW,
             GENEROUS,
             &rs.staging,

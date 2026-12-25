@@ -245,13 +245,8 @@ pub struct Manifest {
     /// base-only manifest (`MANIFEST_VERSION_BASE`, empty `deltas`) encodes byte-identically to a
     /// pre-delta manifest, so an older binary loads it unchanged.
     pub version: u32,
-    /// The number of shards this snapshot was taken from (the partition count at SAVE TIME). The
-    /// loading node may have a DIFFERENT shard count (a reconfiguration); load handles this by
-    /// RE-SHARDING -- each loading shard reads EVERY listed shard file and keeps only the keys it
-    /// OWNS under the CURRENT shard count, using the router's `owner_shard` hash (see
-    /// [`crate::load_shard_resharded`]). So this count is recorded for diagnostics + to drive that
-    /// re-shard; the WITHIN-store re-hash on `insert_object` only places a key into its owning DB,
-    /// NOT across shards, so the across-shard placement MUST come from the re-shard on load.
+    /// The number of shards that this snapshot was taken from. The server that loads it may have another
+    /// number of them (see [`crate::load_shard_resharded`]).
     pub shards: u32,
     /// The id of the full save that this snapshot starts from. Every full save takes one that is higher
     /// than all before it in the same directory ([`crate::SnapshotDir`]). A delta keeps the id of the
