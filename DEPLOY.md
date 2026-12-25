@@ -480,8 +480,11 @@ grants ONLY `CLIENT LIST` (never `CLIENT KILL`), `+config|get` only `CONFIG GET`
 rules compose Redis-style: `+cmd|sub` is additive on top of other rules, a later
 `-cmd` removes the whole command including prior subcommand grants, a bare
 `+cmd` grants every subcommand, and a `|sub` rule is rejected for a command that
-has no subcommands. The containers with a per-subcommand surface today are
-CLUSTER, CONFIG, CLIENT, and SLOWLOG. The generic read-only monitor shape is:
+has no subcommands. The commands that have some are ACL, CLIENT, CLUSTER, COMMAND,
+CONFIG, HOTKEYS, LATENCY, MEMORY, OBJECT, PUBSUB, and SLOWLOG. A category rule goes
+by the subcommand as well: `+@connection` grants all of CLIENT, and a `-@dangerous`
+after it takes away KILL, LIST, NO-EVICT, PAUSE, UNBLOCK, and UNPAUSE. The generic
+read-only monitor shape is:
 
 ```
 user monitor on >CHANGE_ME resetkeys resetchannels -@all +ping +info +slowlog|get +client|list
@@ -498,7 +501,7 @@ PING/INFO/SLOWLOG GET/CLIENT LIST, no key access, no mutation) for a console tha
 watches, and `console_admin` (the management surface: CONFIG GET/SET, the CLUSTER
 mutators, INFO, SAVE, key CRUD) for one that is to manage the cache, and that is
 still denied the destructive verbs (FLUSHALL, FLUSHDB, SHUTDOWN, KEYS, SWAPDB,
-DEBUG, MIGRATE, SLOWLOG RESET, the destructive CLUSTER slot ops, ...) and, by
+DEBUG, RESTORE, SLOWLOG RESET, the destructive CLUSTER slot ops, ...) and, by
 default, ACL (so a scoped admin cannot rewrite the node's users to escalate
 itself; node-ACL management stays on a separate credential). Replace the
 `CHANGE_ME_*` passwords, decide how the `default` user is secured, and load it via

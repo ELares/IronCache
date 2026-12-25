@@ -166,16 +166,16 @@ asserts the identical property over a raw socket, and
   never consults the table.)
 * **Fix (server, test-only-adjacent, default path unchanged):** project the **real** command
   table from the existing single-source `command_spec` registry (#89):
-  * bare `COMMAND` / `COMMAND INFO [name...]` -> the Redis flat entry
-    `[name, arity, [flags], first_key, last_key, step, [], [], [], []]`;
-  * `COMMAND COUNT` -> the real count (176);
-  * `COMMAND LIST` -> the name list;
+  * bare `COMMAND` / `COMMAND INFO [name...]` -> the Redis entry
+    `[name, arity, flags, first_key, last_key, step, categories, [], [], subcommands]`;
+  * `COMMAND COUNT` -> the real count;
+  * `COMMAND LIST` -> the names of all commands and subcommands;
   * `COMMAND GETKEYS <cmd> [args...]` -> the routable keys, via the same `extract_keys` the router
     uses (the movable-key fallback a cluster client uses for `numkeys`/option-scan commands).
 
   The mapping from the registry's `KeySpecKind` to the Redis `(first, last, step)` positions is in
-  `command_spec::command_key_positions`, cross-checked against canonical Redis positions by
-  `command_key_positions_match_redis`. After the fix all three cluster clients route cleanly.
+  `command_spec::command_key_positions`. `tests/differential.rs` compares what `COMMAND` says about
+  each command and subcommand with a real Redis. After the fix all three cluster clients route cleanly.
 
 ### F2 (client limitation, NOT IronCache) -- ioredis is RESP2-only
 
@@ -208,12 +208,10 @@ asserts the identical property over a raw socket, and
   `slots`/`shards`/`nodes`. `CLUSTER INFO` is a **read** (no slot-map / node-table mutation), so
   granting it carries no escalation -- the security boundary (every `@dangerous` CLUSTER mutator
   denied) is unchanged. The shipped `svc` aclfile line includes `+cluster|info` for this reason.
-* **Also confirmed safe under `svc`:** `COMMAND` / `COMMAND DOCS` (redis-py's connect-time routing
-  table, F1) is `@admin`+`@connection` but **not** `@dangerous`, so `+@connection` grants it under
-  `-@dangerous`; and `CLIENT SETINFO` (go-redis / redis-py lib-name handshake) is NOPERM, since
-  `+@connection` does not cover the subcommands of `CLIENT` here (in Redis it does). Both clients
-  treat a `SETINFO` failure as non-fatal -- so the connection still succeeds. A client that gives
-  itself a name needs `+client|setname`. No further grant was required.
+* **Also covered by `svc`:** `COMMAND` / `COMMAND DOCS` (redis-py's connect-time routing table, F1),
+  `CLIENT SETINFO` (the lib-name handshake of go-redis and redis-py) and `CLIENT SETNAME` are in
+  `@connection` and **not** in `@dangerous`, as in Redis. So `+@connection` grants them, and no
+  further grant was required.
 
 ### F5 (design note, #517) -- the client's CRC16 slots align with the internal shard owner
 

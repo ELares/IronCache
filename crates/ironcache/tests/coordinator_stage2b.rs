@@ -1803,7 +1803,7 @@ fn spanning_pfmerge_empty_creates_dest() {
 
 #[test]
 fn pfdebug_routes_to_the_key_owner_in_both_topologies() {
-    // PFDEBUG is a single-key command whose key is args[2] (routed like OBJECT via ObjectArg2).
+    // PFDEBUG is a single-key command whose key is args[2] (routed like OBJECT via Arg2).
     // Verify it reaches the key's OWNER shard in a 5-shard cluster (not just the accept shard):
     // ENCODING reports sparse, TODENSE (a WRITE routed to the owner) flips it, and a follow-up
     // ENCODING reports dense -- so the remote write actually landed on the owner. GETREG returns
@@ -1845,10 +1845,10 @@ fn pfdebug_routes_to_the_key_owner_in_both_topologies() {
             }
 
             // TODENSE is a WRITE that must route to the OWNER: after it, ENCODING flips to dense.
-            assert!(
-                matches!(&roundtrip(&mut c, &mut buf, &[b"PFDEBUG", b"TODENSE", b"pd:k"]).await,
-                    Resp::Simple(s) if s == b"OK"),
-                "TODENSE replies +OK (shards={shards})"
+            assert_eq!(
+                roundtrip(&mut c, &mut buf, &[b"PFDEBUG", b"TODENSE", b"pd:k"]).await,
+                Resp::Integer(1),
+                "TODENSE says that it has changed it (shards={shards})"
             );
             assert!(
                 matches!(&roundtrip(&mut c, &mut buf, &[b"PFDEBUG", b"ENCODING", b"pd:k"]).await,

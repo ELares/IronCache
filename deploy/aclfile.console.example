@@ -7,9 +7,9 @@
 #   console_monitor  the read-only POLL loop (health + INFO + best-effort
 #                    slowlog/clients panels). Cannot mutate anything and cannot
 #                    read a single key value.
-#   console_admin    the management surface (CONFIG, CLUSTER ops, ACL admin,
-#                    key CRUD, SAVE), but NOT the destructive verbs (FLUSHALL,
-#                    FLUSHDB, SHUTDOWN, KEYS, DEBUG, MIGRATE, SWAPDB, ...).
+#   console_admin    the management surface (CONFIG, CLUSTER ops, key CRUD,
+#                    SAVE), but NOT the destructive verbs (FLUSHALL, FLUSHDB,
+#                    SHUTDOWN, KEYS, DEBUG, RESTORE, SWAPDB, ...).
 #
 # Point the console at one of them with:
 #   IRONCACHE_CONSOLE_NODE_USER=console_monitor        (or console_admin)
@@ -71,19 +71,21 @@ user console_monitor on >CHANGE_ME_monitor resetkeys resetchannels -@all +ping +
 #                               also re-grant SLOWLOG RESET -- the console only
 #                               ever issues SLOWLOG GET)
 #   +info +save +bgsave
-# What stays DENIED: FLUSHALL, FLUSHDB, SHUTDOWN, KEYS, SWAPDB, DEBUG, MIGRATE,
-# RESTORE, MOVE, SORT, HOTKEYS, PFDEBUG, SLOWLOG RESET, and the destructive
-# CLUSTER slot verbs.
+# What stays DENIED: FLUSHALL, FLUSHDB, SHUTDOWN, KEYS, SWAPDB, DEBUG, RESTORE,
+# SORT, HOTKEYS, LATENCY, PFDEBUG, SLOWLOG RESET, and the destructive CLUSTER
+# slot verbs.
 #
-# ACL is DELIBERATELY NOT granted. ACL has no per-subcommand grant, so a bare
-# `+acl` would hand console_admin ACL SETUSER, i.e. the power to rewrite ANY
-# user's rules (including its own) to `+@all` -- a self-escalation that would
-# defeat this entire least-privilege model. Managing a node's ACL users is a
-# root-level capability; keep it on a SEPARATE, dedicated credential. The
-# console's own doc treats this node ACL as "the ultimate bound" (defense in
-# depth), so console_admin intentionally cannot rewrite it. If you accept the
-# trade-off and want the console's ACL panel to manage users, add `+acl` here
-# and understand that console_admin then becomes root-equivalent.
+# Managing the ACL users is DELIBERATELY NOT granted. `+acl`, or no more than
+# `+acl|setuser`, would hand console_admin the power to rewrite ANY user's rules
+# (including its own) to `+@all` -- a self-escalation that would defeat this
+# entire least-privilege model. Managing a node's ACL users is a root-level
+# capability; keep it on a SEPARATE, dedicated credential. The console's own doc
+# treats this node ACL as "the ultimate bound" (defense in depth), so
+# console_admin intentionally cannot rewrite it. If you accept the trade-off and
+# want the console's ACL panel to manage users, add `+acl` here and understand
+# that console_admin then becomes root-equivalent. For a panel that only SHOWS
+# the users and their rules, `+acl|list` is enough (not with version 0.1.0,
+# which does not know that rule either).
 #
 # CAVEATS that the Redis ACL model cannot express (so treat console_admin's
 # password as a PRIVILEGED secret): `+config|set` still allows CONFIG SET of ANY

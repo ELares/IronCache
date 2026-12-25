@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Connection + server-admin command handlers split out of `dispatch.rs` (#625): PING/ECHO/LOLWUT,
-//! the SAVE/BGSAVE/LASTSAVE + SHUTDOWN + WAIT no-persistence fallbacks, HELLO + AUTH + SELECT, and
-//! COMMAND / COMMAND GETKEYS. Each is a self-contained handler returning a RESP `Value`. The commands
-//! about clients are in [`crate::cmd_client`].
+//! the SAVE/BGSAVE/LASTSAVE + SHUTDOWN + WAIT no-persistence fallbacks, and HELLO + AUTH + SELECT. Each
+//! is a self-contained handler returning a RESP `Value`. The commands about clients are in
+//! [`crate::cmd_client`].
 
 use super::{ServerContext, ascii_upper, parse_int_arg};
 use crate::cmd_client::client_name;
-use crate::command_spec;
 use crate::conn::ConnState;
 use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
 
@@ -51,6 +50,8 @@ pub(crate) fn cmd_lolwut(req: &Request) -> Value {
 /// there is nothing to dump through the storage waist. Redis replies `+OK` to a successful SAVE;
 /// with persistence off a SAVE is a no-op success (there is no on-disk target). The cross-shard
 /// dump + manifest commit is the binary serve layer's job (it holds the concrete stores).
+///
+/// `SAVE HANDOFF` is an error here: whoever sends it waits for a snapshot.
 pub(crate) fn cmd_persist_save_fallback(req: &Request) -> Value {
     if req.args.len() != 1 {
         return Value::error(ErrorReply::wrong_arity("save"));
@@ -327,135 +328,4 @@ pub(crate) fn cmd_select(ctx: &ServerContext, state: &mut ConnState, req: &Reque
     }
     state.db = idx as u32;
     Value::ok()
-}
-
-/// `COMMAND [COUNT|INFO|DOCS|LIST|GETKEYS|...]` command introspection (PROTOCOL.md, #158).
-///
-/// CLUSTER-AWARE CLIENTS need a REAL command table here: a `RedisCluster` (redis-py), go-redis, or
-/// ioredis calls bare `COMMAND` at connect to learn each command's key positions so it can compute
-/// the slot of a command's keys and route to the owning node. The prior PR-1 stub returned an EMPTY
-/// table, which made redis-py raise `"<CMD> command doesn't exist in Redis commands"` and refuse to
-/// route ANY keyed op against a cluster. We now project the real table from the single-source
-/// [`command_spec`] registry. The SINGLE-NODE path is functionally unaffected (a non-cluster client
-/// does not consult the command table to route), so this is purely additive correctness.
-pub(crate) fn cmd_command(req: &Request) -> Value {
-    if req.args.len() == 1 {
-        // Bare COMMAND: the full command table, one flat entry per client-visible command.
-        let entries = command_spec::CLIENT_COMMAND_NAMES
-            .iter()
-            .filter_map(|name| command_spec::spec_of(name).map(command_table_entry))
-            .collect();
-        return Value::Array(Some(entries));
-    }
-    let sub = ascii_upper(&req.args[1]);
-    match sub.as_slice() {
-        // COUNT: the number of client-visible commands (the real count, not 0).
-        b"COUNT" => Value::Integer(command_spec::CLIENT_COMMAND_NAMES.len() as i64),
-        // LIST: a flat array of every command name (lowercased, as Redis renders names).
-        b"LIST" => Value::Array(Some(
-            command_spec::CLIENT_COMMAND_NAMES
-                .iter()
-                .map(|n| Value::bulk(n.to_ascii_lowercase()))
-                .collect(),
-        )),
-        // INFO [name ...]: one table entry per requested command (NULL array element for an
-        // unknown name, matching Redis). Bare `COMMAND INFO` (no names) returns the full table.
-        b"INFO" => {
-            if req.args.len() == 2 {
-                let entries = command_spec::CLIENT_COMMAND_NAMES
-                    .iter()
-                    .filter_map(|name| command_spec::spec_of(name).map(command_table_entry))
-                    .collect();
-                return Value::Array(Some(entries));
-            }
-            let entries = req.args[2..]
-                .iter()
-                .map(|name| {
-                    let upper = name.to_ascii_uppercase();
-                    command_spec::spec_of(&upper).map_or(Value::Array(None), command_table_entry)
-                })
-                .collect();
-            Value::Array(Some(entries))
-        }
-        // GETKEYS <command> [args ...]: extract the routable keys of the supplied command line via
-        // the registry's key-spec (the SAME extraction the router uses). This is what a cluster
-        // client falls back to for a `movablekeys` command. Errors match Redis's classes.
-        b"GETKEYS" => cmd_command_getkeys(req),
-        // DOCS: an empty map is well-formed and accepted by clients at startup. (A full DOCS body
-        // -- summaries/since/group -- is not needed for routing; clients tolerate an empty map.)
-        b"DOCS" => Value::Map(vec![]),
-        // Any other subcommand: an empty, well-formed array (COMMAND is probed at client startup
-        // with assorted subcommands; an empty array is more tolerant than an error).
-        _ => Value::Array(Some(vec![])),
-    }
-}
-
-/// One `COMMAND` table entry for a [`command_spec::CommandSpec`], as the Redis flat array
-/// `[name, arity, [flags], first_key, last_key, step, [acl-cats], [tips], [key-specs], [subcmds]]`
-/// (#158). A cluster client reads `name`/`arity`/`flags`/`first_key`/`last_key`/`step` to route;
-/// the trailing three (acl-cats/tips/key-specs/subcommands) are emitted EMPTY (well-formed and
-/// tolerated -- redis-py reads them only when present).
-///
-/// `arity` follows the Redis encoding: a POSITIVE n for `Exact(n)`, a NEGATIVE -n for `Min(n)`.
-/// `flags` carry the routing-relevant set: `write`/`readonly`, `denyoom`, and `movablekeys` for a
-/// command whose keys are option/numkeys-dependent (so the client falls back to `COMMAND GETKEYS`).
-fn command_table_entry(spec: &command_spec::CommandSpec) -> Value {
-    let arity = match spec.arity {
-        // Redis arity encoding: positive n = exactly n total args; negative -n = at least n.
-        command_spec::Arity::Exact(n) => i64::try_from(n).unwrap_or(i64::MAX),
-        command_spec::Arity::Min(n) => -i64::try_from(n).unwrap_or(i64::MAX),
-    };
-    let (first_key, last_key, step, movable) = command_spec::command_key_positions(spec);
-    let mut flags: Vec<Value> = Vec::new();
-    flags.push(Value::simple(if spec.is_write {
-        "write"
-    } else {
-        "readonly"
-    }));
-    if spec.denyoom {
-        flags.push(Value::simple("denyoom"));
-    }
-    if movable {
-        flags.push(Value::simple("movablekeys"));
-    }
-    Value::Array(Some(vec![
-        Value::bulk(spec.name.to_ascii_lowercase()),
-        Value::Integer(arity),
-        Value::Array(Some(flags)),
-        Value::Integer(first_key),
-        Value::Integer(last_key),
-        Value::Integer(step),
-        // acl-categories, tips, key-specs, subcommands: empty (well-formed; not needed for routing).
-        Value::Array(Some(vec![])),
-        Value::Array(Some(vec![])),
-        Value::Array(Some(vec![])),
-        Value::Array(Some(vec![])),
-    ]))
-}
-
-/// `COMMAND GETKEYS <command> [arg ...]` -> the routable keys of the supplied command line (#158).
-/// Reuses the registry's [`command_spec::extract_keys`] (the SAME key extraction the cluster router
-/// uses), so a cluster client's movable-key fallback agrees byte-for-byte with how the server would
-/// route. Redis error parity: a missing inner command line is `wrong_arity`; an unknown inner
-/// command is `Invalid command specified`; a known command with no key args is the
-/// `command_no_key_args` message.
-pub(crate) fn cmd_command_getkeys(req: &Request) -> Value {
-    if req.args.len() < 3 {
-        return Value::error(ErrorReply::wrong_arity("command|getkeys"));
-    }
-    // Build the inner request (the command + its args) the extraction operates on: args[2..].
-    let inner = Request {
-        args: req.args[2..].to_vec(),
-    };
-    let upper = ascii_upper(&inner.args[0]);
-    let Some(spec) = command_spec::spec_of(&upper) else {
-        return Value::error(ErrorReply::err("Invalid command specified"));
-    };
-    match command_spec::extract_keys(spec.key_spec, &inner) {
-        crate::route::KeySpec::None => Value::error(ErrorReply::command_no_key_args()),
-        crate::route::KeySpec::One(k) => Value::Array(Some(vec![Value::bulk(k.to_vec())])),
-        crate::route::KeySpec::Many(keys) => Value::Array(Some(
-            keys.into_iter().map(|k| Value::bulk(k.to_vec())).collect(),
-        )),
-    }
 }

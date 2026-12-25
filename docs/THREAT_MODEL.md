@@ -39,6 +39,9 @@ IMPLEMENTED on main:
 - THE AUTH/ACL CHOKEPOINT: the NOAUTH + permission check is hoisted to the single
   router entry point, so cross-shard fan-out, whole-keyspace, and CLUSTER-mutator paths
   are all gated (no bypass).
+- Web requests: a page in the browser of somebody inside the network can send a request to
+  any port. `POST`, and the `Host:` line of every other request, close the connection, so
+  that nothing in the request is taken for a command (PROTOCOL.md).
 - Client TLS: embedded rustls (ring backend, TLS 1.2/1.3 floor, SSLv3/1.0/1.1 refused),
   opt-in (`tls = on` + cert/key), with a bounded handshake (slow-loris guard).
 - Cluster transport: TLS + a shared `cluster_secret` handshake (constant-time) on the

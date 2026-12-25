@@ -69,9 +69,7 @@ pub struct CmdStat {
     pub calls: u64,
     /// Total microseconds spent across those executions (Redis `usec`).
     pub usec: u64,
-    /// Executions REJECTED before the command body ran (Redis `rejected_calls`). IronCache does
-    /// not yet split pre-execution rejections from in-command failures at this layer, so this is
-    /// reported as 0 (a documented approximation; the field shape is exact so parsers are happy).
+    /// How often it was refused before it ran (Redis `rejected_calls`). `calls` does not count these.
     pub rejected_calls: u64,
     /// Executions that ran but returned an ERROR reply (Redis `failed_calls`).
     pub failed_calls: u64,
@@ -232,13 +230,9 @@ impl LatencyHistogram {
     }
 }
 
-/// The capacity of a shard's per-command COMMANDSTATS table (#527): one atomic [`CmdStatCell`]
-/// SLOT per client command, indexed by the server's STABLE command ordinal (its position in the
-/// server's client-command list). Sized with headroom over the ~200 client commands; the server
-/// asserts its command count fits (`command_stat_slots_fit_the_registry`). Slots the server never
-/// indexes stay zero, so the node-wide rollup + render simply skip them. This crate does not know
-/// the command NAMES (it is below the server in the dep graph), only the opaque ordinal.
-pub const COMMAND_STAT_SLOTS: usize = 256;
+/// For how many commands a shard can count (INFO `COMMANDSTATS`), each subcommand being one of its own.
+/// Which number stands for which command only the server knows; it checks that there is room for all.
+pub const COMMAND_STAT_SLOTS: usize = 512;
 
 /// How many kinds of errors a shard can count (INFO `ERRORSTATS`). As with the commands, only the server
 /// knows what they are called.
@@ -248,9 +242,7 @@ pub const ERROR_STAT_SLOTS: usize = 32;
 /// one per command SLOT in a [`ShardCountersCell`]. Written ONLY by the owning shard's serve loop
 /// (uncontended `Relaxed` adds -- the SAME single-increment the counters use, no lock and no
 /// allocation) and READ across threads by the node-wide INFO COMMANDSTATS rollup
-/// ([`MetricsRegistry::aggregate_command_stats`]). `rejected_calls` is not yet split out at this
-/// layer (a documented approximation, matching [`CmdStat`]), so only `calls`/`usec`/`failed_calls`
-/// are ever bumped; the reset zeroes all four.
+/// ([`MetricsRegistry::aggregate_command_stats`]).
 #[derive(Debug, Default)]
 struct CmdStatCell {
     calls: AtomicU64,
@@ -656,13 +648,16 @@ impl ShardCounters {
 
     /// Record one executed command into this shard's per-command COMMANDSTATS slot (#527): ONE
     /// `Relaxed` calls-increment + a usec add (+ a failed-increment on an error reply), the
-    /// per-command analog of [`Self::observe_latency`]. `index` is the server's STABLE command
-    /// ordinal; an out-of-range index (never produced by the server's ordinal map) is a defensive
-    /// no-op. No lock, no allocation on the hot path -- the slot is pre-allocated.
-    pub fn on_command_stat(&self, index: usize, usec: u64, failed: bool) {
-        if let Some(slot) = self.cell.cmd_stats.get(index) {
-            slot.record(usec, failed);
-        }
+    /// per-command analog of [`Self::observe_latency`]. `number` is that of the command, below
+    /// [`COMMAND_STAT_SLOTS`]. No lock, no allocation on the hot path -- the slot is pre-allocated.
+    pub fn on_command_stat(&self, number: usize, usec: u64, failed: bool) {
+        self.cell.cmd_stats[number].record(usec, failed);
+    }
+
+    /// Count a command that was refused before it ran.
+    pub fn on_command_refused(&self, number: usize) {
+        let refused = &self.cell.cmd_stats[number].rejected_calls;
+        refused.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count an error that a client is sent. `kind` is below [`ERROR_STAT_SLOTS`].

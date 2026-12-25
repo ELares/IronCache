@@ -385,8 +385,10 @@ mod tests {
             let one_key = matches!(
                 spec.key_spec,
                 KeySpecKind::NoKeys
+                    | KeySpecKind::ShardChannel
+                    | KeySpecKind::ShardChannels
                     | KeySpecKind::Arg1
-                    | KeySpecKind::ObjectArg2
+                    | KeySpecKind::Arg2
                     | KeySpecKind::Arg2After(_)
             );
             // WATCH goes to the shards of its keys on a path of its own.

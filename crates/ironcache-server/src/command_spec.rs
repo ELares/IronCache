@@ -1,30 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The SINGLE source of truth for per-command DATA attributes (#89).
 //!
-//! Before this module, a command's metadata was spread across SEVERAL hand-synced
-//! per-command tables that had to be edited in lockstep: the queue-time arity table
-//! ([`crate::cmd_txn::arity_of`]), the cross-shard routing class
-//! ([`crate::route::classify`]), the key-extraction pattern
-//! ([`crate::route::command_keys`]), the `maxmemory` denyoom set
-//! ([`crate::admission::is_denyoom`]), and the MULTI queue-gate control set
-//! (`dispatch.rs`). Keeping six tables in agreement by hand (guarded only by a dual
-//! 148-entry cross-check array) was the worst hand-sync debt in the server.
+//! There is ONE [`CommandSpec`] per command, looked up by [`spec_of`]: how many words it takes, its
+//! cross-shard routing class ([`crate::route::classify`]), where its keys are
+//! ([`crate::route::command_keys`]), whether it is refused over the `maxmemory` limit
+//! ([`crate::admission::is_denyoom`]), whether a `MULTI` queues it, and whether it writes. The
+//! functions named here are THIN WRAPPERS that read this registry, so they cannot drift from each
+//! other. Subcommands have a table of their own ([`crate::subcommands`]).
 //!
-//! This module collapses those DATA attributes into ONE [`CommandSpec`] per command,
-//! looked up by [`spec_of`]. The legacy functions are now THIN WRAPPERS that read this
-//! registry, so their call sites and signatures are unchanged but they can no longer
-//! drift from each other: there is exactly one place to edit a command's arity, class,
-//! key spec, denyoom flag, or control flag.
+//! [`check`] is what a command of a client has to pass before anything else looks at it.
 //!
 //! ## What stays a match arm (NOT data)
 //!
 //! The dispatch HANDLER (cmd -> the function that runs the command) cannot be const
 //! data: the handlers have varied signatures (some take the clock, some draw an RNG seed,
 //! some take `ctx`), so the dispatch match arms in `dispatch.rs` STAY as match arms.
-//! This registry is the source for every command's DATA attributes; the dispatch
-//! handler match is the ONE remaining hand-sync, and it is cross-checked against this
-//! registry by `crate::cmd_txn::tests::table_covers_every_dispatch_arm` (a single
-//! registry-vs-dispatch-arm check, which replaces the old dual hand-listed arrays).
+//! `tests/command_table.rs` of the `ironcache` crate asks a server for everything that is in
+//! the tables, so none can be without a handler.
 //!
 //! ## Determinism (ADR-0003)
 //!
@@ -36,42 +28,41 @@
 #![forbid(unsafe_code)]
 
 use crate::route::KeySpec;
-use ironcache_protocol::{ErrorCode, Request};
+use crate::subcommands::{SubcommandSpec, full_name, no_such, subcommand_spec, subcommands_of};
+use ironcache_protocol::{ErrorReply, Request};
 
 /// The INTERNAL token the cross-shard coordinator uses to fan a PUBLISH out to every shard's
 /// LOCAL subscriber table (SERVER_PUSH.md #20 / COORDINATOR.md #107, PR 91a). NOT a client
-/// command: the serve-loop router gates it so a client sending it gets `unknown command`; only
+/// command: a client sending it gets `unknown command` ([`check`]); only
 /// the coordinator issues it (broadcasting `__ICPUBLISH <channel> <payload>` to peer shards, each
 /// of which delivers to its local
 /// subscribers and returns the local receiver count). It is in the [`spec_of`] registry so
-/// the registry-vs-dispatch cross-check stays exact and `classify` returns `AlwaysHome` (it
+/// `classify` returns `AlwaysHome` (it
 /// has no routable key; the coordinator dispatches it directly, never through the router's
 /// keyed branches).
 pub const ICPUBLISH: &[u8] = b"__ICPUBLISH";
 
 /// The INTERNAL token the cross-shard coordinator uses to deliver a SHARDED publish (#410), the
-/// SPUBLISH analog of [`ICPUBLISH`]. NOT a client command (the serve-loop router gates it like
-/// `__ICPUBLISH`): the coordinator broadcasts `__ICSPUBLISH <channel> <payload>` to every shard,
+/// SPUBLISH analog of [`ICPUBLISH`]. NOT a client command, like that
+/// one: the coordinator broadcasts `__ICSPUBLISH <channel> <payload>` to every shard,
 /// each of which delivers to its LOCAL SHARD-channel subscribers (the `shard_channels` table,
 /// NOT `channels`, and with NO pattern delivery) and returns its local receiver count. In the
-/// [`spec_of`] registry (`AlwaysHome`, no routable key) so the registry-vs-dispatch cross-check
-/// stays exact.
+/// [`spec_of`] registry (`AlwaysHome`, no routable key).
 pub const ICSPUBLISH: &[u8] = b"__ICSPUBLISH";
 
 /// The INTERNAL token the cross-shard coordinator uses to gather PUBSUB introspection from every
 /// shard's LOCAL subscription table (SERVER_PUSH.md #20 / COORDINATOR.md #107, PR 91b). NOT a
-/// client command: the serve-loop router gates it (like `__ICPUBLISH`) so a client sending it
+/// client command: like for `__ICPUBLISH`, a client sending it
 /// gets `unknown command`; only the coordinator issues it (broadcasting
 /// `__ICPUBSUB <subcommand> [args]` to peer shards, each of which returns its LOCAL partial --
 /// channel names / per-channel counts / pattern names -- which the home core merges per
-/// subcommand). It is in the [`spec_of`] registry so the registry-vs-dispatch cross-check stays
-/// exact and `classify` returns `AlwaysHome` (it has no routable key; the coordinator dispatches
-/// it directly, never through the router's keyed branches).
+/// subcommand). It is in the [`spec_of`] registry so `classify` returns `AlwaysHome` (it has no
+/// routable key; the coordinator dispatches it directly, never through the router's keyed branches).
 pub const ICPUBSUB: &[u8] = b"__ICPUBSUB";
 
 /// The INTERNAL token the cross-shard coordinator uses to ask the shard that OWNS a key whether
 /// that key is PRESENT and LIVE (HA-6 online slot migration on a MULTI-SHARD node, COORDINATOR.md
-/// #107). NOT a client command: the serve-loop router gates it (like `__ICPUBLISH`) so a client
+/// #107). NOT a client command: like for `__ICPUBLISH`, a client
 /// sending it gets `unknown command`; only the coordinator issues it (`__ICEXISTS <key>` to the
 /// key's owner shard, which replies `:1` / `:0` from a pure
 /// [`crate::route`]-routed `contains_live` read -- never reaping, never folding a counter).
@@ -81,15 +72,14 @@ pub const ICPUBSUB: &[u8] = b"__ICPUBSUB";
 /// `classify` or the dispatch-arm match (the migration source builds + sends it itself, and the
 /// owner shard's drain loop answers it in `run_remote` BEFORE any keyed dispatch). `spec_of`
 /// therefore returns `None` for it (an unknown token), exactly as for any unregistered byte
-/// string, so the registry-vs-dispatch cross-check is untouched.
+/// string.
 pub const ICEXISTS: &[u8] = b"__ICEXISTS";
 
 /// The INTERNAL whole-keyspace verbs the cross-shard coordinator uses for the per-shard halves of
 /// `CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` (#371, SLOT_KEY_ENUMERATION.md). NOT client commands:
-/// the serve-loop router rewrites a CLUSTER slot-scan into one of these and fans it out, and the
-/// internal-verb client gate rejects a client that sends them directly. Like [`ICEXISTS`] they are
-/// DELIBERATELY ABSENT from the [`spec_of`] registry (dispatched only via the whole-keyspace fan-out,
-/// which allow-lists them in its defense check), so the registry-vs-dispatch cross-check is untouched.
+/// the serve-loop router rewrites a CLUSTER slot-scan into one of these and fans it out. Like
+/// [`ICEXISTS`] they are DELIBERATELY ABSENT from the [`spec_of`] registry (dispatched only via the
+/// whole-keyspace fan-out, which allow-lists them in its defense check).
 pub const ICCOUNTKEYSINSLOT: &[u8] = b"__ICCOUNTKEYSINSLOT";
 /// See [`ICCOUNTKEYSINSLOT`]; this is the `GETKEYSINSLOT` (collect up to `<count>` keys) half.
 pub const ICGETKEYSINSLOT: &[u8] = b"__ICGETKEYSINSLOT";
@@ -101,16 +91,15 @@ pub const ICGETKEYSINSLOT: &[u8] = b"__ICGETKEYSINSLOT";
 /// for each of its databases that is not empty: those of `ironcache_observe::KeyspaceDbLine`. NOT a
 /// client command: like [`ICCOUNTKEYSINSLOT`]/[`ICGETKEYSINSLOT`] it is DELIBERATELY ABSENT from the
 /// [`spec_of`] registry (dispatched only via the whole-keyspace fan-out, which allow-lists it in
-/// its defense check), so the registry-vs-dispatch cross-check is untouched.
+/// its defense check).
 pub const ICINFOKEYSPACE: &[u8] = b"__ICINFOKEYSPACE";
 
-/// The queue-time arity rule for a known command, mirroring the `arity` field of the
+/// How many words a command takes, mirroring the `arity` field of the
 /// Redis command table (src/commands.def). Redis encodes arity as a single signed int:
 /// a POSITIVE `n` means EXACTLY `n` total arguments (command token included); a NEGATIVE
-/// `-n` means AT LEAST `n`. We split that into two explicit variants.
-///
-/// This enum is the canonical home of the arity rule; [`crate::cmd_txn`] re-exports it so
-/// existing `use cmd_txn::Arity` paths and the `queue_validate` arity gate keep working.
+/// `-n` means AT LEAST `n`. We split that into two explicit variants. This is the COARSE check
+/// before a command runs or is queued; the finer validation of options and pairs is the
+/// handler's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arity {
     /// Exactly `n` arguments total (the command token counts as one).
@@ -201,14 +190,19 @@ pub enum KeySpecKind {
     /// dest=`args[1]`, `numkeys` at `args[2]`, source keys=`args[3..3+numkeys]`; the dest
     /// joins the routed set (ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE).
     ZstoreDestNumkeysAtArg2,
-    /// OBJECT `<subcommand> <key>`: the key is `args[2]` (the subcommand is `args[1]`).
-    ObjectArg2,
+    /// The single key is `args[2]` (OBJECT, PFDEBUG: `args[1]` is the subcommand).
+    Arg2,
     /// SORT `<key> [...options... [STORE dest]]`: the source key is `args[1]`, PLUS the
     /// STORE destination key (the arg after a `STORE` token) when present. The BY/GET
     /// PATTERN keys are NOT extracted (Redis's SORT getkeys returns only the source + the
     /// STORE dest; the BY/GET patterns are substituted at run time and are not key args).
     /// `SORT_RO` has no STORE, so it always yields just the source key.
     SortKeys,
+    /// No key, but `args[1]` is the channel of a sharded message (SPUBLISH). A cluster client finds the node
+    /// for it as it does for a key, so `COMMAND` shows where it is.
+    ShardChannel,
+    /// The same with a channel in each of `args[1..]` (SSUBSCRIBE/SUNSUBSCRIBE).
+    ShardChannels,
 }
 
 /// The SINGLE per-command record: all the DATA attributes that used to live in separate
@@ -218,7 +212,7 @@ pub enum KeySpecKind {
 pub struct CommandSpec {
     /// The UPPERCASE command token, e.g. `b"GET"`.
     pub name: &'static [u8],
-    /// The queue-time arity rule (src/commands.def).
+    /// How many words it takes (src/commands.def).
     pub arity: Arity,
     /// The cross-shard routing class.
     pub class: CommandClass,
@@ -272,411 +266,81 @@ pub fn is_write(cmd_upper: &[u8]) -> bool {
 ///   The control verbs (MULTI/EXEC/DISCARD/WATCH/...) are handled by their own arms; EXEC is gated
 ///   above, and the rest are non-writes.
 ///
+/// * `PUBLISH` and `SPUBLISH` change no key, but a pause holds them as in Redis.
+///
 /// CONSERVATIVE by construction: an UNKNOWN command is a write via [`is_write`], and EXEC is treated
 /// as a write whenever its queue holds even one write, so no write slips past a WRITE pause.
 #[must_use]
 pub fn request_is_write_for_pause(cmd_upper: &[u8], in_multi: bool, queued: &[Request]) -> bool {
+    let is_held = |cmd: &[u8]| is_write(cmd) || matches!(cmd, b"PUBLISH" | b"SPUBLISH");
     // EXEC: a write iff the staged batch holds any write. spec_of(EXEC).control == true, so EXEC is
     // reached here even while `in_multi`.
     if cmd_upper == b"EXEC" {
         return queued
             .iter()
-            .any(|q| is_write(&q.command().to_ascii_uppercase()));
+            .any(|q| is_held(&q.command().to_ascii_uppercase()));
     }
     // A command being QUEUED inside an open MULTI does not execute now (only EXEC runs the batch), so
     // it is not held here. The transaction-control verbs (which bypass queueing) are non-writes and
-    // fall through to `is_write` below as false.
+    // fall through to `is_held` below as false.
     if in_multi {
         return false;
     }
     // ACL is not one: an administrator must be able to lock somebody out during a pause.
-    is_write(cmd_upper)
+    is_held(cmd_upper)
 }
 
-/// One SUBCOMMAND record of a CONTAINER command (CLUSTER / CONFIG / CLIENT / SLOWLOG today;
-/// ACL / COMMAND can be added later) for PER-SUBCOMMAND ACL (Redis 7 `+cluster|slots`). It carries
-/// only the attributes the ACL layer needs to grant a subcommand independently of its
-/// container: the @write flag (whether the subcommand mutates the keyspace) and the
-/// @admin / @dangerous flags. The category derivation that reads these lives in
-/// [`crate::acl::categories::subcommand_category_bits`].
+/// Whether `request` can run at all: there is such a command, and such a subcommand if it needs one, and the
+/// number of words is right. `cmd_upper` is its first word in upper case.
 ///
-/// This is DELIBERATELY separate from [`CommandSpec`]: a container's bare-command categories
-/// (e.g. `category_bits(b"CLUSTER")` = `{Admin, Dangerous, Slow}`) are UNCHANGED, so the
-/// no-subcommand path stays byte-identical; only an explicit `cmd|sub` rule or a narrowed
-/// user invoking a recognized subcommand consults this table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SubcommandSpec {
-    /// The UPPERCASE subcommand token, e.g. `b"SLOTS"`.
-    pub name: &'static [u8],
-    /// `true` iff this subcommand MUTATES the keyspace (the @write derivation). Every CLUSTER
-    /// subcommand touches NO key, so all are `false`; the field exists for a future container
-    /// whose subcommand writes (so the ACL @write/@read derivation has a single source).
-    pub is_write: bool,
-    /// `true` iff this subcommand carries the `@admin` category.
-    pub admin: bool,
-    /// `true` iff this subcommand carries the `@dangerous` category.
-    pub dangerous: bool,
-}
-
-impl SubcommandSpec {
-    /// One that neither is dangerous nor writes anything.
-    const fn for_everybody(name: &'static [u8]) -> Self {
-        SubcommandSpec {
-            name,
-            is_write: false,
-            admin: false,
-            dangerous: false,
+/// Every command of a client is asked this once, before anybody looks at its keys, at the rights of the
+/// client or at an open transaction. So whoever runs it finds as many words as the tables say.
+///
+/// # Errors
+///
+/// The reply if it cannot run, which is the same as Redis's.
+pub fn check(cmd_upper: &[u8], request: &Request) -> Result<&'static CommandSpec, ErrorReply> {
+    let Some(spec) = client_spec(cmd_upper) else {
+        return Err(unknown_command(cmd_upper, request));
+    };
+    let subcommand = match request.args.get(1) {
+        Some(word) if !subcommands_of(cmd_upper).is_empty() => {
+            let Some(sub) = subcommand_spec(cmd_upper, word) else {
+                return Err(no_such(request));
+            };
+            Some(sub)
         }
-    }
-
-    /// One in `@admin` and `@dangerous` that writes nothing.
-    const fn for_admins(name: &'static [u8]) -> Self {
-        SubcommandSpec {
-            name,
-            is_write: false,
-            admin: true,
-            dangerous: true,
-        }
-    }
-}
-
-/// The CLUSTER subcommand table, TRANSCRIBED from the authoritative dispatch arms in
-/// [`crate::cmd_cluster::cmd_cluster`] (the read / mutate / deferred split) so ACL and dispatch
-/// can never disagree on which token is which.
-///
-/// ============================ CO-EDIT CONTRACT (READ THIS) ============================
-/// THREE artifacts encode the SAME CLUSTER subcommand split and MUST be edited together:
-/// (A) the `match sub` arms in [`crate::cmd_cluster::cmd_cluster`] (cmd_cluster.rs), which decide
-/// whether a subcommand EXISTS and whether it READS or MUTATES; (B) THIS table, the ACL view that
-/// carries each entry's `admin` / `dangerous` flags; (C) the `expected_reads` /
-/// `expected_mutators` hand-lists in the `cluster_subcommand_table_matches_dispatch_arms` pin
-/// test (the tests module below). The pin test asserts (B) == (C); it CANNOT parse the dispatch
-/// arms (A) at runtime, so keeping (A) in sync with (B) and (C) is a HUMAN obligation enforced by
-/// this contract, not by the compiler.
-///
-/// SECURITY BOUNDARY: the read-vs-mutator classification here IS the ACL escalation boundary. A
-/// subcommand tagged `admin: false, dangerous: false` (a "read") whose cmd_cluster dispatch
-/// ACTUALLY MUTATES the slot map / node table would let a `-@dangerous +cluster|<x>` user reshape
-/// the cluster -- a silent privilege escalation. When you add or reclassify a CLUSTER subcommand,
-/// re-confirm against the cmd_cluster.rs arm that every `admin/dangerous: false` entry only READS.
-/// =====================================================================================
-///
-/// * Reads / introspection (`admin: false, dangerous: false`): KEYSLOT, MYID, INFO, SLOTS,
-///   SHARDS, NODES, COUNTKEYSINSLOT, GETKEYSINSLOT, HELP.
-/// * Mutators + deferred (`admin: true, dangerous: true`): ADDSLOTS, DELSLOTS, ADDSLOTSRANGE,
-///   DELSLOTSRANGE, SETSLOT, FLUSHSLOTS, MEET, FORGET, BUMPEPOCH, SET-CONFIG-EPOCH, REPLICATE,
-///   FAILOVER, RESET.
-///
-/// `is_write` is `false` for all (a CLUSTER subcommand touches no key; it mutates only the
-/// cluster topology, which the @admin / @dangerous flags govern).
-const CLUSTER_SUBCOMMANDS: &[SubcommandSpec] = &[
-    // -- Read / introspection subcommands: NOT @admin, NOT @dangerous (a cluster-mode client
-    // needs these to route, so they can be granted without the mutators).
-    SubcommandSpec {
-        name: b"KEYSLOT",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"MYID",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"INFO",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"SLOTS",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"SHARDS",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"NODES",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"COUNTKEYSINSLOT",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"GETKEYSINSLOT",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    SubcommandSpec {
-        name: b"HELP",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-    // -- Mutator + deferred subcommands: @admin + @dangerous (they reshape the slot map / the
-    // node table, or are the deferred replication / failover / reset verbs). A `-@dangerous`
-    // user is NOPERM on every one of these even with `+@all`.
-    SubcommandSpec {
-        name: b"ADDSLOTS",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"DELSLOTS",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"ADDSLOTSRANGE",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"DELSLOTSRANGE",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"SETSLOT",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"FLUSHSLOTS",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"MEET",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"FORGET",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"BUMPEPOCH",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"SET-CONFIG-EPOCH",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"REPLICATE",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"FAILOVER",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"RESET",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    // REBALANCE (#371) is a DRY-RUN planner today (it mutates nothing), but it is the entry point
-    // to a future slot-moving APPLY, so it is admin/dangerous-tier now to avoid an ACL
-    // reclassification when APPLY lands.
-    SubcommandSpec {
-        name: b"REBALANCE",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-];
-
-/// The CONFIG subcommand table, TRANSCRIBED from the authoritative dispatch arms in
-/// [`crate::cmd_config::cmd_config`] (cmd_config.rs).
-///
-/// ============================ CO-EDIT CONTRACT (READ THIS) ============================
-/// THREE artifacts encode the SAME CONFIG subcommand set and MUST be edited together:
-/// (A) the `match sub` arms in [`crate::cmd_config::cmd_config`] (cmd_config.rs), which decide
-/// which subcommands EXIST; (B) THIS table, the ACL view that carries each entry's `admin` /
-/// `dangerous` flags; (C) the `non_dangerous` / `dangerous` hand-lists in the
-/// `config_subcommand_table_matches_dispatch_arms` pin test. The pin test asserts (B) == (C); it
-/// CANNOT parse the dispatch arms (A) at runtime, so keeping (A) in sync with (B) and (C) is a
-/// HUMAN obligation enforced by this contract, not by the compiler.
-///
-/// SECURITY BOUNDARY: in Redis 7 the four operative CONFIG subcommands GET / SET / REWRITE /
-/// RESETSTAT are ALL `@admin @slow @dangerous` (verified against `redis-server`
-/// `COMMAND INFO config|<sub>`); CONFIG HELP alone is `@slow` (NOT admin/dangerous). So the
-/// per-subcommand VALUE is granularity, NOT a read/mutate split among the operative four:
-/// `-@dangerous` denies every operative CONFIG subcommand, and `+config|get` then re-allows ONLY
-/// `CONFIG GET` (the read half) while `CONFIG SET` (the mutate half) stays denied. `is_write` is
-/// `false` for all (CONFIG touches no key; Redis models it `@admin`, not `@write`).
-const CONFIG_SUBCOMMANDS: &[SubcommandSpec] = &[
-    // GET / SET / REWRITE / RESETSTAT: @admin @slow @dangerous (operative; all denied by -@dangerous).
-    SubcommandSpec {
-        name: b"GET",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"SET",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"REWRITE",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"RESETSTAT",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    // HELP: @slow only (NOT @admin/@dangerous), so it survives a -@dangerous carve-out.
-    SubcommandSpec {
-        name: b"HELP",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-];
-
-/// The subcommands of `CLIENT`. One that is not in here does not exist: [`crate::cmd_client`] looks here
-/// first, so nobody can use a subcommand without the ACL knowing it.
-///
-/// Who may use them is as in Redis (`COMMAND INFO client|<sub>`), and a mistake would give somebody
-/// rights that they must not have. Two of them are easy to get wrong:
-///   * `LIST` only shows something, but that is the address and the name of everybody else.
-///   * `NO-EVICT` exempts the client from a limit, while `NO-TOUCH` is only about its own reads.
-///
-/// In Redis they are all in `@connection`, too. Here that category is not known for subcommands, so
-/// somebody who has only `+@connection` needs `+client|<sub>` for each of them. That is stricter than
-/// Redis, and never the other way around.
-const CLIENT_SUBCOMMANDS: &[SubcommandSpec] = &[
-    SubcommandSpec::for_everybody(b"CACHING"),
-    SubcommandSpec::for_everybody(b"GETNAME"),
-    SubcommandSpec::for_everybody(b"GETREDIR"),
-    SubcommandSpec::for_everybody(b"HELP"),
-    SubcommandSpec::for_everybody(b"ID"),
-    SubcommandSpec::for_everybody(b"INFO"),
-    SubcommandSpec::for_admins(b"KILL"),
-    SubcommandSpec::for_admins(b"LIST"),
-    SubcommandSpec::for_admins(b"NO-EVICT"),
-    SubcommandSpec::for_everybody(b"NO-TOUCH"),
-    SubcommandSpec::for_admins(b"PAUSE"),
-    SubcommandSpec::for_everybody(b"REPLY"),
-    SubcommandSpec::for_everybody(b"SETINFO"),
-    SubcommandSpec::for_everybody(b"SETNAME"),
-    SubcommandSpec::for_everybody(b"TRACKING"),
-    SubcommandSpec::for_everybody(b"TRACKINGINFO"),
-    SubcommandSpec::for_admins(b"UNBLOCK"),
-    SubcommandSpec::for_admins(b"UNPAUSE"),
-];
-
-/// The SLOWLOG subcommand table, TRANSCRIBED from the authoritative dispatch arms in
-/// [`crate::dispatch`]'s `cmd_slowlog` (dispatch.rs).
-///
-/// ============================ CO-EDIT CONTRACT (READ THIS) ============================
-/// THREE artifacts encode the SAME SLOWLOG subcommand set and MUST be edited together:
-/// (A) the `match sub` arms in `cmd_slowlog` (dispatch.rs), which decide which subcommands EXIST;
-/// (B) THIS table, the ACL view that carries each entry's `admin` / `dangerous` flags; (C) the
-/// `non_dangerous` / `dangerous` hand-lists in the `slowlog_subcommand_table_matches_dispatch_arms`
-/// pin test. The pin test asserts (B) == (C); it CANNOT parse the dispatch arms (A) at runtime, so
-/// keeping (A) in sync with (B) and (C) is a HUMAN obligation enforced by this contract, not by
-/// the compiler.
-///
-/// SECURITY BOUNDARY: in Redis 7 the three operative SLOWLOG subcommands GET / LEN / RESET are ALL
-/// `@admin @slow @dangerous` (verified against `redis-server` `COMMAND INFO slowlog|<sub>`);
-/// SLOWLOG HELP alone is `@slow`. So, exactly as with CONFIG, the per-subcommand VALUE is
-/// GRANULARITY, not a category split: `-@dangerous` denies every operative SLOWLOG subcommand, and
-/// `+slowlog|get` (or `+slowlog|len`) then re-allows ONLY the read half while `SLOWLOG RESET` (the
-/// log wipe) stays denied. This is what lets a least-privilege monitoring credential read the slow
-/// log without being able to destroy the evidence. NOTE the reads still leak recon (a slowlog
-/// entry's argv can carry key NAMES), which is WHY Redis tags them @dangerous; granting
-/// `+slowlog|get` to a monitor is an informed opt-in, not a free pass. `is_write` is `false` for
-/// all (SLOWLOG touches no key).
-const SLOWLOG_SUBCOMMANDS: &[SubcommandSpec] = &[
-    // GET / LEN / RESET: @admin @slow @dangerous (operative; all denied by -@dangerous).
-    SubcommandSpec {
-        name: b"GET",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"LEN",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    SubcommandSpec {
-        name: b"RESET",
-        is_write: false,
-        admin: true,
-        dangerous: true,
-    },
-    // HELP: @slow only (NOT @admin/@dangerous), so it survives a -@dangerous carve-out.
-    SubcommandSpec {
-        name: b"HELP",
-        is_write: false,
-        admin: false,
-        dangerous: false,
-    },
-];
-
-/// The per-subcommand table for a CONTAINER command `cmd_upper` (UPPERCASE), or `None` for a
-/// command that has no per-subcommand ACL surface. CLUSTER / CONFIG / CLIENT / SLOWLOG have one
-/// today; ACL / COMMAND would each add an arm here (and a `const` table above) when their
-/// subcommands are split. PURE function of the bytes.
-#[must_use]
-pub fn subcommands_of(cmd_upper: &[u8]) -> Option<&'static [SubcommandSpec]> {
-    match cmd_upper {
-        b"CLUSTER" => Some(CLUSTER_SUBCOMMANDS),
-        b"CONFIG" => Some(CONFIG_SUBCOMMANDS),
-        b"CLIENT" => Some(CLIENT_SUBCOMMANDS),
-        b"SLOWLOG" => Some(SLOWLOG_SUBCOMMANDS),
         _ => None,
+    };
+    // An older `ironcache upgrade` sends `SAVE HANDOFF` to the server that it is about to replace. It is not
+    // for anybody else, so the table does not tell of it.
+    let is_handoff = || {
+        cmd_upper == b"SAVE"
+            && matches!(&request.args[..], [_, word] if word.eq_ignore_ascii_case(b"HANDOFF"))
+    };
+    let arity = subcommand.map_or(spec.arity, |sub| sub.arity);
+    if arity.accepts(request.args.len()) || is_handoff() {
+        Ok(spec)
+    } else {
+        Err(ErrorReply::wrong_arity(&full_name(cmd_upper, subcommand)))
     }
 }
 
-/// The [`SubcommandSpec`] for `(cmd_upper, sub_upper)` (both UPPERCASE), or `None` when `cmd` is
-/// not a container OR `sub` is not one of its recognized subcommands. PURE function of the bytes.
+/// [`spec_of`], but only for the commands that a client may use. The shards have some for each other.
 #[must_use]
-pub fn subcommand_spec(cmd_upper: &[u8], sub_upper: &[u8]) -> Option<&'static SubcommandSpec> {
-    subcommands_of(cmd_upper)?
-        .iter()
-        .find(|s| s.name == sub_upper)
+pub fn client_spec(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
+    spec_of(cmd_upper).filter(|_| !cmd_upper.starts_with(b"__IC"))
+}
+
+/// The reply to a command that does not exist.
+fn unknown_command(cmd_upper: &[u8], request: &Request) -> ErrorReply {
+    // Redis has this one. Whoever sends it has not made a typing mistake.
+    if cmd_upper == b"MONITOR" {
+        return ErrorReply::err("MONITOR is not supported");
+    }
+    let name = String::from_utf8_lossy(request.command());
+    let args: Vec<&[u8]> = request.args.iter().skip(1).map(|arg| &arg[..]).collect();
+    ErrorReply::unknown_command(&name, &args)
 }
 
 /// Extract the routing KEY(s) of a command from `req` per its [`KeySpecKind`]
@@ -685,12 +349,14 @@ pub fn subcommand_spec(cmd_upper: &[u8], sub_upper: &[u8]) -> Option<&'static Su
 /// `numkeys` parse, the MSET stride, the BITOP/dest+sources walk), now in one place.
 ///
 /// A malformed/short request (an index past the end, an unparseable `numkeys`) yields
-/// [`KeySpec::None`] so the home handler emits the proper wrong-arity error rather than
+/// [`KeySpec::None`] so the home handler emits the proper error rather than
 /// the routing layer guessing.
 #[must_use]
 pub fn extract_keys(kind: KeySpecKind, req: &Request) -> KeySpec<'_> {
     match kind {
-        KeySpecKind::NoKeys => KeySpec::None,
+        KeySpecKind::NoKeys | KeySpecKind::ShardChannel | KeySpecKind::ShardChannels => {
+            KeySpec::None
+        }
         KeySpecKind::Arg1 => crate::route::single_key(req).map_or(KeySpec::None, KeySpec::One),
         // All of args[1..] are keys.
         KeySpecKind::AllFromArg1 => keys_from(req, 1),
@@ -765,8 +431,7 @@ pub fn extract_keys(kind: KeySpecKind, req: &Request) -> KeySpec<'_> {
             idxs.extend(3..3 + numkeys); // source keys
             keys_at(req, &idxs)
         }
-        // OBJECT <subcommand> <key>: the key is args[2].
-        KeySpecKind::ObjectArg2 => keys_at(req, &[2]),
+        KeySpecKind::Arg2 => keys_at(req, &[2]),
         // SORT <key> [...] [STORE dest]: the source key, plus the destination the command will
         // write to. The BY/GET pattern args are NOT keys. Without STORE it is just the source (One).
         KeySpecKind::SortKeys => {
@@ -837,24 +502,23 @@ fn keys_at<'a>(req: &'a Request, idxs: &[usize]) -> KeySpec<'a> {
 
 /// The [`CommandSpec`] for a known UPPERCASED command token, or `None` if the token is
 /// not a command this server implements. This is THE registry: a single `match` over the
-/// 148 command names, each returning a `&'static CommandSpec` whose every field is the
+/// command names, each returning a `&'static CommandSpec` whose every field is the
 /// single source of truth for that command's arity, class, key spec, denyoom, and control
 /// attributes.
 ///
 /// This is a flat lookup TABLE, so its length (`too_many_lines`) and the many arms
 /// sharing the same field values (`match_same_arms`) are intentional: collapsing
-/// same-valued arms would group unrelated commands and defeat the one-arm-per-command
-/// registry-vs-dispatch cross-check. Both lints are allowed here with that justification
-/// (matching the legacy `arity_of`/`classify` tables this registry replaces).
+/// same-valued arms would group unrelated commands. Both lints are allowed here with that
+/// justification.
 #[allow(clippy::too_many_lines, clippy::match_same_arms)]
 #[must_use]
 pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
     use Arity::{Exact, Min};
     use CommandClass::{AlwaysHome, KeyedMulti, KeyedSingle, WholeKeyspace};
     use KeySpecKind::{
-        AllButLastArg, AllFromArg1, Arg1, Arg2After, BitopDestArg2SourcesFrom3, MsetStrided,
-        MsetexNumkeysStrided, NoKeys, NumkeysAtArg1, NumkeysAtArg2, ObjectArg2, SortKeys,
-        TwoKeysArg1Arg2, ZstoreDestNumkeysAtArg2,
+        AllButLastArg, AllFromArg1, Arg1, Arg2, Arg2After, BitopDestArg2SourcesFrom3, MsetStrided,
+        MsetexNumkeysStrided, NoKeys, NumkeysAtArg1, NumkeysAtArg2, ShardChannel, ShardChannels,
+        SortKeys, TwoKeysArg1Arg2, ZstoreDestNumkeysAtArg2,
     };
     let spec: &'static CommandSpec = match cmd_upper {
         // -- Tier-0 / connection (dispatch.rs). --
@@ -1108,7 +772,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: false,
         },
-        // -- Transaction control (cmd_txn / dispatch). The 6 control verbs (control: true)
+        // -- Transaction control (dispatch_txn). The 6 control verbs (control: true)
         // bypass MULTI queueing; WATCH/UNWATCH arities are -2 / 1 (src/commands.def). --
         b"MULTI" => &CommandSpec {
             name: b"MULTI",
@@ -2007,7 +1671,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             arity: Min(6),
             class: KeyedSingle,
             key_spec: Arg1,
-            denyoom: false,
+            denyoom: true,
             control: false,
             is_write: true,
         },
@@ -2016,7 +1680,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             arity: Min(6),
             class: KeyedSingle,
             key_spec: Arg1,
-            denyoom: false,
+            denyoom: true,
             control: false,
             is_write: true,
         },
@@ -2025,7 +1689,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             arity: Min(6),
             class: KeyedSingle,
             key_spec: Arg1,
-            denyoom: false,
+            denyoom: true,
             control: false,
             is_write: true,
         },
@@ -2034,7 +1698,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             arity: Min(6),
             class: KeyedSingle,
             key_spec: Arg1,
-            denyoom: false,
+            denyoom: true,
             control: false,
             is_write: true,
         },
@@ -2714,16 +2378,16 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             is_write: true,
         },
         // PFDEBUG <sub> <key> (#242 part 3): the HLL introspection verbs (GETREG / ENCODING /
-        // TODENSE). The key is args[2], so it routes like OBJECT (KeyedMulti + ObjectArg2 --
+        // TODENSE). The key is args[2], so it routes like OBJECT (KeyedMulti + Arg2 --
         // KeyedSingle would misroute on args[1], the subcommand). A single key never spans
         // shards, so it always takes the co-located path to that one owner. is_write + denyoom
         // because TODENSE mutates in place and can allocate the 12304-byte dense object; Redis
         // likewise flags PFDEBUG as a write.
         b"PFDEBUG" => &CommandSpec {
             name: b"PFDEBUG",
-            arity: Min(3),
+            arity: Exact(3),
             class: KeyedMulti,
-            key_spec: ObjectArg2,
+            key_spec: Arg2,
             denyoom: true,
             control: false,
             is_write: true,
@@ -2761,7 +2425,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"OBJECT",
             arity: Min(2),
             class: KeyedMulti,
-            key_spec: ObjectArg2,
+            key_spec: Arg2,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2772,8 +2436,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         // shard, and PUBLISH fans out via the coordinator), control: false, denyoom: false.
         // They are in the registry so their arity is validated and `classify` returns
         // AlwaysHome (the router never treats them as keyed/whole-keyspace); the serve loop
-        // intercepts them before dispatch, so they have NO `dispatch_inner` arm and are NOT
-        // in `dispatch_arm_names` (the cross-check enumerates only the dispatch-arm list). --
+        // intercepts them before dispatch, so they have NO `dispatch_inner` arm. --
         b"SUBSCRIBE" => &CommandSpec {
             name: b"SUBSCRIBE",
             arity: Min(2),
@@ -2798,7 +2461,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         // home shard; PUBSUB (arity Min 2: a subcommand is required) fans the introspection
         // gather out via the coordinator. All AlwaysHome (no routable key), control: false,
         // denyoom: false. In the registry so arity validates + `classify` returns AlwaysHome;
-        // intercepted in the serve loop, so NO `dispatch_inner` arm + NOT in `dispatch_arm_names`. --
+        // intercepted in the serve loop, so NO `dispatch_inner` arm. --
         b"PSUBSCRIBE" => &CommandSpec {
             name: b"PSUBSCRIBE",
             arity: Min(2),
@@ -2833,7 +2496,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             key_spec: NoKeys,
             denyoom: false,
             control: false,
-            is_write: true,
+            is_write: false,
         },
         // -- Sharded Pub/Sub (#410; also SERVE-layer routed, NOT `dispatch_inner`). SSUBSCRIBE
         // (arity Min 2) / SUNSUBSCRIBE (arity Min 1, zero-channel unsubscribe-all) register the
@@ -2841,12 +2504,12 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         // AlwaysHome on a single node (the channel-slot -> owner-node routing is a cluster-mode
         // follow-up; node-local delivery is already confined since pub/sub does not cross nodes).
         // In the registry so arity validates + `classify` returns AlwaysHome; intercepted in the
-        // serve loop, so NO `dispatch_inner` arm + NOT in `dispatch_arm_names`. --
+        // serve loop, so NO `dispatch_inner` arm. --
         b"SSUBSCRIBE" => &CommandSpec {
             name: b"SSUBSCRIBE",
             arity: Min(2),
             class: AlwaysHome,
-            key_spec: NoKeys,
+            key_spec: ShardChannels,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2855,7 +2518,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SUNSUBSCRIBE",
             arity: Min(1),
             class: AlwaysHome,
-            key_spec: NoKeys,
+            key_spec: ShardChannels,
             denyoom: false,
             control: false,
             is_write: false,
@@ -2864,18 +2527,16 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             name: b"SPUBLISH",
             arity: Exact(3),
             class: AlwaysHome,
-            key_spec: NoKeys,
+            key_spec: ShardChannel,
             denyoom: false,
             control: false,
-            is_write: true,
+            is_write: false,
         },
         // -- INTERNAL cross-shard SHARDED pub/sub fan-out verb (#410), the SPUBLISH analog of
         // `__ICPUBLISH`. `__ICSPUBLISH <channel> <payload>` delivers to a shard's LOCAL
-        // shard-channel subscribers and returns the local receiver count. AlwaysHome; in the
-        // registry so the cross-check stays exact, but CLIENT-UNREACHABLE (the serve-loop router
-        // rejects a client `__ICSPUBLISH` like `__ICPUBLISH`); only the coordinator issues it.
-        // Arity Exact(3); handled by the coordinator's run_remote pub/sub branch, so absent from
-        // `dispatch_arm_names`. --
+        // shard-channel subscribers and returns the local receiver count. AlwaysHome;
+        // CLIENT-UNREACHABLE ([`check`] does not know it); only the coordinator issues it.
+        // Arity Exact(3); handled by the coordinator's run_remote pub/sub branch. --
         b"__ICSPUBLISH" => &CommandSpec {
             name: b"__ICSPUBLISH",
             arity: Exact(3),
@@ -2887,12 +2548,10 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         },
         // -- INTERNAL cross-shard pub/sub fan-out verb (SERVER_PUSH.md #20 / COORDINATOR.md
         // #107, PR 91a). `__ICPUBLISH <channel> <payload>` delivers to a shard's LOCAL
-        // subscribers and returns the local receiver count. AlwaysHome (no routable key); in
-        // the registry so the cross-check stays exact, but CLIENT-UNREACHABLE: the serve-loop
-        // router rejects a client `__ICPUBLISH` with unknown-command; only the coordinator
+        // subscribers and returns the local receiver count. AlwaysHome (no routable key);
+        // CLIENT-UNREACHABLE ([`check`] does not know it); only the coordinator
         // issues it. Arity Exact(3) (token + channel + payload). It is handled by the
-        // coordinator's run_remote pub/sub branch, NOT a `dispatch_inner` arm, so it is absent
-        // from `dispatch_arm_names`. --
+        // coordinator's run_remote pub/sub branch, NOT a `dispatch_inner` arm. --
         b"__ICPUBLISH" => &CommandSpec {
             name: b"__ICPUBLISH",
             arity: Exact(3),
@@ -2904,12 +2563,10 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         },
         // -- INTERNAL cross-shard PUBSUB-introspection gather verb (SERVER_PUSH.md #20 /
         // COORDINATOR.md #107, PR 91b). `__ICPUBSUB <subcommand> [args]` returns a shard's LOCAL
-        // introspection partial. AlwaysHome (no routable key); in the registry so the cross-check
-        // stays exact, but CLIENT-UNREACHABLE: the serve-loop router rejects a client `__ICPUBSUB`
-        // with unknown-command (the same gate as `__ICPUBLISH`); only the coordinator issues it.
+        // introspection partial. AlwaysHome (no routable key); CLIENT-UNREACHABLE ([`check`] does
+        // not know it); only the coordinator issues it.
         // Arity Min(2) (token + subcommand; NUMSUB carries channels after). It is handled by the
-        // coordinator's run_remote pub/sub branch, NOT a `dispatch_inner` arm, so it too is absent
-        // from `dispatch_arm_names`. --
+        // coordinator's run_remote pub/sub branch, NOT a `dispatch_inner` arm. --
         b"__ICPUBSUB" => &CommandSpec {
             name: b"__ICPUBSUB",
             arity: Min(2),
@@ -2935,7 +2592,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
 /// fixes that without touching the data path.
 ///
 /// The internal cross-shard verbs (`__ICPUBLISH`, `__ICSPUBLISH`, `__ICPUBSUB`) are EXCLUDED: they
-/// are client-unreachable (the serve-loop router rejects a client that sends them), so they must
+/// are client-unreachable ([`check`]), so they must
 /// not appear in the public command table a client builds its routing from. Every other registry
 /// entry is included. The list is asserted to match the registry (minus the internal verbs) by
 /// `tests::client_command_names_match_registry`, so it cannot drift.
@@ -3164,160 +2821,46 @@ pub const CLIENT_COMMAND_NAMES: &[&[u8]] = &[
     b"ASKING",
 ];
 
-/// The STABLE ordinal of a client command in [`CLIENT_COMMAND_NAMES`] (#527), for indexing a shard's
-/// per-command COMMANDSTATS atomic slot ([`ironcache_observe::ShardCounters::on_command_stat`]) so
-/// the node-wide INFO COMMANDSTATS rollup sums each command across shards -- the per-command analog
-/// of what #545 did for the top-level `# Stats`.
-///
-/// Backed by a once-built name->ordinal map so the serve loop's per-command lookup is ONE hash, with
-/// no allocation. `None` for a token not in the client table: an unknown command, or one of the
-/// internal `__IC*` verbs. The ordinals are dense over `[0, CLIENT_COMMAND_NAMES.len())`, which
-/// `command_stat_slots_fit_the_registry` asserts fits [`ironcache_observe::COMMAND_STAT_SLOTS`].
+/// What `COMMAND` says about the places of the keys of a command, or of one of its subcommands: the first one,
+/// the last one (from the end if negative) and the step between them, all 0 if it cannot be said for every
+/// request, and whether a client has to ask `COMMAND GETKEYS` then. A cluster client reads this to find the
+/// node for a command.
 #[must_use]
-pub fn command_stat_index(name: &[u8]) -> Option<usize> {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    static INDEX: OnceLock<HashMap<&'static [u8], usize>> = OnceLock::new();
-    INDEX
-        .get_or_init(|| {
-            CLIENT_COMMAND_NAMES
-                .iter()
-                .enumerate()
-                .map(|(i, &n)| (n, i))
-                .collect()
-        })
-        .get(name)
-        .copied()
-}
-
-/// A command as a number, to be kept where a name would be too much ([`command_name`] finds the name).
-/// `index` is its [`command_stat_index`]. The subcommand is part of it if there is a table for it. 0 is
-/// not used.
-#[must_use]
-pub fn command_code(index: usize, cmd_upper: &[u8], req: &Request) -> u64 {
-    let table = subcommands_of(cmd_upper).unwrap_or_default();
-    let sub = req.args.get(1).and_then(|sub| {
-        let mut names = table.iter().map(|spec| spec.name);
-        names.position(|name| name.eq_ignore_ascii_case(sub))
-    });
-    (index as u64 + 1) | (sub.map_or(0, |i| i as u64 + 1) << 32)
-}
-
-/// The name of a command for its [`command_code`], as Redis writes it: `get`, `client|list`, or `NULL` for
-/// 0.
-#[must_use]
-pub fn command_name(code: u64) -> String {
-    let (command, sub) = (code as u32 as usize, (code >> 32) as usize);
-    let command = command.wrapping_sub(1);
-    let Some(command) = CLIENT_COMMAND_NAMES.get(command) else {
-        return "NULL".to_owned();
-    };
-    let subs = subcommands_of(command).unwrap_or_default();
-    let mut name = String::from_utf8_lossy(command).to_lowercase();
-    if let Some(sub) = subs.get(sub.wrapping_sub(1)) {
-        name.push('|');
-        name.push_str(&String::from_utf8_lossy(sub.name).to_lowercase());
-    }
-    name
-}
-
-/// Render the node-wide INFO `# Commandstats` BODY (no header) from the cross-shard per-command
-/// rollup (#527: [`ironcache_observe::MetricsRegistry::aggregate_command_stats`]). One
-/// `cmdstat_<lowercased name>:calls=..,usec=..,usec_per_call=..,rejected_calls=..,failed_calls=..`
-/// line per command with a non-zero call count, mapping each [`CLIENT_COMMAND_NAMES`] ordinal back to
-/// its name (`agg[ordinal]`). SORTED by name so the body is deterministic (ADR-0003), and carrying
-/// the exact Redis field shape go-redis / redis-py parse.
-pub(crate) fn render_commandstats_agg(out: &mut String, agg: &[ironcache_observe::CmdStat]) {
-    use core::fmt::Write;
-    let mut rows: Vec<(&'static [u8], ironcache_observe::CmdStat)> = CLIENT_COMMAND_NAMES
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &name)| {
-            let s = *agg.get(i)?;
-            (s.calls > 0).then_some((name, s))
-        })
-        .collect();
-    rows.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    for (name, s) in rows {
-        let lname = String::from_utf8_lossy(name).to_ascii_lowercase();
-        #[allow(clippy::cast_precision_loss)]
-        let per_call = if s.calls == 0 {
-            0.0
+pub fn command_key_positions(
+    spec: &CommandSpec,
+    subcommand: Option<&SubcommandSpec>,
+) -> (i64, i64, i64, bool) {
+    if let Some(sub) = subcommand {
+        return if sub.reads_a_key() {
+            (2, 2, 1, false)
         } else {
-            s.usec as f64 / s.calls as f64
+            (0, 0, 0, false)
         };
-        let _ = write!(
-            out,
-            "cmdstat_{lname}:calls={},usec={},usec_per_call={per_call:.2},rejected_calls={},failed_calls={}\r\n",
-            s.calls, s.usec, s.rejected_calls, s.failed_calls
-        );
     }
-}
-
-/// Render the body of `# Errorstats`: how many errors of each kind clients have been sent, by the first word
-/// of the error. `counts` has the number of each [`ErrorCode`] in its place.
-pub(crate) fn render_errorstats(out: &mut String, counts: &[u64]) {
-    use core::fmt::Write;
-    let codes = ErrorCode::ALL.iter().map(|code| code.token());
-    let mut errors: Vec<_> = codes.zip(counts).filter(|(_, count)| **count > 0).collect();
-    errors.sort_unstable();
-    for (code, count) in errors {
-        let _ = write!(out, "errorstat_{code}:count={count}\r\n");
+    if !subcommands_of(spec.name).is_empty() {
+        return (0, 0, 0, false);
     }
-}
-
-/// The Redis `COMMAND` key-position triple `(first_key, last_key, step)` plus a `movable` flag for
-/// a command's [`KeySpecKind`] (#158). These are the positions a cluster client reads to find a
-/// command's keys WITHOUT a server round-trip (the `begin_search index` / `find_keys range` spec).
-///
-/// * `first_key` / `last_key` are 1-based arg positions; a NEGATIVE `last_key` counts from the end
-///   (Redis: `-1` = the last arg). `step` is the stride between successive keys.
-/// * A command with NO key is `(0, 0, 0)`, the Redis "no keys" marker.
-/// * `movable == true` flags a command whose key positions depend on a `numkeys` arg, a subcommand
-///   or an option scan (NumkeysAtArg1 / ZstoreDestNumkeysAtArg2 / SortKeys / ObjectArg2 / ...): a
-///   cluster client then falls back to `COMMAND GETKEYS` (which calls [`extract_keys`]) instead of
-///   the static positions. For those we still report a best-effort `first_key` (Redis does too) so
-///   a client that ignores `movablekeys` at least starts at the right offset.
-// `match_same_arms` allowed: each `KeySpecKind` arm is kept SEPARATE (even when two arms share the
-// same positions) so the per-kind mapping stays one-line-per-kind self-documenting, mirroring the
-// `spec_of` registry's same allow. Merging same-valued arms would group unrelated key shapes.
-#[allow(clippy::match_same_arms)]
-#[must_use]
-pub fn command_key_positions(spec: &CommandSpec) -> (i64, i64, i64, bool) {
     match spec.key_spec {
-        KeySpecKind::NoKeys => (0, 0, 0, false),
-        KeySpecKind::Arg1 => (1, 1, 1, false),
-        // BLPOP key [key ...] timeout: the last key is the last argument but one.
+        // `DEBUG OBJECT` has one, but Redis does not say so.
+        KeySpecKind::NoKeys | KeySpecKind::Arg2After(_) => (0, 0, 0, false),
+        KeySpecKind::Arg1 | KeySpecKind::ShardChannel => (1, 1, 1, false),
+        KeySpecKind::Arg2 => (2, 2, 1, false),
+        KeySpecKind::AllFromArg1 | KeySpecKind::ShardChannels => (1, -1, 1, false),
         KeySpecKind::AllButLastArg => (1, -2, 1, false),
-        // numkeys at arg 2 -> movable; best-effort first key is arg 3.
-        KeySpecKind::NumkeysAtArg2 => (3, 3, 1, true),
-        // MEMORY USAGE key: movable, because the other subcommands have no key.
-        KeySpecKind::Arg2After(_) => (2, 2, 1, true),
-        // DEL/EXISTS/MGET/... : keys are args[1..], step 1.
-        KeySpecKind::AllFromArg1 => (1, -1, 1, false),
-        // MSET key value [key value ...] : keys at 1,3,5,..., step 2.
         KeySpecKind::MsetStrided => (1, -1, 2, false),
-        // RENAME/COPY/SMOVE/LMOVE/... : keys at args 1 and 2.
         KeySpecKind::TwoKeysArg1Arg2 => (1, 2, 1, false),
-        // BITOP <op> <dest> <src...> : dest=2, sources=3.. -> first key is arg 2; movable (the op
-        // at arg 1 is not a key).
-        KeySpecKind::BitopDestArg2SourcesFrom3 => (2, -1, 1, true),
-        // numkeys at arg 1 -> movable; best-effort first key is arg 2.
-        KeySpecKind::NumkeysAtArg1 => (2, 2, 1, true),
-        // MSETEX numkeys at arg 1 -> movable; best-effort first key is arg 2, stride 2.
-        KeySpecKind::MsetexNumkeysStrided => (2, 2, 2, true),
-        // dest=1, numkeys at arg 2, sources from 3 -> movable; first key (the dest) is arg 1.
-        KeySpecKind::ZstoreDestNumkeysAtArg2 => (1, 1, 1, true),
-        // OBJECT <sub> <key> : the key is arg 2 -> movable (the subcommand at arg 1 is not a key).
-        KeySpecKind::ObjectArg2 => (2, 2, 1, true),
-        // SORT <key> [... STORE dest] : the source key is arg 1; the STORE dest is option-scanned
-        // -> movable, first key arg 1.
-        KeySpecKind::SortKeys => (1, 1, 1, true),
+        KeySpecKind::BitopDestArg2SourcesFrom3 => (2, -1, 1, false),
+        // How many there are is one of the arguments.
+        KeySpecKind::NumkeysAtArg1
+        | KeySpecKind::NumkeysAtArg2
+        | KeySpecKind::MsetexNumkeysStrided => (0, 0, 0, true),
+        // There may be more than the first one.
+        KeySpecKind::ZstoreDestNumkeysAtArg2 | KeySpecKind::SortKeys => (1, 1, 1, true),
     }
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use bytes::Bytes;
 
@@ -3358,6 +2901,13 @@ pub(crate) mod tests {
         assert!(!request_is_write_for_pause(b"EXEC", true, &read_batch));
         // EXEC of an empty transaction -> not a write.
         assert!(!request_is_write_for_pause(b"EXEC", true, &[]));
+        // A message waits as in Redis, although it changes no key.
+        for publish in [&b"PUBLISH"[..], b"SPUBLISH"] {
+            assert!(!is_write(publish));
+            assert!(request_is_write_for_pause(publish, false, &[]));
+            let queued = [req(&[publish, b"c", b"m"])];
+            assert!(request_is_write_for_pause(b"EXEC", true, &queued));
+        }
     }
 
     /// COMMAND-TABLE CONSISTENCY (#158): every name in [`CLIENT_COMMAND_NAMES`] is a real registry
@@ -3386,12 +2936,11 @@ pub(crate) mod tests {
             );
         }
         // And the other way round: no command of the table is missing. The table is a `match`, so its
-        // names can only be read from its source, which also names the subcommands.
+        // names can only be read from its source.
         let table = include_str!("command_spec.rs");
         let names = table
             .lines()
-            .filter_map(|line| line.trim().strip_prefix("name: b\"")?.strip_suffix("\","))
-            .filter(|name| spec_of(name.as_bytes()).is_some());
+            .filter_map(|line| line.trim().strip_prefix("name: b\"")?.strip_suffix("\","));
         for name in names {
             assert!(
                 seen.contains(name.as_bytes()) || name.starts_with("__IC"),
@@ -3400,123 +2949,116 @@ pub(crate) mod tests {
         }
     }
 
-    /// COMMANDSTATS ordinal coherence (#527): every client command has a DENSE ordinal that fits the
-    /// per-shard atomic COMMANDSTATS table capacity ([`ironcache_observe::COMMAND_STAT_SLOTS`]), the
-    /// ordinal round-trips (name -> index -> name), and an internal verb has none. If the command
-    /// surface ever outgrows the slot cap, this fails so the cap is bumped (never a silently-dropped
-    /// command in INFO COMMANDSTATS).
+    /// `tests/differential.rs` compares those of all commands with Redis's.
     #[test]
-    fn command_stat_slots_fit_the_registry() {
-        assert!(
-            CLIENT_COMMAND_NAMES.len() <= ironcache_observe::COMMAND_STAT_SLOTS,
-            "COMMAND_STAT_SLOTS ({}) must cover every client command ({})",
-            ironcache_observe::COMMAND_STAT_SLOTS,
-            CLIENT_COMMAND_NAMES.len()
-        );
-        for (i, &name) in CLIENT_COMMAND_NAMES.iter().enumerate() {
-            assert_eq!(
-                command_stat_index(name),
-                Some(i),
-                "ordinal must round-trip for {:?}",
-                String::from_utf8_lossy(name)
-            );
+    fn clients_are_told_where_the_keys_are() {
+        let places = |name: &[u8]| command_key_positions(spec_of(name).unwrap(), None);
+        assert_eq!(places(b"GET"), (1, 1, 1, false));
+        assert_eq!(places(b"PFDEBUG"), (2, 2, 1, false));
+        assert_eq!(places(b"DEL"), (1, -1, 1, false));
+        assert_eq!(places(b"MSET"), (1, -1, 2, false));
+        assert_eq!(places(b"RENAME"), (1, 2, 1, false));
+        assert_eq!(places(b"BITOP"), (2, -1, 1, false));
+        // The last word is a timeout.
+        assert_eq!(places(b"BLPOP"), (1, -2, 1, false));
+        // Channels, whose nodes are found in the same way.
+        assert_eq!(places(b"SPUBLISH"), (1, 1, 1, false));
+        assert_eq!(places(b"SSUBSCRIBE"), (1, -1, 1, false));
+        // The client has to ask.
+        for name in [&b"ZUNION"[..], b"BLMPOP", b"MSETEX"] {
+            assert_eq!(places(name), (0, 0, 0, true));
         }
-        // An internal cross-shard verb is never a client command, so it has no stat ordinal.
-        assert_eq!(command_stat_index(ICINFOKEYSPACE), None);
+        for name in [&b"SORT"[..], b"ZUNIONSTORE"] {
+            assert_eq!(places(name), (1, 1, 1, true));
+        }
+        // None, or only for some subcommands.
+        for name in [
+            &b"PING"[..],
+            b"KEYS",
+            b"PUBLISH",
+            b"DEBUG",
+            b"MEMORY",
+            b"OBJECT",
+        ] {
+            assert_eq!(places(name), (0, 0, 0, false));
+        }
+        for (sub, expected) in [
+            (&b"FREQ"[..], (2, 2, 1, false)),
+            (b"HELP", (0, 0, 0, false)),
+        ] {
+            let object = spec_of(b"OBJECT").unwrap();
+            let sub = subcommand_spec(b"OBJECT", sub);
+            assert_eq!(command_key_positions(object, sub), expected);
+        }
     }
 
-    /// COMMANDSTATS render (#527): the node-wide aggregate renders one `cmdstat_<name>` line per
-    /// command with a non-zero call count, in the Redis field shape, sorted for determinism, and
-    /// OMITS zero-call commands.
     #[test]
-    fn render_commandstats_agg_shapes_and_skips_zero() {
-        let mut agg =
-            vec![ironcache_observe::CmdStat::default(); ironcache_observe::COMMAND_STAT_SLOTS];
-        let get = command_stat_index(b"GET").unwrap();
-        let set = command_stat_index(b"SET").unwrap();
-        agg[get] = ironcache_observe::CmdStat {
-            calls: 3,
-            usec: 30,
-            rejected_calls: 0,
-            failed_calls: 1,
+    fn a_command_that_cannot_run_is_refused_with_the_words_of_redis() {
+        let answer = |line: &str| {
+            let words: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+            let request = req(&words);
+            let answer = check(&request.command().to_ascii_uppercase(), &request);
+            answer.map(|spec| spec.name).map_err(|error| error.line())
         };
-        agg[set] = ironcache_observe::CmdStat {
-            calls: 2,
-            usec: 10,
-            rejected_calls: 0,
-            failed_calls: 0,
-        };
-        let mut out = String::new();
-        render_commandstats_agg(&mut out, &agg);
-        assert!(
-            out.contains("cmdstat_get:calls=3,usec=30,usec_per_call=10.00,rejected_calls=0,failed_calls=1\r\n"),
-            "{out}"
-        );
-        assert!(
-            out.contains(
-                "cmdstat_set:calls=2,usec=10,usec_per_call=5.00,rejected_calls=0,failed_calls=0\r\n"
+        for (line, command) in [
+            ("get a", "GET"),
+            ("Config Get maxmemory save", "CONFIG"),
+            ("command", "COMMAND"),
+            ("memory usage a samples 5", "MEMORY"),
+            // DEBUG looks at its words itself.
+            ("debug bogus", "DEBUG"),
+            // What an older `ironcache upgrade` sends.
+            ("SAVE HANDOFF", "SAVE"),
+        ] {
+            assert_eq!(answer(line), Ok(command.as_bytes()), "{line}");
+        }
+        for (line, error) in [
+            (
+                "Bogus a",
+                "-ERR unknown command 'Bogus', with args beginning with: 'a' ",
             ),
-            "{out}"
-        );
-        // A command with no calls must not appear.
-        assert!(!out.contains("cmdstat_ping"), "{out}");
-        // Deterministic order: GET sorts before SET.
-        assert!(out.find("cmdstat_get").unwrap() < out.find("cmdstat_set").unwrap());
-    }
-
-    #[test]
-    fn every_kind_of_error_can_be_counted_and_shown() {
-        let mut counts = [0; ironcache_observe::ERROR_STAT_SLOTS];
-        for (i, &code) in ErrorCode::ALL.iter().enumerate() {
-            // `ALL` is made to be looked up with the number of the code. This also fails if there are more
-            // codes than numbers can be kept.
-            assert_eq!(code as usize, i);
-            counts[code as usize] = i as u64;
+            (
+                "config|get a",
+                "-ERR unknown command 'config|get', with args beginning with: 'a' ",
+            ),
+            (
+                "__ICPUBLISH a b",
+                "-ERR unknown command '__ICPUBLISH', with args beginning with: 'a' 'b' ",
+            ),
+            ("monitor", "-ERR MONITOR is not supported"),
+            ("GET", "-ERR wrong number of arguments for 'get' command"),
+            (
+                "get a b",
+                "-ERR wrong number of arguments for 'get' command",
+            ),
+            (
+                "SAVE now",
+                "-ERR wrong number of arguments for 'save' command",
+            ),
+            (
+                "CONFIG",
+                "-ERR wrong number of arguments for 'config' command",
+            ),
+            (
+                "CONFIG Bogus",
+                "-ERR unknown subcommand 'Bogus'. Try CONFIG HELP.",
+            ),
+            // Whether it exists comes first.
+            (
+                "config bogus a b c",
+                "-ERR unknown subcommand 'bogus'. Try CONFIG HELP.",
+            ),
+            (
+                "CONFIG GET",
+                "-ERR wrong number of arguments for 'config|get' command",
+            ),
+            (
+                "memory doctor now",
+                "-ERR wrong number of arguments for 'memory|doctor' command",
+            ),
+        ] {
+            assert_eq!(answer(line), Err(error.to_owned()), "{line}");
         }
-        let mut out = String::new();
-        render_errorstats(&mut out, &counts);
-        // The first one was not seen.
-        assert!(!out.contains("errorstat_ERR:"), "{out}");
-        assert_eq!(out.lines().count(), ErrorCode::ALL.len() - 1);
-        let line = format!(
-            "errorstat_WRONGTYPE:count={}\r\n",
-            ErrorCode::WrongType as u64
-        );
-        assert!(out.contains(&line), "{out}");
-        assert!(out.lines().is_sorted(), "{out}");
-    }
-
-    /// COMMAND key-position projection (#158): the `(first, last, step, movable)` a cluster client
-    /// reads to route must match each command's real key layout (cross-checked against the canonical
-    /// Redis COMMAND table positions).
-    #[test]
-    fn command_key_positions_match_redis() {
-        let pos = |c: &[u8]| command_key_positions(spec_of(c).unwrap());
-        // Single-key data commands: (1, 1, 1).
-        assert_eq!(pos(b"GET"), (1, 1, 1, false));
-        assert_eq!(pos(b"SET"), (1, 1, 1, false));
-        assert_eq!(pos(b"ZADD"), (1, 1, 1, false));
-        // No-key commands: (0, 0, 0).
-        assert_eq!(pos(b"PING"), (0, 0, 0, false));
-        assert_eq!(pos(b"INFO"), (0, 0, 0, false));
-        assert_eq!(pos(b"KEYS"), (0, 0, 0, false));
-        // The last argument is a timeout.
-        assert_eq!(pos(b"BLPOP"), (1, -2, 1, false));
-        assert_eq!(pos(b"BLMOVE"), (1, 2, 1, false));
-        assert_eq!(pos(b"WATCH"), (1, -1, 1, false));
-        assert!(pos(b"BLMPOP").3, "BLMPOP must be movablekeys");
-        // Variadic all-from-arg1: (1, -1, 1).
-        assert_eq!(pos(b"MGET"), (1, -1, 1, false));
-        assert_eq!(pos(b"DEL"), (1, -1, 1, false));
-        // MSET stride 2: (1, -1, 2).
-        assert_eq!(pos(b"MSET"), (1, -1, 2, false));
-        // Two-key: (1, 2, 1).
-        assert_eq!(pos(b"RENAME"), (1, 2, 1, false));
-        // Movable (numkeys / option-scan) commands flag movablekeys.
-        assert!(pos(b"ZUNIONSTORE").3, "ZUNIONSTORE must be movablekeys");
-        assert!(pos(b"SORT").3, "SORT must be movablekeys");
-        assert!(pos(b"BITOP").3, "BITOP must be movablekeys");
-        assert!(pos(b"OBJECT").3, "OBJECT must be movablekeys");
     }
 
     /// REGISTRY-CONSISTENCY (#89): spot-check that `spec_of` returns the SAME attributes a
@@ -3560,7 +3102,7 @@ pub(crate) mod tests {
         let object = spec_of(b"OBJECT").unwrap();
         assert_eq!(object.arity, Arity::Min(2));
         assert_eq!(object.class, CommandClass::KeyedMulti);
-        assert_eq!(object.key_spec, KeySpecKind::ObjectArg2);
+        assert_eq!(object.key_spec, KeySpecKind::Arg2);
 
         let exec = spec_of(b"EXEC").unwrap();
         assert_eq!(exec.arity, Arity::Exact(1));
@@ -3569,13 +3111,20 @@ pub(crate) mod tests {
         assert!(exec.control);
 
         let keys = spec_of(b"KEYS").unwrap();
-        // NOTE: the legacy arity_of table has KEYS = Exact(2) (IronCache's KEYS takes
-        // exactly one pattern arg), NOT Min(2) -- we assert the ACTUAL transcribed value so
-        // this guard matches the legacy table byte-for-byte.
         assert_eq!(keys.arity, Arity::Exact(2));
         assert_eq!(keys.class, CommandClass::WholeKeyspace);
         assert_eq!(keys.key_spec, KeySpecKind::NoKeys);
         assert!(!keys.control);
+    }
+
+    #[test]
+    fn arity_accepts_matches_redis_rule() {
+        assert!(Arity::Exact(2).accepts(2));
+        assert!(!Arity::Exact(2).accepts(1));
+        assert!(!Arity::Exact(2).accepts(3));
+        assert!(Arity::Min(2).accepts(2));
+        assert!(Arity::Min(2).accepts(9));
+        assert!(!Arity::Min(2).accepts(1));
     }
 
     /// The ONLY control=true commands are the 6 transaction-control verbs that bypass MULTI
@@ -3592,9 +3141,8 @@ pub(crate) mod tests {
             );
         }
         // Nothing else is control: count the control=true specs across the whole registry by
-        // walking the dispatch-arm list (the registry name set) and asserting exactly 6.
-        let all = super::tests::all_registry_names();
-        let n_control = all
+        // walking the registry name set and asserting exactly 6.
+        let n_control = CLIENT_COMMAND_NAMES
             .iter()
             .filter(|c| spec_of(c).is_some_and(|s| s.control))
             .count();
@@ -3615,8 +3163,9 @@ pub(crate) mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // the pinned keyed-command name list is intentionally long
     fn keyed_command_set_is_pinned_for_cluster_slot_correctness() {
-        let mut keyed: Vec<&'static [u8]> = all_registry_names()
-            .into_iter()
+        let mut keyed: Vec<&'static [u8]> = CLIENT_COMMAND_NAMES
+            .iter()
+            .copied()
             .filter(|c| {
                 spec_of(c).is_some_and(|s| {
                     matches!(
@@ -3794,286 +3343,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// CLUSTER SUBCOMMAND-TABLE PIN (per-subcommand ACL). The [`CLUSTER_SUBCOMMANDS`] table is the
-    /// ACL view of the CLUSTER container, and the `(admin, dangerous)` flags on its entries ARE the
-    /// privilege boundary `+cluster|<sub>` enforces.
-    ///
-    /// WHAT THIS TEST CHECKS, PRECISELY (no over-claiming): it asserts the TABLE equals the
-    /// `expected_reads` / `expected_mutators` HAND-LISTS below, that each entry carries the flags
-    /// its bucket implies, and a few structural invariants (non-empty, unique, reads and mutators
-    /// disjoint, their union == the whole table). It DOES NOT (cannot, without a running engine)
-    /// parse the `match sub` arms in [`crate::cmd_cluster::cmd_cluster`] -- so it catches
-    /// table-vs-hand-list drift, NOT table-vs-dispatch drift directly. Keeping the dispatch arms,
-    /// this table, and these hand-lists in agreement is the HUMAN co-edit obligation documented on
-    /// all three (see the CO-EDIT CONTRACT comment on `CLUSTER_SUBCOMMANDS` and on the cmd_cluster
-    /// match). SECURITY: a dispatch arm that mutates but is hand-listed/tagged as a "read" would be
-    /// an ACL escalation this test cannot see; that is why the read bucket must be re-confirmed by
-    /// eye against cmd_cluster.rs whenever it changes.
-    ///
-    /// (NOTE: `LINKS` is intentionally absent -- the dispatch has no LINKS arm, so the ACL table
-    /// must not list it either, or the two would disagree.)
-    #[test]
-    fn cluster_subcommand_table_matches_dispatch_arms() {
-        use std::collections::BTreeSet;
-
-        // The READ / introspection subcommands cmd_cluster dispatches (admin=false, dangerous=false).
-        let expected_reads: &[&[u8]] = &[
-            b"KEYSLOT",
-            b"MYID",
-            b"INFO",
-            b"SLOTS",
-            b"SHARDS",
-            b"NODES",
-            b"COUNTKEYSINSLOT",
-            b"GETKEYSINSLOT",
-            b"HELP",
-        ];
-        // The MUTATOR + deferred subcommands cmd_cluster dispatches (admin=true, dangerous=true).
-        let expected_mutators: &[&[u8]] = &[
-            b"ADDSLOTS",
-            b"DELSLOTS",
-            b"ADDSLOTSRANGE",
-            b"DELSLOTSRANGE",
-            b"SETSLOT",
-            b"FLUSHSLOTS",
-            b"MEET",
-            b"FORGET",
-            b"BUMPEPOCH",
-            b"SET-CONFIG-EPOCH",
-            b"REPLICATE",
-            b"FAILOVER",
-            b"RESET",
-            b"REBALANCE",
-        ];
-
-        let table = subcommands_of(b"CLUSTER").expect("CLUSTER has a subcommand table");
-
-        // Structural invariants on the table itself (cheap, catch a duplicated / empty entry):
-        // every name is non-empty, and the names are UNIQUE (a duplicate would let one entry's
-        // flags silently shadow another via `subcommand_spec`'s first-match `find`).
-        let table_names: BTreeSet<&[u8]> = table.iter().map(|s| s.name).collect();
-        assert!(
-            table.iter().all(|s| !s.name.is_empty()),
-            "every CLUSTER subcommand name must be non-empty"
-        );
-        assert_eq!(
-            table_names.len(),
-            table.len(),
-            "CLUSTER subcommand names must be unique (a duplicate shadows another entry's flags)"
-        );
-
-        // The two hand-list buckets are DISJOINT and their UNION is the whole table (no subcommand
-        // is both a read and a mutator; none is left unclassified).
-        let read_set: BTreeSet<&[u8]> = expected_reads.iter().copied().collect();
-        let mutator_set: BTreeSet<&[u8]> = expected_mutators.iter().copied().collect();
-        assert!(
-            read_set.is_disjoint(&mutator_set),
-            "a CLUSTER subcommand is listed as BOTH a read and a mutator (classification conflict)"
-        );
-        let expected_names: BTreeSet<&[u8]> = read_set.union(&mutator_set).copied().collect();
-        // The table's full name-set equals reads + mutators (no extra, none missing).
-        assert_eq!(
-            table_names, expected_names,
-            "the CLUSTER subcommand table drifted from the cmd_cluster dispatch arms: update the \
-             table in command_spec.rs, the cmd_cluster match arms, AND this pin's hand-lists \
-             together (see the CO-EDIT CONTRACT) so ACL and dispatch agree."
-        );
-
-        // Every read subcommand is NOT @admin / NOT @dangerous, and is in the table (the name-set
-        // equality above guarantees the lookup is Some).
-        for name in expected_reads {
-            let spec = subcommand_spec(b"CLUSTER", name).expect("read sub in CLUSTER table");
-            assert!(
-                !spec.admin && !spec.dangerous && !spec.is_write,
-                "{:?} must be a read (not admin/dangerous/write)",
-                String::from_utf8_lossy(name)
-            );
-        }
-        // Every mutator subcommand is @admin + @dangerous (and writes no key).
-        for name in expected_mutators {
-            let spec = subcommand_spec(b"CLUSTER", name).expect("mutator sub in CLUSTER table");
-            assert!(
-                spec.admin && spec.dangerous && !spec.is_write,
-                "{:?} must be a mutator (admin + dangerous, no key write)",
-                String::from_utf8_lossy(name)
-            );
-        }
-
-        // A non-container command and an unknown subcommand both resolve to None.
-        assert!(subcommands_of(b"GET").is_none());
-        assert!(subcommand_spec(b"CLUSTER", b"BOGUS").is_none());
-        assert!(subcommand_spec(b"GET", b"SLOTS").is_none());
-    }
-
-    /// Shared pin assertion for a per-subcommand ACL table (used by the CONFIG and CLIENT pins;
-    /// CLUSTER keeps its own inline test as the reference). Asserts the
-    /// `subcommands_of(container)` table equals the `non_dangerous` + `dangerous` HAND-LISTS, that
-    /// each entry carries the flags its bucket implies (`is_write == false` for all three
-    /// containers -- none is a keyspace write), and the structural invariants the CLUSTER pin uses
-    /// (non-empty names, UNIQUE names, the two buckets DISJOINT, their UNION == the table). It does
-    /// NOT parse the dispatch `match` arms (it cannot at runtime) -- so it catches table-vs-hand-list
-    /// drift; keeping the dispatch arms in sync is the HUMAN co-edit obligation documented on each
-    /// table + its dispatch match (the CO-EDIT CONTRACT). SECURITY: a privileged subcommand
-    /// mis-bucketed as non-dangerous would be an ACL escalation this test cannot see, so the
-    /// non-dangerous bucket must be re-confirmed by eye against the dispatch + Redis tags.
-    fn assert_subcommand_table_pin(container: &[u8], non_dangerous: &[&[u8]], dangerous: &[&[u8]]) {
-        use std::collections::BTreeSet;
-        let label = String::from_utf8_lossy(container).into_owned();
-        let table = subcommands_of(container).expect("container has a subcommand table");
-
-        let table_names: BTreeSet<&[u8]> = table.iter().map(|s| s.name).collect();
-        assert!(
-            table.iter().all(|s| !s.name.is_empty()),
-            "{label}: every subcommand name must be non-empty"
-        );
-        assert_eq!(
-            table_names.len(),
-            table.len(),
-            "{label}: subcommand names must be unique (a duplicate shadows another entry's flags)"
-        );
-
-        let nd: BTreeSet<&[u8]> = non_dangerous.iter().copied().collect();
-        let dg: BTreeSet<&[u8]> = dangerous.iter().copied().collect();
-        assert!(
-            nd.is_disjoint(&dg),
-            "{label}: a subcommand is BOTH non-dangerous and dangerous (classification conflict)"
-        );
-        let expected_names: BTreeSet<&[u8]> = nd.union(&dg).copied().collect();
-        assert_eq!(
-            table_names, expected_names,
-            "{label}: subcommand table drifted from the dispatch arms -- update the table, the \
-             dispatch match arms, AND this pin's hand-lists together (see the CO-EDIT CONTRACT)."
-        );
-
-        for name in non_dangerous {
-            let spec = subcommand_spec(container, name).expect("non-dangerous sub in table");
-            assert!(
-                !spec.admin && !spec.dangerous && !spec.is_write,
-                "{label} {:?} must be non-admin/non-dangerous/non-write",
-                String::from_utf8_lossy(name)
-            );
-        }
-        for name in dangerous {
-            let spec = subcommand_spec(container, name).expect("dangerous sub in table");
-            assert!(
-                spec.admin && spec.dangerous && !spec.is_write,
-                "{label} {:?} must be @admin + @dangerous (no key write)",
-                String::from_utf8_lossy(name)
-            );
-        }
-    }
-
-    /// CONFIG SUBCOMMAND-TABLE PIN (per-subcommand ACL). Same contract as the CLUSTER pin: it
-    /// asserts [`CONFIG_SUBCOMMANDS`] equals the hand-lists transcribed from the `cmd_config`
-    /// dispatch arms and that each carries the right Redis-7 flags. The dispatch arms, the table,
-    /// and these hand-lists are the THREE artifacts the CO-EDIT CONTRACT binds together.
-    #[test]
-    fn config_subcommand_table_matches_dispatch_arms() {
-        // @slow only (non-dangerous): HELP. @admin+@slow+@dangerous (operative): the other four.
-        let non_dangerous: &[&[u8]] = &[b"HELP"];
-        let dangerous: &[&[u8]] = &[b"GET", b"SET", b"REWRITE", b"RESETSTAT"];
-        assert_subcommand_table_pin(b"CONFIG", non_dangerous, dangerous);
-
-        // The granularity boundary directly: GET is dangerous (so -@dangerous denies it until
-        // +config|get re-allows it), HELP is not; an unknown subcommand resolves to None.
-        assert!(
-            subcommand_spec(b"CONFIG", b"GET")
-                .expect("config|get")
-                .dangerous
-        );
-        assert!(
-            !subcommand_spec(b"CONFIG", b"HELP")
-                .expect("config|help")
-                .dangerous
-        );
-        assert!(subcommand_spec(b"CONFIG", b"BOGUS").is_none());
-    }
-
-    /// Who may use which subcommand of `CLIENT`, as in Redis (`COMMAND INFO client|<sub>`). That the
-    /// table has exactly those that work is a test of `cmd_client`.
-    #[test]
-    fn the_subcommands_of_client_are_for_the_same_people_as_in_redis() {
-        let for_everybody: &[&[u8]] = &[
-            b"CACHING",
-            b"GETNAME",
-            b"GETREDIR",
-            b"HELP",
-            b"ID",
-            b"INFO",
-            b"NO-TOUCH",
-            b"REPLY",
-            b"SETINFO",
-            b"SETNAME",
-            b"TRACKING",
-            b"TRACKINGINFO",
-        ];
-        let for_admins: &[&[u8]] = &[
-            b"KILL",
-            b"LIST",
-            b"NO-EVICT",
-            b"PAUSE",
-            b"UNBLOCK",
-            b"UNPAUSE",
-        ];
-        assert_subcommand_table_pin(b"CLIENT", for_everybody, for_admins);
-        assert!(subcommand_spec(b"CLIENT", b"BOGUS").is_none());
-    }
-
-    #[test]
-    fn a_command_has_a_number_that_leads_back_to_its_name() {
-        let name = |args: &[&[u8]]| {
-            let cmd_upper = args[0].to_ascii_uppercase();
-            let index = command_stat_index(&cmd_upper).unwrap();
-            command_name(command_code(index, &cmd_upper, &req(args)))
-        };
-        assert_eq!(name(&[b"get", b"list"]), "get");
-        assert_eq!(name(&[b"CLIENT", b"LiSt"]), "client|list");
-        assert_eq!(name(&[b"CLIENT", b"UNPAUSE"]), "client|unpause");
-        // With a subcommand that does not exist, or without one.
-        assert_eq!(name(&[b"CLIENT", b"BOGUS"]), "client");
-        assert_eq!(name(&[b"CLIENT"]), "client");
-        for command in CLIENT_COMMAND_NAMES {
-            assert_eq!(name(&[*command]).to_uppercase().as_bytes(), *command);
-        }
-        // No command yet, and numbers that no command has.
-        for number in [0, 1 << 20, u64::MAX] {
-            assert_eq!(command_name(number), "NULL");
-        }
-    }
-
-    /// SLOWLOG SUBCOMMAND-TABLE PIN (per-subcommand ACL). Same contract as the CLUSTER pin: it
-    /// asserts [`SLOWLOG_SUBCOMMANDS`] equals the hand-lists transcribed from the `cmd_slowlog`
-    /// dispatch arms (dispatch.rs) and that each carries the right Redis-7 flags (`COMMAND INFO
-    /// slowlog|<sub>`: GET / LEN / RESET are `@admin @slow @dangerous`, HELP is `@slow`). The
-    /// dispatch arms, the table, and these hand-lists are the THREE artifacts the CO-EDIT
-    /// CONTRACT binds together.
-    #[test]
-    fn slowlog_subcommand_table_matches_dispatch_arms() {
-        // @slow only (non-dangerous): HELP. @admin+@slow+@dangerous (operative): GET / LEN / RESET.
-        let non_dangerous: &[&[u8]] = &[b"HELP"];
-        let dangerous: &[&[u8]] = &[b"GET", b"LEN", b"RESET"];
-        assert_subcommand_table_pin(b"SLOWLOG", non_dangerous, dangerous);
-
-        // The granularity boundary directly: GET is dangerous (so -@dangerous denies it until
-        // `+slowlog|get` re-allows it, while RESET stays denied); an unknown subcommand is None.
-        assert!(
-            subcommand_spec(b"SLOWLOG", b"GET")
-                .expect("slowlog|get")
-                .dangerous
-        );
-        assert!(
-            subcommand_spec(b"SLOWLOG", b"RESET")
-                .expect("slowlog|reset")
-                .dangerous
-        );
-        assert!(
-            !subcommand_spec(b"SLOWLOG", b"HELP")
-                .expect("slowlog|help")
-                .dangerous
-        );
-        assert!(subcommand_spec(b"SLOWLOG", b"BOGUS").is_none());
-    }
-
     /// `extract_keys` is byte-identical to the legacy `command_keys` per-pattern logic. A
     /// few representative shapes (the full per-command surface is covered by the unchanged
     /// `route::tests::command_keys_key_spec_table`, which now routes through this function).
@@ -4156,27 +3425,23 @@ pub(crate) mod tests {
         }
 
         // All the others name none. A new command that does has to be added above.
-        for name in all_registry_names() {
+        for &name in CLIENT_COMMAND_NAMES {
             let spec = spec_of(name).unwrap();
             let routed = matches!(
                 spec.class,
                 CommandClass::KeyedSingle | CommandClass::KeyedMulti
             );
             let listed = named.iter().any(|(line, _)| line[0] == name);
+            let names_none = matches!(
+                spec.key_spec,
+                KeySpecKind::NoKeys | KeySpecKind::ShardChannel | KeySpecKind::ShardChannels
+            );
             assert_eq!(
-                spec.key_spec != KeySpecKind::NoKeys,
+                !names_none,
                 routed || listed,
                 "{}",
                 String::from_utf8_lossy(name)
             );
         }
-    }
-
-    /// The exhaustive registry name set, in dispatch-arm order. Shared by the consistency
-    /// tests here and the registry-vs-dispatch cross-check in `cmd_txn`. It IS the single
-    /// hand-listed dispatch-arm list (see `cmd_txn::tests::table_covers_every_dispatch_arm`
-    /// for why ONE hand-list of the dispatch handler arms is the lone remaining hand-sync).
-    pub(crate) fn all_registry_names() -> Vec<&'static [u8]> {
-        crate::cmd_txn::tests::dispatch_arm_names().to_vec()
     }
 }

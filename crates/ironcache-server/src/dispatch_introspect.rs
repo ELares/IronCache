@@ -5,8 +5,9 @@
 //! preserving relocation: the bodies are byte-identical to their former in-`dispatch.rs` definitions.
 
 use super::{ServerContext, ascii_upper};
-use crate::cmd_util::parse_i64;
-use crate::command_spec::{render_commandstats_agg, render_errorstats};
+use crate::cmd_util::{parse_i64, parse_i64_strict};
+use crate::command_stats::{render_command_stats, render_error_stats};
+use crate::subcommands::{help, no_such, split, syntax_error};
 use crate::{KeyspaceFn, MemoryFn, RollupFn};
 use ironcache_env::Clock;
 use ironcache_observe::{
@@ -21,41 +22,43 @@ use ironcache_storage::{Keyspace, Store, UnixMillis};
 /// (it needs the client addr/name + the Env clock). The `slowlog-log-slower-than` / `slowlog-max-len`
 /// knobs are CONFIG params, not SLOWLOG subcommands.
 pub(crate) fn cmd_slowlog(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("slowlog"));
-    }
-    let sub = ascii_upper(&req.args[1]);
-    match sub.as_slice() {
-        b"GET" => {
-            // SLOWLOG GET [count]: default 10 (Redis); `-1` means ALL. A non-integer count is the
-            // not-an-integer error.
-            let count: Option<usize> = if req.args.len() >= 3 {
-                match core::str::from_utf8(&req.args[2])
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                {
-                    Some(n) if n < 0 => None, // -1 (or any negative) -> all entries
-                    Some(n) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
-                    None => return Value::error(ErrorReply::not_an_integer()),
-                }
-            } else {
-                Some(10)
-            };
-            let entries = ctx.slowlog.get(count);
-            let arr: Vec<Value> = entries.iter().map(slowlog_entry_value).collect();
-            Value::Array(Some(arr))
-        }
-        b"LEN" => Value::Integer(ctx.slowlog.len() as i64),
-        b"RESET" => {
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
+        (b"GET", []) => slowlog_get(ctx, 10),
+        (b"GET", [count]) => match parse_i64_strict(count) {
+            Some(count @ -1..) => slowlog_get(ctx, count),
+            _ => Value::error(ErrorReply::err(
+                "count should be greater than or equal to -1",
+            )),
+        },
+        (b"GET", _) => Value::error(syntax_error(req)),
+        (b"LEN", []) => Value::Integer(ctx.slowlog.len() as i64),
+        (b"RESET", []) => {
             ctx.slowlog.reset();
             Value::ok()
         }
-        b"HELP" => slowlog_help(),
-        _ => Value::error(ErrorReply::unknown_subcommand(
+        (b"HELP", []) => help(
             "SLOWLOG",
-            &String::from_utf8_lossy(&req.args[1]),
-        )),
+            &[
+                "GET [<count>]",
+                "    Return top <count> entries from the slowlog (default: 10, -1 mean all).",
+                "    Entries are made of:",
+                "    id, timestamp, time in microseconds, arguments array, client IP and port,",
+                "    client name",
+                "LEN",
+                "    Return the length of the slowlog.",
+                "RESET",
+                "    Reset the slowlog.",
+            ],
+        ),
+        _ => Value::error(no_such(req)),
     }
+}
+
+/// The last `count` entries, or all of them for -1.
+fn slowlog_get(ctx: &ServerContext, count: i64) -> Value {
+    let entries = ctx.slowlog.get(usize::try_from(count).ok());
+    Value::Array(Some(entries.iter().map(slowlog_entry_value).collect()))
 }
 
 /// One SLOWLOG GET entry as the Redis 6-element array: `[id, unix-ts, micros, [args...],
@@ -76,22 +79,6 @@ fn slowlog_entry_value(e: &ironcache_observe::SlowLogEntry) -> Value {
     ]))
 }
 
-/// `SLOWLOG HELP` -> the subcommand summary array (Redis shape).
-fn slowlog_help() -> Value {
-    let lines: &[&str] = &[
-        "SLOWLOG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-        "GET [<count>]",
-        "    Return top <count> entries from the slowlog (default: 10, -1 means all).",
-        "LEN",
-        "    Return the length of the slowlog.",
-        "RESET",
-        "    Reset the slowlog.",
-        "HELP",
-        "    Print this help.",
-    ];
-    Value::Array(Some(lines.iter().map(|l| Value::bulk_str(l)).collect()))
-}
-
 // -- HOTKEYS (#428): the faithful Redis 8.6 hot-key tracking container -------------------------
 
 /// `HOTKEYS START METRICS count [CPU] [NET] [COUNT k] [DURATION s] [SAMPLE ratio] [SLOTS count
@@ -100,49 +87,42 @@ fn slowlog_help() -> Value {
 /// per-command RECORDING hook that POPULATES the sketches lives in the serve layer (it needs each
 /// command's elapsed micros + keys).
 pub(crate) fn cmd_hotkeys(ctx: &ServerContext, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("hotkeys"));
-    }
-    match ascii_upper(&req.args[1]).as_slice() {
-        b"START" => match parse_hotkeys_start(req) {
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
+        (b"START", _) => match parse_hotkeys_start(req) {
             Ok(cfg) => match ctx.hotkeys.start(cfg, now.0) {
                 Ok(()) => Value::ok(),
                 Err(e) => Value::error(ErrorReply::err(e)),
             },
             Err(e) => e,
         },
-        b"STOP" => {
-            if req.args.len() != 2 {
-                return Value::error(ErrorReply::syntax_error());
-            }
-            match ctx.hotkeys.stop(now.0) {
-                Ok(()) => Value::ok(),
-                Err(e) => Value::error(ErrorReply::err(e)),
-            }
-        }
-        b"RESET" => {
-            if req.args.len() != 2 {
-                return Value::error(ErrorReply::syntax_error());
-            }
-            match ctx.hotkeys.reset() {
-                Ok(()) => Value::ok(),
-                Err(e) => Value::error(ErrorReply::err(e)),
-            }
-        }
-        b"GET" => {
-            if req.args.len() != 2 {
-                return Value::error(ErrorReply::syntax_error());
-            }
-            // Null when no session exists (never started / after RESET), matching Redis.
-            ctx.hotkeys
-                .snapshot(now.0)
-                .map_or(Value::Null, |snap| hotkeys_get_value(&snap))
-        }
-        b"HELP" => hotkeys_help(),
-        _ => Value::error(ErrorReply::unknown_subcommand(
+        (b"STOP", []) => match ctx.hotkeys.stop(now.0) {
+            Ok(()) => Value::ok(),
+            Err(e) => Value::error(ErrorReply::err(e)),
+        },
+        (b"RESET", []) => match ctx.hotkeys.reset() {
+            Ok(()) => Value::ok(),
+            Err(e) => Value::error(ErrorReply::err(e)),
+        },
+        // Null when no session exists (never started / after RESET), matching Redis.
+        (b"GET", []) => ctx
+            .hotkeys
+            .snapshot(now.0)
+            .map_or(Value::Null, |snap| hotkeys_get_value(&snap)),
+        (b"HELP", []) => help(
             "HOTKEYS",
-            &String::from_utf8_lossy(&req.args[1]),
-        )),
+            &[
+                "START METRICS <count> [CPU] [NET] [COUNT <k>] [DURATION <s>] [SAMPLE <ratio>] [SLOTS ...]",
+                "    Begin tracking the top hot keys by the chosen metric(s).",
+                "STOP",
+                "    Stop tracking but keep the collected data.",
+                "GET",
+                "    Return the tracking results and metadata (null if no session).",
+                "RESET",
+                "    Release the tracking resources (only when stopped).",
+            ],
+        ),
+        _ => Value::error(no_such(req)),
     }
 }
 
@@ -308,43 +288,28 @@ fn hotkeys_pairs_array(pairs: &[(bytes::Bytes, u64)]) -> Value {
     Value::Array(Some(out))
 }
 
-/// `HOTKEYS HELP` -> the subcommand summary array (Redis shape).
-fn hotkeys_help() -> Value {
-    let lines: &[&str] = &[
-        "HOTKEYS <subcommand> [<arg> ...]. Subcommands are:",
-        "START METRICS <count> [CPU] [NET] [COUNT <k>] [DURATION <s>] [SAMPLE <ratio>] [SLOTS ...]",
-        "    Begin tracking the top hot keys by the chosen metric(s).",
-        "STOP",
-        "    Stop tracking but keep the collected data.",
-        "GET",
-        "    Return the tracking results and metadata (null if no session).",
-        "RESET",
-        "    Release the tracking resources (only when stopped).",
-        "HELP",
-        "    Print this help.",
-    ];
-    Value::Array(Some(lines.iter().map(|l| Value::bulk_str(l)).collect()))
-}
-
 // -- MEMORY (PROD-7) ---------------------------------------------------------------------------
 
 /// `MEMORY DOCTOR | STATS | HELP` (PROD-7). STATS reuses the observe gauges + the process-global
 /// allocator figures of `mem`; DOCTOR is a human string. For USAGE see [`memory_usage`].
 pub(crate) fn cmd_memory(ctx: &ServerContext, mem: MemoryFn<'_>, req: &Request) -> Value {
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("memory"));
-    }
-    let sub = ascii_upper(&req.args[1]);
-    match sub.as_slice() {
-        // It lacks the key.
-        b"USAGE" => Value::error(ErrorReply::wrong_arity("memory|usage")),
-        b"DOCTOR" => memory_doctor(mem()),
-        b"STATS" => memory_stats(ctx, mem()),
-        b"HELP" => memory_help(),
-        _ => Value::error(ErrorReply::unknown_subcommand(
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
+        (b"DOCTOR", []) => memory_doctor(mem()),
+        (b"STATS", []) => memory_stats(ctx, mem()),
+        (b"HELP", []) => help(
             "MEMORY",
-            &String::from_utf8_lossy(&req.args[1]),
-        )),
+            &[
+                "DOCTOR",
+                "    Return memory problems reports.",
+                "STATS",
+                "    Return information about the memory usage of the server.",
+                "USAGE <key> [SAMPLES <count>]",
+                "    Return memory in bytes used by <key> and its value. Nothing is sampled, so <count>",
+                "    has no effect.",
+            ],
+        ),
+        _ => Value::error(no_such(req)),
     }
 }
 
@@ -453,46 +418,23 @@ fn memory_stats(ctx: &ServerContext, mem: MemoryInfo) -> Value {
     Value::Map(pairs)
 }
 
-/// `MEMORY HELP` -> the subcommand summary array (Redis shape).
-fn memory_help() -> Value {
-    let lines: &[&str] = &[
-        "MEMORY <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-        "DOCTOR",
-        "    Return memory problems reports.",
-        "STATS",
-        "    Return information about the memory usage of the server.",
-        "USAGE <key> [SAMPLES <count>]",
-        "    Return memory in bytes used by <key> and its value.",
-        "HELP",
-        "    Print this help.",
-    ];
-    Value::Array(Some(lines.iter().map(|l| Value::bulk_str(l)).collect()))
-}
-
 // -- LATENCY (PROD-7) --------------------------------------------------------------------------
 
-/// `LATENCY RESET [event...] | HISTORY event | LATEST | DOCTOR | HELP` (PROD-7). Reads / resets the
-/// node-level monitor (`ctx.latency`); the per-command SAMPLE that feeds the `command` event lives
-/// in the serve layer.
+/// `LATENCY RESET [event...] | HISTORY event | LATEST | DOCTOR | GRAPH event | HELP` (PROD-7). Reads /
+/// resets the node-level monitor (`ctx.latency`); the per-command SAMPLE that feeds the `command` event
+/// lives in the serve layer.
 pub(crate) fn cmd_latency(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("latency"));
-    }
-    let sub = ascii_upper(&req.args[1]);
-    match sub.as_slice() {
-        b"RESET" => {
-            let events: Vec<String> = req.args[2..]
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
+        (b"RESET", events) => {
+            let events: Vec<String> = events
                 .iter()
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect();
             Value::Integer(ctx.latency.reset(&events) as i64)
         }
-        b"HISTORY" => {
-            if req.args.len() != 3 {
-                return Value::error(ErrorReply::wrong_arity("latency|history"));
-            }
-            let event = String::from_utf8_lossy(&req.args[2]).into_owned();
-            let samples = ctx.latency.history(&event);
+        (b"HISTORY", [event]) => {
+            let samples = ctx.latency.history(&String::from_utf8_lossy(event));
             // Each sample is a 2-element [unix-secs, ms] array (Redis LATENCY HISTORY shape).
             let arr: Vec<Value> = samples
                 .iter()
@@ -505,7 +447,7 @@ pub(crate) fn cmd_latency(ctx: &ServerContext, req: &Request) -> Value {
                 .collect();
             Value::Array(Some(arr))
         }
-        b"LATEST" => {
+        (b"LATEST", []) => {
             let latest = ctx.latency.latest();
             // Each event is a 4-element [name, unix-secs, latest-ms, max-ms] array (Redis shape).
             let arr: Vec<Value> = latest
@@ -521,7 +463,7 @@ pub(crate) fn cmd_latency(ctx: &ServerContext, req: &Request) -> Value {
                 .collect();
             Value::Array(Some(arr))
         }
-        b"DOCTOR" => {
+        (b"DOCTOR", []) => {
             let n = ctx.latency.event_count();
             let msg = if n == 0 {
                 "Dave, I have observed the system, no worrysome latency spikes. Everything seems \
@@ -535,35 +477,27 @@ pub(crate) fn cmd_latency(ctx: &ServerContext, req: &Request) -> Value {
             };
             Value::bulk(msg.into_bytes())
         }
-        b"GRAPH" => {
-            // LATENCY GRAPH <event>: the ASCII spark-graph is a cosmetic follow-up; return an empty
-            // bulk rather than an error so a client probing it does not fail (documented partial).
-            Value::bulk_str("")
-        }
-        b"HELP" => latency_help(),
-        _ => Value::error(ErrorReply::unknown_subcommand(
+        // The ASCII spark-graph is a cosmetic follow-up; return an empty bulk rather than an error so a
+        // client probing it does not fail (documented partial).
+        (b"GRAPH", [_]) => Value::bulk_str(""),
+        (b"HELP", []) => help(
             "LATENCY",
-            &String::from_utf8_lossy(&req.args[1]),
-        )),
+            &[
+                "DOCTOR",
+                "    Return a human readable latency analysis report.",
+                "GRAPH <event>",
+                "    Accepted, but nothing is drawn so far.",
+                "HISTORY <event>",
+                "    Return time-latency samples for the <event> class.",
+                "LATEST",
+                "    Return the latest latency samples for all events.",
+                "RESET [<event> ...]",
+                "    Reset latency data of one or more <event> classes.",
+                "    (default: reset all data for all event classes)",
+            ],
+        ),
+        _ => Value::error(no_such(req)),
     }
-}
-
-/// `LATENCY HELP` -> the subcommand summary array (Redis shape).
-fn latency_help() -> Value {
-    let lines: &[&str] = &[
-        "LATENCY <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-        "HISTORY <event>",
-        "    Return time-latency samples for the <event> class.",
-        "LATEST",
-        "    Return the latest latency samples for all events.",
-        "RESET [<event> ...]",
-        "    Reset latency data of one or more <event> classes (default: reset all).",
-        "DOCTOR",
-        "    Return a human readable latency analysis report.",
-        "HELP",
-        "    Print this help.",
-    ];
-    Value::Array(Some(lines.iter().map(|l| Value::bulk_str(l)).collect()))
 }
 
 /// What `INFO` shows about the databases of this shard. The empty ones are left out.
@@ -675,14 +609,14 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
     if sections.has("commandstats") {
         body.push_str("# Commandstats\r\n");
         if let Some(registry) = registry {
-            render_commandstats_agg(&mut body, &registry.aggregate_command_stats());
+            render_command_stats(&mut body, &registry.aggregate_command_stats());
         }
         body.push_str("\r\n");
     }
     if sections.has("errorstats") {
         body.push_str("# Errorstats\r\n");
         if let Some(registry) = registry {
-            render_errorstats(&mut body, &registry.aggregate_errors());
+            render_error_stats(&mut body, &registry.aggregate_errors());
         }
         body.push_str("\r\n");
     }

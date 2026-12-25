@@ -6,7 +6,7 @@
 use super::serve_wait::{ClientSide, add_news, held_up_for, publish, send_out};
 use super::{
     BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, HomeShard, MAX_PARKED_HOPS, Parked,
-    RoutePlan, ShardState, adopt_metrics_cell, adopt_process_memory_gauge, code_of, count_error,
+    RoutePlan, adopt_metrics_cell, adopt_process_memory_gauge, count_error,
     deregister_all_subscriptions, drain_deferred_hops, encode_into, end_watches,
     ensure_shard_started, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
     release_watches, route_and_dispatch, scan_reserved_bits, shard_env, shard_started_at,
@@ -20,10 +20,10 @@ use ironcache_observe::clients::Nudges;
 use ironcache_runtime::RECEIVE_ROOM;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, DecodeOutcome, Limits, ProtoVersion, Value, decode_shared};
-use std::cell::RefCell;
+use ironcache_server::{
+    ConnState, DecodeOutcome, Limits, ProtoVersion, Value, command_number, decode_shared,
+};
 use std::os::fd::AsRawFd;
-use std::rc::Rc;
 use std::sync::Arc;
 
 // `too_many_lines` is allowed: this is the per-connection WIRING + read/dispatch/write loop --
@@ -256,11 +256,13 @@ pub(crate) async fn serve_connection<C: Connection>(
                     }
                     // CLIENT PAUSE (#388). Whoever has asked for the pause gets its reply when the
                     // commands are done that got past this point before (`session::wait_for_all`). So
-                    // nothing may be awaited from here until the command runs.
-                    if held_up_for(&ctx, &env, &conn, &request).is_some() {
+                    // nothing may be awaited from here until the command runs. (One that will not run at
+                    // all is refused right away.)
+                    if plan.refusal.is_none() && held_up_for(&ctx, &env, &conn, &request).is_some()
+                    {
                         // What came before this command must not wait, too.
                         drain_hops!();
-                        conn.last_command = code_of(&request);
+                        conn.last_command = command_number(&plan.cmd_upper, &request);
                         publish(&conn, &read_buf, &out);
                         if !flush!() || !side!().until_unpaused(&request).await {
                             break 'conn;
@@ -554,54 +556,4 @@ fn put_back(batch: &mut Bytes, read_buf: &mut Vec<u8>) {
     read_buf.reserve(batch.len() + RECEIVE_ROOM);
     read_buf.extend_from_slice(batch);
     *batch = Bytes::new();
-}
-
-/// Whether the SUBSCRIBE-MODE gate BLOCKS `cmd_upper` for this connection (SERVER_PUSH.md #20,
-/// PR 91a), writing the byte-exact Redis error into `out` and bumping `commands_processed` when
-/// it does. A RESP2 subscriber may run ONLY the pub/sub control set + PING/QUIT/RESET; RESP3 has
-/// NO restriction. Returns `false` (does nothing) when the connection is not a RESP2 subscriber
-/// or the command is allowed.
-///
-/// This gate is enforced in TWO places by necessity: `dispatch` checks it on the HOME path, but a
-/// subscriber's KEYED command on a REMOTE-owned key takes the remote hop (or one of the multikey
-/// / spanning / whole-keyspace fan-outs), which calls `dispatch_remote_keyed` DIRECTLY and BYPASSES
-/// the dispatch gate -- so a RESP2 subscriber's remote GET would wrongly execute. Checking it HERE,
-/// BEFORE the routing decision (exactly like the in-MULTI guards), gates EVERY route uniformly. The
-/// pub/sub commands + the subscriber PING are already handled by `try_handle_pubsub`; QUIT/RESET are
-/// AlwaysHome (allowed). With `shards == 1` the dispatch gate alone suffices, but this check is
-/// byte-identical (same error), so single-shard parity holds.
-pub(crate) fn subscriber_gate_blocks(
-    conn: &ConnState,
-    state_rc: &Rc<RefCell<ShardState>>,
-    cmd_upper: &[u8],
-    out: &mut Vec<u8>,
-) -> bool {
-    if !(conn.is_subscriber()
-        && conn.proto == ProtoVersion::Resp2
-        && !matches!(
-            cmd_upper,
-            b"SUBSCRIBE"
-                | b"UNSUBSCRIBE"
-                | b"PSUBSCRIBE"
-                | b"PUNSUBSCRIBE"
-                // Sharded Pub/Sub (#410): a RESP2 subscriber may also run the SHARD (un)subscribe
-                // control commands (Redis allows SSUBSCRIBE/SUNSUBSCRIBE in subscribe mode). SPUBLISH
-                // is NOT allowed (it is a publish, like PUBLISH, which the gate blocks).
-                | b"SSUBSCRIBE"
-                | b"SUNSUBSCRIBE"
-                | b"PING"
-                | b"QUIT"
-                | b"RESET"
-        ))
-    {
-        return false;
-    }
-    state_rc.borrow_mut().counters.on_command();
-    let name = String::from_utf8_lossy(cmd_upper).to_ascii_lowercase();
-    encode_into(
-        out,
-        &Value::error(ironcache_protocol::ErrorReply::subscribe_mode(&name)),
-        conn.proto,
-    );
-    true
 }

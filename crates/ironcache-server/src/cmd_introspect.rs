@@ -44,6 +44,7 @@
 //!   (EVICTION.md): it starts at 0, is exact up to 16 and ends at 127. It fades as the search
 //!   for keys to evict comes by, not with the clock.
 
+use crate::subcommands::{help, no_such, split, syntax_error};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{Admit, Encoding, Store, UnixMillis};
@@ -56,36 +57,21 @@ pub fn cmd_object<S: Store + Admit>(
     now: UnixMillis,
     req: &Request,
 ) -> Value {
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("object"));
-    }
-    let sub = crate::cmd_util::ascii_upper(&req.args[1]);
-    match sub.as_slice() {
-        b"HELP" => object_help(),
-        b"ENCODING" => object_encoding(store, db, now, req),
-        b"REFCOUNT" => object_refcount(store, db, now, req),
-        b"IDLETIME" => object_idletime(store, db, now, req),
-        b"FREQ" => object_freq(store, db, now, req),
-        _ => Value::error(ErrorReply::unknown_subcommand(
-            "OBJECT",
-            &String::from_utf8_lossy(&req.args[1]),
-        )),
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
+        (b"ENCODING", [key]) => object_encoding(store, db, now, key),
+        (b"FREQ", [key]) => object_freq(store, db, now, key),
+        (b"HELP", []) => object_help(),
+        (b"IDLETIME", [key]) => object_idletime(store, db, now, key),
+        (b"REFCOUNT", [key]) => object_refcount(store, db, now, key),
+        _ => Value::error(no_such(req)),
     }
 }
 
 /// `OBJECT ENCODING key` -> a bulk string of the encoding name, or null if the key is
 /// absent (Redis replies the null bulk, NOT an error, for a missing key here).
-fn object_encoding<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        // A wrong arg count on an OBJECT subcommand is NOT a per-subcommand arity
-        // error; Redis falls through to addReplySubcommandSyntaxError (the same wording
-        // as an unknown subcommand). Reuse the subcommand token from req.args[1].
-        return Value::error(ErrorReply::unknown_subcommand(
-            "OBJECT",
-            &String::from_utf8_lossy(&req.args[1]),
-        ));
-    }
-    match store.read(db, &req.args[2], now) {
+fn object_encoding<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
+    match store.read(db, key, now) {
         // The encoding name is read off the value's CURRENT representation
         // (Encoding::encoding_name) per ADR-0009. See the module docs for the recorded
         // APPEND-stays-short divergence (embstr/int here where Redis reports raw).
@@ -96,16 +82,8 @@ fn object_encoding<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 
 /// `OBJECT REFCOUNT key` -> the synthetic refcount (2147483647 for a shared small int
 /// 0..=9999, else 1), or null if absent.
-fn object_refcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        // A wrong arg count falls through to addReplySubcommandSyntaxError (see
-        // object_encoding): the unknown-subcommand wording, not a per-sub arity error.
-        return Value::error(ErrorReply::unknown_subcommand(
-            "OBJECT",
-            &String::from_utf8_lossy(&req.args[1]),
-        ));
-    }
-    match store.read(db, &req.args[2], now) {
+fn object_refcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
+    match store.read(db, key, now) {
         Some(v) => {
             // Redis shares integer objects in [0, OBJ_SHARED_INTEGERS) = [0, 10000) and
             // reports their refcount as OBJ_SHARED_REFCOUNT (INT_MAX). Reproduce the
@@ -128,25 +106,12 @@ fn object_refcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 
 /// `OBJECT IDLETIME key` -> integer seconds idle (0 here; per-key access time is not
 /// tracked yet), or null if absent. ERRORS under an LFU policy (idle not tracked).
-fn object_idletime<S: Store + Admit>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-) -> Value {
-    if req.args.len() != 3 {
-        // A wrong arg count falls through to addReplySubcommandSyntaxError (see
-        // object_encoding): the unknown-subcommand wording, not a per-sub arity error.
-        return Value::error(ErrorReply::unknown_subcommand(
-            "OBJECT",
-            &String::from_utf8_lossy(&req.args[1]),
-        ));
-    }
+fn object_idletime<S: Store + Admit>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
     // Redis does the KEY LOOKUP FIRST (objectCommandLookupOrReply replies the null bulk
     // on absence) and ONLY THEN checks the maxmemory-policy LFU gate: key first, then the
     // LFU gate, matching Redis. So IDLETIME of a missing key under an LFU policy is NULL,
     // not the under-LFU error.
-    if !store.contains(db, &req.args[2], now) {
+    if !store.contains(db, key, now) {
         return Value::Null;
     }
     if is_lfu_policy(store) {
@@ -159,27 +124,19 @@ fn object_idletime<S: Store + Admit>(
 
 /// `OBJECT FREQ key` -> the key's usage counter, or null if absent.
 /// ERRORS unless an LFU policy is selected (Redis gates FREQ on `*-lfu`).
-fn object_freq<S: Store + Admit>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        // A wrong arg count falls through to addReplySubcommandSyntaxError (see
-        // object_encoding): the unknown-subcommand wording, not a per-sub arity error.
-        return Value::error(ErrorReply::unknown_subcommand(
-            "OBJECT",
-            &String::from_utf8_lossy(&req.args[1]),
-        ));
-    }
+fn object_freq<S: Store + Admit>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
     // Redis does the KEY LOOKUP FIRST (objectCommandLookupOrReply replies the null bulk
     // on absence) and ONLY THEN checks the maxmemory-policy LFU gate: key first, then the
     // LFU gate, matching Redis. So FREQ of a missing key under a non-LFU policy is NULL,
     // not the requires-LFU error.
-    if !store.contains(db, &req.args[2], now) {
+    if !store.contains(db, key, now) {
         return Value::Null;
     }
     if !is_lfu_policy(store) {
         return Value::error(ErrorReply::object_freq_requires_lfu());
     }
     // The key exists and the policy is an LFU one, so there is a counter.
-    Value::Integer(store.access_freq(db, &req.args[2]).map_or(0, i64::from))
+    Value::Integer(store.access_freq(db, key).map_or(0, i64::from))
 }
 
 /// Whether the configured maxmemory policy is an LFU-family policy (`*-lfu`). The counter
@@ -210,25 +167,18 @@ fn encoding_name_static(enc: Encoding) -> &'static [u8] {
 /// behavior we do not model fails loudly rather than misleadingly passing. `DEBUG OBJECT key` is not
 /// run here, but by [`debug_object`].
 pub fn cmd_debug(runtime: &ironcache_config::RuntimeConfig, req: &Request) -> Value {
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("debug"));
-    }
-    let sub = crate::cmd_util::ascii_upper(&req.args[1]);
-    match sub.as_slice() {
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
         // JMAP is a JVM-heap hint with no engine meaning here; a no-op OK (Redis returns OK).
-        b"JMAP" => Value::ok(),
-        b"SLEEP" => debug_sleep(req),
-        b"SET-ACTIVE-EXPIRE" => debug_set_active_expire(runtime, req),
-        b"STRINGMATCH-LEN" => debug_stringmatch_len(req),
-        // IronCache's list encoding does not use Redis quicklist packed nodes, so this tuning
-        // knob has no effect; accept the threshold arg and return OK (a no-op, like JMAP), so a
+        // IronCache's list encoding does not use Redis quicklist packed nodes, so that tuning
+        // knob has no effect either; accept the threshold arg and return OK, so a
         // suite that sets it before building a list runs unmodified.
-        b"QUICKLIST-PACKED-THRESHOLD" => debug_quicklist_packed_threshold(req),
-        b"HELP" => debug_help(),
-        _ => Value::error(ErrorReply::unknown_subcommand(
-            "DEBUG",
-            &String::from_utf8_lossy(&req.args[1]),
-        )),
+        (b"JMAP", []) | (b"QUICKLIST-PACKED-THRESHOLD", [_]) => Value::ok(),
+        (b"SLEEP", [seconds]) => debug_sleep(seconds),
+        (b"SET-ACTIVE-EXPIRE", [switch]) => debug_set_active_expire(runtime, switch),
+        (b"STRINGMATCH-LEN", [pattern, string]) => debug_stringmatch_len(pattern, string),
+        (b"HELP", []) => debug_help(),
+        _ => Value::error(syntax_error(req)),
     }
 }
 
@@ -243,13 +193,10 @@ pub(crate) fn debug_object<S: Store>(
     now: UnixMillis,
     req: &Request,
 ) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::unknown_subcommand(
-            "DEBUG",
-            &String::from_utf8_lossy(&req.args[1]),
-        ));
-    }
-    match store.read(db, &req.args[2], now) {
+    let (_, [key]) = split(req) else {
+        return Value::error(syntax_error(req));
+    };
+    match store.read(db, key, now) {
         Some(v) => {
             let encoding = String::from_utf8_lossy(encoding_name_static(v.encoding())).into_owned();
             let serializedlength = v.len();
@@ -265,11 +212,8 @@ pub(crate) fn debug_object<S: Store>(
 /// Matches Redis (a real, whole-shard block: the TCL latency/timeout tests depend on it).
 /// `std::time::Duration` / `std::thread::sleep` are not clock reads, so the determinism seam
 /// is untouched.
-fn debug_sleep(req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("debug"));
-    }
-    let Some(secs) = crate::cmd_util::parse_f64(&req.args[2]) else {
+fn debug_sleep(seconds: &[u8]) -> Value {
+    let Some(secs) = crate::cmd_util::parse_f64(seconds) else {
         return Value::error(ErrorReply::not_a_valid_float());
     };
     // Neither a negative time, nor one that is not finite or too long to be one.
@@ -285,11 +229,8 @@ fn debug_sleep(req: &Request) -> Value {
 /// -untouched key stays resident for inspection -- the conformance contract); any non-zero
 /// integer enables it (Redis: `active_expire_enabled = atoi(arg) ? 1 : 0`). The flag lives in
 /// the per-node runtime overlay, so the toggle reaches every shard's drain.
-fn debug_set_active_expire(runtime: &ironcache_config::RuntimeConfig, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("debug"));
-    }
-    let Some(n) = crate::cmd_util::parse_i64(&req.args[2]) else {
+fn debug_set_active_expire(runtime: &ironcache_config::RuntimeConfig, switch: &[u8]) -> Value {
+    let Some(n) = crate::cmd_util::parse_i64(switch) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     runtime.set_active_expire(n != 0);
@@ -301,28 +242,13 @@ fn debug_set_active_expire(runtime: &ironcache_config::RuntimeConfig, req: &Requ
 /// the matcher through this to prove it neither mis-matches nor stack-overflows on adversarial
 /// patterns. Reuses the SAME `glob_match` the keyspace SCAN/KEYS commands use, so it cannot
 /// drift from real matching behavior.
-fn debug_stringmatch_len(req: &Request) -> Value {
-    if req.args.len() != 4 {
-        return Value::error(ErrorReply::wrong_arity("debug"));
-    }
-    let matched = crate::glob::glob_match(&req.args[2], &req.args[3]);
-    Value::Integer(i64::from(matched))
-}
-
-/// `DEBUG QUICKLIST-PACKED-THRESHOLD <size>` -> a no-op `+OK` (IronCache lists do not use Redis
-/// quicklist packed nodes; the knob has no engine effect). Accepts the threshold arg so a suite
-/// that sets it before building a list runs unmodified.
-fn debug_quicklist_packed_threshold(req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("debug"));
-    }
-    Value::ok()
+fn debug_stringmatch_len(pattern: &[u8], string: &[u8]) -> Value {
+    Value::Integer(i64::from(crate::glob::glob_match(pattern, string)))
 }
 
 /// `DEBUG HELP` -> the help text array (the implemented-subcommand summaries, like Redis).
 fn debug_help() -> Value {
-    let lines: &[&str] = &[
-        "DEBUG <subcommand> [<arg> ...]. The implemented conformance subset is:",
+    let lines = [
         "OBJECT <key>",
         "    Show low-level info about `key` (its internal encoding, refcount, serializedlength).",
         "JMAP",
@@ -335,28 +261,27 @@ fn debug_help() -> Value {
         "    Run the glob matcher over (pattern, string) and return 1 (match) or 0.",
         "QUICKLIST-PACKED-THRESHOLD <size>",
         "    No-op (IronCache lists do not use quicklist packed nodes); returns OK.",
-        "HELP",
-        "    Print this help.",
     ];
-    Value::Array(Some(lines.iter().map(|l| Value::bulk_str(l)).collect()))
+    help("DEBUG", &lines)
 }
 
 /// `OBJECT HELP` -> the help text array (the subcommand summaries, like Redis).
 fn object_help() -> Value {
-    let lines: &[&str] = &[
-        "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    let lines = [
         "ENCODING <key>",
-        "    Return the kind of internal representation used in order to store the value associated with a <key>.",
+        "    Return the kind of internal representation used in order to store the value",
+        "    associated with a <key>.",
         "FREQ <key>",
-        "    Return the access frequency index of the <key>. The returned integer is proportional to the logarithm of the recent access frequency of the key.",
+        "    Return the access frequency index of the <key>. The returned integer is",
+        "    proportional to the logarithm of the recent access frequency of the key.",
         "IDLETIME <key>",
-        "    Return the idle time of the <key>, that is the approximated number of seconds elapsed since the last access to the key.",
+        "    Return the idle time of the <key>, that is the approximated number of",
+        "    seconds elapsed since the last access to the key.",
         "REFCOUNT <key>",
-        "    Return the number of references of the value associated with the specified <key>.",
-        "HELP",
-        "    Print this help.",
+        "    Return the number of references of the value associated with the specified",
+        "    <key>.",
     ];
-    Value::Array(Some(lines.iter().map(|l| Value::bulk_str(l)).collect()))
+    help("OBJECT", &lines)
 }
 
 #[cfg(test)]
@@ -441,26 +366,6 @@ mod tests {
         ) {
             Value::Error(e) => assert_eq!(e.line(), ErrorReply::object_freq_requires_lfu().line()),
             other => panic!("expected requires-LFU error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn subcommand_wrong_arity_is_unknown_subcommand_wording() {
-        // `OBJECT ENCODING` with no key is a wrong arg count, which Redis routes through
-        // addReplySubcommandSyntaxError (NOT a per-subcommand arity error): the same
-        // wording as an unknown subcommand, with the subcommand token verbatim.
-        let mut store = store_with_policy("noeviction");
-        match cmd_object(
-            &mut store,
-            0,
-            UnixMillis(0),
-            &req(&[b"OBJECT", b"ENCODING"]),
-        ) {
-            Value::Error(e) => assert_eq!(
-                e.line(),
-                "-ERR unknown subcommand or wrong number of arguments for 'ENCODING'. Try OBJECT HELP."
-            ),
-            other => panic!("expected subcommand syntax error, got {other:?}"),
         }
     }
 }

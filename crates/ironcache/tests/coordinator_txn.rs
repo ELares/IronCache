@@ -569,7 +569,14 @@ fn a_refused_command_dooms_the_transaction() {
                 "-ERR SUBSCRIBE is not allowed in transactions",
             ),
             ("GET", "-ERR wrong number of arguments for 'get' command"),
+            (
+                "CONFIG GET",
+                "-ERR wrong number of arguments for 'config|get' command",
+            ),
+            ("CONFIG NOSUCH", "-ERR unknown subcommand 'NOSUCH'"),
+            ("NOSUCH", "-ERR unknown command"),
             ("__ICEXISTS a", "-ERR unknown command"),
+            ("MONITOR", "-ERR MONITOR is not supported"),
         ] {
             client.ask("MULTI").await;
             assert_eq!(client.ask(format!("SET {} 1", keys[0])).await, "+QUEUED");

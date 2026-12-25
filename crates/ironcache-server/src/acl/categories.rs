@@ -17,18 +17,14 @@
 //! The remaining categories (`@admin`, `@dangerous`, `@keyspace`, `@connection`, the
 //! per-type `@string`/`@list`/`@hash`/`@set`/`@sortedset`/`@bitmap`/`@hyperloglog`/
 //! `@pubsub`/`@transaction`, and the `@fast`/`@slow` speed split)
-//! are explicit tables here, transcribed from the canonical Redis ACL category
-//! assignment (src/commands/*.json `acl_categories`). They are a stable Redis fact.
+//! are explicit tables here. They are those of Redis 7.4 (`COMMAND INFO`), and `tests/differential.rs`
+//! compares the two: a rule must not mean something else here than there.
 //!
-//! ## Determinism / hot path
-//!
-//! [`category_bits`] is a PURE function of the uppercased token (no I/O, no state, no
-//! clock). It is called ONLY when (re)compiling a user's permission bitset on `ACL
-//! SETUSER` (rare), never per command: the hot-path per-command check is the already
-//! compiled per-command allow bitset (see [`super::perms`]). So the cost of this table
-//! is paid at rule-compile time, not on the data path.
+//! A command with subcommands, like `CONFIG`, is only `@slow` by itself (and `COMMAND` `@connection`). The
+//! others are those of the subcommand that is asked for ([`crate::subcommands`]).
 
 use crate::command_spec::{self, CommandClass, KeySpecKind};
+use crate::subcommands::{SubcommandSpec, everything, full_name, subcommands_of};
 
 /// The ACL categories IronCache recognizes: all the Redis ones, so an aclfile written for Redis
 /// loads here. `@geo`, `@stream` and `@scripting` hold no command, because IronCache has none. Each is
@@ -41,16 +37,16 @@ pub enum Category {
     Read,
     /// Commands that WRITE the keyspace (the registry `is_write` flag): SET, DEL, LPUSH, ...
     Write,
-    /// Administrative / operator commands: CONFIG, CLIENT, CLUSTER, INFO, ACL, SHUTDOWN, ...
+    /// For those who run the server: CONFIG SET, CLIENT KILL, ACL SETUSER, SHUTDOWN, ...
     Admin,
-    /// DANGEROUS commands an unprivileged user should not run: FLUSHALL, FLUSHDB, CONFIG,
-    /// SHUTDOWN, CLUSTER, SWAPDB, KEYS, DEBUG-class, SAVE/BGSAVE, ACL, ...
+    /// DANGEROUS commands an unprivileged user should not run: all those of @admin, and FLUSHALL,
+    /// FLUSHDB, SWAPDB, KEYS, INFO, ...
     Dangerous,
     /// Keyspace-management commands: DEL, EXISTS, EXPIRE, TTL, RENAME, KEYS, SCAN, TYPE, ...
     Keyspace,
-    /// Connection / handshake commands: PING, ECHO, HELLO, AUTH, SELECT, RESET, QUIT, CLIENT.
+    /// Connection / handshake commands: PING, ECHO, HELLO, AUTH, SELECT, RESET, QUIT, CLIENT ID, ...
     Connection,
-    /// Pub/Sub commands: SUBSCRIBE, UNSUBSCRIBE, PUBLISH, PSUBSCRIBE, PUNSUBSCRIBE, PUBSUB.
+    /// Pub/Sub commands: SUBSCRIBE, UNSUBSCRIBE, PUBLISH, PSUBSCRIBE, PUNSUBSCRIBE, PUBSUB NUMSUB, ...
     Pubsub,
     /// Transaction commands: MULTI, EXEC, DISCARD, WATCH, UNWATCH.
     Transaction,
@@ -119,60 +115,38 @@ impl Category {
         1u32 << (self as u32)
     }
 
-    /// Parse a lowercase category name (no leading `@`) into a [`Category`], case-insensitively.
-    /// `None` for an unrecognized name (the parser rejects an unknown `@cat` rule).
+    /// The category called `name` (without the leading `@`), in upper or lower case. `None` for an
+    /// unrecognized name (the parser rejects an unknown `@cat` rule).
     #[must_use]
     pub fn from_name(name: &str) -> Option<Category> {
-        Some(match name.to_ascii_lowercase().as_str() {
-            "read" => Category::Read,
-            "write" => Category::Write,
-            "admin" => Category::Admin,
-            "dangerous" => Category::Dangerous,
-            "keyspace" => Category::Keyspace,
-            "connection" => Category::Connection,
-            "pubsub" => Category::Pubsub,
-            "transaction" => Category::Transaction,
-            "string" => Category::String,
-            "list" => Category::List,
-            "hash" => Category::Hash,
-            "set" => Category::Set,
-            "sortedset" => Category::Sortedset,
-            "bitmap" => Category::Bitmap,
-            "hyperloglog" => Category::Hyperloglog,
-            "fast" => Category::Fast,
-            "slow" => Category::Slow,
-            "blocking" => Category::Blocking,
-            "geo" => Category::Geo,
-            "stream" => Category::Stream,
-            "scripting" => Category::Scripting,
-            _ => return None,
-        })
+        let mut all = Category::all().iter().copied();
+        all.find(|category| category.name().eq_ignore_ascii_case(name))
     }
 
-    /// Every category, in `ACL CAT` listing order.
+    /// Every category, in the order in which Redis lists them.
     #[must_use]
     pub fn all() -> &'static [Category] {
         &[
+            Category::Keyspace,
             Category::Read,
             Category::Write,
-            Category::Admin,
-            Category::Dangerous,
-            Category::Keyspace,
-            Category::Connection,
-            Category::Pubsub,
-            Category::Transaction,
-            Category::String,
-            Category::List,
-            Category::Hash,
             Category::Set,
             Category::Sortedset,
+            Category::List,
+            Category::Hash,
+            Category::String,
             Category::Bitmap,
             Category::Hyperloglog,
+            Category::Geo,
+            Category::Stream,
+            Category::Pubsub,
+            Category::Admin,
             Category::Fast,
             Category::Slow,
             Category::Blocking,
-            Category::Geo,
-            Category::Stream,
+            Category::Dangerous,
+            Category::Connection,
+            Category::Transaction,
             Category::Scripting,
         ]
     }
@@ -377,70 +351,31 @@ fn type_category(cmd: &[u8]) -> Option<Category> {
     }
 }
 
-/// The ADMIN command set (Redis ACL `@admin`): operator / introspection commands that
-/// manage the server rather than the keyspace.
+/// The ADMIN command set (Redis ACL `@admin`): commands that manage the server rather than the
+/// keyspace. More are among the subcommands ([`crate::subcommands`]).
 fn is_admin(cmd: &[u8]) -> bool {
     matches!(
         cmd,
-        b"CONFIG"
-            | b"CLIENT"
-            | b"CLUSTER"
-            | b"INFO"
-            | b"ACL"
-            | b"SHUTDOWN"
-            | b"SAVE"
-            | b"BGSAVE"
-            | b"LASTSAVE"
-            | b"SWAPDB"
-            | b"COMMAND"
-            // PROD-7 operability / introspection containers.
-            | b"SLOWLOG"
-            | b"LATENCY"
-            | b"MEMORY"
-            // HOTKEYS (#428): the Redis 8.6 hot-key tracker, @admin/@slow/@dangerous like Redis.
-            | b"HOTKEYS"
-            // DEBUG conformance subset (#411): an operator/internals command, @admin like Redis.
-            | b"DEBUG"
-            // PFDEBUG (#242 part 3): the HLL internals debug verb, @admin like Redis PFDEBUG.
-            | b"PFDEBUG"
+        b"SHUTDOWN" | b"SAVE" | b"BGSAVE" | b"LASTSAVE" | b"DEBUG" | b"PFDEBUG"
     )
 }
 
 /// The DANGEROUS command set (Redis ACL `@dangerous`): commands that can wipe data, leak
 /// the keyspace, or reconfigure the server, which an unprivileged user typically should
-/// not run. `-@dangerous` is the canonical "lock down" rule.
+/// not run. `-@dangerous` is the canonical "lock down" rule. Everything in `@admin` is in here, too.
 fn is_dangerous(cmd: &[u8]) -> bool {
-    matches!(
-        cmd,
-        b"FLUSHALL"
-            | b"FLUSHDB"
-            | b"CONFIG"
-            | b"SHUTDOWN"
-            | b"CLUSTER"
-            | b"CLIENT"
-            | b"ACL"
-            | b"INFO"
-            | b"KEYS"
-            | b"SWAPDB"
-            | b"SAVE"
-            | b"BGSAVE"
-            | b"LASTSAVE"
-            | b"SORT"
-            | b"SORT_RO"
-            | b"MIGRATE"
-            | b"RESTORE"
-            | b"MOVE"
-            // PROD-7: SLOWLOG (RESET wipes the log) and CLIENT (KILL closes connections) carry
-            // @dangerous in Redis; CLIENT is already @dangerous above. MEMORY/LATENCY are @admin but
-            // NOT @dangerous in Redis, so they are intentionally only in is_admin.
-            | b"SLOWLOG"
-            // HOTKEYS (#428): @dangerous in Redis (it instruments the server + RESET wipes data).
-            | b"HOTKEYS"
-            // DEBUG (#411): @dangerous in Redis (it exposes internals + can block the server).
-            | b"DEBUG"
-            // PFDEBUG (#242 part 3): @dangerous in Redis (TODENSE mutates the internal encoding).
-            | b"PFDEBUG"
-    )
+    is_admin(cmd)
+        || matches!(
+            cmd,
+            b"FLUSHALL"
+                | b"FLUSHDB"
+                | b"INFO"
+                | b"KEYS"
+                | b"SWAPDB"
+                | b"SORT"
+                | b"SORT_RO"
+                | b"RESTORE"
+        )
 }
 
 /// The KEYSPACE command set (Redis ACL `@keyspace`): generic key-management commands.
@@ -473,7 +408,6 @@ fn is_keyspace(cmd: &[u8]) -> bool {
             | b"EXPIRETIME"
             | b"PEXPIRETIME"
             | b"PERSIST"
-            | b"OBJECT"
             | b"SWAPDB"
     )
 }
@@ -489,10 +423,11 @@ fn is_connection(cmd: &[u8]) -> bool {
             | b"SELECT"
             | b"RESET"
             | b"QUIT"
-            | b"CLIENT"
             | b"COMMAND"
             | b"READONLY"
             | b"READWRITE"
+            | b"ASKING"
+            | b"WAIT"
     )
 }
 
@@ -505,7 +440,6 @@ fn is_pubsub(cmd: &[u8]) -> bool {
             | b"PSUBSCRIBE"
             | b"PUNSUBSCRIBE"
             | b"PUBLISH"
-            | b"PUBSUB"
             // Sharded Pub/Sub (#410): SSUBSCRIBE / SUNSUBSCRIBE / SPUBLISH are @pubsub like the rest.
             | b"SSUBSCRIBE"
             | b"SUNSUBSCRIBE"
@@ -518,23 +452,22 @@ fn is_transaction(cmd: &[u8]) -> bool {
     matches!(cmd, b"MULTI" | b"EXEC" | b"DISCARD" | b"WATCH" | b"UNWATCH")
 }
 
-/// The FAST command set (Redis ACL `@fast`, O(1)/O(log N)). Every command is exactly one
-/// of `@fast`/`@slow`; this is the explicit `@fast` list, everything else is `@slow`. It
-/// follows Redis's per-command speed flag closely for the v1 surface.
+/// The FAST command set (Redis ACL `@fast`). Every command is exactly one of `@fast`/`@slow`;
+/// this is the explicit `@fast` list, everything else is `@slow`. It is the one of Redis, also where
+/// that is a surprise: `SET` is slow, `MGET` is fast.
+// One flat list, like those above.
+#[allow(clippy::too_many_lines)]
 fn is_fast(cmd: &[u8]) -> bool {
     matches!(
         cmd,
-        // O(1) string / numeric.
-        b"GET" | b"SET"
+        // String / numeric.
+        b"GET"
+            | b"MGET"
             | b"SETNX"
-            | b"SETEX"
-            | b"PSETEX"
             | b"GETSET"
             | b"GETEX"
-            // GETDEL is O(1) (Redis flags it @fast). GETRANGE/SUBSTR/SETRANGE/MSETNX/MSETEX
-            // are O(N) -> @slow (the default for any command not listed here).
             | b"GETDEL"
-            // DELIFEQ is O(1) compare-and-delete (#412), @fast like GETDEL.
+            // Only ours (#412), O(1) like GETDEL.
             | b"DELIFEQ"
             | b"STRLEN"
             | b"APPEND"
@@ -543,9 +476,11 @@ fn is_fast(cmd: &[u8]) -> bool {
             | b"INCRBY"
             | b"DECRBY"
             | b"INCRBYFLOAT"
-            | b"SETBIT"
             | b"GETBIT"
-            // O(1) keyspace / ttl.
+            | b"BITFIELD_RO"
+            // Keyspace / ttl.
+            | b"UNLINK"
+            | b"SWAPDB"
             | b"EXISTS"
             | b"TYPE"
             | b"EXPIRE"
@@ -559,7 +494,7 @@ fn is_fast(cmd: &[u8]) -> bool {
             | b"PERSIST"
             | b"MOVE"
             | b"RENAMENX"
-            // O(1) list ends.
+            // List ends.
             | b"LPUSH"
             | b"RPUSH"
             | b"LPUSHX"
@@ -567,12 +502,12 @@ fn is_fast(cmd: &[u8]) -> bool {
             | b"LPOP"
             | b"RPOP"
             | b"LLEN"
-            | b"LINDEX"
-            | b"LSET"
-            // O(1) hash.
+            // Hash.
             | b"HSET"
+            | b"HMSET"
             | b"HSETNX"
             | b"HGET"
+            | b"HMGET"
             | b"HDEL"
             | b"HLEN"
             | b"HEXISTS"
@@ -592,13 +527,15 @@ fn is_fast(cmd: &[u8]) -> bool {
             | b"HGETDEL"
             | b"HGETEX"
             | b"HSETEX"
-            // O(1) set.
+            // Set.
             | b"SADD"
             | b"SREM"
+            | b"SMOVE"
+            | b"SPOP"
             | b"SISMEMBER"
             | b"SMISMEMBER"
             | b"SCARD"
-            // O(log N) sortedset.
+            // Sortedset.
             | b"ZADD"
             | b"ZINCRBY"
             | b"ZREM"
@@ -607,9 +544,15 @@ fn is_fast(cmd: &[u8]) -> bool {
             | b"ZCARD"
             | b"ZRANK"
             | b"ZREVRANK"
-            // O(1) hll add (amortized).
+            | b"ZCOUNT"
+            | b"ZLEXCOUNT"
+            | b"ZPOPMIN"
+            | b"ZPOPMAX"
+            | b"BZPOPMIN"
+            | b"BZPOPMAX"
+            // Hll.
             | b"PFADD"
-            // O(1) connection / control.
+            // Connection / control.
             | b"PING"
             | b"ECHO"
             | b"LOLWUT"
@@ -619,54 +562,36 @@ fn is_fast(cmd: &[u8]) -> bool {
             | b"RESET"
             | b"QUIT"
             | b"MULTI"
-            | b"EXEC"
             | b"DISCARD"
             | b"WATCH"
             | b"UNWATCH"
             | b"READONLY"
             | b"READWRITE"
             | b"ASKING"
+            | b"PUBLISH"
+            | b"SPUBLISH"
             | b"DBSIZE"
             | b"TOUCH"
+            | b"LASTSAVE"
     )
 }
 
-/// Compute the full [`CategorySet`] for an UPPERCASE command token. PURE; called only at
-/// rule-compile time (`ACL SETUSER`), never per command (the hot path reads the compiled
-/// per-command allow bitset). An unknown token (no registry entry, no table membership)
-/// yields the empty set.
+/// The categories of `cmd_upper` as a whole. None for a command that does not exist.
 #[must_use]
 pub fn category_bits(cmd_upper: &[u8]) -> CategorySet {
     let mut set = CategorySet::empty();
-
+    let Some(spec) = command_spec::client_spec(cmd_upper) else {
+        return set;
+    };
     // @read / @write are DERIVED from the #89 registry so they never drift from the
-    // command's real semantics: @write iff the registry marks it a write; @read iff it is
-    // a keyed command that is NOT a write (a keyed read). A non-keyed admin/connection
-    // command is neither @read nor @write, matching Redis.
-    if let Some(spec) = command_spec::spec_of(cmd_upper) {
-        let has_keys = matches!(
-            spec.class,
-            CommandClass::KeyedSingle | CommandClass::KeyedMulti
-        );
-        // Only one form of MEMORY and DEBUG reads a key. That is no reason to allow the others.
-        let keyed = has_keys && !matches!(spec.key_spec, KeySpecKind::Arg2After(_));
-        // F3 (PFCOUNT @write parity): real Redis marks PFCOUNT `@write` (its `write` command flag
-        // is set) because it MAY rewrite the cached cardinality on the key, even though IronCache's
-        // ROUTING keeps it `is_write == false` (so replica-read / denyoom / MOVED routing are
-        // unchanged -- the security review found those correct and not to touch). This per-command
-        // ACL-CATEGORY override (folded into the @write condition) is the smallest change that
-        // gives `+@read -@write` users the Redis-correct (deny) result without disturbing routing.
-        let acl_write = spec.is_write || cmd_upper == b"PFCOUNT";
-        if acl_write {
-            set.insert(Category::Write);
-        } else if keyed {
-            set.insert(Category::Read);
-        }
-        // A WholeKeyspace read (KEYS/SCAN/DBSIZE/RANDOMKEY) is also @read in Redis even
-        // though it owns no single key; classify those as @read too.
-        if !spec.is_write && matches!(spec.class, CommandClass::WholeKeyspace) {
-            set.insert(Category::Read);
-        }
+    // command's real semantics. Only some forms of MEMORY, OBJECT and DEBUG read a key. That is no reason
+    // to allow the others to everybody who may read.
+    let has_forms =
+        !subcommands_of(cmd_upper).is_empty() || matches!(spec.key_spec, KeySpecKind::Arg2After(_));
+    if spec.is_write {
+        set.insert(Category::Write);
+    } else if (spec.class != CommandClass::AlwaysHome && !has_forms) || cmd_upper == b"LOLWUT" {
+        set.insert(Category::Read);
     }
 
     if let Some(tc) = type_category(cmd_upper) {
@@ -699,62 +624,45 @@ pub fn category_bits(cmd_upper: &[u8]) -> CategorySet {
         set.insert(Category::Set);
         set.insert(Category::Sortedset);
     }
-    // Every known command is exactly one of @fast / @slow.
-    if command_spec::spec_of(cmd_upper).is_some() || is_pubsub(cmd_upper) {
-        if is_fast(cmd_upper) {
-            set.insert(Category::Fast);
-        } else {
-            set.insert(Category::Slow);
-        }
-    }
-
+    // Every command is exactly one of @fast / @slow.
+    set.insert(if is_fast(cmd_upper) {
+        Category::Fast
+    } else {
+        Category::Slow
+    });
     set
 }
 
-/// Compute the EFFECTIVE [`CategorySet`] for a recognized `(cmd_upper, sub_upper)` SUBCOMMAND
-/// pair (per-subcommand ACL, Redis 7 `+cluster|slots`). Unlike [`category_bits`], which returns
-/// the CONTAINER's whole-command categories (e.g. `CLUSTER` = `{Admin, Dangerous, Slow}`), this
-/// reads the per-subcommand tags off the [`command_spec::SubcommandSpec`] so a read subcommand
-/// (CLUSTER SLOTS) is `{Slow}` while a mutator (CLUSTER ADDSLOTS) is `{Admin, Dangerous, Slow}`.
-///
-/// Derivation:
-/// * @write iff [`command_spec::SubcommandSpec::is_write`] (a CLUSTER subcommand touches no key,
-///   so neither @write nor @read applies today; the field is here for a future writing
-///   subcommand). There is no @read for a subcommand: a non-write CLUSTER subcommand owns no key.
-/// * @admin / @dangerous straight from the spec flags.
-/// * @slow ALWAYS (none of the CLUSTER subcommands are O(1) `@fast`); this preserves the
-///   fast XOR slow totality the `category_bits` partition guarantees, so a `-@slow` rule reaches
-///   them exactly as it would the container.
-///
-/// Returns the EMPTY set for an unrecognized pair (the caller falls back to [`category_bits`] of
-/// the container in that case, so an unknown subcommand inherits the container's @dangerous tag).
-/// PURE; called only at authorization time for a container command carrying a subcommand.
+/// The categories of a subcommand. All subcommands are `@slow`.
 #[must_use]
-pub fn subcommand_category_bits(cmd_upper: &[u8], sub_upper: &[u8]) -> CategorySet {
+pub fn subcommand_category_bits(sub: &SubcommandSpec) -> CategorySet {
     let mut set = CategorySet::empty();
-    let Some(spec) = command_spec::subcommand_spec(cmd_upper, sub_upper) else {
-        return set;
-    };
-    // @write iff the subcommand mutates the keyspace; CLUSTER subcommands never do, so this stays
-    // unset for them and they are neither @read nor @write (they own no key).
-    if spec.is_write {
-        set.insert(Category::Write);
+    for &category in sub.categories {
+        set.insert(category);
     }
-    if spec.admin {
-        set.insert(Category::Admin);
-    }
-    if spec.dangerous {
-        set.insert(Category::Dangerous);
-    }
-    // No CLUSTER subcommand is @fast, so each is @slow (totality preserved: exactly one of
-    // fast/slow, matching the per-command partition).
     set.insert(Category::Slow);
     set
+}
+
+/// The categories of a command, or of one of its subcommands.
+#[must_use]
+pub fn categories_of(cmd_upper: &[u8], sub: Option<&SubcommandSpec>) -> CategorySet {
+    sub.map_or_else(|| category_bits(cmd_upper), subcommand_category_bits)
+}
+
+/// The names of all commands and subcommands in `category`, as `ACL CAT` lists them.
+#[must_use]
+pub fn names_in(category: Category) -> Vec<String> {
+    everything()
+        .filter(|&(command, sub)| categories_of(command, sub).contains(category))
+        .map(|(command, sub)| full_name(command, sub))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subcommands::subcommand_spec;
 
     #[test]
     fn read_and_write_are_derived_from_registry() {
@@ -766,72 +674,90 @@ mod tests {
         assert!(!s.contains(Category::Read));
     }
 
-    #[test]
-    fn pfcount_is_write_for_acl_parity() {
-        // F3: PFCOUNT is @write (Redis parity -- it may rewrite the cached cardinality), even
-        // though it stays a non-write for ROUTING. So a `+@read -@write` user is denied PFCOUNT.
-        let pf = category_bits(b"PFCOUNT");
-        assert!(pf.contains(Category::Write), "PFCOUNT must be @write");
-        assert!(!pf.contains(Category::Read), "PFCOUNT must not be @read");
-        // It is still classified by type as @hyperloglog.
-        assert!(pf.contains(Category::Hyperloglog));
-        // The routing classification is UNCHANGED (PFCOUNT is not a write for routing).
-        assert!(!crate::command_spec::is_write(b"PFCOUNT"));
+    /// All categories of a command or of a subcommand (`config|get`), written as in `COMMAND INFO`.
+    fn of(name: &str) -> String {
+        let upper = name.to_ascii_uppercase();
+        let (command, sub) = upper.split_once('|').unwrap_or((&upper, ""));
+        let (command, sub) = (command.as_bytes(), sub.as_bytes());
+        let bits = categories_of(command, subcommand_spec(command, sub));
+        let names = Category::all()
+            .iter()
+            .filter(|category| bits.contains(**category))
+            .map(|category| format!("@{}", category.name()));
+        names.collect::<Vec<_>>().join(" ")
     }
 
     #[test]
-    fn dangerous_and_admin_membership() {
-        assert!(category_bits(b"FLUSHALL").contains(Category::Dangerous));
-        assert!(category_bits(b"CONFIG").contains(Category::Admin));
-        assert!(category_bits(b"CONFIG").contains(Category::Dangerous));
-        assert!(category_bits(b"SHUTDOWN").contains(Category::Dangerous));
-        // GET/SET are neither admin nor dangerous.
-        assert!(!category_bits(b"GET").contains(Category::Dangerous));
-        assert!(!category_bits(b"SET").contains(Category::Admin));
-    }
-
-    #[test]
-    fn operability_commands_are_admin_and_slow() {
-        // PROD-7: SLOWLOG / MEMORY / LATENCY are @admin + @slow; SLOWLOG (RESET wipes the log) is
-        // also @dangerous, so a `-@admin` or `-@dangerous` user is denied them. CLIENT is already
-        // @admin + @dangerous.
-        for &c in &[b"SLOWLOG".as_slice(), b"MEMORY", b"LATENCY"] {
-            let bits = category_bits(c);
-            assert!(bits.contains(Category::Admin), "{c:?} must be @admin");
-            assert!(bits.contains(Category::Slow), "{c:?} must be @slow");
-        }
-        assert!(category_bits(b"SLOWLOG").contains(Category::Dangerous));
-        // MEMORY / LATENCY are @admin but NOT @dangerous (Redis parity).
-        assert!(!category_bits(b"MEMORY").contains(Category::Dangerous));
-        assert!(!category_bits(b"LATENCY").contains(Category::Dangerous));
-        // MEMORY USAGE and DEBUG OBJECT read a key, but `+@read` is not meant for MEMORY and DEBUG.
-        assert!(!category_bits(b"MEMORY").contains(Category::Read));
-        assert!(!category_bits(b"DEBUG").contains(Category::Read));
-    }
-
-    #[test]
-    fn pfdebug_matches_redis_categories() {
-        // PFDEBUG is @write @hyperloglog @admin @slow @dangerous in Redis, so a `-@admin` or
-        // `-@dangerous` user is denied it (a debug/internals verb that mutates the encoding),
-        // while the data PF* verbs (PFADD/PFCOUNT/PFMERGE) are NOT admin/dangerous.
-        let bits = category_bits(b"PFDEBUG");
-        for cat in [
-            Category::Write,
-            Category::Hyperloglog,
-            Category::Admin,
-            Category::Dangerous,
-            Category::Slow,
+    fn commands_are_in_the_categories_of_redis() {
+        // As `COMMAND INFO` of Redis 7.4.9 shows them. `tests/differential.rs` compares them all, but needs
+        // a Redis.
+        for (name, categories) in [
+            ("get", "@read @string @fast"),
+            ("set", "@write @string @slow"),
+            ("mget", "@read @string @fast"),
+            ("pfcount", "@read @hyperloglog @slow"),
+            ("publish", "@pubsub @fast"),
+            ("bzpopmin", "@write @sortedset @fast @blocking"),
+            ("wait", "@slow @blocking @connection"),
+            ("sort_ro", "@read @set @sortedset @list @slow @dangerous"),
+            ("keys", "@keyspace @read @slow @dangerous"),
+            ("move", "@keyspace @write @fast"),
+            ("swapdb", "@keyspace @write @fast @dangerous"),
+            ("info", "@slow @dangerous"),
+            ("lastsave", "@admin @fast @dangerous"),
+            ("shutdown", "@admin @slow @dangerous"),
+            ("debug", "@admin @slow @dangerous"),
+            ("exec", "@slow @transaction"),
+            ("lolwut", "@read @fast"),
+            // The ones with subcommands.
+            ("config", "@slow"),
+            ("config|get", "@admin @slow @dangerous"),
+            ("config|help", "@slow"),
+            ("client", "@slow"),
+            ("client|id", "@slow @connection"),
+            ("client|no-touch", "@slow @connection"),
+            ("client|no-evict", "@admin @slow @dangerous @connection"),
+            ("command", "@slow @connection"),
+            ("command|count", "@slow @connection"),
+            ("memory", "@slow"),
+            ("memory|usage", "@read @slow"),
+            ("memory|doctor", "@slow"),
+            ("object", "@slow"),
+            ("object|freq", "@keyspace @read @slow"),
+            ("object|help", "@keyspace @slow"),
+            ("pubsub", "@slow"),
+            ("pubsub|channels", "@pubsub @slow"),
+            ("latency|reset", "@admin @slow @dangerous"),
+            ("cluster|slots", "@slow"),
+            ("cluster|forget", "@admin @slow @dangerous"),
+            ("acl|whoami", "@slow"),
+            ("acl|setuser", "@admin @slow @dangerous"),
         ] {
-            assert!(bits.contains(cat), "PFDEBUG must be @{}", cat.name());
+            assert_eq!(of(name), categories, "{name}");
         }
-        assert!(
-            !bits.contains(Category::Fast),
-            "PFDEBUG is @slow, not @fast"
-        );
-        assert!(
-            !category_bits(b"PFADD").contains(Category::Admin),
-            "PFADD is not @admin"
-        );
+        // There is no such command, and no client may use this one.
+        assert_eq!(of("nosuch"), "");
+        assert_eq!(category_bits(command_spec::ICPUBLISH), CategorySet::empty());
+    }
+
+    #[test]
+    fn a_whole_command_is_in_no_category_that_a_part_of_it_is_not_in() {
+        // Rules like `-@dangerous` look at the subcommand. One that only the whole command is in would be
+        // shown by `COMMAND INFO`, but would do nothing.
+        for (command, sub) in everything() {
+            let whole = category_bits(command);
+            let part = categories_of(command, sub);
+            let name = full_name(command, sub);
+            assert_eq!(whole.0 & !part.0, 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn everything_in_admin_is_dangerous() {
+        let dangerous = names_in(Category::Dangerous);
+        for name in names_in(Category::Admin) {
+            assert!(dangerous.contains(&name), "{name}");
+        }
     }
 
     #[test]
@@ -877,11 +803,7 @@ mod tests {
 
     #[test]
     fn fast_slow_partition_is_total_for_known_commands() {
-        for &name in &crate::command_spec::tests::all_registry_names() {
-            // Internal coordinator verbs are not client categories; skip the __IC* ones.
-            if name.starts_with(b"__") {
-                continue;
-            }
+        for &name in crate::command_spec::CLIENT_COMMAND_NAMES {
             let bits = category_bits(name);
             let fast = bits.contains(Category::Fast);
             let slow = bits.contains(Category::Slow);
@@ -899,120 +821,5 @@ mod tests {
             assert_eq!(Category::from_name(c.name()), Some(c));
         }
         assert_eq!(Category::from_name("nope"), None);
-    }
-
-    #[test]
-    fn subcommand_categories_split_reads_from_mutators() {
-        // A read subcommand (CLUSTER SLOTS): @slow only -- NOT @admin / @dangerous / @write, so it
-        // survives a `-@dangerous` carve-out.
-        let slots = subcommand_category_bits(b"CLUSTER", b"SLOTS");
-        assert!(slots.contains(Category::Slow));
-        assert!(!slots.contains(Category::Admin));
-        assert!(!slots.contains(Category::Dangerous));
-        assert!(!slots.contains(Category::Write));
-        assert!(!slots.contains(Category::Read));
-
-        // A mutator subcommand (CLUSTER ADDSLOTS): @admin + @dangerous + @slow, so `-@dangerous`
-        // denies it. Same for MEET / SETSLOT.
-        for sub in [
-            b"ADDSLOTS".as_slice(),
-            b"MEET",
-            b"SETSLOT",
-            b"FAILOVER",
-            b"RESET",
-        ] {
-            let bits = subcommand_category_bits(b"CLUSTER", sub);
-            assert!(bits.contains(Category::Admin), "{sub:?} must be @admin");
-            assert!(
-                bits.contains(Category::Dangerous),
-                "{sub:?} must be @dangerous"
-            );
-            assert!(bits.contains(Category::Slow), "{sub:?} must be @slow");
-            // Exactly one of fast/slow (totality preserved): never @fast.
-            assert!(!bits.contains(Category::Fast), "{sub:?} must not be @fast");
-        }
-
-        // An unrecognized pair yields the EMPTY set (caller falls back to category_bits).
-        assert_eq!(
-            subcommand_category_bits(b"CLUSTER", b"BOGUS"),
-            CategorySet::empty()
-        );
-        assert_eq!(
-            subcommand_category_bits(b"GET", b"SLOTS"),
-            CategorySet::empty()
-        );
-
-        // CRITICAL INVARIANT: the bare-CLUSTER whole-command categories are UNCHANGED.
-        let cluster = category_bits(b"CLUSTER");
-        assert!(cluster.contains(Category::Admin));
-        assert!(cluster.contains(Category::Dangerous));
-        assert!(cluster.contains(Category::Slow));
-    }
-
-    #[test]
-    fn config_client_subcommand_categories_match_redis() {
-        // CONFIG: all four operative subcommands are @admin + @dangerous + @slow; HELP is @slow only.
-        for sub in [b"GET".as_slice(), b"SET", b"REWRITE", b"RESETSTAT"] {
-            let bits = subcommand_category_bits(b"CONFIG", sub);
-            assert!(bits.contains(Category::Admin), "config|{sub:?} @admin");
-            assert!(
-                bits.contains(Category::Dangerous),
-                "config|{sub:?} @dangerous"
-            );
-            assert!(bits.contains(Category::Slow), "config|{sub:?} @slow");
-            assert!(!bits.contains(Category::Write), "config|{sub:?} not @write");
-        }
-        let help = subcommand_category_bits(b"CONFIG", b"HELP");
-        assert!(help.contains(Category::Slow));
-        assert!(!help.contains(Category::Admin));
-        assert!(!help.contains(Category::Dangerous));
-
-        // CLIENT reads (@slow, non-dangerous): a `-@dangerous` user keeps them when granted.
-        for sub in [
-            b"ID".as_slice(),
-            b"GETNAME",
-            b"SETNAME",
-            b"SETINFO",
-            b"INFO",
-            b"NO-TOUCH",
-        ] {
-            let bits = subcommand_category_bits(b"CLIENT", sub);
-            assert!(bits.contains(Category::Slow), "client|{sub:?} @slow");
-            assert!(!bits.contains(Category::Admin), "client|{sub:?} not @admin");
-            assert!(
-                !bits.contains(Category::Dangerous),
-                "client|{sub:?} not @dangerous"
-            );
-        }
-        // CLIENT privileged (@admin + @dangerous): denied by `-@dangerous`. NO-EVICT IS dangerous,
-        // while its look-alike NO-TOUCH (above) is NOT -- the non-obvious Redis split.
-        for sub in [
-            b"LIST".as_slice(),
-            b"KILL",
-            b"PAUSE",
-            b"UNPAUSE",
-            b"NO-EVICT",
-        ] {
-            let bits = subcommand_category_bits(b"CLIENT", sub);
-            assert!(bits.contains(Category::Admin), "client|{sub:?} @admin");
-            assert!(
-                bits.contains(Category::Dangerous),
-                "client|{sub:?} @dangerous"
-            );
-            assert!(!bits.contains(Category::Fast), "client|{sub:?} not @fast");
-        }
-
-        // CRITICAL INVARIANT: the bare-CONFIG / bare-CLIENT whole-command categories are UNCHANGED
-        // (the no-subcommand path + every existing aclfile stay byte-identical).
-        let config = category_bits(b"CONFIG");
-        assert!(config.contains(Category::Admin));
-        assert!(config.contains(Category::Dangerous));
-        assert!(config.contains(Category::Slow));
-        assert!(!config.contains(Category::Connection)); // CONFIG is not @connection in Redis
-        let client = category_bits(b"CLIENT");
-        assert!(client.contains(Category::Admin));
-        assert!(client.contains(Category::Dangerous));
-        assert!(client.contains(Category::Connection));
-        assert!(client.contains(Category::Slow));
     }
 }

@@ -39,10 +39,46 @@ const ERRORS: &[(&[&str], &[&str])] = &[
     (&["SUBSCRIBE news", "GET text", "RESET"], &["ERR"]),
 ];
 
+/// What clients send, and what `INFO commandstats` says about it: how often each command has run, was refused
+/// before it could begin, and failed while it ran.
+const COMMANDS: &[(&[&str], &[&str])] = &[
+    (&["GET text", "get text"], &["get 2 0 0"]),
+    (&["INCR text"], &["incr 1 0 1"]),
+    (&["GET", "GET a b", "GET text"], &["get 1 2 0"]),
+    // Subcommands count by themselves.
+    (
+        &["CONFIG GET port", "Config Get", "CONFIG HELP x"],
+        &["config|get 1 1 0", "config|help 0 1 0"],
+    ),
+    (
+        &["OBJECT", "OBJECT ENCODING text"],
+        &["object 0 1 0", "object|encoding 1 0 0"],
+    ),
+    // What does not exist has no name.
+    (&["NOSUCH", "CONFIG NOSUCH", "NOSUCH GET"], &[]),
+    // The client may not do it, or not now.
+    (&["AUTH reader x", "GET text"], &["auth 1 0 0", "get 0 1 0"]),
+    (
+        &["SUBSCRIBE news", "GET text", "CONFIG GET port", "RESET"],
+        &[
+            "config|get 0 1 0",
+            "get 0 1 0",
+            "reset 1 0 0",
+            "subscribe 1 0 0",
+        ],
+    ),
+    (
+        &["MULTI", "SAVE", "GET", "EXEC"],
+        &["exec 1 0 1", "get 0 1 0", "multi 1 0 0", "save 0 1 0"],
+    ),
+    (&["EXEC", "EXEC 1"], &["exec 1 1 1"]),
+];
+
 /// Everything in this file, for a server with `shards` shards. One of its own does not know them, so a
 /// Redis has one.
 pub async fn check(port: u16, shards: usize) {
     check_errors(port, shards).await;
+    check_commands(port, shards).await;
     check_databases(port).await;
     check_sections(port).await;
     check_memory(port, shards).await;
@@ -113,6 +149,46 @@ async fn counted(client: &mut Client) -> BTreeMap<String, usize> {
     let total = client.figure("stats", "total_error_replies").await;
     assert_eq!(total, counts.values().sum::<usize>(), "{info}");
     counts
+}
+
+/// Every command counts, whichever shard the client is on.
+async fn check_commands(port: u16, shards: usize) {
+    let mut observer = Client::connect(port).await;
+    observer.ask_well("SET text some").await;
+    let reader = "ACL SETUSER reader on nopass -@all +echo";
+    observer.ask_well(reader).await;
+    for &(commands, expected) in COMMANDS {
+        observer.ask_well("CONFIG RESETSTAT").await;
+        for _ in 0..shards {
+            let mut client = Client::connect(port).await;
+            client.send(commands.iter().chain(&["ECHO done"])).await;
+            while client.reply().await != "$done" {}
+        }
+        let info = observer.ask("INFO commandstats").await;
+        let lines = info.split("\\r\\n");
+        let lines = lines.filter_map(|line| line.strip_prefix("cmdstat_"));
+        let mut found: Vec<String> = lines
+            .map(|line| {
+                let (name, figures) = line.split_once(':').expect("a name");
+                let figure = |wanted: &str| {
+                    let mut all = figures.split(',').filter_map(|part| part.split_once('='));
+                    let (_, figure) = all.find(|(name, _)| *name == wanted).expect("it is there");
+                    figure.parse::<usize>().expect("a number") / shards
+                };
+                let [ran, refused, failed] =
+                    ["calls", "rejected_calls", "failed_calls"].map(figure);
+                format!("{name} {ran} {refused} {failed}")
+            })
+            // The ones that this test sends itself.
+            .filter(|line| {
+                !["config|resetstat ", "echo "]
+                    .iter()
+                    .any(|own| line.starts_with(own))
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, expected, "{commands:?}");
+    }
 }
 
 /// All keys of a database count, and all that have a deadline, whichever shard they are on.

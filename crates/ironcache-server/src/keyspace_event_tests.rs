@@ -458,15 +458,7 @@ fn restore_tells_what_it_changes() {
 #[test]
 fn no_command_is_missing() {
     // These are not about single keys, or have a test of their own. Nobody is told about PFDEBUG.
-    let others: [&[u8]; 7] = [
-        b"FLUSHDB",
-        b"FLUSHALL",
-        b"SWAPDB",
-        b"PUBLISH",
-        b"SPUBLISH",
-        b"RESTORE",
-        b"PFDEBUG",
-    ];
+    let others: [&[u8]; 5] = [b"FLUSHDB", b"FLUSHALL", b"SWAPDB", b"RESTORE", b"PFDEBUG"];
     let with_events = COMMANDS.iter().filter(|(_, events)| !events.is_empty());
     let there: BTreeSet<&[u8]> = with_events
         .filter_map(|(command, _)| command.split(' ').next())

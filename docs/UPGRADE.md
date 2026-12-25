@@ -116,6 +116,33 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    > gate can never turn green and a HEALTHY upgrade would be auto-rolled-back at the
    > `--health-timeout`; pass `--readyz-addr 127.0.0.1:9091` (or whatever your unit binds).
 
+5. **The users have the rights you expect.** Every command and subcommand is in the ACL
+   categories that it has in Redis 7.4. 0.1.0 and the rolling builds before 2026.1224 have some
+   of them in others, so a user whose rules name a category (`ACL LIST` shows them) can have
+   other rights on the new version:
+
+   | Rules | Allowed as well from now on | Not allowed any more |
+   |-------|-----------------------------|----------------------|
+   | `+@all -@dangerous` | `MOVE`, `CLIENT TRACKING`, `ACL WHOAMI` | `LATENCY` |
+   | `+@all -@admin` | `INFO`, `SWAPDB`, `MEMORY`, `COMMAND`, `CLIENT TRACKING`, `ACL WHOAMI` | |
+   | `+@all -@write` | `PFCOUNT`, `PUBLISH`, `SPUBLISH` | |
+   | `+@all -@list -@sortedset` | | the blocking pops (`BLPOP`, `BZPOPMIN`, ...), `SORT` |
+   | `+@read` | `PFCOUNT`, `MEMORY USAGE` | |
+   | `+@write` | | `PFCOUNT`, `PUBLISH`, `SPUBLISH` |
+   | `+@admin` | | `INFO`, `SWAPDB`, `MEMORY`, `COMMAND`, `CLIENT TRACKING` |
+   | `+@connection` | `WAIT` and `CLIENT`. That includes `CLIENT KILL`, `LIST` and `PAUSE`, unless there is a `-@dangerous` after it | |
+
+   Some 20 commands have moved between `@fast` and `@slow`: `SET` is slow now, and `MGET` fast.
+
+   There are rules for more subcommands as well, like `+acl|list` and `+latency|latest`. Write
+   none of them into the `aclfile` before you are sure that you will not go back, because an
+   older version does not start with a rule that it does not know.
+
+   And two mistakes in an `aclfile` now stop the start, as they do in Redis. A `~pattern` after
+   `~*` (or a `&pattern` after `&*`) does not narrow anything: put `resetkeys` (`resetchannels`)
+   in between, or leave out what you did not mean. And a `<password` or `!hash` has to be one that
+   the user has. `ACL SETUSER` said `OK` to both before, and does not any more.
+
 ---
 
 ## Single node rolling upgrade

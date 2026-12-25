@@ -55,14 +55,6 @@ pub(crate) async fn handle_persist_command(
 
     match cmd_upper {
         b"LASTSAVE" => {
-            if request.args.len() != 1 {
-                encode_into(
-                    out,
-                    &Value::error(ironcache_protocol::ErrorReply::wrong_arity("lastsave")),
-                    conn.proto,
-                );
-                return;
-            }
             #[allow(clippy::cast_possible_wrap)]
             let secs = persist.last_save() as i64;
             encode_into(out, &Value::Integer(secs), conn.proto);
@@ -71,20 +63,8 @@ pub(crate) async fn handle_persist_command(
             // `SAVE` -> the normal DURABLE data_dir save (Redis parity). `SAVE HANDOFF` -> the #390
             // upgrade-handoff save, staged on tmpfs when the RAM-headroom guard admits it (else the
             // durable data_dir). Older versions of `ironcache upgrade` issue it to shrink the reload
-            // window; the present one needs a snapshot that is durable. Any other argument shape is a
-            // syntax error.
-            let handoff = match request.args.len() {
-                1 => false,
-                2 if request.args[1].eq_ignore_ascii_case(b"HANDOFF") => true,
-                _ => {
-                    encode_into(
-                        out,
-                        &Value::error(ironcache_protocol::ErrorReply::wrong_arity("save")),
-                        conn.proto,
-                    );
-                    return;
-                }
-            };
+            // window; the present one needs a snapshot that is durable. No other word gets here.
+            let handoff = request.args.len() > 1;
             // The save timestamp from the home shard's Env clock (ADR-0003), in unix seconds.
             let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
             // Serialize against a concurrent save. If one is already running, wait for the latch by

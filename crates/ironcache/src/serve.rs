@@ -41,8 +41,6 @@ use std::rc::Rc;
 mod serve_admin_cmd;
 #[path = "serve_blocking.rs"]
 mod serve_blocking;
-#[path = "serve_classify.rs"]
-mod serve_classify;
 #[path = "serve_cluster_cmd.rs"]
 mod serve_cluster_cmd;
 #[path = "serve_conn_loop.rs"]
@@ -73,9 +71,8 @@ mod serve_util;
 mod serve_wait;
 
 use serve_hop::{DeferredHop, MAX_PARKED_HOPS, drain_deferred_hops};
-// #625: the per-connection serve loop. `serve_connection` is spawned by `run_server_observed`
-// (below); `subscriber_gate_blocks` is used by the router.
-pub(crate) use serve_conn_loop::{serve_connection, subscriber_gate_blocks};
+// #625: the per-connection serve loop, which is spawned by `run_server_observed` (below).
+pub(crate) use serve_conn_loop::serve_connection;
 // #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch), the
 // transactions and the clients that wait (redirect_elsewhere, write_guardrail) resolve them unchanged.
 pub(crate) use serve_routing::{
@@ -95,7 +92,7 @@ pub(crate) use serve_wait::request_is_client_unpause;
 pub(crate) use serve_spanning::{Place, Spanning, add_parts, run_by_itself, run_spanning};
 // MULTI, EXEC and WATCH.
 pub(crate) use serve_txn::{
-    HomeShard, discard, end_watches, release_watches, route_in_multi, watch_across_shards,
+    HomeShard, end_watches, release_watches, route_in_multi, watch_across_shards,
 };
 // Blocking commands.
 pub(crate) use serve_blocking::{BlockPark, First, Parked, begin_blocking};
@@ -109,30 +106,28 @@ pub(crate) use serve_admin_cmd::{
     handle_acl_command, handle_persist_command, handle_shutdown_command,
 };
 pub(crate) use serve_cluster_cmd::try_raft_cluster_mutator;
-// These cluster builders/parsers are referenced ONLY by the cluster unit tests in `serve_tests.rs`
+// These cluster builders are referenced ONLY by the cluster unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports are `#[cfg(test)]` (mirrors the serve_shard_state /
 // serve_signal test-only re-exports).
 #[cfg(test)]
 pub(crate) use serve_cluster_cmd::{
-    build_failover, build_flushslots, build_unassign, is_valid_node_id, learn_or_synth_meet_id,
-    parse_addslots_slots, parse_addslotsrange_slots, rebalance_apply_cmds, synth_meet_node_id,
+    build_failover, build_flushslots, is_valid_node_id, learn_or_synth_meet_id,
+    rebalance_apply_cmds, synth_meet_node_id,
 };
 // #625: the serve-layer Pub/Sub command handlers. `pub(crate)` re-export of the entrypoints so
 // route_and_dispatch (interception), the transactions (the handlers of what they may contain) + the
 // connection close path resolve them unchanged.
 pub(crate) use serve_pubsub_cmd::{
-    deregister_all_subscriptions, handle_publish, handle_pubsub, handle_spublish, try_handle_pubsub,
+    deregister_all_subscriptions, handle_publish, handle_pubsub, handle_spublish,
+    is_subscribe_command, try_handle_pubsub,
 };
 // CLIENT TRACKING.
 pub(crate) use serve_tracking::{add_mail, stop_tracking, tell_shards};
 // #625: the per-command observability hooks (COMMANDSTATS/LATENCY, HOTKEYS, SLOWLOG). `pub(crate)`
 // re-export so the serve loop resolves them unchanged.
 pub(crate) use serve_hooks::{
-    code_of, count_error, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
+    count_error, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
 };
-// #625: which commands are handled apart from the others + the internal-verb reply. `pub(crate)`
-// re-export so the spine still in `serve` (route_and_dispatch, handle_request) resolves them unchanged.
-pub(crate) use serve_classify::{is_subscribe_command, reject_internal_verb};
 // #625: the per-shard core-local state accessors + lifecycle flags. `pub(crate)` re-export so the
 // spine still in `serve` (serve loops, routing), every sibling submodule, and external callers
 // (`crate::coordinator`, `crate::replica_attach`, `crate::upgrade`, INFO) resolve them unchanged.

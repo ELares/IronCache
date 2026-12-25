@@ -781,13 +781,24 @@ fn only_a_command_that_becomes_a_hop_may_follow_parked_hops() {
     conn.in_multi = true;
     assert!(!joins(&conn, &[b"GET", theirs]));
 
+    // Neither is what will be refused.
+    let refused = plan(&conn, &[b"GET", theirs, theirs]).refusal.unwrap();
+    assert_eq!(
+        refused.line(),
+        "-ERR wrong number of arguments for 'get' command"
+    );
+
     // Of a client that has yet to log in, the keys are not even looked at.
     ctx.acl
         .set_default_password(Some("the digest of some password"));
     let mut conn = ConnState::new(1, ProtoVersion::Resp2, true, String::new(), String::new());
     let refused = plan(&conn, &[b"GET", theirs]);
-    assert!(refused.needs_login && refused.place == Place::Home);
-    assert!(!plan(&conn, &[b"AUTH", b"pw"]).needs_login);
+    assert_eq!(
+        refused.refusal,
+        Some(ironcache_protocol::ErrorReply::noauth())
+    );
+    assert!(refused.place == Place::Home);
+    assert_eq!(plan(&conn, &[b"AUTH", b"pw"]).refusal, None);
     conn.authenticated = true;
     assert!(joins(&conn, &[b"GET", theirs]));
 }
@@ -1271,89 +1282,22 @@ fn redirect_cross_slot_multi_key_is_crossslot_regardless_of_ownership() {
     );
 }
 
-// ----- raft-mode UNASSIGN builders (DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS, slice ha-unassign) --
-//
-// build_unassign / build_flushslots are PURE over (request[, ctx]), so they are tested directly
-// without a socket: each must produce a single `UnassignSlots { slots }` ConfigCmd carrying the
-// right slot set, and the Redis-shaped error on a bad argument.
-
-/// Pull the slots out of a one-element `[UnassignSlots]` batch (the shape both DELSLOTS builders
-/// and FLUSHSLOTS return); panics if the batch is not exactly that, which is itself the assertion.
-fn unassign_slots(batch: Vec<ironcache_raft::ConfigCmd>) -> Vec<u16> {
-    assert_eq!(batch.len(), 1, "an UNASSIGN is exactly one ConfigCmd");
-    match batch.into_iter().next().unwrap() {
-        ironcache_raft::ConfigCmd::UnassignSlots { slots } => slots,
-        other => panic!("expected UnassignSlots, got {other:?}"),
-    }
-}
-
-#[test]
-fn build_unassign_delslots_parses_the_slot_list() {
-    // DELSLOTS <slot ...> -> UnassignSlots { the parsed slots } (the inverse of ADDSLOTS, the
-    // SAME parser). The boundary slot 16383 is accepted.
-    let req = rreq(&[b"CLUSTER", b"DELSLOTS", b"0", b"100", b"16383"]);
-    let slots = unassign_slots(build_unassign(&req, parse_addslots_slots).expect("valid"));
-    assert_eq!(slots, vec![0, 100, 16_383]);
-}
-
-#[test]
-fn build_unassign_delslotsrange_expands_the_ranges() {
-    // DELSLOTSRANGE <start end ...> -> UnassignSlots { the inclusive-range expansion } (the
-    // inverse of ADDSLOTSRANGE, the SAME parser). Two pairs expand + concatenate in order.
-    let req = rreq(&[b"CLUSTER", b"DELSLOTSRANGE", b"0", b"2", b"10", b"11"]);
-    let slots = unassign_slots(build_unassign(&req, parse_addslotsrange_slots).expect("valid"));
-    assert_eq!(slots, vec![0, 1, 2, 10, 11]);
-}
-
-#[test]
-fn build_unassign_delslots_bad_slot_is_the_redis_error() {
-    // A non-integer / out-of-range slot is the single Redis `Invalid or out of range slot`
-    // error (mirroring ADDSLOTS), produced WITHOUT building a proposal.
-    let req = rreq(&[b"CLUSTER", b"DELSLOTS", b"xyz"]);
-    let err = build_unassign(&req, parse_addslots_slots).expect_err("bad slot");
-    assert_eq!(err.line(), "-ERR Invalid or out of range slot");
-}
-
-#[test]
-fn build_unassign_delslotsrange_start_gt_end_is_the_redis_error() {
-    // start > end is the Redis range error (mirroring ADDSLOTSRANGE).
-    let req = rreq(&[b"CLUSTER", b"DELSLOTSRANGE", b"50", b"10"]);
-    let err = build_unassign(&req, parse_addslotsrange_slots).expect_err("start > end");
-    assert_eq!(
-        err.line(),
-        "-ERR start slot number 50 is greater than end slot number 10"
-    );
-}
-
 #[test]
 fn build_flushslots_unassigns_exactly_the_self_owned_slots() {
     // FLUSHSLOTS -> UnassignSlots { every slot THIS node owns in the committed map }. The
     // fixture map has self (RID_A) owning the LOW half [0, 8191], so the batch is exactly those
     // 8192 slots (and NOT the high half node B owns).
     let ctx = guardrail_ctx(0, 0); // cluster == redirect_map(): self owns [0, 8191].
-    let req = rreq(&[b"CLUSTER", b"FLUSHSLOTS"]);
-    let slots = unassign_slots(build_flushslots(&ctx, &req).expect("valid arity"));
+    let commands = build_flushslots(&ctx);
+    let [ironcache_raft::ConfigCmd::UnassignSlots { slots }] = commands.as_slice() else {
+        panic!("expected one UnassignSlots, got {commands:?}");
+    };
     assert_eq!(slots.len(), 8192, "self owns the low half (8192 slots)");
     assert_eq!(*slots.first().unwrap(), 0);
     assert_eq!(*slots.last().unwrap(), 8191);
     assert!(
         slots.iter().all(|&s| s <= 8191),
         "FLUSHSLOTS must clear ONLY the self-owned half, never node B's slots"
-    );
-}
-
-#[test]
-fn build_flushslots_wrong_argc_is_the_subcommand_syntax_error() {
-    // FLUSHSLOTS takes exactly 2 args (CLUSTER FLUSHSLOTS). An extra arg is the
-    // addReplySubcommandSyntaxError class (Redis parity), produced without proposing.
-    let ctx = guardrail_ctx(0, 0);
-    let req = rreq(&[b"CLUSTER", b"FLUSHSLOTS", b"extra"]);
-    let err = build_flushslots(&ctx, &req).expect_err("wrong argc");
-    assert!(
-        err.line()
-            .starts_with("-ERR unknown subcommand or wrong number of arguments"),
-        "unexpected error line: {:?}",
-        err.line()
     );
 }
 
@@ -1405,7 +1349,7 @@ fn redirect_exempts_keyless_admin_and_whole_keyspace() {
 fn redirect_malformed_keyed_command_falls_through() {
     let map = redirect_map();
     // A GET with NO key (arity-wrong) yields no slot: fall through so the handler emits
-    // the proper wrong-arity error rather than a redirect.
+    // the proper error rather than a redirect.
     let req = rreq(&[b"GET"]);
     let route = route::classify(b"GET");
     assert_eq!(
@@ -1490,11 +1434,11 @@ fn cluster_failover_refuses_force_and_takeover() {
     // FORCE / TAKEOVER bypass the in-sync + committed-consensus safety gates: refuse them (#371).
     let ctx = guardrail_ctx(0, 1);
     assert!(
-        build_failover(&ctx, &rreq(&[b"CLUSTER", b"FAILOVER", b"FORCE"])).is_err(),
+        build_failover(&ctx, &[bytes::Bytes::from("FORCE")]).is_err(),
         "FAILOVER FORCE must be refused"
     );
     assert!(
-        build_failover(&ctx, &rreq(&[b"CLUSTER", b"FAILOVER", b"TAKEOVER"])).is_err(),
+        build_failover(&ctx, &[bytes::Bytes::from("TAKEOVER")]).is_err(),
         "FAILOVER TAKEOVER must be refused"
     );
 }
@@ -1506,7 +1450,7 @@ fn cluster_failover_refuses_a_node_that_is_not_an_in_sync_replica() {
     // node must never be promotable (promoting it would lose committed writes).
     let ctx = guardrail_ctx(0, 1);
     assert!(
-        build_failover(&ctx, &rreq(&[b"CLUSTER", b"FAILOVER"])).is_err(),
+        build_failover(&ctx, &[]).is_err(),
         "a non-in-sync node must not be promotable"
     );
 }
@@ -1523,8 +1467,7 @@ fn cluster_failover_of_an_in_sync_replica_proposes_promote_replica_for_its_slots
         7000,
         ironcache_repl::ReplOffset(0),
     );
-    let cmds = build_failover(&ctx, &rreq(&[b"CLUSTER", b"FAILOVER"]))
-        .expect("an in-sync replica may fail over");
+    let cmds = build_failover(&ctx, &[]).expect("an in-sync replica may fail over");
     assert_eq!(cmds.len(), 1);
     match &cmds[0] {
         ironcache_raft::ConfigCmd::PromoteReplica { slots, new_primary } => {

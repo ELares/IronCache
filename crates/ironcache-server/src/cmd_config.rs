@@ -16,9 +16,10 @@
 //! INFO's `# Stats` actually zero. `CONFIG REWRITE` returns the Redis no-config-file
 //! error (the server currently boots without a config-file path).
 
-use crate::cmd_util::ascii_upper;
 use crate::dispatch::ServerContext;
 use crate::glob::glob_match;
+use crate::subcommands::{help, no_such, split};
+use bytes::Bytes;
 use ironcache_config::{RuntimeConfig, SetOutcome, apply_set, effective_value, param_specs};
 use ironcache_observe::CounterDeltas;
 use ironcache_protocol::{ErrorReply, Request, Value};
@@ -29,28 +30,35 @@ use zeroize::Zeroizing;
 /// `deltas.reset_stats` so the serve loop zeroes the serving shard's stat counters AND fans the
 /// reset across every shard's cell (#531, so the node-wide INFO rollup zeroes).
 pub fn cmd_config(ctx: &ServerContext, deltas: &mut CounterDeltas, req: &Request) -> Value {
-    if req.args.len() < 2 {
-        return Value::error(ErrorReply::wrong_arity("config"));
-    }
-    // ===================== CO-EDIT CONTRACT with the PER-SUBCOMMAND ACL =====================
-    // These match arms are the AUTHORITATIVE list of CONFIG subcommands. Per-subcommand ACL
-    // (`+config|get`) mirrors them in `command_spec::CONFIG_SUBCOMMANDS` (the @admin/@dangerous
-    // flags) and pins them in `command_spec::tests::config_subcommand_table_matches_dispatch_arms`.
-    // If you ADD or REMOVE an arm here, you MUST update BOTH in the same change. SECURITY: GET/SET/
-    // REWRITE/RESETSTAT are @admin+@dangerous (denied by -@dangerous); HELP is @slow only. An arm
-    // mistagged in CONFIG_SUBCOMMANDS would mis-gate the ACL; the pin test cannot read these arms.
-    // =======================================================================================
-    let sub = ascii_upper(&req.args[1]);
-    match sub.as_slice() {
-        b"GET" => config_get(ctx, req),
-        b"SET" => config_set(ctx, req),
-        b"RESETSTAT" => config_resetstat(deltas, req),
-        b"REWRITE" => config_rewrite(req),
-        b"HELP" => config_help(),
-        _ => Value::error(ErrorReply::unknown_subcommand(
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
+        (b"GET", patterns) => config_get(ctx, patterns),
+        (b"SET", pairs) => config_set(ctx, pairs),
+        // The serve loop honors this NODE-WIDE (#531): it zeroes the serving shard's counter cell (via
+        // `ShardCounters::apply`) AND fans the reset across every shard's cell (via the always-present
+        // metrics registry), so INFO's node-wide `# Stats` rollup actually zeroes rather than only the
+        // ~1/N the serving shard held.
+        (b"RESETSTAT", []) => {
+            deltas.reset_stats = true;
+            Value::ok()
+        }
+        // The server does not know which file its settings came from, so this is the answer of a Redis
+        // without one. Nobody is told that something was saved which was not.
+        (b"REWRITE", []) => Value::error(ErrorReply::config_rewrite_no_file()),
+        (b"HELP", []) => help(
             "CONFIG",
-            &String::from_utf8_lossy(&req.args[1]),
-        )),
+            &[
+                "GET <pattern>",
+                "    Return parameters matching the glob-like <pattern> and their values.",
+                "SET <directive> <value>",
+                "    Set the configuration <directive> to <value>.",
+                "RESETSTAT",
+                "    Reset statistics reported by the INFO command.",
+                "REWRITE",
+                "    Rewrite the configuration file.",
+            ],
+        ),
+        _ => Value::error(no_such(req)),
     }
 }
 
@@ -60,13 +68,10 @@ pub fn cmd_config(ctx: &ServerContext, deltas: &mut CounterDeltas, req: &Request
 /// non-matching params are simply omitted (no error). The reply is a `Value::Map`,
 /// which the encoder renders as a flat array in RESP2 and a map in RESP3, exactly the
 /// Redis CONFIG GET shape.
-fn config_get(ctx: &ServerContext, req: &Request) -> Value {
-    if req.args.len() < 3 {
-        return Value::error(ErrorReply::wrong_arity("config|get"));
-    }
+fn config_get(ctx: &ServerContext, patterns: &[Bytes]) -> Value {
     // The patterns, lowercased so the case-insensitive match works against the
     // lowercase registry names (Redis matches CONFIG GET patterns case-insensitively).
-    let patterns: Vec<Vec<u8>> = req.args[2..]
+    let patterns: Vec<Vec<u8>> = patterns
         .iter()
         .map(|a| a.iter().map(u8::to_ascii_lowercase).collect())
         .collect();
@@ -94,34 +99,23 @@ fn config_get(ctx: &ServerContext, req: &Request) -> Value {
 /// order; the first failure short-circuits with the canonical error (a later coordinator
 /// can make multi-set transactional).
 ///
-/// Arity, matching Redis 7.4 `configSetCommand` exactly:
-/// - an ODD number of param/value tokens after SET -> `-ERR syntax error`
-///   (`shared.syntaxerr`); the unknown-option message is ONLY for an unrecognized PARAM
-///   NAME, never for malformed arity.
-/// - ZERO param/value tokens (just `CONFIG SET`) -> `+OK` (a no-op set of nothing).
-fn config_set(ctx: &ServerContext, req: &Request) -> Value {
-    // `CONFIG SET name value [name value ...]`.
-    let rest = &req.args[2..];
-    // An ODD token count is a syntax error (Redis `shared.syntaxerr`), NOT the
-    // unknown-param message (that is reserved for an unrecognized param NAME below).
-    if rest.len() % 2 != 0 {
+/// `words` is the name and the value of each. If there is one without the other, it is a syntax error, as
+/// in Redis.
+fn config_set(ctx: &ServerContext, words: &[Bytes]) -> Value {
+    if words.len() % 2 != 0 {
         return Value::error(ErrorReply::syntax_error());
-    }
-    // ZERO pairs is a no-op set of nothing: Redis replies +OK (the even-but-empty case).
-    if rest.is_empty() {
-        return Value::ok();
     }
 
     // ALL OR NOTHING, as in Redis: a typing error in the last pair must not leave the first ones
     // changed (a new `requirepass`, say, that the operator takes for refused). So everything is tried
     // first on settings that nobody uses.
     let trial = RuntimeConfig::from_config(&ctx.boot);
-    for pair in rest.chunks_exact(2) {
+    for pair in words.chunks_exact(2) {
         if let Err(error) = config_set_pair(&pair[0], &pair[1], &trial) {
             return Value::error(error);
         }
     }
-    for pair in rest.chunks_exact(2) {
+    for pair in words.chunks_exact(2) {
         if let Err(error) = config_set_pair(&pair[0], &pair[1], &ctx.runtime) {
             return Value::error(error);
         }
@@ -186,56 +180,9 @@ fn mirror_slowlog_param(ctx: &ServerContext, name: &str) {
     }
 }
 
-/// `CONFIG RESETSTAT` -> `+OK`. Signals the reset through `deltas.reset_stats` (CONFIG.md / Redis
-/// `resetServerStats`). The serve loop honors it NODE-WIDE (#531): it zeroes the serving shard's
-/// counter cell (via `ShardCounters::apply`) AND fans the reset across every shard's cell (via the
-/// always-present metrics registry), so INFO's node-wide `# Stats` rollup actually zeroes rather
-/// than only the ~1/N the serving shard held.
-fn config_resetstat(deltas: &mut CounterDeltas, req: &Request) -> Value {
-    if req.args.len() != 2 {
-        return Value::error(ErrorReply::wrong_arity("config|resetstat"));
-    }
-    deltas.reset_stats = true;
-    Value::ok()
-}
-
-/// `CONFIG REWRITE` -> `-ERR The server is running without a config file` (PR-4b). Redis
-/// rewrites the on-disk config file; IronCache currently always boots WITHOUT a
-/// config-file path threaded through, so the faithful Redis behavior is the
-/// no-config-file error (src/config.c `configRewriteCommand`), NOT a +OK stub. A runtime
-/// `CONFIG SET` already takes effect immediately (it lives in the highest-precedence
-/// overlay), so nothing is lost by REWRITE not persisting yet. When a config-file path
-/// is threaded later (CONFIG.md, the `ironcache config` subcommand), REWRITE can
-/// actually rewrite the file.
-fn config_rewrite(req: &Request) -> Value {
-    if req.args.len() != 2 {
-        return Value::error(ErrorReply::wrong_arity("config|rewrite"));
-    }
-    Value::error(ErrorReply::config_rewrite_no_file())
-}
-
-/// `CONFIG HELP` -> the subcommand summary array (like Redis `addReplyHelp`).
-fn config_help() -> Value {
-    let lines: &[&str] = &[
-        "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-        "GET <pattern>",
-        "    Return parameters matching the glob-like <pattern> and their values.",
-        "SET <directive> <value>",
-        "    Set the configuration <directive> to <value>.",
-        "RESETSTAT",
-        "    Reset statistics reported by the INFO command.",
-        "REWRITE",
-        "    Rewrite the configuration file.",
-        "HELP",
-        "    Print this help.",
-    ];
-    Value::Array(Some(lines.iter().map(|l| Value::bulk_str(l)).collect()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use ironcache_config::{Config, RuntimeConfig};
     use ironcache_env::Monotonic;
     use ironcache_observe::ServerInfo;
@@ -434,13 +381,8 @@ mod tests {
             Value::Error(e) => assert!(e.line().contains("CONFIG SET failed"), "got {}", e.line()),
             other => panic!("expected failed error, got {other:?}"),
         }
-        // Odd arity -> `-ERR syntax error` (Redis shared.syntaxerr), NOT the
+        // A name without a value -> `-ERR syntax error` (Redis shared.syntaxerr), NOT the
         // unknown-option message (that is reserved for an unrecognized param NAME).
-        match run(&c, &[b"CONFIG", b"SET", b"maxmemory"]).0 {
-            Value::Error(e) => assert_eq!(e.line(), "-ERR syntax error"),
-            other => panic!("expected syntax error, got {other:?}"),
-        }
-        // A longer odd token count is also a syntax error.
         match run(
             &c,
             &[
@@ -456,14 +398,6 @@ mod tests {
             Value::Error(e) => assert_eq!(e.line(), "-ERR syntax error"),
             other => panic!("expected syntax error, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn config_set_zero_pairs_is_ok_noop() {
-        // CONFIG SET with NO param/value tokens (argc=2, even-but-empty) is a no-op set
-        // of nothing: Redis replies +OK.
-        let c = ctx_with(Config::default());
-        assert_eq!(run(&c, &[b"CONFIG", b"SET"]).0, Value::ok());
     }
 
     #[test]

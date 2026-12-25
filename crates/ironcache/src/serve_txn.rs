@@ -14,8 +14,9 @@
 use super::{
     Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, dispatch_at_home,
     encode_into, handle_acl_command, handle_persist_command, handle_publish, handle_pubsub,
-    handle_request, handle_spublish, info_reply_includes_keyspace, node_keyspace,
-    redirect_elsewhere, run_spanning, tell_shards, try_raft_cluster_mutator, write_guardrail,
+    handle_request, handle_spublish, info_reply_includes_keyspace, is_subscribe_command,
+    node_keyspace, redirect_elsewhere, run_spanning, tell_shards, try_raft_cluster_mutator,
+    write_guardrail,
 };
 use crate::coordinator::{
     self, Inbox, ShardWork, publish_pending_keyspace_events, shard_unavailable_error,
@@ -31,7 +32,7 @@ use ironcache_server::cmd_util::UpperToken;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
     ConnState, ProtoVersion, Request, Value, acl_resolve_if_stale, exec_denies, is_blocking_pop,
-    route,
+    refuse, route,
 };
 use ironcache_storage::{Watch, WatchEntry};
 use std::cell::RefCell;
@@ -71,6 +72,13 @@ pub(crate) async fn route_in_multi(
     // transaction: EXEC will not run a part of it.
     let refused = if matches!(cmd_upper, b"SAVE" | b"SHUTDOWN") {
         Some(ErrorReply::not_in_a_transaction())
+    } else if is_subscribe_command(cmd_upper) {
+        // A DOCUMENTED DIVERGENCE from Redis (SERVER_PUSH.md #20), which queues them and runs them at
+        // EXEC. The confirmations are pushes of their own, not a reply, so they have no place among the
+        // replies of an EXEC here. The other pub/sub commands (PUBLISH, SPUBLISH, PUBSUB) do have a
+        // reply, and are queued like anything else.
+        let name = String::from_utf8_lossy(cmd_upper);
+        Some(ErrorReply::not_allowed_in_transactions(&name))
     } else if let Some(error) =
         redirect_elsewhere(home, conn, class, cmd_upper, request, conn.txn_asking).await
     {
@@ -82,8 +90,8 @@ pub(crate) async fn route_in_multi(
     };
     if let Some(error) = refused {
         home.state_rc.borrow_mut().counters.on_command();
-        conn.dirty_exec = true;
-        encode_into(out, &Value::error(error), conn.proto);
+        let reply = refuse(conn, &mut *home.store_rc.borrow_mut(), cmd_upper, error);
+        encode_into(out, &reply, conn.proto);
         return false;
     }
     let queued = conn.queued.len();
@@ -92,12 +100,6 @@ pub(crate) async fn route_in_multi(
         conn.txn_leaves_home = true;
     }
     close
-}
-
-/// Give up the transaction of `conn`, and its watches.
-pub(crate) fn discard(store_rc: &RefCell<ShardStoreImpl>, conn: &mut ConnState) {
-    conn.clear_txn();
-    end_watches(store_rc, conn);
 }
 
 /// End the watches of `conn`. This shard forgets them right away. For the other shards,
@@ -300,8 +302,8 @@ impl HomeShard<'_> {
 
     /// `EXEC`. Returns whether to close the connection.
     async fn exec(self, conn: &mut ConnState, request: &Request, out: &mut Vec<u8>) -> bool {
-        if request.args.len() != 1 || conn.dirty_exec {
-            // This only says what is wrong.
+        if conn.dirty_exec {
+            // This only says so.
             return self.dispatch(conn, b"EXEC", request, out);
         }
         let writes = self.queued_writes(conn);
@@ -319,7 +321,8 @@ impl HomeShard<'_> {
                     Refused::Changed => Value::Array(None),
                 };
                 self.state_rc.borrow_mut().counters.on_command();
-                discard(self.store_rc, conn);
+                conn.clear_txn();
+                end_watches(self.store_rc, conn);
                 encode_into(out, &reply, conn.proto);
                 false
             }

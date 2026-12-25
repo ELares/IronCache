@@ -61,6 +61,7 @@
 //! Redis sparse objects (golden-vector-pinned), so a future DUMP/RESTORE round-trips them
 //! without rework.
 
+use crate::subcommands::split;
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
@@ -946,31 +947,29 @@ pub fn store_merged<S: Store>(
 //
 // PFDEBUG <sub> <key>: GETREG (all 16384 register values), ENCODING ("sparse"/"dense"),
 // TODENSE (convert a sparse HLL to dense in place, one-way). The key is args[2], routed to
-// its owner shard by `KeySpecKind::ObjectArg2` (the SAME key position OBJECT ENCODING uses).
+// its owner shard by `KeySpecKind::Arg2` (the SAME key position OBJECT ENCODING uses).
 // Classified is_write because TODENSE mutates; GETREG/ENCODING are implemented read-only.
 // ---------------------------------------------------------------------------
 
-/// `PFDEBUG <subcommand> <key>` (Redis `pfdebugCommand`). Dispatches to the introspection
-/// verbs the HLL test suite relies on. The key is `args[2]`. An unknown subcommand is the
-/// standard `unknown subcommand` error; a missing key or non-HLL value is the matching Redis
-/// error, per subcommand.
+/// `PFDEBUG <subcommand> <key>` (Redis `pfdebugCommand`): the introspection
+/// verbs the HLL test suite relies on.
 pub fn cmd_pfdebug<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() < 3 {
-        return Value::error(ErrorReply::wrong_arity("pfdebug"));
-    }
-    let sub = crate::cmd_util::ascii_upper(&req.args[1]);
-    match sub.as_slice() {
-        b"GETREG" => pfdebug_getreg(store, db, now, req),
-        b"ENCODING" => pfdebug_encoding(store, db, now, req),
-        b"TODENSE" => pfdebug_todense(store, db, now, req),
-        _ => Value::error(ErrorReply::unknown_subcommand(
-            "PFDEBUG",
-            &String::from_utf8_lossy(&req.args[1]),
-        )),
+    let (sub, args) = split(req);
+    match (sub.as_slice(), args) {
+        (b"GETREG", [key]) => pfdebug_getreg(store, db, now, key),
+        (b"ENCODING", [key]) => pfdebug_encoding(store, db, now, key),
+        (b"TODENSE", [key]) => pfdebug_todense(store, db, now, key),
+        _ => {
+            let name = req.args.get(1).map_or(&b""[..], |name| &name[..]);
+            Value::error(ErrorReply::err(format!(
+                "Unknown PFDEBUG subcommand '{}'",
+                String::from_utf8_lossy(name)
+            )))
+        }
     }
 }
 
-/// The shared PFDEBUG lookup: read `key` (args[2]) and validate it is a real HLL. Returns the
+/// The shared PFDEBUG lookup: read `key` and validate it is a real HLL. Returns the
 /// object bytes, or the matching error reply (`The specified key does not exist` for a missing
 /// key -- Redis wording; WRONGTYPE for a non-string; `hll_invalid_value` for a bad HLL string).
 fn pfdebug_read_hll<S: Store>(
@@ -999,11 +998,8 @@ fn pfdebug_read_hll<S: Store>(
 /// effect; the register VALUES returned are identical, so this is behaviorally equivalent on
 /// the observable reply while avoiding a read-path write -- the same reasoning as leaving the
 /// cached cardinality invalid).
-fn pfdebug_getreg<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("pfdebug"));
-    }
-    match pfdebug_read_hll(store, db, now, &req.args[2]) {
+fn pfdebug_getreg<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
+    match pfdebug_read_hll(store, db, now, key) {
         Ok(obj) => {
             let regs = hll_all_registers(&obj);
             Value::Array(Some(
@@ -1018,11 +1014,8 @@ fn pfdebug_getreg<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 
 /// `PFDEBUG ENCODING key` -> the internal encoding name as a simple string (`sparse` or
 /// `dense`), matching Redis `addReplyStatus`.
-fn pfdebug_encoding<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("pfdebug"));
-    }
-    match pfdebug_read_hll(store, db, now, &req.args[2]) {
+fn pfdebug_encoding<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
+    match pfdebug_read_hll(store, db, now, key) {
         Ok(obj) => {
             if is_sparse_encoded(&obj) {
                 Value::simple("sparse")
@@ -1034,14 +1027,11 @@ fn pfdebug_encoding<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Req
     }
 }
 
-/// `PFDEBUG TODENSE key` -> convert a SPARSE HLL to dense in place (one-way), reply `+OK`. A
-/// dense HLL is left untouched (no write, so a watched key stays clean). A missing key or
+/// `PFDEBUG TODENSE key` -> convert a SPARSE HLL to dense in place (one-way), reply `1`. A
+/// dense HLL is left untouched (no write, so a watched key stays clean), reply `0`. A missing key or
 /// non-HLL is the matching error. The conversion preserves every logical register.
-fn pfdebug_todense<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() != 3 {
-        return Value::error(ErrorReply::wrong_arity("pfdebug"));
-    }
-    store.rmw(db, &req.args[2], now, |entry| match entry {
+fn pfdebug_todense<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
+    store.rmw(db, key, now, |entry| match entry {
         RmwEntry::Vacant => keep_err(ErrorReply::err("The specified key does not exist")),
         RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
             keep_err(ErrorReply::wrong_type())
@@ -1052,11 +1042,11 @@ fn pfdebug_todense<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
                 return keep_err(ErrorReply::hll_invalid_value());
             }
             if !is_sparse_encoded(bytes) {
-                // Already dense: no write (Keep), so a watched key is not dirtied. Reply OK.
+                // Already dense: no write (Keep), so a watched key is not dirtied.
                 return RmwStep {
                     action: RmwAction::Keep,
                     expire: ExpireWrite::Unchanged,
-                    reply: Value::ok(),
+                    reply: Value::Integer(0),
                 };
             }
             // Sparse -> dense: decode the logical registers and pack them into a dense object.
@@ -1064,7 +1054,7 @@ fn pfdebug_todense<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
             RmwStep {
                 action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(dense))),
                 expire: ExpireWrite::Unchanged,
-                reply: Value::ok(),
+                reply: Value::Integer(1),
             }
         }
         RmwEntry::OccupiedMut(_) => unreachable!("cmd_pfdebug todense uses rmw, not rmw_mut"),
@@ -2050,7 +2040,7 @@ mod tests {
         let before = all_registers(&get_bytes(&mut s, b"h").unwrap());
         assert_eq!(
             cmd_pfdebug(&mut s, 0, NOW, &req(&[b"PFDEBUG", b"TODENSE", b"h"])),
-            Value::ok()
+            Value::Integer(1)
         );
         let obj = get_bytes(&mut s, b"h").unwrap();
         assert_eq!(obj.len(), HLL_DENSE_SIZE, "TODENSE yields a dense object");
@@ -2060,10 +2050,10 @@ mod tests {
             before,
             "TODENSE preserves every register"
         );
-        // Idempotent: TODENSE on an already-dense HLL is +OK and leaves the bytes untouched.
+        // Idempotent: TODENSE on an already-dense HLL leaves the bytes untouched.
         assert_eq!(
             cmd_pfdebug(&mut s, 0, NOW, &req(&[b"PFDEBUG", b"TODENSE", b"h"])),
-            Value::ok()
+            Value::Integer(0)
         );
         assert_eq!(
             get_bytes(&mut s, b"h").unwrap(),
@@ -2082,7 +2072,7 @@ mod tests {
         assert!(!s.watch_is_dirty(&snap, NOW), "fresh snapshot is clean");
         assert_eq!(
             cmd_pfdebug(&mut s, 0, NOW, &req(&[b"PFDEBUG", b"TODENSE", b"h"])),
-            Value::ok()
+            Value::Integer(0)
         );
         assert!(
             !s.watch_is_dirty(&snap, NOW),
@@ -2108,7 +2098,7 @@ mod tests {
         // TODENSE converts to dense but must KEEP the deadline (it edits the value in place).
         assert_eq!(
             cmd_pfdebug(&mut s, 0, NOW, &req(&[b"PFDEBUG", b"TODENSE", b"h"])),
-            Value::ok()
+            Value::Integer(1)
         );
         let v = s.read(0, b"h", NOW).unwrap();
         assert_eq!(v.as_bytes().len(), HLL_DENSE_SIZE, "converted to dense");
@@ -2149,20 +2139,7 @@ mod tests {
             NOW,
             &req(&[b"PFDEBUG", b"BOGUS", b"h"]),
         ));
-        assert!(
-            unk.contains("unknown subcommand") && unk.contains("PFDEBUG HELP"),
-            "unexpected unknown-subcommand line: {unk}"
-        );
-        // Wrong arity (missing key).
-        assert_eq!(
-            err_line(&cmd_pfdebug(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"PFDEBUG", b"ENCODING"])
-            )),
-            "-ERR wrong number of arguments for 'pfdebug' command"
-        );
+        assert_eq!(unk, "-ERR Unknown PFDEBUG subcommand 'BOGUS'");
         // Wrong type (a LIST, not an HLL string).
         let _ = crate::cmd_list::cmd_lpush(&mut s, 0, NOW, &req(&[b"LPUSH", b"lst", b"x"]));
         assert_eq!(

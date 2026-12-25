@@ -36,6 +36,7 @@ ironcache::also_with_io_uring!(
     pattern_delivery_cross_shard,
     exact_and_pattern_double_delivery_and_double_count,
     punsubscribe_no_args_unsubscribes_all_patterns,
+    leaving_nothing_still_tells_how_many_are_left,
     pubsub_introspection_cross_shard,
     pubsub_introspection_single_shard_parity,
     pubsub_unknown_subcommand_errors,
@@ -769,6 +770,43 @@ fn punsubscribe_no_args_unsubscribes_all_patterns() {
     });
 }
 
+#[test]
+fn leaving_nothing_still_tells_how_many_are_left() {
+    // A client library takes a zero for the end of all subscriptions, and then takes the next message for
+    // the reply to a command.
+    let runtime = rt();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (_server, port) = boot(2);
+        let mut c = connect_retry(port).await;
+        let mut cb = Vec::new();
+        for (subscribe, leave_none, leave_all) in [
+            (
+                &b"PSUBSCRIBE"[..],
+                &b"UNSUBSCRIBE"[..],
+                &b"PUNSUBSCRIBE"[..],
+            ),
+            (b"SUBSCRIBE", b"PUNSUBSCRIBE", b"UNSUBSCRIBE"),
+        ] {
+            send_and_read(&mut c, &mut cb, &[subscribe, b"news"]).await;
+            for (leave, name, left) in [
+                (leave_none, None, 1),
+                (leave_all, Some(b"news".to_vec()), 0),
+                (leave_all, None, 0),
+                (leave_none, None, 0),
+            ] {
+                let reply = send_and_read(&mut c, &mut cb, &[leave]).await;
+                let expected = [
+                    Resp::Bulk(Some(leave.to_ascii_lowercase())),
+                    Resp::Bulk(name),
+                    Resp::Integer(left),
+                ];
+                assert_eq!(agg_items(&reply), expected);
+            }
+        }
+    });
+}
+
 /// Boot, spread several subscribers across shards, and exercise PUBSUB CHANNELS / NUMSUB /
 /// NUMPAT. `shards` is parametrized so the same assertions run at shards=4 (cross-shard gather)
 /// and shards=1 (single-shard parity).
@@ -878,10 +916,7 @@ fn pubsub_unknown_subcommand_errors() {
         let Resp::Error(line) = err else {
             panic!("PUBSUB BOGUS must be an error, got {err:?}");
         };
-        assert_eq!(
-            line,
-            b"ERR unknown subcommand or wrong number of arguments for 'BOGUS'. Try PUBSUB HELP."
-        );
+        assert_eq!(line, b"ERR unknown subcommand 'BOGUS'. Try PUBSUB HELP.");
     });
 }
 
@@ -1047,7 +1082,7 @@ fn fix_b_resp2_subscriber_publish_and_pubsub_are_subscribe_mode_errors() {
         let pubsub_err = send_and_read(&mut c, &mut cb, &[b"PUBSUB", b"CHANNELS"]).await;
         assert_eq!(
             err_text(&pubsub_err),
-            b"ERR Can't execute 'pubsub': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
+            b"ERR Can't execute 'pubsub|channels': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
         );
         // SUBSCRIBE-family + PING still pass the gate (the allowlist reaches interception).
         let again = send_and_read(&mut c, &mut cb, &[b"SUBSCRIBE", b"ch2"]).await;
@@ -1250,10 +1285,8 @@ fn fix_g_bare_pubsub_is_wrong_arity() {
 
 #[test]
 fn fix_h_pubsub_channels_and_numpat_reject_extra_args() {
-    // FIX H: PUBSUB CHANNELS takes at most ONE pattern arg; PUBSUB NUMPAT takes NO args. Extra
-    // args -> the Redis subcommand-syntax error (addReplySubcommandSyntaxError = our
-    // unknown-subcommand text). NUMSUB takes any number of channels (no upper bound), so it
-    // stays valid with several channels.
+    // FIX H: PUBSUB CHANNELS takes at most ONE pattern arg; PUBSUB NUMPAT takes NO args. NUMSUB takes
+    // any number of channels (no upper bound), so it stays valid with several channels.
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
@@ -1270,12 +1303,12 @@ fn fix_h_pubsub_channels_and_numpat_reject_extra_args() {
             "PUBSUB CHANNELS with >1 pattern is the syntax/arity error"
         );
 
-        // NUMPAT with ANY arg -> the subcommand-syntax error (it takes no args).
+        // NUMPAT with ANY arg -> the wrong-arity error (it takes no args).
         let numpat_err = send_and_read(&mut c, &mut cb, &[b"PUBSUB", b"NUMPAT", b"x"]).await;
         assert_eq!(
             err_text(&numpat_err),
-            b"ERR unknown subcommand or wrong number of arguments for 'NUMPAT'. Try PUBSUB HELP.",
-            "PUBSUB NUMPAT with any arg is the syntax/arity error"
+            b"ERR wrong number of arguments for 'pubsub|numpat' command",
+            "PUBSUB NUMPAT with any arg is the arity error"
         );
 
         // CHANNELS with exactly one pattern is VALID (an empty array here, nobody subscribed).

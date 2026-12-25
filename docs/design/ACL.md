@@ -42,6 +42,15 @@ storage are AUTH.md (#104); the transport is TLS (#105, separate spec).
   CLUSTER command when clustering is disabled and does not imply the feature is
   globally unsupported. This is an IronCache ACL-parity design target, not asserted
   from a pinned claim.
+- Each command and each subcommand is in the categories that it has in Redis 7.4
+  (`tests/differential.rs` compares them all), so that a rule means the same on both
+  servers. A category rule goes by the subcommand: `CONFIG GET` is `@admin` and
+  `@dangerous`, `CONFIG HELP` is not, and `CONFIG` as a whole is only `@slow`. `DEBUG`
+  has no subcommands in this sense, as in Redis, and is granted as a whole or not at all.
+- A rule that cannot do what it says is an error, as in Redis, and then none of the rules
+  of that `ACL SETUSER` (or of that `aclfile`) apply: a name that does not exist, a
+  password to be removed that the user does not have, a pattern where all keys or all
+  channels are allowed already. The error names the rule, but never a password.
 
 ### Command surface
 
@@ -57,7 +66,9 @@ storage are AUTH.md (#104); the transport is TLS (#105, separate spec).
 - Enforcement is a per-connection check (ADR-0002): the connection resolves to a
   user at auth time (AUTH.md), and each command is gated against that user's
   resolved command/key/channel rules on the owning core, with no shared lookup on
-  the hot path.
+  the hot path. A command that does not exist, or that has the wrong number of words,
+  gets that error first, whatever the rights of the user are, as in Redis
+  (PROTOCOL.md, "What can refuse a command").
 - EVERY key a command names has to match, including the commands that are not routed
   by their keys (the blocking pops, `WATCH`, `MEMORY USAGE`). The command table says
   which arguments those are, for the permission check as well as for `COMMAND

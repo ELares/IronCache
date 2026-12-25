@@ -96,7 +96,8 @@ slot projection, gated on `cluster-enabled` exactly like Redis's `clusterCommand
   `CLUSTER` subcommand at the top of `clusterCommand` with
   `-ERR This instance has cluster support disabled` (the
   `server.cluster_enabled == 0` gate). There is NO per-subcommand carve-out: even
-  KEYSLOT / INFO / SLOTS are rejected. IronCache matches this byte-for-byte.
+  KEYSLOT / INFO / SLOTS are rejected. IronCache matches this byte-for-byte. Only a
+  subcommand that does not exist, or has the wrong number of words, is refused before that.
 - With `cluster-enabled yes` IronCache behaves as a SINGLE-NODE cluster that
   AUTO-OWNS all 16384 slots: CLUSTER INFO reports `cluster_enabled:1`,
   `cluster_slots_assigned:16384`, `cluster_size:1`; CLUSTER SLOTS / SHARDS / NODES

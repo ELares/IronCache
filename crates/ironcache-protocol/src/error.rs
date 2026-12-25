@@ -598,6 +598,19 @@ impl ErrorReply {
         )
     }
 
+    /// `ERR unknown subcommand '<sub>'. Try <PARENT> HELP.` for a command like `CONFIG` that has no such
+    /// subcommand. [`ErrorReply::unknown_subcommand`] is what a subcommand says that does not like its
+    /// arguments, or `DEBUG`, which looks at its words itself.
+    #[must_use]
+    pub fn no_such_subcommand(parent: &str, sub: &str) -> Self {
+        let sub = truncate_str(sub, 128);
+        let parent = parent.to_uppercase();
+        ErrorReply::new(
+            ErrorCode::Err,
+            format!("unknown subcommand '{sub}'. Try {parent} HELP."),
+        )
+    }
+
     /// `ERR Unknown HELLO option '<opt>'` the syntax error for an unrecognized
     /// `HELLO` option keyword. Pinned here so the dispatch call site does not
     /// hand-write the string (ERRORS.md "no call site hand-writes an error").
@@ -1368,6 +1381,12 @@ mod tests {
         assert_eq!(
             e.line(),
             "-ERR unknown subcommand or wrong number of arguments for 'BOGUS'. Try CLIENT HELP."
+        );
+        let e = ErrorReply::no_such_subcommand("client", &"b".repeat(200));
+        let shown = "b".repeat(128);
+        assert_eq!(
+            e.line(),
+            format!("-ERR unknown subcommand '{shown}'. Try CLIENT HELP.")
         );
     }
 

@@ -209,7 +209,7 @@ IronCache actually emits are listed.
 | `# Replication`  | `master_repl_offset` / `slave_repl_offset` | Logical write offsets (drive `ironcache_replication_lag_offset`). |
 | `# Cluster`      | `cluster_enabled` | `1` when clustering is enabled. |
 | `CLUSTER INFO`   | `cluster_state` | `ok` / `fail` (NOT a `/metrics` series; see the commented rule in the alerts file). |
-| `# Commandstats` | `cmdstat_<cmd>` | Per-command `calls,usec,usec_per_call,rejected_calls,failed_calls`. |
+| `# Commandstats` | `cmdstat_<cmd>`, `cmdstat_<cmd>\|<sub>` | Per command, and per subcommand of those that have some, `calls,usec,usec_per_call,rejected_calls,failed_calls`. What was refused before it ran is in `rejected_calls` only, what was answered with an error after that in `calls` and `failed_calls`. |
 | `# Errorstats`   | `errorstat_<CODE>` | Per error-code `count`, of all errors that clients were sent, those inside the reply to an `EXEC` included. |
 | `# Keyspace`     | `db<N>` | Per database `keys,expires,avg_ttl`: its keys, how many of them have a TTL, and how many milliseconds those have left on average. |
 
