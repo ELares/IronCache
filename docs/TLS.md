@@ -14,7 +14,7 @@ IronCache terminates TLS IN-PROCESS with rustls (pure Rust) and the `ring` crypt
 provider. There is no OpenSSL, no C TLS library, no `cmake`, and no sidecar: the
 single static binary is the whole deployment (`crates/ironcache-runtime/src/tls.rs`).
 The version floor is TLS 1.2 with TLS 1.3 preferred; SSLv3 / TLS 1.0 / TLS 1.1 are
-refused by rustls construction.
+refused by rustls construction. Between the nodes of a cluster it is always TLS 1.3.
 
 TLS is compiled into the shipped binary BY DEFAULT (the `tls` feature is default-on
 in `ironcache-runtime`, `ironcache-clusterbus`, and `ironcache-raft-net`; the
@@ -25,7 +25,7 @@ it, and the plaintext hot path is byte-unchanged when it is off.
 | Plane | Covered? | How | Peer authentication |
 | --- | --- | --- | --- |
 | Public client port | Yes (opt-in, `tls = on`) | rustls server-auth, TLS-only listener | server cert only; client identity via AUTH/ACL inside the session |
-| Cluster bus (RAFTMSG consensus) | Yes (opt-in, `cluster_tls = on`) | rustls, both listener + dial | shared `cluster_secret` (constant-time) + optional CA-verified peer cert |
+| Cluster bus (RAFTMSG consensus) | Yes (opt-in, `cluster_tls = on`) | rustls, both listener + dial | each end proves that it knows the shared `cluster_secret`, and the dialer verifies the cert of the listener |
 | Replication stream | Yes (opt-in, same `cluster_tls`) | rustls, both listener + dial | same as the bus (shared handle) |
 
 ### What is NOT covered (read this before you deploy)
@@ -144,7 +144,7 @@ TLS cluster bus independently.
 
 | TOML | Env var | Meaning |
 | --- | --- | --- |
-| `cluster_secret = "..."` | `IRONCACHE_CLUSTER_SECRET` | shared peer-auth token (constant-time compare) |
+| `cluster_secret = "..."` | `IRONCACHE_CLUSTER_SECRET` | what every node of the cluster knows, and nobody else |
 | `cluster_tls = "on"` | `IRONCACHE_CLUSTER_TLS` | encrypt bus + repl (default `off`) |
 | `cluster_tls_cert_path = "..."` | `IRONCACHE_CLUSTER_TLS_CERT_PATH` | PEM cert the cluster listener presents |
 | `cluster_tls_key_path = "..."` | `IRONCACHE_CLUSTER_TLS_KEY_PATH` | matching PEM private key |
@@ -153,18 +153,21 @@ TLS cluster bus independently.
 
 Two things authenticate a peer, and they are complementary:
 
-1. **The shared `cluster_secret`** is sent + verified in a constant-time handshake
-   right after the TLS handshake, on BOTH the dial and the accept side
-   (`crates/ironcache-runtime/src/tls.rs`, `authenticate_peer_bounded`). A peer that
-   does not present the exact secret is dropped, even if it completed a TLS handshake.
-   It is held in memory in a `Zeroizing` buffer and scrubbed on drop (#145).
+1. **The shared `cluster_secret`.** Right after the TLS handshake, both ends of a connection
+   prove to each other that they know it (`crates/ironcache-runtime/src/peer_auth.rs`). The
+   secret itself is never sent. A proof is only good for this one connection, so nobody can
+   use it again, or get in between two nodes that use TLS. A peer that cannot prove it is
+   dropped, even if it completed a TLS handshake. The secret is held in memory in a
+   `Zeroizing` buffer and scrubbed on drop (#145).
 2. **`cluster_ca_path`** makes the dialer verify the peer's SERVER cert against the
-   cluster CA (standard webpki verification). This defeats an active man-in-the-middle
-   BEFORE the secret is ever sent: an attacker's cert is not CA-signed, so the
-   handshake fails first. `cluster_ca_path` is REQUIRED when `cluster_tls = on`, unless
-   you set the explicit `cluster_tls_insecure_skip_verify = true` opt-out (which
-   encrypts but does NOT verify the peer, exposing the secret to a MITM, and logs a
-   loud boot warning).
+   cluster CA (standard webpki verification). This defeats an active man-in-the-middle: an
+   attacker's cert is not CA-signed, so the handshake fails. `cluster_ca_path` is REQUIRED
+   when `cluster_tls = on`, unless you set the explicit
+   `cluster_tls_insecure_skip_verify = true` opt-out (which encrypts but does NOT verify the
+   cert, so that only the secret keeps strangers out, and logs a loud boot warning).
+
+Make the secret long and random, for example with `openssl rand -hex 32`: whoever a node
+connects to can try guesses on its proof.
 
 Recommended cluster posture (per node, same cert/CA/secret on all nodes):
 
@@ -178,8 +181,14 @@ IRONCACHE_CLUSTER_CA_PATH=/etc/ironcache/cluster.cert.pem \
 ```
 
 You MAY set only `cluster_secret` without `cluster_tls` to authenticate a plaintext
-bus, but then the secret travels in cleartext, so TLS + secret is the recommended
-pairing. Setting neither in a clustered mode triggers the unauthenticated-bus warning.
+bus. That keeps out who does not know the secret, but somebody on the way between two nodes
+can still read the data and change it, so TLS + secret is the recommended pairing. Setting
+neither in a clustered mode triggers the unauthenticated-bus warning.
+
+Releases before 2026.1224 sent the secret itself in this handshake. They and this version do
+not talk to each other, so a cluster with a secret is upgraded as a whole, and gets a new
+secret on that occasion ([`docs/UPGRADE.md`](UPGRADE.md), "From an older release: all nodes at
+once").
 
 ## 4. Certificate rotation
 
@@ -227,7 +236,7 @@ Plan rotations before expiry either way (a cert past its validity fails new hand
 ## 5. Version and cipher floor
 
 - TLS 1.3 preferred, TLS 1.2 accepted; SSLv3 / TLS 1.0 / TLS 1.1 refused (rustls
-  construction, `tls12` feature on).
+  construction, `tls12` feature on). A node that dials another one insists on TLS 1.3.
 - Cipher suites are rustls' vetted defaults (not operator-tuned).
 - Crypto provider: `ring` (pinned at the workspace level for a reproducible
   musl / aarch64 static cross-build). rustls' handshake RNG is transport entropy and

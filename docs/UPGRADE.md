@@ -29,7 +29,7 @@ peer of `docs/RUNBOOK.md` (symptom-to-action) and `DEPLOY.md` (install / config)
 | One node + `data_dir` + `ironcache.socket` | socket-activation handoff | [Single node](#single-node-rolling-upgrade) -- zero refused connections, warm restart |
 | One node that cannot wait until its data is loaded again, and has memory for it twice | a second process | [Live upgrade](#live-upgrade-sigusr1), with or without a `data_dir` |
 | A raft cluster (`cluster_mode = raft`) with replicas | replica failover | [HA cluster](#ha-cluster-rolling-upgrade) -- ownership moves off the node before you touch it |
-| Such a cluster, but of a release before 2026.1224 | none: all nodes stop | [All nodes at once](#from-an-older-release-all-nodes-at-once) |
+| A raft cluster with replicas or a `cluster_secret`, of a release before 2026.1224 | none: all nodes stop | [All nodes at once](#from-an-older-release-all-nodes-at-once) |
 | A Kubernetes StatefulSet (the Helm chart) | per-node availability gap (no-replica default), or out-of-band failover-freeze | [Kubernetes](#kubernetes-helm-rolling-upgrades) -- the native rollout has no failover-before-drain hook |
 
 `cluster_mode` and `data_dir` are config keys (`Config::cluster_mode` / `Config::data_dir`
@@ -443,22 +443,30 @@ runs the same steps the manual sections describe, with the added failover-freeze
 
 ### From an older release: all nodes at once
 
-Releases before 2026.1224 cannot read what a newer node writes into the Raft log when a replica
-is named or takes over. So a cluster of such a release that has replicas is not upgraded node by
-node:
+Two things have changed since the releases before 2026.1224 that keep a cluster from running
+with both:
+
+- With a `cluster_secret`, a node of theirs and one of this version do not talk to each other.
+  They sent the secret itself, and now the nodes only prove that they know it (`docs/TLS.md`).
+- They cannot read what a newer node writes into the Raft log when a replica is named or takes
+  over.
+
+So a cluster that has a secret or replicas is not upgraded node by node:
 
 1. Stop the replicas first, so that none of them takes over in the next step.
 2. On every node that owns slots, take the steps [by hand](#from-an-older-release-or-by-hand), up
    to the stop.
 3. When all nodes have stopped, copy the `data_dir` of each of them, in case you want to go back:
-   the older version cannot read the Raft log any more when a newer one has written to it. Then
-   replace the binaries, and start all nodes. The cluster has the members and the slots that it
+   the older version cannot read the Raft log any more when a newer one has written to it.
+4. If the cluster has a `cluster_secret`, make a new one (`openssl rand -hex 32`) and give it to
+   all nodes. The old one was sent over the network, so somebody may have seen it.
+5. Replace the binaries, and start all nodes. The cluster has the members and the slots that it
    had, because this version reads the Raft log and the snapshots of the older ones.
-4. Look at `CLUSTER NODES`. A node of theirs could own slots and also be the replica of others.
+6. Look at `CLUSTER NODES`. A node of theirs could own slots and also be the replica of others.
    Now it only has its own slots, and is a `master`. What it was the replica of needs another one:
    a node without slots (DEPLOY.md, section 9).
 
-Without replicas, each node can be upgraded like a single one.
+Without a secret and without replicas, each node can be upgraded like a single one.
 
 ### Automated: `ironcache upgrade --cluster`
 
@@ -692,9 +700,7 @@ raft-log reload from the **retained** PVC, then `/readyz` passes.
   recreate (`persistentVolumeClaimRetentionPolicy`), so the node reloads exactly what it had.
   If the save fails or takes longer than `shutdown_save_timeout_secs`, the container ends with
   a non-zero code and the log says `STOPPED WITHOUT SAVING`. If you disable persistence, a
-  rolled pod comes back cold. Pods of an [older release](#from-an-older-release-or-by-hand) can
-  ruin their snapshot when they stop: roll them one at a time (`updateStrategy.partition`), each
-  after the steps by hand.
+  rolled pod comes back cold.
 - **Availability: a per-node gap.** Each node's slots are down for its restart window. The
   readiness gate + one-at-a-time ordinal serialization confine it to one node at a time; size
   `startupProbe.failureThreshold * periodSeconds` and `terminationGracePeriodSeconds` to your
@@ -702,6 +708,19 @@ raft-log reload from the **retained** PVC, then `/readyz` passes.
 
 This is **safe** (no data loss) but **not zero-downtime** for the slots on the pod being
 rolled. For many caches that is acceptable; if it is not, use Case B.
+
+**A release before 2026.1224 cannot be rolled.** The chart gives the nodes a `cluster_secret`, so the
+first new pod would not talk to the old ones ([all nodes at once](#from-an-older-release-all-nodes-at-once)).
+It would never get ready, and the rollout would stand still. Stop all pods instead:
+
+```sh
+# 1. In every pod: the steps by hand ("From an older release, or by hand"), up to the stop.
+# 2. Stop them all. The volumes stay. Take snapshots of them now, in case you want to go back.
+kubectl scale statefulset ironcache --replicas=0
+# 3. Put the new image.tag and a new clusterSecret.value (openssl rand -hex 32) into your values.
+#    This starts all pods again.
+helm upgrade ironcache <chart-ref> -f values.yaml
+```
 
 ### Case B -- a replicated (HA) cluster
 

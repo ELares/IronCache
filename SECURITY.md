@@ -40,7 +40,7 @@ What IS protected:
 - Secret command arguments are redacted from SLOWLOG, MONITOR, INFO, and logs
   (`AUTH`/`HELLO AUTH`/`CONFIG SET requirepass`/`ACL SETUSER >pass`).
 - The long-lived `cluster_secret` (the one secret that cannot be reduced to a hash,
-  because the peer handshake compares its literal bytes) is wrapped in `Zeroizing`
+  because it is the key for the proofs of the peer handshake) is wrapped in `Zeroizing`
   so it is scrubbed from the heap when the node tears down.
 - The transient plaintext copy a `CONFIG SET requirepass` materializes is wrapped
   in `Zeroizing` and scrubbed immediately after it is hashed.

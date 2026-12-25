@@ -152,8 +152,8 @@ full contract.
   the **replication** link (`cluster_tls`, with peer-cert verification against a CA).
   rustls + `ring` (pure Rust, compiled in by default, no OpenSSL). Cert generation,
   mTLS scope, and the rotation story are in [`docs/TLS.md`](docs/TLS.md).
-- **Cluster peer auth**: a shared `cluster_secret` presented in a constant-time
-  handshake on the bus and replication links.
+- **Cluster peer auth**: nodes prove to each other that they know a shared
+  `cluster_secret`, without sending it, on the bus and replication links.
 - **Secret hygiene**: secret arguments are redacted from SLOWLOG, INFO, and
   logs; the long-lived `cluster_secret` and transient plaintext are held in
   `Zeroizing` and scrubbed from the heap. The scope (what is and is not protected, and

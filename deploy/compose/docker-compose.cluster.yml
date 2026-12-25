@@ -13,12 +13,13 @@
 #   replication        26379 (6379 + 20000) -- internal only (compose network)
 #   metrics/health     9121  (the --metrics-addr below) -- internal only
 #
-# Shared cluster secret: every node holds IRONCACHE_CLUSTER_SECRET and presents it
-# in a constant-time peer handshake on the bus + repl links, so a stranger that
-# reaches a port cannot join the bus, forge RAFTMSG, or pull replication. Set it in
-# a .env file beside this compose file (IRONCACHE_CLUSTER_SECRET=...) -- do NOT
-# commit a real secret. Without TLS the secret travels in cleartext on the (private)
-# compose network; for a hostile network enable cluster_tls (see the commented block).
+# Shared cluster secret: two nodes only talk to each other on the bus + repl links if both
+# know the IRONCACHE_CLUSTER_SECRET, so a stranger that reaches a port cannot join the bus,
+# forge RAFTMSG, or pull replication. Set it in a .env file beside this compose file
+# (IRONCACHE_CLUSTER_SECRET=...) -- do NOT commit a real secret. Image 0.1.0 sends the
+# secret itself in that handshake, and without TLS the data travels in cleartext, so leave
+# these two ports inside the (private) compose network. To encrypt the links, enable
+# cluster_tls (see the commented block).
 #
 # Bring up:   docker compose -f docker-compose.cluster.yml up -d
 # Client:     redis-cli -p 6379   (or -c for cluster mode following MOVED)
@@ -115,7 +116,7 @@ services:
     restart: unless-stopped
 
 # --- OPTIONAL: encrypt the intra-cluster bus + replication links (cluster_tls) --
-# The shared secret above authenticates peers but (without TLS) travels in
+# The shared secret above authenticates peers, but the data still travels in
 # cleartext on the compose network. To ALSO encrypt the bus + repl links, add a
 # cluster cert/key to each node and set these env vars on EVERY service (the cert,
 # key, and CA pointed at the SAME self-signed cluster cert verify against

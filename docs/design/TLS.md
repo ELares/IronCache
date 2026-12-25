@@ -36,8 +36,8 @@ so a reader does not take a sketch for current truth:
   alongside a `tls-port` is a documented follow-up (`crates/ironcache-config/src/lib.rs`).
 - **The intra-cluster (bus + replication) links DID ship TLS (PROD-3),** which this
   spec listed only as a follow-up. `cluster_tls = on` encrypts the RAFTMSG bus and the
-  replication stream, with a shared-secret peer handshake and optional CA-verified peer
-  certs (`crates/ironcache-clusterbus/src/security.rs`,
+  replication stream, with CA-verified peer certs and a shared secret that both ends have
+  to know (see "The secret of a cluster"; `crates/ironcache-clusterbus/src/security.rs`,
   `crates/ironcache/src/raft_boot.rs`). By default those links are plaintext +
   unauthenticated and a loud boot warning fires (`crates/ironcache/src/cluster_bus.rs`).
 
@@ -105,6 +105,27 @@ AUTH credential model (#104, runs inside the TLS session) and the full ACL engin
   verify the peer's server cert against a cluster CA (`cluster_ca_path`) plus a
   shared-secret peer handshake, which is the cluster's mutual-authentication story
   (see "Shipped status" and `docs/TLS.md`).
+
+### The secret of a cluster
+
+- Right after the TLS handshake, both ends of a connection between nodes prove to each
+  other that they know the `cluster_secret` (`crates/ironcache-runtime/src/peer_auth.rs`).
+  Each one sends 32 random bytes, then the dialer sends its proof, and the listener answers
+  with its own if that was right. A proof is an HMAC-SHA256 with the secret as the key, over
+  a name for the end that makes it, both random values, and the channel binding.
+- The channel binding is the TLS exporter as RFC 9266 defines it: a value that both ends of
+  a TLS connection can compute and that no other connection has. So a proof is wrong on
+  every other connection. The dialer insists on TLS 1.3, because with TLS 1.2 the value is
+  only good if both ends use an extension (RFC 7627). Without TLS it is zero, and the secret
+  only says who may connect.
+- The first version sent the secret itself, and compared what came back. That is only as
+  good as the check of the certificates, because the other end has the secret then. The two
+  versions do not understand each other. There is no fallback: with one, a node would go on
+  sending the secret to whoever asks for it in the old way.
+- Not chosen: a password-authenticated key exchange. It would also protect a secret that can
+  be guessed, but it needs a new dependency, and this secret is made by a machine
+  (`openssl rand`), not remembered by a person. Client certificates (mTLS) remain the
+  stronger follow-up, because with them each node has an identity of its own.
 
 ### Measured overhead, not inherited headlines
 

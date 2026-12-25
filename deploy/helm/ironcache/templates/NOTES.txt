@@ -37,7 +37,7 @@ clusterSecret.value (or clusterSecret.existingSecret). Generate one: `openssl ra
 {{- end }}
 {{- if not .Values.clusterTls.enabled }}
 
-NOTE: clusterTls is OFF -- the cluster_secret travels in cleartext on the pod
+NOTE: clusterTls is OFF -- the nodes send each other the data in cleartext on the pod
 network. Enable clusterTls for a zero-trust network.
 {{- end }}
 {{- end }}

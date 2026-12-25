@@ -1463,7 +1463,7 @@ where
         // not a silent drop, and the next heartbeat retries.
         if !self.conns.contains_key(&to) {
             // SECURITY (PROD-3): dial with the configured cluster security. When `self.security` is
-            // Some the dialed TcpStream is TLS-wrapped + the shared secret is presented/verified
+            // Some the dialed TcpStream is TLS-wrapped + both ends prove that they know the shared secret
             // before any RAFTMSG is sent; when None this is the plaintext dial, byte-unchanged. A
             // secure-handshake failure (untrusted peer, wrong secret) is logged + skipped (Raft
             // re-sends next heartbeat), exactly like an I/O failure -- never a silent voter drop.

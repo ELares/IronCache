@@ -415,8 +415,8 @@ Production guidance baked into `values.yaml`:
   `helm template` and GitOps tools make a new one every time -- which would split the
   cluster.
 - Enable `auth.*` and pin `image.tag` to an immutable version.
-- Consider `clusterTls.enabled=true` for a zero-trust pod network (without it the
-  `cluster_secret` travels in cleartext on the pod network).
+- Consider `clusterTls.enabled=true` for a zero-trust pod network (without it whoever can
+  read the traffic between the pods can read the data).
 - Keep `replicas` ODD (3, 5, 7) for an unambiguous majority; the 16384 slots are
   split evenly automatically.
 
@@ -524,16 +524,17 @@ inside the session, NOT a client cert (no mTLS on the client port yet). In Helm,
 
 ### Cluster TLS + the shared secret (bus + replication)
 
-`cluster_secret` is a token every node presents in a constant-time peer handshake
-on the bus + repl links; a peer that does not present it is dropped, so a stranger
-who reaches the port cannot join the bus, forge `RAFTMSG`, or pull replication.
+`cluster_secret` is a long random string that all nodes have. Both ends of a bus or repl
+connection prove to each other that they know it, without sending it; a peer that cannot
+is dropped, so a stranger who reaches the port cannot join the bus, forge `RAFTMSG`, or
+pull replication. Make one with `openssl rand -hex 32`.
 
 `cluster_tls=on` additionally ENCRYPTS those links and REQUIRES
 `cluster_tls_cert_path` + `cluster_tls_key_path`. Point `cluster_ca_path` at the
-cluster CA so a dialed peer's cert is verified (this defeats an active MITM BEFORE
-the secret is sent). A single self-signed cluster cert used as BOTH the cert and
-the CA verifies against itself -- the simple no-PKI-but-secure setup. Without TLS
-the secret travels in cleartext, so TLS + secret is the recommended pairing.
+cluster CA so a dialed peer's cert is verified. A single self-signed cluster cert used as
+BOTH the cert and the CA verifies against itself -- the simple no-PKI-but-secure setup.
+Without TLS the data can be read and changed on its way, so TLS + secret is the recommended
+pairing.
 
 ### Rotating a certificate
 

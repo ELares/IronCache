@@ -378,28 +378,26 @@ where
 }
 
 // ===========================================================================
-// Intra-cluster transport security (PROD-3): TLS + shared-secret auth + frame bound
-// for the node-to-node links (the Raft cluster-bus RAFTMSG control plane and the
-// replication stream), which were plaintext, unauthenticated, and bound to the
-// operator interface (often 0.0.0.0). Reuses the building blocks above (the `ring`
-// provider pinning, the bounded handshake-timeout pattern, the PEM loaders) and adds
-// the CLIENT side rustls handshake the dial path needs, so a single static binary
-// (no C TLS library) secures both transports.
+// Intra-cluster transport security (PROD-3): TLS for the node-to-node links (the Raft
+// cluster-bus RAFTMSG control plane and the replication stream), which are plaintext and
+// unauthenticated by default. Reuses the building blocks above (the `ring` provider
+// pinning, the bounded handshake-timeout pattern, the PEM loaders) and adds the CLIENT
+// side rustls handshake the dial path needs, so a single static binary (no C TLS library)
+// secures both transports.
 //
 // Threat model addressed: an attacker on the network can FORGE consensus messages
 // (fake AppendEntries / RequestVote to hijack the cluster) or SIPHON the entire
-// keyspace off the replication stream. TLS encrypts + integrity-protects the link;
-// the shared cluster secret (a constant-time compare right after the handshake)
-// authenticates the PEER, so a party lacking the secret is dropped even if it can
-// reach the port and complete a TLS handshake. mTLS with a cluster CA (client-cert
-// verification) is a documented stronger follow-up; the shared secret is the v1.
+// keyspace off the replication stream. TLS encrypts + integrity-protects the link, and
+// the nodes prove to each other that they know the shared cluster secret
+// (`crate::peer_auth`), so a party lacking the secret is dropped even if it can reach
+// the port and complete a TLS handshake. mTLS with a cluster CA (client-cert
+// verification) is a documented stronger follow-up.
 // ===========================================================================
 
-/// Compare two byte slices in CONSTANT TIME (no data-dependent early-out), for the
-/// shared-secret peer-authentication handshake on the intra-cluster links. A naive
-/// `==` leaks a timing side-channel (it returns on the first differing byte), letting a
-/// network attacker recover the secret prefix-by-prefix; this folds EVERY byte pair
-/// into an XOR accumulator and only tests it at the end, examining all bytes regardless
+/// Compare two byte slices in CONSTANT TIME (no data-dependent early-out), for a secret that somebody
+/// has sent (the console's token). A naive `==` leaks a timing side-channel (it returns on the first
+/// differing byte), letting a network attacker recover the secret prefix-by-prefix; this folds EVERY
+/// byte pair into an XOR accumulator and only tests it at the end, examining all bytes regardless
 /// of an early mismatch. A length difference short-circuits (the secret length is not
 /// itself secret, and the loop needs equal lengths); the accumulator is read through
 /// [`std::hint::black_box`] so the optimizer cannot prove the loop short-circuitable and
@@ -420,7 +418,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// The SERVER name the cluster TLS CLIENT presents in its handshake SNI / verifies the
 /// peer cert against. Intra-cluster certs are operated as a single self-signed / cluster
 /// cert (not per-host public-CA certs), so a fixed logical name is used on both sides;
-/// peer IDENTITY is established by the shared secret (v1) or a cluster CA (mTLS follow-up),
+/// peer IDENTITY is established by the shared secret and the cluster CA,
 /// not by hostname matching against a public PKI. A stable constant keeps the client config
 /// buildable once and cloned onto every dial.
 pub const CLUSTER_TLS_SERVER_NAME: &str = "ironcache-cluster";
@@ -431,8 +429,7 @@ pub const CLUSTER_TLS_SERVER_NAME: &str = "ironcache-cluster";
 /// When `ca_path` is `Some`, the peer (server) certificate is VERIFIED against the cluster CA root
 /// loaded from that PEM: this is the standard rustls webpki verification (the DEFAULT secure posture
 /// when cluster TLS is on), so a server presenting a cert NOT signed by the cluster CA fails the
-/// handshake. This DEFEATS an active man-in-the-middle: the attacker's cert is not CA-signed, so the
-/// handshake fails BEFORE the dialer ever sends the cluster secret, closing the secret-capture hole.
+/// handshake: a node does not even begin to talk to somebody without such a cert.
 /// A single shared self-signed cert pointed at by BOTH the cert path and `ca_path` verifies against
 /// itself -- the simple no-PKI-but-secure deployment.
 ///
@@ -441,9 +438,12 @@ pub const CLUSTER_TLS_SERVER_NAME: &str = "ironcache-cluster";
 ///   `Config::validate`. This branch returns a [`TlsConfigError`] so a programmatic caller that
 ///   bypasses validation still cannot silently build an unverified dialer.
 /// * `true` (the explicit, NOT-recommended opt-out): an accept-any-cert verifier is installed (the
-///   link is still ENCRYPTED but the TLS layer does NOT authenticate the peer, so an active MITM can
-///   capture the cluster secret) and a LOUD boot-time warning is emitted. Peer authentication then
-///   rests solely on the shared-secret handshake -- which itself leaks to the MITM.
+///   link is still ENCRYPTED but the TLS layer does NOT authenticate the peer) and a LOUD boot-time
+///   warning is emitted. Peer authentication then rests solely on the shared secret
+///   ([`crate::peer_auth`]). Somebody in the middle does not learn it, and cannot get in between, but
+///   gets something to try guesses on.
+///
+/// Both ends are nodes of ours, so this end insists on TLS 1.3.
 ///
 /// The accept-any verifier is deliberately scoped to the cluster transport (never the public client
 /// listener) and only ever reachable through the explicit insecure opt-out.
@@ -457,25 +457,23 @@ pub fn build_cluster_client_config(
     ca_path: Option<&str>,
     insecure_skip_verify: bool,
 ) -> Result<RustlsConnector, TlsConfigError> {
+    let builder = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
     let config = match ca_path {
         Some(ca) => {
             // The DEFAULT secure path: verify the peer cert against the cluster CA (webpki). An
-            // attacker without a CA-signed cert cannot complete the handshake, so the secret is never
-            // exposed to a MITM.
+            // attacker without a CA-signed cert cannot complete the handshake.
             let roots = load_root_store(ca)?;
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth()
+            builder.with_root_certificates(roots).with_no_client_auth()
         }
         None if insecure_skip_verify => {
-            // The EXPLICIT insecure opt-out only: encrypted but the peer cert is NOT verified, so an
-            // active MITM can capture the cluster secret. Warn loudly so an operator running this in
-            // production sees it.
+            // The EXPLICIT insecure opt-out only: encrypted but the peer cert is NOT verified. Warn
+            // loudly so an operator running this in production sees it.
             tracing::warn!(
                 "cluster TLS peer cert verification DISABLED \
-                 (cluster_tls_insecure_skip_verify); the cluster_secret is exposed to an active MITM"
+                 (cluster_tls_insecure_skip_verify); only the cluster_secret keeps strangers out, so it \
+                 must be long and random"
             );
-            ClientConfig::builder()
+            builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
                 .with_no_client_auth()
@@ -489,7 +487,7 @@ pub fn build_cluster_client_config(
                 reason: "a cluster CA is required to verify peer certs when cluster TLS is on; \
                          set cluster_ca_path (a shared self-signed cert may be its own CA), or set \
                          cluster_tls_insecure_skip_verify=true to run encrypted-but-unverified \
-                         (NOT recommended -- the cluster_secret is then exposed to an active MITM)"
+                         (NOT recommended -- only the cluster_secret keeps strangers out then)"
                     .to_owned(),
             });
         }
@@ -658,144 +656,34 @@ impl SecureStream {
         Ok(buf)
     }
 
-    /// Read EXACTLY `n` bytes into a fresh buffer (used by the fixed-length shared-secret handshake
-    /// read). Errors with [`std::io::ErrorKind::UnexpectedEof`] if the peer closes early.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the underlying read error, or `UnexpectedEof` on a short read.
-    async fn read_exact_n(&mut self, n: usize) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; n];
+    /// Fill `bytes` with what comes next.
+    pub(crate) async fn read_exact(&mut self, bytes: &mut [u8]) -> io::Result<()> {
         match self {
-            SecureStream::Plain(s) => s.read_exact(&mut buf).await?,
-            SecureStream::ClientTls(s) => s.read_exact(&mut buf).await?,
-            SecureStream::ServerTls(s) => s.read_exact(&mut buf).await?,
+            SecureStream::Plain(s) => s.read_exact(bytes).await?,
+            SecureStream::ClientTls(s) => s.read_exact(bytes).await?,
+            SecureStream::ServerTls(s) => s.read_exact(bytes).await?,
         };
-        Ok(buf)
-    }
-}
-
-/// The wire framing of the shared-secret AUTH handshake performed RIGHT AFTER the TLS handshake
-/// (and on a plaintext link when only a secret is configured), BEFORE any RAFTMSG / repl byte is
-/// exchanged: a fixed 4-byte big-endian length prefix followed by the secret bytes. Bounded by
-/// [`MAX_SECRET_LEN`] so a peer cannot claim a huge secret length to drive an allocation; the
-/// secret is compared in CONSTANT TIME ([`constant_time_eq`]). A length-prefixed frame (not a
-/// delimiter) keeps the secret opaque binary and lets either side detect a truncated handshake.
-const SECRET_LEN_PREFIX: usize = 4;
-
-/// Upper bound on the secret length accepted off the wire in [`read_peer_secret`], so the 4-byte
-/// length prefix cannot drive a large pre-handshake allocation. A cluster secret is a short
-/// shared token; 4 KiB is far above any sane secret yet a trivial allocation if forged.
-pub const MAX_SECRET_LEN: usize = 4096;
-
-/// Errors from the shared-secret peer-authentication handshake on an intra-cluster link.
-#[derive(Debug)]
-pub enum SecretError {
-    /// An I/O error sending or receiving the secret frame.
-    Io(io::Error),
-    /// The peer's secret frame was malformed (a length over [`MAX_SECRET_LEN`], or a short read).
-    Malformed,
-    /// The peer presented a secret that did NOT match (constant-time compared): it is NOT a
-    /// trusted cluster member and the connection MUST be dropped.
-    Mismatch,
-}
-
-impl std::fmt::Display for SecretError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SecretError::Io(e) => write!(f, "cluster secret handshake I/O error: {e}"),
-            SecretError::Malformed => write!(f, "cluster secret handshake frame malformed"),
-            SecretError::Mismatch => write!(f, "cluster peer presented an incorrect secret"),
-        }
-    }
-}
-
-impl std::error::Error for SecretError {}
-
-/// Send THIS node's cluster `secret` over `stream` as a length-prefixed frame (the first bytes
-/// after the TLS handshake, before any RAFTMSG / repl data). Both the dialer and the acceptor send
-/// their secret and verify the peer's, so authentication is MUTUAL.
-///
-/// # Errors
-///
-/// Returns [`SecretError::Io`] on a write failure.
-pub async fn send_secret(stream: &mut SecureStream, secret: &[u8]) -> Result<(), SecretError> {
-    let len = u32::try_from(secret.len()).map_err(|_| SecretError::Malformed)?;
-    let mut frame = Vec::with_capacity(SECRET_LEN_PREFIX + secret.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(secret);
-    stream.send(frame).await.map_err(SecretError::Io)?;
-    Ok(())
-}
-
-/// Read the PEER's secret frame off `stream` and verify it against the expected `secret` in
-/// CONSTANT TIME. A length over [`MAX_SECRET_LEN`] or a short read is [`SecretError::Malformed`];
-/// a non-matching secret is [`SecretError::Mismatch`] (the caller MUST drop the connection). On
-/// success the peer is an authenticated cluster member.
-///
-/// # Errors
-///
-/// Returns [`SecretError::Io`] on a read failure, [`SecretError::Malformed`] on a bad frame, or
-/// [`SecretError::Mismatch`] on a wrong secret.
-pub async fn read_peer_secret(stream: &mut SecureStream, secret: &[u8]) -> Result<(), SecretError> {
-    let prefix = stream
-        .read_exact_n(SECRET_LEN_PREFIX)
-        .await
-        .map_err(SecretError::Io)?;
-    let len = u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
-    if len > MAX_SECRET_LEN {
-        return Err(SecretError::Malformed);
-    }
-    let presented = stream.read_exact_n(len).await.map_err(SecretError::Io)?;
-    if constant_time_eq(&presented, secret) {
         Ok(())
-    } else {
-        Err(SecretError::Mismatch)
     }
-}
 
-/// Perform the full peer-authentication handshake on a freshly secured `stream` (after any TLS
-/// handshake): send OUR secret, then read + verify the PEER's, both bounded. Used identically by
-/// the bus dial / accept and the repl dial / accept so the order is symmetric (both sides send
-/// then read). A wrong / absent secret drops the connection: an attacker who reached the port but
-/// lacks the secret cannot join the bus, forge RAFTMSG, or pull the repl stream.
-///
-/// # Errors
-///
-/// Propagates [`SecretError`] (I/O, malformed, or mismatch).
-pub async fn authenticate_peer(
-    stream: &mut SecureStream,
-    secret: &[u8],
-) -> Result<(), SecretError> {
-    send_secret(stream, secret).await?;
-    read_peer_secret(stream, secret).await
-}
-
-/// [`authenticate_peer`] BOUNDED by [`HANDSHAKE_TIMEOUT`] (SECURITY, the PROD-3 bus slow-loris fix).
-/// The secret exchange runs AFTER the (already bounded) TLS handshake but the secret read itself had
-/// NO timeout: a peer that completes TLS then STALLS sending its secret would otherwise pin the serve
-/// / dial task forever. Wrapping the WHOLE send-then-read in `tokio::time::timeout` (the same timer
-/// seam + const the accept / connect handshakes use) drops a stalled exchange after the bound,
-/// surfaced as a [`SecretError::Io`] of kind [`std::io::ErrorKind::TimedOut`] so the caller drops the
-/// connection. The runtime crate owns this (it is the only place `tokio::time` is pulled in), so the
-/// cluster-bus crate does not take a tokio-time dependency just for the bound.
-///
-/// # Errors
-///
-/// Propagates [`SecretError`] (I/O, malformed, or mismatch), or a [`SecretError::Io`] of kind
-/// `TimedOut` if the exchange does not complete within [`HANDSHAKE_TIMEOUT`].
-pub async fn authenticate_peer_bounded(
-    stream: &mut SecureStream,
-    secret: &[u8],
-) -> Result<(), SecretError> {
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, authenticate_peer(stream, secret))
-        .await
-        .map_err(|_| {
-            SecretError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "cluster secret handshake timed out",
-            ))
-        })?
+    /// 32 bytes that belong to this TLS connection and to no other one, and that only its two ends know
+    /// (`tls-exporter` in RFC 9266). Without TLS they are all zero.
+    pub(crate) fn channel_binding(&self) -> io::Result<[u8; 32]> {
+        const LABEL: &[u8] = b"EXPORTER-Channel-Binding";
+        let bytes = [0; 32];
+        let exported = match self {
+            SecureStream::Plain(_) => return Ok(bytes),
+            SecureStream::ClientTls(s) => {
+                let (_, session) = s.get_ref();
+                session.export_keying_material(bytes, LABEL, Some(b""))
+            }
+            SecureStream::ServerTls(s) => {
+                let (_, session) = s.get_ref();
+                session.export_keying_material(bytes, LABEL, Some(b""))
+            }
+        };
+        exported.map_err(io::Error::other)
+    }
 }
 
 #[cfg(test)]
@@ -1095,15 +983,13 @@ mod tests {
     #[test]
     fn build_cluster_client_config_requires_ca_unless_insecure() {
         // SECURITY (PROD-3 MITM fix): the DEFAULT (no CA, verification ON) is REJECTED so an
-        // unverified dialer is never built silently -- the cluster secret would otherwise be exposed
-        // to a MITM. With a CA pointing at the test cert -> the webpki-VERIFYING path builds (the
-        // RootCertStore is non-empty, accept-any is NOT used). Only the EXPLICIT insecure opt-out
-        // builds an accept-any connector.
+        // unverified dialer is never built silently. With a CA pointing at the test cert -> the
+        // webpki-VERIFYING path builds (the RootCertStore is non-empty, accept-any is NOT used). Only
+        // the EXPLICIT insecure opt-out builds an accept-any connector.
         let no_ca_default = build_cluster_client_config(None, false).map(|_| ());
         assert!(
             no_ca_default.is_err(),
-            "no-CA without the insecure flag MUST be rejected (the secret would leak to a MITM): \
-             {no_ca_default:?}"
+            "no-CA without the insecure flag MUST be rejected: {no_ca_default:?}"
         );
 
         // The verifying path: a CA is configured, so a (non-empty) RootCertStore is built and the
@@ -1131,121 +1017,6 @@ mod tests {
             no_ca_insecure.is_ok(),
             "the explicit insecure opt-out should build an accept-any connector: {no_ca_insecure:?}"
         );
-    }
-
-    #[test]
-    fn secret_handshake_round_trip_and_mismatch_over_plaintext() {
-        // The shared-secret handshake is symmetric (both sides send then verify). Over a loopback
-        // PLAIN SecureStream (no TLS, so the test is hermetic + fast), a MATCHING secret authenticates
-        // both peers; a MISMATCH yields SecretError::Mismatch and the connection is rejected.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let local = tokio::task::LocalSet::new();
-        local.block_on(&rt, async {
-            // Case 1: matching secret on both ends -> both authenticate_peer return Ok.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::task::spawn_local(async move {
-                let (tcp, _peer) = listener.accept().await.unwrap();
-                let mut s = SecureStream::plain(tcp);
-                authenticate_peer(&mut s, b"cluster-secret").await
-            });
-            let client_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let mut client = SecureStream::plain(client_tcp);
-            let client_res = authenticate_peer(&mut client, b"cluster-secret").await;
-            assert!(client_res.is_ok(), "client auth: {client_res:?}");
-            assert!(server.await.unwrap().is_ok(), "server auth should succeed");
-
-            // Case 2: WRONG secret on the client -> the server's read_peer_secret rejects it.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::task::spawn_local(async move {
-                let (tcp, _peer) = listener.accept().await.unwrap();
-                let mut s = SecureStream::plain(tcp);
-                // The server presents the RIGHT secret and verifies the peer's (which is wrong).
-                authenticate_peer(&mut s, b"cluster-secret").await
-            });
-            let client_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let mut client = SecureStream::plain(client_tcp);
-            // The client presents the WRONG secret; it still verifies the server's (which matches
-            // the client's expectation? no -- the client expects "wrong-secret", server sends
-            // "cluster-secret", so the client ALSO sees a mismatch). Either way at least one side
-            // rejects; assert the SERVER (the listener admitting a peer) rejects the wrong secret.
-            let _ = authenticate_peer(&mut client, b"wrong-secret").await;
-            let server_res = server.await.unwrap();
-            assert!(
-                matches!(server_res, Err(SecretError::Mismatch)),
-                "the server must REJECT a peer presenting the wrong secret, got {server_res:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn authenticate_peer_bounded_drops_a_stalled_handshake() {
-        // SECURITY (PROD-3 slow-loris fix): a peer that connects (and would complete TLS) but then
-        // STALLS sending its secret must be dropped within HANDSHAKE_TIMEOUT, not pin the task
-        // forever. Over a loopback PLAIN SecureStream (hermetic; the secret read is the same code on
-        // any SecureStream variant), the client connects and sends NOTHING. With tokio's clock
-        // PAUSED (auto-advancing to the next timer when idle), the server's bounded handshake fires
-        // its timeout near-instantly in wall-clock and returns a TimedOut io error.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        let local = tokio::task::LocalSet::new();
-        local.block_on(&rt, async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::task::spawn_local(async move {
-                let (tcp, _peer) = listener.accept().await.unwrap();
-                let mut s = SecureStream::plain(tcp);
-                authenticate_peer_bounded(&mut s, b"cluster-secret").await
-            });
-            // The client connects then STALLS: it holds the socket open and sends nothing, so the
-            // server's read never completes on its own. Keep the stream alive so the OS does not
-            // close it (which would surface as an EOF, not the timeout we are asserting).
-            let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let res = server.await.unwrap();
-            assert!(
-                matches!(
-                    &res,
-                    Err(SecretError::Io(e)) if e.kind() == io::ErrorKind::TimedOut
-                ),
-                "a stalled secret handshake must be dropped with a TimedOut error, got {res:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn read_peer_secret_rejects_oversized_length_prefix() {
-        // A forged length prefix over MAX_SECRET_LEN is rejected as Malformed BEFORE allocating the
-        // claimed body, bounding a pre-handshake allocation DoS.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let local = tokio::task::LocalSet::new();
-        local.block_on(&rt, async {
-            use tokio::io::AsyncWriteExt;
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::task::spawn_local(async move {
-                let (tcp, _peer) = listener.accept().await.unwrap();
-                let mut s = SecureStream::plain(tcp);
-                read_peer_secret(&mut s, b"cluster-secret").await
-            });
-            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-            // A 4-byte big-endian length far over MAX_SECRET_LEN (0xFFFFFFFF), then nothing.
-            client.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
-            let res = server.await.unwrap();
-            assert!(
-                matches!(res, Err(SecretError::Malformed)),
-                "an over-cap secret length must be rejected as Malformed, got {res:?}"
-            );
-        });
     }
 
     #[test]

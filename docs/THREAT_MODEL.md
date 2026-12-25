@@ -44,10 +44,10 @@ IMPLEMENTED on main:
   that nothing in the request is taken for a command (PROTOCOL.md).
 - Client TLS: embedded rustls (ring backend, TLS 1.2/1.3 floor, SSLv3/1.0/1.1 refused),
   opt-in (`tls = on` + cert/key), with a bounded handshake (slow-loris guard).
-- Cluster transport: TLS + a shared `cluster_secret` handshake (constant-time) on the
-  raft cluster-bus AND the replication link, with CA-verified peer certs required when
-  `cluster_tls = on` (an opt-out `cluster_tls_insecure_skip_verify` exists, loudly
-  warned). A bounded max frame length on the bus + repl parsers.
+- Cluster transport: TLS + a shared `cluster_secret`, which both ends prove to know without
+  sending it, on the raft cluster-bus AND the replication link, with CA-verified peer certs
+  required when `cluster_tls = on` (an opt-out `cluster_tls_insecure_skip_verify` exists,
+  loudly warned). A bounded max frame length on the bus + repl parsers.
 - DoS bounds: `maxclients` (rejects excess connections), idle `timeout` (also for a
   client that does not take its replies), per-connection limits for what has arrived and
   for the replies, much tighter ones until the client has logged in, turns of 1 ms for a
@@ -58,7 +58,7 @@ IMPLEMENTED on main:
   GET requirepass` / `ACL LIST` emit digests, not plaintext.
 - In-memory secret ZEROIZATION, partial (#145, SECRETS.md "Implementation status"):
   passwords/ACL are SHA-256 hashes at rest (no long-lived plaintext password to scrub);
-  the one long-lived plaintext secret (`cluster_secret`, compared literally at the peer
+  the one long-lived plaintext secret (`cluster_secret`, the key for the proofs of the peer
   handshake) is `Zeroizing`-on-drop; the transient `CONFIG SET requirepass` plaintext
   copy is `Zeroizing` and scrubbed right after hashing. TLS keys are zeroized by rustls
   itself. NOT scrubbed: the transient `AUTH`/`HELLO AUTH`/`ACL SETUSER >pass` plaintext

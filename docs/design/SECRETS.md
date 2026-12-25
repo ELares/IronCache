@@ -112,11 +112,11 @@ WHAT IS PROTECTED today:
   AUTH compare is constant-time. There is no long-lived plaintext PASSWORD to
   zeroize: by the time it lands in the overlay it is already a digest.
 - The long-lived plaintext `cluster_secret` (the one secret that is NOT reducible
-  to a hash, because the peer handshake compares the literal bytes) is held in a
+  to a hash, because it is the key for the proofs of the peer handshake) is held in a
   `Zeroizing<Vec<u8>>` inside `ClusterSecurity`, so its bytes are scrubbed (a
   volatile write the optimizer may not elide [zeroize-crate-on-drop]) when the last
-  reference drops at node teardown. The dial/accept handshake reads it by slice, so
-  the secure-transport path is byte-unchanged.
+  reference drops at node teardown. The handshake reads it by slice, and never sends
+  it (docs/design/TLS.md, "The secret of a cluster").
 - The TRANSIENT plaintext copy a `CONFIG SET requirepass <pw>` materializes (the
   handler copies the value out of the request to apply it) is a `Zeroizing<String>`,
   scrubbed the instant the apply loop drops it, right after the value has been
