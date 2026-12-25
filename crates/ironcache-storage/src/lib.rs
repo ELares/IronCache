@@ -1700,7 +1700,8 @@ pub trait Store {
     ) -> bool;
 
     /// Remove `key`. Returns whether it existed AND was live (a lazily-expired key
-    /// is removed but reported as not-existing, matching Redis DEL semantics).
+    /// is removed but reported as not-existing, matching Redis DEL semantics). A passive
+    /// store ([`Self::is_passive`]) only hides an expired key, so there it counts as existing.
     fn delete(&mut self, db: u32, key: &[u8], now: UnixMillis) -> bool;
 
     /// The atomic read-modify-write primitive. The closure observes the entry

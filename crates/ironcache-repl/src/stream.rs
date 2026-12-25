@@ -317,6 +317,41 @@ mod tests {
         assert_eq!(replica.read(0, b"k", NOW).unwrap().as_bytes(), b"v");
     }
 
+    /// The primary removes a key when its time is up. By the time the replica hears of it, the deadline
+    /// has passed there as well.
+    #[test]
+    fn an_expired_key_goes_from_the_replica_too() {
+        let ring = ReplRing::new(64, ReplOffset::ZERO);
+        let mut primary: ShardStore = ShardStore::new(4);
+        primary.set_write_observer(ReplObserver::boxed(Rc::clone(&ring)));
+        let deadline = ExpireWrite::Set(UnixMillis(NOW.0 + 10));
+        let later = UnixMillis(NOW.0 + 20);
+        primary.upsert(0, b"k", NewValue::Bytes(b"v"), deadline, NOW);
+        assert!(primary.read(0, b"k", later).is_none());
+
+        let shipped: Rc<RefCell<Vec<Frame>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&shipped);
+        let mut cursor = ReplOffset::ZERO;
+        let out = block_on(drain_and_ship(&ring, &mut cursor, 16, move |f| {
+            let s = Rc::clone(&sink);
+            async move {
+                s.borrow_mut().push(f);
+                Ok(())
+            }
+        }));
+        assert_eq!(out, ShipOutcome::Shipped(2), "the key, and its end");
+
+        let mut replica: ShardStore = ShardStore::new(4);
+        replica.set_passive(true);
+        let mut applier = ReplicaApplier::new(ReplOffset::ZERO);
+        let mut keys = Vec::new();
+        for frame in shipped.take() {
+            applier.apply(&mut replica, frame, later);
+            keys.push(replica.len());
+        }
+        assert_eq!(keys, [1, 0]);
+    }
+
     /// C1 (the per-connection fan-out, at the ship layer): TWO connections, each `drain_and_ship`
     /// with its OWN cursor off the SAME ring, BOTH ship EVERY op -- no split. With the old shared
     /// `send_cursor` the first drain would advance the shared cursor and the second would ship
