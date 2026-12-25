@@ -23,12 +23,19 @@ pub(crate) fn command_allowed_pre_auth(cmd: &[u8]) -> bool {
     matches!(cmd, b"AUTH" | b"HELLO" | b"QUIT" | b"RESET")
 }
 
+/// Whether the client has to log in first. Until then it may not do much, nor send much.
+#[inline]
+#[must_use]
+pub fn is_logged_out(ctx: &ServerContext, conn: &ConnState) -> bool {
+    // Without a password to ask for this is one relaxed load.
+    ctx.requires_auth() && !conn.authenticated
+}
+
 /// Whether the client has to log in before it may run `cmd`.
 #[inline]
 #[must_use]
 pub fn must_log_in(ctx: &ServerContext, conn: &ConnState, cmd: &[u8]) -> bool {
-    // Without a password to ask for this is one relaxed load.
-    ctx.requires_auth() && !conn.authenticated && !command_allowed_pre_auth(cmd)
+    is_logged_out(ctx, conn) && !command_allowed_pre_auth(cmd)
 }
 
 /// LIVE-REVOCATION RE-RESOLVE (F1): bring a connection's cached ACL identity up to date with the

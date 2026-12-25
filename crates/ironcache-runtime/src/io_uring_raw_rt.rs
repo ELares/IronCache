@@ -45,6 +45,7 @@
 
 #![allow(clippy::module_name_repetitions)]
 
+use crate::both_ways::{Meanwhile, receive_while};
 use crate::{RecvResult, Runtime};
 use core::future::Future;
 use core::pin::Pin;
@@ -1036,30 +1037,7 @@ impl Runtime for RawIoUringRuntime {
         stream: &mut Self::Stream,
         buf: Self::Buf,
     ) -> Result<Self::Buf, Self::Error> {
-        // Owned-buffer write-ALL: resubmit from the last-written offset until every byte is sent,
-        // then hand the owned buffer back (symmetric with the other backends' `send`).
-        let mut written = 0usize;
-        let total = buf.len();
-        let mut buf = buf;
-        while written < total {
-            // SAFETY: `written < total <= len`, so `add(written)` is in-bounds of the initialized
-            // prefix; the pointer is into the heap allocation which is stable across the move of
-            // `buf` into the op-future, valid for the whole kernel write.
-            let ptr = unsafe { buf.as_ptr().add(written) };
-            #[allow(clippy::cast_possible_truncation)]
-            let len = (total - written) as u32;
-            let sqe = opcode::Write::new(types::Fd(stream.fd), ptr, len).build();
-            let (res, returned) = OpFuture::submit(sqe, buf).await;
-            let n = res?;
-            buf = returned;
-            #[allow(clippy::cast_sign_loss)] // negatives rejected by `res?`.
-            let n = n as usize;
-            if n == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero));
-            }
-            written += n;
-        }
-        Ok(buf)
+        write_all(stream.fd, buf, &|| {}).await
     }
 
     async fn timer(&self, dur: Duration) -> () {
@@ -1183,55 +1161,10 @@ pub fn raw_uring_start<F: Future>(fut: F) -> F::Output {
     out
 }
 
-/// The owned resource for an in-flight `writev` (#515 P1): the iovec ARRAY (whose base pointer the
-/// SQE carries) PLUS the buffers the iovecs point into. Held by the `OpFuture` until the CQE, and
-/// moved into [`Lifecycle::Ignored`] if the future is dropped in flight, so BOTH the array and the
-/// buffers outlive the kernel op -- cancel-safe exactly like the single-buffer [`send`]. Moving this
-/// struct moves the OUTER `Vec`s' control blocks but not their heap allocations, so every iovec base
-/// pointer (into `bufs`' inner allocations) and the SQE's iovec-array pointer stay valid.
-struct OwnedWritev {
-    iovecs: Vec<libc::iovec>,
-    bufs: Vec<Vec<u8>>,
-}
-
 /// `writev(2)`/`IORING_OP_WRITEV` caps the iovec count at `UIO_MAXIOV` (1024); a longer array fails
-/// `EINVAL`. `send_vectored` builds at most this many iovecs per submission and resubmits for the
+/// `EINVAL`. [`write_spliced`] builds at most this many iovecs per submission and resubmits for the
 /// remainder from the new write offset, so an arbitrarily long segment list is written correctly.
 const WRITEV_IOV_MAX: usize = 1024;
-
-/// Build the iovec array for the UNWRITTEN suffix `[skip, total)` of `bufs`: skip buffers already
-/// fully written, and for the partially-written buffer point PAST its consumed prefix. Empty buffers
-/// are dropped (a zero-length iovec is pointless). Capped at [`WRITEV_IOV_MAX`] iovecs (the caller's
-/// loop resubmits for anything beyond). The returned iovec base pointers reference `bufs`' inner heap
-/// allocations, which are STABLE across moving the outer `bufs` `Vec` into the op-future.
-fn build_writev_iovecs(bufs: &[Vec<u8>], skip: usize) -> Vec<libc::iovec> {
-    let mut iovecs = Vec::with_capacity(bufs.len().min(WRITEV_IOV_MAX));
-    let mut acc = 0usize;
-    for b in bufs {
-        let blen = b.len();
-        if blen == 0 || acc + blen <= skip {
-            acc += blen;
-            continue;
-        }
-        if iovecs.len() == WRITEV_IOV_MAX {
-            break;
-        }
-        // `start` = bytes of THIS buffer already written: `skip - acc` while `acc < skip <= acc+blen`,
-        // else 0 (we are past the write cursor). `start < blen` always (the `<= skip` skip above
-        // handled fully-written buffers), so `add(start)` is in-bounds.
-        let start = skip.saturating_sub(acc);
-        // SAFETY: `start < blen`, so `b.as_ptr().add(start)` is within `b`'s initialized allocation.
-        // The kernel only READS these bytes (a write op). The allocation outlives the op: `OwnedWritev`
-        // owns `bufs` until the CQE (moved into `Lifecycle::Ignored` on cancel).
-        let base = unsafe { b.as_ptr().add(start) };
-        iovecs.push(libc::iovec {
-            iov_base: base.cast::<core::ffi::c_void>().cast_mut(),
-            iov_len: blen - start,
-        });
-        acc += blen;
-    }
-    iovecs
-}
 
 /// The owned resource for an in-flight zero-copy SPLICE `writev` (#515): the iovec ARRAY, the `out`
 /// scratch buffer some iovecs point into, AND the `pins` (opaque store `ZcPin`s = frozen slot `Arc`s)
@@ -1286,10 +1219,73 @@ fn build_zc_iovecs(out: &[u8], inserts: &[crate::ZcInsert], skip: usize) -> Vec<
     iovecs
 }
 
+/// Write all of `buf`: resubmit from the last-written offset until every byte is sent, then hand the owned
+/// buffer back.
+async fn write_all(fd: RawFd, mut buf: Vec<u8>, taken: &dyn Fn()) -> io::Result<Vec<u8>> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        // SAFETY: `written < len`, so `add(written)` is in-bounds of the initialized prefix; the pointer is
+        // into the heap allocation which is stable across the move of `buf` into the op-future, valid for the
+        // whole kernel write.
+        let ptr = unsafe { buf.as_ptr().add(written) };
+        let len = u32::try_from(buf.len() - written).unwrap_or(u32::MAX);
+        let sqe = opcode::Write::new(types::Fd(fd), ptr, len).build();
+        let (res, returned) = OpFuture::submit(sqe, buf).await;
+        buf = returned;
+        written += bytes_written(res)?;
+        taken();
+    }
+    Ok(buf)
+}
+
+/// How many bytes a write has written. None at all is an error, or the caller would try for ever.
+fn bytes_written(res: io::Result<i32>) -> io::Result<usize> {
+    match usize::try_from(res?) {
+        Ok(bytes @ 1..) => Ok(bytes),
+        _ => Err(io::ErrorKind::WriteZero.into()),
+    }
+}
+
+/// ZERO-COPY SPLICE write via a real `IORING_OP_WRITEV` (#515): send the logical splice of `out` with the
+/// pinned `inserts` (see [`crate::BatchedRecvSend::send_zc`]) as ONE vectored write, with the value bytes
+/// written straight from store memory (no copy into `out`). Write-ALL: resubmit from the running offset across
+/// short writevs + the `UIO_MAXIOV` cap. The op owns `out` + the iovec array + `pins` (the opaque frozen-slot
+/// handles keeping the value-pointer regions alive), so it is FULLY cancel-safe: a dropped-in-flight send keeps
+/// all three until the CQE, and the frozen `Arc`s in `pins` keep the value bytes valid past any concurrent COW.
+async fn write_spliced(
+    fd: RawFd,
+    mut out: Vec<u8>,
+    inserts: Vec<crate::ZcInsert>,
+    mut pins: Vec<Box<dyn core::any::Any>>,
+    taken: &dyn Fn(),
+) -> io::Result<Vec<u8>> {
+    let total: usize = out.len() + inserts.iter().map(|i| i.len).sum::<usize>();
+    let mut written = 0usize;
+    while written < total {
+        let iovecs = build_zc_iovecs(&out, &inserts, written);
+        debug_assert!(
+            !iovecs.is_empty(),
+            "written < total implies a non-empty unwritten suffix"
+        );
+        let owned = OwnedZcWritev { iovecs, out, pins };
+        let iov_ptr = owned.iovecs.as_ptr();
+        #[allow(clippy::cast_possible_truncation)] // capped at WRITEV_IOV_MAX (1024).
+        let iov_len = owned.iovecs.len() as u32;
+        let sqe = opcode::Writev::new(types::Fd(fd), iov_ptr, iov_len).build();
+        let (res, owned) = OpFuture::submit(sqe, owned).await;
+        out = owned.out;
+        pins = owned.pins; // hand the pins back to keep them alive across the next resubmit.
+        written += bytes_written(res)?;
+        taken();
+    }
+    drop(pins); // the whole splice is on the wire; release the frozen slots.
+    Ok(out)
+}
+
 /// The raw backend's [`crate::BatchedRecvSend`]: MULTISHOT recv over a provided-buffer group (#513)
 /// when the kernel supports it, else the plain owned recv (the shipped fallback). Both APPEND into
-/// `read_buf` and return the byte count (`0` = clean peer close); `send_batch` writes all + hands the
-/// buffer back.
+/// `read_buf` and return the byte count (`0` = clean peer close); the sends write all + hand the buffer
+/// back ([`write_all`], [`write_spliced`]).
 impl crate::BatchedRecvSend for RawIoUringRuntime {
     async fn recv_batch(
         &self,
@@ -1327,102 +1323,30 @@ impl crate::BatchedRecvSend for RawIoUringRuntime {
         &self,
         stream: &mut RawUringTcpStream,
         data: Vec<u8>,
+        meanwhile: Meanwhile<'_>,
     ) -> io::Result<Vec<u8>> {
-        self.send(stream, data).await
+        let sending = write_all(stream.fd, data, meanwhile.taken);
+        receive_while(sending, self, stream, meanwhile).await
     }
 
-    /// SCATTER-GATHER write via a real `IORING_OP_WRITEV` (#515 P1): write the ordered `bufs` as ONE
-    /// logical reply with NO concatenation -- the kernel gathers the segments directly. Write-ALL:
-    /// resubmit from the running byte offset until every byte is sent (a short writev advances the
-    /// offset and the next submission rebuilds the iovecs for the remaining suffix, also handling the
-    /// `UIO_MAXIOV` cap). The iovec array + the buffers are owned by the `OpFuture` for the whole op
-    /// (cancel-safe like [`send`]). Hands `bufs` back for reuse.
-    async fn send_vectored(
-        &self,
-        stream: &mut RawUringTcpStream,
-        bufs: Vec<Vec<u8>>,
-    ) -> io::Result<Vec<Vec<u8>>> {
-        let total: usize = bufs.iter().map(Vec::len).sum();
-        if total == 0 {
-            return Ok(bufs);
-        }
-        let mut bufs = bufs;
-        let mut written = 0usize;
-        while written < total {
-            let iovecs = build_writev_iovecs(&bufs, written);
-            debug_assert!(
-                !iovecs.is_empty(),
-                "written < total implies a non-empty unwritten suffix"
-            );
-            let owned = OwnedWritev { iovecs, bufs };
-            let iov_ptr = owned.iovecs.as_ptr();
-            #[allow(clippy::cast_possible_truncation)] // capped at WRITEV_IOV_MAX (1024).
-            let iov_len = owned.iovecs.len() as u32;
-            let sqe = opcode::Writev::new(types::Fd(stream.fd), iov_ptr, iov_len).build();
-            let (res, owned) = OpFuture::submit(sqe, owned).await;
-            bufs = owned.bufs;
-            let n = res?;
-            if n == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero));
-            }
-            #[allow(clippy::cast_sign_loss)] // negatives rejected by `res?`.
-            let n = n as usize;
-            written += n;
-        }
-        Ok(bufs)
-    }
-
-    /// ZERO-COPY SPLICE write via a real `IORING_OP_WRITEV` (#515): send the logical splice of `out`
-    /// with the pinned `inserts` (see [`crate::BatchedRecvSend::send_zc`]) as ONE vectored write, with
-    /// the value bytes written straight from store memory (no copy into `out`). Write-ALL: resubmit
-    /// from the running offset across short writevs + the `UIO_MAXIOV` cap. The op owns `out` + the
-    /// iovec array + `pins` (the opaque frozen-slot handles keeping the value-pointer regions alive),
-    /// so it is FULLY cancel-safe: a dropped-in-flight send keeps all three until the CQE, and the
-    /// frozen `Arc`s in `pins` keep the value bytes valid past any concurrent COW. Empty `inserts` is
-    /// exactly [`Self::send`] (byte-identical).
     async fn send_zc(
         &self,
         stream: &mut RawUringTcpStream,
         out: Vec<u8>,
         inserts: Vec<crate::ZcInsert>,
         pins: Vec<Box<dyn core::any::Any>>,
+        meanwhile: Meanwhile<'_>,
     ) -> io::Result<Vec<u8>> {
         if inserts.is_empty() {
             drop(pins); // no pinned regions referenced.
-            return self.send(stream, out).await;
+            return self.send_batch(stream, out, meanwhile).await;
         }
-        let total: usize = out.len() + inserts.iter().map(|i| i.len).sum::<usize>();
-        if total == 0 {
-            drop(pins);
-            return Ok(out);
-        }
-        let mut out = out;
-        let mut pins = pins;
-        let mut written = 0usize;
-        while written < total {
-            let iovecs = build_zc_iovecs(&out, &inserts, written);
-            debug_assert!(
-                !iovecs.is_empty(),
-                "written < total implies a non-empty unwritten suffix"
-            );
-            let owned = OwnedZcWritev { iovecs, out, pins };
-            let iov_ptr = owned.iovecs.as_ptr();
-            #[allow(clippy::cast_possible_truncation)] // capped at WRITEV_IOV_MAX (1024).
-            let iov_len = owned.iovecs.len() as u32;
-            let sqe = opcode::Writev::new(types::Fd(stream.fd), iov_ptr, iov_len).build();
-            let (res, owned) = OpFuture::submit(sqe, owned).await;
-            out = owned.out;
-            pins = owned.pins; // hand the pins back to keep them alive across the next resubmit.
-            let n = res?;
-            if n == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero));
-            }
-            #[allow(clippy::cast_sign_loss)] // negatives rejected by `res?`.
-            let n = n as usize;
-            written += n;
-        }
-        drop(pins); // the whole splice is on the wire; release the frozen slots.
-        Ok(out)
+        let sending = write_spliced(stream.fd, out, inserts, pins, meanwhile.taken);
+        receive_while(sending, self, stream, meanwhile).await
+    }
+
+    async fn give_way(&self) {
+        let _ = OpFuture::submit(opcode::Nop::new().build(), ()).await;
     }
 }
 
@@ -1682,6 +1606,7 @@ mod tests {
         RawUringTcpStream, raw_uring_start, with_driver, without_buffers,
     };
     use crate::Runtime;
+    use crate::both_ways::nothing_comes;
     use crate::uring_tests::MOMENT;
     use core::time::Duration;
     use std::io::{Read, Write};
@@ -1734,73 +1659,52 @@ mod tests {
         });
     }
 
-    /// #515 P1: `send_vectored` GATHERS an ordered segment list into ONE reply via a real `writev`
-    /// (no concatenation); the peer reads the exact byte-concatenation. An EMPTY segment is dropped
-    /// (not sent as a 0-len iovec). This is the framing + value shape the zero-copy GET flush builds.
+    /// #515: the write-ALL loop resubmits across SHORT writevs (a payload larger than the socket buffer) AND
+    /// across the `WRITEV_IOV_MAX` (1024) iovec cap (2000 segments), delivering every byte in order. A reader
+    /// thread drains concurrently so the single-threaded ring keeps making progress. An EMPTY value is
+    /// dropped (not sent as a 0-len iovec).
     #[test]
-    fn send_vectored_gathers_segments() {
-        use crate::BatchedRecvSend;
+    fn send_zc_writes_all_across_short_writevs_and_iov_cap() {
+        use crate::{BatchedRecvSend, ZcInsert};
         raw_uring_start(async {
             let rt = RawIoUringRuntime::new();
             let (mut server, mut client) = socket_pair();
 
-            let segs: Vec<Vec<u8>> = vec![
-                b"$5\r\n".to_vec(), // bulk header (scratch)
-                b"hello".to_vec(),  // the "value" segment
-                Vec::new(),         // empty -> dropped
-                b"\r\n".to_vec(),   // bulk trailer (scratch)
-                b"+OK\r\n".to_vec(),
-            ];
-            let expected: Vec<u8> = segs.iter().flatten().copied().collect();
-
-            let sent = rt.send_vectored(&mut server, segs).await.unwrap();
-            assert_eq!(
-                sent.iter().flatten().copied().collect::<Vec<u8>>(),
-                expected,
-                "segments handed back for reuse"
-            );
-
-            let mut got = vec![0u8; expected.len()];
-            client.read_exact(&mut got).unwrap();
-            assert_eq!(got, expected, "peer read the exact gathered concatenation");
-        });
-    }
-
-    /// #515 P1: the write-ALL loop resubmits across SHORT writevs (a payload larger than the socket
-    /// buffer) AND across the `WRITEV_IOV_MAX` (1024) iovec cap (2000 segments), delivering every byte
-    /// in order. A reader thread drains concurrently so the single-threaded ring keeps making progress.
-    #[test]
-    fn send_vectored_writes_all_across_short_writevs_and_iov_cap() {
-        use crate::BatchedRecvSend;
-        raw_uring_start(async {
-            let rt = RawIoUringRuntime::new();
-            let (mut server, client) = socket_pair();
-
-            let nseg = 2000usize; // > WRITEV_IOV_MAX (1024): forces multiple writev submissions.
-            let seg_len = 1024usize; // ~2 MiB total: exceeds the socket buffer -> short writevs.
-            let segs: Vec<Vec<u8>> = (0..nseg)
-                .map(|i| vec![u8::try_from(i % 256).unwrap(); seg_len])
+            // ~2 MiB total: exceeds the socket buffer -> short writevs.
+            let values: Vec<Vec<u8>> = (0..1000)
+                .map(|i| vec![u8::try_from(i % 256).unwrap(); if i == 500 { 0 } else { 2048 }])
                 .collect();
-            let total = nseg * seg_len;
-            let expected: Vec<u8> = segs.iter().flatten().copied().collect();
+            let (mut out, mut inserts, mut expected) = (Vec::new(), Vec::new(), Vec::new());
+            for value in &values {
+                out.extend_from_slice(b"$");
+                inserts.push(ZcInsert {
+                    at: out.len(),
+                    ptr: value.as_ptr(),
+                    len: value.len(),
+                });
+                expected.extend_from_slice(b"$");
+                expected.extend_from_slice(value);
+            }
+            out.extend_from_slice(b"\r\n");
+            expected.extend_from_slice(b"\r\n");
 
             // Drain the client end concurrently; `read_exact(total)` returns once all bytes arrive.
+            let total = expected.len();
             let reader = std::thread::spawn(move || {
-                let mut client = client;
                 let mut got = vec![0u8; total];
                 client.read_exact(&mut got).unwrap();
                 got
             });
-
-            let sent = rt.send_vectored(&mut server, segs).await.unwrap();
-            assert_eq!(sent.iter().map(Vec::len).sum::<usize>(), total);
-
-            let got = reader.join().unwrap();
-            assert_eq!(got.len(), total);
-            assert_eq!(
-                got, expected,
+            // Precondition: `values` (the pinned regions) outlive the send below.
+            let sent = rt
+                .send_zc(&mut server, out, inserts, Vec::new(), nothing_comes!())
+                .await;
+            assert_eq!(sent.unwrap().len(), values.len() + 2);
+            assert!(
+                reader.join().unwrap() == expected,
                 "every byte written in order across short writevs + the IOV_MAX cap"
             );
+            drop(values);
         });
     }
 
@@ -1841,7 +1745,7 @@ mod tests {
 
             // Precondition: v1/v2 (the pinned regions) outlive the whole send below.
             let returned = rt
-                .send_zc(&mut server, out, inserts, Vec::new())
+                .send_zc(&mut server, out, inserts, Vec::new(), nothing_comes!())
                 .await
                 .unwrap();
             assert_eq!(
@@ -1883,7 +1787,7 @@ mod tests {
             let expected = b"$20\r\na-large-pinned-value\r\n";
 
             let _ = rt
-                .send_zc(&mut server, out, inserts, vec![pin])
+                .send_zc(&mut server, out, inserts, vec![pin], nothing_comes!())
                 .await
                 .unwrap();
 
@@ -1906,7 +1810,13 @@ mod tests {
             let (mut server, mut client) = socket_pair();
             // Empty inserts -> plain send of `out`.
             let out = rt
-                .send_zc(&mut server, b"+PONG\r\n".to_vec(), Vec::new(), Vec::new())
+                .send_zc(
+                    &mut server,
+                    b"+PONG\r\n".to_vec(),
+                    Vec::new(),
+                    Vec::new(),
+                    nothing_comes!(),
+                )
                 .await
                 .unwrap();
             assert_eq!(out, b"+PONG\r\n");
@@ -1939,7 +1849,7 @@ mod tests {
             });
             // Precondition: `value` (the pinned region) outlives the send below.
             let _ = rt
-                .send_zc(&mut server, out2, inserts, Vec::new())
+                .send_zc(&mut server, out2, inserts, Vec::new(), nothing_comes!())
                 .await
                 .unwrap();
             let seen = reader.join().unwrap();

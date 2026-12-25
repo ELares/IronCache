@@ -53,7 +53,7 @@ pub use dispatch_txn::{exec_denies, refuse};
 #[path = "dispatch_acl.rs"]
 mod dispatch_acl;
 pub(crate) use dispatch_acl::command_allowed_pre_auth;
-pub use dispatch_acl::{acl_enforce, acl_resolve_if_stale, must_log_in};
+pub use dispatch_acl::{acl_enforce, acl_resolve_if_stale, is_logged_out, must_log_in};
 
 /// The number of expired keys that a command removes at most before it runs
 /// ([`ActiveExpiry::expire_due`], EXPIRATION.md "bounded reclamation"). A small cap keeps

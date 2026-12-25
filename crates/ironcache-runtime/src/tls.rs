@@ -27,6 +27,7 @@
 //! boundary. The grep invariant-lint deliberately excludes `ironcache-runtime` (the
 //! I/O seam) for exactly this reason.
 
+use crate::both_ways::{self, Meanwhile};
 use crate::{IoBuf, RecvResult};
 use arc_swap::ArcSwap;
 use rustls_pki_types::pem::PemObject;
@@ -293,9 +294,6 @@ pub async fn accept_tls(acceptor: &RustlsAcceptor, tcp: TcpStream) -> io::Result
     Ok(ClientStream::Tls(Box::new(tls)))
 }
 
-/// The room that [`ClientStream::receive`] makes for what comes next, in bytes.
-pub const RECEIVE_ROOM: usize = 16 * 1024;
-
 /// The stream the CLIENT serve loop reads/writes: either a plain TCP connection (the
 /// DEFAULT, `tls = off`) or a rustls-terminated TLS connection (`tls = on`).
 ///
@@ -328,10 +326,9 @@ impl ClientStream {
     ///
     /// Propagates the underlying read error.
     pub async fn receive(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        buf.reserve(RECEIVE_ROOM);
         match self {
-            ClientStream::Plain(s) => s.read_buf(buf).await,
-            ClientStream::Tls(s) => s.read_buf(buf).await,
+            ClientStream::Plain(s) => both_ways::receive(s, buf).await,
+            ClientStream::Tls(s) => both_ways::receive(s, buf).await,
         }
     }
 
@@ -339,16 +336,19 @@ impl ClientStream {
     /// without a new allocation. It must come back empty: whatever is still in the caller's
     /// buffer goes out with the next send, and the client would get the same reply twice.
     ///
-    /// The plaintext arm is the SAME code as [`crate::TokioRuntime::send`]; the TLS arm encrypts
-    /// into rustls records.
+    /// As long as the peer does not take it, what it sends itself goes to `meanwhile`.
     ///
     /// # Errors
     ///
-    /// Propagates the underlying write error.
-    pub async fn send(&mut self, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {
+    /// Propagates the underlying write error. It is also an error if the peer sends too much.
+    pub async fn send(
+        &mut self,
+        mut buf: Vec<u8>,
+        meanwhile: Meanwhile<'_>,
+    ) -> io::Result<Vec<u8>> {
         match self {
-            ClientStream::Plain(s) => s.write_all(buf.as_ref()).await?,
-            ClientStream::Tls(s) => write_all_out(s, &buf).await?,
+            ClientStream::Plain(s) => both_ways::write_all(s, &buf, meanwhile).await?,
+            ClientStream::Tls(s) => both_ways::write_all(s, &buf, meanwhile).await?,
         }
         buf.clear();
         Ok(buf)
@@ -801,6 +801,8 @@ pub async fn authenticate_peer_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::both_ways::nothing_comes;
+    use std::cell::Cell;
 
     // A throwaway self-signed test cert + key generated ONCE with openssl and pasted here, so the
     // unit test is fully deterministic (no rcgen, no wall-clock/entropy in the test) and offline.
@@ -954,7 +956,8 @@ mod tests {
                 ready.send(()).unwrap();
                 assert_eq!(s.receive(&mut buf).await.unwrap(), 6);
                 assert_eq!(buf, b"rest of PING\r\n");
-                let returned = s.send(b"+PONG\r\n".to_vec()).await.unwrap();
+                let sent = s.send(b"+PONG\r\n".to_vec(), nothing_comes!()).await;
+                let returned = sent.unwrap();
                 // The allocation comes back for the next reply, the sent bytes do not.
                 assert!(returned.is_empty() && returned.capacity() >= 7);
             });
@@ -981,7 +984,8 @@ mod tests {
     }
 
     /// The receiver is slow, so the socket is full when the sender has handed over the last bytes. They
-    /// must arrive all the same, without anything else being sent after them.
+    /// must arrive all the same, without anything else being sent after them. And a client may have a lot to
+    /// send itself before it reads anything.
     #[test]
     fn a_large_message_over_tls_arrives_in_full() {
         const LEN: usize = 1 << 20;
@@ -1018,18 +1022,36 @@ mod tests {
             let patience = std::time::Duration::from_secs(20);
 
             // To a client.
-            let (client, server) = tokio::join!(dial(), async {
+            let (mut client, server) = tokio::join!(dial(), async {
                 accept_tls(&acceptor, accept().await).await
             });
             let mut server = server.unwrap();
             let client_addr = client.get_ref().0.local_addr().unwrap();
             let both_ends = (client_addr.to_string(), addr.to_string());
             assert_eq!(crate::addresses(&server), both_ends);
-            let both = async { tokio::join!(server.send(vec![7; LEN]), read_slowly(client, LEN)) };
+            let mut input = Vec::new();
+            let [steps, arrived] = [(); 2].map(|()| Cell::new(0));
+            let meanwhile = Meanwhile {
+                input: &mut input,
+                limit: usize::MAX,
+                taken: &|| steps.set(steps.get() + 1),
+                arrived: &|bytes| arrived.set(arrived.get() + bytes),
+            };
+            let both = async {
+                tokio::join!(server.send(vec![7; LEN], meanwhile), async {
+                    client.write_all(&vec![8; LEN]).await.unwrap();
+                    client.flush().await.unwrap();
+                    read_slowly(client, LEN).await;
+                })
+            };
             let (sent, ()) = tokio::time::timeout(patience, both)
                 .await
                 .expect("the end of the message never came");
             assert!(sent.unwrap().is_empty(), "sent bytes must not come back");
+            // There is not room for all of it at once.
+            assert!(steps.get() > 1);
+            assert_eq!(input.len(), arrived.get());
+            assert!(input == vec![8; LEN], "{} of {LEN} bytes", input.len());
 
             // Between two nodes, in both directions.
             let (client, server) = tokio::join!(dial(), async {

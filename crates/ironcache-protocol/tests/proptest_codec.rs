@@ -27,8 +27,8 @@
 
 use bytes::Bytes;
 use ironcache_protocol::{
-    CLUSTER_SLOTS, DecodeOutcome, ErrorReply, Limits, ProtoVersion, Value, decode, encode_bulk_ref,
-    encode_to_vec, key_slot,
+    CLUSTER_SLOTS, DecodeOutcome, ErrorReply, Limits, Partial, ProtoVersion, Value, decode,
+    encode_bulk_ref, encode_to_vec, key_slot,
 };
 use proptest::prelude::*;
 
@@ -39,7 +39,43 @@ fn tight_limits() -> Limits {
         max_multibulk: 16,
         max_bulk_len: 4096,
         max_inline_len: 1024,
+        logged_out: false,
     }
+}
+
+/// Bytes that look like the protocol, right and wrong: its own pieces in any order. (Of bytes chosen at random
+/// nearly none get past the first line.)
+fn protocol_like() -> impl Strategy<Value = Vec<u8>> {
+    let piece = prop_oneof![
+        proptest::sample::select(vec![
+            &b"*0\r\n"[..],
+            b"*-1\r\n",
+            b"*1\r\n",
+            b"*2\r\n",
+            b"*11\r\n",
+            b"*17\r\n",
+            b"*x\r\n",
+            b"|0\r\n",
+            b"|1\r\n",
+            b"|-1\r\n",
+            b"$0\r\n\r\n",
+            b"$1\r\na\r\n",
+            b"$3\r\na\r\n\r\n",
+            b"$2\r\n",
+            b"$-1\r\n",
+            b"$5000\r\n",
+            b"PING\r\n",
+            b"GET \"a b\"\n",
+            b"GET \"a",
+            b"\r\n",
+            b"\n",
+            b"\r",
+        ])
+        .prop_map(<[u8]>::to_vec),
+        proptest::collection::vec(any::<u8>(), 1..4),
+        request_args().prop_map(|args| encode_request(&args[..args.len().min(3)])),
+    ];
+    proptest::collection::vec(piece, 0..12).prop_map(|pieces| pieces.concat())
 }
 
 /// One binary-safe argument: 0..256 arbitrary bytes (empty, embedded CRLF, NUL, high bytes,
@@ -157,7 +193,10 @@ proptest! {
                 DecodeOutcome::Complete { consumed, .. } => {
                     prop_assert!(consumed <= bytes.len(), "consumed {} > input {}", consumed, bytes.len());
                 }
-                DecodeOutcome::Incomplete | DecodeOutcome::Error(_) => {}
+                DecodeOutcome::Incomplete { skipped } => {
+                    prop_assert!(skipped <= bytes.len(), "skipped {} > input {}", skipped, bytes.len());
+                }
+                DecodeOutcome::Error(_) => {}
             }
         }
     }
@@ -179,7 +218,7 @@ proptest! {
                 // Error only for an over-cap or non-i64 length, never for an in-cap one.
                 prop_assert!(i64::try_from(len).map_or(true, |l| l > limits.max_bulk_len));
             }
-            DecodeOutcome::Incomplete => {
+            DecodeOutcome::Incomplete { .. } => {
                 // Incomplete implies the length parsed, is non-negative, and is within the cap.
                 let l = i64::try_from(len).expect("an in-cap length fits i64");
                 prop_assert!(l >= 0 && l <= limits.max_bulk_len);
@@ -203,11 +242,36 @@ proptest! {
         let cut_at = cut.index(wire.len()); // 0..len, i.e. strictly less than the full frame.
         let outcome = decode(&wire[..cut_at], &Limits::default());
         prop_assert!(
-            matches!(outcome, DecodeOutcome::Incomplete),
+            matches!(outcome, DecodeOutcome::Incomplete { skipped: 0 }),
             "prefix {}/{} gave {outcome:?}",
             cut_at,
             wire.len()
         );
+    }
+
+    /// PROPERTY 5b (a request in pieces). However the bytes are cut, [`Partial`] says that there is something
+    /// to do as soon as `decode` has something to say, and not before: a client would wait for ever
+    /// otherwise.
+    #[test]
+    fn partial_is_ready_when_decode_has_something_to_say(
+        input in protocol_like(),
+        cuts in proptest::collection::vec(any::<proptest::sample::Index>(), 0..8),
+        logged_out in any::<bool>(),
+    ) {
+        let limits = Limits { logged_out, ..tight_limits() };
+        let mut ends: Vec<usize> = cuts.iter().map(|cut| cut.index(input.len() + 1)).collect();
+        ends.push(input.len());
+        ends.sort_unstable();
+        let mut partial = Partial::default();
+        for end in ends {
+            let input = &input[..end];
+            let outcome = decode(input, &limits);
+            let has_something_to_say = !matches!(outcome, DecodeOutcome::Incomplete { skipped: 0 });
+            prop_assert_eq!(partial.is_ready(input, &limits), has_something_to_say, "{:?}", outcome);
+            if has_something_to_say {
+                break;
+            }
+        }
     }
 
     /// PROPERTY 6 (encode is total). `encode` NEVER panics over the whole `Value` type space

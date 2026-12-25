@@ -9,16 +9,13 @@
 //! or [`DecodeOutcome::Error`] (a protocol error, from the catalog). It never
 //! blocks and never partially consumes a malformed frame.
 //!
+//! Whoever waits for the rest of a request asks [`Partial`] whether it is there, and not [`decode`] again and
+//! again, which always begins at the first byte.
+//!
 //! Hardening caps (#138, PROTOCOL.md) are enforced here via [`Limits`]: the
 //! multibulk element count, the per-bulk length (the `proto-max-bulk-len`
 //! default), and the inline-line length. The RESP3 attribute marker (`|`) on
 //! input is tolerated (parsed and skipped) per PROTOCOL.md.
-//!
-//! ## Freeze point
-//!
-//! The [`DecodeOutcome`]/[`Request`] surface and `decode` entry point are a
-//! freeze point: the connection read loop and the differential harness depend on
-//! these exact return shapes.
 
 use crate::error::ErrorReply;
 use bytes::Bytes;
@@ -26,13 +23,23 @@ use bytes::Bytes;
 /// Parser hardening limits (#138). Defaults mirror Redis where a default exists.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Max elements in a multibulk request. Redis caps at 1024 * 1024.
+    /// Max elements in a multibulk request. Older versions of Redis cap at 1024 * 1024, too.
     pub max_multibulk: i64,
     /// Max bytes in a single bulk string (`proto-max-bulk-len`, default 512 MB).
     pub max_bulk_len: i64,
-    /// Max bytes in an inline command line.
+    /// Max bytes in an inline command line, and in a line that only holds a number.
     pub max_inline_len: usize,
+    /// The client has to log in first. Until then it may only send small requests, as in Redis
+    /// ([`LOGGED_OUT_WORDS`], [`LOGGED_OUT_WORD_LEN`]).
+    pub logged_out: bool,
 }
+
+/// How many words a request may have as long as the client has to log in. `HELLO 3 AUTH user password SETNAME
+/// name` has 7.
+pub const LOGGED_OUT_WORDS: i64 = 10;
+
+/// How long each of them may be.
+pub const LOGGED_OUT_WORD_LEN: i64 = 16 * 1024;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -40,6 +47,7 @@ impl Default for Limits {
             max_multibulk: 1024 * 1024,
             max_bulk_len: 512 * 1024 * 1024,
             max_inline_len: 64 * 1024,
+            logged_out: false,
         }
     }
 }
@@ -67,35 +75,26 @@ pub enum DecodeOutcome {
     /// advances its read buffer by `consumed` and may call `decode` again for the
     /// next pipelined request.
     Complete { request: Request, consumed: usize },
-    /// Not enough bytes yet; call again after reading more. Nothing is consumed.
-    Incomplete,
+    /// Not enough bytes yet; call again after reading more. The first `skipped` bytes say nothing (blank
+    /// lines, for example), and the caller can drop them.
+    Incomplete { skipped: usize },
     /// A protocol error (from the catalog). The connection should write this and
     /// close, per PROTOCOL.md/hardening.
     Error(ErrorReply),
 }
 
-/// What a single frame parse produced relative to a local cursor: either a real
-/// request (with the bytes it consumed), a no-op frame that was skipped (consume
-/// and continue), not enough bytes yet, or a protocol error.
-enum FrameStep {
-    /// A dispatchable request consuming `consumed` bytes from the cursor.
-    Request { request: Request, consumed: usize },
-    /// A no-op frame (empty/null multibulk, blank inline line, attribute) that
-    /// consumed `consumed` bytes and carries nothing to dispatch.
-    Skip { consumed: usize },
-    /// Not enough bytes for this frame yet.
-    Incomplete,
-    /// A protocol error.
-    Error(ErrorReply),
-}
+/// Something that is looked for in the bytes that are there. `None` if the rest of it has not arrived yet.
+type Arrived<T> = Result<Option<T>, ErrorReply>;
+
+/// A frame, and how many bytes it consumes. Without a request it is a no-op (an empty/null multibulk, a blank
+/// inline line, an attribute), which carries nothing to dispatch.
+type Frame = (Option<Request>, usize);
 
 /// Decode at most one request from `input` using `limits`.
 ///
 /// `input` is the connection's read buffer (a borrow; nothing is mutated). On
 /// [`DecodeOutcome::Complete`] the caller advances by `consumed`. Bulk payloads
-/// are copied into owned [`Bytes`]; PR-1 favors simplicity over the eventual
-/// zero-copy borrow (PROTOCOL.md notes zero-copy is an optimization behind this
-/// same interface).
+/// are copied into owned [`Bytes`]; [`decode_shared`] does not copy them.
 ///
 /// No-op frames (empty/null multibulk `*0`/`*-1`, blank inline lines, and
 /// tolerated RESP3 attribute frames `|n...`) are skipped ITERATIVELY by advancing
@@ -141,36 +140,168 @@ fn decode_core<F: Fn(usize, usize) -> Bytes>(
     let mut cursor = 0usize;
     loop {
         let rest = &input[cursor..];
-        if rest.is_empty() {
-            return DecodeOutcome::Incomplete;
-        }
-        let step = match rest[0] {
+        let frame = match rest.first() {
+            None => Ok(None),
             // `decode_multibulk` reports arg ranges RELATIVE to `rest`; shift by `cursor`
             // so `make_arg` indexes `input`/`base` from its origin (absolute offsets).
-            b'*' => decode_multibulk(rest, limits, |s, e| make_arg(cursor + s, cursor + e)),
+            Some(b'*') => decode_multibulk(rest, limits, |s, e| make_arg(cursor + s, cursor + e)),
             // RESP3 attribute frames on input are tolerated: parse and skip.
-            b'|' => decode_and_skip_attribute(rest, limits),
+            Some(b'|') => decode_attribute(rest, limits),
             // Anything else is an inline command line.
-            _ => decode_inline(rest, limits),
+            Some(_) => decode_inline(rest, limits),
         };
-        match step {
-            FrameStep::Request { request, consumed } => {
+        match frame {
+            Ok(Some((Some(request), consumed))) => {
                 return DecodeOutcome::Complete {
                     request,
                     consumed: cursor + consumed,
                 };
             }
-            FrameStep::Skip { consumed } => {
+            Ok(Some((None, consumed))) => {
                 // Advance past the no-op frame and parse the next one. The cursor
-                // strictly advances (skipped frames consume at least their CRLF),
+                // strictly advances (skipped frames consume at least their line break),
                 // so this loop terminates.
                 debug_assert!(consumed > 0, "a skipped frame must consume bytes");
                 cursor += consumed;
             }
-            FrameStep::Incomplete => return DecodeOutcome::Incomplete,
-            FrameStep::Error(e) => return DecodeOutcome::Error(e),
+            Ok(None) => return DecodeOutcome::Incomplete { skipped: cursor },
+            Err(error) => return DecodeOutcome::Error(error),
         }
     }
+}
+
+/// How far a request has been looked at that has not arrived completely.
+///
+/// Each look begins where the last one stopped. So a request with a million words, or a value of 500 MB, costs
+/// the same in however many pieces it comes.
+#[derive(Debug, Default)]
+pub struct Partial(Option<Strings>);
+
+impl Partial {
+    /// Whether [`decode`] has something to say by now about `input`, which begins with this request: it is
+    /// complete, or it is wrong, or it is one that says nothing and can be skipped.
+    ///
+    /// From one call to the next, `input` may only get longer.
+    pub fn is_ready(&mut self, input: &[u8], limits: &Limits) -> bool {
+        // An error is something to say, too.
+        !matches!(self.look(input, limits), Ok(None))
+    }
+
+    fn look(&mut self, input: &[u8], limits: &Limits) -> Arrived<()> {
+        match input.first() {
+            None => return Ok(None),
+            Some(b'*' | b'|') => {}
+            // A line is short. It can always be looked at from its beginning.
+            Some(_) => return Ok(line_of(input, limits)?.map(|_| ())),
+        }
+        if self.0.is_none() {
+            self.0 = Strings::of(input, limits)?;
+        }
+        let Some(strings) = &mut self.0 else {
+            return Ok(None);
+        };
+        while strings.left > 0 {
+            if strings.next(input, limits)?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(()))
+    }
+}
+
+/// The strings of a multibulk request (`*`) or of an attribute (`|`) that have not been looked at yet.
+#[derive(Debug)]
+struct Strings {
+    /// Where the next one begins, and in the end, where the next frame does.
+    at: usize,
+    /// How many there are.
+    left: usize,
+}
+
+impl Strings {
+    /// All strings of the frame at the beginning of `input`.
+    #[inline]
+    fn of(input: &[u8], limits: &Limits) -> Arrived<Strings> {
+        let Some(end) = line_end(input, 1, limits, "mbulk")? else {
+            return Ok(None);
+        };
+        let is_attribute = input[0] == b'|';
+        // `*0` and `*-1` are empty/null multibulks. Redis treats these as a no-op request.
+        let least = if is_attribute { 0 } else { i64::MIN };
+        // The cap also keeps the doubling below from overflowing. Found by the parser fuzz gate (#534).
+        let count = parse_i64(&input[1..end])
+            .filter(|count| (least..=limits.max_multibulk).contains(count))
+            .ok_or_else(|| {
+                ErrorReply::protocol(if is_attribute {
+                    "invalid attribute length"
+                } else {
+                    "invalid multibulk length"
+                })
+            })?;
+        if limits.logged_out && count > LOGGED_OUT_WORDS {
+            return Err(ErrorReply::protocol("unauthenticated multibulk length"));
+        }
+        let count = usize::try_from(count).unwrap_or(0);
+        Ok(Some(Strings {
+            at: end + 2,
+            // An attribute has pairs.
+            left: if is_attribute { count * 2 } else { count },
+        }))
+    }
+
+    /// Where the next string begins and ends. There has to be one.
+    #[inline]
+    fn next(&mut self, input: &[u8], limits: &Limits) -> Arrived<(usize, usize)> {
+        match input.get(self.at) {
+            None => return Ok(None),
+            Some(b'$') => {}
+            Some(_) if input[0] == b'|' => {
+                return Err(ErrorReply::protocol("invalid attribute element"));
+            }
+            Some(&other) => {
+                return Err(ErrorReply::protocol(&format!(
+                    "expected '$', got '{}'",
+                    other as char
+                )));
+            }
+        }
+        let number = self.at + 1;
+        let Some(line) = line_end(input, number, limits, "bulk")? else {
+            return Ok(None);
+        };
+        let len = parse_i64(&input[number..line])
+            .filter(|len| (0..=limits.max_bulk_len).contains(len))
+            .ok_or_else(|| ErrorReply::protocol("invalid bulk length"))?;
+        if limits.logged_out && len > LOGGED_OUT_WORD_LEN {
+            return Err(ErrorReply::protocol("unauthenticated bulk length"));
+        }
+        let start = line + 2;
+        let end = start + len as usize;
+        // Need the payload plus its trailing CRLF.
+        let Some(after) = input.get(end..end + 2) else {
+            return Ok(None);
+        };
+        if after != b"\r\n" {
+            return Err(ErrorReply::protocol("expected CRLF after bulk payload"));
+        }
+        self.at = end + 2;
+        self.left -= 1;
+        Ok(Some((start, end)))
+    }
+}
+
+/// Where the line that begins at `from` ends. The next one begins 2 bytes behind that.
+///
+/// All that such a line holds is a number. One without an end is an error, as in Redis.
+#[inline]
+fn line_end(input: &[u8], from: usize, limits: &Limits, what: &str) -> Arrived<usize> {
+    let end = find_crlf(input, from);
+    if end.is_none() && input.len() - from > limits.max_inline_len {
+        return Err(ErrorReply::protocol(&format!(
+            "too big {what} count string"
+        )));
+    }
+    Ok(end)
 }
 
 /// Find a `\r\n` starting at `from`, returning the index of the `\r`.
@@ -191,282 +322,154 @@ fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Parse a base-10 signed integer from a header line body (between the prefix and
-/// CRLF). Returns `None` on any non-digit (Redis rejects these as protocol
-/// errors).
-fn parse_i64(bytes: &[u8]) -> Option<i64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let (neg, digits) = match bytes[0] {
-        b'-' => (true, &bytes[1..]),
-        b'+' => (false, &bytes[1..]),
-        _ => (false, bytes),
+/// Parse the number in a header line (between the prefix and the CRLF). `None` if it is not written the way
+/// Redis wants it (`string2ll`): there may be neither a `+` nor zeros in front.
+fn parse_i64(line: &[u8]) -> Option<i64> {
+    let (is_negative, digits) = match line {
+        [b'0'] => return Some(0),
+        [b'-', digits @ ..] => (true, digits),
+        _ => (false, line),
     };
-    if digits.is_empty() {
+    if !matches!(digits, [b'1'..=b'9', ..]) {
         return None;
     }
-    let mut acc: i64 = 0;
-    for &b in digits {
-        if !b.is_ascii_digit() {
+    let mut number: i64 = 0;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
             return None;
         }
-        acc = acc.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+        number = number
+            .checked_mul(10)?
+            .checked_add(i64::from(digit - b'0'))?;
     }
-    Some(if neg { -acc } else { acc })
+    Some(if is_negative { -number } else { number })
 }
 
 fn decode_multibulk(
     input: &[u8],
     limits: &Limits,
     make_arg: impl Fn(usize, usize) -> Bytes,
-) -> FrameStep {
-    // Header: *<count>\r\n
-    let Some(crlf) = find_crlf(input, 1) else {
-        return FrameStep::Incomplete;
+) -> Arrived<Frame> {
+    let Some(mut strings) = Strings::of(input, limits)? else {
+        return Ok(None);
     };
-    let Some(count) = parse_i64(&input[1..crlf]) else {
-        return FrameStep::Error(ErrorReply::protocol("invalid multibulk length"));
-    };
-    if count > limits.max_multibulk {
-        return FrameStep::Error(ErrorReply::protocol("invalid multibulk length"));
-    }
-    // *0 or *-1: an empty/null multibulk. Redis treats these as a no-op request
-    // (it reads them and waits for the next). An empty arg list is invalid for
-    // dispatch, so we report a Skip and the caller advances the cursor past it and
-    // parses the next frame (iteratively, never recursing).
-    if count <= 0 {
-        return FrameStep::Skip { consumed: crlf + 2 };
-    }
-
-    let mut pos = crlf + 2;
-    let mut args: Vec<Bytes> = Vec::with_capacity(count.min(64) as usize);
-    for _ in 0..count {
-        if pos >= input.len() {
-            return FrameStep::Incomplete;
-        }
-        if input[pos] != b'$' {
-            return FrameStep::Error(ErrorReply::protocol(&format!(
-                "expected '$', got '{}'",
-                input[pos] as char
-            )));
-        }
-        let Some(len_crlf) = find_crlf(input, pos + 1) else {
-            return FrameStep::Incomplete;
+    let mut args: Vec<Bytes> = Vec::with_capacity(strings.left.min(64));
+    while strings.left > 0 {
+        let Some((start, end)) = strings.next(input, limits)? else {
+            return Ok(None);
         };
-        let Some(blen) = parse_i64(&input[pos + 1..len_crlf]) else {
-            return FrameStep::Error(ErrorReply::protocol("invalid bulk length"));
-        };
-        if blen < 0 || blen > limits.max_bulk_len {
-            return FrameStep::Error(ErrorReply::protocol("invalid bulk length"));
-        }
-        let data_start = len_crlf + 2;
-        let blen_usize = blen as usize;
-        let data_end = data_start + blen_usize;
-        // Need the payload plus its trailing CRLF.
-        if data_end + 2 > input.len() {
-            return FrameStep::Incomplete;
-        }
-        if input[data_end] != b'\r' || input[data_end + 1] != b'\n' {
-            return FrameStep::Error(ErrorReply::protocol("expected CRLF after bulk payload"));
-        }
-        // Materialize this argument from its `[data_start, data_end)` range: a copy for
+        // Materialize this argument from its `[start, end)` range: a copy for
         // [`decode`], a zero-copy shared slice for [`decode_shared`] (#510).
-        args.push(make_arg(data_start, data_end));
-        pos = data_end + 2;
+        args.push(make_arg(start, end));
     }
-    FrameStep::Request {
-        request: Request { args },
-        consumed: pos,
-    }
+    let request = (!args.is_empty()).then_some(Request { args });
+    Ok(Some((request, strings.at)))
 }
 
-fn decode_inline(input: &[u8], limits: &Limits) -> FrameStep {
-    let Some(crlf) = find_crlf_or_lf(input) else {
-        // No line terminator yet. Guard the inline-length cap so a peer cannot
-        // make us buffer unboundedly waiting for a newline.
-        if input.len() > limits.max_inline_len {
-            return FrameStep::Error(ErrorReply::protocol("too big inline request"));
-        }
-        return FrameStep::Incomplete;
+/// A single RESP3 attribute frame (`|<n>\r\n` followed by `n` key/value pairs).
+/// IronCache tolerates but does not act on attributes in v1 (PROTOCOL.md): the frame
+/// is a no-op, so the iterative `decode` loop advances past it and parses whatever
+/// follows, without recursion.
+fn decode_attribute(input: &[u8], limits: &Limits) -> Arrived<Frame> {
+    let Some(mut strings) = Strings::of(input, limits)? else {
+        return Ok(None);
     };
-    let (line_end, consumed) = crlf;
-    if line_end > limits.max_inline_len {
-        return FrameStep::Error(ErrorReply::protocol("too big inline request"));
-    }
-    let line = &input[..line_end];
-    match split_inline(line) {
-        Ok(args) => {
-            if args.is_empty() {
-                // A blank line: skip it (the caller advances and parses the next
-                // frame). `consumed` includes the terminator, so it is > 0.
-                FrameStep::Skip { consumed }
-            } else {
-                FrameStep::Request {
-                    request: Request { args },
-                    consumed,
-                }
-            }
+    while strings.left > 0 {
+        if strings.next(input, limits)?.is_none() {
+            return Ok(None);
         }
-        Err(e) => FrameStep::Error(e),
     }
+    Ok(Some((None, strings.at)))
 }
 
-/// Find a line terminator, accepting both `\r\n` and a bare `\n` (redis-cli and
-/// netcat ergonomics). Returns `(content_len, consumed)` where `content_len`
-/// excludes the terminator and `consumed` includes it.
-fn find_crlf_or_lf(input: &[u8]) -> Option<(usize, usize)> {
-    let lf = memchr::memchr(b'\n', input)?;
-    if lf > 0 && input[lf - 1] == b'\r' {
-        Some((lf - 1, lf + 1))
-    } else {
-        Some((lf, lf + 1))
-    }
+fn decode_inline(input: &[u8], limits: &Limits) -> Arrived<Frame> {
+    let Some((line, consumed)) = line_of(input, limits)? else {
+        return Ok(None);
+    };
+    let args = split_inline(line)?;
+    // A blank line says nothing.
+    let request = (!args.is_empty()).then_some(Request { args });
+    Ok(Some((request, consumed)))
 }
 
-/// Split an inline command line into arguments, honoring single and double
-/// quotes. This covers enough of `sdssplitargs` for handshake and netcat probing;
-/// full `sdssplitargs` escape semantics (`\xHH` hex, octal, the `\n\r\t\b\a`
-/// escapes, single-quote `\'`) are out of PR-1 scope. Unbalanced quotes are a
-/// protocol error.
+/// The first line of `input`, and how many bytes that takes with the line break. That may be a bare `\n`
+/// (redis-cli and netcat ergonomics).
+fn line_of<'a>(input: &'a [u8], limits: &Limits) -> Arrived<(&'a [u8], usize)> {
+    let end = memchr::memchr(b'\n', input);
+    let line = &input[..end.unwrap_or(input.len())];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    // Without this cap a peer could make us buffer unboundedly waiting for a newline.
+    if line.len() > limits.max_inline_len {
+        return Err(ErrorReply::protocol("too big inline request"));
+    }
+    Ok(end.map(|end| (line, end + 1)))
+}
+
+/// Split an inline command line into words, with the quoting rules of Redis (`sdssplitargs`): blanks between
+/// quotes belong to the word, a `"..."` may have escapes like `\n` and `\x0a` in it, and a `'...'` only `\'`.
+/// Unbalanced quotes are a protocol error.
 fn split_inline(line: &[u8]) -> Result<Vec<Bytes>, ErrorReply> {
-    let mut args: Vec<Bytes> = Vec::new();
-    let mut i = 0;
-    let n = line.len();
-    while i < n {
-        // Skip leading whitespace.
-        while i < n && (line[i] == b' ' || line[i] == b'\t') {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let mut cur: Vec<u8> = Vec::new();
+    let unbalanced = || ErrorReply::protocol("unbalanced quotes in request");
+    // `isspace` in C also knows the vertical tab.
+    let is_blank = |byte: &u8| byte.is_ascii_whitespace() || *byte == 0x0b;
+    let mut words = Vec::new();
+    let mut rest = line;
+    loop {
+        let Some(start) = rest.iter().position(|byte| !is_blank(byte)) else {
+            return Ok(words);
+        };
+        rest = &rest[start..];
+        let mut word = Vec::new();
+        let mut quote = None;
         loop {
-            if i >= n {
-                break;
-            }
-            match line[i] {
-                b' ' | b'\t' => {
-                    i += 1;
+            let (next, tail) = match (rest, quote) {
+                ([] | [b' ' | b'\t' | b'\r' | b'\n', ..], None) => break,
+                ([], Some(_)) => return Err(unbalanced()),
+                ([open @ (b'"' | b'\''), tail @ ..], None) => {
+                    quote = Some(*open);
+                    rest = tail;
+                    continue;
+                }
+                // The end of the quotes is the end of the word.
+                ([close, tail @ ..], Some(open)) if *close == open => {
+                    if tail.first().is_some_and(|byte| !is_blank(byte)) {
+                        return Err(unbalanced());
+                    }
+                    rest = tail;
                     break;
                 }
-                b'"' => {
-                    i += 1;
-                    loop {
-                        if i >= n {
-                            return Err(ErrorReply::protocol("unbalanced quotes in request"));
-                        }
-                        match line[i] {
-                            b'\\' if i + 1 < n => {
-                                // Minimal escape handling: \x.. and common escapes
-                                // are out of PR-1 scope; pass the next byte through.
-                                cur.push(line[i + 1]);
-                                i += 2;
-                            }
-                            b'"' => {
-                                i += 1;
-                                // Closing quote must be followed by space or end.
-                                if i < n && line[i] != b' ' && line[i] != b'\t' {
-                                    return Err(ErrorReply::protocol(
-                                        "unbalanced quotes in request",
-                                    ));
-                                }
-                                break;
-                            }
-                            c => {
-                                cur.push(c);
-                                i += 1;
-                            }
-                        }
-                    }
+                ([b'\\', b'x', high, low, tail @ ..], Some(b'"'))
+                    if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() =>
+                {
+                    ((hex_value(*high) << 4) | hex_value(*low), tail)
                 }
-                b'\'' => {
-                    i += 1;
-                    loop {
-                        if i >= n {
-                            return Err(ErrorReply::protocol("unbalanced quotes in request"));
-                        }
-                        match line[i] {
-                            b'\'' => {
-                                i += 1;
-                                if i < n && line[i] != b' ' && line[i] != b'\t' {
-                                    return Err(ErrorReply::protocol(
-                                        "unbalanced quotes in request",
-                                    ));
-                                }
-                                break;
-                            }
-                            c => {
-                                cur.push(c);
-                                i += 1;
-                            }
-                        }
-                    }
+                ([b'\\', escaped, tail @ ..], Some(b'"')) => {
+                    let byte = match escaped {
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'b' => 0x08,
+                        b'a' => 0x07,
+                        other => *other,
+                    };
+                    (byte, tail)
                 }
-                c => {
-                    cur.push(c);
-                    i += 1;
-                }
-            }
+                ([b'\\', b'\'', tail @ ..], Some(b'\'')) => (b'\'', tail),
+                ([byte, tail @ ..], _) => (*byte, tail),
+            };
+            word.push(next);
+            rest = tail;
         }
-        args.push(Bytes::from(cur));
+        words.push(Bytes::from(word));
     }
-    Ok(args)
 }
 
-/// Parse and skip a single RESP3 attribute frame (`|<n>\r\n` followed by `n`
-/// key/value pairs). IronCache tolerates but does not act on attributes in v1
-/// (PROTOCOL.md): the frame is reported as a [`FrameStep::Skip`] so the iterative
-/// `decode` loop advances past it and parses whatever follows, without recursion.
-fn decode_and_skip_attribute(input: &[u8], limits: &Limits) -> FrameStep {
-    let Some(crlf) = find_crlf(input, 1) else {
-        return FrameStep::Incomplete;
-    };
-    let Some(pairs) = parse_i64(&input[1..crlf]) else {
-        return FrameStep::Error(ErrorReply::protocol("invalid attribute length"));
-    };
-    if pairs < 0 {
-        return FrameStep::Error(ErrorReply::protocol("invalid attribute length"));
+/// What a hexadecimal digit stands for.
+fn hex_value(digit: u8) -> u8 {
+    match digit {
+        b'0'..=b'9' => digit - b'0',
+        _ => digit.to_ascii_lowercase() - b'a' + 10,
     }
-    // Bound `pairs` by the multibulk element cap (#138) BEFORE forming the element
-    // count `pairs * 2`. Without this, a header like `|7177777777777777774\r\n`
-    // (a near-i64::MAX pair count) makes `pairs * 2` overflow i64: a decode panic
-    // under overflow checks (which, on the `panic = "abort"` server, is a
-    // whole-process crash) and a silent wrap otherwise. A legitimate attribute
-    // carries a handful of pairs, so this cap never trips a real client but keeps
-    // the multiply and the skip loop finite. Found by the parser fuzz gate (#534).
-    if pairs > limits.max_multibulk {
-        return FrameStep::Error(ErrorReply::protocol("invalid attribute length"));
-    }
-    // Skip 2*pairs bulk strings. Attributes are client->server rare; we only need
-    // to consume them. Each element here is expected to be a bulk string.
-    let mut pos = crlf + 2;
-    for _ in 0..(pairs * 2) {
-        if pos >= input.len() {
-            return FrameStep::Incomplete;
-        }
-        if input[pos] != b'$' {
-            return FrameStep::Error(ErrorReply::protocol("invalid attribute element"));
-        }
-        let Some(len_crlf) = find_crlf(input, pos + 1) else {
-            return FrameStep::Incomplete;
-        };
-        let Some(blen) = parse_i64(&input[pos + 1..len_crlf]) else {
-            return FrameStep::Error(ErrorReply::protocol("invalid bulk length"));
-        };
-        if blen < 0 || blen > limits.max_bulk_len {
-            return FrameStep::Error(ErrorReply::protocol("invalid bulk length"));
-        }
-        let data_end = len_crlf + 2 + blen as usize;
-        if data_end + 2 > input.len() {
-            return FrameStep::Incomplete;
-        }
-        pos = data_end + 2;
-    }
-    // The header `|n\r\n` is at least 4 bytes, so `pos > 0` and the cursor in
-    // `decode` strictly advances.
-    FrameStep::Skip { consumed: pos }
 }
 
 #[cfg(test)]
@@ -510,14 +513,20 @@ mod tests {
     fn incomplete_header() {
         assert_eq!(
             decode(b"*1\r\n$4\r\nPI", &Limits::default()),
-            DecodeOutcome::Incomplete
+            DecodeOutcome::Incomplete { skipped: 0 }
         );
         assert_eq!(
             decode(b"*1\r\n", &Limits::default()),
-            DecodeOutcome::Incomplete
+            DecodeOutcome::Incomplete { skipped: 0 }
         );
-        assert_eq!(decode(b"*", &Limits::default()), DecodeOutcome::Incomplete);
-        assert_eq!(decode(b"", &Limits::default()), DecodeOutcome::Incomplete);
+        assert_eq!(
+            decode(b"*", &Limits::default()),
+            DecodeOutcome::Incomplete { skipped: 0 }
+        );
+        assert_eq!(
+            decode(b"", &Limits::default()),
+            DecodeOutcome::Incomplete { skipped: 0 }
+        );
     }
 
     #[test]
@@ -525,7 +534,7 @@ mod tests {
         // Payload present but trailing CRLF not yet arrived.
         assert_eq!(
             decode(b"*1\r\n$4\r\nPING", &Limits::default()),
-            DecodeOutcome::Incomplete
+            DecodeOutcome::Incomplete { skipped: 0 }
         );
     }
 
@@ -577,6 +586,33 @@ mod tests {
             DecodeOutcome::Error(e) => assert!(e.line().contains("invalid multibulk length")),
             other => panic!("expected Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn lengths_are_written_in_one_way_only() {
+        let limits = Limits::default();
+        for length in ["", "-", "+1", "01", "00", "-0", " 1", "1 ", "1x", "0x1"] {
+            let array = format!("*{length}\r\n$4\r\nPING\r\n");
+            assert_eq!(
+                error_for(array.as_bytes(), &limits),
+                "Protocol error: invalid multibulk length",
+                "{length:?}"
+            );
+            let string = format!("*1\r\n${length}\r\nx\r\n");
+            assert_eq!(
+                error_for(string.as_bytes(), &limits),
+                "Protocol error: invalid bulk length",
+                "{length:?}"
+            );
+        }
+        // Nothing, in any number.
+        let nothing = b"*0\r\n*-1\r\n*-12\r\n";
+        assert_eq!(
+            decode(nothing, &limits),
+            DecodeOutcome::Incomplete {
+                skipped: nothing.len()
+            }
+        );
     }
 
     #[test]
@@ -640,7 +676,7 @@ mod tests {
         };
         assert_eq!(
             decode(b"*1\r\n$1024\r\n", &limits),
-            DecodeOutcome::Incomplete
+            DecodeOutcome::Incomplete { skipped: 0 }
         );
     }
 
@@ -762,12 +798,120 @@ mod tests {
     #[test]
     fn all_noop_frames_with_no_real_frame_is_incomplete() {
         // A buffer of only no-op frames yields Incomplete (waiting for a real one),
-        // and still must not recurse/overflow.
+        // and still must not recurse/overflow. None of them is needed any more.
         let mut buf = Vec::new();
         for _ in 0..10_000 {
             buf.extend_from_slice(b"*0\r\n");
         }
-        assert_eq!(decode(&buf, &Limits::default()), DecodeOutcome::Incomplete);
+        buf.extend_from_slice(b"*1\r\n$4\r\nPI");
+        assert_eq!(
+            decode(&buf, &Limits::default()),
+            DecodeOutcome::Incomplete { skipped: 40_000 }
+        );
+    }
+
+    /// The text of the error for `input`.
+    fn error_for(input: &[u8], limits: &Limits) -> String {
+        match decode(input, limits) {
+            DecodeOutcome::Error(error) => error.message().to_owned(),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_client_that_has_to_log_in_may_not_send_much() {
+        let limits = Limits {
+            logged_out: true,
+            ..Limits::default()
+        };
+        let request = |words: usize, len: usize| {
+            let word = format!("${len}\r\n{}\r\n", "x".repeat(len));
+            format!("*{words}\r\n{}", word.repeat(words)).into_bytes()
+        };
+        assert!(matches!(
+            decode(&request(10, 16 * 1024), &limits),
+            DecodeOutcome::Complete { .. }
+        ));
+        // Neither has to arrive for that.
+        assert_eq!(
+            error_for(b"*11\r\n", &limits),
+            "Protocol error: unauthenticated multibulk length"
+        );
+        assert_eq!(
+            error_for(b"*2\r\n$4\r\nAUTH\r\n$16385\r\n", &limits),
+            "Protocol error: unauthenticated bulk length"
+        );
+        // What is too much for everybody gets the error that everybody gets.
+        assert_eq!(
+            error_for(b"*1048577\r\n", &limits),
+            "Protocol error: invalid multibulk length"
+        );
+        assert!(matches!(
+            decode(&request(11, 16 * 1024 + 1), &Limits::default()),
+            DecodeOutcome::Complete { .. }
+        ));
+    }
+
+    #[test]
+    fn a_line_without_an_end_is_an_error() {
+        let limits = Limits {
+            max_inline_len: 100,
+            ..Limits::default()
+        };
+        for (start, error) in [
+            ("*", "Protocol error: too big mbulk count string"),
+            ("|", "Protocol error: too big mbulk count string"),
+            ("*1\r\n$", "Protocol error: too big bulk count string"),
+            ("", "Protocol error: too big inline request"),
+        ] {
+            let input = |digits: usize| format!("{start}{}", "1".repeat(digits)).into_bytes();
+            assert_eq!(
+                decode(&input(100), &limits),
+                DecodeOutcome::Incomplete { skipped: 0 },
+                "{start}"
+            );
+            assert_eq!(error_for(&input(101), &limits), error, "{start}");
+        }
+    }
+
+    #[test]
+    fn inline_quotes_work_as_in_redis() {
+        for (line, words) in [
+            ("a  b\t c ", &["a", "b", "c"][..]),
+            (r#""a b"  'c d'"#, &["a b", "c d"]),
+            (r#"a"b c""#, &["ab c"]),
+            (r#""" ''"#, &["", ""]),
+            (
+                r#""\n\r\t\b\a\x41\x0a\x4\q\"\\""#,
+                &["\n\r\t\u{8}\u{7}A\nx4q\"\\"],
+            ),
+            (r"'\n\'b'", &[r"\n'b"]),
+            // Without quotes a backslash is nothing special.
+            (r"a\nb", &[r"a\nb"]),
+        ] {
+            let (args, _) = complete(format!("{line}\r\n").as_bytes());
+            assert_eq!(args, words.iter().map(|w| w.as_bytes()).collect::<Vec<_>>());
+        }
+        for line in [r#""a"#, r#""a"b"#, "'a", "'a'b", r#""a\"#, r#"a "b' c"#] {
+            assert_eq!(
+                error_for(format!("{line}\r\n").as_bytes(), &Limits::default()),
+                "Protocol error: unbalanced quotes in request",
+                "{line}"
+            );
+        }
+    }
+
+    // `tests/proptest_codec.rs` has the general rule.
+    #[test]
+    fn a_request_in_pieces_is_looked_at_only_once() {
+        // If it began again with each piece, this test would never end.
+        const WORDS: usize = 1_000_000;
+        let input = format!("*{WORDS}\r\n{}", "$1\r\nx\r\n".repeat(WORDS)).into_bytes();
+        let mut partial = Partial::default();
+        for end in (0..input.len()).step_by(100) {
+            assert!(!partial.is_ready(&input[..end], &Limits::default()));
+        }
+        assert!(partial.is_ready(&input, &Limits::default()));
     }
 
     // -- #510 zero-copy `decode_shared` -------------------------------------------------

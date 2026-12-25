@@ -18,15 +18,17 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 
 use tokio_uring::buf::fixed::{FixedBuf, FixedBufPool};
 use tokio_uring::buf::{BoundedBuf, IoBufMut};
 use tokio_uring::net::TcpStream;
 
+use crate::BatchedRecvSend;
+use crate::both_ways::{Meanwhile, receive_while};
 use crate::io_uring_rt::IoUringRuntime;
 use crate::uring_probe::{DataPath, probe_uring_caps, select_datapath};
 use crate::uring_stream::UringTcpStream;
-use crate::{BatchedRecvSend, Runtime};
 
 /// A per-shard REGISTERED fixed-buffer group for the OneShotFixed datapath: `count` buffers of
 /// `buf_size` bytes, registered once with the shard's ring.
@@ -211,28 +213,59 @@ impl BatchedRecvSend for IoUringRuntime {
         stream.receive(shard_fixed_ring(), read_buf).await
     }
 
-    /// The reply is staged through a registered buffer if it fits one: that removes the per-send pin
-    /// (one memcpy into the slab replaces the per-write registration). The output is byte-identical
-    /// either way ([`send_fixed`] writes EXACTLY `data.len()` bytes; the stale-`init_len` hazard is
-    /// handled there and regression-tested). The owned buffer is handed BACK for reuse exactly like
-    /// [`IoUringRuntime::send`], so the fixed path adds no allocation. A reply larger than one fixed
-    /// buffer (`> ring.buf_size()`), or a momentarily drained slab, falls back to the owned send of
-    /// the SAME buffer.
-    async fn send_batch(&self, stream: &mut UringTcpStream, data: Vec<u8>) -> io::Result<Vec<u8>> {
-        if let Some(ring) = shard_fixed_ring() {
-            match send_fixed(stream.socket(), &ring, &data).await {
-                Some(Ok(())) => return Ok(data),
-                Some(Err(e)) => return Err(e),
-                None => {}
+    async fn send_batch(
+        &self,
+        stream: &mut UringTcpStream,
+        data: Vec<u8>,
+        meanwhile: Meanwhile<'_>,
+    ) -> io::Result<Vec<u8>> {
+        let sending = write_all(stream.socket(), data, meanwhile.taken);
+        receive_while(sending, self, stream, meanwhile).await
+    }
+
+    async fn give_way(&self) {
+        let _ = tokio_uring::no_op().await;
+    }
+}
+
+/// Write all of `data`, and hand it BACK for reuse.
+///
+/// The reply is staged through a registered buffer if it fits one: that removes the per-send pin (one memcpy
+/// into the slab replaces the per-write registration). The output is byte-identical either way
+/// ([`send_fixed`] writes EXACTLY `data.len()` bytes; the stale-`init_len` hazard is handled there and
+/// regression-tested). A reply larger than one fixed buffer (`> ring.buf_size()`), or a momentarily drained
+/// slab, falls back to the owned send of the SAME buffer.
+async fn write_all(
+    socket: Rc<TcpStream>,
+    mut data: Vec<u8>,
+    taken: &dyn Fn(),
+) -> io::Result<Vec<u8>> {
+    if let Some(ring) = shard_fixed_ring() {
+        if let Some(sent) = send_fixed(&socket, &ring, &data).await {
+            sent?;
+            taken();
+            return Ok(data);
+        }
+    }
+    let mut written = 0;
+    while written < data.len() {
+        let (result, rest) = socket.write(data.slice(written..)).submit().await;
+        data = rest.into_inner();
+        match result? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            bytes => {
+                written += bytes;
+                taken();
             }
         }
-        self.send(stream, data).await
     }
+    Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{FixedRing, recv_fixed, send_fixed};
+    use crate::both_ways::nothing_comes;
     use crate::io_uring_rt::IoUringRuntime;
     use crate::{BatchedRecvSend, Runtime, tokio_rt};
     use tokio_uring::net::TcpListener;
@@ -337,7 +370,7 @@ mod tests {
                 let (stream, _peer) = runtime.accept(&listener).await.unwrap();
                 // Register a small per-shard fixed-buffer group and read the request INTO it.
                 let ring = FixedRing::register(8, 4096).unwrap();
-                let (res, buf) = recv_fixed(stream.socket(), &ring)
+                let (res, buf) = recv_fixed(&stream.socket(), &ring)
                     .await
                     .expect("a buffer was available (pool not drained)");
                 let n = res.unwrap();
@@ -383,7 +416,7 @@ mod tests {
                 let (stream, _peer) = runtime.accept(&listener).await.unwrap();
                 let ring = FixedRing::register(8, 4096).unwrap();
 
-                let received = recv_fixed(stream.socket(), &ring).await;
+                let received = recv_fixed(&stream.socket(), &ring).await;
                 let (res, buf) = received.expect("buffer available");
                 let n = res.unwrap();
                 assert_eq!(&buf[..n], b"PING\r\n");
@@ -392,12 +425,14 @@ mod tests {
                 // A reply that does NOT fit one buffer -> None (caller falls back to owned send).
                 let too_big = vec![b'x'; ring.buf_size() + 1];
                 assert!(
-                    send_fixed(stream.socket(), &ring, &too_big).await.is_none(),
+                    send_fixed(&stream.socket(), &ring, &too_big)
+                        .await
+                        .is_none(),
                     "oversized reply must signal owned-send fall-back"
                 );
 
                 // The fitting reply is written from the registered slab.
-                send_fixed(stream.socket(), &ring, b"+PONG\r\n")
+                send_fixed(&stream.socket(), &ring, b"+PONG\r\n")
                     .await
                     .expect("fits + not drained")
                     .unwrap();
@@ -434,7 +469,7 @@ mod tests {
                 // ONE buffer: send_fixed necessarily reuses the buffer recv_fixed just filled, whose
                 // retained init_len is 20 -- the exact grow-only trap.
                 let ring = FixedRing::register(1, 4096).unwrap();
-                let received = recv_fixed(stream.socket(), &ring).await;
+                let received = recv_fixed(&stream.socket(), &ring).await;
                 let (res, buf) = received.expect("buffer available");
                 let n = res.unwrap();
                 assert_eq!(
@@ -443,7 +478,7 @@ mod tests {
                 );
                 drop(buf);
                 // A 5-byte reply through that same buffer: must be exactly 5 bytes on the wire.
-                send_fixed(stream.socket(), &ring, b"+OK\r\n")
+                send_fixed(&stream.socket(), &ring, b"+OK\r\n")
                     .await
                     .expect("fits + not drained")
                     .unwrap();
@@ -504,12 +539,14 @@ mod tests {
                 let rt = IoUringRuntime::new();
                 let (mut stream, _peer) = rt.accept(&listener).await.unwrap();
                 // The returned buffer is handed back for reuse (like the owned send).
-                let reused = rt.send_batch(&mut stream, small_c).await.unwrap();
+                let sent = rt.send_batch(&mut stream, small_c, nothing_comes!()).await;
+                let reused = sent.unwrap();
                 assert_eq!(
                     reused, b"+PONG\r\n",
                     "send_batch hands the buffer back unmodified"
                 );
-                rt.send_batch(&mut stream, big_c).await.unwrap();
+                let sent = rt.send_batch(&mut stream, big_c, nothing_comes!()).await;
+                sent.unwrap();
             });
 
             let client = IoUringRuntime::new();

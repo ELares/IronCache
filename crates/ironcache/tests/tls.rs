@@ -15,6 +15,7 @@
 //! wall-clock/entropy in the test.
 
 use ironcache::test_support::run_tls_server_for_test;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -185,6 +186,41 @@ fn plaintext_client_to_tls_port_is_rejected() {
                 "a plaintext client must never get a RESP reply from a TLS port"
             );
         }
+    });
+
+    set.shutdown_and_join().expect("clean shutdown");
+}
+
+/// `pipelines.rs` has the same without TLS.
+#[test]
+fn a_client_may_send_everything_before_it_reads() {
+    // More than the sockets hold, in both directions.
+    const COMMANDS: usize = 3000;
+    const LENGTH: usize = 10_000;
+    let port = free_port();
+    let set = run_tls_server_for_test(port, 1, cert_path(), key_path());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut tls = connect_tls_retry(port).await;
+        let (mut commands, mut expected) = (String::new(), String::new());
+        for n in 0..COMMANDS {
+            let word = format!("${LENGTH}\r\n{n:0>LENGTH$}\r\n");
+            write!(commands, "*2\r\n$4\r\nECHO\r\n{word}").unwrap();
+            expected += &word;
+        }
+        let mut replies = vec![0; expected.len()];
+        let talking = async {
+            tls.write_all(commands.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+            tls.read_exact(&mut replies).await.unwrap();
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(60), talking).await;
+        in_time.expect("both sides wait for each other");
+        assert!(replies == expected.as_bytes(), "not what was sent");
     });
 
     set.shutdown_and_join().expect("clean shutdown");

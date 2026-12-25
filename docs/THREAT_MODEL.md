@@ -48,10 +48,12 @@ IMPLEMENTED on main:
   raft cluster-bus AND the replication link, with CA-verified peer certs required when
   `cluster_tls = on` (an opt-out `cluster_tls_insecure_skip_verify` exists, loudly
   warned). A bounded max frame length on the bus + repl parsers.
-- DoS bounds: `maxclients` (rejects excess connections), idle `timeout`,
-  per-connection output-buffer limit, and `maxmemory` enforced against what the whole
-  process has allocated (not just the bytes of keys and values), so the ceiling
-  protects the host. RSS is larger, so leave room above it (ADR-0034).
+- DoS bounds: `maxclients` (rejects excess connections), idle `timeout` (also for a
+  client that does not take its replies), per-connection limits for what has arrived and
+  for the replies, much tighter ones until the client has logged in, turns of 1 ms for a
+  client that sends very many commands (HARDENING.md), and `maxmemory` enforced against
+  what the whole process has allocated (not just the bytes of keys and values), so the
+  ceiling protects the host. RSS is larger, so leave room above it (ADR-0034).
 - Secrets in diagnostics: no password/secret/key material is written to logs; `CONFIG
   GET requirepass` / `ACL LIST` emit digests, not plaintext.
 - In-memory secret ZEROIZATION, partial (#145, SECRETS.md "Implementation status"):

@@ -22,17 +22,22 @@ resolve to Compatible first.
 - A single decoder handles both RESP2 multibulk requests and inline commands.
   Requests are arrays of bulk strings; the decoder reads `*<n>` then `<n>`
   `$<len>\r\n<bytes>` items. Inline commands (a bare line with no `*`) are
-  accepted for redis-cli and netcat ergonomics and split on whitespace.
+  accepted for redis-cli and netcat ergonomics and split on whitespace, with the
+  quoting rules of Redis (`"a b\n"`, `'a b'`).
+- Lengths are written in one way only, as in Redis: `*+1`, `*01` and `$-0` are
+  protocol errors.
 - The parser is incremental and non-blocking: it consumes from a per-connection
   read buffer owned by the connection's core (shared-nothing, ADR-0002), returns
   one fully-parsed command at a time, and never copies the payload where a borrow
   into the read buffer suffices (zero-copy into the command dispatch; the value
   is copied only when it is stored). SIMD scanning of CRLF and lengths is a later
   optimization behind the same interface, not part of this contract.
-- All size and shape limits (bulk length, multibulk count, nesting, inline
-  length, accumulated incomplete-frame bytes, parser-work budget) are enforced
-  here per the hardening design (#138); the 512 MB bulk cap is the default of the
-  tunable `proto-max-bulk-len` [bulk-string-max-512mb], not a hard constant.
+- A command that arrives in pieces is not looked at again from its beginning with
+  each of them (`Partial`). So it costs the same in however many pieces it comes.
+- All size and shape limits (bulk length, multibulk count, inline length, and what
+  a client may send before it has logged in) are enforced here per the hardening
+  design (#138); the 512 MB bulk cap is the default of the tunable
+  `proto-max-bulk-len` [bulk-string-max-512mb], not a hard constant.
 - On input, the RESP3 attribute marker (`|`) and streamed-aggregate markers are
   tolerated (parsed and skipped); IronCache does not emit them in v1, per #15.
 
@@ -80,6 +85,29 @@ every mainstream client against the ~240-command expectation
   invalidation uses the `__redis__:invalidate` channel [resp2-invalidation-channel].
   The push delivery mechanism is detailed with the server-push design (#20).
 
+### A client that sends more than it reads
+
+A client may send all its commands before it reads the first reply. `redis-py` does that with a pipeline,
+however long it is. Once the sockets are full, the server can only go on if the client reads, and the client
+only reads when all its commands have been taken. So the server never waits for the client alone:
+
+- While a connection sends, it takes in what the client sends (`both_ways.rs` in `ironcache-runtime`). This
+  may take as much memory as `query-buffer-limit` allows (1 GiB), together with everything else that has
+  arrived and has not run yet. A client that gets further ahead of its replies is closed. Redis runs its
+  commands instead, and keeps all the replies in memory.
+- After 1 ms the others on the shard get their turn, and only then the next command of this client runs
+  (`serve_turn.rs`). A single command is never interrupted.
+- The replies go out at the end of each turn, as soon as there are 256 KiB of them, and when everything has
+  run that has arrived. So they never take much more memory than that, unless a single one does. (Commands
+  for other shards are collected and sent there together, 1024 of them at most, and so come their replies.)
+- A command that nothing has held up runs before the connection waits for its client. That is why the
+  collected ones go to their shards before any reply goes out. Otherwise one could still run after a
+  `CLIENT PAUSE` has got its reply, whenever the client reads (ADMIN_COMMANDS.md).
+- `timeout` counts from the moment when something has got through last, in either direction. So it also
+  closes a client that takes nothing of its replies, but not one that is only slow. `CLIENT KILL` closes
+  either at once.
+- A connection that has nothing to do keeps no buffer of more than 16 KiB.
+
 ### What can refuse a command
 
 A command is refused before it has begun if
@@ -120,6 +148,10 @@ port, and its body would be taken for commands otherwise.
 - The differential oracle (#96/#97) diffs framing and reply shapes against pinned
   Valkey [valkey-resp-identical] in both proto modes.
 - Parser fuzzing and the hardening limits (#138) are merge-gating for this crate.
+- Whatever a client sends is taken for the same as in Redis, or refused with the same error, byte for
+  byte (`tests/differential.rs`, `what_a_client_sends_is_read_as_in_redis`).
+- A client that sends 30 MB before it reads gets all replies, one that has piled up work does not hold up
+  the others, and connections that wait keep no large buffers (`tests/pipelines.rs`), with every backend.
 - What will not run is refused in the words of Redis, inside a transaction and outside of
   one (`tests/differential.rs`, `what_will_not_run_is_refused_as_in_redis`), without
   waiting for the end of a pause, and a web request ends the connection

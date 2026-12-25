@@ -17,7 +17,7 @@
 
 #![no_main]
 
-use ironcache_protocol::{decode, Limits};
+use ironcache_protocol::{decode, DecodeOutcome, Limits, Partial};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -35,6 +35,19 @@ fuzz_target!(|data: &[u8]| {
         max_multibulk: 16,
         max_bulk_len: 4096,
         max_inline_len: 1024,
+        logged_out: false,
     };
     let _ = decode(data, &tight);
+
+    // 3) The same bytes in pieces: whoever waits for the rest of a request hears of it exactly when `decode` has
+    //    something to say.
+    let mut partial = Partial::default();
+    for end in (0..data.len()).step_by(data.len() / 8 + 1).chain([data.len()]) {
+        let piece = &data[..end];
+        let waits = matches!(decode(piece, &tight), DecodeOutcome::Incomplete { skipped: 0 });
+        assert_eq!(partial.is_ready(piece, &tight), !waits);
+        if !waits {
+            break;
+        }
+    }
 });

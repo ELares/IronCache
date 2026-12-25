@@ -3,7 +3,9 @@
 //! and sends the replies. It is the same for every kind of [`Connection`]. How it waits in between is in
 //! `serve_wait.rs`.
 
-use super::serve_wait::{ClientSide, add_news, held_up_for, publish, send_out};
+use super::serve_input::Input;
+use super::serve_turn::Turn;
+use super::serve_wait::{ClientSide, add_news, held_up_for};
 use super::{
     BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, HomeShard, MAX_PARKED_HOPS, Parked,
     RoutePlan, adopt_metrics_cell, adopt_process_memory_gauge, count_error,
@@ -14,17 +16,20 @@ use super::{
 };
 use crate::connection::{Connection, LargeValues};
 use crate::coordinator;
-use bytes::{Buf, Bytes};
 use ironcache_env::Clock;
 use ironcache_observe::clients::Nudges;
-use ironcache_runtime::RECEIVE_ROOM;
+use ironcache_runtime::Meanwhile;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    ConnState, DecodeOutcome, Limits, ProtoVersion, Value, command_number, decode_shared,
+    ConnState, DecodeOutcome, Limits, ProtoVersion, Value, command_number, is_logged_out,
 };
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
+
+/// The replies are sent once there are this many bytes of them, also if there are more commands to run. So they
+/// never take much more memory than that, unless a single one of them does.
+const PORTION: usize = 256 * 1024;
 
 // `too_many_lines` is allowed: this is the per-connection WIRING + read/dispatch/write loop --
 // the shard-handle lazy-inits, the per-connection push channel + shed signal (FIX D), the
@@ -99,7 +104,14 @@ pub(crate) async fn serve_connection<C: Connection>(
             )),
             default_proto,
         );
-        let _ = stream.send(reject, LargeValues::default()).await;
+        // It is short enough to go out at once.
+        let meanwhile = Meanwhile {
+            input: &mut Vec::new(),
+            limit: usize::MAX,
+            taken: &|| {},
+            arrived: &|_| {},
+        };
+        let _ = stream.send(reject, LargeValues::default(), meanwhile).await;
         return;
     }
     // Admitted: hold the slot in an RAII guard so it is released on EVERY exit path (the normal
@@ -152,14 +164,15 @@ pub(crate) async fn serve_connection<C: Connection>(
         max_bulk_len: i64::try_from(ctx.runtime.proto_max_bulk_len()).unwrap_or(i64::MAX),
         ..Limits::default()
     };
-    let mut read_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
-    let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut input = Input::new(limits);
+    let mut out: Vec<u8> = Vec::new();
     // What `out` leaves out, because it is sent right out of the store (#515).
     let mut large = LargeValues::default();
     // CROSS-SHARD HOP OVERLAP (#8): the run of DEFERRED remote hops awaiting assembly. Parked as they
     // are decoded and drained (in order) at the next barrier / end of batch. Always empty between
-    // batches (drained before every flush), so it carries no state across the outer loop.
+    // batches, so it carries no state across the outer loop.
     let mut pending: Vec<DeferredHop> = Vec::new();
+    let mut turn = Turn::default();
 
     // The parts of the connection that a wait is about. They are put together anew for each wait: a RESET
     // gives the connection another push channel.
@@ -171,72 +184,70 @@ pub(crate) async fn serve_connection<C: Connection>(
                 state_rc: &state_rc,
                 stream: &mut stream,
                 conn: &mut conn,
+                client: &client,
                 nudges: &mut nudges,
                 pushes: &mut push_rx,
                 shed: &shed_flag,
                 shutdown: &shutdown,
-                read_buf: &mut read_buf,
+                input: &mut input,
                 out: &mut out,
             }
         };
     }
+    // OUTPUT-BUFFER hard cap (PROD-SAFETY #5): whether the replies so far take more memory than
+    // `output-buffer-limit` allows. The connection is closed then, and they are not sent (as Redis closes a
+    // client over the limit). `0` disables the cap; the default is a high ceiling, so that a legitimate large
+    // reply is never affected.
+    macro_rules! is_too_much {
+        () => {{
+            let limit = ctx.runtime.output_buffer_limit();
+            limit > 0 && (out.len() + large.bytes()) as u64 > limit
+        }};
+    }
     // Send the replies so far. `false` if the connection has to be closed.
     macro_rules! flush {
         () => {
-            send_out(
-                &mut stream,
-                &client,
-                &mut nudges,
-                &env,
-                &state_rc,
-                &mut out,
-                std::mem::take(&mut large),
-            )
-            .await
+            !is_too_much!() && turn.wait(side!().send(std::mem::take(&mut large))).await
         };
     }
-    // Send the parked hops, and put the replies to them into `out`.
+    // Send the parked hops, and put the replies to them into `out`. Everything that is asked before a command
+    // runs has been asked for them already: whether there is a CLIENT PAUSE, whether the slot is still here,
+    // what the user may do. So nothing that can take long may come before this.
     macro_rules! drain_hops {
         () => {
-            drain_deferred_hops(
-                &mut pending,
-                &mut out,
-                &ctx,
-                &mut conn,
-                &env,
-                &state_rc,
-                &inbox,
-            )
-            .await
+            if !pending.is_empty() {
+                let drained = drain_deferred_hops(
+                    &mut pending,
+                    &mut out,
+                    &ctx,
+                    &mut conn,
+                    &env,
+                    &state_rc,
+                    &inbox,
+                );
+                turn.wait(drained).await;
+            }
         };
     }
 
-    'conn: loop {
-        // Drain every complete request currently buffered (pipelining), building one combined output
-        // buffer, then flush once. #510: the batch's bytes are wrapped as a shared `Bytes` and each
-        // decoded frame ADVANCES that view (`decode_shared` slices args zero-copy from it), so there
-        // is no per-command `read_buf` drain (which would memmove all remaining pipelined bytes to the
-        // front each time -- O(P^2) over a depth-P pipeline); the unconsumed tail is restored to
-        // `read_buf` once after the batch.
-        //
-        // OUTPUT-BUFFER hard cap (PROD-SAFETY #5 / #529): read the live cap ONCE per batch (one cold
-        // relaxed load, off the per-command hot path) and enforce it in TWO places -- after each
-        // command's reply is appended INSIDE the decode loop below (#529: bound resident output so a
-        // single pipelined batch of large-reply commands cannot OOM the host before the post-batch
-        // check), and again after the batch is assembled (the original PROD-SAFETY #5 pre-flush
-        // check). Reading once per batch matches the documented "takes effect for subsequent batches"
-        // semantics (a `CONFIG SET output-buffer-limit` applies from the next batch), so both checks
-        // use one consistent value. `0` disables the cap (the pre-fix unbounded behavior).
-        let obl = ctx.runtime.output_buffer_limit();
-        // #510 ZERO-COPY PARSE: wrap the accumulated read buffer as a shared `Bytes` for the
-        // duration of this batch (O(1) move, no copy) so each decoded argument is a refcounted
-        // SLICE of it rather than a fresh per-arg heap allocation + memcpy -- the deep-pipeline
-        // win. `read_buf` is emptied here; the unconsumed trailing frame is moved back into it
-        // after the batch. We `advance` `batch` past each consumed frame in place of a running
-        // `consumed_total` cursor (the old per-batch `drain` is likewise replaced below).
-        let mut batch = Bytes::from(std::mem::take(&mut read_buf));
+    // A batch is what the client has sent by now. Its commands run one after the other, and their replies are
+    // sent together (pipelining).
+    'conn: while turn.wait(side!().idle()).await {
+        input.begin();
         loop {
-            match decode_shared(&batch, &limits) {
+            // However many commands there are, the client gets its replies in portions, and the others on this
+            // shard get their turn.
+            if turn.is_over() || out.len() + large.bytes() >= PORTION {
+                // How long the replies take is up to the client.
+                drain_hops!();
+                if !flush!() {
+                    break 'conn;
+                }
+                if turn.is_over() {
+                    turn.wait(stream.give_way()).await;
+                }
+            }
+            match input.next(is_logged_out(&ctx, &conn)) {
                 DecodeOutcome::Complete { request, consumed } => {
                     // CLIENT KILL (PROD-7): as in Redis, no other command begins, and the client does
                     // not get the replies either that it has not been sent yet.
@@ -263,17 +274,8 @@ pub(crate) async fn serve_connection<C: Connection>(
                         // What came before this command must not wait, too.
                         drain_hops!();
                         conn.last_command = command_number(&plan.cmd_upper, &request);
-                        publish(&conn, &read_buf, &out);
-                        if !flush!() || !side!().until_unpaused(&request).await {
+                        if !flush!() || !turn.wait(side!().until_unpaused(&request)).await {
                             break 'conn;
-                        }
-                        // The commands behind it are still in `batch`, and what the client has sent in
-                        // the meantime comes after them.
-                        if !read_buf.is_empty() {
-                            let mut rest = Vec::with_capacity(batch.len() + read_buf.len());
-                            rest.extend_from_slice(&batch);
-                            rest.append(&mut read_buf);
-                            batch = Bytes::from(rest);
                         }
                         // Begin again with this command. Its key may belong to somebody else by now.
                         continue;
@@ -293,6 +295,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     // SHARED with the SLOWLOG hook below so the slowlog-enabled path adds no start
                     // read. The end is read once after dispatch to record this command's usec.
                     let cmd_start = env.borrow().now();
+                    turn.goes_on(cmd_start);
                     // The offset where THIS command's reply will be appended, so the commandstats
                     // hook can tell an error reply (leading `-`) from a success without re-parsing.
                     // `mut`: re-based when parked hop replies are spliced in ahead of a hop that was
@@ -346,7 +349,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                             proto: conn.proto,
                             silent: conn.hides_reply(),
                         });
-                        batch.advance(consumed);
+                        input.advance(consumed);
                         continue;
                     }
                     // REFUSED HOP: hops are still parked, so this command was planned as one of them but
@@ -373,13 +376,11 @@ pub(crate) async fn serve_connection<C: Connection>(
                     // COMMANDSTATS / ERRORSTATS (#413): record this command's elapsed micros +
                     // outcome on the serving shard (ALWAYS, the call/usec/failed tally INFO reads).
                     // The end clock read is shared with the slowlog hook (same `cmd_start`).
-                    let cmd_elapsed_us = u64::try_from(
-                        env.borrow()
-                            .now()
-                            .saturating_duration_since(cmd_start)
-                            .as_micros(),
-                    )
-                    .unwrap_or(u64::MAX);
+                    let cmd_end = env.borrow().now();
+                    turn.goes_on(cmd_end);
+                    let cmd_elapsed_us =
+                        u64::try_from(cmd_end.saturating_duration_since(cmd_start).as_micros())
+                            .unwrap_or(u64::MAX);
                     conn.last_command =
                         record_command_stats(&state_rc, &request, out_before, &out, cmd_elapsed_us);
                     // HOTKEYS (#428): attribute this command's CPU micros + net bytes to its keys
@@ -408,13 +409,10 @@ pub(crate) async fn serve_connection<C: Connection>(
                     if conn.tracking_changed {
                         tell_shards(home, &inbox, &mut conn).await;
                     }
-                    batch.advance(consumed);
+                    input.advance(consumed);
                     // BLOCKING COMMANDS (BLOCKING_COMMANDS.md): this one has to wait. That happens here,
                     // where the stream is, so that it is noticed when the client goes away.
                     if let Some(park) = block_request {
-                        // The commands behind this one run after it. What the client sends in the
-                        // meantime comes after them.
-                        put_back(&mut batch, &mut read_buf);
                         drop(request);
                         let here = HomeShard {
                             ctx: &ctx,
@@ -426,7 +424,6 @@ pub(crate) async fn serve_connection<C: Connection>(
                             persist: persist.as_ref(),
                         };
                         // The replies to the commands before it must not wait.
-                        publish(&conn, &read_buf, &out);
                         if !flush!() {
                             park.give_up(here).await;
                             break 'conn;
@@ -441,7 +438,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                             home: here,
                             side: side!(),
                         };
-                        let Some(reply) = parked.wait(park).await else {
+                        let Some(reply) = turn.wait(parked.wait(park)).await else {
                             break 'conn;
                         };
                         if let Value::Error(error) = &reply {
@@ -450,26 +447,18 @@ pub(crate) async fn serve_connection<C: Connection>(
                         if !silent {
                             encode_into(&mut out, &reply, conn.proto);
                         }
-                        batch = Bytes::from(std::mem::take(&mut read_buf));
                         continue;
                     }
                     if close {
-                        flush!();
+                        let _ = flush!();
                         break 'conn;
                     }
-                    // OUTPUT-BUFFER intra-batch cap (#529): this command's reply is now appended to
-                    // `out`. If the accumulated reply buffer has grown past the cap MID-BATCH, stop
-                    // decoding more commands and fall through to close -- the post-batch drain + the
-                    // pre-flush check below then close the connection. This bounds resident output so
-                    // a single pipelined batch of large-reply commands cannot drive unbounded server
-                    // memory before the (post-batch) check runs. At the default cap (1 GiB) / `0`
-                    // (disabled) this is a single compare against a local that is never true on the
-                    // hot path, so the branch is predicted not-taken and the batch decodes as before.
-                    if obl > 0 && (out.len() + large.bytes()) as u64 > obl {
-                        break;
+                    // Before the reply to the next command makes it even more (#529).
+                    if is_too_much!() {
+                        break 'conn;
                     }
                 }
-                DecodeOutcome::Incomplete => break,
+                DecodeOutcome::Incomplete { .. } => break,
                 DecodeOutcome::Error(e) => {
                     // Protocol error: write it and close the connection (hardening). #8: FIRST drain
                     // any pending cross-shard hops so the replies for the VALID commands that preceded
@@ -480,7 +469,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     if !conn.hides_reply() {
                         encode_into(&mut out, &Value::Error(e), conn.proto);
                     }
-                    flush!();
+                    let _ = flush!();
                     break 'conn;
                 }
             }
@@ -495,26 +484,9 @@ pub(crate) async fn serve_connection<C: Connection>(
             break;
         }
 
-        // #510: `batch` now holds exactly the unconsumed trailing bytes (a partial frame, or empty). They
-        // wait in `read_buf` for the rest.
-        put_back(&mut batch, &mut read_buf);
-
-        // OUTPUT-BUFFER hard cap (PROD-SAFETY #5): before flushing, if the pending reply buffer has
-        // grown past the configured `output_buffer_limit`, CLOSE the connection rather than let a
-        // slow consumer / a huge reply / a pipelined flood drive unbounded server memory. `0`
-        // disables the cap (the pre-fix unbounded behavior); the default is a high ceiling so a
-        // legitimate large reply / deep pipeline is never affected. Uses the `obl` read once at the
-        // top of this batch (the intra-batch check #529 shares it), so a `CONFIG SET
-        // output-buffer-limit` takes effect for subsequent batches. We drop the oversized buffer
-        // unsent and close (matching Redis closing a client over the limit).
-        if obl > 0 && (out.len() + large.bytes()) as u64 > obl {
-            break;
-        }
-
-        // Now wait for the next commands. Messages from others are sent in the meantime, but only after the
-        // replies above (SERVER_PUSH.md).
-        publish(&conn, &read_buf, &out);
-        if !flush!() || !side!().idle().await {
+        // Now send the replies, and wait for the next commands. Messages from others are sent in the meantime,
+        // but only after the replies (SERVER_PUSH.md).
+        if !flush!() {
             break;
         }
     }
@@ -548,12 +520,4 @@ pub(crate) async fn serve_connection<C: Connection>(
     // accurate so the `maxclients` cap is enforced against a true figure over the node's lifetime.
     // The guard also covers any earlier return / panic, which the prior bare `release()` here did
     // not (a panic would have leaked the slot permanently).
-}
-
-/// Put the commands that have not run yet into `read_buf`, which is empty, and go on with them later. Nothing
-/// keeps the buffer any more that they came in. That can be a large one.
-fn put_back(batch: &mut Bytes, read_buf: &mut Vec<u8>) {
-    read_buf.reserve(batch.len() + RECEIVE_ROOM);
-    read_buf.extend_from_slice(batch);
-    *batch = Bytes::new();
 }

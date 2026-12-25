@@ -29,9 +29,8 @@ It also resolves the RESET semantics #15 left open.
 
 - A connection stays on one shard for its whole life, and only that shard touches its
   state (ADR-0002). What others may know, the connection copies to a small record of its
-  own (`ironcache_observe::clients::ClientHandle`): after each batch of commands, and
-  before it has to wait for something. That is about fifteen plain stores, without a
-  lock.
+  own (`ironcache_observe::clients::ClientHandle`): whenever it sends replies, and before
+  it has to wait for something. That is about fifteen plain stores, without a lock.
 - What others want from a connection they leave in the same record: that it is killed, or
   that its wait is over. It looks there before each command. If it is waiting for
   something it is woken, whatever that is: input, an element for a `BLPOP`, the end of a
@@ -55,14 +54,14 @@ It also resolves the RESET semantics #15 left open.
 - `TYPE normal|master|replica|pubsub` and `ID <id> [<id> ...]` choose among the clients.
   Replicas and masters talk through listeners of their own, so these two types never
   find anybody.
-- The line about another client shows it as it was after its latest batch of commands, and
-  the one about the client that asks as it is at this command.
+- The line about another client shows it as it was when it last sent replies or began to
+  wait, and the one about the client that asks as it is at this command.
 - Most fields say what they say in Redis. These need a remark:
 
   | Field | Here |
   |---|---|
   | `flags` | `P` subscribed, `x` in a `MULTI`, `b` waiting in a blocking command or for the end of a `CLIENT PAUSE`, `t` tracking keys, `R` tracking with a `REDIRECT` to a client that is gone, `B` tracking with `BCAST`, `r` `READONLY`, `e` `NO-EVICT`, `T` `NO-TOUCH`, `N` none of these. The other letters of Redis are never shown |
-  | `qbuf`, `qbuf-free` | the bytes that have arrived of a command that is not complete yet, and the room behind them |
+  | `qbuf`, `qbuf-free` | the bytes that have arrived and have not run yet, and the room for more of them. `qbuf` goes up while a client sends commands and does not read the replies |
   | `multi-mem` | the commands that are queued in a `MULTI` |
   | `rbs`, `rbp` | the size of the buffer for replies, and how much of it the last replies have taken |
   | `obl` | the bytes that are being sent. If it does not go down, the client is not reading |

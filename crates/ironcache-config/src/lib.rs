@@ -562,10 +562,11 @@ pub struct Config {
     /// #528). A connection whose accumulated inbound read buffer would exceed this is CLOSED
     /// rather than allowed to grow unbounded: a client that announces a large multibulk
     /// (`*<huge>\r\n`) and then dribbles the elements slowly forces the server to buffer every
-    /// partial byte while the frame never completes, a PRE-AUTH memory-amplification DoS. `0`
-    /// DISABLES the cap (the pre-fix unbounded behavior); the default is a high ceiling
-    /// ([`DEFAULT_QUERY_BUFFER_LIMIT`]) so a legitimate large request / deep pipeline is unaffected
-    /// while a slow-dribble accumulation is bounded.
+    /// partial byte while the frame never completes. The same goes for one that sends commands
+    /// without reading the replies. `0` DISABLES the cap (the pre-fix unbounded behavior); the
+    /// default is a high ceiling ([`DEFAULT_QUERY_BUFFER_LIMIT`]) so a legitimate large request /
+    /// deep pipeline is unaffected while a slow-dribble accumulation is bounded. Whatever is set
+    /// here, a client that still has to log in gets no more than 1 MiB.
     pub query_buffer_limit: u64,
     /// The maximum size in bytes of a single inbound bulk string the RESP decoder accepts,
     /// AND the ceiling a string value may grow to (Redis `proto-max-bulk-len`, default
@@ -1102,7 +1103,7 @@ pub const DEFAULT_ZERO_COPY_GET_THRESHOLD: u64 = 16 * 1024;
 /// Default per-connection query-buffer hard cap in bytes (#528): 1 GiB. A connection whose
 /// accumulated inbound read buffer would exceed this is closed, bounding the slow-dribble
 /// multibulk memory-amplification DoS (a client announces a large `*<huge>\r\n` array and then
-/// trickles the elements, forcing the server to buffer every partial byte pre-auth while the
+/// trickles the elements, forcing the server to buffer every partial byte while the
 /// frame never completes). The default is high enough that a legitimate large request or deep
 /// pipeline (an individual bulk string is itself capped at the 512 MB `proto-max-bulk-len`) is
 /// never affected, while a pathological accumulation is bounded; `0` disables the cap (unbounded,

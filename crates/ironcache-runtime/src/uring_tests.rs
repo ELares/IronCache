@@ -2,7 +2,9 @@
 //! What both io_uring backends promise the serve loop ([`BatchedRecvSend`]), checked for both, and for the
 //! raw one also the ways it receives on a kernel without multishot, and if no shared buffer is free.
 
+use crate::both_ways::{Meanwhile, nothing_comes};
 use crate::{BatchedRecvSend, addresses};
+use core::cell::Cell;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
@@ -82,8 +84,10 @@ macro_rules! check_each_backend {
 
 check_each_backend! {
     a_connection_works,
+    a_peer_may_send_a_lot_before_it_reads,
     a_receive_that_is_given_up_loses_nothing,
     a_stream_that_is_dropped_is_closed_at_once,
+    giving_way_lets_the_others_go_on,
 }
 
 /// A connection: the end for the backend, and the client.
@@ -115,13 +119,74 @@ async fn a_connection_works<R: BatchedRecvSend>(rt: R, adopt: impl Fn(TcpStream)
     assert_eq!((count, received.as_slice()), (8, &b"the question"[..]));
 
     // What was sent still arrives when the stream is gone.
-    rt.send_batch(&mut stream, b"the answer".to_vec())
-        .await
-        .unwrap();
+    let answer = b"the answer".to_vec();
+    let sent = rt.send_batch(&mut stream, answer, nothing_comes!()).await;
+    sent.unwrap();
     drop(stream);
     let mut answer = Vec::new();
     client.read_to_end(&mut answer).unwrap();
     assert_eq!(answer, b"the answer");
+}
+
+async fn a_peer_may_send_a_lot_before_it_reads<R: BatchedRecvSend>(
+    rt: R,
+    adopt: impl Fn(TcpStream) -> R::Stream,
+) {
+    let (server, mut client) = connection();
+    let mut stream = adopt(server);
+    let client = std::thread::spawn(move || {
+        client.write_all(&vec![b'q'; TOO_MUCH]).unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).unwrap();
+        answer.len()
+    });
+    let mut input = Vec::new();
+    let [steps, arrived] = [(); 2].map(|()| Cell::new(0));
+    let meanwhile = Meanwhile {
+        input: &mut input,
+        limit: usize::MAX,
+        taken: &|| steps.set(steps.get() + 1),
+        arrived: &|bytes| arrived.set(arrived.get() + bytes),
+    };
+    let sending = rt.send_batch(&mut stream, vec![b'a'; TOO_MUCH], meanwhile);
+    let sent = timeout(DEADLINE, sending).await;
+    assert_eq!(sent.expect("it hangs").unwrap().len(), TOO_MUCH);
+    // There is not room for all of it at once.
+    assert!(steps.get() > 1);
+    assert_eq!(input.len(), arrived.get());
+    while input.len() < TOO_MUCH {
+        let more = timeout(DEADLINE, rt.recv_batch(&mut stream, &mut input)).await;
+        assert_ne!(more.expect("it is lost").unwrap(), 0);
+    }
+    drop(stream);
+    assert_eq!(client.join().unwrap(), TOO_MUCH);
+}
+
+/// Also with what they have only just asked the kernel for.
+async fn giving_way_lets_the_others_go_on<R: BatchedRecvSend>(
+    rt: R,
+    adopt: impl Fn(TcpStream) -> R::Stream,
+) {
+    let (server, mut client) = connection();
+    let mut stream = adopt(server);
+    let busy = async {
+        loop {
+            rt.give_way().await;
+        }
+    };
+    let sending = async {
+        let hello = b"hello".to_vec();
+        rt.send_batch(&mut stream, hello, nothing_comes!()).await
+    };
+    let sent = tokio::select! {
+        sent = sending => Some(sent),
+        () = tokio::time::sleep(DEADLINE) => None,
+        () = busy => unreachable!("it never ends"),
+    };
+    sent.expect("it never got its turn").unwrap();
+    let mut received = [0; 5];
+    client.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"hello");
 }
 
 async fn a_receive_that_is_given_up_loses_nothing<R: BatchedRecvSend>(
@@ -168,7 +233,12 @@ async fn a_stream_that_is_dropped_is_closed_at_once<R: BatchedRecvSend>(
     // The kernel waits for the client to read. That can only get what was on its way already.
     let (server, mut client) = connection();
     let mut stream = adopt(server);
-    let given_up = timeout(MOMENT, rt.send_batch(&mut stream, vec![b'x'; TOO_MUCH])).await;
+    let too_much = vec![b'x'; TOO_MUCH];
+    let given_up = timeout(
+        MOMENT,
+        rt.send_batch(&mut stream, too_much, nothing_comes!()),
+    )
+    .await;
     assert!(given_up.is_err());
     drop(stream);
     let mut received = Vec::new();

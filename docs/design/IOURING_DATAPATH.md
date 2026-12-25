@@ -143,6 +143,14 @@ io_uring operation goes on when nobody waits for it any more. So the loop relies
   queue before that. The operations in there only have the number of the socket, and the next connection
   can get the same one.
 
+A connection receives while it sends (PROTOCOL.md "A client that sends more than it reads"). The kernel is
+asked for both at once (`receive_while`). Usually there is nothing to receive until the replies have
+arrived, and the loop then goes on waiting for the same read.
+
+To let the others on the shard go on, a connection waits for an operation that does nothing (`give_way`,
+`IORING_OP_NOP`). With `yield_now` alone they would not get far: the kernel only gets to see what they ask it
+for when nobody on the shard has anything left to do.
+
 A CI job (`io-uring` in `.github/workflows/rust.yml`) builds the first backend and tests it by itself. The
 job `test (ubuntu-latest)` tests both, also with whole servers.
 

@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What a client has sent and what has not run yet ([`Input`]).
+
+use bytes::{Buf, Bytes};
+use ironcache_server::{DecodeOutcome, Limits, Partial, decode_shared};
+
+/// A connection may keep a buffer of this size while it waits. There can be very many that do.
+pub(crate) const SMALL: usize = 16 * 1024;
+
+/// What a client has sent, beginning with the command that runs next.
+///
+/// The commands run in batches. Nothing of a batch is copied: a word of a command is a part of the buffer that
+/// it came in (#510). So nothing can be added to that buffer any more, and what comes in the meantime is for
+/// the next batch.
+pub(crate) struct Input {
+    /// What is left of this batch.
+    batch: Bytes,
+    /// How large the buffer is that `batch` is the end of.
+    batch_room: usize,
+    /// What comes behind it. The connection adds what it receives to this.
+    pub(crate) more: Vec<u8>,
+    /// How much of `more` has been looked at without finding anything to run.
+    known: usize,
+    /// How far that has got, if `more` begins with a command that is not complete yet.
+    partial: Option<Partial>,
+    limits: Limits,
+}
+
+impl Input {
+    pub(crate) fn new(limits: Limits) -> Self {
+        Input {
+            batch: Bytes::new(),
+            batch_room: 0,
+            more: Vec::new(),
+            known: 0,
+            partial: None,
+            limits,
+        }
+    }
+
+    /// Whether there is anything for another batch: a complete command, or something that is wrong. This is
+    /// for when the last batch is at its end.
+    pub(crate) fn is_ready(&mut self) -> bool {
+        if self.more.len() == self.known {
+            return false;
+        }
+        let is_ready = match &mut self.partial {
+            Some(partial) => partial.is_ready(&self.more, &self.limits),
+            // Most commands arrive in one piece. So the quickest way to find out is to begin.
+            None => true,
+        };
+        if !is_ready {
+            self.known = self.more.len();
+        }
+        is_ready
+    }
+
+    /// Begin another batch, with everything that is there.
+    pub(crate) fn begin(&mut self) {
+        debug_assert!(self.batch.is_empty(), "there is still something to run");
+        self.batch_room = self.more.capacity();
+        self.batch = Bytes::from(std::mem::take(&mut self.more));
+        self.known = 0;
+        self.partial = None;
+    }
+
+    /// The next command of this batch. It is still the next one until [`Self::advance`].
+    ///
+    /// A batch is at its end when there is no complete command left. What is left then belongs to the next one.
+    pub(crate) fn next(&mut self, is_logged_out: bool) -> DecodeOutcome {
+        self.limits.logged_out = is_logged_out;
+        let outcome = decode_shared(&self.batch, &self.limits);
+        if let DecodeOutcome::Incomplete { skipped } = outcome {
+            self.batch.advance(skipped);
+            self.end();
+        }
+        outcome
+    }
+
+    fn end(&mut self) {
+        // From here on nothing keeps the buffer of this batch.
+        let rest = std::mem::take(&mut self.batch);
+        self.batch_room = 0;
+        self.known = rest.len();
+        if !rest.is_empty() {
+            self.partial = Some(Partial::default());
+            let mut joined = Vec::with_capacity(rest.len() + self.more.len());
+            joined.extend_from_slice(&rest);
+            joined.append(&mut self.more);
+            self.more = joined;
+        }
+    }
+
+    /// The next command has run. It was this long.
+    pub(crate) fn advance(&mut self, consumed: usize) {
+        self.batch.advance(consumed);
+    }
+
+    /// Something may take long now. Do not keep a large buffer for that if only a little of it is left.
+    pub(crate) fn shrink(&mut self) {
+        // Every time half of it has gone at least, so all copies together are no longer than the batch.
+        if self.batch_room > 2 * self.batch.len() + SMALL {
+            self.batch = Bytes::copy_from_slice(&self.batch);
+            self.batch_room = self.batch.len();
+        }
+    }
+
+    /// How many bytes there are.
+    pub(crate) fn len(&self) -> usize {
+        self.batch.len() + self.more.len()
+    }
+
+    /// How many bytes the buffers have room for beside that.
+    pub(crate) fn spare(&self) -> usize {
+        self.batch_room + self.more.capacity() - self.len()
+    }
+
+    /// How long `more` may get if there may be `limit` bytes altogether.
+    pub(crate) fn limit_of_more(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.batch.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+
+    fn input() -> Input {
+        Input::new(Limits::default())
+    }
+
+    /// Run what is there. Returns the words of each command.
+    fn run(input: &mut Input) -> Vec<Vec<Bytes>> {
+        let mut commands = Vec::new();
+        while input.is_ready() {
+            input.begin();
+            loop {
+                match input.next(false) {
+                    DecodeOutcome::Complete { request, consumed } => {
+                        commands.push(request.args);
+                        input.advance(consumed);
+                    }
+                    DecodeOutcome::Incomplete { .. } => break,
+                    DecodeOutcome::Error(error) => panic!("{}", error.line()),
+                }
+            }
+        }
+        commands
+    }
+
+    #[test]
+    fn commands_run_as_soon_as_they_are_complete() {
+        let message = [PING, b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n", b"PING\r\n", PING].concat();
+        for size in 1..=message.len() {
+            let mut input = input();
+            let (mut sent, mut commands) = (0, 0);
+            for piece in message.chunks(size) {
+                sent += piece.len();
+                input.more.extend_from_slice(piece);
+                commands += run(&mut input).len();
+                let complete = match sent {
+                    0..14 => 0,
+                    14..34 => 1,
+                    34..40 => 2,
+                    40..54 => 3,
+                    _ => 4,
+                };
+                assert_eq!(commands, complete, "{sent} bytes, {size} at a time");
+                // Nothing is kept of those that have run.
+                let kept = sent - [0, 14, 34, 40, 54][complete];
+                assert_eq!(input.len(), kept, "{sent} bytes, {size} at a time");
+            }
+            assert_eq!(input.more.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn what_comes_while_a_batch_runs_is_for_the_next_one() {
+        let mut input = input();
+        input.more.extend_from_slice(PING);
+        input.more.extend_from_slice(PING);
+        input.more.extend_from_slice(b"*2\r\n$4\r\nPI");
+        for _ in 0..2 {
+            assert!(input.is_ready());
+        }
+        input.begin();
+        assert!(!input.is_ready());
+        for left in [1, 0] {
+            // It can be asked for again.
+            for _ in 0..2 {
+                let next = input.next(false);
+                assert!(matches!(next, DecodeOutcome::Complete { consumed: 14, .. }));
+            }
+            input.advance(14);
+            assert_eq!(input.len(), left * 14 + 10);
+        }
+        input.more.extend_from_slice(b"NG\r\n$2\r\nhi\r\n");
+        assert_eq!(input.len(), 22);
+        assert_eq!(input.limit_of_more(100), 90);
+        assert_eq!(input.limit_of_more(5), 0);
+        assert!(matches!(
+            input.next(false),
+            DecodeOutcome::Incomplete { .. }
+        ));
+        assert_eq!(run(&mut input), [["PING", "hi"]]);
+        assert_eq!((input.len(), input.spare()), (0, 0));
+    }
+
+    #[test]
+    fn what_says_nothing_is_not_kept() {
+        let mut input = input();
+        for nothing in [
+            "\r\n",
+            "\n\n\n",
+            "*0\r\n*-1\r\n",
+            "|1\r\n$1\r\na\r\n$1\r\nb\r\n",
+        ] {
+            input.more.extend_from_slice(nothing.as_bytes());
+            assert!(run(&mut input).is_empty());
+            assert_eq!((input.len(), input.spare()), (0, 0), "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn a_large_buffer_is_not_kept_for_little() {
+        let commands = PING.repeat(10_000);
+        let mut input = input();
+        input.more.extend_from_slice(&commands);
+        input.begin();
+        let (mut times, mut copied) = (0, 0);
+        for done in 1..=10_000 {
+            let room = input.batch_room;
+            input.shrink();
+            if input.batch_room < room {
+                times += 1;
+                copied += input.len();
+            }
+            assert!(input.len() + input.spare() <= 2 * input.len() + SMALL);
+            assert!(matches!(input.next(false), DecodeOutcome::Complete { .. }));
+            input.advance(PING.len());
+            assert_eq!(input.len(), commands.len() - done * PING.len());
+        }
+        assert!(times >= 2 && copied < commands.len());
+    }
+
+    #[test]
+    fn a_client_that_has_to_log_in_may_not_send_much() {
+        let word = "x".repeat(20_000);
+        let long = format!("*2\r\n$4\r\nPING\r\n$20000\r\n{word}\r\n");
+        let mut input = input();
+        input.more.extend_from_slice(PING);
+        input.more.extend_from_slice(long.as_bytes());
+        input.begin();
+        assert!(matches!(input.next(true), DecodeOutcome::Complete { .. }));
+        input.advance(PING.len());
+        assert!(matches!(input.next(true), DecodeOutcome::Error(_)));
+        // Unless the command before it was the one that logs in.
+        assert!(matches!(input.next(false), DecodeOutcome::Complete { .. }));
+    }
+}
