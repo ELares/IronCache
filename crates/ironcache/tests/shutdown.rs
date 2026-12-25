@@ -1081,6 +1081,27 @@ fn a_signal_is_not_lost_while_nobody_waits_for_it() {
             libc::raise(libc::SIGUSR1);
         }
         let outcome = wait_for_signal(Some(&mut signals), &flag, None);
-        assert_eq!(outcome, SignalOutcome::Cutover);
+        assert_eq!(outcome, SignalOutcome::LiveUpgrade);
     }
+}
+
+/// While a live upgrade is going on, a stop calls it off, and then the server stops. Another SIGUSR1 has no
+/// effect.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_what_the_main_thread_is_doing() {
+    use ironcache::serve::{SignalOutcome, Signals, wait_for_signal};
+    let mut signals = Signals::new().unwrap();
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let told = signals.run_unless_stopped(|mut stopped| async move {
+        // SAFETY: raise(2) in our own process, which catches both signals now.
+        unsafe {
+            libc::raise(libc::SIGUSR1);
+            libc::raise(libc::SIGTERM);
+        }
+        stopped.wait_for(|stopped| *stopped).await.is_ok()
+    });
+    assert!(told);
+    let outcome = wait_for_signal(Some(&mut signals), &flag, None);
+    assert_eq!(outcome, SignalOutcome::Shutdown);
 }

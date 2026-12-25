@@ -192,11 +192,11 @@ full contract.
   release archive (`--binary`), a `--from-url` tarball, or `--to <TAG>|latest` fetched from GitHub
   Releases); a whole-cluster rolling upgrade (`ironcache upgrade --cluster
   --inventory <FILE> --to <TAG>`: replicas first, promote an in-sync replica behind
-  the failover freeze, old primary last, `--dry-run` to preview the plan); and an
-  opt-in SIGUSR1 **streamed live cutover** on a node whose config sets
-  `handoff_socket` (the old process streams its keyspace to a re-exec'd sibling that
-  inherits the client listener, and exits only on commit; abort keeps the old
-  process serving). The operator runbook is [`docs/UPGRADE.md`](docs/UPGRADE.md).
+  the failover freeze, old primary last, `--dry-run` to preview the plan); and a
+  **live upgrade**: after a `SIGUSR1`, a server with a `handoff_socket` starts a new
+  process and hands everything over to it while it goes on serving its clients. They have
+  to connect again once, and writes are refused for some milliseconds. The operator runbook
+  is [`docs/UPGRADE.md`](docs/UPGRADE.md).
 - Validated end to end on a live AWS node: an upgrade under continuous concurrent
   writes preserved every acknowledged write, the full keyspace, and the ACL users.
 

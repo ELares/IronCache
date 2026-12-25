@@ -17,9 +17,9 @@ use clap::Parser;
 use cli::{Cli, Command};
 // The server wiring lives in the crate's library half (`src/lib.rs`) so integration
 // tests can boot the real `run_server`; the binary consumes the same modules here.
+use ironcache::live_upgrade::{self, start::Program};
 use ironcache::metrics_http::{self, MetricsState, ReadyState};
 use ironcache::serve;
-use ironcache::upgrade::cutover_coord::CutoverAction;
 use ironcache_config::{Config, ConfigOverlay};
 use ironcache_observe::MetricsRegistry;
 use std::path::Path;
@@ -249,6 +249,9 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // re-adopting fds meant for THIS pid. A no-op when not socket-activated (env absent). Boot/OS
     // seam, outside the ADR-0003 determinism boundary.
     ironcache_runtime::listen_fds::prime_from_env_and_unset();
+    // What a live upgrade starts. Later there may be another file where this process came from, and then Linux
+    // does not tell its name any more.
+    let program = Program::of_this_process();
 
     let mut cfg = load_config(cli)?;
     // FD BUDGET (#532, Redis `adjustOpenFilesLimit` parity): before wiring any shard,
@@ -276,12 +279,18 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
         shards = cfg.shards,
         "ironcache: binding"
     );
-    // SOCKET ACTIVATION (#562, #389): state LOUDLY whether this boot ADOPTED the listening fd(s)
-    // systemd passed (the listen queue then survives an upgrade restart with no connection-refused
-    // window) or FELL BACK to self-binding, and why (e.g. no LISTEN_FDS, or a LISTEN_PID mismatch).
-    // Without this an operator cannot tell from the logs which path a socket-activated upgrade took.
-    // Boot / OS-seam, outside ADR-0003 (the classification is the pure runtime-crate `classify`).
-    sockact_log::log_boot_socket_activation();
+    if live_upgrade::is_new_process(&cfg) {
+        tracing::info!(
+            "ironcache: this process takes over from another one, which hands it its socket"
+        );
+    } else {
+        // SOCKET ACTIVATION (#562, #389): state LOUDLY whether this boot ADOPTED the listening fd(s)
+        // systemd passed (the listen queue then survives an upgrade restart with no connection-refused
+        // window) or FELL BACK to self-binding, and why (e.g. no LISTEN_FDS, or a LISTEN_PID mismatch).
+        // Without this an operator cannot tell from the logs which path a socket-activated upgrade took.
+        // Boot / OS-seam, outside ADR-0003 (the classification is the pure runtime-crate `classify`).
+        sockact_log::log_boot_socket_activation();
+    }
 
     // OUT-OF-BAND METRICS / HEALTH (OBSERVABILITY.md, #152; DEFAULT-ON #555). Resolve the effective
     // ops-endpoint bind (the tunability principle): with NO `--metrics-addr` this is the LOCALHOST
@@ -304,9 +313,16 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // loading; the flag is never flipped prematurely here. Built only when the endpoint is enabled.
     let ready = metrics_enabled.then(|| Arc::new(ReadyState::with_shards(cfg.shards)));
 
+    // From here on a signal does what it is meant to do, instead of ending the process at once.
+    let mut signals = serve::Signals::new();
     let handles = serve::run_server_observed(&cfg, registry.clone(), ready.clone())
         .context("starting server")?;
-    let set = handles.set;
+    let flag = serve::install_shutdown(&handles.set);
+    if let Some(arrival) = &handles.arrival {
+        // The old process still serves. If this one is told to stop before it has taken over, it ends here.
+        let signals = signals.as_mut().context("signals cannot be caught")?;
+        signals.run_unless_stopped(|stopped| arrival.wait(stopped));
+    }
 
     // The metrics endpoint reads the live boot handles (the raft status, persistence atomics, and
     // the runtime-config maxmemory). Spawn it AFTER the shards are up so a `/metrics` scrape sees a
@@ -330,34 +346,28 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
             // The coordinator inbox, so `/metrics` samples the per-shard inbox-depth gauge (#556).
             Some(handles.inbox.clone()),
             // The graceful-shutdown flag (P0-5): `/readyz` returns 503 the moment drain begins so
-            // k8s deprograms this pod's endpoint before SIGTERM drains it. `shutdown_flag()` clones
-            // the Arc, so `set` remains usable afterward.
-            Some(set.shutdown_flag()),
+            // k8s deprograms this pod's endpoint before SIGTERM drains it.
+            Some(Arc::clone(&flag)),
         );
-        metrics_http::spawn_metrics_server(metrics_addr, state)
-            .context("starting the metrics endpoint")?;
+        if handles.arrival.is_some() {
+            metrics_http::spawn_metrics_server_after_takeover(metrics_addr, state);
+        } else {
+            metrics_http::spawn_metrics_server(metrics_addr, state)
+                .context("starting the metrics endpoint")?;
+        }
     }
 
-    // From here on a signal does what it is meant to do, instead of ending the process at once.
-    let mut signals = serve::Signals::new();
-    let flag = serve::install_shutdown(&set);
     // Boot is complete: the process is SERVING (liveness). Readiness is NOT flipped here: the
     // synchronous boot wiring only SPAWNS the shards, whose load-on-boot runs async afterward, so
     // each shard signals the `/readyz` countdown itself once its `load_shard_on_boot` returns (#152).
     // The raft-leader gate, when applicable, is evaluated live by `/readyz` from the raft handle.
     live.store(true, std::sync::atomic::Ordering::SeqCst);
-    tracing::info!(
-        "ironcache: ready (PING -> +PONG). Ctrl-C to stop. SIGUSR1 -> streamed cutover."
-    );
+    tracing::info!("ironcache: ready (PING -> +PONG). Ctrl-C to stop. SIGUSR1 -> live upgrade.");
 
-    // THE SIGNAL LOOP (#139 shutdown + #638 SIGUSR1 streamed live cutover + #563 SIGHUP).
-    // `wait_for_signal` blocks until a signal arrives and reports whether it was a SHUTDOWN
-    // (SIGINT/SIGTERM: it has ALREADY set the flag + armed the second-signal force-exit watcher,
-    // byte-identical to before), a CUTOVER (SIGUSR1) or a RELOAD (SIGHUP). A cutover runs the in-server
-    // host BEFORE any shutdown flag; on a COMMIT it sets the flag so the normal graceful drain runs
-    // (shard 0 exits(0)); on a non-commit it resumes serving and loops back to wait for the next signal
-    // (the OLD keeps full authority). A reload rotates a soon-to-expire cert after the operator has
-    // replaced the configured cert/key files: no restart, no dropped connections.
+    // THE SIGNAL LOOP. Only a stop ends it (#139): `wait_for_signal` has then already set the flag and armed the
+    // second-signal force-exit watcher. A SIGUSR1 (#638) starts a new process that takes over; this one ends as
+    // soon as that has happened, so `run` only comes back if it has not. A SIGHUP (#563) rotates a soon-to-expire
+    // cert after the operator has replaced the configured cert/key files: no restart, no dropped connections.
     let persist = handles.persist.as_ref();
     loop {
         match serve::wait_for_signal(signals.as_mut(), &flag, persist) {
@@ -365,38 +375,20 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
             serve::SignalOutcome::Reload => {
                 serve::reload_on_sighup(handles.tls_reload.as_ref());
             }
-            serve::SignalOutcome::Cutover => {
-                match drive_cutover(&cfg, &set, &handles.cutover_control, persist) {
-                    CutoverAction::SetShutdownFlag => {
-                        // The cutover COMMITTED. Mark this as a cutover HANDOFF exit (#638) BEFORE the
-                        // shutdown flag: the drain paths then use the SHORT `CUTOVER_DRAIN_GRACE` (the OLD
-                        // closes its already-quiesced client connections promptly so a client retrying
-                        // `-LOADING` reconnects to the NEW immediately -- sub-second stall), and shard 0
-                        // SKIPS the redundant save (the NEW already durably promoted state@E). A
-                        // committed cutover is a handoff, not a leisurely shutdown; SIGINT/SIGTERM never
-                        // sets this flag, so their full-`DRAIN_GRACE` graceful stop is byte-unchanged.
-                        ironcache_runtime::bootstrap::mark_cutover_exit();
-                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        break;
-                    }
-                    CutoverAction::Resume => {
-                        tracing::warn!(
-                            "ironcache: streamed cutover did not commit; resuming service (the OLD keeps \
-                         serving). Waiting for the next signal."
-                        );
-                    }
+            serve::SignalOutcome::LiveUpgrade => {
+                if let Some(signals) = &mut signals {
+                    live_upgrade::old::run(&handles, program.as_ref(), signals);
                 }
             }
         }
     }
     tracing::info!("ironcache: shutting down");
 
-    // GRACEFUL STOP (#139, SHUTDOWN.md). The shutdown flag is set (by `wait_for_signal` on
-    // SIGINT/SIGTERM, or above on a committed cutover). With persistence the server saves first, and
-    // the process ends as soon as that is over: it does not wait for connections that are still open.
-    // After a cutover the NEW has everything already. Without persistence there is nothing to save, and
+    // GRACEFUL STOP (#139, SHUTDOWN.md). The shutdown flag is set (by `wait_for_signal`). With
+    // persistence the server saves first, and the process ends as soon as that is over: it does not wait
+    // for connections that are still open. Without persistence there is nothing to save, and
     // `shutdown_and_join` drives the bounded per-shard drain.
-    if let Some(persist) = persist.filter(|_| !ironcache_runtime::bootstrap::is_cutover_exit()) {
+    if let Some(persist) = persist {
         if let Err(reason) = ironcache::final_save::wait(persist) {
             tracing::error!(
                 %reason,
@@ -407,196 +399,12 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
         tracing::info!("ironcache: everything is saved -> exit 0");
         return Ok(());
     }
-    if set.shutdown_and_join().is_err() {
+    if handles.set.shutdown_and_join().is_err() {
         // A shard thread panicked; surface it as a non-zero exit rather than
         // pretending shutdown was clean.
         anyhow::bail!("one or more shard threads panicked during shutdown");
     }
     Ok(())
-}
-
-/// Drive the in-server STREAMED LIVE CUTOVER host (#638 slice-3), returning the lifecycle
-/// [`CutoverAction`] `main` takes. Selected when a SIGUSR1 arrives: spawn the receiver sibling
-/// (inheriting the client listener fd for the no-RST handoff), deliver each shard its
-/// [`CutoverStart`](ironcache::upgrade::cutover_coord::CutoverStart) over its dedicated control
-/// channel, and drive the cross-shard barrier to a commit-or-abort decision.
-///
-/// FAIL-SAFE toward keep-serving: NO `handoff_socket` configured, a runtime-build failure, or ANY
-/// host error yields [`CutoverAction::Resume`] (the OLD keeps serving); only a clean COMMIT yields
-/// [`CutoverAction::SetShutdownFlag`]. Crash-simple: an error NEVER exits.
-///
-/// No save runs meanwhile, because the sibling saves to the same directory as soon as it takes over.
-#[cfg(unix)]
-fn drive_cutover(
-    cfg: &Config,
-    set: &ironcache_runtime::bootstrap::ShardSet,
-    control: &[tokio::sync::mpsc::Sender<ironcache::upgrade::cutover_coord::CutoverStart>],
-    persist: Option<&Arc<ironcache::persist::PersistState>>,
-) -> CutoverAction {
-    use ironcache::upgrade::cutover_coord::drive_sender_cutover_host;
-    use ironcache::upgrade::drive::HandoffPlan;
-    use ironcache::upgrade::orchestrator::SenderDecision;
-
-    // The OPT-IN gate: with NO `handoff_socket` there is no streamed cutover to run -- log + resume.
-    let Some(plan) = HandoffPlan::from_config(cfg) else {
-        tracing::warn!(
-            "ironcache: SIGUSR1 cutover requested but no handoff_socket is configured; ignoring \
-             (the server keeps serving)"
-        );
-        return CutoverAction::Resume;
-    };
-    // The host coordinator drives async on its OWN current-thread runtime on this (idle) main thread.
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        tracing::error!("ironcache: could not build the cutover host runtime; resuming service");
-        return CutoverAction::Resume;
-    };
-    let no_save = match persist {
-        Some(persist) => {
-            let latch = ironcache::persist::wait_to_begin_save(persist, plan.timeout);
-            let Some(guard) = rt.block_on(latch) else {
-                tracing::error!(
-                    "ironcache: no streamed cutover, a save is still running; the OLD keeps serving"
-                );
-                return CutoverAction::Resume;
-            };
-            Some(guard)
-        }
-        None => None,
-    };
-    let result = rt.block_on(async {
-        match start_cutover(&plan, set, control).await {
-            // Drive the cross-shard barrier to a commit-or-abort decision.
-            Ok(host) => drive_sender_cutover_host(host).await,
-            Err(e) => {
-                tracing::error!(error = %e, "ironcache: the streamed cutover could not start");
-                Ok(SenderDecision::Aborted)
-            }
-        }
-    });
-    if let Some(persist) = persist.filter(|_| result.is_err()) {
-        // Some shards may live in the sibling now, and so may the newest snapshot.
-        persist.hand_over();
-    }
-    match ironcache::upgrade::cutover_coord::cutover_action(&result) {
-        CutoverAction::SetShutdownFlag => {
-            // This process does not save any more.
-            std::mem::forget(no_save);
-            tracing::info!(
-                "ironcache: streamed cutover COMMITTED; the new sibling now serves on the inherited \
-                 listener. Draining in-flight connections and exiting."
-            );
-            CutoverAction::SetShutdownFlag
-        }
-        CutoverAction::Resume => {
-            match &result {
-                Ok(_) => {
-                    tracing::warn!("ironcache: streamed cutover aborted; the OLD keeps serving");
-                }
-                Err(e) => tracing::error!(
-                    error = %e,
-                    "ironcache: streamed cutover ended without a confirmed commit (degraded standby, \
-                     W3); NOT exiting. Operator recovery: restart the OLD or the NEW."
-                ),
-            }
-            CutoverAction::Resume
-        }
-    }
-}
-
-/// The non-unix stub: the streamed handoff rides an AF_UNIX socket, so there is no cutover off unix
-/// (and `wait_for_signal` never returns `Cutover` there). Keeps the `main` seam uniform.
-#[cfg(not(unix))]
-fn drive_cutover(
-    _cfg: &Config,
-    _set: &ironcache_runtime::bootstrap::ShardSet,
-    _control: &[tokio::sync::mpsc::Sender<ironcache::upgrade::cutover_coord::CutoverStart>],
-    _persist: Option<&Arc<ironcache::persist::PersistState>>,
-) -> CutoverAction {
-    CutoverAction::Resume
-}
-
-/// START the #638 slice-3 in-server cutover (async, on the main thread's own runtime), and return the
-/// host's end of it, for the barrier.
-///
-/// 1. Bind every per-shard handoff listener on THIS (host) runtime BEFORE spawning the sibling, so
-///    the sibling's per-shard connect (which retries) always finds a bound socket.
-/// 2. Spawn the receiver sibling, inheriting the SINGLE client listener fd (no-RST inherited
-///    listener). The trigger is gated to the single-listener default here; the shard-owner (#517)
-///    N-listener fd-array inherit is a documented follow-up.
-/// 3. Build the `Send` [`CutoverCoord`](ironcache::upgrade::cutover_coord::CutoverCoord), accept each
-///    shard's connection, convert it to a reactor-free `std` stream, and deliver each shard its
-///    [`CutoverStart`](ironcache::upgrade::cutover_coord::CutoverStart) over its dedicated control
-///    channel (the drain loop's 3rd arm re-adopts the stream + spawns the per-shard task).
-///
-/// CRASH-SIMPLE: every fallible step maps to an `Err`, never an unwrap; the caller treats any error
-/// as keep-serving (never exit). Nothing is handed over then: a shard that has started already sees
-/// that the host is gone, and resumes.
-///
-/// # Errors
-/// A [`HandoffError`](ironcache::upgrade::stream::HandoffError) on any bind/spawn/accept/deliver
-/// failure.
-#[cfg(unix)]
-async fn start_cutover(
-    plan: &ironcache::upgrade::drive::HandoffPlan,
-    set: &ironcache_runtime::bootstrap::ShardSet,
-    control: &[tokio::sync::mpsc::Sender<ironcache::upgrade::cutover_coord::CutoverStart>],
-) -> Result<ironcache::upgrade::cutover_coord::CutoverHost, ironcache::upgrade::stream::HandoffError>
-{
-    use ironcache::upgrade::cutover_coord::{CutoverStart, new_cutover};
-    use ironcache::upgrade::drive::bind_handoff_listener_for_shard;
-    use ironcache::upgrade::orchestrator::spawn_receiver_sibling;
-    use ironcache::upgrade::stream::HandoffError;
-
-    let n = control.len();
-
-    // Step 1: bind every per-shard handoff listener up front (fail fast; no half-bound state).
-    let mut listeners = Vec::with_capacity(n);
-    for i in 0..n {
-        listeners.push(bind_handoff_listener_for_shard(&plan.socket, i)?);
-    }
-
-    // Step 2: spawn the receiver sibling, re-executing THIS binary with the same server args plus the
-    // receiver-role env, inheriting the single client listener fd (no-RST). `current_exe` + the
-    // original argv reproduce the serve invocation; `spawn_receiver_sibling` adds the handoff env.
-    let program = std::env::current_exe().map_err(|e| HandoffError::Io(e.to_string()))?;
-    let args_owned: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-    // The single-acceptor default has exactly one client listener fd; pass it for the inherited-listener
-    // handoff. (Shard-owner mode's N fds are a documented follow-up; `first()` covers the default.)
-    let listen_fd = set.client_listener_fds().first().copied();
-    let _child = spawn_receiver_sibling(&program, &args, &plan.socket, listen_fd)
-        .map_err(|e| HandoffError::Io(e.to_string()))?;
-
-    // Step 3: the Send coord (shards clone it; the host owns the barrier end), then accept + deliver.
-    let (coord, host) = new_cutover(n);
-    for (i, listener) in listeners.iter().enumerate() {
-        let (stream, _addr) = tokio::time::timeout(plan.timeout, listener.accept())
-            .await
-            .map_err(|_| HandoffError::Timeout { phase: "accept" })?
-            .map_err(|e| HandoffError::Io(e.to_string()))?;
-        // Convert to a reactor-free std stream so it can cross to the shard thread; the shard re-adopts
-        // it onto its own runtime (design risk 4: no stream is polled on a foreign runtime).
-        let std_stream = stream
-            .into_std()
-            .map_err(|e| HandoffError::Io(e.to_string()))?;
-        let start = CutoverStart {
-            coord: std::sync::Arc::clone(&coord),
-            shard: u32::try_from(i).unwrap_or(u32::MAX),
-            chunk_max: plan.chunk_max,
-            stream: std_stream,
-        };
-        if control[i].send(start).await.is_err() {
-            // The shard's control receiver is gone (it already stopped): abort the whole cutover.
-            return Err(HandoffError::Aborted);
-        }
-    }
-    // Only the per-shard tasks hold coord clones now; drop the host's so a dead shard closes the
-    // report channel and the barrier fail-closes to Abort rather than hanging.
-    drop(coord);
-    Ok(host)
 }
 
 fn cmd_cli(host: &str, port: u16) -> anyhow::Result<()> {
@@ -837,18 +645,15 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
         return cmd_upgrade_cluster(args);
     }
 
-    // #391 PR-6 STREAMED LIVE-CUTOVER SELECTION: when a `handoff_socket` is configured, the upgrade
-    // takes the STREAMED live-cutover path (a sibling receiver + a live keyspace stream over a unix
-    // socket to a committed serve-flip, with a bounded sub-second write pause and no acked-write loss)
-    // instead of the default SAVE -> swap -> restart. The gate is fail-SAFE toward the
-    // default: a config that does not load, or one with NO `handoff_socket`, yields `None` and the
-    // byte-unchanged default flow below runs -- the streamed path is entered ONLY when it is
-    // explicitly configured, so a default deployment's upgrade is untouched.
-    if let Some(plan) = load_config(cli)
-        .ok()
-        .and_then(|cfg| upgrade::drive::HandoffPlan::from_config(&cfg))
-    {
-        return cmd_upgrade_streamed(&plan, args);
+    // Whoever has set `handoff_socket` does not want the server to stop for an upgrade, and what follows does
+    // that. A configuration that cannot be read is no reason to stop here: this command may run somewhere else
+    // than the server.
+    if load_config(cli).is_ok_and(|cfg| cfg.handoff_socket.is_some()) {
+        anyhow::bail!(
+            "handoff_socket is set, and this command cannot upgrade a server live. Put the new program in the \
+             place of the old one, and send SIGUSR1 to the server. If a restart is all right, run this command \
+             with a configuration without handoff_socket."
+        );
     }
 
     // Read the optional auth password from its file (keeps the secret out of argv/logs).
@@ -912,46 +717,6 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
             Err(anyhow::Error::new(e).context("ironcache upgrade failed"))
         }
     }
-}
-
-/// `ironcache upgrade` STREAMED live-cutover path (#391 PR-6), selected when `handoff_socket` is
-/// configured. Unlike the default path -- which SAVEs, swaps the binary, and RESTARTs
-/// the unit (a short process restart) -- the streamed live cutover keeps the OLD process serving while
-/// it streams its live keyspace to a freshly-spawned sibling, then flips write authority to the NEW at
-/// a single committed linearization point with no acknowledged-write loss and no orphaned-backlog RST.
-///
-/// The live cutover is DRIVEN BY THE RUNNING SERVER (it owns the in-memory per-shard stores + rings):
-/// the OLD server spawns the sibling receiver via [`upgrade::orchestrator::spawn_receiver_sibling`],
-/// binds the handoff socket, and drives [`upgrade::orchestrator::run_sender_cutover`] to commit; the
-/// sibling adopts the OLD's client listener fd (no RST) and runs
-/// [`upgrade::orchestrator::run_receiver_cutover`]. This CLI entry validates the streamed configuration
-/// and reports the selected path; it deliberately does NOT run the default destructive swap+restart
-/// (which would kill the live process the cutover is meant to hand off from). The end-to-end mechanism
-/// is proven by the real two-process acceptance test (`tests/upgrade_streamed_cutover.rs`).
-///
-/// [`upgrade::orchestrator::spawn_receiver_sibling`]: ironcache::upgrade::orchestrator::spawn_receiver_sibling
-/// [`upgrade::orchestrator::run_sender_cutover`]: ironcache::upgrade::orchestrator::run_sender_cutover
-/// [`upgrade::orchestrator::run_receiver_cutover`]: ironcache::upgrade::orchestrator::run_receiver_cutover
-// Returns `Result` to match the `cmd_upgrade` dispatch (and the future live-drive error paths it will
-// carry), even though the current selection/report step cannot itself fail.
-#[allow(clippy::unnecessary_wraps)]
-fn cmd_upgrade_streamed(
-    plan: &ironcache::upgrade::drive::HandoffPlan,
-    _args: &cli::UpgradeArgs,
-) -> anyhow::Result<()> {
-    tracing::info!(
-        socket = %plan.socket.display(),
-        "ironcache upgrade: STREAMED live-cutover path selected (handoff_socket configured). The \
-         live old->new cutover is driven by the running server via the upgrade orchestrator (sibling \
-         spawn + streamed handoff + committed serve-flip); the default swap + restart is NOT run."
-    );
-    println!(
-        "streamed live-cutover selected: handoff socket {}. The running ironcache server drives the \
-         sibling spawn + live keyspace stream to a committed serve-flip (no acked-write loss, no \
-         connection RST via the inherited listener). The default swap + restart path is not used.",
-        plan.socket.display()
-    );
-    Ok(())
 }
 
 /// `ironcache upgrade --cluster` (#392): the LIVE clustered rolling-upgrade orchestrator. Loads the

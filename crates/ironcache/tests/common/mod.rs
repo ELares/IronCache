@@ -69,6 +69,16 @@ impl Client {
         panic!("the server never came up on port {port}");
     }
 
+    /// The same, but the port has to be open already.
+    pub async fn connect_at_once(port: u16) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await;
+        let stream = stream.expect("the port is not open");
+        // This fails if the server has closed the connection by now.
+        let _ = stream.set_nodelay(true);
+        let unread = Vec::new();
+        Client { stream, unread }
+    }
+
     /// The same, but the system keeps very little for this one that it has not read yet.
     pub async fn connect_with_little_room(port: u16) -> Self {
         // Only a server that is there already can be reached in this way.
@@ -99,15 +109,7 @@ impl Client {
 
     /// Send commands all at once, each written like `SET key value`.
     pub async fn send(&mut self, commands: impl IntoIterator<Item = impl AsRef<str>>) {
-        let mut bytes = String::new();
-        for command in commands {
-            let args: Vec<&str> = command.as_ref().split(' ').collect();
-            write!(bytes, "*{}\r\n", args.len()).unwrap();
-            for arg in args {
-                write!(bytes, "${}\r\n{arg}\r\n", arg.len()).unwrap();
-            }
-        }
-        self.send_bytes(bytes.as_bytes()).await;
+        self.send_bytes(&written(commands)).await;
     }
 
     /// The next reply, the way it is written ([`Reply`]).
@@ -151,6 +153,24 @@ impl Client {
     pub async fn ask(&mut self, command: impl AsRef<str>) -> String {
         self.send([command]).await;
         self.reply().await
+    }
+
+    /// Send a command. `None`: the server has closed the connection without a reply.
+    pub async fn ask_if_open(&mut self, command: impl AsRef<str>) -> Option<String> {
+        if !self.try_send_bytes(&written([command])).await {
+            return None;
+        }
+        loop {
+            if let Some((reply, length)) = parse(&self.unread) {
+                self.unread.drain(..length);
+                return Some(reply.to_string());
+            }
+            let read = self.stream.read_buf(&mut self.unread);
+            let read = tokio::time::timeout(DEADLINE, read).await;
+            if !matches!(read.expect("no reply"), Ok(1..)) {
+                return None;
+            }
+        }
     }
 
     /// Send a command that must not be refused. Returns the reply.
@@ -229,6 +249,19 @@ impl Client {
         }
         self.reply().await
     }
+}
+
+/// Commands as they go to the server, each written like `SET key value`.
+fn written(commands: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<u8> {
+    let mut bytes = String::new();
+    for command in commands {
+        let args: Vec<&str> = command.as_ref().split(' ').collect();
+        write!(bytes, "*{}\r\n", args.len()).unwrap();
+        for arg in args {
+            write!(bytes, "${}\r\n{arg}\r\n", arg.len()).unwrap();
+        }
+    }
+    bytes.into_bytes()
 }
 
 /// A reply. It is written like in the protocol, `+OK`, `:1`, `$value`, `$-1`, but an array like `[+OK :1]`,

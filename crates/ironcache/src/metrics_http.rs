@@ -576,41 +576,81 @@ fn resolve_metrics_addr(metrics_addr: &str) -> anyhow::Result<SocketAddr> {
 /// `cli::effective_metrics_addr`), so this is not called, no thread is spawned, and no socket is
 /// bound.
 pub fn spawn_metrics_server(metrics_addr: &str, state: MetricsState) -> anyhow::Result<()> {
+    let listener = bind(metrics_addr)?;
+    spawn_thread(move || serve(listener, state))
+}
+
+/// The same for a process that has just taken over from another one ([`crate::live_upgrade`]). That one has the port
+/// until it is gone, and with much data the kernel needs a while for that. So this tries again and again, on the
+/// thread of the endpoint.
+///
+/// A failure is only logged, for this process is serving its clients already.
+pub fn spawn_metrics_server_after_takeover(metrics_addr: &str, state: MetricsState) {
+    let metrics_addr = metrics_addr.to_owned();
+    let spawned = spawn_thread(move || {
+        let mut attempts = 1;
+        let bound = loop {
+            let bound = bind(&metrics_addr);
+            if bound.is_ok() || attempts == TAKEOVER_ATTEMPTS {
+                break bound;
+            }
+            attempts += 1;
+            std::thread::sleep(TAKEOVER_PAUSE);
+        };
+        match bound {
+            Ok(listener) => serve(listener, state),
+            Err(e) => tracing::error!(error = %e, "metrics: endpoint disabled"),
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "metrics: endpoint disabled");
+    }
+}
+
+/// How often a process that has taken over tries to bind its metrics port, and how long it waits in between.
+/// Together that is two minutes. A process needs roughly a quarter of a second for each GB until it is gone.
+const TAKEOVER_ATTEMPTS: u32 = 2_400;
+const TAKEOVER_PAUSE: Duration = Duration::from_millis(50);
+
+fn bind(metrics_addr: &str) -> anyhow::Result<std::net::TcpListener> {
     let addr = resolve_metrics_addr(metrics_addr)?;
-    // Bind synchronously on a throwaway runtime so a bind failure surfaces HERE (fail-fast),
-    // then hand the bound std listener to the background thread's runtime.
-    let std_listener = std::net::TcpListener::bind(addr)
+    let listener = std::net::TcpListener::bind(addr)
         .map_err(|e| anyhow::anyhow!("binding metrics-addr {addr}: {e}"))?;
-    std_listener
+    listener
         .set_nonblocking(true)
         .map_err(|e| anyhow::anyhow!("metrics listener set_nonblocking: {e}"))?;
+    tracing::info!(%addr, "metrics: serving /metrics, /livez, /readyz");
+    Ok(listener)
+}
+
+fn spawn_thread(run: impl FnOnce() + Send + 'static) -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("ironcache-metrics".to_string())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    tracing::error!(error = %e, "metrics: failed to build runtime; endpoint disabled");
-                    return;
-                }
-            };
-            rt.block_on(async move {
-                let listener = match tokio::net::TcpListener::from_std(std_listener) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        tracing::error!(error = %e, "metrics: adopting listener failed; endpoint disabled");
-                        return;
-                    }
-                };
-                accept_loop(listener, state).await;
-            });
-        })
-        .map_err(|e| anyhow::anyhow!("spawning the metrics thread: {e}"))?;
-    tracing::info!(%addr, "metrics: serving /metrics, /livez, /readyz");
-    Ok(())
+        .spawn(run)
+        .map(drop)
+        .map_err(|e| anyhow::anyhow!("spawning the metrics thread: {e}"))
+}
+
+/// Answer requests for the rest of the process's life.
+fn serve(listener: std::net::TcpListener, state: MetricsState) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!(error = %e, "metrics: failed to build runtime; endpoint disabled");
+            return;
+        }
+    };
+    rt.block_on(async move {
+        match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => accept_loop(listener, state).await,
+            Err(e) => {
+                tracing::error!(error = %e, "metrics: adopting listener failed; endpoint disabled");
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -641,6 +681,33 @@ mod tests {
             None, // no shutdown flag in the default test state
         );
         (state, registry, live, ready)
+    }
+
+    #[test]
+    fn a_process_that_has_taken_over_waits_for_the_port() {
+        use std::io::{Read as _, Write as _};
+        let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = old.local_addr().unwrap();
+        let (state, _registry, live, _ready) = test_state();
+        live.store(true, Ordering::SeqCst);
+        spawn_metrics_server_after_takeover(&addr.to_string(), state);
+        std::thread::sleep(TAKEOVER_PAUSE * 2);
+        drop(old);
+
+        let ask = || -> std::io::Result<String> {
+            let mut stream = std::net::TcpStream::connect(addr)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.write_all(b"GET /livez HTTP/1.1\r\n\r\n")?;
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer)?;
+            Ok(answer)
+        };
+        let answer = (0..400).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            ask().ok().filter(|answer| answer.starts_with("HTTP/"))
+        });
+        let answer = answer.expect("the port is free, so the endpoint should be there");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }
 
     #[test]

@@ -42,204 +42,10 @@ fn plant_expired(store: &Rc<RefCell<ShardStoreImpl>>, key: &[u8]) {
     );
 }
 
-#[test]
-fn quiesce_latches_e_gates_writes_and_unquiesce_resumes() {
-    // #391 PR-3 HERO: the per-shard `-LOADING` write quiesce + E-latch. This is the load-bearing
-    // safety unit: it asserts "a client write is acked only if its offset <= E" and that an
-    // in-flight-tail write after the E-latch is rejected + never appended, while reads keep
-    // flowing and unquiesce resumes writes.
-    use ironcache_repl::{ReplObserver, ReplOffset, ReplRing};
-
-    // Belt-and-braces: this test drives the shard-thread-local LOADING flag; ensure no prior
-    // state leaks in (each libtest test runs on its own thread, so this is defensive).
-    unquiesce_shard();
-    assert!(!is_shard_loading(), "a fresh shard is not quiescing");
-
-    // An always-on observer ring on a fresh store: EVERY applied write is assigned a monotonic
-    // ring offset (the keystone the cut relies on). Two client writes give the ring a tail.
-    let ring = ReplRing::new(4096, ReplOffset::ZERO);
-    let mut store = ShardStore::with_hooks(
-        16,
-        Policy::cache_default(),
-        ShardAccounting::new(Arc::default()),
-    );
-    store.set_write_observer(ReplObserver::boxed(Rc::clone(&ring)));
-    let now = UnixMillis(1_000);
-    store.upsert(0, b"k1", NewValue::Bytes(b"v1"), ExpireWrite::Clear, now);
-    store.upsert(0, b"k2", NewValue::Bytes(b"v2"), ExpireWrite::Clear, now);
-    let head_before = ring.borrow().head();
-    assert_ne!(
-        head_before,
-        ReplOffset::ZERO,
-        "the two writes advanced the ring before the quiesce"
-    );
-
-    // QUIESCE: on this (shard) thread, set loading + latch E in ONE critical section.
-    let e = quiesce_shard(&ring);
-    assert!(
-        is_shard_loading(),
-        "the shard is quiescing after quiesce_shard"
-    );
-    assert_eq!(e, head_before, "E is the ring head at the quiesce instant");
-
-    // A client MUTATOR attempted now is REJECTED by the gate BEFORE offset assignment. The
-    // production gate is `is_shard_loading() && request_is_write_for_pause(..)`; assert that
-    // exact decision. Because a rejected write returns before the store is ever touched, we do
-    // NOT apply it -- and the ring never advances, so no acked write lands above E.
-    assert!(
-        is_shard_loading() && ironcache_server::request_is_write_for_pause(b"SET", false, &[]),
-        "a client write is quiesced (the gate would reject it with -LOADING)"
-    );
-    assert_eq!(
-        ring.borrow().head(),
-        e,
-        "the rejected write is never appended: the offset stays at E"
-    );
-
-    // A READ is still served during the quiesce: the gate never classifies a read as a write,
-    // so it flows through, and serving it does not advance the ring.
-    assert!(
-        !ironcache_server::request_is_write_for_pause(b"GET", false, &[]),
-        "a read is not a write, so the quiesce gate lets it through"
-    );
-    assert!(
-        store.contains_live(0, b"k1", now),
-        "a read is served during the quiesce"
-    );
-    assert_eq!(ring.borrow().head(), e, "a read does not advance the ring");
-
-    // Structural "acked implies offset <= E": nothing new was assigned an offset while
-    // quiescing, so the ring head is still exactly E.
-    assert_eq!(ring.borrow().head(), e, "no mutation was acked above E");
-
-    // UNQUIESCE (the abort/resume path): writes resume; the next write acks and advances PAST E.
-    unquiesce_shard();
-    assert!(
-        !is_shard_loading(),
-        "the shard resumes acking writes after unquiesce"
-    );
-    assert!(
-        !(is_shard_loading() && ironcache_server::request_is_write_for_pause(b"SET", false, &[])),
-        "a write is no longer quiesced after unquiesce"
-    );
-    store.upsert(0, b"k3", NewValue::Bytes(b"v3"), ExpireWrite::Clear, now);
-    assert!(
-        ring.borrow().head() > e,
-        "a resumed write acks and advances the offset past E"
-    );
-}
-
-#[test]
-fn quiesce_gate_is_a_core_local_bool_and_defaults_off() {
-    // HOT PATH / DEFAULT: the quiesce guard is a single core-local `Cell<bool>` (NOT a shared
-    // atomic), defaulting `false`, so a non-cutover shard pays one predictable-not-taken bool
-    // load per command and the `&&` short-circuits BEFORE the write classifier ever runs -- the
-    // dispatch path is byte-unchanged. This documents + pins that default-off property.
-    unquiesce_shard();
-    assert!(!is_shard_loading(), "not quiescing by default");
-    // The guard toggles on this shard's own thread only (shared-nothing ADR-0002).
-    set_shard_loading(true);
-    assert!(is_shard_loading(), "the core-local flag flips on");
-    set_shard_loading(false);
-    assert!(!is_shard_loading(), "the core-local flag flips back off");
-}
-
-#[test]
-fn ensure_shard_ring_installs_once_and_reuses() {
-    // #638 PR-1: the on-demand always-on ring installer is IDEMPOTENT (installs once; the second
-    // call reuses the SAME ring), and a write after install advances the ring head (the observer
-    // is live). A fresh non-raft shard starts with NO ring, so the default serving path is
-    // byte-unchanged until a cutover calls this.
-    let ctx = guardrail_ctx(0, 0);
-
-    assert!(
-        shard_ring().is_none(),
-        "a fresh non-raft shard has no ring (no observer on the default serving path)"
-    );
-
-    // First install: a ring appears and the store's write observer is now active.
-    let r1 = ensure_shard_ring(&ctx, 0);
-    assert!(shard_ring().is_some(), "ensure_shard_ring installs a ring");
-    let store = shard_store(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        scan_reserved_bits(ctx.shards),
-    );
-    assert!(
-        store.borrow().write_observer_active(),
-        "the store's write observer is active after ensure_shard_ring"
-    );
-
-    // Second call REUSES the same ring (installs once): the SAME Rc, no second observer.
-    let r2 = ensure_shard_ring(&ctx, 0);
-    assert!(
-        Rc::ptr_eq(&r1, &r2),
-        "ensure_shard_ring is idempotent: the second call reuses the first ring"
-    );
-
-    // A write after install advances the ring head: the observer feeds the reused ring.
-    let head_before = r1.borrow().head();
-    store.borrow_mut().upsert(
-        0,
-        b"k",
-        NewValue::Bytes(b"v"),
-        ExpireWrite::Clear,
-        UnixMillis(1_000),
-    );
-    assert!(
-        r1.borrow().head() > head_before,
-        "a write after install advances ring.head() (the ring is live)"
-    );
-}
-
-#[test]
-fn ensure_shard_ring_reuses_preinstalled_raft_ring_without_clobber() {
-    // #638 PR-1 (risk 5): in raft mode a ring is ALREADY installed by replica_attach (which now
-    // stashes into RING). ensure_shard_ring must REUSE it, NOT install a second observer -- a
-    // double-install would drop the replica's observer box and break replication.
-    use ironcache_repl::{ReplObserver, ReplOffset, ReplRing};
-    let ctx = guardrail_ctx(0, 0);
-
-    // Simulate the raft/replica attach: install an observer ring on the store AND stash it into
-    // RING, exactly what replica_attach::spawn_on_shard now does at the observer install.
-    let store = shard_store(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        scan_reserved_bits(ctx.shards),
-    );
-    let preinstalled = ReplRing::new(4096, ReplOffset::ZERO);
-    store
-        .borrow_mut()
-        .set_write_observer(ReplObserver::boxed(Rc::clone(&preinstalled)));
-    stash_shard_ring(Rc::clone(&preinstalled));
-
-    // ensure_shard_ring returns the SAME Rc: reuse, not clobber.
-    let got = ensure_shard_ring(&ctx, 0);
-    assert!(
-        Rc::ptr_eq(&got, &preinstalled),
-        "the pre-installed (raft) ring is reused, not clobbered"
-    );
-
-    // The reused ring still tracks writes: the ORIGINAL observer is intact (never replaced).
-    let head_before = preinstalled.borrow().head();
-    store.borrow_mut().upsert(
-        0,
-        b"k",
-        NewValue::Bytes(b"v"),
-        ExpireWrite::Clear,
-        UnixMillis(1_000),
-    );
-    assert!(
-        preinstalled.borrow().head() > head_before,
-        "the reused ring still observes writes: replication was not clobbered"
-    );
-}
-
-/// #638 SIGNAL SEAM (arm selection, deterministic): [`resolve_signal`] maps SIGINT and SIGTERM to
-/// `Shutdown`, SIGUSR1 to `Cutover` and SIGHUP to `Reload`, whichever fires. Driven with plain futures (a
+/// SIGNAL SEAM (arm selection, deterministic): [`resolve_signal`] maps SIGINT and SIGTERM to
+/// `Shutdown`, SIGUSR1 to `LiveUpgrade` and SIGHUP to `Reload`, whichever fires. Driven with plain futures (a
 /// `ready` for the arm under test, `pending` for the others) so it is hermetic -- no real signals reach
 /// the test process.
-#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn resolve_signal_maps_each_arm() {
     use std::future::{pending, ready};
@@ -255,11 +61,11 @@ async fn resolve_signal_maps_each_arm() {
         SignalOutcome::Shutdown,
         "SIGTERM initiates the graceful shutdown"
     );
-    // SIGUSR1 -> Cutover (the #638 streamed live-cutover trigger).
+    // SIGUSR1 -> LiveUpgrade (#638).
     assert_eq!(
         resolve_signal(pending::<()>(), pending::<()>(), ready(()), pending::<()>()).await,
-        SignalOutcome::Cutover,
-        "SIGUSR1 initiates a streamed live cutover"
+        SignalOutcome::LiveUpgrade,
+        "SIGUSR1 starts a live upgrade"
     );
     // SIGHUP -> Reload (#563).
     assert_eq!(
@@ -269,31 +75,16 @@ async fn resolve_signal_maps_each_arm() {
     );
 }
 
-/// #638 SIGNAL SEAM (flag side effect): a `Shutdown` records the stop request on the flag (the
-/// unchanged #139 behavior); a `Cutover` leaves it UNTOUCHED (the cutover runs BEFORE any
-/// shutdown, so `DRAIN_GRACE` never bounds it). This pins that a SIGUSR1 does NOT begin a
-/// shutdown, distinguishing it from SIGINT/SIGTERM.
+/// Only a stop sets the shutdown flag (#139). After a SIGUSR1 or a SIGHUP the server goes on.
 #[test]
 fn apply_signal_flag_sets_only_on_shutdown() {
-    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    apply_signal_flag(SignalOutcome::Cutover, &flag);
-    assert!(
-        !flag.load(Ordering::SeqCst),
-        "a Cutover (SIGUSR1) does NOT set the shutdown flag"
-    );
-
-    apply_signal_flag(SignalOutcome::Reload, &flag);
-    assert!(
-        !flag.load(Ordering::SeqCst),
-        "a Reload (SIGHUP) does NOT set the shutdown flag"
-    );
-
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    for harmless in [SignalOutcome::LiveUpgrade, SignalOutcome::Reload] {
+        apply_signal_flag(harmless, &flag);
+        assert!(!flag.load(Ordering::SeqCst), "{harmless:?}");
+    }
     apply_signal_flag(SignalOutcome::Shutdown, &flag);
-    assert!(
-        flag.load(Ordering::SeqCst),
-        "a Shutdown (SIGINT/SIGTERM) sets the shutdown flag (unchanged #139 path)"
-    );
+    assert!(flag.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -1133,50 +924,24 @@ fn write_guardrail_blocks_owned_writes_only() {
 /// to `min_required`, the in-sync count cell seeded to `count`, and a cluster map where self
 /// owns the low half (so a low-half key is OWNED). Only the fields the guardrail reads matter.
 fn guardrail_ctx(min_required: u32, count: usize) -> ServerContext {
-    use std::sync::Arc;
     let in_sync = Arc::new(ironcache_server::InSyncReplicas::new());
     for _ in 0..count {
         in_sync.set_replica_in_sync(false, true);
     }
-    let boot = ironcache_config::Config {
+    let mut ctx = crate::test_support::context_of(ironcache_config::Config {
+        port: 7001,
+        shards: 1,
         cluster_enabled: true,
         cluster_mode: ironcache_config::ClusterMode::Raft,
         min_replicas_to_write: min_required,
         min_replicas_max_lag: 10,
         ..ironcache_config::Config::default()
-    };
-    ServerContext {
-        runtime: ironcache_config::RuntimeConfig::from_config(&boot),
-        acl: ironcache_server::AclState::from_requirepass(boot.requirepass.as_deref()),
-        databases: boot.databases,
-        shards: 1,
-        info: ServerInfo {
-            tcp_port: 7001,
-            shards: 1,
-            pid: 1,
-            started_at: ironcache_env::Monotonic::ZERO,
-            maxmemory: 0,
-            maxmemory_policy: "allkeys-lru",
-            mem_allocator: "test",
-            cluster_node_id: RID_A,
-            run_id: RID_A,
-            cluster_enabled: true,
-        },
-        cluster: Some(std::sync::Arc::new(redirect_map())),
-        raft: None,
-        repl_status: Some(Arc::new(ironcache_server::ReplNodeStatus::new())),
-        in_sync_replicas: Some(in_sync),
-        repl_history_id: None,
-        metrics_registry: None,
-        persist_stats: None,
-        process_memory: Arc::new(ironcache_observe::ProcessMemoryGauge::new()),
-        conn_gate: Arc::new(ironcache_observe::ConnectionGate::new()),
-        slowlog: Arc::new(ironcache_observe::SlowLog::new()),
-        latency: Arc::new(ironcache_observe::LatencyMonitor::new()),
-        clients: Arc::new(ironcache_observe::ClientRegistry::new()),
-        hotkeys: Arc::new(ironcache_observe::Hotkeys::new()),
-        boot,
-    }
+    });
+    ctx.info.cluster_node_id = RID_A;
+    ctx.cluster = Some(Arc::new(redirect_map()));
+    ctx.repl_status = Some(Arc::new(ironcache_server::ReplNodeStatus::new()));
+    ctx.in_sync_replicas = Some(in_sync);
+    ctx
 }
 
 /// #549: a FORCED save failure flips INFO `rdb_last_bgsave_status` to `err`. We point the data

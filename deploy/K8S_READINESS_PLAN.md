@@ -185,7 +185,7 @@ This is the single biggest correctness gap. Two halves; **prefer the Downward-AP
 - **Why:** a bare upgrade regenerates the peer-handshake secret and split-brains the mesh  -- a correctness issue, not just security.
 
 **P1-6 · Wire #392 failover-freeze as a preStop / document the rolling-restart gap**  -- effort **M/L**
-- Investigate wiring the RPO=0 fence into a preStop step for a leader/primary pod (needs a shell-free trigger  -- the admin/metrics HTTP surface or a signal like the SIGUSR1 cutover #638). At minimum, document that a *plain* StatefulSet rollout does NOT auto-fence the leader (use `ironcache upgrade --cluster`).
+- Investigate wiring the RPO=0 fence into a preStop step for a leader/primary pod (needs a shell-free trigger  -- the admin/metrics HTTP surface or a signal, as SIGUSR1 is one for a live upgrade). At minimum, document that a *plain* StatefulSet rollout does NOT auto-fence the leader (use `ironcache upgrade --cluster`).
 - **Why:** a naive pod delete forces a post-death election + MOVED storm and risks RPO>0; the mechanism exists but isn't StatefulSet-native. Strongest operator argument (§5).
 
 **P1-7 · Scaling / reslot runbook (interim) + hard safety documentation**  -- effort **M**

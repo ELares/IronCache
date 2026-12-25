@@ -35,6 +35,9 @@ Conflicts resolve Compatible and Efficient before Simple.
 
 ### SIGUSR1 graceful drain then write the sidecar
 
+> None of this is built, and SIGUSR1 has another meaning by now: it starts a live upgrade
+> ([LIVE_UPGRADE.md](LIVE_UPGRADE.md)). Whoever builds this has to find another trigger.
+
 The restart trigger is a SIGUSR1 graceful drain that quiesces the data plane,
 stops accepting writes, lets in-flight commands complete, and then writes the
 `.meta` sidecar before exiting cleanly, matching the Memcached signal and ops

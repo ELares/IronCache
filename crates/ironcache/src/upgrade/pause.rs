@@ -137,8 +137,7 @@ pub struct PauseTarget {
 }
 
 /// The write-freeze seam, so the orchestrator's losslessness step is unit-testable with a mock (a
-/// real loopback `CLIENT PAUSE` needs a live server). v1 ships [`LoopbackPauser`]; a streamed/handoff
-/// lossless variant (Phase 2) can slot behind the same trait.
+/// real loopback `CLIENT PAUSE` needs a live server). The real one is [`LoopbackPauser`].
 pub trait Pauser {
     /// FREEZE writes node-wide: issue `CLIENT PAUSE <window_ms> WRITE`, then let in-flight writes
     /// DRAIN, so a subsequent `SAVE` captures a state after which no acknowledged write exists.

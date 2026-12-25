@@ -44,6 +44,8 @@ pub struct FinalSave {
     steps: AtomicUsize,
     /// How many there are who want a shard to refuse also what another one has passed on to it.
     closed: AtomicUsize,
+    /// How many such saves wait for one that is already running, or for a live upgrade.
+    waiting: AtomicUsize,
 }
 
 impl FinalSave {
@@ -93,6 +95,13 @@ impl FinalSave {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed) > 0
+    }
+
+    /// Whether the server is about to end, and this save has to wait for its turn. A live upgrade gives way to
+    /// it.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) > 0
     }
 
     /// Wait until all the writes in several steps are done that began before writes were refused.
@@ -165,7 +174,7 @@ const POLL: Duration = Duration::from_millis(20);
 /// Whether the disk has everything already, because the server is stopped while a shard still loads its
 /// data, and nothing was written since. To be asked [`POLL`] after writes were refused.
 fn nothing_to_save(persist: &PersistState) -> bool {
-    persist.shards_pending_load.load(Ordering::Acquire) > 0 && persist.dirty() == 0
+    persist.is_loading() && persist.dirty() == 0
 }
 
 /// Save everything because the process is about to end. Runs on the shard `home`; the drain loops of the
@@ -193,9 +202,11 @@ pub async fn save_before_exit(
             // A save that is already running has to finish first. It does not replace this one: it may
             // have started before the last writes.
             let wait = limit.unwrap_or(Duration::MAX);
+            let waiting = Raised::new(&persist.final_save.waiting);
             let Some(latch) = wait_to_begin_save(&persist, wait).await else {
                 return;
             };
+            drop(waiting);
             if done.is_closed() {
                 return;
             }

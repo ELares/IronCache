@@ -61,7 +61,7 @@ macro_rules! also_with_io_uring {
 }
 
 /// What the servers of all tests have in common.
-fn test_config(port: u16, shards: usize) -> Config {
+pub(crate) fn test_config(port: u16, shards: usize) -> Config {
     Config {
         bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         port,
@@ -69,6 +69,45 @@ fn test_config(port: u16, shards: usize) -> Config {
         databases: 16,
         runtime: runtime(),
         ..Config::default()
+    }
+}
+
+/// What the shards of a server with this configuration share, for a test of a single part of it. The server
+/// is not in a cluster, and nobody else counts or saves anything for it.
+#[cfg(test)]
+pub(crate) fn context_of(boot: Config) -> ironcache_server::dispatch::ServerContext {
+    const NO_ID: &str = "0000000000000000000000000000000000000000";
+    ironcache_server::dispatch::ServerContext {
+        runtime: ironcache_config::RuntimeConfig::from_config(&boot),
+        acl: ironcache_server::AclState::from_requirepass(boot.requirepass.as_deref()),
+        databases: boot.databases,
+        shards: boot.shards,
+        info: ironcache_observe::ServerInfo {
+            tcp_port: boot.port,
+            shards: boot.shards,
+            pid: 1,
+            started_at: ironcache_env::Monotonic::ZERO,
+            maxmemory: boot.maxmemory,
+            maxmemory_policy: "allkeys-lru",
+            mem_allocator: "test",
+            cluster_node_id: NO_ID,
+            run_id: NO_ID,
+            cluster_enabled: boot.cluster_enabled,
+        },
+        cluster: None,
+        raft: None,
+        repl_status: None,
+        in_sync_replicas: None,
+        repl_history_id: None,
+        metrics_registry: None,
+        persist_stats: None,
+        process_memory: Arc::new(ironcache_observe::ProcessMemoryGauge::new()),
+        conn_gate: Arc::new(ironcache_observe::ConnectionGate::new()),
+        slowlog: Arc::new(ironcache_observe::SlowLog::new()),
+        latency: Arc::new(ironcache_observe::LatencyMonitor::new()),
+        clients: Arc::new(ironcache_observe::ClientRegistry::new()),
+        hotkeys: Arc::new(ironcache_observe::Hotkeys::new()),
+        boot,
     }
 }
 

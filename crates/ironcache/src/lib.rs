@@ -26,6 +26,8 @@ mod connection;
 pub mod coordinator;
 /// The save that a server makes before it ends, after a signal or for `SHUTDOWN`.
 pub mod final_save;
+/// A new process takes over from the running one (`SIGUSR1`), and clients hardly notice.
+pub mod live_upgrade;
 /// The key locks of one shard, which keep a transaction across shards apart from everybody else.
 mod locks;
 /// The out-of-band operations HTTP endpoint (OBSERVABILITY.md, #152): a bounded, hand-rolled

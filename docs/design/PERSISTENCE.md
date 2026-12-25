@@ -179,10 +179,10 @@ needs room for two snapshots.
   manifest always mean that the manifest was lost.
 - **Older versions** wrote `dump-shard-<n>.icss` in every save. Load takes the names from the manifest, so
   each version reads the files of the other. The next save replaces them.
-- **A streamed live upgrade** has two processes that save to one directory. The old one does not save during
-  the cutover. The new one saves what it has taken over, all shards under one id, before the old one hears
-  that it may stop. If the old one stays as a standby because an answer was missing, it never replaces a
-  snapshot of the new one.
+- **A live upgrade** (LIVE_UPGRADE.md) has two processes with one directory. The old one does not save as long as
+  the new one is there. The new one writes everything that it gets, a full file for each shard and small ones with
+  what changes later, and makes them the snapshot before the old one hears that it may stop. If the old one goes on
+  instead, it has ended the new one before, and deletes its files.
 - `SnapshotDir` (`ironcache-persist`) is the only code that picks names, writes the manifest and deletes.
 
 ### A damaged snapshot is set aside (ADR-0035)

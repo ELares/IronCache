@@ -85,17 +85,10 @@ io-uring = { workspace = true, optional = true }
 # The in-flight-op Lifecycle table for the RAW io_uring backend (`io_uring_raw`, #682). Linux +
 # opt-in only; pure-Rust MIT, static-musl safe.
 slab = { workspace = true, optional = true }
-
-# POSIX bindings, gated to ALL unix (not just Linux): the persist-thread CPU pin (#589,
-# `affinity`; the sched_* calls are Linux-only and the module's non-Linux path never touches
-# them) AND the upgrade fd-inheritance pre_exec (`command_inherit_listener`: fcntl/dup2 are
-# POSIX and the streamed-cutover sibling spawn is `#[cfg(unix)]`), which is what a
-# Linux-only gate broke on macOS dev builds (E0433 at HEAD, found in the docs audit). NOT
-# optional: both modules always compile on unix. libc is a workspace dep pinned at the root
-# (MIT/Apache, cargo-deny clean, static-musl safe).
-[target.'cfg(unix)'.dependencies]
+# The sched_* calls of the persist-thread CPU pin (#589, `affinity`), and the constants and types of
+# the RAW io_uring backend. NOT optional, because `affinity` always compiles; its non-Linux path does
+# not touch libc. A workspace dep pinned at the root (MIT/Apache, cargo-deny clean, static-musl safe).
 libc = { workspace = true }
-
 
 # `test-util` enables tokio's PAUSED-clock test harness (`start_paused`), used to fire the bounded
 # secret-handshake timeout near-instantly in the slow-loris test without a real 10s wall-clock wait.

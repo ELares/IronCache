@@ -5,7 +5,7 @@
 #![cfg(unix)]
 
 use ironcache_runtime::TokioRuntime;
-use ironcache_runtime::bootstrap::{DRAIN_GRACE, ShardConfig, ShardId, run_shards};
+use ironcache_runtime::bootstrap::{AcceptGate, DRAIN_GRACE, ShardConfig, ShardId, run_shards};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -32,6 +32,7 @@ fn a_shard_without_an_event_loop_is_an_error() {
         bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         shard_owner_ports: false,
         drain_task_grace: DRAIN_GRACE,
+        accept_gate: AcceptGate::new(true),
     };
     let serve = |_rt: TokioRuntime,
                  _s: tokio::net::TcpStream,

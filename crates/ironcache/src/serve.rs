@@ -11,11 +11,12 @@
 
 use crate::connection::{Connection, take_in};
 use crate::coordinator;
+use crate::live_upgrade::{self, new::Arrival};
 use ironcache_config::{Config, RuntimeConfig};
 use ironcache_env::{Env, Rng, SystemEnv};
 use ironcache_eviction::Policy;
 use ironcache_observe::{ServerInfo, ShardCounters};
-use ironcache_runtime::bootstrap::{ShardConfig, ShardId, ShardSet};
+use ironcache_runtime::bootstrap::{AcceptGate, ShardConfig, ShardId, ShardSet};
 use ironcache_server::ProtoVersion;
 use ironcache_server::ShardAccounting;
 use ironcache_server::dispatch::ServerContext;
@@ -135,25 +136,19 @@ pub(crate) use serve_hooks::{
 // #625: the per-shard core-local state accessors + lifecycle flags. `pub(crate)` re-export so the
 // spine still in `serve` (serve loops, routing), every sibling submodule, and external callers
 // (`crate::coordinator`, `crate::replica_attach`, `crate::upgrade`, INFO) resolve them unchanged.
-#[cfg(test)]
-pub(crate) use serve_shard_state::SERVING_GATE_TEST_LOCK;
 pub(crate) use serve_shard_state::{
     STORE_SLOTS_PER_DB, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge, begin_steps,
-    ensure_shard_ring, ensure_shard_started, fresh_shard_store, install_receiver_flip_barrier,
-    is_serving, is_shard_closed, is_shard_loading, quiesce_shard, report_receiver_shard_committed,
-    scan_reserved_bits, set_serving, shard_env, shard_pubsub, shard_started_at, shard_state,
-    shard_store, stash_shard_ring, unquiesce_shard,
+    ensure_shard_started, fresh_shard_store, is_shard_closed, is_shard_loading, scan_reserved_bits,
+    set_shard_loading, shard_env, shard_pubsub, shard_started_at, shard_state, shard_store,
 };
 // These shard-state items are referenced ONLY by the shard-state unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal
-// test-only re-exports below): the loading/ring setters + the expiry-tick internals + the reap
-// interval the expiry test drives.
+// test-only re-exports below): the expiry-tick internals + the reap interval the expiry test drives.
 #[cfg(test)]
 use ironcache_server::{EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, TIMERS_PER_CYCLE};
 #[cfg(test)]
 pub(crate) use serve_shard_state::{
-    evict_cycle_tick, expire_cycle_tick, housekeeping_tick, set_shard_loading, shard_ring,
-    spawn_expire_task,
+    evict_cycle_tick, expire_cycle_tick, housekeeping_tick, spawn_expire_task,
 };
 // #625: `encode_into` (reply-encoder shim, ~28 call sites) + `ascii_upper` (routing-token
 // uppercaser, also used by `crate::coordinator` as `crate::serve::ascii_upper`). `pub(crate)` so the
@@ -164,12 +159,9 @@ pub(crate) use serve_util::{ascii_upper, encode_into};
 // so all of those paths resolve unchanged.
 pub use serve_signal::{SignalOutcome, Signals, wait_for_signal};
 // `apply_signal_flag` and `resolve_signal` are referenced ONLY by the (deterministic) signal-seam
-// unit tests in `serve_tests.rs` (which `use super::*`), so their re-exports are `#[cfg(test)]`;
-// `resolve_signal` is additionally `#[cfg(unix)]` (the SIGUSR1 arm) like its test.
+// unit tests in `serve_tests.rs` (which `use super::*`), so their re-exports are `#[cfg(test)]`.
 #[cfg(test)]
-pub(crate) use serve_signal::apply_signal_flag;
-#[cfg(all(test, unix))]
-pub(crate) use serve_signal::resolve_signal;
+pub(crate) use serve_signal::{apply_signal_flag, resolve_signal};
 
 /// The name of the global allocator selected at build time, for INFO
 /// `mem_allocator`. This MUST track the `#[global_allocator]` cfg in `main.rs`
@@ -359,14 +351,12 @@ pub struct BootHandles {
     /// back-pressure gauge. Always present (an inbox is built for every boot); the metrics task only
     /// READS its depth, never sends. A cheap `Arc<[Sender]>` clone.
     pub inbox: coordinator::Inbox,
-    /// The #638 slice-3 per-shard CUTOVER CONTROL senders (one per shard, in shard order): the
-    /// in-server streamed live-cutover host delivers a
-    /// [`CutoverStart`](crate::upgrade::cutover_coord::CutoverStart) on `[i]` to trigger shard `i`'s
-    /// per-shard cutover task (its drain loop's 3rd select arm), SEPARATE from the data inbox so the
-    /// trigger never queues behind cross-shard traffic. Held here so the binary's SIGUSR1 host drive
-    /// can reach every shard; empty of traffic on any non-cutover boot.
-    pub cutover_control:
-        Vec<tokio::sync::mpsc::Sender<crate::upgrade::cutover_coord::CutoverStart>>,
+    /// What the shards serve their clients with, for a live upgrade ([`crate::live_upgrade`]).
+    pub ctx: ServerContext,
+    /// Whether new connections are welcome.
+    pub accept_gate: AcceptGate,
+    /// `Some` if this process takes over from another one. It does not serve before that has happened.
+    pub arrival: Option<Arc<Arrival>>,
     /// The hot TLS cert-reload handle (#563), `Some` only when `tls = on`. On SIGHUP the binary calls
     /// [`reload_on_sighup`] with it so the configured cert/key can be re-read and atomically swapped
     /// WITHOUT a restart.
@@ -467,6 +457,9 @@ pub fn run_server_observed(
     let metrics_registry =
         metrics_registry.unwrap_or_else(|| ironcache_observe::MetricsRegistry::new(config.shards));
     let bind: SocketAddr = SocketAddr::new(config.bind, config.port);
+    // The new process of a live upgrade has the listening socket of the old one, and must not take any of its
+    // clients before it can serve them.
+    let accept_gate = AcceptGate::new(!live_upgrade::is_new_process(config));
     let shard_cfg = ShardConfig {
         shards: config.shards,
         bind,
@@ -474,6 +467,7 @@ pub fn run_server_observed(
         // so a cluster-aware client routes each key to its owner's port and skips the internal hop.
         shard_owner_ports: config.cluster_mode == ironcache_config::ClusterMode::ShardOwners,
         drain_task_grace: crate::final_save::drain_task_grace(config),
+        accept_gate: accept_gate.clone(),
     };
 
     // The BOOT eviction policy NAME is leaked to a 'static str so INFO/ServerInfo can
@@ -487,28 +481,6 @@ pub fn run_server_observed(
     // per-shard store construction in `fresh_shard_store`; the store rounds it UP to a power
     // of two. A process-global boot fact like `policy_name`, off the command hot path.
     STORE_SLOTS_PER_DB.store(config.slots_per_db as usize, Ordering::Relaxed);
-
-    // #391 PR-5 RECEIVER SERVE GATE: a streamed-handoff RECEIVER boot must NOT serve any client
-    // command until the cross-shard cutover has COMMITTED (all shards). Flip the process-global serve
-    // gate to `false` HERE -- ONCE, at boot, before any shard spawns or the acceptor starts -- so the
-    // NEW rejects every client command with `-LOADING` (the top-of-`route_and_dispatch` gate) until
-    // the PR-4 `Committed` flip (`upgrade::commit::begin_serving_on_commit`). The condition is EXACTLY
-    // PR-2's receiver gate (`handoff_role == receiver` AND a `handoff_socket`); a normal (sender /
-    // no-socket) boot leaves the gate `true`, so the default datapath is BYTE-UNCHANGED and
-    // `is_serving()` is never taken. The orchestrator that actually spawns the sibling in this role
-    // (and keeps its acceptor closed until the flip) is PR-6; until then this branch is dormant on
-    // every real deployment.
-    if config.handoff_role == ironcache_config::HandoffRole::Receiver
-        && config.handoff_socket.is_some()
-    {
-        set_serving(false);
-        // #638 slice-4 RECEIVER FLIP BARRIER: install the cross-shard flip barrier sized to the shard
-        // count, ONCE, before any shard spawns. Each shard, on its OWN cutover commit (adopt), reports
-        // to it (`report_receiver_shard_committed`); the LAST shard to commit performs the single
-        // all-or-nothing `set_serving(true)` flip -- never the FIRST shard while a sibling shard is
-        // still not committed. A normal (non-receiver) boot never installs it, so the gate is absent.
-        install_receiver_flip_barrier(config.shards.max(1));
-    }
 
     // The cluster node id (CLUSTER_CONTRACT.md #70), leaked to a 'static str at boot exactly
     // like `policy_name`. It is resolved ONCE at the run_server level (NOT per shard) so it is
@@ -776,6 +748,9 @@ pub fn run_server_observed(
     // handles); `None` when persistence is off so INFO renders the honest persistence-disabled
     // section and the gauges report 0.
     let persist_stats = persist.as_ref().map(|p| p.stats());
+    // `None` unless this is the new process of a live upgrade.
+    let arrival =
+        Arrival::begin(config, persist.as_ref(), &accept_gate).map_err(anyhow::Error::msg)?;
 
     // What the memory of the node consists of (PROD-SAFETY #1/#2, ADR-0034): ONE per node, shared by
     // `Arc`. Every shard adds what it counts, and publishes the allocator's figure from its
@@ -901,18 +876,7 @@ pub fn run_server_observed(
     // shards == 1 every key is home-owned, so the queues carry no traffic and the path is
     // byte-identical to before this layer (verified by the coordinator_stage1 parity test).
     let total = config.shards.max(1);
-    let (inbox, data_rxs) = coordinator::build_inboxes(total);
-    // The #638 slice-3 per-shard CUTOVER CONTROL channels: a DEDICATED mpsc PER shard (separate from
-    // the data inbox, so a SIGUSR1-driven cutover trigger never queues behind cross-shard traffic).
-    // The senders go out on `BootHandles` for the in-server cutover host to deliver on; each receiver
-    // rides into its shard's drain loop, paired with the shard's data receiver.
-    let (cutover_control, cutover_rxs) = coordinator::build_cutover_control(total);
-    // Pair each shard's (data receiver, cutover-control receiver) by index; `run_shards` moves the
-    // pair to shard `i`'s drain loop, which splits it into the two select arms.
-    let rxs: Vec<(
-        tokio::sync::mpsc::Receiver<coordinator::ShardWork>,
-        tokio::sync::mpsc::Receiver<crate::upgrade::cutover_coord::CutoverStart>,
-    )> = data_rxs.into_iter().zip(cutover_rxs).collect();
+    let (inbox, rxs) = coordinator::build_inboxes(total);
     // A clone of the inbox senders returned in `BootHandles` so the `/metrics` endpoint can SAMPLE
     // each shard's inbox occupancy for the `ironcache_shard_inbox_depth` gauge (#556). Taken here,
     // before `inbox` is cloned into the serve / drain / io_uring closures below, so it is always
@@ -924,6 +888,7 @@ pub fn run_server_observed(
     // the admission budget / policy generation / databases it needs to run remote keyed
     // work; the per-connection serve closure clones the original per connection.
     let drain_ctx = ctx_template.clone();
+    let ctx_for_handles = ctx_template.clone();
 
     // A clone of the persistence handle (created above, before the context) returned in
     // `BootHandles` so the `/metrics` last-save + dirty gauges read the live persistence atomics.
@@ -993,29 +958,24 @@ pub fn run_server_observed(
     // drain loop can LOAD this shard's snapshot file at boot (#58) and shard 0 can host the periodic
     // save timer.
     let drain = {
-        let inbox = inbox.clone();
+        let (inbox, arrival) = (inbox.clone(), arrival.clone());
         // The readiness countdown (OBSERVABILITY.md, #152): MOVED into the drain closure (then cloned
         // per shard via the closure's own `Clone`) so each shard signals one unit AFTER its
         // load-on-boot completes. `None` when the metrics endpoint is off (byte-identical: the drain
         // loop's signal is a no-op). `run_server_observed` does not use `ready` after this point.
         move |index: usize,
-              rxs: (
-            tokio::sync::mpsc::Receiver<coordinator::ShardWork>,
-            tokio::sync::mpsc::Receiver<crate::upgrade::cutover_coord::CutoverStart>,
-        ),
+              rx: tokio::sync::mpsc::Receiver<coordinator::ShardWork>,
               shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>| {
-            // Split the per-shard pair into the data receiver + the #638 slice-3 cutover-control
-            // receiver (the drain loop's 2nd and 3rd select arms).
-            let (rx, cutover_rx) = rxs;
             let ctx = drain_ctx.clone();
             let inbox = inbox.clone();
             let persist = persist.clone();
             let ready = ready.clone();
+            let arrival = arrival.clone();
             // The shutdown flag (the SAME one the signal handler flips) lets shard 0's drain loop
             // save (#139) when a SIGTERM/SIGINT-triggered stop begins, and the others help. `ready`
             // is the per-shard readiness countdown (#152): this shard decrements it once its
             // load-on-boot has finished, so `/readyz` flips to 200 only after EVERY shard loaded.
-            coordinator::run_drain_loop(index, rx, cutover_rx, ctx, inbox, persist, shutdown, ready)
+            coordinator::run_drain_loop(index, rx, ctx, inbox, persist, shutdown, ready, arrival)
         }
     };
 
@@ -1169,7 +1129,9 @@ pub fn run_server_observed(
         runtime: runtime_handle,
         topology,
         inbox: inbox_for_handles,
-        cutover_control,
+        ctx: ctx_for_handles,
+        accept_gate,
+        arrival,
         tls_reload,
     })
 }

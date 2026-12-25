@@ -52,21 +52,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-// #391 PR-2 RECEIVER-role boot substitution. The streamed handoff rides an AF_UNIX socket, so the
-// receive path is unix-only; these types back the receive-load helpers + their socket-pair tests.
-#[cfg(unix)]
-use crate::upgrade::stream::{HandoffError, Shape};
-#[cfg(unix)]
-use ironcache_repl::ReplOffset;
-#[cfg(unix)]
-use ironcache_storage::{AccountingHook, EvictionHook};
-#[cfg(unix)]
-use ironcache_store::ShardStore;
-#[cfg(unix)]
-use std::time::Duration;
-#[cfg(unix)]
-use tokio::io::{AsyncRead, AsyncWrite};
-
 /// The bounded depth of each shard's cross-shard inbound queue (COORDINATOR.md #107).
 ///
 /// A bounded channel gives back-pressure for free: when a shard's queue is full, the
@@ -158,11 +143,13 @@ pub enum ShardWork {
         /// Where to say that it is done.
         done: oneshot::Sender<()>,
     },
+    /// Hand over everything that is here to the new process of a live upgrade.
+    LiveUpgrade(crate::live_upgrade::send::Task),
 }
 
 impl ShardWork {
-    /// What this work touches, so what must not be locked by somebody else when it runs. A session is
-    /// not in here: it asks for its locks itself.
+    /// What this work touches, so what must not be locked by somebody else when it runs. A session and a
+    /// live upgrade are not in here: they ask for their locks themselves.
     fn touches(&self) -> LockSet {
         let mut set = LockSet::default();
         match self {
@@ -185,7 +172,8 @@ impl ShardWork {
             ShardWork::Session(_)
             | ShardWork::Unwatch(_)
             | ShardWork::StopWaiting(_)
-            | ShardWork::Track { .. } => {}
+            | ShardWork::Track { .. }
+            | ShardWork::LiveUpgrade(_) => {}
         }
         set
     }
@@ -384,34 +372,6 @@ pub fn build_inboxes(n: usize) -> (Inbox, Vec<mpsc::Receiver<ShardWork>>) {
     (Inbox::from(senders), receivers)
 }
 
-/// The depth of a per-shard cutover CONTROL channel (#638 slice-3): a single in-flight cutover
-/// trigger per shard is enough (one streamed cutover at a time), and the shard drains it promptly in
-/// its drain loop's 3rd select arm.
-const CUTOVER_CONTROL_DEPTH: usize = 1;
-
-/// Build `n` per-shard CUTOVER CONTROL channels (#638 slice-3): a DEDICATED, bounded `mpsc` PER shard
-/// carrying the [`CutoverStart`](crate::upgrade::cutover_coord::CutoverStart) trigger, SEPARATE from
-/// the data inbox so a SIGUSR1-driven cutover trigger never queues behind cross-shard data traffic
-/// (no head-of-line blocking). Returns the senders (host side, one per shard, held in `BootHandles`
-/// for the in-server cutover host to deliver on) and the matching receivers (one per shard, in shard
-/// order, each moved into that shard's [`run_drain_loop`] alongside its data receiver).
-#[must_use]
-pub fn build_cutover_control(
-    n: usize,
-) -> (
-    Vec<mpsc::Sender<crate::upgrade::cutover_coord::CutoverStart>>,
-    Vec<mpsc::Receiver<crate::upgrade::cutover_coord::CutoverStart>>,
-) {
-    let mut senders = Vec::with_capacity(n);
-    let mut receivers = Vec::with_capacity(n);
-    for _ in 0..n {
-        let (tx, rx) = mpsc::channel(CUTOVER_CONTROL_DEPTH);
-        senders.push(tx);
-        receivers.push(rx);
-    }
-    (senders, receivers)
-}
-
 /// Sample each shard's cross-shard inbox OCCUPANCY (#556, the coordinator back-pressure gauge):
 /// `max_capacity - capacity` per shard, i.e. the number of cross-shard work items currently queued
 /// and not yet drained. Returned in shard-index order (`[i]` is shard `i`'s inbox).
@@ -449,21 +409,17 @@ pub fn inbox_depths(inbox: &Inbox) -> Vec<u64> {
 /// interleaved connection task can borrow freely (the same contract the expiry timer
 /// follows). See the module docs.
 // This is the per-shard boot sequence + the steady-state AND post-shutdown drain loops in one
-// function (they share every captured handle); it sits at the line budget by nature, so the #391
-// PR-2 receiver-role branch tips it just over -- allow it, matching the house style for the other
-// long boot/serve functions (serve.rs / replica_attach.rs). The #638 slice-3 cutover-control
-// receiver adds the 8th argument, so allow the arg count too.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
+// function (they share every captured handle).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub async fn run_drain_loop(
     shard_index: usize,
     mut rx: mpsc::Receiver<ShardWork>,
-    mut cutover_rx: mpsc::Receiver<crate::upgrade::cutover_coord::CutoverStart>,
     ctx: ServerContext,
     inbox: Inbox,
     persist: Option<Arc<crate::persist::PersistState>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     ready: Option<Arc<crate::metrics_http::ReadyState>>,
+    arrival: Option<Arc<crate::live_upgrade::new::Arrival>>,
 ) {
     // The runtime TIMER seam (ADR-0003) the shutdown-flag poll below arms; imported at the top of
     // the fn (not mid-body) so clippy's items-after-statements stays happy.
@@ -493,38 +449,25 @@ pub async fn run_drain_loop(
     crate::serve::adopt_process_memory_gauge(&ctx.process_memory);
     crate::serve::ensure_shard_started(&ctx, &inbox, shard_index);
 
-    // #391 PR-2 RECEIVER-ROLE BOOT SUBSTITUTION (see [`resolve_receive_role`]): when this process was
-    // booted as the streamed-handoff receiver, THIS shard PULLS + INSTALLS its store over the socket
-    // instead of loading from disk. `Ok(false)` on the DEFAULT path (the common case, and every
-    // non-unix build), so the disk-load block below runs exactly as today (one cheap branch). A
-    // receive FAILURE returns `Err(())`: we install nothing and return WITHOUT signaling this shard
-    // ready, so `/readyz` never reports a half-loaded receiver as ready (data-safe; PR-6 turns this
-    // into an explicit unserving abort/exit).
-    let Ok(received) = resolve_receive_role(&ctx, persist.as_ref(), shard_index).await else {
-        return;
-    };
-
-    // PERSISTENCE LOAD-ON-BOOT (#58): when a data_dir is configured, THIS shard loads ITS OWN keys
-    // from the committed snapshot into its store BEFORE the drain loop services any remote work and
-    // before the shard accepts connections (the drain loop is spawned ahead of the serve loop). A
-    // missing / torn / wrong-version file loads NOTHING. With persistence OFF (`None`) this whole block is
-    // skipped, so the boot path is byte-unchanged. The store borrow is taken + released inside the
-    // synchronous load (no `.await` held across it). SKIPPED in the receiver role (`received`): the
-    // store was already installed from the stream above, so a disk load would clobber it.
-    if let Some(persist) = persist.as_ref() {
-        if !received {
-            load_shard_on_boot(&ctx, persist, shard_index);
-        }
+    // THE DATA of this shard, BEFORE the drain loop services any remote work and before the shard accepts
+    // connections (the drain loop is spawned ahead of the accept loop). In a live upgrade the old process
+    // sends it. Otherwise, when a data_dir is configured (#58), this shard loads ITS OWN keys from the
+    // committed snapshot; a missing / torn / wrong-version file loads NOTHING. The store borrow is taken +
+    // released inside the synchronous call (no `.await` held across it).
+    if let Some(arrival) = &arrival {
+        arrival.take_over(&ctx, shard_index);
+    } else if let Some(persist) = &persist {
+        load_shard_on_boot(&ctx, persist, shard_index);
+    }
+    if let Some(persist) = persist.as_ref().filter(|_| shard_index == 0) {
         // LASTSAVE seed (durability footgun fix #2): once, on shard 0, seed the node-level last-save
         // time from the LOADED snapshot's `dump.manifest` save timestamp, so `LASTSAVE` and the INFO
         // `rdb_last_save_time` reflect the on-disk snapshot the node booted from instead of `0` (an
         // operator's "snapshot stale" monitor would otherwise misfire the instant the node boots). A
         // missing / torn manifest (nothing loaded) leaves it at `0`. Shard 0 is the single seed point
-        // (one manifest read), mirroring shard 0 hosting the periodic-save timer. A receiver saves what
-        // it has received, and that sets the time.
-        if shard_index == 0 && !received {
-            persist.seed_last_save_from_manifest();
-        }
+        // (one manifest read), mirroring shard 0 hosting the periodic-save timer. After a live upgrade
+        // the time is there already: all of it was saved.
+        persist.seed_last_save_from_manifest();
         // The PERIODIC SAVE timer (#58 save policy) is hosted on SHARD 0 only (one timer per node,
         // not N). It is spawned whenever PERSISTENCE is enabled (a data_dir exists) and reads the
         // LIVE save policy from the runtime overlay (`ctx.runtime.save_policy()`) each tick, so a
@@ -534,22 +477,18 @@ pub async fn run_drain_loop(
         // persistence-off node (no data_dir -> no PersistState) still has NO timer at all. Shard
         // 0's executor (this drain loop) is the natural home-core host for the fan-out (it OWNS the
         // inbox passed here).
-        if shard_index == 0 {
-            spawn_periodic_save(ctx.clone(), inbox.clone(), Arc::clone(persist));
-        }
+        spawn_periodic_save(ctx.clone(), inbox.clone(), Arc::clone(persist));
     }
-    // Mark this shard's load-on-boot done, also if it got its data from a stream: a stop before that has
-    // nothing to save. TMPFS HANDOFF CLEANUP (#390): the shard that drives the node-wide countdown to
-    // zero removes the ephemeral tmpfs handoff staging dir (a no-op unless THIS boot loads from tmpfs).
-    // Placed AFTER the shard-0 seed above, so the durable LASTSAVE seed reads the staging manifest
-    // BEFORE cleanup can remove it (shard 0's decrement is required for the count to reach zero, so the
-    // seed always precedes any cleanup).
-    if let Some(persist) = persist.as_ref() {
+    // Mark this shard's data complete: a stop before that has nothing to save. TMPFS HANDOFF CLEANUP
+    // (#390): the shard that drives the node-wide countdown to zero removes the ephemeral tmpfs handoff
+    // staging dir (a no-op unless THIS boot loads from tmpfs). Placed AFTER the shard-0 seed above, so the
+    // durable LASTSAVE seed reads the staging manifest BEFORE cleanup can remove it (shard 0's decrement
+    // is required for the count to reach zero, so the seed always precedes any cleanup).
+    if let Some(persist) = &persist {
         persist.note_shard_loaded();
     }
     // READINESS SIGNAL (OBSERVABILITY.md, #152): this shard has now finished its load-on-boot --
-    // either `load_shard_on_boot` restored its snapshot above (persistence on), or there was nothing
-    // to load (persistence off, the `if let` was skipped). Decrement the per-shard readiness
+    // either it has got its data above, or there was none (persistence off). Decrement the per-shard readiness
     // countdown so `/readyz` reports 200 only AFTER every shard reaches this point, never while a
     // snapshot restore is still in flight (k8s would otherwise route to an empty/partial keyspace).
     // This MUST come after the load above and before the drain loop services any work. `None` when
@@ -613,29 +552,13 @@ pub async fn run_drain_loop(
     let hard_cap_ticks: u32 = 50;
     let (mut idle_ticks, mut total_ticks): (u32, u32) = (0, 0);
     let mut stopping = false;
-    // The #638 slice-3 CUTOVER CONTROL arm is live until its channel closes. `cutover_open` gates the
-    // 3rd select branch so a closed control channel (the host senders dropped at process teardown)
-    // DISABLES the arm rather than busy-looping on `recv()` returning `None`.
-    let mut cutover_open = true;
     loop {
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            // COMMITTED-CUTOVER FAST EXIT (#638): on a committed streamed cutover the NEW already durably
-            // promoted this shard's state@E (the receiver saves it BEFORE it sends Served), so another save
-            // would only DELAY the handoff exit (holding the quiesced client connections past the fast
-            // drain) for zero durability gain. Skip it and exit(0) immediately -- the handoff already
-            // succeeded, the exit is the last step. The normal SIGINT/SIGTERM stop does NOT set this flag.
-            let handed_over = ironcache_runtime::bootstrap::is_cutover_exit();
-            if handed_over && shard_index == 0 {
-                tracing::info!(
-                    "ironcache: committed-cutover fast exit (state@E already promoted by the NEW) -> exit 0"
-                );
-                std::process::exit(0);
-            }
             if shard_index == 0 && !stopping {
                 // Clients that wait in a blocking command would hold up the stop.
                 ctx.clients.nudge_all();
             }
-            let leave = match persist.as_ref().filter(|_| !handed_over) {
+            let leave = match &persist {
                 Some(persist) => {
                     if let Some(shard_zero) = shard_zero.as_ref().filter(|_| !stopping) {
                         shard_zero.start(&inbox, &ctx);
@@ -663,17 +586,6 @@ pub async fn run_drain_loop(
                     None => return,
                 }
             }
-            // THE #638 SLICE-3 CUTOVER CONTROL ARM (the 3rd branch): a `CutoverStart` delivered by the
-            // in-server cutover host spawns THIS shard's per-shard cutover task on THIS shard's
-            // LocalSet, CONCURRENTLY with the drain loop + connection tasks (the shard KEEPS SERVING
-            // through Phase 1). Separate from the data inbox above, so the trigger never queues behind
-            // cross-shard traffic. A closed channel (`None`) disables the arm to avoid a busy loop.
-            maybe_cut = cutover_rx.recv(), if cutover_open => {
-                match maybe_cut {
-                    Some(start) => spawn_shard_cutover(&ctx, shard_index, start),
-                    None => cutover_open = false,
-                }
-            }
             () = rt.timer(poll) => {
                 if stopping {
                     idle_ticks = idle_ticks.saturating_add(1);
@@ -682,91 +594,6 @@ pub async fn run_drain_loop(
             }
         }
     }
-}
-
-/// Spawn THIS shard's per-shard cutover TASK on its OWN LocalSet (#638 slice-3), wiring the tested
-/// [`run_shard_cutover_task`](crate::upgrade::cutover_coord::run_shard_cutover_task) (slice 2) into
-/// the live shard. Invoked by the drain loop's 3rd select arm when the in-server cutover host delivers
-/// a [`CutoverStart`](crate::upgrade::cutover_coord::CutoverStart):
-///
-/// 1. RE-ADOPT the host-accepted handoff stream onto THIS shard's tokio runtime (the host converted it
-///    to a reactor-free `std` stream so it could cross the thread; the re-adopted tokio stream is now
-///    reactor-bound to this shard and never crosses a thread again -- design risk 4).
-/// 2. Build the `ensure` ring-install seam (`ensure_shard_ring` + `shard_store`), run as the task's
-///    FIRST synchronous action so the observer ring is present before `freeze_cut` latches `F`. It
-///    reuses the raft/replica ring when present (idempotent), so a raft node is never double-installed.
-/// 3. `spawn_local` the task so it runs CONCURRENTLY with the drain loop + connection tasks: the shard
-///    KEEPS SERVING through Phase 1. The `!Send` store/ring/stream never leave this thread; only the
-///    `Send` `CutoverCoord` (inside `start`) coordinates the cross-shard barrier.
-///
-/// `now` is read from THIS shard's Env clock (the determinism seam, ADR-0003); the replid is the
-/// node's per-boot repl history token when present (raft mode), else a zero sentinel (a non-raft node
-/// has no replication identity, and the receiver ignores the HELLO replid on adopt).
-#[cfg(unix)]
-fn spawn_shard_cutover(
-    ctx: &ServerContext,
-    shard_index: usize,
-    start: crate::upgrade::cutover_coord::CutoverStart,
-) {
-    let crate::upgrade::cutover_coord::CutoverStart {
-        coord,
-        shard,
-        chunk_max,
-        stream,
-    } = start;
-    // Step 1: re-adopt the host-accepted std stream onto THIS shard's runtime.
-    let stream = match tokio::net::UnixStream::from_std(stream) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(
-                shard = shard_index,
-                error = %e,
-                "ironcache: could not adopt the per-shard cutover handoff stream; skipping this \
-                 shard's cutover (the host barrier fail-closes to Abort)"
-            );
-            return;
-        }
-    };
-    let now = UnixMillis(shard_env().borrow().now_unix_millis());
-    let replid = ctx
-        .repl_history_id
-        .unwrap_or_else(|| ironcache_repl::ReplId::from_bytes([0u8; 20]));
-    let shape = Shape::new(ctx.databases, ctx.layout());
-    // Step 2: the ring-install seam, captured into the task (run as its FIRST synchronous action).
-    let ensure_ctx = ctx.clone();
-    let ensure = move || {
-        let ring = crate::serve::ensure_shard_ring(&ensure_ctx, shard_index);
-        let store = shard_store(
-            ensure_ctx.databases,
-            ensure_ctx.info.maxmemory_policy,
-            crate::serve::scan_reserved_bits(ensure_ctx.shards),
-        );
-        (store, ring)
-    };
-    // Step 3: spawn the !Send task on this shard's LocalSet (concurrent with serving). Detach the
-    // JoinHandle (drop it): the fire-and-forget task runs the cutover to its own commit/abort
-    // independently of the drain loop (dropping the handle does NOT cancel a spawned tokio task).
-    drop(tokio::task::spawn_local(
-        crate::upgrade::cutover_coord::run_shard_cutover_task(
-            coord, shard, shape, stream, ensure, replid, now, chunk_max,
-        ),
-    ));
-    tracing::info!(
-        shard = shard_index,
-        "ironcache: streamed cutover started on this shard (Phase 1 runs while still serving)"
-    );
-}
-
-/// Off unix there is NO streamed cutover (the handoff rides an AF_UNIX socket), so
-/// [`CutoverStart`](crate::upgrade::cutover_coord::CutoverStart) is uninhabited and this is
-/// unreachable; it exists to keep the drain loop's 3rd select arm uniform across platforms.
-#[cfg(not(unix))]
-fn spawn_shard_cutover(
-    _ctx: &ServerContext,
-    _shard_index: usize,
-    start: crate::upgrade::cutover_coord::CutoverStart,
-) {
-    match start {}
 }
 
 /// Process ONE received [`ShardWork`] on the owning shard's drain loop: run its request(s), send the
@@ -893,6 +720,9 @@ pub(crate) fn run_shard_work(
         } => {
             tracking::set(&client, tracking.as_deref());
             let _ = done.send(());
+        }
+        ShardWork::LiveUpgrade(task) => {
+            ironcache_runtime::TokioRuntime::new().spawn_on_shard(task.run(ctx.clone()));
         }
     }
     follow_up(ctx, inbox, shard_index, held);
@@ -1142,18 +972,11 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     // dispatch_remote_* refuses a mis-routed command defensively.
     let cmd_upper = crate::serve::ascii_upper(request.command());
 
-    // -- THE `-LOADING` WRITE-QUIESCE GATE ON THE CROSS-SHARD PATH (#391, Decision 2 Option C). A
-    // write to a key THIS shard OWNS but that a SIBLING home core received is dispatched HERE (via
-    // the inbox), NOT through this shard's `route_and_dispatch`, so the quiesce must ALSO reject it
-    // on the OWNING shard -- BEFORE `dispatch_remote_keyed` reaches the store's write funnel and
-    // assigns a ring offset. Without this second gate a cross-shard write could land above this
-    // shard's latched cut offset E during the brief window where the owner is quiesced but the
-    // sender's home shard is not yet (the flag is PER-SHARD, so the two do not flip atomically). It
-    // reads THIS (owning) shard's core-local flag on THIS shard's thread: one predictable-not-taken
-    // bool load on the default path, short-circuiting the write classifier. Nothing that comes here is
-    // being queued in a MULTI (a transaction's commands are sent once it runs), so the classifier
-    // runs with `in_multi = false` / no staged batch. Reads pass straight through, and so does a
-    // session, which had its turn when it got its locks.
+    // -- NO WRITES AT THE MOMENT, for what comes from another shard. The router of that shard has asked the same
+    // before it sent this, but shards don't stop their writes at the same instant, so the shard that has the key
+    // has to ask itself. Nothing that comes here is being queued in a MULTI (a transaction's commands are sent
+    // once it runs), so the classifier runs with `in_multi = false` / no staged batch. Reads pass straight
+    // through, and so does a session, which had its turn when it got its locks.
     if !in_session
         && crate::serve::is_shard_closed()
         && ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[])
@@ -2171,263 +1994,6 @@ fn load_shard_on_boot(
              ceiling and the eviction policy could not free enough); the node is over budget"
         );
     }
-
-    // #391 PR-6 DURABLE-RECOVERY MERGE (W2): when this boot loaded from a PROMOTED streamed-cutover
-    // dir, the bulk above is state@F; MERGE the bounded promoted delta log `(F, E]` so the recovered
-    // store is state@E -- exactly what a NEW that crashed AFTER `Commit` must come back with (the
-    // cutover promotes bulk + delta together, and today's loader read only the bulk). A normal
-    // (non-cutover) `data_dir` has NO delta file, so this is a cheap existence probe that no-ops and
-    // the default boot is byte-unchanged. Single-node upgrade keeps the shard layout, so shard N's
-    // delta aligns with shard N's bulk. A torn delta is logged LOUDLY (fail-closed: the tail is not
-    // half-applied) but does not block boot (matching the bulk loader's lenient torn-file posture).
-    let shard_u32 = u32::try_from(shard_index).unwrap_or(u32::MAX);
-    if crate::upgrade::commit::has_promoted_delta(load_dir, shard_u32) {
-        let mut store = store_rc.borrow_mut();
-        match crate::upgrade::commit::replay_promoted_delta(&mut store, load_dir, shard_u32, now) {
-            Ok(applied) if applied > 0 => tracing::info!(
-                shard = shard_index,
-                applied,
-                "ironcache: merged promoted streamed-cutover delta log (recovered state@E)"
-            ),
-            Ok(_) => {}
-            Err(e) => tracing::error!(
-                shard = shard_index,
-                error = %e,
-                "ironcache: promoted streamed-cutover delta log is torn; recovered the bulk only \
-                 (state@F). This is a NEW-crash-after-commit recovery with a corrupt tail."
-            ),
-        }
-    }
-}
-
-/// #391 PR-2: the RECEIVER-role boot decision for [`run_drain_loop`], resolving to whether the shard's
-/// store was loaded over the streamed-handoff socket (vs. the default disk load).
-///
-/// Returns:
-/// - `Ok(false)` when this process is NOT the streamed-handoff receiver (no `handoff_socket`, or the
-///   default sender role) -- the caller then takes the unchanged disk load. This is the common path
-///   and the ONLY one a default deployment (or any non-unix build) ever takes.
-/// - `Ok(true)` when this shard's store was pulled over the socket and INSTALLED (adopted) into its
-///   thread-local store on the fully verified, cutover-acked path.
-/// - `Err(())` when the receive FAILED at any point: NOTHING was installed (the live store handle is
-///   untouched) and the caller must abort this shard's boot WITHOUT serving or signaling readiness.
-///
-/// SCOPE (PR-2 is the LOAD + install only): a received shard MUST NOT start serving client traffic
-/// yet. The global serving gate + the serve-flip are PR-5, and the orchestrator that spawns the
-/// sibling (and keeps its client acceptor closed until the flip) is PR-6; no live deployment enters
-/// receive mode before PR-6 wires that spawn, so this path is dormant until then.
-///
-/// The streamed handoff is AF_UNIX-only, so the receive machinery is `#[cfg(unix)]`; on other
-/// platforms the sibling stub always returns `Ok(false)` (disk load).
-#[cfg(unix)]
-async fn resolve_receive_role(
-    ctx: &ServerContext,
-    persist: Option<&Arc<crate::persist::PersistState>>,
-    shard_index: usize,
-) -> Result<bool, ()> {
-    let Some(plan) = crate::upgrade::drive::HandoffPlan::receiver_from_config(&ctx.boot) else {
-        return Ok(false); // not the receiver -> the caller takes the unchanged disk load.
-    };
-    match receive_shard_from_handoff(ctx, persist, &plan, shard_index).await {
-        Ok(final_offset) => {
-            // #638 slice-4 RECEIVER FLIP BARRIER: THIS shard committed (its store was received +
-            // adopted). Report the commit to the process-global cross-shard flip barrier; the LAST
-            // shard to report performs the single all-or-nothing `set_serving(true)` flip, so the
-            // sibling begins serving only AFTER every shard committed -- never on the first shard's
-            // commit while a sibling shard is still receiving (which would serve a not-ready store).
-            crate::serve::report_receiver_shard_committed();
-            tracing::info!(
-                shard = shard_index,
-                final_offset = final_offset.0,
-                "ironcache: shard loaded via streamed handoff (receiver role); store installed"
-            );
-            Ok(true)
-        }
-        Err(e) => {
-            // Data-safe abort: NOTHING is installed (the live store handle is untouched) and this
-            // shard does NOT report a commit, so the cross-shard flip barrier never reaches N and the
-            // process-global serve gate stays `false` -- the sibling never serves a partial keyspace.
-            tracing::error!(
-                shard = shard_index,
-                error = %e,
-                "ironcache: streamed-handoff receive-load FAILED; installing nothing (data-safe \
-                 abort, shard left unready + node kept unserving via the flip barrier)."
-            );
-            Err(())
-        }
-    }
-}
-
-/// The non-unix stub of [`resolve_receive_role`]: the streamed handoff rides an AF_UNIX socket, so on
-/// a non-unix build there is never a receiver role -- this always resolves to `Ok(false)` (disk load),
-/// keeping the boot path byte-unchanged there.
-#[cfg(not(unix))]
-async fn resolve_receive_role(
-    _ctx: &ServerContext,
-    _persist: Option<&Arc<crate::persist::PersistState>>,
-    _shard_index: usize,
-) -> Result<bool, ()> {
-    Ok(false)
-}
-
-/// #391 PR-2 / #638: connect to the handoff socket for THIS shard and pull its store into the
-/// thread-local [`ShardStoreImpl`], adopting ONLY on the fully verified, cutover-COMMITTED path.
-///
-/// The receiver dials the sender's node-local socket (retrying while it is not yet bound, bounded by
-/// the plan timeout), then drives the **PR-4 commit protocol** (bulk -> `BulkStaged` -> delta ->
-/// `Prepared` -> await `Commit`/`Abort` -> `Served`) via [`receive_shard_into`] into a FRESH store
-/// (offset-gated apply, `first == F+1` contiguity, `applied == final_offset`, CRC + [`Shape`] verified
-/// inside the transport). Only a COMMITTED result is installed; on ANY error/abort nothing is installed
-/// and the live store is untouched. `now` is read from THIS shard's Env clock (the determinism seam,
-/// ADR-0003), and `make_store` builds the SAME concrete [`ShardStoreImpl`] the live serve path uses, so
-/// the installed store is type-identical.
-///
-/// # Errors
-/// Any [`HandoffError`] from the connect, the staging setup, or the transport (socket error, timeout,
-/// verify/contiguity failure, or a peer abort).
-#[cfg(unix)]
-async fn receive_shard_from_handoff(
-    ctx: &ServerContext,
-    persist: Option<&Arc<crate::persist::PersistState>>,
-    plan: &crate::upgrade::drive::HandoffPlan,
-    shard_index: usize,
-) -> Result<ReplOffset, HandoffError> {
-    let reserved_bits = crate::serve::scan_reserved_bits(ctx.shards);
-    let policy = ctx.info.maxmemory_policy;
-    let dbs = ctx.databases;
-    let store_rc = shard_store(dbs, policy, reserved_bits);
-    let now = UnixMillis(shard_env().borrow().now_unix_millis());
-    // CONNECT to the sender's PER-SHARD handoff socket `<base>.<shard_index>` (#638 PR-1): shard i
-    // binds/connects its own suffixed path so its stream is reactor-bound to shard i and never
-    // crosses a thread (deterministic i<->i pairing). The sender's HELLO still carries the shard id
-    // the transport verifies. The base `plan.socket` stays the well-known rendezvous both ends agree
-    // on; only the per-shard suffix is derived (inside `connect_handoff_for_shard`).
-    tracing::debug!(
-        shard = shard_index,
-        base_socket = %plan.socket.display(),
-        "ironcache: receiver role connecting to per-shard handoff socket (<base>.<shard>) for shard boot-load"
-    );
-    let mut stream =
-        crate::upgrade::drive::connect_handoff_for_shard(&plan.socket, shard_index, plan.timeout)
-            .await?;
-    // The PR-4 receiver needs a per-shard STAGING dir (Refinement A: fsync the bulk state@F + the
-    // bounded delta before `Prepared`). A throwaway per-shard/per-pid dir under the system temp,
-    // removed after the receive regardless of outcome; on COMMIT the store is saved to the `data_dir`.
-    let staging_dir = std::env::temp_dir().join(format!(
-        "ic-cutover-recv-{}-shard-{shard_index}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&staging_dir);
-    let staging = crate::upgrade::commit::Staging::new(&staging_dir)?;
-    let result = receive_shard_into(
-        &mut stream,
-        &store_rc,
-        move || crate::serve::fresh_shard_store(dbs, policy, reserved_bits),
-        Shape::new(dbs, ctx.layout()),
-        now,
-        plan.timeout,
-        &staging,
-        persist.map(|persist| (persist, ctx.shards.max(1))),
-    )
-    .await;
-    // Remove the throwaway staging dir (the durable copy, if any, is already in `data_dir`).
-    let _ = std::fs::remove_dir_all(&staging_dir);
-    result
-}
-
-/// #391 PR-2 / #638 (the testable seam): pull a shard's store from `stream` and, on the fully verified
-/// cutover-COMMITTED path ONLY, INSTALL it as the thread-local store `store_rc`.
-///
-/// This drives the **PR-4 commit protocol** the live SIGUSR1 sender speaks (`run_shard_cutover_task`
-/// -> `sender_phase1_bulk` / `send_delta_await_prepared` / `send_commit` / `await_served`), NOT the
-/// legacy `recv_shard` (which only ever sent `HELLO_ACK` + `CutoverAck` and so DEADLOCKED the live
-/// sender waiting on `BulkStaged` -- the bug the #638 slice-5 real-server acceptance surfaced):
-/// 1. [`receive_shard_to_prepared`](crate::upgrade::commit::receive_shard_to_prepared): recv bulk ->
-///    fsync it to `staging` -> `BulkStaged` -> recv + verify the bounded delta -> fsync it -> `Prepared`.
-/// 2. [`recv_await_commit`](crate::upgrade::stream::recv_await_commit): await the host's cross-shard
-///    `Commit`/`Abort` (the receiver's half of the write-authority transfer -- NOTHING is served before
-///    a `Commit`, so an aborted flip never leaves a half-adopted shard).
-/// 3. On `Commit`: with persistence, save this shard's `state@E`
-///    ([`crate::persist::PersistState::save_takeover`]), so that a NEW crash right after the cutover
-///    cannot lose the adopted keyspace, then `Served` (unblocking the sender's `await_served` so the OLD
-///    drains + exits), then ADOPT the store in ONE statement -- mirroring the HA-7d full-sync atomic swap
-///    so a mid-stream error leaves `store_rc` exactly as it was.
-/// 4. On `Abort` / ANY error: install NOTHING (the live store handle is untouched). The caller does not
-///    report to the receiver flip barrier, so the sibling never serves a partial keyspace.
-///
-/// Generic over the store hooks + stream so it is driven directly over a `UnixStream::pair` in the unit
-/// tests, and concretely over the real socket by [`receive_shard_from_handoff`]. `staging` is the
-/// per-shard Refinement-A staging area; `persist` is there with persistence, along with the number of
-/// shards that receive.
-///
-/// # Errors
-/// Any [`HandoffError`] from the transport; on error nothing is installed.
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)] // the receiver's PR-4 inputs; mirrors the sender primitives.
-async fn receive_shard_into<E, A, S, M>(
-    stream: &mut S,
-    store_rc: &Rc<RefCell<ShardStore<E, A>>>,
-    make_store: M,
-    shape: Shape,
-    now: UnixMillis,
-    timeout: Duration,
-    staging: &crate::upgrade::commit::Staging,
-    persist: Option<(&Arc<crate::persist::PersistState>, usize)>,
-) -> Result<ReplOffset, HandoffError>
-where
-    E: EvictionHook,
-    A: AccountingHook,
-    S: AsyncRead + AsyncWrite + Unpin,
-    M: FnMut() -> ShardStore<E, A>,
-{
-    use crate::upgrade::commit::receive_shard_to_prepared;
-    use crate::upgrade::stream::{ShardCommit, recv_await_commit, send_served};
-
-    // PHASE 1 + 3: recv bulk (fsync to staging, outside the outage) -> BulkStaged -> recv + verify the
-    // bounded delta (fsync) -> Prepared. Bounded so a hung/wedged sender aborts rather than hangs.
-    let (prepared, _entry) = match tokio::time::timeout(
-        timeout,
-        receive_shard_to_prepared(stream, make_store, shape, now, staging),
-    )
-    .await
-    {
-        Ok(res) => res?,
-        Err(_elapsed) => {
-            return Err(HandoffError::Timeout {
-                phase: "recv-shard",
-            });
-        }
-    };
-
-    // AWAIT the host's cross-shard COMMIT/ABORT. On a dropped socket (host crash before Commit) this
-    // fail-closes -> the receiver adopts nothing (no split-brain).
-    let committed = match tokio::time::timeout(timeout, recv_await_commit(stream, prepared)).await {
-        Ok(res) => res?,
-        Err(_elapsed) => {
-            return Err(HandoffError::Timeout { phase: "commit" });
-        }
-    };
-    let loaded = match committed {
-        ShardCommit::Committed(loaded) => *loaded,
-        // The flip aborted (a sibling shard failed, or the host aborted): adopt NOTHING.
-        ShardCommit::Aborted => return Err(HandoffError::Aborted),
-    };
-
-    // SAVE (state@E) BEFORE the OLD exits: it only does that once ALL shards have said `Served`, and the
-    // last one to get here has made the files of all of them the snapshot. A failure must NOT abort the
-    // adopt: the sender has RELEASED authority + sent Commit, so nobody else would serve this data.
-    if let Some((persist, shards)) = persist {
-        persist.save_takeover(&loaded.store, loaded.shard, shards, now);
-    }
-
-    // SERVED: tell the sender the commit landed (its `await_served` returns -> the OLD drains + exits).
-    send_served(stream).await?;
-
-    // ADOPT: install the verified store as THIS shard's thread-local store in one statement. Only
-    // reached on a COMMITTED flip, so the live handle is never left half-populated.
-    let final_offset = loaded.final_offset;
-    *store_rc.borrow_mut() = loaded.store;
-    Ok(final_offset)
 }
 
 /// The coarse poll cadence the periodic-save loop ticks on while the save policy is OFF (or between
@@ -2952,398 +2518,5 @@ mod tests {
     #[should_panic(expected = "at least one shard")]
     fn build_inboxes_rejects_zero() {
         let _ = build_inboxes(0);
-    }
-}
-
-/// #391 PR-2 RECEIVER-role load tests: the boot-substitution install step ([`receive_shard_into`])
-/// driven over a `UnixStream::pair` by the merged PR-1 frozen sender (`send_shard_from_frozen` /
-/// `send_bulk_from_frozen`), in ONE process (no sibling). The data-safety focus: a successful receive
-/// installs EXACTLY the sender's keyspace (value + encoding + absolute TTL) as the thread-local store,
-/// and on ANY error NOTHING is installed (the live store is never left half-populated). The wire-level
-/// contiguity / `first == F+1` / `applied == final_offset` gates live in and are exercised by
-/// `upgrade::stream`; here we prove the ADOPT-ONLY-ON-ACK / DROP-ON-ERROR install contract this PR
-/// adds, plus a real receiver-side verify failure (a db-count mismatch) that installs nothing.
-#[cfg(all(test, unix))]
-mod receiver_load_tests {
-    use super::*;
-    use crate::upgrade::commit::{Staging, send_shard_to_prepared};
-    use crate::upgrade::stream::{await_served, freeze_cut, send_bulk_from_frozen, send_commit};
-    use ironcache_repl::{ReplId, ReplObserver, ReplRing};
-    use ironcache_storage::{ExpireWrite, NewValue, Store};
-    use ironcache_store::SnapshotCursor;
-    use std::collections::HashMap;
-    use tokio::net::UnixStream;
-
-    /// A throwaway per-test staging dir for [`receive_shard_into`] (the receiver now speaks the PR-4
-    /// commit protocol, so every test drives the whole bulk -> Prepared -> Commit -> Served sequence).
-    /// Persistence is off in most of these unit tests -- the adopt is in-memory only -- so `persist` is
-    /// `None`; the staging dir is removed on drop.
-    struct RecvStaging {
-        staging: Staging,
-        dir: std::path::PathBuf,
-    }
-    impl RecvStaging {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "ic-recv-load-{tag}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            let staging = Staging::new(&dir).expect("staging dir");
-            Self { staging, dir }
-        }
-    }
-    impl Drop for RecvStaging {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    /// Drive the FULL PR-4 SENDER half the live SIGUSR1 cutover speaks -- the mirror of
-    /// [`receive_shard_into`]: freeze + bulk -> await BulkStaged -> quiesce + delta -> await Prepared
-    /// (`send_shard_to_prepared`), then `send_commit`, then `await_served`. Pairs against a receiver that
-    /// runs to a COMMIT; the two halves must match (the legacy `send_shard`/`send_cutover` deadlocked the
-    /// PR-4 receiver, the bug the #638 slice-5 acceptance surfaced). Returns the sender's cut offset E.
-    async fn send_shard_commit_served(
-        stream: &mut UnixStream,
-        store: &Rc<RefCell<ShardStore>>,
-        ring: &Rc<RefCell<ReplRing>>,
-        shard: u32,
-    ) -> Result<ReplOffset, HandoffError> {
-        let e = send_shard_to_prepared(stream, store, ring, shard, replid(), NOW, 4).await?;
-        send_commit(stream).await?;
-        await_served(stream).await?;
-        Ok(e)
-    }
-
-    const DBS: u32 = 4;
-    const SHAPE: Shape = Shape::new(DBS, ironcache_server::Layout::ranges(1));
-    const NOW: UnixMillis = UnixMillis(1_000);
-    /// A far-future absolute TTL deadline, so no key lazily expires at [`NOW`] and the tests can assert
-    /// the deadline round-trips VERBATIM (proving no rebase to load time).
-    const TTL_AT: UnixMillis = UnixMillis(NOW.0 + 10_000_000);
-    /// A deadline far above a healthy socket-pair handoff (ms), so the timer never fires on a green run.
-    const GENEROUS: Duration = Duration::from_secs(10);
-
-    fn replid() -> ReplId {
-        ReplId::from_bytes([0xCD; 20])
-    }
-
-    /// A fresh store with an OBSERVED ring installed BEFORE the writes (so every write is tracked as a
-    /// delta `StreamOp`), returned with its ring for the frozen sender.
-    fn observed(dbs: u32) -> (ShardStore, Rc<RefCell<ReplRing>>) {
-        let ring = ReplRing::new(4096, ReplOffset::ZERO);
-        let mut store = ShardStore::new(dbs);
-        store.set_write_observer(ReplObserver::boxed(Rc::clone(&ring)));
-        (store, ring)
-    }
-
-    /// Populate `store` with `n` keys spread across databases, mixing INT-encodable and RAW values
-    /// (so the round-trip proves ENCODING fidelity) and giving every third key an ABSOLUTE TTL.
-    fn populate(store: &mut ShardStore, n: u32) {
-        for i in 0..n {
-            let db = i % DBS;
-            let key = format!("k{i}");
-            let val = if i % 2 == 0 {
-                format!("{}", i * 7) // an integer string -> int encoding
-            } else {
-                format!("val-{i}") // a non-numeric string -> raw encoding
-            };
-            let exp = if i % 3 == 0 {
-                ExpireWrite::Set(TTL_AT)
-            } else {
-                ExpireWrite::Clear
-            };
-            store.upsert(
-                db,
-                key.as_bytes(),
-                NewValue::Bytes(val.as_bytes()),
-                exp,
-                NOW,
-            );
-        }
-    }
-
-    /// Dump a store's whole keyspace as `(db, key) -> encoded-KvObj`. The encoded bytes carry value +
-    /// type + encoding + ABSOLUTE TTL, so map equality proves full-fidelity convergence in ONE assert.
-    fn dump_map(store: &ShardStore, now: UnixMillis) -> HashMap<(u32, Vec<u8>), Vec<u8>> {
-        let mut m = HashMap::new();
-        let dbs = store.databases();
-        let mut c = SnapshotCursor::START;
-        while !c.is_done(dbs) {
-            let (chunk, next) = store.snapshot_chunk(c, 256, now);
-            c = next;
-            for (db, key, kv) in chunk {
-                m.insert((db, key.into_vec()), ironcache_repl::encode_kvobj(&kv));
-            }
-        }
-        m
-    }
-
-    /// Dump a store's whole keyspace as `(db, key) -> KvObj` (to read an absolute-TTL deadline back).
-    fn kv_map(
-        store: &ShardStore,
-        now: UnixMillis,
-    ) -> HashMap<(u32, Vec<u8>), ironcache_store::KvObj> {
-        let mut m = HashMap::new();
-        let dbs = store.databases();
-        let mut c = SnapshotCursor::START;
-        while !c.is_done(dbs) {
-            let (chunk, next) = store.snapshot_chunk(c, 256, now);
-            c = next;
-            for (db, key, kv) in chunk {
-                m.insert((db, key.into_vec()), kv);
-            }
-        }
-        m
-    }
-
-    /// SUCCESS: a full frozen handoff installs EXACTLY the sender's keyspace as the thread-local store
-    /// -- value + encoding + absolute TTL -- and REPLACES the whole store (a pre-existing sentinel is
-    /// gone), adopting through the sender's exact cut offset.
-    #[tokio::test(flavor = "current_thread")]
-    async fn receive_role_load_installs_exact_keyspace_with_encoding_and_ttl() {
-        crate::serve::unquiesce_shard(); // defensive: fresh thread-local serve gate.
-        let (src_bare, ring) = observed(DBS);
-        let src = Rc::new(RefCell::new(src_bare));
-        populate(&mut src.borrow_mut(), 40);
-
-        // The receiver's live store handle, pre-seeded with a STALE sentinel to prove the install
-        // REPLACES the whole store (adopt, not merge).
-        let mut recv_store = ShardStore::new(DBS);
-        recv_store.upsert(
-            0,
-            b"sentinel",
-            NewValue::Bytes(b"stale"),
-            ExpireWrite::Clear,
-            NOW,
-        );
-        let store_rc = Rc::new(RefCell::new(recv_store));
-
-        let rs = RecvStaging::new("install-exact");
-        let (mut a, mut b) = UnixStream::pair().expect("socket pair");
-        // The receiver now speaks PR-4; drive the matching PR-4 sender (bulk -> Prepared -> Commit ->
-        // Served), NOT the legacy `send_shard_from_frozen` (which would deadlock the commit await).
-        let sender = send_shard_commit_served(&mut a, &src, &ring, 0);
-        let receiver = receive_shard_into(
-            &mut b,
-            &store_rc,
-            || ShardStore::new(DBS),
-            SHAPE,
-            NOW,
-            GENEROUS,
-            &rs.staging,
-            None,
-        );
-        let (sres, rres) = tokio::join!(sender, receiver);
-
-        let final_off = sres.expect("sender completes");
-        let recv_off = rres.expect("receiver installs the store");
-        assert_eq!(
-            recv_off, final_off,
-            "the receiver adopted through the sender's exact cut offset"
-        );
-
-        // The installed store equals the sender's keyspace across value + encoding + absolute TTL.
-        let want = dump_map(&src.borrow(), NOW);
-        let got = dump_map(&store_rc.borrow(), NOW);
-        assert_eq!(
-            got, want,
-            "installed store == sender keyspace (value + encoding + absolute TTL)"
-        );
-        // The stale sentinel is GONE: the install replaced the whole store, it did not merge.
-        assert!(
-            store_rc.borrow_mut().read(0, b"sentinel", NOW).is_none(),
-            "install REPLACED the whole thread-local store (sentinel gone), not merged"
-        );
-        // An absolute TTL deadline survived VERBATIM (k0 carries TTL_AT; no rebase to load time).
-        let kv = kv_map(&store_rc.borrow(), NOW);
-        assert_eq!(
-            kv.get(&(0u32, b"k0".to_vec())).and_then(|o| o.expire_at),
-            Some(TTL_AT),
-            "the absolute TTL deadline round-trips verbatim (no rebase)"
-        );
-        crate::serve::unquiesce_shard(); // the PR-4 sender permanently quiesced; tidy the thread-local.
-    }
-
-    /// DROP-ON-ERROR (mid-stream): the sender streams the BULK then DROPS the socket WITHOUT the
-    /// cutover, so the receiver's cutover read hits EOF after a partial load. NOTHING is installed --
-    /// the live store keeps its pre-existing keyspace exactly (never left half-populated).
-    #[tokio::test(flavor = "current_thread")]
-    async fn receive_role_load_drops_store_on_midstream_error() {
-        let (mut src, ring) = observed(DBS);
-        populate(&mut src, 40);
-
-        // Pre-seed the receiver's live store with a known keyspace that MUST survive a failed receive.
-        let mut recv_store = ShardStore::new(DBS);
-        recv_store.upsert(
-            0,
-            b"keep",
-            NewValue::Bytes(b"safe"),
-            ExpireWrite::Clear,
-            NOW,
-        );
-        let store_rc = Rc::new(RefCell::new(recv_store));
-        let before = dump_map(&store_rc.borrow(), NOW);
-
-        let rs = RecvStaging::new("drop-midstream");
-        let (mut a, mut b) = UnixStream::pair().expect("socket pair");
-        // The sender ships the BULK (chunk_max = 1 -> many frames, a real partial transfer), then DROPS
-        // `a` BEFORE the PR-4 commit sequence; the receiver then sees EOF mid-stream (either its
-        // BulkStaged reply cannot flush or the delta read hits EOF) and aborts -- adopting NOTHING.
-        let sender = async move {
-            let (frozen, cut) = freeze_cut(&mut src, &ring);
-            let _ = send_bulk_from_frozen(&mut a, &frozen, 0, SHAPE, replid(), cut, NOW, 1).await;
-            // `a` drops here (no delta / Commit) -> the receiver's read hits EOF mid-stream.
-        };
-        let receiver = receive_shard_into(
-            &mut b,
-            &store_rc,
-            || ShardStore::new(DBS),
-            SHAPE,
-            NOW,
-            GENEROUS,
-            &rs.staging,
-            None,
-        );
-        let ((), rres) = tokio::join!(sender, receiver);
-
-        assert!(
-            rres.is_err(),
-            "a mid-stream drop (bulk received, no cutover) aborts the receive-load"
-        );
-        assert_eq!(
-            dump_map(&store_rc.borrow(), NOW),
-            before,
-            "the live store is UNCHANGED on a mid-stream error (never left half-populated)"
-        );
-        assert_eq!(
-            store_rc
-                .borrow_mut()
-                .read(0, b"keep", NOW)
-                .unwrap()
-                .as_bytes(),
-            b"safe",
-            "the pre-existing keyspace survives the failed receive intact"
-        );
-    }
-
-    /// FAIL-CLOSED VERIFY: a receiver expecting more databases than the sender advertises aborts the
-    /// receive at the HELLO (before any key is loaded), installing NOTHING. This exercises a real
-    /// receiver-side verification failure (the db-count gate) end-to-end through the install seam.
-    #[tokio::test(flavor = "current_thread")]
-    async fn receive_role_load_fail_closed_on_db_count_mismatch_installs_nothing() {
-        crate::serve::unquiesce_shard(); // defensive: fresh thread-local serve gate.
-        let (src_bare, ring) = observed(DBS);
-        let src = Rc::new(RefCell::new(src_bare));
-        populate(&mut src.borrow_mut(), 12);
-
-        // The receiver expects TWICE the sender's database count.
-        let mut recv_store = ShardStore::new(DBS * 2);
-        recv_store.upsert(
-            0,
-            b"keep",
-            NewValue::Bytes(b"safe"),
-            ExpireWrite::Clear,
-            NOW,
-        );
-        let store_rc = Rc::new(RefCell::new(recv_store));
-        let before = dump_map(&store_rc.borrow(), NOW);
-
-        let rs = RecvStaging::new("fail-closed-dbcount");
-        let (mut a, mut b) = UnixStream::pair().expect("socket pair");
-        // The PR-4 sender streams the HELLO; the receiver rejects the db-count at the HELLO (before any
-        // key), so the sender observes the abort at `await_bulk_staged` and NOTHING is installed.
-        let sender = send_shard_commit_served(&mut a, &src, &ring, 0);
-        let receiver = receive_shard_into(
-            &mut b,
-            &store_rc,
-            || ShardStore::new(DBS * 2),
-            Shape::new(DBS * 2, ironcache_server::Layout::ranges(1)),
-            NOW,
-            GENEROUS,
-            &rs.staging,
-            None,
-        );
-        let (sres, rres) = tokio::join!(sender, receiver);
-
-        assert!(
-            rres.is_err(),
-            "a db-count mismatch fails the receive-load closed"
-        );
-        assert!(sres.is_err(), "the sender observes the receiver's abort");
-        assert_eq!(
-            dump_map(&store_rc.borrow(), NOW),
-            before,
-            "a fail-closed verify installs NOTHING (the live store is untouched)"
-        );
-    }
-
-    /// Hand over a shard with one key to a process that saves to `persist`.
-    async fn hand_over(persist: &Arc<crate::persist::PersistState>, shard: u32, shards: usize) {
-        let (src, ring) = observed(DBS);
-        let src = Rc::new(RefCell::new(src));
-        let key = format!("key-of-{shard}");
-        let value = NewValue::Bytes(b"v");
-        src.borrow_mut()
-            .upsert(0, key.as_bytes(), value, ExpireWrite::Clear, NOW);
-        let store = Rc::new(RefCell::new(ShardStore::new(DBS)));
-        let rs = RecvStaging::new(&format!("saved-{shard}"));
-        let (mut a, mut b) = UnixStream::pair().unwrap();
-        let receiver = receive_shard_into(
-            &mut b,
-            &store,
-            || ShardStore::new(DBS),
-            SHAPE,
-            NOW,
-            GENEROUS,
-            &rs.staging,
-            Some((persist, shards)),
-        );
-        let sender = send_shard_commit_served(&mut a, &src, &ring, shard);
-        let (sent, received_up_to) = tokio::join!(sender, receiver);
-        sent.expect("the sender hears that the shard is taken over");
-        received_up_to.expect("the shard is taken over");
-        assert_eq!(store.borrow().len(), 1);
-        crate::serve::unquiesce_shard();
-    }
-
-    /// The files of all shards become the snapshot together, once the last one is there. If one is
-    /// missing, the snapshot of the old process stays.
-    #[tokio::test(flavor = "current_thread")]
-    async fn what_a_process_takes_over_is_saved_as_a_whole_or_not_at_all() {
-        let dir = std::env::temp_dir().join(format!("ic-recv-saved-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        ironcache_persist::write_manifest(&dir, 5, 0, Vec::new()).unwrap();
-        let save_id = || ironcache_persist::read_manifest(&dir).unwrap().save_id;
-
-        let persist = Arc::new(crate::persist::PersistState::in_dir(dir.clone()));
-        // Written by the old process since the new one has started.
-        ironcache_persist::write_manifest(&dir, 6, 0, Vec::new()).unwrap();
-        hand_over(&persist, 0, 2).await;
-        assert_eq!(save_id(), 6, "one shard is missing");
-        assert!(
-            persist.try_begin_save().is_none(),
-            "no other save meanwhile"
-        );
-        hand_over(&persist, 1, 2).await;
-        let manifest = ironcache_persist::read_manifest(&dir).unwrap();
-        assert_eq!((manifest.save_id, manifest.total_keys()), (7, 2));
-        assert_eq!(persist.last_save(), NOW.0 / 1_000);
-        assert!(persist.try_begin_save().is_some());
-
-        // Shard 1 cannot write its file.
-        let persist = Arc::new(crate::persist::PersistState::in_dir(dir.clone()));
-        hand_over(&persist, 0, 2).await;
-        std::fs::create_dir_all(dir.join("dump-shard-1-8.icss/in-the-way")).unwrap();
-        hand_over(&persist, 1, 2).await;
-        assert_eq!(save_id(), 7, "still the snapshot from before");
-        assert!(!dir.join("dump-shard-0-8.icss").exists());
-        assert!(dir.join("dump-shard-0-7.icss").exists());
-        assert!(!persist.stats.last_bgsave_ok());
-        assert!(persist.try_begin_save().is_some());
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

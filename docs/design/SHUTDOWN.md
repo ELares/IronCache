@@ -75,7 +75,7 @@ there is no cross-core stop barrier:
    admission accounting in ADMISSION.md #137, just biased to zero), so the
    in-flight set can only shrink.
 2. **Refuse writes.** With a `data_dir`, newly arriving write commands are rejected
-   with `-LOADING`, the error that a streamed cutover uses, because clients know that
+   with `-LOADING`, the error that a live upgrade uses as well, because clients know that
    they have to try again after it. So every write that a client got an `OK` for is in
    the snapshot. After a signal this starts at once; for `SHUTDOWN` it starts right
    before the snapshot and ends if the save fails. Reads continue. Without a
@@ -96,6 +96,9 @@ there is no cross-core stop barrier:
 With a `data_dir` the save (5) does not wait for the connections (4), and the process
 ends as soon as the save is done: an idle connection must not eat up the time that the
 save may need.
+
+A live upgrade (LIVE_UPGRADE.md) that is under way does not keep anybody from stopping the server. The process
+that serves ends the new one first, and then does all this.
 
 The save needs all shards, so none of them leaves before it is over. Shard 0 makes it
 and tells the others. They cannot tell by themselves that they are no longer needed:

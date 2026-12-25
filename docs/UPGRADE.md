@@ -2,12 +2,14 @@
 
 This is the operator procedure for replacing a running IronCache binary with a new
 version WITHOUT dropping the working set or refusing client connections, and for
-rolling back a bad one. It covers the two supported upgrade shapes:
+rolling back a bad one. It covers the supported upgrade shapes:
 
 - **Single node** via the systemd socket-activation handoff (#389 `LISTEN_FDS`, #390
-  SAVE-to-durable-dir, #391 streamed restart, #388 lossless write-freeze). systemd holds
+  SAVE-to-durable-dir, #388 lossless write-freeze). systemd holds
   the listening socket open across the restart, so clients queue in the kernel backlog
   instead of getting `ECONNREFUSED`.
+- **Single node, live**: a new process takes over from the running one, which serves until the
+  new one has all the data.
 - **HA cluster** (raft-governance mode) via a controlled replica failover (#392 / HA-8):
   promote an in-sync replica, upgrade the demoted node, repeat.
 
@@ -25,6 +27,7 @@ peer of `docs/RUNBOOK.md` (symptom-to-action) and `DEPLOY.md` (install / config)
 |---------|----------------|-----------|
 | One node, no persistence | none available (data is in-memory) | [Single node](#single-node-rolling-upgrade); accept the cold working set, or add persistence first |
 | One node + `data_dir` + `ironcache.socket` | socket-activation handoff | [Single node](#single-node-rolling-upgrade) -- zero refused connections, warm restart |
+| One node that cannot wait until its data is loaded again, and has memory for it twice | a second process | [Live upgrade](#live-upgrade-sigusr1), with or without a `data_dir` |
 | A raft cluster (`cluster_mode = raft`) with replicas | replica failover | [HA cluster](#ha-cluster-rolling-upgrade) -- ownership moves off the node before you touch it |
 | A Kubernetes StatefulSet (the Helm chart) | per-node availability gap (no-replica default), or out-of-band failover-freeze | [Kubernetes](#kubernetes-helm-rolling-upgrades) -- the native rollout has no failover-before-drain hook |
 
@@ -317,101 +320,98 @@ To call the upgrade off, set the policy again (`CONFIG SET save "900 1"`, or wha
 and send `CLIENT UNPAUSE`. Do the same if the tool was killed half way: `CONFIG GET save` shows
 whether the policy is off.
 
-### In-server streamed live cutover (SIGUSR1, #391/#638) -- opt-in via `handoff_socket`
+### Live upgrade (SIGUSR1)
 
-The default upgrade above SWAPS the binary and RESTARTS the process (the socket-activation
-handoff keeps the listen queue open across the brief restart). An alternative shape keeps
-the OLD process SERVING while it streams its live keyspace to a freshly spawned sibling
-(a re-exec of the server binary in receiver role) and flips write authority at a single
-committed linearization point -- no restart, no acknowledged-write loss, and no
-orphaned-backlog RST because the sibling INHERITS the OLD's client listen fd. Both the
-commit path and the abort path are verified end to end by the real two-process acceptance
-tests (`crates/ironcache/tests/upgrade_streamed_sigusr1.rs` asserts a COMPLETED commit
-with zero acked-write loss, no RST, a sub-second write stall, and OLD `exit(0)`;
-`crates/ironcache/tests/upgrade_streamed_cutover.rs` drives the orchestrator primitives;
-both are Linux-gated `#[ignore]` acceptance runs, not default-CI gates). The receiver boot
-path drives the full commit protocol (`receive_shard_into` in
-`crates/ironcache/src/coordinator.rs`: bulk -> `BulkStaged` -> delta -> `Prepared` ->
-await `Commit`/`Abort` -> `Served`; only a COMMITTED shard is ever installed).
+What is above restarts the server, and after that it needs some time to load its data: about 2.4 seconds for
+1 GB. In a live upgrade the old process serves its clients until a new one has everything. Then writes are
+refused with `-LOADING` for some milliseconds, every connection is closed once, and whoever connects again
+gets the new process. Nothing that the server has said `OK` to is lost, also without a `data_dir`. How this
+works is in [design/LIVE_UPGRADE.md](design/LIVE_UPGRADE.md).
 
-**Prerequisites:**
+**What it needs**
 
-- `handoff_socket` is configured on the running server (TOML `handoff_socket = "..."` or
-  `IRONCACHE_HANDOFF_SOCKET`; `Config::handoff_socket` in
-  `crates/ironcache-config/src/lib.rs`) -- a node-local AF_UNIX rendezvous path both the
-  OLD and the sibling agree on. Without it, SIGUSR1 is logged and IGNORED (the server
-  keeps serving). This is the whole opt-in gate (`HandoffPlan::from_config` in
-  `crates/ironcache/src/upgrade/drive.rs`).
-- `data_dir` is OPTIONAL: when configured, the NEW saves everything it has taken over BEFORE
-  the OLD exits (so a crash of the NEW right after the cutover cannot lose the adopted
-  keyspace); without it the adopt is in-memory-only, matching a non-persistent node's steady
-  state (`PersistState::save_takeover`). The OLD waits for a running save before it starts the
-  cutover, and does not save during it. If that save is not over within 30 s, there is no
-  cutover, and the OLD keeps serving.
-- A node of a cluster (`cluster_mode` `static` or `raft`) has to run 2026.1224 or later
-  already. Before that, its shards had other keys than now (ADR-0025), and a shard hands its keys to
-  the one with the same number. The NEW refuses them and logs `the old and the new process divide
-  the keys among their shards in different ways, so this upgrade needs a restart`. The OLD keeps
-  serving. A server without a cluster can be upgraded from an older version.
-- Unix only (the handoff rides an AF_UNIX socket + fork/exec), and the single-listener
-  default acceptor; the shard-owners N-listener fd-array inherit is a documented follow-up
-  (`start_cutover` in `crates/ironcache/src/main.rs` passes the FIRST client listener fd).
+- Both versions are 2026.1224 or later. Restart the server once to get there from an older one.
+- Free memory for the data once more, and a quarter on top. The server refuses if there is less, but with the
+  packaged systemd unit it cannot see that, so look yourself (`free -m`). With a `data_dir`, there also has to be room
+  on the disk for a second snapshot.
+- `handoff_socket` in the configuration of the running server. This is the path of a unix socket, through which the
+  new process gets the data. Every server needs its own. It has to be in a folder where only the user of the server
+  can create files, because the new process trusts whoever is there.
+- A server that is not in a raft cluster and not in the mode `shard-owners`.
+- Nobody may wait for the end of the process to start another one, or to stop everything else. In a container that is
+  the case for the first process. supervisord, runit, s6, daemontools and launchd do it, too. The server
+  recognizes them, except for launchd, and refuses. systemd is fine if the unit has `NotifyAccess=main`.
 
-**The trigger** is **SIGUSR1** to the running server pid (`wait_for_signal` ->
-`SignalOutcome::Cutover` in `crates/ironcache/src/serve_signal.rs`; `drive_cutover` in
-`crates/ironcache/src/main.rs`). A plain `SIGTERM`/`SIGINT` still does the unchanged
-graceful stop:
+The packaged unit has that, and a folder for the socket. So this is all that is missing (`systemctl edit
+ironcache`, then restart the server once):
 
-```sh
-# the running server must have handoff_socket configured; then:
-kill -USR1 "$(redis-cli INFO server | sed -n 's/^process_id://p' | tr -d '\r')"
+```ini
+[Service]
+Environment=IRONCACHE_HANDOFF_SOCKET=/run/ironcache/upgrade.sock
 ```
 
-**What COMMIT looks like** (log lines verbatim from `drive_cutover` in `main.rs`):
+A unit of your own needs `NotifyAccess=main` and `RuntimeDirectory=ironcache`.
+
+**How to do it**
+
+1. Check the new binary: its signature, and `./ironcache check` with the options and the environment of the
+   server.
+2. Keep a copy of the old binary, and put the new one in its place in one step. (A program that is running
+   must not be written to.)
+
+   ```sh
+   cp /usr/local/bin/ironcache /usr/local/bin/ironcache.old
+   install -m0755 ./ironcache /usr/local/bin/ironcache.new
+   mv /usr/local/bin/ironcache.new /usr/local/bin/ironcache
+   ```
+
+3. Send the signal:
+
+   ```sh
+   systemctl kill -s USR1 ironcache
+   # or, without systemd:
+   kill -USR1 "$(redis-cli INFO server | sed -n 's/^process_id://p' | tr -d '\r')"
+   ```
+
+4. Look into the log. This is how it ends, with the time without writes in milliseconds:
+
+   ```
+   INFO ironcache: live upgrade: the new process has everything bytes=... took_ms=... without_writes_ms=...
+   INFO ironcache: the new process has taken over -> exit 0
+   INFO ironcache: this process has taken over from the old one
+   ```
+
+   `INFO server` has another `process_id`, and the new `ironcache_version`.
+
+To go back, put the old binary in its place again and send the signal once more.
+
+`ironcache upgrade` cannot do this: it always restarts the server. If the configuration that it reads has a
+`handoff_socket`, it says so and does nothing.
+
+**If it does not work**, the old process goes on as if nothing had happened, and says why:
 
 ```
-INFO ironcache: streamed cutover COMMITTED; the new sibling now serves on the inherited listener. Draining in-flight connections and exiting.
+ERROR ironcache: no live upgrade, this process goes on as before why=...
 ```
 
-The sibling serves on the SAME port (it adopted the inherited listen fd) and the OLD
-drains briefly and `exit(0)`s -- the commit exit uses the SHORT cutover drain grace and
-SKIPS the redundant save-on-exit (the NEW already durably promoted the state), so the
-client-visible write stall is SUB-SECOND (asserted by the acceptance test via the
-`ironcache-env` clock seam). A client that sees `-LOADING` or a closed connection during
-the flip reconnects and lands on the NEW.
+For example, there may not be enough memory, or the new process does not start: then it has said more itself,
+right before that. Clients have not noticed anything, except when it was in the last step already: then writes
+were refused for up to 40 seconds.
 
-**What ABORT looks like** -- fail-safe toward keep-serving; the OLD never exits and writes
-resume:
+**What is different afterwards**
 
-```
-WARN ironcache: streamed cutover aborted; the OLD keeps serving
-WARN ironcache: streamed cutover did not commit; resuming service (the OLD keeps serving). Waiting for the next signal.
-```
+- The new process has read the configuration again. So this is also a way to change settings that need a restart.
+  Some have to stay the same: `databases`, `bind`, `port`, and whether the server is a node of a cluster. If
+  one of them is different, there is no live upgrade. The number of shards stays the same until the next restart,
+  whatever the configuration says.
+- As after a restart, everything is gone that was changed in the running server only, like `CONFIG SET`, or
+  `ACL SETUSER` without `ACL SAVE`, and so are the statistics and the slow log.
+- What belonged to a connection is gone together with it: subscriptions, a `MULTI` that had not come to its `EXEC`,
+  and the wait of a blocking command.
+- A server that was started in a terminal goes on in the background.
 
-A host-side error (rather than a clean abort) logs at ERROR:
-`ironcache: streamed cutover ended without a confirmed commit (degraded standby, W3); NOT
-exiting. Operator recovery: restart the OLD or the NEW.` And with no `handoff_socket`
-configured the signal is a no-op:
-`ironcache: SIGUSR1 cutover requested but no handoff_socket is configured; ignoring (the
-server keeps serving)`.
-
-**CLI selection (no `--streamed` flag exists).** On a node whose config has
-`handoff_socket` set, `ironcache upgrade` AUTO-SELECTS the streamed path: it validates the
-streamed configuration and reports `streamed live-cutover selected: handoff socket ...`,
-and deliberately does NOT run the default destructive swap+restart (which would kill the
-live process the cutover hands off from) -- see `cmd_upgrade` -> `cmd_upgrade_streamed` in
-`crates/ironcache/src/main.rs`. The actual trigger remains the `kill -USR1` above, sent to
-the running server. Corollary: a node with `handoff_socket` configured cannot be driven
-through the default swap + restart via `ironcache upgrade` on that config.
-
-**Composition with socket activation.** The sibling adopts the inherited fd through the
-SAME `adopt_listener_fd` path the systemd socket-activation boot uses; the orchestrator
-passes it at a well-known fd via `IRONCACHE_HANDOFF_LISTEN_FD`, which `listener_for`
-checks BEFORE the `LISTEN_FDS` and self-bind paths (`crates/ironcache-runtime/src/tokio_rt.rs`).
-So the never-closed-listener guarantee holds whether the OLD self-bound its listener or
-adopted a systemd socket-activation fd -- in the latter case the inherited duplicate IS the
-systemd-owned socket, and the listen queue is still never closed. A default boot (no
-handoff env) is byte-unchanged.
+No save runs during a live upgrade. With a `data_dir`, the new process has saved everything before it takes
+over.
 
 ---
 
@@ -740,8 +740,7 @@ After any upgrade, confirm the NEW binary is the one serving:
 
    `uptime_in_seconds` (and the `ironcache_uptime_seconds` gauge on `/metrics`,
    `render_prometheus` in `crates/ironcache-observe/src/lib.rs`) resetting toward zero
-   PROVES a real restart happened. (A COMMITTED streamed cutover also resets it: the
-   sibling is a new process.)
+   PROVES a real restart happened, or a live upgrade: there is a new process after both.
 
 2. **Readiness.** `/readyz` returns `200` only once load-on-boot finished for every shard
    AND (in raft mode) a leader is recognized; otherwise `503` with
@@ -842,12 +841,10 @@ rot as the code moves; symbols are greppable.
 |------|-----------------|
 | `ironcache check` output | `cmd_check` in `crates/ironcache/src/main.rs` |
 | `ironcache upgrade` flags/defaults | `UpgradeArgs` in `crates/ironcache/src/cli.rs`; `cmd_upgrade` in `crates/ironcache/src/main.rs` |
-| Streamed-cutover CLI selection (no `--streamed` flag) | `cmd_upgrade` -> `cmd_upgrade_streamed` in `crates/ironcache/src/main.rs` |
-| SIGUSR1 trigger + COMMIT/ABORT log lines | `wait_for_signal` in `crates/ironcache/src/serve_signal.rs`; `drive_cutover` / `start_cutover` in `crates/ironcache/src/main.rs` |
-| Receiver commit protocol | `receive_shard_into` / `receive_shard_from_handoff` in `crates/ironcache/src/coordinator.rs` |
-| The NEW saves what it has taken over | `PersistState::save_takeover` in `crates/ironcache/src/persist.rs` |
-| Streamed-cutover acceptance (commit + abort, zero loss, no RST, sub-second stall) | `crates/ironcache/tests/upgrade_streamed_sigusr1.rs`, `crates/ironcache/tests/upgrade_streamed_cutover.rs` |
-| Sibling spawn + inherited-listener no-RST | `spawn_receiver_sibling` in `crates/ironcache/src/upgrade/orchestrator.rs` |
+| Live upgrade: its log lines and time limits | `crates/ironcache/src/live_upgrade/old.rs`, `new.rs` |
+| Live upgrade: when the server refuses | `check` and `Surroundings` in `crates/ironcache/src/live_upgrade/start.rs`; `obstacle` in `mod.rs` |
+| Live upgrade: what has to stay the same | `settings` in `crates/ironcache/src/live_upgrade/mod.rs` |
+| Live upgrade: clients notice only this | `crates/ironcache/tests/live_upgrade.rs` |
 | Socket-activation adopt/self-bind | `listener_for` / `adopt_listener_fd` in `crates/ironcache-runtime/src/tokio_rt.rs` |
 | Socket-activation boot log (#562) | `crates/ironcache/src/sockact_log.rs`; `classify` / `Activation::boot_summary` in `crates/ironcache-runtime/src/listen_fds.rs` |
 | `ironcache.socket` `ListenStream`/`Backlog`/`ReusePort`/`FileDescriptorName=resp` | `packaging/ironcache.socket`; `resp_listener_fd` in `crates/ironcache-runtime/src/listen_fds.rs` |
@@ -868,4 +865,3 @@ rot as the code moves; symbols are greppable.
 | #530 `refuse_empty_start_on_version_mismatch` key | `Config::refuse_empty_start_on_version_mismatch` in `crates/ironcache-config/src/lib.rs` |
 | Versions of the snapshot format | `MANIFEST_VERSION_BASE` / `MANIFEST_VERSION_DELTA` in `crates/ironcache-persist/src/format.rs`; `VERSION` / `VERSION_WITH_LONG_RECORDS` in `crates/ironcache-persist/src/data.rs` |
 | `cluster_mode`, `data_dir`, `handoff_socket`, save points | `Config::cluster_mode` / `Config::data_dir` / `Config::handoff_socket` in `crates/ironcache-config/src/lib.rs` |
-</content>
