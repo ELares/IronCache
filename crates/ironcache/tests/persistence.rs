@@ -123,6 +123,48 @@ async fn cmd_line(client: &mut TcpStream, args: &[&str]) -> Vec<u8> {
     out
 }
 
+/// Send all `commands` in one go and return the replies.
+async fn all_at_once(client: &mut TcpStream, commands: &[&[&str]]) -> String {
+    use std::fmt::Write as _;
+    let mut frames = String::new();
+    // Long replies can come in several parts. That of PING is the end.
+    for args in commands.iter().chain(&[&["PING"][..]]) {
+        write!(frames, "*{}\r\n", args.len()).unwrap();
+        for arg in *args {
+            write!(frames, "${}\r\n{arg}\r\n", arg.len()).unwrap();
+        }
+    }
+    client.write_all(frames.as_bytes()).await.unwrap();
+    let mut replies = String::new();
+    while !replies.ends_with("+PONG\r\n") {
+        let part = read_one(client).await;
+        assert!(!part.is_empty(), "closed after {replies}");
+        replies.push_str(std::str::from_utf8(&part).unwrap());
+    }
+    replies
+}
+
+/// A field of `INFO persistence`.
+async fn info_field(client: &mut TcpStream, name: &str) -> String {
+    let info = all_at_once(client, &[&["INFO", "persistence"]]).await;
+    let mut lines = info.lines();
+    let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+    value
+        .unwrap_or_else(|| panic!("no {name} in {info}"))
+        .to_owned()
+}
+
+/// Wait until the field `name` of `INFO persistence` is 0.
+async fn until_zero(client: &mut TcpStream, name: &str) {
+    for tries in 0.. {
+        if info_field(client, name).await == "0" {
+            return;
+        }
+        assert!(tries < 500, "{name} stays above 0");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The expected bulk-string reply for `val`.
 fn bulk(val: &str) -> Vec<u8> {
     format!("${}\r\n{}\r\n", val.len(), val).into_bytes()
@@ -763,26 +805,118 @@ async fn bgsave_cow_serves_inplace_writes_and_reloads_consistently() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// With NO data_dir, persistence is OFF: SAVE/BGSAVE are the persistence-disabled no-op success
-/// fallbacks, LASTSAVE is 0, and no files are written. This is the default byte-unchanged posture.
+/// Without a data_dir nothing can be saved, and SAVE and BGSAVE say so. LASTSAVE is 0.
 #[tokio::test(flavor = "current_thread")]
-async fn persistence_off_is_noop_and_writes_no_files() {
+async fn without_a_data_dir_a_save_is_an_error() {
     use ironcache::test_support::run_server_for_test;
     let port = free_port();
     let server = run_server_for_test(port, 2);
     let mut c = connect_retry(port).await;
     set(&mut c, "k", "v").await;
-    // The persistence-disabled fallbacks: SAVE -> +OK, BGSAVE -> ack, LASTSAVE -> :0.
-    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
-    assert_eq!(
-        cmd1(&mut c, "BGSAVE").await,
-        b"+Background saving started\r\n"
-    );
+    let refused = b"-ERR nothing was saved: this server has no data_dir, so persistence is off\r\n";
+    for save in [&["SAVE"][..], &["BGSAVE"], &["SAVE", "HANDOFF"]] {
+        assert_eq!(cmd(&mut c, save).await, refused, "{save:?}");
+    }
     assert_eq!(cmd1(&mut c, "LASTSAVE").await, b":0\r\n");
-    // The data is still served (in-memory), but nothing is persisted (no data_dir).
+    // The data is still served (in-memory).
     assert_eq!(get_raw(&mut c, "k").await, bulk("v"));
     drop(c);
     server.shutdown_and_join().unwrap();
+}
+
+/// SAVE and BGSAVE while another save runs are an error, because the running one may have begun before the
+/// client's last writes. INFO shows that a save runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_save_during_another_one_is_an_error() {
+    let dir = temp_data_dir("busy");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    set(&mut c, "k", "v").await;
+    for second in [&["SAVE"][..], &["BGSAVE"], &["BGSAVE", "SCHEDULE"]] {
+        // All in one go, so that they come while the first save is still busy with its files.
+        let answers = all_at_once(&mut c, &[&["BGSAVE"], second, &["INFO", "persistence"]]).await;
+        let first_two =
+            "+Background saving started\r\n-ERR Background save already in progress\r\n";
+        assert!(answers.starts_with(first_two), "{second:?}: {answers}");
+        assert!(
+            answers.contains("rdb_bgsave_in_progress:1\r\n"),
+            "{answers}"
+        );
+        for tries in 0.. {
+            if info_field(&mut c, "rdb_bgsave_in_progress").await == "0" {
+                break;
+            }
+            assert!(tries < 500, "the save does not end");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(info_field(&mut c, "rdb_last_bgsave_status").await, "ok");
+    }
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    for wrong in [&["BGSAVE", "NOW"][..], &["BGSAVE", "SCHEDULE", "NOW"]] {
+        assert_eq!(cmd(&mut c, wrong).await, b"-ERR syntax error\r\n");
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// SAVE cannot be in a transaction. For a BGSAVE, the save begins when the transaction is over. LASTSAVE is
+/// like any other command.
+#[tokio::test(flavor = "current_thread")]
+async fn a_save_in_a_transaction_does_what_it_says() {
+    let dir = temp_data_dir("multi");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    assert_eq!(cmd1(&mut c, "MULTI").await, b"+OK\r\n");
+    let refused = b"-ERR Command not allowed inside a transaction\r\n";
+    assert_eq!(cmd1(&mut c, "SAVE").await, refused);
+    assert!(cmd1(&mut c, "EXEC").await.starts_with(b"-EXECABORT "));
+
+    assert_eq!(cmd1(&mut c, "MULTI").await, b"+OK\r\n");
+    assert_eq!(cmd1(&mut c, "BGSAVE").await, b"+QUEUED\r\n");
+    assert_eq!(cmd(&mut c, &["BGSAVE", "NOW"]).await, b"+QUEUED\r\n");
+    assert!(!dir.join("dump.manifest").exists());
+    assert_eq!(
+        cmd1(&mut c, "EXEC").await,
+        b"*2\r\n+Background saving scheduled\r\n-ERR syntax error\r\n"
+    );
+    for tries in 0.. {
+        if cmd1(&mut c, "LASTSAVE").await != b":0\r\n" {
+            break;
+        }
+        assert!(tries < 500, "it has not saved");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(dir.join("dump.manifest").exists());
+    let last_save = cmd1(&mut c, "LASTSAVE").await;
+    assert_ne!(last_save, b":0\r\n");
+    assert_eq!(cmd1(&mut c, "MULTI").await, b"+OK\r\n");
+    assert_eq!(cmd1(&mut c, "LASTSAVE").await, b"+QUEUED\r\n");
+    assert_eq!(
+        cmd1(&mut c, "EXEC").await,
+        [b"*1\r\n", &last_save[..]].concat()
+    );
+
+    // The two keys are on different shards. The save comes after both writes.
+    until_zero(&mut c, "rdb_bgsave_in_progress").await;
+    let transaction: [&[&str]; 5] = [
+        &["MULTI"],
+        &["SET", "a", "1"],
+        &["BGSAVE"],
+        &["SET", "b", "2"],
+        &["EXEC"],
+    ];
+    let replies = all_at_once(&mut c, &transaction).await;
+    let results = "*3\r\n+OK\r\n+Background saving scheduled\r\n+OK\r\n+PONG\r\n";
+    assert!(replies.ends_with(results), "{replies}");
+    until_zero(&mut c, "rdb_changes_since_last_save").await;
+    let saved = ironcache_persist::read_manifest(&dir).unwrap().entries;
+    assert_eq!(saved.iter().map(|shard| shard.keys).sum::<u64>(), 2);
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// H2 REGRESSION: with `requirepass` set, the persistence-command interception is AUTH-GATED. An
@@ -1123,7 +1257,185 @@ async fn stopping_the_shards_saves_without_a_save_command() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Count the committed delta files (`dump-shard-<n>-delta-<epoch>.icsd`) present in `dir`.
+/// The names of the files in `dir`, sorted.
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Start a server on `dir` and check that all `keys` have `value`. `dir` is deleted at the end.
+async fn assert_loads(dir: std::path::PathBuf, shards: usize, keys: usize, value: &str) {
+    let port = free_port();
+    let server = run_persist_server_for_test(port, shards, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    let size = cmd1(&mut c, "DBSIZE").await;
+    assert_eq!(size, format!(":{keys}\r\n").into_bytes());
+    for i in 0..keys {
+        assert_eq!(get_raw(&mut c, &format!("k{i}")).await, bulk(value), "k{i}");
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A save that fails leaves the snapshot before it complete, even if only its very last step has failed.
+/// It leaves no files behind either.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_save_leaves_the_snapshot_before_it() {
+    const KEYS: usize = 60;
+    let dir = temp_data_dir("failed-save");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 3, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    for i in 0..KEYS {
+        set(&mut c, &format!("k{i}"), "old").await;
+    }
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    let saved = files_in(&dir);
+    assert_eq!(
+        saved.len(),
+        4,
+        "one file per shard, and the manifest: {saved:?}"
+    );
+
+    for i in 0..KEYS {
+        set(&mut c, &format!("k{i}"), "new").await;
+    }
+    // The manifest cannot be written.
+    let in_the_way = dir.join("dump.manifest.tmp");
+    std::fs::create_dir_all(in_the_way.join("x")).unwrap();
+    let reply = cmd1(&mut c, "SAVE").await;
+    assert!(reply.starts_with(b"-ERR"), "{reply:?}");
+    std::fs::remove_dir_all(&in_the_way).unwrap();
+    assert_eq!(files_in(&dir), saved);
+
+    // As if the server had crashed now.
+    let copy = temp_data_dir("failed-save-copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    for name in files_in(&dir) {
+        std::fs::copy(dir.join(&name), copy.join(&name)).unwrap();
+    }
+    assert_loads(copy, 2, KEYS, "old").await;
+
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    assert_eq!(files_in(&dir).len(), 4, "only those of the last save");
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    assert_loads(dir, 3, KEYS, "new").await;
+}
+
+/// Older versions used the same file names for every save. Such a snapshot loads, with another number of
+/// shards, too, and the first save replaces it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_snapshot_of_an_older_version_loads_and_is_replaced() {
+    const KEYS: usize = 60;
+    let dir = temp_data_dir("older-version");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 3, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    for i in 0..KEYS {
+        set(&mut c, &format!("k{i}"), "v").await;
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    let mut manifest = ironcache_persist::read_manifest(&dir).unwrap();
+    for entry in &mut manifest.entries {
+        let old_name = format!("dump-shard-{}.icss", entry.shard);
+        std::fs::rename(dir.join(&entry.file), dir.join(&old_name)).unwrap();
+        entry.file = old_name;
+    }
+    std::fs::write(dir.join("dump.manifest"), manifest.encode()).unwrap();
+
+    // It saves when it stops.
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    set(&mut c, "k0", "v").await;
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    let names = files_in(&dir);
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(
+        !names.contains(&"dump-shard-0.icss".to_owned()),
+        "{names:?}"
+    );
+    assert_loads(dir, 3, KEYS, "v").await;
+}
+
+/// What INFO says about loading: `snapshot_load_status` and `snapshots_set_aside`.
+async fn load_status(client: &mut TcpStream) -> (String, String) {
+    (
+        info_field(client, "snapshot_load_status").await,
+        info_field(client, "snapshots_set_aside").await,
+    )
+}
+
+fn status(load: &str, set_aside: &str) -> (String, String) {
+    (load.to_owned(), set_aside.to_owned())
+}
+
+/// The server starts with what is left of a damaged snapshot, and says so. Its saves do not touch the files
+/// of the damaged one. With the good file, everything in it is back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_damaged_snapshot_is_reported_and_kept() {
+    const KEYS: usize = 60;
+    let dir = temp_data_dir("damaged");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 3, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    for i in 0..KEYS {
+        set(&mut c, &format!("k{i}"), "v").await;
+    }
+    assert_eq!(load_status(&mut c).await, status("ok", "0"));
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    let damaged = ironcache_persist::read_manifest(&dir).unwrap().entries[1].clone();
+    let good = std::fs::read(dir.join(&damaged.file)).unwrap();
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 0xFF;
+    std::fs::write(dir.join(&damaged.file), &bad).unwrap();
+    let mut files = files_in(&dir);
+
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    let left = format!(":{}\r\n", KEYS as u64 - damaged.keys);
+    assert_eq!(cmd1(&mut c, "DBSIZE").await, left.into_bytes());
+    assert_eq!(load_status(&mut c).await, status("incomplete", "1"));
+    set(&mut c, "new", "v").await;
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    assert_eq!(load_status(&mut c).await, status("incomplete", "1"));
+    drop(c);
+    server.shutdown_and_join().unwrap();
+
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    assert_eq!(get_raw(&mut c, "new").await, bulk("v"));
+    assert_eq!(load_status(&mut c).await, status("ok", "1"));
+    let kept = files_in(&dir).pop().unwrap();
+    let kept = dir.join(kept);
+    files.insert(0, "README.txt".to_owned());
+    assert_eq!(files_in(&kept), files);
+    assert_eq!(std::fs::read(kept.join(&damaged.file)).unwrap(), bad);
+
+    let repaired = temp_data_dir("repaired");
+    std::fs::remove_dir(&repaired).unwrap();
+    std::fs::rename(&kept, &repaired).unwrap();
+    std::fs::write(repaired.join(&damaged.file), good).unwrap();
+    assert_loads(repaired, 2, KEYS, "v").await;
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    assert_eq!(load_status(&mut c).await, status("ok", "0"));
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Count the committed delta files (`dump-shard-<n>-<base>-delta-<epoch>.icsd`) present in `dir`.
 fn count_delta_files(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir)
         .into_iter()

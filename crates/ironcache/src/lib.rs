@@ -20,6 +20,7 @@ pub mod affinity;
 /// The lines of clients that wait at a shard for an element of a list or a sorted set (`BLPOP` and its
 /// relatives), and how they get it.
 pub mod blocking;
+pub mod boot_snapshot;
 /// What the serve loop needs of the connection to a client, with tokio or io_uring.
 mod connection;
 pub mod coordinator;

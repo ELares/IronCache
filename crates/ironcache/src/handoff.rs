@@ -59,7 +59,7 @@ pub const DEFAULT_TMPFS_DIR: &str = "/dev/shm";
 /// that staged it (never leaked across upgrades).
 pub const HANDOFF_SUBDIR: &str = "ironcache-handoff";
 
-/// The staging directory the handoff snapshot files (`dump-shard-<n>.icss` + `dump.manifest`) are
+/// The staging directory the handoff snapshot files (`dump-shard-<n>-1.icss` + `dump.manifest`) are
 /// written into, under the tmpfs `base`. The single source of truth both the save-side target and
 /// the load-on-boot resolver derive, so they can never disagree on the path.
 #[must_use]

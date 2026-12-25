@@ -1187,26 +1187,13 @@ fn guardrail_ctx(min_required: u32, count: usize) -> ServerContext {
 #[test]
 fn a_failed_save_flips_rdb_last_bgsave_status_to_err() {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
     // A path that cannot be created: its parent is a regular file, so `create_dir_all` fails.
     let blocker = std::env::temp_dir().join(format!("ic-savefail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&blocker);
     let _ = std::fs::remove_file(&blocker);
     std::fs::write(&blocker, b"x").expect("write the blocking file");
     let broken_dir = blocker.join("nested");
-    let persist = Arc::new(crate::persist::PersistState {
-        dir: broken_dir.clone(),
-        handoff_base: None,
-        boot_load_dir: broken_dir,
-        handoff_cleanup_dir: None,
-        shards_pending_load: std::sync::atomic::AtomicUsize::new(1),
-        stats: Arc::new(ironcache_observe::PersistRuntime::new()),
-        save_id: AtomicU64::new(0),
-        saving: AtomicBool::new(false),
-        needs_base: AtomicBool::new(true),
-        handoff_staged: AtomicBool::new(false),
-        final_save: crate::final_save::FinalSave::default(),
-    });
+    let persist = Arc::new(crate::persist::PersistState::in_dir(broken_dir));
     // Before any save the status is ok (Redis parity).
     assert!(persist.stats.last_bgsave_ok(), "default status is ok");
     // `ctx` is unused on the create-dir failure arm (it returns before the shard fan-out); an
@@ -1232,6 +1219,52 @@ fn a_failed_save_flips_rdb_last_bgsave_status_to_err() {
         "a failed save flips rdb_last_bgsave_status to err"
     );
     let _ = std::fs::remove_file(&blocker);
+}
+
+/// A write that comes during a save may not be in it, so afterwards it still counts for the save policy.
+/// Meanwhile `rdb_bgsave_in_progress` says that a save runs.
+#[tokio::test]
+async fn writes_during_a_save_are_unsaved_after_it() {
+    use crate::coordinator::{ShardReply, ShardWork, build_inboxes};
+    use crate::persist::{SaveReply, do_save_all, encode_save_reply};
+    let dir = std::env::temp_dir().join(format!("ic-writes-during-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let persist = std::sync::Arc::new(crate::persist::PersistState::in_dir(dir.clone()));
+    let ctx = guardrail_ctx(0, 0);
+    // The only shard is on another thread, which the test plays.
+    let (inbox, mut shards) = build_inboxes(1);
+    let home = ShardId { index: 1, total: 2 };
+    persist.note_write();
+    persist.note_write();
+
+    let guard = persist.try_begin_save().unwrap();
+    let save = do_save_all(&persist, &inbox, &ctx, home, 0, 1_700_000_000);
+    let shard = async {
+        let Some(ShardWork::Single { reply, .. }) = shards[0].recv().await else {
+            panic!("the shard has to save its keys");
+        };
+        assert!(persist.stats.save_in_progress());
+        persist.note_write();
+        let file = ironcache_persist::format::shard_file_name(0, 1);
+        std::fs::write(dir.join(&file), b"").unwrap();
+        let entry = ironcache_persist::ShardManifestEntry {
+            shard: 0,
+            file,
+            keys: 0,
+            crc: 0,
+        };
+        let _ = reply.send(ShardReply {
+            value: encode_save_reply(&SaveReply::Base(entry)),
+            deltas: ironcache_observe::CounterDeltas::default(),
+        });
+    };
+    let (saved, ()) = tokio::join!(save, shard);
+    saved.unwrap();
+    drop(guard);
+    assert!(!persist.stats.save_in_progress());
+    assert_eq!(persist.last_save(), 1_700_000_000);
+    assert_eq!(persist.dirty(), 1, "only the one during the save");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

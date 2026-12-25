@@ -283,26 +283,6 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // Boot / OS-seam, outside ADR-0003 (the classification is the pure runtime-crate `classify`).
     sockact_log::log_boot_socket_activation();
 
-    // SNAPSHOT FORMAT-VERSION GUARD (#530): before we bind any port, check ONCE (at the node level)
-    // whether the committed on-disk snapshot is a format version THIS binary can read. A dump written
-    // by a NEWER binary (a downgrade / a failed-upgrade rollback) would otherwise be silently ignored
-    // and the node would boot with an EMPTY keyspace -- then the next save could OVERWRITE the newer
-    // dump, losing everything. `check_snapshot_loadable` emits a LOUD `tracing::error!` on such a
-    // mismatch (so it is never silent), and here we FAIL CLOSED (refuse to boot) when the operator
-    // opted in via `refuse_empty_start_on_version_mismatch`. With no `data_dir`, a genuinely absent
-    // dump, or a loadable version this is a no-op (boot is byte-unchanged).
-    if let Some(dir) = cfg.data_dir.as_deref() {
-        if let Err(e) = ironcache_persist::check_snapshot_loadable(dir) {
-            if cfg.refuse_empty_start_on_version_mismatch {
-                return Err(anyhow::Error::new(e).context(
-                    "refusing to boot: the on-disk snapshot has an unsupported format version and \
-                     refuse_empty_start_on_version_mismatch is set (fail closed rather than start \
-                     with an empty keyspace)",
-                ));
-            }
-        }
-    }
-
     // OUT-OF-BAND METRICS / HEALTH (OBSERVABILITY.md, #152; DEFAULT-ON #555). Resolve the effective
     // ops-endpoint bind (the tunability principle): with NO `--metrics-addr` this is the LOCALHOST
     // default (`127.0.0.1:9091`), so `/metrics` + the k8s probes are scrapable out of the box without
@@ -378,14 +358,15 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // (shard 0 exits(0)); on a non-commit it resumes serving and loops back to wait for the next signal
     // (the OLD keeps full authority). A reload rotates a soon-to-expire cert after the operator has
     // replaced the configured cert/key files: no restart, no dropped connections.
+    let persist = handles.persist.as_ref();
     loop {
-        match serve::wait_for_signal(signals.as_mut(), &flag, handles.persist.as_ref()) {
+        match serve::wait_for_signal(signals.as_mut(), &flag, persist) {
             serve::SignalOutcome::Shutdown => break,
             serve::SignalOutcome::Reload => {
                 serve::reload_on_sighup(handles.tls_reload.as_ref());
             }
             serve::SignalOutcome::Cutover => {
-                match drive_cutover(&cfg, &set, &handles.cutover_control) {
+                match drive_cutover(&cfg, &set, &handles.cutover_control, persist) {
                     CutoverAction::SetShutdownFlag => {
                         // The cutover COMMITTED. Mark this as a cutover HANDOFF exit (#638) BEFORE the
                         // shutdown flag: the drain paths then use the SHORT `CUTOVER_DRAIN_GRACE` (the OLD
@@ -415,11 +396,7 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // the process ends as soon as that is over: it does not wait for connections that are still open.
     // After a cutover the NEW has everything already. Without persistence there is nothing to save, and
     // `shutdown_and_join` drives the bounded per-shard drain.
-    let persist = handles
-        .persist
-        .as_deref()
-        .filter(|_| !ironcache_runtime::bootstrap::is_cutover_exit());
-    if let Some(persist) = persist {
+    if let Some(persist) = persist.filter(|_| !ironcache_runtime::bootstrap::is_cutover_exit()) {
         if let Err(reason) = ironcache::final_save::wait(persist) {
             tracing::error!(
                 %reason,
@@ -447,13 +424,18 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
 /// FAIL-SAFE toward keep-serving: NO `handoff_socket` configured, a runtime-build failure, or ANY
 /// host error yields [`CutoverAction::Resume`] (the OLD keeps serving); only a clean COMMIT yields
 /// [`CutoverAction::SetShutdownFlag`]. Crash-simple: an error NEVER exits.
+///
+/// No save runs meanwhile, because the sibling saves to the same directory as soon as it takes over.
 #[cfg(unix)]
 fn drive_cutover(
     cfg: &Config,
     set: &ironcache_runtime::bootstrap::ShardSet,
     control: &[tokio::sync::mpsc::Sender<ironcache::upgrade::cutover_coord::CutoverStart>],
+    persist: Option<&Arc<ironcache::persist::PersistState>>,
 ) -> CutoverAction {
+    use ironcache::upgrade::cutover_coord::drive_sender_cutover_host;
     use ironcache::upgrade::drive::HandoffPlan;
+    use ironcache::upgrade::orchestrator::SenderDecision;
 
     // The OPT-IN gate: with NO `handoff_socket` there is no streamed cutover to run -- log + resume.
     let Some(plan) = HandoffPlan::from_config(cfg) else {
@@ -471,9 +453,37 @@ fn drive_cutover(
         tracing::error!("ironcache: could not build the cutover host runtime; resuming service");
         return CutoverAction::Resume;
     };
-    let result = rt.block_on(run_cutover_host(&plan, set, control));
+    let no_save = match persist {
+        Some(persist) => {
+            let latch = ironcache::persist::wait_to_begin_save(persist, plan.timeout);
+            let Some(guard) = rt.block_on(latch) else {
+                tracing::error!(
+                    "ironcache: no streamed cutover, a save is still running; the OLD keeps serving"
+                );
+                return CutoverAction::Resume;
+            };
+            Some(guard)
+        }
+        None => None,
+    };
+    let result = rt.block_on(async {
+        match start_cutover(&plan, set, control).await {
+            // Drive the cross-shard barrier to a commit-or-abort decision.
+            Ok(host) => drive_sender_cutover_host(host).await,
+            Err(e) => {
+                tracing::error!(error = %e, "ironcache: the streamed cutover could not start");
+                Ok(SenderDecision::Aborted)
+            }
+        }
+    });
+    if let Some(persist) = persist.filter(|_| result.is_err()) {
+        // Some shards may live in the sibling now, and so may the newest snapshot.
+        persist.hand_over();
+    }
     match ironcache::upgrade::cutover_coord::cutover_action(&result) {
         CutoverAction::SetShutdownFlag => {
+            // This process does not save any more.
+            std::mem::forget(no_save);
             tracing::info!(
                 "ironcache: streamed cutover COMMITTED; the new sibling now serves on the inherited \
                  listener. Draining in-flight connections and exiting."
@@ -503,11 +513,13 @@ fn drive_cutover(
     _cfg: &Config,
     _set: &ironcache_runtime::bootstrap::ShardSet,
     _control: &[tokio::sync::mpsc::Sender<ironcache::upgrade::cutover_coord::CutoverStart>],
+    _persist: Option<&Arc<ironcache::persist::PersistState>>,
 ) -> CutoverAction {
     CutoverAction::Resume
 }
 
-/// The #638 slice-3 in-server cutover HOST drive (async, on the main thread's own runtime).
+/// START the #638 slice-3 in-server cutover (async, on the main thread's own runtime), and return the
+/// host's end of it, for the barrier.
 ///
 /// 1. Bind every per-shard handoff listener on THIS (host) runtime BEFORE spawning the sibling, so
 ///    the sibling's per-shard connect (which retries) always finds a bound socket.
@@ -518,24 +530,22 @@ fn drive_cutover(
 ///    shard's connection, convert it to a reactor-free `std` stream, and deliver each shard its
 ///    [`CutoverStart`](ironcache::upgrade::cutover_coord::CutoverStart) over its dedicated control
 ///    channel (the drain loop's 3rd arm re-adopts the stream + spawns the per-shard task).
-/// 4. Drive the cross-shard barrier to a commit-or-abort decision.
 ///
 /// CRASH-SIMPLE: every fallible step maps to an `Err`, never an unwrap; the caller treats any error
-/// as keep-serving (never exit).
+/// as keep-serving (never exit). Nothing is handed over then: a shard that has started already sees
+/// that the host is gone, and resumes.
 ///
 /// # Errors
 /// A [`HandoffError`](ironcache::upgrade::stream::HandoffError) on any bind/spawn/accept/deliver
-/// failure, or when the barrier could not confirm every shard `Served` (W3 degraded standby).
+/// failure.
 #[cfg(unix)]
-async fn run_cutover_host(
+async fn start_cutover(
     plan: &ironcache::upgrade::drive::HandoffPlan,
     set: &ironcache_runtime::bootstrap::ShardSet,
     control: &[tokio::sync::mpsc::Sender<ironcache::upgrade::cutover_coord::CutoverStart>],
-) -> Result<
-    ironcache::upgrade::orchestrator::SenderDecision,
-    ironcache::upgrade::stream::HandoffError,
-> {
-    use ironcache::upgrade::cutover_coord::{CutoverStart, drive_sender_cutover_host, new_cutover};
+) -> Result<ironcache::upgrade::cutover_coord::CutoverHost, ironcache::upgrade::stream::HandoffError>
+{
+    use ironcache::upgrade::cutover_coord::{CutoverStart, new_cutover};
     use ironcache::upgrade::drive::bind_handoff_listener_for_shard;
     use ironcache::upgrade::orchestrator::spawn_receiver_sibling;
     use ironcache::upgrade::stream::HandoffError;
@@ -586,9 +596,7 @@ async fn run_cutover_host(
     // Only the per-shard tasks hold coord clones now; drop the host's so a dead shard closes the
     // report channel and the barrier fail-closes to Abort rather than hanging.
     drop(coord);
-
-    // Step 4: drive the cross-shard barrier to a commit-or-abort decision.
-    drive_sender_cutover_host(host).await
+    Ok(host)
 }
 
 fn cmd_cli(host: &str, port: u16) -> anyhow::Result<()> {

@@ -334,6 +334,54 @@ async fn livez_readyz_and_unknown_path() {
     set.shutdown_and_join().unwrap();
 }
 
+/// A start reads the whole snapshot, which can take a while. `/livez` answers meanwhile, so that nobody
+/// restarts the server for it, and `/readyz` says that it is not ready.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_endpoint_answers_while_the_snapshot_is_read() {
+    let dir = std::env::temp_dir().join(format!("ic-slow-snapshot-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    // The file is a pipe that nobody writes to, so reading it takes forever.
+    let entry = ironcache_persist::ShardManifestEntry {
+        shard: 0,
+        file: "pipe".to_owned(),
+        keys: 1,
+        crc: 0,
+    };
+    let pipe = std::ffi::CString::new(dir.join(&entry.file).to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo(2) reads the path, which ends with a zero byte.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    ironcache_persist::write_manifest(&dir, 1, 1, vec![entry]).unwrap();
+
+    let metrics_port = free_port();
+    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_ironcache"))
+        .args(["server", "--shards", "2"])
+        .args(["--port", &free_port().to_string()])
+        .args(["--metrics-addr", &format!("127.0.0.1:{metrics_port}")])
+        .env("IRONCACHE_DATA_DIR", &dir)
+        .spawn()
+        .unwrap();
+    let mut codes = (0, 0);
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if TcpStream::connect(("127.0.0.1", metrics_port))
+            .await
+            .is_ok()
+        {
+            let live = http_get(metrics_port, "/livez").await.0;
+            codes = (live, http_get(metrics_port, "/readyz").await.0);
+            if live == 200 {
+                break;
+            }
+        }
+    }
+    server.kill().unwrap();
+    server.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(codes, (200, 503));
+}
+
 /// A malformed / oversized request is bounded: the responder rejects an oversized request line
 /// with 413 and never hangs (the connection completes). This drives a request whose header
 /// exceeds the responder's cap.

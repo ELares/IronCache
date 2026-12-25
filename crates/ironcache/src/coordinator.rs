@@ -34,6 +34,7 @@ use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_state, shard_sto
 use crate::session::Refusal;
 use ironcache_env::Clock;
 use ironcache_observe::ClientHandle;
+use ironcache_persist::SaveMode;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
@@ -499,27 +500,29 @@ pub async fn run_drain_loop(
     // receive FAILURE returns `Err(())`: we install nothing and return WITHOUT signaling this shard
     // ready, so `/readyz` never reports a half-loaded receiver as ready (data-safe; PR-6 turns this
     // into an explicit unserving abort/exit).
-    let Ok(received) = resolve_receive_role(&ctx, shard_index).await else {
+    let Ok(received) = resolve_receive_role(&ctx, persist.as_ref(), shard_index).await else {
         return;
     };
 
-    // PERSISTENCE LOAD-ON-BOOT (#58): when a data_dir is configured, THIS shard loads ITS OWN
-    // committed snapshot file (`dump-shard-<shard_index>.icss`) into its store BEFORE the drain
-    // loop services any remote work and before the shard accepts connections (the drain loop is
-    // spawned ahead of the serve loop). A missing / torn / wrong-version file loads NOTHING (the
-    // shard starts empty, today's behavior). With persistence OFF (`None`) this whole block is
+    // PERSISTENCE LOAD-ON-BOOT (#58): when a data_dir is configured, THIS shard loads ITS OWN keys
+    // from the committed snapshot into its store BEFORE the drain loop services any remote work and
+    // before the shard accepts connections (the drain loop is spawned ahead of the serve loop). A
+    // missing / torn / wrong-version file loads NOTHING. With persistence OFF (`None`) this whole block is
     // skipped, so the boot path is byte-unchanged. The store borrow is taken + released inside the
     // synchronous load (no `.await` held across it). SKIPPED in the receiver role (`received`): the
     // store was already installed from the stream above, so a disk load would clobber it.
-    if let Some(persist) = persist.as_ref().filter(|_| !received) {
-        load_shard_on_boot(&ctx, persist, shard_index);
+    if let Some(persist) = persist.as_ref() {
+        if !received {
+            load_shard_on_boot(&ctx, persist, shard_index);
+        }
         // LASTSAVE seed (durability footgun fix #2): once, on shard 0, seed the node-level last-save
         // time from the LOADED snapshot's `dump.manifest` save timestamp, so `LASTSAVE` and the INFO
         // `rdb_last_save_time` reflect the on-disk snapshot the node booted from instead of `0` (an
         // operator's "snapshot stale" monitor would otherwise misfire the instant the node boots). A
         // missing / torn manifest (nothing loaded) leaves it at `0`. Shard 0 is the single seed point
-        // (one manifest read), mirroring shard 0 hosting the periodic-save timer.
-        if shard_index == 0 {
+        // (one manifest read), mirroring shard 0 hosting the periodic-save timer. A receiver saves what
+        // it has received, and that sets the time.
+        if shard_index == 0 && !received {
             persist.seed_last_save_from_manifest();
         }
         // The PERIODIC SAVE timer (#58 save policy) is hosted on SHARD 0 only (one timer per node,
@@ -617,11 +620,10 @@ pub async fn run_drain_loop(
     loop {
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             // COMMITTED-CUTOVER FAST EXIT (#638): on a committed streamed cutover the NEW already durably
-            // promoted this shard's state@E (the receiver publishes `dump-shard-<n>.icss` BEFORE it sends
-            // Served), so another save would only DELAY the handoff exit (holding the quiesced client
-            // connections past the fast drain) for zero durability gain. Skip it and exit(0) immediately
-            // -- the handoff already succeeded, the exit is the last step. The normal SIGINT/SIGTERM stop
-            // does NOT set this flag.
+            // promoted this shard's state@E (the receiver saves it BEFORE it sends Served), so another save
+            // would only DELAY the handoff exit (holding the quiesced client connections past the fast
+            // drain) for zero durability gain. Skip it and exit(0) immediately -- the handoff already
+            // succeeded, the exit is the last step. The normal SIGINT/SIGTERM stop does NOT set this flag.
             let handed_over = ironcache_runtime::bootstrap::is_cutover_exit();
             if handed_over && shard_index == 0 {
                 tracing::info!(
@@ -1799,7 +1801,7 @@ const _: fn() = || {
 
 /// Run ONE shard's `__ICSAVE <save_unix_secs> <shard_index> <dir>` against THIS shard's store
 /// (#58 persistence, #576 per-slot Arc-COW off-thread persist): DUMP this shard's whole partition to
-/// `<dir>/dump-shard-<shard_index>.icss` ATOMICALLY (tmp -> fsync -> rename) and return its manifest
+/// a new file in `<dir>` ATOMICALLY (tmp -> fsync -> rename) and return its manifest
 /// entry encoded as `*3 [:shard :keys :crc]` (see [`crate::persist::encode_save_reply`]). On an I/O
 /// error it returns a proto error the home core surfaces as a failed SAVE.
 ///
@@ -1850,11 +1852,11 @@ const _: fn() = || {
 ///
 /// The persist thread writes only this shard's per-shard file (atomic tmp -> fsync -> rename). The
 /// manifest -- the COMMIT POINT -- is still written LAST by the home core via
-/// [`ironcache_persist::write_manifest`] only AFTER every shard's reply (each returned only once its
-/// persist thread FINISHED its file write). So a crash between the per-shard writes and the manifest
-/// leaves the PRIOR committed snapshot intact, and a torn/un-committed `.icss` (a cancelled/panicked
-/// save) is ignored by load. `now` is read from THIS shard's Env clock (ADR-0003, the lazy-expiry
-/// basis); the save produces NO counter deltas.
+/// [`ironcache_persist::SnapshotDir::commit`] only AFTER every shard's reply (each returned only once
+/// its persist thread FINISHED its file write). So a crash between the per-shard writes and the manifest
+/// leaves the PRIOR committed snapshot intact, and an un-committed `.icss` (a cancelled/panicked save)
+/// is ignored by load and deleted by the next save. `now` is read from THIS shard's Env clock (ADR-0003,
+/// the lazy-expiry basis); the save produces NO counter deltas.
 ///
 /// ## Save-backpressure throttle (#578): now INERT for the tail (the copy it throttled is gone)
 ///
@@ -1862,73 +1864,61 @@ const _: fn() = || {
 /// serving-side copy loop for it to throttle, so it no longer paces the datapath -- consistent with the
 /// #576 finding that throttling only STRETCHED (never bounded) the during-save tail. It is not read
 /// here.
-/// The parsed `__ICSAVE` request (#676): the shard index, the target snapshot dir, and the DELTA mode
-/// (`Some((base_epoch, delta_epoch))` for a delta save, `None` for a base save).
-type IcsaveParsed = (u32, std::path::PathBuf, Option<(u64, u64)>);
+/// The parsed `__ICSAVE` request (#676): the shard index, the target snapshot dir, and what to write.
+type IcsaveParsed = (u32, std::path::PathBuf, SaveMode);
 
-/// Parse `__ICSAVE <save_unix_secs> <shard_index> <dir> [base_epoch delta_epoch]` (#676) into the
-/// shard index, the target dir, and the DELTA mode (the trailing epochs; their PRESENCE marks a delta
-/// save, both-or-neither). Returns a malformed-request error `Value` on any bad shape. The save
-/// timestamp arg is validated but unused here (`now` comes from the shard Env clock, ADR-0003).
+/// Parse `__ICSAVE <save_unix_secs> <shard_index> <dir> <save_id> [delta_epoch]` (#676). The PRESENCE of
+/// the delta epoch marks a delta save, onto the base `save_id`. Returns a malformed-request error `Value`
+/// on any bad shape. The save timestamp arg is validated but unused here (`now` comes from the shard Env
+/// clock, ADR-0003).
 fn parse_icsave(request: &Request) -> Result<IcsaveParsed, Value> {
-    let malformed = |m: &str| {
-        Err(Value::error(ironcache_protocol::ErrorReply::err(
-            m.to_owned(),
-        )))
-    };
-    let (Some(secs_arg), Some(shard_arg), Some(dir_arg)) = (
-        request.args.get(1),
-        request.args.get(2),
-        request.args.get(3),
-    ) else {
-        return malformed("malformed __ICSAVE");
-    };
-    let parse_u64 = |b: &bytes::Bytes| {
-        std::str::from_utf8(b)
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-    };
-    let (Some(_save_secs), Some(shard_index)) = (parse_u64(secs_arg), parse_u64(shard_arg)) else {
-        return malformed("malformed __ICSAVE");
-    };
-    #[allow(clippy::cast_possible_truncation)]
-    let shard_index = shard_index as u32;
-    let dir = std::path::PathBuf::from(String::from_utf8_lossy(dir_arg).into_owned());
-    // A DELTA save appends `base_epoch` (arg[4]) + `delta_epoch` (arg[5]); their ABSENCE is a BASE
-    // save (the default / pre-delta shape). Both-or-neither: a lone/unparseable epoch is malformed.
-    let delta_mode = match (request.args.get(4), request.args.get(5)) {
-        (Some(be), Some(de)) => {
-            let (Some(base_epoch), Some(delta_epoch)) = (parse_u64(be), parse_u64(de)) else {
-                return malformed("malformed __ICSAVE delta epochs");
+    let number = |arg: &bytes::Bytes| std::str::from_utf8(arg).ok()?.parse::<u64>().ok();
+    let parsed = match request.args.get(1..).unwrap_or_default() {
+        [secs, shard, dir, save_id, delta_epoch @ ..] if delta_epoch.len() <= 1 => (|| {
+            number(secs)?;
+            let shard = u32::try_from(number(shard)?).ok()?;
+            let dir = std::path::PathBuf::from(String::from_utf8_lossy(dir).into_owned());
+            let save_id = number(save_id)?;
+            let mode = match delta_epoch.first() {
+                None => SaveMode::Base { save_id },
+                Some(delta_epoch) => SaveMode::Delta {
+                    base_epoch: save_id,
+                    delta_epoch: number(delta_epoch)?,
+                },
             };
-            Some((base_epoch, delta_epoch))
-        }
-        (None, None) => None,
-        _ => return malformed("malformed __ICSAVE delta args"),
+            Some((shard, dir, mode))
+        })(),
+        _ => None,
     };
-    Ok((shard_index, dir, delta_mode))
+    parsed.ok_or_else(|| {
+        Value::error(ironcache_protocol::ErrorReply::err(
+            "malformed __ICSAVE".to_owned(),
+        ))
+    })
 }
 
 /// Encode + atomically write ONE shard's save file for the decided mode (#676): the whole frozen
-/// keyspace as a BASE `dump-shard-<n>.icss`, or ONLY the drained dirty keys (each a PUT of the frozen
-/// value or a TOMBSTONE) as a DELTA `dump-shard-<n>-delta-<epoch>.icsd`. Returns the manifest reply the
-/// home core collects. Runs ON the persist thread (the caller wraps it in `catch_unwind`); touches
-/// only the frozen `Arc`s + the filesystem.
+/// keyspace as a BASE file, or ONLY the drained dirty keys (each a PUT of the frozen value or a
+/// TOMBSTONE) as a DELTA file. Returns the manifest reply the home core collects. Runs ON the persist
+/// thread (the caller wraps it in `catch_unwind`); touches only the frozen `Arc`s + the filesystem.
 fn encode_shard_save(
-    delta_mode: Option<(u64, u64)>,
+    mode: SaveMode,
     frozen: &[ironcache_store::FrozenSlot],
     dirty_for_delta: &[(u32, Box<[u8]>)],
     shard_index: u32,
     now: UnixMillis,
     dir: &std::path::Path,
 ) -> std::io::Result<crate::persist::SaveReply> {
-    match delta_mode {
-        None => {
+    match mode {
+        SaveMode::Base { save_id } => {
             let dump = ironcache_persist::dump_frozen_slots(frozen, shard_index, now);
-            ironcache_persist::write_shard_dump(&dump, shard_index, dir)
+            ironcache_persist::write_shard_dump(&dump, shard_index, save_id, dir)
                 .map(crate::persist::SaveReply::Base)
         }
-        Some((base_epoch, delta_epoch)) => {
+        SaveMode::Delta {
+            base_epoch,
+            delta_epoch,
+        } => {
             let dump = ironcache_persist::build_delta_from_frozen(
                 frozen,
                 dirty_for_delta,
@@ -1944,7 +1934,7 @@ fn encode_shard_save(
 }
 
 async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
-    let (shard_index, dir, delta_mode) = match parse_icsave(request) {
+    let (shard_index, dir, mode) = match parse_icsave(request) {
         Ok(parsed) => parsed,
         Err(e) => return e,
     };
@@ -1998,7 +1988,7 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
     // persist thread. A delta requested with NO dirty set (tracking was never armed) would silently
     // encode an EMPTY delta and drop those writes on reload; fail the save loudly instead. On a base
     // save the set (if any) is simply dropped here.
-    let dirty_for_delta: Vec<(u32, Box<[u8]>)> = if delta_mode.is_some() {
+    let dirty_for_delta: Vec<(u32, Box<[u8]>)> = if matches!(mode, SaveMode::Delta { .. }) {
         let Some(dirty) = dirty_at_cut else {
             store_rc.borrow_mut().end_save();
             return Value::error(ironcache_protocol::ErrorReply::err(
@@ -2041,7 +2031,7 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
             // observably broken (the frozen slots are dropped below regardless).
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 encode_shard_save(
-                    delta_mode,
+                    mode,
                     &frozen,
                     &dirty_for_delta,
                     shard_index,
@@ -2126,9 +2116,10 @@ pub async fn run_local_save(ctx: &ServerContext, request: &Request) -> ShardRepl
 /// snapshot saved with N shards loads CORRECTLY into a node with M != N shards: with fewer shards
 /// no key is lost (every file is read), with more shards no GET misroutes (each key lands on its
 /// real owner). A missing manifest / a missing or torn shard file loads NOTHING for that file (the
-/// shard's keys from it are absent, never corrupt-loaded). Synchronous: the store borrow is taken +
-/// released here (no `.await` held across it), and `now` is read from THIS shard's Env clock (the
-/// determinism seam, ADR-0003: an already-expired key is dropped on load).
+/// shard's keys from it are absent, never corrupt-loaded); [`crate::boot_snapshot`] reports that.
+/// Synchronous: the store borrow is taken + released here (no `.await` held across it), and `now` is read
+/// from THIS shard's Env clock (the determinism seam, ADR-0003: an already-expired key is dropped on
+/// load).
 fn load_shard_on_boot(
     ctx: &ServerContext,
     persist: &Arc<crate::persist::PersistState>,
@@ -2145,12 +2136,13 @@ fn load_shard_on_boot(
     // the SAME count + hash the live serve loop routes with.
     let shard_count = ctx.shards.max(1);
     // Load from the dir THIS boot resolved (#390): the tmpfs upgrade-handoff staging dir when a
-    // valid, fresher-or-equal handoff is present, else the durable `data_dir`. Resolved ONCE at
-    // `PersistState::from_config`, so every shard loads from the SAME source (no mid-boot flap).
-    let load_dir = &persist.boot_load_dir;
-    let (loaded, evicted, over_budget) = {
+    // valid, fresher-or-equal handoff is present, else the durable `data_dir`. Resolved ONCE, by the
+    // first shard that comes here, so every shard loads from the SAME source (no mid-boot flap).
+    let boot = persist.boot_snapshot(&ctx.boot);
+    let load_dir = &boot.dir;
+    let (snapshot, evicted, over_budget) = {
         let mut store = store_rc.borrow_mut();
-        let loaded = ironcache_persist::load_shard_resharded(
+        let snapshot = ironcache_persist::load_shard_resharded(
             &mut store,
             load_dir,
             shard_index,
@@ -2175,8 +2167,12 @@ fn load_shard_on_boot(
         } else {
             (0, false)
         };
-        (loaded, evicted, over_budget)
+        (snapshot, evicted, over_budget)
     };
+    let loaded = snapshot.keys;
+    for problem in snapshot.problems {
+        persist.note_load_problem(boot, shard_index, problem);
+    }
     if loaded > 0 {
         tracing::info!(
             shard = shard_index,
@@ -2254,11 +2250,15 @@ fn load_shard_on_boot(
 /// The streamed handoff is AF_UNIX-only, so the receive machinery is `#[cfg(unix)]`; on other
 /// platforms the sibling stub always returns `Ok(false)` (disk load).
 #[cfg(unix)]
-async fn resolve_receive_role(ctx: &ServerContext, shard_index: usize) -> Result<bool, ()> {
+async fn resolve_receive_role(
+    ctx: &ServerContext,
+    persist: Option<&Arc<crate::persist::PersistState>>,
+    shard_index: usize,
+) -> Result<bool, ()> {
     let Some(plan) = crate::upgrade::drive::HandoffPlan::receiver_from_config(&ctx.boot) else {
         return Ok(false); // not the receiver -> the caller takes the unchanged disk load.
     };
-    match receive_shard_from_handoff(ctx, &plan, shard_index).await {
+    match receive_shard_from_handoff(ctx, persist, &plan, shard_index).await {
         Ok(final_offset) => {
             // #638 slice-4 RECEIVER FLIP BARRIER: THIS shard committed (its store was received +
             // adopted). Report the commit to the process-global cross-shard flip barrier; the LAST
@@ -2292,7 +2292,11 @@ async fn resolve_receive_role(ctx: &ServerContext, shard_index: usize) -> Result
 /// a non-unix build there is never a receiver role -- this always resolves to `Ok(false)` (disk load),
 /// keeping the boot path byte-unchanged there.
 #[cfg(not(unix))]
-async fn resolve_receive_role(_ctx: &ServerContext, _shard_index: usize) -> Result<bool, ()> {
+async fn resolve_receive_role(
+    _ctx: &ServerContext,
+    _persist: Option<&Arc<crate::persist::PersistState>>,
+    _shard_index: usize,
+) -> Result<bool, ()> {
     Ok(false)
 }
 
@@ -2314,6 +2318,7 @@ async fn resolve_receive_role(_ctx: &ServerContext, _shard_index: usize) -> Resu
 #[cfg(unix)]
 async fn receive_shard_from_handoff(
     ctx: &ServerContext,
+    persist: Option<&Arc<crate::persist::PersistState>>,
     plan: &crate::upgrade::drive::HandoffPlan,
     shard_index: usize,
 ) -> Result<ReplOffset, HandoffError> {
@@ -2337,17 +2342,13 @@ async fn receive_shard_from_handoff(
             .await?;
     // The PR-4 receiver needs a per-shard STAGING dir (Refinement A: fsync the bulk state@F + the
     // bounded delta before `Prepared`). A throwaway per-shard/per-pid dir under the system temp,
-    // removed after the receive regardless of outcome; the durable copy on COMMIT lands in `data_dir`.
+    // removed after the receive regardless of outcome; on COMMIT the store is saved to the `data_dir`.
     let staging_dir = std::env::temp_dir().join(format!(
         "ic-cutover-recv-{}-shard-{shard_index}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&staging_dir);
     let staging = crate::upgrade::commit::Staging::new(&staging_dir)?;
-    // The node data dir (when persistence is configured): the committed shard's state@E is durably
-    // published there so a subsequent NEW boot reloads it. `None` on a persistence-off receiver (the
-    // adopt is then in-memory-only, matching a non-persistent node's steady state).
-    let data_dir = ctx.boot.data_dir.clone();
     let result = receive_shard_into(
         &mut stream,
         &store_rc,
@@ -2356,7 +2357,7 @@ async fn receive_shard_from_handoff(
         now,
         plan.timeout,
         &staging,
-        data_dir.as_deref(),
+        persist.map(|persist| (persist, ctx.shards.max(1))),
     )
     .await;
     // Remove the throwaway staging dir (the durable copy, if any, is already in `data_dir`).
@@ -2376,18 +2377,18 @@ async fn receive_shard_from_handoff(
 /// 2. [`recv_await_commit`](crate::upgrade::stream::recv_await_commit): await the host's cross-shard
 ///    `Commit`/`Abort` (the receiver's half of the write-authority transfer -- NOTHING is served before
 ///    a `Commit`, so an aborted flip never leaves a half-adopted shard).
-/// 3. On `Commit`: when a `data_dir` is configured, DURABLY publish this shard's `state@E` to
-///    `dump-shard-<n>.icss` (per-shard-safe, so a NEW crash right after the cutover cannot lose the
-///    adopted keyspace), then `Served` (unblocking the sender's `await_served` so the OLD drains +
-///    exits), then ADOPT the store in ONE statement -- mirroring the HA-7d full-sync atomic swap so a
-///    mid-stream error leaves `store_rc` exactly as it was.
+/// 3. On `Commit`: with persistence, save this shard's `state@E`
+///    ([`crate::persist::PersistState::save_takeover`]), so that a NEW crash right after the cutover
+///    cannot lose the adopted keyspace, then `Served` (unblocking the sender's `await_served` so the OLD
+///    drains + exits), then ADOPT the store in ONE statement -- mirroring the HA-7d full-sync atomic swap
+///    so a mid-stream error leaves `store_rc` exactly as it was.
 /// 4. On `Abort` / ANY error: install NOTHING (the live store handle is untouched). The caller does not
 ///    report to the receiver flip barrier, so the sibling never serves a partial keyspace.
 ///
 /// Generic over the store hooks + stream so it is driven directly over a `UnixStream::pair` in the unit
 /// tests, and concretely over the real socket by [`receive_shard_from_handoff`]. `staging` is the
-/// per-shard Refinement-A staging area; `data_dir` (when `Some`) is the node data dir the promoted
-/// snapshot lands in.
+/// per-shard Refinement-A staging area; `persist` is there with persistence, along with the number of
+/// shards that receive.
 ///
 /// # Errors
 /// Any [`HandoffError`] from the transport; on error nothing is installed.
@@ -2401,7 +2402,7 @@ async fn receive_shard_into<E, A, S, M>(
     now: UnixMillis,
     timeout: Duration,
     staging: &crate::upgrade::commit::Staging,
-    data_dir: Option<&std::path::Path>,
+    persist: Option<(&Arc<crate::persist::PersistState>, usize)>,
 ) -> Result<ReplOffset, HandoffError>
 where
     E: EvictionHook,
@@ -2442,23 +2443,11 @@ where
         ShardCommit::Aborted => return Err(HandoffError::Aborted),
     };
 
-    // DURABLE PUBLISH (state@E) BEFORE the OLD exits: write this shard's `dump-shard-<n>.icss` to the
-    // node data dir so a subsequent NEW boot reloads state@E and a NEW crash right after the cutover
-    // cannot lose the adopted keyspace. Per-shard-safe (distinct file), and the OLD is already quiesced
-    // (state@E too), so a concurrent OLD save is benign (identical content, atomic tmp->rename).
-    // BEST-EFFORT: the sender has RELEASED authority + sent Commit, so an error here must NOT abort the
-    // adopt (that would strand a W3 standby); the in-memory adopt below still stands.
-    if let Some(dir) = data_dir {
-        let _ = std::fs::create_dir_all(dir);
-        if let Err(e) = ironcache_persist::save_shard_to_dir(&loaded.store, loaded.shard, dir, now)
-        {
-            tracing::error!(
-                shard = loaded.shard,
-                error = %e,
-                "ironcache: streamed-handoff receiver could not durably publish state@E to data_dir; \
-                 the in-memory adopt still stands (a NEW crash before its own next save would be cold)"
-            );
-        }
+    // SAVE (state@E) BEFORE the OLD exits: it only does that once ALL shards have said `Served`, and the
+    // last one to get here has made the files of all of them the snapshot. A failure must NOT abort the
+    // adopt: the sender has RELEASED authority + sent Commit, so nobody else would serve this data.
+    if let Some((persist, shards)) = persist {
+        persist.save_takeover(&loaded.store, loaded.shard, shards, now);
     }
 
     // SERVED: tell the sender the commit landed (its `await_served` returns -> the OLD drains + exits).
@@ -2518,23 +2507,19 @@ fn spawn_periodic_save(
             // Read the LIVE policy each tick so a `CONFIG SET save` is honored without a restart.
             let (interval_secs, min_changes) = ctx.runtime.save_policy();
             let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
-            if interval_secs == 0 {
-                // The periodic save is OFF: keep the window anchored at now so turning the policy
-                // ON later starts a fresh interval rather than firing immediately on stale elapsed.
+            let is_off = interval_secs == 0;
+            let has_elapsed = !is_off && now_secs.saturating_sub(window_start) >= interval_secs;
+            // OFF: keep the window anchored at now so turning the policy ON later starts a fresh interval
+            // rather than firing immediately on stale elapsed. ELAPSED: open a fresh window regardless of
+            // whether we save below, so a skipped (too-few-changes) tick does not re-fire every poll.
+            if is_off || has_elapsed {
                 window_start = now_secs;
-                continue;
             }
-            // Not enough wall-clock has elapsed for this interval yet.
-            if now_secs.saturating_sub(window_start) < interval_secs {
-                continue;
-            }
-            // The interval elapsed: open a fresh window regardless of whether we save below, so a
-            // skipped (too-few-changes) tick does not re-fire every poll.
-            window_start = now_secs;
             // Skip if too few writes happened since the last save (the `changes` half of the Redis
             // `save <seconds> <changes>` policy). `min_changes == 0` always fires.
-            let dirty = persist.dirty();
-            if dirty < min_changes {
+            let is_due = has_elapsed && persist.dirty() >= min_changes;
+            // A BGSAVE that came in a transaction asks for one, too.
+            if !is_due && !persist.stats.save_scheduled() {
                 continue;
             }
             // Serialize against a concurrent SAVE/BGSAVE; if one is already running, skip this tick.
@@ -2542,6 +2527,7 @@ fn spawn_periodic_save(
             let Some(_guard) = persist.try_begin_save() else {
                 continue;
             };
+            persist.stats.schedule_save(false);
             // The save timestamp from shard 0's Env clock (the determinism seam, ADR-0003).
             let _ = crate::persist::do_save_all(&persist, &inbox, &ctx, home, 0, now_secs).await;
         }
@@ -3018,10 +3004,10 @@ mod receiver_load_tests {
     use std::collections::HashMap;
     use tokio::net::UnixStream;
 
-    /// A throwaway per-test staging dir + `data_dir=None` receiver-side inputs for [`receive_shard_into`]
-    /// (the receiver now speaks the PR-4 commit protocol, so every test drives the whole
-    /// bulk -> Prepared -> Commit -> Served sequence). Persistence is off in these unit tests -- the
-    /// adopt is in-memory only -- so `data_dir` is `None`; the staging dir is removed on drop.
+    /// A throwaway per-test staging dir for [`receive_shard_into`] (the receiver now speaks the PR-4
+    /// commit protocol, so every test drives the whole bulk -> Prepared -> Commit -> Served sequence).
+    /// Persistence is off in most of these unit tests -- the adopt is in-memory only -- so `persist` is
+    /// `None`; the staging dir is removed on drop.
     struct RecvStaging {
         staging: Staging,
         dir: std::path::PathBuf,
@@ -3321,5 +3307,72 @@ mod receiver_load_tests {
             before,
             "a fail-closed verify installs NOTHING (the live store is untouched)"
         );
+    }
+
+    /// Hand over a shard with one key to a process that saves to `persist`.
+    async fn hand_over(persist: &Arc<crate::persist::PersistState>, shard: u32, shards: usize) {
+        let (src, ring) = observed(DBS);
+        let src = Rc::new(RefCell::new(src));
+        let key = format!("key-of-{shard}");
+        let value = NewValue::Bytes(b"v");
+        src.borrow_mut()
+            .upsert(0, key.as_bytes(), value, ExpireWrite::Clear, NOW);
+        let store = Rc::new(RefCell::new(ShardStore::new(DBS)));
+        let rs = RecvStaging::new(&format!("saved-{shard}"));
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let receiver = receive_shard_into(
+            &mut b,
+            &store,
+            || ShardStore::new(DBS),
+            DBS,
+            NOW,
+            GENEROUS,
+            &rs.staging,
+            Some((persist, shards)),
+        );
+        let sender = send_shard_commit_served(&mut a, &src, &ring, shard);
+        let (sent, received_up_to) = tokio::join!(sender, receiver);
+        sent.expect("the sender hears that the shard is taken over");
+        received_up_to.expect("the shard is taken over");
+        assert_eq!(store.borrow().len(), 1);
+        crate::serve::unquiesce_shard();
+    }
+
+    /// The files of all shards become the snapshot together, once the last one is there. If one is
+    /// missing, the snapshot of the old process stays.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_a_process_takes_over_is_saved_as_a_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("ic-recv-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ironcache_persist::write_manifest(&dir, 5, 0, Vec::new()).unwrap();
+        let save_id = || ironcache_persist::read_manifest(&dir).unwrap().save_id;
+
+        let persist = Arc::new(crate::persist::PersistState::in_dir(dir.clone()));
+        // Written by the old process since the new one has started.
+        ironcache_persist::write_manifest(&dir, 6, 0, Vec::new()).unwrap();
+        hand_over(&persist, 0, 2).await;
+        assert_eq!(save_id(), 6, "one shard is missing");
+        assert!(
+            persist.try_begin_save().is_none(),
+            "no other save meanwhile"
+        );
+        hand_over(&persist, 1, 2).await;
+        let manifest = ironcache_persist::read_manifest(&dir).unwrap();
+        assert_eq!((manifest.save_id, manifest.total_keys()), (7, 2));
+        assert_eq!(persist.last_save(), NOW.0 / 1_000);
+        assert!(persist.try_begin_save().is_some());
+
+        // Shard 1 cannot write its file.
+        let persist = Arc::new(crate::persist::PersistState::in_dir(dir.clone()));
+        hand_over(&persist, 0, 2).await;
+        std::fs::create_dir_all(dir.join("dump-shard-1-8.icss/in-the-way")).unwrap();
+        hand_over(&persist, 1, 2).await;
+        assert_eq!(save_id(), 7, "still the snapshot from before");
+        assert!(!dir.join("dump-shard-0-8.icss").exists());
+        assert!(dir.join("dump-shard-0-7.icss").exists());
+        assert!(!persist.stats.last_bgsave_ok());
+        assert!(persist.try_begin_save().is_some());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

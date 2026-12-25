@@ -27,7 +27,7 @@
 #         pass --metrics-addr 0.0.0.0:9121 to bind it here, as the deploy artifacts do)
 #
 # The data_dir (Config.data_dir / IRONCACHE_DATA_DIR) is the single enable switch
-# for durable persistence (the on-disk snapshot dump-shard-<n>.icss + dump.manifest)
+# for durable persistence (the on-disk snapshot, dump.manifest + dump-shard-*)
 # AND the durable Raft log; it is exposed as a VOLUME so an orchestrator can mount a
 # PersistentVolume there.
 

@@ -266,8 +266,8 @@ pub fn run_cluster_node_with_auth_for_test(
 
 /// Boot a real server with PERSISTENCE ENABLED (#58) on `127.0.0.1:port` across `shards` shards,
 /// using `data_dir` as the on-disk snapshot location. The server LOADS any committed snapshot in
-/// `data_dir` at boot, and `SAVE` / `BGSAVE` write `<data_dir>/dump-shard-<n>.icss` +
-/// `<data_dir>/dump.manifest`. `save_interval_secs` / `save_min_changes` set the optional periodic
+/// `data_dir` at boot, and `SAVE` / `BGSAVE` write `<data_dir>/dump.manifest` and the files it
+/// names. `save_interval_secs` / `save_min_changes` set the optional periodic
 /// save policy (pass `0`/`0` to disable it -> only explicit SAVE/BGSAVE and
 /// [`ShardSet::shutdown_and_join`] persist).
 ///

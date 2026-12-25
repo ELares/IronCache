@@ -37,11 +37,10 @@ use dispatch_introspect::{
 // so the crate root's `pub use dispatch::{...}` keeps resolving them.
 #[path = "dispatch_conn_cmd.rs"]
 mod dispatch_conn_cmd;
-pub use dispatch_conn_cmd::{ShutdownMode, in_sync_replica_count, parse_shutdown};
+pub use dispatch_conn_cmd::{ShutdownMode, in_sync_replica_count, parse_bgsave, parse_shutdown};
 use dispatch_conn_cmd::{
-    cmd_auth, cmd_echo, cmd_hello, cmd_lolwut, cmd_persist_bgsave_fallback,
-    cmd_persist_lastsave_fallback, cmd_persist_save_fallback, cmd_ping, cmd_select,
-    cmd_shutdown_fallback, cmd_wait_fallback,
+    cmd_auth, cmd_bgsave_fallback, cmd_echo, cmd_hello, cmd_lolwut, cmd_persist_lastsave_fallback,
+    cmd_ping, cmd_save_fallback, cmd_select, cmd_shutdown_fallback, cmd_wait_fallback,
 };
 // #625: WATCH/UNWATCH/EXEC transaction handling; `dispatch_inner` calls the entrypoints.
 #[path = "dispatch_txn.rs"]
@@ -762,14 +761,11 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // serve layer, which holds the concrete per-shard stores, the data_dir, and the env Clock
         // (the generic dispatch here sees only the storage WAIST, not a concrete store to dump).
         // The serve router INTERCEPTS these BEFORE the generic dispatch (exactly like the raft
-        // CLUSTER mutator + the WholeKeyspace fan-out), so these arms are the PERSISTENCE-DISABLED
-        // fallback (no data_dir / shards==1 generic path / any path that reaches dispatch
-        // directly): a Redis-faithful success reply that is a no-op (nothing to dump through the
-        // waist), so the command is never an unknown-command error. `LASTSAVE` with no committed
-        // save reports `:0`.
-        b"SAVE" => cmd_persist_save_fallback(req),
-        b"BGSAVE" => cmd_persist_bgsave_fallback(req),
-        b"LASTSAVE" => cmd_persist_lastsave_fallback(req),
+        // CLUSTER mutator + the WholeKeyspace fan-out), so these arms are for a server without a
+        // data_dir, where nothing can be saved, and for a BGSAVE or LASTSAVE in a transaction.
+        b"SAVE" => cmd_save_fallback(),
+        b"BGSAVE" => cmd_bgsave_fallback(ctx, state, req),
+        b"LASTSAVE" => cmd_persist_lastsave_fallback(ctx, req),
         // GRACEFUL SHUTDOWN (#139, SHUTDOWN.md): the save-on-exit + the process exit-0 live in the
         // binary's serve layer (which holds the per-shard stores, the data_dir, and the env Clock),
         // and the serve router INTERCEPTS SHUTDOWN before this generic dispatch -- so this arm is

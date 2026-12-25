@@ -240,10 +240,8 @@ impl MetricsState {
     /// status. Each is a cheap, lock-free read off the command hot path.
     fn gauges(&self) -> MetricsGauges {
         let (used_memory, used_memory_rss) = process_memory();
-        let (last_save_unix, dirty) = self
-            .persist
-            .as_ref()
-            .map_or((0, 0), |p| (p.last_save(), p.dirty()));
+        let off = ironcache_observe::PersistRuntime::new();
+        let saves = self.persist.as_ref().map_or(&off, |p| &*p.stats);
         let raft = self.raft.as_ref().map(|h| {
             let s = h.status();
             RaftGauges {
@@ -260,8 +258,10 @@ impl MetricsState {
             used_memory,
             used_memory_rss,
             maxmemory: (self.maxmemory)(),
-            last_save_unix,
-            rdb_changes_since_save: dirty,
+            last_save_unix: saves.last_save_unix_secs(),
+            last_save_ok: saves.last_bgsave_ok(),
+            rdb_changes_since_save: saves.dirty(),
+            snapshots_set_aside: saves.snapshots_set_aside(),
             repl_link_up,
             repl_lag_offset,
             raft,

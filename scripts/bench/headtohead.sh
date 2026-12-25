@@ -887,7 +887,7 @@ measure_server() {
     # SNAPSHOT mode (an EMPTY IRONCACHE_DATA_DIR would wrongly enable persistence into the cwd, so it
     # is added conditionally, never blank). IRONCACHE_DATA_DIR is the single enable switch for #58
     # persistence: with it set (to the fresh private SNAP_DIR) a BGSAVE performs a REAL forkless,
-    # yielding (#571) cross-shard save; without it BGSAVE is the no-op persistence-disabled fallback.
+    # yielding (#571) cross-shard save; without it BGSAVE is an error.
     local ic_env=("IRONCACHE_MAXMEMORY=${MAXMEMORY}" "IRONCACHE_SHARDS=${ic_shards}")
     if [[ "${SNAPSHOT}" == "1" && -n "${SNAP_DIR}" ]]; then
       ic_env+=("IRONCACHE_DATA_DIR=${SNAP_DIR}")

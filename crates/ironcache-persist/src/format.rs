@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The ON-DISK SNAPSHOT FORMAT (#58 persistence umbrella, #62 warm-restart): the
-//! per-shard snapshot file (`dump-shard-<n>.icss`), the small commit MANIFEST
+//! per-shard snapshot file (`dump-shard-<n>-<save id>.icss`), the small commit MANIFEST
 //! (`dump.manifest`), the CRC that detects a torn file, and the ATOMIC,
 //! CRASH-SAFE write helpers (tmp -> fsync -> rename, then the manifest fsync'd LAST).
 //!
@@ -22,14 +22,14 @@
 //!
 //! ## Crash-safety (the atomic manifest commit)
 //!
-//! A save writes EVERY shard file atomically FIRST (each: write `<file>.tmp` -> fsync ->
-//! rename over `<file>`), and the manifest is written + fsync'd LAST. A crash MID-SAVE
-//! therefore leaves the PRIOR good manifest pointing at the PRIOR good shard files: a
-//! half-written new shard file (a leftover `.tmp`, or a renamed file the not-yet-written
-//! manifest does not reference with a matching CRC) is simply ignored on the next load.
-//! A torn shard file is caught by its CRC (the manifest's recorded CRC will not match the
-//! file's recomputed CRC), and load treats a CRC mismatch as NO-SNAPSHOT (start empty),
-//! never as corrupt-data.
+//! A save writes only files that are not there yet, because their names carry the id of the save. It
+//! writes each as `<file>.tmp`, fsyncs it and renames it. The manifest comes last, and it alone says
+//! which files are the snapshot. So a save that fails, or that a crash interrupts, changes nothing
+//! about the snapshot before it. The files of that one are deleted once the new manifest is safely on
+//! disk ([`crate::SnapshotDir`]).
+//!
+//! A file whose CRC is not the one in the manifest is damaged. Load skips it and never reads corrupt
+//! data from it. What a start does then is in [`crate::check`].
 //!
 //! ## Determinism (ADR-0003)
 //!
@@ -37,7 +37,7 @@
 //! caller (sourced from the `ironcache-env` Clock seam at the serve layer). The CRC and the
 //! byte layout are pure functions of the input.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// The magic at the head of EVERY snapshot file and the manifest: the ASCII `ICSS` (IronCache
@@ -45,9 +45,8 @@ use std::path::{Path, PathBuf};
 pub const MAGIC: [u8; 4] = *b"ICSS";
 
 /// The on-disk FORMAT VERSION. Bumped only on a breaking layout change; the decode helpers reject an
-/// unknown version rather than mis-parsing it, and the boot check ([`crate::check_snapshot_loadable`])
-/// CLASSIFIES a well-formed-but-unknown version as [`SnapshotLoadError::UnknownVersion`] so a mismatch
-/// fails LOUDLY instead of silently starting empty (#530).
+/// unknown version rather than mis-parsing it, and [`Manifest::read`] tells it from a damaged file, so a
+/// mismatch fails LOUDLY instead of silently starting empty (#530).
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The MANIFEST layout version written for a BASE-ONLY snapshot (no delta chain): byte-identical to
@@ -56,34 +55,23 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const MANIFEST_VERSION_BASE: u32 = 1;
 
 /// The MANIFEST layout version written when the snapshot carries a per-shard DELTA CHAIN (#676).
-/// An older binary that does not understand deltas CLASSIFIES this as
-/// [`SnapshotLoadError::UnknownVersion`] (fail-closed, #530) rather than loading the bases ALONE and
-/// silently serving STALE data (it cannot apply the deltas). This binary reads BOTH versions; a
-/// base-only save still writes [`MANIFEST_VERSION_BASE`] so nothing regresses until a delta is
-/// actually produced.
+/// An older binary that does not understand deltas reports this as [`ManifestError::TooNew`] (#530)
+/// rather than loading the bases ALONE and silently serving STALE data (it cannot apply the deltas).
+/// This binary reads BOTH versions; a base-only save still writes [`MANIFEST_VERSION_BASE`] so nothing
+/// regresses until a delta is actually produced.
 pub const MANIFEST_VERSION_DELTA: u32 = 2;
 
-/// A committed on-disk snapshot this binary CANNOT load, CLASSIFIED so the boot path can react
-/// (surface it LOUDLY, and optionally FAIL CLOSED) instead of the pre-#530 behavior of silently
-/// starting with an EMPTY keyspace. This is DISTINCT from a genuinely MISSING / TORN / FOREIGN file,
-/// which stays the safe "start empty" degradation ([`Manifest::decode`] returns `None`); this error
-/// is reserved for a WELL-FORMED snapshot whose FORMAT VERSION this binary does not understand.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SnapshotLoadError {
-    /// The committed manifest is well-formed (magic + trailing CRC valid) but records a format
-    /// version this binary does NOT support -- almost always a NEWER dump an OLDER binary is being
-    /// asked to load (a DOWNGRADE, or a failed-upgrade ROLLBACK). Silently loading it would DISCARD
-    /// the entire on-disk keyspace, so it is surfaced as this classified error instead.
-    #[error(
-        "on-disk snapshot format version {found} is not supported by this binary (it reads version \
-         {supported}); refusing to silently start with an empty keyspace -- this is almost always \
-         an older binary loading a newer dump (a downgrade or a failed-upgrade rollback)"
-    )]
-    UnknownVersion {
-        /// The format version recorded in the committed manifest on disk.
+/// Why a manifest cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestError {
+    /// It is cut off or changed, or it is not a manifest.
+    Damaged,
+    /// It is whole, but in a format that this version does not know. Almost always a newer version has
+    /// written it: a downgrade, or an upgrade that was rolled back (#530).
+    TooNew {
+        /// Its format.
         found: u32,
-        /// The NEWEST manifest version THIS binary understands ([`MANIFEST_VERSION_DELTA`]; it reads
-        /// every version up through it).
+        /// The newest format that this version reads ([`MANIFEST_VERSION_DELTA`]).
         supported: u32,
     },
 }
@@ -91,32 +79,50 @@ pub enum SnapshotLoadError {
 /// The manifest file name within the data directory (the single COMMIT POINT, written LAST).
 pub const MANIFEST_NAME: &str = "dump.manifest";
 
-/// The per-shard snapshot file name for shard `n` within the data directory.
+/// The manifest while it is being written ([`write_file_atomic`]).
+pub const MANIFEST_TMP_NAME: &str = "dump.manifest.tmp";
+
+/// The file in which the full save `save_id` puts shard `shard`. No other save uses that name, so none
+/// can damage what an earlier one has written.
+///
+/// Older versions called it `dump-shard-<n>.icss`, in every save. Load takes the names from the manifest,
+/// so it reads both, and an older version reads the new names.
 #[must_use]
-pub fn shard_file_name(shard: u32) -> String {
-    format!("dump-shard-{shard}.icss")
+pub fn shard_file_name(shard: u32, save_id: u64) -> String {
+    format!("dump-shard-{shard}-{save_id}.icss")
 }
 
-/// The per-shard DELTA file name for `shard` at chain position `delta_epoch` (#676): distinct from a
-/// base file (`dump-shard-<n>.icss`) by the `-delta-<epoch>.icsd` suffix (and the `ICSD` magic
-/// inside). Each delta round writes one such file per shard; the manifest names them in the chain.
+/// The file in which delta `delta_epoch` on top of the full save `base_epoch` puts shard `shard` (#676).
+/// Its name is as unique as that of a full save. Older versions left the `base_epoch` out.
 #[must_use]
-pub fn delta_file_name(shard: u32, delta_epoch: u64) -> String {
-    format!("dump-shard-{shard}-delta-{delta_epoch}.icsd")
+pub fn delta_file_name(shard: u32, base_epoch: u64, delta_epoch: u64) -> String {
+    format!("dump-shard-{shard}-{base_epoch}-delta-{delta_epoch}.icsd")
 }
 
-/// Parse a file name back into its `(shard, delta_epoch)` iff it is EXACTLY a
-/// [`delta_file_name`] output; `None` for a base `.icss` file, the manifest, or any foreign name.
-/// This is the strict inverse of [`delta_file_name`] (both integer components must round-trip), so
-/// the orphan GC (#676, [`crate::gc_orphan_deltas`]) only ever considers reclaiming files it can
-/// prove this crate wrote as deltas -- never a base file or an unrelated file that merely shares a
-/// prefix.
+/// If `name` is one that a save gives to a file with data, or to its unfinished `.tmp`: the id of that
+/// save, or 0 if there is none in the name because an older version has written it. `None` for every
+/// other file: no save deletes those.
 #[must_use]
-pub fn parse_delta_file_name(name: &str) -> Option<(u32, u64)> {
+pub fn save_id_in_name(name: &str) -> Option<u64> {
+    fn number(digits: &str) -> Option<u64> {
+        if digits.bytes().all(|b| b.is_ascii_digit()) {
+            digits.parse().ok()
+        } else {
+            None
+        }
+    }
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
     let rest = name.strip_prefix("dump-shard-")?;
-    let (shard, rest) = rest.split_once("-delta-")?;
-    let epoch = rest.strip_suffix(".icsd")?;
-    Some((shard.parse().ok()?, epoch.parse().ok()?))
+    let ids = if let Some(ids) = rest.strip_suffix(".icss") {
+        ids
+    } else {
+        let (ids, delta_epoch) = rest.strip_suffix(".icsd")?.split_once("-delta-")?;
+        number(delta_epoch)?;
+        ids
+    };
+    let (shard, save_id) = ids.split_once('-').unwrap_or((ids, "0"));
+    number(shard)?;
+    number(save_id)
 }
 
 /// The full path to the manifest within `dir`.
@@ -125,49 +131,66 @@ pub fn manifest_path(dir: &Path) -> PathBuf {
     dir.join(MANIFEST_NAME)
 }
 
-/// The full path to shard `shard`'s snapshot file within `dir`.
+/// A pure CRC-32 (IEEE 802.3 / zlib polynomial `0xEDB88320`, reflected) over `data`. Hand-rolled (no
+/// third-party dep) and deterministic; it detects a TORN shard file (a partial write a crash left, or
+/// bit-rot) so load rejects it as no-snapshot rather than feeding corrupt bytes to the decoder. NOT a
+/// cryptographic checksum (an adversary is out of scope for a local on-disk dump); it is an integrity
+/// check.
+///
+/// It takes 8 bytes at a time ("slicing-by-8"), since a start computes it for all files in every shard. It is
+/// written without iterators because those are 20 times as slow in a debug build.
 #[must_use]
-pub fn shard_path(dir: &Path, shard: u32) -> PathBuf {
-    dir.join(shard_file_name(shard))
-}
-
-/// A pure CRC-32 (IEEE 802.3 / zlib polynomial `0xEDB88320`, reflected) over `data`, computed
-/// with a const-built 256-entry table. Hand-rolled (no third-party dep) and deterministic; it
-/// detects a TORN shard file (a partial write a crash left, or bit-rot) so load rejects it as
-/// no-snapshot rather than feeding corrupt bytes to the decoder. NOT a cryptographic checksum
-/// (an adversary is out of scope for a local on-disk dump); it is an integrity check.
-#[must_use]
-pub fn crc32(data: &[u8]) -> u32 {
-    // The reflected CRC-32 table, built once at compile time so the hot loop is a table lookup.
-    const TABLE: [u32; 256] = build_crc_table();
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ TABLE[idx];
+pub fn crc32(mut data: &[u8]) -> u32 {
+    static TABLES: [[u32; 256]; 8] = build_crc_tables();
+    let mut crc = u32::MAX;
+    while let &[b0, b1, b2, b3, b4, b5, b6, b7, ref rest @ ..] = data {
+        let [c0, c1, c2, c3] = crc.to_le_bytes();
+        crc = TABLES[7][(b0 ^ c0) as usize]
+            ^ TABLES[6][(b1 ^ c1) as usize]
+            ^ TABLES[5][(b2 ^ c2) as usize]
+            ^ TABLES[4][(b3 ^ c3) as usize]
+            ^ TABLES[3][b4 as usize]
+            ^ TABLES[2][b5 as usize]
+            ^ TABLES[1][b6 as usize]
+            ^ TABLES[0][b7 as usize];
+        data = rest;
     }
-    crc ^ 0xFFFF_FFFF
+    for byte in data {
+        crc = (crc >> 8) ^ TABLES[0][(byte ^ crc.to_le_bytes()[0]) as usize];
+    }
+    !crc
 }
 
-/// Build the reflected CRC-32 lookup table at compile time (a `const fn`, so it is evaluated
-/// once during compilation and the runtime hot loop is a pure table lookup).
-const fn build_crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if crc & 1 == 1 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
+/// The lookup tables, built at compile time. `[k][b]` is what the byte `b` does to the CRC if `k` more
+/// bytes follow it.
+const fn build_crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut b = 0;
+    while b < 256 {
+        let mut crc = b as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
             } else {
-                crc >>= 1;
-            }
-            j += 1;
+                crc >> 1
+            };
+            bit += 1;
         }
-        table[i] = crc;
-        i += 1;
+        tables[0][b] = crc;
+        b += 1;
     }
-    table
+    let mut k = 1;
+    while k < 8 {
+        let mut b = 0;
+        while b < 256 {
+            let shorter = tables[k - 1][b];
+            tables[k][b] = (shorter >> 8) ^ tables[0][(shorter & 0xFF) as usize];
+            b += 1;
+        }
+        k += 1;
+    }
+    tables
 }
 
 /// One shard's entry in the manifest: which file holds the shard, how many live keys it
@@ -175,7 +198,7 @@ const fn build_crc_table() -> [u32; 256] {
 /// can validate the file against the committed manifest before decoding it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardManifestEntry {
-    /// The shard index (0-based; matches the file name `dump-shard-<shard>.icss`).
+    /// The shard index (0-based), which is also in the header of the file.
     pub shard: u32,
     /// The file name (relative to the data directory).
     pub file: String,
@@ -230,14 +253,10 @@ pub struct Manifest {
     /// re-shard; the WITHIN-store re-hash on `insert_object` only places a key into its owning DB,
     /// NOT across shards, so the across-shard placement MUST come from the re-shard on load.
     pub shards: u32,
-    /// A monotone SAVE ID that ALSO serves as the BASE-GENERATION EPOCH a delta chain matches
-    /// against (#676): the save-path convention is that `save_id` identifies the current BASE
-    /// generation, so a [`DeltaManifestEntry::base_epoch`] equals it (there is exactly ONE per
-    /// manifest, shared by every base entry -- no per-entry epoch field is needed). While the delta
-    /// build ships dark every save is a base save, so this increments per save exactly as before; a
-    /// later slice preserves it across delta-appends and advances it only when a fresh base is
-    /// written (compaction), so the loader can reject a delta whose `base_epoch` does not match the
-    /// base it is loading. Commit ordering is the manifest rename, not this id.
+    /// The id of the full save that this snapshot starts from. Every full save takes one that is higher
+    /// than all before it in the same directory ([`crate::SnapshotDir`]). A delta keeps the id of the
+    /// full save it builds on, and load rejects one whose [`DeltaManifestEntry::base_epoch`] is another
+    /// (#676).
     pub save_id: u64,
     /// The unix-time (SECONDS) of this save, sourced from the env Clock seam by the caller
     /// (ADR-0003: this module reads no clock). Reported by `LASTSAVE`.
@@ -259,6 +278,38 @@ impl Manifest {
     #[must_use]
     pub fn total_keys(&self) -> u64 {
         self.entries.iter().map(|e| e.keys).sum()
+    }
+
+    /// The manifest of a snapshot. Both lists get sorted, base entries by shard and deltas by
+    /// `(shard, delta_epoch)`, so that its bytes do not depend on the order in which the shards were done,
+    /// and so that the deltas are in the order in which load applies them.
+    #[must_use]
+    pub fn new(
+        save_id: u64,
+        save_unix_secs: u64,
+        mut entries: Vec<ShardManifestEntry>,
+        mut deltas: Vec<DeltaManifestEntry>,
+    ) -> Self {
+        entries.sort_by_key(|e| e.shard);
+        deltas.sort_by_key(|d| (d.shard, d.delta_epoch));
+        Manifest {
+            version: if deltas.is_empty() {
+                MANIFEST_VERSION_BASE
+            } else {
+                MANIFEST_VERSION_DELTA
+            },
+            shards: u32::try_from(entries.len()).unwrap_or(u32::MAX),
+            save_id,
+            save_unix_secs,
+            entries,
+            deltas,
+        }
+    }
+
+    /// The names of all files that make up the snapshot, apart from the manifest itself.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        let full = self.entries.iter().map(|e| e.file.as_str());
+        full.chain(self.deltas.iter().map(|d| d.file.as_str()))
     }
 
     /// Serialize the manifest to its on-disk bytes: a fixed header (`MAGIC`, version, shards,
@@ -318,29 +369,40 @@ impl Manifest {
         out
     }
 
-    /// Decode a manifest from the bytes [`Self::encode`] produced, or `None` if the input is
-    /// truncated, carries a wrong magic / unknown version, or its trailing CRC does not match
-    /// (a torn manifest). TOTAL: never panics. A `None` is treated by load as NO-SNAPSHOT
-    /// (start empty), the safe degradation.
+    /// [`Self::read`] for callers that do not need to know why a manifest cannot be used.
     #[must_use]
     pub fn decode(buf: &[u8]) -> Option<Manifest> {
-        // The trailing 4 bytes are the CRC over everything before them; validate it first.
-        if buf.len() < 4 {
-            return None;
-        }
-        let (body, crc_bytes) = buf.split_at(buf.len() - 4);
-        let stored_crc = u32::from_le_bytes(crc_bytes.try_into().ok()?);
-        if crc32(body) != stored_crc {
-            return None;
+        Self::read(buf).ok()
+    }
+
+    /// Decode a manifest from the bytes that [`Self::encode`] has produced. TOTAL: never panics.
+    ///
+    /// # Errors
+    ///
+    /// The CRC is looked at first, so [`ManifestError::TooNew`] means that the version is really in there.
+    pub fn read(buf: &[u8]) -> Result<Manifest, ManifestError> {
+        let (body, crc) = buf.split_last_chunk().ok_or(ManifestError::Damaged)?;
+        if crc32(body) != u32::from_le_bytes(*crc) {
+            return Err(ManifestError::Damaged);
         }
         let mut r = Reader::new(body);
-        if r.take(4)? != MAGIC {
-            return None;
+        if r.take(4) != Some(&MAGIC) {
+            return Err(ManifestError::Damaged);
         }
-        let version = r.u32()?;
-        if version != MANIFEST_VERSION_BASE && version != MANIFEST_VERSION_DELTA {
-            return None; // an unknown version: do not guess at its layout.
+        match r.u32().ok_or(ManifestError::Damaged)? {
+            version @ (MANIFEST_VERSION_BASE | MANIFEST_VERSION_DELTA) => {
+                Self::read_layout(version, r).ok_or(ManifestError::Damaged)
+            }
+            // Do not guess at its layout.
+            found => Err(ManifestError::TooNew {
+                found,
+                supported: MANIFEST_VERSION_DELTA,
+            }),
         }
+    }
+
+    /// Read everything after the version.
+    fn read_layout(version: u32, mut r: Reader<'_>) -> Option<Manifest> {
         let shards = r.u32()?;
         let save_id = r.u64()?;
         let save_unix_secs = r.u64()?;
@@ -401,49 +463,6 @@ impl Manifest {
             deltas,
         })
     }
-}
-
-/// CLASSIFY a committed manifest's on-disk bytes as loadable-or-not WITHOUT a full decode (#530), so
-/// the boot path can tell a snapshot it CANNOT read (a WELL-FORMED but UNKNOWN format version) apart
-/// from a genuinely missing / torn / foreign file. Returns:
-///
-/// - `Ok(())` when `buf` is NOT a well-formed manifest (too short / wrong magic / a broken trailing
-///   CRC -- all "start empty" degradations, unchanged from [`Manifest::decode`] returning `None`), OR
-///   it IS a well-formed manifest recording a version this binary reads
-///   ([`MANIFEST_VERSION_BASE`] or [`MANIFEST_VERSION_DELTA`]).
-/// - `Err(`[`SnapshotLoadError::UnknownVersion`]`)` when `buf` IS a well-formed manifest (magic +
-///   trailing CRC valid) whose recorded version is NEWER than any this binary reads (above
-///   [`MANIFEST_VERSION_DELTA`]): a dump this binary must not silently discard.
-///
-/// The trailing CRC is validated FIRST so a torn manifest (whose version bytes are untrustworthy) is
-/// treated as no-snapshot, never mis-classified as a version error. TOTAL: never panics.
-pub fn classify_manifest_version(buf: &[u8]) -> Result<(), SnapshotLoadError> {
-    // A torn / truncated manifest carries no trustworthy version: treat as no-snapshot (start empty).
-    if buf.len() < 4 {
-        return Ok(());
-    }
-    let (body, crc_bytes) = buf.split_at(buf.len() - 4);
-    let Ok(crc_arr) = <[u8; 4]>::try_from(crc_bytes) else {
-        return Ok(());
-    };
-    if crc32(body) != u32::from_le_bytes(crc_arr) {
-        return Ok(()); // a torn manifest: the version bytes are not trustworthy.
-    }
-    // The magic + version are the first 8 bytes of the CRC-validated body.
-    if body.len() < 8 || body[0..4] != MAGIC {
-        return Ok(()); // foreign / too short: not our manifest, the safe start-empty path.
-    }
-    let Ok(ver_arr) = <[u8; 4]>::try_from(&body[4..8]) else {
-        return Ok(());
-    };
-    let version = u32::from_le_bytes(ver_arr);
-    if version == MANIFEST_VERSION_BASE || version == MANIFEST_VERSION_DELTA {
-        return Ok(()); // a version this binary reads (base v1 or delta v2); the decode path handles it.
-    }
-    Err(SnapshotLoadError::UnknownVersion {
-        found: version,
-        supported: MANIFEST_VERSION_DELTA,
-    })
 }
 
 /// The fixed header at the head of EACH per-shard snapshot file: `MAGIC`, the format version,
@@ -534,17 +553,22 @@ impl<'a> RecordReader<'a> {
 /// # Errors
 ///
 /// Returns any underlying [`io::Error`] (create / write / fsync / rename / dir-fsync). The
-/// caller treats a save error as a failed save (the prior snapshot stays the committed one).
+/// caller treats a save error as a failed save (the prior snapshot stays the committed one). Only if
+/// the last step has failed is there a new file at `path`, and a crash may still take it back.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = tmp_path(path);
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?; // fsync the file contents before the rename commits it.
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all() // the contents have to be on disk before the rename commits them.
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = written {
+        // The disk may be full, and the next save needs the space.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
-    fsync_dir(path);
-    Ok(())
+    fsync_dir_of(path)
 }
 
 /// The `<path>.tmp` sibling used as the atomic-write staging file.
@@ -554,29 +578,29 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Best-effort fsync of `path`'s PARENT directory so a rename's directory-entry update is
-/// durable. A failure here (e.g. a directory that cannot be opened for sync on some platforms)
-/// is non-fatal: the file contents are already fsync'd, and the rename is atomic, so the worst
-/// case is a slightly-less-durable directory entry, never corruption. Silently ignored.
-fn fsync_dir(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+/// Fsync the directory that holds `path`, so that a crash cannot undo the rename. A platform or file
+/// system that cannot do that for a directory is no error: there is nothing better to be had. Any other
+/// failure is one, because the snapshot before this one is deleted on the strength of it.
+pub(crate) fn fsync_dir_of(path: &Path) -> io::Result<()> {
+    const EBADF: i32 = 9;
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let Ok(dir) = std::fs::File::open(dir) else {
+        return Ok(());
+    };
+    match dir.sync_all() {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) || e.raw_os_error() == Some(EBADF) =>
+        {
+            Ok(())
         }
+        synced => synced,
     }
-}
-
-/// Read an entire file into a `Vec<u8>`, or `None` if it does not exist / cannot be read. The
-/// load path treats a missing / unreadable file as no-snapshot (start empty), so this collapses
-/// every read error to `None` rather than propagating it.
-#[must_use]
-pub fn read_file(path: &Path) -> Option<Vec<u8>> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
 }
 
 /// A forward-only bounds-checked byte reader for the manifest decode (mirrors the kvcodec's
@@ -623,6 +647,18 @@ mod tests {
         assert_eq!(crc32(b""), 0);
         // A single bit flip changes the CRC (torn-file detection).
         assert_ne!(crc32(b"hello"), crc32(b"hellp"));
+        // The same as bit by bit, for every length.
+        let data: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(151) ^ 0x5A).collect();
+        for length in 0..data.len() {
+            let mut slow = u32::MAX;
+            for byte in &data[..length] {
+                slow ^= u32::from(*byte);
+                for _ in 0..8 {
+                    slow = (slow >> 1) ^ (0xEDB8_8320 * (slow & 1));
+                }
+            }
+            assert_eq!(crc32(&data[..length]), !slow, "{length}");
+        }
     }
 
     #[test]
@@ -635,19 +671,19 @@ mod tests {
             entries: vec![
                 ShardManifestEntry {
                     shard: 0,
-                    file: shard_file_name(0),
+                    file: shard_file_name(0, 42),
                     keys: 10,
                     crc: 0x1234_5678,
                 },
                 ShardManifestEntry {
                     shard: 1,
-                    file: shard_file_name(1),
+                    file: shard_file_name(1, 42),
                     keys: 0,
                     crc: 0,
                 },
                 ShardManifestEntry {
                     shard: 2,
-                    file: shard_file_name(2),
+                    file: shard_file_name(2, 42),
                     keys: 7,
                     crc: 0xDEAD_BEEF,
                 },
@@ -669,7 +705,7 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 1,
                 crc: 9,
             }],
@@ -698,11 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_manifest_version_flags_only_a_well_formed_unknown_version() {
-        // A manifest at a version NEWER than any this binary reads (MANIFEST_VERSION_DELTA + 1 -- v2
-        // is a supported delta manifest now, so the unknown bar moved up) is a downgrade / rollback:
-        // well-formed (magic + trailing CRC valid) but unreadable, so it CLASSIFIES as UnknownVersion
-        // rather than the silent no-snapshot `None` the old decode returned (#530).
+    fn a_manifest_that_is_too_new_is_not_a_damaged_one() {
         let newer = Manifest {
             version: MANIFEST_VERSION_DELTA + 1,
             shards: 1,
@@ -710,37 +742,24 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 3,
                 crc: 0xABCD,
             }],
             deltas: Vec::new(),
         };
-        assert_eq!(
-            classify_manifest_version(&newer.encode()),
-            Err(SnapshotLoadError::UnknownVersion {
-                found: MANIFEST_VERSION_DELTA + 1,
-                supported: MANIFEST_VERSION_DELTA,
-            }),
-            "a well-formed newer-version manifest is a classified error, not silent empty"
-        );
-
-        // The CURRENT base version is loadable -> Ok (the normal decode path handles it).
-        let current = Manifest {
-            version: MANIFEST_VERSION_BASE,
-            ..newer.clone()
+        let too_new = ManifestError::TooNew {
+            found: MANIFEST_VERSION_DELTA + 1,
+            supported: MANIFEST_VERSION_DELTA,
         };
-        assert_eq!(classify_manifest_version(&current.encode()), Ok(()));
+        assert_eq!(Manifest::read(&newer.encode()), Err(too_new));
 
-        // A TORN manifest (its version bytes are untrustworthy) stays the safe start-empty path (Ok),
-        // NOT mis-classified as a version error: the CRC is checked before the version is read.
+        // If anything in it has changed, the version may be wrong, too.
         let mut torn = newer.encode();
-        torn[10] ^= 0xFF; // corrupt a body byte so the trailing CRC no longer matches.
-        assert_eq!(classify_manifest_version(&torn), Ok(()));
-
-        // Foreign / too-short / empty buffers are likewise Ok (start empty, unchanged).
-        assert_eq!(classify_manifest_version(b""), Ok(()));
-        assert_eq!(classify_manifest_version(b"IC"), Ok(()));
+        torn[10] ^= 0xFF;
+        for not_a_manifest in [&torn[..], b"", b"IC"] {
+            assert_eq!(Manifest::read(not_a_manifest), Err(ManifestError::Damaged));
+        }
     }
 
     #[test]
@@ -752,7 +771,7 @@ mod tests {
             save_unix_secs: 1_700_000_100,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 3,
                 crc: 0x11,
             }],
@@ -778,12 +797,11 @@ mod tests {
             ],
         };
         let bytes = m.encode();
-        // The wire version is the delta version, and this binary classifies it as loadable.
+        // The wire version is the delta version.
         assert_eq!(
             u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             MANIFEST_VERSION_DELTA
         );
-        assert_eq!(classify_manifest_version(&bytes), Ok(()));
         let decoded = Manifest::decode(&bytes).expect("a v2 delta manifest decodes");
         assert_eq!(decoded, m);
         assert_eq!(decoded.deltas.len(), 2);
@@ -800,7 +818,7 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 4,
                 crc: 7,
             }],
@@ -842,7 +860,7 @@ mod tests {
             save_unix_secs: 1,
             entries: vec![ShardManifestEntry {
                 shard: 0,
-                file: shard_file_name(0),
+                file: shard_file_name(0, 42),
                 keys: 1,
                 crc: 3,
             }],
@@ -911,9 +929,14 @@ mod tests {
         let path = dir.join("atomic.bin");
         let payload = b"durable bytes".to_vec();
         write_file_atomic(&path, &payload).expect("atomic write succeeds");
-        assert_eq!(read_file(&path).as_deref(), Some(payload.as_slice()));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
         // No stray .tmp remains after a successful rename.
-        assert!(read_file(&tmp_path(&path)).is_none());
+        assert!(!tmp_path(&path).exists());
+        // Nor after a failure, which may be due to a full disk.
+        let in_the_way = dir.join("a-directory");
+        std::fs::create_dir_all(in_the_way.join("not-empty")).unwrap();
+        write_file_atomic(&in_the_way, &payload).expect_err("cannot replace it");
+        assert!(!tmp_path(&in_the_way).exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

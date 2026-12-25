@@ -84,7 +84,7 @@ pub use dispatch::{
     RollupFn, ServerContext, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce, acl_resolve_if_stale,
     dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace, dispatch_with_cmd,
     exec_denies, in_sync_replica_count, is_logged_out, look_up, maybe_hot_swap_policy, must_log_in,
-    parse_shutdown, refuse, subscription_denies,
+    parse_bgsave, parse_shutdown, refuse, subscription_denies,
 };
 pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room, room_needed};
 pub use route::{

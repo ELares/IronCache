@@ -263,6 +263,9 @@ async fn connect(
     Ok(stream)
 }
 
+/// How long to wait before the next `SAVE` when the server is still busy with another one.
+const ANOTHER_SAVE_POLL: Duration = Duration::from_millis(100);
+
 /// The conversation that makes the snapshot current: `INFO`, `LASTSAVE`, `SAVE`, `LASTSAVE`.
 async fn save_exchange(resp_addr: &str, password: Option<&str>) -> Result<SaveOutcome, SaveError> {
     let mut stream = connect(resp_addr, password).await?;
@@ -278,15 +281,22 @@ async fn save_exchange(resp_addr: &str, password: Option<&str>) -> Result<SaveOu
     let before = lastsave(&mut stream).await?;
 
     // SAVE (blocking, fsync'd) into the data_dir; not `SAVE HANDOFF`, see the module docs.
-    write_command(&mut stream, &[b"SAVE"]).await?;
-    match read_reply(&mut stream).await? {
-        Reply::Simple(s) if s.eq_ignore_ascii_case("OK") => {}
-        Reply::Error(reason) => return Err(SaveError::Failed(reason)),
-        other => {
-            return Err(SaveError::Protocol {
-                context: "SAVE".to_owned(),
-                detail: other.to_string(),
-            });
+    loop {
+        write_command(&mut stream, &[b"SAVE"]).await?;
+        match read_reply(&mut stream).await? {
+            Reply::Simple(s) if s.eq_ignore_ascii_case("OK") => break,
+            // Another save is running, for the save policy for example. It may have begun before the last
+            // writes, so it is not enough. `save_timeout` ends the wait.
+            Reply::Error(reason) if reason.contains("save already in progress") => {
+                tokio::time::sleep(ANOTHER_SAVE_POLL).await;
+            }
+            Reply::Error(reason) => return Err(SaveError::Failed(reason)),
+            other => {
+                return Err(SaveError::Protocol {
+                    context: "SAVE".to_owned(),
+                    detail: other.to_string(),
+                });
+            }
         }
     }
 
@@ -638,6 +648,25 @@ mod tests {
         assert!(
             matches!(&err, SaveError::Failed(reason) if reason.contains("No space left")),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_save_that_is_already_running_is_waited_for() {
+        let busy = line("-ERR Background save already in progress");
+        let (target, commands) = fake_server(vec![vec![
+            info(1),
+            line(":100"),
+            busy.clone(),
+            busy,
+            line("+OK"),
+            line(":200"),
+        ]]);
+        let out = LoopbackSaver.save_first(&target).expect("exchange ok");
+        assert!(matches!(out, SaveOutcome::Confirmed { .. }), "{out:?}");
+        assert_eq!(
+            commands.lock().unwrap()[2..],
+            ["SAVE", "SAVE", "SAVE", "LASTSAVE"]
         );
     }
 

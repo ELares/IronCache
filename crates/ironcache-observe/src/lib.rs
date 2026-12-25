@@ -1039,6 +1039,10 @@ pub struct MetricsGauges {
     pub last_save_unix: u64,
     /// The persistence DIRTY counter (changes since the last save; `0` when persistence off).
     pub rdb_changes_since_save: u64,
+    /// Whether the last save was committed ([`PersistRuntime::last_bgsave_ok`]).
+    pub last_save_ok: bool,
+    /// How many damaged snapshots are kept in the data dir ([`PersistRuntime::snapshots_set_aside`]).
+    pub snapshots_set_aside: u64,
     /// REPLICATION (#549): whether this node's replication link is healthy. A REPLICA reports the
     /// link to its master (`master_link_status:up`); a MASTER / standalone reports `true` (it has no
     /// upstream link to lose). Rendered as `ironcache_replication_link_up 1|0` so a replica losing
@@ -1190,6 +1194,16 @@ pub fn render_prometheus(counters: CounterSnapshot, gauges: MetricsGauges) -> St
         "ironcache_persistence_rdb_changes_since_save",
         "Changes since the last save (the dirty counter; 0 when persistence is off).",
         gauges.rdb_changes_since_save,
+    );
+    gauge(
+        "ironcache_persistence_last_save_ok",
+        "0 when the last save failed, 1 when it was committed or there was none yet.",
+        u64::from(gauges.last_save_ok),
+    );
+    gauge(
+        "ironcache_persistence_snapshots_set_aside",
+        "Damaged snapshots that are kept in the data dir until somebody deletes them.",
+        gauges.snapshots_set_aside,
     );
 
     // REPLICATION gauges (#549): a replica falling behind (or losing its master) is otherwise
@@ -1729,6 +1743,8 @@ pub struct RuntimeStats {
 /// node-level persistence state (last-save time + dirty counter) and the runtime save policy. A
 /// node with persistence OFF passes `enabled: false`, which still renders a HONEST section (a cache
 /// with no on-disk snapshot: `rdb_last_save_time:0`, an empty save policy) rather than omitting it.
+// Each bool is one line of the section.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistenceInfo {
     /// Whether durable persistence is enabled (a `data_dir` is configured). When `false` the
@@ -1743,6 +1759,13 @@ pub struct PersistenceInfo {
     /// #549. `true` before any save has run (Redis parity) and when persistence is off, so the
     /// canonical "last save failed" alert reads a real signal only after a genuine failure.
     pub last_bgsave_ok: bool,
+    /// `rdb_bgsave_in_progress`: whether a save is running, for `SAVE`, `BGSAVE` or the save policy.
+    pub save_in_progress: bool,
+    /// `snapshot_load_status`: whether something in the snapshot could not be loaded at the start (`true`
+    /// -> `incomplete`, `false` -> `ok`, also if there was none).
+    pub load_incomplete: bool,
+    /// `snapshots_set_aside`: how many damaged snapshots are kept in the data dir.
+    pub snapshots_set_aside: u64,
     /// The SECONDS half of the active save point (the periodic cadence). `0` = the periodic save
     /// is OFF (only an explicit SAVE/BGSAVE persists), rendered as an EMPTY `save` policy.
     pub save_interval_secs: u64,
@@ -1766,6 +1789,10 @@ pub struct PersistRuntime {
     /// committed save flips it back to `true`. Read (relaxed) by the INFO `# Persistence` render so
     /// the canonical "last save failed" alert can be written; a lock-free node-level cell.
     last_bgsave_ok: AtomicBool,
+    save_in_progress: AtomicBool,
+    save_scheduled: AtomicBool,
+    load_incomplete: AtomicBool,
+    snapshots_set_aside: AtomicU64,
 }
 
 impl Default for PersistRuntime {
@@ -1783,6 +1810,10 @@ impl PersistRuntime {
             dirty: AtomicU64::new(0),
             // Redis reports `rdb_last_bgsave_status:ok` before any save has run.
             last_bgsave_ok: AtomicBool::new(true),
+            save_in_progress: AtomicBool::new(false),
+            save_scheduled: AtomicBool::new(false),
+            load_incomplete: AtomicBool::new(false),
+            snapshots_set_aside: AtomicU64::new(0),
         }
     }
 
@@ -1808,9 +1839,11 @@ impl PersistRuntime {
         self.dirty.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Reset the dirty counter to zero (a committed save), relaxed.
-    pub fn reset_dirty(&self) {
-        self.dirty.store(0, Ordering::Relaxed);
+    /// A committed save has `writes` of the dirty ones: those that were counted before it began. The writes
+    /// that came during the save may not be in it. Relaxed.
+    pub fn note_saved(&self, writes: u64) {
+        // Only one save runs at a time, so there are at least that many.
+        self.dirty.fetch_sub(writes, Ordering::Relaxed);
     }
 
     /// Whether the last save COMMITTED successfully (INFO `rdb_last_bgsave_status:ok|err`, #549),
@@ -1824,6 +1857,50 @@ impl PersistRuntime {
     /// Relaxed; the persistence save path calls this so INFO's `rdb_last_bgsave_status` is honest.
     pub fn set_last_bgsave_ok(&self, ok: bool) {
         self.last_bgsave_ok.store(ok, Ordering::Relaxed);
+    }
+
+    /// Whether a save is running (INFO `rdb_bgsave_in_progress`), relaxed.
+    #[must_use]
+    pub fn save_in_progress(&self) -> bool {
+        self.save_in_progress.load(Ordering::Relaxed)
+    }
+
+    /// Record that a save has begun or ended, relaxed.
+    pub fn set_save_in_progress(&self, running: bool) {
+        self.save_in_progress.store(running, Ordering::Relaxed);
+    }
+
+    /// Whether there has to be a save for a `BGSAVE` that came in a transaction, relaxed.
+    #[must_use]
+    pub fn save_scheduled(&self) -> bool {
+        self.save_scheduled.load(Ordering::Relaxed)
+    }
+
+    /// Ask for such a save, or note that it has begun, relaxed.
+    pub fn schedule_save(&self, wanted: bool) {
+        self.save_scheduled.store(wanted, Ordering::Relaxed);
+    }
+
+    /// Whether something in the snapshot could not be loaded when the server started, relaxed.
+    #[must_use]
+    pub fn load_incomplete(&self) -> bool {
+        self.load_incomplete.load(Ordering::Relaxed)
+    }
+
+    /// Something in the snapshot cannot be loaded. This does not change any more until the next start.
+    pub fn set_load_incomplete(&self) {
+        self.load_incomplete.store(true, Ordering::Relaxed);
+    }
+
+    /// How many damaged snapshots are kept in the data dir, as of the start or the last save, relaxed.
+    #[must_use]
+    pub fn snapshots_set_aside(&self) -> u64 {
+        self.snapshots_set_aside.load(Ordering::Relaxed)
+    }
+
+    /// Record how many damaged snapshots there are in the data dir, relaxed.
+    pub fn set_snapshots_set_aside(&self, count: u64) {
+        self.snapshots_set_aside.store(count, Ordering::Relaxed);
     }
 }
 
@@ -2088,6 +2165,9 @@ impl PersistenceInfo {
             rdb_changes_since_last_save: 0,
             // Redis reports `rdb_last_bgsave_status:ok` even with persistence off / before any save.
             last_bgsave_ok: true,
+            save_in_progress: false,
+            load_incomplete: false,
+            snapshots_set_aside: 0,
             save_interval_secs: 0,
             save_min_changes: 0,
         }
@@ -2337,7 +2417,11 @@ fn push_persistence_section(out: &mut String, p: &PersistenceInfo) {
         "rdb_changes_since_last_save:{}\r\n",
         p.rdb_changes_since_last_save
     );
-    out.push_str("rdb_bgsave_in_progress:0\r\n");
+    let _ = write!(
+        out,
+        "rdb_bgsave_in_progress:{}\r\n",
+        u8::from(p.save_in_progress)
+    );
     let _ = write!(out, "rdb_last_save_time:{}\r\n", p.rdb_last_save_time);
     // `rdb_last_bgsave_status:ok|err` (#549): the canonical "last save failed" signal, sourced from
     // the persistence subsystem's last-save outcome. `ok` before any save (Redis parity).
@@ -2348,6 +2432,13 @@ fn push_persistence_section(out: &mut String, p: &PersistenceInfo) {
     );
     out.push_str("aof_enabled:0\r\n");
     let _ = write!(out, "persistence_enabled:{}\r\n", u8::from(p.enabled));
+    let load = if p.load_incomplete {
+        "incomplete"
+    } else {
+        "ok"
+    };
+    let _ = write!(out, "snapshot_load_status:{load}\r\n");
+    let _ = write!(out, "snapshots_set_aside:{}\r\n", p.snapshots_set_aside);
     // The active save policy as the Redis `save` directive spelling: "<secs> <changes>" when a
     // periodic cadence is configured, or empty when the periodic save is OFF.
     let save = if p.save_interval_secs > 0 {
@@ -2736,6 +2827,8 @@ mod tests {
             used_memory_rss: 0,
             maxmemory: 0,
             last_save_unix: 0,
+            last_save_ok: false,
+            snapshots_set_aside: 3,
             rdb_changes_since_save: 0,
             repl_link_up: true,
             repl_lag_offset: 0,
@@ -2848,6 +2941,9 @@ mod tests {
             rdb_last_save_time: 1_700_000_000,
             rdb_changes_since_last_save: 7,
             last_bgsave_ok: true,
+            save_in_progress: false,
+            load_incomplete: false,
+            snapshots_set_aside: 0,
             save_interval_secs: 900,
             save_min_changes: 1,
         };
@@ -2872,6 +2968,9 @@ mod tests {
         assert!(body.contains("aof_enabled:0\r\n"), "{body}");
         // #549: a committed-save posture renders rdb_last_bgsave_status:ok.
         assert!(body.contains("rdb_last_bgsave_status:ok\r\n"), "{body}");
+        assert!(body.contains("rdb_bgsave_in_progress:0\r\n"), "{body}");
+        assert!(body.contains("snapshot_load_status:ok\r\n"), "{body}");
+        assert!(body.contains("snapshots_set_aside:0\r\n"), "{body}");
         // A FAILED save renders rdb_last_bgsave_status:err (the canonical "last save failed" alert).
         let failed = build_info(
             &env,
@@ -2882,6 +2981,9 @@ mod tests {
             &repl(),
             &PersistenceInfo {
                 last_bgsave_ok: false,
+                save_in_progress: true,
+                load_incomplete: true,
+                snapshots_set_aside: 2,
                 ..persistence
             },
             &[],
@@ -2892,6 +2994,12 @@ mod tests {
             failed.contains("rdb_last_bgsave_status:err\r\n"),
             "{failed}"
         );
+        assert!(
+            failed.contains("snapshot_load_status:incomplete\r\n"),
+            "{failed}"
+        );
+        assert!(failed.contains("snapshots_set_aside:2\r\n"), "{failed}");
+        assert!(failed.contains("rdb_bgsave_in_progress:1\r\n"), "{failed}");
         // DISABLED: the honest no-snapshot posture (last-save 0, empty policy).
         let off = build_info(
             &env,
@@ -3585,6 +3693,8 @@ mod tests {
             used_memory_rss: 2048,
             maxmemory: 0,
             last_save_unix: 0,
+            last_save_ok: true,
+            snapshots_set_aside: 0,
             rdb_changes_since_save: 0,
             repl_link_up: true,
             repl_lag_offset: 0,
@@ -3616,6 +3726,32 @@ mod tests {
         );
         // No raft series on a standalone node.
         assert!(!body.contains("ironcache_raft_"), "{body}");
+        assert!(
+            body.contains("\nironcache_persistence_last_save_ok 1\n"),
+            "{body}"
+        );
+        let gauges = MetricsGauges {
+            last_save_ok: false,
+            ..gauges
+        };
+        let body = render_prometheus(counters, gauges);
+        assert!(
+            body.contains("\nironcache_persistence_last_save_ok 0\n"),
+            "{body}"
+        );
+    }
+
+    /// Writes that come while a save runs may not be in it, so they are still unsaved after it.
+    #[test]
+    fn a_save_accounts_only_for_the_writes_before_it() {
+        let stats = PersistRuntime::new();
+        for _ in 0..5 {
+            stats.note_write();
+        }
+        let before = stats.dirty();
+        stats.note_write();
+        stats.note_saved(before);
+        assert_eq!(stats.dirty(), 1);
     }
 
     /// In raft mode the renderer adds the `ironcache_raft_*` gauges.
@@ -3628,6 +3764,8 @@ mod tests {
             used_memory_rss: 0,
             maxmemory: 0,
             last_save_unix: 0,
+            last_save_ok: true,
+            snapshots_set_aside: 0,
             rdb_changes_since_save: 0,
             repl_link_up: true,
             repl_lag_offset: 0,

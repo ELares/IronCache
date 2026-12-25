@@ -13,10 +13,9 @@
 
 use super::{
     Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, dispatch_at_home,
-    encode_into, handle_acl_command, handle_persist_command, handle_publish, handle_pubsub,
-    handle_request, handle_spublish, info_reply_includes_keyspace, is_subscribe_command,
-    node_keyspace, redirect_elsewhere, run_spanning, tell_shards, try_raft_cluster_mutator,
-    write_guardrail,
+    encode_into, handle_acl_command, handle_publish, handle_pubsub, handle_request,
+    handle_spublish, info_reply_includes_keyspace, is_subscribe_command, node_keyspace,
+    redirect_elsewhere, run_spanning, tell_shards, try_raft_cluster_mutator, write_guardrail,
 };
 use crate::coordinator::{
     self, Inbox, ShardWork, publish_pending_keyspace_events, shard_unavailable_error,
@@ -290,7 +289,6 @@ impl HomeShard<'_> {
                 // For these see `run_here`; and the replies before a HELLO are written in another way
                 // than those after it.
                 b"PUBLISH" | b"SPUBLISH" | b"PUBSUB" | b"ACL" | b"HELLO" => true,
-                b"BGSAVE" | b"LASTSAVE" => self.persist.is_some(),
                 b"CLUSTER" => self.ctx.raft.is_some(),
                 b"INFO" => self.id.total > 1 && info_reply_includes_keyspace(request),
                 _ => false,
@@ -311,6 +309,9 @@ impl HomeShard<'_> {
             Ok(()) => {
                 if let Some(persist) = self.persist {
                     (0..writes).for_each(|_| persist.note_write());
+                    if std::mem::take(&mut conn.save_wanted) {
+                        persist.stats.schedule_save(true);
+                    }
                 }
                 conn.should_close
             }
@@ -585,14 +586,6 @@ impl HomeShard<'_> {
             b"SPUBLISH" => return handle_spublish(conn, inbox, id, request, out).await,
             b"PUBSUB" => return handle_pubsub(conn, inbox, id, request, out).await,
             b"ACL" => return handle_acl_command(ctx, conn, self.env, request, out),
-            b"BGSAVE" | b"LASTSAVE" => {
-                if let Some(persist) = self.persist {
-                    return handle_persist_command(
-                        persist, ctx, conn, id, inbox, cmd_upper, request, out,
-                    )
-                    .await;
-                }
-            }
             b"CLUSTER" if ctx.raft.is_some() => {
                 let changes = try_raft_cluster_mutator(ctx, conn, self.state_rc, request, out);
                 if changes.await.is_some() {

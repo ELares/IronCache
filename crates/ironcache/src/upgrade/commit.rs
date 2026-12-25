@@ -255,15 +255,18 @@ const DELTA_MAGIC: [u8; 4] = *b"ICDL";
 /// The delta-log fixed header: `magic[4] | shard[4] | count[4] | crc[4]`.
 const DELTA_HEADER: usize = 16;
 
+/// The id of the save in a staging dir, which is always empty at first.
+const STAGED_SAVE_ID: u64 = 1;
+
 /// The staging-dir file name for a shard's bounded post-`E` DELTA log (alongside the persist crate's
-/// `dump-shard-<n>.icss` BULK file).
+/// `dump-shard-<n>-1.icss` BULK file).
 #[must_use]
 fn delta_file_name(shard: u32) -> String {
     format!("delta-shard-{shard}.icd")
 }
 
 /// A NEW-process staging directory for the streamed cutover (Refinement A). Holds, per shard, the
-/// heavy BULK snapshot (`dump-shard-<n>.icss`, state@F, fsync'd in Phase 1) + the bounded DELTA log
+/// heavy BULK snapshot (`dump-shard-<n>-1.icss`, state@F, fsync'd in Phase 1) + the bounded DELTA log
 /// (`delta-shard-<n>.icd`, `(F, E]`, fsync'd in the outage). On COMMIT the whole dir is atomically
 /// [`promote`]d to `data_dir`. The two files together are state@E, fsync'd, before `Prepared` -- the
 /// durable copy that makes the kill-between-PREPARED-and-COMMIT window data-safe.
@@ -291,7 +294,7 @@ impl Staging {
     }
 
     /// PHASE 1 (OUTSIDE the outage): fsync the BULK snapshot (state@F) for `store` to
-    /// `dump-shard-<shard>.icss` ATOMICALLY (tmp -> fsync -> rename + dir fsync), via the shipped
+    /// `dump-shard-<shard>-1.icss` ATOMICALLY (tmp -> fsync -> rename + dir fsync), via the shipped
     /// forkless [`ironcache_persist::save_shard_to_dir`]. This is the HEAVY fsync; it runs while the
     /// OLD still serves, so it never widens the write outage. Returns the shard's manifest entry.
     ///
@@ -307,7 +310,7 @@ impl Staging {
         E: EvictionHook,
         A: AccountingHook,
     {
-        ironcache_persist::save_shard_to_dir(store, shard, &self.dir, now)
+        ironcache_persist::save_shard_to_dir(store, shard, STAGED_SAVE_ID, &self.dir, now)
             .map_err(|e| HandoffError::io(&e))
     }
 
@@ -336,7 +339,7 @@ impl Staging {
         save_unix_secs: u64,
         entries: Vec<ShardManifestEntry>,
     ) -> Result<(), HandoffError> {
-        ironcache_persist::write_manifest(&self.dir, 1, save_unix_secs, entries)
+        ironcache_persist::write_manifest(&self.dir, STAGED_SAVE_ID, save_unix_secs, entries)
             .map(|_| ())
             .map_err(|e| HandoffError::io(&e))
     }
@@ -863,7 +866,7 @@ mod tests {
         );
         // The bulk file was fsync'd in Phase 1 and the bounded delta in the outage (Refinement A).
         assert!(
-            staging.dir().join("dump-shard-0.icss").exists(),
+            staging.dir().join("dump-shard-0-1.icss").exists(),
             "the heavy bulk snapshot was fsync'd to staging"
         );
         assert!(
