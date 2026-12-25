@@ -123,6 +123,11 @@ impl LockSet {
         self.whole = self.whole.max(Some(access));
     }
 
+    /// The keys in it. Under a whole-shard lock these are not all that are locked.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.keys.iter().map(|(key, _)| key.as_ref())
+    }
+
     /// Whether there is nothing to lock.
     pub(crate) fn is_empty(&self) -> bool {
         self.whole.is_none() && self.keys.is_empty()

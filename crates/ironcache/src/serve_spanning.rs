@@ -259,6 +259,10 @@ pub(crate) async fn run_spanning(
     request: &Request,
     out: &mut Vec<u8>,
 ) {
+    // What a command only looks at to know what to write does not count as read, as in Redis.
+    let not_reading =
+        (inbox.remembers() && ironcache_server::is_write(cmd_upper)).then(|| inbox.not_reading());
+    let inbox = not_reading.as_ref().unwrap_or(inbox);
     let shards = Shards {
         ctx: home.ctx,
         home: home.id,

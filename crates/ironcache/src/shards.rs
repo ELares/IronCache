@@ -20,7 +20,7 @@ use ironcache_env::Clock;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{CounterDeltas, Request, UnixMillis, Value, owner_shard};
+use ironcache_server::{CounterDeltas, Request, UnixMillis, Value, owner_shard, tracking};
 use ironcache_storage::Store;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -55,7 +55,8 @@ pub struct Step {
 }
 
 impl Step {
-    /// Do the work on this shard. What expires on the way is counted and told like everywhere else.
+    /// Do the work on this shard. What expires on the way is counted and told like everywhere else. The
+    /// client has read the keys if that is what it has asked for ([`tracking::remember`]).
     /// Publishing the keyspace events is up to the caller.
     pub(crate) fn run(self, ctx: &ServerContext) {
         ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
@@ -68,6 +69,7 @@ impl Step {
             now,
         });
         count_expired(&mut store);
+        tracking::remember(ctx, self.touches.keys());
     }
 }
 
@@ -159,15 +161,16 @@ impl Shards<'_> {
                 reply,
             };
             // If the shard is gone, so is the sending end of the reply.
-            let _ = self.inbox[shard].send(work).await;
+            let _ = self.inbox.send(shard, work).await;
             asked.push((places, done));
         }
         if let Some(Batch { commands, places }) = here {
             let done = match self.inbox.turn_for(|| LockSet::of_all(&commands)).await {
                 Ok(_turn) => {
                     let let_in = self.inbox.in_session();
-                    coordinator::run_transaction(self.ctx, &[], self.db, &commands, let_in)
-                        .map_err(Refusal::into_error)
+                    let run =
+                        || coordinator::run_transaction(self.ctx, &[], self.db, &commands, let_in);
+                    self.inbox.on_behalf(run).map_err(Refusal::into_error)
                 }
                 Err(error) => Err(error),
             };
@@ -285,12 +288,12 @@ impl Shards<'_> {
                 here.push(step);
             } else {
                 // If the shard is gone, so is the sending end of the reply.
-                let _ = self.inbox[shard].send(ShardWork::Step(step)).await;
+                let _ = self.inbox.send(shard, ShardWork::Step(step)).await;
             }
         }
         for step in here {
             let turn = self.inbox.turn_for(|| step.touches.clone()).await?;
-            step.run(self.ctx);
+            self.inbox.on_behalf(|| step.run(self.ctx));
             drop(turn);
         }
         let mut done = Vec::with_capacity(results.len());

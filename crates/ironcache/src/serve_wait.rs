@@ -7,7 +7,7 @@
 //! ([`has_ended`]), and what others have for the client gets sent (SERVER_PUSH.md). Nothing here looks
 //! again every now and then: who changes something nudges the connection ([`ClientHandle::nudge`]).
 
-use super::{ShardState, ascii_upper, encode_into};
+use super::{ShardState, add_mail, ascii_upper, encode_into};
 use crate::pubsub::{ServerPush, ShedSignal};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_observe::ClientHandle;
@@ -26,8 +26,10 @@ use tokio::sync::mpsc;
 pub(crate) enum Event {
     /// The client has sent something. It is in the read buffer.
     Input,
-    /// Somebody has something for the client.
+    /// Somebody has a message for the client.
     Push(ServerPush),
+    /// There is something in the client's mailbox: keys have changed that it wants to hear of.
+    Mail,
     /// Something has changed. It is time to look again at whatever the connection waits for.
     Nudge,
     /// It must not wait any longer.
@@ -100,7 +102,10 @@ impl ClientSide<'_> {
         if let Some(end) = has_ended(self.ctx, self.env, self.conn, self.shed, self.shutdown) {
             return Event::End(end);
         }
-        let listens = gets_pushes(self.conn);
+        if self.conn.client.has_mail() {
+            return Event::Mail;
+        }
+        let listens = self.conn.is_subscriber();
         // What the client sends comes first, so that a flood of messages cannot keep it from leaving its
         // channels. Nor can it keep messages back by sending all the time: they go along with the replies.
         tokio::select! {
@@ -121,18 +126,20 @@ impl ClientSide<'_> {
     /// What every wait does about an event: it passes on what others have for the client. Returns how the
     /// wait ends if that is what the event was about.
     pub(crate) async fn is_the_end(&mut self, event: Event) -> Option<End> {
-        match event {
-            Event::Input | Event::Nudge => None,
-            Event::Push(push) => (!self.pass_on(&push).await).then_some(End::Close),
-            Event::End(end) => Some(end),
-        }
+        let first = match event {
+            Event::Input | Event::Nudge => return None,
+            Event::Push(push) => Some(push),
+            Event::Mail => None,
+            Event::End(end) => return Some(end),
+        };
+        (!self.pass_on(first).await).then_some(End::Close)
     }
 
     /// Send `first` to the client, together with what else there is for it by now. `false` if the
     /// connection has to be closed.
-    async fn pass_on(&mut self, first: &ServerPush) -> bool {
-        add_push(self.ctx, self.conn, first, self.out)
-            && add_pushes(self.ctx, self.conn, self.pushes, self.out)
+    async fn pass_on(&mut self, first: Option<ServerPush>) -> bool {
+        first.is_none_or(|first| add_push(self.ctx, self.conn, &first, self.out))
+            && add_news(self.ctx, self.conn, self.pushes, self.out)
             && send_out(
                 self.stream,
                 &self.conn.client,
@@ -143,11 +150,6 @@ impl ClientSide<'_> {
             )
             .await
     }
-}
-
-/// Whether others may have something for this client: it is subscribed, or it tracks keys.
-pub(crate) fn gets_pushes(conn: &ConnState) -> bool {
-    conn.is_subscriber() || conn.tracking_on
 }
 
 /// Put `push` behind what is in `out`. `false` if the client must not have it, because its user or a right
@@ -168,12 +170,25 @@ pub(crate) fn add_push(
     allowed
 }
 
-/// Put what others have for the client by now behind the replies in `out`. Returns the same as
-/// [`add_push`].
+/// Put what others have for the client by now behind the replies in `out`: messages, and which keys have
+/// changed. Returns the same as [`add_push`].
 ///
 /// This is done before each command runs. So the client gets a message before the reply to an
 /// `UNSUBSCRIBE` that came later, and after the reply to a `GET` whose value it is about.
-pub(crate) fn add_pushes(
+///
+/// For most clients there is never anything. Then this is a look at whether they are subscribed to
+/// something, and a relaxed load.
+pub(crate) fn add_news(
+    ctx: &ServerContext,
+    conn: &mut ConnState,
+    pushes: &mut mpsc::Receiver<ServerPush>,
+    out: &mut Vec<u8>,
+) -> bool {
+    (!conn.is_subscriber() || add_pushes(ctx, conn, pushes, out))
+        && (!conn.client.has_mail() || add_mail(ctx, conn, out))
+}
+
+fn add_pushes(
     ctx: &ServerContext,
     conn: &mut ConnState,
     pushes: &mut mpsc::Receiver<ServerPush>,
@@ -269,7 +284,7 @@ pub(crate) fn has_ended(
     shed: &ShedSignal,
     shutdown: &AtomicBool,
 ) -> Option<End> {
-    let listens = gets_pushes(conn);
+    let listens = conn.is_subscriber();
     if conn.client.is_killed()
         || !acl_resolve_if_stale(ctx, conn)
         || (listens && shed.is_tripped())
@@ -299,7 +314,7 @@ pub(crate) async fn woken(
     tokio::select! {
         biased;
         () = nudges.wait() => {}
-        () = shed.wait(), if gets_pushes(conn) => {}
+        () = shed.wait(), if conn.is_subscriber() => {}
         () = time_is_up => {}
     }
 }

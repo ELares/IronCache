@@ -114,6 +114,7 @@ use ironcache_runtime::tokio_rt::bind_exclusive;
 use ironcache_runtime::{Runtime, SecureStream, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::UnixMillis;
+use ironcache_storage::changes::{self, Changed};
 use ironcache_store::SnapshotCursor;
 
 use crate::serve::ShardStoreImpl;
@@ -1418,6 +1419,8 @@ async fn attach_once(
         // in ONE statement; reads immediately hit the synced data, the OLD store drops. This is the
         // only place the live store is replaced, ONLY after a COMPLETE sync.
         *store_rc.borrow_mut() = loaded.store; // <-- the atomic store swap.
+        // Clients of this replica may keep copies of what they have read before it.
+        changes::tell(Changed::Everything);
         // #676: the swap REPLACED the whole live keyspace with a fresh store (dirty tracking OFF)
         // OUTSIDE the tracked write funnel, so the per-shard dirty set no longer relates to the
         // durable base. Force the next durable save to re-BASE, else a delta would encode an empty

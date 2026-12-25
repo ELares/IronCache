@@ -157,7 +157,7 @@ impl Session {
             return Err(refusal);
         }
         if !answers.contains(&Answer::Busy) {
-            return Ok(session.into_session(steps));
+            return Ok(session.into_session(inbox, steps));
         }
 
         // Let go of what there is, and wait in line, in the order that everybody keeps to.
@@ -175,7 +175,7 @@ impl Session {
                 return Err(refusal);
             }
         }
-        Ok(session.into_session(steps))
+        Ok(session.into_session(inbox, steps))
     }
 
     /// The session has done its work. Before anybody else gets at the keys, that work is followed up
@@ -250,16 +250,13 @@ impl Seats {
         answered
     }
 
-    fn into_session(self, steps: Option<Steps>) -> Session {
+    fn into_session(self, inbox: &Inbox, steps: Option<Steps>) -> Session {
         // Nobody listens at the other end of this one.
         let (closed, _) = mpsc::channel(1);
         let queues = self.queues.into_iter();
+        let queues = queues.map(|queue| queue.unwrap_or_else(|| closed.clone()));
         Session {
-            inbox: Inbox::of_session(
-                queues
-                    .map(|queue| queue.unwrap_or_else(|| closed.clone()))
-                    .collect(),
-            ),
+            inbox: inbox.of_session(queues.collect()),
             here: self.here,
             _steps: steps,
         }

@@ -28,6 +28,13 @@ pub(crate) async fn sort(
         read_elements(here.store, here.db, here.now, key)
     });
     let elements = elements.await??;
+    // The client does not hear of changes to the keys that the patterns lead to, as in Redis: the command
+    // does not name them.
+    let inbox = shards.inbox.not_reading();
+    let shards = Shards {
+        inbox: &inbox,
+        ..shards
+    };
     let weights = look_up_all(shards, sort.weighed_by(), &elements.all).await?;
     let elements = sort.order(elements, weights.into_iter().next())?;
     let found = look_up_all(shards, sort.looks_up(), &elements).await?;

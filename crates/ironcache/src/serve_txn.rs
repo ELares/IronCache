@@ -15,7 +15,7 @@ use super::{
     Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, dispatch_at_home,
     encode_into, handle_acl_command, handle_persist_command, handle_publish, handle_pubsub,
     handle_request, handle_spublish, info_reply_includes_keyspace, node_keyspace,
-    redirect_elsewhere, run_spanning, try_raft_cluster_mutator, write_guardrail,
+    redirect_elsewhere, run_spanning, tell_shards, try_raft_cluster_mutator, write_guardrail,
 };
 use crate::coordinator::{
     self, Inbox, ShardWork, publish_pending_keyspace_events, shard_unavailable_error,
@@ -439,7 +439,7 @@ impl HomeShard<'_> {
             reply,
         };
         // If the shard is gone, so is the sending end of the reply.
-        let _ = self.inbox[shard].send(work).await;
+        let _ = self.inbox.send(shard, work).await;
         let replies = transacted.await.unwrap_or(Err(Refusal::Unavailable));
         let mut replies = replies?.into_iter();
         end_watches(self.store_rc, conn);
@@ -464,7 +464,7 @@ impl HomeShard<'_> {
         out: &mut Vec<u8>,
     ) -> Result<(), Refused> {
         let parts = self.parts(conn, &queued);
-        let session = Session::open(self.ctx, self.id, self.inbox, parts).await?;
+        let mut session = Session::open(self.ctx, self.id, self.inbox, parts).await?;
         end_watches(self.store_rc, conn);
         let user_is_gone = !acl_resolve_if_stale(self.ctx, conn);
         let mut replies = Replies::new(queued.len());
@@ -500,6 +500,11 @@ impl HomeShard<'_> {
                 publish_pending_keyspace_events(self.inbox, self.id.index);
             } else {
                 self.run_here(conn, &cmd_upper, &request, to).await;
+                // It may have been a `CLIENT TRACKING` or `CLIENT CACHING`. That counts for the rest.
+                if conn.tracking_changed {
+                    tell_shards(self.id, self.inbox, conn).await;
+                }
+                session.inbox.work_for(conn.on_behalf());
             }
             replies.added(place, from);
         }

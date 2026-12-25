@@ -78,6 +78,21 @@ impl OnBehalf {
         id: 0,
         remember: false,
     };
+
+    /// Whether the client wants to hear of changes to what it reads now.
+    #[must_use]
+    pub fn remembers(self) -> bool {
+        self.remember
+    }
+
+    /// For the same client, but for something that reads what it has not asked for.
+    #[must_use]
+    pub fn not_reading(self) -> Self {
+        Self {
+            remember: false,
+            ..self
+        }
+    }
 }
 
 thread_local! {

@@ -319,14 +319,21 @@ impl ConnState {
             .map_or(OnBehalf::NOBODY, |tracking| tracking.on_behalf(self.id))
     }
 
-    /// A command is over, and with it what a `CLIENT CACHING` before it was about: that is the next command,
-    /// or the next transaction with all of its commands.
-    pub fn end_caching(&mut self, cmd_upper: &[u8]) {
+    /// `command` is over, and with it what a `CLIENT CACHING` before it was about: that is the next
+    /// command, or the next transaction with all of its commands.
+    pub fn end_caching(&mut self, command: &[u8]) {
         if let Some(tracking) = &mut self.tracking {
-            if !self.in_multi && cmd_upper != b"CLIENT" {
+            if !self.in_multi && !command.eq_ignore_ascii_case(b"CLIENT") {
                 tracking.caching = false;
             }
         }
+    }
+
+    /// Whether there was a `CLIENT CACHING`, and the command that it is about has not run yet.
+    #[must_use]
+    pub fn is_caching(&self) -> bool {
+        let tracking = self.tracking.as_deref();
+        tracking.is_some_and(|tracking| tracking.caching)
     }
 
     /// Whether the client does not want the reply to the command that has just run. This has to be asked

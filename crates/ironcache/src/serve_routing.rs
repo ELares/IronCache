@@ -736,9 +736,13 @@ impl RoutePlan {
     /// Any other command runs on this shard or on several at once, where the parked hops have not
     /// even been sent yet. It has to wait until they are answered, or it would overtake them: an
     /// `MGET` would miss the `SET` just before it, a `FLUSHALL` would leave that key behind.
+    ///
+    /// The whole run is sent for the client as it is tracked by then. A `CLIENT CACHING` is only about
+    /// the first command after it, so the second one starts another run.
     pub(crate) fn joins_hop_run(&self, conn: &ConnState) -> bool {
         matches!(self.place, Place::Shard(_))
             && !conn.in_multi
+            && !conn.is_caching()
             && !ironcache_server::is_blocking_command(&self.cmd_upper)
     }
 }

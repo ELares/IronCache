@@ -5,14 +5,14 @@
 //! `subscriber_gate_blocks` gate. Each loop decodes RESP, drives route+dispatch, and writes the reply. How
 //! it waits in between is in `serve_wait.rs`.
 
-use super::serve_wait::{ClientSide, add_pushes, gets_pushes, held_up_for, publish, send_out};
+use super::serve_wait::{ClientSide, add_news, held_up_for, publish, send_out};
 use super::{
     BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, HomeShard, MAX_PARKED_HOPS, Parked,
-    RoutePlan, ShardState, adopt_metrics_cell, adopt_process_memory_gauge, apply_client_tracking,
-    code_of, consume_caching_flag, deregister_all_subscriptions, drain_deferred_hops, encode_into,
-    end_watches, ensure_shard_started, hides_reply, record_command_stats, record_hotkeys,
-    record_slow_command, release_watches, route_and_dispatch, scan_reserved_bits, shard_env,
-    shard_started_at, shard_state, shard_store,
+    RoutePlan, ShardState, adopt_metrics_cell, adopt_process_memory_gauge, code_of,
+    deregister_all_subscriptions, drain_deferred_hops, encode_into, end_watches,
+    ensure_shard_started, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
+    release_watches, route_and_dispatch, scan_reserved_bits, shard_env, shard_started_at,
+    shard_state, shard_store, stop_tracking, tell_shards,
 };
 use crate::coordinator;
 use bytes::{Buf, Bytes};
@@ -48,7 +48,7 @@ pub(crate) async fn serve_connection(
     home: ShardId,
     mut ctx: ServerContext,
     default_proto: ProtoVersion,
-    inbox: coordinator::Inbox,
+    mut inbox: coordinator::Inbox,
     tls_acceptor: Option<ironcache_runtime::ReloadableAcceptor>,
     persist: Option<Arc<crate::persist::PersistState>>,
     // The per-shard graceful-shutdown flag (#543), the SAME `Arc<AtomicBool>` the acceptor and the
@@ -244,8 +244,6 @@ pub(crate) async fn serve_connection(
                 &mut conn,
                 &env,
                 &state_rc,
-                &push_tx,
-                &shed_flag,
                 &inbox,
             )
             .await
@@ -318,7 +316,7 @@ pub(crate) async fn serve_connection(
                         continue;
                     }
                     // What others had for the client by now comes before the reply to this command.
-                    if gets_pushes(&conn) && !add_pushes(&ctx, &mut conn, &mut push_rx, &mut out) {
+                    if !add_news(&ctx, &mut conn, &mut push_rx, &mut out) {
                         break 'conn;
                     }
                     // SLOWLOG TIMING HOOK (PROD-7). When the SLOWLOG is ENABLED (threshold >= 0) read
@@ -337,11 +335,8 @@ pub(crate) async fn serve_connection(
                     // `mut`: re-based when parked hop replies are spliced in ahead of a hop that was
                     // refused before it was sent (see below).
                     let mut out_before = out.len();
-                    // CLIENT TRACKING (#409): snapshot whether this connection was tracking / in
-                    // BCAST mode BEFORE dispatch, so the hook can detect the ON->OFF / RESET and the
-                    // BCAST enter/leave transitions (purge or register prefixes accordingly).
-                    let was_tracking = conn.tracking_on;
-                    let was_bcast = conn.tracking_bcast;
+                    // CLIENT TRACKING: whatever the shards do now, they do for this client.
+                    inbox.work_for(conn.on_behalf());
                     // Route + dispatch one decoded request (COORDINATOR.md #107, Stage 1),
                     // appending its encoded reply to `out`; returns whether to close (QUIT).
                     // Factored out of the serve loop so the connection loop stays small.
@@ -386,8 +381,6 @@ pub(crate) async fn serve_connection(
                             db: conn.db,
                             request,
                             cmd_start,
-                            was_tracking,
-                            was_bcast,
                             slow_threshold,
                             proto: conn.proto,
                             silent: conn.hides_reply(),
@@ -430,20 +423,7 @@ pub(crate) async fn serve_connection(
                             u64::try_from(out.len().saturating_sub(out_before)).unwrap_or(u64::MAX);
                         record_hotkeys(&ctx, &env, &request, cmd_elapsed_us, reply_bytes);
                     }
-                    // CLIENT TRACKING (#409): register this command's read keys for a tracking
-                    // connection, or invalidate a write's keys for every tracking client. The
-                    // common no-tracking path is one cheap gate inside (see `apply_client_tracking`).
-                    apply_client_tracking(
-                        &conn,
-                        &push_tx,
-                        &shed_flag,
-                        &request,
-                        was_tracking,
-                        was_bcast,
-                    );
-                    // OPTIN/OPTOUT (#409 stage 3): consume the one-shot CLIENT CACHING flag now that
-                    // this command's track decision has used it (cleared except on CLIENT CACHING).
-                    consume_caching_flag(&mut conn, &request);
+                    conn.end_caching(request.command());
                     if slow_threshold >= 0 {
                         record_slow_command(&ctx, &env, &conn, &request, cmd_start, slow_threshold);
                     }
@@ -454,6 +434,9 @@ pub(crate) async fn serve_connection(
                     // The watches of a transaction that is over, on other shards.
                     if !conn.unwatch_elsewhere.is_empty() {
                         release_watches(&inbox, &mut conn).await;
+                    }
+                    if conn.tracking_changed {
+                        tell_shards(home, &inbox, &mut conn).await;
                     }
                     batch.advance(consumed);
                     // BLOCKING COMMANDS (BLOCKING_COMMANDS.md): this one has to wait. That happens here,
@@ -534,7 +517,7 @@ pub(crate) async fn serve_connection(
         // order, BEFORE the flush -- so every reply for this batch is on the wire in command order.
         drain_hops!();
         // What others have for the client goes along with the replies.
-        if gets_pushes(&conn) && !add_pushes(&ctx, &mut conn, &mut push_rx, &mut out) {
+        if !add_news(&ctx, &mut conn, &mut push_rx, &mut out) {
             break;
         }
 
@@ -584,6 +567,7 @@ pub(crate) async fn serve_connection(
     // counter borrow below (distinct RefCells, no alias).
     end_watches(&store_rc, &mut conn);
     release_watches(&inbox, &mut conn).await;
+    stop_tracking(home, &inbox, &mut conn).await;
     state_rc.borrow_mut().counters.on_connection_close();
     // This connection's slot in the process-GLOBAL connection gate (PROD-SAFETY #3) is released by
     // the `_conn_gate_guard` RAII guard on Drop (L1) as this function returns, keeping the live count
@@ -645,7 +629,7 @@ async fn serve_connection_generic<R>(
     home: ShardId,
     mut ctx: ServerContext,
     default_proto: ProtoVersion,
-    inbox: coordinator::Inbox,
+    mut inbox: coordinator::Inbox,
     persist: Option<Arc<crate::persist::PersistState>>,
     addr: String,
     laddr: String,
@@ -773,8 +757,6 @@ async fn serve_connection_generic<R>(
                 &mut conn,
                 &env,
                 &state_rc,
-                &push_tx,
-                &shed_flag,
                 &inbox,
             )
             .await
@@ -836,7 +818,7 @@ async fn serve_connection_generic<R>(
                         plan = RoutePlan::new(&ctx, &conn, &request, home);
                     }
                     // What others had for the client by now comes before the reply to this command.
-                    if gets_pushes(&conn) && !add_pushes(&ctx, &mut conn, &mut push_rx, &mut out) {
+                    if !add_news(&ctx, &mut conn, &mut push_rx, &mut out) {
                         break 'conn;
                     }
                     let slow_threshold = ctx.slowlog.log_slower_than_micros();
@@ -849,11 +831,8 @@ async fn serve_connection_generic<R>(
                     // `mut`: re-based when parked hop replies are spliced in ahead of a hop that was
                     // refused before it was sent (see below).
                     let mut out_before = out.len();
-                    // CLIENT TRACKING (#409): snapshot whether this connection was tracking / in
-                    // BCAST mode BEFORE dispatch, so the hook can detect the ON->OFF / RESET and the
-                    // BCAST enter/leave transitions (purge or register prefixes accordingly).
-                    let was_tracking = conn.tracking_on;
-                    let was_bcast = conn.tracking_bcast;
+                    // CLIENT TRACKING: whatever the shards do now, they do for this client.
+                    inbox.work_for(conn.on_behalf());
                     // Set by a blocking command that would have to wait, see below.
                     let mut block_request: Option<BlockPark> = None;
                     // #8 / #514: the io_uring loop opts IN to hop deferral, mirroring the tokio serve
@@ -893,8 +872,6 @@ async fn serve_connection_generic<R>(
                             db: conn.db,
                             request,
                             cmd_start,
-                            was_tracking,
-                            was_bcast,
                             slow_threshold,
                             proto: conn.proto,
                             silent: conn.hides_reply(),
@@ -940,20 +917,7 @@ async fn serve_connection_generic<R>(
                             u64::try_from(out.len().saturating_sub(out_before)).unwrap_or(u64::MAX);
                         record_hotkeys(&ctx, &env, &request, cmd_elapsed_us, reply_bytes);
                     }
-                    // CLIENT TRACKING (#409): register this command's read keys for a tracking
-                    // connection, or invalidate a write's keys for every tracking client. The
-                    // common no-tracking path is one cheap gate inside (see `apply_client_tracking`).
-                    apply_client_tracking(
-                        &conn,
-                        &push_tx,
-                        &shed_flag,
-                        &request,
-                        was_tracking,
-                        was_bcast,
-                    );
-                    // OPTIN/OPTOUT (#409 stage 3): consume the one-shot CLIENT CACHING flag now that
-                    // this command's track decision has used it (cleared except on CLIENT CACHING).
-                    consume_caching_flag(&mut conn, &request);
+                    conn.end_caching(request.command());
                     if slow_threshold >= 0 {
                         record_slow_command(&ctx, &env, &conn, &request, cmd_start, slow_threshold);
                     }
@@ -967,6 +931,9 @@ async fn serve_connection_generic<R>(
                     // The watches of a transaction that is over, on other shards.
                     if !conn.unwatch_elsewhere.is_empty() {
                         release_watches(&inbox, &mut conn).await;
+                    }
+                    if conn.tracking_changed {
+                        tell_shards(home, &inbox, &mut conn).await;
                     }
                     batch.advance(consumed);
                     // This loop cannot wait. A blocking command that would have to gets the same reply
@@ -1023,7 +990,7 @@ async fn serve_connection_generic<R>(
         // in order, BEFORE the flush -- so every reply for this batch is on the wire in command order.
         drain_hops!();
         // What others have for the client goes along with the replies.
-        if gets_pushes(&conn) && !add_pushes(&ctx, &mut conn, &mut push_rx, &mut out) {
+        if !add_news(&ctx, &mut conn, &mut push_rx, &mut out) {
             break;
         }
 
@@ -1068,6 +1035,7 @@ async fn serve_connection_generic<R>(
     drop(push_tx);
     end_watches(&store_rc, &mut conn);
     release_watches(&inbox, &mut conn).await;
+    stop_tracking(home, &inbox, &mut conn).await;
     state_rc.borrow_mut().counters.on_connection_close();
 }
 
@@ -1223,9 +1191,15 @@ async fn idle_generic<R>(
 where
     R: ironcache_runtime::BatchedRecvSend,
 {
-    let listens = gets_pushes(conn);
-    let ends = async {
-        while has_ended(ctx, env, conn, shed, shutdown).is_none() {
+    let listens = conn.is_subscriber();
+    let ends_or_gets_mail = async {
+        loop {
+            if has_ended(ctx, env, conn, shed, shutdown).is_some() {
+                return true;
+            }
+            if conn.client.has_mail() {
+                return false;
+            }
             woken(ctx, env, conn, nudges, shed).await;
         }
     };
@@ -1235,13 +1209,20 @@ where
             let Ok(bytes) = received else { return false };
             return has_arrived(ctx, env, state_rc, conn, bytes, read_buf);
         }
-        push = pushes.recv(), if listens => push,
-        () = ends => return false,
+        push = pushes.recv(), if listens => {
+            let Some(push) = push else { return false };
+            Some(push)
+        }
+        ends = ends_or_gets_mail => {
+            if ends {
+                return false;
+            }
+            None
+        }
     };
-    let Some(push) = push else { return false };
     let client = Arc::clone(&conn.client);
-    add_push(ctx, conn, &push, out)
-        && add_pushes(ctx, conn, pushes, out)
+    push.is_none_or(|push| add_push(ctx, conn, &push, out))
+        && add_news(ctx, conn, pushes, out)
         && send_out_generic(
             rt,
             stream,

@@ -33,6 +33,7 @@ use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
+use ironcache_server::tracking::{self, OnBehalf};
 use ironcache_server::{
     AclResolution, BlockOp, BlockSpec, CommandClass, ConnState, Request, UnixMillis, User, Value,
     acl_enforce, block_timeout_reply, owner_shard, room_needed, try_block_op, with_its_own_memory,
@@ -135,6 +136,8 @@ pub(crate) struct Client {
     answer: mpsc::Sender<Outcome>,
     /// Its command.
     request: Request,
+    /// Who it is, for those who have their keys tracked.
+    on_behalf: OnBehalf,
     /// What it may do, and when that was looked up. It can change while the client waits.
     user: Option<Arc<User>>,
     user_name: String,
@@ -193,6 +196,7 @@ impl Waiting {
             status: Arc::clone(&status),
             answer,
             request: with_its_own_memory(request),
+            on_behalf: conn.on_behalf().not_reading(),
             user: conn.acl_user.clone(),
             user_name: conn.acl_user_name.clone(),
             user_generation: conn.acl_user_gen,
@@ -340,6 +344,15 @@ struct Waiter {
 }
 
 impl Waiter {
+    /// [`try_now`] for this client. Until now, the shard was at work for the one that has brought
+    /// something.
+    fn try_now(&self, ctx: &ServerContext) -> Result<Option<Value>, ErrorReply> {
+        let client = &self.client;
+        tracking::on_behalf(client.on_behalf, || {
+            try_now(ctx, self.db, &client.request, &self.spec)
+        })
+    }
+
     /// Whether the element goes to another shard than `here`.
     fn moves_away_from(&self, here: ShardId) -> bool {
         matches!(self.spec.op, BlockOp::Move { .. })
@@ -574,7 +587,7 @@ fn serve_line(
                 start_move(ctx, inbox, here, place, waiter);
                 return false;
             }
-            None => match try_now(ctx, waiter.db, &client.request, &waiter.spec) {
+            None => match waiter.try_now(ctx) {
                 Ok(Some(popped)) => Outcome::Reply(popped),
                 // To make room for a move, the very list was evicted.
                 Ok(None) if client.status.give_back() => return true,
@@ -591,7 +604,8 @@ fn serve_line(
 /// Serve the client at `place`, whose element goes to a list on another shard. That takes a while, so it
 /// gets a task of its own.
 fn start_move(ctx: &ServerContext, inbox: &Inbox, here: ShardId, place: u64, waiter: Rc<Waiter>) {
-    let (ctx, inbox) = (ctx.clone(), inbox.clone());
+    let (ctx, mut inbox) = (ctx.clone(), inbox.clone());
+    inbox.work_for(waiter.client.on_behalf);
     let mut moving = Box::pin(async move {
         move_away(&ctx, &inbox, here, place, &waiter).await;
     });
