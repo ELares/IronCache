@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-shard hop overlap (#8): the [`DeferredHop`] parked-reply state and the
-//! [`drain_deferred_hops`] FIFO drain. Both serve loops (tokio + io_uring) call
+//! [`drain_deferred_hops`] FIFO drain. The serve loop calls
 //! [`drain_deferred_hops`] before every command that is not a hop itself, and at the end of a batch.
 //! The per-command hooks it fans out to (`record_command_stats`, `record_hotkeys`,
 //! `record_slow_command`) stay in `serve` and are reached here as `pub(crate)` (crate-internal, no wider

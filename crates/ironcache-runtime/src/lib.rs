@@ -391,14 +391,10 @@ pub trait BatchedRecvSend:
     }
 }
 
-/// One zero-copy value SPLICE for [`BatchedRecvSend::send_zc`] (#515): the pinned region `(ptr, len)`
+/// One zero-copy value SPLICE for `BatchedRecvSend::send_zc` (#515): the pinned region `(ptr, len)`
 /// to insert into the reply `out` buffer AT offset `at` (i.e. after `out[..at]`, before `out[at..]`).
 /// The `at` offsets across a call's inserts are ascending and `<= out.len()`. The pointed-at bytes are
 /// caller-pinned store memory (an inline value blob); see `send_zc`'s safety contract.
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "io_uring", feature = "io_uring_raw")
-))]
 #[derive(Clone, Copy, Debug)]
 pub struct ZcInsert {
     /// The offset in the reply `out` buffer to splice the pinned region at.

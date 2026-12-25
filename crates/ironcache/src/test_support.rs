@@ -90,8 +90,7 @@ pub fn run_server_for_test(port: u16, shards: usize) -> ShardSet {
 /// Boot a real server on `127.0.0.1:port` across `shards` shards on the LINUX io_uring DATAPATH
 /// (PROD-10 / #28, [`RuntimeBackend::IoUring`](ironcache_config::RuntimeBackend::IoUring)) and return
 /// the running [`ShardSet`]. Identical to [`run_server_for_test`] except `runtime = io_uring`, so an
-/// integration test can drive the io_uring serve loop ([`crate::serve::serve_connection_uring`]) over
-/// real sockets and assert its reply ordering (#514, the cross-shard hop overlap).
+/// integration test can check over real sockets that clients notice no difference.
 ///
 /// Cfg-gated to a Linux build with the `io_uring` feature and NO TLS -- the ONLY case in which the
 /// io_uring backend is honored (in every other case [`crate::serve::run_server`] silently falls back
@@ -120,7 +119,7 @@ pub fn run_server_io_uring_for_test(port: u16, shards: usize) -> ShardSet {
 /// Boot a real server on `127.0.0.1:port` across `shards` shards on the RAW io_uring datapath (#682,
 /// [`RuntimeBackend::IoUringRaw`](ironcache_config::RuntimeBackend::IoUringRaw)) and return the
 /// running [`ShardSet`]. Identical to [`run_server_io_uring_for_test`] except `runtime = io_uring_raw`
-/// so the serve loop uses the RAW backend's real vectored `send_zc` -- the write submits `iovec`s that
+/// so a connection uses the RAW backend's real vectored `send_zc` -- the write submits `iovec`s that
 /// point straight at the pinned store memory, which the kernel reads at COMPLETION time. That is the
 /// exact surface the #515 zero-copy GET must keep valid, so an integration test built here drives the
 /// true splice (not the copying materialize fallback the tokio-uring backend uses).
