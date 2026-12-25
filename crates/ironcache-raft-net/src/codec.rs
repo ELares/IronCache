@@ -92,6 +92,8 @@ const CFG_SET_PRIMARY: u8 = 11;
 const CFG_FAIL_OVER: u8 = 12;
 // The beginning of a new cluster.
 const CFG_FORM: u8 = 13;
+// What a primary serves.
+const CFG_SERVES: u8 = 14;
 
 // ---------------------------------------------------------------------------
 // Encoding.
@@ -380,10 +382,17 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             put_str(out, node);
             put_str(out, primary);
         }
-        ConfigCmd::FailOver { from, to } => {
+        ConfigCmd::FailOver { from, to, run } => {
             out.push(CFG_FAIL_OVER);
             put_str(out, from);
             put_str(out, to);
+            out.push(u8::from(run.is_some()));
+            put_u64(out, run.unwrap_or(0));
+        }
+        ConfigCmd::Serves { node, run } => {
+            out.push(CFG_SERVES);
+            put_str(out, node);
+            put_u64(out, *run);
         }
         ConfigCmd::AssignReplica { node, slots } => {
             // Same shape as AssignSlots (node string + length-prefixed slot list); a distinct
@@ -733,6 +742,14 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
         CFG_FAIL_OVER => Some(ConfigCmd::FailOver {
             from: cur.string()?,
             to: cur.string()?,
+            run: {
+                let is_known = cur.u8()? != 0;
+                Some(cur.u64()?).filter(|_| is_known)
+            },
+        }),
+        CFG_SERVES => Some(ConfigCmd::Serves {
+            node: cur.string()?,
+            run: cur.u64()?,
         }),
         CFG_ASSIGN_REPLICA => {
             let node = cur.string()?;

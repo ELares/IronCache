@@ -1938,6 +1938,7 @@ mod tests {
             payload: EntryPayload::Config(ConfigCmd::FailOver {
                 from: "abababababababababababababababababababab".to_owned(),
                 to: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".to_owned(),
+                run: None,
             }),
         });
 
@@ -2197,11 +2198,20 @@ mod tests {
                 payload: EntryPayload::Config(ConfigCmd::FailOver {
                     from: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
                     to: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+                    run: Some(u64::MAX - 7),
                 }),
             },
             LogEntry {
                 term: 10,
                 index: 24,
+                payload: EntryPayload::Config(ConfigCmd::Serves {
+                    node: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+                    run: 1 << 40,
+                }),
+            },
+            LogEntry {
+                term: 10,
+                index: 25,
                 payload: EntryPayload::Config(ConfigCmd::Form {
                     // Nodes with several ranges of slots, with one and with none.
                     nodes: vec![

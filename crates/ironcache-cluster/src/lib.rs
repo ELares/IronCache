@@ -53,8 +53,8 @@
 //!   `Release` store. `owns()` does NOT read it.
 //! * `copied` is a second bitmap of the same kind: whether this node is a replica and `slot` belongs to
 //!   its primary, so that it may serve reads ([`copies`](SlotMap::copies)). It is kept with `mine`.
-//! * `nodes` (and the parallel `config_epochs` and `primaries`) live behind a `std::sync::Mutex`. They are
-//!   mutated only by MEET / FORGET / REPLICATE / SETSLOT-bookkeeping and read only on the COLD projection /
+//! * `nodes` (and the parallel `config_epochs`, `primaries` and `runs`) live behind a `std::sync::Mutex`. They
+//!   are mutated only by MEET / FORGET / REPLICATE / SETSLOT-bookkeeping and read only on the COLD projection /
 //!   MOVED path (`CLUSTER SLOTS / SHARDS / NODES`, and `moved_target`, which now reads `owner[]`
 //!   INSIDE the lock). `owns()` NEVER takes the lock. This crate is NOT in the hot-path-crate set
 //!   the shared-nothing invariant guards (`scripts/ci/check-rust-invariants.sh`:
@@ -147,6 +147,9 @@ struct NodeTable {
     /// For each node that is a replica the id of its primary, parallel to `nodes`. By id, because FORGET
     /// moves the nodes behind the one that it removes. A primary is never a replica itself.
     primaries: Vec<Option<Box<str>>>,
+    /// For each node that has replicas the run with which it serves, if it has said so ([`SlotMap::serves`]),
+    /// parallel to `nodes`.
+    runs: Vec<Option<u64>>,
     /// The id of the primary of THIS node, as it was when the present role began ([`SlotMap::note_role`]).
     my_primary: Option<Box<str>>,
 }
@@ -201,6 +204,37 @@ impl NodeTable {
             .collect();
         for copy in copies {
             self.primaries[copy] = Some(self.nodes[primary].id.clone());
+        }
+    }
+
+    /// The run with which `node` serves, if it has said so since it has replicas.
+    fn run_of(&self, node: usize) -> Option<u64> {
+        let mut entries = self.entries_of(node).into_iter();
+        entries.find_map(|entry| self.runs[entry])
+    }
+
+    fn set_run(&mut self, node: usize, run: Option<u64>) {
+        for entry in self.entries_of(node) {
+            self.runs[entry] = run;
+        }
+    }
+
+    /// Whether `node` has a replica.
+    fn is_copied(&self, node: usize) -> bool {
+        let mut others = 0..self.nodes.len();
+        others.any(|other| {
+            let its = self.primary_of(other);
+            its.is_some_and(|its| self.is_same(its, node))
+        })
+    }
+
+    /// Forgets the runs of the nodes that have no replicas any more: from now on they may be started again
+    /// and serve without telling anybody.
+    fn forget_runs(&mut self) {
+        for node in 0..self.nodes.len() {
+            if self.runs[node].is_some() && !self.is_copied(node) {
+                self.runs[node] = None;
+            }
         }
     }
 }
@@ -386,6 +420,11 @@ pub enum SlotMutError {
     /// A failover to a node that is no replica of the one it should replace. Redis does not have this one:
     /// its nodes do not agree on a failover before it happens. Carries the ids of both.
     NotItsReplica(String, String),
+    /// A failover away from a primary that serves with another run than whoever ordered it knew. Carries the
+    /// id of the primary.
+    ServesAgain(String),
+    /// A node that says with which run it serves, but has no replicas (any more). Carries its id.
+    HasNoReplicas(String),
     /// SET-CONFIG-EPOCH when this node already knows other nodes.
     /// Redis: `addReplyError(c,"The user can assign a config epoch only when the node does not know any other node.")`.
     EpochKnowsOthers,
@@ -419,6 +458,10 @@ impl core::fmt::Display for SlotMutError {
             SlotMutError::NotItsReplica(to, from) => {
                 write!(f, "Node {to} is not a replica of {from}")
             }
+            SlotMutError::ServesAgain(id) => {
+                write!(f, "Node {id} has been started again and serves")
+            }
+            SlotMutError::HasNoReplicas(id) => write!(f, "Node {id} has no replicas"),
             SlotMutError::EpochKnowsOthers => write!(
                 f,
                 "The user can assign a config epoch only when the node does not know any other node."
@@ -520,6 +563,8 @@ struct CommittedSnapshot {
     migs: Vec<(u16, u8, String)>,
     /// `(replica_id, primary_id)` for each replica.
     primaries: Vec<(String, String)>,
+    /// `(node_id, run)` for each node that has said with which run it serves its replicas.
+    runs: Vec<(String, u64)>,
 }
 
 /// Who copies whom, according to a snapshot of a version that knew a replica for each SLOT: a replica belongs
@@ -577,23 +622,26 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
     for _ in 0..mig_count {
         migs.push((cur.u16()?, cur.u8()?, cur.string()?));
     }
-    // An older version ends here.
-    let primaries = if cur.is_at_the_end() {
-        primaries_of_slots(&owners, &reps)
+    let mut primaries: Vec<(String, String)> = Vec::new();
+    let mut runs: Vec<(String, u64)> = Vec::new();
+    if cur.is_at_the_end() {
+        // An older version ends here.
+        primaries = primaries_of_slots(&owners, &reps);
     } else {
-        let count = cur.u64()?;
-        let mut primaries: Vec<(String, String)> = Vec::new();
-        for _ in 0..count {
+        for _ in 0..cur.u64()? {
             primaries.push((cur.string()?, cur.string()?));
         }
-        primaries
-    };
+        for _ in 0..cur.u64()? {
+            runs.push((cur.string()?, cur.u64()?));
+        }
+    }
     Some(CommittedSnapshot {
         epoch,
         snap_nodes,
         owners,
         migs,
         primaries,
+        runs,
     })
 }
 
@@ -841,11 +889,13 @@ impl SlotMap {
 
         let config_epochs = vec![0u64; entries.len()];
         let primaries = vec![None; entries.len()];
+        let runs = vec![None; entries.len()];
         Ok(SlotMap {
             table: Mutex::new(NodeTable {
                 nodes: entries,
                 config_epochs,
                 primaries,
+                runs,
                 my_primary: None,
             }),
             mine,
@@ -882,6 +932,7 @@ impl SlotMap {
                 }],
                 config_epochs: vec![0u64],
                 primaries: vec![None],
+                runs: vec![None],
                 my_primary: None,
             }),
             // A fresh node owns ZERO slots, so the self-ownership bitmap is all-false.
@@ -996,6 +1047,25 @@ impl SlotMap {
         let table = self.table.lock().expect("slot-map node lock poisoned");
         let primary = table.primary_of(table.position(node_id)?)?;
         Some(table.nodes[primary].id.clone())
+    }
+
+    /// The run with which the primary `node_id` serves its clients: `None` as long as it has not said so
+    /// ([`Self::serves`]), and for a node without replicas.
+    #[must_use]
+    pub fn run_of(&self, node_id: &str) -> Option<u64> {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        table.run_of(table.position(node_id)?)
+    }
+
+    /// Whether this node is a primary that has to ask before it serves: it has slots and replicas, and others
+    /// know it with another run than `run`. So it was started again, or has only just got its first replica
+    /// or the place of its primary.
+    #[must_use]
+    pub fn is_unknown_as(&self, run: u64) -> bool {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let me = self.self_idx.load(Ordering::Acquire) as usize;
+        let has_slots = || (self.mine.iter()).any(|mine| mine.load(Ordering::Acquire));
+        table.run_of(me) != Some(run) && table.is_copied(me) && has_slots()
     }
 
     /// All nodes in table order, each with its primary and its slots, as of one moment.
@@ -1247,8 +1317,8 @@ impl SlotMap {
     /// Serialize THIS map's COMMITTED CONFIG STATE to a compact, deterministic,
     /// NODE-INDEPENDENT byte form (HA-3c Raft snapshot, CONTROL_PLANE.md). The bytes
     /// capture the committed slot-ownership view -- the node table, owner-per-slot,
-    /// migration-per-slot, the primary of each replica, and the cluster epoch -- so a fresh node
-    /// fed the SAME committed `ConfigCmd` prefix produces the SAME bytes and a
+    /// migration-per-slot, the primary of each replica, the runs with which primaries serve, and the
+    /// cluster epoch -- so a fresh node fed the SAME committed `ConfigCmd` prefix produces the SAME bytes and a
     /// [`restore_committed`](Self::restore_committed) of those bytes reaches an
     /// IDENTICAL committed view. This is the `SlotMap` half of the config state
     /// machine's `StateMachine::snapshot`.
@@ -1323,8 +1393,8 @@ impl SlotMap {
             out.push(*st);
             ser_str(&mut out, id);
         }
-        // The primary of each replica, as (replica_id, primary_id), SORTED BY the first. An older version
-        // does not read this far.
+        // The primary of each replica, as (replica_id, primary_id), SORTED BY the first. Older versions
+        // do not read this far.
         let mut primaries: Vec<(&str, &str)> = Vec::new();
         for (node, primary) in table.nodes.iter().zip(&table.primaries) {
             if let Some(primary) = primary {
@@ -1337,13 +1407,24 @@ impl SlotMap {
             ser_str(&mut out, replica);
             ser_str(&mut out, primary);
         }
+        // The runs with which nodes serve their replicas, as (node_id, run), SORTED BY the id.
+        let runs = table.nodes.iter().zip(&table.runs);
+        let mut runs: Vec<(&str, u64)> = runs
+            .filter_map(|(node, run)| Some((node.id.as_ref(), (*run)?)))
+            .collect();
+        runs.sort_unstable();
+        ser_u64(&mut out, runs.len() as u64);
+        for (node, run) in runs {
+            ser_str(&mut out, node);
+            ser_u64(&mut out, run);
+        }
         out
     }
 
     /// REPLACE this map's committed config state with the one serialized in `data`
     /// (HA-3c Raft snapshot restore). The inverse of
     /// [`serialize_committed`](Self::serialize_committed): after a restore the map's
-    /// committed view (node table, owner / migration per slot, primaries, epoch) is
+    /// committed view (node table, owner / migration per slot, primaries, runs, epoch) is
     /// IDENTICAL to a map that had applied the same committed prefix, EXCEPT it keeps
     /// THIS node's own `empty_self` self-identity (so `owns()` / `me()` stay
     /// node-relative). Used when the config state machine installs a leader's snapshot
@@ -1395,6 +1476,7 @@ impl SlotMap {
             owners,
             migs,
             primaries,
+            runs,
         }) = decode_committed_snapshot(data)
         else {
             return;
@@ -1455,10 +1537,15 @@ impl SlotMap {
             let (_, primary) = (primaries.iter()).find(|(replica, _)| *replica == *node.id)?;
             Some(primary.as_str().into())
         };
+        let run_of = |node: &NodeEntry| -> Option<u64> {
+            let (_, run) = (runs.iter()).find(|(known, _)| *known == *node.id)?;
+            Some(*run)
+        };
 
         // Swap in the new node table + reset self to index 0 (where we placed it), THEN write
         // each slot's atomics ONCE to its final value, all while holding the lock.
         table.primaries = new_nodes.iter().map(primary_of).collect();
+        table.runs = new_nodes.iter().map(run_of).collect();
         table.nodes = new_nodes;
         table.config_epochs = new_epochs;
         self.self_idx.store(0, Ordering::Release);
@@ -1786,6 +1873,7 @@ impl SlotMap {
         let node = table.find(node_id)?;
         if table.primary_of(node).is_some() && !slots.is_empty() {
             table.stop_copying(node);
+            table.forget_runs();
             self.note_role(&mut table);
             self.share_out(&table);
         }
@@ -1860,8 +1948,26 @@ impl SlotMap {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let (node, primary) = self.replica_and_primary(&table, node_id, primary_id)?;
         table.copy_from(node, primary);
+        table.forget_runs();
         self.note_role(&mut table);
         self.share_out(&table);
+        Ok(())
+    }
+
+    /// From now on the primary `node_id` serves its clients with what it has in its run `run`. A failover that
+    /// was ordered by somebody who does not know that yet has no effect any more ([`Self::fail_over`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SlotMutError::UnknownNode`] for an id that is not in the table, [`SlotMutError::HasNoReplicas`] if
+    /// there is nobody (any more) who could take the place of the node.
+    pub fn serves(&self, node_id: &str, run: u64) -> Result<(), SlotMutError> {
+        let mut table = self.table.lock().expect("slot-map node lock poisoned");
+        let node = table.find(node_id)?;
+        if !table.is_copied(node) {
+            return Err(SlotMutError::HasNoReplicas(node_id.to_owned()));
+        }
+        table.set_run(node, Some(run));
         Ok(())
     }
 
@@ -1869,12 +1975,20 @@ impl SlotMap {
     /// has, and that one and its other replicas are replicas of `to_id` from now on.
     ///
     /// Only the replica of `from_id` can do that. So if two replicas want to take over at the same time, the
-    /// second order changes nothing: by then both are replicas of the first one, or its primary.
+    /// second order changes nothing: by then both are replicas of the first one, or its primary. `run` is what
+    /// [`Self::run_of`] says of `from_id` where the order comes from. If that one serves with another run by
+    /// now, the order changes nothing either.
     ///
     /// # Errors
     ///
-    /// [`SlotMutError::UnknownNode`] for an id that is not in the table, [`SlotMutError::NotItsReplica`].
-    pub fn fail_over(&self, from_id: &str, to_id: &str) -> Result<(), SlotMutError> {
+    /// [`SlotMutError::UnknownNode`] for an id that is not in the table, [`SlotMutError::NotItsReplica`],
+    /// [`SlotMutError::ServesAgain`].
+    pub fn fail_over(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        run: Option<u64>,
+    ) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let (from, to) = (table.find(from_id)?, table.find(to_id)?);
         let primary = table.primary_of(to);
@@ -1882,8 +1996,13 @@ impl SlotMap {
             let (to_id, from_id) = (to_id.to_owned(), from_id.to_owned());
             return Err(SlotMutError::NotItsReplica(to_id, from_id));
         }
+        if table.run_of(from) != run {
+            return Err(SlotMutError::ServesAgain(from_id.to_owned()));
+        }
         table.stop_copying(to);
         table.copy_from(from, to);
+        // The new primary has not said anything yet, and the old one is none any more.
+        table.set_run(from, None);
         self.note_role(&mut table);
         let shares = self.shares(&table);
         for slot in 0..CLUSTER_SLOTS {
@@ -1926,6 +2045,7 @@ impl SlotMap {
         table.nodes.push(entry);
         table.config_epochs.push(0);
         table.primaries.push(None);
+        table.runs.push(None);
         // A second id of a server that is known already copies what the server copies.
         let added = table.nodes.len() - 1;
         let primary = table.primary_of(added);
@@ -1978,6 +2098,7 @@ impl SlotMap {
         table.nodes.remove(removed);
         table.config_epochs.remove(removed);
         table.primaries.remove(removed);
+        table.runs.remove(removed);
         for primary in &mut table.primaries {
             if primary.as_deref() == Some(node_id) {
                 primary.clone_from(&other_id);
@@ -2007,6 +2128,7 @@ impl SlotMap {
         if me > removed {
             self.self_idx.store((me - 1) as u16, Ordering::Release);
         }
+        table.forget_runs();
         self.note_role(&mut table);
         Ok(())
     }
@@ -2909,9 +3031,9 @@ mod tests {
         // FORGET a slotless node (ID1 owns nothing now) and re-check the invariant holds.
         map.forget(ID1).unwrap();
         check(&map, "after forget");
-        map.fail_over(ID2, ID0).unwrap();
+        map.fail_over(ID2, ID0, None).unwrap();
         check(&map, "after a failover to this node");
-        map.fail_over(ID0, ID2).unwrap();
+        map.fail_over(ID0, ID2, None).unwrap();
         check(&map, "after a failover away from it");
         map.set_slot_node(7, ID0).unwrap();
         check(&map, "after a slot for the replica");
@@ -3024,11 +3146,11 @@ mod tests {
         assert_eq!(role(), of_id1);
 
         // It takes over, and is a replica of the same node again after that. This is another role.
-        map.fail_over(ID1, ID0).unwrap();
+        map.fail_over(ID1, ID0, None).unwrap();
         let primary = role();
         assert!(primary.0 > of_id1.0 && primary.1 == "-");
         let before = map.serialize_committed();
-        map.fail_over(ID0, ID1).unwrap();
+        map.fail_over(ID0, ID1, None).unwrap();
         let again = role();
         assert!(again.0 > primary.0 && again.1 == ID1);
 
@@ -3043,7 +3165,7 @@ mod tests {
         assert!(restored.0 > with_slots.0 + 1 && restored.1 == "-");
 
         // The primary goes away, without slots.
-        map.fail_over(ID0, ID1).unwrap();
+        map.fail_over(ID0, ID1, None).unwrap();
         for slot in 0..CLUSTER_SLOTS {
             map.clear_slot_owner(slot);
         }
@@ -3106,7 +3228,7 @@ mod tests {
             map.set_primary(ID2, ID0).unwrap();
             map.set_migrating(2, ID3).unwrap();
 
-            map.fail_over(ID0, ID1).unwrap();
+            map.fail_over(ID0, ID1, None).unwrap();
             assert_eq!(primaries(&map), [ID1, "-", ID1, "-"]);
             assert_eq!(map.migration_state(2), MigrationState::None);
             for slot in [0, 1, 2, 16383] {
@@ -3122,15 +3244,93 @@ mod tests {
             let after = map.serialize_committed();
             for (from, to) in [(ID0, ID1), (ID0, ID2), (ID3, ID0)] {
                 let refused = SlotMutError::NotItsReplica(to.to_owned(), from.to_owned());
-                assert_eq!(map.fail_over(from, to), Err(refused));
+                assert_eq!(map.fail_over(from, to, None), Err(refused));
             }
             assert_eq!(map.serialize_committed(), after);
 
             // And back.
-            map.fail_over(ID1, ID0).unwrap();
+            map.fail_over(ID1, ID0, None).unwrap();
             assert_eq!(primaries(&map), ["-", ID0, ID0, "-"]);
             assert_eq!(map.owns(0), me == ID0);
         }
+    }
+
+    #[test]
+    fn a_failover_needs_to_know_with_which_run_the_primary_serves() {
+        let map = four_nodes(ID1);
+        map.give_slots(&[7], ID0).unwrap();
+        let again = SlotMutError::ServesAgain(ID0.to_owned());
+        let nobody_copies = |id: &str| Err(SlotMutError::HasNoReplicas(id.to_owned()));
+        assert_eq!(map.serves(ID0, 5), nobody_copies(ID0));
+        assert_eq!(map.run_of(ID0), None);
+
+        // It has got a replica, and says so. Whoever knew nothing of that comes too late.
+        map.set_primary(ID1, ID0).unwrap();
+        map.serves(ID0, 5).unwrap();
+        assert_eq!(map.run_of(ID0), Some(5));
+        assert_eq!(map.serves(ID1, 6), nobody_copies(ID1));
+        assert_eq!(map.fail_over(ID0, ID1, None), Err(again.clone()));
+        // So does whoever only knows its run before the last start, whether that was a higher number or not.
+        for (run, old) in [(6, 5), (4, 6)] {
+            map.serves(ID0, run).unwrap();
+            assert_eq!(map.fail_over(ID0, ID1, Some(old)), Err(again.clone()));
+            assert_eq!(map.owner_id(7).as_deref(), Some(ID0));
+        }
+
+        // The run of the new primary is not known yet, and nobody serves with the old one any more.
+        map.fail_over(ID0, ID1, Some(4)).unwrap();
+        assert_eq!(map.owner_id(7).as_deref(), Some(ID1));
+        assert_eq!([ID0, ID1].map(|id| map.run_of(id)), [None, None]);
+        map.serves(ID1, 9).unwrap();
+        map.fail_over(ID1, ID0, Some(9)).unwrap();
+        assert_eq!([ID0, ID1].map(|id| map.run_of(id)), [None, None]);
+    }
+
+    #[test]
+    fn a_run_is_forgotten_with_the_last_replica() {
+        // The ways to lose the last one of two replicas.
+        let ways: [(&str, fn(&SlotMap)); 4] = [
+            ("it copies another node", |map| {
+                map.set_primary(ID2, ID3).unwrap();
+            }),
+            ("it gets slots", |map| map.set_slot_node(7, ID2).unwrap()),
+            ("it is gone", |map| map.forget(ID2).unwrap()),
+            ("the primary becomes a replica", |map| {
+                map.clear_slot_owner(5);
+                map.set_primary(ID0, ID3).unwrap();
+            }),
+        ];
+        for (way, goes) in ways {
+            let map = four_nodes(ID0);
+            map.give_slots(&[5], ID0).unwrap();
+            map.set_primary(ID1, ID0).unwrap();
+            map.set_primary(ID2, ID0).unwrap();
+            map.serves(ID0, 8).unwrap();
+            map.forget(ID1).unwrap();
+            assert_eq!(map.run_of(ID0), Some(8), "{way}");
+            goes(&map);
+            assert_eq!(map.run_of(ID0), None, "{way}");
+        }
+    }
+
+    #[test]
+    fn a_primary_with_replicas_is_known_by_its_run() {
+        let map = four_nodes(ID0);
+        let is_unknown = |run| map.is_unknown_as(run);
+        assert!(!is_unknown(5), "it has nothing");
+        map.set_primary(ID1, ID0).unwrap();
+        assert!(!is_unknown(5), "it has no slots");
+        map.give_slots(&[7], ID0).unwrap();
+        assert!(is_unknown(5));
+        map.serves(ID0, 5).unwrap();
+        assert!(!is_unknown(5) && is_unknown(6), "it was started again");
+
+        map.fail_over(ID0, ID1, Some(5)).unwrap();
+        assert!(!is_unknown(5) && !is_unknown(6), "it is a replica");
+        map.fail_over(ID1, ID0, None).unwrap();
+        assert!(is_unknown(5), "it has taken over");
+        map.forget(ID1).unwrap();
+        assert!(!is_unknown(5), "it has no replicas");
     }
 
     #[test]
@@ -3187,7 +3387,7 @@ mod tests {
         map.forget(MADE_UP_0).unwrap();
         assert_eq!(map.my_primary().unwrap().id.as_ref(), MADE_UP_1);
 
-        map.fail_over(MADE_UP_1, ID0).unwrap();
+        map.fail_over(MADE_UP_1, ID0, None).unwrap();
         assert!(map.owns(5) && map.owns(6));
         assert_eq!(map.primary_of(MADE_UP_1).as_deref(), Some(ID0));
     }
@@ -3452,12 +3652,16 @@ mod tests {
         assert_eq!(primaries(&map), ["-", "-", ID1, ID0]);
         assert!(map.copies(0) && map.copies(1) && !map.copies(5));
 
-        // What this version writes says the same, and begins like the older form.
+        // What this version writes says the same, and begins like the older form. It also says with which run
+        // a primary serves.
+        assert_eq!(map.run_of(ID1), None);
+        map.serves(ID1, 1 << 40).unwrap();
         let bytes = map.serialize_committed();
         let again = SlotMap::empty_self(ID2, "h", 7002);
         again.restore_committed(&bytes);
         assert_eq!(primaries(&again), primaries(&map));
         assert!(again.copies(5));
+        assert_eq!([ID0, ID1].map(|id| again.run_of(id)), [None, Some(1 << 40)]);
         // One that is cut off is refused as a whole.
         for end in bytes.len() - 60..bytes.len() {
             let unchanged = SlotMap::empty_self(ID2, "h", 7002);
