@@ -7,8 +7,9 @@
 //! what FRACTION of the keyspace is dirty per snapshot interval? If most keys are dirty, a delta
 //! re-reads almost everything and the floor is untouched; if few are, the delta save is small.
 //!
-//! This measures that fraction directly, driving REAL writes through the Phase-1a dirty-key set
-//! (`enable_dirty_tracking` / `dirty_key_count`), so it also validates that machinery end to end.
+//! This measures that fraction directly, driving REAL writes through what the store remembers for
+//! somebody who follows it (`follow` / `changed_keys`), so it also validates that machinery end to end.
+//! Beyond a certain number of keys it says that everything has changed, and a save writes everything.
 //! The dirty COUNT fraction equals the dirty BYTES fraction under a uniform value size (as here);
 //! a skewed value-size workload would weight it, but the count fraction is the first-order signal.
 //!
@@ -21,7 +22,7 @@
 use ironcache_bench::workload::Zipf;
 use ironcache_env::SplitMix64;
 use ironcache_storage::{ExpireWrite, NewValue, Store};
-use ironcache_store::ShardStore;
+use ironcache_store::{BeginsWith, ShardStore};
 
 /// The `k:<idx>` key encoding (matches the loadgen's `Workload::key_bytes`).
 fn key_bytes(idx: u64) -> Vec<u8> {
@@ -54,9 +55,9 @@ fn main() {
                 ionow(),
             );
         }
-        // Epoch cut: enable tracking AFTER the base is fully populated, so only the interval's
+        // Epoch cut: follow the store AFTER the base is fully populated, so only the interval's
         // writes accumulate (exactly what a delta save captures between two bases).
-        store.enable_dirty_tracking();
+        let id = store.follow(BeginsWith::Everything);
 
         let zipf = Zipf::new(N, theta);
         let mut rng = SplitMix64::new(SEED ^ theta.to_bits());
@@ -78,7 +79,10 @@ fn main() {
                 );
                 applied += 1;
             }
-            let distinct = store.dirty_key_count().expect("tracking on") as u64;
+            let Some(distinct) = store.changed_keys(id) else {
+                println!("  {applied:>10}  too many to remember");
+                continue;
+            };
             let pct = (distinct as f64 / N as f64) * 100.0;
             // reuse = writes per distinct key (how much skew collapsed W into fewer keys).
             let reuse = applied as f64 / distinct.max(1) as f64;

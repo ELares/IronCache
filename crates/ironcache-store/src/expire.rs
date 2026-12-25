@@ -112,6 +112,12 @@ impl Deadlines {
         }
     }
 
+    /// The database `db` has no keys any more.
+    pub(crate) fn clear(&mut self, db: usize) {
+        let (keys, _) = std::mem::take(&mut self.of_db[db]);
+        self.keys -= keys;
+    }
+
     pub(crate) fn swap_dbs(&mut self, a: usize, b: usize) {
         self.of_db.swap(a, b);
     }

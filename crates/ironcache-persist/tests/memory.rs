@@ -9,7 +9,7 @@ use ironcache_persist::{
     check_snapshot, load_shard, save_frozen_delta, save_frozen_shard, write_manifest_v2,
 };
 use ironcache_storage::{EncodingThresholds, NewValueOwned, UnixMillis};
-use ironcache_store::{KvObj, ShardStore};
+use ironcache_store::{BeginsWith, KvObj, ShardStore};
 
 const MIB: usize = 1024 * 1024;
 const NOW: UnixMillis = UnixMillis(0);
@@ -84,18 +84,18 @@ fn a_save_and_a_start_need_no_copy_of_the_data() {
     ];
     for (kind, objects) in kinds {
         let mut store: ShardStore = ShardStore::new(1);
-        store.enable_dirty_tracking();
+        let id = store.follow(BeginsWith::Everything);
         for object in objects {
             store.insert_object(0, object);
         }
-        let changed: Vec<_> = store.take_dirty_keys().unwrap().into_iter().collect();
+        let changed = store.take_news(id).unwrap().changed;
 
-        let frozen = store.begin_save();
+        let frozen = store.freeze();
         let (delta, most, _) = needs(|| save_frozen_delta(&frozen, &changed, 0, (1, 1), &dir, NOW));
         assert!(most < MIB, "{kind}: a delta needs {most} bytes");
         let (full, most, _) = needs(|| save_frozen_shard(frozen, 0, 1, &dir, NOW));
         assert!(most < MIB, "{kind}: a full save needs {most} bytes");
-        store.end_save();
+        store.settle();
         write_manifest_v2(&dir, 1, 0, vec![full.unwrap()], vec![delta.unwrap()]).unwrap();
         let keys = store.len() as u64;
         drop(store);

@@ -306,10 +306,10 @@ impl Bench {
     /// Begin a save, or end the one that is on.
     fn toggle_save(&mut self) {
         if self.save.is_empty() {
-            self.save = self.store.begin_save();
+            self.save = self.store.freeze();
         } else {
             self.save = Vec::new();
-            self.store.end_save();
+            self.store.settle();
         }
     }
 
@@ -515,11 +515,13 @@ fn the_count_is_what_the_allocator_has_handed_out() {
             assert_eq!(used, real, "after {i} writes");
         } else {
             // The save keeps the tables that were replaced, its list of tables, and for each of
-            // these a header of the size class for two counters and a table.
+            // these a header of the size class for two counters and a table. The store has a list of
+            // the tables that were replaced, with at most twice the room it needs.
             let list = bench.save.capacity() * size_of::<FrozenSlot>();
             let known = used + bench.told.held.get() + allocated_size(list) as u64;
-            let headers = real - known;
-            assert!(headers <= 80 * bench.save.len() as u64, "{headers}");
+            let others = real - known;
+            let tables = bench.save.len() as u64;
+            assert!(others <= 80 * tables + 32 * tables.max(2), "{others}");
         }
     }
 }

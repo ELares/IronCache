@@ -13,14 +13,15 @@
 //! usually at fewer than 20, however many keys the shard holds. (Under a `volatile-*` policy it can
 //! take more when hardly any key has a deadline.) A single search is less even than that, because
 //! it always finishes the table it is in, which holds a 256th of a database by default. Copying a
-//! table that a save still shares, and growing one, already work in that unit.
+//! table that is lent to a save, and growing one, already work in that unit.
 //!
 //! **Determinism.** Where in its table an entry sits differs from run to run, so nothing may
 //! depend on it (ADR-0003). That is why tables are looked at whole, and why candidates of equal
 //! rank go by the fixed-seed hash of their key.
 
+use crate::freeze::may_count;
 use crate::kvobj::Entry;
-use crate::{Removal, ShardStore, may_count, scan_hash};
+use crate::{Removal, ShardStore, scan_hash};
 use ironcache_config::{EventClass, notify};
 use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_storage::{
@@ -171,7 +172,7 @@ impl<A: AccountingHook> ShardStore<Policy, A> {
             hand,
             victims,
             may_expire,
-            saving,
+            lent,
             passive,
             ..
         } = self;
@@ -199,7 +200,7 @@ impl<A: AccountingHook> ShardStore<Policy, A> {
             }
 
             let db = db_idx as u32;
-            let may_age = may_count(table, *saving);
+            let may_age = may_count(table, lent.any);
             may_expire[db_idx][slot] = false;
             looked += table.len();
             let quota = looked.div_ceil(LOOK_SHARE);

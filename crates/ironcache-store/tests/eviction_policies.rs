@@ -93,7 +93,7 @@ fn new_keys_get_in(policy: &str, during_a_save: bool) {
         assert!(get(&mut st, &format!("old{i:05}")));
     }
     let room = st.used_memory();
-    let _frozen = during_a_save.then(|| st.begin_save());
+    let _frozen = during_a_save.then(|| st.freeze());
     let mut hits = [0; 4];
     for pass in &mut hits {
         for i in 0..1_000 {

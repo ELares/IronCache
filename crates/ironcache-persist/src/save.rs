@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 
 use ironcache_storage::{AccountingHook, EvictionHook, UnixMillis};
-use ironcache_store::{Entry, FrozenSlot, ShardStore};
+use ironcache_store::{ChangedKeys, Entry, FrozenSlot, ShardStore};
 
 use crate::data::{DataFile, Writer};
 use crate::format::{DeltaManifestEntry, ShardManifestEntry, delta_file_name, shard_file_name};
@@ -82,7 +82,7 @@ pub fn save_entries<'a>(
 }
 
 /// The same as [`save_shard_to_dir`], for the thread that saves a shard while the shard goes on (#576). The
-/// file has what was in the store when it was `frozen` ([`ShardStore::begin_save`]).
+/// file has what was in the store when it was `frozen` ([`ShardStore::freeze`]).
 ///
 /// # Errors
 ///
@@ -106,16 +106,16 @@ pub fn save_frozen_shard(
 }
 
 /// Write what has `changed` in `shard` since the save before (#676), as the delta `delta_epoch` on top of the
-/// full save `base_epoch`. `changed` has the database and the name of each such key, and `frozen` has what was
-/// in the store when these were taken. A key that is not there, or that has expired by `now`, is one that a
-/// start has to delete. Returns what the manifest has to say about the file.
+/// full save `base_epoch`. `frozen` has what was in the store when the names of these keys were taken
+/// ([`ShardStore::take_news`]). A key that is not there, or that has expired by `now`, is one that a start has to
+/// delete. Returns what the manifest has to say about the file.
 ///
 /// # Errors
 ///
 /// Those of the disk. There is no such file then.
 pub fn save_frozen_delta(
     frozen: &[FrozenSlot],
-    changed: &[(u32, Box<[u8]>)],
+    changed: &ChangedKeys,
     shard: u32,
     (base_epoch, delta_epoch): (u64, u64),
     dir: &Path,
@@ -131,17 +131,14 @@ pub fn save_frozen_delta(
         delta_epoch,
     };
     let mut out = Writer::create(dir, DataFile::Delta(&delta))?;
-    // They come from a hash set. In order, the same changes always give the same file (ADR-0003).
-    let mut changed: Vec<_> = changed.iter().collect();
-    changed.sort_unstable();
-    for (db, key) in changed {
-        match FrozenSlot::find(frozen, *db, key) {
+    for (db, key) in changed.iter() {
+        match FrozenSlot::find(frozen, db, key) {
             Some(entry) if !entry.is_expired(now) => {
-                out.put_change(*db, entry)?;
+                out.put_change(db, entry)?;
                 delta.puts += 1;
             }
             _ => {
-                out.put_gone(*db, key)?;
+                out.put_gone(db, key)?;
                 delta.tombstones += 1;
             }
         }
