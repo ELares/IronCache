@@ -53,7 +53,7 @@ the write path (#76).
 - Each replica knows how old its copy is: the time since it had everything that its
   primary had (REPLICATION.md). It serves reads while that is not more than twice the
   time after which it would take the place of its primary (`failover_timeout_secs`, 5
-  seconds unless it is set, and at least 2). With `replica_max_lag` there is a second
+  seconds unless it is set, and at least 4). With `replica_max_lag` there is a second
   limit: so many changes may be missing at most. It is off by default. A replica whose
   copy is too old, or not complete yet, returns MOVED, so a client never silently
   reads beyond the bound.

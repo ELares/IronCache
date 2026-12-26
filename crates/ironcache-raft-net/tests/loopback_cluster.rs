@@ -31,7 +31,9 @@ use std::time::Duration;
 use ironcache_clusterbus::PeerEndpoint;
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_raft::{EntryPayload, LogEntry, MemStorage, NodeId, RaftConfig, RaftNode};
-use ironcache_raft_net::{NodeHandle, RaftClusterBusNode, RecordingSm, Status, run_listener};
+use ironcache_raft_net::{
+    NodeHandle, ProposeOutcome, RaftClusterBusNode, RecordingSm, Status, run_listener,
+};
 use ironcache_runtime::TokioRuntime;
 use ironcache_runtime::tokio_rt::bind_exclusive;
 use tokio::sync::{mpsc, oneshot};
@@ -255,7 +257,10 @@ fn propose_on(handle: &NodeHandle, payload: EntryPayload) -> Option<u64> {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(async move { handle.propose(payload).await })
+    match rt.block_on(handle.propose(payload)) {
+        ProposeOutcome::Committed(index) => Some(index),
+        _ => None,
+    }
 }
 
 #[test]

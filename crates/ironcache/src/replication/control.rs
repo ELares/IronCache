@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What this node does with its data because of its role: the slot map says who has a copy of whom.
 
+use std::mem::replace;
 use std::rc::Rc;
 use std::time::Duration;
 
 use ironcache_env::Monotonic;
-use ironcache_raft::ConfigCmd;
+use ironcache_raft::{ConfigCmd, ProposeOutcome};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 use super::target::{self, What};
-use super::{LOOK, Shard, import, longest_silence, source};
+use super::{LOOK, Shard, import, source};
 use crate::blocking;
 
 /// A role in which this shard has to give up its data must be there for so long before that happens.
 const CERTAIN: Duration = Duration::from_secs(1);
 
-/// If a node could not take the place of its primary, it tries that again after this time.
+/// If a node could not take the place of its primary, it tries that again after this time at the latest.
 const NEXT_ATTEMPT: Duration = Duration::from_secs(1);
 
 /// Do on this shard what its node has to do in its role, as long as the server runs.
@@ -71,13 +72,15 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
     let boot = &shard.ctx.boot;
     let replication = &shard.replication;
     let limits = Limits {
-        silence: longest_silence(boot),
+        silence: boot.failover_timeout(),
         lag: boot.replica_max_lag,
     };
     let needs_replicas = boot.min_replicas_to_write > 0 && boot.min_replicas_max_lag > 0;
     let most_age = Duration::from_secs(boot.min_replicas_max_lag);
     let mut quiet = Quiet::new();
     let mut next_attempt = replication.now();
+    // What the log says about this silence already.
+    let (mut says_why, mut says_why_not) = (false, false);
     loop {
         sleep(LOOK).await;
         let now = replication.now();
@@ -94,26 +97,47 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
         });
         let has_leader = raft.leader_id().is_some();
         let whom = (role.number, run);
-        if !quiet.is_too_long(now, whom, seen, has_leader, limits) || now < next_attempt {
+        let is_too_long = quiet.is_too_long(now, whom, seen, has_leader, limits);
+        if quiet.lasted < limits.silence {
+            (says_why, says_why_not) = (false, false);
+        }
+        if !is_too_long || now < next_attempt {
             continue;
         }
-        next_attempt = now.saturating_add(NEXT_ATTEMPT);
         let Some(primary) = role.primary else {
             continue;
         };
-        let seconds = quiet.lasted.as_secs();
-        tracing::warn!(
-            node = %primary.id,
-            seconds,
-            "ironcache: the primary has not said anything for too long, so this replica wants to take its place"
-        );
+        let (node, seconds) = (primary.id.clone(), quiet.lasted.as_secs());
+        if !replace(&mut says_why, true) {
+            tracing::warn!(
+                %node,
+                seconds,
+                "ironcache: the primary has not said anything for too long, so this replica wants to take its place"
+            );
+        }
         let take_over = ConfigCmd::FailOver {
             from: primary.id.into(),
             to: shard.map.me().id.into(),
             run,
+            on_its_own: true,
         };
         // If the others do not agree, there is another attempt.
-        let _ = raft.propose(take_over).await;
+        let mut pause = NEXT_ATTEMPT;
+        if let ProposeOutcome::TooEarly(left) = raft.propose(take_over).await {
+            // The node that leads the cluster has heard from the primary a little later than this one, or it does not
+            // lead for long enough to tell. But that is not so for ever.
+            pause = pause.min(left);
+            let is_long = quiet.lasted >= limits.silence.saturating_mul(2);
+            if is_long && !replace(&mut says_why_not, true) {
+                tracing::warn!(
+                    %node,
+                    seconds,
+                    "ironcache: the others still hear from the primary, so this replica does not take its place. Only \
+                     the connection between these two seems to be broken"
+                );
+            }
+        }
+        next_attempt = replication.now().saturating_add(pause);
     }
 }
 

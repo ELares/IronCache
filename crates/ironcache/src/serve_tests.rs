@@ -1385,6 +1385,7 @@ fn a_replica_only_takes_over_if_it_has_everything() {
             from: PRIMARY.to_owned(),
             to: REPLICA.to_owned(),
             run,
+            on_its_own: false,
         };
         assert_eq!(build_failover(&ctx, &[]).unwrap(), [expected]);
     }

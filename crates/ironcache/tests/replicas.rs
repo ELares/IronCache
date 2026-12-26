@@ -218,8 +218,9 @@ async fn read(port: u16, stop: Rc<Cell<bool>>) -> Option<usize> {
     while !stop.get() {
         sleep(Duration::from_millis(1)).await;
         let reply = client.ask("MGET {pair}:1 {pair}:2").await;
-        // A replica that does not have everything yet sends its clients to the primary.
-        if reply.starts_with("-MOVED ") {
+        // A replica that does not have everything yet sends its clients to the primary. A primary that is about to be
+        // replaced does not know for a moment whether that has happened.
+        if reply.starts_with("-MOVED ") || reply == "-CLUSTERDOWN The cluster is down" {
             continue;
         }
         let values = reply.trim_matches(['[', ']']).split_once(' ');

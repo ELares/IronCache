@@ -36,7 +36,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-use super::{LOOK, PATIENCE, Shard, dial, in_time, longest_silence, read_block, unknown};
+use super::{LOOK, PATIENCE, Shard, dial, in_time, read_block, unknown};
 
 /// How often a replica is asked. Its answer can change, for example because it is started again itself.
 const ASK_AGAIN: Duration = Duration::from_millis(200);
@@ -162,7 +162,7 @@ impl Replicas {
             kept: persist.and_then(|persist| persist.loaded_point()),
             has_loaded: shard.replication.has_all_heads(),
             // Some set the time for failovers to hours, so that there are none.
-            is_late: waited >= longest_silence(&shard.ctx.boot).min(PATIENCE),
+            is_late: waited >= shard.ctx.boot.failover_timeout().min(PATIENCE),
             replicas: replicas
                 .map(|replica| (replica.id.clone(), said(replica)))
                 .collect(),
@@ -180,6 +180,7 @@ impl Replicas {
                     from: me.into(),
                     to: replica.into(),
                     run: situation.known,
+                    on_its_own: false,
                 })
             }
             Next::GoOn => {

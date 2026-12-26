@@ -123,7 +123,23 @@ pub(crate) fn one_of_two(me: &'static str) -> ironcache_server::dispatch::Server
     one_of_two_at("10.0.0.1", 7001, me)
 }
 
-/// The same with [`PRIMARY`] at another address.
+/// The same, but the node also has its part in the decisions of the cluster, and knows who leads it.
+/// [`RaftHandle::cut_off_for_test`](ironcache_server::RaftHandle::cut_off_for_test) cuts it off from the others.
+#[cfg(test)]
+pub(crate) fn one_of_two_with_raft(
+    me: &'static str,
+) -> (
+    ironcache_server::dispatch::ServerContext,
+    ironcache_server::RaftHandle,
+) {
+    let id = ironcache_raft::NodeId(1);
+    let raft = ironcache_server::RaftHandle::for_test(id, Some(id));
+    let mut ctx = one_of_two(me);
+    ctx.raft = Some(raft.clone());
+    (ctx, raft)
+}
+
+/// The same as [`one_of_two`], with [`PRIMARY`] at another address.
 #[cfg(test)]
 pub(crate) fn one_of_two_at(
     host: &str,

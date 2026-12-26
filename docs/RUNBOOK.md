@@ -501,6 +501,14 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `ironcache: the primary has not said anything for too long, so this replica wants to take its
   place` (fields `node`, `seconds`) -> an automatic failover. `CLUSTER NODES` shows whether most of the
   nodes have agreed.
+- WARN `ironcache: the others still hear from the primary, so this replica does not take its place. Only the connection
+  between these two seems to be broken` (the same fields) -> the replica can't reach the port of its primary + 20000, or
+  is cut off from it in some other way. Clients notice nothing, but the copy gets older and older, and what is not in it
+  is lost if the primary fails now. So look at the network between the two.
+- WARN `ironcache: this primary has no contact with the majority of the cluster, so it refuses all commands about its
+  keys, and one of its replicas may take its place` -> clients get `-CLUSTERDOWN The cluster is down`. See
+  [Lost raft quorum](#lost-raft-quorum-no-leader). Later INFO `ironcache: this node has contact with the majority of the
+  cluster again` (field `is_replica`: whether it was replaced).
 - INFO `ironcache: this primary was started again, and asks its replicas for newer data` -> normal after a restart of a
   primary with replicas. What comes next is one of these:
   - INFO `ironcache: no replica has newer data than this primary, so it goes on` -> it serves again.
@@ -658,21 +666,29 @@ Symptom: clients see constant `-MOVED <slot> <ip:port>` redirects and throughput
    `-TRYAGAIN` during a migration are expected and transient.
 4. If a slot is unowned you will see `-CLUSTERDOWN Hash slot not served` -- the map has a
    gap, or the node has just started and does not know the map yet.
+5. `-CLUSTERDOWN The cluster is down` comes from a primary with replicas that does not hear from
+   the majority of the nodes: see the next section. For a moment it also comes from one that is
+   just being replaced.
 
 ### Lost raft quorum (no leader)
-Symptom: `/readyz` returns `not ready: raft: no leader recognized`, and CLUSTER mutators
-return `-CLUSTERDOWN <message>`.
+Symptom: `/readyz` returns `not ready: raft: no leader recognized`, `CLUSTER INFO` says
+`cluster_state:fail`, CLUSTER mutators return `-CLUSTERDOWN <message>`, and primaries with replicas
+answer `-CLUSTERDOWN The cluster is down`.
 1. `ironcache_raft_voters` and `ironcache_raft_is_leader` across nodes -- a majority must be
    up to elect a leader. With N voters you need floor(N/2)+1 alive.
 2. `GET /topology` / `CLUSTER INFO` per node to see who is reachable.
 3. Look for the WARN `another node can't be reached` in the logs: it says which node, and why (a failed
    `handshake` points at a node with another `cluster_secret`, another `cluster_tls` or another
    version). The cluster bus is the client port + 10000.
-4. Reads/writes on the data path continue where allowed, but config changes wait for a
-   leader; restore the down voters to regain quorum. Do not restart the nodes that still work:
-   a node that starts without a quorum cannot know whether its slots are still its own, so it
-   refuses every key with `-CLUSTERDOWN Hash slot not served` until it has one.
-5. If the other voters are gone for good, take the data out of the nodes that are left. The `data_dir`
+4. A primary without replicas goes on. One with replicas refuses its keys, reads as well, from one
+   second before `failover_timeout_secs` is over: for all that it knows, the others have given its
+   place to a replica (ADR-0039). There is no setting to go on in spite of that. Its data is
+   still there, and it serves again as soon as it hears from the majority. Config changes wait for
+   a leader, too, so restore the down voters.
+5. Do not restart the nodes that still work: a node that starts without a quorum cannot know
+   whether its slots are still its own, so it refuses every key with `-CLUSTERDOWN Hash slot not
+   served` until it has one.
+6. If the other voters are gone for good, take the data out of the nodes that are left. The `data_dir`
    of a node has what it saved last, so send it `SAVE` first if it still runs. A server that is started
    with a copy of that folder and without cluster mode (`cluster_enabled = false`) has all of these keys.
 

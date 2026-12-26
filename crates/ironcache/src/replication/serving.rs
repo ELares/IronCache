@@ -5,14 +5,16 @@
 //! go there. After that the command may have to wait, for a lock or on its way to another shard. If this node
 //! becomes a replica in the meantime, the command must not change anything any more: that would be lost without a
 //! word. So the shard that runs it asks again, at the very moment when it does ([`check`]).
+//!
+//! The same goes for a primary that can't hear of its end, because it is cut off from the others ([`is_down`]).
 
 use ironcache_cluster::SlotMap;
-use ironcache_protocol::key_slot;
+use ironcache_protocol::{ErrorReply, key_slot};
 use ironcache_repl::status::{Point, Replication};
 use ironcache_server::View;
 use ironcache_server::dispatch::ServerContext;
 
-use super::{SIGN_OF_LIFE, longest_silence};
+use super::SIGN_OF_LIFE;
 use crate::locks::{Access, LockSet};
 use crate::serve::moved_if_unowned;
 use crate::session::Refusal;
@@ -24,7 +26,7 @@ pub(crate) fn may_read(ctx: &ServerContext, slot: u16) -> bool {
     else {
         return false;
     };
-    let most_age = longest_silence(&ctx.boot).saturating_mul(2);
+    let most_age = ctx.boot.failover_timeout().saturating_mul(2);
     let most_lag = ctx.boot.replica_max_lag;
     // The number of the role comes after the slot: when a role begins, it changes before the slots do.
     map.copies(slot) && replication.may_read(map.role_number(), slot, most_age, most_lag)
@@ -68,19 +70,47 @@ pub(crate) fn point_of_a_save(ctx: &ServerContext, loaded: Option<Point>) -> Opt
     is_copied.then(|| replication.point())
 }
 
+/// Whether this node can't tell at the moment which slots it has: somebody else may have them by now
+/// ([`ServerContext::is_cut_off`]), or it was started a moment ago, and has not heard yet what the nodes have agreed on.
+///
+/// It is so for as long as nobody has waited for anything since.
+pub(crate) fn is_down(ctx: &ServerContext) -> bool {
+    let is_new = |map: &SlotMap| {
+        let raft = ctx.raft.as_ref();
+        // The first thing that they agree on is the first epoch.
+        map.current_epoch() == 0 && raft.is_some_and(|raft| raft.status().view != View::Shown)
+    };
+    ctx.is_cut_off() || ctx.cluster.as_deref().is_some_and(is_new)
+}
+
 /// Whether something that `touches` this may happen on this shard now, or why not.
 pub(crate) fn check(ctx: &ServerContext, touches: impl FnOnce() -> LockSet) -> Result<(), Refusal> {
-    let Some(map) = ctx.cluster.as_deref().filter(|map| map.is_replica()) else {
+    let Some(map) = ctx.cluster.as_deref() else {
         return Ok(());
     };
+    // This comes before the look at the role and at the slots. If they change in between, it was the truth.
+    let is_down = is_down(ctx);
+    if !is_down && !map.is_replica() {
+        return Ok(());
+    }
+    let down = || Refusal::Elsewhere(ErrorReply::clusterdown("The cluster is down"));
     let touches = touches();
     if touches.changes_everything() {
-        return Err(Refusal::ReadOnly);
+        let is_replica = map.is_replica();
+        return Err(if is_replica {
+            Refusal::ReadOnly
+        } else {
+            down()
+        });
     }
     for (key, access) in touches.uses() {
+        let slot = key_slot(key);
         let may_read = |slot| access == Access::Read && may_read(ctx, slot);
-        if let Some(error) = moved_if_unowned(map, key_slot(key), may_read, None) {
+        if let Some(error) = moved_if_unowned(map, slot, may_read, None) {
             return Err(Refusal::Elsewhere(error));
+        }
+        if is_down && !map.copies(slot) {
+            return Err(down());
         }
     }
     Ok(())
@@ -92,7 +122,9 @@ mod tests {
     use crate::coordinator::turn;
     use crate::locks;
     use crate::test_shard::on_a_shard;
-    use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two};
+    use crate::test_support::{
+        PRIMARY, REPLICA, link_to_primary, one_of_two, one_of_two_with_raft,
+    };
     use bytes::Bytes;
     use ironcache_raft::NodeId;
     use ironcache_server::{RaftHandle, Request};
@@ -146,6 +178,14 @@ mod tests {
 
     /// The key `a` has the slot 15495.
     const MOVED: &str = "-MOVED 15495 10.0.0.1:7001";
+    const READ_ONLY: &str = "-READONLY You can't write against a read only replica.";
+    const DOWN: &str = "-CLUSTERDOWN The cluster is down";
+    const NOT_SERVED: &str = "-CLUSTERDOWN Hash slot not served";
+
+    /// These are about the key `a`, or about all keys.
+    const ABOUT_KEYS: &[&str] = &["GET a", "SET a v", "BLPOP a 0", "FLUSHALL", "FLUSHDB"];
+    /// These change nothing, and no key in particular counts for them.
+    const HARMLESS: &[&str] = &["DBSIZE", "KEYS *", "SCAN 0", "PING"];
 
     #[test]
     fn a_primary_does_everything() {
@@ -164,8 +204,7 @@ mod tests {
         link.complete(7, now);
         assert_says(&ctx, &["GET a", "EXISTS a", "DBSIZE", "KEYS *"], "nothing");
         assert_says(&ctx, &["SET a v", "GETDEL a", "BLPOP a 0"], MOVED);
-        let read_only = "-READONLY You can't write against a read only replica.";
-        assert_says(&ctx, &["FLUSHALL", "FLUSHDB"], read_only);
+        assert_says(&ctx, &["FLUSHALL", "FLUSHDB"], READ_ONLY);
 
         // It hears that there is more, but does not have that yet.
         link.set_head(17);
@@ -182,8 +221,7 @@ mod tests {
         // Nobody has the slot any more. If a replica took something for it, that would be lost.
         let map = ctx.cluster.as_ref().unwrap();
         map.clear_slot_owner(15495);
-        let nobody = "-CLUSTERDOWN Hash slot not served";
-        assert_says(&ctx, &["GET a", "SET a v"], nobody);
+        assert_says(&ctx, &["GET a", "SET a v"], NOT_SERVED);
         assert_says(&ctx, &["GET b"], "nothing");
         assert!(!may_read(&ctx, 15495) && may_read(&ctx, 3300));
         // It is the primary now.
@@ -212,10 +250,53 @@ mod tests {
                 said.push(command.await.unwrap());
             }
             let moved = Some("-MOVED 15495 10.0.0.5:7005".to_owned());
-            let read_only = "-READONLY You can't write against a read only replica.";
-            let expected = [moved.clone(), moved, Some(read_only.to_owned()), None];
+            let expected = [moved.clone(), moved, Some(READ_ONLY.to_owned()), None];
             assert_eq!(said, expected);
         });
+    }
+
+    #[test]
+    fn a_primary_that_is_cut_off_does_nothing_about_its_keys() {
+        let (ctx, raft) = one_of_two_with_raft(PRIMARY);
+        assert_says(&ctx, ABOUT_KEYS, "nothing");
+        raft.cut_off_for_test(true);
+        assert_says(&ctx, ABOUT_KEYS, DOWN);
+        assert_says(&ctx, HARMLESS, "nothing");
+        raft.cut_off_for_test(false);
+        assert_says(&ctx, ABOUT_KEYS, "nothing");
+
+        // If it has no replica any more, nobody can take its place.
+        raft.cut_off_for_test(true);
+        let map = ctx.cluster.as_ref().unwrap();
+        map.forget(REPLICA).unwrap();
+        assert_says(&ctx, ABOUT_KEYS, "nothing");
+    }
+
+    #[test]
+    fn a_replica_that_is_cut_off_still_shows_what_it_has() {
+        let (ctx, raft) = one_of_two_with_raft(REPLICA);
+        let now = ctx.replication.as_ref().unwrap().now();
+        link_to_primary(&ctx).complete(7, now);
+        for is_cut_off in [false, true] {
+            raft.cut_off_for_test(is_cut_off);
+            assert_says(&ctx, &["GET a", "DBSIZE"], "nothing");
+            assert_says(&ctx, &["SET a v", "BLPOP a 0"], MOVED);
+            assert_says(&ctx, &["FLUSHALL"], READ_ONLY);
+        }
+    }
+
+    #[test]
+    fn a_node_that_was_started_a_moment_ago_does_not_empty_anything() {
+        let (mut ctx, raft) = one_of_two_with_raft(PRIMARY);
+        let map = SlotMap::empty_self(PRIMARY, "10.0.0.1", 7001);
+        ctx.cluster = Some(Arc::new(map));
+        ctx.raft = Some(RaftHandle::for_test(NodeId(1), None));
+        assert_says(&ctx, &["FLUSHALL", "FLUSHDB"], DOWN);
+        assert_says(&ctx, &["GET a", "SET a v"], NOT_SERVED);
+        assert_says(&ctx, HARMLESS, "nothing");
+        // Now it knows that nobody has agreed on anything yet.
+        ctx.raft = Some(raft);
+        assert_says(&ctx, &["FLUSHALL", "FLUSHDB"], "nothing");
     }
 
     #[test]

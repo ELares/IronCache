@@ -119,7 +119,7 @@ A command is refused before it has begun if
 5. it writes, and the server takes no more writes, because it is about to stop (`LOADING`),
 6. it cannot be in a transaction and there is one (`SAVE`, `SHUTDOWN`, the `SUBSCRIBE` family),
 7. its keys are not served here (`MOVED`, `ASK`, `CROSSSLOT`, `TRYAGAIN`, `CLUSTERDOWN`), or it changes all the
-   data and this node is a replica (`READONLY`),
+   data and this node is a replica (`READONLY`) or can't tell what it is now (`CLUSTERDOWN`),
 8. it writes, and too few replicas are up to date (`NOREPLICAS`),
 9. it adds data, and the memory is full (`OOM`, ADMISSION.md).
 

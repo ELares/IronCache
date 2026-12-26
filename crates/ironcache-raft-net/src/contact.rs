@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! For how long a node may go on without a word from the others.
+//!
+//! A primary that is cut off from the others does not hear that one of its replicas takes its place. What it
+//! confirms to its clients from then on is lost once it does hear of it. So a primary with replicas only serves
+//! its keys for a certain time after its last contact with the cluster ([`Contact::is_lost`]), and the leader
+//! of the cluster lets no replica take a place on its own before that time is certainly over
+//! ([`Heard::too_early`]). The time is the patience of the cluster (`failover_timeout_secs`): the primary stops
+//! [`STOPS_EARLIER`] before it ends, and the leader agrees [`AGREES_EARLIER`] before.
+//!
+//! A node has been **in contact** as of some moment if everything that the cluster had decided by then about
+//! its place is in its own log.
+//!
+//! # Times in the messages
+//!
+//! When a message arrives says nothing about its age. If a machine stands still for a while, what the others
+//! had sent before waits in its buffers, and seems to be new afterwards. So each node says with every message
+//! when it has sent it, by its own clock, and the others send back the last time that they have got from it
+//! ([`Times`]). Only its own times mean anything to a node, so the clocks need not agree about what time it is.
+//! They only have to go at the same speed.
+//!
+//! - **The leader**: whoever answers it in its own term still followed it when it sent what is answered. If a
+//!   majority did, nobody else can have been elected before that.
+//! - **The others**: the leader sends their last time back with its log, less the time for which it is not
+//!   certain itself. It only does so if the message brings them to the end of its log. For the receiver it only
+//!   counts if it has taken the message, and if the last entry that was committed is from the term of this
+//!   leader, and applied here.
+//! - **One or two voters**: nothing can be decided without the consent of each of them, so they are always in
+//!   contact. That is only so as long as nobody is about to join or to leave.
+//!
+//! Older versions don't know these times. So they are only sent if there are replicas at all: without any,
+//! nobody can take the place of anybody.
+//!
+//! # Why nobody goes on after its place is gone
+//!
+//! Say a primary goes on because it was in contact as of the moment `t`.
+//!
+//! 1. The leader that has told it so has heard from it at `t` or later, and waits from there. So nothing that
+//!    this leader decides on after that comes too soon.
+//! 2. What this leader had decided on before is in the log of the primary. If it is committed, it is applied.
+//!    If not, the primary stops at once (see below).
+//! 3. At `t`, a majority still followed that leader. So the next one is elected later, and it waits from there.
+//!    Whatever it has in its log from the time before is committed and applied before the primary can be in
+//!    contact with it.
+//!
+//! **An entry that gives the place of this node to another one ends the contact at once**, before this node
+//! confirms that it has it, and as long as it is neither applied nor gone. This is also what makes a failover
+//! safe that somebody has asked for, if the primary is one of two voters.
+//!
+//! # Nodes that are not well
+//!
+//! The Raft task goes on if the shards of a node hang, but such a node has to be replaced. So has one that
+//! nothing reaches any more, although its own messages still get through. So each node says with its messages
+//! whether it is well: whether its shards are at work, and whether it has been in contact not long ago
+//! ([`HEARS_NOBODY`]). If it is not, its messages are no sign of life, and for itself such times don't count
+//! either.
+//!
+//! # What this does not cover
+//!
+//! - A process that stands still exactly between the look at its contact and the write.
+//! - A clock that stands still, for example because a virtual machine is suspended.
+//! - Failovers that somebody asks for, if the primary can't be reached: it goes on until it hears of it, or
+//!   until its time is over.
+//! - `CLUSTER FORGET` of one of two voters that is alive, but can't be reached: it does not hear that it is not
+//!   needed any more.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
+use std::collections::BTreeMap;
+
+use ironcache_env::{Clock, Monotonic, SystemEnv};
+use ironcache_raft::{
+    ConfigCmd, Effects, EntryPayload, NodeId, RaftMsg, RaftStorage, StateMachine,
+};
+use ironcache_runtime::Runtime;
+
+use crate::{RaftClusterBusNode, node_id_from_announce};
+
+/// A primary stops serving its keys so long before the patience of the cluster is over.
+const STOPS_EARLIER: Duration = Duration::from_secs(1);
+
+/// The leader lets a replica take over so long before the patience of the cluster is over. The replica has
+/// waited for all of it, but it may have heard the primary a little earlier than the leader has.
+const AGREES_EARLIER: Duration = Duration::from_millis(500);
+
+/// A node that was not in contact for so long says that it is not well. That is longer than most elections
+/// take, and it is not longer than any primary goes on.
+const HEARS_NOBODY: Duration = Duration::from_secs(3);
+
+/// Says whether the shards of a node are at work.
+pub type IsAtWork = Box<dyn Fn() -> bool + Send>;
+
+/// `time` in nanoseconds. There is room for 584 years.
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Until when a node may go on. The Raft task says it, and everybody else may ask.
+#[derive(Debug)]
+pub(crate) struct Contact {
+    /// The clock of all times in this module. Its origin is that of this node alone.
+    clock: SystemEnv,
+    /// In nanoseconds since the origin of the clock.
+    until: AtomicU64,
+}
+
+impl Contact {
+    /// Nobody keeps an eye on it, so it never ends.
+    pub(crate) fn for_ever() -> Self {
+        Contact {
+            clock: SystemEnv::new(),
+            until: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub(crate) fn now(&self) -> Monotonic {
+        self.clock.now()
+    }
+
+    /// `None`: it is over.
+    fn lasts_until(&self, until: Option<Monotonic>) {
+        let until = until.map_or(0, |until| nanos(until.since_origin()));
+        self.until.store(until, Ordering::Release);
+    }
+
+    /// Whether the time is over. Whoever reads slots or roles after this sees at least what was known when it
+    /// was not.
+    pub(crate) fn is_lost(&self) -> bool {
+        // In this order: should the process stand still in between, it is later than it seems, not earlier.
+        let until = self.until.load(Ordering::Acquire);
+        nanos(self.now().since_origin()) >= until
+    }
+
+    /// Only for tests.
+    pub(crate) fn set_lost(&self, is_lost: bool) {
+        let until = if is_lost { 0 } else { u64::MAX };
+        self.until.store(until, Ordering::Release);
+    }
+}
+
+/// What a node says about the time with a message. See the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Times {
+    /// When the sender has sent the message. It means nothing to anybody else. `None`: the sender knows of no
+    /// replicas.
+    pub sent: Option<u64>,
+    /// Whether the sender is well.
+    pub is_well: bool,
+    /// The last `sent` that the sender has had from the receiver. If this is the log of the leader: less the
+    /// time for which the leader is not certain itself.
+    pub known: Option<u64>,
+    /// The patience of the sender. If it is the leader: the shortest of all that it knows of.
+    pub patience: Duration,
+}
+
+impl Times {
+    pub(crate) const LEN: usize = 21;
+
+    const HAS_SENT: u8 = 1;
+    const IS_WELL: u8 = 2;
+    const HAS_KNOWN: u8 = 4;
+
+    /// A byte with what there is, `sent`, `known`, and the patience in milliseconds.
+    pub(crate) fn to_bytes(self) -> [u8; Self::LEN] {
+        let mut out = [0; Self::LEN];
+        if let Some(sent) = self.sent {
+            out[0] |= Self::HAS_SENT;
+            out[1..9].copy_from_slice(&sent.to_le_bytes());
+        }
+        if self.is_well {
+            out[0] |= Self::IS_WELL;
+        }
+        if let Some(known) = self.known {
+            out[0] |= Self::HAS_KNOWN;
+            out[9..17].copy_from_slice(&known.to_le_bytes());
+        }
+        let patience = u32::try_from(self.patience.as_millis()).unwrap_or(u32::MAX);
+        out[17..].copy_from_slice(&patience.to_le_bytes());
+        out
+    }
+
+    /// `None`: that is too short. If it is longer, a later version has more to say.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&flags, rest) = bytes.split_first()?;
+        let (sent, rest) = rest.split_first_chunk()?;
+        let (known, rest) = rest.split_first_chunk()?;
+        let (patience, _) = rest.split_first_chunk()?;
+        Some(Times {
+            sent: (flags & Self::HAS_SENT != 0).then_some(u64::from_le_bytes(*sent)),
+            is_well: flags & Self::IS_WELL != 0,
+            known: (flags & Self::HAS_KNOWN != 0).then_some(u64::from_le_bytes(*known)),
+            patience: Duration::from_millis(u32::from_le_bytes(*patience).into()),
+        })
+    }
+}
+
+/// What a message says about the contact of its receiver, should the engine take it.
+#[derive(Debug)]
+pub(crate) enum Word {
+    /// The leader of `term` has sent its log. The first `committed` entries were committed.
+    Log {
+        term: u64,
+        committed: u64,
+        known: Option<u64>,
+        patience: Option<Duration>,
+    },
+    /// `from` follows the leader of `term`.
+    Answer {
+        from: NodeId,
+        term: u64,
+        known: Option<u64>,
+    },
+}
+
+impl Word {
+    pub(crate) fn of(from: NodeId, msg: &RaftMsg, times: Option<&Times>) -> Option<Self> {
+        let known = times.and_then(|times| times.known);
+        match *msg {
+            RaftMsg::AppendEntries {
+                term,
+                leader_commit,
+                ..
+            } => Some(Word::Log {
+                term,
+                committed: leader_commit,
+                known,
+                patience: times.map(|times| times.patience),
+            }),
+            RaftMsg::AppendEntriesResp { term, .. } | RaftMsg::InstallSnapshotResp { term, .. } => {
+                Some(Word::Answer { from, term, known })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What this node has heard from the others, and when.
+#[derive(Debug)]
+pub(crate) struct Heard {
+    me: NodeId,
+    /// Is added to each time that this node sends, so that one from an earlier run of it can't seem to be one
+    /// of this run.
+    offset: u64,
+    /// The last [`Times::sent`] of each other node.
+    sent: BTreeMap<NodeId, u64>,
+    /// When each node, this one included, has last said that it is well.
+    well: BTreeMap<NodeId, Monotonic>,
+    /// The patience of each other node.
+    patience: BTreeMap<NodeId, Duration>,
+    /// The patience that the last leader has named.
+    told: Option<Duration>,
+    /// In which term this node leads the cluster, if it does, and since when.
+    leads: Option<(u64, Monotonic)>,
+    /// As of when each other node still followed this one, in that term.
+    followed: BTreeMap<NodeId, Monotonic>,
+    /// As of when this node was last in contact.
+    in_contact: Option<Monotonic>,
+    /// Whether its shards are at work.
+    is_at_work: bool,
+    /// Since when it has been well without a break. `None`: it is not.
+    well_since: Option<Monotonic>,
+    /// As of when it was last in contact while it was well.
+    served: Option<Monotonic>,
+}
+
+impl Heard {
+    /// `offset` should be another number for every run of the node.
+    pub(crate) fn new(me: NodeId, offset: u64) -> Self {
+        Heard {
+            me,
+            offset,
+            sent: BTreeMap::new(),
+            well: BTreeMap::new(),
+            patience: BTreeMap::new(),
+            told: None,
+            leads: None,
+            followed: BTreeMap::new(),
+            in_contact: None,
+            is_at_work: false,
+            well_since: None,
+            served: None,
+        }
+    }
+
+    /// The moment `at` as this node says it to the others.
+    fn to_stamp(&self, at: Monotonic) -> u64 {
+        nanos(at.since_origin()).wrapping_add(self.offset)
+    }
+
+    /// The moment that this node has once said as `stamp`. `None`: it was in an earlier run.
+    fn to_moment(&self, stamp: u64, now: Monotonic) -> Option<Monotonic> {
+        let age = self.to_stamp(now).wrapping_sub(stamp);
+        now.checked_sub(Duration::from_nanos(age))
+    }
+
+    /// Something has happened by `now`. Before this node looks at it, it notes whether its own shards are at
+    /// work.
+    pub(crate) fn begin(&mut self, is_at_work: bool, now: Monotonic) {
+        self.is_at_work = is_at_work;
+        self.note_health(now);
+    }
+
+    fn note_health(&mut self, now: Monotonic) {
+        let is_recent = |at| now.saturating_duration_since(at) < HEARS_NOBODY;
+        if self.is_at_work && self.in_contact.is_some_and(is_recent) {
+            self.well_since.get_or_insert(now);
+            self.well.insert(self.me, now);
+        } else {
+            self.well_since = None;
+        }
+    }
+
+    /// The node `from` has sent a message with these times.
+    pub(crate) fn note(&mut self, from: NodeId, times: &Times, now: Monotonic) {
+        let Some(sent) = times.sent else {
+            return;
+        };
+        self.sent.insert(from, sent);
+        self.patience.insert(from, times.patience);
+        if times.is_well {
+            self.well.insert(from, now);
+        }
+    }
+
+    /// This node leads the cluster in this term, or it does not.
+    fn note_role(&mut self, term: Option<u64>, now: Monotonic) {
+        if self.leads.map(|(term, _)| term) != term {
+            self.leads = term.map(|term| (term, now));
+            self.followed.clear();
+        }
+    }
+
+    /// As of `at` the node `from` still followed this one.
+    fn note_follower(&mut self, from: NodeId, at: Monotonic) {
+        let last = self.followed.entry(from).or_insert(at);
+        *last = at.max(*last);
+    }
+
+    /// As of when at least `needed` of these nodes still followed this one.
+    fn followed_by(
+        &self,
+        nodes: impl Iterator<Item = NodeId>,
+        needed: usize,
+        now: Monotonic,
+    ) -> Option<Monotonic> {
+        let Some(others) = needed.checked_sub(1) else {
+            return Some(now);
+        };
+        let mut moments: Vec<_> = nodes
+            .filter_map(|node| self.followed.get(&node).copied())
+            .collect();
+        moments.sort_unstable();
+        moments.into_iter().nth_back(others)
+    }
+
+    /// This node was in contact as of `at`.
+    fn note_contact(&mut self, at: Option<Monotonic>, now: Monotonic) {
+        self.in_contact = self.in_contact.max(at);
+        self.note_health(now);
+        let at = at.filter(|&at| self.well_since.is_some_and(|since| since <= at));
+        self.served = self.served.max(at);
+    }
+
+    /// The patience that this node reckons with: the shortest that it has heard of. If the nodes have different
+    /// settings, a primary must not go on for longer than the leader waits, also if that is another one by now.
+    fn shortest(&self, own: Duration) -> Duration {
+        let heard = self.patience.values().chain(&self.told);
+        heard.copied().fold(own, Duration::min)
+    }
+
+    /// For how long a replica still has to wait before it may take the place of `primary` on its own. `None`:
+    /// not at all.
+    fn too_early(&self, primary: NodeId, patience: Duration, now: Monotonic) -> Option<Duration> {
+        let elected = self.leads.map(|(_, since)| since);
+        let heard = self.well.get(&primary).copied();
+        let end = elected
+            .max(heard)?
+            .saturating_add(patience.saturating_sub(AGREES_EARLIER));
+        let left = end.saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+}
+
+impl<R, S, M> RaftClusterBusNode<R, S, M>
+where
+    R: Runtime,
+    S: RaftStorage,
+    M: StateMachine,
+{
+    /// Keep an eye on how long this node has been without contact with the others, so that it does not go on as
+    /// a primary after a replica has taken its place
+    /// ([`RaftHandle::is_cut_off`](crate::RaftHandle::is_cut_off)).
+    ///
+    /// `patience`: a replica takes the place of its primary on its own after a silence of this time. If the
+    /// nodes have different settings, a primary goes by the shortest one. `is_at_work` says whether the shards
+    /// of this node are at work. It is asked at every event, so it has to be quick.
+    pub fn watch_contact(&mut self, patience: Duration, is_at_work: IsAtWork) {
+        self.patience = Some(patience);
+        self.is_at_work = is_at_work;
+        self.contact.lasts_until(None);
+    }
+
+    /// After every step of the engine, and before anybody hears what it has led to: until when may this node go
+    /// on now? `word` is what the message has said, if it was one.
+    pub(crate) fn note_contact(&mut self, word: Option<&Word>, effects: &Effects, now: Monotonic) {
+        let (raft, heard) = (&self.raft, &mut self.heard);
+        let (term, log) = (raft.current_term(), raft.storage());
+        heard.note_role(raft.is_leader().then_some(term), now);
+
+        // If nobody sends times, all that can be said is when a message has come.
+        let has_times = raft.state_machine().has_replicas();
+        let moment = |heard: &Heard, known: Option<u64>| {
+            if has_times {
+                known.and_then(|known| heard.to_moment(known, now))
+            } else {
+                Some(now)
+            }
+        };
+        match word {
+            Some(&Word::Log {
+                term: of,
+                committed,
+                known,
+                patience,
+            }) if of == term => {
+                let is_taken = effects.sends.iter().any(|(_, msg)| {
+                    matches!(msg, RaftMsg::AppendEntriesResp { success: true, .. })
+                });
+                if is_taken && raft.commit_index() >= committed && log.term_at(committed) == term {
+                    let at = moment(heard, known);
+                    heard.note_contact(at, now);
+                    heard.told = patience;
+                }
+            }
+            Some(&Word::Answer {
+                from,
+                term: of,
+                known,
+            }) if of == term && raft.is_leader() => {
+                if let Some(at) = moment(heard, known) {
+                    heard.note_follower(from, at);
+                }
+            }
+            _ => {}
+        }
+
+        let me = raft.id();
+        let voters = raft.voters();
+        let others = voters.iter().copied().filter(|&voter| voter != me);
+        let is_voter = voters.contains(&me);
+        let majority = voters.len() / 2 + 1;
+        let is_needed = is_voter && voters.len() == majority;
+        let is_settled = || raft.learners().is_empty() && !raft.has_membership_change_in_flight();
+        if is_needed && raft.has_caught_up() && is_settled() {
+            // The others can't decide anything on their own.
+            heard.note_contact(Some(now), now);
+        } else if raft.is_leader() && log.term_at(raft.commit_index()) == term {
+            let needed = majority - usize::from(is_voter);
+            let at = heard.followed_by(others, needed, now);
+            heard.note_contact(at, now);
+        }
+
+        if let Some(own) = self.patience {
+            let left = heard.shortest(own).saturating_sub(STOPS_EARLIER);
+            let served = self.heard.served.filter(|_| !self.is_being_replaced());
+            self.contact
+                .lasts_until(served.map(|at| at.saturating_add(left)));
+        }
+    }
+
+    /// Whether the log has an entry that would give the place of this node to another one, and nobody knows
+    /// here yet whether it is committed.
+    fn is_being_replaced(&self) -> bool {
+        let (log, next) = (self.raft.storage(), self.raft.commit_index() + 1);
+        let is_it = |entry| self.raft.state_machine().replaces_me(entry);
+        log.last_log_index() >= next && log.entries_from(next).iter().any(is_it)
+    }
+
+    /// The times that go with `msg` to the node `to`. `None`: there is nothing to say.
+    pub(crate) fn times_for(&self, to: NodeId, msg: &RaftMsg, now: Monotonic) -> Option<Times> {
+        let heard = &self.heard;
+        let has_times = self.raft.state_machine().has_replicas();
+        let sent = has_times.then(|| heard.to_stamp(now));
+        let last = heard.sent.get(&to).copied();
+        let known = if let RaftMsg::AppendEntries {
+            prev_log_index,
+            entries,
+            ..
+        } = msg
+        {
+            // The receiver takes this for the moment as of which it knows everything.
+            let is_all =
+                prev_log_index + entries.len() as u64 == self.raft.storage().last_log_index();
+            let in_contact = heard.in_contact.filter(|_| is_all);
+            let silence = in_contact.map(|at| now.saturating_duration_since(at));
+            last.zip(silence)
+                .map(|(last, silence)| last.wrapping_sub(nanos(silence)))
+        } else {
+            last
+        };
+        if sent.is_none() && known.is_none() {
+            return None;
+        }
+        let own = self.patience.unwrap_or(Duration::MAX);
+        let patience = if self.raft.is_leader() {
+            heard.shortest(own)
+        } else {
+            own
+        };
+        Some(Times {
+            sent,
+            is_well: heard.well_since.is_some(),
+            known,
+            patience,
+        })
+    }
+
+    /// Whether this is a replica that wants to take the place of its primary on its own, although it is too
+    /// early for that. This is for the leader to say.
+    pub(crate) fn is_too_early(&self, payload: &EntryPayload, now: Monotonic) -> Option<Duration> {
+        let EntryPayload::Config(ConfigCmd::FailOver {
+            from,
+            on_its_own: true,
+            ..
+        }) = payload
+        else {
+            return None;
+        };
+        self.heard
+            .too_early(node_id_from_announce(from), self.patience?, now)
+    }
+}
+
+#[cfg(test)]
+#[path = "contact_tests.rs"]
+mod tests;

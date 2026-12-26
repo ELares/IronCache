@@ -94,6 +94,19 @@ pub trait StateMachine {
     fn is_shown(&self) -> bool {
         true
     }
+
+    /// Whether any node of the cluster can take the place of another one, so that every node has to know how far its
+    /// knowledge of the cluster reaches. The adapter asks this; it makes no difference for the engine.
+    fn has_replicas(&self) -> bool {
+        false
+    }
+
+    /// Whether `entry` gives the place of THIS node to another one. The adapter asks this about entries that this node has
+    /// in its log, but that are not committed yet as far as it knows.
+    fn replaces_me(&self, entry: &LogEntry) -> bool {
+        let _ = entry;
+        false
+    }
 }
 
 /// The trivial default [`StateMachine`]: it interprets NO payload and merely counts

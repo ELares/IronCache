@@ -13,9 +13,12 @@
 //!   what the nodes have agreed on. It also notices that a primary is gone.
 //! - [`import`] does the same for slots that are about to move to this node.
 //! - [`comeback`] is about a primary that was started again. It asks its replicas for newer data before it serves.
+//! - [`contact`] is about a primary that is cut off from the rest of the cluster. It gives up, so that one of its
+//!   replicas can take its place.
 //! - [`serving`] says what clients can do on a replica, and whether it has everything.
 
 mod comeback;
+mod contact;
 mod control;
 mod import;
 pub mod listener;
@@ -26,7 +29,7 @@ pub(crate) mod source;
 mod target;
 
 pub(crate) use serving::{
-    check, copies_begun, is_current, is_incomplete, may_read, point_of_a_save,
+    check, copies_begun, is_current, is_down, is_incomplete, may_read, point_of_a_save,
 };
 
 use std::cell::RefCell;
@@ -70,12 +73,6 @@ const TURN: Duration = Duration::from_millis(1);
 
 /// How often a shard looks at the slot map.
 const LOOK: Duration = Duration::from_millis(100);
-
-/// So long a replica has to have heard nothing from its primary before it takes its place.
-fn longest_silence(boot: &Config) -> Duration {
-    // The primary may have nothing else to say than that it is still there.
-    Duration::from_secs(boot.failover_timeout_secs).max(2 * SIGN_OF_LIFE)
-}
 
 /// No node has more shards than this.
 const MOST_SHARDS: u32 = ScanCursor::MAX_SHARDS as u32;
@@ -208,6 +205,7 @@ pub(crate) fn start(
         runtime.spawn_on_shard(comeback::run(Rc::clone(&shard), applied));
         runtime.spawn_on_shard(control::keep_watch(Rc::clone(&shard)));
     }
+    runtime.spawn_on_shard(contact::run(Rc::clone(&shard)));
     runtime.spawn_on_shard(control::run(shard));
 }
 

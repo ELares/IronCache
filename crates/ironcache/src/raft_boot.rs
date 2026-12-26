@@ -52,7 +52,8 @@ use ironcache_config::{Config, TlsMode};
 use ironcache_env::SystemEnv;
 use ironcache_raft::{NodeId, RaftConfig, RaftNode};
 use ironcache_raft_net::{
-    ConfigSm, FileStorage, NodeHandle, RaftClusterBusNode, RaftHandle, run_listener_secure,
+    ConfigSm, FileStorage, IsAtWork, NodeHandle, RaftClusterBusNode, RaftHandle,
+    run_listener_secure,
 };
 use ironcache_runtime::TokioRuntime;
 use ironcache_runtime::tokio_rt::bind_exclusive;
@@ -247,9 +248,10 @@ pub fn spawn_control_plane(
     config: &Config,
     self_id: &str,
     state: ConfigSm,
+    is_at_work: IsAtWork,
 ) -> Result<RaftHandle, BootError> {
     // The default boot: every topology node (including self) is an initial VOTER (`joining = false`).
-    spawn_control_plane_inner(config, self_id, state, false)
+    spawn_control_plane_inner(config, self_id, state, is_at_work, false)
 }
 
 /// Boot the control plane for a node that is JOINING an already-formed cluster at runtime
@@ -272,8 +274,9 @@ pub fn spawn_control_plane_joining(
     config: &Config,
     self_id: &str,
     state: ConfigSm,
+    is_at_work: IsAtWork,
 ) -> Result<RaftHandle, BootError> {
-    spawn_control_plane_inner(config, self_id, state, true)
+    spawn_control_plane_inner(config, self_id, state, is_at_work, true)
 }
 
 /// The shared body of [`spawn_control_plane`] / [`spawn_control_plane_joining`]. When `joining` is
@@ -284,6 +287,7 @@ fn spawn_control_plane_inner(
     config: &Config,
     self_id: &str,
     state: ConfigSm,
+    is_at_work: IsAtWork,
     joining: bool,
 ) -> Result<RaftHandle, BootError> {
     let topo = config
@@ -423,6 +427,7 @@ fn spawn_control_plane_inner(
     // (it reads the cert/key/CA PEMs); the rustls configs are Send + Sync so the handle travels to
     // the control-plane thread. A bad PEM fails boot loudly (BootError), like the client-listener TLS.
     let security = build_cluster_security(config)?;
+    let patience = config.failover_timeout();
 
     // Build the engine + adapter + handle on the spawned control-plane thread (the engine and its
     // FileStorage / PeerConns are !Send, so they must be constructed where they live). Hand a
@@ -439,6 +444,8 @@ fn spawn_control_plane_inner(
                     topology_node_ids,
                     raft_config,
                     security,
+                    patience,
+                    is_at_work,
                 },
                 peers,
                 listen_addr,
@@ -478,6 +485,10 @@ struct ControlPlaneParams {
     /// secret, cloned onto the control-plane node (dial) and the RAFTMSG listener (accept). `None` is
     /// the plaintext bus (byte-unchanged).
     security: Option<ClusterSecurity>,
+    /// After this time without a word from its primary a replica takes its place.
+    patience: Duration,
+    /// Whether the shards of this node are at work.
+    is_at_work: IsAtWork,
 }
 
 /// The body of the dedicated control-plane OS thread: build a current-thread tokio runtime + a
@@ -501,6 +512,8 @@ fn run_control_plane_thread(
         topology_node_ids,
         raft_config,
         security,
+        patience,
+        is_at_work,
     } = params;
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -591,13 +604,15 @@ fn run_control_plane_thread(
         let runtime = TokioRuntime::new();
         // SECURITY (PROD-3): the SAME handle drives the dial (new_secure) and the listener
         // (run_listener_secure). `None` is the plaintext bus, byte-unchanged.
-        let (node, handle) = RaftClusterBusNode::new_secure(
+        let (mut node, handle) = RaftClusterBusNode::new_secure(
             raft,
             SystemEnv::new(),
             runtime,
             peers,
             security.clone(),
         );
+        // This comes before anybody else has the handle: a node that has just started has no contact yet.
+        node.watch_contact(patience, is_at_work);
 
         // Hand the Send handle back to run_server's thread so it can install it in ServerContext.
         // A receive error means run_server already moved on; nothing to do.

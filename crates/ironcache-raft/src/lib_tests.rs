@@ -3653,7 +3653,7 @@ impl StateMachine for ConfigSm {
             ConfigCmd::SetPrimary { node, primary } => {
                 let _ = self.map.set_primary(node, primary);
             }
-            ConfigCmd::FailOver { from, to, run } => {
+            ConfigCmd::FailOver { from, to, run, .. } => {
                 // The OLD primary's owns() goes false on apply: the split-brain fence.
                 let _ = self.map.fail_over(from, to, *run);
             }
@@ -4597,6 +4597,7 @@ fn run_failover_split_brain_gate(
             from: slot_id(owner),
             to: slot_id(new_primary),
             run: None,
+            on_its_own: true,
         },
     );
     for _ in 0..25 {

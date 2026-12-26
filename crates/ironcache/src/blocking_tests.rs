@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
-use crate::test_support::{PRIMARY, REPLICA, one_of_two};
+use crate::test_support::{PRIMARY, REPLICA, one_of_two, one_of_two_with_raft};
 use ironcache_server::{ProtoVersion, parse_block};
 use std::pin::pin;
 use std::task::Poll;
@@ -235,6 +235,22 @@ fn a_replica_sends_those_away_who_wait() {
     send_away(&ctx);
     let moved = ErrorReply::moved(15495, "10.0.0.5:7005");
     let expected = Outcome::Reply(Value::error(moved));
+    assert_eq!(poll(pin!(waiting.answer())), Some(expected));
+    assert_nobody_waits();
+}
+
+/// It may have been replaced without its knowledge.
+#[test]
+fn a_primary_that_is_cut_off_sends_those_away_who_wait() {
+    let (ctx, raft) = one_of_two_with_raft(PRIMARY);
+    let (mut waiting, client, spec) = a_client("BLPOP a 0");
+    line_up(LAYOUT, HERE, 0, &spec, client);
+    send_away(&ctx);
+    assert_eq!(poll(pin!(waiting.answer())), None);
+    raft.cut_off_for_test(true);
+    send_away(&ctx);
+    let down = ErrorReply::clusterdown("The cluster is down");
+    let expected = Outcome::Reply(Value::error(down));
     assert_eq!(poll(pin!(waiting.answer())), Some(expected));
     assert_nobody_waits();
 }

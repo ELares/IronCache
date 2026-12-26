@@ -34,10 +34,12 @@
 //! (see [`super::RAFTMSG`]); this module owns only the third argument's bytes, not
 //! the RESP framing around it.
 
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 use ironcache_raft::{
-    ConfigCmd, EntryPayload, FoundingNode, LogEntry, MembershipChange, NodeId, RaftMsg,
+    ConfigCmd, EntryPayload, FoundingNode, LogEntry, MembershipChange, NodeId, ProposeOutcome,
+    RaftMsg,
 };
 
 // Message discriminants (the outer `RaftMsg` variant tag).
@@ -58,6 +60,11 @@ const MSG_INSTALL_SNAPSHOT_RESP: u8 = 9;
 // misparsing -- the frames are strictly additive and never collide with an existing tag.
 const MSG_PRE_VOTE: u8 = 10;
 const MSG_PRE_VOTE_RESP: u8 = 11;
+
+// What has become of a forwarded proposal (the `ProposeOutcome` variant tag).
+const OUTCOME_NOT_LEADER: u8 = 0;
+const OUTCOME_COMMITTED: u8 = 1;
+const OUTCOME_TOO_EARLY: u8 = 2;
 
 // Payload discriminants (the `EntryPayload` variant tag).
 const PAYLOAD_NOOP: u8 = 0;
@@ -191,18 +198,9 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
             put_payload(&mut out, payload);
         }
         RaftMsg::ForwardProposeResult { corr, outcome } => {
-            // HA-9: the correlation id then the outcome as a present-flag + index. A
-            // `None` writes flag 0 (and a zero index that decode ignores); `Some(i)`
-            // writes flag 1 + the index. The fixed-width tail keeps decode total.
             out.push(MSG_FORWARD_PROPOSE_RESULT);
             put_u64(&mut out, *corr);
-            if let Some(index) = outcome {
-                out.push(1);
-                put_u64(&mut out, *index);
-            } else {
-                out.push(0);
-                put_u64(&mut out, 0);
-            }
+            put_outcome(&mut out, *outcome);
         }
         RaftMsg::InstallSnapshot {
             term,
@@ -255,6 +253,21 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Append a [`ProposeOutcome`]: its discriminant byte, then a number, whatever the outcome is. That is the index of the
+/// entry, the time to wait in nanoseconds, or nothing in particular.
+fn put_outcome(out: &mut Vec<u8>, outcome: ProposeOutcome) {
+    let (tag, number) = match outcome {
+        ProposeOutcome::NotLeader => (OUTCOME_NOT_LEADER, 0),
+        ProposeOutcome::Committed(index) => (OUTCOME_COMMITTED, index),
+        ProposeOutcome::TooEarly(wait) => {
+            let nanos = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+            (OUTCOME_TOO_EARLY, nanos)
+        }
+    };
+    out.push(tag);
+    put_u64(out, number);
 }
 
 /// Append a [`LogEntry`]: its term, index, then its payload.
@@ -382,12 +395,18 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             put_str(out, node);
             put_str(out, primary);
         }
-        ConfigCmd::FailOver { from, to, run } => {
+        ConfigCmd::FailOver {
+            from,
+            to,
+            run,
+            on_its_own,
+        } => {
             out.push(CFG_FAIL_OVER);
             put_str(out, from);
             put_str(out, to);
             out.push(u8::from(run.is_some()));
             put_u64(out, run.unwrap_or(0));
+            out.push(u8::from(*on_its_own));
         }
         ConfigCmd::Serves { node, run } => {
             out.push(CFG_SERVES);
@@ -596,16 +615,10 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg> {
             corr: cur.u64()?,
             payload: get_payload(&mut cur)?,
         },
-        MSG_FORWARD_PROPOSE_RESULT => {
-            let corr = cur.u64()?;
-            // The present-flag (0/1) then a fixed u64 index (meaningful only when 1).
-            let present = cur.bool()?;
-            let index = cur.u64()?;
-            RaftMsg::ForwardProposeResult {
-                corr,
-                outcome: if present { Some(index) } else { None },
-            }
-        }
+        MSG_FORWARD_PROPOSE_RESULT => RaftMsg::ForwardProposeResult {
+            corr: cur.u64()?,
+            outcome: get_outcome(&mut cur)?,
+        },
         MSG_INSTALL_SNAPSHOT => RaftMsg::InstallSnapshot {
             // Read in WIRE order: term, leader, (index, term), PROD-9 (offset, data blob,
             // done), then the HA-3d config baseline (voters then learners). Field order in
@@ -632,6 +645,17 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg> {
     };
     // Reject trailing bytes: a complete message must consume the whole frame.
     if cur.at_end() { Some(msg) } else { None }
+}
+
+/// Read a [`ProposeOutcome`] by its discriminant byte, then the number.
+fn get_outcome(cur: &mut Cursor<'_>) -> Option<ProposeOutcome> {
+    let (tag, number) = (cur.u8()?, cur.u64()?);
+    match tag {
+        OUTCOME_NOT_LEADER => Some(ProposeOutcome::NotLeader),
+        OUTCOME_COMMITTED => Some(ProposeOutcome::Committed(number)),
+        OUTCOME_TOO_EARLY => Some(ProposeOutcome::TooEarly(Duration::from_nanos(number))),
+        _ => None,
+    }
 }
 
 /// Read a [`LogEntry`] (term, index, payload).
@@ -743,9 +767,10 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
             from: cur.string()?,
             to: cur.string()?,
             run: {
-                let is_known = cur.u8()? != 0;
+                let is_known = cur.bool()?;
                 Some(cur.u64()?).filter(|_| is_known)
             },
+            on_its_own: cur.bool()?,
         }),
         CFG_SERVES => Some(ConfigCmd::Serves {
             node: cur.string()?,
