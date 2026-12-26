@@ -89,7 +89,7 @@ and up/down counts, no identifying string.
   regression guard for a prior production hang).
 - The RESP reply parser caps recursion depth + array/bulk sizes; the HTTP client
   caps the response body size and decodes Content-Length + chunked safely; the
-  inbound responder bounds the request (a whole-request deadline against
+  inbound responder bounds the request (a deadline for sending it against
   slowloris, an 8 KiB header cap, a connection-concurrency cap). A hostile node or
   Prometheus cannot OOM, hang, or stack-overflow the console.
 

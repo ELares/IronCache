@@ -10,10 +10,11 @@
 //! (#359) hangs off this same server later. It is hand-rolled (no hyper/axum) for
 //! the same reason the engine's metrics endpoint is: a tiny route surface keeps
 //! the static musl build pure-Rust and adds no new HTTP-server dependency. It
-//! bounds each request (a whole-request deadline, a small header cap, a
+//! bounds each request (a deadline for reading it, a small header cap, a
 //! connection-concurrency cap) and is NOT a general HTTP server: anything
 //! malformed/oversized gets a fixed error + close. The `/api/*` routes go through
-//! that SAME bounded responder, so the deadline/size-cap/permit still apply.
+//! that SAME bounded responder, so the deadline/size-cap/permit still apply. What
+//! asks a node for an answer has limits of its own ([`MANAGE_DEADLINE`]).
 //!
 //! SECURITY: the `/api/*` surface exposes node internals (node addresses, slowlog
 //! argv = key names, client IPs). It is UNAUTHENTICATED today and relies on the
@@ -37,9 +38,17 @@ use crate::poll::{TopologyHolder, new_topology_holder};
 /// headers, never a body); bounds the per-connection buffer.
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 
-/// The WHOLE-REQUEST deadline: the entire request-read phase must complete in
-/// this window, so a slow-drip (slowloris) client cannot hold the socket.
+/// So long a client may take to send its request, and to take each [`PIECE`] of the
+/// answer, so a slow-drip (slowloris) client cannot hold the socket. The time in
+/// between, in which the answer is made, doesn't count.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
+/// So many bytes of an answer a client has to take within [`REQUEST_DEADLINE`].
+const PIECE: usize = 16 * 1024;
+
+/// So long a management request may take in all. Each command to the node has a
+/// limit of its own, but one request can need hundreds of them (a page of keys).
+const MANAGE_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Max connections served concurrently; the accept loop drops the excess rather
 /// than queueing unbounded tasks.
@@ -174,7 +183,7 @@ impl ConsoleHttpState {
     ///
     /// The `/api/*` namespace (#358) is dispatched to [`crate::api`] here; all
     /// other paths fall through to the fixed-route [`Self::respond`]. The API goes
-    /// through this SAME bounded responder, so the whole-request deadline, the
+    /// through this SAME bounded responder, so the deadline for the request, the
     /// size cap, and the concurrency permit still apply.
     pub async fn respond_async(
         &self,
@@ -288,7 +297,7 @@ impl ConsoleHttpState {
         // The history route does I/O (a Prometheus query) and does NOT need the
         // topology, so handle it WITHOUT holding the topology read lock: holding
         // it across a slow upstream query would block the poll loop's write for
-        // up to the request deadline. Every OTHER route is pure over the
+        // as long as that takes. Every OTHER route is pure over the
         // topology, so the guard is held only for those and is dropped promptly.
         let resp = if bare == "/api/timeseries" {
             let query = path.split_once('?').map_or("", |(_, q)| q);
@@ -426,7 +435,12 @@ impl ConsoleHttpState {
             }
         };
         let is_mutation = matches!(method, "POST" | "DELETE" | "PUT" | "PATCH");
-        let resp = dispatch_manage(&mut client, method, raw_path, bare, body).await;
+        let answer = dispatch_manage(&mut client, method, raw_path, bare, body);
+        let answer = tokio::time::timeout(MANAGE_DEADLINE, answer).await;
+        let resp = answer.unwrap_or_else(|_| {
+            let why = "the node takes too long; what was begun may still be done";
+            ApiResponse::error(504, why)
+        });
         // AUDIT (#361): log every MUTATION (action + target + result + tier).
         // NEVER log a body/value/secret: the action verb + the query-stripped path
         // + status only.
@@ -770,6 +784,7 @@ fn status_reason(code: u16) -> &'static str {
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "OK",
     }
 }
@@ -885,18 +900,10 @@ fn parse_request_line(buf: &[u8]) -> Option<(String, String)> {
     Some((method, path))
 }
 
-/// Whether the buffer holds the END of the request header block (a blank line:
-/// `\r\n\r\n` or a bare `\n\n` for tolerance). The responder reads the WHOLE head
-/// before answering so the `Authorization` header (after the request line) is
-/// available to the auth/RBAC gate (#360). The body, if any, is ignored.
-fn header_block_complete(buf: &[u8]) -> bool {
-    buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
-}
-
-/// The byte index just PAST the header-block terminator (`\r\n\r\n` or `\n\n`), so
-/// the request body begins at the returned index. `None` if the terminator is not
-/// present yet. The `\r\n\r\n` form is preferred (and checked first) so a body that
-/// itself contains a bare `\n\n` is not mis-split.
+/// The byte index just PAST the header-block terminator (`\r\n\r\n` or, for
+/// tolerance, `\n\n`), so the request body begins at the returned index. `None` if
+/// the terminator is not present yet. The `\r\n\r\n` form is preferred (and
+/// checked first) so a body that itself contains a bare `\n\n` is not mis-split.
 fn header_block_end(buf: &[u8]) -> Option<usize> {
     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
         return Some(pos + 4);
@@ -1031,7 +1038,7 @@ fn cross_site_rejection(req: &RequestHead) -> Option<&'static str> {
     }
 }
 
-/// Serve ONE connection with the production whole-request deadline.
+/// Serve ONE connection with the production deadline.
 async fn serve_conn(stream: tokio::net::TcpStream, state: ConsoleHttpState) {
     serve_conn_with_deadline(stream, state, REQUEST_DEADLINE).await;
 }
@@ -1043,84 +1050,86 @@ async fn serve_conn_with_deadline(
     state: ConsoleHttpState,
     deadline: Duration,
 ) {
-    let read_phase = tokio::time::timeout(deadline, async {
-        let mut buf: Vec<u8> = Vec::with_capacity(1024);
-        let mut chunk = [0u8; 1024];
-        loop {
-            let read = match stream.read(&mut chunk).await {
-                Ok(n) if n > 0 => n,
-                Ok(_) | Err(_) => return None,
-            };
-            buf.extend_from_slice(&chunk[..read]);
-            if buf.len() > MAX_REQUEST_BYTES {
-                return Some(http_response(
-                    413,
-                    "Payload Too Large",
-                    "text/plain; charset=utf-8",
-                    b"request too large\n",
-                    false,
-                ));
-            }
-            // Read the WHOLE request head (request line + headers) before
-            // answering, so the `Authorization` header is available to the
-            // auth/RBAC gate (#360). The header block ends at the first blank line.
-            // For a method that carries a BODY (#361's POST/DELETE management
-            // writes) we then read the declared `Content-Length` bytes too, BOUNDED
-            // by the same MAX_REQUEST_BYTES cap (an over-cap body is a 413 above).
-            if header_block_complete(&buf) {
-                let Some((method, path)) = parse_request_line(&buf) else {
-                    // The terminator arrived but no parseable request line: treat as
-                    // not found via the fixed responder (never panic).
-                    return Some(state.respond("GET", "/"));
-                };
-                let req_head = RequestHead::parse(&buf);
-                let header_end = header_block_end(&buf);
-                let want_body = content_length(&buf).unwrap_or(0);
-                // If a body is declared but not fully read yet, keep reading until
-                // it arrives or the size cap / deadline trips. A Content-Length that
-                // would push past the cap is caught by the `buf.len()` guard above.
-                if let Some(end) = header_end {
-                    while buf.len() < end.saturating_add(want_body) {
-                        let n = match stream.read(&mut chunk).await {
-                            Ok(n) if n > 0 => n,
-                            Ok(_) | Err(_) => break, // peer closed: use what we have.
-                        };
-                        buf.extend_from_slice(&chunk[..n]);
-                        if buf.len() > MAX_REQUEST_BYTES {
-                            return Some(http_response(
-                                413,
-                                "Payload Too Large",
-                                "text/plain; charset=utf-8",
-                                b"request too large\n",
-                                false,
-                            ));
-                        }
-                    }
-                    // The body is the bytes after the header block (clamped to the
-                    // declared length so trailing bytes are not interpreted).
-                    let body_start = end.min(buf.len());
-                    let body_end = end.saturating_add(want_body).min(buf.len());
-                    let body = buf[body_start..body_end].to_vec();
-                    return Some(
-                        state
-                            .respond_async_request(&method, &path, &req_head, &body)
-                            .await,
-                    );
-                }
-                return Some(
-                    state
-                        .respond_async_request(&method, &path, &req_head, &[])
-                        .await,
-                );
-            }
+    let request = tokio::time::timeout(deadline, read_request(&mut stream, &state)).await;
+    let response = match request {
+        Ok(Some(Ok(request))) => {
+            let Request {
+                method,
+                path,
+                head,
+                body,
+            } = request;
+            state
+                .respond_async_request(&method, &path, &head, &body)
+                .await
         }
-    })
-    .await;
-    let Ok(Some(response)) = read_phase else {
-        return;
+        Ok(Some(Err(response))) => response,
+        Ok(None) | Err(_) => return,
     };
-    let _ = stream.write_all(&response).await;
-    let _ = stream.flush().await;
+    for piece in response.chunks(PIECE) {
+        let sent = tokio::time::timeout(deadline, stream.write_all(piece)).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            return;
+        }
+    }
+}
+
+/// One request, as it came in.
+struct Request {
+    method: String,
+    path: String,
+    head: RequestHead,
+    body: Vec<u8>,
+}
+
+/// Reads one request. `Err`: there is nothing to do, and this is the answer.
+/// `None`: the client has closed the connection.
+async fn read_request(
+    stream: &mut tokio::net::TcpStream,
+    state: &ConsoleHttpState,
+) -> Option<Result<Request, Vec<u8>>> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    // Where the body begins and ends. That is known once the header block is there,
+    // up to its blank line. The gates need the headers (#360).
+    let mut body = None;
+    while body.is_none_or(|(_, end)| buf.len() < end) {
+        match stream.read(&mut chunk).await {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            // The client has closed: what there is of the body has to do.
+            _ if body.is_some() => break,
+            _ => return None,
+        }
+        if buf.len() > MAX_REQUEST_BYTES {
+            return Some(Err(http_response(
+                413,
+                "Payload Too Large",
+                "text/plain; charset=utf-8",
+                b"request too large\n",
+                false,
+            )));
+        }
+        // For a method that carries a BODY (#361's POST/DELETE management writes)
+        // the declared `Content-Length` bytes follow.
+        body = body.or_else(|| {
+            let start = header_block_end(&buf)?;
+            let length = content_length(&buf).unwrap_or(0);
+            Some((start, start.saturating_add(length)))
+        });
+    }
+    let (start, end) = body?;
+    let Some((method, path)) = parse_request_line(&buf) else {
+        // The terminator arrived but no parseable request line: treat as not found
+        // via the fixed responder (never panic).
+        return Some(Err(state.respond("GET", "/")));
+    };
+    Some(Ok(Request {
+        method,
+        path,
+        head: RequestHead::parse(&buf),
+        // Trailing bytes are not interpreted.
+        body: buf[start..end.min(buf.len())].to_vec(),
+    }))
 }
 
 /// The accept loop: accept connections and spawn a bounded [`serve_conn`] per
@@ -1643,7 +1652,7 @@ mod tests {
     }
 
     /// A slow-drip client that sends a partial request line then stalls is
-    /// dropped by the whole-request deadline, not held to the size cap.
+    /// dropped by the deadline, not held to the size cap.
     #[tokio::test]
     async fn slow_drip_request_is_dropped_within_deadline() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1687,6 +1696,78 @@ mod tests {
         serve_conn_with_deadline(stream, state, Duration::from_secs(5)).await;
         let body = client.await.unwrap();
         assert!(body.starts_with("HTTP/1.1 200 OK"), "{body}");
+    }
+
+    /// What changes the cluster, or saves, may take longer than other commands, and
+    /// longer than a client may take to send its request.
+    #[tokio::test]
+    async fn a_change_of_the_cluster_may_take_longer() {
+        // A node that thinks about everything for a while.
+        let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = node.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = node.accept().await {
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 4096];
+                    while stream_read(&mut stream, &mut chunk).await > 0 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let _ = stream.write_all(b"+OK\r\n").await;
+                    }
+                });
+            }
+        });
+        let auth = AuthPolicy::resolve(None, Some("admin-tok"), true);
+        let usual = Duration::from_millis(100);
+        let state = state_with_node_within(auth, &node_addr, usual);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = state.clone();
+                tokio::spawn(serve_conn_with_deadline(stream, state, usual * 2));
+            }
+        });
+        let ask = async |line: &str, body: &str| {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "{line} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer admin-tok\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            answer
+        };
+
+        let id = "a".repeat(40);
+        for (path, body) in [
+            (
+                "cluster/meet",
+                r#"{"host":"10.0.0.9","port":7000}"#.to_owned(),
+            ),
+            (
+                "cluster/forget",
+                format!(r#"{{"node_id":"{id}","confirm":"{id}"}}"#),
+            ),
+            ("cluster/failover", r#"{"confirm":"FAILOVER"}"#.to_owned()),
+            ("cluster/rebalance", r#"{"confirm":"REBALANCE"}"#.to_owned()),
+            (
+                "cluster/setslot",
+                r#"{"slot":7,"action":"STABLE","confirm":"7"}"#.to_owned(),
+            ),
+            ("persistence/save", "{}".to_owned()),
+            ("command", r#"{"args":["CLUSTER","FAILOVER"]}"#.to_owned()),
+        ] {
+            let answer = ask(&format!("POST /api/{path}"), &body).await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{path}: {answer}");
+            assert!(answer.contains(r#""ok":true"#), "{path}: {answer}");
+        }
+
+        // All others have to be quick.
+        let answer = ask("GET /api/config", "").await;
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+        assert!(answer.contains("timed out after 100ms"), "{answer}");
     }
 
     /// The auth/RBAC gate (#360), exercised through `respond_async` so the routing,
@@ -1811,21 +1892,12 @@ mod tests {
     }
 
     #[test]
-    fn header_block_complete_detects_terminator() {
-        assert!(!header_block_complete(
-            b"GET /api/nodes HTTP/1.1\r\nHost: x\r\n"
-        ));
-        assert!(header_block_complete(
-            b"GET /api/nodes HTTP/1.1\r\nHost: x\r\n\r\n"
-        ));
-        assert!(header_block_complete(b"GET / HTTP/1.1\n\n"));
-    }
-
-    #[test]
     fn header_block_end_and_content_length_parse() {
         let req = b"POST /api/config HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello";
         let end = header_block_end(req).unwrap();
         assert_eq!(&req[end..], b"hello");
+        assert_eq!(header_block_end(&req[..end - 1]), None);
+        assert_eq!(header_block_end(b"GET / HTTP/1.1\n\n"), Some(16));
         assert_eq!(content_length(req), Some(5));
         // Absent Content-Length -> None.
         let req2 = b"GET /api/config HTTP/1.1\r\nHost: x\r\n\r\n";
@@ -1881,12 +1953,21 @@ mod tests {
     /// A state whose node_access points at `addr`, with an explicit auth policy and
     /// a published (empty) topology, so the management gate + dispatch are exercised.
     fn state_with_node(auth: AuthPolicy, addr: &str) -> ConsoleHttpState {
+        state_with_node_within(auth, addr, Duration::from_secs(2))
+    }
+
+    /// The same with this limit for a command.
+    fn state_with_node_within(
+        auth: AuthPolicy,
+        addr: &str,
+        op_timeout: Duration,
+    ) -> ConsoleHttpState {
         let access = crate::node::NodeAccess {
             addr: addr.to_owned(),
             tls: None,
             auth: None,
             connect_timeout: Duration::from_secs(2),
-            op_timeout: Duration::from_secs(2),
+            op_timeout,
         };
         let s = ConsoleHttpState::with_topology_and_auth(
             Arc::new(ConsoleMetrics::new()),

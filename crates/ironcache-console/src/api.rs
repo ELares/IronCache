@@ -6,7 +6,7 @@
 //! [`Topology`], the live/ready flags, the version, and the console uptime) and
 //! returns an [`ApiResponse`] (an HTTP status plus a JSON body). The HTTP layer
 //! ([`crate::http`]) reads those inputs from [`crate::http::ConsoleHttpState`] and
-//! wraps the result in a bounded HTTP/1.1 response, so the whole-request deadline,
+//! wraps the result in a bounded HTTP/1.1 response, so the deadline for a request,
 //! the request-size cap, and the connection-concurrency permit still apply: the
 //! API does NOT bypass the bounded responder.
 //!
@@ -1294,10 +1294,10 @@ const OPENAPI_JSON: &str = r##"{
         "summary": "Add a node to the cluster: CLUSTER MEET host port (ADMIN, additive). #361.",
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MeetBody" } } } },
         "responses": {
-          "200": { "description": "The node was added / the handshake was accepted.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
+          "200": { "description": "The node was added.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
           "400": { "description": "Empty/CRLF host or a zero port.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "403": { "description": "Admin tier required.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
-          "502": { "description": "The node rejected the address or is unreachable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+          "502": { "description": "The new node can't be let in (it does not answer, or it belongs to another cluster), or the seed node is unreachable. The error says which.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
         }
       }
     },
@@ -1309,7 +1309,7 @@ const OPENAPI_JSON: &str = r##"{
           "200": { "description": "The node was forgotten.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
           "400": { "description": "Empty/CRLF node_id or confirm does not echo it.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "403": { "description": "Admin tier required.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
-          "502": { "description": "The node refused the forget (unknown id / self) or is unreachable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+          "502": { "description": "The node refused the forget (an unknown id, or a node that still has slots) or is unreachable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
         }
       }
     },
