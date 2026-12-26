@@ -28,8 +28,7 @@
 //! - **One or two voters**: nothing can be decided without the consent of each of them, so they are always in
 //!   contact. That is only so as long as nobody is about to join or to leave.
 //!
-//! Older versions don't know these times. So they are only sent if there are replicas at all: without any,
-//! nobody can take the place of anybody.
+//! They are only sent if there are replicas at all: without any, nobody can take the place of anybody.
 //!
 //! # Why nobody goes on after its place is gone
 //!
@@ -81,6 +80,7 @@ use ironcache_raft::{
 };
 use ironcache_runtime::Runtime;
 
+use crate::entry::{Cursor, put_u64};
 use crate::{RaftClusterBusNode, node_id_from_announce};
 
 /// A primary stops serving its keys so long before its patience is over.
@@ -162,38 +162,35 @@ pub struct Times {
 }
 
 impl Times {
-    pub(crate) const LEN: usize = 17;
-
     const HAS_SENT: u8 = 1;
     const IS_WELL: u8 = 2;
     const HAS_KNOWN: u8 = 4;
 
-    /// A byte with what there is, `sent` and `known`.
-    pub(crate) fn to_bytes(self) -> [u8; Self::LEN] {
-        let mut out = [0; Self::LEN];
-        if let Some(sent) = self.sent {
-            out[0] |= Self::HAS_SENT;
-            out[1..9].copy_from_slice(&sent.to_le_bytes());
+    /// Append a byte that says what there is, then `sent` and `known`.
+    pub(crate) fn put(&self, out: &mut Vec<u8>) {
+        let mut flags = 0;
+        for (is_so, flag) in [
+            (self.sent.is_some(), Self::HAS_SENT),
+            (self.is_well, Self::IS_WELL),
+            (self.known.is_some(), Self::HAS_KNOWN),
+        ] {
+            if is_so {
+                flags |= flag;
+            }
         }
-        if self.is_well {
-            out[0] |= Self::IS_WELL;
-        }
-        if let Some(known) = self.known {
-            out[0] |= Self::HAS_KNOWN;
-            out[9..].copy_from_slice(&known.to_le_bytes());
-        }
-        out
+        out.push(flags);
+        put_u64(out, self.sent.unwrap_or_default());
+        put_u64(out, self.known.unwrap_or_default());
     }
 
-    /// `None`: that is too short. If it is longer, a later version has more to say.
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (&flags, rest) = bytes.split_first()?;
-        let (sent, rest) = rest.split_first_chunk()?;
-        let (known, _) = rest.split_first_chunk()?;
+    /// `None`: that is too short.
+    pub(crate) fn get(cur: &mut Cursor<'_>) -> Option<Self> {
+        let flags = cur.u8()?;
+        let (sent, known) = (cur.u64()?, cur.u64()?);
         Some(Times {
-            sent: (flags & Self::HAS_SENT != 0).then_some(u64::from_le_bytes(*sent)),
+            sent: (flags & Self::HAS_SENT != 0).then_some(sent),
             is_well: flags & Self::IS_WELL != 0,
-            known: (flags & Self::HAS_KNOWN != 0).then_some(u64::from_le_bytes(*known)),
+            known: (flags & Self::HAS_KNOWN != 0).then_some(known),
         })
     }
 }

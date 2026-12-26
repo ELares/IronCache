@@ -478,10 +478,11 @@ So a cluster that has a secret or replicas is not upgraded node by node:
    a node without slots (DEPLOY.md, section 9).
 
 Without a secret and without replicas, each node can be upgraded like a single one. But the older
-nodes cannot read the entry with which this version writes down who has a vote in the cluster. So a
-node of this version only leads once most of the others have it, too, and from then on the ones that are
-left hear nothing new, although they go on serving their keys. Upgrade all of them one soon after the
-other, and do not add nodes or move slots meanwhile.
+nodes do not understand what the ones with this version say (whose log then has the WARN `another node
+can't be reached`, because `the other node has closed the connection`). So a node of this version only
+leads once most of them have it, and from then on the ones that are left hear nothing new, although they
+go on serving their keys. Upgrade all of them one soon after the other, and do not add nodes or move
+slots meanwhile.
 
 Some of what scripts and settings may count on is now as in Redis:
 

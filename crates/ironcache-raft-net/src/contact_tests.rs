@@ -19,7 +19,7 @@ use ironcache_runtime::TokioRuntime;
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::{ConfigSm, Event};
+use crate::{ConfigSm, Envelope, Event};
 
 const SLOT: u16 = 0;
 
@@ -313,11 +313,16 @@ impl Made {
         }
         let now = self.time_of(node);
         for (to, msg) in effects.sends {
-            let times = self.nodes[node].raft.times_for(to, &msg, now);
-            let times = times.and_then(|times| Times::from_bytes(&times.to_bytes()));
+            let envelope = self.nodes[node].raft.envelope_for(to, &msg, now);
+            let envelope = Envelope::from_bytes(&envelope.to_bytes()).unwrap();
             let from = id(node);
             let to = (0..self.nodes.len()).find(|&other| id(other) == to);
-            self.send(node, to.unwrap(), Event::Inbound { from, msg, times });
+            let event = Event::Inbound {
+                from,
+                msg,
+                envelope,
+            };
+            self.send(node, to.unwrap(), event);
         }
     }
 
@@ -757,7 +762,10 @@ fn without_replicas_nobody_says_what_time_it_is() {
         for _ in 0..1000 {
             made.step();
             let mut events = made.on_their_way.values().map(|(_, event)| event);
-            let has_times = |event: &Event| matches!(event, Event::Inbound { times: Some(_), .. });
+            let has_times = |event: &Event| match event {
+                Event::Inbound { envelope, .. } => envelope.times.is_some(),
+                _ => false,
+            };
             assert!(!events.any(has_times));
         }
         // Everybody still knows whether the cluster works.

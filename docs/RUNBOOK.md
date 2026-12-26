@@ -484,8 +484,10 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `raft cluster-bus: another node can't be reached` (fields `node`, `why`), later INFO `raft
   cluster-bus: another node can be reached again` -> it is down, hangs, or is cut off, its name does not
   resolve, or the `handshake` has failed: then the two have another `cluster_secret`, another
-  `cluster_tls`, or different versions. It is tried again all the time, and the log says so again only
-  when the reason changes.
+  `cluster_tls`, or different versions. Or it says `this is node ..., not ...` (the first 16 digits of
+  their ids): another node is at this address, so look at the topology in the configurations. If the node
+  may be at more than one address, `why` has the reason for each of them. It is tried again all the time,
+  and the log says so again only when the reason changes.
 - WARN `raft cluster-bus: can't take the connection of another node` (field `why`) -> too many open files,
   most likely; it tries again.
 - INFO `ironcache: the new cluster has the nodes and slots of the configuration now` -> once in the life

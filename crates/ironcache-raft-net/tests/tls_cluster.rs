@@ -212,7 +212,7 @@ fn spawn_node(
             let inbox = handle.inbox().clone();
             let lrt = TokioRuntime::new();
             tokio::task::spawn_local(async move {
-                run_listener_secure::<TokioRuntime>(lrt, listener, inbox, Some(security)).await;
+                run_listener_secure::<TokioRuntime>(lrt, listener, id, inbox, Some(security)).await;
             });
             tokio::task::spawn_local(async move {
                 node.run().await;
@@ -389,7 +389,7 @@ fn plaintext_dialer_to_a_tls_bus_port_is_rejected() {
         let (inbox_tx, _inbox_rx) = tokio::sync::mpsc::unbounded_channel();
         let lrt = TokioRuntime::new();
         let server = tokio::task::spawn_local(async move {
-            run_listener_secure::<TokioRuntime>(lrt, listener, inbox_tx, Some(security)).await;
+            run_listener_secure::<TokioRuntime>(lrt, listener, N1, inbox_tx, Some(security)).await;
         });
 
         // A plaintext client sends a RESP-looking RAFTMSG frame; rustls on the server expects a TLS

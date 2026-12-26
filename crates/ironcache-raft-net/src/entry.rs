@@ -261,7 +261,7 @@ pub(crate) fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_u16(out: &mut Vec<u8>, v: u16) {
+pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -276,14 +276,14 @@ pub(crate) fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// A length-prefixed UTF-8 string (encoded as a byte blob of its UTF-8 bytes).
-fn put_str(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn put_str(out: &mut Vec<u8>, s: &str) {
     put_blob(out, s.as_bytes());
 }
 
 /// A forward-only cursor over the encoded bytes. Every read is bounds-checked and
 /// returns `None` on a short buffer, so a truncated or corrupt frame can never
 /// over-read; the whole decode bubbles the `None` up to the caller. A message is dropped then
-/// (Raft re-sends on the next heartbeat), and the log on the disk ends there.
+/// (Raft re-sends on the next heartbeat), and a log on the disk is damaged.
 pub(crate) struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,

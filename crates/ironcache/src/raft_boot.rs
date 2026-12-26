@@ -296,17 +296,20 @@ fn spawn_control_plane_inner(
     // The OLD code `format!(...).parse::<SocketAddr>()` only accepted an IP literal and SILENTLY
     // `continue`d past a DNS hostname, quietly omitting that voter -- a hostname-addressed cluster
     // never formed and gave no error. Holding the endpoint defers (and never drops) resolution.
-    let mut peers: BTreeMap<NodeId, PeerEndpoint> = BTreeMap::new();
-    let mut own_port = config.port;
-    for n in &topo.nodes {
-        let nid = id_map[&n.id];
-        if nid == self_node_id {
-            own_port = n.port;
-        } else {
-            // A peer: keep host + port; the dial path resolves it fresh (and never drops it).
-            peers.insert(nid, PeerEndpoint::new(n.host.clone(), bus_port(n.port)));
-        }
-    }
+    let mut peers: BTreeMap<NodeId, PeerEndpoint> = topo
+        .nodes
+        .iter()
+        .map(|n| {
+            (
+                id_map[&n.id],
+                PeerEndpoint::new(n.host.clone(), bus_port(n.port)),
+            )
+        })
+        .collect();
+    // What is left are the others.
+    let own = peers
+        .remove(&self_node_id)
+        .expect("the topology names this node, too");
     // The others connect to this one at the address that the topology names. That does not have to be one of its machine:
     // there may be a router in between, or the name means something else here than elsewhere (Debian gives a machine's own
     // name the address 127.0.1.1). So this node listens where it listens for its clients, and for its replicas.
@@ -329,7 +332,7 @@ fn spawn_control_plane_inner(
     // would not find its log again. An OS path read / dir create is allowed by the determinism invariant
     // (which forbids only clocks/entropy); the directory is created on the control-plane thread
     // beside FileStorage::open.
-    let storage_path = raft_log_path(config.data_dir.as_deref(), bus_port(own_port));
+    let storage_path = raft_log_path(config.data_dir.as_deref(), own.port);
 
     // The PRODUCTION RaftConfig: the engine's own default `snapshot_threshold` is 0 (compaction
     // OFF, so the determinism sweep + direct-`RaftConfig` tests stay byte-identical), but a real
@@ -368,6 +371,7 @@ fn spawn_control_plane_inner(
         .spawn(move || {
             let params = ControlPlaneParams {
                 self_node_id,
+                own,
                 joining,
                 topology_node_ids,
                 raft_config,
@@ -398,6 +402,8 @@ fn spawn_control_plane_inner(
 /// cap and the engine-identity inputs are named together.
 struct ControlPlaneParams {
     self_node_id: NodeId,
+    /// Where the others reach this node.
+    own: PeerEndpoint,
     /// Whether this node joins a cluster that is there already.
     joining: bool,
     /// The FULL set of node ids the topology derives under the CURRENT id scheme (every topology
@@ -455,6 +461,7 @@ fn run_control_plane_thread(
 ) -> Result<(), BootError> {
     let ControlPlaneParams {
         self_node_id,
+        own,
         joining,
         topology_node_ids,
         raft_config,
@@ -526,6 +533,7 @@ fn run_control_plane_thread(
             peers,
             security.clone(),
         );
+        node.set_address(own);
         // This comes before anybody else has the handle: a node that has just started has no contact yet.
         node.watch_contact(is_at_work);
 
@@ -538,7 +546,7 @@ fn run_control_plane_thread(
         let inbox = handle.inbox().clone();
         let lrt = TokioRuntime::new();
         tokio::task::spawn_local(async move {
-            run_listener_secure::<TokioRuntime>(lrt, listener, inbox, security).await;
+            run_listener_secure::<TokioRuntime>(lrt, listener, self_node_id, inbox, security).await;
         });
 
         // The control-plane run loop owns the engine for the process lifetime. When every
