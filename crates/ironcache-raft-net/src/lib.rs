@@ -149,20 +149,20 @@ pub use raft_handle::RaftHandle;
 /// clock / entropy), which is exactly what a runtime join needs: the leader proposing
 /// `AddLearner(id)` and the joining node stamping its own id both compute the SAME `NodeId`.
 ///
-/// A non-hex / short id (defensive: `Config::validate` already rejects a malformed announce id)
-/// falls back to a deterministic FNV-1a over the bytes so the result is still total and stable.
+/// `Config::validate` rejects a malformed announce id, but nobody has checked the id that a command
+/// names. A non-hex / short id falls back to a deterministic FNV-1a over the bytes, so the result
+/// is still total and stable.
 #[must_use]
 pub fn node_id_from_announce(id: &str) -> NodeId {
     // The common, validated case: a 40-lowercase-hex id. Use the first 16 hex chars as the high
     // u64 (a stable PREFIX, trivially reproducible: the test ids "0000.."/"1111.." map to the
-    // obvious 0x0000.. / 0x1111..).
-    if id.len() >= 16 {
-        if let Ok(v) = u64::from_str_radix(&id[..16], 16) {
-            return NodeId(v);
-        }
+    // obvious 0x0000.. / 0x1111..). In any other text the 16th byte can be in the middle of a character.
+    let first = id.get(..16).map(|first| u64::from_str_radix(first, 16));
+    if let Some(Ok(v)) = first {
+        return NodeId(v);
     }
-    // Defensive fallback for a non-hex id: a deterministic FNV-1a over the bytes (no time / entropy,
-    // so determinism is preserved). Unreachable for a validated announce id.
+    // The fallback for a non-hex id: a deterministic FNV-1a over the bytes (no time / entropy, so
+    // determinism is preserved).
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in id.bytes() {
         h ^= u64::from(b);
@@ -1920,6 +1920,25 @@ mod tests {
     use crate::codec::MOST;
     use ironcache_clusterbus::encode_command;
     use ironcache_raft::{ConfigCmd, Members, MembershipChange, RaftMsg};
+
+    /// An id in a command can be any text.
+    #[test]
+    fn every_text_stands_for_a_node() {
+        assert_eq!(node_id_from_announce("00000000000000ff, etc."), NodeId(255));
+        let mut nodes = BTreeSet::new();
+        for id in [
+            "",
+            "ff",
+            "é",
+            "ffffffffffffffg0",
+            "fffffffffffffffé",
+            "éééééééé",
+        ] {
+            let node = node_id_from_announce(id);
+            assert!(nodes.insert(node), "{id}");
+            assert_eq!(node_id_from_announce(id), node, "{id}");
+        }
+    }
 
     /// A single round-trip assertion: encode then decode must reproduce the input
     /// byte-for-byte (PartialEq over the whole `RaftMsg`).
