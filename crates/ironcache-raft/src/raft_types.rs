@@ -468,11 +468,12 @@ pub enum RaftMsg {
     /// minimum election timeout (the leader-stickiness condition: a fresh leader means no
     /// election is warranted, so the cluster is not disrupted). A pre-vote grant writes NO
     /// persistent state on the granter: it is a non-binding "yes, I would" and a node may
-    /// grant pre-votes to several pre-candidates. The `term` echoes the pre-candidate's
-    /// hypothetical term so a stale reply (from before a term advance) is discarded.
+    /// grant pre-votes to several pre-candidates.
     PreVoteResp {
-        /// The HYPOTHETICAL term this reply is for (echoed from the [`RaftMsg::PreVote`]),
-        /// so the pre-candidate tallies only replies for its current pre-vote round.
+        /// If it is granted, the HYPOTHETICAL term this reply is for (echoed from the
+        /// [`RaftMsg::PreVote`]), so the pre-candidate tallies only replies for its current
+        /// pre-vote round. Else the term of the peer: one that is behind adopts it, because it gets no vote
+        /// for a term that is over.
         term: u64,
         /// `true` if the peer WOULD grant a real vote (log up-to-date AND no fresh leader).
         vote_granted: bool,

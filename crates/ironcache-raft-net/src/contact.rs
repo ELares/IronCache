@@ -439,7 +439,7 @@ where
         if is_needed && raft.has_caught_up() && is_settled() {
             // The others can't decide anything on their own.
             heard.note_contact(Some(now), now);
-        } else if raft.is_leader() && log.term_at(raft.commit_index()) == term {
+        } else if raft.knows_what_is_committed() {
             let needed = majority - usize::from(is_voter);
             let at = heard.followed_by(others, needed, now);
             heard.note_contact(at, now);
@@ -509,7 +509,7 @@ where
             return None;
         }
         let raft = &self.raft;
-        if raft.storage().term_at(raft.commit_index()) != raft.current_term() {
+        if !raft.knows_what_is_committed() {
             // What the leaders before this one have decided may not be applied here yet.
             return Some(SOON);
         }

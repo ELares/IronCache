@@ -112,6 +112,16 @@ mechanics (#75).
   seconds without a leader (a primary without replicas for as long as it likes), and a `CLUSTER` command that changes
   something waits for the next one. In return, a node that has to wait for the processor or the disk for a moment
   stays the leader.
+- A leader stays the leader as long as a majority answers it, whatever the answers are. Somebody who wants to be elected
+  meanwhile gets no votes, not even the leader's own if it is in a newer term: it may be a node that was cut off for a
+  while, or one that was removed from the cluster and has not heard of it.
+- A node first asks whether it would be elected, and stays in its term if not. Whoever says no names the term in which it
+  is itself. Without a leader, that is how the others learn of the newest term, and nobody is elected for an older one.
+- A follower that has another log than its leader says where the two may still be the same. So the leader finds that place
+  with one question for each term in which they differ, not with one for each entry. What is committed is the same in every
+  log, and a follower never writes it again, however old the message is that it gets.
+- A new leader changes the members only once something of its own term is committed. Before that it may not know of a change
+  that an older leader had begun.
 - If there are replicas, every message has one more part: when it was sent, and the last such time that has come from
   the other node. The leader only sends that back together with everything that the other one lacks in its log. So a
   node knows up to which moment it has heard of everything that was decided (ADR-0039,
