@@ -8,7 +8,7 @@
 //!
 //! 1. Derive the voter set + peer cluster-bus addresses from `cluster_topology`: each
 //!    topology node's string id maps to a stable `NodeId(u64)` (its index in the id-SORTED
-//!    topology), and its cluster-bus address is its advertised `host:(port + BUS_PORT_OFFSET)`
+//!    topology), and its cluster-bus address is its advertised `host:bus_port(port)`
 //!    (the same `+10000` offset `CLUSTER NODES` already reports as the gossip `@cport`).
 //! 2. Take the [`ConfigSm`] of the caller, over ONE shared `Arc<SlotMap>` seeded
 //!    `empty_self(self_id, bind, port)` (a fresh cluster-enabled node owning zero slots, exactly
@@ -58,26 +58,7 @@ use ironcache_raft_net::{
 use ironcache_runtime::TokioRuntime;
 use ironcache_runtime::tokio_rt::bind_exclusive;
 
-/// The fixed offset from a node's client TCP port to its cluster-bus (RAFTMSG listener) port,
-/// matching Redis's `cport = port + 10000` convention (the same offset `CLUSTER NODES` already
-/// reports as the gossip `@cport`). A node binds its RAFTMSG listener here and dials each
-/// peer's bus port for outbound `RaftMsg`s.
-pub const BUS_PORT_OFFSET: u16 = 10_000;
-
-/// The cluster-bus port for a client `port`, overflow-safe (HA-4c). The Redis convention is
-/// `port + BUS_PORT_OFFSET`, used whenever it fits a `u16`; for a HIGH port (where `+offset`
-/// would overflow past 65535, e.g. an ephemeral test port) it falls back to `port - offset`.
-/// Either way the result is a bijection on distinct client ports, so two nodes never collide on
-/// a bus port. This is what makes raft-mode work on ephemeral loopback ports in tests AND on the
-/// usual low service ports in production.
-#[must_use]
-pub fn bus_port(port: u16) -> u16 {
-    if port <= u16::MAX - BUS_PORT_OFFSET {
-        port + BUS_PORT_OFFSET
-    } else {
-        port - BUS_PORT_OFFSET
-    }
-}
+pub use ironcache_clusterbus::bus_port;
 
 /// The durable Raft-log path for a node, keyed by its cluster-bus `port` so co-located nodes do
 /// not share a log. When `data_dir` is `Some`, the log lives at
@@ -316,7 +297,7 @@ fn spawn_control_plane_inner(
         .collect();
 
     // (1b) Peer cluster-bus endpoints: every OTHER node id -> the [`PeerEndpoint`] (host +
-    // (port + BUS_PORT_OFFSET)). (On a joining node this includes the existing voters, so it can
+    // ([`bus_port`])). (On a joining node this includes the existing voters, so it can
     // receive/reply replication.)
     //
     // K8S DNS / RESOLUTION POLICY: a peer endpoint is held as HOST + PORT, NOT a pre-resolved

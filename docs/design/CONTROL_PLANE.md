@@ -96,6 +96,11 @@ mechanics (#75).
   of the other nodes there is a task with a connection of its own, which gets what there is to say to that node. A
   leader that waited for a machine that has lost its power would say nothing to the others either, and in a cluster
   of three nobody could take over from that machine: the two that are left are only a majority together.
+- Every node has to find all the others, since each of them may lead the cluster one day, or need the vote of just that
+  other node. For the nodes in its own configuration, the address there counts. The ones that have joined later
+  (`CLUSTER MEET`) are found through the log, which has the address of each of them, also through its entries that are
+  not known to be committed yet: after a start, a node hears what is committed only from a leader, and there may be none
+  without that vote. The port is always the one for clients plus 10,000 (minus 10,000 if there is no such port).
 - What can't be delivered is dropped, since Raft says again whatever still matters. A node has 2 seconds to accept a
   connection, and 2 seconds to confirm what it was sent.
 - A leader shows up every 100 ms. A node that has heard nothing for 1 to 2 seconds (each time another value in

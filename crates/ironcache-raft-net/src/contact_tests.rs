@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ironcache_cluster::SlotMap;
-use ironcache_clusterbus::PeerEndpoint;
 use ironcache_env::{Rng, SplitMix64};
 use ironcache_raft::{
     ELECTION_TIMEOUT, FoundingNode, MemStorage, MembershipChange, ProposeOutcome, RaftConfig,
@@ -65,15 +64,8 @@ struct Node {
 }
 
 impl Node {
-    /// One of `count` nodes. The first `voters` of them are voters.
-    fn new(
-        me: usize,
-        voters: usize,
-        count: usize,
-        run: u64,
-        storage: MemStorage,
-        since: Duration,
-    ) -> Self {
+    /// The first `voters` nodes are voters.
+    fn new(me: usize, voters: usize, run: u64, storage: MemStorage, since: Duration) -> Self {
         let empty = || Arc::new(SlotMap::empty_self(&name(me), "node", port(me)));
         let map = empty();
         let config = RaftConfig {
@@ -85,10 +77,9 @@ impl Node {
         let sm = ConfigSm::held_back(Arc::clone(&map), empty(), run);
         let voters = (0..voters).map(id).collect();
         let raft = RaftNode::with_state_machine(id(me), voters, storage, config, sm);
-        let others = (0..count).filter(|&node| node != me);
-        let peers = others.map(|node| (id(node), PeerEndpoint::new("node", port(node))));
-        let (mut raft, _) =
-            RaftClusterBusNode::new(raft, SystemEnv::new(), TokioRuntime::new(), peers.collect());
+        // As far as they need to know where the others are, the log says it.
+        let (env, rt, peers) = (SystemEnv::new(), TokioRuntime::new(), BTreeMap::new());
+        let (mut raft, _) = RaftClusterBusNode::new(raft, env, rt, peers);
         let is_at_work = Arc::new(AtomicBool::new(true));
         let shards = Arc::clone(&is_at_work);
         raft.watch_contact(Box::new(move || shards.load(Ordering::Relaxed)));
@@ -145,7 +136,7 @@ impl Made {
         // The clock of each node has begun at another time.
         let nodes = (0..patience.len()).map(|node| {
             let since = SECOND * 200 * node as u32;
-            Node::new(node, voters, patience.len(), 1, MemStorage::new(), since)
+            Node::new(node, voters, 1, MemStorage::new(), since)
         });
         let mut made = Made {
             now,
@@ -382,8 +373,8 @@ impl Made {
         let missing = (0..self.nodes.len()).map(id).find(is_missing);
         if let Some(other) = missing.filter(|_| self.may_join && raft.is_leader()) {
             let change = MembershipChange::AddLearner(other);
-            let (ack, addr) = (oneshot::channel().0, None);
-            self.give(node, Event::Membership { change, addr, ack });
+            let ack = oneshot::channel().0;
+            self.give(node, Event::Membership { change, ack });
         }
     }
 
@@ -500,8 +491,7 @@ impl Made {
         self.note(&format!("node {node} is started again"));
         let Node { raft, run, .. } = &self.nodes[node];
         let (storage, run) = (raft.raft.storage().clone(), run + 1);
-        let count = self.nodes.len();
-        let new = Node::new(node, self.voters, count, run, storage, self.now);
+        let new = Node::new(node, self.voters, run, storage, self.now);
         self.nodes[node] = new;
         // What the old process had not read yet is lost.
         self.on_their_way.retain(|_, (to, _)| *to != node);

@@ -52,7 +52,7 @@ pub fn ports_for_nodes(count: usize) -> Vec<u16> {
     const COUNT: u16 = 2_700;
     let is_free = |port: u16| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
     // Tests that run at the same time begin at different places.
-    let start = u16::try_from(std::process::id() % u32::from(COUNT / 10)).unwrap() * 10;
+    let start = u16::try_from(std::process::id() % u32::from(COUNT / 20)).unwrap() * 20;
     let next = || FIRST + (start + LOOKED_AT.fetch_add(1, Ordering::Relaxed)) % COUNT;
     let ports = std::iter::repeat_with(next).take(usize::from(COUNT));
     let ports = ports.filter(|port| {

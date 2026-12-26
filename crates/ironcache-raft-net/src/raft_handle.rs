@@ -10,12 +10,10 @@
 //!
 //! It is deliberately THIN: all the consensus + I/O lives behind the [`NodeHandle`] inbox.
 //! `RaftHandle` adds (a) the `ConfigCmd -> EntryPayload::Config` wrapping, (b) a typed
-//! [`ProposeOutcome`] the mutator maps to `+OK` / `-CLUSTERDOWN`, and (c) the `is_leader()` /
-//! `leader_hint()` reads the redirect uses.
+//! [`ProposeOutcome`] the mutator maps to `+OK` / `-CLUSTERDOWN`, and (c) reads such as `is_leader()`.
 
 use core::time::Duration;
 
-use ironcache_clusterbus::PeerEndpoint;
 use ironcache_raft::{ConfigCmd, EntryPayload, MembershipChange, NodeId, ProposeOutcome};
 
 use crate::{ClusterConfig, MembershipOutcome, NodeHandle, Status, View};
@@ -77,28 +75,10 @@ impl RaftHandle {
     /// when no leader is recognized (a forming cluster / in-progress election), a cheap
     /// non-blocking read of the published status. `Some(self)` on a leader. The serve layer uses
     /// this to resolve the leader's ADVERTISED CLIENT endpoint (via the slot-map's announce ids) for
-    /// a NOTLEADER hint and to mark the leader in the CLUSTER introspection projections; unlike
-    /// [`leader_hint`](RaftHandle::leader_hint) (the cluster-bus endpoint via the static peer map),
-    /// this exposes the id so the resolution can name the dial-able CLIENT address an operator uses.
+    /// a NOTLEADER hint and to mark the leader in the CLUSTER introspection projections.
     #[must_use]
     pub fn leader_id(&self) -> Option<NodeId> {
         self.inner.status().leader_id
-    }
-
-    /// A best-effort leader HINT for a redirect reply, as a `host:port` string, or `None` when
-    /// unknown.
-    ///
-    /// HA-9 made this real: the engine now records the leader it recognizes (the passive
-    /// `RaftNode::leader_id`), the control-plane run loop publishes it through the status watch,
-    /// and [`NodeHandle::leader_hint`](crate::NodeHandle::leader_hint) resolves it to the leader's
-    /// cluster-bus `host:port` via the static peer map. The redirect therefore names the leader
-    /// when one is known; it is still `None` (a bare `-CLUSTERDOWN` retry) only when NO leader is
-    /// recognized (a forming cluster or an in-progress election). With forwarding live, a CLUSTER
-    /// write to a follower usually COMMITS (forwarded) rather than redirecting, so this hint is
-    /// taken only on the genuine no-leader / forward-timeout path.
-    #[must_use]
-    pub fn leader_hint(&self) -> Option<String> {
-        self.inner.leader_hint()
     }
 
     /// Propose `cmd` through the Raft log (forwarding to the leader if this node is a follower,
@@ -169,21 +149,15 @@ impl RaftHandle {
     ///
     /// This is the OPERATOR PATH that grows / shrinks the Raft VOTER / LEARNER set at runtime, the
     /// quorum-affecting complement to [`propose`](RaftHandle::propose) (which moves the slot / node
-    /// TABLE). `addr` is a newly-added node's cluster-bus [`PeerEndpoint`] (host + port) so the leader
-    /// can replicate to a runtime-joined node not in the static topology, re-resolving the host per
-    /// dial (k8s); pass `None` for a removal / known peer.
+    /// TABLE). A node that joins has to be in that table before: this is how the others find it.
     ///
     /// Returns [`MembershipOutcome::Committed`] on true commit, [`MembershipOutcome::NotLeader`] when
     /// this node is not the leader (a membership change is NOT forwarded; it is issued on the leader),
     /// [`MembershipOutcome::InFlight`] when a previous change is still uncommitted (section-6
     /// one-change-in-flight -- retryable), or [`MembershipOutcome::Refused`] when the adapter's
     /// quorum-safety guard rejected a removal that would break majority.
-    pub async fn propose_membership(
-        &self,
-        change: MembershipChange,
-        addr: Option<PeerEndpoint>,
-    ) -> MembershipOutcome {
-        self.inner.propose_membership(change, addr).await
+    pub async fn propose_membership(&self, change: MembershipChange) -> MembershipOutcome {
+        self.inner.propose_membership(change).await
     }
 }
 
@@ -217,7 +191,6 @@ mod tests {
                 inbox,
                 status: status_now,
                 config: watch::channel(ClusterConfig::default()).1,
-                addrs: Arc::default(),
                 contact: Arc::new(Contact::for_ever()),
             });
             // What the node answers to the next proposal.

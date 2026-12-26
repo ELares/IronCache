@@ -53,7 +53,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironcache_cluster::{NodeEntry, SHORTEST_PATIENCE, SlotMap};
-use ironcache_raft::{ConfigCmd, EntryPayload, FoundingNode, LogEntry, StateMachine};
+use ironcache_raft::{ConfigCmd, EntryPayload, FoundingNode, LogEntry, NodeId, StateMachine};
+
+use crate::node_id_from_announce;
 
 /// The production config state machine: drives the SHARED `Arc<SlotMap>` (which is also
 /// `ctx.cluster` on every shard) from the committed log (HA-4c). See the module docs.
@@ -364,6 +366,11 @@ impl StateMachine for ConfigSm {
     fn my_patience(&self) -> Duration {
         let own = self.run.map(|run| self.map.my_patience(run));
         own.unwrap_or(SHORTEST_PATIENCE)
+    }
+
+    fn address_of(&self, node: NodeId) -> Option<(String, u16)> {
+        let node = self.map.find_node(|id| node_id_from_announce(id) == node)?;
+        Some((node.host.into(), node.port))
     }
 }
 

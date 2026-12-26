@@ -127,11 +127,7 @@ pub(crate) async fn try_raft_cluster_mutator(
     // below; the membership change is proposed after), each correct on its own.
     let membership_intent = match sub.as_slice() {
         b"MEET" => cmds.iter().find_map(|c| match c {
-            ConfigCmd::AddNode { id, host, port } => Some(MembershipIntent::Add {
-                id: id.clone(),
-                host: host.clone(),
-                client_port: *port,
-            }),
+            ConfigCmd::AddNode { id, .. } => Some(MembershipIntent::Add { id: id.clone() }),
             _ => None,
         }),
         b"FORGET" => cmds.iter().find_map(|c| match c {
@@ -271,13 +267,8 @@ fn refused(why: &SlotMutError) -> ErrorReply {
 /// driven ALONGSIDE the node table.
 enum MembershipIntent {
     /// MEET: stage the node in as a non-voting LEARNER (it catches up, then auto-promotes to voter).
-    /// Carries the 40-hex id (to derive the `NodeId`) plus the advertised host + client port (to
-    /// derive the cluster-bus `SocketAddr` the leader replicates to).
-    Add {
-        id: String,
-        host: String,
-        client_port: u16,
-    },
+    /// Everybody finds its address in the node table.
+    Add { id: String },
     /// FORGET: drop the node from the voter / learner set.
     Remove { id: String },
 }
@@ -298,12 +289,6 @@ enum MembershipIntent {
 /// MEET stages the node as a LEARNER ([`MembershipChange::AddLearner`]): a non-voting member that
 /// receives the log and catches up but is counted in NO quorum, so adding it can never stall
 /// consensus. The leader's auto-promote driver later promotes it to a voter once it has caught up.
-/// The new node's cluster-bus endpoint (`host` + `bus_port(client_port)`, reconstructed from the
-/// MEET args) is passed as a [`PeerEndpoint`] so the leader can replicate to a runtime-joined node
-/// that is NOT in the static topology peer map. The endpoint holds the HOST + PORT (a DNS hostname
-/// OR an IP literal), resolved fresh on each dial -- so a hostname-addressed joiner (a k8s
-/// StatefulSet pod) is reachable and a restarted pod's new IP is picked up, instead of the old code
-/// which dropped a DNS-named joiner's address (`None`) because it only accepted an IP literal.
 async fn apply_membership_intent(
     handle: &RaftHandle,
     intent: MembershipIntent,
@@ -311,11 +296,7 @@ async fn apply_membership_intent(
 ) -> Option<String> {
     use ironcache_raft::MembershipChange;
     match intent {
-        MembershipIntent::Add {
-            id,
-            host,
-            client_port,
-        } => {
+        MembershipIntent::Add { id } => {
             let node = crate::raft_boot::node_id_from_announce(&id);
             // F2 COLLISION REJECT: the engine keys nodes by the derived NodeId (the announce id's top
             // 64 bits). If an EXISTING node with a DIFFERENT announce id derives the SAME NodeId, this
@@ -349,14 +330,8 @@ async fn apply_membership_intent(
             {
                 return None;
             }
-            // The new node's cluster-bus endpoint: host + (client_port + BUS_PORT_OFFSET). Held as a
-            // PeerEndpoint (host + port, a DNS name OR an IP literal) so the leader can dial +
-            // replicate to this runtime-joined node, re-resolving the host per dial -- a
-            // hostname-addressed joiner is reachable (the old IP-only parse dropped it).
-            let bus = crate::raft_boot::bus_port(client_port);
-            let addr = Some(ironcache_clusterbus::PeerEndpoint::new(host.clone(), bus));
             match handle
-                .propose_membership(MembershipChange::AddLearner(node), addr)
+                .propose_membership(MembershipChange::AddLearner(node))
                 .await
             {
                 ironcache_server::MembershipOutcome::Committed(_) => None,
@@ -382,7 +357,7 @@ async fn apply_membership_intent(
             } else {
                 MembershipChange::RemoveLearner(node)
             };
-            match handle.propose_membership(change, None).await {
+            match handle.propose_membership(change).await {
                 ironcache_server::MembershipOutcome::Committed(_) => None,
                 ironcache_server::MembershipOutcome::NotLeader => {
                     Some("FORGET committed the node table but this node is not the raft leader; retry to remove it from the raft config".to_owned())

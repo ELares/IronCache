@@ -97,6 +97,91 @@ fn a_node_serves_nothing_before_it_has_heard_from_the_others() {
     });
 }
 
+/// Which node leads the cluster, as this one sees it.
+async fn leader(cluster: &Processes, node: usize) -> Option<usize> {
+    let info = cluster.nodes[node].client().await.ask("CLUSTER INFO").await;
+    let ids = (0..cluster.nodes.len()).map(id);
+    let mut names = ids.map(|id| format!("cluster_raft_leader:{id}"));
+    names.position(|name| info.contains(&name))
+}
+
+/// Wait until all of these nodes see the same leader, and until it is not `another`. Returns which one it is.
+async fn one_leader(cluster: &Processes, nodes: &[usize], another: Option<usize>) -> usize {
+    let looking = async {
+        loop {
+            let first = leader(cluster, nodes[0]).await;
+            let mut is_it = first.is_some() && first != another;
+            for &node in &nodes[1..] {
+                is_it = is_it && leader(cluster, node).await == first;
+            }
+            if let Some(leader) = first.filter(|_| is_it) {
+                return leader;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let found = timeout(AGREEMENT, looking).await;
+    found.expect("there is no leader")
+}
+
+#[test]
+fn nodes_that_have_joined_find_the_others_whoever_leads_them() {
+    run(async {
+        let begins_with: [(usize, &[[u16; 2]]); 3] = [(1, ALL), (1, &[]), (1, &[])];
+        let settings = "failover_timeout_secs = 4";
+        let mut cluster = Processes::new("joined", settings, &begins_with);
+        cluster.start().await;
+        let first = one_leader(&cluster, &[0, 1, 2], None).await;
+        for node in [3, 4] {
+            cluster.add(1);
+            cluster.nodes[node].start();
+            drop(cluster.nodes[node].client().await);
+            // Only the leader can let somebody in, and it asks the new node who it is.
+            let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[node].port);
+            change(&mut cluster.nodes[first].client().await, meet).await;
+            assert_eq!(one_leader(&cluster, &[0, node], None).await, first);
+        }
+        // The first one is a primary with a replica, so it needs the others.
+        let mut client = cluster.nodes[3].client().await;
+        change(&mut client, "CLUSTER ADDSLOTSRANGE 0 8191").await;
+        let replicate = format!("CLUSTER REPLICATE {}", id(3));
+        change(&mut cluster.nodes[4].client().await, replicate).await;
+        let view = "0 has 8192-16383, 1 has nothing, 2 has nothing, 3 has 0-8191, 4 copies 3";
+        cluster.until(view).await;
+        assert_eq!(client.ask("SET b 1").await, "+OK");
+        let has_five_votes = async {
+            let voters = "\nironcache_raft_voters 5\n";
+            while !cluster.nodes[4].page("metrics").await.contains(voters) {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(AGREEMENT, has_five_votes).await.unwrap();
+
+        // Nobody but this one has let them in, and it is gone for good.
+        cluster.nodes[first].kill();
+        let left: Vec<usize> = (0..5).filter(|&node| node != first).collect();
+        let next = one_leader(&cluster, &left, Some(first)).await;
+        let served = async {
+            while client.ask("SET b 2").await != "+OK" {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(AGREEMENT, served).await.expect("it stays down");
+        assert_ne!(next, first);
+
+        // Three of the five have to agree, so at least one of those that have joined. But nobody knows at first what of
+        // its log is committed.
+        drop(client);
+        for &node in &left {
+            cluster.nodes[node].kill();
+        }
+        for &node in &left[1..] {
+            cluster.nodes[node].start();
+        }
+        one_leader(&cluster, &left[1..], None).await;
+    });
+}
+
 /// What happens to a primary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trouble {
