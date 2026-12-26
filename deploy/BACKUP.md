@@ -251,7 +251,12 @@ IronCache snapshot manifest version.
    finishes, so size its budget to the dataset (section 2). Confirm with
    `DBSIZE` / `CLUSTER INFO`.
 5. **Let the cluster reconcile.** For a single restored node in a healthy cluster,
-   raft re-replication catches it up to current state. For a **full-cluster**
+   raft re-replication catches it up to current state. A node that is a replica copies
+   everything from its primary, whatever was restored. A primary asks its replicas for
+   newer data before it serves, and gives its place to one that has some. So to go BACK
+   to an older state, stop the replicas of this node first, and then the node itself.
+   Their copies are only in their memory. When you start all of them again, the node
+   serves what you have restored, and the replicas copy that. For a **full-cluster**
    restore (all nodes lost), restore each node's own `data_dir` from its backup;
    shard-count changes are handled by re-sharding on load, but keep the topology /
    announce-id assignment consistent so each node reloads its own shards.
@@ -261,7 +266,8 @@ IronCache snapshot manifest version.
 
 The manifest carries a format version. A base-only snapshot is v1; enabling
 `snapshot_deltas` writes a v2 manifest that a pre-delta binary does **not**
-understand. Such a binary logs this **loudly** and, by DEFAULT
+understand, and a primary with replicas writes v3, which says how far it was. A binary
+that does not know the version logs this **loudly** and, by DEFAULT
 (`refuse_empty_start_on_version_mismatch = false`, which the chart does not
 override), boots with an **empty keyspace**. It first moves your newer dump out of the
 way of its own saves, into a folder in the `data_dir` (versions before that was added

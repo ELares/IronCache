@@ -3304,8 +3304,9 @@ mod tests {
 
     #[test]
     fn a_run_is_forgotten_with_the_last_replica() {
+        type Way = (&'static str, fn(&SlotMap));
         // The ways to lose the last one of two replicas.
-        let ways: [(&str, fn(&SlotMap)); 4] = [
+        let ways: [Way; 4] = [
             ("it copies another node", |map| {
                 map.set_primary(ID2, ID3).unwrap();
             }),

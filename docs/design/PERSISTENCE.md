@@ -201,6 +201,11 @@ needs room for two snapshots.
   what changes later, and makes them the snapshot before the old one hears that it may stop. If the old one goes on
   instead, it has ended the new one before, and deletes its files.
 - `SnapshotDir` (`ironcache-persist`) is the only code that picks names, writes the manifest and deletes.
+- **The manifest has the oldest version that has room for what is in it,** so that older versions of IronCache can read
+  as much as possible: 1 for full files only, 2 if there are deltas, and 3 if it says how far the node was. The snapshot
+  of a primary with replicas does that, with the number of its run and its position in it. After a crash this node has to
+  find out whether a replica has more (ADR-0038). The numbers are read before the shards freeze their tables, so the
+  snapshot has at least as much as they say. In the last save of an orderly stop it is exactly that.
 
 ### A damaged snapshot is set aside (ADR-0035)
 

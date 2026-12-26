@@ -277,89 +277,98 @@ impl Situation {
 
 #[cfg(test)]
 mod tests {
+    use super::Next::{GiveWay, GoOn, Wait};
     use super::*;
 
-    fn at(run: u64, position: u64) -> Option<Point> {
-        Some(Point { run, position })
+    /// What a replica says.
+    #[derive(Debug, Clone, Copy)]
+    enum Says {
+        /// Not a word.
+        Silence,
+        /// It has no copy, or not a complete one.
+        Nothing,
+        /// Its copy is from this run, and has so many changes.
+        Has(u64, u64),
     }
+    use Says::{Nothing, Silence};
 
-    /// A primary that has served in the run 5, and what its replicas `a`, `b` ... have said.
-    fn started_again(kept: Option<Point>, said: &[Option<Has>]) -> Situation {
+    /// A primary that has served in the run 5, and has loaded a snapshot from this run with so many changes. Its replicas
+    /// `a`, `b` and `c`, or the first of them, say this.
+    fn started_again(kept: Option<(u64, u64)>, said: &[Says]) -> Situation {
+        let point = |(run, position)| Point { run, position };
+        let answer = |says| match says {
+            Silence => None,
+            Nothing => Some(Has(None)),
+            Says::Has(run, position) => Some(Has(Some(point((run, position))))),
+        };
         let ids = ["a", "b", "c"].map(Box::from);
+        let replicas = ids.into_iter().zip(said.iter().copied().map(answer));
         Situation {
             known: Some(5),
-            kept,
+            kept: kept.map(point),
             has_loaded: true,
             is_late: false,
-            replicas: ids.into_iter().zip(said.iter().copied()).collect(),
+            replicas: replicas.collect(),
         }
     }
 
-    fn has(run: u64, position: u64) -> Option<Has> {
-        Some(Has(at(run, position)))
-    }
-
-    const NOTHING: Option<Has> = Some(Has(None));
-
     #[test]
     fn the_one_with_the_newest_data_serves() {
+        let at = Says::Has;
         for (kept, said, expected) in [
             // It was stopped in an orderly way, or nobody has written anything since the last save.
-            (at(5, 70), vec![has(5, 70)], Next::GoOn),
-            (at(5, 70), vec![has(5, 70), NOTHING, has(5, 69)], Next::GoOn),
-            (at(5, 70), vec![has(5, 71)], Next::GiveWay("a")),
+            (Some((5, 70)), vec![at(5, 70)], GoOn),
+            (Some((5, 70)), vec![at(5, 70), Nothing, at(5, 69)], GoOn),
+            (Some((5, 70)), vec![at(5, 71)], GiveWay("a")),
             (
-                at(5, 70),
-                vec![has(5, 71), has(5, 72), has(5, 60)],
-                Next::GiveWay("b"),
+                Some((5, 70)),
+                vec![at(5, 71), at(5, 72), at(5, 60)],
+                GiveWay("b"),
             ),
             // There was no save in the last run. What came before that is older, whatever its position is.
-            (at(4, 900), vec![has(5, 1)], Next::GiveWay("a")),
-            (at(4, 900), vec![has(4, 900)], Next::GoOn),
-            (
-                at(4, 900),
-                vec![has(4, 901), has(3, 999)],
-                Next::GiveWay("a"),
-            ),
-            (at(5, 1), vec![has(4, 900)], Next::GoOn),
+            (Some((4, 900)), vec![at(5, 1)], GiveWay("a")),
+            (Some((4, 900)), vec![at(4, 900)], GoOn),
+            (Some((4, 900)), vec![at(4, 901), at(3, 999)], GiveWay("a")),
+            (Some((5, 1)), vec![at(4, 900)], GoOn),
             // The clock was wrong at some time.
-            (at(5, 1), vec![has(9, 900)], Next::GoOn),
+            (Some((5, 1)), vec![at(9, 900)], GoOn),
             // It keeps nothing on the disk, or the snapshot is damaged.
-            (None, vec![has(5, 1), NOTHING], Next::GiveWay("a")),
-            (None, vec![has(5, 0)], Next::GoOn),
-            (None, vec![NOTHING, NOTHING], Next::GoOn),
+            (None, vec![at(5, 1), Nothing], GiveWay("a")),
+            (None, vec![at(5, 0)], GoOn),
+            (None, vec![Nothing, Nothing], GoOn),
             // Of those that have the same, it is always the same one.
-            (None, vec![has(5, 7), has(5, 7)], Next::GiveWay("b")),
+            (None, vec![at(5, 7), at(5, 7)], GiveWay("b")),
         ] {
             let situation = started_again(kept, &said);
             assert_eq!(situation.decide(), expected, "{kept:?}, {said:?}");
         }
         // It has only just got its first replicas, so it has not said anything about its run.
-        let mut situation = started_again(at(4, 900), &[has(5, 3), NOTHING]);
+        let mut situation = started_again(Some((4, 900)), &[at(5, 3), Nothing]);
         situation.known = None;
-        assert_eq!(situation.decide(), Next::GiveWay("a"));
+        assert_eq!(situation.decide(), GiveWay("a"));
     }
 
     #[test]
     fn a_primary_waits_for_all_answers_but_not_for_ever() {
-        let mut situation = started_again(at(5, 70), &[has(5, 71), None, NOTHING]);
-        assert_eq!(situation.decide(), Next::Wait);
+        let said = [Says::Has(5, 71), Silence, Nothing];
+        let mut situation = started_again(Some((5, 70)), &said);
+        assert_eq!(situation.decide(), Wait);
         assert_eq!(situation.silent(), ["b"]);
         situation.is_late = true;
-        assert_eq!(situation.decide(), Next::GiveWay("a"));
+        assert_eq!(situation.decide(), GiveWay("a"));
 
-        let mut situation = started_again(at(5, 70), &[None]);
-        assert_eq!(situation.decide(), Next::Wait);
+        let mut situation = started_again(Some((5, 70)), &[Silence]);
+        assert_eq!(situation.decide(), Wait);
         situation.is_late = true;
-        assert_eq!(situation.decide(), Next::GoOn);
+        assert_eq!(situation.decide(), GoOn);
     }
 
     #[test]
     fn a_primary_that_has_not_loaded_everything_can_only_give_way() {
-        let mut situation = started_again(at(5, 70), &[has(5, 70)]);
-        situation.has_loaded = false;
-        assert_eq!(situation.decide(), Next::Wait);
-        situation.replicas = vec![("a".into(), has(5, 71))];
-        assert_eq!(situation.decide(), Next::GiveWay("a"));
+        for (position, expected) in [(70, Wait), (71, GiveWay("a"))] {
+            let mut situation = started_again(Some((5, 70)), &[Says::Has(5, position)]);
+            situation.has_loaded = false;
+            assert_eq!(situation.decide(), expected);
+        }
     }
 }
