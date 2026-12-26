@@ -428,6 +428,95 @@ fn the_first_leader_writes_down_who_the_members_are() {
     assert_eq!(nobody_else, None);
 }
 
+/// Most of the others have got older logs, and have gone on from there.
+#[test]
+fn a_node_does_not_follow_a_leader_that_contradicts_it() {
+    let other = |index| LogEntry {
+        term: 5,
+        index,
+        payload: EntryPayload::Bytes(b"another one".to_vec()),
+    };
+    let said_by = |leader, prev: (u64, u64), entries, leader_commit| RaftMsg::AppendEntries {
+        term: 7,
+        leader: NodeId(leader),
+        prev_log_index: prev.0,
+        prev_log_term: prev.1,
+        entries,
+        leader_commit,
+    };
+    let snapshot = |leader, index, term| RaftMsg::InstallSnapshot {
+        term: 7,
+        leader_id: NodeId(leader),
+        last_included_index: index,
+        last_included_term: term,
+        offset: 0,
+        data: vec![],
+        done: true,
+        members: members(77, &[1, 2, 3], &[]),
+    };
+    // Node 3 knows that the first three entries are decided. It may have compacted them away.
+    let nodes = |is_compacted| {
+        let mut storage = node(3, 5, &[(5, 4)]).storage().clone();
+        if is_compacted {
+            let meta = SnapshotMeta {
+                last_included_index: 3,
+                last_included_term: 5,
+            };
+            storage.save_snapshot(meta, &members(77, &[1, 2, 3], &[]), b"");
+            storage.compact_to(3);
+        }
+        let mut few = Few::new([node(2, 5, &[(5, 4)]), started(3, &[1, 2, 3], storage)]);
+        few.hears(3, 1, said_by(1, (4, 5), vec![], 3)).unwrap();
+        assert_eq!(few.node(3).commit_index(), 3);
+        assert_eq!(few.node(3).contradicted_by(), None);
+        few
+    };
+
+    for (is_compacted, wrong, at) in [
+        (false, said_by(1, (3, 6), vec![noop(7, 4)], 0), 3),
+        (
+            false,
+            said_by(1, (1, 5), vec![noop(5, 2), noop(6, 3), noop(7, 4)], 0),
+            3,
+        ),
+        // The same term has had two leaders, because somebody has forgotten its vote.
+        (false, said_by(1, (2, 5), vec![other(3), noop(7, 4)], 0), 3),
+        (false, snapshot(1, 3, 6), 3),
+        // What is missing there, nobody could compare any more.
+        (true, said_by(1, (2, 7), vec![], 0), 2),
+        (true, said_by(1, (0, 0), vec![noop(7, 1)], 0), 1),
+        (true, said_by(1, (1, 5), vec![noop(6, 2), noop(7, 3)], 0), 3),
+    ] {
+        let mut few = nodes(is_compacted);
+        let contradicted = Some((NodeId(1), at));
+        assert_eq!(few.hears(3, 1, wrong), None);
+        assert_eq!(few.node(3).contradicted_by(), contradicted);
+        assert_eq!(few.node(3).storage().last_log_index(), 4);
+        // This says nothing about its log.
+        few.hears(3, 1, said_by(1, (0, 0), vec![], 0)).unwrap();
+        assert_eq!(few.node(3).contradicted_by(), contradicted);
+
+        // Another leader has all that was decided. The rest can still be replaced, also by an entry of the same term.
+        few.hears(3, 2, said_by(2, (3, 5), vec![other(4), noop(7, 5)], 3))
+            .unwrap();
+        assert_eq!(few.node(3).contradicted_by(), None);
+        assert_eq!(few.node(3).storage().entry_at(4), Some(other(4)));
+    }
+
+    // It is also over if this node has taken over a newer state, or if it leads itself.
+    let wrong = || said_by(1, (2, 7), vec![], 0);
+    let mut few = nodes(true);
+    assert_eq!(few.hears(3, 1, wrong()), None);
+    few.hears(3, 2, snapshot(2, 5, 6)).unwrap();
+    assert_eq!(few.node(3).contradicted_by(), None);
+
+    let mut few = nodes(true);
+    assert_eq!(few.hears(3, 1, wrong()), None);
+    few.goes_off(3, ELECTION_TIMEOUT);
+    assert_eq!(few.view().0, [3]);
+    assert_eq!(few.node(3).contradicted_by(), None);
+}
+
 /// Two of them have led the new cluster, one after the other, and the second one has never heard what the first one has
 /// written down.
 #[test]

@@ -303,6 +303,10 @@ impl MetricsState {
             if status.leader_id.is_none() {
                 return Err("raft: no leader recognized");
             }
+            // It hears of nothing that the others decide.
+            if status.contradicted_by.is_some() {
+                return Err("raft: the leader contradicts what this node knows to be decided");
+            }
             // Before that it has no slots, so it could only refuse every key.
             match status.view {
                 View::Unknown => return Err("raft: the state of the cluster is not known yet"),

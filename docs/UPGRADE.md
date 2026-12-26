@@ -484,6 +484,17 @@ leads once most of them have it, and from then on the ones that are left hear no
 go on serving their keys. Upgrade all of them one soon after the other, and do not add nodes or move
 slots meanwhile.
 
+No node may go back to its older version alone after that. It can't read what the nodes with this version have
+written into the Raft log, and cuts it off there without a word. If it is needed for a majority then, the cluster
+forgets what was decided since, and a node that still knows it does not follow the others any more
+(`docs/RUNBOOK.md`, "The leader contradicts a node"). So:
+
+- Give `ironcache upgrade` the option `--no-rollback`. Otherwise it puts the older version back by itself if the
+  node is not ready in time.
+- Copy the `data_dir` of each node when it has stopped, and before the new version starts.
+- If you have to go back, stop all nodes, and start all of them with the older version and with these copies. What
+  clients have written since is not in them.
+
 Some of what scripts and settings may count on is now as in Redis:
 
 - `INFO replication` says `role:slave` on a replica (before: `role:replica`). `master_link_status:up`
@@ -848,6 +859,9 @@ retained `.old` binary, restarts, and re-probes -- with no operator action, so a
 never strands the node (`docs/design/UPGRADE.md` "Auto-rollback on any miss";
 `UpgradeArgs::no_rollback` in `crates/ironcache/src/cli.rs` to opt OUT). The state directory is
 never written during a rollback; the working set comes back through the normal load path.
+
+A node of a Raft cluster that comes from an older release must not go back alone. Opt out there:
+[From an older release](#from-an-older-release-all-nodes-at-once).
 
 ### Manual
 

@@ -142,6 +142,9 @@ mechanics (#75).
 - A follower that has another log than its leader says where the two may still be the same. So the leader finds that place
   with one question for each term in which they differ, not with one for each entry. What is committed is the same in every
   log, and a follower never writes it again, however old the message is that it gets.
+- If a leader has something else there nevertheless, nodes have lost what they had confirmed: somebody has put older files
+  back, for example. Nobody can tell from inside the cluster which of the two is right. So the follower keeps what it has,
+  gives no answer, and says so in its log and in `/readyz`, until somebody decides.
 - A follower may lack entries that are not in the log of the leader any more. It gets the snapshot instead, in pieces of
   `raft_snapshot_chunk_bytes`. There is only one piece on its way at a time, and the next one goes out when it is
   confirmed. Meanwhile all that the leader sends is an empty message with every heartbeat. If the follower answers these

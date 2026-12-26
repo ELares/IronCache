@@ -300,6 +300,9 @@ pub struct Status {
     /// The number of the cluster that this node belongs to, once it is certain of it
     /// ([`RaftNode::cluster`]).
     pub cluster: Option<u64>,
+    /// The leader that has decided something else than what this node knows to be decided, if there is one, and at which
+    /// entry of the log ([`RaftNode::contradicted_by`]).
+    pub contradicted_by: Option<(NodeId, u64)>,
 }
 
 /// What the rest of a node sees of what the cluster has decided.
@@ -444,6 +447,7 @@ impl NodeHandle {
             },
             leader_id,
             cluster: None,
+            contradicted_by: None,
         };
         let (status_tx, status_rx) = watch::channel(status);
         // Keep the published value readable: leak the sender so the receiver never observes a closed
@@ -724,6 +728,7 @@ where
             view: View::of(&raft),
             leader_id: raft.leader_id(),
             cluster: raft.cluster(),
+            contradicted_by: raft.contradicted_by(),
         };
         let (status_tx, status_rx) = watch::channel(initial);
 
@@ -1484,9 +1489,10 @@ where
             view: View::of(&self.raft),
             leader_id: self.raft.leader_id(),
             cluster: self.raft.cluster(),
+            contradicted_by: self.raft.contradicted_by(),
         };
-        let leader_before = self.status_tx.borrow().leader_id;
-        if status.leader_id != leader_before {
+        let before = *self.status_tx.borrow();
+        if status.leader_id != before.leader_id {
             let term = status.current_term;
             match status.leader_id {
                 Some(leader) if leader == self.raft.id() => {
@@ -1498,6 +1504,20 @@ where
                     tracing::info!(leader, term, "raft: another node leads the cluster now");
                 }
                 None => tracing::info!(term, "raft: this node knows of no leader any more"),
+            }
+        }
+        let leader = |status: &Status| status.contradicted_by.map(|(leader, _)| leader);
+        if leader(&status) != leader(&before) {
+            if let Some((NodeId(leader), entry)) = status.contradicted_by {
+                let leader = format!("{leader:016x}");
+                tracing::error!(
+                    leader,
+                    entry,
+                    "raft: the leader has decided something else than what this node knows to be decided, so this \
+                     node does not follow it (docs/RUNBOOK.md, \"The leader contradicts a node\")"
+                );
+            } else {
+                tracing::info!("raft: this node agrees with the leader of the cluster again");
             }
         }
         // A send error means every reader dropped; the node can still run, so ignore.
