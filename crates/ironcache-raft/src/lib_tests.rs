@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use ironcache_sim::NodeId as SimId;
 use ironcache_sim::{Network, SimCtx};
 
+mod few_tests;
+
 // -- id mapping ---------------------------------------------------------
 //
 // The engine's `NodeId` and the sim's `NodeId` are distinct types (the engine
@@ -641,14 +643,7 @@ fn leader_isolation_partition_then_heal() {
 /// return as a follower with no election churn. WITHOUT pre-vote the isolated node would
 /// inflate its term on EVERY timeout and on rejoin force a needless election (term jump +
 /// leader churn). WITH pre-vote it can never pass its own pre-vote while isolated (no
-/// quorum reachable), so it stays quiet -- EXCEPT for the etcd #8525 mixed-version
-/// fallback: after PRE_VOTE_FALLBACK_ROUNDS ungranted rounds it falls back to a REAL
-/// election once, so a still-isolated victim DOES term-bump at a BOUNDED slow rate (this
-/// is the deliberate liveness trade-off -- a genuinely stuck subset must not lock out
-/// forever). The victim still cannot WIN (no quorum), so it never disrupts the leader, and
-/// on heal it rejoins cleanly. We pin BOTH halves: the victim's local term may climb, but
-/// the LEADER's term and leadership are untouched and the cluster re-converges to it.
-/// Swept over seeds.
+/// quorum reachable), so it stays in its term. Swept over seeds.
 #[test]
 fn partitioned_rejoining_node_does_not_disrupt_stable_leader() {
     for seed in 0..40u64 {
@@ -674,8 +669,7 @@ fn partitioned_rejoining_node_does_not_disrupt_stable_leader() {
         cluster.net.partition(&[to_sim(victim)], &rest);
 
         // Let the isolated node sit through MANY election timeouts. Its pre-vote rounds
-        // always fail (no reachable quorum); the fallback may term-bump it at a bounded
-        // rate, but it can NEVER win and so never disturbs the standing leader's majority.
+        // always fail (no reachable quorum).
         for _ in 0..30 {
             cluster.net.run_steps(500);
             assert_election_safety(&cluster);
@@ -687,24 +681,19 @@ fn partitioned_rejoining_node_does_not_disrupt_stable_leader() {
         }
 
         // The standing leader is UNDISTURBED: it keeps leadership at its ORIGINAL term.
-        // The victim's local term may have climbed (the bounded fallback), but it could not
-        // depose the leader -- the disruption-free property the fix preserves.
         assert_eq!(
             cluster.role(leader),
             Role::Leader,
             "seed {seed}: the leader must remain leader while a minority node is isolated"
         );
         assert_eq!(
-            cluster.term(leader),
-            leader_term,
+            (cluster.term(leader), cluster.term(victim)),
+            (leader_term, leader_term),
             "seed {seed}: the leader's term is NOT inflated while it holds quorum (no disruption)"
         );
 
         // Heal: the rejoining node rejoins as a follower with no election churn; the
         // standing leader is still leader at its ORIGINAL term (no disruption on rejoin).
-        // The victim may carry a higher local term from the fallback, but the leader's
-        // current-term heartbeat (or a real re-election it wins) brings it back as a
-        // follower under the SAME leader -- the cluster re-converges with one leader.
         cluster.net.heal();
         for _ in 0..60 {
             cluster.net.run_steps(500);
@@ -722,6 +711,11 @@ fn partitioned_rejoining_node_does_not_disrupt_stable_leader() {
             cluster.role(victim),
             Role::Follower,
             "seed {seed}: the rejoined node settles back to a follower under the same leader"
+        );
+        assert_eq!(
+            cluster.term(leader),
+            leader_term,
+            "seed {seed}: in the same term"
         );
     }
 }
@@ -767,26 +761,16 @@ fn partitioned_leader_steps_down_on_quorum_loss() {
             stepped_down,
             "seed {seed}: a leader that lost quorum-contact must step down (check-quorum)"
         );
-        // The deposed leader is no longer Leader. Once down it becomes a Follower and then
-        // campaigns again (pre-vote, and after the etcd #8525 fallback a real election),
-        // so it may be either Follower or Candidate by now -- the point is it RELINQUISHED
-        // leadership and, being partitioned from the majority, can NEVER re-win. We pin the
-        // relinquish + cannot-re-win invariant; the exact post-demotion role is incidental.
-        assert_ne!(
-            cluster.role(leader),
-            Role::Leader,
-            "seed {seed}: the deposed leader has relinquished leadership"
-        );
 
-        // Drive it through MANY more timeouts: a partitioned ex-leader keeps trying (and
-        // the fallback bumps its term at a bounded rate) but it must NEVER become leader
-        // again -- no quorum is reachable, so election safety holds throughout.
+        // Drive it through MANY more timeouts: a partitioned ex-leader keeps trying, but it
+        // must NEVER become leader again -- no quorum is reachable. It does not even become a
+        // candidate, because its pre-vote rounds fail.
         for _ in 0..30 {
             cluster.net.run_steps(500);
             assert_election_safety(&cluster);
-            assert_ne!(
+            assert_eq!(
                 cluster.role(leader),
-                Role::Leader,
+                Role::Follower,
                 "seed {seed}: a partitioned ex-leader can never re-win (no reachable quorum)"
             );
         }
@@ -1136,8 +1120,11 @@ fn election_timeout_runs_pre_vote_first_and_does_not_bump_term() {
     // A quorum of pre-vote grants (one peer plus self) converts to a real candidate: NOW
     // the term bumps and RequestVotes go out.
     let mut out2 = Effects::new();
-    let pre_term = node.pre_vote_term;
-    node.on_pre_vote_resp(Monotonic::ZERO, NodeId(2), pre_term, true, &mut out2);
+    let grant = RaftMsg::PreVoteResp {
+        term: node.pre_vote_term,
+        vote_granted: true,
+    };
+    node.on_message(Monotonic::ZERO, &mut rng, NodeId(2), grant, &mut out2);
     assert_eq!(
         node.current_term(),
         1,
@@ -1336,193 +1323,6 @@ fn disruptive_stale_node_with_fresh_leader_does_not_churn_term_under_stickiness(
         9,
         "after the leader goes stale, a higher-term vote is processed normally"
     );
-}
-
-#[test]
-fn engaged_ungranted_pre_vote_rounds_fall_back_to_a_real_election() {
-    // PROD-9 follow-up (etcd #8525 mixed-version safety net): a node whose peers ARE
-    // reachable and answering `PreVote` but never form a GRANT-quorum -- the mixed-version
-    // migration deadlock, e.g. pre-vote-aware peers that REJECT while a quorum of grants
-    // stays unreachable -- must NOT pre-vote forever. After PRE_VOTE_FALLBACK_ROUNDS
-    // consecutive ENGAGED-but-ungranted rounds it falls back ONCE to a real, term-bumping
-    // election so the otherwise-locked-out subset can still make progress.
-    let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
-    let mut node = RaftNode::new(NodeId(1), voters, MemStorage::new(), RaftConfig::default());
-    let mut rng = ZeroRng;
-
-    // Each timeout starts a pre-vote round (PreVote fans out, term stays 0). A peer REPLIES
-    // each round but REJECTS (vote_granted = false): the round is ENGAGED (a peer is
-    // reachable) yet never reaches quorum. The first PRE_VOTE_FALLBACK_ROUNDS such rounds
-    // must all stay pre-vote rounds (no term bump), accumulating the fallback counter.
-    for round in 0..PRE_VOTE_FALLBACK_ROUNDS {
-        let mut out = Effects::new();
-        node.on_election_timeout(Monotonic::ZERO, &mut rng, &mut out);
-        assert_eq!(
-            node.current_term(),
-            0,
-            "round {round}: an ungranted pre-vote round must NOT bump the term"
-        );
-        assert_eq!(
-            node.role(),
-            Role::Follower,
-            "round {round}: a pre-candidate stays a Follower"
-        );
-        assert_eq!(
-            count_pre_votes(&out),
-            2,
-            "round {round}: it is still pre-voting (PreVote fans out to both peers)"
-        );
-        assert_eq!(
-            count_request_votes(&out),
-            0,
-            "round {round}: no real RequestVote while still under the fallback threshold"
-        );
-        // A reachable peer answers this round but REJECTS the pre-vote: engagement without
-        // a grant. This is what distinguishes the mixed-version deadlock from a partition.
-        let pre_term = node.pre_vote_term;
-        node.on_pre_vote_resp(
-            Monotonic::ZERO,
-            NodeId(2),
-            pre_term,
-            false,
-            &mut Effects::new(),
-        );
-    }
-
-    // The NEXT timeout is the fallback: a REAL election. The term bumps to 1, the node
-    // becomes a real Candidate, and RequestVotes fan out -- progress at last, WITHOUT any
-    // pre-vote quorum ever having been reached. This is the lockout the fix closes.
-    let mut out = Effects::new();
-    node.on_election_timeout(Monotonic::ZERO, &mut rng, &mut out);
-    assert_eq!(
-        node.current_term(),
-        1,
-        "after the fallback threshold, the node campaigns for REAL (term bumps)"
-    );
-    assert_eq!(
-        node.role(),
-        Role::Candidate,
-        "the fallback converts to a real candidate"
-    );
-    assert_eq!(
-        count_request_votes(&out),
-        2,
-        "the fallback fans out real RequestVotes to both peers"
-    );
-    assert_eq!(
-        count_pre_votes(&out),
-        0,
-        "the fallback round is a REAL election, not another pre-vote"
-    );
-    assert_eq!(
-        node.failed_pre_vote_rounds, 0,
-        "the counter resets after the fallback fires (back to pre-vote mode)"
-    );
-}
-
-#[test]
-fn fully_isolated_node_never_falls_back_and_never_inflates_its_term() {
-    // The disruption-free guard (Ongaro section 9.6): a FULLY isolated node receives NO
-    // `PreVoteResp` at all, so its rounds are never "engaged" -- the etcd #8525 fallback
-    // counter never advances and the node NEVER bumps its term. This is what keeps a
-    // rejoining isolated node from deposing the standing leader (the whole point of
-    // pre-vote). We drive MANY more timeouts than the fallback threshold with no replies
-    // and assert the term and role never change.
-    let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
-    let mut node = RaftNode::new(NodeId(1), voters, MemStorage::new(), RaftConfig::default());
-    let mut rng = ZeroRng;
-
-    for round in 0..(PRE_VOTE_FALLBACK_ROUNDS + 5) {
-        let mut out = Effects::new();
-        node.on_election_timeout(Monotonic::ZERO, &mut rng, &mut out);
-        // No PreVoteResp is ever delivered (a true partition): always a pre-vote round,
-        // never the fallback, term pinned at 0, role pinned at Follower.
-        assert_eq!(
-            node.current_term(),
-            0,
-            "round {round}: an ISOLATED node must NEVER inflate its term (no engagement)"
-        );
-        assert_eq!(
-            node.role(),
-            Role::Follower,
-            "round {round}: an isolated node stays a Follower forever"
-        );
-        assert_eq!(
-            count_pre_votes(&out),
-            2,
-            "round {round}: it keeps pre-voting (never the term-bumping fallback)"
-        );
-        assert_eq!(
-            count_request_votes(&out),
-            0,
-            "round {round}: an isolated node never starts a real election (no disruption)"
-        );
-        assert_eq!(
-            node.failed_pre_vote_rounds, 0,
-            "round {round}: the fallback counter never advances without engagement"
-        );
-    }
-}
-
-#[test]
-fn healthy_pre_vote_cluster_never_falls_back() {
-    // The CONVERSE invariant: in a healthy all-pre-vote cluster the fallback NEVER fires.
-    // A node that keeps winning its pre-vote quorum (or keeps hearing a live leader)
-    // always resets the counter before it reaches the threshold, so the steady-state path
-    // is byte-identical to plain pre-vote (no spurious term bump, no fallback). We run
-    // MORE than PRE_VOTE_FALLBACK_ROUNDS successful rounds to prove no accumulation.
-    let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
-    let mut node = RaftNode::new(NodeId(1), voters, MemStorage::new(), RaftConfig::default());
-    let mut rng = ZeroRng;
-
-    for round in 0..(PRE_VOTE_FALLBACK_ROUNDS + 3) {
-        // A pre-vote round that DOES reach quorum: time out, then grant from one peer so
-        // {granter, self} is a majority and the node converts to a real candidate.
-        let mut out = Effects::new();
-        node.on_election_timeout(Monotonic::ZERO, &mut rng, &mut out);
-        assert_eq!(
-            count_pre_votes(&out),
-            2,
-            "round {round}: the timeout starts a pre-vote round (never the fallback)"
-        );
-        let pre_term = node.pre_vote_term;
-        let mut grant = Effects::new();
-        node.on_pre_vote_resp(Monotonic::ZERO, NodeId(2), pre_term, true, &mut grant);
-        assert_eq!(
-            node.role(),
-            Role::Candidate,
-            "round {round}: a granted pre-vote quorum converts to a real candidate"
-        );
-        assert_eq!(
-            node.failed_pre_vote_rounds, 0,
-            "round {round}: winning a pre-vote resets the fallback counter (no accumulation)"
-        );
-        // Step the node back down to a follower (a fresh higher-term leader appears) so the
-        // next loop iteration runs another clean pre-vote round. observe_term also resets
-        // the counter -- the leader-progress reset path -- which we assert holds at 0.
-        let next_term = node.current_term() + 1;
-        let mut step = Effects::new();
-        node.on_append_entries(
-            Monotonic::ZERO,
-            &mut rng,
-            next_term,
-            NodeId(3),
-            0,
-            0,
-            Vec::new(),
-            0,
-            &mut step,
-        );
-        assert_eq!(
-            node.role(),
-            Role::Follower,
-            "round {round}: the node follows the fresh leader"
-        );
-        assert_eq!(
-            node.failed_pre_vote_rounds, 0,
-            "round {round}: hearing a live leader keeps the fallback counter at 0"
-        );
-    }
 }
 
 #[test]
@@ -2599,6 +2399,31 @@ fn time_out_to_candidate<M: StateMachine>(
     );
 }
 
+/// Node 1 of three has just been elected, because node 2 has voted for it.
+fn leader_of_three(now: Monotonic) -> RaftNode<MemStorage> {
+    let voters = (1..=3).map(NodeId).collect();
+    let mut node = RaftNode::new(NodeId(1), voters, MemStorage::new(), RaftConfig::default());
+    time_out_to_candidate(&mut node, NodeId(2), now);
+    let vote = RaftMsg::RequestVoteResp {
+        term: node.current_term(),
+        vote_granted: true,
+    };
+    node.on_message(now, &mut ZeroRng, NodeId(2), vote, &mut Effects::new());
+    assert!(node.is_leader(), "won with 2 of 3 votes");
+    node
+}
+
+/// Node `from` has the log of this leader up to `match_index`.
+fn follows(leader: &mut RaftNode<MemStorage>, from: u64, match_index: u64, now: Monotonic) {
+    let answer = RaftMsg::AppendEntriesResp {
+        term: leader.current_term(),
+        success: true,
+        match_index,
+    };
+    let out = &mut Effects::new();
+    leader.on_message(now, &mut ZeroRng, NodeId(from), answer, out);
+}
+
 #[test]
 fn identical_retransmit_does_not_truncate_the_log() {
     // G2(a): a duplicate/retransmitted AppendEntries whose entries the follower
@@ -2965,26 +2790,9 @@ fn add_voter_adopts_config_on_append_and_updates_majority() {
 fn remove_voter_adopts_config_on_append() {
     // A 3-voter leader removes a peer; on append it adopts the 2-voter config and the
     // remaining-2 majority (2) governs subsequent commits.
-    let voters: BTreeSet<NodeId> = (1..=3).map(NodeId).collect();
-    let mut node = RaftNode::new(NodeId(1), voters, MemStorage::new(), RaftConfig::default());
-    let mut rng = ZeroRng;
-    let now = Monotonic::from_since_origin(Duration::ZERO);
-    node.start(now, &mut rng, &mut Effects::new());
-    // Force leadership at term 1 with a self-vote majority is awkward here; drive an
-    // election and grant from peers directly. PROD-9: the timeout starts a pre-vote
-    // round, so promote through it (grant from node 2) before the real-vote grant.
-    time_out_to_candidate(&mut node, NodeId(2), now);
-    node.on_message(
-        now,
-        &mut rng,
-        NodeId(2),
-        RaftMsg::RequestVoteResp {
-            term: node.current_term(),
-            vote_granted: true,
-        },
-        &mut Effects::new(),
-    );
-    assert!(node.is_leader(), "won with 2 of 3 votes");
+    let now = Monotonic::ZERO;
+    let mut node = leader_of_three(now);
+    follows(&mut node, 2, 1, now);
     propose_member(&mut node, MembershipChange::RemoveVoter(NodeId(3)))
         .expect("leader accepts the removal");
     assert_eq!(
@@ -3431,24 +3239,10 @@ fn leader_removing_itself_steps_down_after_the_entry_commits() {
     // {2,3}; the removing entry commits on the NEW-config majority (2 of {2,3}); once
     // committed, the leader (no longer a voter) STEPS DOWN (section 6). We drive the
     // two remaining voters' acks directly so the removal commits, then check step-down.
-    let voters: BTreeSet<NodeId> = (1..=3).map(NodeId).collect();
-    let mut node = RaftNode::new(NodeId(1), voters, MemStorage::new(), RaftConfig::default());
     let mut rng = ZeroRng;
-    let now = Monotonic::from_since_origin(Duration::ZERO);
-    node.start(now, &mut rng, &mut Effects::new());
-    // PROD-9: the timeout starts a pre-vote round; promote through it (grant from node 2).
-    time_out_to_candidate(&mut node, NodeId(2), now);
-    node.on_message(
-        now,
-        &mut rng,
-        NodeId(2),
-        RaftMsg::RequestVoteResp {
-            term: node.current_term(),
-            vote_granted: true,
-        },
-        &mut Effects::new(),
-    );
-    assert!(node.is_leader(), "won with 2 of 3 votes");
+    let now = Monotonic::ZERO;
+    let mut node = leader_of_three(now);
+    follows(&mut node, 2, 1, now);
     // The leader proposes its own removal; on append the config is {2,3}.
     let removal_idx = node
         .propose_membership_change(
@@ -3466,18 +3260,8 @@ fn leader_removing_itself_steps_down_after_the_entry_commits() {
     assert!(node.is_leader(), "still leader until the removal COMMITS");
     // The two remaining voters ack up to the removal entry: that is a NEW-config
     // majority (2 of {2,3}), so the removal commits and the leader steps down.
-    for peer in [NodeId(2), NodeId(3)] {
-        node.on_message(
-            now,
-            &mut rng,
-            peer,
-            RaftMsg::AppendEntriesResp {
-                term: node.current_term(),
-                success: true,
-                match_index: removal_idx,
-            },
-            &mut Effects::new(),
-        );
+    for peer in [2, 3] {
+        follows(&mut node, peer, removal_idx, now);
     }
     assert!(
         node.commit_index() >= removal_idx,

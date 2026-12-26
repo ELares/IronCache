@@ -1807,6 +1807,9 @@ impl StateMachine for RecordingSm {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod trouble_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;

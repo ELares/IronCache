@@ -209,32 +209,6 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     /// tallied only if its echoed `term` equals this, so a stale reply (from a prior round,
     /// or after the term advanced) is discarded. Meaningless when `pre_votes` is `None`.
     pre_vote_term: u64,
-    /// CONSECUTIVE *engaged* pre-vote rounds that ELAPSED without reaching a pre-vote quorum
-    /// (the etcd #8525 mixed-version fallback counter, volatile). Incremented when an election
-    /// timeout fires on a node that was already mid pre-vote round (a pre-candidate that never
-    /// reached quorum) AND that round received at least one `PreVoteResp` from a reachable peer
-    /// (see [`pre_vote_round_responded`](RaftNode::pre_vote_round_responded)); once it reaches
-    /// [`PRE_VOTE_FALLBACK_ROUNDS`] the NEXT timeout falls back to a real term-bumping election
-    /// (`start_real_election`) instead of another pre-vote round, then resets to 0 (resuming
-    /// pre-vote mode). RESET to 0 on ANY progress -- hearing a valid current-term leader,
-    /// winning a pre-vote, adopting a higher term, or becoming leader -- so a HEALTHY
-    /// all-pre-vote cluster always resets before the threshold and never falls back
-    /// (steady-state is byte-identical). The fallback fires ONLY when the node IS in contact
-    /// with peers but their pre-votes cannot form a grant-quorum (the mixed-version migration
-    /// deadlock: pre-vote-aware peers reply / reject while a quorum of grants stays
-    /// unreachable). A FULLY ISOLATED node receives no `PreVoteResp` at all, so this counter
-    /// never advances and the node never inflates its term -- preserving the disruption-free
-    /// property (a rejoining isolated node must not depose the standing leader, Ongaro section
-    /// 9.6). Inert when [`RaftConfig::pre_vote`] is off (the path that touches it is not taken).
-    failed_pre_vote_rounds: u32,
-    /// Whether the CURRENT pre-vote round has received at least one `PreVoteResp` (grant OR
-    /// rejection) from a reachable peer (volatile, the etcd #8525 engagement gate). Set false
-    /// when a pre-vote round starts; set true the moment any in-round `PreVoteResp` arrives.
-    /// The fallback counter advances only when a round elapses WITH this set -- a fully
-    /// partitioned node (which receives nothing) never counts a failed round and so never
-    /// term-bumps via the fallback, which is what keeps an isolated rejoining node from
-    /// disrupting the standing leader. Meaningful only while a round is in flight.
-    pre_vote_round_responded: bool,
     /// The instant this node last heard from a VALID CURRENT-TERM LEADER (an accepted
     /// AppendEntries or InstallSnapshot), if any (LEADER-STICKINESS + the pre-vote-grant
     /// gate, Ongaro section 9.6). A follower REFUSES a (pre-)vote when this is within the
@@ -244,14 +218,11 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     /// first hears from a leader (so a brand-new node never spuriously rejects, which would
     /// stall the very first election). Read-only outside the (pre-)vote grant path.
     last_leader_contact: Option<Monotonic>,
-    /// LEADER-side per-voter last SUCCESSFUL-contact instant (CHECK-QUORUM, Ongaro section
-    /// 6.2 / 9.6). Each successful AppendEntries response (a live, in-sync follower) stamps
-    /// `now` here for that peer; the leader's own id is implicitly always "in contact". On
-    /// each heartbeat the leader counts how many voters it has heard from within an election
-    /// timeout, and if that is NOT a quorum it STEPS DOWN (it has lost the majority and must
-    /// not keep acting as leader). Only populated while `role == Leader`; cleared on
-    /// step-down and re-seeded on election. Empty / inert when [`RaftConfig::check_quorum`]
-    /// is off.
+    /// When this leader has last had an answer from each voter (CHECK-QUORUM, Ongaro section 6.2 / 9.6). Every
+    /// answer of its term counts, also one that says no: then the other node has another log, but it follows this
+    /// leader. On each heartbeat the leader counts how many voters it has heard from within an election timeout,
+    /// and if that is NOT a quorum it STEPS DOWN (it has lost the majority and must not keep acting as leader).
+    /// Only populated while `role == Leader`; cleared on step-down and re-seeded on election.
     quorum_contact: BTreeMap<NodeId, Monotonic>,
     /// The leader THIS node currently recognizes for its term, if any (HA-9
     /// leader-forwarding). This is a PASSIVE RECORD of information the engine already
@@ -385,8 +356,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             votes: BTreeSet::new(),
             pre_votes: None,
             pre_vote_term: 0,
-            failed_pre_vote_rounds: 0,
-            pre_vote_round_responded: false,
             last_leader_contact: None,
             quorum_contact: BTreeMap::new(),
             leader_id: None,
@@ -499,6 +468,15 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         self.has_caught_up
     }
 
+    /// Whether this node leads and knows which entries are committed. A new leader does not, because it can't
+    /// tell which of the older ones are, until it has committed one of its own term (section 5.4.2). That one is
+    /// above them all.
+    #[must_use]
+    pub fn knows_what_is_committed(&self) -> bool {
+        self.role == Role::Leader
+            && self.storage.term_at(self.commit_index) == self.storage.current_term()
+    }
+
     /// Borrow the state machine (3e), for test inspection of the applied config
     /// (e.g. projecting the `SlotMap` the config state
     /// machine has converged to).
@@ -556,7 +534,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 last_log_term,
             } => self.on_pre_vote(now, term, candidate, last_log_index, last_log_term, out),
             RaftMsg::PreVoteResp { term, vote_granted } => {
-                self.on_pre_vote_resp(now, from, term, vote_granted, out);
+                self.on_pre_vote_resp(now, rng, from, term, vote_granted, out);
             }
             RaftMsg::AppendEntries {
                 term,
@@ -628,6 +606,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 next_offset,
             } => {
                 self.on_install_snapshot_resp(
+                    now,
                     rng,
                     from,
                     term,
@@ -693,38 +672,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // satisfies instantly and so converts straight to a real election (the trivial
         // self-elect is preserved). With pre-vote OFF we campaign immediately as before.
         if self.config.pre_vote {
-            // MIXED-VERSION FALLBACK COUNTING (etcd #8525): if we time out while STILL a
-            // pre-candidate (`pre_votes` is `Some` -- a prior round is in flight and never
-            // reached quorum) AND that round was ENGAGED (it received at least one PreVoteResp
-            // from a reachable peer), count it as a failed round. A round that HAD reached
-            // quorum would have cleared `pre_votes` (via `maybe_promote_pre_candidate`) and
-            // converted to a real candidate, so this never counts a successful round. The
-            // engagement gate is the crucial disruption-free guard: a FULLY ISOLATED node gets
-            // no replies, so `pre_vote_round_responded` stays false, the counter never advances,
-            // and the node never inflates its term -- preserving "a rejoining isolated node does
-            // not depose the standing leader". The fallback fires ONLY for the mixed-version
-            // deadlock (peers reachable and answering, but a grant-quorum unreachable).
-            if self.pre_votes.is_some() && self.pre_vote_round_responded {
-                self.failed_pre_vote_rounds = self.failed_pre_vote_rounds.saturating_add(1);
-            }
-            // FALLBACK: after PRE_VOTE_FALLBACK_ROUNDS consecutive ungranted rounds, campaign
-            // for REAL this once (a single term bump, the one-vote-per-term path) instead of
-            // pre-voting forever, then reset to 0 to resume pre-vote mode (it only re-falls-back
-            // after another threshold of failed rounds). This closes the rolling-upgrade /
-            // unreachable-quorum lockout: a subset whose pre-votes can never be granted still
-            // makes BOUNDED-rate progress rather than never campaigning. A partitioned node that
-            // falls back still cannot WIN, so election safety is untouched; it just term-bumps
-            // slowly (once per threshold of rounds) instead of every timeout (pre-vote off) or
-            // never (no fallback). A healthy cluster resets the counter before reaching the
-            // threshold (see the reset points), so this branch is never taken in steady state.
-            if self.failed_pre_vote_rounds >= PRE_VOTE_FALLBACK_ROUNDS {
-                self.failed_pre_vote_rounds = 0;
-                self.pre_votes = None;
-                self.start_real_election(now, out);
-                self.arm_election_timer(rng, out);
-            } else {
-                self.start_pre_vote(now, rng, out);
-            }
+            self.start_pre_vote(now, rng, out);
         } else {
             self.start_real_election(now, out);
             self.arm_election_timer(rng, out);
@@ -747,10 +695,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let mut tally = BTreeSet::new();
         tally.insert(self.id);
         self.pre_votes = Some(tally);
-        // A fresh round has heard from no peer yet (etcd #8525 engagement gate): the fallback
-        // only counts this round if a real `PreVoteResp` arrives, so a fully isolated node
-        // (which gets none) never term-bumps and so never disrupts a standing leader on heal.
-        self.pre_vote_round_responded = false;
         // There may still be a leader, but not one that this node could forward anything to (HA-9
         // passive record). The next AppendEntries sets it again.
         self.leader_id = None;
@@ -797,9 +741,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // the election timer was already (re-)armed when the round started, so the real
         // election relies on that arm; `start_real_election` does NOT re-arm (avoiding a
         // second arm in the same logical timeout). This is the FIRST term increment.
-        // PROGRESS: winning a pre-vote quorum is real progress, so reset the mixed-version
-        // fallback counter (etcd #8525) -- a cluster that grants pre-votes never falls back.
-        self.failed_pre_vote_rounds = 0;
         self.pre_votes = None;
         self.start_real_election(now, out);
     }
@@ -850,7 +791,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///
     /// Order of operations:
     /// 0. LEADER-STICKINESS (section 4.2.3, when [`RaftConfig::pre_vote`] is on): if we have
-    ///    heard from a VALID CURRENT LEADER within the MINIMUM election timeout, IGNORE this
+    ///    heard from a VALID CURRENT LEADER within the MINIMUM election timeout, or are that leader and
+    ///    have heard from a majority, IGNORE this
     ///    RequestVote entirely -- do NOT adopt its term and do NOT grant. A fresh leader means
     ///    no election is warranted, so a single disruptive / flapping server cannot force the
     ///    cluster to elect by inflating the term. (Paired with pre-vote, a disruptor cannot
@@ -926,8 +868,12 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// current leader is fresh (leader-stickiness, the same condition step 0 of
     /// [`on_request_vote`] uses). A pre-vote writes NO persistent state on EITHER side: it
     /// neither adopts the hypothetical `term` nor records a `votedFor`, so a node may grant
-    /// pre-votes to several pre-candidates and a refused pre-vote costs nothing. The reply
+    /// pre-votes to several pre-candidates and a refused pre-vote costs nothing. A grant
     /// echoes the hypothetical `term` so the pre-candidate tallies only its current round.
+    ///
+    /// A refusal has the term of THIS node instead. If the others are behind, they get nothing for
+    /// their next term, and this node gets nothing from them if its log is shorter. So without a leader they
+    /// have to learn it, or there will never be one again.
     fn on_pre_vote(
         &mut self,
         now: Monotonic,
@@ -944,6 +890,11 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let grant = term > self.storage.current_term()
             && self.candidate_log_up_to_date(last_log_index, last_log_term)
             && !self.leader_is_fresh(now);
+        let term = if grant {
+            term
+        } else {
+            self.storage.current_term()
+        };
         out.send(
             candidate,
             RaftMsg::PreVoteResp {
@@ -956,28 +907,23 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// PREVOTE response handler (Ongaro section 9.6). Tally a granted pre-vote from `from`
     /// IFF a pre-vote round is in flight and this reply is for it (`term == pre_vote_term`),
     /// then promote to a real candidate once the tally is a quorum
-    /// ([`maybe_promote_pre_candidate`]). A stale reply (wrong term, or no round in flight)
-    /// is ignored. A pre-vote reply NEVER carries a higher term we must adopt: it echoes the
-    /// HYPOTHETICAL term, which no node ever persisted, so there is no `observe_term` here.
+    /// ([`maybe_promote_pre_candidate`]). A stale grant (wrong term, or no round in flight)
+    /// is ignored: its term is a hypothetical one, which no node is in. The term of a refusal is that
+    /// of the other node, so it is adopted if it is newer, and the next round asks for a later one.
     fn on_pre_vote_resp(
         &mut self,
         now: Monotonic,
+        rng: &mut dyn RaftRng,
         from: NodeId,
         term: u64,
         vote_granted: bool,
         out: &mut Effects,
     ) {
-        if self.pre_votes.is_none() || term != self.pre_vote_term {
-            // No round in flight, or a stale reply from a prior round: ignore. (Checked BEFORE
-            // the grant filter so a stale reply does not falsely mark the round as engaged.)
+        if !vote_granted {
+            self.observe_term(term, rng, out);
             return;
         }
-        // ENGAGEMENT (etcd #8525): any in-round reply -- grant OR rejection -- proves a peer is
-        // reachable and answering, so this round MAY count toward the mixed-version fallback.
-        // A rejection alone never advances the tally, but it does distinguish a reachable
-        // (mixed-version) peer set from a true partition (which yields no replies at all).
-        self.pre_vote_round_responded = true;
-        if !vote_granted {
+        if term != self.pre_vote_term {
             return;
         }
         if let Some(tally) = self.pre_votes.as_mut() {
@@ -1030,9 +976,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///    election timer (we have heard from the current leader).
     /// 4. RULE 2 (log consistency check): reply false if our log does not contain
     ///    an entry at `prev_log_index` whose term == `prev_log_term`. `prev_log_index
-    ///    == 0` (the sentinel) always matches. On failure we reply false with a
-    ///    `match_index` hint of our last index (no fast-backup; the leader decrements
-    ///    `nextIndex` and retries).
+    ///    == 0` (the sentinel) always matches. On failure `match_index` tells the leader
+    ///    where the two logs may still be the same
+    ///    ([`last_that_may_match`](RaftNode::last_that_may_match)).
     /// 5. RULE 3 (conflict truncation) + RULE 4 (append): walk the incoming entries
     ///    against our log; at the first index whose term differs (a conflict) we
     ///    TRUNCATE from there and append the remaining incoming entries. Entries we
@@ -1040,6 +986,11 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///    AppendEntries does not truncate committed suffix - the section-5.3
     ///    idempotence the paper's rule 3 "(same index but different terms)" wording
     ///    requires).
+    ///
+    ///    What is COMMITTED is the same for every leader. So nothing up to `commit_index` is
+    ///    ever written again, also not if a message was on its way for so long that the entries in it
+    ///    are compacted away by now. If one of them is another one there, then these two nodes
+    ///    have never been in the same cluster, and there is no answer.
     /// 6. RULE 5: set `commit_index = min(leader_commit, index of last new entry)`,
     ///    then drive the apply pipeline. "Index of last new entry" is the index of
     ///    the LAST entry this RPC reconciled into our log (`prev_log_index +
@@ -1099,26 +1050,24 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // moot, so abort it (no term was burned). Both are decision-inert with pre-vote off.
         self.last_leader_contact = Some(now);
         self.pre_votes = None;
-        // PROGRESS: a live current-term leader is the strongest "no election needed" signal,
-        // so reset the mixed-version fallback counter (etcd #8525). A follower that keeps
-        // hearing its leader never accumulates failed pre-vote rounds and so never falls back.
-        self.failed_pre_vote_rounds = 0;
 
         // Rule 2: log consistency check. The log must contain an entry at
         // prev_log_index whose term matches prev_log_term. prev_log_index 0 (the
         // empty-log sentinel) always matches (term_at returns 0 == prev_log_term 0).
-        if self.storage.term_at(prev_log_index) != prev_log_term {
-            out.send(
-                leader,
-                RaftMsg::AppendEntriesResp {
-                    term: current,
-                    success: false,
-                    // Hint our last index so the leader can bound its rewind. We do
-                    // not implement the fast-backup conflict index; one decrement per
-                    // round is correct, just slower.
-                    match_index: self.storage.last_log_index(),
-                },
-            );
+        // Up to `commit_index`, 0 means that the entry is compacted away.
+        let term_there = self.storage.term_at(prev_log_index);
+        let is_committed = prev_log_index <= self.commit_index;
+        if term_there != prev_log_term && !(is_committed && term_there == 0) {
+            if !is_committed {
+                out.send(
+                    leader,
+                    RaftMsg::AppendEntriesResp {
+                        term: current,
+                        success: false,
+                        match_index: self.last_that_may_match(prev_log_index),
+                    },
+                );
+            }
             return;
         }
 
@@ -1133,19 +1082,21 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // The 1-based log index this incoming entry would occupy.
             let idx = prev_log_index + 1 + u64::try_from(i).unwrap_or(u64::MAX);
             let existing_term = self.storage.term_at(idx);
-            if existing_term == 0 {
-                // No existing entry here (term_at returns 0 past the end): from this
-                // point on everything is genuinely new.
+            let is_there = existing_term == entry.term;
+            if !is_there && idx > self.commit_index {
+                if existing_term != 0 {
+                    // Rule 3: conflict (same index, different term). Truncate from here
+                    // and append from this incoming entry onward.
+                    self.storage.truncate_from(idx);
+                    truncated = true;
+                }
+                // Else there is no existing entry here (term_at returns 0 past the end): from
+                // this point on everything is genuinely new.
                 append_from = i;
                 break;
             }
-            if existing_term != entry.term {
-                // Rule 3: conflict (same index, different term). Truncate from here
-                // and append from this incoming entry onward.
-                self.storage.truncate_from(idx);
-                truncated = true;
-                append_from = i;
-                break;
+            if !is_there && existing_term != 0 {
+                return;
             }
             // Same index, same term: identical (Log Matching). Already present; skip.
             append_from = i + 1;
@@ -1216,9 +1167,10 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///    = match_index + 1` (taking the MAX so a reordered/duplicated older success
     ///    cannot rewind progress), then try to advance our `commit_index` under the
     ///    section-5.4.2 rule.
-    /// 4. On failure (and we did not step down): DECREMENT `next_index[from]`
-    ///    (floor 1) and immediately retry with the earlier prev (the paper's
-    ///    "decrement nextIndex and retry" backup).
+    /// 4. On failure (and we did not step down): `next_index[from]` goes back to where the other
+    ///    log may still be the same, by at least one, and we immediately retry from there. One step for
+    ///    each entry (the paper's "decrement nextIndex and retry") would take a round trip each: for a
+    ///    node that has missed much, that is longer than any leader lasts without a majority.
     #[allow(clippy::too_many_arguments)]
     fn on_append_entries_resp(
         &mut self,
@@ -1239,14 +1191,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             return;
         }
 
+        // CHECK-QUORUM (Ongaro section 6.2 / 9.6): the peer has heard from this leader and follows it.
+        self.quorum_contact.insert(from, now);
         if success {
-            // CHECK-QUORUM (Ongaro section 6.2 / 9.6): a SUCCESSFUL response is proof this
-            // peer reached us within this round; stamp the contact instant so the heartbeat
-            // tick can count whether a quorum is still reachable. Only a success counts
-            // (a rejected response over a healthy link still proves reachability, but using
-            // success keeps the bar simple and never UNDER-counts contact -- a follower that
-            // can reply success is reachable). Inert with check-quorum off (never read).
-            self.quorum_contact.insert(from, now);
             // Advance this peer's replicated/next markers. Take the MAX so a delayed
             // or duplicated older success can never rewind an already-higher marker.
             // Nobody has more of this log than its leader.
@@ -1258,13 +1205,26 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // A peer made progress: maybe a new index is now on a majority.
             self.maybe_advance_commit(out);
         } else {
-            // Rule: decrement nextIndex (floor 1) and retry with the earlier prev.
-            let ni = self.next_index.entry(from).or_insert(1);
-            if *ni > 1 {
-                *ni -= 1;
-            }
+            // The answer may be older than what is known by now, then this is a step too far. The next
+            // answer puts that right.
+            let next = self.next_index.entry(from).or_insert(1);
+            *next = (*next - 1).min(match_index + 1).max(1);
             self.send_append_entries_to(from, out);
         }
+    }
+
+    /// Where the log of this node may still be the same as that of its leader, if it is not at `prev_log_index`:
+    /// at its end if it is shorter. Else the entry there has the wrong term, and then that may be so for all
+    /// entries of this term, so before the first one of them. What is committed is the same in any case.
+    fn last_that_may_match(&self, prev_log_index: u64) -> u64 {
+        let last = self.storage.last_log_index();
+        if last < prev_log_index {
+            return last;
+        }
+        let term = self.storage.term_at(prev_log_index);
+        let is_right = |&index: &u64| self.storage.term_at(index) != term;
+        let mut before = (self.commit_index..prev_log_index).rev();
+        before.find(is_right).unwrap_or(self.commit_index)
     }
 
     /// HEARTBEAT timer (Figure 2, "Leaders": send empty AppendEntries to each
@@ -1272,7 +1232,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// a stepped-down node is ignored (and was cancelled on step-down anyway).
     ///
     /// CHECK-QUORUM (Ongaro section 6.2 / 9.6, when [`RaftConfig::check_quorum`] is on): a
-    /// leader that has NOT had successful contact from a QUORUM of voters within an election
+    /// leader that has NOT had an answer from a QUORUM of voters within an election
     /// timeout has lost the majority and STEPS DOWN -- it stops believing it is leader, so it
     /// can no longer serve stale leader-only operations while partitioned away. We evaluate
     /// this BEFORE broadcasting: a stepped-down node sends no heartbeat. With check-quorum
@@ -1294,10 +1254,10 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         out.set_timer(HEARTBEAT, self.config.heartbeat_interval);
     }
 
-    /// Whether this LEADER has had successful contact from a QUORUM of the current-config
+    /// Whether this LEADER has had an answer from a QUORUM of the current-config
     /// voters within the minimum election timeout of `now` (CHECK-QUORUM, Ongaro section
     /// 6.2 / 9.6). The leader counts ITSELF (it is trivially in contact with itself) plus
-    /// every OTHER voter whose last successful AppendEntries response is fresher than one
+    /// every OTHER voter whose last answer is fresher than one
     /// minimum election timeout. A quorum is `voters/2 + 1`. A single-voter cluster is its
     /// own quorum, so it never steps down. Only voters count (learners are non-voting), and
     /// only peers in the CURRENT config (a contact record for a removed peer is ignored).
@@ -1352,10 +1312,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // clears leader quorum-contact tracking (we are no longer leader). Both volatile.
             self.pre_votes = None;
             self.quorum_contact.clear();
-            // PROGRESS: observing a higher term means real activity is happening at a term
-            // beyond ours (a real leader/candidate exists), so reset the mixed-version
-            // fallback counter (etcd #8525); we adopt that term and give it time to complete.
-            self.failed_pre_vote_rounds = 0;
             // A higher term invalidates the leader we recognized (HA-9 passive record):
             // the new term's leader is not yet known and will be set when its first
             // AppendEntries is accepted. A record only; changes no decision/effect.
@@ -1442,11 +1398,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // We are the leader for this term (HA-9 passive record): a forwarded proposal
         // routed here proposes locally rather than chaining. A record only.
         self.leader_id = Some(self.id);
-        // PROGRESS: becoming leader is the terminal success of an election, so reset the
-        // mixed-version fallback counter (etcd #8525). (It is normally already 0 by here --
-        // a pre-vote win reset it before the real election -- but the fallback path bumps the
-        // term without a pre-vote win, so clear it explicitly when that path elects.)
-        self.failed_pre_vote_rounds = 0;
         out.cancel_timer(ELECTION_TIMEOUT);
 
         // Initialize leader replication state for every peer (Figure 2, "Leaders":
@@ -1972,9 +1923,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // last-contact and abort any in-flight pre-vote round. Inert with pre-vote off.
         self.last_leader_contact = Some(now);
         self.pre_votes = None;
-        // PROGRESS: hearing a live current-term leader resets the mixed-version fallback
-        // counter (etcd #8525), the same as the AppendEntries recognize-leader path.
-        self.failed_pre_vote_rounds = 0;
 
         // PROD-9 CHUNK ASSEMBLY (Figure 13). The first chunk (`offset == 0`) (re)starts a
         // fresh buffer keyed by THIS snapshot's meta; a later chunk extends the buffer iff it
@@ -2189,6 +2137,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     #[allow(clippy::too_many_arguments)]
     fn on_install_snapshot_resp(
         &mut self,
+        now: Monotonic,
         rng: &mut dyn RaftRng,
         from: NodeId,
         term: u64,
@@ -2205,6 +2154,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // Stale reply (old term) or we are not leader: ignore.
             return;
         }
+        // CHECK-QUORUM: as for the answers to AppendEntries. A large snapshot can take a while.
+        self.quorum_contact.insert(from, now);
         if !installed {
             // PROD-9: a buffered-but-incomplete (or rejected) chunk. The follower told us the
             // offset it next expects; advance our per-follower progress to it and ship the
@@ -2259,7 +2210,11 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // configuration transitions could yield disjoint majorities. Enforced HERE so it
         // holds no matter which entry point proposed the change (the direct
         // `propose_membership_change`, or a `RaftMsg::Propose` carrying a `ConfigChange`).
-        if is_config_change && self.membership_change_in_flight() {
+        // The previous one may also be in the log of an older leader, which this one has not heard of.
+        // Nobody can commit that any more once this one has committed an entry of its own.
+        if is_config_change
+            && (self.membership_change_in_flight() || !self.knows_what_is_committed())
+        {
             return None;
         }
         let index = self.storage.last_log_index() + 1;
@@ -2337,7 +2292,13 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// (pre-)vote when a leader is fresh: an election is pointless and a disruptive server
     /// must not force one. `None` last-contact (a node that has never heard from a leader,
     /// e.g. at first boot) is NOT fresh, so the very first election is never blocked.
+    ///
+    /// A leader itself is as good as its contact with the others: as long as most of them follow it, somebody
+    /// who does not hear it, or does not belong to the cluster any more, must not make it step down.
     fn leader_is_fresh(&self, now: Monotonic) -> bool {
+        if self.role == Role::Leader {
+            return self.has_quorum_contact(now);
+        }
         match self.last_leader_contact {
             Some(when) => now.saturating_duration_since(when) < self.min_election_timeout(),
             None => false,

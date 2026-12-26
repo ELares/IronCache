@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A few nodes that hear from each other at once. The other members of their cluster are gone.
+
+use std::collections::VecDeque;
+
+use super::*;
+
+/// A follower waits at least so long for its leader, and a leader so long for the others.
+const PATIENCE: Duration = Duration::from_millis(150);
+
+/// The node `id` of a cluster of three, in this term. Its log has so many entries of each of these terms.
+fn node(id: u64, term: u64, log: &[(u64, u64)]) -> RaftNode<MemStorage> {
+    let terms = log
+        .iter()
+        .flat_map(|&(term, count)| (0..count).map(move |_| term));
+    let entries: Vec<_> = terms.zip(1..).collect();
+    follower_with_log(id, term, &entries)
+}
+
+struct Few {
+    nodes: BTreeMap<NodeId, RaftNode<MemStorage>>,
+    now: Monotonic,
+    /// What the first one sends to the second one is lost.
+    cut: Option<(u64, u64)>,
+}
+
+impl Few {
+    fn new(nodes: impl IntoIterator<Item = RaftNode<MemStorage>>) -> Self {
+        Few {
+            nodes: nodes.into_iter().map(|node| (node.id(), node)).collect(),
+            now: Monotonic::ZERO,
+            cut: None,
+        }
+    }
+
+    fn node(&mut self, id: u64) -> &mut RaftNode<MemStorage> {
+        self.nodes.get_mut(&NodeId(id)).unwrap()
+    }
+
+    fn wait(&mut self, time: Duration) {
+        self.now = self.now.saturating_add(time);
+    }
+
+    /// A timer of this node goes off, and all of them answer until nobody has anything left to say. Returns how
+    /// many messages that takes.
+    fn goes_off(&mut self, id: u64, timer: u64) -> usize {
+        let (now, mut out) = (self.now, Effects::new());
+        self.node(id).on_timer(now, &mut ZeroRng, timer, &mut out);
+        let sent_by = |from: u64| move |(to, msg): (NodeId, RaftMsg)| (from, to.0, msg);
+        let mut waiting: VecDeque<_> = out.sends.into_iter().map(sent_by(id)).collect();
+        let mut count = 0;
+        while let Some((from, to, msg)) = waiting.pop_front() {
+            if self.cut != Some((from, to)) && self.nodes.contains_key(&NodeId(to)) {
+                let mut out = Effects::new();
+                self.node(to)
+                    .on_message(now, &mut ZeroRng, NodeId(from), msg, &mut out);
+                waiting.extend(out.sends.into_iter().map(sent_by(to)));
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// This node gets a message. Returns what it answers, which nobody else hears.
+    fn hears(&mut self, id: u64, from: u64, msg: RaftMsg) -> Option<RaftMsg> {
+        let (now, mut out) = (self.now, Effects::new());
+        self.node(id)
+            .on_message(now, &mut ZeroRng, NodeId(from), msg, &mut out);
+        let (to, answer) = out.sends.pop()?;
+        assert_eq!((to, out.sends.len()), (NodeId(from), 0));
+        Some(answer)
+    }
+
+    /// Who leads, and in which term each of them is.
+    fn view(&self) -> (Vec<u64>, Vec<u64>) {
+        let leaders = self.nodes.values().filter(|node| node.is_leader());
+        let terms = self.nodes.values().map(RaftNode::current_term);
+        (leaders.map(|node| node.id().0).collect(), terms.collect())
+    }
+}
+
+/// Each of them would refuse the other one for ever: the first one is behind with its term, the second one with
+/// its log.
+#[test]
+fn without_a_leader_the_nodes_learn_of_the_newest_term() {
+    let mut few = Few::new([node(1, 5, &[(5, 10)]), node(2, 8, &[(5, 4)])]);
+    few.goes_off(1, ELECTION_TIMEOUT);
+    assert_eq!(few.view(), (vec![], vec![8, 8]));
+    few.goes_off(2, ELECTION_TIMEOUT);
+    assert_eq!(few.view(), (vec![], vec![8, 8]));
+    few.goes_off(1, ELECTION_TIMEOUT);
+    assert_eq!(few.view(), (vec![1], vec![9, 9]));
+}
+
+/// It asks the others for votes again and again. If it got into newer terms that way, the leader would have to give
+/// up as soon as they hear from each other again.
+#[test]
+fn a_node_that_does_not_hear_its_leader_does_no_harm() {
+    let mut few = Few::new((1..=3).map(|id| node(id, 5, &[(5, 4)])));
+    few.goes_off(1, ELECTION_TIMEOUT);
+    let well = (vec![1], vec![6, 6, 6]);
+    assert_eq!(few.view(), well);
+    few.cut = Some((1, 3));
+    for _ in 0..20 {
+        for _ in 0..4 {
+            few.wait(PATIENCE / 3);
+            few.goes_off(1, HEARTBEAT);
+        }
+        few.goes_off(3, ELECTION_TIMEOUT);
+        assert_eq!(few.view(), well);
+    }
+    few.cut = None;
+    few.goes_off(1, HEARTBEAT);
+    assert_eq!(few.view(), well);
+}
+
+/// Not even for somebody that got into newer terms, such as a node that does not belong to the cluster any more, but
+/// has not heard of it.
+#[test]
+fn a_leader_that_the_others_follow_does_not_step_down_for_an_election() {
+    let mut few = Few::new((1..=3).map(|id| node(id, 5, &[(5, 4)])));
+    few.goes_off(1, ELECTION_TIMEOUT);
+    let vote = RaftMsg::RequestVote {
+        term: 100,
+        candidate: NodeId(4),
+        last_log_index: 1000,
+        last_log_term: 99,
+    };
+    let answer = |term, vote_granted| Some(RaftMsg::RequestVoteResp { term, vote_granted });
+    assert_eq!(few.hears(1, 4, vote.clone()), answer(6, false));
+    assert_eq!(few.view(), (vec![1], vec![6, 6, 6]));
+    // Now nobody has answered it for so long that somebody else may have taken over.
+    few.wait(PATIENCE);
+    assert_eq!(few.hears(1, 4, vote), answer(100, true));
+    assert_eq!(few.view(), (vec![], vec![100, 6, 6]));
+}
+
+/// One of them was away for long, the other one has entries of terms in which nothing was decided.
+#[test]
+fn a_new_leader_soon_finds_out_what_the_others_lack() {
+    let long = [(1, 500), (4, 500), (8, 200)];
+    let mut few = Few::new([
+        node(1, 9, &long),
+        node(2, 9, &[(1, 3)]),
+        node(3, 9, &[(1, 500), (2, 300), (3, 300), (5, 600)]),
+    ]);
+    let count = few.goes_off(1, ELECTION_TIMEOUT);
+    // The election, and up to four questions until it is clear where the logs begin to differ.
+    assert!(count <= 30, "{count} messages");
+    few.goes_off(1, HEARTBEAT);
+    assert_eq!(few.view(), (vec![1], vec![10; 3]));
+    for id in 1..=3 {
+        let has = few.node(id);
+        assert_eq!(
+            log_terms(has),
+            log_terms(&node(id, 10, &[long[0], long[1], long[2], (10, 1)]))
+        );
+        assert_eq!(has.commit_index(), 1201);
+    }
+}
+
+/// Somebody who says no because it has another log follows the leader all the same, and so does somebody who is
+/// only getting its snapshot. So the leader has the time to bring them up to date.
+#[test]
+fn a_leader_goes_on_as_long_as_it_gets_answers() {
+    let term = 6;
+    let answers = [
+        RaftMsg::AppendEntriesResp {
+            term,
+            success: false,
+            match_index: 0,
+        },
+        RaftMsg::InstallSnapshotResp {
+            term,
+            last_included_index: 4,
+            installed: false,
+            next_offset: 0,
+        },
+    ];
+    for answer in answers {
+        let mut few = Few::new((1..=3).map(|id| node(id, 5, &[(5, 4)])));
+        few.goes_off(1, ELECTION_TIMEOUT);
+        few.nodes.retain(|id, _| *id == NodeId(1));
+        for _ in 0..5 {
+            few.wait(PATIENCE * 2 / 3);
+            few.hears(1, 2, answer.clone());
+            few.goes_off(1, HEARTBEAT);
+            assert_eq!(few.view(), (vec![1], vec![term]));
+        }
+        few.wait(PATIENCE);
+        few.goes_off(1, HEARTBEAT);
+        assert_eq!(few.view(), (vec![], vec![term]));
+    }
+}
+
+/// A message can be on its way for so long that what is in it is compacted away by now.
+#[test]
+fn what_is_committed_is_never_written_again() {
+    let config = RaftConfig {
+        snapshot_threshold: 3,
+        ..RaftConfig::default()
+    };
+    let voters = (1..=3).map(NodeId).collect();
+    let node = RaftNode::new(NodeId(2), voters, MemStorage::new(), config);
+    let mut few = Few::new([node]);
+    let entries = |after: u64, last, committed, term| RaftMsg::AppendEntries {
+        term: 2,
+        leader: NodeId(1),
+        prev_log_index: after,
+        prev_log_term: 2 * u64::from(after > 0),
+        entries: (after + 1..=last).map(|index| noop(term, index)).collect(),
+        leader_commit: committed,
+    };
+    let has = |match_index| {
+        Some(RaftMsg::AppendEntriesResp {
+            term: 2,
+            success: true,
+            match_index,
+        })
+    };
+    let what_is_left = |few: &mut Few| {
+        let left = few.node(2).storage().log().iter().map(|entry| entry.index);
+        left.collect::<Vec<_>>()
+    };
+    assert_eq!(few.hears(2, 1, entries(0, 6, 5, 2)), has(6));
+    assert_eq!(few.hears(2, 1, entries(6, 9, 7, 2)), has(9));
+    // The first five are in the snapshot, the first seven are committed.
+    assert_eq!(what_is_left(&mut few), [6, 7, 8, 9]);
+
+    for (after, last) in [
+        (0, 0),
+        (0, 3),
+        (0, 6),
+        (0, 9),
+        (2, 5),
+        (4, 9),
+        (5, 7),
+        (7, 8),
+    ] {
+        assert_eq!(few.hears(2, 1, entries(after, last, 0, 2)), has(last));
+        assert_eq!(what_is_left(&mut few), [6, 7, 8, 9]);
+    }
+    assert_eq!(few.hears(2, 1, entries(3, 11, 0, 2)), has(11));
+    assert_eq!(what_is_left(&mut few), [6, 7, 8, 9, 10, 11]);
+
+    // In no log of this cluster there can be anything else in these places.
+    for other in [entries(5, 7, 7, 1), entries(3, 9, 9, 1)] {
+        assert_eq!(few.hears(2, 1, other), None);
+    }
+    let other = RaftMsg::AppendEntries {
+        term: 2,
+        leader: NodeId(1),
+        prev_log_index: 6,
+        prev_log_term: 1,
+        entries: vec![],
+        leader_commit: 6,
+    };
+    assert_eq!(few.hears(2, 1, other), None);
+    assert_eq!(what_is_left(&mut few), [6, 7, 8, 9, 10, 11]);
+    let node = few.node(2);
+    assert_eq!((node.commit_index(), node.applied_count()), (7, 7));
+}
+
+/// An older leader may have begun to change them as well, and this one would not know of it. Two such changes together
+/// can make two majorities that have no member in common.
+#[test]
+fn a_new_leader_decides_something_before_it_changes_the_members() {
+    let now = Monotonic::ZERO;
+    let mut leader = leader_of_three(now);
+    let change = MembershipChange::AddLearner(NodeId(4));
+    assert!(!leader.has_membership_change_in_flight());
+    assert_eq!(propose_member(&mut leader, change), None);
+    follows(&mut leader, 2, 1, now);
+    assert_eq!(propose_member(&mut leader, change), Some(2));
+}
