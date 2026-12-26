@@ -15,7 +15,9 @@ use ironcache_raft::{
 use ironcache_runtime::TokioRuntime;
 
 use super::*;
-use crate::{ConfigSm, Event, MOST_TERMS_AHEAD, RaftClusterBusNode, node_id_from_announce};
+use crate::{
+    ConfigSm, Envelope, Event, MOST_TERMS_AHEAD, RaftClusterBusNode, node_id_from_announce,
+};
 
 /// So many times a node is made up, and gets so many messages.
 const NODES: u64 = 300;
@@ -78,6 +80,15 @@ impl Node {
         if let Some(effects) = self.raft.take(event, now) {
             self.note(&effects);
         }
+    }
+
+    fn hears(&mut self, from: NodeId, msg: RaftMsg) {
+        let envelope = Envelope::default();
+        self.give(Event::Inbound {
+            from,
+            msg,
+            envelope,
+        });
     }
 
     /// This timer goes off, if it is set.
@@ -464,12 +475,11 @@ fn no_other_node_is_so_many_terms_ahead() {
         (2 * MOST_TERMS_AHEAD + 8, MOST_TERMS_AHEAD + 7),
         (2 * MOST_TERMS_AHEAD + 7, 2 * MOST_TERMS_AHEAD + 7),
     ] {
-        let (from, times) = (id(1), None);
         let msg = RaftMsg::RequestVoteResp {
             term,
             vote_granted: false,
         };
-        node.give(Event::Inbound { from, msg, times });
+        node.hears(id(1), msg);
         assert_eq!(node.raft.raft.current_term(), expected);
     }
 }
@@ -494,9 +504,8 @@ fn a_node_goes_on_whatever_the_others_say() {
                 let bytes = encode_raft_msg(&msg);
                 if let Some(msg) = decode_raft_msg(&bytes) {
                     accepted += 1;
-                    let (from, times) = (nonsense.node(), None);
                     node.now += Duration::from_millis(nonsense.below(100));
-                    node.give(Event::Inbound { from, msg, times });
+                    node.hears(nonsense.node(), msg);
                 }
                 match nonsense.below(10) {
                     0 => node.fire(ELECTION_TIMEOUT),

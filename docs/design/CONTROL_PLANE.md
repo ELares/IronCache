@@ -101,10 +101,18 @@ mechanics (#75).
   leader that waited for a machine that has lost its power would say nothing to the others either, and in a cluster
   of three nobody could take over from that machine: the two that are left are only a majority together.
 - Every node has to find all the others, since each of them may lead the cluster one day, or need the vote of just that
-  other node. For the nodes in its own configuration, the address there counts. The ones that have joined later
-  (`CLUSTER MEET`) are found through the log, which has the address of each of them, also through its entries that are
-  not known to be committed yet: after a start, a node hears what is committed only from a leader, and there may be none
-  without that vote. The port is always the one for clients plus 10,000 (minus 10,000 if there is no such port).
+  other node. So it looks for a node at up to three places:
+  1. Where that node says that it is. It does so with every message. A node that was away for a while may not know the
+     others that have joined meanwhile, but one of them may need its vote now, and what it has missed only comes from a
+     leader that hears from it.
+  2. At the address in its own configuration.
+  3. At the address with which the node has joined (`CLUSTER MEET`). That is in the log, and entries count here that
+     are not known to be committed yet: after a start, a node hears what is committed only from a leader, and there may
+     be none without that vote.
+
+  None of the three is always right. They are tried one after the other, but first the one where the node was the last
+  time. The port is always the one for clients plus 10,000 (minus 10,000 if there is no such port).
+- A message says who it is for. A node that gets one for somebody else refuses it, so that the sender goes on looking.
 - A node has the address for itself that its own configuration names in the topology. That is what it tells clients, and
   what is in the state that it sends to others. The address on which it listens is `0.0.0.0` in most cases, which is no
   address for anybody else.
@@ -141,8 +149,8 @@ mechanics (#75).
 - A node that is being removed takes part until that is decided: it can still ask for votes and lead, although its own vote does
   not count any more. If it was the leader, it may be the only one that has heard of its removal so far. Then it has the
   newest log, and to the others it is a voter, so none of them could be elected without it.
-- If there are replicas, every message has one more part: when it was sent, and the last such time that has come from
-  the other node. The leader only sends that back together with everything that the other one lacks in its log. So a
+- If there are replicas, every message also says when it was sent, and the last such time that has come from the
+  other node. The leader only sends that back together with everything that the other one lacks in its log. So a
   node knows up to which moment it has heard of everything that was decided (ADR-0039,
   `crates/ironcache-raft-net/src/contact.rs`).
 - A node that votes alone leads its cluster at once.

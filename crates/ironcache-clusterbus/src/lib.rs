@@ -126,6 +126,18 @@ impl PeerEndpoint {
     }
 }
 
+impl std::fmt::Display for PeerEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let PeerEndpoint { host, port } = self;
+        // An IPv6 address has colons of its own.
+        if host.contains(':') {
+            write!(f, "[{host}]:{port}")
+        } else {
+            write!(f, "{host}:{port}")
+        }
+    }
+}
+
 /// Connect to the first of these addresses at which somebody answers.
 async fn connect_to_one_of<R: Runtime>(
     rt: &R,

@@ -122,6 +122,9 @@ mod contact;
 use contact::{Contact, Heard, Word};
 pub use contact::{IsAtWork, Times};
 
+mod envelope;
+pub use envelope::Envelope;
+
 mod links;
 use links::Link;
 
@@ -171,11 +174,11 @@ pub fn node_id_from_announce(id: &str) -> NodeId {
 /// The cluster-bus command verb that carries an encoded [`RaftMsg`].
 ///
 /// The outbound request is the RESP array `["RAFTMSG", <self_node_id_decimal>,
-/// <encoded-bytes>]`: the verb, the SENDER's node id as a decimal string (so the
+/// <encoded-bytes>, <envelope>]`: the verb, the SENDER's node id as a decimal string (so the
 /// receiver knows which peer the message is `from` without it being in the engine's
 /// wire `RaftMsg`, mirroring how real Raft learns a reply's sender from the
-/// transport), and the [`codec`]-encoded message bytes as the third bulk argument.
-/// If any node of the cluster has replicas there is a fourth one, the [`Times`].
+/// transport), the [`codec`]-encoded message bytes as the third bulk argument, and the
+/// [`Envelope`]. Version 0.1.0 leaves the last one out.
 ///
 /// [`RaftMsg`]: ironcache_raft::RaftMsg
 pub const RAFTMSG: &[u8] = b"RAFTMSG";
@@ -196,8 +199,8 @@ pub enum Event {
         from: NodeId,
         /// The decoded message.
         msg: ironcache_raft::RaftMsg,
-        /// What its sender says about the time, if it does.
-        times: Option<Times>,
+        /// What its sender has written on the outside.
+        envelope: Envelope,
     },
     /// An armed timer fired. `generation` is the arm-epoch this fire belongs to; the
     /// run loop ignores a fire whose generation is stale (a timer that was re-armed
@@ -574,11 +577,15 @@ where
     /// The runtime seam: all socket I/O (outbound connect/send/recv) and every timer
     /// go through this, never raw tokio.
     rt: R,
-    /// The nodes in the configuration of this one, and where they listen. Nodes can have joined later, too
-    /// ([`RaftClusterBusNode::endpoint_of`]). Held as host + port (NOT a pre-resolved `SocketAddr`) so a
+    /// Where the others can reach this one, if anybody has said so ([`RaftClusterBusNode::set_address`]).
+    address: Option<PeerEndpoint>,
+    /// The nodes in the configuration of this one, and where they listen. That is not all there is to know
+    /// ([`RaftClusterBusNode::places_of`]). Held as host + port (NOT a pre-resolved `SocketAddr`) so a
     /// hostname-addressed peer is RE-RESOLVED on every (re)dial -- a restarted k8s pod that kept its
     /// stable DNS name but got a NEW IP is reached at its new address.
     peers: BTreeMap<NodeId, PeerEndpoint>,
+    /// Where other nodes can be reached, as they say themselves.
+    told: BTreeMap<NodeId, PeerEndpoint>,
     /// Pending follower-side forwards (HA-9): the correlation id of each in-flight
     /// [`RaftMsg::ForwardPropose`] to the one-shot that the originating
     /// [`NodeHandle::propose`] await parks on. Fulfilled (and removed) when the matching
@@ -735,7 +742,9 @@ where
             is_watched: false,
             is_at_work: Box::new(|| true),
             rt,
+            address: None,
             peers,
+            told: BTreeMap::new(),
             pending_forwards: BTreeMap::new(),
             pending_commits: BTreeMap::new(),
             pending_forward_results: BTreeMap::new(),
@@ -750,6 +759,11 @@ where
             security,
         };
         (node, handle)
+    }
+
+    /// The others can reach this node here. It tells them with every message.
+    pub fn set_address(&mut self, address: PeerEndpoint) {
+        self.address = Some(address);
     }
 
     /// Run the control-plane loop until the inbox closes (every [`NodeHandle`]
@@ -838,12 +852,20 @@ where
         let mut effects = Effects::new();
         let mut word = None;
         match event {
-            Event::Inbound { from, msg, times } => {
+            Event::Inbound {
+                from,
+                msg,
+                envelope,
+            } => {
                 let latest = latest_term(self.raft.current_term());
                 if codec::term_of(&msg).is_some_and(|term| term > latest) {
                     return None;
                 }
-                // Nothing is kept of strangers.
+                if let Some(address) = envelope.address {
+                    self.note_address(from, address);
+                }
+                let times = envelope.times;
+                // Of strangers, nothing else is kept.
                 if self.is_member(from) {
                     if let Some(times) = &times {
                         self.heard.note(from, times, now);
@@ -1489,7 +1511,8 @@ where
 // The RAFTMSG listener.
 // ---------------------------------------------------------------------------
 
-/// Serve the inbound `RAFTMSG` stream of `listener` into `inbox` until the process ends.
+/// Serve the inbound `RAFTMSG` stream of `listener` into `inbox` until the process ends. This is the
+/// listener of the node `me`, so it does not take what is for another one.
 ///
 /// One dedicated listener per node. It accepts connections (each peer keeps one open
 /// for its outbound sends) and, per connection, recv-loops: it parses RESP command
@@ -1499,14 +1522,18 @@ where
 /// accepting.
 ///
 /// [`decode`]: decode_raft_msg
-pub async fn run_listener<R>(rt: R, listener: R::Listener, inbox: mpsc::UnboundedSender<Event>)
-where
+pub async fn run_listener<R>(
+    rt: R,
+    listener: R::Listener,
+    me: NodeId,
+    inbox: mpsc::UnboundedSender<Event>,
+) where
     R: Runtime + Clone + 'static,
     R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
     R::Stream: Into<tokio::net::TcpStream>,
     R::Error: std::fmt::Display,
 {
-    run_listener_secure::<R>(rt, listener, inbox, None).await;
+    run_listener_secure::<R>(rt, listener, me, inbox, None).await;
 }
 
 /// Like [`run_listener`] but applies the optional intra-cluster transport SECURITY (PROD-3): when
@@ -1521,6 +1548,7 @@ where
 pub async fn run_listener_secure<R>(
     rt: R,
     listener: R::Listener,
+    me: NodeId,
     inbox: mpsc::UnboundedSender<Event>,
     security: Option<ironcache_clusterbus::ClusterSecurity>,
 ) where
@@ -1576,18 +1604,20 @@ pub async fn run_listener_secure<R>(
                 #[cfg(not(feature = "tls"))]
                 Some(_) => ironcache_clusterbus::BusStream::<R>::Runtime(stream),
             };
-            serve_conn::<R>(&rt2, bus, &inbox2).await;
+            serve_conn::<R>(&rt2, bus, me, &inbox2).await;
         });
     }
 }
 
 /// Serve one accepted connection: decode `RAFTMSG` commands, feed [`Event::Inbound`]
-/// to the inbox, reply `+OK`. Returns when the peer closes or sends a malformed /
-/// undecodable frame. Reads / writes through [`ironcache_clusterbus::BusStream`] so the
-/// plaintext and the secure (TLS / secret) transports share one serve loop.
+/// to the inbox, reply `+OK`, or an error if it is not for the node `me`. Returns when the
+/// peer closes or sends a malformed / undecodable frame. Reads / writes through
+/// [`ironcache_clusterbus::BusStream`] so the plaintext and the secure (TLS / secret)
+/// transports share one serve loop.
 async fn serve_conn<R>(
     rt: &R,
     mut stream: ironcache_clusterbus::BusStream<R>,
+    me: NodeId,
     inbox: &mpsc::UnboundedSender<Event>,
 ) where
     R: Runtime,
@@ -1597,16 +1627,29 @@ async fn serve_conn<R>(
     loop {
         // Try to parse a complete command out of what we already have.
         match parse_raftmsg_command(&pending) {
-            Ok(Some((from, msg, times, consumed))) => {
+            Ok(Some((from, msg, envelope, consumed))) => {
                 pending.drain(..consumed);
-                // Forward to the run loop; a closed inbox means the node stopped.
-                if inbox.send(Event::Inbound { from, msg, times }).is_err() {
-                    return;
-                }
-                // Acknowledge it: the sender waits for that before it sends more, and takes a
-                // node that confirms nothing for one that is gone.
-                let ok = b"+OK\r\n".to_vec();
-                if stream.send(rt, ok).await.is_err() {
+                let answer = match envelope.to {
+                    // The sender has to know that it has a wrong address.
+                    Some(to) if to != me => {
+                        format!("-ERR this is node {:016x}, not {:016x}\r\n", me.0, to.0)
+                    }
+                    _ => {
+                        // Forward to the run loop; a closed inbox means the node stopped.
+                        let event = Event::Inbound {
+                            from,
+                            msg,
+                            envelope,
+                        };
+                        if inbox.send(event).is_err() {
+                            return;
+                        }
+                        // Acknowledge it: the sender waits for that before it sends more, and takes a
+                        // node that confirms nothing for one that is gone.
+                        "+OK\r\n".to_owned()
+                    }
+                };
+                if stream.send(rt, answer.into_bytes()).await.is_err() {
                     return;
                 }
                 // Loop to parse any further buffered commands before reading again.
@@ -1630,13 +1673,13 @@ async fn serve_conn<R>(
     }
 }
 
-/// A parsed `RAFTMSG` command: the sending peer id, the decoded message, what the peer
-/// says about the time, and the number of bytes the command occupied in the buffer.
-type ParsedRaftMsg = (NodeId, ironcache_raft::RaftMsg, Option<Times>, usize);
+/// A parsed `RAFTMSG` command: the sending peer id, the decoded message, what is on its
+/// outside, and the number of bytes the command occupied in the buffer.
+type ParsedRaftMsg = (NodeId, ironcache_raft::RaftMsg, Envelope, usize);
 
 /// Try to parse one [`RAFTMSG`] command from `buf`.
 ///
-/// Returns `Ok(Some((from, msg, times, consumed)))` when a full, well-formed RAFTMSG command
+/// Returns `Ok(Some((from, msg, envelope, consumed)))` when a full, well-formed RAFTMSG command
 /// is present (with the byte length it occupied), `Ok(None)` when more bytes are
 /// needed, and `Err(())` for a framing error or a command that is not a decodable
 /// RAFTMSG (a non-array, a wrong verb / arity, a non-numeric sender id, or bytes that
@@ -1647,7 +1690,7 @@ fn parse_raftmsg_command(buf: &[u8]) -> Result<Option<ParsedRaftMsg>, ()> {
     let Some((args, consumed)) = parse_command_array(buf)? else {
         return Ok(None);
     };
-    // The verb, the sender id, the encoded message, and perhaps the times.
+    // The verb, the sender id, the encoded message, and the envelope, which version 0.1.0 leaves out.
     if !(3..=4).contains(&args.len()) || !args[0].eq_ignore_ascii_case(RAFTMSG) {
         return Err(());
     }
@@ -1656,8 +1699,11 @@ fn parse_raftmsg_command(buf: &[u8]) -> Result<Option<ParsedRaftMsg>, ()> {
         .and_then(|s| s.parse().ok())
         .ok_or(())?;
     let msg = decode_raft_msg(&args[2]).ok_or(())?;
-    let times = args.get(3).and_then(|times| Times::from_bytes(times));
-    Ok(Some((NodeId(from_id), msg, times, consumed)))
+    let envelope = match args.get(3) {
+        Some(envelope) => Envelope::from_bytes(envelope).ok_or(())?,
+        None => Envelope::default(),
+    };
+    Ok(Some((NodeId(from_id), msg, envelope, consumed)))
 }
 
 /// A parsed RESP command: its bulk-string args plus the number of bytes it occupied.
@@ -2098,24 +2144,24 @@ mod tests {
         assert_eq!(parse_raftmsg_command(&frame[..frame.len() - 3]), Ok(None));
 
         let parsed = parse_raftmsg_command(&frame).expect("well-formed frame");
-        assert_eq!(parsed, Some((NodeId(2), msg.clone(), None, frame.len())));
+        let nothing = Envelope::default();
+        assert_eq!(parsed, Some((NodeId(2), msg.clone(), nothing, frame.len())));
 
-        // With the times. A later version may say more there, and what is too short says nothing.
-        let times = Times {
-            sent: Some(u64::MAX),
-            is_well: true,
-            known: None,
+        let envelope = Envelope {
+            to: Some(NodeId(3)),
+            address: Some(PeerEndpoint::new("two", 17_002)),
+            times: None,
         };
-        let exact = times.to_bytes();
-        let more = [&exact[..], b"and more"].concat();
-        let words: [(&[u8], Option<Times>); 3] =
-            [(&exact, Some(times)), (&more, Some(times)), (b"less", None)];
-        for (word, times) in words {
-            let frame = encode_command(&[RAFTMSG, from, &encoded, word]);
-            let parsed = parse_raftmsg_command(&frame).expect("well-formed frame");
-            assert_eq!(parsed, Some((NodeId(2), msg.clone(), times, frame.len())));
-        }
-        let frame = encode_command(&[RAFTMSG, from, &encoded, &more, &more]);
+        let bytes = envelope.to_bytes();
+        let frame = encode_command(&[RAFTMSG, from, &encoded, &bytes]);
+        let parsed = parse_raftmsg_command(&frame).expect("well-formed frame");
+        assert_eq!(parsed, Some((NodeId(2), msg, envelope, frame.len())));
+
+        // A part of it is missing, or there is a word too many.
+        let part = &bytes[..bytes.len() - 1];
+        let frame = encode_command(&[RAFTMSG, from, &encoded, part]);
+        assert_eq!(parse_raftmsg_command(&frame), Err(()));
+        let frame = encode_command(&[RAFTMSG, from, &encoded, &bytes, &bytes]);
         assert_eq!(parse_raftmsg_command(&frame), Err(()));
     }
 
@@ -2704,9 +2750,12 @@ mod tests {
                 success: true,
                 match_index: node.raft.storage().last_log_index(),
             };
-            let from = NodeId(2);
-            let times = None;
-            node.take(Event::Inbound { from, msg, times }, node.contact.now());
+            let event = Event::Inbound {
+                from: NodeId(2),
+                msg,
+                envelope: Envelope::default(),
+            };
+            node.take(event, node.contact.now());
             // Tick: the caught-up learner is promoted (PromoteLearner proposed + committed at once).
             let mut tick_effects = Effects::new();
             node.on_membership_tick(node.contact.now(), &mut tick_effects);
@@ -2786,23 +2835,96 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let (inbox, mut events) = mpsc::unbounded_channel();
             let stumbling = Stumbling(Rc::new(Cell::new(2)));
-            tokio::task::spawn_local(run_listener(stumbling, listener, inbox));
+            tokio::task::spawn_local(run_listener(stumbling, listener, NodeId(1), inbox));
 
             let vote = RaftMsg::RequestVoteResp {
                 term: 3,
                 vote_granted: true,
             };
+            // This is what version 0.1.0 sends.
             let link = Link::new(
                 &TokioRuntime::new(),
-                PeerEndpoint::new("127.0.0.1", port),
+                vec![PeerEndpoint::new("127.0.0.1", port)],
                 None,
             );
             link.send(encode_command(&[RAFTMSG, b"7", &encode_raft_msg(&vote)]));
             let event = tokio::time::timeout(Duration::from_secs(30), events.recv()).await;
-            let Ok(Some(Event::Inbound { from, msg, times })) = event else {
+            let Ok(Some(Event::Inbound {
+                from,
+                msg,
+                envelope,
+            })) = event
+            else {
                 panic!("it does not hear the other node");
             };
-            assert_eq!((from, msg, times), (NodeId(7), vote, None));
+            assert_eq!(
+                (from, msg, envelope),
+                (NodeId(7), vote, Envelope::default())
+            );
+        });
+    }
+
+    #[test]
+    fn a_node_refuses_what_is_for_somebody_else() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let vote = RaftMsg::RequestVoteResp {
+                term: 3,
+                vote_granted: true,
+            };
+            let message = |to| {
+                let to = Some(NodeId(to));
+                let (address, times) = (None, None);
+                let envelope = Envelope { to, address, times }.to_bytes();
+                encode_command(&[RAFTMSG, b"7", &encode_raft_msg(&vote), &envelope])
+            };
+            let (mut places, mut events) = (Vec::new(), Vec::new());
+            for me in [1, 2] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                places.push(PeerEndpoint::new("127.0.0.1", port));
+                let (inbox, received) = mpsc::unbounded_channel();
+                events.push(received);
+                let listening = run_listener(TokioRuntime::new(), listener, NodeId(me), inbox);
+                tokio::task::spawn_local(listening);
+            }
+
+            // It says so.
+            let first = ("127.0.0.1", places[0].port);
+            let mut stream = tokio::net::TcpStream::connect(first).await.unwrap();
+            let messages = [message(0xabc), message(1), message(2)].concat();
+            stream.write_all(&messages).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut answers = String::new();
+            stream.read_to_string(&mut answers).await.unwrap();
+            let expected = "-ERR this is node 0000000000000001, not 0000000000000abc\r\n+OK\r\n\
+                            -ERR this is node 0000000000000001, not 0000000000000002\r\n";
+            assert_eq!(answers, expected);
+            events[0].recv().await.unwrap();
+            assert!(events[0].is_empty());
+
+            // So whoever knows both of them finds the right one, even if it has a connection to the other.
+            let link = Link::new(&TokioRuntime::new(), places, None);
+            for to in [1, 2, 1] {
+                link.send(message(to));
+                let [first, second] = &mut events[..] else {
+                    unreachable!();
+                };
+                let (is_first, limit) = (to == 1, Duration::from_secs(30));
+                let arrives = async {
+                    tokio::select! {
+                        Some(_) = first.recv() => true,
+                        Some(_) = second.recv() => false,
+                    }
+                };
+                let which = tokio::time::timeout(limit, arrives).await;
+                assert_eq!(which, Ok(is_first), "{to}");
+            }
         });
     }
 

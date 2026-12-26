@@ -183,6 +183,15 @@ async fn until_it_counts(cluster: &Processes, node: usize, voters: usize) {
     in_time.unwrap_or_else(|_| panic!("node {node} does not count {voters}"));
 }
 
+/// Have `leader` let `node` in, which was started a moment ago. The nodes before it are in the cluster already.
+async fn let_in(cluster: &Processes, leader: usize, node: usize) {
+    // It is asked who it is, so it has to be there.
+    drop(cluster.nodes[node].client().await);
+    let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[node].port);
+    change(&mut cluster.nodes[leader].client().await, meet).await;
+    until_it_counts(cluster, leader, node + 1).await;
+}
+
 /// Otherwise nodes with different configurations would count different majorities, and two of them could decide at the
 /// same time.
 #[test]
@@ -197,10 +206,7 @@ fn only_the_members_have_a_vote_whatever_the_configurations_say() {
             cluster.nodes[node].start();
         }
         for node in [3, 4] {
-            drop(cluster.nodes[node].client().await);
-            let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[node].port);
-            change(&mut cluster.nodes[first].client().await, meet).await;
-            until_it_counts(&cluster, first, node + 1).await;
+            let_in(&cluster, first, node).await;
         }
         // Somebody writes the other two into the configuration of a node, although they have not been let in.
         let other = (first + 1) % 3;
@@ -245,11 +251,7 @@ fn nodes_that_have_joined_find_the_others_whoever_leads_them() {
         for node in [3, 4] {
             cluster.add(1);
             cluster.nodes[node].start();
-            drop(cluster.nodes[node].client().await);
-            // Only the leader can let somebody in, and it asks the new node who it is.
-            let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[node].port);
-            change(&mut cluster.nodes[first].client().await, meet).await;
-            assert_eq!(one_leader(&cluster, &[0, node], None).await, first);
+            let_in(&cluster, first, node).await;
         }
         // The first one is a primary with a replica, so it needs the others.
         let mut client = cluster.nodes[3].client().await;
@@ -283,6 +285,40 @@ fn nodes_that_have_joined_find_the_others_whoever_leads_them() {
             cluster.nodes[node].start();
         }
         one_leader(&cluster, &left[1..], None).await;
+    });
+}
+
+#[test]
+fn a_node_can_follow_a_leader_that_it_has_never_heard_of() {
+    run(async {
+        let begins_with: [(usize, &[[u16; 2]]); 3] = [(1, ALL), (1, &[]), (1, &[])];
+        // The state of the cluster takes many messages, and each of them needs an answer.
+        let settings = "raft_snapshot_threshold = 2\nraft_snapshot_chunk_bytes = 1000";
+        let mut cluster = Processes::new("strangers", settings, &begins_with);
+        cluster.start().await;
+        let first = one_leader(&cluster, &[0, 1, 2], None).await;
+        let away = (first + 1) % 3;
+        cluster.nodes[away].kill();
+        for node in [3, 4] {
+            cluster.add(1);
+            cluster.nodes[node].start();
+            let_in(&cluster, first, node).await;
+        }
+        until_it_counts(&cluster, 3, 5).await;
+        until_it_counts(&cluster, 4, 5).await;
+
+        // Now one of these two has to lead the cluster, and needs the vote of the one that was away.
+        for node in (0..3).filter(|&node| node != away) {
+            cluster.nodes[node].kill();
+        }
+        cluster.nodes[away].start();
+        let next = one_leader(&cluster, &[away, 3, 4], None).await;
+
+        // The configuration of a new node names only those with which the cluster has begun.
+        cluster.add(1);
+        cluster.nodes[5].start();
+        let_in(&cluster, next, 5).await;
+        until_it_counts(&cluster, 5, 6).await;
     });
 }
 

@@ -12,22 +12,30 @@
 //!
 //! # Where the other nodes are
 //!
-//! A node knows some of the others from its configuration, but not those that have joined later (`CLUSTER MEET`). The log
-//! has the address of each of them ([`RaftClusterBusNode::endpoint_of`]). Every node has to be able to find them there, and
-//! not only the one that has let them in: any node may have to lead the cluster, or need just this vote.
+//! Every node has to find all the others: any of them may have to lead the cluster one day, or need just this vote. There are
+//! three ways to know where a node is ([`RaftClusterBusNode::places_of`]):
+//!
+//! - It says so itself, with every message ([`Envelope`]). But until it does, after a start for example, nobody knows.
+//! - The configuration has the nodes with which the cluster has begun. It is as old as the last start.
+//! - The log has the address of each node that has joined later (`CLUSTER MEET`), once it has arrived here.
+//!
+//! None of them is always right, so they are tried one after the other, until there is an answer from the right node.
 
 use core::time::Duration;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use ironcache_clusterbus::{
     BusError, ClusterSecurity, PeerConn, PeerEndpoint, Reply, bus_port, encode_command,
 };
+use ironcache_env::Monotonic;
 use ironcache_raft::{
     ConfigCmd, EntryPayload, LogEntry, NodeId, RaftMsg, RaftStorage, StateMachine,
 };
 use ironcache_runtime::Runtime;
 use tokio::sync::mpsc;
 
-use crate::{RAFTMSG, RaftClusterBusNode, Times, encode_raft_msg, node_id_from_announce};
+use crate::{Envelope, RAFTMSG, RaftClusterBusNode, encode_raft_msg, node_id_from_announce};
 
 /// So many messages can wait for one node. They go together as soon as the ones before them are confirmed, so there are
 /// never many, unless the node hangs. Then it has no use for them any more when it is back.
@@ -42,6 +50,10 @@ const BYTES_PER_SECOND: usize = 1024 * 1024;
 
 /// How long to wait after an attempt that has failed.
 pub(crate) const PAUSE: Duration = Duration::from_millis(100);
+
+/// A node remembers of so many others what they have said about their address. There are never so many in a cluster, but
+/// anybody could say that.
+const MOST_TOLD: usize = 1_000;
 
 /// What did not work the last time. The next attempts fail for the same reason, many of them in a second, and the log is
 /// to say it once.
@@ -78,55 +90,84 @@ where
         self.raft.voters().contains(&node) || self.raft.learners().contains(&node)
     }
 
-    /// Where `node` listens: as the configuration says, or as the cluster has agreed on when the node has joined.
-    pub(crate) fn endpoint_of(&self, node: NodeId) -> Option<PeerEndpoint> {
-        if let Some(endpoint) = self.peers.get(&node) {
-            return Some(endpoint.clone());
+    /// `node` says that the others can reach it at `address`.
+    pub(crate) fn note_address(&mut self, node: NodeId, address: PeerEndpoint) {
+        if self.told.len() >= MOST_TOLD && !self.told.contains_key(&node) {
+            // The right ones are here again with their next message.
+            self.told.clear();
+            let mut links = core::mem::take(&mut self.links);
+            links.retain(|&node, _| self.is_member(node));
+            self.links = links;
         }
+        self.told.insert(node, address);
+    }
+
+    /// Where `node` can be, what is most likely first: where it says itself, where the configuration says, and what the
+    /// cluster has agreed on when it has joined.
+    pub(crate) fn places_of(&self, node: NodeId) -> Vec<PeerEndpoint> {
         let raft = &self.raft;
         // After a start, a node only knows what of its log is committed when somebody leads the cluster. But that may
         // take the vote of just this other node.
-        let not_applied = || {
-            let entries = raft.storage().entries_from(raft.last_applied() + 1);
-            entries
-                .iter()
-                .rev()
-                .find_map(|entry| address_in(entry, node))
-        };
-        let address = raft.state_machine().address_of(node);
-        let (host, port) = address.or_else(not_applied)?;
-        Some(PeerEndpoint::new(host, bus_port(port)))
+        let not_applied = raft.storage().entries_from(raft.last_applied() + 1);
+        let joined = not_applied
+            .iter()
+            .rev()
+            .map(|entry| address_in(entry, node));
+        let joined = joined.chain([raft.state_machine().address_of(node)]);
+        let joined = joined
+            .flatten()
+            .map(|(host, port)| PeerEndpoint::new(host, bus_port(port)));
+
+        let mut places = Vec::new();
+        let known = [self.told.get(&node), self.peers.get(&node)];
+        for place in known.into_iter().flatten().cloned().chain(joined) {
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        places
     }
 
     /// Whether there is a way to `node`.
     pub(crate) fn can_reach(&self, node: NodeId) -> bool {
-        self.endpoint_of(node).is_some() || self.links.contains_key(&node)
+        self.links.contains_key(&node) || !self.places_of(node).is_empty()
+    }
+
+    /// What goes with `msg` to `to`.
+    pub(crate) fn envelope_for(&self, to: NodeId, msg: &RaftMsg, now: Monotonic) -> Envelope {
+        Envelope {
+            to: Some(to),
+            address: self.address.clone(),
+            times: self.times_for(to, msg, now),
+        }
     }
 
     /// Send `msg` to `to`. It goes its way in the background, and nobody hears whether it arrives:
     /// Raft says again whatever still matters.
     pub(crate) fn send_to_peer(&mut self, to: NodeId, msg: &RaftMsg) {
-        let times = self.times_for(to, msg, self.contact.now());
-        // A node that was removed can come back at another address. But as long as nobody knows a new one, the old one is
-        // right: `CLUSTER FORGET` removes a node from the table first, and only then it loses its vote.
-        if let Some(endpoint) = self.endpoint_of(to) {
-            let link = self.links.get(&to);
-            if link.is_none_or(|link| link.node != endpoint) {
-                let link = Link::new(&self.rt, endpoint, self.security.clone());
-                self.links.insert(to, link);
+        let places = self.places_of(to);
+        if let Some(link) = self.links.get(&to) {
+            // `CLUSTER FORGET` removes a node from the table first, and only then it loses its vote. So as long as nobody
+            // knows where it is now, the last thing that somebody knew is right.
+            if !places.is_empty() {
+                link.places.replace(places);
             }
+        } else if !places.is_empty() {
+            let link = Link::new(&self.rt, places, self.security.clone());
+            self.links.insert(to, link);
         }
         let Some(link) = self.links.get(&to) else {
             return;
         };
-        // The RAFTMSG command: verb, OUR id as decimal, the encoded message bytes, the times.
         let self_id = self.raft.id().0.to_string();
         let encoded = encode_raft_msg(msg);
-        let times = times.map(Times::to_bytes);
-        let mut words: Vec<&[u8]> = vec![RAFTMSG, self_id.as_bytes(), &encoded];
-        words.extend(times.as_ref().map(<[u8; Times::LEN]>::as_slice));
-
-        link.send(encode_command(&words));
+        let envelope = self.envelope_for(to, msg, self.contact.now()).to_bytes();
+        link.send(encode_command(&[
+            RAFTMSG,
+            self_id.as_bytes(),
+            &encoded,
+            &envelope,
+        ]));
     }
 }
 
@@ -148,13 +189,18 @@ fn address_in(entry: &LogEntry, node: NodeId) -> Option<(String, u16)> {
 
 /// The way to one other node.
 pub(crate) struct Link {
-    node: PeerEndpoint,
+    /// Where the node can be. The task looks here whenever it needs a new connection.
+    places: Rc<RefCell<Vec<PeerEndpoint>>>,
     messages: mpsc::Sender<Vec<u8>>,
 }
 
 impl Link {
-    /// Nothing happens until there is something to send.
-    pub(crate) fn new<R>(rt: &R, node: PeerEndpoint, security: Option<ClusterSecurity>) -> Self
+    /// The way to a node that is at one of these places. Nothing happens until there is something to send.
+    pub(crate) fn new<R>(
+        rt: &R,
+        places: Vec<PeerEndpoint>,
+        security: Option<ClusterSecurity>,
+    ) -> Self
     where
         R: Runtime + Clone + 'static,
         R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
@@ -162,15 +208,17 @@ impl Link {
         R::Error: std::fmt::Display,
     {
         let (messages, waiting) = mpsc::channel(WAITING);
+        let places = Rc::new(RefCell::new(places));
         let way = Way {
             rt: rt.clone(),
-            node: node.clone(),
+            places: Rc::clone(&places),
+            last: None,
             security,
             waiting,
             connection: None,
         };
         rt.spawn_on_shard(way.run());
-        Link { node, messages }
+        Link { places, messages }
     }
 
     /// Send this command, which [`ironcache_clusterbus::encode_command`] has written, as soon as possible. Nobody hears
@@ -184,10 +232,14 @@ impl Link {
 /// The task of a [`Link`]. It ends with it.
 struct Way<R: Runtime> {
     rt: R,
-    /// The host is looked up again for every new connection: a node can come back with another address.
-    node: PeerEndpoint,
+    /// Where the node can be. A host is looked up again for every new connection: a node can come back with another
+    /// address.
+    places: Rc<RefCell<Vec<PeerEndpoint>>>,
+    /// Where it was the last time.
+    last: Option<PeerEndpoint>,
     security: Option<ClusterSecurity>,
     waiting: mpsc::Receiver<Vec<u8>>,
+    /// To the node at that place.
     connection: Option<PeerConn<R>>,
 }
 
@@ -199,7 +251,6 @@ where
     R::Error: std::fmt::Display,
 {
     async fn run(mut self) {
-        let node = format!("{}:{}", self.node.host, self.node.port);
         let mut trouble = Trouble::default();
         while let Some(mut messages) = self.waiting.recv().await {
             let mut count = 1;
@@ -210,11 +261,13 @@ where
             match self.pass_on(messages, count).await {
                 Ok(()) => {
                     if trouble.end() {
+                        let node = self.name();
                         tracing::info!(node, "raft cluster-bus: another node can be reached again");
                     }
                 }
                 Err(why) => {
                     if trouble.note(&why) {
+                        let node = self.name();
                         tracing::warn!(
                             node,
                             why,
@@ -230,7 +283,11 @@ where
 
     /// Send these messages, and wait until the other node has confirmed all of them.
     async fn pass_on(&mut self, messages: Vec<u8>, count: usize) -> Result<(), String> {
-        if let Some(connection) = self.connection.take() {
+        // If the place is not among them any more, the node is somewhere else now.
+        let is_there = |last| self.places.borrow().contains(last);
+        let is_there = self.last.as_ref().is_some_and(is_there);
+        let connection = self.connection.take().filter(|_| is_there);
+        if let Some(connection) = connection {
             match self.send_on(connection, messages.clone(), count).await {
                 Ok(()) => return Ok(()),
                 // It hangs, or is gone. The next messages find that out with another connection.
@@ -242,8 +299,44 @@ where
                 Err(_) => {}
             }
         }
-        let connecting =
-            PeerConn::connect_endpoint_secure(&self.rt, &self.node, self.security.as_ref());
+        let places = self.places_in_order();
+        let is_only = places.len() == 1;
+        let mut failed = Vec::new();
+        for place in places {
+            match self.try_at(&place, messages.clone(), count).await {
+                Ok(()) => {
+                    self.last = Some(place);
+                    return Ok(());
+                }
+                // The log names the node anyway.
+                Err(why) if is_only => failed.push(why),
+                Err(why) => failed.push(format!("{place}: {why}")),
+            }
+        }
+        Err(failed.join("; "))
+    }
+
+    /// Where the node can be. Where it was the last time, it most likely is again.
+    fn places_in_order(&self) -> Vec<PeerEndpoint> {
+        let mut places = self.places.borrow().clone();
+        places.sort_by_key(|place| Some(place) != self.last.as_ref());
+        places
+    }
+
+    /// What the log calls the node.
+    fn name(&self) -> String {
+        let places = self.places_in_order();
+        places.first().map_or_else(String::new, ToString::to_string)
+    }
+
+    /// Send these messages to the node if it is at this place.
+    async fn try_at(
+        &mut self,
+        place: &PeerEndpoint,
+        messages: Vec<u8>,
+        count: usize,
+    ) -> Result<(), String> {
+        let connecting = PeerConn::connect_endpoint_secure(&self.rt, place, self.security.as_ref());
         let connection = connecting.await.map_err(|why| match why {
             BusError::Secure(why) => format!("the handshake has failed: {why}"),
             why => why.to_string(),
@@ -264,8 +357,11 @@ where
         let confirmed = async {
             connection.send(&self.rt, messages).await?;
             for _ in 0..count {
-                if !matches!(connection.reply(&self.rt).await?, Reply::Simple(_)) {
-                    return Err(BusError::Protocol("a confirmation should be here"));
+                match connection.reply(&self.rt).await? {
+                    Reply::Simple(_) => {}
+                    // It is another node, for example.
+                    Reply::Error(why) => return Err(BusError::Remote(why)),
+                    _ => return Err(BusError::Protocol("a confirmation should be here")),
                 }
             }
             Ok::<(), BusError<R::Error>>(())
@@ -286,7 +382,7 @@ mod tests {
     use super::*;
     use crate::{ConfigSm, Event};
     use ironcache_cluster::SlotMap;
-    use ironcache_env::{Monotonic, SystemEnv};
+    use ironcache_env::SystemEnv;
     use ironcache_raft::{MemStorage, RaftConfig, RaftNode};
     use ironcache_runtime::TokioRuntime;
     use std::collections::{BTreeMap, BTreeSet};
@@ -297,6 +393,9 @@ mod tests {
 
     /// Longer than anything here should take.
     const LONG: Duration = Duration::from_secs(30);
+
+    /// This confirms one message.
+    const OK: &[u8] = b"+OK\r\n";
 
     /// Run this where a link can have its task.
     fn run(test: impl Future<Output = ()>) {
@@ -322,7 +421,10 @@ mod tests {
         let config = RaftConfig::default();
         let raft = RaftNode::with_state_machine(id(1), voters, log, config, ConfigSm::new(map));
         let peers = BTreeMap::from([(id(2), PeerEndpoint::new("two", 17_002))]);
-        RaftClusterBusNode::new(raft, SystemEnv::new(), TokioRuntime::new(), peers).0
+        let mut node =
+            RaftClusterBusNode::new(raft, SystemEnv::new(), TokioRuntime::new(), peers).0;
+        node.set_address(PeerEndpoint::new("one", 17_001));
+        node
     }
 
     /// Node 2 leads the cluster. It has written this command to its log as the entry `index`, and so many entries are
@@ -345,8 +447,11 @@ mod tests {
             entries: vec![entry],
             leader_commit: committed,
         };
-        let (from, times) = (id(2), None);
-        let event = Event::Inbound { from, msg, times };
+        let event = Event::Inbound {
+            from: id(2),
+            msg,
+            envelope: Envelope::default(),
+        };
         node.take(event, Monotonic::ZERO).unwrap();
         assert_eq!(node.raft.commit_index(), committed);
     }
@@ -361,66 +466,227 @@ mod tests {
     }
 
     #[test]
-    fn a_node_that_has_joined_can_be_found_by_everybody() {
+    fn everybody_knows_where_a_node_can_be() {
+        let at = |host: &str, port| [PeerEndpoint::new(host, port)];
         let mut node = node_with(MemStorage::new());
-        let two = PeerEndpoint::new("two", 17_002);
-        assert_eq!(node.endpoint_of(id(2)), Some(two.clone()));
-        assert_eq!(node.endpoint_of(id(3)), None);
+        let two = at("two", 17_002);
+        assert_eq!(node.places_of(id(2)), two);
+        assert_eq!(node.places_of(id(3)), []);
 
-        // This is enough to answer it, whether it is committed or not.
-        let three = Some(PeerEndpoint::new("three", 17_003));
+        // The log is enough to answer a node that has joined, whether that is committed or not.
+        let three = at("three", 17_003);
         hears(&mut node, (1, joined("three", 7003)), 0);
-        assert_eq!(node.endpoint_of(id(3)), three);
-        assert_eq!(node.endpoint_of(id(4)), None);
+        assert_eq!(node.places_of(id(3)), three);
+        assert_eq!(node.places_of(id(4)), []);
         let mut again = node_with(node.raft.storage().clone());
-        assert_eq!(again.endpoint_of(id(3)), three);
+        assert_eq!(again.places_of(id(3)), three);
         for node in [&mut node, &mut again] {
             // Another address does not change anything as long as the node is known.
             hears(node, (2, joined("elsewhere", 9003)), 2);
-            assert_eq!(node.endpoint_of(id(3)), three);
+            assert_eq!(node.places_of(id(3)), three);
             hears(node, (3, ConfigCmd::RemoveNode { id: name(3) }), 3);
-            assert_eq!(node.endpoint_of(id(3)), None);
+            assert_eq!(node.places_of(id(3)), []);
             hears(node, (4, joined("elsewhere", 9003)), 4);
-            let elsewhere = PeerEndpoint::new("elsewhere", 19_003);
-            assert_eq!(node.endpoint_of(id(3)), Some(elsewhere));
-            // The configuration comes first.
-            assert_eq!(node.endpoint_of(id(2)), Some(two.clone()));
+            let elsewhere = at("elsewhere", 19_003);
+            assert_eq!(node.places_of(id(3)), elsewhere);
+            assert_eq!(node.places_of(id(2)), two);
+
+            // What a node says itself comes first, and the last word counts.
+            for said in [at("moved", 17_002), at("two", 17_002), at("moved", 17_003)] {
+                node.note_address(id(2), said[0].clone());
+                node.note_address(id(3), said[0].clone());
+                let mut expected = [&said[..], &two].concat();
+                expected.dedup();
+                assert_eq!(node.places_of(id(2)), expected);
+                assert_eq!(node.places_of(id(3)), [&said[..], &elsewhere].concat());
+            }
         }
+    }
+
+    /// Something to say, and all that goes over the line for that if node 1 says it to `to`.
+    fn a_vote_for(to: NodeId) -> (RaftMsg, Vec<u8>) {
+        let msg = RaftMsg::PreVoteResp {
+            term: 1,
+            vote_granted: true,
+        };
+        let envelope = Envelope {
+            to: Some(to),
+            address: Some(PeerEndpoint::new("one", 17_001)),
+            times: None,
+        };
+        let bytes = encode_command(&[
+            RAFTMSG,
+            id(1).0.to_string().as_bytes(),
+            &encode_raft_msg(&msg),
+            &envelope.to_bytes(),
+        ]);
+        (msg, bytes)
+    }
+
+    /// Exactly this is what comes next. `answer` goes back.
+    async fn gets(stream: &mut TcpStream, expected: &[u8], answer: &[u8]) {
+        let mut received = vec![0; expected.len()];
+        timeout(LONG, stream.read_exact(&mut received))
+            .await
+            .expect("nothing comes")
+            .unwrap();
+        assert_eq!(received, expected);
+        stream.write_all(answer).await.unwrap();
     }
 
     #[test]
     fn a_node_that_was_removed_can_come_back_at_another_address() {
         run(async {
             let mut node = node_with(MemStorage::new());
-            let msg = RaftMsg::PreVoteResp {
-                term: 1,
-                vote_granted: true,
-            };
-            let from = id(1).0.to_string();
-            let expected = encode_command(&[RAFTMSG, from.as_bytes(), &encode_raft_msg(&msg)]);
+            let (msg, bytes) = a_vote_for(id(3));
+            let mut open = Vec::new();
             for index in [1, 3] {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let (listener, _) = another_node().await;
                 // Its clients use another port than the other nodes.
                 let port = listener.local_addr().unwrap().port() - 10_000;
                 hears(&mut node, (index, joined("127.0.0.1", port)), index);
                 node.send_to_peer(id(3), &msg);
                 let mut stream = accept(&listener).await;
+                gets(&mut stream, &bytes, OK).await;
                 // It may have a vote for a little longer than it is known.
                 let removed = ConfigCmd::RemoveNode { id: name(3) };
                 hears(&mut node, (index + 1, removed), index + 1);
                 assert!(node.can_reach(id(3)));
                 node.send_to_peer(id(3), &msg);
-                for _ in 0..2 {
-                    let mut received = vec![0; expected.len()];
-                    timeout(LONG, stream.read_exact(&mut received))
-                        .await
-                        .expect("nothing comes")
-                        .unwrap();
-                    assert_eq!(received, expected);
-                    confirm(&mut stream, 1).await;
-                }
+                gets(&mut stream, &bytes, OK).await;
+                // At the old address somebody would still listen.
+                open.push(stream);
             }
             assert!(!node.can_reach(id(4)));
+        });
+    }
+
+    #[test]
+    fn a_stranger_gets_an_answer_where_it_says_that_it_is() {
+        run(async {
+            let mut node = node_with(MemStorage::new());
+            for stranger in [5, 6] {
+                let (listener, _) = another_node().await;
+                let port = listener.local_addr().unwrap().port();
+                // This node does not know it, but it has joined while this one was away, and needs its vote now.
+                let event = Event::Inbound {
+                    from: id(stranger),
+                    msg: RaftMsg::PreVote {
+                        term: 1,
+                        candidate: id(stranger),
+                        last_log_index: 0,
+                        last_log_term: 0,
+                    },
+                    envelope: Envelope {
+                        to: Some(id(1)),
+                        address: Some(PeerEndpoint::new("127.0.0.1", port)),
+                        times: None,
+                    },
+                };
+                let effects = node.take(event, Monotonic::ZERO).unwrap();
+                let (vote, bytes) = a_vote_for(id(stranger));
+                assert_eq!(effects.sends, [(id(stranger), vote)]);
+                node.tell(effects);
+                gets(&mut accept(&listener).await, &bytes, OK).await;
+            }
+        });
+    }
+
+    #[test]
+    fn strangers_can_not_fill_the_memory() {
+        run(async {
+            let mut node = node_with(MemStorage::new());
+            let (msg, _) = a_vote_for(id(2));
+            node.send_to_peer(id(2), &msg);
+            for number in 0..3 * MOST_TOLD as u64 {
+                let (stranger, place) = (NodeId(number), PeerEndpoint::new("nowhere", 1));
+                node.note_address(stranger, place.clone());
+                node.send_to_peer(stranger, &msg);
+                assert_eq!(node.places_of(stranger), [place]);
+                assert!(node.told.len() <= MOST_TOLD);
+                assert!(node.links.len() <= MOST_TOLD + 1);
+                // This one is a member.
+                assert!(node.links.contains_key(&id(2)));
+            }
+        });
+    }
+
+    #[test]
+    fn a_node_is_found_at_any_of_its_places() {
+        run(async {
+            // At the first place there is nobody, at the second somebody else.
+            let (nobody, _) = another_node().await;
+            let (other, _) = another_node().await;
+            let (node, _) = another_node().await;
+            let place = |listener: &TcpListener| {
+                PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port())
+            };
+            let places = vec![place(&nobody), place(&other), place(&node)];
+            drop(nobody);
+            let wrong = b"-ERR this is another node\r\n";
+
+            let link = Link::new(&TokioRuntime::new(), places.clone(), None);
+            link.send(message(0));
+            gets(&mut accept(&other).await, &message(0), wrong).await;
+            let mut stream = accept(&node).await;
+            gets(&mut stream, &message(0), OK).await;
+            link.send(message(1));
+            gets(&mut stream, &message(1), OK).await;
+
+            // It has been started again. This time the others are not asked first.
+            drop(stream);
+            link.send(message(2));
+            let mut stream = accept(&node).await;
+            gets(&mut stream, &message(2), OK).await;
+            assert!(timeout(PAUSE, other.accept()).await.is_err());
+
+            // Now it is where the other one was. The connection to its old place would still work.
+            link.places.replace(places[..2].to_vec());
+            link.send(message(3));
+            gets(&mut accept(&other).await, &message(3), OK).await;
+        });
+    }
+
+    #[test]
+    fn it_says_why_a_node_can_not_be_reached() {
+        run(async {
+            let (first, _) = another_node().await;
+            let (second, _) = another_node().await;
+            let place = |listener: &TcpListener| {
+                PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port())
+            };
+            let both = [place(&first), place(&second)];
+            let refuse = async |listener: &TcpListener, why: &str| {
+                let answer = format!("-ERR {why}\r\n");
+                gets(&mut accept(listener).await, &message(0), answer.as_bytes()).await;
+            };
+            for count in [1, 2] {
+                let mut way = Way {
+                    rt: TokioRuntime::new(),
+                    places: Rc::new(RefCell::new(both[..count].to_vec())),
+                    last: None,
+                    security: None,
+                    waiting: mpsc::channel(1).1,
+                    connection: None,
+                };
+                let answers = async {
+                    refuse(&first, "no").await;
+                    if count == 2 {
+                        refuse(&second, "not here").await;
+                    }
+                };
+                let (passed_on, ()) = tokio::join!(way.pass_on(message(0), 1), answers);
+                let [first, second] = &both;
+                let expected = match count {
+                    1 => "the other node says: ERR no".to_owned(),
+                    _ => format!(
+                        "{first}: the other node says: ERR no; \
+                         {second}: the other node says: ERR not here"
+                    ),
+                };
+                assert_eq!(passed_on, Err(expected));
+                assert_eq!(way.name(), first.to_string());
+            }
         });
     }
 
@@ -429,7 +695,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let node = PeerEndpoint::new("127.0.0.1", port);
-        let link = Link::new(&TokioRuntime::new(), node, None);
+        let link = Link::new(&TokioRuntime::new(), vec![node], None);
         (listener, link)
     }
 
@@ -462,7 +728,7 @@ mod tests {
     }
 
     async fn confirm(stream: &mut TcpStream, count: usize) {
-        stream.write_all(&b"+OK\r\n".repeat(count)).await.unwrap();
+        stream.write_all(&OK.repeat(count)).await.unwrap();
     }
 
     #[test]
