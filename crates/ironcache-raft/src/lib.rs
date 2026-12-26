@@ -232,6 +232,8 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     /// before there is an election) and on the higher-term step-down (the new leader is not
     /// yet known). So a node that is cut off from the others knows no leader.
     leader_id: Option<NodeId>,
+    /// See [`contradicted_by`](RaftNode::contradicted_by).
+    contradicted_by: Option<(NodeId, u64)>,
     /// Timing parameters.
     config: RaftConfig,
     /// Persistent state (term, vote, log).
@@ -346,6 +348,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             last_leader_contact: None,
             quorum_contact: BTreeMap::new(),
             leader_id: None,
+            contradicted_by: None,
             config,
             storage,
             commit_index,
@@ -407,6 +410,17 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     #[must_use]
     pub fn leader_id(&self) -> Option<NodeId> {
         self.leader_id
+    }
+
+    /// The leader that has another entry in its log where this node knows that its own one is committed, and
+    /// where that is. This node does not follow such a leader.
+    ///
+    /// What is committed never changes. So this only happens if nodes have lost something that they had
+    /// confirmed: somebody has put an older log back, or none. Nobody can tell from here on which side that
+    /// was. It is forgotten once this node agrees with a leader again.
+    #[must_use]
+    pub fn contradicted_by(&self) -> Option<(NodeId, u64)> {
+        self.contradicted_by
     }
 
     /// This node's id.
@@ -984,8 +998,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///
     ///    What is COMMITTED is the same for every leader. So nothing up to `commit_index` is
     ///    ever written again, also not if a message was on its way for so long that the entries in it
-    ///    are compacted away by now. If one of them is another one there, then these two nodes
-    ///    have never been in the same cluster, and there is no answer.
+    ///    are compacted away by now. If one of them is another one there, or the leader does not have it,
+    ///    then there is no answer ([`contradicted_by`](RaftNode::contradicted_by)).
     /// 6. RULE 5: set `commit_index = min(leader_commit, index of last new entry)`,
     ///    then drive the apply pipeline. "Index of last new entry" is the index of
     ///    the LAST entry this RPC reconciled into our log (`prev_log_index +
@@ -1025,26 +1039,22 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             return;
         }
 
-        // term == current: a legitimate leader for this term. A candidate concedes.
-        if self.role != Role::Follower {
-            self.step_down_to_follower(out);
+        // Before the consistency check: even a check-failing AppendEntries is proof of a live leader, so this node must
+        // not time out and disrupt it.
+        self.hear_from_leader(leader, now, rng, out);
+
+        // A leader sends all that it has from some place on, and the last one of these entries is from its own term.
+        // What was decided before that term is all below that one. So a log that ends among the older entries that
+        // this node knows to be decided is not a whole one. (An empty message that fits any log is only a sign of life.)
+        let last_new_index = prev_log_index + u64::try_from(entries.len()).unwrap_or(u64::MAX);
+        let is_sign_of_life = last_new_index == 0;
+        if !is_sign_of_life
+            && last_new_index <= self.commit_index
+            && self.storage.term_at(self.commit_index) < current
+        {
+            self.contradicted_by = Some((leader, last_new_index));
+            return;
         }
-        // Recognize the leader: reset the election timer (heard from leader). We do
-        // this BEFORE the consistency check: even a check-failing AppendEntries is
-        // proof of a live current-term leader, so we must not time out and disrupt it.
-        self.arm_election_timer(rng, out);
-        // Record WHO the current-term leader is (HA-9 passive record): this is the very
-        // `leader` field Raft already ships in AppendEntries "so a follower can redirect
-        // clients" (Figure 2). We capture it for proposal-forwarding. It is read by no
-        // decision and changes no effect, so the DST trace is unchanged.
-        self.leader_id = Some(leader);
-        // LEADER-STICKINESS / PRE-VOTE freshness (Ongaro section 9.6): stamp the instant we
-        // last heard from a valid current-term leader. A (pre-)vote received within the
-        // minimum election timeout of this is refused, so a disruptive server cannot depose a
-        // healthy leader. A live current-term leader also makes any in-flight pre-vote round
-        // moot, so abort it (no term was burned). Both are decision-inert with pre-vote off.
-        self.last_leader_contact = Some(now);
-        self.pre_votes = None;
 
         // Rule 2: log consistency check. The log must contain an entry at
         // prev_log_index whose term matches prev_log_term. prev_log_index 0 (the
@@ -1053,7 +1063,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let term_there = self.storage.term_at(prev_log_index);
         let is_committed = prev_log_index <= self.commit_index;
         if term_there != prev_log_term && !(is_committed && term_there == 0) {
-            if !is_committed {
+            if is_committed {
+                self.contradicted_by = Some((leader, prev_log_index));
+            } else {
                 out.send(
                     leader,
                     RaftMsg::AppendEntriesResp {
@@ -1077,7 +1089,13 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // The 1-based log index this incoming entry would occupy.
             let idx = prev_log_index + 1 + u64::try_from(i).unwrap_or(u64::MAX);
             let existing_term = self.storage.term_at(idx);
-            let is_there = existing_term == entry.term;
+            // Of each term there is only one entry at the same place, unless a node has lost its log, and
+            // has voted once more in that term.
+            let is_there = existing_term == entry.term
+                && self
+                    .storage
+                    .entry_at(idx)
+                    .is_none_or(|there| there == *entry);
             if !is_there && idx > self.commit_index {
                 if existing_term != 0 {
                     // Rule 3: conflict (same index, different term). Truncate from here
@@ -1091,9 +1109,10 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 break;
             }
             if !is_there && existing_term != 0 {
+                self.contradicted_by = Some((leader, idx));
                 return;
             }
-            // Same index, same term: identical (Log Matching). Already present; skip.
+            // Already present, or compacted away; skip.
             append_from = i + 1;
         }
         let appended = append_from < entries.len();
@@ -1115,7 +1134,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
         // Rule 5: advance commit_index toward leader_commit, capped at the index of
         // the last entry THIS RPC vouched for (prev_log_index + entries.len()).
-        let last_new_index = prev_log_index + u64::try_from(entries.len()).unwrap_or(u64::MAX);
         if leader_commit > self.commit_index {
             let new_commit = leader_commit.min(last_new_index);
             if new_commit > self.commit_index {
@@ -1137,6 +1155,10 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         {
             self.note_caught_up();
         }
+        // If this entry was there to compare it.
+        if self.storage.term_at(last_new_index) != 0 {
+            self.contradicted_by = None;
+        }
 
         out.send(
             leader,
@@ -1149,6 +1171,25 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 match_index: last_new_index,
             },
         );
+    }
+
+    /// The leader of the current term has sent something, so it is alive. A candidate concedes (Figure 2, "Candidates"), and
+    /// the election timer begins anew. For a while nobody gets a vote from this node
+    /// ([`leader_is_fresh`](RaftNode::leader_is_fresh), Ongaro section 9.6), and it does not ask for any either.
+    fn hear_from_leader(
+        &mut self,
+        leader: NodeId,
+        now: Monotonic,
+        rng: &mut dyn RaftRng,
+        out: &mut Effects,
+    ) {
+        if self.role != Role::Follower {
+            self.step_down_to_follower(out);
+        }
+        self.arm_election_timer(rng, out);
+        self.leader_id = Some(leader);
+        self.last_leader_contact = Some(now);
+        self.pre_votes = None;
     }
 
     /// APPENDENTRIES response handler (Figure 2, "Leaders": on AppendEntries
@@ -1409,6 +1450,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // We are the leader for this term (HA-9 passive record): a forwarded proposal
         // routed here proposes locally rather than chaining. A record only.
         self.leader_id = Some(self.id);
+        self.contradicted_by = None;
         out.cancel_timer(ELECTION_TIMEOUT);
 
         // Initialize leader replication state for every peer (Figure 2, "Leaders":
@@ -1899,22 +1941,14 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             return;
         }
 
-        // term == current: a legitimate leader. A candidate concedes; reset the timer
-        // (we heard from the leader) and record it - the same recognize-leader path
-        // AppendEntries uses.
-        if self.role != Role::Follower {
-            self.step_down_to_follower(out);
-        }
-        self.arm_election_timer(rng, out);
-        self.leader_id = Some(leader_id);
-        // Leader-stickiness / pre-vote freshness: an InstallSnapshot is also proof of a live
-        // current-term leader (the same recognize-leader path AppendEntries uses), so stamp
-        // last-contact and abort any in-flight pre-vote round. Inert with pre-vote off.
-        self.last_leader_contact = Some(now);
-        self.pre_votes = None;
+        self.hear_from_leader(leader_id, now, rng, out);
 
         // All that it stands for is here already, so there is no need for the other pieces.
         if last_included_index <= self.commit_index {
+            if ![0, last_included_term].contains(&self.storage.term_at(last_included_index)) {
+                self.contradicted_by = Some((leader_id, last_included_index));
+                return;
+            }
             out.send(
                 leader_id,
                 RaftMsg::InstallSnapshotResp {
@@ -2075,6 +2109,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             data,
         );
         self.storage.compact_to(last_included_index);
+        self.contradicted_by = None;
         self.sm.restore(data);
         self.config_baseline = members.clone();
         self.recompute_config_from_log();

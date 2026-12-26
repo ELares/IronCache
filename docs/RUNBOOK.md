@@ -489,6 +489,8 @@ indexed below with the file that emits them. Message text is verbatim.
   may be at more than one address, `why` has the reason for each of them. It is tried again all the time,
   and the log says so again only when the reason changes. For `this node belongs to the cluster ..., not to ...`,
   see [A node of another cluster](#a-node-of-another-cluster).
+- ERROR `raft: the leader has decided something else than what this node knows to be decided, so this node does
+  not follow it` (fields `leader`, `entry`) -> [The leader contradicts a node](#the-leader-contradicts-a-node).
 - WARN `raft cluster-bus: a node of another cluster sends messages to this one, which does not take them`
   (fields `node`, `address`, `its_cluster`, `this_cluster`) -> [A node of another
   cluster](#a-node-of-another-cluster). It says so once for each such node.
@@ -753,6 +755,22 @@ record of a later version at byte <n>`.
 6. Do this with one node at a time. If a majority has lost its log, nobody can give it back to them:
    [Lost raft quorum](#lost-raft-quorum-no-leader), step 6.
 7. A disk that has damaged one file may damage others. Look for its errors in the log of the system.
+
+### The leader contradicts a node
+Symptom: a raft-mode node logs the ERROR `raft: the leader has decided something else than what this node knows
+to be decided, so this node does not follow it`. Its `/readyz` says `raft: the leader contradicts what this node
+knows to be decided`, and after a few seconds its `CLUSTER INFO` says `cluster_state:fail`.
+1. What a majority of the nodes has decided never changes. So most of the others have lost a part of their logs, and have
+   gone on without it: somebody has put older files back, or has started nodes with an empty log when that was not
+   right ([A damaged log of the cluster](#a-damaged-log-of-the-cluster)), or has gone back to version 0.1.0 on one of the
+   nodes, which cuts off what it can't read (docs/UPGRADE.md, "From an older release").
+2. The node keeps what it knows, and does not hear any more what the others decide. If it has no replicas, it serves its
+   keys as before. If it has, it stops, since one of them may take its place.
+3. **Do not restart it yet.** After a start it may take over what the leader has without a word, and what the others have
+   forgotten is gone for good. First compare `CLUSTER NODES` on this node and on the leader. Where they differ, the
+   others have forgotten a change, or have made another one since. Make those again on the leader that still matter.
+4. Then restart the node. If it says the same thing again, its snapshot has what the others have forgotten. In that case
+   it has to give up its log: [A damaged log of the cluster](#a-damaged-log-of-the-cluster), step 4.
 
 ### A node of another cluster
 Symptom: a raft-mode node logs `raft cluster-bus: a node of another cluster sends messages to this one,

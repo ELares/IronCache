@@ -106,10 +106,18 @@ async fn a_node_gets_its_log_back(name: &str, settings: &str, damaged: &str) {
     let mut client = cluster.nodes[1].client().await;
     assert_eq!(client.ask("SET a 1").await, "+OK");
     drop(client);
-    cluster.nodes[1].stop();
-
     let log = format!("ironcache-raft-{}", cluster.nodes[1].port + 10_000);
     let file = cluster.dir.join("1").join(log + damaged);
+    // It answers before it has written its first snapshot of the log.
+    let is_written = async {
+        while !file.exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let in_time = timeout(AGREEMENT, is_written).await;
+    in_time.unwrap_or_else(|_| panic!("there is no '{}'", file.display()));
+    cluster.nodes[1].stop();
+
     let mut content = std::fs::read(&file).unwrap();
     content[20] ^= 1;
     std::fs::write(&file, content).unwrap();
@@ -142,6 +150,69 @@ fn a_node_with_a_damaged_log_gets_it_from_the_others() {
 fn a_node_with_a_damaged_snapshot_of_the_log_gets_it_from_the_others() {
     let settings = "raft_snapshot_threshold = 1";
     run(a_node_gets_its_log_back("snapshot", settings, ".log.snap"));
+}
+
+/// Somebody has put older logs back on most of the nodes, and they have gone on from there. The third one has stood still
+/// meanwhile, and still knows what they have forgotten.
+#[test]
+fn a_node_says_that_the_others_have_forgotten_something() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("forgotten", "", nodes);
+        cluster.start().await;
+        let logs = [0, 1].map(|node| {
+            let log = format!("ironcache-raft-{}.log", cluster.nodes[node].port + 10_000);
+            cluster.dir.join(node.to_string()).join(log)
+        });
+        let before = logs.each_ref().map(|log| std::fs::read(log).unwrap());
+        let moves = format!("CLUSTER SETSLOT 100 NODE {}", id(1));
+        change(&mut cluster.nodes[0].client().await, moves).await;
+        cluster
+            .until("0 has 0-99 101-8191, 1 has 100 8192-16383, 2 has nothing")
+            .await;
+
+        cluster.nodes[2].freeze();
+        for (node, log, before) in [(0, &logs[0], &before[0]), (1, &logs[1], &before[1])] {
+            cluster.nodes[node].kill();
+            std::fs::write(log, before).unwrap();
+            cluster.nodes[node].start();
+        }
+        one_leader(&cluster, &[0, 1], None).await;
+        cluster.nodes[2].thaw();
+        let says_it = async {
+            while !cluster.nodes[2].readiness().await.contains("contradicts") {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, says_it).await;
+        in_time.expect("it says nothing");
+        assert!(cluster.log(2).contains("The leader contradicts a node"));
+        let mut client = cluster.nodes[2].client().await;
+        let is_well = async {
+            while client
+                .ask("CLUSTER INFO")
+                .await
+                .contains("cluster_state:ok")
+            {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, is_well).await;
+        in_time.expect("it says that all is well");
+
+        // It has to take over what the others have.
+        change(
+            &mut cluster.nodes[0].client().await,
+            "CLUSTER SETSLOT 0 STABLE",
+        )
+        .await;
+        cluster.nodes[2].stop();
+        cluster.joins_again(2);
+        cluster.nodes[2].start();
+        cluster
+            .until("0 has 0-8191, 1 has 8192-16383, 2 has nothing")
+            .await;
+    });
 }
 
 /// Which node leads the cluster, as this one sees it.

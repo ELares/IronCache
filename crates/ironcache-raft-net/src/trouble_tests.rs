@@ -327,6 +327,7 @@ impl Made {
             let has = node.storage().has.clone();
             return self.start(id, has);
         }
+        assert_eq!(node.contradicted_by(), None, "nobody forgets anything");
         for op in out.timer_ops {
             let (timer, after) = match op {
                 TimerOp::Set { token, after } => (token, Some(after)),
