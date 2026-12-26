@@ -116,6 +116,8 @@ fn latest_term(own: u64) -> u64 {
 pub mod codec;
 pub use codec::{decode_raft_msg, encode_raft_msg};
 
+mod entry;
+
 mod contact;
 use contact::{Contact, Heard, Word};
 pub use contact::{IsAtWork, Times};
@@ -1829,7 +1831,7 @@ mod tests {
 
     use crate::codec::MOST;
     use ironcache_clusterbus::encode_command;
-    use ironcache_raft::{ConfigCmd, FoundingNode, Members, MembershipChange, RaftMsg};
+    use ironcache_raft::{ConfigCmd, Members, MembershipChange, RaftMsg};
 
     /// A single round-trip assertion: encode then decode must reproduce the input
     /// byte-for-byte (PartialEq over the whole `RaftMsg`).
@@ -1968,7 +1970,7 @@ mod tests {
             leader: NodeId(3),
             prev_log_index: 4,
             prev_log_term: 5,
-            entries: every_payload_kind_entries(),
+            entries: crate::entry::tests::every_kind_of_entry(),
             leader_commit: 11,
         });
 
@@ -2036,229 +2038,6 @@ mod tests {
             installed: false,
             next_offset: 256 * 1024,
         });
-    }
-
-    /// A log-entry vector exercising every [`EntryPayload`] shape, including every
-    /// [`ConfigCmd`] variant inside a `Config` payload. Factored out of the round-trip
-    /// test so each stays under the line cap and the payload taxonomy is named once.
-    // A flat builder enumerating one entry per payload/ConfigCmd shape; it is intentionally long
-    // (it names the whole taxonomy in one place) and grows by one block per new variant.
-    #[allow(clippy::too_many_lines)]
-    fn every_payload_kind_entries() -> Vec<LogEntry> {
-        let founding_node = |digit: &str, port, slots: &[[u16; 2]]| FoundingNode {
-            id: digit.repeat(40),
-            host: format!("node-{digit}.example"),
-            port,
-            slots: slots.to_vec(),
-        };
-        vec![
-            LogEntry {
-                term: 5,
-                index: 5,
-                payload: EntryPayload::Noop,
-            },
-            LogEntry {
-                term: 5,
-                index: 6,
-                payload: EntryPayload::Bytes(b"opaque-client-command".to_vec()),
-            },
-            LogEntry {
-                term: 5,
-                index: 7,
-                payload: EntryPayload::Config(ConfigCmd::AddNode {
-                    id: "1111111111111111111111111111111111111111".to_owned(),
-                    host: "10.0.0.7".to_owned(),
-                    port: 6379,
-                }),
-            },
-            LogEntry {
-                term: 6,
-                index: 8,
-                payload: EntryPayload::Config(ConfigCmd::RemoveNode {
-                    id: "2222222222222222222222222222222222222222".to_owned(),
-                }),
-            },
-            LogEntry {
-                term: 6,
-                index: 9,
-                payload: EntryPayload::Config(ConfigCmd::SetSlotOwner {
-                    slot: 16_383,
-                    node: "3333333333333333333333333333333333333333".to_owned(),
-                }),
-            },
-            LogEntry {
-                term: 7,
-                index: 10,
-                payload: EntryPayload::Config(ConfigCmd::AssignSlots {
-                    node: "4444444444444444444444444444444444444444".to_owned(),
-                    slots: vec![0, 1, 2, 100, 8191, 8192, 16_383],
-                }),
-            },
-            LogEntry {
-                term: 7,
-                index: 11,
-                payload: EntryPayload::Config(ConfigCmd::AssignSlots {
-                    // An empty slot list is a valid (if degenerate) batch.
-                    node: "5555555555555555555555555555555555555555".to_owned(),
-                    slots: vec![],
-                }),
-            },
-            LogEntry {
-                term: 8,
-                index: 12,
-                payload: EntryPayload::Config(ConfigCmd::SetConfigEpoch(u64::MAX)),
-            },
-            LogEntry {
-                term: 8,
-                index: 13,
-                payload: EntryPayload::Config(ConfigCmd::AssignReplica {
-                    node: "6666666666666666666666666666666666666666".to_owned(),
-                    slots: vec![0, 1, 2, 100, 8191, 8192, 16_383],
-                }),
-            },
-            LogEntry {
-                term: 8,
-                index: 14,
-                payload: EntryPayload::Config(ConfigCmd::AssignReplica {
-                    // An empty replica slot list is a valid (if degenerate) batch.
-                    node: "7777777777777777777777777777777777777777".to_owned(),
-                    slots: vec![],
-                }),
-            },
-            LogEntry {
-                term: 9,
-                index: 15,
-                payload: EntryPayload::Config(ConfigCmd::PromoteReplica {
-                    // The slots-then-node wire shape must round-trip byte-for-byte.
-                    slots: vec![0, 1, 2, 100, 8191, 8192, 16_383],
-                    new_primary: "8888888888888888888888888888888888888888".to_owned(),
-                }),
-            },
-            LogEntry {
-                term: 9,
-                index: 16,
-                payload: EntryPayload::Config(ConfigCmd::PromoteReplica {
-                    // An empty promotion slot list is a valid (if degenerate) batch.
-                    slots: vec![],
-                    new_primary: "9999999999999999999999999999999999999999".to_owned(),
-                }),
-            },
-            LogEntry {
-                term: 10,
-                index: 17,
-                payload: EntryPayload::Config(ConfigCmd::SetSlotMigrating {
-                    // HA-6: slot-then-node wire shape must round-trip byte-for-byte (incl. the
-                    // boundary slot 16383).
-                    slot: 16_383,
-                    dest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                }),
-            },
-            LogEntry {
-                term: 10,
-                index: 18,
-                payload: EntryPayload::Config(ConfigCmd::SetSlotImporting {
-                    // HA-6: slot-then-src-then-dest wire shape must round-trip byte-for-byte; the
-                    // distinct src/dest ids prove both string fields decode in order.
-                    slot: 0,
-                    src: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-                    dest: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
-                }),
-            },
-            LogEntry {
-                term: 10,
-                index: 19,
-                payload: EntryPayload::Config(ConfigCmd::SetSlotStable { slot: 8192 }),
-            },
-            LogEntry {
-                term: 10,
-                index: 20,
-                payload: EntryPayload::Config(ConfigCmd::UnassignSlots {
-                    // The inverse of AssignSlots: a length-prefixed slot list with NO node string
-                    // must round-trip byte-for-byte (incl. the boundary slot 16383).
-                    slots: vec![0, 1, 2, 100, 8191, 8192, 16_383],
-                }),
-            },
-            LogEntry {
-                term: 10,
-                index: 21,
-                payload: EntryPayload::Config(ConfigCmd::UnassignSlots {
-                    // An empty UN-assign slot list is a valid (if degenerate) batch.
-                    slots: vec![],
-                }),
-            },
-            // Two ids each: different ones, so that a mix-up would show.
-            LogEntry {
-                term: 10,
-                index: 22,
-                payload: EntryPayload::Config(ConfigCmd::SetPrimary {
-                    node: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                    primary: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
-                }),
-            },
-            LogEntry {
-                term: 10,
-                index: 23,
-                payload: EntryPayload::Config(ConfigCmd::FailOver {
-                    from: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
-                    to: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                    run: Some(u64::MAX - 7),
-                    on_its_own: false,
-                }),
-            },
-            LogEntry {
-                term: 10,
-                index: 24,
-                payload: EntryPayload::Config(ConfigCmd::Serves {
-                    node: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                    run: 1 << 40,
-                    patience: u64::MAX - 1,
-                }),
-            },
-            LogEntry {
-                term: 10,
-                index: 25,
-                payload: EntryPayload::Config(ConfigCmd::Form {
-                    // Nodes with several ranges of slots, with one and with none.
-                    nodes: vec![
-                        founding_node("a", 6379, &[[0, 100], [102, 16_383]]),
-                        founding_node("b", 6380, &[]),
-                        founding_node("c", 65_535, &[[101, 101]]),
-                    ],
-                }),
-            },
-            LogEntry {
-                term: 10,
-                index: 26,
-                payload: EntryPayload::Config(ConfigCmd::Form { nodes: vec![] }),
-            },
-            // HA-3d: a LogEntry of every MembershipChange shape inside a ConfigChange
-            // payload, exercising the new wire discriminant + the one-NodeId tail.
-            LogEntry {
-                term: 11,
-                index: 27,
-                payload: EntryPayload::ConfigChange(MembershipChange::AddVoter(NodeId(5))),
-            },
-            LogEntry {
-                term: 11,
-                index: 28,
-                payload: EntryPayload::ConfigChange(MembershipChange::RemoveVoter(NodeId(3))),
-            },
-            LogEntry {
-                term: 12,
-                index: 29,
-                payload: EntryPayload::ConfigChange(MembershipChange::AddLearner(NodeId(8))),
-            },
-            LogEntry {
-                term: 12,
-                index: 30,
-                payload: EntryPayload::ConfigChange(MembershipChange::PromoteLearner(NodeId(8))),
-            },
-            LogEntry {
-                term: 12,
-                index: 31,
-                payload: EntryPayload::ConfigChange(MembershipChange::RemoveLearner(NodeId(8))),
-            },
-        ]
     }
 
     /// Decode rejects malformed input rather than panicking or fabricating a message:
