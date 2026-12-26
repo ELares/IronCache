@@ -37,6 +37,8 @@ much they have. If one of them has more, that one takes its place.**
   else. Otherwise the greater run counts, and in the same run the greater position.
 - If a replica has more, the primary proposes a failover to it. If not, it writes its new
   run to the log, and serves as soon as it has applied that.
+- Only a replica that has answered within the last second gets the place. Otherwise the
+  slots could go to a node that is gone by now.
 - An automatic failover names the run of the primary that it is about. If the primary
   serves in another one when its turn comes, it has no effect.
 - For a replica that does not answer, the primary waits as long as a replica waits for a

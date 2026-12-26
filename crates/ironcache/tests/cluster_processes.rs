@@ -140,14 +140,25 @@ async fn a_primary_with_two_replicas(name: &str) -> Processes {
         let replicate = format!("CLUSTER REPLICATE {}", id(0));
         change(&mut replica.client().await, replicate).await;
     }
-    cluster.until("0 has 0-16383, 1 copies 0, 2 copies 0").await;
+    cluster.until(&led_by(0)).await;
     cluster
 }
 
-/// Wait until all nodes see the cluster like this, in which `primary` is the only one with slots. Then check that all of
-/// them have what [`set_all`] has written.
-async fn check_all_nodes(cluster: &Processes, view: &str, primary: usize, more: usize) {
-    cluster.until(view).await;
+/// How a cluster of three looks if this node has all slots, and the others copy it.
+fn led_by(primary: usize) -> String {
+    let nodes = (0..3).map(|node| {
+        if node == primary {
+            format!("{node} has 0-16383")
+        } else {
+            format!("{node} copies {primary}")
+        }
+    });
+    nodes.collect::<Vec<_>>().join(", ")
+}
+
+/// Wait until all nodes agree on `primary`. Then check that all of them have what [`set_all`] has written.
+async fn check_all_nodes(cluster: &Processes, primary: usize, more: usize) {
+    cluster.until(&led_by(primary)).await;
     let mut client = cluster.nodes[primary].client().await;
     assert_eq!(client.ask("WAIT 2 15000").await, ":2");
     for node in &cluster.nodes {
@@ -164,23 +175,24 @@ fn a_primary_that_is_back_at_once_gives_way_to_a_replica_with_newer_data() {
         let mut client = cluster.nodes[0].client().await;
         set_all(&mut client, 0).await;
         assert_eq!(client.ask("SAVE").await, "+OK");
-        set_all(&mut client, 1_000_000).await;
-        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
 
-        // Its snapshot is old. If it went on with that, the replicas would copy it.
-        cluster.nodes[0].kill();
-        cluster.nodes[0].start();
-        let view = "0 copies 2, 1 copies 2, 2 has 0-16383";
-        check_all_nodes(&cluster, view, 2, 1_000_000).await;
+        // The first primary has an old snapshot. If it went on with that, the replicas would copy it. The next one has
+        // no snapshot at all.
+        let mut primary = 0;
+        for more in [1_000_000, 2_000_000] {
+            let mut client = cluster.nodes[primary].client().await;
+            set_all(&mut client, more).await;
+            assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+            cluster.nodes[primary].kill();
+            cluster.nodes[primary].start();
 
-        // The next one has no snapshot at all.
-        let mut client = cluster.nodes[2].client().await;
-        set_all(&mut client, 2_000_000).await;
-        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
-        cluster.nodes[2].kill();
-        cluster.nodes[2].start();
-        let view = "0 copies 1, 1 has 0-16383, 2 copies 1";
-        check_all_nodes(&cluster, view, 1, 2_000_000).await;
+            // Both replicas have everything, so either of them will do.
+            let replicas = [1, 2].map(|further| (primary + further) % 3);
+            let views = replicas.map(led_by);
+            let which = cluster.until_one_of(0..3, &[&views[0], &views[1]]).await;
+            primary = replicas[which];
+            check_all_nodes(&cluster, primary, more).await;
+        }
     });
 }
 
@@ -188,11 +200,10 @@ fn a_primary_that_is_back_at_once_gives_way_to_a_replica_with_newer_data() {
 fn a_primary_goes_on_after_a_restart_if_nobody_has_newer_data() {
     run(async {
         let mut cluster = a_primary_with_two_replicas("restart").await;
-        let view = "0 has 0-16383, 1 copies 0, 2 copies 0";
         set_all(&mut cluster.nodes[0].client().await, 0).await;
         cluster.nodes[0].stop();
         cluster.nodes[0].start();
-        check_all_nodes(&cluster, view, 0, 0).await;
+        check_all_nodes(&cluster, 0, 0).await;
 
         // All of them at once. Nobody but the primary has a snapshot.
         let mut client = cluster.nodes[0].client().await;
@@ -204,7 +215,7 @@ fn a_primary_goes_on_after_a_restart_if_nobody_has_newer_data() {
         for node in &mut cluster.nodes {
             node.start();
         }
-        check_all_nodes(&cluster, view, 0, 1_000_000).await;
+        check_all_nodes(&cluster, 0, 1_000_000).await;
     });
 }
 

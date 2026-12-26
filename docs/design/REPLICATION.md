@@ -195,11 +195,12 @@ it asks them first (ADR-0038, `replication/comeback.rs`):
    the number of a *run* and a position in it, or nothing. The run is the one in which the primary was when the copy was
    made. Every start of a server begins a new one with a greater number. The manifest of its own snapshot has the same
    two numbers.
-3. When all have answered, or after `failover_timeout_secs` (at most 10 seconds), it compares. The log says in which run it has served its
-   replicas for the last time. Data from this run is newer than any other, and otherwise the greater run and the greater
-   position count.
+3. When all have answered, or after `failover_timeout_secs` (at most 10 seconds), it compares. The log says in which run
+   it has served its replicas for the last time. Data from this run is newer than any other, and otherwise the greater
+   run and the greater position count.
 4. If a replica has more, the node proposes to give its place to that one, and becomes a replica itself. Otherwise it
-   proposes an entry that says in which run it serves now, and as soon as that is applied, it does.
+   proposes an entry that says in which run it serves now, and as soon as that is applied, it does. It asks again and
+   again until then, and a replica only gets the place if it has just answered, because another one may be gone by now.
 
 A failover that a replica proposes because the primary says nothing names the run that this replica knows. If the
 primary has written another one to the log in the meantime, that failover comes too late, and has no effect. So a
