@@ -78,6 +78,9 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
      nodes may have the same one. They did not look at that. A new cluster with a slot that does not
      exist crashed at every start (it works again with this version, once the configuration is right),
      and a slot that two nodes had went to the second of them.
+   - In raft mode, the port for the other nodes (the port + 10000) is opened at the address in `bind`, like
+     the other two. They took the one that the node has in `cluster_topology`. With `bind = "127.0.0.1"`,
+     which is the default, the others can't connect any more; a warning in the log says so.
 
 2. **The last snapshot committed cleanly.** In a persisted deployment, confirm the most
    recent background save succeeded before you swap, so a warm restart reloads a good

@@ -437,10 +437,13 @@ indexed below with the file that emits them. Message text is verbatim.
   the named `ironcache-raft-<port>.log` plus its `.cfg`/`.snap` sidecars for a fresh
   cluster, or migrate the state (`docs/design/SHUTDOWN.md`). Walkthrough:
   [Raft node refuses to boot](#raft-node-refuses-to-boot-incompatible-node-id-scheme-fresh-cluster-only).
-- ERROR `raft control plane: failed to bind` (fields `listen_addr`, `error`) -- the cluster
-  bus port could not bind (address in use / permissions).
-- ERROR `raft control plane: failed to create data directory` / `failed to open storage`
-  -- the `data_dir` is not writable; fix permissions / the mount.
+- `the port for the other nodes of the cluster: cannot listen on <address>: <reason>` -- the server does not start,
+  because the port for the cluster bus is in use, or `bind` is not an address of this machine.
+- `the cluster's log in '<file>': <reason>` -- the server does not start, because it can't write to its `data_dir`;
+  fix permissions / the mount.
+- WARN `only programs on this machine can reach this node, but the nodes of its cluster are not all on one machine: set
+  bind` (fields `bind`, `host`) -- the others can't connect to this node, and it says `cluster_state:fail` sooner or
+  later. Set `bind` to the address of its machine, or to `0.0.0.0`.
 
 ### Socket activation (`crates/ironcache/src/sockact_log.rs`, `crates/ironcache-runtime/src/bootstrap.rs`)
 - INFO `socket-activation: ADOPTED <n> systemd socket-activation listening fd(s) [<name=fd>...];

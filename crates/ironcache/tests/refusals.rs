@@ -2,8 +2,11 @@
 //! When the program cannot do what it is asked to, it says why and ends with an error. It does not go
 //! on with a part of it.
 
+mod common;
+
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -54,6 +57,41 @@ fn a_second_server_on_the_same_port_does_not_start() {
     let expected = format!("cannot listen on {address}");
     assert!(said.contains(&expected), "{said}");
     first.shutdown_and_join().unwrap();
+}
+
+/// It could serve its clients, but it would not be a part of the cluster.
+#[test]
+fn a_node_of_a_cluster_does_not_start_without_its_port_or_its_log() {
+    let dir = std::env::temp_dir().join(format!("ironcache-refusals-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("node.toml");
+    let port = common::ports_for_nodes(1)[0];
+    let start = |data_dir: &Path| {
+        let id = "a".repeat(40);
+        let text = format!(
+            "port = {port}\nshards = 1\ndata_dir = '{}'\n\
+             cluster_enabled = true\ncluster_mode = 'raft'\ncluster_announce_id = '{id}'\n\
+             [[cluster_topology.nodes]]\n\
+             id = '{id}'\nhost = '127.0.0.1'\nport = {port}\nslots = [[0, 16383]]\n",
+            data_dir.display()
+        );
+        std::fs::write(&config, text).unwrap();
+        let options = ["server", "--metrics-addr", "off", "--config"];
+        error_of(Command::new(PROGRAM).args(options).arg(&config))
+    };
+
+    let taken = TcpListener::bind(("127.0.0.1", port + 10_000)).unwrap();
+    let said = start(&dir.join("data"));
+    let address = taken.local_addr().unwrap();
+    let expected = format!("the other nodes of the cluster: cannot listen on {address}");
+    assert!(said.contains(&expected), "{said}");
+    drop(taken);
+
+    // That is not a folder.
+    let said = start(&config);
+    let expected = format!("the cluster's log in '{}", config.display());
+    assert!(said.contains(&expected), "{said}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

@@ -481,7 +481,7 @@ impl RuntimeBackend {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Address to bind the RESP listener.
+    /// Address to listen on, for clients and for the other nodes of a cluster.
     pub bind: IpAddr,
     /// TCP port for the RESP listener.
     pub port: u16,

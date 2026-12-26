@@ -798,7 +798,11 @@ slots = [[10923, 16383]]
 
 `host` and `port` are what the other nodes connect to, and what every node tells its clients
 (`CLUSTER SLOTS`, `-MOVED`). So clients have to reach the nodes there, too. `bind` only says where
-a node listens.
+a node listens, with all of its three ports (see 2.). It has to be an address of its own machine, or
+`0.0.0.0` for all of them. With the default, `127.0.0.1`, only programs on the same machine reach it, so
+the nodes would not find each other. The address in the topology does not have to be one of the machine
+itself: a router or a container may pass the connections on. If it does so from another `port`, then it
+has to do the same with that one plus 10000, and plus 20000.
 
 **2. Network**: open THREE ports between the hosts -- `6379` (client), `16379`
 (cluster bus, `port + 10000`), `26379` (replication, `port + 20000`) -- plus
