@@ -65,7 +65,9 @@ use std::path::{Path, PathBuf};
 
 use ironcache_raft::{LogEntry, Members, NodeId, RaftStorage, SnapshotMeta};
 
-use crate::entry::{Cursor, get_entry, get_members, put_blob, put_entry, put_members, put_u64};
+use crate::entry::{
+    Cursor, get_entry, get_members_at_end, put_blob, put_entry, put_members_at_end, put_u64,
+};
 
 // Record-kind discriminants (the first body byte). Distinct value space from the wire
 // codec's message discriminants; these tag a PERSISTED MUTATION, not a wire message.
@@ -626,7 +628,8 @@ fn beside(log_path: &Path, suffix: &str) -> PathBuf {
 
 /// Frame a snapshot for the sidecar file: the SAME `[u32 body_len][u32 crc32(body)][body]`
 /// framing as a log record, where `body` is `[u64 last_included_index][u64
-/// last_included_term][blob data][voters][learners]`. The CRC lets a reopen reject a torn
+/// last_included_term][blob data]`, then who the members are
+/// ([`put_members_at_end`]). The CRC lets a reopen reject a torn
 /// snapshot (a crash mid-write, though the atomic rename normally prevents that) and fall
 /// back to no snapshot rather than fabricating one.
 fn encode_snapshot_frame(meta: SnapshotMeta, members: &Members, data: &[u8]) -> Vec<u8> {
@@ -634,7 +637,7 @@ fn encode_snapshot_frame(meta: SnapshotMeta, members: &Members, data: &[u8]) -> 
     put_u64(&mut body, meta.last_included_index);
     put_u64(&mut body, meta.last_included_term);
     put_blob(&mut body, data);
-    put_members(&mut body, members);
+    put_members_at_end(&mut body, members);
     frame(&body)
 }
 
@@ -685,7 +688,7 @@ fn load_snapshot_file(path: &Path) -> io::Result<Option<Snapshot>> {
     let members = if cur.at_end() {
         None
     } else {
-        let members = get_members(&mut cur);
+        let members = get_members_at_end(&mut cur);
         if members.is_none() || !cur.at_end() {
             return Ok(None);
         }
@@ -728,7 +731,7 @@ fn load_old_members(path: &Path) -> io::Result<Option<Members>> {
         return Ok(None);
     };
     let mut cur = Cursor::new(&body);
-    let members = get_members(&mut cur);
+    let members = get_members_at_end(&mut cur);
     Ok(members.filter(|_| cur.at_end()))
 }
 
@@ -895,6 +898,7 @@ mod tests {
     fn members(voters: &[u64], learners: &[u64]) -> Members {
         let nodes = |ids: &[u64]| ids.iter().copied().map(NodeId).collect();
         Members {
+            cluster: 0,
             voters: nodes(voters),
             learners: nodes(learners),
         }
@@ -1412,12 +1416,15 @@ mod tests {
         has(b"state", 3, None);
         let old = members(&[1, 2], &[3]);
         let mut written = Vec::new();
-        put_members(&mut written, &old);
+        put_members_at_end(&mut written, &old);
         std::fs::write(&beside_it, frame(&written)).unwrap();
         let mut storage = has(b"state", 3, Some(&old));
 
         // The next snapshot says it itself. Then the old file does not count any more, and it goes.
-        let new = members(&[1, 2, 3], &[]);
+        let new = Members {
+            cluster: 7,
+            ..members(&[1, 2, 3], &[])
+        };
         storage.save_snapshot(at(5), &new, b"later");
         assert!(!beside_it.exists());
         std::fs::write(&beside_it, frame(&written)).unwrap();

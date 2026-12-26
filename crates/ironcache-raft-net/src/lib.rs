@@ -1988,8 +1988,8 @@ mod tests {
             data: vec![],
             // A zero-length snapshot installs in one empty `done` chunk.
             done: true,
-            // HA-3d: no members at all.
-            members: Members::default(),
+            // A cluster of one node, and an older version that has not given it a number.
+            members: Members::of(BTreeSet::from([NodeId(4)])),
         });
         assert_round_trips(&RaftMsg::InstallSnapshot {
             term: 12,
@@ -2002,6 +2002,7 @@ mod tests {
             done: false,
             // HA-3d: members (voters + a learner) round-trip too.
             members: Members {
+                cluster: 99,
                 voters: [NodeId(1), NodeId(4), NodeId(7)].into_iter().collect(),
                 learners: [NodeId(9)].into_iter().collect(),
             },
@@ -2672,8 +2673,7 @@ mod tests {
     }
 
     /// The auto-promote tick promotes a CAUGHT-UP learner to a voter, one at a time. We add a
-    /// learner, mark it caught up (set its match_index), tick, and assert it is promoted; a second
-    /// tick with a change in flight does nothing.
+    /// learner, let it say what it has, tick, and assert it is promoted.
     #[test]
     fn membership_tick_promotes_a_caught_up_learner() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2696,15 +2696,17 @@ mod tests {
             node.resolve_pending_commits(effects.committed_through);
             assert_committed(&rx.await.expect("ack"));
             assert!(node.raft.learners().contains(&NodeId(2)));
-            // On a quiet 1-voter leader the log is short and the freshly-seeded learner's
-            // match_index (0) is within LEARNER_CATCHUP_LAG of the last index, so it is already
-            // "caught up" by the engine's advisory gate -- which is exactly the signal the
-            // auto-promote driver consults. (The DST gates exercise the lagging case under
-            // replication; here we exercise the driver's promote action.)
-            assert!(
-                node.raft.learner_caught_up(NodeId(2)),
-                "a fresh learner on a short-log leader is within the catch-up lag gate"
-            );
+            // As long as nothing has been heard of it, it does not get a vote.
+            node.on_membership_tick(node.contact.now(), &mut Effects::new());
+            assert!(node.raft.learners().contains(&NodeId(2)));
+            let msg = RaftMsg::AppendEntriesResp {
+                term: node.raft.current_term(),
+                success: true,
+                match_index: node.raft.storage().last_log_index(),
+            };
+            let from = NodeId(2);
+            let times = None;
+            node.take(Event::Inbound { from, msg, times }, node.contact.now());
             // Tick: the caught-up learner is promoted (PromoteLearner proposed + committed at once).
             let mut tick_effects = Effects::new();
             node.on_membership_tick(node.contact.now(), &mut tick_effects);

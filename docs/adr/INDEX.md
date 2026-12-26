@@ -45,6 +45,7 @@ in [OPEN.md](OPEN.md); research questions in [QUESTIONS.md](QUESTIONS.md).
 | [0037](0037-a-replica-gets-what-has-changed.md) | A replica gets what has changed, not a log of writes | Accepted | #77 |
 | [0038](0038-a-restarted-primary-asks-its-replicas.md) | A primary that was started again asks its replicas first | Accepted | #77 |
 | [0039](0039-a-primary-that-is-cut-off-stops-first.md) | A primary that is cut off stops before a replica takes its place | Accepted | #77 |
+| [0040](0040-the-log-says-who-the-members-are.md) | The log says who the members of a cluster are | Accepted | #149 |
 
 As `[DECISION]` issues close, each adds its row here and its `NNNN-*.md` record.
 The numbering is monotonic and never reused, even after supersession.

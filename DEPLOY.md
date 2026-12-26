@@ -735,6 +735,9 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
   topology; those commands are reserved for RUNTIME changes (adding a node,
   rebalancing). The declared slots only count if nothing has ever been decided about
   the cluster, so a node RESTART does not take back any runtime change / migration.
+  The same is true of who has a vote: the first leader writes that to the log, and after
+  that only `CLUSTER MEET` and `CLUSTER FORGET` change it. So the topology has to be the
+  same on all nodes when the cluster begins. Later on it only says where the nodes are.
   Peer DNS is resolved LAZILY at dial time, so a peer that is not up yet does not
   abort another node's boot -- the others try again and again. (If a topology declares
   NO slots at all, slot ownership is established entirely by runtime `CLUSTER
@@ -877,15 +880,18 @@ two of them that can have the same keys: 8 for 8 and 8 shards, also 8 for 8 and 
 **Scale-out (adding a fourth host).** The Raft-native join flow is: the new node
 boots as a NON-VOTER (`cluster_raft_joining = true` in its TOML, or
 `IRONCACHE_CLUSTER_RAFT_JOINING=true` for per-pod injection in a stateful set, with
-`cluster_mode = "raft"` and the FULL topology including itself), the operator runs
+`cluster_mode = "raft"` and the FULL topology including itself, which tells it where the
+others are; who has a vote it hears from the cluster), the operator runs
 `CLUSTER MEET <host> <client-port>` ON THE LEADER (a membership change is NOT
 forwarded like slot writes -- find the leader via `cluster_raft_leader` in
 `CLUSTER INFO` or the `,leader` mark in `CLUSTER NODES`), the joiner is staged as a
 non-voting LEARNER (the quorum stays 3), AUTO-PROMOTES to a voter once its log
-catches up, and `CLUSTER FORGET <id>` removes it again (quorum-guarded). This is
+catches up, and `CLUSTER FORGET <id>` removes it again (quorum-guarded). The other nodes
+find the new one through the log, so their files need not change. This is
 integration-tested end to end
 (`raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it` in
-`crates/ironcache/tests/raft_cluster.rs`).
+`crates/ironcache/tests/raft_cluster.rs`, and with real processes in
+`crates/ironcache/tests/cluster_processes.rs`).
 
 **Moving slots after growth**: `CLUSTER REBALANCE` (or `... DRYRUN`) prints the
 read-only per-node plan (`current_slots` / `target_slots` / `slots_to_move`).

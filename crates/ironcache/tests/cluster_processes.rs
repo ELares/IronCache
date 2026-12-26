@@ -124,6 +124,73 @@ async fn one_leader(cluster: &Processes, nodes: &[usize], another: Option<usize>
     found.expect("there is no leader")
 }
 
+/// Wait until this node takes so many nodes for voters of the cluster.
+async fn until_it_counts(cluster: &Processes, node: usize, voters: usize) {
+    let expected = format!("\nironcache_raft_voters {voters}\n");
+    let looking = async {
+        while !cluster.nodes[node]
+            .page("metrics")
+            .await
+            .contains(&expected)
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let in_time = timeout(AGREEMENT, looking).await;
+    in_time.unwrap_or_else(|_| panic!("node {node} does not count {voters}"));
+}
+
+/// Otherwise nodes with different configurations would count different majorities, and two of them could decide at the
+/// same time.
+#[test]
+fn only_the_members_have_a_vote_whatever_the_configurations_say() {
+    run(async {
+        let begins_with: [(usize, &[[u16; 2]]); 3] = [(1, ALL), (1, &[]), (1, &[])];
+        let mut cluster = Processes::new("members", "", &begins_with);
+        cluster.start().await;
+        let first = one_leader(&cluster, &[0, 1, 2], None).await;
+        cluster.add_together(&[1; 4]);
+        for node in 3..7 {
+            cluster.nodes[node].start();
+        }
+        for node in [3, 4] {
+            drop(cluster.nodes[node].client().await);
+            let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[node].port);
+            change(&mut cluster.nodes[first].client().await, meet).await;
+            until_it_counts(&cluster, first, node + 1).await;
+        }
+        // Somebody writes the other two into the configuration of a node, although they have not been let in.
+        let other = (first + 1) % 3;
+        cluster.nodes[other].stop();
+        cluster.also_name(other, 3..7);
+        cluster.nodes[other].start();
+        for node in 0..5 {
+            until_it_counts(&cluster, node, 5).await;
+        }
+        for node in [5, 6] {
+            until_it_counts(&cluster, node, 0).await;
+        }
+
+        // Only two of the five are left, and two who have no say.
+        for node in 0..3 {
+            cluster.nodes[node].kill();
+        }
+        let nobody_leads = async {
+            loop {
+                for node in 3..7 {
+                    let leader = leader(&cluster, node).await;
+                    assert!(leader.is_none_or(|leader| leader < 3), "{leader:?}");
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let elections = Duration::from_secs(6);
+        timeout(elections, nobody_leads).await.unwrap_err();
+        cluster.nodes[1].start();
+        one_leader(&cluster, &[1, 3, 4], None).await;
+    });
+}
+
 #[test]
 fn nodes_that_have_joined_find_the_others_whoever_leads_them() {
     run(async {
@@ -149,13 +216,7 @@ fn nodes_that_have_joined_find_the_others_whoever_leads_them() {
         let view = "0 has 8192-16383, 1 has nothing, 2 has nothing, 3 has 0-8191, 4 copies 3";
         cluster.until(view).await;
         assert_eq!(client.ask("SET b 1").await, "+OK");
-        let has_five_votes = async {
-            let voters = "\nironcache_raft_voters 5\n";
-            while !cluster.nodes[4].page("metrics").await.contains(voters) {
-                sleep(Duration::from_millis(50)).await;
-            }
-        };
-        timeout(AGREEMENT, has_five_votes).await.unwrap();
+        until_it_counts(&cluster, 4, 5).await;
 
         // Nobody but this one has let them in, and it is gone for good.
         cluster.nodes[first].kill();

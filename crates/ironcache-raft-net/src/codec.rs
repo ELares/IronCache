@@ -40,8 +40,8 @@ use core::time::Duration;
 use ironcache_raft::{EntryPayload, LogEntry, ProposeOutcome, RaftMsg};
 
 use crate::entry::{
-    Cursor, get_entry, get_members, get_payload, put_blob, put_entry, put_members, put_node,
-    put_payload, put_u64,
+    Cursor, get_entry, get_members_at_end, get_payload, put_blob, put_entry, put_members_at_end,
+    put_node, put_payload, put_u64,
 };
 
 // Message discriminants (the outer `RaftMsg` variant tag).
@@ -194,7 +194,7 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
             put_u64(&mut out, *offset);
             put_blob(&mut out, data);
             out.push(u8::from(*done));
-            put_members(&mut out, members);
+            put_members_at_end(&mut out, members);
         }
         RaftMsg::InstallSnapshotResp {
             term,
@@ -317,7 +317,7 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg> {
             offset: cur.u64()?,
             data: cur.blob()?,
             done: cur.bool()?,
-            members: get_members(&mut cur)?,
+            members: get_members_at_end(&mut cur)?,
         },
         MSG_INSTALL_SNAPSHOT_RESP => RaftMsg::InstallSnapshotResp {
             term: cur.u64()?,
@@ -365,7 +365,11 @@ fn is_sound(msg: &RaftMsg) -> bool {
             let follows = |entry: &LogEntry| {
                 let is_next = entry.index == before.0 + 1 && entry.term >= before.1.max(1);
                 before = (entry.index, entry.term);
-                is_next
+                let is_whole = match &entry.payload {
+                    EntryPayload::Members(all) => all.cluster != 0 && all.are_known(),
+                    _ => true,
+                };
+                is_next && is_whole
             };
             is_place(prev_log_index, prev_log_term)
                 && entries.iter().all(follows)
@@ -376,15 +380,19 @@ fn is_sound(msg: &RaftMsg) -> bool {
         RaftMsg::InstallSnapshot {
             last_included_index: index,
             last_included_term: term,
+            ref members,
             ..
-        } => is_place(index, term) && (1..=its_term).contains(&term),
+        } => is_place(index, term) && (1..=its_term).contains(&term) && members.are_known(),
         RaftMsg::InstallSnapshotResp {
             last_included_index,
             ..
         } => last_included_index <= MOST,
         // Who belongs to the cluster is only changed at the leader itself.
         RaftMsg::Propose { ref payload } | RaftMsg::ForwardPropose { ref payload, .. } => {
-            !matches!(payload, EntryPayload::ConfigChange(_))
+            !matches!(
+                payload,
+                EntryPayload::ConfigChange(_) | EntryPayload::Members(_)
+            )
         }
         RaftMsg::RequestVoteResp { .. }
         | RaftMsg::PreVoteResp { .. }

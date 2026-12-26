@@ -4,6 +4,7 @@
 use super::cluster::{AGREEMENT, id, view, with_slots};
 use super::{Client, ports_for_nodes};
 use std::fs::File;
+use std::io::Write as _;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -64,22 +65,49 @@ impl Processes {
 
     /// Prepare one more, with so many shards. The others hear of it when somebody tells them (`CLUSTER MEET`).
     pub fn add(&mut self, shards: usize) {
-        let port = ports_for_nodes(1)[0];
-        let itself = in_topology(self.nodes.len(), port, &[]);
-        self.prepare(shards, port, &itself);
+        self.add_together(&[shards]);
     }
 
-    /// `itself` is empty for the nodes with which the cluster begins, since the topology names them already.
-    fn prepare(&mut self, shards: usize, port: u16, itself: &str) {
+    /// Prepare more than one, with so many shards. The configuration of each names all of them, whether the cluster lets
+    /// them in or not.
+    pub fn add_together(&mut self, shards: &[usize]) {
+        let ports = ports_for_nodes(shards.len());
+        let nodes = (self.nodes.len()..).zip(&ports);
+        let all: String = nodes
+            .map(|(node, port)| in_topology(node, *port, &[]))
+            .collect();
+        for (&shards, port) in shards.iter().zip(ports) {
+            self.prepare(shards, port, &all);
+        }
+    }
+
+    /// From its next start on, the configuration of `node` names these, too.
+    pub fn also_name(&self, node: usize, others: Range<usize>) {
+        let mut config = File::options()
+            .append(true)
+            .open(self.config(node))
+            .unwrap();
+        for other in others {
+            let more = in_topology(other, self.nodes[other].port, &[]);
+            config.write_all(more.as_bytes()).unwrap();
+        }
+    }
+
+    fn config(&self, node: usize) -> PathBuf {
+        self.dir.join(format!("{node}.toml"))
+    }
+
+    /// `joins` is empty for the nodes with which the cluster begins, since the topology names them already.
+    fn prepare(&mut self, shards: usize, port: u16, joins: &str) {
         let node = self.nodes.len();
-        let config = self.dir.join(format!("{node}.toml"));
+        let config = self.config(node);
         let (id, data) = (id(node), self.dir.join(node.to_string()));
-        let (data, is_joining) = (data.display(), !itself.is_empty());
+        let (data, is_joining) = (data.display(), !joins.is_empty());
         let (settings, topology) = (&self.settings, &self.topology);
         let lines = format!(
             "bind = \"127.0.0.1\"\nport = {port}\nshards = {shards}\ndata_dir = \"{data}\"\n\
              cluster_enabled = true\ncluster_mode = \"raft\"\ncluster_announce_id = {id:?}\n\
-             cluster_raft_joining = {is_joining}\n{settings}\n{topology}{itself}"
+             cluster_raft_joining = {is_joining}\n{settings}\n{topology}{joins}"
         );
         std::fs::write(&config, lines).unwrap();
         let log = File::create(self.dir.join(format!("{node}.log"))).unwrap();

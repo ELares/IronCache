@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Made-up clusters in which everything goes wrong that can. Messages are lost, come twice, or come so late that they are
 //! from another time. Nodes are cut off for a while, or stand still, or go down, also in the middle of something, and start
-//! again. Meanwhile the leader goes on deciding things, also who belongs to the cluster, and that may not be itself.
+//! again, and then their configurations may name other nodes than before. Meanwhile the leader goes on deciding things, also
+//! who belongs to the cluster, and that may not be itself.
 //!
 //! All nodes have to agree on what was decided, and once nothing goes wrong any more, everybody has to get on.
 
 use core::time::Duration;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
@@ -24,7 +25,7 @@ use crate::codec::{decode_raft_msg, encode_raft_msg};
 /// So many clusters are made up.
 const CLUSTERS: u64 = 200;
 
-/// The nodes are 1 to 6. The first ones are the voters at the beginning.
+/// The nodes are 1 to 6. The first ones are the voters at the beginning. The others join later, if they are asked to.
 const NODES: u64 = 6;
 
 /// A snapshot is a number, so many times. So one can see whether all its pieces are from the same one.
@@ -40,6 +41,10 @@ struct Applied {
 
 impl StateMachine for Applied {
     fn apply(&mut self, entry: &LogEntry) {
+        // Who the members are is written down once, before anything else.
+        let is_list = matches!(entry.payload, EntryPayload::Members(_));
+        assert_eq!(is_list, entry.index == 1, "{entry:?}");
+
         let mut hasher = DefaultHasher::new();
         (self.state, format!("{entry:?}")).hash(&mut hasher);
         self.state = hasher.finish();
@@ -239,11 +244,27 @@ impl Made {
         self.agenda.insert((self.now + after, self.count), what);
     }
 
+    /// Who belongs to the cluster, according to the configuration of this node. It has to be right as long as nothing has
+    /// been decided yet. Later it may name anybody.
+    fn configuration(&mut self, id: NodeId, has: &MemStorage) -> BTreeSet<NodeId> {
+        let is_new = has.last_log_index() == 0;
+        let first = self.first;
+        let all = (1..=NODES).map(NodeId);
+        all.filter(|node| {
+            if is_new {
+                id.0 <= first && node.0 <= first
+            } else {
+                self.random.gen_below(2) == 0
+            }
+        })
+        .collect()
+    }
+
     /// All that a node still has from before is what is on its disk.
     fn start(&mut self, id: NodeId, has: MemStorage) {
         let writes = Cell::default();
+        let voters = self.configuration(id, &has);
         let storage = Disk { has, writes };
-        let voters = (1..=self.first).map(NodeId).collect();
         let applied = Applied {
             all: Rc::clone(&self.all),
             ..Applied::default()
@@ -455,10 +476,7 @@ fn everybody_agrees_and_gets_on_whatever_goes_wrong() {
         let leader = &made.nodes[&leaders[0]];
         for member in leader.voters().iter().chain(leader.learners()) {
             let member = &made.nodes[member];
-            let knows = |node: &Node| {
-                let (voters, learners) = (node.voters().clone(), node.learners().clone());
-                (node.last_applied(), voters, learners)
-            };
+            let knows = |node: &Node| (node.last_applied(), node.members().clone());
             assert_eq!(knows(member), knows(leader), "{:?}", member.id());
         }
         decided += leader.last_applied();
