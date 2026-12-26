@@ -209,6 +209,45 @@ fn a_replica_takes_the_place_of_its_primary() {
     fail_over(|_| ());
 }
 
+/// Once another node had the place of a primary, nobody can say any more whether replicas have what a client has written.
+#[test]
+fn nobody_waits_for_the_replicas_of_a_primary_that_is_none_any_more() {
+    const OVER: &str = "-UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)";
+    run(async {
+        let cluster = Cluster::start(&[&[[0, 16383]], &[]], |_| ()).await;
+        let mut nodes = cluster.clients().await;
+        change(&mut nodes[1], format!("CLUSTER REPLICATE {}", id(0))).await;
+        cluster.until("0 has 0-16383, 1 copies 0").await;
+        let mut waiting = Client::connect(cluster.ports[0]).await;
+        let mut other = Client::connect(cluster.ports[0]).await;
+        waiting.ask_well("SET a 1").await;
+        other.send(["CLIENT REPLY SKIP", "SET a 2"]).await;
+        for client in [&mut waiting, &mut other] {
+            assert_eq!(client.ask("WAIT 1 0").await, ":1");
+        }
+
+        // There are not so many, and it wants to wait for ever.
+        waiting.send(["WAIT 2 0"]).await;
+        nodes[0].until_waiting(1).await;
+        take_over(&mut nodes[1]).await;
+        assert_eq!(waiting.reply().await, OVER);
+        cluster.until("0 copies 1, 1 has 0-16383").await;
+        let nobody = "-ERR WAIT cannot be used with replica instances.";
+        assert_eq!(waiting.ask("WAIT 1 0").await, nobody);
+
+        take_over(&mut nodes[0]).await;
+        cluster.until("0 has 0-16383, 1 copies 0").await;
+        // This one has written nothing.
+        assert_eq!(nodes[0].ask("WAIT 1 0").await, ":1");
+        assert_eq!(other.ask("WAIT 1 0").await, OVER);
+        other.ask_well("SET a 3").await;
+        assert_eq!(other.ask("WAIT 1 0").await, ":1");
+
+        drop((nodes, waiting, other));
+        cluster.stop();
+    });
+}
+
 /// Commands about one key each. In a cluster, several keys have to be in the same slot.
 const FORMS: &[&str] = &[
     "RPUSH {list} {element} {element} {element}",

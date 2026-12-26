@@ -1247,6 +1247,16 @@ impl ErrorReply {
     pub fn unblocked_by_client() -> Self {
         ErrorReply::new(ErrorCode::Unblocked, "client unblocked via CLIENT UNBLOCK")
     }
+
+    /// `-UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)`: what a
+    /// client gets that waits for the replicas of a node when that becomes a replica itself (`src/blocked.c`).
+    #[must_use]
+    pub fn unblocked_by_new_role() -> Self {
+        ErrorReply::new(
+            ErrorCode::Unblocked,
+            "force unblock from blocking operation, instance state changed (master -> replica?)",
+        )
+    }
 }
 
 /// Truncate a `&str` to at most `max` bytes without splitting a UTF-8 char (so
