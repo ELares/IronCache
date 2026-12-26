@@ -27,7 +27,8 @@
 //! prefix followed by that many bytes / elements. Each message, entry, and payload
 //! leads with a single discriminant byte. Decode is total: any malformed,
 //! truncated, or unknown-discriminant input yields `None` (the caller drops the
-//! frame; Raft retries via heartbeat), never a panic.
+//! frame; Raft retries via heartbeat), never a panic. The same is true for a message
+//! that contradicts itself (`is_sound`): the engine relies on what it is told.
 //!
 //! The encoded `RaftMsg` is carried as the third argument of the cluster-bus
 //! command `["RAFTMSG", <self_node_id_decimal>, <encoded-bytes>]`
@@ -562,8 +563,8 @@ impl<'a> Cursor<'a> {
 ///
 /// The inverse of [`encode_raft_msg`]. Returns `None` for ANY input that is not a
 /// byte-exact encoding of some `RaftMsg` (unknown discriminant, short buffer,
-/// non-UTF-8 config string, or trailing bytes after a complete message); the caller
-/// treats a `None` as a dropped frame.
+/// non-UTF-8 config string, or trailing bytes after a complete message), and for a
+/// message that no node can have written; the caller treats a `None` as a dropped frame.
 #[must_use]
 pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg> {
     let mut cur = Cursor::new(buf);
@@ -649,7 +650,86 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg> {
         _ => return None,
     };
     // Reject trailing bytes: a complete message must consume the whole frame.
-    if cur.at_end() { Some(msg) } else { None }
+    Some(msg).filter(|msg| cur.at_end() && is_sound(msg))
+}
+
+/// No log gets as long as this, and there are never so many elections. From here on, there is still room to count.
+pub(crate) const MOST: u64 = 1 << 62;
+
+/// Whether the log of a node can have an entry of this term at this index. Only where a log begins, there is none.
+fn is_place(index: u64, term: u64) -> bool {
+    index <= MOST && term <= MOST && (index == 0) == (term == 0)
+}
+
+/// Whether a node can have written this message.
+fn is_sound(msg: &RaftMsg) -> bool {
+    let its_term = term_of(msg).unwrap_or(0);
+    let is_right = match *msg {
+        RaftMsg::RequestVote {
+            last_log_index: index,
+            last_log_term: term,
+            ..
+        }
+        | RaftMsg::PreVote {
+            last_log_index: index,
+            last_log_term: term,
+            ..
+        } => is_place(index, term) && term <= its_term,
+        RaftMsg::AppendEntries {
+            prev_log_index,
+            prev_log_term,
+            ref entries,
+            leader_commit,
+            ..
+        } => {
+            // Each entry comes right after the one before it, and is no older.
+            let mut before = (prev_log_index, prev_log_term);
+            let follows = |entry: &LogEntry| {
+                let is_next = entry.index == before.0 + 1 && entry.term >= before.1.max(1);
+                before = (entry.index, entry.term);
+                is_next
+            };
+            is_place(prev_log_index, prev_log_term)
+                && entries.iter().all(follows)
+                && before.1 <= its_term
+                && leader_commit <= MOST
+        }
+        RaftMsg::AppendEntriesResp { match_index, .. } => match_index <= MOST,
+        RaftMsg::InstallSnapshot {
+            last_included_index: index,
+            last_included_term: term,
+            ..
+        } => is_place(index, term) && (1..=its_term).contains(&term),
+        RaftMsg::InstallSnapshotResp {
+            last_included_index,
+            ..
+        } => last_included_index <= MOST,
+        // Who belongs to the cluster is only changed at the leader itself.
+        RaftMsg::Propose { ref payload } | RaftMsg::ForwardPropose { ref payload, .. } => {
+            !matches!(payload, EntryPayload::ConfigChange(_))
+        }
+        RaftMsg::RequestVoteResp { .. }
+        | RaftMsg::PreVoteResp { .. }
+        | RaftMsg::ForwardProposeResult { .. } => true,
+    };
+    is_right && its_term <= MOST
+}
+
+/// The term in this message, if it has one.
+pub(crate) fn term_of(msg: &RaftMsg) -> Option<u64> {
+    match *msg {
+        RaftMsg::RequestVote { term, .. }
+        | RaftMsg::RequestVoteResp { term, .. }
+        | RaftMsg::PreVote { term, .. }
+        | RaftMsg::PreVoteResp { term, .. }
+        | RaftMsg::AppendEntries { term, .. }
+        | RaftMsg::AppendEntriesResp { term, .. }
+        | RaftMsg::InstallSnapshot { term, .. }
+        | RaftMsg::InstallSnapshotResp { term, .. } => Some(term),
+        RaftMsg::Propose { .. }
+        | RaftMsg::ForwardPropose { .. }
+        | RaftMsg::ForwardProposeResult { .. } => None,
+    }
 }
 
 /// Read a [`ProposeOutcome`] by its discriminant byte, then the number.
@@ -815,3 +895,7 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "codec_tests.rs"]
+mod tests;

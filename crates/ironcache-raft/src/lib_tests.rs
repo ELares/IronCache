@@ -6564,6 +6564,51 @@ fn a_leader_has_caught_up_once_an_entry_of_its_term_is_committed() {
     }
 }
 
+/// It may be wrong about what it has, but it can still get everything.
+#[test]
+fn nobody_has_more_of_the_log_than_its_leader() {
+    let mut node = started_again(1, 3, &[1, 1, 2]);
+    let now = Monotonic::ZERO;
+    time_out_to_candidate(&mut node, NodeId(2), now);
+    let term = node.current_term();
+    let mut hear = |msg| {
+        let mut out = Effects::new();
+        node.on_message(now, &mut ZeroRng, NodeId(2), msg, &mut out);
+        assert!(node.is_leader());
+        node.on_timer(now, &mut ZeroRng, HEARTBEAT, &mut out);
+        let sent = out.sends.into_iter().rev();
+        let mut logs = sent.filter_map(|(to, msg)| match msg {
+            RaftMsg::AppendEntries { prev_log_index, .. } if to == NodeId(2) => {
+                Some(prev_log_index)
+            }
+            _ => None,
+        });
+        logs.next().expect("a leader shows up")
+    };
+    let vote = RaftMsg::RequestVoteResp {
+        term,
+        vote_granted: true,
+    };
+    // The leader has begun its term with an entry of its own, the fourth one.
+    assert_eq!(hear(vote), 3);
+    let installed = RaftMsg::InstallSnapshotResp {
+        term,
+        last_included_index: 1000,
+        installed: true,
+        next_offset: 0,
+    };
+    let answer = |success| RaftMsg::AppendEntriesResp {
+        term,
+        success,
+        match_index: 1000,
+    };
+    for wrong in [answer(true), installed] {
+        assert_eq!(hear(wrong), 4);
+        // It says that it does not have the fourth one.
+        assert_eq!(hear(answer(false)), 3);
+    }
+}
+
 /// Nobody answers a node that is alone in its cluster. It is a majority by itself.
 #[test]
 fn a_node_that_is_alone_has_caught_up_when_it_is_elected() {
