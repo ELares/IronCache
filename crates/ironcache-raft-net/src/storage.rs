@@ -65,8 +65,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use ironcache_raft::{
-    ConfigCmd, EntryPayload, FoundingNode, LogEntry, MembershipChange, NodeId, RaftStorage,
-    SnapshotMeta,
+    ConfigCmd, EntryPayload, FoundingNode, LogEntry, Members, MembershipChange, NodeId,
+    RaftStorage, SnapshotMeta,
 };
 
 // Record-kind discriminants (the first body byte). Distinct value space from the wire
@@ -200,14 +200,18 @@ fn encode_body(record: &Record) -> Vec<u8> {
 /// little-endian. The header lets replay find the next record boundary; the CRC lets it
 /// reject a torn or corrupt body.
 fn encode_frame(record: &Record) -> Vec<u8> {
-    let body = encode_body(record);
+    frame(&encode_body(record))
+}
+
+/// Everything that is written to a file is in such a frame.
+fn frame(body: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
     // body_len as u32: a single Raft record is tiny (an entry payload is bounded by the
-    // command size), so u32 is ample and keeps the header fixed-width.
-    let body_len = u32::try_from(body.len()).expect("a single record body fits in u32");
+    // command size), and so is a snapshot, so u32 is ample and keeps the header fixed-width.
+    let body_len = u32::try_from(body.len()).expect("the body of a frame fits in u32");
     frame.extend_from_slice(&body_len.to_le_bytes());
-    frame.extend_from_slice(&crc32(&body).to_le_bytes());
-    frame.extend_from_slice(&body);
+    frame.extend_from_slice(&crc32(body).to_le_bytes());
+    frame.extend_from_slice(body);
     frame
 }
 
@@ -450,6 +454,18 @@ impl<'a> Cursor<'a> {
         String::from_utf8(self.blob()?).ok()
     }
 
+    fn nodes(&mut self) -> Option<BTreeSet<NodeId>> {
+        (0..self.u64()?).map(|_| self.u64().map(NodeId)).collect()
+    }
+
+    /// What [`put_members`] has written.
+    fn members(&mut self) -> Option<Members> {
+        Some(Members {
+            voters: self.nodes()?,
+            learners: self.nodes()?,
+        })
+    }
+
     fn at_end(&self) -> bool {
         self.pos == self.buf.len()
     }
@@ -642,12 +658,10 @@ struct Mirror {
     snap_meta: Option<SnapshotMeta>,
     /// The most recent snapshot's serialized state-machine bytes, if any.
     snap_data: Vec<u8>,
-    /// HA-3d: the persisted CONFIGURATION BASELINE (voter set, learner set) saved beside
-    /// the snapshot, or `None` if none was saved (the never-compacted / pre-3d path). The
-    /// engine seeds its configuration from this on restart and replays the surviving log's
-    /// `ConfigChange` deltas on top, so a membership history that was compacted away is not
-    /// lost across a restart. Recovered in [`FileStorage::open`] from the `.cfg` sidecar.
-    config_baseline: Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)>,
+    /// Who the members were as of the most recent snapshot (HA-3d). The engine seeds its
+    /// configuration from this on restart and replays the surviving log's `ConfigChange` entries on
+    /// top, so a membership history that was compacted away is not lost across a restart.
+    snap_members: Option<Members>,
 }
 
 impl Mirror {
@@ -761,15 +775,9 @@ pub struct FileStorage {
 /// shape.
 const SNAPSHOT_SUFFIX: &str = ".snap";
 
-/// The filesystem suffix for a node's CONFIG-BASELINE sidecar file (HA-3d). The baseline
-/// (the committed voter + learner sets as of the last snapshot) lives BESIDE the record
-/// log (`<log>.cfg`), written + fsync'd atomically (tmp + rename) exactly like the
-/// `.snap` snapshot sidecar. It is small and rewritten whole on each save, so there is no
-/// torn-tail concern beyond the CRC the frame already carries; a torn / absent file
-/// recovers as "no baseline" (the engine falls back to the constructor voter set, the
-/// byte-unchanged static-membership path). It is co-located with the log just like the
-/// snapshot sidecar, so a configured `data_dir` keeps it durable across a `/tmp` clear.
-const CONFIG_BASELINE_SUFFIX: &str = ".cfg";
+/// In 0.1.0 a snapshot did not say who the members are. That was in a file of its own beside it
+/// (`<log>.cfg`), which is still read for such a snapshot, and goes with the next one.
+const OLD_MEMBERS_SUFFIX: &str = ".cfg";
 
 impl FileStorage {
     /// Open (creating if absent) the record log at `path` and REPLAY it to recover the
@@ -801,19 +809,17 @@ impl FileStorage {
         // log, so the surviving log tail (the records still in the file after the last
         // compaction) is positioned just above `last_included_index`. A torn / absent
         // sidecar yields no snapshot (the whole-log path, byte-identical to pre-3c).
-        let snapshot = load_snapshot_file(&snapshot_path(&path))?;
+        let snapshot = load_snapshot_file(&beside(&path, SNAPSHOT_SUFFIX))?;
         let mut seed = Mirror::default();
-        if let Some((meta, data)) = snapshot {
-            seed.log_start = meta.last_included_index + 1;
-            seed.snap_meta = Some(meta);
-            seed.snap_data = data;
+        if let Some(snapshot) = snapshot {
+            seed.log_start = snapshot.meta.last_included_index + 1;
+            seed.snap_meta = Some(snapshot.meta);
+            seed.snap_members = match snapshot.members {
+                Some(members) => Some(members),
+                None => load_old_members(&beside(&path, OLD_MEMBERS_SUFFIX))?,
+            };
+            seed.snap_data = snapshot.data;
         }
-
-        // HA-3d: RECOVER THE CONFIG BASELINE from its `.cfg` sidecar (independent of the
-        // log replay; the engine reads it AFTER construction and replays the surviving
-        // log's ConfigChange deltas on top). A torn / absent file yields no baseline, so a
-        // node falls back to the constructor voter set -- the byte-unchanged pre-3d path.
-        seed.config_baseline = load_config_baseline_file(&config_baseline_path(&path))?;
 
         let (mirror, good_len) = replay_into(seed, &bytes);
 
@@ -839,19 +845,25 @@ impl FileStorage {
     /// ATOMICALLY (write a `.snap.tmp`, fsync it, rename over the real path) and update
     /// the mirror's in-memory snapshot. The atomic rename means a crash mid-write leaves
     /// either the old snapshot or the new one, never a torn one, so a reopen always loads
-    /// a consistent snapshot. The log file is UNTOUCHED here; compaction
+    /// a consistent snapshot, with the members that belong to it. The log file is UNTOUCHED
+    /// here; compaction
     /// ([`compact_log_to`](FileStorage::compact_log_to)) drops the redundant log prefix
     /// in a separate, idempotent step, so a crash between the two is safe (the worst case
     /// is a snapshot plus a log that still holds the snapshotted prefix, which replay
     /// reconciles).
-    fn persist_snapshot(&mut self, meta: SnapshotMeta, data: &[u8]) -> io::Result<()> {
-        let snap_path = snapshot_path(&self.path);
+    fn persist_snapshot(
+        &mut self,
+        meta: SnapshotMeta,
+        members: &Members,
+        data: &[u8],
+    ) -> io::Result<()> {
+        let snap_path = beside(&self.path, SNAPSHOT_SUFFIX);
         let tmp_path = {
             let mut p = snap_path.clone().into_os_string();
             p.push(".tmp");
             PathBuf::from(p)
         };
-        let frame = encode_snapshot_frame(meta, data);
+        let frame = encode_snapshot_frame(meta, members, data);
         {
             let mut tmp = OpenOptions::new()
                 .write(true)
@@ -865,46 +877,12 @@ impl FileStorage {
         // Fsync the PARENT DIR so the rename's directory-entry update is durable (a crash right
         // after a rename can otherwise lose it on some filesystems even though the bytes are synced).
         fsync_dir(&snap_path);
+        // What an older version may have left there does not count any more.
+        let _ = std::fs::remove_file(beside(&self.path, OLD_MEMBERS_SUFFIX));
         // Mirror the snapshot in memory (reads serve from the mirror).
         self.mirror.snap_meta = Some(meta);
+        self.mirror.snap_members = Some(members.clone());
         self.mirror.snap_data = data.to_vec();
-        Ok(())
-    }
-
-    /// Persist the config baseline (HA-3d): write `(voters, learners)` to the `.cfg`
-    /// sidecar ATOMICALLY (write a `.cfg.tmp`, fsync it, rename over the real path) and
-    /// update the mirror's in-memory copy. The atomic rename means a crash mid-write leaves
-    /// either the old baseline or the new one, never a torn one, so a reopen always loads a
-    /// consistent baseline. The engine saves this beside the snapshot at the same
-    /// compaction point, so on restart `recovered config = baseline + surviving-tail
-    /// ConfigChange deltas` reconstructs the exact pre-restart configuration even though the
-    /// membership history below the snapshot was compacted out of the log.
-    fn persist_config_baseline(
-        &mut self,
-        voters: &BTreeSet<NodeId>,
-        learners: &BTreeSet<NodeId>,
-    ) -> io::Result<()> {
-        let cfg_path = config_baseline_path(&self.path);
-        let tmp_path = {
-            let mut p = cfg_path.clone().into_os_string();
-            p.push(".tmp");
-            PathBuf::from(p)
-        };
-        let frame = encode_config_baseline_frame(voters, learners);
-        {
-            let mut tmp = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            tmp.write_all(&frame)?;
-            tmp.sync_all()?;
-        }
-        std::fs::rename(&tmp_path, &cfg_path)?;
-        // Fsync the PARENT DIR so the rename's directory-entry update is durable.
-        fsync_dir(&cfg_path);
-        // Mirror the baseline in memory (reads serve from the mirror).
-        self.mirror.config_baseline = Some((voters.clone(), learners.clone()));
         Ok(())
     }
 
@@ -1071,36 +1049,39 @@ fn replay_into(seed: Mirror, bytes: &[u8]) -> (Mirror, usize) {
 // Snapshot sidecar file (Raft section 7).
 // ---------------------------------------------------------------------------
 
-/// The snapshot sidecar path for a given log path (`<log>.snap`).
-fn snapshot_path(log_path: &Path) -> PathBuf {
+/// The path of a file beside the log at `log_path`.
+fn beside(log_path: &Path, suffix: &str) -> PathBuf {
     let mut p = log_path.to_path_buf().into_os_string();
-    p.push(SNAPSHOT_SUFFIX);
+    p.push(suffix);
     PathBuf::from(p)
 }
 
 /// Frame a snapshot for the sidecar file: the SAME `[u32 body_len][u32 crc32(body)][body]`
 /// framing as a log record, where `body` is `[u64 last_included_index][u64
-/// last_included_term][blob data]`. The CRC lets a reopen reject a torn snapshot (a crash
-/// mid-write, though the atomic rename normally prevents that) and fall back to no
-/// snapshot rather than fabricating one.
-fn encode_snapshot_frame(meta: SnapshotMeta, data: &[u8]) -> Vec<u8> {
+/// last_included_term][blob data][voters][learners]`. The CRC lets a reopen reject a torn
+/// snapshot (a crash mid-write, though the atomic rename normally prevents that) and fall
+/// back to no snapshot rather than fabricating one.
+fn encode_snapshot_frame(meta: SnapshotMeta, members: &Members, data: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(16 + data.len());
     put_u64(&mut body, meta.last_included_index);
     put_u64(&mut body, meta.last_included_term);
     put_blob(&mut body, data);
-    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
-    let body_len = u32::try_from(body.len()).expect("a snapshot body fits in u32");
-    frame.extend_from_slice(&body_len.to_le_bytes());
-    frame.extend_from_slice(&crc32(&body).to_le_bytes());
-    frame.extend_from_slice(&body);
-    frame
+    put_members(&mut body, members);
+    frame(&body)
 }
 
-/// Load the snapshot sidecar at `path`, returning its `(meta, data)` or `None` if the
-/// file is absent, empty, or torn (a CRC mismatch / short body / structurally invalid
-/// body). A torn snapshot recovers as "no snapshot" rather than an error, so a node
-/// boots from the log alone, exactly the pre-3c behaviour.
-fn load_snapshot_file(path: &Path) -> io::Result<Option<(SnapshotMeta, Vec<u8>)>> {
+/// Voters, then learners: how many there are, and their ids.
+fn put_members(out: &mut Vec<u8>, members: &Members) {
+    for nodes in [&members.voters, &members.learners] {
+        put_u64(out, nodes.len() as u64);
+        for node in nodes {
+            put_u64(out, node.0);
+        }
+    }
+}
+
+/// The body of the frame in the file at `path`. `None` if there is no such file, or if it is damaged.
+fn read_framed(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1114,30 +1095,52 @@ fn load_snapshot_file(path: &Path) -> io::Result<Option<(SnapshotMeta, Vec<u8>)>
     let Some(body_end) = FRAME_HEADER_LEN.checked_add(body_len) else {
         return Ok(None);
     };
-    if body_end > bytes.len() {
+    let body = bytes.get(FRAME_HEADER_LEN..body_end);
+    Ok(body
+        .filter(|body| crc32(body) == stored_crc)
+        .map(<[u8]>::to_vec))
+}
+
+/// What is in the snapshot sidecar.
+struct Snapshot {
+    meta: SnapshotMeta,
+    /// `None` in one that was written by 0.1.0.
+    members: Option<Members>,
+    data: Vec<u8>,
+}
+
+/// Load the snapshot sidecar at `path`, or `None` if the
+/// file is absent, empty, or torn (a CRC mismatch / short body / structurally invalid
+/// body). A torn snapshot recovers as "no snapshot" rather than an error, so a node
+/// boots from the log alone, exactly the pre-3c behaviour.
+fn load_snapshot_file(path: &Path) -> io::Result<Option<Snapshot>> {
+    let Some(body) = read_framed(path)? else {
         return Ok(None);
-    }
-    let body = &bytes[FRAME_HEADER_LEN..body_end];
-    if crc32(body) != stored_crc {
-        return Ok(None);
-    }
-    let mut cur = Cursor::new(body);
+    };
+    let mut cur = Cursor::new(&body);
     let (Some(last_included_index), Some(last_included_term)) = (cur.u64(), cur.u64()) else {
         return Ok(None);
     };
     let Some(data) = cur.blob() else {
         return Ok(None);
     };
-    if !cur.at_end() {
-        return Ok(None);
-    }
-    Ok(Some((
-        SnapshotMeta {
+    let members = if cur.at_end() {
+        None
+    } else {
+        let members = cur.members();
+        if members.is_none() || !cur.at_end() {
+            return Ok(None);
+        }
+        members
+    };
+    Ok(Some(Snapshot {
+        meta: SnapshotMeta {
             last_included_index,
             last_included_term,
         },
+        members,
         data,
-    )))
+    }))
 }
 
 /// Best-effort fsync of `path`'s PARENT directory so a rename's directory-entry update is durable
@@ -1160,86 +1163,15 @@ fn fsync_dir(path: &Path) {
     }
 }
 
-/// The config-baseline sidecar path for a record log (`<log>.cfg`), HA-3d.
-fn config_baseline_path(log_path: &Path) -> PathBuf {
-    let mut p = log_path.to_path_buf().into_os_string();
-    p.push(CONFIG_BASELINE_SUFFIX);
-    PathBuf::from(p)
-}
-
-/// Frame a config baseline for its sidecar file (HA-3d): the SAME `[u32 body_len][u32
-/// crc32(body)][body]` framing as a log record / snapshot sidecar, where `body` is `[u64
-/// voter_count][voter ids...][u64 learner_count][learner ids...]`, each id a `u64`. The
-/// CRC lets a reopen reject a torn baseline (a crash mid-write, though the atomic rename
-/// normally prevents that) and fall back to no baseline rather than fabricating one.
-fn encode_config_baseline_frame(voters: &BTreeSet<NodeId>, learners: &BTreeSet<NodeId>) -> Vec<u8> {
-    let mut body = Vec::new();
-    put_u64(&mut body, voters.len() as u64);
-    for v in voters {
-        put_u64(&mut body, v.0);
-    }
-    put_u64(&mut body, learners.len() as u64);
-    for l in learners {
-        put_u64(&mut body, l.0);
-    }
-    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
-    let body_len = u32::try_from(body.len()).expect("a config-baseline body fits in u32");
-    frame.extend_from_slice(&body_len.to_le_bytes());
-    frame.extend_from_slice(&crc32(&body).to_le_bytes());
-    frame.extend_from_slice(&body);
-    frame
-}
-
-/// Load the config-baseline sidecar at `path` (HA-3d), returning `(voters, learners)` or
-/// `None` if the file is absent, empty, or torn (a CRC mismatch / short body /
-/// structurally invalid body). A torn baseline recovers as "no baseline" rather than an
-/// error, so a node falls back to the constructor voter set (the pre-3d behaviour) instead
-/// of refusing to boot.
-fn load_config_baseline_file(
-    path: &Path,
-) -> io::Result<Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)>> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if bytes.len() < FRAME_HEADER_LEN {
-        return Ok(None);
-    }
-    let body_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let stored_crc = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let Some(body_end) = FRAME_HEADER_LEN.checked_add(body_len) else {
+/// Who the members are as of the snapshot of an older version, see [`OLD_MEMBERS_SUFFIX`]. If that
+/// file is missing or damaged, the engine goes by the configuration.
+fn load_old_members(path: &Path) -> io::Result<Option<Members>> {
+    let Some(body) = read_framed(path)? else {
         return Ok(None);
     };
-    if body_end > bytes.len() {
-        return Ok(None);
-    }
-    let body = &bytes[FRAME_HEADER_LEN..body_end];
-    if crc32(body) != stored_crc {
-        return Ok(None);
-    }
-    let mut cur = Cursor::new(body);
-    let Some(set_voters) = read_node_set(&mut cur) else {
-        return Ok(None);
-    };
-    let Some(set_learners) = read_node_set(&mut cur) else {
-        return Ok(None);
-    };
-    if !cur.at_end() {
-        return Ok(None);
-    }
-    Ok(Some((set_voters, set_learners)))
-}
-
-/// Read a length-prefixed set of `NodeId`s (a `u64` count then that many `u64` ids) from
-/// `cur`, or `None` on a short / structurally invalid body (HA-3d baseline decode helper).
-fn read_node_set(cur: &mut Cursor) -> Option<BTreeSet<NodeId>> {
-    let count = cur.u64()?;
-    let mut set = BTreeSet::new();
-    for _ in 0..count {
-        set.insert(NodeId(cur.u64()?));
-    }
-    Some(set)
+    let mut cur = Cursor::new(&body);
+    let members = cur.members();
+    Ok(members.filter(|_| cur.at_end()))
 }
 
 impl RaftStorage for FileStorage {
@@ -1336,8 +1268,8 @@ impl RaftStorage for FileStorage {
             .map(|pos| self.mirror.log[pos].clone())
     }
 
-    fn save_snapshot(&mut self, meta: SnapshotMeta, data: &[u8]) {
-        self.persist_snapshot(meta, data)
+    fn save_snapshot(&mut self, meta: SnapshotMeta, members: &Members, data: &[u8]) {
+        self.persist_snapshot(meta, members, data)
             .expect("FileStorage: fsync snapshot to stable storage");
     }
 
@@ -1347,18 +1279,13 @@ impl RaftStorage for FileStorage {
             .map(|meta| (meta, self.mirror.snap_data.clone()))
     }
 
+    fn snapshot_members(&self) -> Option<Members> {
+        self.mirror.snap_members.clone()
+    }
+
     fn compact_to(&mut self, index: u64) {
         self.compact_log_to(index)
             .expect("FileStorage: rewrite compacted log to stable storage");
-    }
-
-    fn save_config_baseline(&mut self, voters: &BTreeSet<NodeId>, learners: &BTreeSet<NodeId>) {
-        self.persist_config_baseline(voters, learners)
-            .expect("FileStorage: fsync config baseline to stable storage");
-    }
-
-    fn load_config_baseline(&self) -> Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)> {
-        self.mirror.config_baseline.clone()
     }
 
     fn log_start_index(&self) -> u64 {
@@ -1395,13 +1322,23 @@ mod tests {
     /// any leftover so the test starts from a guaranteed-absent file.
     fn fresh_path(test_name: &str) -> PathBuf {
         let p = temp_path(test_name);
-        let _ = std::fs::remove_file(&p);
+        cleanup(&p);
         p
     }
 
-    /// Remove the test's file (best-effort cleanup at the end of a test).
+    /// Remove the test's files (best-effort cleanup at the end of a test).
     fn cleanup(path: &Path) {
-        let _ = std::fs::remove_file(path);
+        for suffix in ["", SNAPSHOT_SUFFIX, OLD_MEMBERS_SUFFIX] {
+            let _ = std::fs::remove_file(beside(path, suffix));
+        }
+    }
+
+    fn members(voters: &[u64], learners: &[u64]) -> Members {
+        let nodes = |ids: &[u64]| ids.iter().copied().map(NodeId).collect();
+        Members {
+            voters: nodes(voters),
+            learners: nodes(learners),
+        }
     }
 
     /// A small set of entries spanning every payload kind, for the log-recovery tests.
@@ -1810,16 +1747,15 @@ mod tests {
     fn snapshot_save_load_and_compaction_survive_reopen() {
         // HA-3c: a FileStorage saves a snapshot, compacts the log below it, and on reopen
         // recovers the snapshot + the surviving log tail with term_at(last_included_index)
-        // answered from the snapshot meta. Also clean up the sidecar.
+        // answered from the snapshot meta. It also says who the members are.
         let path = fresh_path("snapshot_save_load_and_compaction_survive_reopen");
-        let snap = snapshot_path(&path);
-        let _ = std::fs::remove_file(&snap);
 
         let meta = SnapshotMeta {
             last_included_index: 3,
             last_included_term: 2,
         };
         let data = b"committed-config-snapshot-bytes".to_vec();
+        let members = members(&[1, 2], &[3]);
         let tail = vec![
             LogEntry {
                 term: 2,
@@ -1848,7 +1784,8 @@ mod tests {
             for entry in &tail {
                 s.append(entry.clone());
             }
-            s.save_snapshot(meta, &data);
+            assert_eq!(s.snapshot_members(), None);
+            s.save_snapshot(meta, &members, &data);
             s.compact_to(3);
             // Post-compaction in-memory checks: the prefix is gone, the tail survives, and
             // term_at(3) is answered by the snapshot meta even though entry 3 is compacted.
@@ -1870,6 +1807,7 @@ mod tests {
         let (loaded_meta, loaded_data) = s.load_snapshot().expect("snapshot recovered");
         assert_eq!(loaded_meta, meta);
         assert_eq!(loaded_data, data);
+        assert_eq!(s.snapshot_members(), Some(members));
         assert_eq!(
             s.log_start_index(),
             4,
@@ -1889,85 +1827,57 @@ mod tests {
         assert_eq!(s.last_log_index(), 5);
 
         cleanup(&path);
-        let _ = std::fs::remove_file(&snap);
     }
 
     #[test]
-    fn config_baseline_persists_across_reopen() {
-        // FIX2 (HA-3d): FileStorage durably persists the config baseline beside the
-        // snapshot and recovers it on reopen. Save a baseline + a snapshot, compact, drop
-        // the store, REOPEN, and assert the loaded baseline is EXACTLY what was saved (and
-        // the snapshot/tail recover alongside it). Before this fix FileStorage used the
-        // trait-default no-op save/load, so the baseline was SILENTLY LOST on restart.
-        let path = fresh_path("config_baseline_persists_across_reopen");
-        let snap = snapshot_path(&path);
-        let cfg = config_baseline_path(&path);
-        let _ = std::fs::remove_file(&snap);
-        let _ = std::fs::remove_file(&cfg);
-
-        let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2)].into_iter().collect();
-        let learners: BTreeSet<NodeId> = [NodeId(3)].into_iter().collect();
-        let meta = SnapshotMeta {
-            last_included_index: 3,
+    fn a_snapshot_of_an_older_version_has_the_members_beside_it() {
+        let path = fresh_path("a_snapshot_of_an_older_version_has_the_members_beside_it");
+        let [snapshot, beside_it] = [SNAPSHOT_SUFFIX, OLD_MEMBERS_SUFFIX].map(|s| beside(&path, s));
+        let at = |index| SnapshotMeta {
+            last_included_index: index,
             last_included_term: 2,
         };
-        {
-            let mut s = FileStorage::open(&path).expect("open fresh");
-            // No baseline saved yet -> the trait method returns None (the fallback path).
-            assert_eq!(
-                s.load_config_baseline(),
-                None,
-                "a fresh store has no persisted baseline"
-            );
-            for i in 1..=3u64 {
-                s.append(LogEntry {
-                    term: 2,
-                    index: i,
-                    payload: EntryPayload::Noop,
-                });
-            }
-            // Save the baseline + snapshot, then compact (the engine's maybe_compact order).
-            s.save_config_baseline(&voters, &learners);
-            s.save_snapshot(meta, b"sm-bytes");
-            s.compact_to(3);
-            assert_eq!(
-                s.load_config_baseline(),
-                Some((voters.clone(), learners.clone())),
-                "the live store serves the just-saved baseline from the mirror"
-            );
-        }
+        let has = |state: &[u8], index, members: Option<&Members>| {
+            let storage = FileStorage::open(&path).unwrap();
+            assert_eq!(storage.load_snapshot(), Some((at(index), state.to_vec())));
+            assert_eq!(storage.snapshot_members().as_ref(), members);
+            storage
+        };
+        let mut written = Vec::new();
+        put_u64(&mut written, 3);
+        put_u64(&mut written, 2);
+        put_blob(&mut written, b"state");
+        std::fs::write(&snapshot, frame(&written)).unwrap();
+        has(b"state", 3, None);
+        std::fs::write(&beside_it, b"damaged").unwrap();
+        has(b"state", 3, None);
+        let old = members(&[1, 2], &[3]);
+        let mut written = Vec::new();
+        put_members(&mut written, &old);
+        std::fs::write(&beside_it, frame(&written)).unwrap();
+        let mut storage = has(b"state", 3, Some(&old));
 
-        // REOPEN: the durable baseline recovers EXACTLY, alongside the snapshot.
-        let s = FileStorage::open(&path).expect("reopen recovers");
-        assert_eq!(
-            s.load_config_baseline(),
-            Some((voters, learners)),
-            "the persisted config baseline recovers byte-for-byte across a reopen"
-        );
-        assert!(s.load_snapshot().is_some(), "the snapshot recovers too");
-
+        // The next snapshot says it itself. Then the old file does not count any more, and it goes.
+        let new = members(&[1, 2, 3], &[]);
+        storage.save_snapshot(at(5), &new, b"later");
+        assert!(!beside_it.exists());
+        std::fs::write(&beside_it, frame(&written)).unwrap();
+        has(b"later", 5, Some(&new));
         cleanup(&path);
-        let _ = std::fs::remove_file(&snap);
-        let _ = std::fs::remove_file(&cfg);
     }
 
-    /// Production durability fix #3: the snapshot / config-baseline / compaction renames each fsync
+    /// Production durability fix #3: the snapshot / compaction renames each fsync
     /// the PARENT DIRECTORY, so a crash right after a rename cannot lose the directory-entry update.
-    /// We exercise all three rename paths (`persist_snapshot`, `persist_config_baseline`,
+    /// We exercise both rename paths (`persist_snapshot`,
     /// `compact_log_to`), then REOPEN the store and assert it is FULLY CONSISTENT -- the snapshot,
-    /// the baseline, and the surviving tail all recover. `fsync_dir` is best-effort (silent on a
+    /// the members, and the surviving tail all recover. `fsync_dir` is best-effort (silent on a
     /// platform that refuses to open a dir for sync), so the load-bearing assertion is the
     /// post-rename consistency the dir-fsync protects, which holds on every platform.
     #[test]
     fn snapshot_and_compaction_renames_leave_a_consistent_reopen() {
         let path = fresh_path("snapshot_and_compaction_renames_consistent_reopen");
-        let snap = snapshot_path(&path);
-        let cfg = config_baseline_path(&path);
-        let _ = std::fs::remove_file(&snap);
-        let _ = std::fs::remove_file(&cfg);
 
-        let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
-        let learners: BTreeSet<NodeId> = [NodeId(4)].into_iter().collect();
+        let members = members(&[1, 2, 3], &[4]);
         let meta = SnapshotMeta {
             last_included_index: 4,
             last_included_term: 3,
@@ -1986,9 +1896,8 @@ mod tests {
                     payload: EntryPayload::Noop,
                 });
             }
-            // Drive all three dir-fsync'd rename paths: snapshot, baseline, compaction.
-            s.save_snapshot(meta, b"sm-bytes"); // persist_snapshot rename
-            s.save_config_baseline(&voters, &learners); // persist_config_baseline rename
+            // Drive both dir-fsync'd rename paths: snapshot, compaction.
+            s.save_snapshot(meta, &members, b"sm-bytes"); // persist_snapshot rename
             s.compact_to(4); // compact_log_to rename (drops [1..=4])
             // The parent dir of the log must be openable + syncable on this platform (the dir-fsync
             // is a no-op otherwise, but here we assert the path the fix uses actually resolves).
@@ -2002,9 +1911,9 @@ mod tests {
         let s = FileStorage::open(&path).expect("reopen recovers");
         assert!(s.load_snapshot().is_some(), "the snapshot recovers");
         assert_eq!(
-            s.load_config_baseline(),
-            Some((voters, learners)),
-            "the config baseline recovers across the renames"
+            s.snapshot_members(),
+            Some(members),
+            "the members recover across the renames"
         );
         assert_eq!(
             s.entries_from(5),
@@ -2014,8 +1923,6 @@ mod tests {
         assert_eq!(s.last_log_index(), 5);
 
         cleanup(&path);
-        let _ = std::fs::remove_file(&snap);
-        let _ = std::fs::remove_file(&cfg);
     }
 
     #[test]
@@ -2039,10 +1946,6 @@ mod tests {
 
         let path =
             fresh_path("membership_config_reconstructs_via_snapshot_after_filestorage_restart");
-        let snap = snapshot_path(&path);
-        let cfg = config_baseline_path(&path);
-        let _ = std::fs::remove_file(&snap);
-        let _ = std::fs::remove_file(&cfg);
 
         let config = RaftConfig {
             snapshot_threshold: 2,
@@ -2084,8 +1987,8 @@ mod tests {
                 "the log compacted past the AddLearner entry"
             );
             assert!(
-                node.storage().load_config_baseline().is_some(),
-                "the config baseline was persisted to the FileStorage sidecar"
+                node.storage().snapshot_members().is_some(),
+                "the snapshot says who the members are"
             );
             assert_eq!(node.learners(), &[NodeId(2)].into_iter().collect());
         }
@@ -2106,8 +2009,6 @@ mod tests {
         );
 
         cleanup(&path);
-        let _ = std::fs::remove_file(&snap);
-        let _ = std::fs::remove_file(&cfg);
     }
 
     #[test]
@@ -2123,8 +2024,6 @@ mod tests {
         // hand-written `.snap` sidecar at K=3, then reopen and assert the surviving tail
         // lines up correctly (no double-apply, no wrong entry at the boundary).
         let path = fresh_path("crash_in_save_compact_window_replays_without_log_start_desync");
-        let snap = snapshot_path(&path);
-        let _ = std::fs::remove_file(&snap);
 
         // Distinct payloads per index so a wrong-entry read is unambiguous.
         let entry = |i: u64| LogEntry {
@@ -2149,8 +2048,10 @@ mod tests {
                 last_included_index: 3,
                 last_included_term: 2,
             };
-            let frame = encode_snapshot_frame(meta, b"committed-prefix-snapshot");
-            std::fs::write(&snap, frame).expect("write the surviving sidecar");
+            let members = Members::default();
+            let frame = encode_snapshot_frame(meta, &members, b"committed-prefix-snapshot");
+            let snap = beside(&path, SNAPSHOT_SUFFIX);
+            std::fs::write(snap, frame).expect("write the surviving sidecar");
         }
 
         // Reopen: the sidecar seeds log_start = 4 BEFORE replay; the FIX 1 guard drops the
@@ -2197,7 +2098,6 @@ mod tests {
         );
 
         cleanup(&path);
-        let _ = std::fs::remove_file(&snap);
     }
 
     #[test]
@@ -2207,8 +2107,6 @@ mod tests {
         // snapshot meta (a fully-compacted log ends at the snapshot), so the leader's prev-log
         // bookkeeping is correct.
         let path = fresh_path("fully_compacted_log_recovers_from_snapshot_alone");
-        let snap = snapshot_path(&path);
-        let _ = std::fs::remove_file(&snap);
 
         let meta = SnapshotMeta {
             last_included_index: 4,
@@ -2224,7 +2122,7 @@ mod tests {
                     payload: EntryPayload::Noop,
                 });
             }
-            s.save_snapshot(meta, b"snap-state");
+            s.save_snapshot(meta, &Members::default(), b"snap-state");
             s.compact_to(4);
             assert_eq!(
                 s.last_log_index(),
@@ -2247,7 +2145,6 @@ mod tests {
         assert_eq!(m, meta);
 
         cleanup(&path);
-        let _ = std::fs::remove_file(&snap);
     }
 
     #[test]

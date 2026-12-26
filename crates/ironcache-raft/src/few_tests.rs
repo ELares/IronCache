@@ -261,6 +261,46 @@ fn what_is_committed_is_never_written_again() {
     assert_eq!((node.commit_index(), node.applied_count()), (7, 7));
 }
 
+/// The rest of its log is right only if it has the same entry where the snapshot ends.
+#[test]
+fn a_snapshot_says_what_there_is_and_who_the_members_are() {
+    let members = Members {
+        voters: [2, 3, 4].map(NodeId).into(),
+        learners: [5].map(NodeId).into(),
+    };
+    let snapshot = RaftMsg::InstallSnapshot {
+        term: 5,
+        leader_id: NodeId(3),
+        last_included_index: 4,
+        last_included_term: 3,
+        offset: 0,
+        data: vec![],
+        done: true,
+        members: members.clone(),
+    };
+    let shorter = [(1, 2)];
+    let same = [(1, 3), (3, 1), (4, 2)];
+    let other = [(1, 3), (2, 3)];
+    for (log, last) in [(&shorter[..], (4, 3)), (&same, (6, 4)), (&other, (4, 3))] {
+        let mut few = Few::new([node(2, 5, log)]);
+        let answer = RaftMsg::InstallSnapshotResp {
+            term: 5,
+            last_included_index: 4,
+            installed: true,
+            next_offset: 0,
+        };
+        assert_eq!(few.hears(2, 3, snapshot.clone()), Some(answer));
+        let node = few.node(2);
+        let has = node.storage();
+        assert_eq!((has.last_log_index(), has.last_log_term()), last, "{log:?}");
+        assert_eq!((has.log_start_index(), node.commit_index()), (5, 4));
+        assert_eq!(
+            (node.voters(), node.learners()),
+            (&members.voters, &members.learners)
+        );
+    }
+}
+
 /// An older leader may have begun to change them as well, and this one would not know of it. Two such changes together
 /// can make two majorities that have no member in common.
 #[test]

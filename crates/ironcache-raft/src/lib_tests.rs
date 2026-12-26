@@ -2885,47 +2885,20 @@ fn remove_learner_drops_it_from_the_learner_set() {
     );
 }
 
-/// F3 (engine-authoritative no-demote): `apply_membership_delta` must NEVER turn a current VOTER
-/// into a learner via `AddLearner` (that would silently shrink the quorum). Tested directly on
-/// the pure delta, the engine's single source of truth, so the invariant holds regardless of any
+/// F3 (engine-authoritative no-demote): `AddLearner` must NEVER turn a current VOTER
+/// into a learner (that would silently shrink the quorum). Tested directly on
+/// the members, the engine's single source of truth, so the invariant holds regardless of any
 /// caller. A node that is neither a voter nor a learner is still staged as a new learner.
 #[test]
 fn add_learner_never_demotes_a_current_voter() {
-    // AddLearner of an EXISTING VOTER is a NO-OP: the voter stays a voter, no learner is created.
-    let mut voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2)].into_iter().collect();
-    let mut learners: BTreeSet<NodeId> = BTreeSet::new();
-    RaftNode::<MemStorage>::apply_membership_delta(
-        &mut voters,
-        &mut learners,
-        MembershipChange::AddLearner(NodeId(2)),
-    );
-    assert_eq!(
-        voters,
-        [NodeId(1), NodeId(2)].into_iter().collect(),
-        "AddLearner of a current voter must NOT remove it from the voter set"
-    );
-    assert!(
-        learners.is_empty(),
-        "AddLearner of a current voter must NOT stage it as a learner"
-    );
-
-    // AddLearner of a NON-member stages it as a new learner (the normal MEET path).
-    RaftNode::<MemStorage>::apply_membership_delta(
-        &mut voters,
-        &mut learners,
-        MembershipChange::AddLearner(NodeId(3)),
-    );
-    assert_eq!(learners, [NodeId(3)].into_iter().collect());
-    assert_eq!(voters, [NodeId(1), NodeId(2)].into_iter().collect());
-
-    // AddLearner of an EXISTING LEARNER is idempotent (still one learner, no change).
-    RaftNode::<MemStorage>::apply_membership_delta(
-        &mut voters,
-        &mut learners,
-        MembershipChange::AddLearner(NodeId(3)),
-    );
-    assert_eq!(learners, [NodeId(3)].into_iter().collect());
-    assert_eq!(voters, [NodeId(1), NodeId(2)].into_iter().collect());
+    let voters = BTreeSet::from([NodeId(1), NodeId(2)]);
+    let mut members = Members::of(voters.clone());
+    // The second time that node 3 is added, nothing changes.
+    for (node, learners) in [(2, vec![]), (3, vec![NodeId(3)]), (3, vec![NodeId(3)])] {
+        members.change(MembershipChange::AddLearner(NodeId(node)));
+        assert_eq!(members.voters, voters);
+        assert_eq!(members.learners, BTreeSet::from_iter(learners));
+    }
 }
 
 #[test]
@@ -3068,8 +3041,8 @@ fn membership_config_survives_restart_via_log() {
 
 #[test]
 fn membership_config_survives_restart_via_snapshot() {
-    // With compaction ON, the AddLearner entry is compacted away; the config baseline
-    // persisted beside the snapshot is what a restart restores the config from. A
+    // With compaction ON, the AddLearner entry is compacted away; what the
+    // snapshot says is what a restart restores the config from. A
     // single-voter leader proposes enough entries to cross the threshold + compact,
     // then crashes and rebuilds: the recovered config must still show the learner even
     // though its ConfigChange entry was compacted out of the log.
@@ -3100,8 +3073,8 @@ fn membership_config_survives_restart_via_snapshot() {
         "the log compacted past the AddLearner entry"
     );
     assert!(
-        node.storage().load_config_baseline().is_some(),
-        "the config baseline was persisted beside the snapshot"
+        node.storage().snapshot_members().is_some(),
+        "the snapshot says who the members are"
     );
     // CRASH + RESTART on the same storage.
     let RaftNode { storage, .. } = node;
@@ -3191,8 +3164,8 @@ fn compaction_baseline_excludes_an_uncommitted_configchange_then_reverts_on_trun
     // THE FIX: the persisted baseline is the COMMITTED config at index 3 ({1}), NOT the
     // live voters ({1,2}). On the old code this baseline would (wrongly) be {1,2}.
     assert_eq!(
-        node.storage().load_config_baseline(),
-        Some(([NodeId(1)].into_iter().collect(), BTreeSet::new())),
+        node.storage().snapshot_members(),
+        Some(Members::of(BTreeSet::from([NodeId(1)]))),
         "the saved baseline is the COMMITTED config at the snapshot point (excludes the \
              uncommitted AddVoter)"
     );
@@ -5223,7 +5196,8 @@ fn mem_storage_save_load_snapshot_and_compact() {
         last_included_index: 3,
         last_included_term: 2,
     };
-    s.save_snapshot(meta, b"sm-state-at-3");
+    let members = Members::of(BTreeSet::from([NodeId(1), NodeId(2)]));
+    s.save_snapshot(meta, &members, b"sm-state-at-3");
     s.compact_to(3);
 
     assert_eq!(s.log_start_index(), 4);
@@ -5253,6 +5227,7 @@ fn mem_storage_save_load_snapshot_and_compact() {
     let (loaded_meta, loaded_data) = s.load_snapshot().expect("snapshot saved");
     assert_eq!(loaded_meta, meta);
     assert_eq!(loaded_data, b"sm-state-at-3");
+    assert_eq!(s.snapshot_members(), Some(members));
 }
 
 #[test]
@@ -5268,6 +5243,7 @@ fn mem_storage_fully_compacted_log_reads_from_snapshot() {
             last_included_index: 3,
             last_included_term: 2,
         },
+        &Members::default(),
         b"x",
     );
     s.compact_to(3);
@@ -5848,6 +5824,7 @@ fn install_snapshot_resp_does_not_over_advance_match_index_on_second_compaction(
             last_included_index: first_k,
             last_included_term: 4,
         },
+        &leader.members,
         b"snap-at-4",
     );
     leader.storage.compact_to(first_k);
@@ -5877,6 +5854,7 @@ fn install_snapshot_resp_does_not_over_advance_match_index_on_second_compaction(
             last_included_index: second_k,
             last_included_term: 4,
         },
+        &leader.members,
         b"snap-at-7",
     );
     leader.storage.compact_to(second_k);
@@ -5984,8 +5962,7 @@ fn deliver_chunk(
             offset,
             data,
             done,
-            voters: BTreeSet::new(),
-            learners: BTreeSet::new(),
+            members: Members::default(),
         },
         &mut out,
     );
@@ -6145,6 +6122,7 @@ fn leader_slices_snapshot_into_bounded_chunks() {
             last_included_index: 6,
             last_included_term: 3,
         },
+        &Members::of(voters.clone()),
         b"0123456789",
     );
     storage.compact_to(6);
@@ -6313,8 +6291,7 @@ fn a_follower_that_lacks_entries_has_not_caught_up() {
         offset: 0,
         data: b"1 to 8".to_vec(),
         done: true,
-        voters: BTreeSet::new(),
-        learners: BTreeSet::new(),
+        members: Members::default(),
     };
     let mut out = Effects::new();
     node.on_message(Monotonic::ZERO, &mut ZeroRng, NodeId(1), snapshot, &mut out);

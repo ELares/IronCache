@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Made-up clusters in which everything goes wrong that can. Messages are lost, come twice, or come so late that they are
-//! from another time. Nodes are cut off for a while, or start again. Meanwhile the leader goes on deciding things, also who
-//! belongs to the cluster.
+//! from another time. Nodes are cut off for a while, or go down, also in the middle of something, and start again. Meanwhile
+//! the leader goes on deciding things, also who belongs to the cluster.
 //!
 //! All nodes have to agree on what was decided, and once nothing goes wrong any more, everybody has to get on.
 
 use core::time::Duration;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 
 use ironcache_env::{Monotonic, Rng, SplitMix64};
 use ironcache_raft::{
-    ConfigCmd, ELECTION_TIMEOUT, Effects, EntryPayload, HEARTBEAT, LogEntry, MemStorage,
-    MembershipChange, NodeId, RaftConfig, RaftNode, StateMachine, TimerOp,
+    ConfigCmd, ELECTION_TIMEOUT, Effects, EntryPayload, HEARTBEAT, LogEntry, MemStorage, Members,
+    MembershipChange, NodeId, RaftConfig, RaftNode, RaftStorage, SnapshotMeta, StateMachine,
+    TimerOp,
 };
 
 use crate::codec::{decode_raft_msg, encode_raft_msg};
@@ -60,7 +62,82 @@ impl StateMachine for Applied {
     }
 }
 
-type Node = RaftNode<MemStorage, Applied>;
+/// The disk of a node. The node can go down right after something was written to it.
+#[derive(Default)]
+struct Disk {
+    has: MemStorage,
+    /// After so many writes it goes down. 0: it does not.
+    writes: Cell<u64>,
+}
+
+struct WentDown;
+
+impl Disk {
+    fn write(&mut self, write: impl FnOnce(&mut MemStorage)) {
+        write(&mut self.has);
+        let writes = self.writes.get();
+        self.writes.set(writes.saturating_sub(1));
+        if writes == 1 {
+            resume_unwind(Box::new(WentDown));
+        }
+    }
+}
+
+impl RaftStorage for Disk {
+    fn current_term(&self) -> u64 {
+        self.has.current_term()
+    }
+    fn set_current_term(&mut self, term: u64) {
+        self.write(|disk| disk.set_current_term(term));
+    }
+    fn voted_for(&self) -> Option<NodeId> {
+        self.has.voted_for()
+    }
+    fn set_voted_for(&mut self, vote: Option<NodeId>) {
+        self.write(|disk| disk.set_voted_for(vote));
+    }
+    fn last_log_index(&self) -> u64 {
+        self.has.last_log_index()
+    }
+    fn last_log_term(&self) -> u64 {
+        self.has.last_log_term()
+    }
+    fn append(&mut self, entry: LogEntry) {
+        self.write(|disk| disk.append(entry));
+    }
+    fn term_at(&self, index: u64) -> u64 {
+        self.has.term_at(index)
+    }
+    fn entries_from(&self, index: u64) -> Vec<LogEntry> {
+        self.has.entries_from(index)
+    }
+    fn truncate_from(&mut self, index: u64) {
+        self.write(|disk| disk.truncate_from(index));
+    }
+    fn append_entries(&mut self, entries: &[LogEntry]) {
+        self.write(|disk| disk.append_entries(entries));
+    }
+    fn entry_at(&self, index: u64) -> Option<LogEntry> {
+        self.has.entry_at(index)
+    }
+    fn save_snapshot(&mut self, meta: SnapshotMeta, members: &Members, data: &[u8]) {
+        self.write(|disk| disk.save_snapshot(meta, members, data));
+    }
+    fn load_snapshot(&self) -> Option<(SnapshotMeta, Vec<u8>)> {
+        self.has.load_snapshot()
+    }
+    fn snapshot_members(&self) -> Option<Members> {
+        self.has.snapshot_members()
+    }
+    fn compact_to(&mut self, index: u64) {
+        self.write(|disk| disk.compact_to(index));
+    }
+    fn log_start_index(&self) -> u64 {
+        self.has.log_start_index()
+    }
+}
+
+type Node = RaftNode<Disk, Applied>;
 
 enum What {
     Arrives {
@@ -146,7 +223,9 @@ impl Made {
     }
 
     /// All that a node still has from before is what is on its disk.
-    fn start(&mut self, id: NodeId, storage: MemStorage) {
+    fn start(&mut self, id: NodeId, has: MemStorage) {
+        let writes = Cell::default();
+        let storage = Disk { has, writes };
         let voters = (1..=3).map(NodeId).collect();
         let applied = Applied {
             all: Rc::clone(&self.all),
@@ -168,7 +247,17 @@ impl Made {
     ) {
         let (now, mut out) = (Monotonic::from_since_origin(self.now), Effects::new());
         let node = self.nodes.get_mut(&id).unwrap();
-        event(node, now, &mut self.random, &mut out);
+        let end = catch_unwind(AssertUnwindSafe(|| {
+            event(node, now, &mut self.random, &mut out);
+        }));
+        if let Err(why) = end {
+            if !why.is::<WentDown>() {
+                resume_unwind(why);
+            }
+            // What it was about to do does not happen any more.
+            let has = node.storage().has.clone();
+            return self.start(id, has);
+        }
         for op in out.timer_ops {
             let (timer, after) = match op {
                 TimerOp::Set { token, after } => (token, Some(after)),
@@ -284,9 +373,13 @@ impl Made {
     fn trouble(&mut self) {
         let node = self.pick();
         match self.random.gen_below(5) {
-            0 | 1 => {
-                let storage = self.nodes[&node].storage().clone();
-                self.start(node, storage);
+            0 => {
+                let has = self.nodes[&node].storage().has.clone();
+                self.start(node, has);
+            }
+            1 => {
+                let writes = 1 + self.random.gen_below(6);
+                self.nodes[&node].storage().writes.set(writes);
             }
             2 => {
                 let until = self.now + self.at_most(12_000);
@@ -317,8 +410,12 @@ fn everybody_agrees_and_gets_on_whatever_goes_wrong() {
         assert_eq!(leaders.len(), 1, "who leads the cluster? {leaders:?}");
         let leader = &made.nodes[&leaders[0]];
         for member in leader.voters().iter().chain(leader.learners()) {
-            let has = made.nodes[member].last_applied();
-            assert_eq!(has, leader.last_applied(), "{member:?} is behind");
+            let member = &made.nodes[member];
+            let knows = |node: &Node| {
+                let (voters, learners) = (node.voters().clone(), node.learners().clone());
+                (node.last_applied(), voters, learners)
+            };
+            assert_eq!(knows(member), knows(leader), "{:?}", member.id());
         }
         decided += leader.last_applied();
     }

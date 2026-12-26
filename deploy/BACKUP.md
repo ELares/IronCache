@@ -35,8 +35,7 @@ copy of that directory. It contains:
 | `dump-shard-<n>-<id>.icss` | Per-shard base snapshot (one file per shard) | Binary "ICSS" format, CRC-32 per file. `<id>` is a new one in every save |
 | `dump-shard-<n>-<id>-delta-<k>.icsd` | Incremental delta snapshots | Only when `snapshot_deltas` is enabled |
 | `ironcache-raft-<port>.log` | The durable raft log (cluster mode) | `<port>` = the raft BUS port (clientPort+10000). Carries committed cluster MEMBERSHIP + slot-ownership config, NOT key writes |
-| `ironcache-raft-<port>.log.snap` | The raft log's snapshot sidecar | Co-located with the log under `data_dir` |
-| `ironcache-raft-<port>.log.cfg` | The committed cluster-membership baseline | Restore-relevant: omit it and a node falls back to the STATIC topology voter set (can restore stale membership) |
+| `ironcache-raft-<port>.log.snap` | The raft log's snapshot sidecar | Co-located with the log under `data_dir`. Says what the log no longer has: the slots and the cluster members up to there. Restore-relevant: without it the log is not usable |
 
 What makes this safe to copy:
 
@@ -57,7 +56,7 @@ Two properties to respect:
 
 - **The snapshot holds the DATA; the raft state holds the MEMBERSHIP.** The `.icss`
   snapshot is the durable keyspace (as of the last save). The raft log + its
-  `.log.snap`/`.log.cfg` sidecars hold the committed cluster membership and slot
+  `.log.snap` sidecar hold the committed cluster membership and slot
   ownership -- **not** post-snapshot key writes (SET/DEL are not journaled to the
   raft log). So a restored cluster node needs BOTH: the snapshot to reload its
   data, and the raft state to rejoin with the correct topology. Back up the **whole
@@ -237,9 +236,9 @@ IronCache snapshot manifest version.
 2. **Place the artifact.** Put the files of ONE backup back under `data_dir`
    (`/var/lib/ironcache`): `dump.manifest`, its `dump-shard-*.icss` (+ any
    `*.icsd`), and -- for a cluster node -- the raft state
-   `ironcache-raft-<port>.log` **and its `.log.snap` and `.log.cfg` sidecars** (the
-   `.cfg` is the committed-membership baseline; omit it and the node falls back to
-   the static topology voter set, which can restore stale membership). From a CSI
+   `ironcache-raft-<port>.log` **and its `.log.snap` sidecar**. In a backup that was
+   made with 0.1.0 there may also be a `.log.cfg`, which says who the members of
+   the cluster are; it belongs to the `.log.snap` beside it. From a CSI
    `VolumeSnapshot`, restore by creating the PVC `dataSource` from the snapshot
    instead.
 3. **Keep the port consistent (cluster).** The raft log filename embeds the raft

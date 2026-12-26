@@ -652,8 +652,8 @@ fn scheme_mismatch_error(
     if overlaps {
         return None;
     }
-    // The log path is `<dir>/ironcache-raft-<port>.log`; its sidecars are `<log>.cfg` (the
-    // config-baseline) and `<log>.snap` (the snapshot). Name all three so the operator knows
+    // The log path is `<dir>/ironcache-raft-<port>.log`; its sidecars are `<log>.snap` (the snapshot)
+    // and, of an older version, `<log>.cfg` (who the members are). Name all three so the operator knows
     // precisely what to remove for a fresh start.
     let log = storage_path.display();
     Some(BootError(format!(
@@ -821,13 +821,13 @@ mod tests {
         assert!(scheme_mismatch_error(&BTreeSet::new(), &old_scheme, &topology, path).is_some());
     }
 
-    /// F1 END-TO-END: persist a config baseline of OLD-scheme ids via `FileStorage`, then recover it
+    /// F1 END-TO-END: persist a snapshot with OLD-scheme ids via `FileStorage`, then recover it
     /// through a real `RaftNode` (exactly the boot path), and confirm the recovered `voters()` feed
     /// the guard to a REFUSAL -- proving the wiring (persisted baseline -> recovered config -> guard)
     /// matches, not just the pure decision. A FRESH log over the same path then boots fine.
     #[test]
     fn scheme_guard_refuses_recovered_filestorage_baseline() {
-        use ironcache_raft::{RaftConfig, RaftStorage};
+        use ironcache_raft::{Members, RaftConfig, RaftStorage, SnapshotMeta};
         use ironcache_raft_net::FileStorage;
 
         // A unique temp log path so the test is hermetic and does not collide with a real node.
@@ -837,14 +837,14 @@ mod tests {
             std::thread::current().id()
         );
         let log_path = std::env::temp_dir().join(unique);
-        let cfg_path = {
+        let snap_path = {
             let mut p = log_path.clone().into_os_string();
-            p.push(".cfg");
+            p.push(".snap");
             PathBuf::from(p)
         };
         // Clean any leftover from a prior run.
         let _ = std::fs::remove_file(&log_path);
-        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&snap_path);
 
         // The NEW-scheme topology and the OLD-scheme persisted ids (disjoint).
         let topology = ids(&[
@@ -854,10 +854,14 @@ mod tests {
         ]);
         let old_scheme = ids(&[0, 1, 2]);
 
-        // (1) Persist an OLD-scheme config baseline to the `.cfg` sidecar.
+        // (1) Persist a snapshot in which the members have OLD-scheme ids.
         {
             let mut storage = FileStorage::open(&log_path).expect("open file storage");
-            storage.save_config_baseline(&old_scheme, &BTreeSet::new());
+            let meta = SnapshotMeta {
+                last_included_index: 1,
+                last_included_term: 1,
+            };
+            storage.save_snapshot(meta, &Members::of(old_scheme.clone()), b"");
         }
 
         // (2) Recover it through a real RaftNode (the boot path). The constructor seeds its config
@@ -886,7 +890,7 @@ mod tests {
         );
 
         // (4) A FRESH log (baseline removed) recovers an empty config -> boot proceeds.
-        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&snap_path);
         let _ = std::fs::remove_file(&log_path);
         {
             let storage = FileStorage::open(&log_path).expect("fresh file storage");
@@ -906,6 +910,6 @@ mod tests {
 
         // Cleanup.
         let _ = std::fs::remove_file(&log_path);
-        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&snap_path);
     }
 }

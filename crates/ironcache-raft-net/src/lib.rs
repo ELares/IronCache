@@ -1035,8 +1035,8 @@ where
         }
 
         // (1b) DEMOTION GUARD (engine-authoritative). `AddLearner` of a node that is ALREADY a voter
-        // would move it voters -> learners (apply_membership_delta), SHRINKING quorum -- a serious
-        // safety bug if a MEET names an existing voter (the boot voters MEET each other during
+        // must not move it voters -> learners, SHRINKING quorum (a MEET can name an existing voter:
+        // the boot voters MEET each other during
         // formation). Reading the engine's LIVE config here (not a possibly-stale watch) is the
         // authoritative check: an AddLearner naming a current voter, or a node already a learner, is
         // a NO-OP success (the node table MEET still stands; the raft config is left correct). An
@@ -1829,7 +1829,7 @@ mod tests {
 
     use crate::codec::MOST;
     use ironcache_clusterbus::encode_command;
-    use ironcache_raft::{ConfigCmd, FoundingNode, MembershipChange, RaftMsg};
+    use ironcache_raft::{ConfigCmd, FoundingNode, Members, MembershipChange, RaftMsg};
 
     /// A single round-trip assertion: encode then decode must reproduce the input
     /// byte-for-byte (PartialEq over the whole `RaftMsg`).
@@ -1986,9 +1986,8 @@ mod tests {
             data: vec![],
             // A zero-length snapshot installs in one empty `done` chunk.
             done: true,
-            // HA-3d: empty config baseline (a static / pre-membership cluster).
-            voters: BTreeSet::new(),
-            learners: BTreeSet::new(),
+            // HA-3d: no members at all.
+            members: Members::default(),
         });
         assert_round_trips(&RaftMsg::InstallSnapshot {
             term: 12,
@@ -1999,9 +1998,11 @@ mod tests {
             offset: 256 * 1024,
             data: vec![0, 1, 2, 255, 254, 13, 10, 0, 42],
             done: false,
-            // HA-3d: a populated config baseline (voters + a learner) round-trips too.
-            voters: [NodeId(1), NodeId(4), NodeId(7)].into_iter().collect(),
-            learners: [NodeId(9)].into_iter().collect(),
+            // HA-3d: members (voters + a learner) round-trip too.
+            members: Members {
+                voters: [NodeId(1), NodeId(4), NodeId(7)].into_iter().collect(),
+                learners: [NodeId(9)].into_iter().collect(),
+            },
         });
         assert_round_trips(&RaftMsg::InstallSnapshot {
             term: MOST,
@@ -2011,8 +2012,7 @@ mod tests {
             offset: u64::MAX,
             data: vec![7; 128],
             done: true,
-            voters: [NodeId(0), NodeId(u64::MAX)].into_iter().collect(),
-            learners: BTreeSet::new(),
+            members: Members::of(BTreeSet::from([NodeId(0), NodeId(u64::MAX)])),
         });
 
         // HA-3c / PROD-9 InstallSnapshotResp: the term, the echoed last_included_index
@@ -2388,8 +2388,6 @@ mod tests {
     /// one that approaches (or exceeds) the bound.
     #[test]
     fn chunked_install_snapshot_chunk_is_well_under_the_frame_bound() {
-        use std::collections::BTreeSet;
-
         use ironcache_raft::{DEFAULT_SNAPSHOT_CHUNK_BYTES, NodeId, RaftMsg};
 
         // The default chunk size is comfortably below the bound (with vast headroom). A
@@ -2413,8 +2411,7 @@ mod tests {
             offset: u64::MAX,
             data: chunk,
             done: false,
-            voters: [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect(),
-            learners: BTreeSet::new(),
+            members: Members::of((1..=3).map(NodeId).collect()),
         });
         assert!(
             encoded.len() < DEFAULT_SNAPSHOT_CHUNK_BYTES + 1024,
