@@ -185,6 +185,7 @@ mod tests {
                 applied_count: 0,
                 view: View::Unknown,
                 leader_id: None,
+                cluster: None,
             });
             let raft = RaftHandle::new(NodeHandle {
                 id: NodeId(1),

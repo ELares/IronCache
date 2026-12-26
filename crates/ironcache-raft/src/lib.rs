@@ -1737,6 +1737,12 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 .entry_at(next)
                 .expect("a committed index must have a log entry to apply");
             self.last_applied = next;
+            if let EntryPayload::Members(members) = &entry.payload {
+                // Now nobody can replace it any more.
+                if self.storage.cluster() != Some(members.cluster) {
+                    self.storage.set_cluster(members.cluster);
+                }
+            }
             self.sm.apply(&entry);
             // Keep the apply witness in lockstep with the state machine (it counted
             // every applied entry in 3b; it still does, regardless of `M`).
@@ -2344,6 +2350,12 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     #[must_use]
     pub fn members(&self) -> &Members {
         &self.members
+    }
+
+    /// The number of the cluster that this node belongs to, once it is certain of it. That is for good.
+    #[must_use]
+    pub fn cluster(&self) -> Option<u64> {
+        self.storage.cluster()
     }
 
     /// The current VOTER set (HA-3d). Derived from the log.

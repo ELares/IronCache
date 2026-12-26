@@ -16,7 +16,7 @@
 //! The on-disk file is the SOURCE OF TRUTH across restarts; an in-memory mirror (the
 //! same `(term, vote, Vec<LogEntry>)` shape as [`MemStorage`]) serves every READ so the
 //! hot path never touches the disk. Each persistent mutation appends exactly one record
-//! and is mirrored in memory. The four record kinds map one-to-one to the mutating
+//! and is mirrored in memory. The five record kinds map one-to-one to the mutating
 //! [`RaftStorage`] methods:
 //!
 //! - [`SetTerm`](Record::SetTerm) from [`set_current_term`](RaftStorage::set_current_term)
@@ -24,6 +24,7 @@
 //! - [`Append`](Record::Append) from [`append`](RaftStorage::append) and from
 //!   [`append_entries`](RaftStorage::append_entries) (one record for all of them)
 //! - [`Truncate`](Record::Truncate) from [`truncate_from`](RaftStorage::truncate_from)
+//! - [`SetCluster`](Record::SetCluster) from [`set_cluster`](RaftStorage::set_cluster)
 //!
 //! A log is never rewritten in place: a `truncate_from` is itself an APPENDED record
 //! (it shrinks the mirror's `Vec`, but the file only grows), so the file is strictly
@@ -79,6 +80,7 @@ const REC_SET_TERM: u8 = 1;
 const REC_SET_VOTE: u8 = 2;
 const REC_APPEND: u8 = 3;
 const REC_TRUNCATE: u8 = 4;
+const REC_SET_CLUSTER: u8 = 5;
 
 // The fixed frame header: a u32 body length followed by a u32 CRC of the body.
 const FRAME_HEADER_LEN: usize = 8;
@@ -133,6 +135,8 @@ enum Record {
     Append(Vec<LogEntry>),
     /// `truncate_from(index)`: drop every log entry with `entry.index >= index`.
     Truncate(u64),
+    /// `set_cluster(cluster)`: the node is certain now that it belongs to this cluster.
+    SetCluster(u64),
 }
 
 /// Encode a record's BODY (the bytes the frame's length + CRC cover): a kind byte then
@@ -164,6 +168,10 @@ fn encode_body(record: &Record) -> Vec<u8> {
         Record::Truncate(index) => {
             out.push(REC_TRUNCATE);
             put_u64(&mut out, *index);
+        }
+        Record::SetCluster(cluster) => {
+            out.push(REC_SET_CLUSTER);
+            put_u64(&mut out, *cluster);
         }
     }
     out
@@ -215,6 +223,7 @@ fn decode_body(body: &[u8]) -> Option<Record> {
             Record::Append(entries)
         }
         REC_TRUNCATE => Record::Truncate(cur.u64()?),
+        REC_SET_CLUSTER => Record::SetCluster(cur.u64()?),
         _ => return None,
     };
     if cur.at_end() { Some(record) } else { None }
@@ -232,6 +241,8 @@ fn decode_body(body: &[u8]) -> Option<Record> {
 struct Mirror {
     current_term: u64,
     voted_for: Option<NodeId>,
+    /// The cluster that this node is certain to belong to, unless only the snapshot says so.
+    cluster: Option<u64>,
     log: Vec<LogEntry>,
     /// The 1-based index of `log[0]` once a compaction has dropped a prefix (Raft
     /// section 7), mirroring [`MemStorage`](ironcache_raft::MemStorage)'s `log_start`.
@@ -281,6 +292,7 @@ impl Mirror {
         match record {
             Record::SetTerm(term) => self.current_term = term,
             Record::SetVote(vote) => self.voted_for = vote,
+            Record::SetCluster(cluster) => self.cluster = Some(cluster),
             // FIX 1 (snapshot-aware replay): DROP an entry that is BELOW the compacted
             // start. After `save_snapshot` writes the `.snap` sidecar at index K but BEFORE
             // `compact_log_to` physically rewrites the log, a crash leaves the sidecar PLUS
@@ -489,8 +501,8 @@ impl FileStorage {
 
     /// Compact the log to `index` (Raft section 7): drop every entry with index `<=
     /// index` from the mirror, then PHYSICALLY REWRITE the on-disk log so it holds only
-    /// the surviving suffix (plus the term + vote, re-stated as records so a fresh reopen
-    /// recovers them). The rewrite goes through a `.tmp` + atomic rename, so a crash
+    /// the surviving suffix (plus the term, the vote and the cluster, re-stated as records so a fresh
+    /// reopen recovers them). The rewrite goes through a `.tmp` + atomic rename, so a crash
     /// leaves either the pre-compaction log or the compacted one. On reopen the snapshot
     /// sidecar supplies `log_start`, so the rewritten suffix lines up just above
     /// `last_included_index`. An `index` below the current start (a stale / duplicate
@@ -507,7 +519,7 @@ impl FileStorage {
         self.mirror.log.drain(..drop);
         self.mirror.log_start = index + 1;
 
-        // Rebuild the on-disk log from the surviving mirror state: term, vote, then the
+        // Rebuild the on-disk log from the surviving mirror state: term, vote, cluster, then the
         // surviving entries. This is the ONE place the append-only file is rewritten; it
         // is safe because the snapshot already holds the dropped prefix and the rewrite
         // is atomic (tmp + rename).
@@ -515,6 +527,7 @@ impl FileStorage {
             Record::SetTerm(self.mirror.current_term),
             Record::SetVote(self.mirror.voted_for),
         ];
+        records.extend(self.mirror.cluster.map(Record::SetCluster));
         if !self.mirror.log.is_empty() {
             records.push(Record::Append(self.mirror.log.clone()));
         }
@@ -862,6 +875,16 @@ impl RaftStorage for FileStorage {
         self.mirror.snap_members.clone()
     }
 
+    fn cluster(&self) -> Option<u64> {
+        let in_snapshot = || self.mirror.snap_members.as_ref()?.cluster_number();
+        self.mirror.cluster.or_else(in_snapshot)
+    }
+
+    fn set_cluster(&mut self, cluster: u64) {
+        self.append_record(Record::SetCluster(cluster))
+            .expect("FileStorage: fsync the number of the cluster to stable storage");
+    }
+
     fn compact_to(&mut self, index: u64) {
         self.compact_log_to(index)
             .expect("FileStorage: rewrite compacted log to stable storage");
@@ -983,6 +1006,7 @@ mod tests {
                 },
             ]),
             Record::Truncate(2),
+            Record::SetCluster(99),
         ];
         let mut buf = Vec::new();
         for r in &records {
@@ -994,6 +1018,7 @@ mod tests {
         // term 42, no vote, log holds only the index-1 entry.
         assert_eq!(mirror.current_term, 42);
         assert_eq!(mirror.voted_for, None);
+        assert_eq!(mirror.cluster, Some(99));
         assert_eq!(mirror.log.len(), 1);
         assert_eq!(mirror.log[0].index, 1);
     }
@@ -1375,7 +1400,7 @@ mod tests {
         }
 
         let mut content = right.clone();
-        content.extend(frame(&[REC_TRUNCATE + 1, 0]));
+        content.extend(frame(&[REC_SET_CLUSTER + 1, 0]));
         std::fs::write(&path, content).unwrap();
         let expected = format!("it has a record of a later version at byte {}", right.len());
         assert_eq!(why_not(&path), expected);
@@ -1410,12 +1435,13 @@ mod tests {
         let mut writes = vec![(0, knows.clone())];
         for _ in 0..20 {
             let next = knows.log.len() as u64 + 1;
-            let record = match random.gen_below(6) {
+            let record = match random.gen_below(7) {
                 0 => Record::SetTerm(knows.current_term + 1),
                 1 => Record::SetVote(Some(NodeId(random.next_u64()))),
                 2 => Record::Truncate(1 + random.gen_below(next)),
+                3 => Record::SetCluster(random.next_u64()),
                 kind => {
-                    let count = 1 + random.gen_below([1, 1, 12][kind as usize - 3]);
+                    let count = 1 + random.gen_below([1, 1, 12][kind as usize - 4]);
                     let mut one = |index| {
                         let mut some = vec![0; random.gen_below(2000) as usize];
                         let payload = match random.gen_below(5) {
@@ -1668,6 +1694,50 @@ mod tests {
         assert_eq!(s.last_log_index(), 5);
 
         cleanup(&path);
+    }
+
+    /// It is certain of that for good, whatever happens to its log.
+    #[test]
+    fn a_node_still_knows_its_cluster_after_a_restart() {
+        let path = fresh_path("a_node_still_knows_its_cluster_after_a_restart");
+        let begin = || {
+            let mut storage = FileStorage::open(&path).unwrap();
+            storage.set_current_term(1);
+            storage.append(sample_entries().remove(0));
+            storage
+        };
+        let snapshot = |storage: &mut FileStorage, cluster| {
+            let meta = SnapshotMeta {
+                last_included_index: 1,
+                last_included_term: 1,
+            };
+            let members = Members {
+                cluster,
+                ..members(&[1, 2], &[])
+            };
+            storage.save_snapshot(meta, &members, b"state");
+            storage.compact_to(1);
+        };
+        let check = |storage: &FileStorage, expected| {
+            assert_eq!(storage.cluster(), expected);
+            assert_eq!(FileStorage::open(&path).unwrap().cluster(), expected);
+        };
+
+        let mut storage = begin();
+        check(&storage, None);
+        storage.set_cluster(7);
+        check(&storage, Some(7));
+        snapshot(&mut storage, 0);
+        check(&storage, Some(7));
+        cleanup(&path);
+
+        // If the snapshot has the number, that is enough.
+        for (cluster, expected) in [(0, None), (8, Some(8))] {
+            let mut storage = begin();
+            snapshot(&mut storage, cluster);
+            check(&storage, expected);
+            cleanup(&path);
+        }
     }
 
     #[test]

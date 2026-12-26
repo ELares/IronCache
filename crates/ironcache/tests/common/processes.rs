@@ -93,14 +93,39 @@ impl Processes {
         }
     }
 
+    /// `node` is started as a cluster of its own, which has all slots, and stopped again.
+    pub async fn try_alone(&mut self, node: usize) {
+        let config = self.config(node);
+        let right = std::fs::read_to_string(&config).unwrap();
+        let (its_own, _) = right.split_once("[[cluster_topology").unwrap();
+        let its_own = its_own.replace("_joining = true", "_joining = false");
+        let has_all = in_topology(node, self.nodes[node].port, &[[0, 16383]]);
+        std::fs::write(&config, its_own + &has_all).unwrap();
+        self.nodes[node].start();
+        let mut client = self.nodes[node].client().await;
+        let begins = async {
+            while client.ask("SET a 1").await != "+OK" {
+                tokio::time::sleep(LOOK).await;
+            }
+        };
+        let in_time = tokio::time::timeout(AGREEMENT, begins).await;
+        in_time.expect("it does not begin a cluster");
+        drop(client);
+        self.nodes[node].stop();
+        std::fs::write(config, right).unwrap();
+    }
+
+    /// What `node` has said so far.
+    pub fn log(&self, node: usize) -> String {
+        std::fs::read_to_string(self.dir.join(format!("{node}.log"))).unwrap_or_default()
+    }
+
     /// Start `node`, which cannot go on with its files. Returns what it says before it ends.
     pub fn refuses(&mut self, node: usize) -> String {
-        let log = self.dir.join(format!("{node}.log"));
-        let before = std::fs::read_to_string(&log).unwrap().len();
-        let node = &mut self.nodes[node];
-        node.start();
-        assert!(!node.end().success());
-        std::fs::read_to_string(&log).unwrap().split_off(before)
+        let before = self.log(node).len();
+        self.nodes[node].start();
+        assert!(!self.nodes[node].end().success());
+        self.log(node).split_off(before)
     }
 
     /// From its next start on, `node` has nothing of its log of the cluster any more, and joins it.
@@ -212,8 +237,7 @@ impl Drop for Processes {
         }
         if std::thread::panicking() {
             for node in 0..self.nodes.len() {
-                let log = std::fs::read_to_string(self.dir.join(format!("{node}.log")));
-                println!("the log of node {node}:\n{}", log.unwrap_or_default());
+                println!("the log of node {node}:\n{}", self.log(node));
             }
         }
         std::fs::remove_dir_all(&self.dir).ok();

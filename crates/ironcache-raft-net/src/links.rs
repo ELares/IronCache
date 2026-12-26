@@ -35,6 +35,7 @@ use ironcache_raft::{
 use ironcache_runtime::Runtime;
 use tokio::sync::mpsc;
 
+use crate::envelope::cluster_of;
 use crate::{Envelope, RAFTMSG, RaftClusterBusNode, encode_raft_msg, node_id_from_announce};
 
 /// So many messages can wait for one node. They go together as soon as the ones before them are confirmed, so there are
@@ -139,7 +140,28 @@ where
             to: Some(to),
             address: self.address.clone(),
             times: self.times_for(to, msg, now),
+            cluster: cluster_of(&self.raft, msg, self.asked),
         }
+    }
+
+    /// This node has not taken what `node` has sent, because of the cluster that it is about. If `node` belongs to another
+    /// one, the log says so, once for each cluster that `node` names. If not, it was only the late answer to an old question.
+    pub(crate) fn note_stranger(&mut self, node: NodeId, envelope: &Envelope) {
+        let own = self.raft.cluster();
+        let Some((own, other)) = own.zip(envelope.other_cluster(own)) else {
+            return;
+        };
+        if self.strangers.len() >= MOST_TOLD || !self.strangers.insert((node, other)) {
+            return;
+        }
+        let address = envelope.address.as_ref().map(ToString::to_string);
+        tracing::warn!(
+            node = %format_args!("{:016x}", node.0),
+            address,
+            its_cluster = %format_args!("{other:016x}"),
+            this_cluster = %format_args!("{own:016x}"),
+            "raft cluster-bus: a node of another cluster sends messages to this one, which does not take them"
+        );
     }
 
     /// Send `msg` to `to`. It goes its way in the background, and nobody hears whether it arrives:
@@ -512,7 +534,7 @@ mod tests {
         let envelope = Envelope {
             to: Some(to),
             address: Some(PeerEndpoint::new("one", 17_001)),
-            times: None,
+            ..Envelope::default()
         };
         let bytes = encode_command(&[
             RAFTMSG,
@@ -580,7 +602,7 @@ mod tests {
                     envelope: Envelope {
                         to: Some(id(1)),
                         address: Some(PeerEndpoint::new("127.0.0.1", port)),
-                        times: None,
+                        ..Envelope::default()
                     },
                 };
                 let effects = node.take(event, Monotonic::ZERO).unwrap();
@@ -588,6 +610,47 @@ mod tests {
                 assert_eq!(effects.sends, [(id(stranger), vote)]);
                 node.tell(effects);
                 gets(&mut accept(&listener).await, &bytes, OK).await;
+            }
+        });
+    }
+
+    /// It does not learn of a newer term either, or where the stranger is.
+    #[test]
+    fn a_node_does_not_hear_what_another_cluster_says() {
+        run(async {
+            let mut log = MemStorage::new();
+            log.set_cluster(7);
+            let mut node = node_with(log);
+            // The log names each of the other clusters once.
+            for (cluster, is_heard, named) in
+                [(8, false, 1), (9, false, 2), (8, false, 2), (7, true, 2)]
+            {
+                let place = PeerEndpoint::new("elsewhere", 1);
+                let event = Event::Inbound {
+                    from: id(5),
+                    msg: RaftMsg::RequestVote {
+                        term: 4,
+                        candidate: id(5),
+                        last_log_index: 0,
+                        last_log_term: 0,
+                    },
+                    envelope: Envelope {
+                        cluster: Some(cluster),
+                        address: Some(place.clone()),
+                        ..Envelope::default()
+                    },
+                };
+                let effects = node.take(event, Monotonic::ZERO);
+                assert_eq!(effects.is_some(), is_heard);
+                let term = if is_heard { 4 } else { 0 };
+                assert_eq!(node.raft.current_term(), term);
+                let places = if is_heard { vec![place] } else { vec![] };
+                assert_eq!(node.places_of(id(5)), places);
+                assert_eq!(node.strangers.len(), named);
+                let Some(effects) = effects else { continue };
+                let (to, answer) = &effects.sends[0];
+                let envelope = node.envelope_for(*to, answer, Monotonic::ZERO);
+                assert_eq!((*to, envelope.cluster), (id(5), Some(cluster)));
             }
         });
     }

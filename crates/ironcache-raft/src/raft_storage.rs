@@ -98,6 +98,15 @@ pub trait RaftStorage {
     /// [`EntryPayload::ConfigChange`] entries on top.
     fn snapshot_members(&self) -> Option<Members>;
 
+    /// The number of the cluster that this node belongs to ([`Members::cluster`]), once it is certain
+    /// of it. The log alone does not say that: the entry with the number can still be replaced by that
+    /// of another cluster as long as it is not committed.
+    fn cluster(&self) -> Option<u64>;
+
+    /// Persist that this node is certain of its cluster now. If a snapshot has the number, that is
+    /// enough, since everything in a snapshot is committed.
+    fn set_cluster(&mut self, cluster: u64);
+
     /// Drop every log entry with `entry.index <= index` (Raft section 7 log
     /// compaction). After compaction the log STARTS just above `index`; the dropped
     /// prefix's prev-log consistency is answered by the snapshot's
@@ -162,6 +171,8 @@ pub struct MemStorage {
     snap_data: Vec<u8>,
     /// Who the members were as of the most recent persisted snapshot, if any (HA-3d).
     snap_members: Option<Members>,
+    /// The cluster that this node is certain to belong to.
+    cluster: Option<u64>,
 }
 
 impl MemStorage {
@@ -320,6 +331,15 @@ impl RaftStorage for MemStorage {
 
     fn snapshot_members(&self) -> Option<Members> {
         self.snap_members.clone()
+    }
+
+    fn cluster(&self) -> Option<u64> {
+        let in_snapshot = || self.snap_members.as_ref()?.cluster_number();
+        self.cluster.or_else(in_snapshot)
+    }
+
+    fn set_cluster(&mut self, cluster: u64) {
+        self.cluster = Some(cluster);
     }
 
     fn compact_to(&mut self, index: u64) {

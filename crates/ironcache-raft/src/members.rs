@@ -37,6 +37,12 @@ impl Members {
         !self.voters.is_empty()
     }
 
+    /// The number of the cluster, if the log says who the members are.
+    #[must_use]
+    pub fn cluster_number(&self) -> Option<u64> {
+        (self.cluster != 0).then_some(self.cluster)
+    }
+
     /// Everybody, first the voters.
     pub fn all(&self) -> impl Iterator<Item = NodeId> {
         self.voters.iter().chain(&self.learners).copied()

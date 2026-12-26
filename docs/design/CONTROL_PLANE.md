@@ -81,7 +81,8 @@ mechanics (#75).
 
 - Every node of a new cluster starts with the same topology in its configuration. It says who votes, which all of them
   have to know before anything can be decided. The first leader writes that down as the first entry of the log
-  (`EntryPayload::Members`, ADR-0040). From then on, a node goes by its log, whatever its configuration says.
+  (`EntryPayload::Members`, ADR-0040). From then on, a node goes by its log, whatever its configuration says. This entry
+  also gives the cluster a number, drawn at random.
 - A node that joins a cluster later (`cluster_raft_joining`) does not take from its configuration who votes, since it may
   be wrong by now. It neither votes nor wants to be elected before a leader has told it who does.
 - Which nodes the slot map has, and who owns which slots, is decided in the log, too, like every later change of it. At
@@ -113,6 +114,12 @@ mechanics (#75).
   None of the three is always right. They are tried one after the other, but first the one where the node was the last
   time. The port is always the one for clients plus 10,000 (minus 10,000 if there is no such port).
 - A message says who it is for. A node that gets one for somebody else refuses it, so that the sender goes on looking.
+- A message also says which cluster it is about, by its number. The logs of two clusters look the same to Raft, so without
+  that they could get mixed as soon as their nodes reach each other: when a node has got a new configuration and has kept
+  its old log, or when a cluster has begun twice. A node is certain of its cluster once the entry with the number is
+  committed, and stores that. From then on it takes nothing that is about another one. Before that it follows any leader,
+  since the entry can still be replaced. Whoever asks names the cluster of its own log, and an answer names the one that
+  was named in the question. So a vote that somebody has asked for in one cluster never counts in another one.
 - A node has the address for itself that its own configuration names in the topology. That is what it tells clients, and
   what is in the state that it sends to others. The address on which it listens is `0.0.0.0` in most cases, which is no
   address for anybody else.

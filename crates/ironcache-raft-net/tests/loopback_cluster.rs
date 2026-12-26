@@ -121,10 +121,9 @@ fn spawn_node(id: NodeId, addr: SocketAddr, peers: BTreeMap<NodeId, PeerEndpoint
             handle_tx.send(handle.clone()).unwrap();
 
             // The listener feeds Event::Inbound into the run loop's inbox.
-            let inbox = handle.inbox().clone();
             let lrt = TokioRuntime::new();
             tokio::task::spawn_local(async move {
-                run_listener::<TokioRuntime>(lrt, listener, id, inbox).await;
+                run_listener::<TokioRuntime>(lrt, listener, handle).await;
             });
             // The control-plane run loop owns the engine.
             tokio::task::spawn_local(async move {

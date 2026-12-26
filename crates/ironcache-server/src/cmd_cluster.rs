@@ -566,8 +566,10 @@ fn cluster_myid(ctx: &ServerContext) -> Value {
 ///
 /// PROD-9: in RAFT mode an EXTRA `cluster_raft_leader:<announce-id>` line is appended naming the node
 /// THIS node recognizes as the raft leader (or `cluster_raft_leader:none` while an election is in
-/// progress), so a client can DISCOVER the leader from INFO. The line is added ONLY when a raft
-/// handle is present; the single-node / static paths keep the byte-identical Redis-parity body.
+/// progress), so a client can DISCOVER the leader from INFO. After it comes `cluster_raft_id:<number>`,
+/// the number of the cluster that this node belongs to (`none` until it knows). All nodes of a cluster say
+/// the same, and those of two clusters don't, even if they have the same names. The lines are added ONLY
+/// when a raft handle is present; the single-node / static paths keep the byte-identical Redis-parity body.
 fn cluster_info(ctx: &ServerContext) -> Value {
     // Map-driven counts/epochs/state when a map is present (slice 3: always present when cluster
     // mode is enabled); else the slice-1 single-node-owns-all picture with `None` epochs.
@@ -598,13 +600,17 @@ fn cluster_info(ctx: &ServerContext) -> Value {
     // PROD-9 raft-leader indicator: only in raft mode (a raft handle is present). The leader's
     // announce id is resolved from the committed slot map; when the leader is recognized by raft but
     // not yet in the table (or no leader is elected) the value degrades to `none`.
-    if ctx.raft.is_some() {
+    if let Some(raft) = raft {
         use std::fmt::Write as _;
         let leader = leader_announce_id(ctx);
         let leader_field = leader.as_deref().unwrap_or("none");
         // `write!` to a String is infallible; ignore the Result (clippy: avoid the extra alloc a
         // `push_str(&format!(..))` makes).
         let _ = write!(body, "cluster_raft_leader:{leader_field}\r\n");
+        let _ = match raft.status().cluster {
+            Some(number) => write!(body, "cluster_raft_id:{number:016x}\r\n"),
+            None => write!(body, "cluster_raft_id:none\r\n"),
+        };
     }
     verbatim_txt(body.as_bytes())
 }
@@ -621,8 +627,8 @@ struct ClusterInfoFields {
 
 /// Build the `CLUSTER INFO` `field:value` body (each line `\r\n`-terminated) from the resolved
 /// fields, shared by the map-driven and single-node paths. The message counters are zero (no
-/// gossip yet); `cluster_state` is `ok` iff `state_ok`. The optional PROD-9
-/// `cluster_raft_leader` line (raft mode only) is appended by the caller AFTER this Redis-parity
+/// gossip yet); `cluster_state` is `ok` iff `state_ok`. The lines that only raft mode has
+/// (`cluster_raft_leader`, `cluster_raft_id`) are appended by the caller AFTER this Redis-parity
 /// body, so this function stays byte-exact to Redis.
 fn cluster_info_body(f: &ClusterInfoFields) -> String {
     let state = if f.state_ok { "ok" } else { "fail" };
@@ -2623,20 +2629,19 @@ mod tests {
         let ctx = ctx_map_with_raft(None);
         let body = text_body(&run(&ctx, &[b"CLUSTER", b"INFO"]));
         assert!(
-            body.contains("cluster_raft_leader:none\r\n"),
+            body.ends_with("cluster_raft_leader:none\r\ncluster_raft_id:none\r\n"),
             "got {body:?}"
         );
     }
 
     #[test]
     fn info_is_byte_identical_without_a_raft_handle() {
-        // No raft handle: the `cluster_raft_leader` line is NEVER added (byte-identical Redis-parity
-        // body).
+        // No raft handle: the lines about it are NEVER added (byte-identical Redis-parity body).
         let ctx = ctx_with_map();
         let body = text_body(&run(&ctx, &[b"CLUSTER", b"INFO"]));
         assert!(
-            !body.contains("cluster_raft_leader"),
-            "no raft-leader line without raft: {body:?}"
+            !body.contains("cluster_raft_"),
+            "no line about raft without raft: {body:?}"
         );
     }
 }
