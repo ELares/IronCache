@@ -1166,6 +1166,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///    log may still be the same, by at least one, and we immediately retry from there. One step for
     ///    each entry (the paper's "decrement nextIndex and retry") would take a round trip each: for a
     ///    node that has missed much, that is longer than any leader lasts without a majority.
+    ///    If that is before `match_index[from]`, it does not have any more what it had confirmed.
     #[allow(clippy::too_many_arguments)]
     fn on_append_entries_resp(
         &mut self,
@@ -1199,8 +1200,12 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 self.send_piece_to(from, piece.offset, now, out);
             }
         } else {
-            // The answer may be older than what is known by now, then this is a step too far. The next
-            // answer puts that right.
+            // It has less than it had confirmed. So its log is gone, or an older one is in its place, and nothing of
+            // that counts any more. (Or the answer is older than what is known by now. The next one puts that right.)
+            let known = self.match_index.entry(from).or_insert(0);
+            if match_index < *known {
+                *known = 0;
+            }
             let next = self.next_index.entry(from).or_insert(1);
             *next = (*next - 1).min(match_index + 1).max(1);
             self.send_append_entries_to(from, now, out);
@@ -1652,6 +1657,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // the very removal entry on the new-config majority).
         if !self.is_still_needed() {
             self.step_down_to_follower(out);
+            self.leader_id = None;
             // Re-arm the election timer like any step-down: the node is now a plain
             // follower (out of the cluster, but a leftover follower until the adapter
             // tears it down), and must not sit with no timer armed.
@@ -2185,16 +2191,16 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // counts subsequent quora over it. Recompute before initializing replication
         // state below so a freshly-added voter / learner is replicated to at once.
         if is_config_change {
+            let before: BTreeSet<NodeId> = self.members.all().collect();
             self.recompute_config_from_log();
-            // A newly-introduced peer (voter or learner) has no replication markers yet;
-            // seed them so the very next broadcast ships it the log from the start. An
-            // existing peer keeps its markers (the entry() guards do not overwrite).
+            // Seed the replication markers of a newly-introduced peer (voter or learner), so the
+            // very next broadcast ships it the log from the start. It may have been here before,
+            // but what it had then does not count: maybe it comes back with nothing.
             let next = self.storage.last_log_index() + 1;
-            for peer in self.members.all() {
-                if peer != self.id {
-                    self.next_index.entry(peer).or_insert(next);
-                    self.match_index.entry(peer).or_insert(0);
-                }
+            for peer in self.members.all().filter(|peer| !before.contains(peer)) {
+                self.next_index.insert(peer, next);
+                self.match_index.insert(peer, 0);
+                self.pieces.remove(&peer);
             }
         }
         // Replicate at once so a quiet cluster does not wait a heartbeat interval,

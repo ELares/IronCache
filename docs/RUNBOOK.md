@@ -731,16 +731,21 @@ record of a later version at byte <n>`.
    are in other files, `dump.manifest` and `dump-shard-*`, which have nothing to do with this.
 2. After `a record of a later version`, start that later version again.
 3. If the files come from a backup, the log and its `.snap` have to be from the same one.
-4. In all other cases the node gets the log from the others. Look on one of them that they have
-   a leader: `cluster_raft_leader` in `CLUSTER INFO` is not `none`. Then move `<log>`, `<log>.snap` and, if
-   it is there, `<log>.cfg` out of the `data_dir`, and start the node with `cluster_raft_joining = true`
-   (or `IRONCACHE_CLUSTER_RAFT_JOINING=true`). It has the same slots and the same vote as before
-   then, and its own keys. Once it is ready, the setting has no effect any more.
+4. In all other cases the node gets the log from the others. They have to show first that they have all
+   of it without this node. So while it is down, send one of them a change that changes nothing, such as
+   `CLUSTER SETSLOT 0 STABLE` (or with another slot, if slot 0 is being moved just now), until the answer is
+   `OK`. That one means that a majority has everything that was ever decided. It is not enough that they have a
+   leader: maybe one of them has only just come back, and does not have everything yet. If there is no `OK`, look
+   at step 5 and 6.
+   After the `OK`, move `<log>`, `<log>.snap` and, if it is there, `<log>.cfg` out of the `data_dir`, and
+   start the node with `cluster_raft_joining = true` (or `IRONCACHE_CLUSTER_RAFT_JOINING=true`). It has the
+   same slots and the same vote as before then, and its own keys. Once it is ready, the setting has no effect
+   any more.
 5. Without that setting, a node with an empty log takes itself for one of the first ones of a new cluster.
    That is only right if the cluster has exactly two votes (`ironcache_raft_voters` is 2 in the metrics of the
-   other node). Then the other one has no leader until this one is back, so step 4 cannot begin. But nothing
-   was decided without the other one, so it has everything: start this node with an empty log, and *without*
-   the setting. The topology in its configuration has to name both of them.
+   other node). Then the other one can decide nothing until this one is back, so there is no `OK` in step 4. But
+   nothing was decided without the other one either, so it has everything: start this node with an empty log, and
+   *without* the setting. The topology in its configuration has to name both of them, and nobody else.
 6. Do this with one node at a time. If a majority has lost its log, nobody can give it back to them:
    [Lost raft quorum](#lost-raft-quorum-no-leader), step 6.
 7. A disk that has damaged one file may damage others. Look for its errors in the log of the system.
