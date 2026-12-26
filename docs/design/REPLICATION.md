@@ -204,8 +204,10 @@ happen (ADR-0039, `ironcache-raft-net/src/contact.rs`):
    it has, and its replicas copy it again.
 
 It is the same for a machine that stands still for a while: when it goes on, the first command that it finds is refused
-already, unless it was only for a moment. A primary whose shards hang is replaced, too. It says to the others that
-it is not well, and does not serve any more when its shards go on.
+already, unless it was only for a moment. It may have stopped right after a write. So before a client gets the reply to
+a write, the primary looks once more. If a replica may have its place by then, it closes the connection instead, as if it
+had crashed. Then the client knows that it does not know. A primary whose shards hang is replaced, too. It says to the
+others that it is not well, and does not serve any more when its shards go on.
 
 A primary without replicas has nobody who could take its place, so it goes on whatever happens. So does one in a cluster
 with only two nodes that vote: neither of them can decide anything without the other one.

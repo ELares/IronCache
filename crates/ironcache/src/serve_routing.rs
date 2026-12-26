@@ -627,6 +627,19 @@ impl RoutePlan {
         }
     }
 
+    /// The number of the role in which this node is about to write something for the client ([`ConnState::wrote_as`]).
+    /// `None` if this command writes nothing, or if no other node can take the place of this one.
+    pub(crate) fn writes_as(&self, ctx: &ServerContext, conn: &ConnState) -> Option<u64> {
+        ctx.raft.as_ref()?;
+        let writes = ironcache_server::request_is_write_for_pause(
+            &self.cmd_upper,
+            conn.in_multi,
+            &conn.queued,
+        );
+        let map = ctx.cluster.as_ref().filter(|_| writes)?;
+        Some(map.role_number())
+    }
+
     /// Whether this command will itself be parked as a cross-shard hop, so it can follow the parked
     /// run without waiting for it: every hop to one shard is applied there in the order it was sent.
     ///

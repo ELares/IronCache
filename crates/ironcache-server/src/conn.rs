@@ -51,6 +51,10 @@ pub struct ConnState {
     pub last_command: usize,
     /// `CLIENT REPLY`: which replies the client wants.
     pub reply_mode: ReplyMode,
+    /// The number of this node's role ([`SlotMap::role_number`](ironcache_cluster::SlotMap::role_number)) when it began
+    /// with the first write whose reply has not been sent yet, if there is one, and if another node can take the place
+    /// of this one.
+    pub wrote_as: Option<u64>,
     /// `CLIENT NO-EVICT ON`.
     pub no_evict: bool,
     /// `CLIENT NO-TOUCH ON`.
@@ -208,6 +212,7 @@ impl ConnState {
             db: 0,
             last_command: 0,
             reply_mode: ReplyMode::On,
+            wrote_as: None,
             no_evict: false,
             no_touch: false,
             authenticated: !requires_auth,

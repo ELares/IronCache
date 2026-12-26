@@ -268,6 +268,14 @@ impl ServerContext {
         (map.is_replica() || map.is_copied()) && raft.is_cut_off()
     }
 
+    /// Whether this node certainly has the same role as when that had this number ([`SlotMap::role_number`]). `false` if
+    /// another node may have its place by now without its knowledge.
+    #[must_use]
+    pub fn still_has_role(&self, number: u64) -> bool {
+        // Once it is in contact again, it has heard of what the others have decided. So the role comes last.
+        !self.is_cut_off() && (self.cluster.as_ref()).is_some_and(|map| map.role_number() == number)
+    }
+
     /// Which shard of this node has which keys. A node of a cluster has only some of the slots, so its shards
     /// get them in turn. In shard-owners mode, the shards are the nodes, and this server has all the slots.
     #[must_use]
