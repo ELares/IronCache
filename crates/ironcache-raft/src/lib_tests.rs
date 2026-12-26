@@ -3240,6 +3240,34 @@ fn leader_removing_itself_steps_down_after_the_entry_commits() {
         Role::Follower,
         "a leader that committed its own removal steps down (section 6)"
     );
+    // Nobody can be told that it is the leader.
+    assert_eq!(node.leader_id(), None);
+}
+
+#[test]
+fn a_node_that_comes_back_begins_with_nothing() {
+    let now = Monotonic::ZERO;
+    let mut leader = leader_single_voter(NodeId(1));
+    for id in [NodeId(2), NodeId(3)] {
+        propose_member(&mut leader, MembershipChange::AddLearner(id)).unwrap();
+        assert!(!leader.learner_caught_up(id));
+    }
+    let last = leader.storage().last_log_index();
+    for id in [2, 3] {
+        follows(&mut leader, id, last, now);
+        assert!(leader.learner_caught_up(NodeId(id)));
+    }
+
+    // One of them goes. An answer of it still comes after that.
+    propose_member(&mut leader, MembershipChange::RemoveLearner(NodeId(2))).unwrap();
+    follows(&mut leader, 2, last, now);
+    // Now it is let in again, and nobody knows whether it still has its log.
+    propose_member(&mut leader, MembershipChange::AddLearner(NodeId(2))).unwrap();
+    assert!(!leader.learner_caught_up(NodeId(2)));
+    // The other one was here all the time.
+    assert!(leader.learner_caught_up(NodeId(3)));
+    follows(&mut leader, 2, last + 2, now);
+    assert!(leader.learner_caught_up(NodeId(2)));
 }
 
 // =====================================================================
@@ -6247,6 +6275,38 @@ fn only_one_piece_of_a_snapshot_is_on_its_way() {
         matches!(&sent[..], [RaftMsg::AppendEntries { prev_log_index: 6, prev_log_term: 3, entries, .. }] if entries.len() == 1),
         "{sent:?}"
     );
+}
+
+/// The entry before those that were sent is not in its log, or has another term. Its log may be the same up to
+/// `match_index`.
+fn lacks_that(match_index: u64) -> RaftMsg {
+    RaftMsg::AppendEntriesResp {
+        term: 3,
+        success: false,
+        match_index,
+    }
+}
+
+#[test]
+fn a_node_that_has_lost_its_log_gets_everything_again() {
+    // It had everything, or only a part of what is in the snapshot by now.
+    for had in [6, 5] {
+        // Now it has nothing at all, or something older, which may be wrong.
+        for left in [0, 2] {
+            let leader = &mut leader_with_a_snapshot();
+            assert_eq!(sends(leader, 0, answers(has(had))), []);
+            assert_eq!(sends(leader, 10, answers(lacks_that(left))), [piece(6, 0)]);
+            // It says that it is there, and that says nothing about what it has.
+            for (after, next) in [(20, 4), (120, 8)] {
+                assert_eq!(sends(leader, after, beats), [sign_of_life(6)]);
+                assert_eq!(sends(leader, after + 10, answers(has(0))), []);
+                let sent = sends(leader, after + 20, answers(goes_on(6, next)));
+                assert_eq!(sent, [piece(6, next)]);
+            }
+            // What it had confirmed before is not in its log any more.
+            assert_eq!(leader.match_index[&NodeId(2)], 0);
+        }
+    }
 }
 
 #[test]

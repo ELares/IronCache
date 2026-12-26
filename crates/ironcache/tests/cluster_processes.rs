@@ -97,7 +97,8 @@ fn a_node_serves_nothing_before_it_has_heard_from_the_others() {
     });
 }
 
-/// It has confirmed more than there is, and the others go by that. They still have all of it.
+/// It has confirmed more than there is, and the others go by that. They still have all of it. This is what
+/// docs/RUNBOOK.md says under "A damaged log of the cluster".
 async fn a_node_gets_its_log_back(name: &str, settings: &str, damaged: &str) {
     let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
     let mut cluster = Processes::new(name, settings, nodes);
@@ -117,6 +118,9 @@ async fn a_node_gets_its_log_back(name: &str, settings: &str, damaged: &str) {
     assert!(said.contains(&format!("{}'", file.display())), "{said}");
     assert!(said.contains("is damaged"), "{said}");
 
+    // First the others have to show that they can decide without it, so that they have all of it.
+    let mut client = cluster.nodes[0].client().await;
+    change(&mut client, "CLUSTER SETSLOT 0 STABLE").await;
     cluster.joins_again(1);
     cluster.nodes[1].start();
     cluster
