@@ -422,7 +422,7 @@ pub enum ProposeOutcome {
     /// ago, or does not lead for long enough to know. Or somebody wants to change the members ([`MembershipChange`]), and it
     /// is not decided yet whether the last change of them counts.
     TooEarly(Duration),
-    /// Nothing was proposed. A node was to go, but without it the others would be too few to decide anything.
+    /// Nothing was proposed. After this change of the members, too few of the voters would be there to decide anything.
     TooFew,
 }
 

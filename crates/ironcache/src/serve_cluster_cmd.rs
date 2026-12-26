@@ -146,7 +146,7 @@ pub(super) fn index_of(ctx: &ServerContext, outcome: ProposeOutcome) -> Result<u
     match outcome {
         ProposeOutcome::Committed(index) => Ok(index),
         ProposeOutcome::TooFew => Err(ErrorReply::err(
-            "Can't forget this node: without it, the others would be too few to decide anything",
+            "Can't forget this node: without it, too few of the nodes with a vote are up to decide anything",
         )),
         // Commands do not propose anything for which it can be too early, except the changes of the members, and there
         // it has been tried again.

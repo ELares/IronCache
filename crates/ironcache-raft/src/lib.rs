@@ -1308,21 +1308,16 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// own quorum, so it never steps down. Only voters count (learners are non-voting), and
     /// only peers in the CURRENT config (a contact record for a removed peer is ignored).
     fn has_quorum_contact(&self, now: Monotonic) -> bool {
-        let window = self.min_election_timeout();
+        let voters = &self.members.voters;
         // The leader counts itself if it is still a voter (a leader mid-self-removal is not).
-        let mut fresh = usize::from(self.members.voters.contains(&self.id));
-        for &peer in &self.members.voters {
-            if peer == self.id {
-                continue;
-            }
-            if let Some(when) = self.quorum_contact.get(&peer) {
-                if now.saturating_duration_since(*when) < window {
-                    fresh += 1;
-                }
-            }
-        }
-        let needed = self.members.voters.len() / 2 + 1;
-        fresh >= needed
+        let is_there = |&&node: &&NodeId| node == self.id || self.is_in_contact(node, now);
+        voters.iter().filter(is_there).count() > voters.len() / 2
+    }
+
+    /// Whether `node` has given this leader an answer within the minimum election timeout of `now`.
+    fn is_in_contact(&self, node: NodeId, now: Monotonic) -> bool {
+        let last = self.quorum_contact.get(&node);
+        last.is_some_and(|&last| now.saturating_duration_since(last) < self.min_election_timeout())
     }
 
     // -- internal transitions ----------------------------------------------
@@ -2366,6 +2361,25 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let last = self.storage.last_log_index();
         let mi = self.match_index.get(&learner).copied().unwrap_or(0);
         mi > 0 && mi + LEARNER_CATCHUP_LAG >= last
+    }
+
+    /// Whether the cluster can still decide something after `change`. Most of those that have a vote then need to be there.
+    /// Only a leader can tell.
+    ///
+    /// A change of the voters counts as soon as it is in the log. So they are the ones who have to agree to the change
+    /// itself, and if too many of them are down, it can neither be decided nor taken back. Then nobody can be elected
+    /// either until some of them are up again. The engine makes such a change nevertheless if it is proposed: nothing
+    /// that was decided gets lost by it.
+    #[must_use]
+    pub fn can_decide_after(&self, change: MembershipChange, now: Monotonic) -> bool {
+        let mut after = self.members.clone();
+        after.change(change);
+        // At first, a leader takes everybody for present. But then nobody has confirmed anything yet.
+        let has_some = |node: NodeId| self.match_index.get(&node).is_some_and(|&index| index > 0);
+        let is_there =
+            |&&node: &&NodeId| node == self.id || self.is_in_contact(node, now) && has_some(node);
+        after.voters == self.members.voters
+            || after.voters.iter().filter(is_there).count() > after.voters.len() / 2
     }
 
     /// Who the members are, according to the log of this node.

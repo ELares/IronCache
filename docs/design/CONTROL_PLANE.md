@@ -97,6 +97,10 @@ mechanics (#75).
 - Every node takes these commands, like all others that change the cluster. What it proposes goes to the leader
   (`crates/ironcache-raft-net/src/proposals.rs`), and the leader decides what is left to do: only there it is certain who the
   members are, and there is one change of them at a time.
+- Those who have a vote after a change already have to agree to the change itself. So the leader makes none after which
+  too few of the voters would be up. If one of three nodes is down, for example, neither of the other two can go before it.
+  Otherwise the change could neither be decided nor taken back, and the cluster would stand still until the node is up
+  again. For the same reason, a node that has joined gets its vote only while it answers.
 - Which nodes the slot map has, and who owns which slots, is decided in the log, too, like every later change of it. At
   first it has none.
 - If the topology gives slots to somebody, the leader proposes all of it as one entry (`ConfigCmd::Form`). That has
