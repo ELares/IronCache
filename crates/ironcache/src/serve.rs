@@ -54,6 +54,8 @@ mod serve_hooks;
 mod serve_hop;
 #[path = "serve_input.rs"]
 mod serve_input;
+#[path = "serve_members.rs"]
+mod serve_members;
 #[path = "serve_pubsub_cmd.rs"]
 mod serve_pubsub_cmd;
 #[path = "serve_routing.rs"]
@@ -115,10 +117,7 @@ pub(crate) use serve_cluster_cmd::try_raft_cluster_mutator;
 // (via `use super::*`), so their re-exports are `#[cfg(test)]` (mirrors the serve_shard_state /
 // serve_signal test-only re-exports).
 #[cfg(test)]
-pub(crate) use serve_cluster_cmd::{
-    build_failover, build_flushslots, is_valid_node_id, learn_or_synth_meet_id,
-    rebalance_apply_cmds, synth_meet_node_id,
-};
+pub(crate) use serve_cluster_cmd::{build_failover, build_flushslots, rebalance_apply_cmds};
 // #625: the serve-layer Pub/Sub command handlers. `pub(crate)` re-export of the entrypoints so
 // route_and_dispatch (interception), the transactions (the handlers of what they may contain) + the
 // connection close path resolve them unchanged.

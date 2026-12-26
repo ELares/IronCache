@@ -59,11 +59,9 @@ ironcache-raft-net = { workspace = true }
 # How a node copies another one (`cluster_mode = "raft"`): what their shards say to each other, and how far each
 # copy is. The copying itself is in `src/replication`.
 ironcache-repl = { workspace = true }
-# The inter-node transport (HA-1). A raft-mode `CLUSTER MEET <host> <port>` LEARNS the MEET'd
-# peer's REAL announce id by dialing the peer's RESP client port and reading `CLUSTER MYID`
-# over a `PeerConn` (item-7 id-reconciliation), so the committed node table coincides with the
-# peer's self-added announce entry (no synth/announce duplicate). The DEFAULT static path never
-# reaches this, so it adds no cost there. A leaf on the Runtime seam (no extra third-party deps).
+# The inter-node transport (HA-1): the address of another node, and the connections of the control
+# plane and of the replication. The DEFAULT static path never reaches this, so it adds no cost there.
+# A leaf on the Runtime seam (no extra third-party deps).
 ironcache-clusterbus = { workspace = true }
 # Embedded transport TLS for the CLIENT listener (#105, docs/design/TLS.md). The boot wiring
 # builds the rustls acceptor (via ironcache-runtime's `build_acceptor`) when `tls = on` and names
@@ -142,9 +140,6 @@ tikv-jemalloc-ctl = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros", "sync"] }
-# NOTE: `ironcache-clusterbus` is now a NORMAL dependency (above): the raft-mode MEET path uses
-# its `peer_node_id` to learn a MEET'd peer's real announce id. The `ha_transport` integration
-# test that drives a node-to-node connection over the Runtime seam still sees it through that.
 # The TLS acceptance test (tests/tls.rs, #105) drives a tokio-rustls CLIENT that trusts the
 # checked-in self-signed test cert; it parses that cert via rustls-pki-types' `PemObject`,
 # re-exported through tokio-rustls (already a normal dependency above), so it needs no extra

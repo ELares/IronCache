@@ -289,15 +289,6 @@ where
     R: Runtime,
     R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
 {
-    /// Open a PLAINTEXT connection to `addr` over the runtime seam (the default, byte-unchanged).
-    pub async fn connect(rt: &R, addr: SocketAddr) -> Result<Self, BusError<R::Error>> {
-        let stream = open(rt, addr).await?;
-        Ok(Self {
-            stream: BusStream::Runtime(stream),
-            pending: Vec::new(),
-        })
-    }
-
     /// Open a connection to a peer by its advertised [`PeerEndpoint`], applying the optional cluster
     /// transport SECURITY (PROD-3): when `security` is `Some`, the dialed `TcpStream` is TLS-wrapped
     /// (if a connector is configured) and the shared-secret peer-authentication handshake runs
@@ -377,41 +368,6 @@ where
             }
             self.pending = res.buf;
         }
-    }
-}
-
-/// Connect to a peer and return its cluster node id (via `CLUSTER MYID`).
-///
-/// The first real consumer of the inter-node transport: it proves a node can reach
-/// a peer's RESP port end to end. The control plane (HA-3+) builds its handshake on
-/// this same path.
-pub async fn peer_node_id<R>(rt: &R, addr: SocketAddr) -> Result<String, BusError<R::Error>>
-where
-    R: Runtime,
-    R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
-{
-    let mut conn = PeerConn::connect(rt, addr).await?;
-    match conn.request(rt, &[b"CLUSTER", b"MYID"]).await? {
-        Reply::Bulk(Some(bytes)) => {
-            String::from_utf8(bytes).map_err(|_| BusError::Protocol("node id is not utf-8"))
-        }
-        Reply::Simple(s) => Ok(s),
-        Reply::Error(e) => Err(BusError::Remote(e)),
-        _ => Err(BusError::Protocol("unexpected CLUSTER MYID reply kind")),
-    }
-}
-
-/// Connect to a peer and `PING` it, returning `true` on `+PONG`.
-pub async fn peer_ping<R>(rt: &R, addr: SocketAddr) -> Result<bool, BusError<R::Error>>
-where
-    R: Runtime,
-    R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
-{
-    let mut conn = PeerConn::connect(rt, addr).await?;
-    match conn.request(rt, &[b"PING"]).await? {
-        Reply::Simple(s) => Ok(s.eq_ignore_ascii_case("PONG")),
-        Reply::Error(e) => Err(BusError::Remote(e)),
-        _ => Err(BusError::Protocol("unexpected PING reply kind")),
     }
 }
 

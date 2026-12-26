@@ -366,11 +366,13 @@ fn spawn_control_plane_inner(
     // BootResult (the Send NodeHandle, or a fatal F1 BootError) back over a std mpsc, mirroring the
     // HA-4a loopback proof's spawn pattern.
     let (handle_tx, handle_rx) = std::sync::mpsc::channel::<BootResult>();
+    let name = self_id.to_owned();
     std::thread::Builder::new()
         .name("ironcache-raft".to_string())
         .spawn(move || {
             let params = ControlPlaneParams {
                 self_node_id,
+                name,
                 own,
                 joining,
                 topology_node_ids,
@@ -402,6 +404,8 @@ fn spawn_control_plane_inner(
 /// cap and the engine-identity inputs are named together.
 struct ControlPlaneParams {
     self_node_id: NodeId,
+    /// All 40 digits of its id.
+    name: String,
     /// Where the others reach this node.
     own: PeerEndpoint,
     /// Whether this node joins a cluster that is there already.
@@ -461,6 +465,7 @@ fn run_control_plane_thread(
 ) -> Result<(), BootError> {
     let ControlPlaneParams {
         self_node_id,
+        name,
         own,
         joining,
         topology_node_ids,
@@ -533,6 +538,7 @@ fn run_control_plane_thread(
             peers,
             security.clone(),
         );
+        let handle = handle.with_name(&name);
         node.set_address(own);
         // This comes before anybody else has the handle: a node that has just started has no contact yet.
         node.watch_contact(is_at_work);

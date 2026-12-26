@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Raft-mode CLUSTER command handling split out of `serve.rs` (#625, CONTROL_PLANE.md): the
-//! `CLUSTER` mutator -> `ConfigCmd` proposal path (ADDSLOTS/DELSLOTS/SETSLOT/SET-CONFIG-EPOCH/MEET/
-//! FORGET/FAILOVER/REPLICATE/FLUSHSLOTS), the membership-intent apply, and how MEET learns the id of
-//! the other node. The words are read by the same functions as without Raft (`cmd_cluster`).
+//! `CLUSTER` mutator -> `ConfigCmd` proposal path (ADDSLOTS/DELSLOTS/SETSLOT/SET-CONFIG-EPOCH/
+//! FAILOVER/REPLICATE/FLUSHSLOTS). MEET and FORGET are in `serve_members.rs`. The words are read by the
+//! same functions as without Raft (`cmd_cluster`).
 
+use super::serve_members::{forget, meet};
 use super::{ShardState, ascii_upper, encode_into};
 use crate::coordinator::Inbox;
 use crate::whole_keyspace::gather_node_keyspace;
@@ -12,14 +13,12 @@ use ironcache_cluster::{SlotMap, SlotMutError};
 use ironcache_protocol::ErrorReply;
 use ironcache_raft::ConfigCmd;
 use ironcache_runtime::bootstrap::ShardId;
-use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::cmd_cluster::{
-    parse_address, parse_config_epoch, parse_slot_list, parse_slot_ranges, parse_slot_strict,
-    setslot_error,
+    parse_config_epoch, parse_slot_list, parse_slot_ranges, parse_slot_strict, setslot_error,
 };
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::split;
-use ironcache_server::{ConnState, LeaderHint, ProposeOutcome, RaftHandle, Request};
+use ironcache_server::{ConnState, LeaderHint, ProposeOutcome, RaftHandle, Request, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -34,8 +33,8 @@ use std::time::Duration;
 /// mutator -> ConfigCmd mapping (CONTROL_PLANE.md / the HA-3e `ConfigCmd` taxonomy):
 ///   * `ADDSLOTS` / `ADDSLOTSRANGE`  -> `AssignSlots { node: self_id, slots }`
 ///   * `SETSLOT <slot> NODE <id>`    -> `SetSlotOwner { slot, node: id }`
-///   * `MEET <ip> <port> [bus]`      -> `AddNode { id, host, port }`
-///   * `FORGET <id>`                 -> `RemoveNode { id }`
+///   * `MEET <ip> <port> [bus]`      -> `AddNode { id, host, port }`, and the node becomes a member
+///   * `FORGET <id>`                 -> `RemoveNode { id }`, and the node is no member any more
 ///   * `SET-CONFIG-EPOCH <epoch>`    -> `SetConfigEpoch(epoch)`
 ///   * `DELSLOTS` / `DELSLOTSRANGE`  -> `UnassignSlots { slots }` (the parsed / range-expanded list)
 ///   * `FLUSHSLOTS`                  -> `UnassignSlots { slots }` (every slot THIS node owns in the
@@ -56,14 +55,39 @@ pub(crate) async fn try_raft_cluster_mutator(
     request: &Request,
     out: &mut Vec<u8>,
 ) -> Option<bool> {
-    use ironcache_server::Value;
-
+    let raft = ctx
+        .raft
+        .as_ref()
+        .expect("caller checked ctx.raft.is_some() before dispatching a raft mutator");
     let (sub, args) = split(request);
+    let done = match (sub.as_slice(), args) {
+        (b"MEET", [host, port]) => meet(ctx, raft, host, port, None).await,
+        (b"MEET", [host, port, bus_port]) => meet(ctx, raft, host, port, Some(bus_port)).await,
+        (b"FORGET", [id]) => forget(ctx, raft, id).await,
+        (sub, args) => match build(ctx, inbox, home, sub, args).await? {
+            Ok(cmds) => commit(ctx, raft, introducing_this_node(ctx, cmds)).await,
+            // A validation error (bad slot / node id): nothing is proposed.
+            Err(why) => Err(why),
+        },
+    };
+    // Count the command once (matching the home / remote / fan-out paths).
+    state_rc.borrow_mut().counters.on_command();
+    let reply = done.map_or_else(Value::error, |()| Value::ok());
+    encode_into(out, &reply, conn.proto);
+    // The connection stays open in every case (mirrors the static CLUSTER path).
+    Some(false)
+}
 
-    // Build the ConfigCmd SEQUENCE for a recognized mutator, or return the appropriate immediate
-    // error / None (non-mutator). `Err(reply)` is a validation error to send WITHOUT proposing;
-    // `Ok(cmds)` is the ordered batch to propose+commit; `None` falls through to home dispatch.
-    let built: Result<Vec<ConfigCmd>, ErrorReply> = match (sub.as_slice(), args) {
+/// The sequence of commands to commit for a subcommand that changes something, or why it can't be done. `None`: it does
+/// not change anything.
+async fn build(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    home: ShardId,
+    sub: &[u8],
+    args: &[Bytes],
+) -> Option<Result<Vec<ConfigCmd>, ErrorReply>> {
+    Some(match (sub, args) {
         (b"ADDSLOTS", slots) => {
             parse_slot_list(slots).and_then(|slots| build_self_assign(ctx, slots))
         }
@@ -71,18 +95,6 @@ pub(crate) async fn try_raft_cluster_mutator(
             .and_then(|slots| build_self_assign(ctx, slots)),
         (b"SETSLOT", [slot, action, node @ ..]) => {
             build_setslot(ctx, slot, action, node).map(|c| vec![c])
-        }
-        // MEET LEARNS the peer's REAL announce id over the cluster bus (item-7 id-reconciliation),
-        // which is real I/O (a bounded `CLUSTER MYID` fetch through the Runtime seam), so it is the
-        // one builder that is `async`. On a reachable peer the committed `AddNode { id: real_id }`
-        // COINCIDES with the peer's self-added announce entry (meet is idempotent on a duplicate
-        // id), so no synth/announce duplicate inflates `cluster_known_nodes`; on an unreachable peer
-        // it falls back to the synth id so the cluster still forms. See `build_meet`.
-        (b"MEET", [host, port]) => build_meet(host, port, None).await,
-        (b"MEET", [host, port, bus_port]) => build_meet(host, port, Some(bus_port)).await,
-        (b"FORGET", [id]) => {
-            let id = String::from_utf8_lossy(id).into_owned();
-            Ok(vec![ConfigCmd::RemoveNode { id }])
         }
         (b"SET-CONFIG-EPOCH", [epoch]) => {
             parse_config_epoch(epoch).map(|epoch| vec![ConfigCmd::SetConfigEpoch(epoch)])
@@ -106,92 +118,29 @@ pub(crate) async fn try_raft_cluster_mutator(
         // Any other subcommand (the introspection set, BUMPEPOCH, HELP, ...) is NOT a
         // mutator: fall through to the unchanged home dispatch.
         _ => return None,
-    };
+    })
+}
 
-    let cmds = match built {
-        Ok(cmds) => introducing_this_node(ctx, cmds),
-        Err(reply) => {
-            // A validation error (bad slot / arity / node id): reply now, do not propose.
-            state_rc.borrow_mut().counters.on_command();
-            encode_into(out, &Value::error(reply), conn.proto);
-            return Some(false);
-        }
-    };
-
-    // HA-prod-membership: a raft-mode MEET / FORGET ALSO drives the Raft VOTER / LEARNER set, not
-    // just the node TABLE. Capture the membership intent from the built ConfigCmd batch BEFORE it is
-    // consumed by the propose loop: MEET's `AddNode { id, host, port }` -> stage the node in as a
-    // non-voting LEARNER (it catches up, then the leader's auto-promote driver promotes it to a
-    // voter); FORGET's `RemoveNode { id }` -> drop it from the voter / learner set. The node-table
-    // change and the membership change are SEPARATE committed entries (the table commits first
-    // below; the membership change is proposed after), each correct on its own.
-    let membership_intent = match sub.as_slice() {
-        b"MEET" => cmds.iter().find_map(|c| match c {
-            ConfigCmd::AddNode { id, .. } => Some(MembershipIntent::Add { id: id.clone() }),
-            _ => None,
-        }),
-        b"FORGET" => cmds.iter().find_map(|c| match c {
-            ConfigCmd::RemoveNode { id } => Some(MembershipIntent::Remove { id: id.clone() }),
-            _ => None,
-        }),
-        _ => None,
-    };
-
-    // Count the command once (matching the home / remote / fan-out paths), then propose each
-    // ConfigCmd in order and await its commit. The whole mutator replies `+OK` only if EVERY
-    // entry commits; the FIRST that does not ends it with `-CLUSTERDOWN`. The entries before that
-    // one stay, and do no harm: the client sends the command again, and they have no effect twice.
-    state_rc.borrow_mut().counters.on_command();
-    let handle = ctx
-        .raft
-        .as_ref()
-        .expect("caller checked ctx.raft.is_some() before dispatching a raft mutator");
+/// Commits these commands one after the other, and waits until this node has applied the last one.
+///
+/// The FIRST that can not be committed ends it with `-CLUSTERDOWN`. The ones before it stay, and do no harm: the client
+/// sends the whole command again, and they have no effect twice.
+pub(super) async fn commit(
+    ctx: &ServerContext,
+    raft: &RaftHandle,
+    cmds: Vec<ConfigCmd>,
+) -> Result<(), ErrorReply> {
     let mut last = None;
     for cmd in cmds {
-        let ProposeOutcome::Committed(index) = handle.propose(cmd.clone()).await else {
-            encode_into(out, &Value::error(no_leader(ctx)), conn.proto);
-            return Some(false);
+        let ProposeOutcome::Committed(index) = raft.propose(cmd.clone()).await else {
+            return Err(no_leader(ctx));
         };
         last = Some((index, cmd));
     }
-    if let Some((index, cmd)) = last {
-        if let Err(reply) = applied_here(ctx, handle, index, &cmd).await {
-            encode_into(out, &Value::error(reply), conn.proto);
-            return Some(false);
-        }
+    match last {
+        Some((index, cmd)) => applied_here(ctx, raft, index, &cmd).await,
+        None => Ok(()),
     }
-
-    // HA-prod-membership: the node-table change committed; now drive the Raft config. A failure here
-    // (not leader, in flight, refused) does NOT fail the whole CLUSTER command -- the table change is
-    // already committed and the membership change is idempotent / retryable -- so it is surfaced as a
-    // NOTE appended to the reply rather than a hard error, keeping the byte-compatible `+OK` for the
-    // success path while telling the operator when the membership step needs a retry.
-    if let Some(intent) = membership_intent {
-        // F2: the EXISTING node table's announce ids (from the committed `ctx.cluster` map), so
-        // `apply_membership_intent` can REJECT a MEET whose derived NodeId collides with an existing
-        // node that has a DIFFERENT announce id (two physical nodes -> one Raft identity) rather than
-        // silently swallowing it. The list is the source of announce-id -> derived-NodeId truth that
-        // the raft config's `BTreeSet<NodeId>` alone cannot recover.
-        let known_announce_ids: Vec<String> = ctx
-            .cluster
-            .as_deref()
-            .map(|m| m.nodes().into_iter().map(|n| n.id.to_string()).collect())
-            .unwrap_or_default();
-        if let Some(note) = apply_membership_intent(handle, intent, &known_announce_ids).await {
-            // A non-empty note means the membership step did not (yet) take effect; reply with a
-            // -CLUSTERDOWN-style error carrying the reason so the operator retries the membership.
-            encode_into(
-                out,
-                &Value::error(ErrorReply::clusterdown(note)),
-                conn.proto,
-            );
-            return Some(false);
-        }
-    }
-
-    encode_into(out, &Value::ok(), conn.proto);
-    // The connection stays open in every case (mirrors the static CLUSTER path).
-    Some(false)
 }
 
 /// The reply when a change could not be committed: no leader is recognized, or a forward to it timed out (with
@@ -199,7 +148,7 @@ pub(crate) async fn try_raft_cluster_mutator(
 ///
 /// PROD-9: it names the leader's ADVERTISED CLIENT endpoint (the SAME host:port `CLUSTER SHARDS` reports,
 /// dial-able by an operator), not the cluster-bus port, which is not a client target.
-fn no_leader(ctx: &ServerContext) -> ErrorReply {
+pub(super) fn no_leader(ctx: &ServerContext) -> ErrorReply {
     ErrorReply::clusterdown(match ironcache_server::resolve_leader_hint(ctx) {
         // SelfIsLeader is unreachable here (a self-leader commits rather than redirecting), but fold it
         // into the no-leader retry text rather than panicking on an impossible state.
@@ -244,131 +193,27 @@ async fn applied_here(
     if has_worked {
         Ok(())
     } else {
-        Err(ErrorReply::err(
-            "Nothing was done, because the cluster has just changed. Look at CLUSTER NODES and try again",
-        ))
+        Err(just_changed())
     }
 }
 
+/// The reply when somebody else was faster.
+pub(super) fn just_changed() -> ErrorReply {
+    ErrorReply::err(
+        "Nothing was done, because the cluster has just changed. Look at CLUSTER NODES and try again",
+    )
+}
+
 /// The map of the cluster. A node in raft mode always has it.
-fn slot_map(ctx: &ServerContext) -> Result<&SlotMap, ErrorReply> {
+pub(super) fn slot_map(ctx: &ServerContext) -> Result<&SlotMap, ErrorReply> {
     ctx.cluster
         .as_deref()
         .ok_or_else(ErrorReply::cluster_disabled)
 }
 
 /// `-ERR` with the text that Redis has for it.
-fn refused(why: &SlotMutError) -> ErrorReply {
+pub(super) fn refused(why: &SlotMutError) -> ErrorReply {
     ErrorReply::err(why.to_string())
-}
-
-/// The Raft-membership side of a raft-mode `CLUSTER MEET` / `FORGET` (HA-prod-membership), captured
-/// from the built [`ConfigCmd`] batch so the voter / learner set is
-/// driven ALONGSIDE the node table.
-enum MembershipIntent {
-    /// MEET: stage the node in as a non-voting LEARNER (it catches up, then auto-promotes to voter).
-    /// Everybody finds its address in the node table.
-    Add { id: String },
-    /// FORGET: drop the node from the voter / learner set.
-    Remove { id: String },
-}
-
-/// Apply the [`MembershipIntent`] of a committed raft-mode MEET / FORGET to the Raft config
-/// (HA-prod-membership). Returns `None` on success (the membership change committed, or the FORGET
-/// found nothing to remove), or `Some(note)` with an operator-facing reason when the membership step
-/// did not take effect (not leader, a change already in flight, a quorum-safety refusal, or -- F2 --
-/// a derived-NodeId collision with an existing different-announce-id node) so the operator can retry
-/// or fix the id. The node-table commit has already happened; this only governs consensus
-/// membership, which is idempotent and safely retryable.
-///
-/// `known_announce_ids` is the committed node table's announce ids (F2): a MEET whose derived NodeId
-/// collides with an EXISTING node that has a DIFFERENT announce id is REJECTED (rather than silently
-/// swallowed as an idempotent no-op), because two physical nodes mapping to one Raft identity is
-/// catastrophic.
-///
-/// MEET stages the node as a LEARNER ([`MembershipChange::AddLearner`]): a non-voting member that
-/// receives the log and catches up but is counted in NO quorum, so adding it can never stall
-/// consensus. The leader's auto-promote driver later promotes it to a voter once it has caught up.
-async fn apply_membership_intent(
-    handle: &RaftHandle,
-    intent: MembershipIntent,
-    known_announce_ids: &[String],
-) -> Option<String> {
-    use ironcache_raft::MembershipChange;
-    match intent {
-        MembershipIntent::Add { id } => {
-            let node = crate::raft_boot::node_id_from_announce(&id);
-            // F2 COLLISION REJECT: the engine keys nodes by the derived NodeId (the announce id's top
-            // 64 bits). If an EXISTING node with a DIFFERENT announce id derives the SAME NodeId, this
-            // MEET would map two physical nodes to ONE Raft identity (catastrophic). The previous
-            // guard below would SILENTLY swallow that (the colliding NodeId is already a voter/learner,
-            // so `cfg.*.contains(&node)` is true and it returns `None` == success). Detect it
-            // explicitly against the committed node table's announce ids and REJECT with a clear error
-            // so the operator fixes the id, rather than a confusing silent no-op (or a shadowed node).
-            if let Some(other) = known_announce_ids.iter().find(|known| {
-                known.as_str() != id && crate::raft_boot::node_id_from_announce(known) == node
-            }) {
-                return Some(format!(
-                    "MEET rejected: node id '{id}' derives the same raft NodeId as the existing node \
-                     '{other}' (the engine keys nodes by the top 64 bits / first 16 hex digits of the \
-                     announce id, which collide); use an id that differs within its first 16 hex digits"
-                ));
-            }
-            // CRITICAL SAFETY: do NOT AddLearner a node that is ALREADY a voter (or this node
-            // itself). The boot topology's voters MEET each other during formation, and a MEET is
-            // idempotent on the node table; but `AddLearner` of an existing voter would DEMOTE it
-            // out of the voter set (apply_membership_delta moves it voters -> learners), shrinking
-            // quorum. So skip the learner-add when the named node is already a voter or is self --
-            // the node table still records the MEET, the raft config is left correct. A node already
-            // a LEARNER is also skipped (idempotent; it is already staged and catching up). (The F2
-            // reject above already excluded a DIFFERENT-announce-id collision, so reaching this guard
-            // with `contains(&node)` true means the SAME announce id is re-MEET'd -- a true no-op.)
-            let cfg = handle.config();
-            if node == handle.node_id()
-                || cfg.voters.contains(&node)
-                || cfg.learners.contains(&node)
-            {
-                return None;
-            }
-            match handle
-                .propose_membership(MembershipChange::AddLearner(node))
-                .await
-            {
-                ironcache_server::MembershipOutcome::Committed(_) => None,
-                ironcache_server::MembershipOutcome::NotLeader => {
-                    Some("MEET committed the node table but this node is not the raft leader; retry to add it to the raft config".to_owned())
-                }
-                ironcache_server::MembershipOutcome::InFlight => {
-                    Some("MEET committed the node table but a raft membership change is in flight; retry to add it to the raft config".to_owned())
-                }
-                ironcache_server::MembershipOutcome::Refused(why) => Some(why),
-            }
-        }
-        MembershipIntent::Remove { id } => {
-            let node = crate::raft_boot::node_id_from_announce(&id);
-            let cfg = handle.config();
-            // Nothing to do if the node is neither a voter nor a learner (a FORGET of an unknown id,
-            // or one only ever in the table): the table removal already handled it.
-            if !cfg.voters.contains(&node) && !cfg.learners.contains(&node) {
-                return None;
-            }
-            let change = if cfg.voters.contains(&node) {
-                MembershipChange::RemoveVoter(node)
-            } else {
-                MembershipChange::RemoveLearner(node)
-            };
-            match handle.propose_membership(change).await {
-                ironcache_server::MembershipOutcome::Committed(_) => None,
-                ironcache_server::MembershipOutcome::NotLeader => {
-                    Some("FORGET committed the node table but this node is not the raft leader; retry to remove it from the raft config".to_owned())
-                }
-                ironcache_server::MembershipOutcome::InFlight => {
-                    Some("FORGET committed the node table but a raft membership change is in flight; retry to remove it from the raft config".to_owned())
-                }
-                ironcache_server::MembershipOutcome::Refused(why) => Some(why),
-            }
-        }
-    }
 }
 
 /// `cmds`, and before them `AddNode` for this node, if one of them names it: a node starts with a map that
@@ -640,119 +485,6 @@ pub(crate) fn rebalance_apply_cmds(
     cmds
 }
 
-/// The bound on the MEET id-learning fetch: how long a raft-mode `CLUSTER MEET` will wait for the
-/// peer's `CLUSTER MYID` before falling back to the synth id. Generous enough for a one-round-trip
-/// loopback / LAN fetch, short enough that a MEET to a not-yet-up peer does not hang the serve
-/// path (it falls back and the cluster still forms). Read through the Runtime timer seam.
-const MEET_ID_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Build the `AddNode { id, host, port }` ConfigCmd for raft-mode `CLUSTER MEET <ip> <port> [bus]`
-/// (HA-4c + item-7 id-reconciliation).
-///
-/// HISTORY / THE BUG THIS FIXES: the original raft-mode MEET SYNTHESIZED the peer's id from
-/// `host:port` (`synth_meet_node_id`) because there is no gossip to learn the real id. But every
-/// node ALSO self-adds under its REAL announce id (`empty_self`) and is declared under that id, so
-/// a MEET'd peer ended up in the committed node table under BOTH a synth id AND its announce id ->
-/// `cluster_known_nodes` / `CLUSTER NODES` were INFLATED with a duplicate per MEET'd peer (routing
-/// stayed correct -- it matches by ENDPOINT -- but the operator-visible node count was wrong).
-///
-/// THE FIX: on a raft-mode MEET we LEARN the peer's REAL announce id by dialing the peer's RESP
-/// CLIENT port (`host:port`, the same endpoint a client / a MOVED redirect uses -- NOT the
-/// `+10000` cluster-bus port, which speaks only RAFTMSG) and reading `CLUSTER MYID` over the
-/// cluster-bus `peer_node_id` helper. The fetch is BOUNDED by [`MEET_ID_FETCH_TIMEOUT`] through
-/// the Runtime timer seam so it can never hang the serve path. We then propose
-/// `AddNode { id: real_id, host, port }`; because the peer self-added that SAME announce id and the
-/// committed `meet` apply is idempotent on a duplicate id, the table holds ONE entry per node and
-/// `cluster_known_nodes` equals the real node count (no inflation).
-///
-/// FALLBACK (peer unreachable): if the fetch fails or times out (the peer is not yet up, refuses,
-/// or returns a non-id reply), we FALL BACK to the deterministic `synth_meet_node_id` so a MEET to
-/// a transiently-down peer STILL makes progress and the cluster forms. The server is in the table twice then,
-/// once it is up; the map takes both entries for one server. This is the documented fallback the slice-3
-/// static MEET also uses.
-///
-/// SCOPING (no SWIM): this is a LIGHTWEIGHT id-reconciliation, deliberately NOT a SWIM/Lifeguard
-/// failure detector. Raft already provides the cluster's liveness + failover signal (heartbeats,
-/// elections, committed `FailOver`), so a separate gossip failure detector would be
-/// redundant. The only gap raft-mode MEET had was learning a peer's stable IDENTITY at join time,
-/// which one bounded `CLUSTER MYID` fetch closes; ongoing liveness stays Raft's job.
-///
-/// The runtime is a fresh zero-sized
-/// [`TokioRuntime`] (the dial is one short-lived outbound connection over the seam, like the
-/// expire task's runtime; no shard state is touched and no hot-path lock is taken).
-async fn build_meet(
-    host: &[u8],
-    port: &[u8],
-    bus_port: Option<&Bytes>,
-) -> Result<Vec<ConfigCmd>, ErrorReply> {
-    let (host, port) = parse_address(host, port, bus_port)?;
-    // Learn the peer's REAL announce id over the bus (bounded); fall back to the synth id when the
-    // peer is unreachable so the cluster still forms.
-    let id = learn_or_synth_meet_id(&host, port).await;
-    Ok(vec![ConfigCmd::AddNode { id, host, port }])
-}
-
-/// Resolve the node id to commit for a raft-mode `CLUSTER MEET <host> <port>`: the peer's REAL
-/// announce id when it can be fetched within [`MEET_ID_FETCH_TIMEOUT`], else the deterministic
-/// `synth_meet_node_id` fallback (item-7). Dials the peer's RESP CLIENT port (`host:port`) and
-/// reads `CLUSTER MYID` via [`ironcache_clusterbus::peer_node_id`], BOUNDED by the Runtime timer
-/// seam (`select!` of the fetch vs the timer) so a not-yet-up peer never hangs the serve path.
-///
-/// The fetched id is accepted ONLY when it is a syntactically valid node id (40 lowercase hex);
-/// any other reply (an empty / malformed id, an error, a wrong reply kind) is treated as a failed
-/// fetch and falls back to the synth id, so a peer that is up but not yet cluster-identity-ready
-/// can never poison the committed table with a junk id.
-pub(crate) async fn learn_or_synth_meet_id(host: &str, port: u16) -> String {
-    let synth = || synth_meet_node_id(host, port);
-    let rt = TokioRuntime::new();
-    // The advertised CLIENT endpoint (what a MOVED redirect / a client dials). RESOLVE it accepting
-    // a DNS hostname OR an IP literal (k8s): a hostname-addressed peer can now be dialed to learn its
-    // real id, where the old IP-only parse fell straight back to the synth id for any DNS name. A
-    // host that does not resolve (a peer not yet up) still falls back to the synth id so the cluster
-    // forms; the id is reconciled later via the auto-promote / status path.
-    //
-    // H1: `resolve` is now ASYNC (getaddrinfo on tokio's blocking pool, bounded by RESOLVE_TIMEOUT
-    // via the Runtime timer seam), so a wedged resolver can never freeze THIS serve task; it is
-    // awaited with the same `rt` that bounds the id fetch below.
-    let Ok(addresses) = ironcache_clusterbus::PeerEndpoint::new(host, port)
-        .resolve(&rt)
-        .await
-    else {
-        return synth();
-    };
-    let asked = async {
-        for address in addresses {
-            if let Ok(id) = ironcache_clusterbus::peer_node_id(&rt, address).await {
-                return Some(id);
-            }
-        }
-        None
-    };
-    // Bound the fetch: whichever of the fetch or the timer completes first wins. The timer is the
-    // sanctioned time seam (no `std::time` / `tokio::time` directly), matching the adapter's
-    // FORWARD_TIMEOUT shape.
-    let learned = tokio::select! {
-        id = asked => id,
-        () = rt.timer(MEET_ID_FETCH_TIMEOUT) => None,
-    };
-    match learned {
-        Some(id) if is_valid_node_id(&id) => id,
-        // Unreachable / timed out / a non-id reply: fall back to the synth id so the cluster forms.
-        _ => synth(),
-    }
-}
-
-/// Whether `id` is a syntactically valid IronCache node id: exactly 40 lowercase-hex characters
-/// (the shape `CLUSTER MYID` / the announce id / `synth_meet_node_id` all produce). Used to gate a
-/// fetched MEET id so a peer that answers with a malformed / empty id falls back to the synth id
-/// rather than committing junk into the node table.
-pub(crate) fn is_valid_node_id(id: &str) -> bool {
-    id.len() == 40
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// THIS node's committed identity `(id, host, port)` for a self-`AddNode` / `AssignSlots`,
 /// read from the shared map's self entry (the advertised endpoint a MOVED redirect points at).
 /// Falls back to the boot node id + bind/port if the map is somehow absent (unreachable in
@@ -769,24 +501,4 @@ fn self_node_endpoint(ctx: &ServerContext) -> (String, String, u16) {
             ctx.info.tcp_port,
         ),
     }
-}
-
-/// Synthesize a deterministic 40-lowercase-hex placeholder node id from a MEET endpoint (FNV-1a
-/// over `host:port`, hex-padded to 40), so the MEET'd peer is addressable before gossip learns
-/// its real id. The SAME derivation the static slice-3 `cmd_cluster` MEET uses, so a node MEET'd
-/// in either mode gets the identical id.
-pub(crate) fn synth_meet_node_id(host: &str, port: u16) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let endpoint = format!("{host}:{port}");
-    for b in endpoint.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let hex16 = format!("{h:016x}");
-    let mut id = String::with_capacity(40);
-    while id.len() < 40 {
-        id.push_str(&hex16);
-    }
-    id.truncate(40);
-    id
 }

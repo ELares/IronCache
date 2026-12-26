@@ -18,8 +18,8 @@ use ironcache_raft::{ConfigCmd, EntryPayload, MembershipChange, NodeId, ProposeO
 
 use crate::{ClusterConfig, MembershipOutcome, NodeHandle, Status, View};
 
-/// So long a proposal waits for a leader if there is none. An election takes one to two seconds, and now and then nobody
-/// wins the first one.
+/// So long whoever needs a leader waits for one if there is none. An election takes one to two seconds, and now and
+/// then nobody wins the first one.
 const ELECTION: Duration = Duration::from_secs(3);
 
 /// A clonable, `Send` handle the serve path holds to propose cluster-config changes through
@@ -96,11 +96,17 @@ impl RaftHandle {
     /// proposal's one-shot ack channel, which the single control-plane task fulfills when the entry
     /// commits (directly on the leader, or via the leader's forwarded reply on a follower).
     pub async fn propose(&self, cmd: ConfigCmd) -> ProposeOutcome {
-        let mut status = self.inner.status.clone();
-        let leader = status.wait_for(|now| now.leader_id.is_some());
-        // Without one it is up to the node to say no.
-        let _ = tokio::time::timeout(ELECTION, leader).await;
+        // Without a leader it is up to the node to say no.
+        self.until(|now| now.leader_id.is_some()).await;
         self.inner.propose(EntryPayload::Config(cmd)).await
+    }
+
+    /// The status of this node as soon as this is so. It does not wait for more than 3 seconds: then it is the status
+    /// as it is.
+    pub async fn until(&self, is_so: impl Fn(&Status) -> bool) -> Status {
+        let mut status = self.inner.status.clone();
+        let _ = tokio::time::timeout(ELECTION, status.wait_for(|now| is_so(now))).await;
+        self.status()
     }
 
     /// Whether this node has been without contact with the majority of the cluster for so long that another node may
@@ -130,19 +136,27 @@ impl RaftHandle {
         applied.await.is_ok()
     }
 
-    /// This node's Raft [`NodeId`] (HA-prod-membership). The operator-membership path uses it to
-    /// avoid registering / removing SELF and to know which voter the FORGET removal names.
+    /// This node's Raft [`NodeId`]. A command that changes the members has to know whether it is about this node.
     #[must_use]
     pub fn node_id(&self) -> NodeId {
         self.inner.id()
     }
 
     /// The live cluster CONFIGURATION (voter + learner sets) this node has adopted (HA-prod-membership).
-    /// A cheap, non-blocking read of the published config-watch snapshot; the operator path consults it
-    /// to apply the FORGET quorum-safety reasoning at the serve layer and to surface membership.
+    /// A cheap, non-blocking read of the published config-watch snapshot. A change counts here as soon as it is
+    /// in the log of this node, so see [`ClusterConfig::is_decided`].
     #[must_use]
     pub fn config(&self) -> ClusterConfig {
         self.inner.config()
+    }
+
+    /// Who belongs to the cluster, as soon as no change of that is on its way which could still be undone.
+    ///
+    /// It has no time limit of its own. `None`: the control plane has stopped before that.
+    pub async fn members(&self) -> Option<ClusterConfig> {
+        let mut config = self.inner.config.clone();
+        let decided = config.wait_for(|config| config.is_decided).await;
+        decided.ok().map(|config| config.clone())
     }
 
     /// Propose a single-server Raft [`MembershipChange`] and await its outcome (HA-prod-membership).
@@ -188,11 +202,13 @@ mod tests {
                 cluster: None,
                 contradicted_by: None,
             });
+            let (config, config_now) = watch::channel(ClusterConfig::default());
             let raft = RaftHandle::new(NodeHandle {
                 id: NodeId(1),
+                name: None,
                 inbox,
                 status: status_now,
-                config: watch::channel(ClusterConfig::default()).1,
+                config: config_now,
                 contact: Arc::new(Contact::for_ever()),
             });
             // What the node answers to the next proposal.
@@ -216,6 +232,32 @@ mod tests {
             };
             let (outcome, ()) = tokio::join!(raft.propose(ConfigCmd::SetConfigEpoch(1)), elected);
             assert_eq!(outcome, ProposeOutcome::Committed(7));
+
+            // It is the same with everything else that somebody waits for.
+            let shows_it = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                status.send_modify(|status| status.view = View::Shown);
+            };
+            let (now, ()) = tokio::join!(raft.until(|now| now.view == View::Shown), shows_it);
+            assert_eq!(now.view, View::Shown);
+            let now = raft.until(|now| now.cluster.is_some()).await;
+            assert_eq!((now.view, now.cluster), (View::Shown, None));
+
+            // Who the members are is only said once that is certain.
+            let changes = async {
+                for is_decided in [false, true] {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    config.send_modify(|config| {
+                        config.voters.insert(NodeId(1 + u64::from(is_decided)));
+                        config.is_decided = is_decided;
+                    });
+                }
+            };
+            let (members, ()) = tokio::join!(raft.members(), changes);
+            assert_eq!(members.unwrap().voters, [NodeId(1), NodeId(2)].into());
+            config.send_modify(|config| config.is_decided = false);
+            drop(config);
+            assert_eq!(raft.members().await, None);
         });
     }
 }

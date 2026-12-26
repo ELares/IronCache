@@ -128,6 +128,9 @@ pub use envelope::Envelope;
 mod links;
 use links::Link;
 
+mod who;
+pub use who::{Who, who_is};
+
 pub mod storage;
 pub use storage::FileStorage;
 
@@ -352,6 +355,9 @@ pub struct ClusterConfig {
     pub voters: BTreeSet<NodeId>,
     /// The current LEARNER set (non-voting catch-up members; never counted in a quorum).
     pub learners: BTreeSet<NodeId>,
+    /// Whether that is settled. Otherwise the last change of these sets has not been committed yet, as far as this node
+    /// knows, and the next leader may undo it.
+    pub is_decided: bool,
 }
 
 /// The outcome of proposing a single-server [`MembershipChange`] through the control plane
@@ -389,6 +395,8 @@ pub enum MembershipOutcome {
 #[derive(Clone)]
 pub struct NodeHandle {
     id: NodeId,
+    /// All 40 digits of the id (`cluster_announce_id`), if somebody has told them ([`Self::with_name`]).
+    name: Option<Arc<str>>,
     inbox: mpsc::UnboundedSender<Event>,
     status: watch::Receiver<Status>,
     /// The live cluster CONFIGURATION (voter + learner sets) the run loop publishes after every
@@ -400,10 +408,26 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
+    /// The same for a node whose id has these 40 digits. Whoever asks the node who it is gets them ([`who_is`]).
+    #[must_use]
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
     /// This node's id.
     #[must_use]
     pub fn id(&self) -> NodeId {
         self.id
+    }
+
+    /// What this node says about itself.
+    fn who(&self) -> Option<Who> {
+        Some(Who {
+            id: self.name.as_deref()?.to_owned(),
+            cluster: self.status().cluster,
+            is_waiting: self.config.borrow().voters.is_empty(),
+        })
     }
 
     /// The inbox sender, for feeding [`Event`]s (the listener forwards decoded
@@ -457,6 +481,7 @@ impl NodeHandle {
         std::mem::forget(config_tx);
         NodeHandle {
             id,
+            name: None,
             inbox,
             status: status_rx,
             config: config_rx,
@@ -738,11 +763,13 @@ where
         let initial_config = ClusterConfig {
             voters: raft.voters().clone(),
             learners: raft.learners().clone(),
+            is_decided: !raft.has_membership_change_in_flight(),
         };
         let (config_tx, config_rx) = watch::channel(initial_config);
 
         let handle = NodeHandle {
             id,
+            name: None,
             inbox: inbox_tx.clone(),
             status: status_rx,
             config: config_rx,
@@ -1531,15 +1558,17 @@ where
     fn publish_config(&self) {
         let voters = self.raft.voters();
         let learners = self.raft.learners();
+        let is_decided = !self.raft.has_membership_change_in_flight();
         // Avoid cloning the sets on every step: only publish when they differ from the last value.
         let changed = {
             let cur = self.config_tx.borrow();
-            cur.voters != *voters || cur.learners != *learners
+            cur.voters != *voters || cur.learners != *learners || cur.is_decided != is_decided
         };
         if changed {
             let _ = self.config_tx.send(ClusterConfig {
                 voters: voters.clone(),
                 learners: learners.clone(),
+                is_decided,
             });
         }
     }
@@ -1557,7 +1586,7 @@ where
 /// frames, and for each [`RAFTMSG`] it [`decode`]s the message, forwards an
 /// [`Event::Inbound`] to the node's inbox, and replies `+OK`. A malformed frame or a
 /// decode failure closes that connection (the peer reconnects); the listener keeps
-/// accepting.
+/// accepting. Whoever does not know the node yet can ask it who it is ([`who_is`]).
 ///
 /// [`decode`]: decode_raft_msg
 pub async fn run_listener<R>(rt: R, listener: R::Listener, node: NodeHandle)
@@ -1642,9 +1671,8 @@ pub async fn run_listener_secure<R>(
     }
 }
 
-/// Serve one accepted connection: decode `RAFTMSG` commands, feed [`Event::Inbound`]
-/// to the inbox of `node`, reply `+OK`, or why the node does not take it ([`refusal`]). Returns when the
-/// peer closes or sends a malformed / undecodable frame. Reads / writes through
+/// Serve one accepted connection: one [`answer`] after the other. Returns when the
+/// peer closes or sends something that makes no sense. Reads / writes through
 /// [`ironcache_clusterbus::BusStream`] so the plaintext and the secure (TLS / secret)
 /// transports share one serve loop.
 async fn serve_conn<R>(rt: &R, mut stream: ironcache_clusterbus::BusStream<R>, node: &NodeHandle)
@@ -1655,29 +1683,13 @@ where
     let mut pending: Vec<u8> = Vec::new();
     loop {
         // Try to parse a complete command out of what we already have.
-        match parse_raftmsg_command(&pending) {
-            Ok(Some((from, msg, envelope, consumed))) => {
+        match parse_command_array(&pending) {
+            Ok(Some((command, consumed))) => {
                 pending.drain(..consumed);
-                let answer = match refusal(node, &envelope) {
-                    Some(why) => format!("-ERR {why}\r\n"),
-                    // Acknowledge it: the sender waits for that before it sends more, and takes a
-                    // node that confirms nothing for one that is gone.
-                    None => "+OK\r\n".to_owned(),
+                let Some(answer) = answer(node, &command) else {
+                    return;
                 };
-                // The node itself writes in its log that somebody from another cluster talks to it. But what is
-                // for another node is none of its business.
-                if envelope.to.is_none_or(|to| to == node.id()) {
-                    // A closed inbox means the node stopped.
-                    let event = Event::Inbound {
-                        from,
-                        msg,
-                        envelope,
-                    };
-                    if node.inbox().send(event).is_err() {
-                        return;
-                    }
-                }
-                if stream.send(rt, answer.into_bytes()).await.is_err() {
+                if stream.send(rt, answer).await.is_err() {
                     return;
                 }
                 // Loop to parse any further buffered commands before reading again.
@@ -1701,6 +1713,35 @@ where
     }
 }
 
+/// What `node` answers to a command: who it is, or to a [`RAFTMSG`] `+OK`, or why it does not take that one ([`refusal`]).
+/// `None`: the command makes no sense, or the node has stopped.
+fn answer(node: &NodeHandle, command: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if matches!(command, [verb] if verb.eq_ignore_ascii_case(who::RAFTWHO)) {
+        let who = node.who()?.to_bytes();
+        let length = format!("${}\r\n", who.len());
+        return Some([length.as_bytes(), &who, b"\r\n"].concat());
+    }
+    let (from, msg, envelope) = parse_raftmsg(command)?;
+    let answer = match refusal(node, &envelope) {
+        Some(why) => format!("-ERR {why}\r\n"),
+        // Acknowledge it: the sender waits for that before it sends more, and takes a
+        // node that confirms nothing for one that is gone.
+        None => "+OK\r\n".to_owned(),
+    };
+    // The node itself writes in its log that somebody from another cluster talks to it. But what is
+    // for another node is none of its business.
+    if envelope.to.is_none_or(|to| to == node.id()) {
+        // A closed inbox means the node stopped.
+        let event = Event::Inbound {
+            from,
+            msg,
+            envelope,
+        };
+        node.inbox().send(event).ok()?;
+    }
+    Some(answer.into_bytes())
+}
+
 /// Why `node` does not take the message in `envelope`, if it doesn't. Its sender has to hear that: it may know a better
 /// address, and its log says what is wrong.
 fn refusal(node: &NodeHandle, envelope: &Envelope) -> Option<String> {
@@ -1715,37 +1756,23 @@ fn refusal(node: &NodeHandle, envelope: &Envelope) -> Option<String> {
     ))
 }
 
-/// A parsed `RAFTMSG` command: the sending peer id, the decoded message, what is on its
-/// outside, and the number of bytes the command occupied in the buffer.
-type ParsedRaftMsg = (NodeId, ironcache_raft::RaftMsg, Envelope, usize);
-
-/// Try to parse one [`RAFTMSG`] command from `buf`.
-///
-/// Returns `Ok(Some((from, msg, envelope, consumed)))` when a full, well-formed RAFTMSG command
-/// is present (with the byte length it occupied), `Ok(None)` when more bytes are
-/// needed, and `Err(())` for a framing error or a command that is not a decodable
-/// RAFTMSG (a non-array, a wrong verb / arity, a non-numeric sender id, or bytes that
-/// do not [`decode`] to a `RaftMsg`).
+/// What a [`RAFTMSG`] says: the id of its sender, the decoded message, and what is on its outside. `None` if it is not one
+/// that can be understood: it has another verb or another number of words, the sender's id is no number, or the bytes do not
+/// [`decode`] to a `RaftMsg`.
 ///
 /// [`decode`]: decode_raft_msg
-fn parse_raftmsg_command(buf: &[u8]) -> Result<Option<ParsedRaftMsg>, ()> {
-    let Some((args, consumed)) = parse_command_array(buf)? else {
-        return Ok(None);
-    };
+fn parse_raftmsg(command: &[Vec<u8>]) -> Option<(NodeId, ironcache_raft::RaftMsg, Envelope)> {
     // The verb, the sender id, the encoded message, and the envelope, which version 0.1.0 leaves out.
-    if !(3..=4).contains(&args.len()) || !args[0].eq_ignore_ascii_case(RAFTMSG) {
-        return Err(());
-    }
-    let from_id: u64 = core::str::from_utf8(&args[1])
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or(())?;
-    let msg = decode_raft_msg(&args[2]).ok_or(())?;
-    let envelope = match args.get(3) {
-        Some(envelope) => Envelope::from_bytes(envelope).ok_or(())?,
-        None => Envelope::default(),
+    let (verb, from, msg, envelope) = match command {
+        [verb, from, msg] => (verb, from, msg, Envelope::default()),
+        [verb, from, msg, envelope] => (verb, from, msg, Envelope::from_bytes(envelope)?),
+        _ => return None,
     };
-    Ok(Some((NodeId(from_id), msg, envelope, consumed)))
+    if !verb.eq_ignore_ascii_case(RAFTMSG) {
+        return None;
+    }
+    let from: u64 = core::str::from_utf8(from).ok()?.parse().ok()?;
+    Some((NodeId(from), decode_raft_msg(msg)?, envelope))
 }
 
 /// A parsed RESP command: its bulk-string args plus the number of bytes it occupied.
@@ -1920,6 +1947,16 @@ mod tests {
     use crate::codec::MOST;
     use ironcache_clusterbus::encode_command;
     use ironcache_raft::{ConfigCmd, Members, MembershipChange, RaftMsg};
+
+    /// The first command in `buf`, which has to be a [`RAFTMSG`], and its length.
+    #[allow(clippy::type_complexity)]
+    fn parse_raftmsg_command(buf: &[u8]) -> Result<Option<(NodeId, RaftMsg, Envelope, usize)>, ()> {
+        let Some((command, length)) = parse_command_array(buf)? else {
+            return Ok(None);
+        };
+        let (from, msg, envelope) = parse_raftmsg(&command).ok_or(())?;
+        Ok(Some((from, msg, envelope, length)))
+    }
 
     /// An id in a command can be any text.
     #[test]
@@ -2245,7 +2282,7 @@ mod tests {
         frame.extend_from_slice(b"$1\r\n2\r\n");
         frame.extend_from_slice(format!("${over}\r\n").as_bytes());
         assert_eq!(
-            parse_raftmsg_command(&frame),
+            parse_command_array(&frame),
             Err(()),
             "an over-cap per-arg length must be rejected, not awaited (memory DoS)"
         );
@@ -2261,7 +2298,7 @@ mod tests {
         ok_frame.extend_from_slice(b"$1\r\n2\r\n");
         ok_frame.extend_from_slice(format!("${at}\r\n").as_bytes());
         assert_eq!(
-            parse_raftmsg_command(&ok_frame),
+            parse_command_array(&ok_frame),
             Ok(None),
             "a length AT the cap is legitimate; the parser must ask for more bytes, not reject"
         );
@@ -2667,6 +2704,7 @@ mod tests {
                 node.config_tx.borrow().learners.contains(&NodeId(2)),
                 "the learner is visible in the published ClusterConfig"
             );
+            assert!(node.config_tx.borrow().is_decided);
             assert!(
                 !node.raft.voters().contains(&NodeId(2)),
                 "a learner is NOT a voter"
@@ -2726,6 +2764,10 @@ mod tests {
                 node.raft.has_membership_change_in_flight(),
                 "AddVoter(2) needs the new 2-voter majority (peer 2 unreachable), so it stays in flight"
             );
+            // The others see that this may still be undone.
+            node.publish_config();
+            assert!(node.config_tx.borrow().voters.contains(&NodeId(2)));
+            assert!(!node.config_tx.borrow().is_decided);
             let (tx2, rx2) = oneshot::channel();
             let mut effects2 = Effects::new();
             node.on_membership(MembershipChange::AddLearner(NodeId(3)), tx2, now, &mut effects2);
@@ -2898,6 +2940,51 @@ mod tests {
             ..handle
         };
         (node, events)
+    }
+
+    #[test]
+    fn a_node_says_who_it_is_to_whoever_asks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let name = "0123456789abcdef0123456789abcdef01234567";
+            // One waits, one begins a cluster of its own, and one knows its cluster.
+            let (waits, _events) = a_node(1, None);
+            let (_node, founds) = lone_voter_node();
+            let (knows, _events) = a_node(1, Some(5));
+            let knows = NodeHandle {
+                config: founds.config.clone(),
+                ..knows
+            };
+            let nodes = [
+                (waits, None, true),
+                (founds, None, false),
+                (knows, Some(5), false),
+            ];
+            for (node, cluster, is_waiting) in nodes {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let place = PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
+                let node = node.with_name(name);
+                let ends =
+                    tokio::task::spawn_local(run_listener(TokioRuntime::new(), listener, node));
+                let who = Who {
+                    id: name.to_owned(),
+                    cluster,
+                    is_waiting,
+                };
+                let answer = who_is(&TokioRuntime::new(), &place, None).await;
+                assert_eq!(answer.map_err(|why| why.to_string()), Ok(who));
+                ends.abort();
+            }
+
+            // An older version closes the connection.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let place = PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
+            tokio::task::spawn_local(async move { drop(listener.accept().await) });
+            assert!(who_is(&TokioRuntime::new(), &place, None).await.is_err());
+        });
     }
 
     #[test]

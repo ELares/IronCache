@@ -775,12 +775,13 @@ knows to be decided`, and after a few seconds its `CLUSTER INFO` says `cluster_s
 ### A node of another cluster
 Symptom: a raft-mode node logs `raft cluster-bus: a node of another cluster sends messages to this one,
 which does not take them`, or `this node belongs to the cluster <a>, not to <b>` as the reason why another
-one can't be reached. The nodes do not all have the same `cluster_raft_id` in `CLUSTER INFO`.
+one can't be reached. The nodes do not all have the same `cluster_raft_id` in `CLUSTER INFO`. Or `CLUSTER MEET`
+says that the node can't be let in, because it belongs to another cluster, or does not wait to be let in.
 1. A cluster gets a number when it begins, and its nodes keep it with their log. They take nothing that another
    cluster says. So there are two clusters here, and each of them knows on its own who belongs to it and who
    has which slots, and has its own keys. Nothing can make one of the two.
 2. There are two ways to get there. A node was part of another cluster, or one of its own, and then got a new
-   configuration or a `CLUSTER MEET`, but has kept its `data_dir`. Or a cluster has begun twice, because
+   configuration, but has kept its `data_dir`. Or a cluster has begun twice, because
    the configurations of its first nodes did not name the same ones. That is what happens if a cluster with
    one node gets two more by a change of the configurations. Later nodes have to join instead (DEPLOY.md,
    "Scale-out").
@@ -792,6 +793,9 @@ one can't be reached. The nodes do not all have the same `cluster_raft_id` in `C
    it are those of the other cluster, too. Start it with `cluster_raft_joining = true` (or
    `IRONCACHE_CLUSTER_RAFT_JOINING=true`). If `CLUSTER NODES` in the cluster that stays does not have it yet,
    let it in with `CLUSTER MEET <host> <port>` on the leader. Once it is ready, the setting has no effect any more.
+6. A node that has no `cluster_raft_id` yet, but does not wait to be let in either, lacks that setting. It tries to begin
+   a cluster with the nodes in its configuration. If its `data_dir` is a new one, it is enough to start it again with
+   the setting.
 
 ### Full-disk SAVE failure
 Symptom: `SAVE` answers with an error, the log says `A SAVE HAS FAILED` with the reason (for
