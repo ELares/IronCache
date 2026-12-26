@@ -56,6 +56,9 @@ mechanics (#75).
   ready. So a node that cannot reach the others when it starts takes no write that would be lost: they may have
   given its slots to another node. A node that is alone in its cluster knows everything as soon as it has elected
   itself.
+- For a primary with replicas this goes on for a little longer. They may have newer data than it has loaded, so it asks
+  them first. Then the log either has a failover to one of them, or an entry (`ConfigCmd::Serves`) that says in which
+  run of its process this node serves from now on (ADR-0038, REPLICATION.md).
 
 ### Membership and promotion go only through Raft
 

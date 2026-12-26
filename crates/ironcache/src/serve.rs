@@ -13,7 +13,7 @@ use crate::connection::{Connection, take_in};
 use crate::coordinator;
 use crate::live_upgrade::{self, new::Arrival};
 use ironcache_config::{Config, RuntimeConfig};
-use ironcache_env::{Env, Rng, SystemEnv};
+use ironcache_env::{Clock, Env, Rng, SystemEnv};
 use ironcache_eviction::Policy;
 use ironcache_observe::{ServerInfo, ShardCounters};
 use ironcache_runtime::bootstrap::{AcceptGate, ShardConfig, ShardId, ShardSet};
@@ -500,6 +500,9 @@ pub fn run_server_observed(
     // THIS incarnation, so it CHANGES on every restart (clients + `redis_exporter` read it to detect a
     // restart). One small leak at boot, like the node id / policy name.
     let run_id: &'static str = Box::leak(node_id_hex(boot_env.rng()).into_boxed_str());
+    // The same for the other nodes of a cluster, who have to know which run is the later one.
+    let random = boot_env.rng().next_u64();
+    let run = ironcache_repl::status::new_run(boot_env.now_unix_millis(), random);
 
     // The process-wide runtime-config overlay (PR-4b, the highest-precedence layer):
     // ONE Arc shared (cloned) into every shard's context, exactly like the shutdown
@@ -650,32 +653,36 @@ pub fn run_server_observed(
         && config.cluster_mode == ironcache_config::ClusterMode::Raft
         && config.cluster_topology.is_some()
     {
-        // Something may be wrong with this. Then the others should not see this node at all.
-        replication_setup = Some(Arc::new(crate::replication::Setup::new(config)?));
         // The shared map the control plane WRITES (via apply) and the shards READ. Seeded
         // empty_self for THIS node; the topology only supplies the voter set + peer bus addrs
         // (slot ownership is established at runtime through committed proposals, not the static
         // ranges). The `cluster_node_id` is the validated announce id (== this node's id).
-        let shared = Arc::new(ironcache_cluster::SlotMap::empty_self(
-            cluster_node_id,
-            &config.bind.to_string(),
-            config.port,
-        ));
+        let empty = || {
+            let host = config.bind.to_string();
+            let map = ironcache_cluster::SlotMap::empty_self(cluster_node_id, &host, config.port);
+            Arc::new(map)
+        };
+        // Until this node may act on what the cluster has decided, that is only in the second one.
+        let (shared, applied) = (empty(), empty());
+        // Something may be wrong with this. Then the others should not see this node at all.
+        let setup = crate::replication::Setup::new(config, Arc::clone(&applied))?;
+        replication_setup = Some(Arc::new(setup));
+        let state = ironcache_raft_net::ConfigSm::held_back(Arc::clone(&shared), applied, run);
         // A JOINING node (HA-prod-membership) boots as a non-voter that learns its membership from
         // the replicated log (after an operator CLUSTER MEET); the default boot makes every topology
         // node an initial voter (byte-unchanged). The F1 node-id-scheme guard can REFUSE boot here
         // (an in-place upgrade onto persisted state written under the old NodeId scheme); propagate
         // it as a fatal boot error so the operator gets the actionable message instead of a silent
         // split brain.
-        let boot = if config.cluster_raft_joining {
-            crate::raft_boot::spawn_control_plane_joining(config, cluster_node_id, shared)?
+        let raft = if config.cluster_raft_joining {
+            crate::raft_boot::spawn_control_plane_joining(config, cluster_node_id, state)?
         } else {
-            crate::raft_boot::spawn_control_plane(config, cluster_node_id, shared)?
+            crate::raft_boot::spawn_control_plane(config, cluster_node_id, state)?
         };
         // Install the SHARED map as ctx.cluster (replacing the static/empty map built above) so
         // every shard's routing + projection reads the SAME map the ConfigSm converges.
-        cluster = Some(boot.cluster);
-        Some(boot.raft)
+        cluster = Some(shared);
+        Some(raft)
     } else {
         None
     };
@@ -684,7 +691,7 @@ pub fn run_server_observed(
     // agree on that.
     let replication = raft.as_ref().map(|_| {
         let shards = config.shards.max(1);
-        Arc::new(ironcache_repl::status::Replication::new(run_id, shards))
+        Arc::new(ironcache_repl::status::Replication::new(run, shards))
     });
 
     // PERSISTENCE node-level state (#58): `Some` ONLY when a `data_dir` is configured (the single

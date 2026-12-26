@@ -127,6 +127,139 @@ fn a_replica_takes_over(name: &str, fail: fn(&mut Node), recover: fn(&mut Node))
     });
 }
 
+/// All slots.
+const ALL: &[[u16; 2]] = &[[0, 16383]];
+
+/// Start a primary with two replicas. They have different numbers of shards, and no replica takes over on its own as
+/// long as a test takes.
+async fn a_primary_with_two_replicas(name: &str) -> Processes {
+    let settings = "failover_timeout_secs = 60";
+    let mut cluster = Processes::new(name, settings, &[(2, ALL), (1, &[]), (3, &[])]);
+    cluster.start().await;
+    for replica in &cluster.nodes[1..] {
+        let replicate = format!("CLUSTER REPLICATE {}", id(0));
+        change(&mut replica.client().await, replicate).await;
+    }
+    cluster.until(&led_by(0)).await;
+    cluster
+}
+
+/// How a cluster of three looks if this node has all slots, and the others copy it.
+fn led_by(primary: usize) -> String {
+    let nodes = (0..3).map(|node| {
+        if node == primary {
+            format!("{node} has 0-16383")
+        } else {
+            format!("{node} copies {primary}")
+        }
+    });
+    nodes.collect::<Vec<_>>().join(", ")
+}
+
+/// Wait until all nodes agree on `primary`. Then check that all of them have what [`set_all`] has written.
+async fn check_all_nodes(cluster: &Processes, primary: usize, more: usize) {
+    cluster.until(&led_by(primary)).await;
+    let mut client = cluster.nodes[primary].client().await;
+    assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+    for node in &cluster.nodes {
+        let mut client = node.client().await;
+        client.ask_well("READONLY").await;
+        check_all(&mut client, more).await;
+    }
+}
+
+#[test]
+fn a_primary_that_is_back_at_once_gives_way_to_a_replica_with_newer_data() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("back").await;
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("SAVE").await, "+OK");
+
+        // The first primary has an old snapshot. If it went on with that, the replicas would copy it. The next one has
+        // no snapshot at all.
+        let mut primary = 0;
+        for more in [1_000_000, 2_000_000] {
+            let mut client = cluster.nodes[primary].client().await;
+            set_all(&mut client, more).await;
+            assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+            cluster.nodes[primary].kill();
+            cluster.nodes[primary].start();
+
+            // Both replicas have everything, so either of them will do.
+            let replicas = [1, 2].map(|further| (primary + further) % 3);
+            let views = replicas.map(led_by);
+            let which = cluster.until_one_of(0..3, &[&views[0], &views[1]]).await;
+            primary = replicas[which];
+            check_all_nodes(&cluster, primary, more).await;
+        }
+    });
+}
+
+#[test]
+fn a_primary_goes_on_after_a_restart_if_nobody_has_newer_data() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("restart").await;
+        set_all(&mut cluster.nodes[0].client().await, 0).await;
+        cluster.nodes[0].stop();
+        cluster.nodes[0].start();
+        check_all_nodes(&cluster, 0, 0).await;
+
+        // All of them at once. Nobody but the primary has a snapshot.
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 1_000_000).await;
+        assert_eq!(client.ask("SAVE").await, "+OK");
+        for node in &mut cluster.nodes {
+            node.kill();
+        }
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        check_all_nodes(&cluster, 0, 1_000_000).await;
+    });
+}
+
+#[test]
+fn a_primary_does_not_wait_for_ever_for_a_replica_that_says_nothing() {
+    run(async {
+        let settings = "failover_timeout_secs = 4";
+        let mut cluster = Processes::new("silent", settings, &[(2, ALL), (1, &[]), (2, &[])]);
+        cluster.start().await;
+        let replicate = format!("CLUSTER REPLICATE {}", id(0));
+        change(&mut cluster.nodes[2].client().await, replicate).await;
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("SAVE").await, "+OK");
+        set_all(&mut client, 1_000_000).await;
+        assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+
+        cluster.nodes[2].freeze();
+        cluster.nodes[0].kill();
+        cluster.nodes[0].start();
+        let mut client = cluster.nodes[0].client().await;
+        assert_eq!(client.ask("GET 0").await, NOT_SERVED);
+        let reason = "not ready: replication: asking the replicas for newer data";
+        let is_asking = async {
+            while !cluster.nodes[0].readiness().await.contains(reason) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, is_asking).await;
+        in_time.expect("it does not say that it asks");
+        let view = "0 has 0-16383, 1 has nothing, 2 copies 0";
+        cluster.until_one_of(0..2, &[view]).await;
+        check_all(&mut client, 0).await;
+
+        // What the replica has is of no use any more.
+        cluster.nodes[2].thaw();
+        cluster.until(view).await;
+        assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+        let mut client = cluster.nodes[2].client().await;
+        client.ask_well("READONLY").await;
+        check_all(&mut client, 0).await;
+    });
+}
+
 /// How many keys [`set_all`] writes.
 const COUNT: usize = 1_000;
 

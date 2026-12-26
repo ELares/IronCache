@@ -498,12 +498,14 @@ pub(crate) fn build_failover(
         [word] if matches!(ascii_upper(word).as_slice(), b"FORCE" | b"TAKEOVER") => true,
         _ => return Err(ErrorReply::syntax_error()),
     };
-    let role = slot_map(ctx)?.role();
+    let map = slot_map(ctx)?;
+    let role = map.role();
     let Some(primary) = role.primary else {
         return Err(ErrorReply::err(
             "You should send CLUSTER FAILOVER to a replica",
         ));
     };
+    let run = map.run_of(&primary.id);
     if by_force {
         return Err(ErrorReply::err(
             "CLUSTER FAILOVER FORCE/TAKEOVER is not supported (it would bypass the in-sync + \
@@ -519,6 +521,7 @@ pub(crate) fn build_failover(
     Ok(vec![ConfigCmd::FailOver {
         from: primary.id.into(),
         to: self_node_endpoint(ctx).0,
+        run,
     }])
 }
 

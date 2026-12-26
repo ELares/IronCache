@@ -6,8 +6,10 @@
 //! becomes a replica in the meantime, the command must not change anything any more: that would be lost without a
 //! word. So the shard that runs it asks again, at the very moment when it does ([`check`]).
 
+use ironcache_cluster::SlotMap;
 use ironcache_protocol::key_slot;
-use ironcache_repl::status::Replication;
+use ironcache_repl::status::{Point, Replication};
+use ironcache_server::View;
 use ironcache_server::dispatch::ServerContext;
 
 use super::{SIGN_OF_LIFE, longest_silence};
@@ -53,6 +55,19 @@ pub(crate) fn copies_begun(ctx: &ServerContext) -> u64 {
     ctx.replication.as_deref().map_or(0, Replication::begun)
 }
 
+/// How far a snapshot will be that has everything from now on, if a later start of this node has to know that
+/// ([`super::comeback`]). `loaded` is what the one has said with which this process has started.
+pub(crate) fn point_of_a_save(ctx: &ServerContext, loaded: Option<Point>) -> Option<Point> {
+    let (raft, replication) = (ctx.raft.as_ref()?, ctx.replication.as_deref()?);
+    if raft.status().view != View::Shown {
+        // This node does not know yet whether it may go on with that, so nothing has changed since then.
+        return loaded;
+    }
+    // Without replicas nobody can have more than the snapshot.
+    let is_copied = ctx.cluster.as_deref().is_some_and(SlotMap::is_copied);
+    is_copied.then(|| replication.point())
+}
+
 /// Whether something that `touches` this may happen on this shard now, or why not.
 pub(crate) fn check(ctx: &ServerContext, touches: impl FnOnce() -> LockSet) -> Result<(), Refusal> {
     let Some(map) = ctx.cluster.as_deref().filter(|map| map.is_replica()) else {
@@ -79,7 +94,10 @@ mod tests {
     use crate::test_shard::on_a_shard;
     use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two};
     use bytes::Bytes;
-    use ironcache_server::Request;
+    use ironcache_raft::NodeId;
+    use ironcache_server::{RaftHandle, Request};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
     use tokio::task::{spawn_local, yield_now};
 
     fn request(command: &str) -> Request {
@@ -106,6 +124,24 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn the_snapshot_of_a_node_with_replicas_says_how_far_it_is() {
+        let mut ctx = one_of_two(PRIMARY);
+        let changes = Arc::new(AtomicU64::new(7));
+        ctx.replication.as_ref().unwrap().set_head(0, changes);
+        let point = |run, position| Some(Point { run, position });
+        let loaded = point(0, 5);
+        // It does not know yet whether it goes on with what it has loaded.
+        ctx.raft = Some(RaftHandle::for_test(NodeId(1), None));
+        assert_eq!(point_of_a_save(&ctx, loaded), loaded);
+        ctx.raft = Some(RaftHandle::for_test(NodeId(1), Some(NodeId(1))));
+        assert_eq!(point_of_a_save(&ctx, loaded), point(1, 7));
+
+        let map = ctx.cluster.as_ref().unwrap();
+        map.fail_over(PRIMARY, REPLICA, None).unwrap();
+        assert_eq!(point_of_a_save(&ctx, loaded), None, "nobody copies it");
     }
 
     /// The key `a` has the slot 15495.
@@ -151,7 +187,7 @@ mod tests {
         assert_says(&ctx, &["GET b"], "nothing");
         assert!(!may_read(&ctx, 15495) && may_read(&ctx, 3300));
         // It is the primary now.
-        map.fail_over(PRIMARY, REPLICA).unwrap();
+        map.fail_over(PRIMARY, REPLICA, None).unwrap();
         assert_says(&ctx, &["GET b", "SET b v", "FLUSHALL"], "nothing");
     }
 
@@ -169,7 +205,7 @@ mod tests {
             yield_now().await;
             assert!(waiting.iter().all(|command| !command.is_finished()));
             let map = ctx.cluster.as_ref().unwrap();
-            map.fail_over(PRIMARY, REPLICA).unwrap();
+            map.fail_over(PRIMARY, REPLICA, None).unwrap();
             drop(transaction);
             let mut said = Vec::new();
             for command in waiting {
@@ -198,7 +234,7 @@ mod tests {
         // A primary has nothing but what it has.
         link.begin();
         let map = ctx.cluster.as_ref().unwrap();
-        map.fail_over(PRIMARY, REPLICA).unwrap();
+        map.fail_over(PRIMARY, REPLICA, None).unwrap();
         assert!(!is_incomplete(&ctx));
     }
 }

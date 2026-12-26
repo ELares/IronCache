@@ -97,7 +97,7 @@ pub use route::{CommandClass, KeySpec, Layout, classify, command_keys, single_ke
 // `+OK` / `-CLUSTERDOWN`. `MembershipOutcome` + `ClusterConfig` carry the operator-driven dynamic
 // Raft membership path (HA-prod-membership): MEET -> AddLearner, auto-promote, FORGET -> RemoveVoter.
 pub use ironcache_raft_net::{
-    ClusterConfig, MembershipOutcome, ProposeOutcome, RaftHandle, Status,
+    ClusterConfig, MembershipOutcome, ProposeOutcome, RaftHandle, Status, View,
 };
 
 // Re-export the observe types the binary supplies to dispatch (the memory figures of the

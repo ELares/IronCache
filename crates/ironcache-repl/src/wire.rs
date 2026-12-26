@@ -22,19 +22,24 @@
 //! shard at one moment. If there is nothing new, there is an empty unit every second, so that both know that
 //! the other one is alive. During a long unit the target says once in a while where it is.
 //!
+//! **Questions.** A node may also want no copy, but only to know something. Then it sends [`Preamble::QUESTION`],
+//! which is for no shard, and a [`Question`] in place of the [`Hello`]. The connection is over with the answer
+//! ([`Has`]).
+//!
 //! Numbers are little-endian. A key is its length as a u32 and then its bytes. A record is what a snapshot has
 //! for a key, too ([`crate::kvcodec`]).
 //!
 //! **Another version.** The preamble has the newest version that the target understands, the answer has the one
-//! that the source goes on with, which is the older one of both. A [`Hello`] and an [`Answer`] begin with their
-//! length, and a later version may add something at the end of them. Everything else in this table can only
-//! change with [`VERSION`].
+//! that the source goes on with, which is the older one of both. A [`Hello`], an [`Answer`], a [`Question`] and a
+//! [`Has`] begin with their length, and a later version may add something at the end of them. Everything else in
+//! this table can only change with [`VERSION`].
 
 use std::io::{self, Write};
 
 use ironcache_store::{Entry, KvObj};
 
 use crate::kvcodec::{RecordSource, decode_kvobj, record_len, write_entry};
+use crate::status::Point;
 
 /// The version of the messages after the [`Answer`].
 pub const VERSION: u16 = 1;
@@ -42,7 +47,7 @@ pub const VERSION: u16 = 1;
 /// What a [`Preamble`] begins with.
 const GREETING: [u8; 4] = *b"ICRP";
 
-/// No [`Hello`] and no [`Answer`] is longer than this.
+/// No [`Hello`], [`Answer`], [`Question`] or [`Has`] is longer than this.
 pub const LONGEST_BLOCK: u32 = 64 * 1024;
 
 /// The number of slots of a cluster.
@@ -58,6 +63,9 @@ const PING: u8 = 5;
 // What the target sends.
 const ACK: u8 = 1;
 
+// The kinds of questions.
+const COPY_OF: u8 = 1;
+
 /// How the target begins a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preamble {
@@ -65,7 +73,7 @@ pub struct Preamble {
     pub version: u16,
     /// Which one of its shards this is for.
     pub target: u32,
-    /// How many shards it has.
+    /// How many shards it has. 0: it only has a [`Question`].
     pub targets: u32,
     /// Which shard of the source it wants: number `k` of those that have keys for it
     /// ([`crate::pairing::Pairing::source`]). The number 0 is always there, so this works without knowing how
@@ -76,6 +84,14 @@ pub struct Preamble {
 impl Preamble {
     /// Its length.
     pub const LEN: usize = 18;
+
+    /// After this comes a [`Question`].
+    pub const QUESTION: Self = Preamble {
+        version: VERSION,
+        target: 0,
+        targets: 0,
+        k: 0,
+    };
 
     /// What it looks like.
     #[must_use]
@@ -157,8 +173,8 @@ pub enum Wants {
 /// What a source remembers about a target, so that they can go on after the connection has broken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
-    /// The run of the source, which is another one after every start (`run_id` in `INFO`).
-    pub run: String,
+    /// The run of the source, which is another one after every start ([`crate::status::new_run`]).
+    pub run: u64,
     /// The number of the session in this run.
     pub number: u64,
 }
@@ -230,7 +246,7 @@ pub struct Answer {
     /// How many shards it has.
     pub sources: u32,
     /// What comes next, or why nothing does.
-    pub outcome: Result<Welcome, String>,
+    pub outcome: Result<Welcome, Refusal>,
 }
 
 /// The source sends what the target wants.
@@ -240,6 +256,16 @@ pub struct Welcome {
     pub session: Session,
     /// It goes on with the session that the target has asked for. Otherwise it sends everything from scratch.
     pub goes_on: bool,
+}
+
+/// The source sends nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The reason, for people.
+    pub why: String,
+    /// It has a place in the cluster, and does what belongs to it. After a start it takes a moment until a node knows
+    /// that. For its replicas it is not there until then.
+    pub is_up: bool,
 }
 
 impl Answer {
@@ -255,7 +281,10 @@ impl Answer {
                     put_session(out, &welcome.session);
                     out.push(u8::from(welcome.goes_on));
                 }
-                Err(why) => put_string(out, why.as_bytes()),
+                Err(refusal) => {
+                    put_string(out, refusal.why.as_bytes());
+                    out.push(u8::from(refusal.is_up));
+                }
             }
         })
     }
@@ -268,13 +297,76 @@ impl Answer {
             version: take_u16(source)?,
             sources: source.take_u32()?,
             outcome: match source.take_u8()? {
-                0 => Err(take_text(source)?),
+                0 => Err(Refusal {
+                    why: take_text(source)?,
+                    is_up: source.take_u8()? != 0,
+                }),
                 _ => Ok(Welcome {
                     session: take_session(source)?,
                     goes_on: source.take_u8()? != 0,
                 }),
             },
         })
+    }
+}
+
+/// What a node wants to know from another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Question {
+    /// How much does it have of the node with this id? [`Has`] is the answer.
+    CopyOf(String),
+}
+
+impl Question {
+    /// What it looks like, with its length in front of it.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        block(|out| match self {
+            Question::CopyOf(node) => {
+                out.push(COPY_OF);
+                put_string(out, node.as_bytes());
+            }
+        })
+    }
+
+    /// The same without the length. `None`: this is something else.
+    #[must_use]
+    pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
+        let source = &mut bytes;
+        match source.take_u8()? {
+            COPY_OF => Some(Question::CopyOf(take_text(source)?)),
+            _ => None,
+        }
+    }
+}
+
+/// So much a node has of another one. `None`: nothing, or not a complete copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Has(pub Option<Point>);
+
+impl Has {
+    /// What it looks like, with its length in front of it.
+    #[must_use]
+    pub fn to_bytes(self) -> Vec<u8> {
+        block(|out| {
+            out.push(u8::from(self.0.is_some()));
+            if let Some(Point { run, position }) = self.0 {
+                out.extend_from_slice(&run.to_le_bytes());
+                out.extend_from_slice(&position.to_le_bytes());
+            }
+        })
+    }
+
+    /// The same without the length. `None`: this is something else.
+    #[must_use]
+    pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
+        let source = &mut bytes;
+        let is_there = source.take_u8()? != 0;
+        if !is_there {
+            return Some(Has(None));
+        }
+        let (run, position) = (source.take_u64()?, source.take_u64()?);
+        Some(Has(Some(Point { run, position })))
     }
 }
 
@@ -294,7 +386,7 @@ fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn put_session(out: &mut Vec<u8>, session: &Session) {
-    put_string(out, session.run.as_bytes());
+    out.extend_from_slice(&session.run.to_le_bytes());
     out.extend_from_slice(&session.number.to_le_bytes());
 }
 
@@ -310,7 +402,7 @@ fn take_text(source: &mut &[u8]) -> Option<String> {
 
 fn take_session(source: &mut &[u8]) -> Option<Session> {
     Some(Session {
-        run: take_text(source)?,
+        run: source.take_u64()?,
         number: source.take_u64()?,
     })
 }
@@ -522,7 +614,7 @@ mod tests {
 
     fn session() -> Session {
         Session {
-            run: "f00d".to_owned(),
+            run: 0xf00d,
             number: 1 << 40,
         }
     }
@@ -539,6 +631,8 @@ mod tests {
         assert_eq!(preamble.to_bytes(), bytes);
         assert_eq!(Preamble::from_bytes(bytes), Some(preamble));
         assert_eq!(Preamble::from_bytes(*b"PING\r\nPING\r\nPING\r\n"), None);
+        let question = Preamble::QUESTION;
+        assert_eq!(Preamble::from_bytes(question.to_bytes()), Some(question));
     }
 
     #[test]
@@ -566,7 +660,13 @@ mod tests {
             session: session(),
             goes_on,
         };
-        for outcome in [Ok(welcome(true)), Ok(welcome(false)), Err("no".to_owned())] {
+        let refusal = |is_up| Refusal {
+            why: "no".to_owned(),
+            is_up,
+        };
+        let refused = [true, false].map(|is_up| Err(refusal(is_up)));
+        let welcomed = [true, false].map(|goes_on| Ok(welcome(goes_on)));
+        for outcome in welcomed.into_iter().chain(refused) {
             let answer = Answer {
                 version: VERSION,
                 sources: 4,
@@ -577,6 +677,28 @@ mod tests {
             assert_eq!(Answer::from_bytes(block).as_ref(), Some(&answer));
             for len in 0..block.len() {
                 assert_eq!(Answer::from_bytes(&block[..len]), None, "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn questions_and_their_answers_come_through() {
+        let question = Question::CopyOf("0123456789abcdef".to_owned());
+        let bytes = question.to_bytes();
+        let block = &bytes[4..];
+        assert_eq!(Question::from_bytes(block), Some(question));
+        for len in 0..block.len() {
+            assert_eq!(Question::from_bytes(&block[..len]), None, "{len}");
+        }
+        assert_eq!(Question::from_bytes(b"\x02what is this?"), None);
+
+        let (run, position) = (1 << 60, 5);
+        for has in [Has(None), Has(Some(Point { run, position }))] {
+            let bytes = has.to_bytes();
+            let block = &bytes[4..];
+            assert_eq!(Has::from_bytes(block), Some(has));
+            for len in 0..block.len() {
+                assert_eq!(Has::from_bytes(&block[..len]), None, "{len}");
             }
         }
     }

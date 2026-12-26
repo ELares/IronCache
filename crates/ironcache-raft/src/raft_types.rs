@@ -269,12 +269,27 @@ pub enum ConfigCmd {
     /// the entry it owns nothing any more and redirects its clients (`MOVED`).
     ///
     /// Without effect if `to` is no replica of `from` by the time it is applied: of two replicas that want to
-    /// take over at the same time the second one comes too late.
+    /// take over at the same time the second one comes too late. The same goes for a primary that has begun to
+    /// serve again in the meantime ([`ConfigCmd::Serves`]).
     FailOver {
         /// The id of the primary so far.
         from: String,
         /// The id of the replica that takes over.
         to: String,
+        /// The run with which `from` serves, as far as the node knew that has proposed this.
+        run: Option<u64>,
+    },
+    /// The primary `node` serves its clients with what it has in its run `run` from now on (drives
+    /// `SlotMap::serves`). A run lasts from a start of the server to its end, and every one has another number.
+    ///
+    /// A primary with replicas that was started again may have lost what it had, or have it only up to its last
+    /// snapshot. So it asks them first, and one with newer data takes its place ([`ConfigCmd::FailOver`]).
+    /// Otherwise it says this. Whichever is applied first decides: the other one has no effect any more.
+    Serves {
+        /// The id of the primary.
+        node: String,
+        /// The number of the run.
+        run: u64,
     },
     /// A replica of single slots, as versions before ADR-0036 knew it. Nobody proposes it any more; it is
     /// read from the logs of those versions, and makes `node` a replica of the node that owns the first of

@@ -110,6 +110,8 @@ const CFG_SET_PRIMARY: u8 = 11;
 const CFG_FAIL_OVER: u8 = 12;
 // The beginning of a new cluster (mirrors the wire codec's discriminant).
 const CFG_FORM: u8 = 13;
+// What a primary serves (mirrors the wire codec's discriminant).
+const CFG_SERVES: u8 = 14;
 
 // The fixed frame header: a u32 body length followed by a u32 CRC of the body.
 const FRAME_HEADER_LEN: usize = 8;
@@ -332,10 +334,17 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             put_str(out, node);
             put_str(out, primary);
         }
-        ConfigCmd::FailOver { from, to } => {
+        ConfigCmd::FailOver { from, to, run } => {
             out.push(CFG_FAIL_OVER);
             put_str(out, from);
             put_str(out, to);
+            out.push(u8::from(run.is_some()));
+            put_u64(out, run.unwrap_or(0));
+        }
+        ConfigCmd::Serves { node, run } => {
+            out.push(CFG_SERVES);
+            put_str(out, node);
+            put_u64(out, *run);
         }
         ConfigCmd::AssignReplica { node, slots } => {
             out.push(CFG_ASSIGN_REPLICA);
@@ -555,6 +564,14 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
         CFG_FAIL_OVER => Some(ConfigCmd::FailOver {
             from: cur.string()?,
             to: cur.string()?,
+            run: {
+                let is_known = cur.u8()? != 0;
+                Some(cur.u64()?).filter(|_| is_known)
+            },
+        }),
+        CFG_SERVES => Some(ConfigCmd::Serves {
+            node: cur.string()?,
+            run: cur.u64()?,
         }),
         CFG_ASSIGN_REPLICA => {
             let node = cur.string()?;
@@ -1525,6 +1542,16 @@ mod tests {
             ConfigCmd::FailOver {
                 from: "b".repeat(40),
                 to: "a".repeat(40),
+                run: Some(u64::MAX - 7),
+            },
+            ConfigCmd::FailOver {
+                from: "a".repeat(40),
+                to: "b".repeat(40),
+                run: None,
+            },
+            ConfigCmd::Serves {
+                node: "b".repeat(40),
+                run: 1 << 40,
             },
             ConfigCmd::AssignReplica {
                 node: "c".repeat(40),
@@ -1550,7 +1577,7 @@ mod tests {
             }
         }
         let s = FileStorage::open(&path).expect("reopen recovers");
-        assert_eq!(s.last_log_index(), 4);
+        assert_eq!(s.last_log_index(), 6);
         assert_eq!(s.entries_from(1), entries);
         cleanup(&path);
     }

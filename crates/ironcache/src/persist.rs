@@ -72,6 +72,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ironcache_config::Config;
 use ironcache_persist::{Problem, SaveMode, SnapshotDir};
+use ironcache_repl::status::Point;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{Layout, Request, Value};
@@ -214,6 +215,13 @@ impl PersistState {
     }
 
     /// Whether a shard does not have all of its data yet, because this process has just started.
+    /// How far the snapshot is with which this process has started, if it says so, and if all of it could be
+    /// loaded. That may still turn out to be wrong until every shard has loaded its part.
+    pub(crate) fn loaded_point(&self) -> Option<Point> {
+        let manifest = self.boot.get()?.snapshot.manifest.as_ref()?;
+        manifest.point.filter(|_| !self.stats.load_incomplete())
+    }
+
     pub(crate) fn is_loading(&self) -> bool {
         self.shards_pending_load.load(Ordering::Acquire) > 0
     }
@@ -759,6 +767,8 @@ async fn save_all_to_dir(
     let writes = persist.dirty();
     let dir = lock(snapshots).path().to_path_buf();
     let saved = loop {
+        // Before the shards begin, so that the snapshot has at least this much.
+        let point = replication::point_of_a_save(ctx, persist.loaded_point());
         let stats = Arc::clone(&persist.stats);
         let plan = with_snapshots(ctx, snapshots, move |snapshots| {
             let plan = snapshots.begin(deltas);
@@ -793,7 +803,7 @@ async fn save_all_to_dir(
             }
             // COMMIT: write the manifest LAST (the atomic commit point).
             with_snapshots(ctx, snapshots, move |snapshots| {
-                snapshots.commit(save_id, save_unix_secs, entries, deltas)
+                snapshots.commit(save_id, save_unix_secs, point, entries, deltas)
             })
             .await
             .map_err(|e| format!("cannot commit the snapshot: {e}"))?;
@@ -1109,6 +1119,7 @@ mod tests {
             save_unix_secs: 100,
             entries: vec![base_entry(0), base_entry(1)],
             deltas: vec![delta_entry(0, 3, 1), delta_entry(1, 3, 1)],
+            point: None,
         };
         // This round appends delta_epoch 2 for each shard (the shards reply Delta -> no base entries).
         let (save_id, base, deltas) = assemble_commit(
@@ -1135,6 +1146,7 @@ mod tests {
             save_unix_secs: 100,
             entries: vec![base_entry(0)],
             deltas: Vec::new(),
+            point: None,
         };
         // A delta reply carrying a base reply is a bug.
         assert!(
@@ -1250,6 +1262,23 @@ mod tests {
         p.remove_staged_handoff();
         assert!(staging.exists(), "another one has come since");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_a_snapshot_of_which_everything_is_there_says_how_far_the_node_is() {
+        let state = latch_state();
+        assert_eq!(state.loaded_point(), None);
+        let point = Point {
+            run: 5,
+            position: 7,
+        };
+        let manifest = ironcache_persist::Manifest::new(1, 1, Vec::new(), Vec::new());
+        let mut boot = BootSnapshot::default();
+        boot.snapshot.manifest = Some(manifest.at(Some(point)));
+        assert!(state.boot.set(boot).is_ok());
+        assert_eq!(state.loaded_point(), Some(point));
+        state.stats.set_load_incomplete();
+        assert_eq!(state.loaded_point(), None);
     }
 
     /// A start checks the files, but that does not mean that a shard can read them a moment later.

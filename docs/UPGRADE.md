@@ -791,7 +791,8 @@ After any upgrade, confirm the NEW binary is the one serving:
 2. **Readiness.** `/readyz` returns `200` only once load-on-boot finished for every shard
    AND (in raft mode) a leader is recognized and the node has heard from it which slots it
    has; otherwise `503` with the reason: `not ready: load-on-boot incomplete`, `not ready:
-   raft: no leader recognized` or `not ready: raft: the state of the cluster is not known yet`
+   raft: no leader recognized`, `not ready: raft: the state of the cluster is not known yet`, or for
+   a primary `not ready: replication: asking the replicas for newer data`
    (`ReadyState` in `crates/ironcache/src/metrics_http.rs`). Liveness is `/livez`; both plus
    `/metrics` are served on the ops endpoint (boot log `metrics: serving /metrics, /livez,
    /readyz`).
@@ -847,7 +848,8 @@ For a persisted node, the working set reloads from the last committed snapshot.
 
 A downgrade (or a rollback to a binary older than the one that wrote the on-disk dump) can
 hit a snapshot whose FORMAT version this binary does not understand (the manifest has format
-`1`, or `2` with `snapshot_deltas`). The start finds out before it loads anything, and logs:
+`1`, `2` with `snapshot_deltas`, or `3` if the node is a primary with replicas). The start finds out
+before it loads anything, and logs something like this:
 
 ```
 ERROR ironcache: THE SNAPSHOT CANNOT BE LOADED AS A WHOLE dir=/var/lib/ironcache problem=a newer

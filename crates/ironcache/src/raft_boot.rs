@@ -10,12 +10,13 @@
 //!    topology node's string id maps to a stable `NodeId(u64)` (its index in the id-SORTED
 //!    topology), and its cluster-bus address is its advertised `host:(port + BUS_PORT_OFFSET)`
 //!    (the same `+10000` offset `CLUSTER NODES` already reports as the gossip `@cport`).
-//! 2. Build ONE shared `Arc<SlotMap>` seeded `empty_self(self_id, bind, port)` (a fresh
-//!    cluster-enabled node owning zero slots, exactly like the slice-3 no-topology boot). This
-//!    Arc is BOTH `ctx.cluster` (so routing + the CLUSTER projection read committed state with
-//!    NO change to those readers) AND the [`ConfigSm`]'s map (which applies committed entries
-//!    into it, as soon as this node has caught up: [`ConfigSm::held_back`]). The control-plane
-//!    task is the sole writer; the shards read concurrently.
+//! 2. Take the [`ConfigSm`] of the caller, over ONE shared `Arc<SlotMap>` seeded
+//!    `empty_self(self_id, bind, port)` (a fresh cluster-enabled node owning zero slots, exactly
+//!    like the slice-3 no-topology boot). This Arc is BOTH `ctx.cluster` (so routing + the CLUSTER
+//!    projection read committed state with NO change to those readers) AND the [`ConfigSm`]'s map
+//!    (which applies committed entries into it, as soon as this node may act on them:
+//!    [`ConfigSm::held_back`]). The control-plane task is the sole writer; the shards read
+//!    concurrently.
 //! 3. Build the engine ([`RaftNode`]) with [`FileStorage`] (durable, fsync-backed), the
 //!    [`ConfigSm`] over the shared map, the voter set, and the peer bus-address map.
 //! 4. Spawn a DEDICATED OS thread with its own current-thread tokio runtime + `LocalSet`
@@ -44,7 +45,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
@@ -93,16 +93,6 @@ pub fn raft_log_path(data_dir: Option<&Path>, port: u16) -> PathBuf {
         Some(dir) => dir.join(file),
         None => std::env::temp_dir().join(file),
     }
-}
-
-/// The outcome of wiring up the raft-mode control plane: the SHARED slot map (also installed as
-/// `ctx.cluster`) and the [`RaftHandle`] (installed as `ctx.raft`).
-pub struct RaftBoot {
-    /// The shared `Arc<SlotMap>` the control-plane task writes (via the config state machine)
-    /// and every shard reads (routing + CLUSTER projection).
-    pub cluster: Arc<ironcache_cluster::SlotMap>,
-    /// The clonable `Send` handle the serve path uses to propose CLUSTER mutations.
-    pub raft: RaftHandle,
 }
 
 /// A FATAL raft-mode boot error: a condition under which a node must REFUSE to boot rather than
@@ -256,10 +246,10 @@ pub(crate) fn build_cluster_security(
 pub fn spawn_control_plane(
     config: &Config,
     self_id: &str,
-    cluster: Arc<ironcache_cluster::SlotMap>,
-) -> Result<RaftBoot, BootError> {
+    state: ConfigSm,
+) -> Result<RaftHandle, BootError> {
     // The default boot: every topology node (including self) is an initial VOTER (`joining = false`).
-    spawn_control_plane_inner(config, self_id, cluster, false)
+    spawn_control_plane_inner(config, self_id, state, false)
 }
 
 /// Boot the control plane for a node that is JOINING an already-formed cluster at runtime
@@ -281,9 +271,9 @@ pub fn spawn_control_plane(
 pub fn spawn_control_plane_joining(
     config: &Config,
     self_id: &str,
-    cluster: Arc<ironcache_cluster::SlotMap>,
-) -> Result<RaftBoot, BootError> {
-    spawn_control_plane_inner(config, self_id, cluster, true)
+    state: ConfigSm,
+) -> Result<RaftHandle, BootError> {
+    spawn_control_plane_inner(config, self_id, state, true)
 }
 
 /// The shared body of [`spawn_control_plane`] / [`spawn_control_plane_joining`]. When `joining` is
@@ -293,9 +283,9 @@ pub fn spawn_control_plane_joining(
 fn spawn_control_plane_inner(
     config: &Config,
     self_id: &str,
-    cluster: Arc<ironcache_cluster::SlotMap>,
+    state: ConfigSm,
     joining: bool,
-) -> Result<RaftBoot, BootError> {
+) -> Result<RaftHandle, BootError> {
     let topo = config
         .cluster_topology
         .as_ref()
@@ -439,7 +429,6 @@ fn spawn_control_plane_inner(
     // BootResult (the Send NodeHandle, or a fatal F1 BootError) back over a std mpsc, mirroring the
     // HA-4a loopback proof's spawn pattern.
     let (handle_tx, handle_rx) = std::sync::mpsc::channel::<BootResult>();
-    let cluster_for_sm = Arc::clone(&cluster);
     std::thread::Builder::new()
         .name("ironcache-raft".to_string())
         .spawn(move || {
@@ -454,7 +443,7 @@ fn spawn_control_plane_inner(
                 peers,
                 listen_addr,
                 storage_path,
-                cluster_for_sm,
+                state,
                 &handle_tx,
             );
         })
@@ -469,10 +458,7 @@ fn spawn_control_plane_inner(
         .recv()
         .expect("the raft control-plane thread must hand back its BootResult")?;
 
-    Ok(RaftBoot {
-        cluster,
-        raft: RaftHandle::new(handle),
-    })
+    Ok(RaftHandle::new(handle))
 }
 
 /// The inputs the control-plane thread needs to STAND UP THE ENGINE: this node's id, the static
@@ -506,7 +492,7 @@ fn run_control_plane_thread(
     peers: BTreeMap<NodeId, PeerEndpoint>,
     listen_addr: SocketAddr,
     storage_path: std::path::PathBuf,
-    cluster: Arc<ironcache_cluster::SlotMap>,
+    state: ConfigSm,
     handle_tx: &std::sync::mpsc::Sender<BootResult>,
 ) {
     let ControlPlaneParams {
@@ -574,13 +560,7 @@ fn run_control_plane_thread(
         // RECOVERS the committed membership from the persisted baseline + the surviving log
         // (`recompute_config_from_log`), so `voters()`/`learners()` below are the AUTHORITATIVE
         // recovered config the F1 guard inspects.
-        let raft = RaftNode::with_state_machine(
-            self_node_id,
-            voters,
-            storage,
-            raft_config,
-            ConfigSm::held_back(cluster),
-        );
+        let raft = RaftNode::with_state_machine(self_node_id, voters, storage, raft_config, state);
 
         // F1 NODE-ID-SCHEME GUARD: refuse to boot on an in-place upgrade onto state persisted under
         // a DIFFERENT node-id scheme. This build derives a NodeId from the announce id's top 64 bits

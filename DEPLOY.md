@@ -851,7 +851,9 @@ the data of its primary. There is a second form, `CLUSTER REPLICATE <node-id> <s
 ...]`, which any node accepts for another one: that one becomes a replica of the node that
 owns these slots. (There is no `REPLICAOF`/`SLAVEOF`.) The replica then copies the data over
 the replication port, serves reads on connections that have sent `READONLY`, and takes over
-all slots of its primary when that has said nothing for `failover_timeout_secs`.
+all slots of its primary when that has said nothing for `failover_timeout_secs`. A primary that
+is started again sooner than that asks its replicas before it serves. If one of them has newer
+data than the last snapshot, which is what mostly happens after a crash, that one takes over.
 
 `INFO replication` on the replica says `master_link_status:up` when it has everything. As long as
 an owner has no such replica, `min_replicas_to_write >= 1` fails EVERY write to it with

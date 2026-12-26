@@ -3,7 +3,8 @@
 Issues: #77 (replication), #365 (what a primary knows about its replicas).
 Decisions: ADR-0026 (replication is asynchronous, and `WAIT` limits what can be lost
 without being strong consistency), ADR-0036 (a replica copies a whole node), ADR-0037
-(it gets what has changed, not a log of writes). Related: REPLICA_READ.md (#147, reading
+(it gets what has changed, not a log of writes), ADR-0038 (a primary that was started
+again asks its replicas first). Related: REPLICA_READ.md (#147, reading
 from a replica), CONTROL_PLANE.md (#73, the Raft log, which says who copies whom),
 MIGRATION.md (#75), LIVE_UPGRADE.md (a new process copies the old one in much the same
 way), #78 (an opt-in tier with strong consistency, which is not built).
@@ -181,6 +182,33 @@ no replicas of this primary any more when their turn comes.
 one. A node that was cut off hears of all changes in a row, and may have been a replica for a moment
 only. So it waits for a second before it removes anything because of its role.
 
+### When a primary is started again
+
+Mostly a server is started again at once after a crash, before any replica takes its place. Then it has the last
+snapshot, or nothing, and its replicas have more. If it just went on, they would copy that, and lose what they have. So
+it asks them first (ADR-0038, `replication/comeback.rs`):
+
+1. It loads its snapshot, and hears from the log of the cluster what its role is, as every node does
+   (CONTROL_PLANE.md). If it is a primary with replicas, its shards do not see that yet: clients get `-CLUSTERDOWN`, and
+   replicas are told to come again.
+2. At the same time it asks every replica on the port from which it is copied: how much do you have of me? The answer is
+   the number of a *run* and a position in it, or nothing. The run is the one in which the primary was when the copy was
+   made. Every start of a server begins a new one with a greater number. The manifest of its own snapshot has the same
+   two numbers.
+3. When all have answered, or after `failover_timeout_secs` (at most 10 seconds), it compares. The log says in which run
+   it has served its replicas for the last time. Data from this run is newer than any other, and otherwise the greater
+   run and the greater position count.
+4. If a replica has more, the node proposes to give its place to that one, and becomes a replica itself. Otherwise it
+   proposes an entry that says in which run it serves now, and as soon as that is applied, it does. It asks again and
+   again until then, and a replica only gets the place if it has just answered, because another one may be gone by now.
+
+A failover that a replica proposes because the primary says nothing names the run that this replica knows. If the
+primary has written another one to the log in the meantime, that failover comes too late, and has no effect. So a
+primary that is allowed to go on cannot lose its place because of something that was decided before.
+
+A replica that says nothing may be gone for good. The answer "connection refused" says that no server is there, so there
+is no copy either, for a copy is only in memory.
+
 ### Slots that move
 
 `CLUSTER SETSLOT <slot> IMPORTING <node>` makes the shards of the destination open such connections,
@@ -197,6 +225,10 @@ it stays where it is, its keys are removed from the destination a second later.
   writes until it hears from the others again. A primary that stops by itself when it has not seen the
   majority for a while is planned. Until then, `min_replicas_to_write` can limit this to
   `min_replicas_max_lag` seconds.
+- **What only a replica has that does not answer** when its primary is started again. The primary waits for it for
+  `failover_timeout_secs`, but at most for 10 seconds, and then goes on without it.
+- **What came after the last snapshot of the primary, if all nodes were started again.** Then nobody has it in memory any
+  more. A replica may have saved a newer snapshot, but it does not load that to take over.
 - **Parts of a transaction over several shards.** A replica gets every shard for itself. After a failover,
   what the transaction did on one shard may be there, and what it did on another one may not.
 - **Two slots of a replica can show different moments,** if they are on different shards. Two keys of the
@@ -220,6 +252,7 @@ it stays where it is, its keys are removed from the destination a second later.
 | Names that are on their way and could be sent again | 64 MB |
 | Signs of life | every second |
 | Silence before a replica connects again, or a primary closes the connection | 10 s, 30 s |
+| How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
 | How long a primary remembers a shard that is away | 300 s |
 | Connections of a node that have only just begun | 256 |
 
@@ -244,12 +277,14 @@ it stays where it is, its keys are removed from the destination a second later.
 - `replication/control.rs`: when a replica takes over. `replication/import.rs`: slots that come, and stay away.
 - `tests/replicas.rs`: whole nodes with different numbers of shards, each of which is the primary once. Readers
   never see half of a transaction, and no value goes back.
-- `tests/cluster_processes.rs`: nodes that crash, stand still, or are upgraded one after the other while clients
-  write. Nothing that was confirmed with `WAIT` is lost in a failover, and nothing at all in an upgrade.
+- `replication/comeback.rs`: which data is the newest after a start.
+- `tests/cluster_processes.rs`: nodes that crash, stand still, are started again at once, or are upgraded one after the
+  other while clients write. Nothing that was confirmed with `WAIT` is lost in a failover or a restart, and nothing at
+  all in an upgrade.
 - `ironcache-store/src/follow.rs`: whoever passes on all news has the same as the store.
 
 ## References
 
-- ADR-0002, ADR-0026, ADR-0036, ADR-0037; issues #77, #365, #147, #73, #75, #78; specs REPLICA_READ.md,
+- ADR-0002, ADR-0026, ADR-0036, ADR-0037, ADR-0038; issues #77, #365, #147, #73, #75, #78; specs REPLICA_READ.md,
   CONTROL_PLANE.md, MIGRATION.md, LIVE_UPGRADE.md.
 - Claims: [redis-cluster-async-replication].

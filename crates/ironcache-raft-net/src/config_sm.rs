@@ -30,6 +30,13 @@
 //! ([`StateMachine::caught_up`]). Until then the shared map says what it said before: this node has no slots, and knows
 //! nobody else. A node that is cut off from the others when it starts stays like that, and serves no keys.
 //!
+//! For a primary that is not enough. If it has crashed, it has lost whatever it had not saved, but its replicas may have
+//! that. If it just went on, they would throw it away and copy what the primary has. So the log also says with which run
+//! of its process a primary serves ([`ConfigCmd::Serves`]). As long as that is another one than this
+//! ([`SlotMap::is_unknown_as`]), the node still keeps everything to itself, and asks its replicas
+//! (`crates/ironcache/src/replication/comeback.rs`). It ends with another entry of the log: either the node serves with
+//! this run now, or the replica that has more takes its place.
+//!
 //! ## Epoch policy (mirrors HA-3e)
 //!
 //! A MONOTONIC, LOG-DRIVEN epoch is bumped `+1` per applied config entry, so it is a
@@ -55,14 +62,25 @@ pub struct ConfigSm {
     /// committed log, on the single control-plane task); shards read it concurrently for
     /// routing + projection. `SlotMap`'s interior mutability makes that safe.
     ///
-    /// As long as there is another one in `shared`, only this machine knows this one.
+    /// As long as there is another one in `held`, only this machine writes to it, and hardly anybody knows it.
     map: Arc<SlotMap>,
-    /// The map that the others look at, if they do not see yet what is applied ([`ConfigSm::held_back`]).
-    shared: Option<Arc<SlotMap>>,
+    /// Why the others do not see yet what is applied, if they do not ([`ConfigSm::held_back`]).
+    held: Option<Held>,
     /// The monotonic, LOG-DRIVEN config epoch: `+1` per applied config entry (a deterministic
     /// function of the applied prefix). Published into the map via `set_committed_epoch`. NOT
     /// the `SlotMap`'s Redis-client epoch primitives (whose admin semantics are wrong here).
     epoch: u64,
+}
+
+/// The others do not see what is applied.
+#[derive(Debug)]
+struct Held {
+    /// The map that they look at.
+    shared: Arc<SlotMap>,
+    /// The number of this run of the node.
+    run: u64,
+    /// This node has caught up, so what is applied is not from some earlier time any more.
+    is_current: bool,
 }
 
 impl ConfigSm {
@@ -74,21 +92,39 @@ impl ConfigSm {
     pub fn new(map: Arc<SlotMap>) -> Self {
         ConfigSm {
             map,
-            shared: None,
+            held: None,
             epoch: 0,
         }
     }
 
-    /// Like [`ConfigSm::new`], but `map` stays as it is until this node has caught up (see the module docs). Then it
-    /// shows at once what has been applied until then.
+    /// Like [`ConfigSm::new`], but `shared` stays as it is for now: until this node has caught up, and until nobody
+    /// has to be asked before it may act on its role (see the module docs). Then it shows at once what has been applied.
+    ///
+    /// `applied` is another map of the same node, which is still empty, too. It is up to date until then, and whoever
+    /// has to know more than the others can look at it. `run` is the number of this run of the node.
     #[must_use]
-    pub fn held_back(map: Arc<SlotMap>) -> Self {
-        let me = map.me();
-        let own = SlotMap::empty_self(&me.id, &me.host, me.port);
+    pub fn held_back(shared: Arc<SlotMap>, applied: Arc<SlotMap>, run: u64) -> Self {
         ConfigSm {
-            map: Arc::new(own),
-            shared: Some(map),
+            map: applied,
+            held: Some(Held {
+                shared,
+                run,
+                is_current: false,
+            }),
             epoch: 0,
+        }
+    }
+
+    /// Let the others see the map, if there is no reason any more to keep it back.
+    fn show(&mut self) {
+        let is_secret = |held: &Held| !held.is_current || self.map.is_unknown_as(held.run);
+        if self.held.as_ref().is_some_and(is_secret) {
+            return;
+        }
+        if let Some(Held { shared, .. }) = self.held.take() {
+            // Both belong to the same node, so what a slot that is on its way means for this one is right, too.
+            shared.restore_committed(&self.map.serialize_committed());
+            self.map = shared;
         }
     }
 
@@ -181,12 +217,17 @@ impl StateMachine for ConfigSm {
             ConfigCmd::SetPrimary { node, primary } => {
                 let _ = self.map.set_primary(node, primary);
             }
-            ConfigCmd::FailOver { from, to } => {
+            ConfigCmd::FailOver { from, to, run } => {
                 // The fence against two owners is exactly this apply: slots change hands in a failover ONLY
                 // through the committed log. A node that has not applied it yet is behind, at an older epoch;
                 // once it has, it owns nothing any more. Of two replicas that want to take over, the second one
-                // finds that it is no replica of `from` any more, and nothing happens.
-                let _ = self.map.fail_over(from, to);
+                // finds that it is no replica of `from` any more, and nothing happens. The same is true if `from`
+                // was started again and serves by now, which the replica had not heard.
+                let _ = self.map.fail_over(from, to, *run);
+            }
+            ConfigCmd::Serves { node, run } => {
+                // Without effect if a replica was faster.
+                let _ = self.map.serves(node, *run);
             }
             ConfigCmd::AssignReplica { node, slots } => {
                 // From the log of an older version: a replica of single slots. It copies their owner now.
@@ -248,6 +289,7 @@ impl StateMachine for ConfigSm {
                 // own (Redis-client) epoch is not used for the linearizable-ownership property.
             }
         }
+        self.show();
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -283,14 +325,18 @@ impl StateMachine for ConfigSm {
         // also sets the committed epoch from its OWN serialized value; this re-asserts the
         // ConfigSm counter as the source of truth, matching `apply`.)
         self.map.set_committed_epoch(self.epoch);
+        self.show();
     }
 
     fn caught_up(&mut self) {
-        if let Some(shared) = self.shared.take() {
-            // Both belong to the same node, so what a slot that is on its way means for this one is right, too.
-            shared.restore_committed(&self.map.serialize_committed());
-            self.map = shared;
+        if let Some(held) = &mut self.held {
+            held.is_current = true;
         }
+        self.show();
+    }
+
+    fn is_shown(&self) -> bool {
+        self.held.is_none()
     }
 }
 
@@ -531,9 +577,39 @@ mod tests {
     }
 
     fn fail_over(from: &str, to: &str) -> ConfigCmd {
+        fail_over_in(from, None, to)
+    }
+
+    fn fail_over_in(from: &str, run: Option<u64>, to: &str) -> ConfigCmd {
         ConfigCmd::FailOver {
             from: from.to_owned(),
             to: to.to_owned(),
+            run,
+        }
+    }
+
+    fn serves(node: &str, run: u64) -> ConfigCmd {
+        ConfigCmd::Serves {
+            node: node.to_owned(),
+            run,
+        }
+    }
+
+    /// The map of ID0 as it is at the start.
+    fn empty() -> Arc<SlotMap> {
+        Arc::new(SlotMap::empty_self(ID0, "127.0.0.1", 7000))
+    }
+
+    /// ID0 has just been started, and this is its run number `run`. The shared map is the second one.
+    fn started_as(run: u64) -> (ConfigSm, Arc<SlotMap>) {
+        let shared = empty();
+        let sm = ConfigSm::held_back(Arc::clone(&shared), empty(), run);
+        (sm, shared)
+    }
+
+    fn apply_all(sm: &mut ConfigSm, first: u64, log: &[ConfigCmd]) {
+        for (index, cmd) in (first..).zip(log) {
+            sm.apply(&config_entry(index, cmd.clone()));
         }
     }
 
@@ -603,9 +679,8 @@ mod tests {
             fail_over(ID1, ID0),
             fail_over(ID0, ID1),
         ];
-        let shared = Arc::new(SlotMap::empty_self(ID0, "127.0.0.1", 7000));
+        let (mut sm, shared) = started_as(1);
         let nothing = shared.serialize_committed();
-        let mut sm = ConfigSm::held_back(Arc::clone(&shared));
         for (before, cmd) in log.iter().enumerate() {
             sm.apply(&config_entry(before as u64 + 1, cmd.clone()));
             assert_eq!(shared.serialize_committed(), nothing);
@@ -613,8 +688,10 @@ mod tests {
         }
 
         // Now it shows what is true. Whoever counts the roles of this node has only seen one change.
+        assert!(!sm.is_shown());
         sm.caught_up();
-        let once = SlotMap::empty_self(ID0, "127.0.0.1", 7000);
+        assert!(sm.is_shown());
+        let once = empty();
         once.meet(NodeEntry {
             id: ID1.into(),
             host: "127.0.0.1".into(),
@@ -656,7 +733,6 @@ mod tests {
             },
             ConfigCmd::UnassignSlots { slots: vec![2] },
         ];
-        let empty = || Arc::new(SlotMap::empty_self(ID0, "127.0.0.1", 7000));
         let entries = |range: std::ops::Range<usize>| {
             let numbered = log.iter().enumerate().skip(range.start).take(range.len());
             numbered.map(|(before, cmd)| config_entry(before as u64 + 1, cmd.clone()))
@@ -672,8 +748,7 @@ mod tests {
             for entry in entries(0..compacted) {
                 before.apply(&entry);
             }
-            let shared = empty();
-            let mut sm = ConfigSm::held_back(Arc::clone(&shared));
+            let (mut sm, shared) = started_as(1);
             sm.restore(&before.snapshot());
             for entry in entries(compacted..log.len()) {
                 sm.apply(&entry);
@@ -687,6 +762,85 @@ mod tests {
             assert_eq!(shared.migration_state(4), MigrationState::Importing);
             assert_eq!(shared.moved_target(2), None);
         }
+    }
+
+    /// In its last run ID0 was the primary of ID1. This is its run number 2, and it has caught up.
+    fn a_primary_that_is_back() -> (ConfigSm, Arc<SlotMap>) {
+        let log = [
+            add(ID1, 7001),
+            assign(ID0, &[0, 1]),
+            set_primary(ID1, ID0),
+            serves(ID0, 1),
+        ];
+        let (mut sm, shared) = started_as(2);
+        apply_all(&mut sm, 1, &log);
+        sm.caught_up();
+        assert!(!sm.is_shown() && sm.map().owns(0));
+        assert_eq!((shared.current_epoch(), shared.known_nodes()), (0, 1));
+        assert!(!shared.owns(0));
+        (sm, shared)
+    }
+
+    #[test]
+    fn a_primary_that_was_started_again_has_no_slots_before_it_is_clear_who_has_the_newest_data() {
+        // It may go on.
+        let (mut sm, shared) = a_primary_that_is_back();
+        let others = [add(ID2, 7002), serves(ID1, 3), serves(ID0, 1)];
+        apply_all(&mut sm, 5, &others);
+        assert!(!sm.is_shown(), "this says nothing about it");
+        // A replica that has not heard yet that it is back.
+        let late = fail_over_in(ID0, Some(1), ID1);
+        apply_all(&mut sm, 8, &[serves(ID0, 2), late]);
+        assert!(sm.is_shown() && shared.owns(0) && shared.owns(1));
+        assert_eq!((shared.run_of(ID0), shared.current_epoch()), (Some(2), 9));
+        // Whatever comes now is shown at once, also if somebody says that this node serves with another run.
+        apply_all(&mut sm, 10, &[serves(ID0, 1)]);
+        assert!(sm.is_shown() && shared.is_unknown_as(2) && shared.owns(0));
+
+        // The replica has more, or has not waited any longer.
+        let (mut sm, shared) = a_primary_that_is_back();
+        let newer = fail_over_in(ID0, Some(1), ID1);
+        apply_all(&mut sm, 5, &[newer, serves(ID0, 2)]);
+        assert!(sm.is_shown() && shared.copies(0) && !shared.owns(0));
+        assert_eq!(primaries(&shared), [ID1, "-", "-"]);
+
+        // There is no replica any more.
+        let (mut sm, shared) = a_primary_that_is_back();
+        apply_all(&mut sm, 5, &[ConfigCmd::RemoveNode { id: ID1.to_owned() }]);
+        assert!(sm.is_shown() && shared.owns(0));
+
+        // All of it can also come as a snapshot of another node.
+        let other = Arc::new(SlotMap::empty_self(ID1, "127.0.0.1", 7001));
+        let mut its = ConfigSm::new(other);
+        let log = [
+            add(ID0, 7000),
+            assign(ID0, &[5]),
+            set_primary(ID1, ID0),
+            serves(ID0, 1),
+        ];
+        apply_all(&mut its, 1, &log);
+        let (mut sm, shared) = a_primary_that_is_back();
+        sm.restore(&its.snapshot());
+        assert!(!sm.is_shown() && sm.map().owns(5));
+        apply_all(&mut its, 5, &[serves(ID0, 2)]);
+        sm.restore(&its.snapshot());
+        assert!(sm.is_shown() && shared.owns(5) && !shared.owns(0));
+    }
+
+    #[test]
+    fn a_node_without_replicas_serves_as_soon_as_it_has_caught_up() {
+        let (mut sm, shared) = started_as(1);
+        apply_all(&mut sm, 1, &[add(ID1, 7001), assign(ID0, &[0])]);
+        sm.caught_up();
+        assert!(sm.is_shown() && shared.owns(0));
+        // When it gets its first replica, it goes on like that.
+        apply_all(&mut sm, 3, &[set_primary(ID1, ID0)]);
+        assert!(shared.is_unknown_as(1) && shared.owns(0));
+
+        // A new cluster has nothing yet.
+        let (mut sm, _) = started_as(1);
+        sm.caught_up();
+        assert!(sm.is_shown());
     }
 
     /// Versions before ADR-0036 had replicas and failovers of single slots.

@@ -93,9 +93,9 @@ impl TakeoverSave {
         };
         let persist = &self.persist;
         let save_unix_secs = now.0 / 1_000;
-        let replaced = persist
-            .snapshots()
-            .replace(self.save_id, save_unix_secs, full, changes);
+        // A node that has replicas cannot be upgraded like this.
+        let replaced =
+            (persist.snapshots()).replace(self.save_id, save_unix_secs, None, full, changes);
         if let Err(e) = replaced {
             persist.record_save_failed(&format!(
                 "cannot save what the old process has handed over: {e}"

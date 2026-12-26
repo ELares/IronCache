@@ -86,7 +86,7 @@ mod tests {
 
     /// For a node with two shards, which have had 10 and 20 changes.
     fn replication() -> Arc<Replication> {
-        let replication = Replication::new("a run", 2);
+        let replication = Replication::new(1, 2);
         for (shard, head) in [10, 20].into_iter().enumerate() {
             replication.set_head(shard, Arc::new(AtomicU64::new(head)));
         }
@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(info(), has(false, true, 48, 2, Some(0)));
 
         // It is a primary itself now.
-        map.fail_over(A, B).unwrap();
+        map.fail_over(A, B, None).unwrap();
         assert!(matches!(info(), ReplicationInfo::Primary { .. }));
         assert_eq!(
             replication_info(Some(&map), None),

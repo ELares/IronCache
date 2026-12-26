@@ -1816,7 +1816,7 @@ mod tests {
 
     /// For a node with one shard, which has had so many changes.
     fn replication_at(head: u64) -> std::sync::Arc<Replication> {
-        let replication = Replication::new("a run", 1);
+        let replication = Replication::new(1, 1);
         replication.set_head(0, std::sync::Arc::new(head.into()));
         std::sync::Arc::new(replication)
     }

@@ -568,15 +568,15 @@ mod tests {
 
         flip(&manifest, 20);
         expect(DATABASES, 0, &["dump.manifest is damaged"]);
-        changed.version = format::MANIFEST_VERSION_DELTA + 1;
+        changed.version = format::MANIFEST_VERSION_POINT + 1;
         changed.deltas.clear();
         std::fs::write(&manifest, changed.encode()).unwrap();
         expect(
             DATABASES,
             0,
             &[
-                "a newer version of IronCache has written it: this version reads formats up to 2, \
-                 and it has format 3",
+                "a newer version of IronCache has written it: this version reads formats up to 3, \
+                 and it has format 4",
             ],
         );
         std::fs::remove_file(&manifest).unwrap();
@@ -594,7 +594,7 @@ mod tests {
         let dir = temp_dir("log");
         write_snapshot(&dir);
         let mut manifest = crate::read_manifest(&dir).unwrap();
-        manifest.version = format::MANIFEST_VERSION_DELTA + 1;
+        manifest.version = format::MANIFEST_VERSION_POINT + 1;
         manifest.deltas.clear();
         std::fs::write(format::manifest_path(&dir), manifest.encode()).unwrap();
 
@@ -676,7 +676,7 @@ mod tests {
             panic!("{plan:?}")
         };
         let entry = crate::save_shard_to_dir(&store, 0, save_id, snapshots.path(), NOW)?;
-        snapshots.commit(save_id, 2, vec![entry], Vec::new())
+        snapshots.commit(save_id, 2, None, vec![entry], Vec::new())
     }
 
     /// It may be a good snapshot, and the server has started without it.
@@ -722,7 +722,7 @@ mod tests {
             }),
             ("too-new", |dir| {
                 let mut manifest = crate::read_manifest(dir).unwrap();
-                manifest.version = format::MANIFEST_VERSION_DELTA + 1;
+                manifest.version = format::MANIFEST_VERSION_POINT + 1;
                 std::fs::write(format::manifest_path(dir), manifest.encode()).unwrap();
             }),
         ];

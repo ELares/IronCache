@@ -38,6 +38,7 @@ use std::time::Duration;
 
 use ironcache_env::{Clock, Monotonic, SystemEnv};
 use ironcache_observe::{MetricsGauges, MetricsRegistry, RaftGauges};
+use ironcache_server::View;
 use ironcache_store::process_memory;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -302,9 +303,11 @@ impl MetricsState {
             if status.leader_id.is_none() {
                 return Err("raft: no leader recognized");
             }
-            // Until then it does not know which slots it has, so it could only refuse every key.
-            if !status.has_caught_up {
-                return Err("raft: the state of the cluster is not known yet");
+            // Before that it has no slots, so it could only refuse every key.
+            match status.view {
+                View::Unknown => return Err("raft: the state of the cluster is not known yet"),
+                View::Held => return Err("replication: asking the replicas for newer data"),
+                View::Shown => {}
             }
         }
         Ok(())

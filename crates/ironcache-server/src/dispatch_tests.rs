@@ -575,7 +575,7 @@ fn info_and_wait_know_the_replicas() {
     let [mine, others] = nodes;
     let nodes = vec![(mine, vec![[0, 16383]]), (others, vec![])];
     let map = ironcache_cluster::SlotMap::build(nodes, &me).unwrap();
-    let replication = ironcache_repl::status::Replication::new("a run", 1);
+    let replication = ironcache_repl::status::Replication::new(1, 1);
     let replication = std::sync::Arc::new(replication);
     let pairing = ironcache_repl::pairing::Pairing::new(1, 1).unwrap();
     let changes = std::sync::atomic::AtomicU64::new(190);

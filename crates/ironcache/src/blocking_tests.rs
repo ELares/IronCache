@@ -226,7 +226,7 @@ fn a_replica_sends_those_away_who_wait() {
     assert_eq!(poll(pin!(waiting.answer())), None);
 
     let map = ctx.cluster.as_ref().unwrap();
-    map.fail_over(PRIMARY, REPLICA).unwrap();
+    map.fail_over(PRIMARY, REPLICA, None).unwrap();
     // Another shard may have something for it at this moment.
     client.status.take().unwrap();
     send_away(&ctx);
