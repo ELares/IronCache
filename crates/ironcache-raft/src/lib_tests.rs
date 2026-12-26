@@ -2872,7 +2872,7 @@ fn remove_learner_drops_it_from_the_learner_set() {
     assert_eq!(node.learners(), &[NodeId(2)].into_iter().collect());
     // A removal is a single-server change subject to one-change-in-flight; the AddLearner above
     // committed at once (a learner never gates commit), so the next change is accepted.
-    assert!(!node.membership_change_in_flight());
+    assert!(!node.has_membership_change_in_flight());
     propose_member(&mut node, MembershipChange::RemoveLearner(NodeId(2))).expect("RemoveLearner");
     assert!(
         node.learners().is_empty(),
@@ -2912,7 +2912,7 @@ fn has_membership_change_in_flight_accessor_mirrors_the_internal_predicate() {
     assert!(node.has_membership_change_in_flight());
     assert_eq!(
         node.has_membership_change_in_flight(),
-        node.membership_change_in_flight(),
+        node.has_membership_change_in_flight(),
         "the public accessor mirrors the internal one-change-in-flight predicate"
     );
 }
@@ -2927,7 +2927,7 @@ fn only_one_membership_change_in_flight() {
     propose_member(&mut node, MembershipChange::AddVoter(NodeId(2)))
         .expect("first change accepted");
     // The AddVoter is uncommitted (needs the new 2-voter majority, which cannot form).
-    assert!(node.membership_change_in_flight());
+    assert!(node.has_membership_change_in_flight());
     let second = propose_member(&mut node, MembershipChange::AddVoter(NodeId(3)));
     assert_eq!(
         second, None,

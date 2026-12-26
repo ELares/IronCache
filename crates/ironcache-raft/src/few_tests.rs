@@ -61,6 +61,13 @@ impl Few {
         count
     }
 
+    /// The first one says this to the second one, and nobody hears the answer.
+    fn says(&mut self, from: u64, to: u64, msg: RaftMsg) {
+        let (now, mut out) = (self.now, Effects::new());
+        self.node(to)
+            .on_message(now, &mut ZeroRng, NodeId(from), msg, &mut out);
+    }
+
     /// This node gets a message. Returns what it answers, which nobody else hears.
     fn hears(&mut self, id: u64, from: u64, msg: RaftMsg) -> Option<RaftMsg> {
         let (now, mut out) = (self.now, Effects::new());
@@ -312,4 +319,78 @@ fn a_new_leader_decides_something_before_it_changes_the_members() {
     assert_eq!(propose_member(&mut leader, change), None);
     follows(&mut leader, 2, 1, now);
     assert_eq!(propose_member(&mut leader, change), Some(2));
+}
+
+/// The vote that made it the leader took so long that it had asked already who would vote for it in the next term.
+#[test]
+fn a_leader_does_not_go_on_with_its_next_election() {
+    let mut few = Few::new([node(1, 4, &[(4, 2)])]);
+    let promise = |term| RaftMsg::PreVoteResp {
+        term,
+        vote_granted: true,
+    };
+    let vote = RaftMsg::RequestVoteResp {
+        term: 5,
+        vote_granted: true,
+    };
+    few.goes_off(1, ELECTION_TIMEOUT);
+    few.says(2, 1, promise(5));
+    assert_eq!(few.view(), (vec![], vec![5]));
+    few.goes_off(1, ELECTION_TIMEOUT);
+    few.says(2, 1, vote);
+    let leads = (vec![1], vec![5]);
+    assert_eq!(few.view(), leads);
+    few.says(3, 1, promise(6));
+    assert_eq!(few.view(), leads);
+}
+
+/// Nobody else can win: the other one does not know yet that it is alone, and its log is older.
+#[test]
+fn a_leader_that_goes_is_there_until_everybody_knows_it() {
+    for is_restarted in [false, true] {
+        // The second one has begun the cluster, and has let the first one in.
+        let mut has = MemStorage::new();
+        has.set_current_term(1);
+        for (index, payload) in (1..).zip([
+            EntryPayload::Noop,
+            EntryPayload::ConfigChange(MembershipChange::AddVoter(NodeId(1))),
+        ]) {
+            has.append(LogEntry {
+                term: 1,
+                index,
+                payload,
+            });
+        }
+        let started = |id, has| {
+            let alone = BTreeSet::from([NodeId(2)]);
+            RaftNode::new(NodeId(id), alone, has, RaftConfig::default())
+        };
+        let mut few = Few::new([started(1, has.clone()), started(2, has)]);
+        few.goes_off(1, ELECTION_TIMEOUT);
+        assert_eq!(few.view(), (vec![1], vec![2, 2]));
+        few.cut = Some((1, 2));
+        let goes = MembershipChange::RemoveVoter(NodeId(1));
+        assert_eq!(propose_member(few.node(1), goes), Some(4));
+        few.wait(PATIENCE);
+        few.goes_off(1, HEARTBEAT);
+        assert_eq!(few.view(), (vec![], vec![2, 2]));
+        if is_restarted {
+            // It does not know any more what is committed.
+            let has = few.node(1).storage().clone();
+            few.nodes.insert(NodeId(1), started(1, has));
+        }
+
+        few.cut = None;
+        few.goes_off(2, ELECTION_TIMEOUT);
+        assert_eq!(few.view(), (vec![], vec![2, 2]));
+        few.goes_off(1, ELECTION_TIMEOUT);
+        let alone = BTreeSet::from([NodeId(2)]);
+        assert_eq!(few.node(2).voters(), &alone);
+        few.goes_off(1, HEARTBEAT);
+        // Now it is not needed any more.
+        assert_eq!(few.view(), (vec![], vec![3, 3]));
+        assert_eq!(few.goes_off(1, ELECTION_TIMEOUT), 0);
+        few.goes_off(2, ELECTION_TIMEOUT);
+        assert_eq!(few.view(), (vec![2], vec![3, 4]));
+    }
 }

@@ -643,13 +643,14 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         }
         // HA-3d: a node that is NOT a voter in its own (log-derived) configuration must not
         // start an election. A LEARNER is non-voting (it replicates but never campaigns,
-        // Raft section 6) and a node already REMOVED from the cluster (or not yet added as
-        // a voter) likewise cannot win and would only churn the term. We RE-ARM the timer
-        // so it keeps a timer live (a learner being promoted, or a node about to be added,
-        // becomes a voter the moment its log gains the AddVoter/PromoteLearner entry, after
-        // which a later timeout campaigns normally). With a static voter set every node is
-        // a voter, so this guard never fires and the default election path is byte-identical.
-        if !self.members.voters.contains(&self.id) {
+        // Raft section 6), and neither does a node already REMOVED from the cluster (or not yet
+        // added as a voter). We RE-ARM the timer so it keeps a timer live (a learner being promoted,
+        // or a node about to be added, becomes a voter the moment its log gains the
+        // AddVoter/PromoteLearner entry, after which a later timeout campaigns normally).
+        //
+        // But a node that is being removed goes on until that is committed. Its own vote does not
+        // count any more.
+        if !self.is_still_needed() {
             self.arm_election_timer(rng, out);
             return;
         }
@@ -1385,6 +1386,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             return;
         }
         self.role = Role::Leader;
+        // The last vote may have taken so long that this node has begun to ask for the next term.
+        self.pre_votes = None;
         // We are the leader for this term (HA-9 passive record): a forwarded proposal
         // routed here proposes locally rather than chaining. A record only.
         self.leader_id = Some(self.id);
@@ -1636,19 +1639,10 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
         // HA-3d LEADER SELF-REMOVAL STEP-DOWN (Raft section 6): a leader that has
         // committed a `RemoveVoter(self)` is no longer part of the cluster and must yield.
-        // The entry that removes it is committed iff the COMMITTED config (baseline +
-        // ConfigChange entries up to commit_index) excludes self. We check after advancing
-        // commit above, so the removal step-down fires exactly when its entry commits --
-        // never before (it could otherwise step down while still needed to commit the very
-        // removal entry on the new-config majority). With a static cluster the leader is
-        // always in its committed voters, so this never fires (default path unchanged).
-        //
-        // The committed config alone does not tell. After a start it can also lack a node that joined later, until
-        // the entry with which it joined is known to be committed again. The whole log has that entry.
-        if self.role == Role::Leader
-            && !self.members.voters.contains(&self.id)
-            && !self.committed_config_contains_self()
-        {
+        // We check after advancing commit above, so the removal step-down fires exactly when its
+        // entry commits -- never before (it could otherwise step down while still needed to commit
+        // the very removal entry on the new-config majority).
+        if !self.is_still_needed() {
             self.step_down_to_follower(out);
             // Re-arm the election timer like any step-down: the node is now a plain
             // follower (out of the cluster, but a leftover follower until the adapter
@@ -1680,14 +1674,17 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         members
     }
 
-    /// Whether THIS node is a voter in the COMMITTED configuration (HA-3d): the baseline
-    /// plus every `ConfigChange` entry at-or-below `commit_index`. Used for the
-    /// leader-self-removal step-down, which must fire only once the removing entry has
-    /// COMMITTED (the live `self.members.voters` already excludes self at APPEND time, which is too
-    /// early to step down). Delegates to [`members_at`](RaftNode::members_at) bounded at
-    /// `commit_index`, so it scans only the surviving committed log tail.
-    fn committed_config_contains_self(&self) -> bool {
-        self.members_at(self.commit_index).voters.contains(&self.id)
+    /// Whether the cluster may still need this node (HA-3d): it is a voter, or it was one before a
+    /// change that is not committed yet, as far as it knows. In the latter case the others may not
+    /// even have heard of the change. Then nobody else can win an election: to them it is a voter,
+    /// and it has the newest log.
+    fn is_still_needed(&self) -> bool {
+        let is_voter = |members: &Members| members.voters.contains(&self.id);
+        let was_voter = || {
+            let change = self.membership_change_in_flight();
+            change.is_some_and(|at| is_voter(&self.members_at(at - 1)))
+        };
+        is_voter(&self.members) || was_voter()
     }
 
     /// Arm the election timer with NO rng (HA-3d step-down convenience). The leader
@@ -2179,7 +2176,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // The previous one may also be in the log of an older leader, which this one has not heard of.
         // Nobody can commit that any more once this one has committed an entry of its own.
         if is_config_change
-            && (self.membership_change_in_flight() || !self.knows_what_is_committed())
+            && (self.membership_change_in_flight().is_some() || !self.knows_what_is_committed())
         {
             return None;
         }
@@ -2300,25 +2297,19 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         self.members = self.members_at(self.storage.last_log_index());
     }
 
-    /// Is there a membership change CURRENTLY IN FLIGHT (appended but not yet committed)?
-    /// (HA-3d, the section-6 ONE-CHANGE-IN-FLIGHT rule.) A leader refuses to propose a new
+    /// The index of the membership change CURRENTLY IN FLIGHT (appended but not yet committed, as
+    /// far as this node knows), if there is one. (HA-3d, the section-6 ONE-CHANGE-IN-FLIGHT rule.)
+    /// A leader refuses to propose a new
     /// `ConfigChange` while one is uncommitted, because two overlapping configuration
     /// transitions could produce disjoint majorities (the very hazard single-server
-    /// changes otherwise avoid). True iff any `ConfigChange` entry sits ABOVE the
-    /// committed watermark in the surviving log.
-    fn membership_change_in_flight(&self) -> bool {
-        let start = self.storage.log_start_index().max(self.commit_index + 1);
-        let last = self.storage.last_log_index();
-        let mut idx = start;
-        while idx <= last {
-            if let Some(entry) = self.storage.entry_at(idx) {
-                if matches!(entry.payload, EntryPayload::ConfigChange(_)) {
-                    return true;
-                }
-            }
-            idx += 1;
-        }
-        false
+    /// changes otherwise avoid). So this is the last `ConfigChange` entry in the
+    /// surviving log, if it sits ABOVE the committed watermark, and all before it are committed.
+    fn membership_change_in_flight(&self) -> Option<u64> {
+        let first = self.storage.log_start_index().max(self.commit_index + 1);
+        (first..=self.storage.last_log_index()).rev().find(|&at| {
+            let entry = self.storage.entry_at(at);
+            entry.is_some_and(|entry| matches!(entry.payload, EntryPayload::ConfigChange(_)))
+        })
     }
 
     /// Whether `learner` has caught up enough to be promoted to a voter (HA-3d,
@@ -2366,7 +2357,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// consults this first (the safety guard is in the engine, not the driver).
     #[must_use]
     pub fn has_membership_change_in_flight(&self) -> bool {
-        self.membership_change_in_flight()
+        self.membership_change_in_flight().is_some()
     }
 
     /// Propose a single-server membership change on a leader (HA-3d, Raft section 6).
