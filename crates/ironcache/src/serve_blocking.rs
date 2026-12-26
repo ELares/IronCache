@@ -19,7 +19,8 @@ use ironcache_protocol::ErrorReply;
 use ironcache_repl::status::{Replication, Waiter};
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::{
-    BlockOp, BlockSpec, ConnState, Request, Value, parse_block, parse_wait, replicas_up_to_date,
+    BlockOp, BlockSpec, ConnState, Request, ServerContext, Value, parse_block, parse_wait,
+    replicas_up_to_date,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -35,9 +36,11 @@ pub(crate) enum First {
 
 /// What a connection waits for.
 pub(crate) enum BlockPark {
-    /// `WAIT`: as many replicas as that have to have all the data.
+    /// `WAIT`: as many replicas as that have to have all the data. This node has to keep the `role` for so long in which
+    /// it has written what the client is asking about.
     Replicas {
         enough: i64,
+        role: Option<u64>,
         until: Option<Monotonic>,
     },
     /// `BLPOP` and its relatives: there has to be something in one of the keys.
@@ -69,13 +72,19 @@ pub(crate) async fn begin_blocking(
     request: &Request,
 ) -> Result<First, ErrorReply> {
     if cmd_upper == b"WAIT" {
-        let (enough, timeout_ms) = parse_wait(request, home.ctx.is_replica())?;
-        let count = replicas_up_to_date(home.ctx);
+        let ctx = home.ctx;
+        let (enough, timeout_ms) = parse_wait(request, ctx.is_replica())?;
+        let role = conn.last_wrote_as.or_else(|| ctx.role_number());
+        let count = have_it(ctx, role, replicas_up_to_date(ctx))?;
         return Ok(if count >= enough {
             First::Reply(Value::Integer(count))
         } else {
             let until = from_now(home, timeout_ms);
-            First::Waits(BlockPark::Replicas { enough, until })
+            First::Waits(BlockPark::Replicas {
+                enough,
+                role,
+                until,
+            })
         });
     }
     let spec = parse_block(cmd_upper, request)?;
@@ -86,6 +95,17 @@ pub(crate) async fn begin_blocking(
         Place::Spanning(_) => {
             begin_on_several(home, place, conn, &spec, cmd_upper, request, until).await
         }
+    }
+}
+
+/// For a client that this node has written something for when it had this `role`: so many replicas have that. If it was a
+/// replica since, the cluster has gone on with what another node had, and nobody knows whether that was among it.
+fn have_it(ctx: &ServerContext, role: Option<u64>, count: i64) -> Result<i64, ErrorReply> {
+    // This number only goes up. If it is still the same now, it was so when the replicas were counted.
+    if ctx.role_number() == role {
+        Ok(count)
+    } else {
+        Err(ErrorReply::unblocked_by_new_role())
     }
 }
 
@@ -239,7 +259,14 @@ impl<C: Connection> Parked<'_, C> {
     /// Wait for the reply. `None` if the connection has to be closed.
     pub(crate) async fn wait(self, park: BlockPark) -> Option<Value> {
         match park {
-            BlockPark::Replicas { enough, until } => self.for_replicas(enough, until).await,
+            BlockPark::Replicas {
+                enough,
+                role,
+                until,
+            } => {
+                let reply = self.for_replicas(enough, role, until).await?;
+                Some(reply.map_or_else(Value::error, Value::Integer))
+            }
             BlockPark::Element(waiting) => self.for_element(waiting).await,
         }
     }
@@ -269,26 +296,36 @@ impl<C: Connection> Parked<'_, C> {
             break outcome.unwrap_or_else(|| match end {
                 End::Close => Outcome::Disconnect,
                 End::Unblocked(Unblock::TimeOut) => Outcome::nothing(),
-                End::Unblocked(Unblock::Fail) => Outcome::Reply(unblocked()),
+                End::Unblocked(Unblock::Fail) => {
+                    Outcome::Reply(Value::error(ErrorReply::unblocked_by_client()))
+                }
             });
         };
         it_is_over(home);
         outcome.into_reply()
     }
 
-    async fn for_replicas(mut self, enough: i64, until: Option<Monotonic>) -> Option<Value> {
+    async fn for_replicas(
+        mut self,
+        enough: i64,
+        role: Option<u64>,
+        until: Option<Monotonic>,
+    ) -> Option<Result<i64, ErrorReply>> {
         let home = self.home;
         // Without replication there will never be a replica. But the client has said how long it wants to wait.
         let waiter = home.ctx.replication.as_deref();
         let waiter = waiter.map(Replication::wait_for_acks);
-        let up_to_date = || waiter.as_ref().map_or(0, |waiter| waiter.count() as i64);
+        let up_to_date = || {
+            let count = waiter.as_ref().map_or(0, |waiter| waiter.count() as i64);
+            have_it(home.ctx, role, count)
+        };
         let mut time_is_up = std::pin::pin!(time_is_up(home, until));
         loop {
             // What comes after this is not missed.
             let news = waiter.as_ref().map(Waiter::news);
             let count = up_to_date();
-            if count >= enough {
-                return Some(Value::Integer(count));
+            if count.as_ref().map_or(true, |&count| count >= enough) {
+                return Some(count);
             }
             let news = async {
                 match news {
@@ -305,16 +342,11 @@ impl<C: Connection> Parked<'_, C> {
             match self.side.is_the_end(event).await {
                 None => {}
                 Some(End::Close) => return None,
-                Some(End::Unblocked(Unblock::TimeOut)) => {
-                    return Some(Value::Integer(up_to_date()));
+                Some(End::Unblocked(Unblock::TimeOut)) => return Some(up_to_date()),
+                Some(End::Unblocked(Unblock::Fail)) => {
+                    return Some(Err(ErrorReply::unblocked_by_client()));
                 }
-                Some(End::Unblocked(Unblock::Fail)) => return Some(unblocked()),
             }
         }
     }
-}
-
-/// What a client gets instead of what it has waited for (`CLIENT UNBLOCK <id> ERROR`).
-fn unblocked() -> Value {
-    Value::error(ErrorReply::unblocked_by_client())
 }

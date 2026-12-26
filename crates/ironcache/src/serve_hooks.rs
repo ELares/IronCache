@@ -56,9 +56,14 @@ pub(crate) fn record_command_stats(
 }
 
 /// A command has run that this node began in the role `wrote_as` ([`super::RoutePlan::writes_as`]). Unless `reply` is an
-/// error, or the client does not get any, it is about to hear that something is written.
+/// error, something is written. If there is a reply, the client is about to hear of that.
 pub(crate) fn note_write(conn: &mut ConnState, wrote_as: Option<u64>, reply: &[u8]) {
-    if reply.first().is_some_and(|first| *first != b'-') {
+    let first = reply.first();
+    if first == Some(&b'-') {
+        return;
+    }
+    conn.last_wrote_as = wrote_as.or(conn.last_wrote_as);
+    if first.is_some() {
         conn.wrote_as = conn.wrote_as.or(wrote_as);
     }
 }

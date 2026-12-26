@@ -138,7 +138,11 @@ figures come from that, and none of them from what was sent:
 
 - `WAIT n ms` takes the numbers of all shards at this moment, and returns when `n` replicas have
   confirmed all of them. In Redis only the writes of this client count. Here those of others
-  count, too, so it never promises too much, but it may wait for a little longer.
+  count, too, so it never promises too much, but it may wait for a little longer. If the node was
+  or becomes a replica since the last write of the client, another node has gone on without it, and
+  may not have had that write. Then the client gets the same error as in Redis (`-UNBLOCKED force
+  unblock from blocking operation, instance state changed (master -> replica?)`), but its connection
+  stays.
 - `INFO replication` has the fields of Redis. The offset of a primary is the sum of the numbers of
   its shards, that of a replica is as much less as there are changes missing. `lag` is the time
   since the copy was up to date, in seconds.

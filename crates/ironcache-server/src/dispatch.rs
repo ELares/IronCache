@@ -255,6 +255,12 @@ impl ServerContext {
         self.cluster.as_ref().is_some_and(|map| map.is_replica())
     }
 
+    /// The number of this node's role ([`SlotMap::role_number`]), if it belongs to a cluster.
+    #[must_use]
+    pub fn role_number(&self) -> Option<u64> {
+        self.cluster.as_ref().map(|map| map.role_number())
+    }
+
     /// Whether another node may have the slots of this one by now without its knowledge: it has replicas, and no contact
     /// with the majority of the cluster ([`ironcache_raft_net::RaftHandle::is_cut_off`]).
     ///
@@ -273,7 +279,7 @@ impl ServerContext {
     #[must_use]
     pub fn still_has_role(&self, number: u64) -> bool {
         // Once it is in contact again, it has heard of what the others have decided. So the role comes last.
-        !self.is_cut_off() && (self.cluster.as_ref()).is_some_and(|map| map.role_number() == number)
+        !self.is_cut_off() && self.role_number() == Some(number)
     }
 
     /// Which shard of this node has which keys. A node of a cluster has only some of the slots, so its shards

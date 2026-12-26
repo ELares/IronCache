@@ -25,6 +25,8 @@ pub(super) async fn run(shard: Rc<Shard>) {
     let store = shard.store();
     loop {
         let role = shard.map.role();
+        // It may have replaced the one in which clients have begun to wait for replicas.
+        shard.replication.tell_waiting();
         let Some(primary) = role.primary else {
             store.borrow_mut().set_passive(false);
             import::run(&shard, role.number).await;

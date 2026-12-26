@@ -595,7 +595,7 @@ impl Replication {
         self.hurry.notified()
     }
 
-    /// A replica has got something. Whoever waits for that looks again.
+    /// A replica has got something, or this node has another role now. Whoever waits for replicas looks again.
     pub fn tell_waiting(&self) {
         self.acked.notify_waiters();
     }
@@ -615,8 +615,8 @@ impl Waiter<'_> {
         self.replication.count_with(&self.heads)
     }
 
-    /// Is over as soon as a replica has got something after this call. So this comes first, and then
-    /// [`Self::count`].
+    /// Is over as soon as somebody has said after this call that there is something to look at
+    /// ([`Replication::tell_waiting`]). So this comes first, and then [`Self::count`].
     pub fn news(&self) -> Notified<'_> {
         self.replication.acked.notified()
     }

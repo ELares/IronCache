@@ -101,8 +101,9 @@ a wait ends early. Out of scope: the connection-lifecycle reaper itself
   requested number of replicas acknowledge prior writes, or when its timeout elapses. WAIT
   does not make the system strongly consistent overall
   [redis-wait-not-strongly-consistent], so it is a bounded-acknowledgement wait,
-  not a linearizability guarantee. Its connection does not stand in any line. It looks every
-  50 ms how many replicas have got everything.
+  not a linearizability guarantee. Its connection does not stand in any line. It is told when a
+  replica has got something, and when the node becomes a replica itself, which ends the wait with an error
+  ([REPLICATION.md](REPLICATION.md), "How far a replica is").
 - XREAD BLOCK is not built, since there are no streams (NON_GOALS.md). It would park a
   stream reader until new entries arrive past the requested id; the special `$` id means
   deliver only entries added after the call blocks
@@ -151,9 +152,8 @@ And wherever the keys are:
 
 ## Open questions
 
-- What a client should be told when the slot of its key moves to another node while it waits, or
-  when its node becomes a replica. Redis ends the wait with an error.
-- Whether replicas should tell the connections in a WAIT when they have caught up.
+- What a client should be told when the slot of its key moves to another node while it waits. Redis
+  ends the wait with an error.
 
 ## Acceptance and test hooks
 

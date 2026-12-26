@@ -55,6 +55,8 @@ pub struct ConnState {
     /// with the first write whose reply has not been sent yet, if there is one, and if another node can take the place
     /// of this one.
     pub wrote_as: Option<u64>,
+    /// The same number for its last write, also if that had no reply. `WAIT` is about that one.
+    pub last_wrote_as: Option<u64>,
     /// `CLIENT NO-EVICT ON`.
     pub no_evict: bool,
     /// `CLIENT NO-TOUCH ON`.
@@ -213,6 +215,7 @@ impl ConnState {
             last_command: 0,
             reply_mode: ReplyMode::On,
             wrote_as: None,
+            last_wrote_as: None,
             no_evict: false,
             no_touch: false,
             authenticated: !requires_auth,

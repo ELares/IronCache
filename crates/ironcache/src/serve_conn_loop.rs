@@ -447,11 +447,11 @@ pub(crate) async fn serve_connection<C: Connection>(
                         if let Value::Error(error) = &reply {
                             count_error(&state_rc, error);
                         }
+                        let begin = out.len();
                         if !silent {
-                            let begin = out.len();
                             encode_into(&mut out, &reply, conn.proto);
-                            note_write(&mut conn, wrote_as, &out[begin..]);
                         }
+                        note_write(&mut conn, wrote_as, &out[begin..]);
                         continue;
                     }
                     if close {
