@@ -122,7 +122,9 @@ mod tests {
     use crate::coordinator::turn;
     use crate::locks;
     use crate::test_shard::on_a_shard;
-    use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two};
+    use crate::test_support::{
+        PRIMARY, REPLICA, link_to_primary, one_of_two, one_of_two_with_raft,
+    };
     use bytes::Bytes;
     use ironcache_raft::NodeId;
     use ironcache_server::{RaftHandle, Request};
@@ -176,6 +178,14 @@ mod tests {
 
     /// The key `a` has the slot 15495.
     const MOVED: &str = "-MOVED 15495 10.0.0.1:7001";
+    const READ_ONLY: &str = "-READONLY You can't write against a read only replica.";
+    const DOWN: &str = "-CLUSTERDOWN The cluster is down";
+    const NOT_SERVED: &str = "-CLUSTERDOWN Hash slot not served";
+
+    /// These are about the key `a`, or about all keys.
+    const ABOUT_KEYS: &[&str] = &["GET a", "SET a v", "BLPOP a 0", "FLUSHALL", "FLUSHDB"];
+    /// These change nothing, and no key in particular counts for them.
+    const HARMLESS: &[&str] = &["DBSIZE", "KEYS *", "SCAN 0", "PING"];
 
     #[test]
     fn a_primary_does_everything() {
@@ -194,8 +204,7 @@ mod tests {
         link.complete(7, now);
         assert_says(&ctx, &["GET a", "EXISTS a", "DBSIZE", "KEYS *"], "nothing");
         assert_says(&ctx, &["SET a v", "GETDEL a", "BLPOP a 0"], MOVED);
-        let read_only = "-READONLY You can't write against a read only replica.";
-        assert_says(&ctx, &["FLUSHALL", "FLUSHDB"], read_only);
+        assert_says(&ctx, &["FLUSHALL", "FLUSHDB"], READ_ONLY);
 
         // It hears that there is more, but does not have that yet.
         link.set_head(17);
@@ -212,8 +221,7 @@ mod tests {
         // Nobody has the slot any more. If a replica took something for it, that would be lost.
         let map = ctx.cluster.as_ref().unwrap();
         map.clear_slot_owner(15495);
-        let nobody = "-CLUSTERDOWN Hash slot not served";
-        assert_says(&ctx, &["GET a", "SET a v"], nobody);
+        assert_says(&ctx, &["GET a", "SET a v"], NOT_SERVED);
         assert_says(&ctx, &["GET b"], "nothing");
         assert!(!may_read(&ctx, 15495) && may_read(&ctx, 3300));
         // It is the primary now.
@@ -242,10 +250,53 @@ mod tests {
                 said.push(command.await.unwrap());
             }
             let moved = Some("-MOVED 15495 10.0.0.5:7005".to_owned());
-            let read_only = "-READONLY You can't write against a read only replica.";
-            let expected = [moved.clone(), moved, Some(read_only.to_owned()), None];
+            let expected = [moved.clone(), moved, Some(READ_ONLY.to_owned()), None];
             assert_eq!(said, expected);
         });
+    }
+
+    #[test]
+    fn a_primary_that_is_cut_off_does_nothing_about_its_keys() {
+        let (ctx, raft) = one_of_two_with_raft(PRIMARY);
+        assert_says(&ctx, ABOUT_KEYS, "nothing");
+        raft.cut_off_for_test(true);
+        assert_says(&ctx, ABOUT_KEYS, DOWN);
+        assert_says(&ctx, HARMLESS, "nothing");
+        raft.cut_off_for_test(false);
+        assert_says(&ctx, ABOUT_KEYS, "nothing");
+
+        // If it has no replica any more, nobody can take its place.
+        raft.cut_off_for_test(true);
+        let map = ctx.cluster.as_ref().unwrap();
+        map.forget(REPLICA).unwrap();
+        assert_says(&ctx, ABOUT_KEYS, "nothing");
+    }
+
+    #[test]
+    fn a_replica_that_is_cut_off_still_shows_what_it_has() {
+        let (ctx, raft) = one_of_two_with_raft(REPLICA);
+        let now = ctx.replication.as_ref().unwrap().now();
+        link_to_primary(&ctx).complete(7, now);
+        for is_cut_off in [false, true] {
+            raft.cut_off_for_test(is_cut_off);
+            assert_says(&ctx, &["GET a", "DBSIZE"], "nothing");
+            assert_says(&ctx, &["SET a v", "BLPOP a 0"], MOVED);
+            assert_says(&ctx, &["FLUSHALL"], READ_ONLY);
+        }
+    }
+
+    #[test]
+    fn a_node_that_was_started_a_moment_ago_does_not_empty_anything() {
+        let (mut ctx, raft) = one_of_two_with_raft(PRIMARY);
+        let map = SlotMap::empty_self(PRIMARY, "10.0.0.1", 7001);
+        ctx.cluster = Some(Arc::new(map));
+        ctx.raft = Some(RaftHandle::for_test(NodeId(1), None));
+        assert_says(&ctx, &["FLUSHALL", "FLUSHDB"], DOWN);
+        assert_says(&ctx, &["GET a", "SET a v"], NOT_SERVED);
+        assert_says(&ctx, HARMLESS, "nothing");
+        // Now it knows that nobody has agreed on anything yet.
+        ctx.raft = Some(raft);
+        assert_says(&ctx, &["FLUSHALL", "FLUSHDB"], "nothing");
     }
 
     #[test]

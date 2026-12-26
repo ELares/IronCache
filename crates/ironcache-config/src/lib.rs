@@ -3586,6 +3586,17 @@ mod tests {
     }
 
     #[test]
+    fn a_failover_takes_at_least_four_seconds() {
+        for (setting, seconds) in [(0, 4), (3, 4), (4, 4), (5, 5), (3600, 3600)] {
+            let config = Config {
+                failover_timeout_secs: setting,
+                ..Config::default()
+            };
+            assert_eq!(config.failover_timeout().as_secs(), seconds, "{setting}");
+        }
+    }
+
+    #[test]
     fn min_replicas_to_write_knobs_parse_and_default_disabled() {
         // DEFAULT: the write-side guardrail is DISABLED (0); the lag bound carries the sane
         // default. An unset overlay leaves both at their defaults (write hot path byte-unchanged).

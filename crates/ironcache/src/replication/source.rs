@@ -870,11 +870,15 @@ async fn write_pieces(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Shard, contact};
     use super::*;
+    use crate::coordinator::build_inboxes;
     use crate::test_shard::{
         Clients, Contents, LONG, contents, differences, item, on_a_shard, run, until,
     };
-    use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two};
+    use crate::test_support::{
+        PRIMARY, REPLICA, link_to_primary, one_of_two, one_of_two_with_raft,
+    };
     use ironcache_raft::NodeId;
     use ironcache_repl::status::Point;
     use ironcache_repl::wire::{Change, Decoder, Message};
@@ -1405,17 +1409,60 @@ mod tests {
         });
     }
 
+    /// Why a replica can't have a copy of the node.
+    async fn refusal(ctx: &ServerContext) -> Refusal {
+        let hello = Target::new(ctx, 0, 1).hello;
+        let (_, answer) = begin(ctx, hello.preamble, &hello.to_bytes()).await;
+        let answer = Answer::from_bytes(&answer).unwrap();
+        assert_eq!(answer.sources, 1);
+        answer.outcome.unwrap_err()
+    }
+
     #[test]
     fn a_node_that_does_not_know_its_place_yet_says_so() {
         let mut ctx = one_of_two(PRIMARY);
         ctx.raft = Some(RaftHandle::for_test(NodeId(1), None));
         on_a_shard(ctx, |ctx| async move {
-            let hello = Target::new(&ctx, 0, 1).hello;
-            let (_, answer) = begin(&ctx, hello.preamble, &hello.to_bytes()).await;
-            let answer = Answer::from_bytes(&answer).unwrap();
-            assert_eq!(answer.sources, 1);
-            let refusal = answer.outcome.unwrap_err();
+            let refusal = refusal(&ctx).await;
             assert!(!refusal.is_up, "{refusal:?}");
+        });
+    }
+
+    #[test]
+    fn a_primary_that_is_cut_off_gives_up_on_its_replicas_after_a_while() {
+        let (ctx, raft) = one_of_two_with_raft(PRIMARY);
+        on_a_shard(ctx, |ctx| async move {
+            let mut target = Target::new(&ctx, 0, 1);
+            assert_eq!(target.connect().await, Ok(false));
+            target.unit().await;
+
+            raft.cut_off_for_test(true);
+            let refusal = refusal(&ctx).await;
+            let why = "this node has no contact with the majority of the cluster";
+            assert_eq!((refusal.why.as_str(), refusal.is_up), (why, false));
+            // Who has a connection already still gets what has changed until now.
+            send(&ctx, "SET a 1");
+            assert_eq!(target.changes().await, ["0 a"]);
+
+            let replication = ctx.replication.clone().unwrap();
+            let shard = Shard {
+                inbox: build_inboxes(1).0,
+                index: 0,
+                persist: None,
+                map: ctx.cluster.clone().unwrap(),
+                replication: Arc::clone(&replication),
+                security: None,
+                ctx: ctx.clone(),
+            };
+            let began = replication.now();
+            spawn_local(contact::run(Rc::new(shard)));
+            while target.message().await.is_some() {}
+            let took = replication.now().saturating_duration_since(began);
+            assert!(took >= Duration::from_secs(1), "{took:?}");
+
+            raft.cut_off_for_test(false);
+            assert_eq!(target.connect().await, Ok(false), "a new beginning");
+            assert_eq!(target.unit().await, ["0 a"]);
         });
     }
 

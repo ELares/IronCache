@@ -2594,6 +2594,18 @@ mod tests {
     }
 
     #[test]
+    fn info_says_fail_as_long_as_this_node_has_no_contact_with_the_majority() {
+        let ctx = ctx_map_with_raft(Some(NODE_ID2));
+        let raft = ctx.raft.as_ref().unwrap();
+        for (is_cut_off, state) in [(false, "ok"), (true, "fail"), (false, "ok")] {
+            raft.cut_off_for_test(is_cut_off);
+            let body = text_body(&run(&ctx, &[b"CLUSTER", b"INFO"]));
+            let line = format!("cluster_state:{state}\r\n");
+            assert!(body.contains(&line), "{state}: {body}");
+        }
+    }
+
+    #[test]
     fn info_reports_the_raft_leader_in_raft_mode() {
         // In raft mode CLUSTER INFO appends `cluster_raft_leader:<announce-id>` naming the leader
         // (ID2 here), so a client can DISCOVER the leader from INFO.

@@ -4,14 +4,14 @@
 mod common;
 
 use common::cluster::{AGREEMENT, change, id};
-use common::processes::{Node, PROGRAM, Processes};
+use common::processes::{PROGRAM, Processes};
 use common::{Client, run};
 use ironcache::cluster_upgrade::inventory::{self, Target};
 use ironcache::cluster_upgrade::nodes::{Seen, Servers, World, normalize_version};
 use ironcache::cluster_upgrade::programs::Installer;
 use ironcache::cluster_upgrade::roll::{Limits, Roll};
 use ironcache::upgrade::resp::AskError;
-use ironcache_env::Monotonic;
+use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use ironcache_observe::SERVER_VERSION;
 use ironcache_protocol::key_slot;
 use std::cell::Cell;
@@ -27,8 +27,13 @@ use tokio::time::{sleep, timeout};
 const LOW: &[[u16; 2]] = &[[0, 8191]];
 const HIGH: &[[u16; 2]] = &[[8192, 16383]];
 
+/// All slots.
+const ALL: &[[u16; 2]] = &[[0, 16383]];
+
 /// What a node says that does not know yet what slots it has.
 const NOT_SERVED: &str = "-CLUSTERDOWN Hash slot not served";
+/// The same if a command is about all of them, or if somebody else may have them by now.
+const DOWN: &str = "-CLUSTERDOWN The cluster is down";
 
 #[test]
 fn a_cluster_of_one_node_goes_on_after_a_restart() {
@@ -77,6 +82,7 @@ fn a_node_serves_nothing_before_it_has_heard_from_the_others() {
             for command in ["GET b", "SET b 2", "GET a"] {
                 assert_eq!(client.ask(command).await, NOT_SERVED, "{command}");
             }
+            assert_eq!(client.ask("FLUSHALL").await, DOWN);
             sleep(Duration::from_millis(20)).await;
         }
         let readiness = cluster.nodes[0].readiness().await;
@@ -91,50 +97,69 @@ fn a_node_serves_nothing_before_it_has_heard_from_the_others() {
     });
 }
 
+/// What happens to a primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trouble {
+    /// It is gone, and is started again later.
+    Crash,
+    /// The whole process stands still for a while.
+    Frozen,
+    /// Its only shard has so much to do that it says nothing to anybody. The rest of the process works.
+    Busy,
+}
+
 /// A primary does not work any more, after which one of its replicas has to take its place. When it works again, it is
-/// a replica itself.
-fn a_replica_takes_over(name: &str, fail: fn(&mut Node), recover: fn(&mut Node)) {
+/// a replica itself, and does not do anything that it would have done before.
+fn a_replica_takes_over(name: &str, trouble: Trouble) {
     run(async {
-        let nodes: [(usize, &[[u16; 2]]); 3] = [(2, &[[0, 16383]]), (1, &[]), (3, &[])];
-        let mut cluster = Processes::new(name, "failover_timeout_secs = 4", &nodes);
-        cluster.start().await;
-        for replica in &cluster.nodes[1..] {
-            let replicate = format!("CLUSTER REPLICATE {}", id(0));
-            change(&mut replica.client().await, replicate).await;
-        }
+        let shards = if trouble == Trouble::Busy { 1 } else { 2 };
+        let mut cluster = a_primary_with_two_replicas(name, [shards, 1, 3], 4).await;
         let mut client = cluster.nodes[0].client().await;
         set_all(&mut client, 0).await;
         assert_eq!(client.ask("WAIT 2 15000").await, ":2");
 
-        fail(&mut cluster.nodes[0]);
-        let views = [
-            "0 copies 1, 1 has 0-16383, 2 copies 1",
-            "0 copies 2, 1 copies 2, 2 has 0-16383",
-        ];
-        let which = cluster.until_one_of(1..3, &views).await;
-        let mut client = cluster.nodes[which + 1].client().await;
-        check_all(&mut client, 0).await;
-        set_all(&mut client, 1_000_000).await;
-
-        recover(&mut cluster.nodes[0]);
-        cluster.until(views[which]).await;
-        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
-        for node in &cluster.nodes {
-            let mut client = node.client().await;
-            client.ask_well("READONLY").await;
-            check_all(&mut client, 1_000_000).await;
+        // It only gets to this when it works again.
+        let late = "SET 0 late";
+        match trouble {
+            Trouble::Crash => cluster.nodes[0].kill(),
+            Trouble::Frozen => {
+                cluster.nodes[0].freeze();
+                client.send([late]).await;
+            }
+            Trouble::Busy => client.send(["DEBUG SLEEP 12", late]).await,
         }
+        let views = [led_by(1), led_by(2)];
+        let which = cluster.until_one_of(1..3, &[&views[0], &views[1]]).await;
+        let primary = which + 1;
+        let mut next = cluster.nodes[primary].client().await;
+        check_all(&mut next, 0).await;
+        set_all(&mut next, 1_000_000).await;
+
+        match trouble {
+            Trouble::Crash => cluster.nodes[0].start(),
+            Trouble::Frozen => cluster.nodes[0].thaw(),
+            Trouble::Busy => assert_eq!(client.reply().await, "+OK"),
+        }
+        if trouble != Trouble::Crash {
+            let reply = client.reply().await;
+            let (slot, port) = (key_slot(b"0"), cluster.nodes[primary].port);
+            let is_refused = reply == DOWN || reply == format!("-MOVED {slot} 127.0.0.1:{port}");
+            assert!(is_refused, "{reply}");
+        }
+        check_all_nodes(&cluster, primary, 1_000_000).await;
     });
 }
 
-/// All slots.
-const ALL: &[[u16; 2]] = &[[0, 16383]];
+/// For [`a_primary_with_two_replicas`]: longer than any test takes.
+const NEVER: u32 = 60;
 
-/// Start a primary with two replicas. They have different numbers of shards, and no replica takes over on its own as
-/// long as a test takes.
-async fn a_primary_with_two_replicas(name: &str) -> Processes {
-    let settings = "failover_timeout_secs = 60";
-    let mut cluster = Processes::new(name, settings, &[(2, ALL), (1, &[]), (3, &[])]);
+/// Start a primary with two replicas. They have so many `shards`, and a replica takes over after a silence of so many
+/// seconds.
+async fn a_primary_with_two_replicas(name: &str, shards: [usize; 3], timeout: u32) -> Processes {
+    let settings = format!("failover_timeout_secs = {timeout}");
+    let slots: [&[[u16; 2]]; 3] = [ALL, &[], &[]];
+    let nodes: Vec<(usize, &[[u16; 2]])> = shards.into_iter().zip(slots).collect();
+    let mut cluster = Processes::new(name, &settings, &nodes);
     cluster.start().await;
     for replica in &cluster.nodes[1..] {
         let replicate = format!("CLUSTER REPLICATE {}", id(0));
@@ -171,7 +196,7 @@ async fn check_all_nodes(cluster: &Processes, primary: usize, more: usize) {
 #[test]
 fn a_primary_that_is_back_at_once_gives_way_to_a_replica_with_newer_data() {
     run(async {
-        let mut cluster = a_primary_with_two_replicas("back").await;
+        let mut cluster = a_primary_with_two_replicas("back", [2, 1, 3], NEVER).await;
         let mut client = cluster.nodes[0].client().await;
         set_all(&mut client, 0).await;
         assert_eq!(client.ask("SAVE").await, "+OK");
@@ -199,7 +224,7 @@ fn a_primary_that_is_back_at_once_gives_way_to_a_replica_with_newer_data() {
 #[test]
 fn a_primary_goes_on_after_a_restart_if_nobody_has_newer_data() {
     run(async {
-        let mut cluster = a_primary_with_two_replicas("restart").await;
+        let mut cluster = a_primary_with_two_replicas("restart", [2, 1, 3], NEVER).await;
         set_all(&mut cluster.nodes[0].client().await, 0).await;
         cluster.nodes[0].stop();
         cluster.nodes[0].start();
@@ -283,12 +308,82 @@ async fn check_all(client: &mut Client, more: usize) {
 
 #[test]
 fn a_replica_takes_over_after_a_crash() {
-    a_replica_takes_over("crash", Node::kill, Node::start);
+    a_replica_takes_over("crash", Trouble::Crash);
 }
 
 #[test]
-fn a_replica_takes_over_from_a_primary_that_says_nothing() {
-    a_replica_takes_over("frozen", Node::freeze, Node::thaw);
+fn a_replica_takes_over_from_a_primary_that_stands_still() {
+    a_replica_takes_over("frozen", Trouble::Frozen);
+}
+
+#[test]
+fn a_replica_takes_over_from_a_primary_whose_shards_say_nothing() {
+    a_replica_takes_over("busy", Trouble::Busy);
+}
+
+/// The others may have replaced it, and it could not hear of that. In this test they have not, so it goes on later.
+#[test]
+fn a_primary_that_hears_nothing_from_the_others_stops_until_they_are_back() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("cut-off", [2, 1, 3], 4).await;
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        let mut waiting = cluster.nodes[0].client().await;
+        waiting.send(["BLPOP list 0"]).await;
+        client.until_waiting(1).await;
+        let mut queueing = cluster.nodes[0].client().await;
+        for command in ["MULTI", "SET 1 queued"] {
+            queueing.ask_well(command).await;
+        }
+
+        for replica in &mut cluster.nodes[1..] {
+            replica.freeze();
+        }
+        let (clock, mut last) = (SystemEnv::new(), 0);
+        let began = clock.now();
+        let writing = async {
+            loop {
+                let reply = client.ask(format!("SET 0 {}", last + 1)).await;
+                if reply != "+OK" {
+                    return reply;
+                }
+                last += 1;
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let reply = timeout(AGREEMENT, writing).await;
+        assert_eq!(reply.expect("it does not stop"), DOWN);
+        let took = clock.now().saturating_duration_since(began);
+        assert!(took >= Duration::from_secs(1), "stopped after {took:?}");
+
+        for command in ["GET 0", "SET 0 x", "BLPOP list 0", "FLUSHALL"] {
+            assert_eq!(client.ask(command).await, DOWN, "{command}");
+        }
+        assert_eq!(client.ask("DBSIZE").await, format!(":{COUNT}"));
+        let info = client.ask("CLUSTER INFO").await;
+        assert!(info.contains("cluster_state:fail"), "{info}");
+        assert_eq!(queueing.ask("EXEC").await, DOWN);
+        assert_eq!(waiting.reply().await, DOWN);
+
+        for replica in &mut cluster.nodes[1..] {
+            replica.thaw();
+        }
+        let is_refused = async {
+            while client.ask("GET 0").await == DOWN {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, is_refused).await;
+        in_time.expect("it does not go on");
+        cluster.until(&led_by(0)).await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        for node in &cluster.nodes {
+            let mut client = node.client().await;
+            client.ask_well("READONLY").await;
+            assert_eq!(client.ask("GET 0").await, format!("${last}"));
+        }
+    });
 }
 
 #[test]
