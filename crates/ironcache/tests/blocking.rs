@@ -11,6 +11,7 @@
 //! They run with `shards == 1`. `waiting_clients.rs` has clients and keys on several shards.
 
 use ironcache::test_support::{run_server_for_test, run_server_with_query_buffer_limit_for_test};
+use ironcache_runtime::test_ports::free_port;
 use std::io::{Read, Write};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,11 +49,6 @@ ironcache::also_with_io_uring!(
     client_kill_unblocks_a_forever_parked_blocker,
     blocking_parse_errors_are_immediate,
 );
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 async fn connect_retry(port: u16) -> TcpStream {
     for _ in 0..50 {

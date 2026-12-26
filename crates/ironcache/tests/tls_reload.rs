@@ -20,6 +20,7 @@
 //! checked-in fixtures.
 
 use ironcache::test_support::run_tls_server_with_reload_for_test;
+use ironcache_runtime::test_ports::free_port;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,12 +40,6 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// The directory holding the checked-in test cert/key PEM, resolved from the crate manifest dir.
 fn tls_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/tls")
-}
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 /// A unique temp directory for this test's mutable cert/key copies (process id + a per-call

@@ -26,6 +26,7 @@ use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_protocol::key_slot;
 use ironcache_runtime::bootstrap::ShardSet;
+use ironcache_runtime::test_ports::port_for_node;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -39,13 +40,6 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 const ID0: &str = "0000000000000000000000000000000000000000";
 const ID1: &str = "1111111111111111111111111111111111111111";
 const ID2: &str = "2222222222222222222222222222222222222222";
-
-/// Grab a free TCP port (bind ephemeral, read it, drop). A brief TOCTOU window before the node
-/// rebinds; fine on loopback for a test.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// The shipped 3-node split with DECLARED slots (the turnkey input): node0 [0,5460],
 /// node1 [5461,10922], node2 [10923,16383] -- exactly the `deploy/compose` layout, covering all
@@ -205,7 +199,7 @@ fn turnkey_fresh_cluster_auto_forms_ok_full_slots_without_manual_meet_or_addslot
     // TCP-connected nodes, ample even on a loaded CI machine.
     let timeout = Duration::from_secs(25);
 
-    let ports = [free_port(), free_port(), free_port()];
+    let ports = [port_for_node(), port_for_node(), port_for_node()];
     clean_raft_logs(ports);
     let topo = shipped_topology(ports);
 

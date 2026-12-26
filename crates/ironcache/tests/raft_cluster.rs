@@ -32,6 +32,7 @@ use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_protocol::key_slot;
 use ironcache_runtime::bootstrap::ShardSet;
+use ironcache_runtime::test_ports::port_for_node;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -45,13 +46,6 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 const ID0: &str = "0000000000000000000000000000000000000000";
 const ID1: &str = "1111111111111111111111111111111111111111";
 const ID2: &str = "2222222222222222222222222222222222222222";
-
-/// Grab a free TCP port (bind ephemeral, read it, drop). A brief TOCTOU window before the node
-/// rebinds; fine on loopback for a test.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// The shared 3-node raft topology: ids ID0/ID1/ID2 on the given ports, all advertised on
 /// 127.0.0.1. Nobody has any slots in it, so the cluster begins without any, and the tests give them
@@ -249,7 +243,7 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
     // real TCP-connected nodes, so several seconds is ample even on a loaded CI machine.
     let timeout = CONVERGENCE_TIMEOUT;
 
-    let ports = [free_port(), free_port(), free_port()];
+    let ports = [port_for_node(), port_for_node(), port_for_node()];
     clean_raft_logs(ports);
     let topo = three_node_topology(ports);
 
@@ -606,7 +600,7 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
 fn raft_mode_slot_migration_asks_serves_under_asking_and_flips_to_moved() {
     let timeout = CONVERGENCE_TIMEOUT;
 
-    let ports = [free_port(), free_port(), free_port()];
+    let ports = [port_for_node(), port_for_node(), port_for_node()];
     clean_raft_logs(ports);
     let topo = three_node_topology(ports);
 
@@ -919,7 +913,7 @@ fn raft_mode_slot_migration_asks_serves_under_asking_and_flips_to_moved() {
 fn raft_mode_slot_migration_live_copies_snapshot_and_stream_to_dest() {
     let timeout = CONVERGENCE_TIMEOUT;
 
-    let ports = [free_port(), free_port(), free_port()];
+    let ports = [port_for_node(), port_for_node(), port_for_node()];
     clean_raft_logs(ports);
     let topo = three_node_topology(ports);
 
@@ -1178,7 +1172,7 @@ fn raft_mode_replica_attaches_full_syncs_and_serves_readonly_reads() {
     // and the replica control task's poll cadence. Generous bound for a loaded CI machine.
     let timeout = CONVERGENCE_TIMEOUT;
 
-    let ports = [free_port(), free_port(), free_port()];
+    let ports = [port_for_node(), port_for_node(), port_for_node()];
     clean_raft_logs(ports);
     let topo = three_node_topology(ports);
 
@@ -1343,7 +1337,7 @@ fn raft_mode_min_replicas_to_write_rejects_until_a_replica_is_in_sync() {
     // Attach involves leader election + several committed proposals + a full-sync; generous bound.
     let timeout = CONVERGENCE_TIMEOUT;
 
-    let ports = [free_port(), free_port(), free_port()];
+    let ports = [port_for_node(), port_for_node(), port_for_node()];
     clean_raft_logs(ports);
     let topo = three_node_topology(ports);
 
@@ -1512,7 +1506,7 @@ fn raft_mode_replica_read_staleness_bound_moves_when_link_drops() {
     // test drives the part that IS deterministic and load-bearing live: the staleness gate.)
     let timeout = CONVERGENCE_TIMEOUT;
 
-    let ports = [free_port(), free_port(), free_port()];
+    let ports = [port_for_node(), port_for_node(), port_for_node()];
     clean_raft_logs(ports);
     let topo = three_node_topology(ports);
     let ids = [ID0, ID1, ID2];
@@ -1681,7 +1675,7 @@ fn raft_mode_delslotsrange_unassigns_a_range_and_converges() {
 
     let timeout = CONVERGENCE_TIMEOUT;
 
-    let ports = [free_port(), free_port(), free_port()];
+    let ports = [port_for_node(), port_for_node(), port_for_node()];
     clean_raft_logs(ports);
     let topo = three_node_topology(ports);
 
@@ -1911,7 +1905,12 @@ fn raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it() {
 
     let timeout = CONVERGENCE_TIMEOUT;
 
-    let ports4 = [free_port(), free_port(), free_port(), free_port()];
+    let ports4 = [
+        port_for_node(),
+        port_for_node(),
+        port_for_node(),
+        port_for_node(),
+    ];
     let voter_ports = [ports4[0], ports4[1], ports4[2]];
     clean_raft_logs(voter_ports);
     clean_raft_logs([ports4[3], ports4[3], ports4[3]]);

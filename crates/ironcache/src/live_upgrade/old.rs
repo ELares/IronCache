@@ -461,7 +461,7 @@ mod tests {
     use crate::test_support::test_config;
     use ironcache_config::Config;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -482,9 +482,7 @@ mod tests {
             let dir = std::env::temp_dir().join(name);
             std::fs::remove_dir_all(&dir).ok();
             std::fs::create_dir_all(&dir).unwrap();
-            let free = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = free.local_addr().unwrap().port();
-            drop(free);
+            let port = ironcache_runtime::test_ports::free_port();
             let config = Config {
                 data_dir: Some(dir.join("data")),
                 handoff_socket: Some(dir.join("socket")),

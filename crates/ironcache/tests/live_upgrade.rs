@@ -7,6 +7,7 @@ mod common;
 use common::{Client, DEADLINE, run};
 use ironcache::test_support::runtime;
 use ironcache_env::{Clock as _, SystemEnv};
+use ironcache_runtime::test_ports::free_port;
 use std::cell::Cell;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
@@ -27,11 +28,6 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_ironcache");
 
 /// While something is waited for.
 const LOOK: Duration = Duration::from_millis(10);
-
-fn free_port() -> u16 {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    free.local_addr().unwrap().port()
-}
 
 /// A server that is not in this process, and everything that takes over from it.
 struct Server {

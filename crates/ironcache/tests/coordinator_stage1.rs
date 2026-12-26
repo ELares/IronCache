@@ -11,6 +11,7 @@
 //! connection homed on shard 1. The cross-connection test below is the direct regression.
 
 use ironcache::test_support::run_server_for_test;
+use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -20,14 +21,6 @@ use tokio::net::TcpStream;
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it. There is a
-/// small TOCTOU window before `run_server` re-binds, acceptable for a localhost test;
-/// SO_REUSEADDR on the server side tolerates the lingering bind.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// Connect with a few short retries: the shards bind asynchronously on their own threads
 /// after `run_server` returns, so the first connect may race the bind.

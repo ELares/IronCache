@@ -17,6 +17,7 @@
 
 use ironcache::test_support::{run_cluster_node_with_auth_for_test, run_server_with_auth_for_test};
 use ironcache_config::{ClusterNode, ClusterTopology};
+use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -28,12 +29,6 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const PASS: &str = "s3cr3t";
 const NOAUTH: &[u8] = b"-NOAUTH Authentication required.\r\n";
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// Connect with a few short retries (the shards bind asynchronously after `run_server`).
 async fn connect_retry(port: u16) -> TcpStream {

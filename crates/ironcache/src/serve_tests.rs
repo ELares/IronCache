@@ -1997,11 +1997,8 @@ fn is_valid_node_id_accepts_only_40_lowercase_hex() {
 /// serve path. The bound itself is `MEET_ID_FETCH_TIMEOUT` (read through the Runtime timer seam).
 #[test]
 fn meet_id_learn_falls_back_to_synth_on_unreachable_peer() {
-    // A port that nothing is listening on (bind then immediately drop the listener).
-    let dead_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // Nobody listens on this one.
+    let dead_port = ironcache_runtime::test_ports::free_port();
     let expect_synth = synth_meet_node_id("127.0.0.1", dead_port);
 
     let rt = tokio::runtime::Builder::new_current_thread()

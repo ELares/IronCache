@@ -21,6 +21,7 @@ use ironcache::test_support::run_cluster_node_for_test;
 use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_protocol::key_slot;
 use ironcache_runtime::bootstrap::ShardSet;
+use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -53,13 +54,6 @@ fn two_node_topology(port1: u16, port2: u16) -> ClusterTopology {
             },
         ],
     }
-}
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it (small TOCTOU
-/// window before `run_server` re-binds; acceptable for a localhost test).
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 /// Brute-force a short key whose `key_slot` falls in `[lo, hi]` (deterministic, fast: the

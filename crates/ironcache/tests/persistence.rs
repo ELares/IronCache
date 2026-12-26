@@ -12,6 +12,7 @@ use ironcache::test_support::{
     run_persist_server_with_deltas_for_test, run_server_for_test,
 };
 use ironcache::upgrade::save::{LoopbackSaver, SaveError, SaveOutcome, SaveTarget, Saver};
+use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -19,12 +20,6 @@ use tokio::net::TcpStream;
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// A throwaway temp directory unique to the test + process for the snapshot files.
 fn temp_data_dir(tag: &str) -> std::path::PathBuf {

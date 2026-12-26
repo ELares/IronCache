@@ -17,6 +17,7 @@
 //! SHUTDOWN / KEYS / DEBUG / SLOWLOG RESET / the CLUSTER slot mutators) and never ACL (which would
 //! let it self-escalate).
 
+use ironcache_runtime::test_ports::free_port;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -34,14 +35,6 @@ const ADMIN_PW: &str = "CHANGE_ME_admin";
 fn reference_aclfile() -> PathBuf {
     // CARGO_MANIFEST_DIR = <workspace>/crates/ironcache; the deploy dir is two levels up.
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/aclfile.console.example")
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 async fn connect_retry(port: u16) -> TcpStream {

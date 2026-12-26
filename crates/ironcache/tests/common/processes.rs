@@ -2,7 +2,7 @@
 //! A cluster with Raft whose nodes are processes of their own, so that they can be stopped and started again.
 
 use super::cluster::{AGREEMENT, id, view, with_slots};
-use super::{Client, ports_for_nodes};
+use super::{Client, free_port, port_for_node};
 use std::fs::File;
 use std::io::Write as _;
 use std::ops::Range;
@@ -43,7 +43,7 @@ impl Processes {
         let dir = std::env::temp_dir().join(format!("ic-nodes-{name}-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
-        let ports = ports_for_nodes(nodes.len());
+        let ports: Vec<u16> = nodes.iter().map(|_| port_for_node()).collect();
         let mut topology = String::new();
         let mut views = Vec::new();
         for (node, (&(_, slots), port)) in nodes.iter().zip(&ports).enumerate() {
@@ -71,7 +71,7 @@ impl Processes {
     /// Prepare more than one, with so many shards. The configuration of each names all of them, whether the cluster lets
     /// them in or not.
     pub fn add_together(&mut self, shards: &[usize]) {
-        let ports = ports_for_nodes(shards.len());
+        let ports: Vec<u16> = shards.iter().map(|_| port_for_node()).collect();
         let nodes = (self.nodes.len()..).zip(&ports);
         let all: String = nodes
             .map(|(node, port)| in_topology(node, *port, &[]))
@@ -159,7 +159,7 @@ impl Processes {
         );
         std::fs::write(&config, lines).unwrap();
         let log = File::create(self.dir.join(format!("{node}.log"))).unwrap();
-        let metrics_port = ports_for_nodes(1)[0];
+        let metrics_port = free_port();
         let mut command = Command::new(PROGRAM);
         command
             .args(["server", "--metrics-addr"])

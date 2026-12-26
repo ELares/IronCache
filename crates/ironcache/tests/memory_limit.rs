@@ -6,6 +6,7 @@
 use ironcache::serve::run_server;
 use ironcache::test_support::run_server_for_test;
 use ironcache_config::Config;
+use ironcache_runtime::test_ports::free_port;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -91,11 +92,6 @@ fn add(batch: &mut Vec<u8>, words: &[&[u8]]) {
         batch.extend_from_slice(word);
         batch.extend_from_slice(b"\r\n");
     }
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 fn connect(port: u16) -> Vec<Client> {

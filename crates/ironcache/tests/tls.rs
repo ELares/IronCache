@@ -15,6 +15,7 @@
 //! wall-clock/entropy in the test.
 
 use ironcache::test_support::run_tls_server_for_test;
+use ironcache_runtime::test_ports::free_port;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,12 +45,6 @@ fn cert_path() -> PathBuf {
 
 fn key_path() -> PathBuf {
     tls_dir().join("key.pem")
-}
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 /// Build a tokio-rustls CLIENT connector that TRUSTS the checked-in self-signed test cert (it is
