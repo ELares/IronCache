@@ -5,7 +5,7 @@
 //! confirms to its clients from then on is lost once it does hear of it. So a primary with replicas only serves
 //! its keys for a certain time after its last contact with the cluster ([`Contact::is_lost`]), and the leader
 //! of the cluster lets no replica take a place on its own before that time is certainly over
-//! ([`Heard::too_early`]). The time is the patience of the cluster (`failover_timeout_secs`): the primary stops
+//! ([`Heard::too_early`]). The time is the patience of the primary (`failover_timeout_secs`): it stops
 //! [`STOPS_EARLIER`] before it ends, and the leader agrees [`AGREES_EARLIER`] before.
 //!
 //! A node has been **in contact** as of some moment if everything that the cluster had decided by then about
@@ -43,6 +43,11 @@
 //!    Whatever it has in its log from the time before is committed and applied before the primary can be in
 //!    contact with it.
 //!
+//! Both go by the same patience, because it is in the log: the primary says it when it begins to serve its replicas
+//! ([`ConfigCmd::Serves`]). It only goes on for longer than [`SHORTEST_PATIENCE`](ironcache_cluster::SHORTEST_PATIENCE)
+//! once it has applied that itself. So the entry is committed, and every leader has it in its log. A new one does not
+//! know at first what of its log is committed, so it agrees to nothing before it has committed an entry of its own.
+//!
 //! **An entry that gives the place of this node to another one ends the contact at once**, before this node
 //! confirms that it has it, and as long as it is neither applied nor gone. This is also what makes a failover
 //! safe that somebody has asked for, if the primary is one of two voters.
@@ -76,12 +81,15 @@ use ironcache_runtime::Runtime;
 
 use crate::{RaftClusterBusNode, node_id_from_announce};
 
-/// A primary stops serving its keys so long before the patience of the cluster is over.
+/// A primary stops serving its keys so long before its patience is over.
 const STOPS_EARLIER: Duration = Duration::from_secs(1);
 
-/// The leader lets a replica take over so long before the patience of the cluster is over. The replica has
+/// The leader lets a replica take over so long before the patience of the primary is over. The replica has
 /// waited for all of it, but it may have heard the primary a little earlier than the leader has.
 const AGREES_EARLIER: Duration = Duration::from_millis(500);
+
+/// A leader that has only just been elected does not know enough yet, but it will after about this time.
+const SOON: Duration = Duration::from_millis(100);
 
 /// A node that was not in contact for so long says that it is not well. That is longer than most elections
 /// take, and it is not longer than any primary goes on.
@@ -149,18 +157,16 @@ pub struct Times {
     /// The last `sent` that the sender has had from the receiver. If this is the log of the leader: less the
     /// time for which the leader is not certain itself.
     pub known: Option<u64>,
-    /// The patience of the sender. If it is the leader: the shortest of all that it knows of.
-    pub patience: Duration,
 }
 
 impl Times {
-    pub(crate) const LEN: usize = 21;
+    pub(crate) const LEN: usize = 17;
 
     const HAS_SENT: u8 = 1;
     const IS_WELL: u8 = 2;
     const HAS_KNOWN: u8 = 4;
 
-    /// A byte with what there is, `sent`, `known`, and the patience in milliseconds.
+    /// A byte with what there is, `sent` and `known`.
     pub(crate) fn to_bytes(self) -> [u8; Self::LEN] {
         let mut out = [0; Self::LEN];
         if let Some(sent) = self.sent {
@@ -172,10 +178,8 @@ impl Times {
         }
         if let Some(known) = self.known {
             out[0] |= Self::HAS_KNOWN;
-            out[9..17].copy_from_slice(&known.to_le_bytes());
+            out[9..].copy_from_slice(&known.to_le_bytes());
         }
-        let patience = u32::try_from(self.patience.as_millis()).unwrap_or(u32::MAX);
-        out[17..].copy_from_slice(&patience.to_le_bytes());
         out
     }
 
@@ -183,13 +187,11 @@ impl Times {
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let (&flags, rest) = bytes.split_first()?;
         let (sent, rest) = rest.split_first_chunk()?;
-        let (known, rest) = rest.split_first_chunk()?;
-        let (patience, _) = rest.split_first_chunk()?;
+        let (known, _) = rest.split_first_chunk()?;
         Some(Times {
             sent: (flags & Self::HAS_SENT != 0).then_some(u64::from_le_bytes(*sent)),
             is_well: flags & Self::IS_WELL != 0,
             known: (flags & Self::HAS_KNOWN != 0).then_some(u64::from_le_bytes(*known)),
-            patience: Duration::from_millis(u32::from_le_bytes(*patience).into()),
         })
     }
 }
@@ -202,7 +204,6 @@ pub(crate) enum Word {
         term: u64,
         committed: u64,
         known: Option<u64>,
-        patience: Option<Duration>,
     },
     /// `from` follows the leader of `term`.
     Answer {
@@ -224,7 +225,6 @@ impl Word {
                 term,
                 committed: leader_commit,
                 known,
-                patience: times.map(|times| times.patience),
             }),
             RaftMsg::AppendEntriesResp { term, .. } | RaftMsg::InstallSnapshotResp { term, .. } => {
                 Some(Word::Answer { from, term, known })
@@ -245,10 +245,6 @@ pub(crate) struct Heard {
     sent: BTreeMap<NodeId, u64>,
     /// When each node, this one included, has last said that it is well.
     well: BTreeMap<NodeId, Monotonic>,
-    /// The patience of each other node.
-    patience: BTreeMap<NodeId, Duration>,
-    /// The patience that the last leader has named.
-    told: Option<Duration>,
     /// In which term this node leads the cluster, if it does, and since when.
     leads: Option<(u64, Monotonic)>,
     /// As of when each other node still followed this one, in that term.
@@ -271,8 +267,6 @@ impl Heard {
             offset,
             sent: BTreeMap::new(),
             well: BTreeMap::new(),
-            patience: BTreeMap::new(),
-            told: None,
             leads: None,
             followed: BTreeMap::new(),
             in_contact: None,
@@ -316,7 +310,6 @@ impl Heard {
             return;
         };
         self.sent.insert(from, sent);
-        self.patience.insert(from, times.patience);
         if times.is_well {
             self.well.insert(from, now);
         }
@@ -361,13 +354,6 @@ impl Heard {
         self.served = self.served.max(at);
     }
 
-    /// The patience that this node reckons with: the shortest that it has heard of. If the nodes have different
-    /// settings, a primary must not go on for longer than the leader waits, also if that is another one by now.
-    fn shortest(&self, own: Duration) -> Duration {
-        let heard = self.patience.values().chain(&self.told);
-        heard.copied().fold(own, Duration::min)
-    }
-
     /// For how long a replica still has to wait before it may take the place of `primary` on its own. `None`:
     /// not at all.
     fn too_early(&self, primary: NodeId, patience: Duration, now: Monotonic) -> Option<Duration> {
@@ -391,11 +377,10 @@ where
     /// a primary after a replica has taken its place
     /// ([`RaftHandle::is_cut_off`](crate::RaftHandle::is_cut_off)).
     ///
-    /// `patience`: a replica takes the place of its primary on its own after a silence of this time. If the
-    /// nodes have different settings, a primary goes by the shortest one. `is_at_work` says whether the shards
-    /// of this node are at work. It is asked at every event, so it has to be quick.
-    pub fn watch_contact(&mut self, patience: Duration, is_at_work: IsAtWork) {
-        self.patience = Some(patience);
+    /// `is_at_work` says whether the shards of this node are at work. It is asked at every event, so it has to be
+    /// quick.
+    pub fn watch_contact(&mut self, is_at_work: IsAtWork) {
+        self.is_watched = true;
         self.is_at_work = is_at_work;
         self.contact.lasts_until(None);
     }
@@ -421,7 +406,6 @@ where
                 term: of,
                 committed,
                 known,
-                patience,
             }) if of == term => {
                 let is_taken = effects.sends.iter().any(|(_, msg)| {
                     matches!(msg, RaftMsg::AppendEntriesResp { success: true, .. })
@@ -429,7 +413,6 @@ where
                 if is_taken && raft.commit_index() >= committed && log.term_at(committed) == term {
                     let at = moment(heard, known);
                     heard.note_contact(at, now);
-                    heard.told = patience;
                 }
             }
             Some(&Word::Answer {
@@ -460,8 +443,9 @@ where
             heard.note_contact(at, now);
         }
 
-        if let Some(own) = self.patience {
-            let left = heard.shortest(own).saturating_sub(STOPS_EARLIER);
+        if self.is_watched {
+            let patience = raft.state_machine().my_patience();
+            let left = patience.saturating_sub(STOPS_EARLIER);
             let served = self.heard.served.filter(|_| !self.is_being_replaced());
             self.contact
                 .lasts_until(served.map(|at| at.saturating_add(left)));
@@ -501,17 +485,10 @@ where
         if sent.is_none() && known.is_none() {
             return None;
         }
-        let own = self.patience.unwrap_or(Duration::MAX);
-        let patience = if self.raft.is_leader() {
-            heard.shortest(own)
-        } else {
-            own
-        };
         Some(Times {
             sent,
             is_well: heard.well_since.is_some(),
             known,
-            patience,
         })
     }
 
@@ -526,8 +503,17 @@ where
         else {
             return None;
         };
-        self.heard
-            .too_early(node_id_from_announce(from), self.patience?, now)
+        if !self.is_watched {
+            return None;
+        }
+        let raft = &self.raft;
+        if raft.storage().term_at(raft.commit_index()) != raft.current_term() {
+            // What the leaders before this one have decided may not be applied here yet.
+            return Some(SOON);
+        }
+        let patience = raft.state_machine().patience_of(from);
+        let primary = node_id_from_announce(from);
+        self.heard.too_early(primary, patience, now)
     }
 }
 

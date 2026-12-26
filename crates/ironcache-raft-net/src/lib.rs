@@ -590,9 +590,8 @@ where
     contact: Arc<Contact>,
     /// What `contact` is worked out from.
     heard: Heard,
-    /// After how long a silence a replica takes the place of its primary, if anybody keeps an eye on that here
-    /// ([`RaftClusterBusNode::watch_contact`]).
-    patience: Option<Duration>,
+    /// Whether anybody keeps an eye on that ([`RaftClusterBusNode::watch_contact`]).
+    is_watched: bool,
     /// Whether the shards of this node are at work.
     is_at_work: IsAtWork,
     /// The runtime seam: all socket I/O (outbound connect/send/recv) and every timer
@@ -763,7 +762,7 @@ where
             env,
             contact,
             heard,
-            patience: None,
+            is_watched: false,
             is_at_work: Box::new(|| true),
             rt,
             peers,
@@ -2289,6 +2288,7 @@ mod tests {
                 payload: EntryPayload::Config(ConfigCmd::Serves {
                     node: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
                     run: 1 << 40,
+                    patience: u64::MAX - 1,
                 }),
             },
             LogEntry {
@@ -2402,7 +2402,6 @@ mod tests {
             sent: Some(u64::MAX),
             is_well: true,
             known: None,
-            patience: Duration::from_secs(5),
         };
         let exact = times.to_bytes();
         let more = [&exact[..], b"and more"].concat();

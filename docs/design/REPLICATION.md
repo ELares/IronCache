@@ -166,8 +166,9 @@ before the nodes have agreed on it, so what it takes in the last moment is lost.
 `WAIT` until all replicas have everything, and only then asks the replica.
 
 **Unplanned.** One shard of each replica watches the primary. If nothing has come from it for
-`failover_timeout_secs` (5, and at least 4), the replica proposes to take its place. Three things have
-to be true for that:
+`failover_timeout_secs` (5, and at least 4), the replica proposes to take its place. This is the setting
+of the primary: it writes it to the log of the cluster when it begins to serve its replicas, so
+everybody goes by the same time. Three things have to be true:
 
 - Its copy is complete. How old it is does not matter, unless `replica_max_lag` says so. That is a
   number of changes that may be missing, and 0, the default, means that there is no limit.

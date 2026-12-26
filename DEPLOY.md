@@ -88,7 +88,7 @@ pass `--metrics-addr off`.
 | `cluster_mode` | `IRONCACHE_CLUSTER_MODE` | `static` (default), `raft`, or `shard-owners` (see note below) |
 | `cluster_announce_id` | `IRONCACHE_CLUSTER_ANNOUNCE_ID` | this node's stable 40-hex id |
 | `cluster_topology.nodes` | (TOML only) | the peer list + slot ownership |
-| `failover_timeout_secs` | `IRONCACHE_FAILOVER_TIMEOUT_SECS` | a replica takes the place of its primary when that has said nothing for so many seconds (default 5; less than 4 count as 4). It serves reads until its copy is twice as old. A primary with replicas that hears nothing from the majority of the nodes stops one second earlier. Give all nodes the same value |
+| `failover_timeout_secs` | `IRONCACHE_FAILOVER_TIMEOUT_SECS` | if this node is a primary and says nothing for so many seconds, one of its replicas takes its place (default 5; less than 4 count as 4). If it hears nothing from the majority of the nodes, it stops one second earlier. As a replica it serves reads until its copy is twice as old. The nodes may have different values: that of the primary counts |
 | `replica_max_lag` | `IRONCACHE_REPLICA_MAX_LAG` | how many changes a replica may lack for these two things (default 0 = that does not matter) |
 | `min_replicas_to_write` | `IRONCACHE_MIN_REPLICAS_TO_WRITE` | a primary refuses writes if fewer replicas than this have a recent copy (default 0 = off) |
 | `min_replicas_max_lag` | `IRONCACHE_MIN_REPLICAS_MAX_LAG` | how old such a copy may be, in seconds (default 10; 0 switches the check off) |

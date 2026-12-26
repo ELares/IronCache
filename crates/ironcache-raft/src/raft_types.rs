@@ -295,6 +295,10 @@ pub enum ConfigCmd {
         node: String,
         /// The number of the run.
         run: u64,
+        /// For how long the others wait before one of its replicas may take its place, if they hear nothing from it any
+        /// more, in milliseconds. The primary itself stops a little before that. Because this is in the log, everybody
+        /// goes by the same time.
+        patience: u64,
     },
     /// A replica of single slots, as versions before ADR-0036 knew it. Nobody proposes it any more; it is
     /// read from the logs of those versions, and makes `node` a replica of the node that owns the first of

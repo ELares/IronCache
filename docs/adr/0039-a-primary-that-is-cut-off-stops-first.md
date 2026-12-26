@@ -95,3 +95,19 @@ own before that time is over.**
 - The entry for a failover says whether the replica acts on its own, and the messages
   between the nodes of a cluster with replicas have one more part. ADR-0036 says what a
   new kind of entry means for upgrades.
+
+## Amendment (2026-12-25): the time of the primary counts for everybody
+
+At first every node said its own `failover_timeout_secs` with its messages, and a primary
+went by the shortest one that it had heard of. With different settings that left a gap: a
+primary that had only just begun did not know yet that another node had a shorter one, so
+it went on when the others did not wait for it any more.
+
+Now the time is in the log of the cluster. A primary names its own `failover_timeout_secs`
+in the entry with which it begins to serve its replicas (ADR-0038). It goes by that once it
+has applied the entry itself, and by 4 seconds before. The leader and the replicas wait for
+as long as the entry says. A leader that has just been elected agrees to nothing before it
+has committed an entry of its own, because only then it has applied everything that was
+decided before.
+
+So the nodes may have different settings, and that of the primary counts.

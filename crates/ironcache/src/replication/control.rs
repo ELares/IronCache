@@ -71,10 +71,6 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
     let Some(raft) = &shard.ctx.raft else { return };
     let boot = &shard.ctx.boot;
     let replication = &shard.replication;
-    let limits = Limits {
-        silence: boot.failover_timeout(),
-        lag: boot.replica_max_lag,
-    };
     let needs_replicas = boot.min_replicas_to_write > 0 && boot.min_replicas_max_lag > 0;
     let most_age = Duration::from_secs(boot.min_replicas_max_lag);
     let mut quiet = Quiet::new();
@@ -90,6 +86,10 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
         let role = shard.map.role();
         let primary = role.primary.as_ref();
         let run = primary.and_then(|primary| shard.map.run_of(&primary.id));
+        let limits = Limits {
+            silence: primary.map_or(Duration::MAX, |its| shard.map.patience_of(&its.id)),
+            lag: boot.replica_max_lag,
+        };
         let own = replication.own(role.number);
         let seen = own.map(|copy| Seen {
             silence: copy.silence(now),
@@ -153,7 +153,7 @@ struct Seen {
 /// When a replica takes the place of its primary.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
-    /// It has heard nothing for so long.
+    /// It has heard nothing for so long. The primary itself says how long that is.
     silence: Duration,
     /// Its copy lacks no more changes than this. 0: that does not matter.
     lag: u64,

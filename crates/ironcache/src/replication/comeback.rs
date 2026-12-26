@@ -79,11 +79,13 @@ pub(super) async fn run(shard: Rc<Shard>, applied: Arc<SlotMap>) {
     }
 }
 
-/// This node serves with its present run.
+/// This node serves with its present run, and the others wait for it as long as its own setting says.
 fn serves(shard: &Shard) -> ConfigCmd {
+    let patience = shard.ctx.boot.failover_timeout().as_millis();
     ConfigCmd::Serves {
         node: shard.map.me().id.into(),
         run: shard.replication.run(),
+        patience: u64::try_from(patience).unwrap_or(u64::MAX),
     }
 }
 

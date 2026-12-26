@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Raft determinism seams split out of `lib.rs` (#625): the `RaftRng` random-draw seam and the `StateMachine` apply seam plus its `CountingSm` test impl. Behavior-preserving relocation; re-exported from the crate root.
 
+use core::time::Duration;
+
 use crate::LogEntry;
 
 // ---------------------------------------------------------------------------
@@ -106,6 +108,18 @@ pub trait StateMachine {
     fn replaces_me(&self, entry: &LogEntry) -> bool {
         let _ = entry;
         false
+    }
+
+    /// For how long the cluster waits for the primary `node`, if it says nothing any more, before one of its replicas may
+    /// take its place. The adapter asks this and [`StateMachine::my_patience`]; they make no difference for the engine.
+    fn patience_of(&self, node: &str) -> Duration {
+        let _ = node;
+        Duration::MAX
+    }
+
+    /// For how long this node may go on as a primary without contact with the others.
+    fn my_patience(&self) -> Duration {
+        Duration::MAX
     }
 }
 
