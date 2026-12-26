@@ -20,9 +20,12 @@ use ironcache_server::{
     ConnState, Request, acl_resolve_if_stale, is_logged_out, request_is_write_for_pause,
 };
 use std::cell::{Cell, RefCell};
+use std::future::poll_fn;
+use std::io;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -159,7 +162,8 @@ impl<C: Connection> ClientSide<'_, C> {
     ///
     /// It is closed as well if the client would hear of a write now, and another node may have taken the place of this one
     /// since then, perhaps without that write. A machine that stands still for a while does not notice it. So nothing is
-    /// sent then, as if this node had crashed, and the client knows that it does not know.
+    /// sent then, as if this node had crashed, and the client knows that it does not know. If that happens while a long
+    /// reply is on its way, the rest of it is not sent any more.
     ///
     /// A client may send any number of commands before it reads the first reply. So what it sends in the
     /// meantime is taken in. If it does not read at all, `timeout` counts.
@@ -192,13 +196,17 @@ impl<C: Connection> ClientSide<'_, C> {
             arrived: &has_arrived,
         };
         let out = std::mem::take(self.out);
-        // This has to be the last thing before the replies are gone.
-        let wrote_as = self.conn.wrote_as.take();
-        if wrote_as.is_some_and(|role| !self.ctx.still_has_role(role)) {
-            return false;
-        }
+        let (ctx, wrote_as) = (self.ctx, self.conn.wrote_as.take());
+        let may_be_lost = || wrote_as.is_some_and(|role| !ctx.still_has_role(role));
         let sent = {
-            let mut sending = pin!(self.stream.send(out, large, meanwhile));
+            let mut all = pin!(self.stream.send(out, large, meanwhile));
+            // This look has to be the last thing before the next part of the replies is gone.
+            let mut sending = poll_fn(|cx| {
+                if may_be_lost() {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+                }
+                all.as_mut().poll(cx)
+            });
             let mut is_slow = false;
             loop {
                 let must_look = async {

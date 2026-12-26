@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
-use crate::coordinator::{ShardReply, ShardWork};
+use crate::coordinator::{Inbox, ShardReply, ShardWork};
 use crate::test_shard::{on_a_shard, run, until};
 use crate::test_support::{
     PRIMARY, REPLICA, context_of, link_to_primary, one_of_two, one_of_two_with_raft,
@@ -2027,6 +2027,20 @@ fn meet_id_learn_falls_back_to_synth_on_unreachable_peer() {
     );
 }
 
+/// A client of the shard `home`, and the task that serves it.
+async fn connect_to(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    home: ShardId,
+) -> (TokioTcpStream, tokio::task::JoinHandle<()>) {
+    let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TokioTcpStream::connect(listener.local_addr().unwrap()).await;
+    let stream = ClientStream::plain(listener.accept().await.unwrap().0);
+    let (proto, stop) = (ProtoVersion::Resp2, Arc::default());
+    let serving = serve_connection(stream, home, ctx.clone(), proto, inbox.clone(), None, stop);
+    (client.unwrap(), tokio::task::spawn_local(serving))
+}
+
 /// What a client is sent for `commands`, up to the reply to a `PING` that it sends afterwards. Or it is cut off before
 /// that.
 ///
@@ -2046,15 +2060,7 @@ fn is_sent(
         let (inbox, mut shards) = coordinator::build_inboxes(2);
         let mut other = shards.pop().unwrap();
         let home = ShardId { index: 0, total: 2 };
-        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = TokioTcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let stream = ClientStream::plain(listener.accept().await.unwrap().0);
-        let (proto, stop) = (ProtoVersion::Resp2, Arc::default());
-        let to_all = inbox.clone();
-        let serving = serve_connection(stream, home, ctx.clone(), proto, to_all, None, stop);
-        let serving = tokio::task::spawn_local(serving);
+        let (mut client, serving) = connect_to(&ctx, &inbox, home).await;
         client.write_all(commands.as_bytes()).await.unwrap();
 
         if let Some(value) = answer {
@@ -2123,5 +2129,38 @@ fn nobody_hears_of_a_write_that_may_be_lost_by_then() {
         let refused = is_sent("GET b\r\nSET a 1\r\n", happens, error.clone());
         let expected = "$-1\r\n-CLUSTERDOWN The cluster is down\r\n+PONG\r\n";
         assert_eq!(refused, expected);
+    }
+}
+
+/// A long reply goes out in parts, whenever the client has read something.
+#[test]
+fn nobody_hears_the_rest_of_it_either() {
+    const LENGTH: usize = 30 << 20;
+    for (has_trouble, command) in [
+        (false, "GETDEL b\r\n"),
+        (true, "GETDEL b\r\n"),
+        (true, "GET b\r\n"),
+    ] {
+        let (ctx, raft) = one_of_two_with_raft(PRIMARY);
+        raft.cut_off_for_test(false);
+        on_a_shard(ctx, move |ctx| async move {
+            let (inbox, _shard) = coordinator::build_inboxes(1);
+            let long = "x".repeat(LENGTH);
+            assert_eq!(run(&ctx, 0, &format!("SET b {long}")), Some(true));
+            let home = ShardId { index: 0, total: 1 };
+            let (mut client, serving) = connect_to(&ctx, &inbox, home).await;
+            client.write_all(command.as_bytes()).await.unwrap();
+            let mut sent = vec![0; 10];
+            client.read_exact(&mut sent).await.unwrap();
+            raft.cut_off_for_test(has_trouble);
+            let all = format!("${LENGTH}\r\n{long}\r\n").into_bytes();
+            while sent.len() < all.len() && client.read_buf(&mut sent).await.is_ok_and(|n| n > 0) {}
+            assert!(all.starts_with(&sent));
+            let is_whole = sent.len() == all.len();
+            let is_write = command.starts_with("GETDEL");
+            assert_eq!(is_whole, !(is_write && has_trouble), "{}", sent.len());
+            drop(client);
+            serving.await.unwrap();
+        });
     }
 }
