@@ -64,7 +64,7 @@
 //!
 //! - A process that stands still exactly between its last look at its contact and the system call that sends the reply.
 //!   A command looks before it runs. If it has written something, the connection looks once more before the client hears
-//!   of it.
+//!   of it, and before each part of a long reply.
 //! - A clock that stands still, for example because a virtual machine is suspended.
 //! - Failovers that somebody asks for, if the primary can't be reached: it goes on until it hears of it, or
 //!   until its time is over.

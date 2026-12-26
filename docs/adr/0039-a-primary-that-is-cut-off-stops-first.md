@@ -129,3 +129,14 @@ second look and the system call that sends the reply.
 
 There is another gap that this record has not named: `CLUSTER FORGET` of one of two nodes
 that vote. If that one is alive, but can't be reached, it does not hear of it, and goes on.
+
+## Amendment (2026-12-26): and again before each part of a long reply
+
+A reply that is too long for the buffers of the connection goes out in parts, whenever the
+client has read something. The amendment before this one looks only before the first part.
+So if a client took 5,000 elements off a list, and the primary stood still while the client
+was still reading, the client got the rest of them after the failover, too. The new primary
+still had all of these elements, and gave them to somebody else once more.
+
+Now the primary looks before each part. A client that has got only a part of a reply sees
+that the connection breaks off, as after a crash.
