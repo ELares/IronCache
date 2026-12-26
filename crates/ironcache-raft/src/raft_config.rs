@@ -37,7 +37,7 @@ pub struct RaftConfig {
     /// frame approaches the cluster-bus max-frame length (a multi-hundred-MB snapshot would
     /// otherwise be one giant frame + a memory spike on both ends). MUST be well under the
     /// bus frame bound (`ironcache_runtime::MAX_CLUSTER_FRAME_LEN`); the default
-    /// [`DEFAULT_SNAPSHOT_CHUNK_BYTES`] is a few hundred KB, which is. A function of the
+    /// [`DEFAULT_SNAPSHOT_CHUNK_BYTES`] is. A function of the
     /// snapshot bytes + this constant only, so chunk boundaries are fully DETERMINISTIC (no
     /// time / RNG) and replay identically. A value at or above the snapshot size sends the
     /// whole snapshot in one chunk (byte-equivalent to the pre-PROD-9 path); `0` is treated
@@ -74,14 +74,16 @@ pub struct RaftConfig {
 pub const DEFAULT_SNAPSHOT_THRESHOLD: u64 = 0;
 
 /// The default PROD-9 chunked-InstallSnapshot chunk size ([`RaftConfig::snapshot_chunk_bytes`]):
-/// 256 KiB. Comfortably under the cluster-bus max-frame length
+/// 64 KiB. Comfortably under the cluster-bus max-frame length
 /// (`ironcache_runtime::MAX_CLUSTER_FRAME_LEN`, 512 MiB) with room for the chunk's framing
-/// overhead, while large enough that a typical config snapshot (the `SlotMap`'s committed
-/// state) ships in one or two chunks. It is a pure framing parameter -- the installed state
+/// overhead. Everything else that the leader says waits behind a chunk, and it steps down if it
+/// has no answer from a majority within an election timeout. So on a slow link a chunk must not
+/// take that long. A config snapshot (the `SlotMap`'s committed state, less than a megabyte)
+/// still takes no more than about 15 round trips. It is a pure framing parameter -- the installed state
 /// is byte-identical at any value -- so the DST sweep, which exercises both the single-chunk
 /// (snapshot smaller than this) and multi-chunk (a small override) paths, converges to the
 /// same state machine regardless.
-pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
+pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
 
 impl Default for RaftConfig {
     fn default() -> Self {

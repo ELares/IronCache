@@ -619,7 +619,8 @@ pub enum RaftMsg {
     /// - On a buffered non-final chunk the follower replies `installed == false` and
     ///   `next_offset == ` its accumulated length, so the leader sends the next chunk from
     ///   there.
-    /// - On the final chunk (`done`) the follower installs and replies `installed == true`;
+    /// - On the final chunk (`done`) the follower installs and replies `installed == true`, and
+    ///   on any chunk if it has committed all that the snapshot stands for already;
     ///   the leader then advances this follower's `match_index`/`next_index` from the
     ///   echoed `last_included_index`.
     /// - On a REJECTED chunk (a stale-term retransmit, or one that did not arrive at the
@@ -642,9 +643,10 @@ pub enum RaftMsg {
         /// [`RaftMsg::InstallSnapshot`] request. On an `installed` reply the leader advances
         /// this follower's markers from exactly that index (and never past it).
         last_included_index: u64,
-        /// PROD-9: `true` only on the reply to the FINAL (`done`) chunk, i.e. the snapshot
-        /// was fully received and installed. `false` for a buffered-but-incomplete chunk or
-        /// a rejected one (the leader advances no replication marker then).
+        /// PROD-9: `true` if the follower has everything that the snapshot stands for: this was the
+        /// FINAL (`done`) chunk, or it had all of that before. `false` for a
+        /// buffered-but-incomplete chunk or a rejected one (the leader advances no replication
+        /// marker then).
         installed: bool,
         /// PROD-9: the byte offset the follower NEXT expects for this snapshot transfer
         /// (its accumulated received length), so the leader sends the next chunk from

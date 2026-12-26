@@ -127,6 +127,12 @@ mechanics (#75).
 - A follower that has another log than its leader says where the two may still be the same. So the leader finds that place
   with one question for each term in which they differ, not with one for each entry. What is committed is the same in every
   log, and a follower never writes it again, however old the message is that it gets.
+- A follower may lack entries that are not in the log of the leader any more. It gets the snapshot instead, in pieces of
+  `raft_snapshot_chunk_bytes`. There is only one piece on its way at a time, and the next one goes out when it is
+  confirmed. Meanwhile all that the leader sends is an empty message with every heartbeat. If the follower answers these
+  but has not confirmed the piece within the shortest election timeout, the piece is lost, and it is sent again. On a slow
+  link all other messages wait behind a piece. That is why it is small: a leader that hears nothing from a majority for a
+  second gives up.
 - Who the members are is in the log. The part of the log that a snapshot stands for is gone, so the snapshot names them,
   too, in the same file as the state. If these were two files, a node that went down in between would go on with a list
   that nobody else has, and count other majorities.

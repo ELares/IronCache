@@ -5297,7 +5297,7 @@ struct SnapshotCatchupOpts {
     chunk_bytes: usize,
     /// When true, assert the leader's snapshot exceeds the chunk size (so the catch-up
     /// genuinely spans several chunks). Set by the multi-chunk variants; the default
-    /// single-chunk run (chunk size 256 KiB > the tiny config snapshot) leaves it false.
+    /// single-chunk run (chunk size 64 KiB > the tiny config snapshot) leaves it false.
     expect_multi_chunk: bool,
     /// When true, the laggard's link is repeatedly RE-PARTITIONED during the catch-up so
     /// chunks in flight to it are DROPPED and the leader must resume the transfer from the
@@ -5424,7 +5424,7 @@ fn run_snapshot_catchup_gate_with(
     // PROD-9: when a multi-chunk transfer is requested, the leader's snapshot MUST be larger
     // than the chunk size, so catching up the laggard genuinely takes several chunks (the
     // multi-chunk path is actually exercised, not just configured). The default single-chunk
-    // run uses a 256 KiB chunk that dwarfs the tiny config snapshot, so it does NOT assert this.
+    // run uses a 64 KiB chunk that dwarfs the tiny config snapshot, so it does NOT assert this.
     if opts.expect_multi_chunk {
         let snap_len = cluster.snapshot_len(leader);
         assert!(
@@ -5704,7 +5704,7 @@ fn node_crash_restores_identical_applied_state_from_snapshot_and_tail() {
     // show BEFORE the tail re-applies.
     let snapshot_only_owners = {
         let mut sm = ConfigSm::seed(NodeId(1));
-        sm.restore(&node.storage().load_snapshot().expect("snapshot").1);
+        sm.restore(node.storage().load_snapshot().expect("snapshot").1);
         let map = sm.map();
         let nodes = map.nodes();
         let mut out = BTreeMap::new();
@@ -5827,7 +5827,7 @@ fn install_snapshot_resp_does_not_over_advance_match_index_on_second_compaction(
     // the InstallSnapshot branch), and confirm that is what goes on the wire.
     leader.next_index.insert(NodeId(2), 1);
     let mut out = Effects::new();
-    leader.send_append_entries_to(NodeId(2), &mut out);
+    leader.send_append_entries_to(NodeId(2), now, &mut out);
     let sent_k = out.sends.iter().find_map(|(to, m)| match m {
         RaftMsg::InstallSnapshot {
             last_included_index,
@@ -6102,83 +6102,240 @@ fn chunked_install_stale_term_chunk_is_rejected_without_buffering() {
     );
 }
 
-#[test]
-fn leader_slices_snapshot_into_bounded_chunks() {
-    // PROD-9 LEADER SLICING: a single-voter leader with a snapshot larger than the chunk
-    // size, asked to catch up a lagging peer, emits the FIRST bounded chunk (offset 0,
-    // data.len() == chunk size, done == false). The chunk is strictly under the bus frame
-    // bound, and a follow-up resp advances to the next chunk.
+/// A leader in term 3 whose log begins after entry 6. Its snapshot has 10 bytes and goes over in pieces of 4, and node 2
+/// needs it.
+fn leader_with_a_snapshot() -> RaftNode<MemStorage> {
     let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2)].into_iter().collect();
     let mut storage = MemStorage::new();
     storage.set_current_term(3);
-    // A snapshot of 10 bytes; chunk size 4 -> chunks of [4,4,2].
-    storage.save_snapshot(
-        SnapshotMeta {
-            last_included_index: 6,
-            last_included_term: 3,
-        },
-        &Members::of(voters.clone()),
-        b"0123456789",
-    );
-    storage.compact_to(6);
     let config = RaftConfig {
         snapshot_chunk_bytes: 4,
+        check_quorum: false,
         ..RaftConfig::default()
     };
     let mut leader = RaftNode::new(NodeId(1), voters, storage, config);
     leader.role = Role::Leader;
-    leader.next_index.insert(NodeId(2), 1); // below the snapshot -> InstallSnapshot path
+    has_a_snapshot(&mut leader, 6);
+    leader.next_index.insert(NodeId(2), 1);
     leader.match_index.insert(NodeId(2), 0);
+    leader
+}
 
+/// Its log now begins after the entry `index`.
+fn has_a_snapshot(node: &mut RaftNode<MemStorage>, index: u64) {
+    let meta = SnapshotMeta {
+        last_included_index: index,
+        last_included_term: 3,
+    };
+    let members = node.members.clone();
+    node.storage.save_snapshot(meta, &members, b"0123456789");
+    node.storage.compact_to(index);
+    node.commit_index = index;
+    node.last_applied = index;
+}
+
+/// What a leader sends to node 2 when `event` happens after so many milliseconds.
+fn sends(
+    leader: &mut RaftNode<MemStorage>,
+    after: u64,
+    event: impl FnOnce(&mut RaftNode<MemStorage>, Monotonic, &mut Effects),
+) -> Vec<RaftMsg> {
+    let now = Monotonic::from_since_origin(Duration::from_millis(after));
     let mut out = Effects::new();
-    leader.send_append_entries_to(NodeId(2), &mut out);
-    let (offset, len, done) = out
-        .sends
-        .iter()
-        .find_map(|(to, m)| match m {
-            RaftMsg::InstallSnapshot {
-                offset, data, done, ..
-            } if *to == NodeId(2) => Some((*offset, data.len(), *done)),
-            _ => None,
-        })
-        .expect("the leader must ship a chunked InstallSnapshot");
-    assert_eq!(offset, 0, "the first chunk starts at offset 0");
-    assert_eq!(len, 4, "the chunk is bounded by snapshot_chunk_bytes (4)");
-    assert!(
-        !done,
-        "a 10-byte snapshot at chunk size 4 is not done on the first chunk"
-    );
-    // The chunk size (and thus every chunk) is bounded by the config knob, which production
-    // sets well under the cluster-bus frame bound; the adapter codec asserts the frame-bound
-    // relationship directly (the engine stays pure and never imports the runtime constant).
-    assert!(
-        len <= config.snapshot_chunk_bytes,
-        "each chunk is bounded by the chunk size"
-    );
+    event(leader, now, &mut out);
+    let to_node_2 = |(to, msg)| (to == NodeId(2)).then_some(msg);
+    out.sends.into_iter().filter_map(to_node_2).collect()
+}
 
-    // The leader tracks per-follower progress; an ack at offset 4 ships the next chunk.
-    let mut out2 = Effects::new();
-    leader.on_message(
-        Monotonic::from_since_origin(Duration::ZERO),
-        &mut ZeroRng,
-        NodeId(2),
-        RaftMsg::InstallSnapshotResp {
-            term: 3,
-            last_included_index: 6,
-            installed: false,
-            next_offset: 4,
-        },
-        &mut out2,
-    );
-    let next_offset = out2.sends.iter().find_map(|(to, m)| match m {
-        RaftMsg::InstallSnapshot { offset, .. } if *to == NodeId(2) => Some(*offset),
-        _ => None,
-    });
-    assert_eq!(
+fn beats(leader: &mut RaftNode<MemStorage>, now: Monotonic, out: &mut Effects) {
+    leader.on_timer(now, &mut ZeroRng, HEARTBEAT, out);
+}
+
+/// Node 2 answers its leader.
+fn answers(msg: RaftMsg) -> impl FnOnce(&mut RaftNode<MemStorage>, Monotonic, &mut Effects) {
+    |leader, now, out| leader.on_message(now, &mut ZeroRng, NodeId(2), msg, out)
+}
+
+/// It has the same entries as its leader up to `match_index`. (0: all that it has taken is an empty message.)
+fn has(match_index: u64) -> RaftMsg {
+    RaftMsg::AppendEntriesResp {
+        term: 3,
+        success: true,
+        match_index,
+    }
+}
+
+/// It has taken a piece of the snapshot up to the entry `index`, and goes on at `next_offset`.
+fn goes_on(index: u64, next_offset: u64) -> RaftMsg {
+    RaftMsg::InstallSnapshotResp {
+        term: 3,
+        last_included_index: index,
+        installed: false,
         next_offset,
-        Some(4),
-        "the next chunk continues from the acked offset"
+    }
+}
+
+/// The piece of the snapshot up to the entry `index` that begins at `offset`.
+fn piece(index: u64, offset: u64) -> RaftMsg {
+    let from = usize::try_from(offset).unwrap();
+    let data = &b"0123456789"[from..];
+    RaftMsg::InstallSnapshot {
+        term: 3,
+        leader_id: NodeId(1),
+        last_included_index: index,
+        last_included_term: 3,
+        offset,
+        data: data[..data.len().min(4)].to_vec(),
+        done: data.len() <= 4,
+        members: Members::of([NodeId(1), NodeId(2)].into_iter().collect()),
+    }
+}
+
+/// Only says that there is a leader, and that it has committed so many entries.
+fn sign_of_life(leader_commit: u64) -> RaftMsg {
+    RaftMsg::AppendEntries {
+        term: 3,
+        leader: NodeId(1),
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: Vec::new(),
+        leader_commit,
+    }
+}
+
+#[test]
+fn only_one_piece_of_a_snapshot_is_on_its_way() {
+    let leader = &mut leader_with_a_snapshot();
+    let proposes = |leader: &mut RaftNode<MemStorage>, now, out: &mut Effects| {
+        let index = leader.propose(EntryPayload::Noop, now, &mut ZeroRng, out);
+        assert_eq!(index, Some(7));
+    };
+
+    // Whatever happens meanwhile, it is not sent again. If the other node says nothing at all, it may not even be there.
+    assert_eq!(sends(leader, 0, beats), [piece(6, 0)]);
+    for after in (50..500).step_by(50) {
+        assert_eq!(sends(leader, after, beats), [sign_of_life(6)]);
+    }
+    assert_eq!(sends(leader, 500, proposes), [sign_of_life(6)]);
+
+    // The next one goes out as soon as this one is there, and also only once.
+    assert_eq!(sends(leader, 510, answers(goes_on(6, 4))), [piece(6, 4)]);
+    assert_eq!(sends(leader, 520, answers(goes_on(6, 4))), []);
+    assert_eq!(sends(leader, 530, beats), [sign_of_life(6)]);
+    assert_eq!(sends(leader, 540, answers(has(0))), []);
+
+    // The other node goes on answering, but not to this piece. So it is lost.
+    let late = 510 + 150;
+    assert_eq!(sends(leader, late, answers(has(0))), [piece(6, 4)]);
+    assert_eq!(sends(leader, late, answers(has(0))), []);
+    assert_eq!(sends(leader, late + 50, beats), [sign_of_life(6)]);
+
+    // The other node was started again, and has forgotten the beginning.
+    assert_eq!(sends(leader, 800, answers(goes_on(6, 0))), [piece(6, 0)]);
+    assert_eq!(sends(leader, 810, answers(goes_on(6, 4))), [piece(6, 4)]);
+    assert_eq!(sends(leader, 820, answers(goes_on(6, 8))), [piece(6, 8)]);
+
+    // It has everything now, and goes on with the log.
+    let has_it = RaftMsg::InstallSnapshotResp {
+        term: 3,
+        last_included_index: 6,
+        installed: true,
+        next_offset: 0,
+    };
+    let sent = sends(leader, 830, answers(has_it));
+    assert!(
+        matches!(&sent[..], [RaftMsg::AppendEntries { prev_log_index: 6, prev_log_term: 3, entries, .. }] if entries.len() == 1),
+        "{sent:?}"
     );
+}
+
+#[test]
+fn a_newer_snapshot_goes_over_from_its_beginning() {
+    let leader = &mut leader_with_a_snapshot();
+    assert_eq!(sends(leader, 0, beats), [piece(6, 0)]);
+    assert_eq!(sends(leader, 10, answers(goes_on(6, 4))), [piece(6, 4)]);
+    has_a_snapshot(leader, 8);
+    // What the other node says about the older one is of no use any more.
+    assert_eq!(sends(leader, 20, answers(goes_on(6, 8))), []);
+    assert_eq!(sends(leader, 50, beats), [piece(8, 0)]);
+    assert_eq!(sends(leader, 60, answers(goes_on(6, 8))), []);
+    assert_eq!(sends(leader, 70, answers(goes_on(8, 4))), [piece(8, 4)]);
+    assert_eq!(sends(leader, 100, beats), [sign_of_life(8)]);
+    // It has all of it from somewhere else.
+    assert_eq!(sends(leader, 1000, answers(has(8))), []);
+    let sent = sends(leader, 1010, beats);
+    assert!(
+        matches!(
+            sent[..],
+            [RaftMsg::AppendEntries {
+                prev_log_index: 8,
+                ..
+            }]
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_new_leader_sends_a_snapshot_from_its_beginning() {
+    let leader = &mut leader_with_a_snapshot();
+    assert_eq!(sends(leader, 0, beats), [piece(6, 0)]);
+    assert_eq!(sends(leader, 10, answers(goes_on(6, 4))), [piece(6, 4)]);
+
+    // Somebody else has led since then, and now it is this node again.
+    let lacks_all = |term| RaftMsg::AppendEntriesResp {
+        term,
+        success: false,
+        match_index: 0,
+    };
+    assert_eq!(sends(leader, 20, answers(lacks_all(4))), []);
+    assert!(!leader.is_leader());
+    let times_out = |node: &mut RaftNode<MemStorage>, now, out: &mut Effects| {
+        node.on_timer(now, &mut ZeroRng, ELECTION_TIMEOUT, out);
+    };
+    let term = 5;
+    let vote_granted = true;
+    sends(leader, 500, times_out);
+    sends(
+        leader,
+        510,
+        answers(RaftMsg::PreVoteResp { term, vote_granted }),
+    );
+    sends(
+        leader,
+        520,
+        answers(RaftMsg::RequestVoteResp { term, vote_granted }),
+    );
+    assert!(leader.is_leader() && leader.current_term() == term);
+    let sent = sends(leader, 530, answers(lacks_all(term)));
+    assert!(
+        matches!(
+            sent[..],
+            [RaftMsg::InstallSnapshot {
+                term: 5,
+                offset: 0,
+                ..
+            }]
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn nobody_needs_a_snapshot_of_what_is_there_already() {
+    let (mut node, now) = chunk_rx_follower(3);
+    let mut takes = |offset, data: &[u8], done| {
+        let (_, index, installed, next) =
+            deliver_chunk(&mut node, now, 3, 6, 3, offset, data.to_vec(), done);
+        assert_eq!(index, 6);
+        (installed, next)
+    };
+    assert_eq!(takes(0, b"01", false), (false, 2));
+    assert_eq!(takes(2, b"23", true), (true, 0));
+    // The answer was lost, so the leader sends the last piece again. That must not begin everything anew.
+    assert_eq!(takes(2, b"23", true), (true, 0));
+    // Or it does not know better from the beginning.
+    assert_eq!(takes(0, b"01", false), (true, 0));
 }
 
 // =====================================================================
