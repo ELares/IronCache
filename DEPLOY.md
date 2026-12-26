@@ -113,7 +113,10 @@ behind the cluster-aware benchmark numbers. Its constraints are enforced at boot
 count), is REJECTED with the io_uring runtime (per-shard listeners are a follow-up
 there), and is incompatible with systemd socket activation (it needs N self-bound
 ports, but activation passes one inherited socket -- the bootstrap refuses the
-combo, `bind_shard_owner_listeners` in `ironcache-runtime`).
+combo, `bind_shard_owner_listeners` in `ironcache-runtime`). The address in `bind` is the
+one at which clients are told to find the shards. With `bind = "0.0.0.0"` that is
+`127.0.0.1`, which only works on the machine itself (there is a warning in the log). For
+clients on other machines, set `bind` to the address that they use.
 
 A documented single-node template with one comment per field is at
 [`deploy/ironcache.example.toml`](deploy/ironcache.example.toml); copy it and edit the values.
@@ -739,7 +742,8 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
   that only `CLUSTER MEET` and `CLUSTER FORGET` change it. So the topology has to be the
   same on all nodes when the cluster begins. Later on it only says where the nodes are.
   Peer DNS is resolved LAZILY at dial time, so a peer that is not up yet does not
-  abort another node's boot -- the others try again and again. (If a topology declares
+  abort another node's boot -- the others try again and again. If a name has an IPv4 and
+  an IPv6 address, both are tried, the IPv4 one first. (If a topology declares
   NO slots at all, slot ownership is established entirely by runtime `CLUSTER
   ADDSLOTS` / `SETSLOT` proposals. A key whose slot no node has is refused with
   `-CLUSTERDOWN Hash slot not served`.)
