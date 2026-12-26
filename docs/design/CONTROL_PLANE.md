@@ -120,6 +120,9 @@ mechanics (#75).
 - A follower that has another log than its leader says where the two may still be the same. So the leader finds that place
   with one question for each term in which they differ, not with one for each entry. What is committed is the same in every
   log, and a follower never writes it again, however old the message is that it gets.
+- Who the members are is in the log. The part of the log that a snapshot stands for is gone, so the snapshot names them,
+  too, in the same file as the state. If these were two files, a node that went down in between would go on with a list
+  that nobody else has, and count other majorities.
 - A new leader changes the members only once something of its own term is committed. Before that it may not know of a change
   that an older leader had begun.
 - If there are replicas, every message has one more part: when it was sent, and the last such time that has come from
@@ -138,7 +141,7 @@ mechanics (#75).
   in the topology instead; the two schemes are incompatible.
 - Raft-mode is therefore FRESH-CLUSTER-ONLY across that scheme change. A node
   persists its committed configuration baseline plus log under
-  `<data_dir>/ironcache-raft-<bus-port>.log` (and its `.cfg` / `.snap` sidecars).
+  `<data_dir>/ironcache-raft-<bus-port>.log` (and its `.snap` sidecar).
   If a node that persisted committed state under the OLD scheme were upgraded
   in place, it would, on restart, recompute ids that no longer match the persisted
   committed config -- it would not be in its own committed voter set, causing

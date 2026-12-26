@@ -84,11 +84,13 @@ use ironcache_env::Monotonic;
 
 // Split-out modules (#625): pure relocations of what were inline definitions. Each is re-exported
 // from this crate root so every existing `ironcache_raft::X` and in-crate path resolves unchanged.
+mod members;
 mod raft_config;
 mod raft_effects;
 mod raft_sm;
 mod raft_storage;
 mod raft_types;
+pub use members::Members;
 pub use raft_config::*;
 pub use raft_effects::*;
 pub use raft_sm::*;
@@ -118,10 +120,8 @@ struct InstallSnapshotArgs {
     data: Vec<u8>,
     /// PROD-9: `true` on the last chunk (install on this chunk only).
     done: bool,
-    /// HA-3d: the config baseline voter set as of `last_included_index`.
-    voters: BTreeSet<NodeId>,
-    /// HA-3d: the config baseline learner set as of `last_included_index`.
-    learners: BTreeSet<NodeId>,
+    /// Who the members were at `last_included_index` (HA-3d).
+    members: Members,
 }
 
 /// PROD-9 chunked-InstallSnapshot RECEIVE BUFFER: a follower's in-progress reassembly of a
@@ -143,10 +143,8 @@ struct SnapshotRx {
     last_included_index: u64,
     /// The transferring snapshot's last included term (from the first chunk).
     last_included_term: u64,
-    /// The config baseline voter set the first chunk carried (HA-3d), adopted on install.
-    voters: BTreeSet<NodeId>,
-    /// The config baseline learner set the first chunk carried (HA-3d), adopted on install.
-    learners: BTreeSet<NodeId>,
+    /// Who the members were then, as the first chunk says (HA-3d).
+    members: Members,
     /// The contiguously accumulated snapshot bytes so far (`data.len()` is the next
     /// expected chunk offset).
     data: Vec<u8>,
@@ -164,29 +162,22 @@ struct SnapshotRx {
 pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     /// This node's id.
     id: NodeId,
-    /// The current set of VOTING members (HA-3d). Counted in every majority (election
-    /// and commit). Seeded from the constructor's argument, then RECOMPUTED from the log
-    /// whenever the log changes: a node ADOPTS a new configuration the moment it APPENDS
-    /// an [`EntryPayload::ConfigChange`] entry (Raft section 6, the append-time rule that
-    /// keeps single-server changes safe). Never includes a node that is currently a
-    /// learner. May or may not include `id` (a removed leader is no longer a voter).
-    voters: BTreeSet<NodeId>,
-    /// The current set of LEARNERS (HA-3d, non-voting members in their catch-up phase).
-    /// A learner is replicated to (it receives AppendEntries / InstallSnapshot) but is
-    /// NEVER counted in any majority. Like [`voters`](RaftNode::voters), it is derived
-    /// from the log and adopted on append. A node is in AT MOST one of `voters` /
-    /// `learners` (PromoteLearner moves it from the latter to the former). Empty unless a
-    /// membership change has introduced a learner, so the default path is byte-unchanged.
-    learners: BTreeSet<NodeId>,
-    /// The CONFIGURATION BASELINE (voters, learners) as of the last snapshot point
-    /// (HA-3d). The live config is `baseline` plus every `ConfigChange` entry surviving
-    /// in the log above the snapshot. Kept so [`recompute_config_from_log`] can rebuild
-    /// the config after a truncation (which may remove `ConfigChange` entries) without
-    /// re-reading the compacted-away prefix. Seeded from the constructor's voter set
-    /// (learners empty), or from the persisted baseline on a restart-from-snapshot.
+    /// Who belongs to the cluster (HA-3d): the voters are counted in every majority (election and
+    /// commit), and the learners get the log, too, but are NEVER counted. Seeded from the constructor's
+    /// argument, then RECOMPUTED from the log whenever the log changes: a node ADOPTS a new
+    /// configuration the moment it APPENDS an [`EntryPayload::ConfigChange`] entry (Raft section 6,
+    /// the append-time rule that keeps single-server changes safe). The voters may or may not include
+    /// `id` (a removed leader is no longer a voter), and there are no learners unless a membership
+    /// change has introduced one.
+    members: Members,
+    /// Who the members were as of the last snapshot (HA-3d). The live [`members`](RaftNode::members)
+    /// are these plus every `ConfigChange` entry surviving in the log above the snapshot. Kept so
+    /// [`recompute_config_from_log`] can rebuild them after a truncation (which may remove
+    /// `ConfigChange` entries) without the compacted-away prefix. Without a snapshot these are the
+    /// voters from the constructor.
     ///
     /// [`recompute_config_from_log`]: RaftNode::recompute_config_from_log
-    config_baseline: (BTreeSet<NodeId>, BTreeSet<NodeId>),
+    config_baseline: Members,
     /// The current role (volatile; rebuilt from persistence + elections on boot).
     role: Role,
     /// Votes received in the current term while a `Candidate` (includes self).
@@ -317,7 +308,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     pub fn with_state_machine(
         id: NodeId,
         voters: BTreeSet<NodeId>,
-        storage: S,
+        mut storage: S,
         config: RaftConfig,
         mut sm: M,
     ) -> Self {
@@ -333,24 +324,22 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let (commit_index, last_applied) = match storage.load_snapshot() {
             Some((meta, data)) => {
                 sm.restore(&data);
+                // This may be all that is left to do, if the node went down right after it had saved
+                // the snapshot.
+                storage.compact_to(meta.last_included_index);
                 (meta.last_included_index, meta.last_included_index)
             }
             None => (0, 0),
         };
-        // HA-3d configuration recovery. The CONFIG BASELINE is what the surviving log's
-        // `ConfigChange` entries are replayed on top of: a persisted baseline (saved at
-        // the last snapshot, the config the compacted-away `ConfigChange` prefix
-        // produced) when one exists, else the constructor's voter set with no learners (a
-        // fresh node, or a node whose whole `ConfigChange` history is still in the log).
-        // Consume the `voters` argument here (it is the fallback baseline when nothing was
-        // persisted), so it is not needlessly cloned.
+        // HA-3d configuration recovery: the surviving log's `ConfigChange` entries are replayed on top
+        // of what the snapshot says. A node without one (a fresh node, or one whose whole
+        // `ConfigChange` history is still in the log) begins with the constructor's voters.
         let config_baseline = storage
-            .load_config_baseline()
-            .unwrap_or((voters, BTreeSet::new()));
+            .snapshot_members()
+            .unwrap_or_else(|| Members::of(voters));
         let mut node = RaftNode {
             id,
-            voters: config_baseline.0.clone(),
-            learners: config_baseline.1.clone(),
+            members: config_baseline.clone(),
             config_baseline,
             role: Role::Follower,
             votes: BTreeSet::new(),
@@ -581,8 +570,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 offset,
                 data,
                 done,
-                voters,
-                learners,
+                members,
             } => self.on_install_snapshot(
                 now,
                 rng,
@@ -594,8 +582,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                     offset,
                     data,
                     done,
-                    voters,
-                    learners,
+                    members,
                 },
                 out,
             ),
@@ -662,7 +649,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // becomes a voter the moment its log gains the AddVoter/PromoteLearner entry, after
         // which a later timeout campaigns normally). With a static voter set every node is
         // a voter, so this guard never fires and the default election path is byte-identical.
-        if !self.voters.contains(&self.id) {
+        if !self.members.voters.contains(&self.id) {
             self.arm_election_timer(rng, out);
             return;
         }
@@ -701,7 +688,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
         let last_log_index = self.storage.last_log_index();
         let last_log_term = self.storage.last_log_term();
-        for &peer in &self.voters {
+        for &peer in &self.members.voters {
             if peer != self.id {
                 out.send(
                     peer,
@@ -732,8 +719,11 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         };
         // Count only grants from CURRENT-CONFIG VOTERS (a learner that pre-grants is inert),
         // mirroring the real-election quorum in `maybe_become_leader`.
-        let needed = self.voters.len() / 2 + 1;
-        let grants = tally.iter().filter(|v| self.voters.contains(v)).count();
+        let needed = self.members.voters.len() / 2 + 1;
+        let grants = tally
+            .iter()
+            .filter(|v| self.members.voters.contains(v))
+            .count();
         if grants < needed {
             return;
         }
@@ -767,7 +757,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
         let last_log_index = self.storage.last_log_index();
         let last_log_term = self.storage.last_log_term();
-        for &peer in &self.voters {
+        for &peer in &self.members.voters {
             if peer != self.id {
                 out.send(
                     peer,
@@ -1264,8 +1254,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     fn has_quorum_contact(&self, now: Monotonic) -> bool {
         let window = self.min_election_timeout();
         // The leader counts itself if it is still a voter (a leader mid-self-removal is not).
-        let mut fresh = usize::from(self.voters.contains(&self.id));
-        for &peer in &self.voters {
+        let mut fresh = usize::from(self.members.voters.contains(&self.id));
+        for &peer in &self.members.voters {
             if peer == self.id {
                 continue;
             }
@@ -1275,7 +1265,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 }
             }
         }
-        let needed = self.voters.len() / 2 + 1;
+        let needed = self.members.voters.len() / 2 + 1;
         fresh >= needed
     }
 
@@ -1385,11 +1375,11 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // must not count toward the election quorum). With a static voter set the granted
         // votes are all from voters and `self.votes.len()` already equals the voter count,
         // so this is byte-identical to the pre-3d `self.votes.len() >= needed` check.
-        let needed = self.voters.len() / 2 + 1;
+        let needed = self.members.voters.len() / 2 + 1;
         let votes_from_voters = self
             .votes
             .iter()
-            .filter(|v| self.voters.contains(v))
+            .filter(|v| self.members.voters.contains(v))
             .count();
         if votes_from_voters < needed {
             return;
@@ -1412,7 +1402,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // PROD-9: a new leader has no in-flight chunked-snapshot transfers; clear any
         // residue so the first time it must snapshot a lagging peer it starts at offset 0.
         self.snapshot_next_offset.clear();
-        for &peer in self.voters.iter().chain(self.learners.iter()) {
+        for peer in self.members.all() {
             if peer != self.id {
                 self.next_index.insert(peer, next);
                 self.match_index.insert(peer, 0);
@@ -1425,7 +1415,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // ack. Voters only (learners are non-voting and never counted). Inert with
         // check-quorum off.
         self.quorum_contact.clear();
-        for &peer in &self.voters {
+        for &peer in &self.members.voters {
             self.quorum_contact.insert(peer, now);
         }
 
@@ -1458,13 +1448,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // Collect the peer set first so the loop can take `&mut self` per send (PROD-9:
         // a send may now update the per-peer chunked-snapshot offset). The set is the
         // voters + learners minus self, in the same deterministic order as before.
-        let peers: Vec<NodeId> = self
-            .voters
-            .iter()
-            .chain(self.learners.iter())
-            .copied()
-            .filter(|&peer| peer != self.id)
-            .collect();
+        let peers: Vec<NodeId> = self.members.all().filter(|&peer| peer != self.id).collect();
         for peer in peers {
             self.send_append_entries_to(peer, out);
         }
@@ -1545,14 +1529,10 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             return;
         };
         let term = self.storage.current_term();
-        // HA-3d: the persisted CONFIG BASELINE the snapshot reflects, so the installing
-        // follower can rebuild its configuration (its log below the snapshot is gone).
-        // Empty for a static cluster (config-inert there). Repeated on every chunk; the
+        // HA-3d: who the members were then, so the installing follower can rebuild its
+        // configuration (its log below the snapshot is gone). Repeated on every chunk; the
         // follower adopts it only on `done`.
-        let (voters, learners) = self
-            .storage
-            .load_config_baseline()
-            .unwrap_or_else(|| (BTreeSet::new(), BTreeSet::new()));
+        let members = self.config_baseline.clone();
 
         let total = data.len();
         // Clamp the offset into range (a follower can never legitimately ask past the end,
@@ -1583,8 +1563,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 offset: start as u64,
                 data: chunk,
                 done,
-                voters,
-                learners,
+                members,
             },
         );
     }
@@ -1612,12 +1591,12 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // this leader's log), counting NEITHER learners NOR a self that is no longer a
         // voter (a leader mid-self-removal). With a static voter set this is exactly
         // `voters.len()/2+1` as before, so the default path is byte-identical.
-        let majority = self.voters.len() / 2 + 1;
+        let majority = self.members.voters.len() / 2 + 1;
         // Does the leader count itself? Only if it is still a voter in the current config
         // (a leader that appended `RemoveVoter(self)` is not, and must not count itself
         // toward the very entry that removes it). It always holds its whole log, so when
         // it IS a voter it replicates every N <= last.
-        let self_is_voter = self.voters.contains(&self.id);
+        let self_is_voter = self.members.voters.contains(&self.id);
 
         // Scan from the highest index downward; the first N that satisfies both
         // clauses is the new commit index (commit is monotone, so a higher N
@@ -1633,7 +1612,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
                 // are excluded) AND its tracked match_index >= n.
                 let mut replicated = u64::from(self_is_voter);
                 for (&peer, &mi) in &self.match_index {
-                    if self.voters.contains(&peer) && mi >= n {
+                    if self.members.voters.contains(&peer) && mi >= n {
                         replicated += 1;
                     }
                 }
@@ -1667,7 +1646,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // The committed config alone does not tell. After a start it can also lack a node that joined later, until
         // the entry with which it joined is known to be committed again. The whole log has that entry.
         if self.role == Role::Leader
-            && !self.voters.contains(&self.id)
+            && !self.members.voters.contains(&self.id)
             && !self.committed_config_contains_self()
         {
             self.step_down_to_follower(out);
@@ -1678,42 +1657,37 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         }
     }
 
-    /// The CONFIGURATION (voter set, learner set) AS OF a given log index (HA-3d): the
-    /// persisted [`config_baseline`](RaftNode::config_baseline) with every
+    /// Who the members are AS OF a given log index (HA-3d): the
+    /// [`config_baseline`](RaftNode::config_baseline) with every
     /// [`EntryPayload::ConfigChange`] entry whose index is `<= index` replayed in log order
-    /// on top. Scans only the surviving log tail (the compacted-away prefix's deltas are
-    /// already folded into the baseline), so it never reads a compacted index. Indices
+    /// on top. Scans only the surviving log tail (the compacted-away prefix's changes are
+    /// already in the baseline), so it never reads a compacted index. Indices
     /// above `last_log_index` simply replay the whole surviving log; indices at or below
     /// the snapshot boundary replay nothing and return the baseline unchanged.
     ///
-    /// This is the single source of truth for "what config did index N produce", used both
-    /// to bound the COMMITTED config (`config_at(commit_index)`) and to capture the
-    /// committed config at a snapshot point (`config_at(last_included_index)`), so the two
-    /// callers can never disagree on the fold.
-    fn config_at(&self, index: u64) -> (BTreeSet<NodeId>, BTreeSet<NodeId>) {
-        let (mut voters, mut learners) = self.config_baseline.clone();
-        let start = self.storage.log_start_index();
+    /// This is the single source of truth for "what config did index N produce": for the live
+    /// config (the whole log), the COMMITTED one (`commit_index`), and the one that goes into a
+    /// snapshot (`last_included_index`), so they can never disagree on the fold.
+    fn members_at(&self, index: u64) -> Members {
+        let mut members = self.config_baseline.clone();
         let last = self.storage.last_log_index().min(index);
-        let mut idx = start;
-        while idx <= last {
-            if let Some(entry) = self.storage.entry_at(idx) {
-                if let EntryPayload::ConfigChange(change) = entry.payload {
-                    Self::apply_membership_delta(&mut voters, &mut learners, change);
-                }
+        for at in self.storage.log_start_index()..=last {
+            let payload = self.storage.entry_at(at).map(|entry| entry.payload);
+            if let Some(EntryPayload::ConfigChange(change)) = payload {
+                members.change(change);
             }
-            idx += 1;
         }
-        (voters, learners)
+        members
     }
 
     /// Whether THIS node is a voter in the COMMITTED configuration (HA-3d): the baseline
     /// plus every `ConfigChange` entry at-or-below `commit_index`. Used for the
     /// leader-self-removal step-down, which must fire only once the removing entry has
-    /// COMMITTED (the live `self.voters` already excludes self at APPEND time, which is too
-    /// early to step down). Delegates to [`config_at`](RaftNode::config_at) bounded at
+    /// COMMITTED (the live `self.members.voters` already excludes self at APPEND time, which is too
+    /// early to step down). Delegates to [`members_at`](RaftNode::members_at) bounded at
     /// `commit_index`, so it scans only the surviving committed log tail.
     fn committed_config_contains_self(&self) -> bool {
-        self.config_at(self.commit_index).0.contains(&self.id)
+        self.members_at(self.commit_index).voters.contains(&self.id)
     }
 
     /// Arm the election timer with NO rng (HA-3d step-down convenience). The leader
@@ -1814,26 +1788,25 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let last_included_index = self.last_applied;
         let last_included_term = self.storage.term_at(last_included_index);
         let data = self.sm.snapshot();
-        // HA-3d: persist the CONFIG BASELINE alongside the snapshot. The compacted-away
-        // prefix folds its `ConfigChange` deltas into this baseline, so a restart restores
-        // the config as `baseline + surviving-log ConfigChange entries`. The baseline is
-        // the COMMITTED config AS OF the compaction point, NOT the live `self.voters`:
-        // `self.voters` is derived from the ENTIRE log including UNCOMMITTED `ConfigChange`
+        // HA-3d: the snapshot also says who the members are. The compacted-away prefix's
+        // `ConfigChange` entries are only in there from now on, so a restart restores
+        // the config as `snapshot + surviving-log ConfigChange entries`. These are the members
+        // AS OF the compaction point, NOT the live `self.members`:
+        // those are derived from the ENTIRE log including UNCOMMITTED `ConfigChange`
         // entries above `last_applied` (append-time adoption), and if such an uncommitted
         // entry is later TRUNCATED (it was on a deposed leader's log) a baseline that folded
         // it could never un-adopt it -- the baseline is the recompute floor. We therefore
-        // capture `config_at(last_included_index)`; since `last_included_index ==
+        // capture `members_at(last_included_index)`; since `last_included_index ==
         // last_applied <= commit_index`, this is exactly the COMMITTED config at the
         // snapshot point. Update the in-memory baseline to match (future recomputes scan
         // only the surviving tail on top of it).
-        let baseline = self.config_at(last_included_index);
-        self.storage.save_config_baseline(&baseline.0, &baseline.1);
-        self.config_baseline = baseline;
+        self.config_baseline = self.members_at(last_included_index);
         self.storage.save_snapshot(
             SnapshotMeta {
                 last_included_index,
                 last_included_term,
             },
+            &self.config_baseline,
             &data,
         );
         self.storage.compact_to(last_included_index);
@@ -1888,8 +1861,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             offset,
             data,
             done,
-            voters,
-            learners,
+            members,
         } = args;
         self.observe_term(term, rng, out);
         let current = self.storage.current_term();
@@ -1937,8 +1909,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             self.snapshot_rx = Some(SnapshotRx {
                 last_included_index,
                 last_included_term,
-                voters,
-                learners,
+                members,
                 data,
             });
         } else {
@@ -2051,8 +2022,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let SnapshotRx {
             last_included_index,
             last_included_term,
-            voters,
-            learners,
+            members,
             data,
         } = rx;
         let last_included_index = *last_included_index;
@@ -2060,42 +2030,38 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
         // KEEP A VALID LONGER SUFFIX (Raft Figure 13 step 6): if our log already holds
         // an entry AT last_included_index whose term matches last_included_term, the
-        // snapshot is a prefix of our log - keep the tail above it. Otherwise our tail
-        // conflicts with the snapshot's committed prefix, so discard the WHOLE log (it
-        // will be re-replicated from the leader above the snapshot).
-        let suffix_valid = self.storage.term_at(last_included_index) == last_included_term;
-        if !suffix_valid {
-            // Drop the entire current log; the snapshot subsumes everything and the leader
-            // re-ships the post-snapshot tail.
-            self.storage.truncate_from(self.storage.log_start_index());
+        // snapshot is a prefix of our log - keep the tail above it. If there is another entry, it
+        // conflicts with what was committed, so it goes, with everything after it (the leader
+        // re-replicates what comes after the snapshot). What comes BEFORE it stays until the snapshot
+        // is on the disk. If the node went down in between, it would else not even know any more who
+        // the members are.
+        let term_there = self.storage.term_at(last_included_index);
+        if term_there != 0 && term_there != last_included_term {
+            self.storage.truncate_from(last_included_index);
         }
 
-        // Persist the snapshot FIRST so the storage answers term_at(last_included_index)
-        // from the snapshot meta, then COMPACT the log to the snapshot index in BOTH
-        // branches. The compaction is what advances the storage's log-start boundary to
-        // `last_included_index + 1`: in the valid-suffix branch it drops the redundant
-        // prefix and keeps the tail; in the discard branch (log already empty) it just
-        // sets the boundary so the leader's next AppendEntries appends at the right index
+        // Persist the snapshot, then COMPACT the log to its index. The compaction is what advances the
+        // storage's log-start boundary to `last_included_index + 1`: it drops the
+        // redundant prefix and keeps the tail, if there is one, so that the leader's next
+        // AppendEntries appends at the right index
         // and the apply loop never reads a compacted index. After this the next
-        // AppendEntries (prev = last_included_index) passes its consistency check.
+        // AppendEntries (prev = last_included_index) passes its consistency check, because the
+        // storage answers term_at(last_included_index) from the snapshot meta.
+        //
+        // HA-3d: the snapshot also says who the members were. It subsumed the compacted prefix's
+        // `ConfigChange` entries, so the follower's log can no longer rebuild the configuration
+        // alone. The live config is the snapshot's plus the surviving tail's `ConfigChange` entries.
         self.storage.save_snapshot(
             SnapshotMeta {
                 last_included_index,
                 last_included_term,
             },
+            members,
             data,
         );
         self.storage.compact_to(last_included_index);
         self.sm.restore(data);
-
-        // HA-3d: ADOPT the config baseline the snapshot reflects. The snapshot subsumed the
-        // compacted prefix's `ConfigChange` entries, so the follower's truncated log can no
-        // longer rebuild the configuration alone; the leader shipped the committed baseline.
-        // Persist it and recompute the live config as `baseline + surviving-tail
-        // ConfigChange entries`. Empty sets (a static / pre-3d cluster) leave the config
-        // governed by the constructor's voter set, so this is config-inert there.
-        self.config_baseline = (voters.clone(), learners.clone());
-        self.storage.save_config_baseline(voters, learners);
+        self.config_baseline = members.clone();
         self.recompute_config_from_log();
 
         // Advance the committed / applied watermarks to the snapshot's index (it is a
@@ -2234,7 +2200,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // seed them so the very next broadcast ships it the log from the start. An
             // existing peer keeps its markers (the entry() guards do not overwrite).
             let next = self.storage.last_log_index() + 1;
-            for &peer in self.voters.iter().chain(self.learners.iter()) {
+            for peer in self.members.all() {
                 if peer != self.id {
                     self.next_index.entry(peer).or_insert(next);
                     self.match_index.entry(peer).or_insert(0);
@@ -2319,81 +2285,19 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
     // -- HA-3d membership (Raft section 6) ----------------------------------
 
-    /// RECOMPUTE the live configuration (voter set + learner set) from the log (HA-3d,
-    /// Raft section 6 APPEND-TIME ADOPTION). The config is the persisted
-    /// [`config_baseline`](RaftNode::config_baseline) with every surviving
-    /// [`EntryPayload::ConfigChange`] delta replayed in log order on top. Called after
+    /// RECOMPUTE who the members are from the log (HA-3d,
+    /// Raft section 6 APPEND-TIME ADOPTION, see [`members_at`](RaftNode::members_at)). Called after
     /// EVERY log mutation that can add or remove a `ConfigChange` entry (a leader's own
     /// append, a follower's append / conflict-truncation, a snapshot install), so a node
     /// adopts a new configuration the instant the entry lands in its log -- BEFORE it is
     /// committed. This is the section-6 rule that makes single-server changes safe: the
     /// leader counts votes and commit-quora over the LATEST config in its OWN log.
     ///
-    /// Scans only the SURVIVING log (above any snapshot); the compacted-away prefix's
-    /// deltas are already folded into the baseline, so this never reads a compacted entry.
     /// With no `ConfigChange` entries anywhere the result equals the baseline, which for a
     /// static-membership cluster is the constructor's voter set -- so the default path is
     /// byte-identical (this only ever shrinks/grows the sets when a `ConfigChange` exists).
     fn recompute_config_from_log(&mut self) {
-        let (mut voters, mut learners) = self.config_baseline.clone();
-        let start = self.storage.log_start_index();
-        let last = self.storage.last_log_index();
-        let mut idx = start;
-        while idx <= last {
-            if let Some(entry) = self.storage.entry_at(idx) {
-                if let EntryPayload::ConfigChange(change) = entry.payload {
-                    Self::apply_membership_delta(&mut voters, &mut learners, change);
-                }
-            }
-            idx += 1;
-        }
-        self.voters = voters;
-        self.learners = learners;
-    }
-
-    /// Apply ONE [`MembershipChange`] delta to a `(voters, learners)` pair (HA-3d). Pure
-    /// and total: each variant is a single-server add or remove, and a node is kept in at
-    /// most one of the two sets (PromoteLearner removes from learners then adds to
-    /// voters). Idempotent re-application yields the same sets, so replaying the same log
-    /// prefix twice (a restart, a re-derive after truncation) converges identically.
-    fn apply_membership_delta(
-        voters: &mut BTreeSet<NodeId>,
-        learners: &mut BTreeSet<NodeId>,
-        change: MembershipChange,
-    ) {
-        match change {
-            MembershipChange::AddVoter(node) => {
-                // A direct voter add: also ensure it is not lingering as a learner.
-                learners.remove(&node);
-                voters.insert(node);
-            }
-            MembershipChange::RemoveVoter(node) => {
-                voters.remove(&node);
-            }
-            MembershipChange::AddLearner(node) => {
-                // ENGINE-AUTHORITATIVE NO-DEMOTE (F3): an AddLearner must NEVER demote a current
-                // VOTER to a non-voting learner (that would silently SHRINK the quorum). If `node`
-                // is already a voter, this is a NO-OP -- the voter stays a voter. Only a node that is
-                // neither a voter NOR already a learner is staged as a new learner. The production
-                // paths (the serve `apply_membership_intent` guard, the auto-promote driver) already
-                // never feed an existing voter here, so this is BYTE-IDENTICAL on every reachable
-                // input; it makes the no-demote invariant a property of the engine itself rather than
-                // resting solely on the callers. Still pure / total / idempotent (re-applying yields
-                // the same sets).
-                if !voters.contains(&node) {
-                    learners.insert(node);
-                }
-            }
-            MembershipChange::PromoteLearner(node) => {
-                // The catch-up phase is over: move it from learners into voters.
-                learners.remove(&node);
-                voters.insert(node);
-            }
-            MembershipChange::RemoveLearner(node) => {
-                // Drop a non-voting learner. Never counted in a quorum, so always safe.
-                learners.remove(&node);
-            }
-        }
+        self.members = self.members_at(self.storage.last_log_index());
     }
 
     /// Is there a membership change CURRENTLY IN FLIGHT (appended but not yet committed)?
@@ -2432,7 +2336,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// a safety precondition, and skipping it cannot corrupt the cluster.
     #[must_use]
     pub fn learner_caught_up(&self, learner: NodeId) -> bool {
-        if self.role != Role::Leader || !self.learners.contains(&learner) {
+        if self.role != Role::Leader || !self.members.learners.contains(&learner) {
             return false;
         }
         let last = self.storage.last_log_index();
@@ -2443,13 +2347,13 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// The current VOTER set (HA-3d), for test inspection. Derived from the log.
     #[must_use]
     pub fn voters(&self) -> &BTreeSet<NodeId> {
-        &self.voters
+        &self.members.voters
     }
 
     /// The current LEARNER set (HA-3d, non-voting members), for test inspection.
     #[must_use]
     pub fn learners(&self) -> &BTreeSet<NodeId> {
-        &self.learners
+        &self.members.learners
     }
 
     /// Whether a membership change is CURRENTLY IN FLIGHT (appended above the committed

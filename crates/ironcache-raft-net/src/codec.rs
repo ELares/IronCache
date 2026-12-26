@@ -39,8 +39,8 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use ironcache_raft::{
-    ConfigCmd, EntryPayload, FoundingNode, LogEntry, MembershipChange, NodeId, ProposeOutcome,
-    RaftMsg,
+    ConfigCmd, EntryPayload, FoundingNode, LogEntry, Members, MembershipChange, NodeId,
+    ProposeOutcome, RaftMsg,
 };
 
 // Message discriminants (the outer `RaftMsg` variant tag).
@@ -211,16 +211,15 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
             offset,
             data,
             done,
-            voters,
-            learners,
+            members,
         } => {
             // HA-3c: term, leader, the snapshot's (index, term). PROD-9: the chunk OFFSET,
             // the chunk bytes as a length-prefixed blob, and the `done` last-chunk flag (a
-            // single byte). HA-3d: the config baseline (voter + learner node sets) the
-            // snapshot reflects, each a length-prefixed list of NodeIds, so an installing
+            // single byte). HA-3d: the members (voter + learner node sets) as of the
+            // snapshot, each a length-prefixed list of NodeIds, so an installing
             // follower can rebuild its configuration (its log below the snapshot is gone).
-            // The new `offset` / `done` fields are positioned BETWEEN the meta and the config
-            // baseline; they extend the frame additively (an old peer that predates chunking
+            // The new `offset` / `done` fields are positioned BETWEEN the meta and the
+            // members; they extend the frame additively (an old peer that predates chunking
             // returns None on decode rather than misparsing, see decode_raft_msg).
             out.push(MSG_INSTALL_SNAPSHOT);
             put_u64(&mut out, *term);
@@ -230,8 +229,8 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
             put_u64(&mut out, *offset);
             put_blob(&mut out, data);
             out.push(u8::from(*done));
-            put_node_set(&mut out, voters);
-            put_node_set(&mut out, learners);
+            put_node_set(&mut out, &members.voters);
+            put_node_set(&mut out, &members.learners);
         }
         RaftMsg::InstallSnapshotResp {
             term,
@@ -325,7 +324,7 @@ fn put_membership(out: &mut Vec<u8>, change: MembershipChange) {
 }
 
 /// A length-prefixed set of [`NodeId`]s (a `u64` count then each id's inner `u64`), in
-/// the set's deterministic ascending order (HA-3d config baseline on the wire).
+/// the set's deterministic ascending order (HA-3d, the members on the wire).
 fn put_node_set(out: &mut Vec<u8>, set: &BTreeSet<NodeId>) {
     put_u64(out, set.len() as u64);
     for &id in set {
@@ -627,7 +626,7 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg> {
         },
         MSG_INSTALL_SNAPSHOT => RaftMsg::InstallSnapshot {
             // Read in WIRE order: term, leader, (index, term), PROD-9 (offset, data blob,
-            // done), then the HA-3d config baseline (voters then learners). Field order in
+            // done), then the HA-3d members (voters then learners). Field order in
             // this literal matches the encode order so the cursor reads sequentially correct;
             // a truncated frame (e.g. an old encoder that omitted offset/done) returns None at
             // the first missing field, dropping the frame rather than misparsing.
@@ -638,8 +637,10 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg> {
             offset: cur.u64()?,
             data: cur.blob()?,
             done: cur.bool()?,
-            voters: get_node_set(&mut cur)?,
-            learners: get_node_set(&mut cur)?,
+            members: Members {
+                voters: get_node_set(&mut cur)?,
+                learners: get_node_set(&mut cur)?,
+            },
         },
         MSG_INSTALL_SNAPSHOT_RESP => RaftMsg::InstallSnapshotResp {
             term: cur.u64()?,

@@ -297,8 +297,10 @@ impl Nonsense {
                 offset: self.one_of(&[0, 0, 0, 3, u64::MAX]),
                 data: self.snapshot(node),
                 done: self.below(4) > 0,
-                voters: (0..self.below(4)).map(id).collect(),
-                learners: (3..3 + self.below(2)).map(id).collect(),
+                members: Members {
+                    voters: (0..self.below(4)).map(id).collect(),
+                    learners: (3..3 + self.below(2)).map(id).collect(),
+                },
             },
             11 => RaftMsg::InstallSnapshotResp {
                 term,
@@ -358,8 +360,7 @@ fn a_message_that_contradicts_itself_is_not_taken() {
         offset: 0,
         data: Vec::new(),
         done: true,
-        voters: BTreeSet::new(),
-        learners: BTreeSet::new(),
+        members: Members::default(),
     };
     let vote = |term, last_log_index, last_log_term| RaftMsg::RequestVote {
         term,

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Raft storage seam split out of `lib.rs` (#625): the `RaftStorage` persistence trait, `SnapshotMeta`, and the in-memory `MemStorage` test impl. Behavior-preserving relocation; re-exported from the crate root.
 
-use crate::{LogEntry, NodeId};
-use std::collections::BTreeSet;
+use crate::{LogEntry, Members, NodeId};
 
 // ---------------------------------------------------------------------------
 // Storage seam.
@@ -73,20 +72,31 @@ pub trait RaftStorage {
     /// Durably persist a snapshot's metadata + `data`, REPLACING any prior snapshot.
     /// `meta` carries the snapshot's `last_included_index` / `last_included_term` (the
     /// last log entry the snapshot subsumes); `data` is the [`StateMachine`]-serialized
-    /// state at that index. After this returns the store can answer
+    /// state at that index, and `members` is who belonged to the cluster then (HA-3d): the live
+    /// configuration is DERIVED FROM THE LOG (a node adopts a new one on appending each
+    /// [`EntryPayload::ConfigChange`]), and those entries go away with the log below the snapshot.
+    /// All of it is saved in ONE step: after a crash there is either the old snapshot or the
+    /// new one, never something of both.
+    ///
+    /// After this returns the store can answer
     /// [`term_at`](RaftStorage::term_at)`(last_included_index)` as `last_included_term`
     /// EVEN ONCE the underlying entries are compacted away (see [`compact_to`]). A
     /// snapshot is the durable "everything up to `last_included_index` is committed and
     /// applied" record a restart restores from.
     ///
     /// [`compact_to`]: RaftStorage::compact_to
-    fn save_snapshot(&mut self, meta: SnapshotMeta, data: &[u8]);
+    fn save_snapshot(&mut self, meta: SnapshotMeta, members: &Members, data: &[u8]);
 
     /// The most recent persisted snapshot (metadata + data), or `None` if none was
     /// ever saved. On restart the node restores its [`StateMachine`] from this, sets
     /// `last_applied`/`commit_index` to the snapshot's `last_included_index`, then
     /// replays the surviving log tail.
     fn load_snapshot(&self) -> Option<(SnapshotMeta, Vec<u8>)>;
+
+    /// Who belonged to the cluster as of the most recent snapshot, or `None` if there is none. On
+    /// restart the engine begins with these, and then replays the surviving log's
+    /// [`EntryPayload::ConfigChange`] entries on top.
+    fn snapshot_members(&self) -> Option<Members>;
 
     /// Drop every log entry with `entry.index <= index` (Raft section 7 log
     /// compaction). After compaction the log STARTS just above `index`; the dropped
@@ -106,33 +116,6 @@ pub trait RaftStorage {
     /// instead of an AppendEntries).
     fn log_start_index(&self) -> u64 {
         1
-    }
-
-    // -- 3d membership-config baseline (Raft section 6) ---------------------
-
-    /// Durably persist the cluster CONFIGURATION BASELINE: the voter and learner sets as
-    /// of the last snapshot point (HA-3d). Because the live configuration is DERIVED FROM
-    /// THE LOG (a node adopts a new config on appending each [`EntryPayload::ConfigChange`]),
-    /// recovering it on restart needs the baseline the surviving log tail's `ConfigChange`
-    /// entries are replayed ON TOP OF: everything below the snapshot was compacted away, so
-    /// the baseline records the config the compacted-away `ConfigChange` prefix produced.
-    /// The engine writes this beside [`save_snapshot`](RaftStorage::save_snapshot) (the
-    /// snapshot and the baseline are taken at the same index). The DEFAULT is a no-op: a
-    /// store that never compacts (or a pre-3d store) keeps the whole log, so the engine can
-    /// rebuild the config from the constructor's voter set plus the whole `ConfigChange`
-    /// log, and never needs a persisted baseline. `MemStorage` overrides it so the
-    /// engine restart-via-snapshot path is exercised.
-    fn save_config_baseline(&mut self, voters: &BTreeSet<NodeId>, learners: &BTreeSet<NodeId>) {
-        let _ = (voters, learners);
-    }
-
-    /// The persisted configuration baseline (voter set, learner set) saved at the last
-    /// snapshot, or `None` if none was saved (the default / never-compacted path). On
-    /// restart the engine seeds its configuration from this baseline (when present) and
-    /// then replays the surviving log's [`EntryPayload::ConfigChange`] entries on top.
-    /// The default returns `None`; `MemStorage` overrides it.
-    fn load_config_baseline(&self) -> Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)> {
-        None
     }
 }
 
@@ -177,11 +160,8 @@ pub struct MemStorage {
     snap_meta: Option<SnapshotMeta>,
     /// The most recent persisted snapshot's serialized state-machine bytes, if any.
     snap_data: Vec<u8>,
-    /// The membership CONFIGURATION BASELINE persisted at the last snapshot (HA-3d): the
-    /// `(voters, learners)` the compacted-away `ConfigChange` prefix produced. `None`
-    /// until the engine first persists one (it does so beside `save_snapshot`), so a
-    /// never-compacted store has nothing here and the default config-rebuild path runs.
-    config_baseline: Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)>,
+    /// Who the members were as of the most recent persisted snapshot, if any (HA-3d).
+    snap_members: Option<Members>,
 }
 
 impl MemStorage {
@@ -328,13 +308,18 @@ impl RaftStorage for MemStorage {
         self.pos_of(index).map(|pos| self.log[pos].clone())
     }
 
-    fn save_snapshot(&mut self, meta: SnapshotMeta, data: &[u8]) {
+    fn save_snapshot(&mut self, meta: SnapshotMeta, members: &Members, data: &[u8]) {
         self.snap_meta = Some(meta);
+        self.snap_members = Some(members.clone());
         self.snap_data = data.to_vec();
     }
 
     fn load_snapshot(&self) -> Option<(SnapshotMeta, Vec<u8>)> {
         self.snap_meta.map(|meta| (meta, self.snap_data.clone()))
+    }
+
+    fn snapshot_members(&self) -> Option<Members> {
+        self.snap_members.clone()
     }
 
     fn compact_to(&mut self, index: u64) {
@@ -357,13 +342,5 @@ impl RaftStorage for MemStorage {
 
     fn log_start_index(&self) -> u64 {
         self.start()
-    }
-
-    fn save_config_baseline(&mut self, voters: &BTreeSet<NodeId>, learners: &BTreeSet<NodeId>) {
-        self.config_baseline = Some((voters.clone(), learners.clone()));
-    }
-
-    fn load_config_baseline(&self) -> Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)> {
-        self.config_baseline.clone()
     }
 }

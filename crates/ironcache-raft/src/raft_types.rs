@@ -6,7 +6,8 @@
 //! `ironcache_raft::X` path resolves unchanged.
 
 use core::time::Duration;
-use std::collections::BTreeSet;
+
+use crate::Members;
 
 // ---------------------------------------------------------------------------
 // Identity, roles, messages, log.
@@ -558,7 +559,7 @@ pub enum RaftMsg {
     /// ack (see [`InstallSnapshotResp`](RaftMsg::InstallSnapshotResp)); a SINGLE chunk
     /// (`offset == 0`, `done == true`) carrying the whole snapshot is byte-equivalent to
     /// the pre-PROD-9 whole-snapshot install. `last_included_index` /
-    /// `last_included_term` / `voters` / `learners` are the snapshot's metadata, repeated
+    /// `last_included_term` / `members` are the snapshot's metadata, repeated
     /// on every chunk (they are tiny and let a fresh receive buffer be keyed by them); the
     /// follower adopts them only when it installs on `done`.
     ///
@@ -594,17 +595,12 @@ pub enum RaftMsg {
         /// installs the assembled snapshot ONLY on `done`; a non-`done` chunk is buffered
         /// and acked so the leader sends the next one.
         done: bool,
-        /// HA-3d: the CONFIG BASELINE (the voter set) as of `last_included_index`. The
+        /// HA-3d: who the members were at `last_included_index`. The
         /// snapshot subsumes the `ConfigChange` entries of the compacted prefix, so the
         /// follower cannot rebuild the configuration from its (now-truncated) log alone;
-        /// the leader ships the committed config baseline it persisted at the compaction
-        /// point so the installing follower adopts exactly that, then applies any surviving
-        /// post-snapshot `ConfigChange` tail on top. Empty for a pre-3d / static cluster
-        /// (the leader's config equals the constructor voter set), which keeps the install
-        /// path config-inert there.
-        voters: BTreeSet<NodeId>,
-        /// HA-3d: the LEARNER set as of `last_included_index` (companion to `voters`).
-        learners: BTreeSet<NodeId>,
+        /// it adopts these, then applies any surviving
+        /// post-snapshot `ConfigChange` tail on top.
+        members: Members,
     },
     /// A follower's reply to a [`RaftMsg::InstallSnapshot`] (Raft Figure 13 results).
     /// Carries the follower's `term` (so the leader can step down on a higher one), the
