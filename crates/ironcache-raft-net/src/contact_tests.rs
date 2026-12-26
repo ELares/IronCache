@@ -674,6 +674,8 @@ fn a_node_is_replaced_if_its_shards_hang_or_if_nothing_reaches_it() {
 fn the_shortest_patience_counts() {
     for leader in 0..3 {
         made_up(6, leader, 3, &[60, 5, 30], |made| {
+            // Until they have heard of each other's.
+            made.go_on_for(SECOND);
             made.cut_off(0, true);
             let stopped = made.until("it stops", |made| !made.serves(0));
             assert!(
@@ -697,6 +699,7 @@ fn one_of_two_voters_can_go_on_alone_but_not_after_it_has_heard_of_its_end() {
             made.thaw(1);
             made.until("everybody is well again", Made::is_well);
             made.until("the leader is back", |made| made.leads(0) || made.leads(1));
+            made.go_on_for(SECOND);
 
             // Somebody wants it to be replaced. Nothing is decided yet, because what it says does not reach the
             // other one.
