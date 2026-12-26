@@ -6,20 +6,35 @@ use std::collections::BTreeSet;
 use crate::{MembershipChange, NodeId};
 
 /// The members of a cluster. Nobody is both a voter and a learner.
+///
+/// All nodes have to go by the same list, or two groups of them could each take themselves for the majority. So the list is
+/// in the log, from the first entry on ([`EntryPayload::Members`](crate::EntryPayload::Members)).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Members {
-    /// The nodes whose votes count, both for electing a leader and for deciding something.
+    /// A number that only this cluster has. Its first leader draws it. 0: it is not in the log yet who the members are.
+    /// Until then each node goes by its own configuration.
+    pub cluster: u64,
+    /// The nodes whose votes count, both for electing a leader and for deciding something. None: this node does not know
+    /// who the members are.
     pub voters: BTreeSet<NodeId>,
     /// The nodes that get the log, but have no vote yet.
     pub learners: BTreeSet<NodeId>,
 }
 
 impl Members {
-    /// These voters, and nobody else.
+    /// The members according to a node's own configuration.
     #[must_use]
     pub fn of(voters: BTreeSet<NodeId>) -> Self {
-        let learners = BTreeSet::new();
-        Members { voters, learners }
+        Members {
+            voters,
+            ..Members::default()
+        }
+    }
+
+    /// Whether this node knows who the members are.
+    #[must_use]
+    pub fn are_known(&self) -> bool {
+        !self.voters.is_empty()
     }
 
     /// Everybody, first the voters.
@@ -29,6 +44,10 @@ impl Members {
 
     /// `change` is in the log.
     pub(crate) fn change(&mut self, change: MembershipChange) {
+        // A node that knows nobody else would take itself for the only voter once it has become one.
+        if !self.are_known() {
+            return;
+        }
         match change {
             MembershipChange::AddVoter(node) | MembershipChange::PromoteLearner(node) => {
                 self.learners.remove(&node);

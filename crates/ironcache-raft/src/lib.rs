@@ -32,24 +32,15 @@
 //! a SINK in 3b (a `last_applied` watermark plus an applied counter); the real
 //! state-machine apply that drives the SlotMap is HA-3e.
 //!
-//! Sub-slice 3d adds RAFT CLUSTER-MEMBERSHIP CHANGES (section 6): single-server
-//! voter add / remove and non-voting LEARNERS with a catch-up-then-promote phase.
-//! The configuration (voter set + learner set) is DERIVED FROM THE LOG and a node
-//! adopts a new configuration the moment it APPENDS an [`EntryPayload::ConfigChange`]
-//! entry (not when it commits) -- the section-6 rule that keeps single-server changes
-//! safe because the old and new majorities always overlap. Only single-server changes
-//! are implemented (NOT joint consensus), since those are provably safe without a joint
-//! configuration. A cluster that never issues a `ConfigChange` is byte-identical to the
-//! pre-3d engine (the variant is inert unless used). See [`MembershipChange`].
+//! Who belongs to the cluster is in the log as well (HA-3d): the voters, and the LEARNERS, which get
+//! the log, but have no vote yet. The first leader writes down all of them
+//! ([`EntryPayload::Members`]). After that the list only changes by one node at a time
+//! ([`EntryPayload::ConfigChange`], section 6; NOT joint consensus), so the old and new majorities
+//! always overlap. That makes it safe that a node adopts a new list the moment it APPENDS such an
+//! entry (not when it commits). See [`Members`] and [`MembershipChange`].
 //!
-//! What 3b still does NOT do: payloads remain opaque ([`EntryPayload::Noop`] plus
-//! a minimal test-only [`EntryPayload::Bytes`]); there is no snapshotting / log
-//! compaction and no real state machine. The conflict-index
-//! fast-backup optimization (the dissertation's accelerated `nextIndex` rewind) is
-//! deliberately NOT implemented; the receiver returns a simple last-index hint and
-//! the leader decrements `nextIndex` by one per failed round, which is correct (if
-//! slower to converge) and keeps the safety reasoning trivial. Those land in later
-//! sub-slices.
+//! The beginning of the log can be replaced by a snapshot of the state (section 7), which a follower
+//! gets in pieces. Other than who the members are, the engine does not look at what an entry says.
 //!
 //! ## The step surface
 //!
@@ -165,15 +156,16 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     /// Who belongs to the cluster (HA-3d): the voters are counted in every majority (election and
     /// commit), and the learners get the log, too, but are NEVER counted. Seeded from the constructor's
     /// argument, then RECOMPUTED from the log whenever the log changes: a node ADOPTS a new
-    /// configuration the moment it APPENDS an [`EntryPayload::ConfigChange`] entry (Raft section 6,
+    /// configuration the moment it APPENDS an [`EntryPayload::Members`] or
+    /// [`EntryPayload::ConfigChange`] entry (Raft section 6,
     /// the append-time rule that keeps single-server changes safe). The voters may or may not include
     /// `id` (a removed leader is no longer a voter), and there are no learners unless a membership
     /// change has introduced one.
     members: Members,
     /// Who the members were as of the last snapshot (HA-3d). The live [`members`](RaftNode::members)
-    /// are these plus every `ConfigChange` entry surviving in the log above the snapshot. Kept so
+    /// are these plus what the entries surviving in the log above the snapshot say. Kept so
     /// [`recompute_config_from_log`] can rebuild them after a truncation (which may remove
-    /// `ConfigChange` entries) without the compacted-away prefix. Without a snapshot these are the
+    /// such entries) without the compacted-away prefix. Without a snapshot these are the
     /// voters from the constructor.
     ///
     /// [`recompute_config_from_log`]: RaftNode::recompute_config_from_log
@@ -285,7 +277,7 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
 }
 
 impl<S: RaftStorage> RaftNode<S, CountingSm> {
-    /// Construct a node `id` in a cluster of `voters` (must include `id`), backed by
+    /// Construct a node `id` in a cluster of `voters`, backed by
     /// `storage` and timed by `config`, with the DEFAULT [`CountingSm`] state
     /// machine (the 3b apply-sink behavior). This is the constructor the election /
     /// log-replication tests use unchanged; callers that need a real state machine
@@ -304,6 +296,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// [`RaftNode::new`] except the caller supplies the `M: StateMachine` the apply
     /// pipeline drives (e.g. the config state machine over a
     /// `SlotMap`). The node starts as a `Follower`.
+    ///
+    /// The `voters` only count as long as neither the log nor the snapshot in `storage` says who the
+    /// members are. Without any, the node waits until it hears that from a leader.
     #[must_use]
     pub fn with_state_machine(
         id: NodeId,
@@ -331,9 +326,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             }
             None => (0, 0),
         };
-        // HA-3d configuration recovery: the surviving log's `ConfigChange` entries are replayed on top
-        // of what the snapshot says. A node without one (a fresh node, or one whose whole
-        // `ConfigChange` history is still in the log) begins with the constructor's voters.
+        // HA-3d configuration recovery: what the surviving log says about the members is replayed on
+        // top of what the snapshot says. A node without one (a fresh node, or one whose whole
+        // log is still there) begins with the constructor's voters.
         let config_baseline = storage
             .snapshot_members()
             .unwrap_or_else(|| Members::of(voters));
@@ -662,7 +657,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         if self.config.pre_vote {
             self.start_pre_vote(now, rng, out);
         } else {
-            self.start_real_election(now, out);
+            self.start_real_election(now, rng, out);
             self.arm_election_timer(rng, out);
         }
     }
@@ -706,7 +701,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // re-arm is the ONLY cost of a failed round -- the disruption-free property).
         self.arm_election_timer(rng, out);
         // A trivial (single-voter) cluster's self pre-vote is already a quorum: promote now.
-        self.maybe_promote_pre_candidate(now, out);
+        self.maybe_promote_pre_candidate(now, rng, out);
     }
 
     /// Convert a pre-candidate to a REAL candidate once its pre-vote tally is a quorum of
@@ -714,7 +709,12 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// flight ([`pre_votes`](RaftNode::pre_votes) is `Some`); a no-op otherwise. On reaching
     /// the quorum it clears the pre-vote state and runs the deferred real election
     /// (`start_real_election`), which is the FIRST point any term is incremented.
-    fn maybe_promote_pre_candidate(&mut self, now: Monotonic, out: &mut Effects) {
+    fn maybe_promote_pre_candidate(
+        &mut self,
+        now: Monotonic,
+        rng: &mut dyn RaftRng,
+        out: &mut Effects,
+    ) {
         let Some(tally) = self.pre_votes.as_ref() else {
             return;
         };
@@ -733,7 +733,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // election relies on that arm; `start_real_election` does NOT re-arm (avoiding a
         // second arm in the same logical timeout). This is the FIRST term increment.
         self.pre_votes = None;
-        self.start_real_election(now, out);
+        self.start_real_election(now, rng, out);
     }
 
     /// Start a REAL election (the term-incrementing campaign, Figure 2 "Candidates"): bump
@@ -742,7 +742,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// (a single-voter cluster) win at once. Does NOT arm the election timer -- the caller
     /// owns timer arming (the timeout path re-arms; the pre-vote-success path relies on the
     /// arm the round already issued), so this never double-arms in one logical timeout.
-    fn start_real_election(&mut self, now: Monotonic, out: &mut Effects) {
+    fn start_real_election(&mut self, now: Monotonic, rng: &mut dyn RaftRng, out: &mut Effects) {
         let new_term = self.storage.current_term() + 1;
         self.storage.set_current_term(new_term);
         self.storage.set_voted_for(Some(self.id));
@@ -773,7 +773,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         }
 
         // A single-voter cluster: self-vote is already a majority, win at once.
-        self.maybe_become_leader(now, out);
+        self.maybe_become_leader(now, rng, out);
     }
 
     /// REQUESTVOTE receiver (Figure 2, "RequestVote RPC, Receiver implementation",
@@ -791,7 +791,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///    pre-vote off it is also off, restoring the byte-identical legacy term-adopt path.)
     /// 1. "All Servers": if `term > currentTerm`, step down and adopt the term
     ///    (clearing `votedFor`), so a fresh term's first vote is grant-eligible.
-    /// 2. Reply false (no grant) if `term < currentTerm` (rule 1).
+    /// 2. Reply false (no grant) if `term < currentTerm` (rule 1), or if this node does not know who the
+    ///    members are. It may have voted before, or confirmed an entry that the candidate lacks, and have
+    ///    lost its disk since then.
     /// 3. Otherwise grant IFF (`votedFor` is null or already the candidate) AND
     ///    the candidate's log is at least as up-to-date as ours (rule 2). On a
     ///    grant: persist `votedFor = candidate` and RESET the election timer
@@ -827,8 +829,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         self.observe_term(term, rng, out);
         let current = self.storage.current_term();
 
-        let grant = if term < current {
-            // Rule 1: stale candidate term, never grant.
+        let grant = if term < current || !self.members.are_known() {
+            // Rule 1: a stale candidate term, or this node has no say yet. Never grant.
             false
         } else {
             // term == current here (observe_term raised us if it was greater).
@@ -877,10 +879,12 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // A pre-vote NEVER mutates persistent state: do not call `observe_term`, do not set
         // `votedFor`. Grant only if (a) the hypothetical term is not stale relative to ours
         // (a pre-vote at a term we already exceed cannot help), (b) the candidate's log is
-        // up-to-date, and (c) no fresh leader makes an election pointless (stickiness).
+        // up-to-date, and (c) no fresh leader makes an election pointless (stickiness). And (d) the
+        // real vote would not be granted either if this node does not know who the members are.
         let grant = term > self.storage.current_term()
             && self.candidate_log_up_to_date(last_log_index, last_log_term)
-            && !self.leader_is_fresh(now);
+            && !self.leader_is_fresh(now)
+            && self.members.are_known();
         let term = if grant {
             term
         } else {
@@ -920,7 +924,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         if let Some(tally) = self.pre_votes.as_mut() {
             tally.insert(from);
         }
-        self.maybe_promote_pre_candidate(now, out);
+        self.maybe_promote_pre_candidate(now, rng, out);
     }
 
     /// REQUESTVOTE response handler (Figure 2, "Candidates": if votes from majority
@@ -948,7 +952,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             return;
         }
         if vote_granted {
-            self.record_vote(now, from, term, out);
+            self.record_vote(now, rng, from, term, out);
         }
     }
 
@@ -1362,12 +1366,14 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// [`RaftNode::maybe_advance_commit`]); then broadcast the initial replication
     /// AppendEntries and arm the heartbeat timer.
     ///
+    /// The first leader of a cluster writes down who the members are ([`EntryPayload::Members`]) in place of the no-op.
+    ///
     /// `now` is the election instant: it SEEDS the check-quorum contact window
     /// ([`quorum_contact`](RaftNode::quorum_contact)) for every current voter, because
     /// winning a majority of votes IS quorum contact at this instant -- without the seed a
     /// fresh leader would spuriously step down on its very first heartbeat (no follower has
     /// acked yet). Inert when check-quorum is off (the field is then never read).
-    fn maybe_become_leader(&mut self, now: Monotonic, out: &mut Effects) {
+    fn maybe_become_leader(&mut self, now: Monotonic, rng: &mut dyn RaftRng, out: &mut Effects) {
         if self.role != Role::Candidate {
             return;
         }
@@ -1426,10 +1432,16 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // commit, which also makes prior-term entries committable transitively).
         let next_index = self.storage.last_log_index() + 1;
         let term = self.storage.current_term();
+        let payload = if self.members.cluster == 0 {
+            self.members.cluster = 1 + rng.gen_below(u64::MAX);
+            EntryPayload::Members(self.members.clone())
+        } else {
+            EntryPayload::Noop
+        };
         self.storage.append(LogEntry {
             term,
             index: next_index,
-            payload: EntryPayload::Noop,
+            payload,
         });
 
         // Replicate (the no-op plus any backlog) to every peer and start heartbeats.
@@ -1652,9 +1664,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     }
 
     /// Who the members are AS OF a given log index (HA-3d): the
-    /// [`config_baseline`](RaftNode::config_baseline) with every
+    /// [`config_baseline`](RaftNode::config_baseline) with every [`EntryPayload::Members`] and
     /// [`EntryPayload::ConfigChange`] entry whose index is `<= index` replayed in log order
-    /// on top. Scans only the surviving log tail (the compacted-away prefix's changes are
+    /// on top. Scans only the surviving log tail (what the compacted-away prefix has said is
     /// already in the baseline), so it never reads a compacted index. Indices
     /// above `last_log_index` simply replay the whole surviving log; indices at or below
     /// the snapshot boundary replay nothing and return the baseline unchanged.
@@ -1666,9 +1678,10 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let mut members = self.config_baseline.clone();
         let last = self.storage.last_log_index().min(index);
         for at in self.storage.log_start_index()..=last {
-            let payload = self.storage.entry_at(at).map(|entry| entry.payload);
-            if let Some(EntryPayload::ConfigChange(change)) = payload {
-                members.change(change);
+            match self.storage.entry_at(at).map(|entry| entry.payload) {
+                Some(EntryPayload::Members(all)) => members = all,
+                Some(EntryPayload::ConfigChange(change)) => members.change(change),
+                _ => {}
             }
         }
         members
@@ -2164,7 +2177,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         out: &mut Effects,
     ) -> Option<u64> {
         let _ = (now, rng);
-        if self.role != Role::Leader {
+        // Who all the members are only a new leader writes down, and once is enough.
+        if self.role != Role::Leader || matches!(payload, EntryPayload::Members(_)) {
             return None;
         }
         let is_config_change = matches!(payload, EntryPayload::ConfigChange(_));
@@ -2272,27 +2286,32 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// promote to leader if the tally is now a majority. Only same-term votes for a
     /// live candidacy count. Idempotent per voter (the tally is a `BTreeSet`), so a
     /// duplicated `RequestVoteResp` cannot inflate the count.
-    fn record_vote(&mut self, now: Monotonic, voter: NodeId, term: u64, out: &mut Effects) {
+    fn record_vote(
+        &mut self,
+        now: Monotonic,
+        rng: &mut dyn RaftRng,
+        voter: NodeId,
+        term: u64,
+        out: &mut Effects,
+    ) {
         if self.role != Role::Candidate || term != self.storage.current_term() {
             return;
         }
         self.votes.insert(voter);
-        self.maybe_become_leader(now, out);
+        self.maybe_become_leader(now, rng, out);
     }
 
     // -- HA-3d membership (Raft section 6) ----------------------------------
 
     /// RECOMPUTE who the members are from the log (HA-3d,
     /// Raft section 6 APPEND-TIME ADOPTION, see [`members_at`](RaftNode::members_at)). Called after
-    /// EVERY log mutation that can add or remove a `ConfigChange` entry (a leader's own
+    /// EVERY log mutation that can add or remove an entry that says something about them (a leader's own
     /// append, a follower's append / conflict-truncation, a snapshot install), so a node
     /// adopts a new configuration the instant the entry lands in its log -- BEFORE it is
     /// committed. This is the section-6 rule that makes single-server changes safe: the
     /// leader counts votes and commit-quora over the LATEST config in its OWN log.
     ///
-    /// With no `ConfigChange` entries anywhere the result equals the baseline, which for a
-    /// static-membership cluster is the constructor's voter set -- so the default path is
-    /// byte-identical (this only ever shrinks/grows the sets when a `ConfigChange` exists).
+    /// With no such entries anywhere the result equals the baseline.
     fn recompute_config_from_log(&mut self) {
         self.members = self.members_at(self.storage.last_log_index());
     }
@@ -2315,7 +2334,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// Whether `learner` has caught up enough to be promoted to a voter (HA-3d,
     /// [`LEARNER_CATCHUP_LAG`]). Only meaningful on a leader, which tracks each peer's
     /// `match_index`. A learner is "caught up" when its `match_index` is within
-    /// [`LEARNER_CATCHUP_LAG`] of the leader's last log index. Returns false if the node
+    /// [`LEARNER_CATCHUP_LAG`] of the leader's last log index, and not before it has got
+    /// anything: it has no vote as long as it does not know who the members are. Returns false if the node
     /// is not a known learner or this node is not the leader.
     ///
     /// ADVISORY ONLY. This is a query the (future) production driver consults BEFORE
@@ -2332,16 +2352,22 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         }
         let last = self.storage.last_log_index();
         let mi = self.match_index.get(&learner).copied().unwrap_or(0);
-        mi + LEARNER_CATCHUP_LAG >= last
+        mi > 0 && mi + LEARNER_CATCHUP_LAG >= last
     }
 
-    /// The current VOTER set (HA-3d), for test inspection. Derived from the log.
+    /// Who the members are, according to the log of this node.
+    #[must_use]
+    pub fn members(&self) -> &Members {
+        &self.members
+    }
+
+    /// The current VOTER set (HA-3d). Derived from the log.
     #[must_use]
     pub fn voters(&self) -> &BTreeSet<NodeId> {
         &self.members.voters
     }
 
-    /// The current LEARNER set (HA-3d, non-voting members), for test inspection.
+    /// The current LEARNER set (HA-3d, non-voting members).
     #[must_use]
     pub fn learners(&self) -> &BTreeSet<NodeId> {
         &self.members.learners

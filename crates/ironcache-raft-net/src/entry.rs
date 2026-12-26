@@ -17,6 +17,8 @@ const PAYLOAD_BYTES: u8 = 1;
 const PAYLOAD_CONFIG: u8 = 2;
 // HA-3d raft cluster-membership change: the next free payload discriminant.
 const PAYLOAD_CONFIG_CHANGE: u8 = 3;
+// Who the members are (ADR-0040).
+const PAYLOAD_MEMBERS: u8 = 4;
 
 // Membership-change discriminants (the `MembershipChange` variant tag, HA-3d).
 const MEMBER_ADD_VOTER: u8 = 0;
@@ -70,6 +72,11 @@ pub(crate) fn put_payload(out: &mut Vec<u8>, payload: &EntryPayload) {
             out.push(PAYLOAD_CONFIG_CHANGE);
             put_membership(out, *change);
         }
+        EntryPayload::Members(members) => {
+            out.push(PAYLOAD_MEMBERS);
+            put_u64(out, members.cluster);
+            put_voters_and_learners(out, members);
+        }
     }
 }
 
@@ -100,14 +107,22 @@ fn put_membership(out: &mut Vec<u8>, change: MembershipChange) {
     }
 }
 
-/// The members of the cluster: the voters, then the learners. Each time how many there are, then their ids in ascending
-/// order.
-pub(crate) fn put_members(out: &mut Vec<u8>, members: &Members) {
+/// The voters, then the learners. Each time how many there are, then their ids in ascending order.
+fn put_voters_and_learners(out: &mut Vec<u8>, members: &Members) {
     for nodes in [&members.voters, &members.learners] {
         put_u64(out, nodes.len() as u64);
         for &node in nodes {
             put_node(out, node);
         }
+    }
+}
+
+/// The members as of a snapshot, at the end of a message or a file. The number of the cluster comes last, and only if there
+/// is one: older versions know neither of it.
+pub(crate) fn put_members_at_end(out: &mut Vec<u8>, members: &Members) {
+    put_voters_and_learners(out, members);
+    if members.cluster != 0 {
+        put_u64(out, members.cluster);
     }
 }
 
@@ -352,6 +367,11 @@ pub(crate) fn get_payload(cur: &mut Cursor<'_>) -> Option<EntryPayload> {
         PAYLOAD_BYTES => Some(EntryPayload::Bytes(cur.blob()?)),
         PAYLOAD_CONFIG => Some(EntryPayload::Config(get_config(cur)?)),
         PAYLOAD_CONFIG_CHANGE => Some(EntryPayload::ConfigChange(get_membership(cur)?)),
+        PAYLOAD_MEMBERS => {
+            let cluster = cur.u64()?;
+            let members = get_voters_and_learners(cur)?;
+            Some(EntryPayload::Members(Members { cluster, ..members }))
+        }
         _ => None,
     }
 }
@@ -368,13 +388,23 @@ fn get_membership(cur: &mut Cursor<'_>) -> Option<MembershipChange> {
     }
 }
 
-/// Read what [`put_members`] has written.
-pub(crate) fn get_members(cur: &mut Cursor<'_>) -> Option<Members> {
+/// Read what [`put_voters_and_learners`] has written.
+fn get_voters_and_learners(cur: &mut Cursor<'_>) -> Option<Members> {
     let mut nodes = || (0..cur.u64()?).map(|_| cur.node()).collect::<Option<_>>();
     Some(Members {
+        cluster: 0,
         voters: nodes()?,
         learners: nodes()?,
     })
+}
+
+/// Read what [`put_members_at_end`] has written.
+pub(crate) fn get_members_at_end(cur: &mut Cursor<'_>) -> Option<Members> {
+    let mut members = get_voters_and_learners(cur)?;
+    if !cur.at_end() {
+        members.cluster = cur.u64()?;
+    }
+    Some(members)
 }
 
 /// Read what [`put_founding_nodes`] has written.
@@ -706,22 +736,57 @@ pub(crate) mod tests {
                 index: 31,
                 payload: EntryPayload::ConfigChange(MembershipChange::RemoveLearner(NodeId(8))),
             },
+            LogEntry {
+                term: 12,
+                index: 32,
+                payload: EntryPayload::Members(Members {
+                    cluster: u64::MAX - 3,
+                    voters: [NodeId(1), NodeId(u64::MAX)].into(),
+                    learners: [NodeId(7)].into(),
+                }),
+            },
         ]
+    }
+
+    /// Older versions refuse a snapshot with more in it than they know.
+    #[test]
+    fn the_number_of_a_cluster_comes_last_and_only_if_there_is_one() {
+        let mut members = Members::of([NodeId(1), NodeId(2)].into());
+        let mut expected = Vec::new();
+        for number in [2, 1, 2, 0] {
+            put_u64(&mut expected, number);
+        }
+        for cluster in [0, 9] {
+            members.cluster = cluster;
+            if cluster != 0 {
+                put_u64(&mut expected, cluster);
+            }
+            let mut bytes = Vec::new();
+            put_members_at_end(&mut bytes, &members);
+            assert_eq!(bytes, expected);
+            let mut cur = Cursor::new(&bytes);
+            assert_eq!(get_members_at_end(&mut cur).as_ref(), Some(&members));
+            assert!(cur.at_end());
+        }
     }
 
     /// A node has to be able to read what an older version has written to its disk. The checksum is that of the bytes
     /// which all versions have written so far. If this fails, then the format has changed. For something new there is a new
-    /// kind of entry.
+    /// kind of entry, at the end.
     #[test]
     fn the_bytes_of_the_entries_stay_the_same() {
         let mut bytes = Vec::new();
         for entry in every_kind_of_entry() {
+            // What was there before this kind of entry is as it was.
+            if matches!(entry.payload, EntryPayload::Members(_)) {
+                assert_eq!((bytes.len(), crc32(&bytes)), (1817, 0x2efa_d382));
+            }
             let from = bytes.len();
             put_entry(&mut bytes, &entry);
             let mut cur = Cursor::new(&bytes[from..]);
             assert_eq!(get_entry(&mut cur), Some(entry));
             assert!(cur.at_end());
         }
-        assert_eq!((bytes.len(), crc32(&bytes)), (1817, 0x2efa_d382));
+        assert_eq!((bytes.len(), crc32(&bytes)), (1882, 0xb058_c46b));
     }
 }

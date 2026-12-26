@@ -57,12 +57,13 @@ pub enum Role {
 /// hands each committed entry to the [`StateMachine`] seam; a non-`Config` payload
 /// (Noop/Bytes) is a no-op for the config state machine.
 ///
-/// The one payload the engine DOES read is [`EntryPayload::ConfigChange`] (HA-3d Raft
+/// The payloads the engine DOES read are [`EntryPayload::Members`] and
+/// [`EntryPayload::ConfigChange`] (HA-3d Raft
 /// section 6 cluster-membership): the voter / learner sets the engine counts quora over
-/// are DERIVED FROM THE LOG, adopted on APPEND (not commit). It still replicates and
-/// commits by the identical path; the difference is only that appending one recomputes
-/// [`RaftNode`]'s configuration. A `ConfigChange` payload is a no-op for the
-/// [`StateMachine`] (it governs the Raft voter set, not the slot map).
+/// are DERIVED FROM THE LOG, adopted on APPEND (not commit). They still replicate and
+/// commit by the identical path; the difference is only that appending one recomputes
+/// [`RaftNode`]'s configuration. Both are a no-op for the
+/// [`StateMachine`] (they govern the Raft voter set, not the slot map).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryPayload {
     /// A leader's election no-op. Carries no data; advances the log index/term.
@@ -91,6 +92,11 @@ pub enum EntryPayload {
     /// [`voters`]: RaftNode
     /// [`learners`]: RaftNode
     ConfigChange(MembershipChange),
+    /// From here on these are the members, whatever a node has believed before. The first leader of a cluster writes it
+    /// down in place of its no-op. Up to then the nodes only have their own configurations, and nobody makes sure that
+    /// these are the same, or stay the same. Like [`ConfigChange`](EntryPayload::ConfigChange) it counts as soon as it is
+    /// in the log of a node.
+    Members(Members),
 }
 
 /// A SINGLE-SERVER Raft cluster-membership change (HA-3d, Raft section 6).

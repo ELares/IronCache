@@ -274,16 +274,14 @@ impl RaftCluster {
         );
     }
 
-    /// Add a FRESH node `id` mid-run (a joining server, HA-3d), seeded with the given
-    /// `voters` argument as its constructor config. A joining node typically starts
-    /// with a config that does NOT yet include itself (it learns it is a voter/learner
-    /// once the AddVoter/AddLearner entry replicates into its log); this helper lets a
-    /// scenario pick that seed. The node is bootstrapped (its first callback arms the
+    /// Add a FRESH node `id` mid-run (a joining server, HA-3d). It does not know who the
+    /// members are until that entry replicates into its log, and that it is one of them itself only
+    /// with the AddVoter/AddLearner entry. The node is bootstrapped (its first callback arms the
     /// election timer) via the same harmless term-0 self-AppendEntries
     /// [`RaftCluster::start_all`] uses.
-    fn add_joining_node(&mut self, id: NodeId, seed_voters: BTreeSet<NodeId>, config: RaftConfig) {
+    fn add_joining_node(&mut self, id: NodeId, config: RaftConfig) {
         self.net
-            .add_node(to_sim(id), RaftSimNode::new(id, seed_voters, config));
+            .add_node(to_sim(id), RaftSimNode::new(id, BTreeSet::new(), config));
         self.ids.push(id);
         self.ids.sort_unstable();
         self.net.tell(
@@ -795,7 +793,7 @@ fn leader_steps_down_on_heartbeat_when_quorum_contact_is_stale() {
     node.votes.insert(NodeId(2));
     // Win at t=0; this seeds quorum-contact for every voter at t=0.
     let mut won = Effects::new();
-    node.maybe_become_leader(Monotonic::ZERO, &mut won);
+    node.maybe_become_leader(Monotonic::ZERO, &mut rng, &mut won);
     assert_eq!(node.role(), Role::Leader, "node won the election");
 
     // A heartbeat WITHIN the contact window: still leader (a quorum is fresh from the win).
@@ -1951,7 +1949,7 @@ fn determinism_replay_3b() {
 fn run_membership_grow_under_partition(seed: u64) -> Vec<(BTreeSet<NodeId>, Vec<LogEntry>)> {
     let config = RaftConfig::default();
     // Start with a single voter that self-elects, plus two not-yet-members standing by
-    // (seeded with an empty-of-self config so they do not campaign until added).
+    // (they do not campaign until they are added).
     let mut cluster = RaftCluster::new(1, seed, config);
     cluster
         .net
@@ -1962,11 +1960,10 @@ fn run_membership_grow_under_partition(seed: u64) -> Vec<(BTreeSet<NodeId>, Vec<
     assert_eq!(leader.len(), 1, "seed {seed}: the lone voter self-elects");
     let leader = leader[0];
 
-    // Bring up two fresh joining nodes (NodeId 2, 3) whose seed config is just {1}
+    // Bring up two fresh joining nodes (NodeId 2, 3)
     // (they learn they are voters when the AddVoter entry replicates to them).
-    let seed_cfg: BTreeSet<NodeId> = [NodeId(1)].into_iter().collect();
-    cluster.add_joining_node(NodeId(2), seed_cfg.clone(), config);
-    cluster.add_joining_node(NodeId(3), seed_cfg, config);
+    cluster.add_joining_node(NodeId(2), config);
+    cluster.add_joining_node(NodeId(3), config);
 
     // GROW 1 -> 2: propose AddVoter(2); let it replicate + commit, asserting safety
     // throughout. We checkpoint election safety in chunks (mid-reconfiguration).
@@ -2104,10 +2101,9 @@ fn run_membership_grow_disjoint_majority(seed: u64) -> Vec<(BTreeSet<NodeId>, Ve
     assert_election_safety(&cluster);
     ledger.observe_and_check(&cluster);
 
-    // Bring up the joining node 5 (seed config = the 4 voters; it learns it is a voter
-    // when AddVoter(5) replicates into its log).
-    let voters4: BTreeSet<NodeId> = (1..=4).map(NodeId).collect();
-    cluster.add_joining_node(NodeId(5), voters4, config);
+    // Bring up the joining node 5 (it learns it is a voter when AddVoter(5) replicates into
+    // its log).
+    cluster.add_joining_node(NodeId(5), config);
 
     // OPEN THE RECONFIGURATION WINDOW: propose AddVoter(5) on the leader. Append-time
     // adoption flips the leader to C_new immediately; the entry is not yet committed
@@ -2234,10 +2230,9 @@ fn learner_catches_up_then_is_promoted_to_voter() {
     }
     cluster.run_until_idle(50_000);
 
-    // Add a fresh learner (NodeId 4), seeded with the 3-voter config (it is not yet a
-    // member of it). Propose AddLearner(4); it replicates the whole log to catch up.
-    let voters3: BTreeSet<NodeId> = (1..=3).map(NodeId).collect();
-    cluster.add_joining_node(NodeId(4), voters3, config);
+    // Add a fresh learner (NodeId 4). Propose AddLearner(4); it replicates the whole log to
+    // catch up.
+    cluster.add_joining_node(NodeId(4), config);
     let leader = cluster.leaders().first().copied().expect("a leader");
     cluster.propose_membership(leader, MembershipChange::AddLearner(NodeId(4)));
     cluster.run_until_idle(100_000);
@@ -2333,7 +2328,7 @@ fn promote_to_leader_for_test(node: &mut RaftNode<MemStorage>) {
     node.votes.insert(NodeId(2));
     node.votes.insert(NodeId(3));
     let mut out = Effects::new();
-    node.maybe_become_leader(Monotonic::ZERO, &mut out);
+    node.maybe_become_leader(Monotonic::ZERO, &mut ZeroRng, &mut out);
     assert!(node.is_leader(), "promotion must reach Leader");
 }
 
@@ -2995,7 +2990,7 @@ fn a_learner_vote_does_not_count_toward_the_election_quorum() {
     node.role = Role::Candidate;
     node.votes.clear();
     node.votes.insert(NodeId(1));
-    node.maybe_become_leader(Monotonic::ZERO, &mut Effects::new());
+    node.maybe_become_leader(Monotonic::ZERO, &mut ZeroRng, &mut Effects::new());
     assert_eq!(
         node.role(),
         Role::Candidate,
@@ -3003,7 +2998,7 @@ fn a_learner_vote_does_not_count_toward_the_election_quorum() {
     );
     // A vote from a NON-voter (e.g. learner id 3) must not tip it over.
     node.votes.insert(NodeId(3));
-    node.maybe_become_leader(Monotonic::ZERO, &mut Effects::new());
+    node.maybe_become_leader(Monotonic::ZERO, &mut ZeroRng, &mut Effects::new());
     assert_eq!(
         node.role(),
         Role::Candidate,
@@ -3011,7 +3006,7 @@ fn a_learner_vote_does_not_count_toward_the_election_quorum() {
     );
     // A genuine second VOTER vote wins.
     node.votes.insert(NodeId(2));
-    node.maybe_become_leader(Monotonic::ZERO, &mut Effects::new());
+    node.maybe_become_leader(Monotonic::ZERO, &mut ZeroRng, &mut Effects::new());
     assert_eq!(node.role(), Role::Leader, "two voter-votes is a majority");
 }
 

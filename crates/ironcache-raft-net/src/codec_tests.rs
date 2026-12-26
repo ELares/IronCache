@@ -213,9 +213,17 @@ impl Nonsense {
         }
     }
 
+    fn members(&mut self) -> Members {
+        Members {
+            cluster: self.near(1),
+            voters: (0..self.below(4)).map(id).collect(),
+            learners: (3..3 + self.below(2)).map(id).collect(),
+        }
+    }
+
     fn payload(&mut self) -> EntryPayload {
         let node = self.node();
-        match self.below(12) {
+        match self.below(13) {
             0 => EntryPayload::Noop,
             1 => EntryPayload::Bytes(vec![1, 2, 3]),
             2 => EntryPayload::ConfigChange(self.one_of(&[
@@ -225,6 +233,7 @@ impl Nonsense {
                 MembershipChange::PromoteLearner(node),
                 MembershipChange::RemoveLearner(node),
             ])),
+            3 => EntryPayload::Members(self.members()),
             _ => EntryPayload::Config(self.command()),
         }
     }
@@ -297,10 +306,7 @@ impl Nonsense {
                 offset: self.one_of(&[0, 0, 0, 3, u64::MAX]),
                 data: self.snapshot(node),
                 done: self.below(4) > 0,
-                members: Members {
-                    voters: (0..self.below(4)).map(id).collect(),
-                    learners: (3..3 + self.below(2)).map(id).collect(),
-                },
+                members: self.members(),
             },
             11 => RaftMsg::InstallSnapshotResp {
                 term,
@@ -352,7 +358,12 @@ fn log(before: (u64, u64), entries: &[(u64, u64)], leader_commit: u64) -> RaftMs
 #[test]
 fn a_message_that_contradicts_itself_is_not_taken() {
     let is_taken = |msg: &RaftMsg| decode_raft_msg(&encode_raft_msg(msg)).is_some();
-    let snapshot = |index, term| RaftMsg::InstallSnapshot {
+    let members = |cluster, voters: &[u64]| Members {
+        cluster,
+        voters: voters.iter().copied().map(id).collect(),
+        learners: [id(4)].into(),
+    };
+    let snapshot_of = |index, term, members| RaftMsg::InstallSnapshot {
         term: 5,
         leader_id: id(1),
         last_included_index: index,
@@ -360,7 +371,20 @@ fn a_message_that_contradicts_itself_is_not_taken() {
         offset: 0,
         data: Vec::new(),
         done: true,
-        members: Members::default(),
+        members,
+    };
+    let snapshot = |index, term| snapshot_of(index, term, members(9, &[2]));
+    let first = |members| RaftMsg::AppendEntries {
+        term: 1,
+        leader: id(1),
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: vec![LogEntry {
+            term: 1,
+            index: 1,
+            payload: EntryPayload::Members(members),
+        }],
+        leader_commit: 0,
     };
     let vote = |term, last_log_index, last_log_term| RaftMsg::RequestVote {
         term,
@@ -374,6 +398,9 @@ fn a_message_that_contradicts_itself_is_not_taken() {
         log((7, 3), &[(8, 3), (9, 4)], 2),
         log((MOST, 5), &[], MOST),
         snapshot(3, 5),
+        // An older version does not know that clusters have numbers.
+        snapshot_of(3, 5, members(0, &[2])),
+        first(members(9, &[1, 2])),
         vote(1, 0, 0),
         vote(5, 9, 4),
     ] {
@@ -388,6 +415,11 @@ fn a_message_that_contradicts_itself_is_not_taken() {
         snapshot(0, 0),
         snapshot(3, 0),
         vote(1, 1, 0),
+        // Whoever leads has got votes.
+        snapshot_of(3, 5, members(9, &[])),
+        first(members(9, &[])),
+        // Whoever writes down the members gives the cluster a number.
+        first(members(0, &[1, 2])),
         // The entries do not belong where they are.
         log((3, 2), &[(5, 2)], 0),
         log((3, 2), &[(3, 2)], 0),
@@ -410,6 +442,9 @@ fn a_message_that_contradicts_itself_is_not_taken() {
         RaftMsg::ForwardPropose {
             corr: 1,
             payload: add_voter,
+        },
+        RaftMsg::Propose {
+            payload: EntryPayload::Members(members(9, &[1, 2])),
         },
     ] {
         assert!(!is_taken(&wrong), "{wrong:?}");

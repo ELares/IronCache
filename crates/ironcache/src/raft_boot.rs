@@ -6,9 +6,9 @@
 //! DEFAULT (`cluster_mode == Static`) path never calls it, so a static node pays ZERO new cost
 //! and is byte-unchanged. It performs the four steps the HA-4c design calls for:
 //!
-//! 1. Derive the voter set + peer cluster-bus addresses from `cluster_topology`: each
-//!    topology node's string id maps to a stable `NodeId(u64)` (its index in the id-SORTED
-//!    topology), and its cluster-bus address is its advertised `host:bus_port(port)`
+//! 1. Derive the voters to begin with + peer cluster-bus addresses from `cluster_topology`: each
+//!    topology node's string id maps to a stable `NodeId(u64)` (the top 64 bits of the
+//!    id), and its cluster-bus address is its advertised `host:bus_port(port)`
 //!    (the same `+10000` offset `CLUSTER NODES` already reports as the gossip `@cport`).
 //! 2. Take the [`ConfigSm`] of the caller, over ONE shared `Arc<SlotMap>` seeded
 //!    `empty_self(self_id, bind, port)` (a fresh cluster-enabled node owning zero slots, exactly
@@ -18,7 +18,7 @@
 //!    [`ConfigSm::held_back`]). The control-plane task is the sole writer; the shards read
 //!    concurrently.
 //! 3. Build the engine ([`RaftNode`]) with [`FileStorage`] (durable, fsync-backed), the
-//!    [`ConfigSm`] over the shared map, the voter set, and the peer bus-address map.
+//!    [`ConfigSm`] over the shared map, the voters to begin with, and the peer bus-address map.
 //! 4. Spawn a DEDICATED OS thread with its own current-thread tokio runtime + `LocalSet`
 //!    running [`RaftClusterBusNode::run`] + [`run_listener_secure`] (mirroring the per-shard
 //!    bootstrap and the HA-4a loopback proof), and hand a [`RaftHandle`] back to the caller to
@@ -50,7 +50,7 @@ use std::time::Duration;
 use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
 use ironcache_config::{ClusterTopology, Config, TlsMode};
 use ironcache_env::SystemEnv;
-use ironcache_raft::{NodeId, RaftConfig, RaftNode};
+use ironcache_raft::{NodeId, RaftConfig, RaftNode, RaftStorage};
 use ironcache_raft_net::{
     ConfigSm, FileStorage, IsAtWork, NodeHandle, RaftClusterBusNode, RaftHandle,
     run_listener_secure,
@@ -232,12 +232,10 @@ pub fn spawn_control_plane(
 }
 
 /// Boot the control plane for a node that is JOINING an already-formed cluster at runtime
-/// (HA-prod-membership): self is NOT an initial voter (the engine guards a non-voter from
-/// campaigning, Raft section 6), and EVERY topology node -- including the existing voters -- is a
-/// peer, so the joiner can receive replication and reply. It learns it is a member only when the
-/// leader's committed `AddLearner` (then `PromoteLearner`) entry replicates to it. The topology
-/// here lists all nodes (so the joiner can derive every `NodeId` + bus address); only the initial
-/// voter-set membership of SELF differs from the normal boot.
+/// (HA-prod-membership). It does not know who the members of the cluster are ([`voters_to_begin_with`]), so it does not vote or
+/// campaign until a leader has told it. EVERY topology node is a peer, so the joiner can receive replication and reply. It
+/// learns it is a member itself only when the
+/// leader's committed `AddLearner` (then `PromoteLearner`) entry replicates to it.
 ///
 /// # Errors
 ///
@@ -256,10 +254,8 @@ pub fn spawn_control_plane_joining(
     spawn_control_plane_inner(config, self_id, state, is_at_work, true)
 }
 
-/// The shared body of [`spawn_control_plane`] / [`spawn_control_plane_joining`]. When `joining` is
-/// true, SELF is excluded from the initial voter set (a non-voting joiner that adopts its membership
-/// from the replicated log) and is connected to EVERY other node (including all existing voters);
-/// when false, every topology node is an initial voter (the byte-unchanged default boot).
+/// The shared body of [`spawn_control_plane`] / [`spawn_control_plane_joining`]. In both cases the node is connected
+/// to EVERY other node of its topology.
 fn spawn_control_plane_inner(
     config: &Config,
     self_id: &str,
@@ -281,16 +277,8 @@ fn spawn_control_plane_inner(
     // scheme -- every topology node, INCLUDING self, regardless of `joining`. This is the reference
     // the F1 boot guard compares the persisted committed config against: a same-scheme restart keeps
     // its surviving ids inside this set (they overlap), while a scheme CHANGE makes the persisted set
-    // fully disjoint from it. (The election VOTER set below may exclude self when joining; the guard
-    // uses the full topology set so a joiner's reference is still complete.)
+    // fully disjoint from it.
     let topology_node_ids: BTreeSet<NodeId> = id_map.values().copied().collect();
-    // The initial VOTER set: every topology node by default; on a JOINING node, every node EXCEPT
-    // self (self joins as a non-voter and learns its membership from the committed log).
-    let voters: BTreeSet<NodeId> = id_map
-        .values()
-        .copied()
-        .filter(|&nid| !joining || nid != self_node_id)
-        .collect();
 
     // (1b) Peer cluster-bus endpoints: every OTHER node id -> the [`PeerEndpoint`] (host +
     // ([`bus_port`])). (On a joining node this includes the existing voters, so it can
@@ -380,7 +368,7 @@ fn spawn_control_plane_inner(
         .spawn(move || {
             let params = ControlPlaneParams {
                 self_node_id,
-                voters,
+                joining,
                 topology_node_ids,
                 raft_config,
                 security,
@@ -404,13 +392,14 @@ fn spawn_control_plane_inner(
     Ok(RaftHandle::new(handle))
 }
 
-/// The inputs the control-plane thread needs to STAND UP THE ENGINE: this node's id, the static
-/// voter set, and the production [`RaftConfig`] (default timing + the configured HA-3c compaction
+/// The inputs the control-plane thread needs to STAND UP THE ENGINE: this node's id, the nodes of
+/// the topology, and the production [`RaftConfig`] (default timing + the configured HA-3c compaction
 /// threshold). Bundled into one struct so [`run_control_plane_thread`] stays under the argument
 /// cap and the engine-identity inputs are named together.
 struct ControlPlaneParams {
     self_node_id: NodeId,
-    voters: BTreeSet<NodeId>,
+    /// Whether this node joins a cluster that is there already.
+    joining: bool,
     /// The FULL set of node ids the topology derives under the CURRENT id scheme (every topology
     /// node, including self). The F1 boot guard compares the RECOVERED persisted committed config
     /// against this: disjointness means the persisted state was written under a different node-id
@@ -423,6 +412,28 @@ struct ControlPlaneParams {
     security: Option<ClusterSecurity>,
     /// Whether the shards of this node are at work.
     is_at_work: IsAtWork,
+}
+
+/// The voters that the node `me` goes by as long as its log does not say who the members of the cluster are.
+///
+/// In a new cluster these are all nodes of its topology. A node that joins one waits until a leader tells it. The cluster has
+/// gone on since somebody wrote the topology of this node, and a few nodes like it could take themselves for the
+/// majority of those in there. If there is anything in its log, a leader has told it already. But older versions did not write
+/// it down in there, and then the topology is all there is.
+fn voters_to_begin_with(
+    topology: &BTreeSet<NodeId>,
+    me: NodeId,
+    joining: bool,
+    storage: &impl RaftStorage,
+) -> BTreeSet<NodeId> {
+    let mut voters = topology.clone();
+    if joining {
+        voters.remove(&me);
+        if storage.last_log_index() == 0 {
+            voters.clear();
+        }
+    }
+    voters
 }
 
 /// The body of the dedicated control-plane OS thread: build a current-thread tokio runtime + a
@@ -444,7 +455,7 @@ fn run_control_plane_thread(
 ) -> Result<(), BootError> {
     let ControlPlaneParams {
         self_node_id,
-        voters,
+        joining,
         topology_node_ids,
         raft_config,
         security,
@@ -473,12 +484,13 @@ fn run_control_plane_thread(
             BootError(format!("the cluster's log in '{path}': {e}"))
         })?;
 
-        // The engine: this node's id, the static voter set, durable storage, the PRODUCTION
+        // The engine: this node's id, the voters to begin with, durable storage, the PRODUCTION
         // RaftConfig (default timing + the configured non-zero compaction threshold, HA-3c), and
         // the PRODUCTION ConfigSm over the SHARED Arc<SlotMap> (also ctx.cluster). Constructing it
         // RECOVERS the committed membership from the persisted baseline + the surviving log
         // (`recompute_config_from_log`), so `voters()`/`learners()` below are the AUTHORITATIVE
         // recovered config the F1 guard inspects.
+        let voters = voters_to_begin_with(&topology_node_ids, self_node_id, joining, &storage);
         let raft = RaftNode::with_state_machine(self_node_id, voters, storage, raft_config, state);
 
         // F1 NODE-ID-SCHEME GUARD: refuse to boot on an in-place upgrade onto state persisted under
@@ -605,6 +617,7 @@ fn scheme_mismatch_error(
 mod tests {
     use super::*;
     use ironcache_config::{ClusterNode, ClusterTopology};
+    use ironcache_raft::{EntryPayload, LogEntry, MemStorage};
 
     fn topo() -> ClusterTopology {
         ClusterTopology {
@@ -705,6 +718,25 @@ mod tests {
 
     fn ids(vals: &[u64]) -> BTreeSet<NodeId> {
         vals.iter().copied().map(NodeId).collect()
+    }
+
+    #[test]
+    fn a_node_that_joins_does_not_go_by_its_topology() {
+        let (all, me) = (ids(&[1, 2, 3, 4]), NodeId(4));
+        let mut storage = MemStorage::new();
+        assert_eq!(voters_to_begin_with(&all, me, false, &storage), all);
+        assert_eq!(voters_to_begin_with(&all, me, true, &storage), ids(&[]));
+        // An older version has started this log. It may not say who the members are.
+        storage.append(LogEntry {
+            term: 1,
+            index: 1,
+            payload: EntryPayload::Noop,
+        });
+        assert_eq!(voters_to_begin_with(&all, me, false, &storage), all);
+        assert_eq!(
+            voters_to_begin_with(&all, me, true, &storage),
+            ids(&[1, 2, 3])
+        );
     }
 
     /// F1: the node-id-scheme guard PASSES (returns `None`) for a FRESH node. With nothing

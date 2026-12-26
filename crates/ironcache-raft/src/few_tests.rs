@@ -17,6 +17,22 @@ fn node(id: u64, term: u64, log: &[(u64, u64)]) -> RaftNode<MemStorage> {
     follower_with_log(id, term, &entries)
 }
 
+/// The members of the cluster with this number.
+fn members(cluster: u64, voters: &[u64], learners: &[u64]) -> Members {
+    let set = |ids: &[u64]| ids.iter().copied().map(NodeId).collect();
+    Members {
+        cluster,
+        voters: set(voters),
+        learners: set(learners),
+    }
+}
+
+/// A node with this storage that is just being started. The others are what its own configuration says.
+fn started(id: u64, configuration: &[u64], storage: MemStorage) -> RaftNode<MemStorage> {
+    let voters = configuration.iter().copied().map(NodeId).collect();
+    RaftNode::new(NodeId(id), voters, storage, RaftConfig::default())
+}
+
 struct Few {
     nodes: BTreeMap<NodeId, RaftNode<MemStorage>>,
     now: Monotonic,
@@ -271,10 +287,7 @@ fn what_is_committed_is_never_written_again() {
 /// The rest of its log is right only if it has the same entry where the snapshot ends.
 #[test]
 fn a_snapshot_says_what_there_is_and_who_the_members_are() {
-    let members = Members {
-        voters: [2, 3, 4].map(NodeId).into(),
-        learners: [5].map(NodeId).into(),
-    };
+    let members = members(77, &[2, 3, 4], &[5]);
     let snapshot = RaftMsg::InstallSnapshot {
         term: 5,
         leader_id: NodeId(3),
@@ -301,10 +314,7 @@ fn a_snapshot_says_what_there_is_and_who_the_members_are() {
         let has = node.storage();
         assert_eq!((has.last_log_index(), has.last_log_term()), last, "{log:?}");
         assert_eq!((has.log_start_index(), node.commit_index()), (5, 4));
-        assert_eq!(
-            (node.voters(), node.learners()),
-            (&members.voters, &members.learners)
-        );
+        assert_eq!(node.members(), &members);
     }
 }
 
@@ -361,11 +371,7 @@ fn a_leader_that_goes_is_there_until_everybody_knows_it() {
                 payload,
             });
         }
-        let started = |id, has| {
-            let alone = BTreeSet::from([NodeId(2)]);
-            RaftNode::new(NodeId(id), alone, has, RaftConfig::default())
-        };
-        let mut few = Few::new([started(1, has.clone()), started(2, has)]);
+        let mut few = Few::new([started(1, &[2], has.clone()), started(2, &[2], has)]);
         few.goes_off(1, ELECTION_TIMEOUT);
         assert_eq!(few.view(), (vec![1], vec![2, 2]));
         few.cut = Some((1, 2));
@@ -377,7 +383,7 @@ fn a_leader_that_goes_is_there_until_everybody_knows_it() {
         if is_restarted {
             // It does not know any more what is committed.
             let has = few.node(1).storage().clone();
-            few.nodes.insert(NodeId(1), started(1, has));
+            few.nodes.insert(NodeId(1), started(1, &[2], has));
         }
 
         few.cut = None;
@@ -393,4 +399,142 @@ fn a_leader_that_goes_is_there_until_everybody_knows_it() {
         few.goes_off(2, ELECTION_TIMEOUT);
         assert_eq!(few.view(), (vec![2], vec![3, 4]));
     }
+}
+
+/// The ones after it find that in their logs.
+#[test]
+fn the_first_leader_writes_down_who_the_members_are() {
+    let mut few = Few::new((1..=3).map(|id| started(id, &[1, 2, 3], MemStorage::new())));
+    few.goes_off(2, ELECTION_TIMEOUT);
+    few.goes_off(2, HEARTBEAT);
+    let ours = members(1, &[1, 2, 3], &[]);
+    let first = LogEntry {
+        term: 1,
+        index: 1,
+        payload: EntryPayload::Members(ours.clone()),
+    };
+    few.wait(PATIENCE);
+    few.goes_off(3, ELECTION_TIMEOUT);
+    assert_eq!(few.view(), (vec![3], vec![2, 2, 2]));
+    for id in 1..=3 {
+        let node = few.node(id);
+        assert_eq!(node.storage().log(), &[first.clone(), noop(2, 2)]);
+        assert_eq!(node.members(), &ours);
+    }
+    let (leader, all) = (few.node(3), EntryPayload::Members(ours));
+    let out = &mut Effects::new();
+    let nobody_else = leader.propose(all, Monotonic::ZERO, &mut ZeroRng, out);
+    assert_eq!(nobody_else, None);
+}
+
+/// Somebody has put two more nodes into the configuration of one of them. It would need three votes from now on, and
+/// the others go on with two.
+#[test]
+fn the_configuration_of_a_node_does_not_count_if_the_log_has_the_members() {
+    let mut few = Few::new((1..=3).map(|id| started(id, &[1, 2, 3], MemStorage::new())));
+    few.goes_off(1, ELECTION_TIMEOUT);
+    let ours = members(1, &[1, 2, 3], &[]);
+    let with_more = [1, 2, 3, 4, 5];
+    let again = started(3, &with_more, few.node(3).storage().clone());
+    assert_eq!(again.members(), &ours);
+
+    // It lost its disk as well. Then it hears from the leader who the members are.
+    few.nodes
+        .insert(NodeId(3), started(3, &with_more, MemStorage::new()));
+    assert_eq!(few.node(3).voters().len(), 5);
+    few.goes_off(1, HEARTBEAT);
+    assert_eq!(few.node(3).members(), &ours);
+}
+
+/// If it had a list of its own, a few such nodes could take themselves for the majority. And if it lost its disk, it may
+/// have given its vote to somebody else already.
+#[test]
+fn a_node_that_joins_waits_until_it_hears_who_the_members_are() {
+    let entry = |index, payload| LogEntry {
+        term: 5,
+        index,
+        payload,
+    };
+    let entries = |after, entries| RaftMsg::AppendEntries {
+        term: 5,
+        leader: NodeId(1),
+        prev_log_index: after,
+        prev_log_term: if after == 0 { 0 } else { 5 },
+        entries,
+        leader_commit: 0,
+    };
+    let change = |index, change| entry(index, EntryPayload::ConfigChange(change));
+    let joins = vec![
+        change(1, MembershipChange::AddLearner(NodeId(4))),
+        change(2, MembershipChange::PromoteLearner(NodeId(4))),
+    ];
+    let nobody = members(0, &[], &[]);
+    for has_log in [false, true] {
+        let mut few = Few::new([started(4, &[], MemStorage::new())]);
+        if has_log {
+            few.hears(4, 1, entries(0, joins.clone()));
+            assert_eq!(few.node(4).storage().last_log_index(), 2);
+        }
+        few.wait(PATIENCE);
+        assert_eq!(few.node(4).members(), &nobody);
+        let term = few.node(4).current_term();
+        assert_eq!(few.goes_off(4, ELECTION_TIMEOUT), 0);
+        assert_eq!(few.view(), (vec![], vec![term]));
+        let (candidate, last_log_index, last_log_term) = (NodeId(1), 9, 5);
+        let asks = [
+            RaftMsg::PreVote {
+                term: 6,
+                candidate,
+                last_log_index,
+                last_log_term,
+            },
+            RaftMsg::RequestVote {
+                term: 6,
+                candidate,
+                last_log_index,
+                last_log_term,
+            },
+        ];
+        for ask in asks {
+            let answer = few.hears(4, 1, ask);
+            let is_no = matches!(
+                answer,
+                Some(
+                    RaftMsg::PreVoteResp {
+                        vote_granted: false,
+                        ..
+                    } | RaftMsg::RequestVoteResp {
+                        vote_granted: false,
+                        ..
+                    }
+                )
+            );
+            assert!(is_no, "{answer:?}");
+        }
+    }
+
+    let mut few = Few::new([started(4, &[], MemStorage::new())]);
+    let ours = members(9, &[1, 2, 3], &[]);
+    let joins = vec![
+        entry(1, EntryPayload::Members(ours)),
+        change(2, MembershipChange::AddLearner(NodeId(4))),
+    ];
+    few.hears(4, 1, entries(0, joins));
+    assert_eq!(few.node(4).members(), &members(9, &[1, 2, 3], &[4]));
+    let gets_a_vote = change(3, MembershipChange::PromoteLearner(NodeId(4)));
+    few.hears(4, 1, entries(2, vec![gets_a_vote]));
+    assert_eq!(few.node(4).members(), &members(9, &[1, 2, 3, 4], &[]));
+}
+
+/// As long as it has not heard who the members are, its vote would be missing.
+#[test]
+fn a_learner_that_has_heard_nothing_yet_does_not_get_a_vote() {
+    let now = Monotonic::ZERO;
+    let mut leader = leader_of_three(now);
+    follows(&mut leader, 2, 1, now);
+    let change = MembershipChange::AddLearner(NodeId(4));
+    assert_eq!(propose_member(&mut leader, change), Some(2));
+    assert!(!leader.learner_caught_up(NodeId(4)));
+    follows(&mut leader, 4, 1, now);
+    assert!(leader.learner_caught_up(NodeId(4)));
 }

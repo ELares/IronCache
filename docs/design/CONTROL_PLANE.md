@@ -79,9 +79,13 @@ mechanics (#75).
 
 ### The beginning of a cluster
 
-- Every node starts with the same topology in its configuration. It says who votes, which all of them have to know
-  before anything can be decided. Which nodes the cluster has, and who owns which slots, is decided in the log, like
-  every later change of it, so at first it has none.
+- Every node of a new cluster starts with the same topology in its configuration. It says who votes, which all of them
+  have to know before anything can be decided. The first leader writes that down as the first entry of the log
+  (`EntryPayload::Members`, ADR-0040). From then on, a node goes by its log, whatever its configuration says.
+- A node that joins a cluster later (`cluster_raft_joining`) does not take from its configuration who votes, since it may
+  be wrong by now. It neither votes nor wants to be elected before a leader has told it who does.
+- Which nodes the slot map has, and who owns which slots, is decided in the log, too, like every later change of it. At
+  first it has none.
 - If the topology gives slots to somebody, the leader proposes all of it as one entry (`ConfigCmd::Form`). That has
   an effect only if it is the first decision in the log. Each node sees this when it applies the entry, so nobody has
   to find out beforehand whether the cluster is new: the next leader may propose the same again, and so may one that

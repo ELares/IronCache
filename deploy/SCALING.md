@@ -131,8 +131,9 @@ If you must grow in place and accept the manual steps and risks:
 
 **Gaps to be aware of (all pending the planned operator):** (a) a new pod cannot
 boot until it is hand-added to the topology; (b) `REBALANCE APPLY` never
-finalizes -- you flip every slot by hand; (c) there is no end-to-end test of
-adding a node that was not in the boot topology, so exercise it in staging.
+finalizes -- you flip every slot by hand; (c) letting new nodes in is tested with
+real processes (`crates/ironcache/tests/cluster_processes.rs`), but not together
+with the move of the slots, and not on Kubernetes, so exercise it in staging.
 
 ---
 
@@ -162,10 +163,10 @@ Do this **before** reducing the replica count. To drain the highest-ordinal node
    copy); once `CLUSTER COUNTKEYSINSLOT <slot>` shows the survivor caught up,
    `CLUSTER SETSLOT <slot> NODE <survivor-id>` to flip. Repeat until
    `CLUSTER SLOTS` shows the target owns **zero** slots.
-2. **Leave the quorum cleanly.** `CLUSTER FORGET <target-id>` on every surviving
-   peer. FORGET is **refused while the node still owns any slot**
-   (`NodeOwnsSlots`), which enforces step 1; it also demotes the node from voter
-   before removing it from committed membership
+2. **Leave the quorum cleanly.** `CLUSTER FORGET <target-id>` once, on the leader:
+   the others hear of it through the Raft log. FORGET is **refused while the node
+   still owns any slot** (`NodeOwnsSlots`), which enforces step 1; it also takes the
+   vote away from the node
    (`docs/design/NODE_LIFECYCLE.md`: "a node is never removed from the map while
    it still owns a slot").
 3. **Only now** reduce the count: `kubectl scale statefulset/<name>
@@ -191,11 +192,10 @@ first appear to be.
 counts **only for a genuinely new cluster**: it is one entry in the Raft log, which
 has an effect only if it is the very first decision about the cluster
 (`crates/ironcache/src/turnkey_bootstrap.rs`), with a regression test that a
-restart does **not** re-apply the layout. And a topology
-that conflicts with committed membership makes a node **refuse to boot** rather
-than silently overwrite it. So a routine `helm upgrade`, `kubectl rollout
-restart`, or single-pod reschedule after an online reshard does **not** revert
-your slot moves.
+restart does **not** re-apply the layout. Who has a vote is in the log as well
+(ADR-0040), so a changed topology does not change what a majority is. So a routine
+`helm upgrade`, `kubectl rollout restart`, or single-pod reschedule after an online
+reshard does **not** revert your slot moves.
 
 **What is genuinely at risk after a reshard:**
 
@@ -206,10 +206,12 @@ your slot moves.
 2. **A fresh re-provision falls back to the stale layout.** If you wipe state
    (delete the PVCs / Raft logs) and reinstall, the cluster bootstraps from the
    ConfigMap's slot ranges, which are the *pre-reshard* layout, not your live one.
-3. **A conflicting topology edit can block boot.** If you later change `replicas`
-   (or the slot ranges) in values and upgrade, a node whose new topology conflicts
-   with committed membership will refuse to start. That is a fail-safe (no
-   corruption), but it is still an outage of that pod until reconciled.
+3. **A changed `replicas` does not change the cluster.** Pods that a larger number
+   adds are not let in by themselves. They start as if all nodes of the new topology
+   were to begin a new cluster. If they are more than half of them (from 3 to 7, for
+   example), they do begin one of their own, which gives out all slots once more.
+   Nodes that a smaller number leaves out are gone, but the cluster still counts
+   their votes, and their slots are still theirs (section 4).
 
 **Mitigations, in order of preference:**
 

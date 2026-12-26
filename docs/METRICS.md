@@ -113,7 +113,7 @@ no `ironcache_raft_*` series at all.
 | `ironcache_raft_is_leader`    | gauge | (none) | `1` when this node currently believes it is the Raft leader, else `0`. |
 | `ironcache_raft_current_term` | gauge | (none) | The node's persisted current Raft term. |
 | `ironcache_raft_commit_index` | gauge | (none) | The highest Raft log index known committed. |
-| `ironcache_raft_voters`       | gauge | (none) | The size of the current Raft voter set. |
+| `ironcache_raft_voters`       | gauge | (none) | The size of the current Raft voter set. `0` on a node that is to join a cluster, until it has heard from its leader. |
 
 ### Node rollup -- command latency histogram
 
