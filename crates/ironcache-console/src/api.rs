@@ -1764,7 +1764,7 @@ const OPENAPI_JSON: &str = r##"{
       },
       "SaveBody": {
         "type": "object",
-        "properties": { "background": { "type": "boolean", "description": "BGSAVE (true) vs blocking SAVE (false)." } }
+        "properties": { "background": { "type": "boolean", "default": true, "description": "BGSAVE (true) vs blocking SAVE (false)." } }
       }
     }
   }

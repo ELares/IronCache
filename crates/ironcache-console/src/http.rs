@@ -1770,6 +1770,37 @@ mod tests {
         assert!(answer.contains("timed out after 100ms"), "{answer}");
     }
 
+    #[tokio::test]
+    async fn a_save_runs_in_the_background_unless_somebody_wants_to_wait_for_it() {
+        let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = node.local_addr().unwrap().to_string();
+        let state = state_with_node(AuthPolicy::resolve(None, Some("admin-tok"), true), &addr);
+        for (body, expected) in [
+            ("", "BGSAVE"),
+            ("{}", "BGSAVE"),
+            (r#"{"background":true}"#, "BGSAVE"),
+            (r#"{"background":false}"#, "SAVE"),
+        ] {
+            let (path, token) = ("/api/persistence/save", Some("Bearer admin-tok"));
+            let answer = state.respond_async_with_body("POST", path, token, body.as_bytes());
+            let command = async {
+                let (mut console, _) = node.accept().await.unwrap();
+                let mut command = [0; 100];
+                let length = stream_read(&mut console, &mut command).await;
+                console.write_all(b"+OK\r\n").await.unwrap();
+                String::from_utf8_lossy(&command[..length]).into_owned()
+            };
+            let (answer, command) = tokio::join!(answer, command);
+            assert!(answer.starts_with(b"HTTP/1.1 200 OK"), "{body}");
+            let length = expected.len();
+            assert_eq!(
+                command,
+                format!("*1\r\n${length}\r\n{expected}\r\n"),
+                "{body}"
+            );
+        }
+    }
+
     /// The auth/RBAC gate (#360), exercised through `respond_async` so the routing,
     /// the tier map, and the posture all run together.
 

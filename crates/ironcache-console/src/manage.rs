@@ -152,12 +152,17 @@ pub struct AclUserBody {
 }
 
 /// `POST /api/persistence/save` body.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct SaveBody {
-    /// Whether to `BGSAVE` (true, the default-safe async save) or block on `SAVE`
-    /// (false). A blocking SAVE is rare and must be opted into explicitly.
-    #[serde(default)]
+    /// Whether to `BGSAVE` (true, the default), or to `SAVE` (false): that one only answers once everything is saved.
     pub background: bool,
+}
+
+impl Default for SaveBody {
+    fn default() -> Self {
+        SaveBody { background: true }
+    }
 }
 
 /// `POST /api/cluster/failover` body (#361): the typed destructive-confirmation. The
