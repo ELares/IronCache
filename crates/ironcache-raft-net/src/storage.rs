@@ -41,8 +41,8 @@
 //!   [ u32 body_len ][ u32 crc32(body) ][ body_len bytes of body ]
 //! ```
 //!
-//! all little-endian, where `body` is `[ u8 kind ][ kind-specific payload ]`. The body
-//! reuses the SAME compact, length-delimited, hand-rolled binary style as the wire
+//! all little-endian, where `body` is `[ u8 kind ][ kind-specific payload ]`. An entry has the
+//! SAME bytes there as in a message of the wire
 //! [`codec`](crate::codec) (no serde); the only addition over the wire format is this
 //! outer length+CRC framing, which the wire codec does not need (RESP frames the wire
 //! message) but the on-disk log does (so replay can find record boundaries and reject a
@@ -59,15 +59,13 @@
 //! control-plane task (`ironcache-raft-net`'s run loop), NOT a data-path request, so the
 //! latency is acceptable and is the price of correctness.
 
-use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use ironcache_raft::{
-    ConfigCmd, EntryPayload, FoundingNode, LogEntry, Members, MembershipChange, NodeId,
-    RaftStorage, SnapshotMeta,
-};
+use ironcache_raft::{LogEntry, Members, NodeId, RaftStorage, SnapshotMeta};
+
+use crate::entry::{Cursor, get_entry, get_members, put_blob, put_entry, put_members, put_u64};
 
 // Record-kind discriminants (the first body byte). Distinct value space from the wire
 // codec's message discriminants; these tag a PERSISTED MUTATION, not a wire message.
@@ -75,43 +73,6 @@ const REC_SET_TERM: u8 = 1;
 const REC_SET_VOTE: u8 = 2;
 const REC_APPEND_ENTRY: u8 = 3;
 const REC_TRUNCATE: u8 = 4;
-
-// Payload discriminants for an entry's EntryPayload, mirroring the wire codec so the
-// on-disk entry body is byte-for-byte the same shape an AppendEntry record carries.
-const PAYLOAD_NOOP: u8 = 0;
-const PAYLOAD_BYTES: u8 = 1;
-const PAYLOAD_CONFIG: u8 = 2;
-// HA-3d raft cluster-membership change (mirror the wire codec's next free value).
-const PAYLOAD_CONFIG_CHANGE: u8 = 3;
-
-// MembershipChange discriminants, mirroring the wire codec (HA-3d).
-const MEMBER_ADD_VOTER: u8 = 0;
-const MEMBER_REMOVE_VOTER: u8 = 1;
-const MEMBER_ADD_LEARNER: u8 = 2;
-const MEMBER_PROMOTE_LEARNER: u8 = 3;
-const MEMBER_REMOVE_LEARNER: u8 = 4;
-
-// ConfigCmd discriminants, again mirroring the wire codec.
-const CFG_ADD_NODE: u8 = 0;
-const CFG_REMOVE_NODE: u8 = 1;
-const CFG_SET_SLOT_OWNER: u8 = 2;
-const CFG_ASSIGN_SLOTS: u8 = 3;
-const CFG_SET_CONFIG_EPOCH: u8 = 4;
-const CFG_ASSIGN_REPLICA: u8 = 5;
-const CFG_PROMOTE_REPLICA: u8 = 6;
-// HA-6 online slot migration (mirror the wire codec's discriminants, continuing from 7).
-const CFG_SET_SLOT_MIGRATING: u8 = 7;
-const CFG_SET_SLOT_IMPORTING: u8 = 8;
-const CFG_SET_SLOT_STABLE: u8 = 9;
-// UNASSIGN slots (mirror the wire codec's discriminant, continuing from 9).
-const CFG_UNASSIGN_SLOTS: u8 = 10;
-// Replicas of whole nodes (mirror the wire codec's discriminants).
-const CFG_SET_PRIMARY: u8 = 11;
-const CFG_FAIL_OVER: u8 = 12;
-// The beginning of a new cluster (mirrors the wire codec's discriminant).
-const CFG_FORM: u8 = 13;
-// What a primary serves (mirrors the wire codec's discriminant).
-const CFG_SERVES: u8 = 14;
 
 // The fixed frame header: a u32 body length followed by a u32 CRC of the body.
 const FRAME_HEADER_LEN: usize = 8;
@@ -132,7 +93,7 @@ const CRC32_POLY: u32 = 0xEDB8_8320;
 /// Deterministic and pure: the same bytes always yield the same checksum, so a record
 /// written on one run verifies on the next. Used only to detect a torn / corrupt
 /// trailing record on replay, never for security.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {
         crc ^= u32::from(byte);
@@ -215,261 +176,9 @@ fn frame(body: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn put_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn put_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-/// A length-prefixed byte blob: a `u64` length then the bytes (matches the wire codec).
-fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) {
-    put_u64(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-}
-
-/// A length-prefixed UTF-8 string (its UTF-8 bytes as a blob).
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    put_blob(out, s.as_bytes());
-}
-
-/// Append a [`LogEntry`]: term, index, then payload.
-fn put_entry(out: &mut Vec<u8>, entry: &LogEntry) {
-    put_u64(out, entry.term);
-    put_u64(out, entry.index);
-    put_payload(out, &entry.payload);
-}
-
-/// Append an [`EntryPayload`] led by its discriminant byte (mirrors the wire codec).
-fn put_payload(out: &mut Vec<u8>, payload: &EntryPayload) {
-    match payload {
-        EntryPayload::Noop => out.push(PAYLOAD_NOOP),
-        EntryPayload::Bytes(bytes) => {
-            out.push(PAYLOAD_BYTES);
-            put_blob(out, bytes);
-        }
-        EntryPayload::Config(cmd) => {
-            out.push(PAYLOAD_CONFIG);
-            put_config(out, cmd);
-        }
-        EntryPayload::ConfigChange(change) => {
-            out.push(PAYLOAD_CONFIG_CHANGE);
-            put_membership(out, *change);
-        }
-    }
-}
-
-/// Append a [`MembershipChange`] led by its discriminant byte, then its one NodeId
-/// (HA-3d; mirrors the wire codec).
-fn put_membership(out: &mut Vec<u8>, change: MembershipChange) {
-    let (tag, node) = match change {
-        MembershipChange::AddVoter(n) => (MEMBER_ADD_VOTER, n),
-        MembershipChange::RemoveVoter(n) => (MEMBER_REMOVE_VOTER, n),
-        MembershipChange::AddLearner(n) => (MEMBER_ADD_LEARNER, n),
-        MembershipChange::PromoteLearner(n) => (MEMBER_PROMOTE_LEARNER, n),
-        MembershipChange::RemoveLearner(n) => (MEMBER_REMOVE_LEARNER, n),
-    };
-    out.push(tag);
-    put_u64(out, node.0);
-}
-
-/// The nodes of a new cluster: how many there are, then each with its id, its address and its ranges of slots
-/// (mirrors the wire codec).
-fn put_founding_nodes(out: &mut Vec<u8>, nodes: &[FoundingNode]) {
-    put_u64(out, nodes.len() as u64);
-    for node in nodes {
-        put_str(out, &node.id);
-        put_str(out, &node.host);
-        put_u16(out, node.port);
-        put_u64(out, node.slots.len() as u64);
-        for &[first, last] in &node.slots {
-            put_u16(out, first);
-            put_u16(out, last);
-        }
-    }
-}
-
-/// Append a [`ConfigCmd`] led by its discriminant byte (mirrors the wire codec).
-fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
-    match cmd {
-        ConfigCmd::Form { nodes } => {
-            out.push(CFG_FORM);
-            put_founding_nodes(out, nodes);
-        }
-        ConfigCmd::AddNode { id, host, port } => {
-            out.push(CFG_ADD_NODE);
-            put_str(out, id);
-            put_str(out, host);
-            put_u16(out, *port);
-        }
-        ConfigCmd::RemoveNode { id } => {
-            out.push(CFG_REMOVE_NODE);
-            put_str(out, id);
-        }
-        ConfigCmd::SetSlotOwner { slot, node } => {
-            out.push(CFG_SET_SLOT_OWNER);
-            put_u16(out, *slot);
-            put_str(out, node);
-        }
-        ConfigCmd::AssignSlots { node, slots } => {
-            out.push(CFG_ASSIGN_SLOTS);
-            put_str(out, node);
-            put_u64(out, slots.len() as u64);
-            for slot in slots {
-                put_u16(out, *slot);
-            }
-        }
-        ConfigCmd::UnassignSlots { slots } => {
-            // The inverse of AssignSlots; a length-prefixed slot list with NO node string. Must
-            // round-trip through the fsync log so a committed UNASSIGN survives a restart.
-            out.push(CFG_UNASSIGN_SLOTS);
-            put_u64(out, slots.len() as u64);
-            for slot in slots {
-                put_u16(out, *slot);
-            }
-        }
-        ConfigCmd::SetConfigEpoch(epoch) => {
-            out.push(CFG_SET_CONFIG_EPOCH);
-            put_u64(out, *epoch);
-        }
-        ConfigCmd::SetPrimary { node, primary } => {
-            out.push(CFG_SET_PRIMARY);
-            put_str(out, node);
-            put_str(out, primary);
-        }
-        ConfigCmd::FailOver {
-            from,
-            to,
-            run,
-            on_its_own,
-        } => {
-            out.push(CFG_FAIL_OVER);
-            put_str(out, from);
-            put_str(out, to);
-            out.push(u8::from(run.is_some()));
-            put_u64(out, run.unwrap_or(0));
-            out.push(u8::from(*on_its_own));
-        }
-        ConfigCmd::Serves {
-            node,
-            run,
-            patience,
-        } => {
-            out.push(CFG_SERVES);
-            put_str(out, node);
-            put_u64(out, *run);
-            put_u64(out, *patience);
-        }
-        ConfigCmd::AssignReplica { node, slots } => {
-            out.push(CFG_ASSIGN_REPLICA);
-            put_str(out, node);
-            put_u64(out, slots.len() as u64);
-            for slot in slots {
-                put_u16(out, *slot);
-            }
-        }
-        ConfigCmd::PromoteReplica { slots, new_primary } => {
-            // Slots-then-node order (matches the wire codec + the variant's field order).
-            out.push(CFG_PROMOTE_REPLICA);
-            put_u64(out, slots.len() as u64);
-            for slot in slots {
-                put_u16(out, *slot);
-            }
-            put_str(out, new_primary);
-        }
-        ConfigCmd::SetSlotMigrating { slot, dest } => {
-            // HA-6: slot-then-node (matches the wire codec + the variant's field order). Must
-            // round-trip through the fsync log so a committed migration tag survives a restart.
-            out.push(CFG_SET_SLOT_MIGRATING);
-            put_u16(out, *slot);
-            put_str(out, dest);
-        }
-        ConfigCmd::SetSlotImporting { slot, src, dest } => {
-            // HA-6: slot-then-src-then-dest (matches the wire codec + the variant's field order).
-            // The `dest` field is appended (discriminant unchanged) so a committed IMPORTING tag's
-            // destination survives a restart.
-            out.push(CFG_SET_SLOT_IMPORTING);
-            put_u16(out, *slot);
-            put_str(out, src);
-            put_str(out, dest);
-        }
-        ConfigCmd::SetSlotStable { slot } => {
-            out.push(CFG_SET_SLOT_STABLE);
-            put_u16(out, *slot);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Decoding a record body.
 // ---------------------------------------------------------------------------
-
-/// A forward-only, bounds-checked cursor over a record body, mirroring the wire codec's
-/// `Cursor`. Every read returns `None` on a short buffer, so a body that passed the CRC
-/// but is structurally malformed (which a correct writer never produces) still cannot
-/// over-read; decode bubbles the `None` up and replay treats it as the end of the
-/// valid log (defensive: a CRC match makes this path unreachable in practice).
-struct Cursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Cursor { buf, pos: 0 }
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        let b = *self.buf.get(self.pos)?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        let end = self.pos.checked_add(2)?;
-        let slice = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(u16::from_le_bytes([slice[0], slice[1]]))
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        let end = self.pos.checked_add(8)?;
-        let slice = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(slice);
-        Some(u64::from_le_bytes(bytes))
-    }
-
-    fn blob(&mut self) -> Option<Vec<u8>> {
-        let len = usize::try_from(self.u64()?).ok()?;
-        let end = self.pos.checked_add(len)?;
-        let slice = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice.to_vec())
-    }
-
-    fn string(&mut self) -> Option<String> {
-        String::from_utf8(self.blob()?).ok()
-    }
-
-    fn nodes(&mut self) -> Option<BTreeSet<NodeId>> {
-        (0..self.u64()?).map(|_| self.u64().map(NodeId)).collect()
-    }
-
-    /// What [`put_members`] has written.
-    fn members(&mut self) -> Option<Members> {
-        Some(Members {
-            voters: self.nodes()?,
-            learners: self.nodes()?,
-        })
-    }
-
-    fn at_end(&self) -> bool {
-        self.pos == self.buf.len()
-    }
-}
 
 /// Decode a record from its body bytes (the CRC-verified frame payload). Returns `None`
 /// for an unknown kind, a truncated body, or trailing bytes after a complete record;
@@ -492,147 +201,6 @@ fn decode_body(body: &[u8]) -> Option<Record> {
         _ => return None,
     };
     if cur.at_end() { Some(record) } else { None }
-}
-
-/// Read a [`LogEntry`] (term, index, payload).
-fn get_entry(cur: &mut Cursor<'_>) -> Option<LogEntry> {
-    let term = cur.u64()?;
-    let index = cur.u64()?;
-    let payload = get_payload(cur)?;
-    Some(LogEntry {
-        term,
-        index,
-        payload,
-    })
-}
-
-/// Read an [`EntryPayload`] by its discriminant byte.
-fn get_payload(cur: &mut Cursor<'_>) -> Option<EntryPayload> {
-    match cur.u8()? {
-        PAYLOAD_NOOP => Some(EntryPayload::Noop),
-        PAYLOAD_BYTES => Some(EntryPayload::Bytes(cur.blob()?)),
-        PAYLOAD_CONFIG => Some(EntryPayload::Config(get_config(cur)?)),
-        PAYLOAD_CONFIG_CHANGE => Some(EntryPayload::ConfigChange(get_membership(cur)?)),
-        _ => None,
-    }
-}
-
-/// Read a [`MembershipChange`] by its discriminant byte, then its one NodeId (HA-3d).
-fn get_membership(cur: &mut Cursor<'_>) -> Option<MembershipChange> {
-    let tag = cur.u8()?;
-    let node = NodeId(cur.u64()?);
-    match tag {
-        MEMBER_ADD_VOTER => Some(MembershipChange::AddVoter(node)),
-        MEMBER_REMOVE_VOTER => Some(MembershipChange::RemoveVoter(node)),
-        MEMBER_ADD_LEARNER => Some(MembershipChange::AddLearner(node)),
-        MEMBER_PROMOTE_LEARNER => Some(MembershipChange::PromoteLearner(node)),
-        MEMBER_REMOVE_LEARNER => Some(MembershipChange::RemoveLearner(node)),
-        _ => None,
-    }
-}
-
-/// Read what [`put_founding_nodes`] has written.
-fn get_founding_nodes(cur: &mut Cursor<'_>) -> Option<Vec<FoundingNode>> {
-    let mut nodes = Vec::new();
-    for _ in 0..cur.u64()? {
-        let (id, host, port) = (cur.string()?, cur.string()?, cur.u16()?);
-        let mut slots = Vec::new();
-        for _ in 0..cur.u64()? {
-            slots.push([cur.u16()?, cur.u16()?]);
-        }
-        nodes.push(FoundingNode {
-            id,
-            host,
-            port,
-            slots,
-        });
-    }
-    Some(nodes)
-}
-
-/// Read a [`ConfigCmd`] by its discriminant byte.
-fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
-    match cur.u8()? {
-        CFG_FORM => Some(ConfigCmd::Form {
-            nodes: get_founding_nodes(cur)?,
-        }),
-        CFG_ADD_NODE => Some(ConfigCmd::AddNode {
-            id: cur.string()?,
-            host: cur.string()?,
-            port: cur.u16()?,
-        }),
-        CFG_REMOVE_NODE => Some(ConfigCmd::RemoveNode { id: cur.string()? }),
-        CFG_SET_SLOT_OWNER => Some(ConfigCmd::SetSlotOwner {
-            slot: cur.u16()?,
-            node: cur.string()?,
-        }),
-        CFG_ASSIGN_SLOTS => {
-            let node = cur.string()?;
-            let count = usize::try_from(cur.u64()?).ok()?;
-            let mut slots = Vec::with_capacity(count.min(16384));
-            for _ in 0..count {
-                slots.push(cur.u16()?);
-            }
-            Some(ConfigCmd::AssignSlots { node, slots })
-        }
-        CFG_SET_CONFIG_EPOCH => Some(ConfigCmd::SetConfigEpoch(cur.u64()?)),
-        CFG_UNASSIGN_SLOTS => {
-            let count = usize::try_from(cur.u64()?).ok()?;
-            let mut slots = Vec::with_capacity(count.min(16384));
-            for _ in 0..count {
-                slots.push(cur.u16()?);
-            }
-            Some(ConfigCmd::UnassignSlots { slots })
-        }
-        CFG_SET_PRIMARY => Some(ConfigCmd::SetPrimary {
-            node: cur.string()?,
-            primary: cur.string()?,
-        }),
-        CFG_FAIL_OVER => Some(ConfigCmd::FailOver {
-            from: cur.string()?,
-            to: cur.string()?,
-            run: {
-                let is_known = cur.u8()? != 0;
-                Some(cur.u64()?).filter(|_| is_known)
-            },
-            on_its_own: cur.u8()? != 0,
-        }),
-        CFG_SERVES => Some(ConfigCmd::Serves {
-            node: cur.string()?,
-            run: cur.u64()?,
-            patience: cur.u64()?,
-        }),
-        CFG_ASSIGN_REPLICA => {
-            let node = cur.string()?;
-            let count = usize::try_from(cur.u64()?).ok()?;
-            let mut slots = Vec::with_capacity(count.min(16384));
-            for _ in 0..count {
-                slots.push(cur.u16()?);
-            }
-            Some(ConfigCmd::AssignReplica { node, slots })
-        }
-        CFG_PROMOTE_REPLICA => {
-            let count = usize::try_from(cur.u64()?).ok()?;
-            let mut slots = Vec::with_capacity(count.min(16384));
-            for _ in 0..count {
-                slots.push(cur.u16()?);
-            }
-            let new_primary = cur.string()?;
-            Some(ConfigCmd::PromoteReplica { slots, new_primary })
-        }
-        CFG_SET_SLOT_MIGRATING => Some(ConfigCmd::SetSlotMigrating {
-            slot: cur.u16()?,
-            dest: cur.string()?,
-        }),
-        CFG_SET_SLOT_IMPORTING => Some(ConfigCmd::SetSlotImporting {
-            // Read in WIRE order: slot, src, then the appended dest (matches the encode order).
-            slot: cur.u16()?,
-            src: cur.string()?,
-            dest: cur.string()?,
-        }),
-        CFG_SET_SLOT_STABLE => Some(ConfigCmd::SetSlotStable { slot: cur.u16()? }),
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,16 +638,6 @@ fn encode_snapshot_frame(meta: SnapshotMeta, members: &Members, data: &[u8]) -> 
     frame(&body)
 }
 
-/// Voters, then learners: how many there are, and their ids.
-fn put_members(out: &mut Vec<u8>, members: &Members) {
-    for nodes in [&members.voters, &members.learners] {
-        put_u64(out, nodes.len() as u64);
-        for node in nodes {
-            put_u64(out, node.0);
-        }
-    }
-}
-
 /// The body of the frame in the file at `path`. `None` if there is no such file, or if it is damaged.
 fn read_framed(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let bytes = match std::fs::read(path) {
@@ -1127,7 +685,7 @@ fn load_snapshot_file(path: &Path) -> io::Result<Option<Snapshot>> {
     let members = if cur.at_end() {
         None
     } else {
-        let members = cur.members();
+        let members = get_members(&mut cur);
         if members.is_none() || !cur.at_end() {
             return Ok(None);
         }
@@ -1170,7 +728,7 @@ fn load_old_members(path: &Path) -> io::Result<Option<Members>> {
         return Ok(None);
     };
     let mut cur = Cursor::new(&body);
-    let members = cur.members();
+    let members = get_members(&mut cur);
     Ok(members.filter(|_| cur.at_end()))
 }
 
@@ -1300,7 +858,8 @@ impl RaftStorage for FileStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironcache_raft::MemStorage;
+    use ironcache_raft::{ConfigCmd, EntryPayload, FoundingNode, MemStorage};
+    use std::collections::BTreeSet;
 
     /// A deterministic temp-file path for a test, derived from the TEST NAME plus this
     /// process's id. NO clock and NO RNG (ADR-0003 / the determinism lint forbid both,
@@ -2283,7 +1842,6 @@ mod tests {
     fn engine_recovers_persisted_term_and_vote_from_filestorage() {
         use ironcache_env::Monotonic;
         use ironcache_raft::{Effects, RaftConfig, RaftNode, RaftRng, Role};
-        use std::collections::BTreeSet;
 
         // A deterministic, env-free RNG for the test (no real RNG: ADR-0003). Election
         // jitter does not affect the property under test; a fixed-zero draw is fine.
