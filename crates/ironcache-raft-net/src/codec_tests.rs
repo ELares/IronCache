@@ -229,6 +229,21 @@ impl Nonsense {
         }
     }
 
+    fn snapshot(&mut self, node: &Node) -> Vec<u8> {
+        let mut data = node.raft.raft.state_machine().snapshot();
+        match self.below(4) {
+            0 => return vec![9; 3],
+            // How many commands it stands for.
+            1 => data[..8].copy_from_slice(&self.near(9).to_le_bytes()),
+            2 => {
+                let place = self.below(data.len() as u64) as usize;
+                data[place] = self.below(256) as u8;
+            }
+            _ => {}
+        }
+        data
+    }
+
     fn message(&mut self, node: &Node) -> RaftMsg {
         let storage = node.raft.raft.storage();
         self.term = storage.current_term();
@@ -280,11 +295,7 @@ impl Nonsense {
                 last_included_index: index,
                 last_included_term: term_there,
                 offset: self.one_of(&[0, 0, 0, 3, u64::MAX]),
-                data: if self.below(2) == 0 {
-                    vec![9; 3]
-                } else {
-                    node.raft.raft.state_machine().snapshot()
-                },
+                data: self.snapshot(node),
                 done: self.below(4) > 0,
                 voters: (0..self.below(4)).map(id).collect(),
                 learners: (3..3 + self.below(2)).map(id).collect(),
@@ -408,11 +419,14 @@ fn a_message_that_contradicts_itself_is_not_taken() {
 fn no_other_node_is_so_many_terms_ahead() {
     let mut node = Node::new(MemStorage::new());
     for (term, expected) in [
+        // It is new, and does not know yet how many there were before its time.
         (MOST, 0),
-        (MOST_TERMS_AHEAD + 1, 0),
-        (MOST_TERMS_AHEAD, MOST_TERMS_AHEAD),
-        (MOST, MOST_TERMS_AHEAD),
+        (MOST / 2 + 1, 0),
         (MOST_TERMS_AHEAD + 7, MOST_TERMS_AHEAD + 7),
+        // Now it does.
+        (MOST / 2, MOST_TERMS_AHEAD + 7),
+        (2 * MOST_TERMS_AHEAD + 8, MOST_TERMS_AHEAD + 7),
+        (2 * MOST_TERMS_AHEAD + 7, 2 * MOST_TERMS_AHEAD + 7),
     ] {
         let (from, times) = (id(1), None);
         let msg = RaftMsg::RequestVoteResp {
