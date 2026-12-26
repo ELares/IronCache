@@ -409,6 +409,34 @@ fn dbsize_flush_do_not_advance_rng_only_randomkey_does() {
     );
 }
 
+#[test]
+fn a_node_knows_where_the_others_reach_it() {
+    let mut config = ironcache_config::Config {
+        bind: "0.0.0.0".parse().unwrap(),
+        port: 6379,
+        ..Default::default()
+    };
+    let [this, another] = ["a", "b"].map(|digit| digit.repeat(40));
+    let is_at = |config: &_, host: &str, port| {
+        assert_eq!(own_address(config, &this), (host.to_owned(), port));
+    };
+    // As in Redis, it doesn't know that if nobody has told it.
+    is_at(&config, "", 6379);
+    config.bind = "10.0.0.5".parse().unwrap();
+    is_at(&config, "10.0.0.5", 6379);
+
+    let node = |id: &String, host: &str| ironcache_config::ClusterNode {
+        id: id.clone(),
+        host: host.to_owned(),
+        port: 7000,
+        slots: Vec::new(),
+    };
+    config.cluster_topology = Some(ironcache_config::ClusterTopology {
+        nodes: vec![node(&another, "node-1"), node(&this, "node-2")],
+    });
+    is_at(&config, "node-2", 7000);
+}
+
 /// The cluster node id is DRAWN ONLY FROM THE ENV SEAM (ADR-0003), so the same seed
 /// yields the same 40-hex id every time: `node_id_hex` is pure over `&mut impl Rng`.
 /// This pins the determinism contract (CLUSTER_CONTRACT.md #70) without touching the OS.

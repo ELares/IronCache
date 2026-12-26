@@ -73,6 +73,33 @@ fn who_may_become_a_replica_of_whom() {
     });
 }
 
+#[test]
+fn every_node_gives_clients_the_same_addresses() {
+    run(async {
+        // This is not the address on which the nodes listen.
+        let by_name = |config: &mut Config| {
+            for node in &mut config.cluster_topology.as_mut().unwrap().nodes {
+                node.host = "localhost".to_owned();
+            }
+        };
+        let cluster = Cluster::start(&[&[[0, 8191]], &[[8192, 16383]], &[]], by_name).await;
+        let mut nodes = cluster.clients().await;
+        change(&mut nodes[2], format!("CLUSTER REPLICATE {}", id(0))).await;
+        cluster
+            .until("0 has 0-8191, 1 has 8192-16383, 2 copies 0")
+            .await;
+        let [first, second, replica] =
+            [0, 1, 2].map(|node| format!("[$localhost :{} ${}]", cluster.ports[node], id(node)));
+        let expected = format!("[[:0 :8191 {first} {replica}] [:8192 :16383 {second}]]");
+        for node in &mut nodes {
+            assert_eq!(node.ask("CLUSTER SLOTS").await, expected);
+        }
+
+        drop(nodes);
+        cluster.stop();
+    });
+}
+
 /// Send this again and again until the reply is the right one.
 async fn until(client: &mut Client, command: &str, expected: &str) {
     let mut reply = String::new();
