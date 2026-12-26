@@ -40,7 +40,7 @@ much they have. If one of them has more, that one takes its place.**
 - An automatic failover names the run of the primary that it is about. If the primary
   serves in another one when its turn comes, it has no effect.
 - For a replica that does not answer, the primary waits as long as a replica waits for a
-  primary that says nothing, which is `failover_timeout_secs`.
+  primary that says nothing, which is `failover_timeout_secs`, but for 10 seconds at most.
 
 ## Rejected Alternatives
 
@@ -69,7 +69,7 @@ much they have. If one of them has more, that one takes its place.**
   everything.
 - A primary with replicas serves a little later after a start: the questions and an entry
   in the log take one or two tenths of a second. If a replica does not answer, it takes
-  `failover_timeout_secs`.
+  as long as is said above.
 - A primary goes on without a replica that does not answer in this time. If that one had
   newer data, it is lost.
 - A copy is only in the memory of a replica. When all nodes were started again, the

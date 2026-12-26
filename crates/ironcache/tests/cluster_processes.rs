@@ -227,6 +227,14 @@ fn a_primary_does_not_wait_for_ever_for_a_replica_that_says_nothing() {
         cluster.nodes[0].start();
         let mut client = cluster.nodes[0].client().await;
         assert_eq!(client.ask("GET 0").await, NOT_SERVED);
+        let reason = "not ready: replication: asking the replicas for newer data";
+        let is_asking = async {
+            while !cluster.nodes[0].readiness().await.contains(reason) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, is_asking).await;
+        in_time.expect("it does not say that it asks");
         let view = "0 has 0-16383, 1 has nothing, 2 copies 0";
         cluster.until_one_of(0..2, &[view]).await;
         check_all(&mut client, 0).await;

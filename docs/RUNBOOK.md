@@ -66,7 +66,7 @@ three fixed routes. Semantics are in `crates/ironcache/src/metrics_http.rs`.
 | `GET /readyz` | `503` `not ready: load-on-boot incomplete` | At least one shard has not finished restoring its snapshot. |
 | `GET /readyz` | `503` `not ready: raft: no leader recognized` | Raft mode: the node has not yet joined a formed cluster / an election is unresolved. |
 | `GET /readyz` | `503` `not ready: raft: the state of the cluster is not known yet` | Raft mode: there is a leader, but this node has not heard from it yet which slots it has. Until then it refuses every key. This only takes a moment after a start. |
-| `GET /readyz` | `503` `not ready: replication: asking the replicas for newer data` | Raft mode: this primary was started again, and one of its replicas may have more than it has loaded. It refuses every key until that is clear. This only takes a moment if all its replicas answer, and `failover_timeout_secs` at most if one does not. |
+| `GET /readyz` | `503` `not ready: replication: asking the replicas for newer data` | Raft mode: this primary was started again, and one of its replicas may have more than it has loaded. It refuses every key until that is clear. This only takes a moment if all its replicas answer. If one does not, it takes `failover_timeout_secs`, but 10 seconds at most. |
 | `GET /metrics` | `200` | Prometheus exposition (see [Key metrics](#key-metrics-to-watch)). |
 | `GET /topology` | `200` (JSON) | Structured membership/slots/epoch/raft state (read-only). |
 
@@ -508,7 +508,8 @@ indexed below with the file that emits them. Message text is verbatim.
     the snapshot is; `replicas`: how far each of them is) -> normal after a crash. This node becomes a replica of that
     one, and copies the newer data.
   - WARN `ironcache: this primary goes on, although some of its replicas have not said whether they have newer data`
-    (field `silent`) -> they did not answer within `failover_timeout_secs`. If one of them had more, that is lost.
+    (field `silent`) -> they did not answer within `failover_timeout_secs`, or 10 seconds if that is less. If one of
+    them had more, that is lost.
 - The server does not start: `the port for the replicas of this node: ...` -> somebody else uses the port
   + 20000.
 

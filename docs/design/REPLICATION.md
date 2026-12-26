@@ -195,7 +195,7 @@ it asks them first (ADR-0038, `replication/comeback.rs`):
    the number of a *run* and a position in it, or nothing. The run is the one in which the primary was when the copy was
    made. Every start of a server begins a new one with a greater number. The manifest of its own snapshot has the same
    two numbers.
-3. When all have answered, or after `failover_timeout_secs`, it compares. The log says in which run it has served its
+3. When all have answered, or after `failover_timeout_secs` (at most 10 seconds), it compares. The log says in which run it has served its
    replicas for the last time. Data from this run is newer than any other, and otherwise the greater run and the greater
    position count.
 4. If a replica has more, the node proposes to give its place to that one, and becomes a replica itself. Otherwise it
@@ -225,7 +225,7 @@ it stays where it is, its keys are removed from the destination a second later.
   majority for a while is planned. Until then, `min_replicas_to_write` can limit this to
   `min_replicas_max_lag` seconds.
 - **What only a replica has that does not answer** when its primary is started again. The primary waits for it for
-  `failover_timeout_secs`, and then goes on without it.
+  `failover_timeout_secs`, but at most for 10 seconds, and then goes on without it.
 - **What came after the last snapshot of the primary, if all nodes were started again.** Then nobody has it in memory any
   more. A replica may have saved a newer snapshot, but it does not load that to take over.
 - **Parts of a transaction over several shards.** A replica gets every shard for itself. After a failover,
@@ -251,6 +251,7 @@ it stays where it is, its keys are removed from the destination a second later.
 | Names that are on their way and could be sent again | 64 MB |
 | Signs of life | every second |
 | Silence before a replica connects again, or a primary closes the connection | 10 s, 30 s |
+| How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
 | How long a primary remembers a shard that is away | 300 s |
 | Connections of a node that have only just begun | 256 |
 

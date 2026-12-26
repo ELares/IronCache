@@ -16,8 +16,8 @@
 //! this node has served has left behind is newer than everything from the runs before, because each of them began with the
 //! best that there was. If two have the same, this node goes on.
 //!
-//! **A replica that says nothing** may be gone for good, so nobody waits for it longer than for a primary that says
-//! nothing. If it has more after all, that is lost.
+//! **A replica that says nothing** may be gone for good. This node waits for it as long as a replica waits for a primary
+//! that says nothing, but not longer than [`PATIENCE`]. If the replica has more after all, that is lost.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +40,10 @@ use super::{LOOK, PATIENCE, Shard, dial, in_time, longest_silence, read_block, u
 
 /// How often a replica is asked. Its answer can change, for example because it is started again itself.
 const ASK_AGAIN: Duration = Duration::from_millis(200);
+
+/// Only a replica that has said something in this time can take over. Otherwise it may be gone by now, and nobody else
+/// would have the slots.
+const FRESH: Duration = Duration::from_secs(1);
 
 /// See to it that this node is known with its present run whenever it is a primary with replicas, and that it does not
 /// serve before that if it was started again. `applied` is what the nodes have agreed on, also while the rest of this
@@ -97,6 +101,9 @@ async fn propose(raft: &RaftHandle, command: ConfigCmd) {
     let _ = timeout(PATIENCE, is_applied).await;
 }
 
+/// What replicas have said last, and when.
+type Answers = Rc<RefCell<BTreeMap<Box<str>, (Monotonic, Has)>>>;
+
 /// The replicas of a primary that was started again.
 struct Replicas {
     /// Since when this node asks them.
@@ -104,8 +111,7 @@ struct Replicas {
     /// Whom it asks.
     asked: BTreeSet<Box<str>>,
     asking: JoinSet<()>,
-    /// What they have said last.
-    answers: Rc<RefCell<BTreeMap<Box<str>, Has>>>,
+    answers: Answers,
 }
 
 impl Replicas {
@@ -143,16 +149,23 @@ impl Replicas {
         let now = shard.replication.now();
         let waited = now.saturating_duration_since(self.since);
         let answers = self.answers.borrow();
-        let said = |replica: &NodeEntry| (replica.id.clone(), answers.get(&replica.id).copied());
+        let said = |replica: &NodeEntry| {
+            let &(at, has) = answers.get(&replica.id)?;
+            let age = now.saturating_duration_since(at);
+            let is_fresh = age <= FRESH;
+            (age <= PATIENCE).then_some(Said { has, is_fresh })
+        };
+        let replicas = replicas.iter();
+        let persist = shard.persist.as_ref();
         let situation = Situation {
             known: applied.run_of(&me),
-            kept: shard
-                .persist
-                .as_ref()
-                .and_then(|persist| persist.loaded_point()),
+            kept: persist.and_then(|persist| persist.loaded_point()),
             has_loaded: shard.replication.has_all_heads(),
-            is_late: waited >= longest_silence(&shard.ctx.boot),
-            replicas: replicas.iter().map(said).collect(),
+            // Some set the time for failovers to hours, so that there are none.
+            is_late: waited >= longest_silence(&shard.ctx.boot).min(PATIENCE),
+            replicas: replicas
+                .map(|replica| (replica.id.clone(), said(replica)))
+                .collect(),
         };
         match situation.decide() {
             Next::Wait => None,
@@ -190,12 +203,7 @@ impl Replicas {
 
 /// Ask `replica` how much it has of the node `me`, and write down what it says, until nobody wants to know that any
 /// more.
-async fn ask_again_and_again(
-    shard: Rc<Shard>,
-    replica: NodeEntry,
-    me: String,
-    answers: Rc<RefCell<BTreeMap<Box<str>, Has>>>,
-) {
+async fn ask_again_and_again(shard: Rc<Shard>, replica: NodeEntry, me: String, answers: Answers) {
     let question = Question::CopyOf(me);
     loop {
         let has = match ask(&shard, &replica, &question).await {
@@ -208,7 +216,8 @@ async fn ask_again_and_again(
             }
         };
         if let Some(has) = has {
-            answers.borrow_mut().insert(replica.id.clone(), has);
+            let answer = (shard.replication.now(), has);
+            answers.borrow_mut().insert(replica.id.clone(), answer);
         }
         sleep(ASK_AGAIN).await;
     }
@@ -223,6 +232,14 @@ async fn ask(shard: &Shard, node: &NodeEntry, question: &Question) -> io::Result
     Has::from_bytes(&answer).ok_or_else(unknown)
 }
 
+/// The last answer of a replica.
+#[derive(Debug, Clone, Copy)]
+struct Said {
+    has: Has,
+    /// It is not older than [`FRESH`].
+    is_fresh: bool,
+}
+
 /// What a primary knows after a start.
 struct Situation {
     /// The last run with which it has served its replicas.
@@ -234,7 +251,7 @@ struct Situation {
     /// It has waited long enough for the answers.
     is_late: bool,
     /// All its replicas, and what they have said.
-    replicas: Vec<(Box<str>, Option<Has>)>,
+    replicas: Vec<(Box<str>, Option<Said>)>,
 }
 
 /// What it does then.
@@ -254,14 +271,20 @@ impl Situation {
         }
         let worth = |point: Point| (Some(point.run) == self.known, point.run, point.position);
         let copies = self.replicas.iter().filter_map(|(id, said)| {
-            let Has(copy) = (*said)?;
-            Some((worth(copy?), &**id))
+            let said = (*said)?;
+            let Has(copy) = said.has;
+            Some((worth(copy?), said.is_fresh, &**id))
         });
         // Of a node that had nothing there is nothing to have.
-        let copies = copies.filter(|((_, _, position), _)| *position > 0);
+        let copies = copies.filter(|((_, _, position), ..)| *position > 0);
         match copies.max() {
-            Some((copy, id)) if self.kept.is_none_or(|kept| copy > worth(kept)) => {
-                Next::GiveWay(id)
+            Some((copy, is_fresh, id)) if self.kept.is_none_or(|kept| copy > worth(kept)) => {
+                // If it is not there any more, that shows soon.
+                if is_fresh {
+                    Next::GiveWay(id)
+                } else {
+                    Next::Wait
+                }
             }
             _ if self.has_loaded => Next::GoOn,
             _ => Next::Wait,
@@ -289,6 +312,8 @@ mod tests {
         Nothing,
         /// Its copy is from this run, and has so many changes.
         Has(u64, u64),
+        /// It has said that a while ago.
+        Had(u64, u64),
     }
     use Says::{Nothing, Silence};
 
@@ -296,10 +321,16 @@ mod tests {
     /// `a`, `b` and `c`, or the first of them, say this.
     fn started_again(kept: Option<(u64, u64)>, said: &[Says]) -> Situation {
         let point = |(run, position)| Point { run, position };
-        let answer = |says| match says {
-            Silence => None,
-            Nothing => Some(Has(None)),
-            Says::Has(run, position) => Some(Has(Some(point((run, position))))),
+        let answer = |says| {
+            let copy = match says {
+                Silence => return None,
+                Nothing => None,
+                Says::Has(run, position) | Says::Had(run, position) => Some(point((run, position))),
+            };
+            Some(Said {
+                has: Has(copy),
+                is_fresh: !matches!(says, Says::Had(..)),
+            })
         };
         let ids = ["a", "b", "c"].map(Box::from);
         let replicas = ids.into_iter().zip(said.iter().copied().map(answer));
@@ -361,6 +392,24 @@ mod tests {
         assert_eq!(situation.decide(), Wait);
         situation.is_late = true;
         assert_eq!(situation.decide(), GoOn);
+    }
+
+    #[test]
+    fn a_replica_that_may_be_gone_does_not_take_over() {
+        let (before, now) = (Says::Had, Says::Has);
+        for (said, expected) in [
+            ([before(5, 72), now(5, 71)], Wait),
+            ([now(5, 72), before(5, 71)], GiveWay("a")),
+            ([now(5, 71), before(5, 71)], GiveWay("a")),
+            ([before(5, 70), now(5, 71)], GiveWay("b")),
+            ([before(5, 70), Nothing], GoOn),
+            // It has not said anything for so long that nobody waits for it any more.
+            ([Silence, now(5, 71)], GiveWay("b")),
+        ] {
+            let mut situation = started_again(Some((5, 70)), &said);
+            situation.is_late = true;
+            assert_eq!(situation.decide(), expected, "{said:?}");
+        }
     }
 
     #[test]

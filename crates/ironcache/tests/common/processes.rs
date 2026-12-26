@@ -209,9 +209,16 @@ impl Node {
 
     /// What its metrics endpoint says when it is asked whether it is ready.
     pub async fn readiness(&self) -> String {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.metrics_port))
-            .await
-            .unwrap();
+        let connecting = async {
+            loop {
+                if let Ok(stream) = TcpStream::connect(("127.0.0.1", self.metrics_port)).await {
+                    return stream;
+                }
+                tokio::time::sleep(LOOK).await;
+            }
+        };
+        let stream = tokio::time::timeout(AGREEMENT, connecting).await;
+        let mut stream = stream.expect("it has no metrics");
         let request = b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n";
         stream.write_all(request).await.unwrap();
         let mut answer = String::new();
