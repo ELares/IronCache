@@ -7,7 +7,7 @@
 //! All nodes have to agree on what was decided, and once nothing goes wrong any more, everybody has to get on.
 //!
 //! There can also be two clusters whose nodes have the same names, and all that the nodes of one of them say gets to those
-//! of the other one as well.
+//! of the other one as well. And all nodes but one can lose their disks.
 
 use core::time::Duration;
 use std::cell::{Cell, RefCell};
@@ -30,8 +30,11 @@ use crate::envelope::{cluster_of, is_answer};
 /// So many clusters are made up.
 const CLUSTERS: u64 = 200;
 
-/// And so many pairs of clusters.
+/// So many pairs of clusters.
 const PAIRS: u64 = 60;
+
+/// And so many clusters of which only one node is left.
+const LOST: u64 = 60;
 
 /// The nodes are 1 to 6. The first ones are the voters at the beginning. The others join later, if they are asked to.
 const NODES: u64 = 6;
@@ -184,7 +187,7 @@ enum What {
 struct Made {
     random: SplitMix64,
     config: RaftConfig,
-    /// So many nodes begin the cluster.
+    /// So many nodes begin the cluster, as long as they have nothing on their disks. 0: such a node waits for a leader.
     first: u64,
     /// Nobody makes it smaller than that.
     least: u64,
@@ -515,6 +518,59 @@ impl Made {
         leader.last_applied()
     }
 
+    /// All nodes but one lose their disks, and the one that is left has all that was decided. If it can't help the others
+    /// up again, it goes on alone, and lets them in later. Returns whether it has come to that.
+    fn all_but_one_begin_again(&mut self) -> bool {
+        // From now on nobody begins a cluster any more, so somebody has to have done that.
+        while self.nodes[&self.newest()].storage().last_log_index() == 0 {
+            self.go_on_for(Duration::from_secs(1));
+        }
+        self.first = 0;
+        self.others_lose_everything(self.newest());
+
+        // One can only tell what will become of them if nothing goes wrong meanwhile, and no leader has to go.
+        (self.has_trouble, self.is_at_work) = (false, false);
+        self.go_on_for(Duration::from_secs(20));
+        (self.has_trouble, self.is_at_work) = (true, true);
+        for what in [What::Work, What::Trouble] {
+            self.later(Duration::from_secs(1), what);
+        }
+        if !self.leaders().is_empty() {
+            return false;
+        }
+        let last = self.newest();
+        let cluster = self.nodes[&last].members().cluster;
+        while self.nodes[&last].members().cluster == cluster {
+            // It may go down in the middle of it.
+            let writes = self.random.gen_below(12);
+            self.nodes[&last].storage().writes.set(writes);
+            self.step(last, |node, now, random, out| {
+                assert!(node.go_on_alone(now, random, out));
+            });
+        }
+        self.others_lose_everything(last);
+        true
+    }
+
+    /// The node that knows the most.
+    fn newest(&self) -> NodeId {
+        let has = |node: &Node| {
+            let has = node.storage();
+            (has.last_log_term(), has.last_log_index())
+        };
+        let newest = self.nodes.values().max_by_key(|node| has(node));
+        newest.unwrap().id()
+    }
+
+    /// All processes but this one end, and so do their connections. Then they start again with nothing.
+    fn others_lose_everything(&mut self, last: NodeId) {
+        self.agenda
+            .retain(|_, what| !matches!(what, What::Arrives(message) if message.to != last));
+        for node in (1..=NODES).map(NodeId).filter(|node| *node != last) {
+            self.start(node, MemStorage::new());
+        }
+    }
+
     fn trouble(&mut self) {
         let node = self.pick();
         match self.random.gen_below(7) {
@@ -592,6 +648,21 @@ fn everybody_agrees_and_gets_on_whatever_goes_wrong() {
     }
     // Enough has happened.
     assert!(decided > 100 * CLUSTERS, "{decided}");
+}
+
+/// Everybody has to agree with what was decided before that as well.
+#[test]
+fn a_cluster_begins_again_with_the_last_node_that_is_left() {
+    let (mut decided, mut alone) = (0, 0);
+    for seed in 0..LOST {
+        println!("cluster {seed}");
+        let mut clusters = [Made::new(seed)];
+        go_on(&mut clusters, 5 + seed % 20);
+        alone += u64::from(clusters[0].all_but_one_begin_again());
+        decided += live_through(&mut clusters);
+    }
+    assert!(decided > 100 * LOST, "{decided}");
+    assert!(alone > LOST / 3, "{alone}");
 }
 
 /// Somebody has begun a second one with nodes of the same names, and nobody can reach the right ones only.

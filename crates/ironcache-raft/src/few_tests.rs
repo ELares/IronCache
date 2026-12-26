@@ -647,6 +647,56 @@ fn a_node_that_joins_waits_until_it_hears_who_the_members_are() {
     assert_eq!(few.node(4).members(), &members(9, &[1, 2, 3, 4], &[]));
 }
 
+/// The others have lost their logs, or are gone altogether. Then nobody can say any more which of its last entries were
+/// committed, so all of them are.
+#[test]
+fn a_node_can_go_on_alone() {
+    let mut few = Few::new([node(1, 5, &[(5, 4)]), node(2, 5, &[])]);
+    let goes_on = |few: &mut Few, id| {
+        let (now, mut out) = (few.now, Effects::new());
+        let goes_on = few.node(id).go_on_alone(now, &mut ZeroRng, &mut out);
+        assert!(out.sends.is_empty(), "{:?}", out.sends);
+        goes_on
+    };
+    let from_the_leader = RaftMsg::AppendEntries {
+        term: 5,
+        leader: NodeId(3),
+        prev_log_index: 4,
+        prev_log_term: 5,
+        entries: vec![],
+        leader_commit: 2,
+    };
+    few.hears(1, 3, from_the_leader);
+    assert!(!goes_on(&mut few, 1), "it hears from a leader");
+    few.wait(PATIENCE);
+    assert!(!goes_on(&mut few, 2), "it knows nothing");
+    assert_eq!(few.view(), (vec![], vec![5, 5]));
+    assert!(goes_on(&mut few, 1));
+    assert!(!goes_on(&mut few, 1), "it leads itself");
+
+    // It is the only member of a new cluster, also after a restart.
+    let alone = members(1, &[1], &[]);
+    for term in [6, 7] {
+        assert_eq!(few.view(), (vec![1], vec![term, 5]));
+        let has = few.node(1);
+        assert_eq!((has.members(), has.cluster()), (&alone, Some(1)));
+        assert_eq!(has.commit_index(), term - 1);
+        assert_eq!(has.storage().log().last(), Some(&noop(term, term - 1)));
+        assert_eq!(has.storage().log_start_index(), 5);
+        let again = started(1, &[1, 2, 3], has.storage().clone());
+        few.nodes.insert(NodeId(1), again);
+        few.goes_off(1, ELECTION_TIMEOUT);
+    }
+
+    // The others get everything from it.
+    let joins = MembershipChange::AddLearner(NodeId(2));
+    assert_eq!(propose_member(few.node(1), joins), Some(8));
+    few.goes_off(1, HEARTBEAT);
+    let node = few.node(2);
+    assert_eq!(node.members(), &members(1, &[1], &[2]));
+    assert_eq!(node.storage().last_log_index(), 8);
+}
+
 /// As long as it has not heard who the members are, its vote would be missing.
 #[test]
 fn a_learner_that_has_heard_nothing_yet_does_not_get_a_vote() {

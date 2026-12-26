@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Raft-mode CLUSTER command handling split out of `serve.rs` (#625, CONTROL_PLANE.md): the
 //! `CLUSTER` mutator -> `ConfigCmd` proposal path (ADDSLOTS/DELSLOTS/SETSLOT/SET-CONFIG-EPOCH/
-//! FAILOVER/REPLICATE/FLUSHSLOTS). MEET and FORGET are in `serve_members.rs`. The words are read by the
+//! FAILOVER/REPLICATE/FLUSHSLOTS). MEET, FORGET and RECOVER are in `serve_members.rs`. The words are read by the
 //! same functions as without Raft (`cmd_cluster`).
 
-use super::serve_members::{forget, meet};
+use super::serve_members::{forget, meet, recover};
 use super::{ShardState, ascii_upper, encode_into};
 use crate::coordinator::Inbox;
 use crate::whole_keyspace::gather_node_keyspace;
@@ -35,6 +35,7 @@ use std::time::Duration;
 ///   * `SETSLOT <slot> NODE <id>`    -> `SetSlotOwner { slot, node: id }`
 ///   * `MEET <ip> <port> [bus]`      -> `AddNode { id, host, port }`, and the node becomes a member
 ///   * `FORGET <id>`                 -> `RemoveNode { id }`, and the node is no member any more
+///   * `RECOVER`                     -> no `ConfigCmd`: this node is the only member from now on
 ///   * `SET-CONFIG-EPOCH <epoch>`    -> `SetConfigEpoch(epoch)`
 ///   * `DELSLOTS` / `DELSLOTSRANGE`  -> `UnassignSlots { slots }` (the parsed / range-expanded list)
 ///   * `FLUSHSLOTS`                  -> `UnassignSlots { slots }` (every slot THIS node owns in the
@@ -64,6 +65,7 @@ pub(crate) async fn try_raft_cluster_mutator(
         (b"MEET", [host, port]) => meet(ctx, raft, host, port, None).await,
         (b"MEET", [host, port, bus_port]) => meet(ctx, raft, host, port, Some(bus_port)).await,
         (b"FORGET", [id]) => forget(ctx, raft, id).await,
+        (b"RECOVER", []) => recover(raft).await,
         (sub, args) => match build(ctx, inbox, home, sub, args).await? {
             Ok(cmds) => commit(ctx, raft, introducing_this_node(ctx, cmds)).await,
             // A validation error (bad slot / node id): nothing is proposed.

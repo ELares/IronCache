@@ -101,6 +101,14 @@ mechanics (#75).
   too few of the voters would be up. If one of three nodes is down, for example, neither of the other two can go before it.
   Otherwise the change could neither be decided nor taken back, and the cluster would stand still until the node is up
   again. For the same reason, a node that has joined gets its vote only while it answers.
+- If most of the nodes are gone for good, or have lost their logs, nobody can win an election any more. Then somebody can
+  tell one of the others to go on alone (`CLUSTER RECOVER`, `RaftNode::go_on_alone`,
+  `crates/ironcache-raft/src/beginning.rs`). Nobody can say any more which of the last entries in its log were committed, so
+  from then on all of them are. It writes a snapshot of that state, with itself as the only member and with a new number for
+  the cluster. This one write is the beginning of a new cluster that has the nodes and slots of the old one. The others
+  join it without a log. If they were not gone after all, there are two clusters, which take nothing from each other.
+- No node does that by itself, as it can't tell whether the others are gone or only cut off. And a node without a log does
+  not help to elect somebody (ADR-0040, second amendment).
 - Which nodes the slot map has, and who owns which slots, is decided in the log, too, like every later change of it. At
   first it has none.
 - If the topology gives slots to somebody, the leader proposes all of it as one entry (`ConfigCmd::Form`). That has

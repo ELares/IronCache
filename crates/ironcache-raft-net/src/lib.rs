@@ -216,6 +216,11 @@ pub enum Event {
     /// It is time to look whether a node that has joined can get a vote. This comes to every node four times a second,
     /// whatever else happens.
     MembershipTick,
+    /// The others are gone for good. This node is to go on without them ([`RaftNode::go_on_alone`]).
+    GoOnAlone {
+        /// Gets whether it does.
+        ack: oneshot::Sender<bool>,
+    },
 }
 
 /// A point-in-time snapshot of the engine state, published to a [`watch`] channel
@@ -416,6 +421,14 @@ impl NodeHandle {
         let (ack, outcome) = oneshot::channel();
         let _ = self.inbox.send(Event::Propose { payload, ack });
         outcome.await.unwrap_or(ProposeOutcome::NotLeader)
+    }
+
+    /// The others are gone for good. This node goes on without them, as the only member of a new cluster, unless it hears
+    /// from a leader or knows nothing itself ([`RaftNode::go_on_alone`]). Returns whether it does.
+    pub async fn go_on_alone(&self) -> bool {
+        let (ack, goes_on) = oneshot::channel();
+        let _ = self.inbox.send(Event::GoOnAlone { ack });
+        goes_on.await.unwrap_or(false)
     }
 
     /// The latest published cluster CONFIGURATION snapshot (voter + learner sets, HA-prod-membership):
@@ -750,6 +763,18 @@ where
                 self.on_propose_commit_timeout(index, term, &mut effects);
             }
             Event::MembershipTick => self.on_membership_tick(now, &mut effects),
+            Event::GoOnAlone { ack } => {
+                let rng: &mut dyn RaftRng = self.env.rng();
+                let goes_on = self.raft.go_on_alone(now, rng, &mut effects);
+                if goes_on {
+                    tracing::warn!(
+                        cluster = %format_args!("{:016x}", self.raft.members().cluster),
+                        "raft: from now on this node is the only member of a new cluster, as somebody has told it to go on \
+                         without the others"
+                    );
+                }
+                let _ = ack.send(goes_on);
+            }
         }
         // Before anybody hears of this step. If it is the end for this node as a primary, its shards have
         // to know first.

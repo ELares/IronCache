@@ -241,7 +241,7 @@ fn decode_body(body: &[u8]) -> Option<Record> {
 struct Mirror {
     current_term: u64,
     voted_for: Option<NodeId>,
-    /// The cluster that this node is certain to belong to, unless only the snapshot says so.
+    /// The cluster that this node is certain to belong to, unless the snapshot says it.
     cluster: Option<u64>,
     log: Vec<LogEntry>,
     /// The 1-based index of `log[0]` once a compaction has dropped a prefix (Raft
@@ -876,8 +876,10 @@ impl RaftStorage for FileStorage {
     }
 
     fn cluster(&self) -> Option<u64> {
-        let in_snapshot = || self.mirror.snap_members.as_ref()?.cluster_number();
-        self.mirror.cluster.or_else(in_snapshot)
+        let in_snapshot = self.mirror.snap_members.as_ref();
+        in_snapshot
+            .and_then(Members::cluster_number)
+            .or(self.mirror.cluster)
     }
 
     fn set_cluster(&mut self, cluster: u64) {
@@ -1729,6 +1731,9 @@ mod tests {
         check(&storage, Some(7));
         snapshot(&mut storage, 0);
         check(&storage, Some(7));
+        // It has gone on alone, as the first node of another one.
+        snapshot(&mut storage, 8);
+        check(&storage, Some(8));
         cleanup(&path);
 
         // If the snapshot has the number, that is enough.

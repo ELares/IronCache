@@ -120,12 +120,14 @@ pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
         // In RAFT-governance mode, REPLICATE and FAILOVER (#371) are handled BEFORE this point by
         // the serve-layer raft mutator (`try_raft_cluster_mutator` proposes the committed
         // `SetPrimary` / `FailOver`), so they only reach here on a NON-raft single node,
-        // where there are no replicas / no consensus path: keep the not-supported reply. RESET is
-        // still deferred.
-        (b"REPLICATE" | b"FAILOVER" | b"RESET", _) => Value::error(ErrorReply::err(format!(
-            "{} is not supported on a single-node cluster",
-            String::from_utf8_lossy(&sub)
-        ))),
+        // where there are no replicas / no consensus path: keep the not-supported reply. It is the same with RECOVER.
+        // RESET is still deferred.
+        (b"REPLICATE" | b"FAILOVER" | b"RECOVER" | b"RESET", _) => {
+            Value::error(ErrorReply::err(format!(
+                "{} is not supported on a single-node cluster",
+                String::from_utf8_lossy(&sub)
+            )))
+        }
         (b"MEET" | b"REBALANCE", _) => Value::error(syntax_error(req)),
         _ => Value::error(no_such(req)),
     }
@@ -1075,6 +1077,8 @@ fn cluster_help() -> Value {
         "    Introduce another node into this node's cluster.",
         "FORGET <node-id>",
         "    Remove a node without slots from the cluster.",
+        "RECOVER",
+        "    Go on with this node alone, because most of the others are gone for good (raft mode).",
         "REPLICATE <node-id>",
         "    Make this node, which must be empty, a replica of <node-id>.",
         "REPLICATE <node-id> <slot> [<slot> ...]",
@@ -1576,7 +1580,7 @@ mod tests {
         }
     }
 
-    /// REPLICATE / FAILOVER / RESET (replication / failover, deferred to slice 4) still return
+    /// REPLICATE / FAILOVER / RECOVER / RESET (they need Raft; RESET is still deferred) still return
     /// the documented `-ERR <SUBCOMMAND> is not supported on a single-node cluster`. They are
     /// reachable only because cluster mode is ENABLED here; when DISABLED they hit the
     /// cluster-disabled gate instead. (The slot/membership/epoch mutators are now SUPPORTED in
@@ -1584,7 +1588,7 @@ mod tests {
     #[test]
     fn enabled_replication_subcommands_are_not_supported() {
         let c = enabled(6390);
-        for sub in [b"REPLICATE".as_slice(), b"FAILOVER", b"RESET"] {
+        for sub in [b"REPLICATE".as_slice(), b"FAILOVER", b"RECOVER", b"RESET"] {
             match cmd_cluster(&c, &req(&[b"CLUSTER", sub])) {
                 Value::Error(e) => {
                     let want = format!(

@@ -99,3 +99,30 @@ entry of the log.
 
 Two clusters can still begin side by side if the files of the first nodes do not agree.
 But they stay apart, and the logs of their nodes say so.
+
+## Amendment (2026-12-26): one node can go on alone
+
+If most of the nodes are gone for good, or have lost their logs, nobody can win an election
+any more: those without a log do not know who the members are, and give no votes. All that
+was left was to take the data out, and to start again without a cluster. With exactly two
+votes, the node without a log could be started as one of the first ones of a new cluster. It
+gave its vote then, but without knowing whether the other one still went by the right list.
+
+- `CLUSTER RECOVER` tells one node to go on alone. All entries in its log count from now on.
+  It writes a snapshot of that state, with a new number for the cluster, and with itself as
+  the only member. The others join it like new nodes.
+- It is refused if the node hears from a leader, or has no log.
+- So a cluster may have a snapshot at its beginning, not the entry with the members. In both
+  cases one write says who the members are.
+
+What else was possible:
+
+- **A node without a log votes if that can do no harm.** With an even number of votes, one
+  such vote more than half would be safe if the members never changed. But a candidate may go by
+  an old list. Two nodes let in a third one while the first of them is cut off, and the second
+  one loses its log. The first one still believes in two votes, and would win with that of the
+  second one, without what the other two have decided.
+- **A node goes on alone after some time.** It can't tell whether the others are gone, or only
+  cut off from it.
+- **An option at the start.** The node would have to be stopped, and it may have keys that are
+  not saved.

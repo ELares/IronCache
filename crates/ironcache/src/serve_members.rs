@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `CLUSTER MEET` and `CLUSTER FORGET` in raft mode: who belongs to the cluster.
+//! `CLUSTER MEET`, `CLUSTER FORGET` and `CLUSTER RECOVER` in raft mode: who belongs to the cluster.
 //!
-//! Each of them changes two things, one after the other: the table of the nodes, where everybody finds the address of a
-//! node and its slots, and the members of the Raft group, who hear of all changes and decide about them. The table always
-//! comes first. The others can only reach a node that is let in if they know where it is. And whether a node can go is
-//! decided with the table: as long as it has slots, it stays there, and then it has to stay a member, too, or it would
-//! serve these slots without ever hearing that somebody else has got them.
+//! Each of the first two changes two things, one after the other: the table of the nodes, where everybody finds the
+//! address of a node and its slots, and the members of the Raft group, who hear of all changes and decide about them. The
+//! table always comes first. The others can only reach a node that is let in if they know where it is. And whether a node
+//! can go is decided with the table: as long as it has slots, it stays there, and then it has to stay a member, too, or it
+//! would serve these slots without ever hearing that somebody else has got them.
 //!
 //! If only the first of the two comes about, no harm is done, and the same command does the rest when it is sent again.
 //!
@@ -23,7 +23,7 @@ use ironcache_raft_net::{Who, who_is};
 use ironcache_runtime::TokioRuntime;
 use ironcache_server::cmd_cluster::parse_address;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ClusterConfig, ProposeOutcome, RaftHandle, View};
+use ironcache_server::{ClusterConfig, ProposeOutcome, RaftHandle, Status, View};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
@@ -142,6 +142,24 @@ pub(super) async fn forget(
         has_own_copy(raft, index).await;
     }
     Ok(())
+}
+
+/// `CLUSTER RECOVER`: the others are gone for good, or so many of them that the rest can't decide anything any more. This
+/// node goes on alone, as the first one of a new cluster.
+///
+/// The table of the nodes stays as it is, so all slots stay where they are. Whoever comes back is let in again ([`meet`]).
+pub(super) async fn recover(raft: &RaftHandle) -> Result<(), ErrorReply> {
+    // Maybe the others are just electing somebody.
+    let has_leader = |now: &Status| now.leader_id.is_some();
+    if !has_leader(&raft.until(has_leader).await) && raft.go_on_alone().await {
+        return Ok(());
+    }
+    let why = if has_leader(&raft.status()) {
+        "The cluster has a leader, so there is nothing to recover from"
+    } else {
+        "This node does not know anything about the cluster, so it can not go on with it"
+    };
+    Err(ErrorReply::err(format!("Nothing was changed. {why}")))
 }
 
 /// Who belongs to the cluster. While a change is on its way that could still be undone, nobody can say that, so this

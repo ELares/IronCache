@@ -100,7 +100,7 @@ pub trait RaftStorage {
 
     /// The number of the cluster that this node belongs to ([`Members::cluster`]), once it is certain
     /// of it. The log alone does not say that: the entry with the number can still be replaced by that
-    /// of another cluster as long as it is not committed.
+    /// of another cluster as long as it is not committed. If the most recent snapshot has a number, it is that one.
     fn cluster(&self) -> Option<u64>;
 
     /// Persist that this node is certain of its cluster now. If a snapshot has the number, that is
@@ -334,8 +334,10 @@ impl RaftStorage for MemStorage {
     }
 
     fn cluster(&self) -> Option<u64> {
-        let in_snapshot = || self.snap_members.as_ref()?.cluster_number();
-        self.cluster.or_else(in_snapshot)
+        let in_snapshot = self.snap_members.as_ref();
+        in_snapshot
+            .and_then(Members::cluster_number)
+            .or(self.cluster)
     }
 
     fn set_cluster(&mut self, cluster: u64) {
