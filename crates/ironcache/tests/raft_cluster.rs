@@ -31,6 +31,7 @@ use ironcache::test_support::{run_raft_node_for_test, run_raft_node_for_test_min
 use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_protocol::key_slot;
+use ironcache_raft::{ConfigCmd, ProposeOutcome};
 use ironcache_runtime::bootstrap::ShardSet;
 use ironcache_runtime::test_ports::port_for_node;
 use std::time::Duration;
@@ -398,16 +399,10 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
             );
         }
 
-        // ---- (2b) NO NODE-TABLE INFLATION (item-7 id-reconciliation). The cluster formed via MEET
-        // (every node MEET'd the others over the wire). Because a raft-mode MEET now LEARNS the
-        // peer's REAL announce id (a bounded `CLUSTER MYID` fetch over the bus) instead of
-        // synthesizing one from host:port, the committed `AddNode` COINCIDES with the peer's own
-        // self-added announce entry -- so each physical node appears in the table EXACTLY ONCE.
-        //
-        // On the OLD synth-id code this FAILED: a MEET'd peer landed under BOTH a synth id AND its
-        // announce id, so `cluster_known_nodes` read 4-6 and `CLUSTER NODES` listed duplicate lines.
-        // Poll (apply is async): every node must converge to EXACTLY 3 known nodes, each listed once
-        // under its REAL announce id (ID0/ID1/ID2), with NO synth-id line.
+        // ---- (2b) EVERY NODE IS THERE ONCE. The cluster formed via MEET (every node MEET'd the
+        // others over the wire), and a raft-mode MEET asks the node for its id, so each physical
+        // node appears in the table EXACTLY ONCE, under its announce id.
+        // Poll (apply is async): every node must converge to EXACTLY 3 known nodes.
         let no_inflation = {
             let start = env.now();
             loop {
@@ -419,17 +414,8 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
                         break;
                     }
                     let nodes = cmd(&mut clients[i], &["CLUSTER", "NODES"]).await;
-                    // Each real announce id appears EXACTLY once; no synth id (host:port-derived)
-                    // for any node's endpoint is present.
                     for id in [ID0, ID1, ID2] {
                         if nodes.matches(id).count() != 1 {
-                            all_ok = false;
-                            break 'nodes;
-                        }
-                    }
-                    for p in ports {
-                        let synth = synth_meet_node_id("127.0.0.1", p);
-                        if nodes.contains(&synth) {
                             all_ok = false;
                             break 'nodes;
                         }
@@ -446,8 +432,8 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
         };
         assert!(
             no_inflation,
-            "item-7: after forming via MEET, every node must show EXACTLY cluster_known_nodes:3 and \
-             list each node ONCE under its real announce id (no synth/announce duplicate inflation)"
+            "after forming via MEET, every node must show EXACTLY cluster_known_nodes:3 and \
+             list each node ONCE under its announce id"
         );
 
         // ---- (2c) PROD-9 LEADER MARKING IN INTROSPECTION (over the wire). With the cluster formed,
@@ -1826,27 +1812,6 @@ fn raft_mode_delslotsrange_unassigns_a_range_and_converges() {
     clean_raft_logs(ports);
 }
 
-/// The deterministic 40-hex placeholder id a raft-mode `CLUSTER MEET <host> <port>` would
-/// synthesize for an UNREACHABLE peer (FNV-1a over `host:port`, hex-padded to 40). MUST match
-/// `serve.rs`'s `synth_meet_node_id`. Since the item-7 fix LEARNS a reachable peer's REAL announce
-/// id over the bus, this id is now the FALLBACK shape; the no-inflation assertion uses it to prove
-/// the committed table holds the real announce id and NO synth id for any reachable peer.
-fn synth_meet_node_id(host: &str, port: u16) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let endpoint = format!("{host}:{port}");
-    for b in endpoint.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let hex16 = format!("{h:016x}");
-    let mut id = String::with_capacity(40);
-    while id.len() < 40 {
-        id.push_str(&hex16);
-    }
-    id.truncate(40);
-    id
-}
-
 // ============================================================================================
 // HA-prod-membership: operator-driven dynamic Raft membership over the live serve path.
 //
@@ -2025,7 +1990,15 @@ fn raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it() {
         );
 
         // ---- (2) MEET the 4TH node from the leader: this commits AddNode (node table) AND proposes
-        // AddLearner(node3) (raft config). The 4th joins as a NON-VOTING learner.
+        // AddLearner(node3) (raft config). The 4th joins as a NON-VOTING learner. An earlier MEET has
+        // not come any further than to the first of the two.
+        let add = ConfigCmd::AddNode {
+            id: ID3.to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: ports4[3],
+        };
+        let added = leader.propose(add).await;
+        assert!(matches!(added, ProposeOutcome::Committed(_)), "{added:?}");
         {
             let start = env.now();
             loop {
@@ -2107,12 +2080,7 @@ fn raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it() {
             loop {
                 let r = cmd(
                     &mut clients[leader_idx],
-                    &[
-                        "CLUSTER",
-                        "MEET",
-                        "127.0.0.1",
-                        &voter_ports[(leader_idx + 1) % 3].to_string(),
-                    ],
+                    &["CLUSTER", "SETSLOT", "0", "STABLE"],
                 )
                 .await;
                 if r.starts_with("+OK") {
@@ -2127,7 +2095,14 @@ fn raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it() {
         }
 
         // ---- (4) FORGET the 4th node: CLUSTER FORGET <id> -> RemoveVoter(node3) (quorum-guarded:
-        // 3 voters remain, so the removal is allowed). Assert it leaves the voter set.
+        // 3 voters remain, so the removal is allowed). Assert it leaves the voter set. An earlier FORGET
+        // has only taken it out of the table.
+        let remove = ConfigCmd::RemoveNode { id: ID3.to_owned() };
+        let removed = leader.propose(remove).await;
+        assert!(
+            matches!(removed, ProposeOutcome::Committed(_)),
+            "{removed:?}"
+        );
         {
             let start = env.now();
             loop {

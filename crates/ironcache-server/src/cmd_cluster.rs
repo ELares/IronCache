@@ -400,8 +400,8 @@ fn cluster_meet(ctx: &ServerContext, host: &[u8], port: &[u8], bus_port: Option<
     Value::ok()
 }
 
-/// The host and the port that `CLUSTER MEET` names. The optional cluster-bus port has to be a number, but
-/// nobody uses it: ours always is the port + 10000.
+/// The host and the port that `CLUSTER MEET` names. The optional cluster-bus port has to be a number. Which one it is
+/// only matters in raft mode, since the port follows from the one for clients.
 pub fn parse_address(
     host: &[u8],
     port: &[u8],
@@ -1074,7 +1074,7 @@ fn cluster_help() -> Value {
         "MEET <ip> <port> [<bus-port>]",
         "    Introduce another node into this node's cluster (run on the leader).",
         "FORGET <node-id>",
-        "    Remove a node from the cluster.",
+        "    Remove a node without slots from the cluster (run on the leader).",
         "REPLICATE <node-id>",
         "    Make this node, which must be empty, a replica of <node-id>.",
         "REPLICATE <node-id> <slot> [<slot> ...]",

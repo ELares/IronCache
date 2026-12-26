@@ -136,9 +136,20 @@ impl Processes {
                 std::fs::remove_file(file.path()).unwrap();
             }
         }
+        self.set_joining(node, true);
+    }
+
+    /// From its next start on, `node` does not wait for a cluster to join, but begins one with the nodes in its
+    /// configuration.
+    pub fn founds(&self, node: usize) {
+        self.set_joining(node, false);
+    }
+
+    fn set_joining(&self, node: usize, joins: bool) {
         let config = std::fs::read_to_string(self.config(node)).unwrap();
-        let [first, joins] = [false, true].map(|joins| format!("cluster_raft_joining = {joins}"));
-        std::fs::write(self.config(node), config.replace(&first, &joins)).unwrap();
+        let [before, after] =
+            [!joins, joins].map(|joins| format!("cluster_raft_joining = {joins}"));
+        std::fs::write(self.config(node), config.replace(&before, &after)).unwrap();
     }
 
     fn config(&self, node: usize) -> PathBuf {

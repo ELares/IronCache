@@ -85,6 +85,15 @@ mechanics (#75).
   also gives the cluster a number, drawn at random.
 - A node that joins a cluster later (`cluster_raft_joining`) does not take from its configuration who votes, since it may
   be wrong by now. It neither votes nor wants to be elected before a leader has told it who does.
+- It is let in with `CLUSTER MEET`, which names no more than an address. The leader asks the node that listens for the
+  others there (`RAFTWHO`, `crates/ironcache-raft-net/src/who.rs`) for its id, for its cluster, and whether it waits to be
+  let in. If it belongs to another cluster, or is about to begin one, or can't be asked, nothing changes. At first the
+  leader made up an id if there was no answer at once. Then the cluster had a member that did not exist, and the node
+  itself was not let in.
+- `CLUSTER FORGET` lets a node go. Both commands change two things, first the table with the addresses and the slots, and then
+  who the members are. A node with slots stays in the table, so it stays a member, too: otherwise it would go on to serve
+  them, and would not hear when somebody else gets them. If only the first change comes about, the same command does the
+  rest when it is sent again.
 - Which nodes the slot map has, and who owns which slots, is decided in the log, too, like every later change of it. At
   first it has none.
 - If the topology gives slots to somebody, the leader proposes all of it as one entry (`ConfigCmd::Form`). That has

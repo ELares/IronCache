@@ -1968,62 +1968,6 @@ fn in_multi_non_migrating_slot_is_byte_identical_to_pre_fix() {
     }
 }
 
-/// `is_valid_node_id` accepts EXACTLY a 40-lowercase-hex string (the announce-id / MYID /
-/// synth-id shape) and rejects everything else, so a peer that answers MEET's `CLUSTER MYID`
-/// fetch with a malformed / empty / wrong-length / uppercase id falls back to the synth id
-/// rather than committing junk into the node table.
-#[test]
-fn is_valid_node_id_accepts_only_40_lowercase_hex() {
-    // The canonical shapes that MUST be accepted.
-    assert!(is_valid_node_id(&"a".repeat(40)));
-    assert!(is_valid_node_id("0123456789abcdef0123456789abcdef01234567"));
-    assert!(is_valid_node_id(&synth_meet_node_id("127.0.0.1", 7000)));
-    // Rejections: wrong length, uppercase hex, non-hex, empty.
-    assert!(!is_valid_node_id(&"a".repeat(39)), "too short");
-    assert!(!is_valid_node_id(&"a".repeat(41)), "too long");
-    assert!(
-        !is_valid_node_id(&"A".repeat(40)),
-        "uppercase is not accepted"
-    );
-    assert!(!is_valid_node_id(&"g".repeat(40)), "non-hex letter");
-    assert!(!is_valid_node_id(""), "empty");
-}
-
-/// MEET-with-UNREACHABLE-peer FALLBACK (item-7, the no-hang guarantee): `learn_or_synth_meet_id`
-/// dialing a CLOSED port must NOT hang -- it returns the deterministic synth id (the documented
-/// fallback) well within the test budget. We grab a free port, DROP its listener so the connect
-/// is refused, and assert the helper returns the synth id quickly. This proves a MEET to a
-/// not-yet-up peer still makes progress (commits the synth fallback) instead of blocking the
-/// serve path. The bound itself is `MEET_ID_FETCH_TIMEOUT` (read through the Runtime timer seam).
-#[test]
-fn meet_id_learn_falls_back_to_synth_on_unreachable_peer() {
-    // Nobody listens on this one.
-    let dead_port = ironcache_runtime::test_ports::free_port();
-    let expect_synth = synth_meet_node_id("127.0.0.1", dead_port);
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = tokio::task::LocalSet::new();
-    let id = local.block_on(&rt, async move {
-        // A wall-clock CEILING far above MEET_ID_FETCH_TIMEOUT: if the helper ever HUNG this
-        // outer timeout would trip and the unwrap below would panic (a loud failure), so a PASS
-        // proves the fetch is bounded. A connection-refused normally returns immediately; the
-        // ceiling only guards a true hang.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            learn_or_synth_meet_id("127.0.0.1", dead_port),
-        )
-        .await
-        .expect("learn_or_synth_meet_id must not hang on an unreachable peer")
-    });
-    assert_eq!(
-        id, expect_synth,
-        "an unreachable-peer MEET must FALL BACK to the deterministic synth id (no hang)"
-    );
-}
-
 /// A client of the shard `home`, and the task that serves it.
 async fn connect_to(
     ctx: &ServerContext,

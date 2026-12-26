@@ -111,9 +111,11 @@ If you must grow in place and accept the manual steps and risks:
    expecting to be a founding voter. **The chart does not template this grow path
    today -- it is a hand-edited ConfigMap change.** Roll so the new pod boots; it
    comes up owning **zero** slots.
-2. **Admit it to the quorum.** On a current leader:
+2. **Admit it to the quorum.** On the leader:
    `CLUSTER MEET <new-pod-dns> <clientPort>`. It enters as a non-voting **learner**
    and is auto-promoted to voter once caught up (`docs/design/NODE_LIFECYCLE.md`).
+   If the pod can't be asked who it is within a few seconds, or belongs to another
+   cluster, the command is an error that says why, and nothing has changed.
 3. **Arm the slot copies.** `CLUSTER REBALANCE DRYRUN` prints the target
    distribution; `CLUSTER REBALANCE APPLY` then arms the migration copies
    (`SETSLOT ... MIGRATING`/`IMPORTING`, batched) toward an even spread across all
@@ -165,10 +167,11 @@ Do this **before** reducing the replica count. To drain the highest-ordinal node
    `CLUSTER SLOTS` shows the target owns **zero** slots.
 2. **Leave the quorum cleanly.** `CLUSTER FORGET <target-id>` once, on the leader:
    the others hear of it through the Raft log. FORGET is **refused while the node
-   still owns any slot** (`NodeOwnsSlots`), which enforces step 1; it also takes the
-   vote away from the node
-   (`docs/design/NODE_LIFECYCLE.md`: "a node is never removed from the map while
-   it still owns a slot").
+   still owns any slot** (`Can't forget node ... while it still serves slots`), which
+   enforces step 1 (`docs/design/NODE_LIFECYCLE.md`: "a node is never removed from the
+   map while it still owns a slot"). Otherwise it also takes the vote away from the
+   node. If the target is the leader, send it the command with its own id: the others
+   elect another one.
 3. **Only now** reduce the count: `kubectl scale statefulset/<name>
    --replicas N-1` (or `helm upgrade`), and shrink the topology ConfigMap to
    match.

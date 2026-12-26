@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::cluster::{AGREEMENT, change, id};
+use common::cluster::{AGREEMENT, change, id, view, with_slots};
 use common::processes::{PROGRAM, Processes};
-use common::{Client, run};
+use common::{Client, free_port, run};
 use ironcache::cluster_upgrade::inventory::{self, Target};
 use ironcache::cluster_upgrade::nodes::{Seen, Servers, World, normalize_version};
 use ironcache::cluster_upgrade::programs::Installer;
@@ -260,7 +260,7 @@ async fn until_it_counts(cluster: &Processes, node: usize, voters: usize) {
 
 /// Have `leader` let `node` in, which was started a moment ago. The nodes before it are in the cluster already.
 async fn let_in(cluster: &Processes, leader: usize, node: usize) {
-    // It is asked who it is, so it has to be there.
+    // On a busy machine its start can take longer than the command waits for it.
     drop(cluster.nodes[node].client().await);
     let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[node].port);
     change(&mut cluster.nodes[leader].client().await, meet).await;
@@ -330,23 +330,39 @@ fn a_node_of_another_cluster_is_not_let_in_before_its_log_is_gone() {
         let mut cluster = Processes::new("another", "", &[(1, LOW), (1, HIGH)]);
         cluster.start().await;
         let first = one_leader(&cluster, &[0, 1], None).await;
+        let ours = number_of(&cluster, first).await;
         cluster.add(1);
         cluster.try_alone(2).await;
         cluster.nodes[2].start();
-        drop(cluster.nodes[2].client().await);
+        let its = number_of(&cluster, 2).await;
+        assert_ne!(its, ours);
         let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[2].port);
-        change(&mut cluster.nodes[first].client().await, meet).await;
+        let mut client = cluster.nodes[first].client().await;
+        let refusal = client.ask(meet).await;
+        assert!(
+            refusal.starts_with("-ERR Nothing was changed."),
+            "{refusal}"
+        );
+        let why = format!("it belongs to the cluster {its}, and this one is {ours}");
+        assert!(refusal.contains(&why), "{refusal}");
+        assert_eq!(view(&mut client).await, "0 has 0-8191, 1 has 8192-16383");
+        drop(client);
 
-        let mut numbers = Vec::new();
-        for node in 0..3 {
-            numbers.push(number_of(&cluster, node).await);
-        }
-        let [zero, one, two] = &numbers[..] else {
-            unreachable!()
-        };
-        assert!(zero == one && zero != two, "{numbers:?}");
-        // Both sides say what is wrong.
-        let refusal = format!("this node belongs to the cluster {two}, not to {zero}");
+        cluster.nodes[2].stop();
+        cluster.joins_again(2);
+        cluster.nodes[2].start();
+        let_in(&cluster, first, 2).await;
+        let all = "0 has 0-8191, 1 has 8192-16383, 2 has nothing";
+        cluster.until(all).await;
+        assert_eq!(number_of(&cluster, 2).await, ours);
+
+        // Later it gets the log of another cluster after all. Then both sides say what is wrong.
+        cluster.nodes[2].stop();
+        cluster.joins_again(2);
+        cluster.try_alone(2).await;
+        cluster.nodes[2].start();
+        let its = number_of(&cluster, 2).await;
+        let refusal = format!("this node belongs to the cluster {its}, not to {ours}");
         let both_know = async {
             while !cluster.log(first).contains(&refusal)
                 || !cluster.log(2).contains("a node of another cluster sends")
@@ -356,20 +372,172 @@ fn a_node_of_another_cluster_is_not_let_in_before_its_log_is_gone() {
         };
         let in_time = timeout(AGREEMENT, both_know).await;
         in_time.expect("nobody says what is wrong");
-        for (node, voters) in [(0, 2), (1, 2), (2, 1)] {
+        for (node, voters) in [(0, 3), (1, 3), (2, 1)] {
             until_it_counts(&cluster, node, voters).await;
         }
-        assert_eq!(leader(&cluster, first).await, Some(first));
-        assert_eq!(leader(&cluster, 2).await, Some(2));
+        assert_eq!(one_leader(&cluster, &[0, 1], None).await, first);
+        assert_eq!(one_leader(&cluster, &[2], None).await, 2);
+    });
+}
 
-        cluster.nodes[2].stop();
-        cluster.joins_again(2);
+#[test]
+fn a_node_is_let_in_only_if_it_says_that_it_is_free() {
+    run(async {
+        let mut cluster = Processes::new("free", "", &[(1, ALL)]);
+        cluster.start().await;
+        let mut client = cluster.nodes[0].client().await;
+        let alone = "0 has 0-16383";
+        let meet = |port: u16| format!("CLUSTER MEET 127.0.0.1 {port}");
+
+        // Nobody listens there. After a while the command gives up.
+        let nobody = free_port();
+        let refusal = client.ask(meet(nobody)).await;
+        let why = format!(
+            "-ERR Nothing was changed. The node that should listen for the others at 127.0.0.1:{} can not be asked",
+            nobody + 10_000
+        );
+        assert!(refusal.starts_with(&why), "{refusal}");
+        assert_eq!(view(&mut client).await, alone);
+
+        // This one would begin a cluster with two others, but they are not there.
+        cluster.add_together(&[1; 3]);
+        cluster.founds(1);
+        cluster.nodes[1].start();
+        drop(cluster.nodes[1].client().await);
+        let refusal = client.ask(meet(cluster.nodes[1].port)).await;
+        let why = "it does not wait to be let in";
+        assert!(refusal.contains(why), "{refusal}");
+        assert_eq!(view(&mut client).await, alone);
+        cluster.nodes[1].stop();
+
+        // The command comes before the node is there. A busy machine may need more than one.
+        let port = cluster.nodes[2].port;
+        let meeting = spawn_local(async move {
+            loop {
+                let reply = client.ask(meet(port)).await;
+                if reply == "+OK" {
+                    return client;
+                }
+                assert!(reply.contains("can not be asked"), "{reply}");
+                assert_eq!(view(&mut client).await, alone);
+            }
+        });
+        sleep(Duration::from_millis(500)).await;
         cluster.nodes[2].start();
-        cluster
-            .until("0 has 0-8191, 1 has 8192-16383, 2 has nothing")
-            .await;
+        let mut client = meeting.await.unwrap();
+        until_it_counts(&cluster, 2, 2).await;
+        let both = "0 has 0-16383, 2 has nothing";
+        assert_eq!(view(&mut client).await, both);
+
+        // Nothing happens to members, whoever is asked.
+        let ports = [cluster.nodes[0].port, port];
+        let mut epochs = Vec::new();
+        for asked in [0, 2] {
+            let mut client = cluster.nodes[asked].client().await;
+            epochs.push(epoch(&mut client).await);
+            for port in ports {
+                assert_eq!(client.ask(meet(port)).await, "+OK");
+                let with_bus_port = format!("{} {}", meet(port), port + 10_000);
+                assert_eq!(client.ask(with_bus_port).await, "+OK");
+                let with_another = client.ask(format!("{} {port}", meet(port))).await;
+                let why = format!("-ERR Invalid bus port specified: {port}.");
+                assert!(with_another.starts_with(&why), "{with_another}");
+            }
+            assert_eq!(view(&mut client).await, both);
+            epochs.push(epoch(&mut client).await);
+        }
+        assert_eq!(epochs, vec![epochs[0]; 4]);
+        until_it_counts(&cluster, 0, 2).await;
+
+        // Another one comes, but only the leader can let it in.
+        cluster.nodes[3].start();
+        drop(cluster.nodes[3].client().await);
+        let meet = meet(cluster.nodes[3].port);
+        let mut other = cluster.nodes[2].client().await;
+        let refusal = other.ask(&meet).await;
+        assert!(refusal.starts_with("-CLUSTERDOWN NOTLEADER"), "{refusal}");
+        assert_eq!(view(&mut client).await, both);
+        assert_eq!(client.ask(&meet).await, "+OK");
+        let all = "0 has 0-16383, 2 has nothing, 3 has nothing";
+        assert_eq!(view(&mut client).await, all);
+        // It fails before it has got a vote, and can go nevertheless.
+        cluster.nodes[3].kill();
+        assert_eq!(client.ask(format!("CLUSTER FORGET {}", id(3))).await, "+OK");
+        assert_eq!(view(&mut client).await, both);
+        until_it_counts(&cluster, 0, 2).await;
+    });
+}
+
+/// How many decisions about the cluster this node has heard of.
+async fn epoch(client: &mut Client) -> u64 {
+    let info = client.ask("CLUSTER INFO").await;
+    let (_, epoch) = info.split_once("cluster_current_epoch:").unwrap();
+    let digits: String = epoch.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap()
+}
+
+#[test]
+fn a_node_can_only_go_without_slots() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, ALL), (1, &[]), (1, &[])];
+        let mut cluster = Processes::new("goes", "", nodes);
+        cluster.start().await;
+        let first = one_leader(&cluster, &[0, 1, 2], None).await;
+        let [goes, stays] = [(first + 1) % 3, (first + 2) % 3];
+        let forget = |node: usize| format!("CLUSTER FORGET {}", id(node));
+        let mut leading = cluster.nodes[first].client().await;
+        let mut other = cluster.nodes[stays].client().await;
+
+        // Whoever has slots stays, and keeps its vote, also if it is the leader itself.
+        for (node, client) in [(first, &mut leading), (stays, &mut other)] {
+            for command in ["DELSLOTSRANGE", "ADDSLOTSRANGE"] {
+                change(client, format!("CLUSTER {command} 0 16383")).await;
+            }
+            let views =
+                (0..3).map(|other| with_slots(other, if other == node { ALL } else { &[] }));
+            cluster.until(&views.collect::<Vec<_>>().join(", ")).await;
+            let mut leading = cluster.nodes[first].client().await;
+            let refusal = leading.ask(forget(node)).await;
+            let node = id(node);
+            assert_eq!(
+                refusal,
+                format!("-ERR Can't forget node {node} while it still serves slots")
+            );
+        }
+        let odd = [
+            "x",
+            &"0".repeat(39),
+            &"é".repeat(20),
+            &format!("{}é", "a".repeat(15)),
+        ];
+        for name in odd {
+            let unknown = leading.ask(format!("CLUSTER FORGET {name}")).await;
+            assert_eq!(unknown, format!("-ERR Unknown node {name}"));
+        }
+        // Whoever does not lead the others can't change who votes, and says who can.
+        let refusal = other.ask(forget(goes)).await;
+        let address = format!("127.0.0.1:{}", cluster.nodes[first].port);
+        assert!(refusal.starts_with("-CLUSTERDOWN NOTLEADER"), "{refusal}");
+        assert!(refusal.contains(&address), "{refusal}");
+        let views = (0..3).map(|node| with_slots(node, if node == stays { ALL } else { &[] }));
+        cluster.until(&views.collect::<Vec<_>>().join(", ")).await;
         until_it_counts(&cluster, first, 3).await;
-        assert_eq!(&number_of(&cluster, 2).await, zero);
+
+        assert_eq!(leading.ask(forget(goes)).await, "+OK");
+        until_it_counts(&cluster, first, 2).await;
+        until_it_counts(&cluster, stays, 2).await;
+        let unknown = format!("-ERR Unknown node {}", id(goes));
+        assert_eq!(leading.ask(forget(goes)).await, unknown);
+
+        // The leader lets itself go.
+        assert_eq!(leading.ask(forget(first)).await, "+OK");
+        until_it_counts(&cluster, stays, 1).await;
+        let is_left = one_leader(&cluster, &[stays], Some(first)).await;
+        assert_eq!(is_left, stays);
+        assert_eq!(view(&mut other).await, with_slots(stays, ALL));
+        let last = other.ask(forget(stays)).await;
+        assert_eq!(last, "-ERR I tried hard but I can't forget myself...");
+        assert_eq!(other.ask("SET a 1").await, "+OK");
     });
 }
 

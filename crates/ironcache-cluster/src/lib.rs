@@ -203,8 +203,8 @@ impl NodeTable {
             .ok_or_else(|| SlotMutError::UnknownNode(id.to_owned()))
     }
 
-    /// Whether two entries are the same server. There may be two for one: `CLUSTER MEET` makes up an id
-    /// if it cannot ask the server for its own.
+    /// Whether two entries are the same server. There may be two for one: without Raft, `CLUSTER MEET` makes up an id,
+    /// and with it, version 0.1.0 did so if it could not ask the server for its own.
     fn is_same(&self, a: usize, b: usize) -> bool {
         let (one, other) = (&self.nodes[a], &self.nodes[b]);
         let is_there = one.host == other.host && one.port == other.port;
@@ -530,7 +530,7 @@ impl core::fmt::Display for SlotMutError {
 
 /// Validate that a node id is exactly 40 lowercase hex characters (the Redis node-id shape).
 #[must_use]
-fn is_valid_node_id(id: &str) -> bool {
+pub fn is_valid_node_id(id: &str) -> bool {
     id.len() == 40
         && id
             .bytes()
@@ -1344,8 +1344,8 @@ impl SlotMap {
     /// Whether `node_id` names THIS node (HA-6). Self is recognized FIRST by an exact id match, then
     /// by the advertised `(host, port)` ENDPOINT against `me()` -- the SAME dual-identity recognition
     /// that ownership and replicas use: the same physical node can appear in the table
-    /// under MORE THAN ONE id (its own `empty_self` announce id AND a host:port-synthesized id a
-    /// peer's `CLUSTER MEET` added), so a committed `SetSlotImporting { dest }` that named the synth
+    /// under MORE THAN ONE id (its own `empty_self` announce id AND a host:port-synthesized id that a
+    /// `CLUSTER MEET` has added, see `NodeTable::is_same`), so a committed `SetSlotImporting { dest }` that named the synth
     /// id must still be recognized as self by endpoint. Returns false when `node_id` is unknown or
     /// either entry is missing (a non-self / defensive case). It reads ONLY the node table, NEVER the
     /// hot `mine[]` bitmap, so `owns()` is untouched.
@@ -2002,7 +2002,7 @@ impl SlotMap {
     ///
     /// Self is recognized by table INDEX (the common case) OR by advertised ENDPOINT (the dual-identity
     /// case): the SAME physical node can appear in the table under MORE THAN ONE id -- its own `empty_self`
-    /// announce id AND a host:port-synthesized id a peer's `CLUSTER MEET` added. Without that, a node would
+    /// announce id AND a host:port-synthesized id that a `CLUSTER MEET` has added. Without that, a node would
     /// fail to claim a slot flipped to its own synth id and would MOVED to itself.
     pub fn set_slot_node(&self, slot: u16, node_id: &str) -> Result<(), SlotMutError> {
         self.give_slots(&[slot], node_id)
@@ -2222,6 +2222,31 @@ impl SlotMap {
         table.patience[added] = table.patience_of(added);
     }
 
+    /// Whether [`forget`](Self::forget) would remove this node.
+    ///
+    /// # Errors
+    ///
+    /// The same.
+    pub fn may_forget(&self, node_id: &str) -> Result<(), SlotMutError> {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        self.to_remove(&table, node_id)?;
+        Ok(())
+    }
+
+    /// The place of a node in the table, if it may be removed from there.
+    fn to_remove(&self, table: &NodeTable, node_id: &str) -> Result<usize, SlotMutError> {
+        let node = table.find(node_id)?;
+        if node == self.self_idx.load(Ordering::Acquire) as usize {
+            return Err(SlotMutError::ForgetSelf);
+        }
+        // Otherwise its slots would belong to nobody.
+        let mut owners = self.owner.iter().map(|owner| owner.load(Ordering::Acquire));
+        if owners.any(|owner| owner == node as u16) {
+            return Err(SlotMutError::NodeOwnsSlots(node_id.to_owned()));
+        }
+        Ok(node)
+    }
+
     /// `CLUSTER FORGET <node-id>`: remove the named node from the table and REINDEX the owner
     /// array (every owner index `> removed` is decremented, and `self_idx` likewise if it was
     /// `> removed`). Its replicas, if it has any, are replicas no more (unless the same server is in the table
@@ -2234,24 +2259,9 @@ impl SlotMap {
     /// (an IronCache safety guard, see the variant doc).
     pub fn forget(&self, node_id: &str) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
-        let removed = table
-            .nodes
-            .iter()
-            .position(|n| n.id.as_ref() == node_id)
-            .ok_or_else(|| SlotMutError::UnknownNode(node_id.to_owned()))?;
-        let me = self.self_idx.load(Ordering::Acquire) as usize;
-        if removed == me {
-            return Err(SlotMutError::ForgetSelf);
-        }
-        // Guard: refuse to orphan slots (no gossip to re-home them in slice 3).
+        let removed = self.to_remove(&table, node_id)?;
         let removed_u16 = removed as u16;
-        if self
-            .owner
-            .iter()
-            .any(|o| o.load(Ordering::Acquire) == removed_u16)
-        {
-            return Err(SlotMutError::NodeOwnsSlots(node_id.to_owned()));
-        }
+        let me = self.self_idx.load(Ordering::Acquire) as usize;
         // Remove from the table, then reindex the owner array and self_idx: every index strictly
         // above `removed` shifts down by one. UNASSIGNED (u16::MAX) is far above any real index,
         // so it is never `> removed` in the meaningful sense; guard it explicitly anyway.
@@ -3063,6 +3073,29 @@ mod tests {
         map.set_slot_node(0, ID1).unwrap(); // ID1 now owns slot 0
         let err = map.forget(ID1).unwrap_err();
         assert_eq!(err, SlotMutError::NodeOwnsSlots(ID1.to_owned()));
+    }
+
+    #[test]
+    fn it_is_known_beforehand_whether_a_node_can_go() {
+        let map = SlotMap::empty_self(ID0, "h0", 1);
+        map.meet(node(ID1, "h1", 2));
+        map.meet(node(ID2, "h2", 3));
+        map.give_slots(&[7], ID1).unwrap();
+        for (id, why) in [
+            (ID0, SlotMutError::ForgetSelf),
+            (ID1, SlotMutError::NodeOwnsSlots(ID1.to_owned())),
+            (ID3, SlotMutError::UnknownNode(ID3.to_owned())),
+        ] {
+            assert_eq!(map.may_forget(id), Err(why.clone()));
+            assert_eq!(map.forget(id), Err(why));
+        }
+        // Nothing has changed.
+        assert_eq!(map.may_forget(ID2), Ok(()));
+        assert_eq!(map.known_nodes(), 3);
+        assert_eq!(map.forget(ID2), Ok(()));
+        assert_eq!(map.known_nodes(), 2);
+        map.give_slots(&[7], ID0).unwrap();
+        assert_eq!(map.may_forget(ID1), Ok(()));
     }
 
     #[test]
