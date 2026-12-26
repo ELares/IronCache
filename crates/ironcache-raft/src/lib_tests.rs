@@ -3657,8 +3657,12 @@ impl StateMachine for ConfigSm {
                 // The OLD primary's owns() goes false on apply: the split-brain fence.
                 let _ = self.map.fail_over(from, to, *run);
             }
-            ConfigCmd::Serves { node, run } => {
-                let _ = self.map.serves(node, *run);
+            ConfigCmd::Serves {
+                node,
+                run,
+                patience,
+            } => {
+                let _ = self.map.serves(node, *run, *patience);
             }
             ConfigCmd::AssignReplica { .. } | ConfigCmd::PromoteReplica { .. } => {
                 unreachable!("only in the logs of older versions, which no test here has")

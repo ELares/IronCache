@@ -50,8 +50,9 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
-use ironcache_cluster::{NodeEntry, SlotMap};
+use ironcache_cluster::{NodeEntry, SHORTEST_PATIENCE, SlotMap};
 use ironcache_raft::{ConfigCmd, EntryPayload, FoundingNode, LogEntry, StateMachine};
 
 /// The production config state machine: drives the SHARED `Arc<SlotMap>` (which is also
@@ -66,6 +67,8 @@ pub struct ConfigSm {
     map: Arc<SlotMap>,
     /// Why the others do not see yet what is applied, if they do not ([`ConfigSm::held_back`]).
     held: Option<Held>,
+    /// The number of this run of the node, if anybody has named it.
+    run: Option<u64>,
     /// The monotonic, LOG-DRIVEN config epoch: `+1` per applied config entry (a deterministic
     /// function of the applied prefix). Published into the map via `set_committed_epoch`. NOT
     /// the `SlotMap`'s Redis-client epoch primitives (whose admin semantics are wrong here).
@@ -77,8 +80,6 @@ pub struct ConfigSm {
 struct Held {
     /// The map that they look at.
     shared: Arc<SlotMap>,
-    /// The number of this run of the node.
-    run: u64,
     /// This node has caught up, so what is applied is not from some earlier time any more.
     is_current: bool,
 }
@@ -93,6 +94,7 @@ impl ConfigSm {
         ConfigSm {
             map,
             held: None,
+            run: None,
             epoch: 0,
         }
     }
@@ -108,17 +110,17 @@ impl ConfigSm {
             map: applied,
             held: Some(Held {
                 shared,
-                run,
                 is_current: false,
             }),
+            run: Some(run),
             epoch: 0,
         }
     }
 
     /// Let the others see the map, if there is no reason any more to keep it back.
     fn show(&mut self) {
-        let is_secret = |held: &Held| !held.is_current || self.map.is_unknown_as(held.run);
-        if self.held.as_ref().is_some_and(is_secret) {
+        let has_to_ask = || self.run.is_some_and(|run| self.map.is_unknown_as(run));
+        if (self.held.as_ref()).is_some_and(|held| !held.is_current || has_to_ask()) {
             return;
         }
         if let Some(Held { shared, .. }) = self.held.take() {
@@ -225,9 +227,13 @@ impl StateMachine for ConfigSm {
                 // was started again and serves by now, which the replica had not heard.
                 let _ = self.map.fail_over(from, to, *run);
             }
-            ConfigCmd::Serves { node, run } => {
+            ConfigCmd::Serves {
+                node,
+                run,
+                patience,
+            } => {
                 // Without effect if a replica was faster.
-                let _ = self.map.serves(node, *run);
+                let _ = self.map.serves(node, *run, *patience);
             }
             ConfigCmd::AssignReplica { node, slots } => {
                 // From the log of an older version: a replica of single slots. It copies their owner now.
@@ -349,6 +355,15 @@ impl StateMachine for ConfigSm {
             EntryPayload::Config(ConfigCmd::FailOver { from, .. }) => self.map.is_self(from),
             _ => false,
         }
+    }
+
+    fn patience_of(&self, node: &str) -> Duration {
+        self.map.patience_of(node)
+    }
+
+    fn my_patience(&self) -> Duration {
+        let own = self.run.map(|run| self.map.my_patience(run));
+        own.unwrap_or(SHORTEST_PATIENCE)
     }
 }
 
@@ -605,6 +620,7 @@ mod tests {
         ConfigCmd::Serves {
             node: node.to_owned(),
             run,
+            patience: 5000,
         }
     }
 

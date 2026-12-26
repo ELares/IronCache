@@ -53,7 +53,7 @@
 //!   `Release` store. `owns()` does NOT read it.
 //! * `copied` is a second bitmap of the same kind: whether this node is a replica and `slot` belongs to
 //!   its primary, so that it may serve reads ([`copies`](SlotMap::copies)). It is kept with `mine`.
-//! * `nodes` (and the parallel `config_epochs`, `primaries` and `runs`) live behind a `std::sync::Mutex`. They
+//! * `nodes` (and the parallel `config_epochs`, `primaries`, `runs` and `patience`) live behind a `std::sync::Mutex`. They
 //!   are mutated only by MEET / FORGET / REPLICATE / SETSLOT-bookkeeping and read only on the COLD projection /
 //!   MOVED path (`CLUSTER SLOTS / SHARDS / NODES`, and `moved_target`, which now reads `owner[]`
 //!   INSIDE the lock). `owns()` NEVER takes the lock. This crate is NOT in the hot-path-crate set
@@ -68,11 +68,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// The number of hash slots in the Redis-Cluster wire space (16384), re-exported from the
 /// protocol crate (the single source of the wire constant). A key's slot is its
 /// CRC16/XMODEM reduced into this range; this map assigns each of those 16384 slots an owner.
 pub const CLUSTER_SLOTS: u16 = ironcache_protocol::CLUSTER_SLOTS;
+
+/// If a primary says nothing any more, nobody takes its place before this time is over, whatever its own setting says
+/// ([`SlotMap::patience_of`]). When the leader of the cluster is gone, it takes up to about two seconds until there is
+/// another one, and no primary should stop only because of that.
+pub const SHORTEST_PATIENCE: Duration = Duration::from_secs(4);
 
 /// The sentinel `owner[slot]` value for an UNASSIGNED slot (no node owns it). A fresh
 /// [`SlotMap::empty_self`] node carries this in every slot until `CLUSTER ADDSLOTS`, and a
@@ -150,8 +156,27 @@ struct NodeTable {
     /// For each node that has replicas the run with which it serves, if it has said so ([`SlotMap::serves`]),
     /// parallel to `nodes`.
     runs: Vec<Option<u64>>,
+    /// What each node has said last about its patience ([`SlotMap::serves`]), parallel to `nodes`. This is not
+    /// forgotten with the run: a primary that is cut off, and has not heard of that, still goes by it.
+    patience: Vec<Option<Patience>>,
     /// The id of the primary of THIS node, as it was when the present role began ([`SlotMap::note_role`]).
     my_primary: Option<Box<str>>,
+}
+
+/// For how long a primary goes on without contact with the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Patience {
+    /// The run in which it has said this.
+    run: u64,
+    millis: u64,
+}
+
+impl Patience {
+    /// What counts if a node has said `this`, or nothing.
+    fn or_shortest(this: Option<Self>) -> Duration {
+        let said = this.map_or(Duration::ZERO, |this| Duration::from_millis(this.millis));
+        said.max(SHORTEST_PATIENCE)
+    }
 }
 
 impl NodeTable {
@@ -216,6 +241,23 @@ impl NodeTable {
     fn set_run(&mut self, node: usize, run: Option<u64>) {
         for entry in self.entries_of(node) {
             self.runs[entry] = run;
+        }
+    }
+
+    /// What `node` has said last about its patience.
+    fn patience_of(&self, node: usize) -> Option<Patience> {
+        let entries = self.entries_of(node).into_iter();
+        let said = entries.filter_map(|entry| self.patience[entry]);
+        said.max_by_key(|patience| patience.run)
+    }
+
+    /// What an earlier run of the node has said may arrive late, and does not count any more.
+    fn set_patience(&mut self, node: usize, patience: Patience) {
+        let last = self.patience_of(node);
+        if last.is_none_or(|last| last.run <= patience.run) {
+            for entry in self.entries_of(node) {
+                self.patience[entry] = Some(patience);
+            }
         }
     }
 
@@ -567,6 +609,8 @@ struct CommittedSnapshot {
     primaries: Vec<(String, String)>,
     /// `(node_id, run)` for each node that has said with which run it serves its replicas.
     runs: Vec<(String, u64)>,
+    /// `(node_id, patience)` for each node that has ever said that.
+    patience: Vec<(String, Patience)>,
 }
 
 /// Who copies whom, according to a snapshot of a version that knew a replica for each SLOT: a replica belongs
@@ -626,6 +670,7 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
     }
     let mut primaries: Vec<(String, String)> = Vec::new();
     let mut runs: Vec<(String, u64)> = Vec::new();
+    let mut patience: Vec<(String, Patience)> = Vec::new();
     if cur.is_at_the_end() {
         // An older version ends here.
         primaries = primaries_of_slots(&owners, &reps);
@@ -636,6 +681,10 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
         for _ in 0..cur.u64()? {
             runs.push((cur.string()?, cur.u64()?));
         }
+        for _ in 0..cur.u64()? {
+            let (node, run, millis) = (cur.string()?, cur.u64()?, cur.u64()?);
+            patience.push((node, Patience { run, millis }));
+        }
     }
     Some(CommittedSnapshot {
         epoch,
@@ -644,6 +693,7 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
         migs,
         primaries,
         runs,
+        patience,
     })
 }
 
@@ -892,12 +942,14 @@ impl SlotMap {
         let config_epochs = vec![0u64; entries.len()];
         let primaries = vec![None; entries.len()];
         let runs = vec![None; entries.len()];
+        let patience = vec![None; entries.len()];
         Ok(SlotMap {
             table: Mutex::new(NodeTable {
                 nodes: entries,
                 config_epochs,
                 primaries,
                 runs,
+                patience,
                 my_primary: None,
             }),
             mine,
@@ -936,6 +988,7 @@ impl SlotMap {
                 config_epochs: vec![0u64],
                 primaries: vec![None],
                 runs: vec![None],
+                patience: vec![None],
                 my_primary: None,
             }),
             // A fresh node owns ZERO slots, so the self-ownership bitmap is all-false.
@@ -1059,6 +1112,24 @@ impl SlotMap {
     pub fn run_of(&self, node_id: &str) -> Option<u64> {
         let table = self.table.lock().expect("slot-map node lock poisoned");
         table.run_of(table.position(node_id)?)
+    }
+
+    /// For how long the others wait before they give the place of the primary `node_id` to one of its replicas, if they
+    /// hear nothing from it any more: for as long as it has said itself ([`Self::serves`]).
+    #[must_use]
+    pub fn patience_of(&self, node_id: &str) -> Duration {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let node = table.position(node_id);
+        Patience::or_shortest(node.and_then(|node| table.patience_of(node)))
+    }
+
+    /// The patience of this node itself, whose present run is `run`. It counts once everybody knows it. Until then this
+    /// is [`SHORTEST_PATIENCE`]: nobody waits for less, whatever an earlier run of this node has said.
+    #[must_use]
+    pub fn my_patience(&self, run: u64) -> Duration {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let said = table.patience_of(self.self_idx.load(Ordering::Acquire) as usize);
+        Patience::or_shortest(said.filter(|said| said.run == run))
     }
 
     /// Whether this node is a replica of `node_id`.
@@ -1449,6 +1520,18 @@ impl SlotMap {
             ser_str(&mut out, node);
             ser_u64(&mut out, run);
         }
+        // The patience of each node that has ever said it, as (node_id, run, milliseconds), SORTED BY the id.
+        let patience = table.nodes.iter().zip(&table.patience);
+        let mut patience: Vec<(&str, Patience)> = patience
+            .filter_map(|(node, patience)| Some((node.id.as_ref(), (*patience)?)))
+            .collect();
+        patience.sort_unstable_by_key(|&(node, _)| node);
+        ser_u64(&mut out, patience.len() as u64);
+        for (node, Patience { run, millis }) in patience {
+            ser_str(&mut out, node);
+            ser_u64(&mut out, run);
+            ser_u64(&mut out, millis);
+        }
         out
     }
 
@@ -1508,6 +1591,7 @@ impl SlotMap {
             migs,
             primaries,
             runs,
+            patience,
         }) = decode_committed_snapshot(data)
         else {
             return;
@@ -1572,11 +1656,16 @@ impl SlotMap {
             let (_, run) = (runs.iter()).find(|(known, _)| *known == *node.id)?;
             Some(*run)
         };
+        let patience_of = |node: &NodeEntry| -> Option<Patience> {
+            let (_, patience) = (patience.iter()).find(|(known, _)| *known == *node.id)?;
+            Some(*patience)
+        };
 
         // Swap in the new node table + reset self to index 0 (where we placed it), THEN write
         // each slot's atomics ONCE to its final value, all while holding the lock.
         table.primaries = new_nodes.iter().map(primary_of).collect();
         table.runs = new_nodes.iter().map(run_of).collect();
+        table.patience = new_nodes.iter().map(patience_of).collect();
         table.nodes = new_nodes;
         table.config_epochs = new_epochs;
         self.self_idx.store(0, Ordering::Release);
@@ -2005,17 +2094,22 @@ impl SlotMap {
     /// From now on the primary `node_id` serves its clients with what it has in its run `run`. A failover that
     /// was ordered by somebody who does not know that yet has no effect any more ([`Self::fail_over`]).
     ///
+    /// `patience` (in milliseconds): the primary goes on for this time without contact with the others, less a little,
+    /// and they wait for this time before one of its replicas may take its place ([`Self::patience_of`]).
+    ///
     /// # Errors
     ///
     /// [`SlotMutError::UnknownNode`] for an id that is not in the table, [`SlotMutError::HasNoReplicas`] if
     /// there is nobody (any more) who could take the place of the node.
-    pub fn serves(&self, node_id: &str, run: u64) -> Result<(), SlotMutError> {
+    pub fn serves(&self, node_id: &str, run: u64, patience: u64) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let node = table.find(node_id)?;
         if !table.is_copied(node) {
             return Err(SlotMutError::HasNoReplicas(node_id.to_owned()));
         }
         table.set_run(node, Some(run));
+        let millis = patience;
+        table.set_patience(node, Patience { run, millis });
         Ok(())
     }
 
@@ -2095,10 +2189,12 @@ impl SlotMap {
         table.config_epochs.push(0);
         table.primaries.push(None);
         table.runs.push(None);
+        table.patience.push(None);
         // A second id of a server that is known already copies what the server copies.
         let added = table.nodes.len() - 1;
         let primary = table.primary_of(added);
         table.primaries[added] = primary.map(|its| table.nodes[its].id.clone());
+        table.patience[added] = table.patience_of(added);
     }
 
     /// `CLUSTER FORGET <node-id>`: remove the named node from the table and REINDEX the owner
@@ -2148,6 +2244,7 @@ impl SlotMap {
         table.config_epochs.remove(removed);
         table.primaries.remove(removed);
         table.runs.remove(removed);
+        table.patience.remove(removed);
         for primary in &mut table.primaries {
             if primary.as_deref() == Some(node_id) {
                 primary.clone_from(&other_id);
@@ -3311,18 +3408,18 @@ mod tests {
         map.give_slots(&[7], ID0).unwrap();
         let again = SlotMutError::ServesAgain(ID0.to_owned());
         let nobody_copies = |id: &str| Err(SlotMutError::HasNoReplicas(id.to_owned()));
-        assert_eq!(map.serves(ID0, 5), nobody_copies(ID0));
+        assert_eq!(map.serves(ID0, 5, 5000), nobody_copies(ID0));
         assert_eq!(map.run_of(ID0), None);
 
         // It has got a replica, and says so. Whoever knew nothing of that comes too late.
         map.set_primary(ID1, ID0).unwrap();
-        map.serves(ID0, 5).unwrap();
+        map.serves(ID0, 5, 5000).unwrap();
         assert_eq!(map.run_of(ID0), Some(5));
-        assert_eq!(map.serves(ID1, 6), nobody_copies(ID1));
+        assert_eq!(map.serves(ID1, 6, 5000), nobody_copies(ID1));
         assert_eq!(map.fail_over(ID0, ID1, None), Err(again.clone()));
         // So does whoever only knows its run before the last start, whether that was a higher number or not.
         for (run, old) in [(6, 5), (4, 6)] {
-            map.serves(ID0, run).unwrap();
+            map.serves(ID0, run, 5000).unwrap();
             assert_eq!(map.fail_over(ID0, ID1, Some(old)), Err(again.clone()));
             assert_eq!(map.owner_id(7).as_deref(), Some(ID0));
         }
@@ -3331,7 +3428,7 @@ mod tests {
         map.fail_over(ID0, ID1, Some(4)).unwrap();
         assert_eq!(map.owner_id(7).as_deref(), Some(ID1));
         assert_eq!([ID0, ID1].map(|id| map.run_of(id)), [None, None]);
-        map.serves(ID1, 9).unwrap();
+        map.serves(ID1, 9, 5000).unwrap();
         map.fail_over(ID1, ID0, Some(9)).unwrap();
         assert_eq!([ID0, ID1].map(|id| map.run_of(id)), [None, None]);
     }
@@ -3356,12 +3453,58 @@ mod tests {
             map.give_slots(&[5], ID0).unwrap();
             map.set_primary(ID1, ID0).unwrap();
             map.set_primary(ID2, ID0).unwrap();
-            map.serves(ID0, 8).unwrap();
+            map.serves(ID0, 8, 5000).unwrap();
             map.forget(ID1).unwrap();
             assert_eq!(map.run_of(ID0), Some(8), "{way}");
             goes(&map);
             assert_eq!(map.run_of(ID0), None, "{way}");
         }
+    }
+
+    #[test]
+    fn a_primary_says_how_long_the_others_wait_for_it() {
+        let map = four_nodes(ID0);
+        map.give_slots(&[7], ID0).unwrap();
+        // For how long the others wait for this node, and how long it goes on itself in its run 5, and in run 6.
+        let patience = |map: &SlotMap| {
+            let own = [5, 6].map(|run| map.my_patience(run).as_secs());
+            (map.patience_of(ID0).as_secs(), own)
+        };
+        assert_eq!(patience(&map), (4, [4, 4]));
+        map.set_primary(ID1, ID0).unwrap();
+        map.serves(ID0, 5, 60_000).unwrap();
+        assert_eq!(patience(&map), (60, [60, 4]));
+
+        // It has lost its replicas and its place, but it may not have heard of either yet.
+        map.fail_over(ID0, ID1, Some(5)).unwrap();
+        map.forget(ID1).unwrap_err();
+        map.fail_over(ID1, ID0, None).unwrap();
+        map.forget(ID1).unwrap();
+        assert_eq!((map.run_of(ID0), patience(&map)), (None, (60, [60, 4])));
+
+        // It was started again. Something that its earlier run has said arrives late.
+        map.set_primary(ID2, ID0).unwrap();
+        map.serves(ID0, 6, 30_000).unwrap();
+        assert_eq!(patience(&map), (30, [4, 30]));
+        map.serves(ID0, 5, 5_000).unwrap();
+        assert_eq!(patience(&map), (30, [4, 30]));
+
+        // Nobody waits for less than this. Others know the same, and a second id is the same server.
+        map.serves(ID0, 6, 1_000).unwrap();
+        assert_eq!(patience(&map), (4, [4, 4]));
+        map.serves(ID0, 6, u64::MAX).unwrap();
+        let other = SlotMap::empty_self(ID3, "10.0.0.3", 7003);
+        other.restore_committed(&map.serialize_committed());
+        assert!(
+            other.patience_of(ID0) == map.patience_of(ID0) && other.my_patience(6).as_secs() == 4
+        );
+        let second = NodeEntry {
+            id: "f".repeat(40).into(),
+            ..map.me()
+        };
+        map.meet(second.clone());
+        assert_eq!(map.patience_of(&second.id), map.patience_of(ID0));
+        assert_eq!(map.patience_of("nobody").as_secs(), 4);
     }
 
     #[test]
@@ -3373,7 +3516,7 @@ mod tests {
         assert!(!is_unknown(5), "it has no slots");
         map.give_slots(&[7], ID0).unwrap();
         assert!(is_unknown(5));
-        map.serves(ID0, 5).unwrap();
+        map.serves(ID0, 5, 5000).unwrap();
         assert!(!is_unknown(5) && is_unknown(6), "it was started again");
 
         map.fail_over(ID0, ID1, Some(5)).unwrap();
@@ -3740,13 +3883,15 @@ mod tests {
         // What this version writes says the same, and begins like the older form. It also says with which run
         // a primary serves.
         assert_eq!(map.run_of(ID1), None);
-        map.serves(ID1, 1 << 40).unwrap();
+        map.serves(ID1, 1 << 40, 9000).unwrap();
         let bytes = map.serialize_committed();
         let again = SlotMap::empty_self(ID2, "h", 7002);
         again.restore_committed(&bytes);
         assert_eq!(primaries(&again), primaries(&map));
         assert!(again.copies(5));
         assert_eq!([ID0, ID1].map(|id| again.run_of(id)), [None, Some(1 << 40)]);
+        let patience = [ID0, ID1].map(|id| again.patience_of(id).as_secs());
+        assert_eq!(patience, [4, 9]);
         // One that is cut off is refused as a whole.
         for end in bytes.len() - 60..bytes.len() {
             let unchanged = SlotMap::empty_self(ID2, "h", 7002);

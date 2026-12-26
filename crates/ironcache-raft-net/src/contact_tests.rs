@@ -65,11 +65,11 @@ struct Node {
 }
 
 impl Node {
-    /// `patience`: that of every node.
+    /// One of `count` nodes. The first `voters` of them are voters.
     fn new(
         me: usize,
         voters: usize,
-        patience: &[Duration],
+        count: usize,
         run: u64,
         storage: MemStorage,
         since: Duration,
@@ -85,16 +85,13 @@ impl Node {
         let sm = ConfigSm::held_back(Arc::clone(&map), empty(), run);
         let voters = (0..voters).map(id).collect();
         let raft = RaftNode::with_state_machine(id(me), voters, storage, config, sm);
-        let others = (0..patience.len()).filter(|&node| node != me);
+        let others = (0..count).filter(|&node| node != me);
         let peers = others.map(|node| (id(node), PeerEndpoint::new("node", port(node))));
         let (mut raft, _) =
             RaftClusterBusNode::new(raft, SystemEnv::new(), TokioRuntime::new(), peers.collect());
         let is_at_work = Arc::new(AtomicBool::new(true));
         let shards = Arc::clone(&is_at_work);
-        raft.watch_contact(
-            patience[me],
-            Box::new(move || shards.load(Ordering::Relaxed)),
-        );
+        raft.watch_contact(Box::new(move || shards.load(Ordering::Relaxed)));
         Node {
             raft,
             map,
@@ -123,7 +120,8 @@ struct Made {
     may_join: bool,
     /// Whether anybody is a replica.
     has_replicas: bool,
-    patience: Vec<Duration>,
+    /// The setting of each node, in seconds.
+    patience: Vec<u64>,
     random: SplitMix64,
     /// What arrives when, and where. The number is another one for each message.
     on_their_way: BTreeMap<(Duration, u64), (usize, Event)>,
@@ -143,12 +141,11 @@ struct Made {
 impl Made {
     /// `leader` will lead the cluster. `patience` is that of each node, in seconds.
     fn new(seed: u64, leader: usize, voters: usize, patience: &[u64]) -> Self {
-        let patience: Vec<_> = patience.iter().copied().map(Duration::from_secs).collect();
         let now = Duration::from_secs(1000);
         // The clock of each node has begun at another time.
         let nodes = (0..patience.len()).map(|node| {
             let since = SECOND * 200 * node as u32;
-            Node::new(node, voters, &patience, 1, MemStorage::new(), since)
+            Node::new(node, voters, patience.len(), 1, MemStorage::new(), since)
         });
         let mut made = Made {
             now,
@@ -164,8 +161,8 @@ impl Made {
             owner: None,
             decisions: 0,
             failovers: 0,
-            history: vec![format!("seed {seed}")],
-            patience,
+            history: vec![format!("seed {seed}, patience {patience:?}")],
+            patience: patience.to_vec(),
         };
         for node in 0..made.nodes.len() {
             made.start(node);
@@ -421,6 +418,7 @@ impl Made {
             wishes.push(ConfigCmd::Serves {
                 node: name(node),
                 run: *run,
+                patience: self.patience[node] * 1000,
             });
         }
         wishes.extend(self.takeover(node, true));
@@ -502,7 +500,8 @@ impl Made {
         self.note(&format!("node {node} is started again"));
         let Node { raft, run, .. } = &self.nodes[node];
         let (storage, run) = (raft.raft.storage().clone(), run + 1);
-        let new = Node::new(node, self.voters, &self.patience, run, storage, self.now);
+        let count = self.nodes.len();
+        let new = Node::new(node, self.voters, count, run, storage, self.now);
         self.nodes[node] = new;
         // What the old process had not read yet is lost.
         self.on_their_way.retain(|_, (to, _)| *to != node);
@@ -546,13 +545,21 @@ impl Made {
             2..=4 => self.cut_off(node, is_lost),
             5 => self.freeze(node),
             6 => self.thaw(node),
-            7 => self.restart(node),
+            7 => {
+                self.patience[node] = a_patience(&mut self.random);
+                self.restart(node);
+            }
             8 => self.work(node, false),
             9 => self.work(node, true),
             10 => self.repair(),
             _ => self.recover(),
         }
     }
+}
+
+/// Some setting, in seconds.
+fn a_patience(random: &mut SplitMix64) -> u64 {
+    [4, 5, 5, 7, 12][random.gen_below(5) as usize]
 }
 
 /// The nodes start tasks for some time limits, which never get to run here.
@@ -671,19 +678,26 @@ fn a_node_is_replaced_if_its_shards_hang_or_if_nothing_reaches_it() {
 }
 
 #[test]
-fn the_shortest_patience_counts() {
+fn the_primary_says_how_long_the_others_wait_for_it() {
     for leader in 0..3 {
-        made_up(6, leader, 3, &[60, 5, 30], |made| {
-            // Until they have heard of each other's.
-            made.go_on_for(SECOND);
-            made.cut_off(0, true);
-            let stopped = made.until("it stops", |made| !made.serves(0));
-            assert!(
-                stopped > SECOND * 3 && stopped < SECOND * 9 / 2,
-                "{stopped:?}"
-            );
-        });
+        for (patience, seconds) in [([60, 5, 30], 60), ([5, 60, 30], 5)] {
+            made_up(6, leader, 3, &patience, |made| {
+                made.go_on_for(SECOND);
+                made.cut_off(0, true);
+                let stopped = made.until("it stops", |made| !made.serves(0));
+                let limits = [seconds * 10 - 20, seconds * 10 - 5].map(|it| SECOND * it / 10);
+                assert!(limits[0] < stopped && stopped < limits[1], "{stopped:?}");
+                let lost = stopped + made.until("it is replaced", has_lost_its_place);
+                assert!(lost < SECOND * (seconds + 7), "{lost:?}");
+            });
+        }
     }
+    // As long as nobody knows its setting, it is the shortest one.
+    made_up(6, 1, 3, &[60, 60, 60], |made| {
+        made.cut_off(0, true);
+        let stopped = made.until("it stops", |made| !made.serves(0));
+        assert!(stopped < SECOND * 7 / 2, "{stopped:?}");
+    });
 }
 
 #[test]
@@ -765,7 +779,9 @@ fn in_all_kinds_of_trouble(voters: usize, count: usize) {
     let mut failovers = 0;
     for seed in 0..40 {
         let leader = seed as usize % voters;
-        made_up(seed, leader, voters, &vec![5; count], |made| {
+        let mut random = SplitMix64::new(seed);
+        let patience: Vec<_> = (0..count).map(|_| a_patience(&mut random)).collect();
+        made_up(seed, leader, voters, &patience, |made| {
             for _ in 0..12 {
                 made.trouble();
                 let time = made.random.gen_below(8000);

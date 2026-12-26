@@ -408,10 +408,15 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             put_u64(out, run.unwrap_or(0));
             out.push(u8::from(*on_its_own));
         }
-        ConfigCmd::Serves { node, run } => {
+        ConfigCmd::Serves {
+            node,
+            run,
+            patience,
+        } => {
             out.push(CFG_SERVES);
             put_str(out, node);
             put_u64(out, *run);
+            put_u64(out, *patience);
         }
         ConfigCmd::AssignReplica { node, slots } => {
             // Same shape as AssignSlots (node string + length-prefixed slot list); a distinct
@@ -775,6 +780,7 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
         CFG_SERVES => Some(ConfigCmd::Serves {
             node: cur.string()?,
             run: cur.u64()?,
+            patience: cur.u64()?,
         }),
         CFG_ASSIGN_REPLICA => {
             let node = cur.string()?;

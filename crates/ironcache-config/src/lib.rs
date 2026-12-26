@@ -652,13 +652,14 @@ pub struct Config {
     /// [`Self::failover_timeout_secs`]. Meaningful ONLY in raft-governance mode. TOML (`replica_max_lag = N`) + the
     /// `IRONCACHE_REPLICA_MAX_LAG` env var.
     pub replica_max_lag: u64,
-    /// How long (in SECONDS) a replica must have heard nothing from its primary before it proposes to take its place
-    /// (HA-8). A larger value tolerates longer blips, a smaller one fails over faster; less than 4 count as 4
-    /// ([`Self::failover_timeout`]). Clients can read from a replica (`READONLY`) as long as its copy is not older than
-    /// twice this time. A primary that has replicas, but no contact with the majority of the cluster, stops serving its
-    /// keys one second before this time is over (ADR-0039). So all nodes should have the same value. Meaningful ONLY in
-    /// raft-governance mode. Defaults to [`DEFAULT_FAILOVER_TIMEOUT_SECS`]. TOML (`failover_timeout_secs = N`) + the
-    /// `IRONCACHE_FAILOVER_TIMEOUT_SECS` env var.
+    /// How long (in SECONDS) nobody must have heard anything from this node, if it is a primary, before one of its
+    /// replicas takes its place (HA-8). A larger value tolerates longer blips, a smaller one fails over faster; less than
+    /// 4 count as 4 ([`Self::failover_timeout`]). If the node itself hears nothing from the majority of the cluster any
+    /// more, it stops serving its keys one second before this time is over (ADR-0039). It tells the others its own value,
+    /// so the nodes may have different ones. Clients can read from this node as a replica (`READONLY`) as long as its copy
+    /// is not older than twice this time. Meaningful ONLY in raft-governance mode. Defaults to
+    /// [`DEFAULT_FAILOVER_TIMEOUT_SECS`]. TOML (`failover_timeout_secs = N`) + the `IRONCACHE_FAILOVER_TIMEOUT_SECS` env
+    /// var.
     pub failover_timeout_secs: u64,
     /// The WRITE-SIDE replication guardrail (Redis `min-replicas-to-write`, ADR-0026): the minimum number of replicas
     /// with a recent copy ([`Self::min_replicas_max_lag`]) that a primary must have to ACCEPT a write. With fewer it
@@ -1094,10 +1095,6 @@ pub const DEFAULT_REPLICA_MAX_LAG: u64 = 0;
 /// replica takes its place.
 pub const DEFAULT_FAILOVER_TIMEOUT_SECS: u64 = 5;
 
-/// [`Config::failover_timeout`] is never shorter than this. When the leader of the cluster is gone, it takes up to about
-/// two seconds until there is another one, and no primary should stop only because of that.
-const SHORTEST_FAILOVER_TIMEOUT_SECS: u64 = 4;
-
 /// Default [`Config::min_replicas_max_lag`] (seconds), the same as in Redis.
 pub const DEFAULT_MIN_REPLICAS_MAX_LAG: u64 = 10;
 
@@ -1177,14 +1174,12 @@ impl Config {
         };
     }
 
-    /// After this time without a word from its primary a replica takes its place
+    /// After this time without a word from this node one of its replicas takes its place
     /// ([`Self::failover_timeout_secs`]).
     #[must_use]
     pub fn failover_timeout(&self) -> std::time::Duration {
-        let secs = self
-            .failover_timeout_secs
-            .max(SHORTEST_FAILOVER_TIMEOUT_SECS);
-        std::time::Duration::from_secs(secs)
+        std::time::Duration::from_secs(self.failover_timeout_secs)
+            .max(ironcache_cluster::SHORTEST_PATIENCE)
     }
 
     /// K8s/k3s OOMKill guard (P0-1): if `maxmemory` was left unset (`0` = unlimited) and this process

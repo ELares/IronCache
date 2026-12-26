@@ -427,7 +427,6 @@ fn spawn_control_plane_inner(
     // (it reads the cert/key/CA PEMs); the rustls configs are Send + Sync so the handle travels to
     // the control-plane thread. A bad PEM fails boot loudly (BootError), like the client-listener TLS.
     let security = build_cluster_security(config)?;
-    let patience = config.failover_timeout();
 
     // Build the engine + adapter + handle on the spawned control-plane thread (the engine and its
     // FileStorage / PeerConns are !Send, so they must be constructed where they live). Hand a
@@ -444,7 +443,6 @@ fn spawn_control_plane_inner(
                     topology_node_ids,
                     raft_config,
                     security,
-                    patience,
                     is_at_work,
                 },
                 peers,
@@ -485,8 +483,6 @@ struct ControlPlaneParams {
     /// secret, cloned onto the control-plane node (dial) and the RAFTMSG listener (accept). `None` is
     /// the plaintext bus (byte-unchanged).
     security: Option<ClusterSecurity>,
-    /// After this time without a word from its primary a replica takes its place.
-    patience: Duration,
     /// Whether the shards of this node are at work.
     is_at_work: IsAtWork,
 }
@@ -512,7 +508,6 @@ fn run_control_plane_thread(
         topology_node_ids,
         raft_config,
         security,
-        patience,
         is_at_work,
     } = params;
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -612,7 +607,7 @@ fn run_control_plane_thread(
             security.clone(),
         );
         // This comes before anybody else has the handle: a node that has just started has no contact yet.
-        node.watch_contact(patience, is_at_work);
+        node.watch_contact(is_at_work);
 
         // Hand the Send handle back to run_server's thread so it can install it in ServerContext.
         // A receive error means run_server already moved on; nothing to do.

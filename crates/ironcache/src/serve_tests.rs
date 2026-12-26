@@ -1379,7 +1379,7 @@ fn a_replica_only_takes_over_if_it_has_everything() {
     let map = ctx.cluster.as_ref().unwrap();
     for run in [None, Some(5)] {
         if let Some(run) = run {
-            map.serves(PRIMARY, run).unwrap();
+            map.serves(PRIMARY, run, 5000).unwrap();
         }
         let expected = ironcache_raft::ConfigCmd::FailOver {
             from: PRIMARY.to_owned(),
