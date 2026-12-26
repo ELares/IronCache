@@ -689,10 +689,12 @@ pub struct Config {
     /// lagging follower by shipping its Raft snapshot, it sends the snapshot in bounded
     /// SEQUENTIAL chunks of at most this many bytes (Raft Figure 13) instead of one giant
     /// frame, so no install frame approaches the cluster-bus max-frame length and neither end
-    /// spikes memory. Passed straight into `RaftConfig.snapshot_chunk_bytes`. Defaults to
-    /// [`DEFAULT_RAFT_SNAPSHOT_CHUNK_BYTES`] (256 KiB), comfortably under the bus frame bound;
-    /// it is a pure framing parameter, so any value installs a byte-identical snapshot. `0` is
-    /// treated as "the whole snapshot in one chunk" (no zero-length-chunk loop). Meaningful
+    /// spikes memory. On a slow link everything else that the leader says waits behind a chunk, so
+    /// it should not take longer than a second there. Passed straight into
+    /// `RaftConfig.snapshot_chunk_bytes`. Defaults to [`DEFAULT_RAFT_SNAPSHOT_CHUNK_BYTES`]
+    /// (64 KiB), comfortably under the bus frame bound; it is a pure framing parameter, so any
+    /// value installs a byte-identical snapshot. `0` is treated as "the whole snapshot in one
+    /// chunk" (no zero-length-chunk loop). Meaningful
     /// ONLY in raft-governance mode. TOML (`raft_snapshot_chunk_bytes = N`) + the
     /// `IRONCACHE_RAFT_SNAPSHOT_CHUNK_BYTES` env var.
     pub raft_snapshot_chunk_bytes: usize,
@@ -1109,14 +1111,14 @@ pub const DEFAULT_MIN_REPLICAS_MAX_LAG: u64 = 10;
 /// static path never does.
 pub const DEFAULT_RAFT_SNAPSHOT_THRESHOLD: u64 = 1024;
 
-/// The default PROD-9 chunked-InstallSnapshot chunk size in BYTES (256 KiB). Mirrors the
+/// The default PROD-9 chunked-InstallSnapshot chunk size in BYTES (64 KiB). Mirrors the
 /// pure engine's [`ironcache_raft::DEFAULT_SNAPSHOT_CHUNK_BYTES`]: comfortably under the
 /// cluster-bus max-frame length (`ironcache_runtime::MAX_CLUSTER_FRAME_LEN`, 512 MiB) so a
-/// large snapshot is shipped in many small frames rather than one giant one, while large
-/// enough that a typical config snapshot is one or two chunks. A pure framing knob -- the
+/// large snapshot is shipped in many small frames rather than one giant one, and small enough
+/// for a slow link, where everything else waits behind a chunk. A pure framing knob -- the
 /// installed snapshot is byte-identical at any value. Only the raft-governance boot path
 /// reads it.
-pub const DEFAULT_RAFT_SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
+pub const DEFAULT_RAFT_SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
 
 /// The eight Redis `maxmemory-policy` names IronCache accepts (EVICTION.md #50).
 /// Inlined here (rather than depending on `ironcache-eviction`) to keep the config
@@ -3145,13 +3147,13 @@ mod tests {
         // raft-mode node actually compacts (the engine's own default is 0 = disabled).
         assert_eq!(c.raft_snapshot_threshold, DEFAULT_RAFT_SNAPSHOT_THRESHOLD);
         assert_ne!(c.raft_snapshot_threshold, 0);
-        // PROD-9 chunked InstallSnapshot: the chunk size defaults to 256 KiB, well under the bus
+        // PROD-9 chunked InstallSnapshot: the chunk size defaults to 64 KiB, well under the bus
         // frame bound (a pure framing knob; any value installs a byte-identical snapshot).
         assert_eq!(
             c.raft_snapshot_chunk_bytes,
             DEFAULT_RAFT_SNAPSHOT_CHUNK_BYTES
         );
-        assert_eq!(c.raft_snapshot_chunk_bytes, 256 * 1024);
+        assert_eq!(c.raft_snapshot_chunk_bytes, 64 * 1024);
         // CONNECTION SAFETY ceilings (PROD-SAFETY #3/#4/#5): the idle timeout is OFF by default
         // (Redis default 0, byte-unchanged), `maxclients` defaults to the Redis 10000 ceiling (an
         // unconfigured node is protected from connection exhaustion), and the output-buffer cap

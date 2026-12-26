@@ -834,10 +834,10 @@ impl RaftStorage for FileStorage {
             .expect("FileStorage: fsync snapshot to stable storage");
     }
 
-    fn load_snapshot(&self) -> Option<(SnapshotMeta, Vec<u8>)> {
+    fn load_snapshot(&self) -> Option<(SnapshotMeta, &[u8])> {
         self.mirror
             .snap_meta
-            .map(|meta| (meta, self.mirror.snap_data.clone()))
+            .map(|meta| (meta, &self.mirror.snap_data[..]))
     }
 
     fn snapshot_members(&self) -> Option<Members> {
@@ -1402,7 +1402,7 @@ mod tests {
         };
         let has = |state: &[u8], index, members: Option<&Members>| {
             let storage = FileStorage::open(&path).unwrap();
-            assert_eq!(storage.load_snapshot(), Some((at(index), state.to_vec())));
+            assert_eq!(storage.load_snapshot(), Some((at(index), state)));
             assert_eq!(storage.snapshot_members().as_ref(), members);
             storage
         };

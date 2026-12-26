@@ -335,7 +335,7 @@ fn spawn_control_plane_inner(
     // OFF, so the determinism sweep + direct-`RaftConfig` tests stay byte-identical), but a real
     // raft-mode deployment must compact (HA-3c), so override it with the configured
     // `raft_snapshot_threshold` (default 1024, non-zero). PROD-9: the chunked-InstallSnapshot
-    // chunk size comes from `raft_snapshot_chunk_bytes` (default 256 KiB, well under the bus
+    // chunk size comes from `raft_snapshot_chunk_bytes` (default 64 KiB, well under the bus
     // frame bound).
     //
     // The engine's default TIMING is for simulations, where nobody ever waits for a processor or a

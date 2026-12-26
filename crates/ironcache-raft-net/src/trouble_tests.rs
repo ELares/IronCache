@@ -128,7 +128,7 @@ impl RaftStorage for Disk {
     fn save_snapshot(&mut self, meta: SnapshotMeta, members: &Members, data: &[u8]) {
         self.write(|disk| disk.save_snapshot(meta, members, data));
     }
-    fn load_snapshot(&self) -> Option<(SnapshotMeta, Vec<u8>)> {
+    fn load_snapshot(&self) -> Option<(SnapshotMeta, &[u8])> {
         self.has.load_snapshot()
     }
     fn snapshot_members(&self) -> Option<Members> {

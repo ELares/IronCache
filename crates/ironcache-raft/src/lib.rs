@@ -141,6 +141,18 @@ struct SnapshotRx {
     data: Vec<u8>,
 }
 
+/// The piece of a snapshot that a leader has sent to another node, and that this one has not confirmed yet. Snapshots can
+/// be large and links slow, so there is only one on its way at a time.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    /// The last entry that the snapshot stands for.
+    last_included_index: u64,
+    /// Where in the snapshot it begins.
+    offset: u64,
+    /// When it was sent.
+    sent: Monotonic,
+}
+
 /// A single Raft node: the pure step engine.
 ///
 /// Holds the node's identity, the CONFIGURATION (the voter set + the learner set,
@@ -248,18 +260,9 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     applied_count: u64,
     /// Whether the state machine has been told that it is up to date ([`StateMachine::caught_up`]).
     has_caught_up: bool,
-    /// PROD-9 chunked InstallSnapshot, LEADER state: the per-peer byte OFFSET of the NEXT
-    /// snapshot chunk to send that peer (Raft Figure 13's per-follower snapshot progress).
-    /// Set to `0` when the leader first decides to snapshot a peer (a fresh transfer starts
-    /// at offset 0), advanced on each non-final ack to the offset the follower reported it
-    /// next expects, and REMOVED on the install ack (transfer complete) or whenever a peer
-    /// falls back to AppendEntries. Like [`next_index`](RaftNode::next_index) /
-    /// [`match_index`](RaftNode::match_index) it is leader-only volatile state, cleared on
-    /// step-down and reinitialized on election; a follower restart / term change makes the
-    /// follower reject mismatched offsets and reply `next_offset == 0`, which restarts the
-    /// transfer here. Empty unless a chunked install is in flight, so the non-snapshot path
-    /// is byte-unchanged.
-    snapshot_next_offset: BTreeMap<NodeId, u64>,
+    /// Which piece of the snapshot is on its way to whom. Only a leader has any. A new one begins with every node at the
+    /// beginning: what it has saved for the same state need not be the same, byte for byte, as what the one before has.
+    pieces: BTreeMap<NodeId, Piece>,
     /// PROD-9 chunked InstallSnapshot, FOLLOWER state: the in-progress receive buffer for a
     /// snapshot arriving in chunks (Raft Figure 13). `None` when no chunked transfer is in
     /// flight; `Some` while one is being reassembled. Replaced by a fresh first chunk
@@ -318,7 +321,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // before, so this is inert unless compaction was used.
         let (commit_index, last_applied) = match storage.load_snapshot() {
             Some((meta, data)) => {
-                sm.restore(&data);
+                sm.restore(data);
                 // This may be all that is left to do, if the node went down right after it had saved
                 // the snapshot.
                 storage.compact_to(meta.last_included_index);
@@ -349,10 +352,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             last_applied,
             next_index: BTreeMap::new(),
             match_index: BTreeMap::new(),
-            // PROD-9: no chunked snapshot transfer is in flight on a fresh / restarted node.
-            // Leader per-peer offsets are seeded when a snapshot send first starts; the
-            // follower buffer is filled by the first chunk. Both empty here.
-            snapshot_next_offset: BTreeMap::new(),
+            pieces: BTreeMap::new(),
             snapshot_rx: None,
             // The apply witness counts entries applied THIS process; a restore from a
             // snapshot did not stream entries through `apply`, so it starts at 0 (it is
@@ -1189,23 +1189,33 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // CHECK-QUORUM (Ongaro section 6.2 / 9.6): the peer has heard from this leader and follows it.
         self.quorum_contact.insert(from, now);
         if success {
-            // Advance this peer's replicated/next markers. Take the MAX so a delayed
-            // or duplicated older success can never rewind an already-higher marker.
-            // Nobody has more of this log than its leader.
-            let match_index = match_index.min(self.storage.last_log_index());
-            let m = self.match_index.entry(from).or_insert(0);
-            *m = (*m).max(match_index);
-            let mi = *m;
-            self.next_index.insert(from, mi + 1);
-            // A peer made progress: maybe a new index is now on a majority.
-            self.maybe_advance_commit(out);
+            self.note_match(from, match_index, out);
+            // It has answered what was sent long after the piece, but not the piece. So that is lost, or the answer to
+            // it is.
+            let is_late = |piece: &Piece| {
+                now.saturating_duration_since(piece.sent) >= self.config.election_timeout_base
+            };
+            if let Some(piece) = self.piece_on_its_way(from).filter(is_late) {
+                self.send_piece_to(from, piece.offset, now, out);
+            }
         } else {
             // The answer may be older than what is known by now, then this is a step too far. The next
             // answer puts that right.
             let next = self.next_index.entry(from).or_insert(1);
             *next = (*next - 1).min(match_index + 1).max(1);
-            self.send_append_entries_to(from, out);
+            self.send_append_entries_to(from, now, out);
         }
+    }
+
+    /// `peer` has all entries up to `index`, so maybe a majority has now.
+    fn note_match(&mut self, peer: NodeId, index: u64, out: &mut Effects) {
+        // Nobody has more of this log than its leader.
+        let index = index.min(self.storage.last_log_index());
+        let known = self.match_index.entry(peer).or_insert(0);
+        // An answer that comes late does not take anything back.
+        *known = (*known).max(index);
+        self.next_index.insert(peer, *known + 1);
+        self.maybe_advance_commit(out);
     }
 
     /// Where the log of this node may still be the same as that of its leader, if it is not at `prev_log_index`:
@@ -1245,7 +1255,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             self.arm_election_timer(rng, out);
             return;
         }
-        self.broadcast_heartbeat(out);
+        self.broadcast_heartbeat(now, out);
         out.set_timer(HEARTBEAT, self.config.heartbeat_interval);
     }
 
@@ -1314,9 +1324,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // Drop leader-only volatile state (reinitialized on the next election).
             self.next_index.clear();
             self.match_index.clear();
-            // PROD-9: per-follower chunked-snapshot progress is leader-only; drop it so a
-            // future re-election restarts any transfer cleanly from offset 0.
-            self.snapshot_next_offset.clear();
+            self.pieces.clear();
             if was_leader {
                 out.cancel_timer(HEARTBEAT);
             }
@@ -1352,8 +1360,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // leader-only; drop it so a later re-election re-seeds it fresh.
         self.next_index.clear();
         self.match_index.clear();
-        // PROD-9: per-follower chunked-snapshot progress is leader-only; drop it too.
-        self.snapshot_next_offset.clear();
+        self.pieces.clear();
         self.quorum_contact.clear();
     }
 
@@ -1408,9 +1415,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let next = self.storage.last_log_index() + 1;
         self.next_index.clear();
         self.match_index.clear();
-        // PROD-9: a new leader has no in-flight chunked-snapshot transfers; clear any
-        // residue so the first time it must snapshot a lagging peer it starts at offset 0.
-        self.snapshot_next_offset.clear();
+        self.pieces.clear();
         for peer in self.members.all() {
             if peer != self.id {
                 self.next_index.insert(peer, next);
@@ -1445,7 +1450,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         });
 
         // Replicate (the no-op plus any backlog) to every peer and start heartbeats.
-        self.broadcast_heartbeat(out);
+        self.broadcast_heartbeat(now, out);
         out.set_timer(HEARTBEAT, self.config.heartbeat_interval);
         // Alone it is a majority already, and nobody is going to answer. Without this it would not know what is in
         // its own log until somebody proposes something.
@@ -1459,13 +1464,13 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// the entries it is missing. LEARNERS are replicated to exactly like voters (so they
     /// catch up); they simply never count toward a quorum. With no learners (the default)
     /// the iterated set is exactly the voter set, so the default path is byte-identical.
-    fn broadcast_heartbeat(&mut self, out: &mut Effects) {
-        // Collect the peer set first so the loop can take `&mut self` per send (PROD-9:
-        // a send may now update the per-peer chunked-snapshot offset). The set is the
-        // voters + learners minus self, in the same deterministic order as before.
+    fn broadcast_heartbeat(&mut self, now: Monotonic, out: &mut Effects) {
+        // Collect the peer set first so the loop can take `&mut self` per send (a piece of a
+        // snapshot is noted). The set is the voters + learners minus self, in a deterministic
+        // order.
         let peers: Vec<NodeId> = self.members.all().filter(|&peer| peer != self.id).collect();
         for peer in peers {
-            self.send_append_entries_to(peer, out);
+            self.send_append_entries_to(peer, now, out);
         }
     }
 
@@ -1475,42 +1480,27 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// term_at(prev_log_index)`, `entries = entries_from(nextIndex)`, `leader_commit
     /// = commit_index`. Only meaningful while `role == Leader`.
     ///
-    /// PROD-9: when the peer's needed prefix is below this leader's snapshot, this starts
-    /// or resumes a CHUNKED [`RaftMsg::InstallSnapshot`] transfer (it is `&mut self` so it
-    /// can track the per-peer chunk offset) instead of an AppendEntries.
-    fn send_append_entries_to(&mut self, peer: NodeId, out: &mut Effects) {
+    /// If the entries that `peer` needs are not in the log any more, it gets the snapshot instead, one piece after the
+    /// other. While a piece is on its way, all it gets is an empty message that fits any log. So it knows that there is a
+    /// leader, and the leader learns that it is there.
+    fn send_append_entries_to(&mut self, peer: NodeId, now: Monotonic, out: &mut Effects) {
         let term = self.storage.current_term();
-        let next = self.next_index.get(&peer).copied().unwrap_or(1);
-
-        // Raft section 7: if the entry the peer needs (`next`, and its `prev` at
-        // `next - 1`) has been COMPACTED away on this leader, an AppendEntries can no
-        // longer carry the missing prefix - send an InstallSnapshot instead. The
-        // boundary is `log_start_index`: entries with index < log_start are gone, except
-        // that `term_at(snapshot.last_included_index)` is still answerable. So we must
-        // install a snapshot exactly when `prev_log_index` is BELOW the snapshot's
-        // last_included_index (the prev entry's term is unknowable), i.e. when
-        // `next - 1 < last_included_index`, equivalently `next <= last_included_index`.
-        // When `prev_log_index == last_included_index` the snapshot still answers the
-        // prev term, so a normal AppendEntries works.
-        if let Some((meta, _)) = self.storage.load_snapshot() {
-            if next <= meta.last_included_index {
-                // PROD-9: start (or resume) a CHUNKED snapshot transfer. The first chunk
-                // for a peer is at offset 0; `snapshot_next_offset` tracks where the next
-                // chunk should pick up once acks come back. The actual byte slicing lives
-                // in `send_snapshot_chunk_to`.
-                let offset = self.snapshot_next_offset.get(&peer).copied().unwrap_or(0);
-                self.snapshot_next_offset.insert(peer, offset);
-                self.send_snapshot_chunk_to(peer, offset, out);
-                return;
-            }
+        let mut next = self.next_index.get(&peer).copied().unwrap_or(1);
+        let mut entries = Vec::new();
+        // The entry before `next` has to be known, too, and the snapshot still says that for its last one.
+        let snapshot = self.storage.load_snapshot();
+        if snapshot.is_none_or(|(meta, _)| next > meta.last_included_index) {
+            self.pieces.remove(&peer);
+            entries = self.storage.entries_from(next);
+        } else if self.piece_on_its_way(peer).is_some() {
+            next = 1;
+        } else {
+            self.send_piece_to(peer, 0, now, out);
+            return;
         }
-        // The peer's needed prefix is no longer below a snapshot, so any stale chunked
-        // transfer progress for it is moot; drop it so a future snapshot restarts at 0.
-        self.snapshot_next_offset.remove(&peer);
 
         let prev_log_index = next.saturating_sub(1);
         let prev_log_term = self.storage.term_at(prev_log_index);
-        let entries = self.storage.entries_from(next);
         out.send(
             peer,
             RaftMsg::AppendEntries {
@@ -1524,23 +1514,23 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         );
     }
 
-    /// PROD-9: emit ONE [`RaftMsg::InstallSnapshot`] chunk for `peer` at byte `offset`
-    /// (Raft Figure 13). Reads the snapshot bytes from storage (the same bytes the
-    /// pre-PROD-9 path shipped whole), slices `[offset, offset + chunk_len)` where
-    /// `chunk_len = min(snapshot_chunk_bytes, remaining)`, and marks `done` when this chunk
-    /// reaches the end of the snapshot. The slicing is a pure function of the snapshot bytes
-    /// and the config chunk size, so chunk boundaries replay byte-identically. A snapshot
-    /// smaller than (or a chunk size at/above) the snapshot size sends the whole thing in
-    /// one `done` chunk, byte-equivalent to the old whole-snapshot install.
+    /// The piece of the snapshot that is on its way to `peer`. `None`: there is none, or it is of no use any more, since
+    /// there is a newer snapshot or `peer` does not need one.
+    fn piece_on_its_way(&self, peer: NodeId) -> Option<Piece> {
+        let last_included_index = self.storage.load_snapshot()?.0.last_included_index;
+        let is_needed = *self.next_index.get(&peer)? <= last_included_index;
+        let piece = *self.pieces.get(&peer)?;
+        (is_needed && piece.last_included_index == last_included_index).then_some(piece)
+    }
+
+    /// Send `peer` ONE piece of the snapshot (Raft Figure 13), the one that begins at `offset`: at most
+    /// `snapshot_chunk_bytes`, and `done` if it goes up to the end. The slicing is a pure function of the snapshot's
+    /// bytes and the configured size, so it replays byte-identically.
     ///
-    /// `offset` is expected to be `<= data.len()` (the caller advances it only on the
-    /// follower-reported next offset, which is bounded by what was sent); an out-of-range
-    /// offset is clamped so the chunk is empty + `done`, which is inert (the follower
-    /// already holds that prefix). No-op if the leader holds no snapshot.
-    fn send_snapshot_chunk_to(&mut self, peer: NodeId, offset: u64, out: &mut Effects) {
+    /// The other node says where it wants to go on, which is never past the end. If it were, it would get an empty last
+    /// piece.
+    fn send_piece_to(&mut self, peer: NodeId, offset: u64, now: Monotonic, out: &mut Effects) {
         let Some((meta, data)) = self.storage.load_snapshot() else {
-            // No snapshot to send (e.g. it was just dropped); a future tick re-evaluates.
-            self.snapshot_next_offset.remove(&peer);
             return;
         };
         let term = self.storage.current_term();
@@ -1567,6 +1557,12 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // end-of-stream case `start == end == total` is `done` too, so a zero-length
         // snapshot installs in a single empty `done` chunk).
         let done = end >= total;
+        let piece = Piece {
+            last_included_index: meta.last_included_index,
+            offset,
+            sent: now,
+        };
+        self.pieces.insert(peer, piece);
 
         out.send(
             peer,
@@ -1833,17 +1829,16 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///    higher term so the stale leader steps down; do NOT install or reset the timer.
     /// 3. `term == currentTerm`: a legitimate leader. Concede candidacy, reset the
     ///    election timer (we heard from the leader), record the leader.
-    /// 4. CHUNK ASSEMBLY (Figure 13's `offset` / `done`): on `offset == 0` (re)start the
+    /// 4. If this node has already committed what the snapshot stands for (`last_included_index <=
+    ///    commit_index`), say so right away, whichever piece this is. (Never move backward.)
+    /// 5. CHUNK ASSEMBLY (Figure 13's `offset` / `done`): on `offset == 0` (re)start the
     ///    receive buffer with the chunk's snapshot meta; on a later chunk, accept it ONLY if
     ///    its `offset` equals our accumulated length AND its meta matches the buffer (else
     ///    reject and reply the offset we next expect, so the leader restarts / continues).
     ///    Append the chunk's bytes. If `done == false`, reply our accumulated length and
     ///    stop (no install yet). Only on `done` do we proceed to install the assembled
     ///    snapshot -- a PARTIAL transfer is NEVER installed.
-    /// 5. If the assembled snapshot does not advance us (`last_included_index <=
-    ///    commit_index`), it is stale/duplicate: discard the buffer, reply our term and stop
-    ///    (never move backward).
-    /// 6. Otherwise INSTALL ([`install_assembled_snapshot`](RaftNode::install_assembled_snapshot)):
+    /// 6. INSTALL ([`install_assembled_snapshot`](RaftNode::install_assembled_snapshot)):
     ///    persist the snapshot, restore the state machine, discard the log up to
     ///    `last_included_index` (keeping a longer VALID suffix per the paper), adopt the
     ///    config baseline, set `commit_index`/`last_applied`, then reply `installed`.
@@ -1905,6 +1900,20 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // last-contact and abort any in-flight pre-vote round. Inert with pre-vote off.
         self.last_leader_contact = Some(now);
         self.pre_votes = None;
+
+        // All that it stands for is here already, so there is no need for the other pieces.
+        if last_included_index <= self.commit_index {
+            out.send(
+                leader_id,
+                RaftMsg::InstallSnapshotResp {
+                    term: current,
+                    last_included_index,
+                    installed: true,
+                    next_offset: 0,
+                },
+            );
+            return;
+        }
 
         // PROD-9 CHUNK ASSEMBLY (Figure 13). The first chunk (`offset == 0`) (re)starts a
         // fresh buffer keyed by THIS snapshot's meta; a later chunk extends the buffer iff it
@@ -1981,27 +1990,11 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         }
 
         // FINAL chunk: the whole snapshot is now assembled in the buffer. Take it out
-        // (consuming the buffer) and install atomically. A stale / duplicate complete
-        // snapshot that does not advance our committed prefix is discarded, not installed.
+        // (consuming the buffer) and install atomically.
         let rx = self
             .snapshot_rx
             .take()
             .expect("the buffer was just seeded / extended for this chunk");
-
-        if rx.last_included_index <= self.commit_index {
-            // Stale / duplicate: never move backward. We provably hold at least that prefix
-            // (it is `<= commit_index`), so the leader advancing our markers to it is honest.
-            out.send(
-                leader_id,
-                RaftMsg::InstallSnapshotResp {
-                    term: current,
-                    last_included_index: rx.last_included_index,
-                    installed: true,
-                    next_offset: 0,
-                },
-            );
-            return;
-        }
 
         // INSTALL the fully-received snapshot atomically (the same install the pre-PROD-9
         // whole-snapshot path ran, now fed from the reassembled buffer).
@@ -2092,15 +2085,13 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///
     /// 1. "All Servers": a higher-term reply steps the leader down (return then).
     /// 2. Only a `Leader` in the SAME term cares (a stale reply is ignored).
-    /// 3. CHUNK PROGRESS (`installed == false`): the follower buffered a non-final chunk (or
-    ///    rejected one). It reported the byte offset it next expects (`next_offset`); record
-    ///    it and send the NEXT chunk from there. No replication marker advances (the follower
-    ///    has not yet installed anything).
-    /// 4. INSTALL (`installed == true`): the follower has now installed the snapshot, so it
-    ///    holds everything up to the index it ECHOED (`installed_index`): advance
-    ///    `match_index`/`next_index` past it (MAX-guarded so a reordered older reply cannot
-    ///    rewind), drop the per-follower chunk progress (the transfer is done), then resume
-    ///    AppendEntries for the post-snapshot tail and try to advance commit.
+    /// 3. PROGRESS (`installed == false`): the follower has buffered a piece, or could not use it. It says where it
+    ///    wants to go on (`next_offset`), and gets the piece from there, unless that is on its way already. No
+    ///    replication marker advances (the follower has not installed anything yet).
+    /// 4. INSTALL (`installed == true`): the follower holds everything up to the index it
+    ///    ECHOED (`installed_index`): advance `match_index`/`next_index` past it (MAX-guarded
+    ///    so a reordered older reply cannot rewind), try to advance commit, and resume
+    ///    AppendEntries for the post-snapshot tail.
     ///
     /// FALSE-COMMIT SAFETY (Figure 13): on install the marker advance reads the follower's
     /// ECHOED `installed_index`, NOT this leader's CURRENT `load_snapshot()` meta. If the
@@ -2133,32 +2124,20 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // CHECK-QUORUM: as for the answers to AppendEntries. A large snapshot can take a while.
         self.quorum_contact.insert(from, now);
         if !installed {
-            // PROD-9: a buffered-but-incomplete (or rejected) chunk. The follower told us the
-            // offset it next expects; advance our per-follower progress to it and ship the
-            // next chunk from there. Advance NO replication marker (nothing is installed yet).
-            // Only track if a chunked transfer is actually in flight for this peer (a leader
-            // that no longer needs to snapshot this peer has no entry); the `entry` API would
-            // otherwise resurrect a stale one, so guard on presence.
-            if let Some(slot) = self.snapshot_next_offset.get_mut(&from) {
-                *slot = next_offset;
-                self.send_snapshot_chunk_to(from, next_offset, out);
+            // It says where it wants to go on. If a piece from there is on its way already, this is the answer to another
+            // copy of the one before.
+            let is_new = |piece: &Piece| {
+                piece.last_included_index == installed_index && piece.offset != next_offset
+            };
+            if self.piece_on_its_way(from).filter(is_new).is_some() {
+                self.send_piece_to(from, next_offset, now, out);
             }
             return;
         }
-        // INSTALLED: the follower installed the snapshot at `installed_index` (the value it
-        // echoed from our request), so it now holds the prefix up to there - and ONLY up to
-        // there, regardless of any LATER compaction on this leader. The chunked transfer is
-        // complete, so drop its per-follower progress. Advance its markers to the echoed
-        // index (MAX-guarded against a reordered older reply), then continue with the tail.
-        self.snapshot_next_offset.remove(&from);
-        let installed_index = installed_index.min(self.storage.last_log_index());
-        let m = self.match_index.entry(from).or_insert(0);
-        *m = (*m).max(installed_index);
-        let mi = *m;
-        self.next_index.insert(from, mi + 1);
-        self.maybe_advance_commit(out);
-        // Resume normal replication of the entries above the snapshot at once.
-        self.send_append_entries_to(from, out);
+        // It has everything up to the entry that it names, and only that, also if there is a newer snapshot by now.
+        self.note_match(from, installed_index, out);
+        // Go on with what comes after the snapshot at once.
+        self.send_append_entries_to(from, now, out);
     }
 
     /// Accept a client proposal on a leader: append an opaque entry at the current
@@ -2176,7 +2155,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         rng: &mut dyn RaftRng,
         out: &mut Effects,
     ) -> Option<u64> {
-        let _ = (now, rng);
+        let _ = rng;
         // Who all the members are only a new leader writes down, and once is enough.
         if self.role != Role::Leader || matches!(payload, EntryPayload::Members(_)) {
             return None;
@@ -2220,7 +2199,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         }
         // Replicate at once so a quiet cluster does not wait a heartbeat interval,
         // and so a single-voter leader's own append commits immediately.
-        self.broadcast_heartbeat(out);
+        self.broadcast_heartbeat(now, out);
         self.maybe_advance_commit(out);
         Some(index)
     }

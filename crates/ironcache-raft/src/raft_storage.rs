@@ -91,7 +91,7 @@ pub trait RaftStorage {
     /// ever saved. On restart the node restores its [`StateMachine`] from this, sets
     /// `last_applied`/`commit_index` to the snapshot's `last_included_index`, then
     /// replays the surviving log tail.
-    fn load_snapshot(&self) -> Option<(SnapshotMeta, Vec<u8>)>;
+    fn load_snapshot(&self) -> Option<(SnapshotMeta, &[u8])>;
 
     /// Who belonged to the cluster as of the most recent snapshot, or `None` if there is none. On
     /// restart the engine begins with these, and then replays the surviving log's
@@ -314,8 +314,8 @@ impl RaftStorage for MemStorage {
         self.snap_data = data.to_vec();
     }
 
-    fn load_snapshot(&self) -> Option<(SnapshotMeta, Vec<u8>)> {
-        self.snap_meta.map(|meta| (meta, self.snap_data.clone()))
+    fn load_snapshot(&self) -> Option<(SnapshotMeta, &[u8])> {
+        self.snap_meta.map(|meta| (meta, &self.snap_data[..]))
     }
 
     fn snapshot_members(&self) -> Option<Members> {
