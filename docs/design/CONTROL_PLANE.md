@@ -125,6 +125,9 @@ mechanics (#75).
   that nobody else has, and count other majorities.
 - A new leader changes the members only once something of its own term is committed. Before that it may not know of a change
   that an older leader had begun.
+- A node that is being removed takes part until that is decided: it can still ask for votes and lead, although its own vote does
+  not count any more. If it was the leader, it may be the only one that has heard of its removal so far. Then it has the
+  newest log, and to the others it is a voter, so none of them could be elected without it.
 - If there are replicas, every message has one more part: when it was sent, and the last such time that has come from
   the other node. The leader only sends that back together with everything that the other one lacks in its log. So a
   node knows up to which moment it has heard of everything that was decided (ADR-0039,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Made-up clusters in which everything goes wrong that can. Messages are lost, come twice, or come so late that they are
-//! from another time. Nodes are cut off for a while, or go down, also in the middle of something, and start again. Meanwhile
-//! the leader goes on deciding things, also who belongs to the cluster.
+//! from another time. Nodes are cut off for a while, or stand still, or go down, also in the middle of something, and start
+//! again. Meanwhile the leader goes on deciding things, also who belongs to the cluster, and that may not be itself.
 //!
 //! All nodes have to agree on what was decided, and once nothing goes wrong any more, everybody has to get on.
 
@@ -22,9 +22,9 @@ use ironcache_raft::{
 use crate::codec::{decode_raft_msg, encode_raft_msg};
 
 /// So many clusters are made up.
-const CLUSTERS: u64 = 60;
+const CLUSTERS: u64 = 200;
 
-/// The nodes are 1 to 6. The first three are the voters at the beginning.
+/// The nodes are 1 to 6. The first ones are the voters at the beginning.
 const NODES: u64 = 6;
 
 /// A snapshot is a number, so many times. So one can see whether all its pieces are from the same one.
@@ -158,6 +158,10 @@ enum What {
 struct Made {
     random: SplitMix64,
     config: RaftConfig,
+    /// So many nodes begin the cluster.
+    first: u64,
+    /// Nobody makes it smaller than that.
+    least: u64,
     /// One of so many messages is lost. 0: none.
     lost: u64,
     now: Duration,
@@ -168,6 +172,8 @@ struct Made {
     timers: BTreeMap<(NodeId, u64), u64>,
     /// Until when these nodes are cut off from the others.
     away: BTreeMap<NodeId, Duration>,
+    /// Until when these nodes stand still. What happens to them meanwhile, they notice then.
+    still: BTreeMap<NodeId, Duration>,
     all: Rc<RefCell<BTreeMap<u64, u64>>>,
     /// Whether anything goes wrong.
     has_trouble: bool,
@@ -178,13 +184,23 @@ impl Made {
     fn new(seed: u64) -> Self {
         let mut random = SplitMix64::new(seed);
         let mut one_of = |values: [u64; 3]| values[random.gen_below(3) as usize];
+        // As in most simulations, or as in a server (`raft_boot.rs`).
+        let is_quick = one_of([0, 0, 1]) == 0;
+        let (heartbeat, patience) = if is_quick { (50, 150) } else { (100, 1000) };
         let config = RaftConfig {
+            heartbeat_interval: Duration::from_millis(heartbeat),
+            election_timeout_base: Duration::from_millis(patience),
+            election_timeout_jitter: Duration::from_millis(patience),
             snapshot_threshold: one_of([0, 3, 25]),
             snapshot_chunk_bytes: one_of([16, 100, 4096]) as usize,
             ..RaftConfig::default()
         };
+        let lost = one_of([0, 8, 50]);
+        let first = 1 + random.gen_below(5);
         let mut made = Made {
-            lost: one_of([0, 8, 50]),
+            lost,
+            first,
+            least: 1 + random.gen_below(first.min(3)),
             random,
             config,
             now: Duration::ZERO,
@@ -193,6 +209,7 @@ impl Made {
             nodes: BTreeMap::new(),
             timers: BTreeMap::new(),
             away: BTreeMap::new(),
+            still: BTreeMap::new(),
             all: Rc::default(),
             has_trouble: true,
             is_at_work: true,
@@ -226,13 +243,14 @@ impl Made {
     fn start(&mut self, id: NodeId, has: MemStorage) {
         let writes = Cell::default();
         let storage = Disk { has, writes };
-        let voters = (1..=3).map(NodeId).collect();
+        let voters = (1..=self.first).map(NodeId).collect();
         let applied = Applied {
             all: Rc::clone(&self.all),
             ..Applied::default()
         };
         let node = RaftNode::with_state_machine(id, voters, storage, self.config, applied);
         self.nodes.insert(id, node);
+        self.still.remove(&id);
         for timer in [ELECTION_TIMEOUT, HEARTBEAT] {
             *self.timers.entry((id, timer)).or_default() += 1;
         }
@@ -299,11 +317,24 @@ impl Made {
         self.has_trouble && self.away.get(&node).is_some_and(|until| *until > self.now)
     }
 
+    /// For how long this node still does nothing.
+    fn stands_still_for(&self, node: NodeId) -> Duration {
+        let until = self.still.get(&node).copied().unwrap_or_default();
+        until.saturating_sub(self.now)
+    }
+
     fn go_on_for(&mut self, seconds: u64) {
         let end = self.now + Duration::from_secs(seconds);
         while let Some(next) = self.agenda.first_entry().filter(|next| next.key().0 <= end) {
             let ((at, _), what) = next.remove_entry();
             self.now = at;
+            if let What::Arrives { to: node, .. } | What::GoesOff { node, .. } = what {
+                let wait = self.stands_still_for(node);
+                if !wait.is_zero() {
+                    self.later(wait, what);
+                    continue;
+                }
+            }
             match what {
                 What::Arrives { from, to, msg } => {
                     if !self.is_away(from) && !self.is_away(to) {
@@ -322,7 +353,9 @@ impl Made {
                 }
                 What::Work if self.is_at_work => {
                     for leader in self.leaders() {
-                        self.work(leader);
+                        if self.stands_still_for(leader).is_zero() {
+                            self.work(leader);
+                        }
                     }
                     let pause = self.at_most(400);
                     self.later(pause, What::Work);
@@ -358,7 +391,7 @@ impl Made {
             let is_ready = node.learner_caught_up(other);
             is_ready.then_some(MembershipChange::PromoteLearner(other))
         } else if node.voters().contains(&other) {
-            let is_spare = node.voters().len() > 3;
+            let is_spare = node.voters().len() as u64 > self.least;
             is_spare.then_some(MembershipChange::RemoveVoter(other))
         } else {
             Some(MembershipChange::AddLearner(other))
@@ -372,7 +405,7 @@ impl Made {
 
     fn trouble(&mut self) {
         let node = self.pick();
-        match self.random.gen_below(5) {
+        match self.random.gen_below(7) {
             0 => {
                 let has = self.nodes[&node].storage().has.clone();
                 self.start(node, has);
@@ -384,6 +417,16 @@ impl Made {
             2 => {
                 let until = self.now + self.at_most(12_000);
                 self.away.insert(node, until);
+            }
+            3 | 4 => {
+                let leaders = self.leaders();
+                let node = leaders
+                    .first()
+                    .copied()
+                    .filter(|_| self.one_in(2))
+                    .unwrap_or(node);
+                let until = self.now + self.at_most(5000);
+                self.still.insert(node, until);
             }
             _ => {
                 for leader in self.leaders() {
@@ -405,7 +448,8 @@ fn everybody_agrees_and_gets_on_whatever_goes_wrong() {
         made.has_trouble = false;
         made.go_on_for(20);
         made.is_at_work = false;
-        made.go_on_for(2);
+        // The last thing that was decided may have been that the leader goes.
+        made.go_on_for(10);
         let leaders = made.leaders();
         assert_eq!(leaders.len(), 1, "who leads the cluster? {leaders:?}");
         let leader = &made.nodes[&leaders[0]];
