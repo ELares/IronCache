@@ -445,6 +445,8 @@ fn the_count_is_what_a_recount_says_after_every_kind_of_write() {
         (2, "volatile-ttl"),
         (3, "allkeys-random"),
     ] {
+        // Which keys are evicted depends on it.
+        seed_hashes(seed);
         let mut bench = Bench::new(policy, seed);
         let mut with_deadline = 0;
         for i in 0..6_000 {

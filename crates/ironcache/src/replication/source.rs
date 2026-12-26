@@ -1436,12 +1436,13 @@ mod tests {
             assert_eq!(target.connect().await, Ok(false));
             target.unit().await;
 
+            send(&ctx, "SET a 1");
             raft.cut_off_for_test(true);
             let refusal = refusal(&ctx).await;
             let why = "this node has no contact with the majority of the cluster";
             assert_eq!((refusal.why.as_str(), refusal.is_up), (why, false));
-            // Who has a connection already still gets what has changed until now.
-            send(&ctx, "SET a 1");
+            // Nothing can change any more. Who has a connection already still gets what has changed until now.
+            assert_eq!(run(&ctx, 0, "SET b 1"), None);
             assert_eq!(target.changes().await, ["0 a"]);
 
             let replication = ctx.replication.clone().unwrap();
