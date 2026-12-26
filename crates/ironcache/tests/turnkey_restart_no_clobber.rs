@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::ports_for_nodes;
+use common::port_for_node;
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
@@ -223,7 +223,7 @@ fn clean_dirs(dirs: &[PathBuf]) {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn runtime_slot_migration_survives_a_no_snapshot_restart_no_turnkey_clobber() {
-    let ports: [u16; 3] = ports_for_nodes(3).try_into().unwrap();
+    let ports = [port_for_node(), port_for_node(), port_for_node()];
     let dirs = [
         node_data_dir("dirs", 0),
         node_data_dir("dirs", 1),

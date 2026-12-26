@@ -29,6 +29,7 @@
 use ironcache::test_support::{
     run_server_with_limits_for_test, run_server_with_query_buffer_limit_for_test,
 };
+use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -47,12 +48,6 @@ ironcache::also_with_io_uring!(
     output_buffer_limit_cuts_off_a_pipelined_batch_mid_batch,
     defaults_do_not_reject_or_close_legitimate_connections,
 );
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// Connect with a few short retries (the shards bind asynchronously after `run_server`).
 async fn connect_retry(port: u16) -> TcpStream {

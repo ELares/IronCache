@@ -47,11 +47,10 @@ fn a_server_that_may_open_too_few_files_does_not_start() {
 /// The system would give each of the two a part of the connections, and they do not have the same data.
 #[test]
 fn a_second_server_on_the_same_port_does_not_start() {
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = free.local_addr().unwrap();
-    drop(free);
-    let first = ironcache::test_support::run_server_for_test(address.port(), 1);
-    let port = address.port().to_string();
+    let port = common::free_port();
+    let first = ironcache::test_support::run_server_for_test(port, 1);
+    let address = format!("127.0.0.1:{port}");
+    let port = port.to_string();
     let start = ["server", "--shards", "1", "--metrics-addr", "off", "--port"];
     let said = error_of(Command::new(PROGRAM).args(start).arg(&port));
     let expected = format!("cannot listen on {address}");
@@ -65,7 +64,7 @@ fn a_node_of_a_cluster_does_not_start_without_its_port_or_its_log() {
     let dir = std::env::temp_dir().join(format!("ironcache-refusals-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("node.toml");
-    let port = common::ports_for_nodes(1)[0];
+    let port = common::port_for_node();
     let start = |data_dir: &Path| {
         let id = "a".repeat(40);
         let text = format!(

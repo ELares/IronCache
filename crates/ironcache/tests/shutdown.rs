@@ -13,6 +13,7 @@
 use ironcache::test_support::{
     run_persist_server_with_auth_for_test, run_server_for_test, runtime,
 };
+use ironcache_runtime::test_ports::free_port;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream as StdTcpStream;
 use std::process::{Child, Command, Stdio};
@@ -28,12 +29,6 @@ ironcache::also_with_io_uring!(
     shutdown_is_bounded_with_active_subscribers,
     writes_that_were_acknowledged_during_a_stop_are_saved,
 );
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// A throwaway temp directory unique to the test + process for the snapshot files.
 fn temp_data_dir(tag: &str) -> std::path::PathBuf {

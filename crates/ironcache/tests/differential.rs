@@ -46,6 +46,7 @@ mod common;
 use common::made_up::{Like, compare as compare_made_up};
 use common::made_up_waits::compare as compare_waits;
 use ironcache::test_support::run_server_for_test;
+use ironcache_runtime::test_ports::free_port;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -247,12 +248,6 @@ fn redis_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
-}
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 // ===========================================================================

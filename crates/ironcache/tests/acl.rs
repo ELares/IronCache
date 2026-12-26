@@ -13,6 +13,7 @@
 use ironcache::test_support::{
     run_server_for_test, run_server_with_aclfile_for_test, run_server_with_auth_for_test,
 };
+use ironcache_runtime::test_ports::free_port;
 use std::future::Future;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,12 +30,6 @@ ironcache::also_with_io_uring!(
     a_new_user_of_the_same_name_does_not_inherit_the_connections_of_the_old_one,
     a_listener_gets_nothing_that_is_published_after_it_lost_the_channel,
 );
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// Connect with a few short retries (the shards bind asynchronously after `run_server`).
 async fn connect_retry(port: u16) -> TcpStream {

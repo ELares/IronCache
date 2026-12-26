@@ -7,6 +7,7 @@ use ironcache::test_support::{run_cluster_node_for_test_shards, run_server_for_t
 use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_protocol::key_slot;
 use ironcache_runtime::bootstrap::ShardSet;
+use ironcache_runtime::test_ports::free_port;
 use std::fmt::Write as _;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -101,11 +102,6 @@ fn each(command: &str, keys: &[String]) -> Vec<String> {
 
 fn set(key: &str) -> String {
     format!("SET {key} {}", "v".repeat(1_000))
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 /// Fill a node with `old`, which is more than it has room for, and read each of these keys once.

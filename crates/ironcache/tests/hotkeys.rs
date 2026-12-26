@@ -5,6 +5,7 @@
 //! seed the sketch directly; only a live server drives the per-command attribution).
 
 use ironcache::test_support::run_server_for_test;
+use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -12,11 +13,6 @@ use tokio::net::TcpStream;
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 async fn connect_retry(port: u16) -> TcpStream {
     for _ in 0..50 {

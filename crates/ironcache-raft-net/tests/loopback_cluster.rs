@@ -24,6 +24,7 @@
 //! real clock, so it polls with generous timeouts and retries rather than asserting
 //! exact timing.
 
+use ironcache_runtime::test_ports::free_port;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -45,13 +46,6 @@ const N3: NodeId = NodeId(3);
 
 fn voters() -> BTreeSet<NodeId> {
     [N1, N2, N3].into_iter().collect()
-}
-
-/// A port that is free at the moment. The node opens it right after this, and it is not likely that somebody
-/// else is faster.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 /// Everything the test thread keeps for one running node.

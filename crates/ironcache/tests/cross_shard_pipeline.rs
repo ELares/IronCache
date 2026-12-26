@@ -8,7 +8,7 @@
 //! so all of them run with io_uring, too.
 
 use ironcache::test_support::run_server_for_test;
-use std::net::TcpListener;
+use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -31,14 +31,6 @@ ironcache::also_with_io_uring!(
     pipelined_refused_hop_keeps_its_place,
     deferred_hop_reply_survives_a_trailing_protocol_error,
 );
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 async fn connect_retry(port: u16) -> TcpStream {
     for _ in 0..50 {

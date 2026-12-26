@@ -19,6 +19,7 @@
 use ironcache::test_support::run_cluster_node_for_test_shards;
 use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_protocol::key_slot;
+use ironcache_runtime::test_ports::free_port;
 use ironcache_server::Layout;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,12 +36,6 @@ const DST_ID: &str = "2222222222222222222222222222222222222222";
 /// The number of serve shards on the source node. > 1 so a key's owner shard can be a SIBLING
 /// of a connection's (random) accept shard -- the multi-shard topology the fix targets.
 const SHARDS: usize = 4;
-
-/// Grab a free TCP port (small TOCTOU window before `run_server` re-binds; fine on loopback).
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// Run `body` on a fresh current-thread tokio runtime + `LocalSet` (the same harness the cluster /
 /// coordinator integration tests use): the server lives on its own threads, the client driver here

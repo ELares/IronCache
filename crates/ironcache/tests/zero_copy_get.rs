@@ -20,6 +20,7 @@
 //!    the frozen-slot-`Arc` pin (#576 COW) must make that impossible.
 
 use ironcache::test_support::run_server_for_test;
+use ironcache_runtime::test_ports::free_port;
 use ironcache_server::Layout;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,12 +43,6 @@ ironcache::also_with_io_uring!(
 /// default `zero-copy-get-threshold`), mirrored so the boundary cases pin to the real value. A value
 /// at/above this takes the splice path; below it takes the #511 copy path.
 const ZC_THRESHOLD: usize = 16 * 1024;
-
-/// Grab a free TCP port by binding an ephemeral listener and dropping it.
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 /// Connect with a few short retries (the shards bind asynchronously after `run_server`).
 async fn connect_retry(port: u16) -> TcpStream {

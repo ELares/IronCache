@@ -20,6 +20,7 @@
 //! `spanning_commands.rs` compares all the commands with several keys on one shard and on several.
 
 use ironcache::test_support::run_server_for_test;
+use ironcache_runtime::test_ports::free_port;
 use ironcache_server::Layout;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,11 +32,6 @@ use tokio::net::TcpStream;
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const SHARDS: usize = 4;
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 async fn connect_retry(port: u16) -> TcpStream {
     for _ in 0..50 {

@@ -14,6 +14,7 @@ use ironcache_clusterbus::{peer_node_id, peer_ping};
 use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_runtime::TokioRuntime;
 use ironcache_runtime::bootstrap::ShardSet;
+use ironcache_runtime::test_ports::free_port;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -41,11 +42,6 @@ fn two_node_topology(port1: u16, port2: u16) -> ClusterTopology {
             },
         ],
     }
-}
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 fn boot_two_nodes() -> (ShardSet, ShardSet, u16, u16) {

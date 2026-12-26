@@ -8,6 +8,7 @@ use crate::serve::run_server;
 pub use ironcache_config::RuntimeBackend;
 use ironcache_config::{ClusterMode, ClusterTopology, Config, TlsMode};
 use ironcache_runtime::bootstrap::ShardSet;
+use ironcache_runtime::test_ports::free_ports_in_a_row;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -626,35 +627,27 @@ pub fn run_cluster_node_for_test_shards(
     run_server(&config).expect("test cluster node failed to bind")
 }
 
-/// Boot a SHARD-OWNERS node (#517) on `127.0.0.1` with `shards` internal shards: cluster enabled,
-/// `cluster_mode = ShardOwners`, NO static topology (the node auto-owns all 16384 slots, so it serves
-/// every key immediately). Returns the running `ShardSet` AND the base port it bound; the node's per-
-/// shard listeners are `base .. base + shards - 1`.
-///
-/// The node binds `shards` CONTIGUOUS ports, but only the base is picked from the OS ephemeral pool,
-/// so under parallel test load an adjacent port can be grabbed between probe and bind. This RETRIES
-/// the whole boot with a fresh contiguous block until every listener binds -- so the shard-owner
-/// tests are robust under the parallel `cargo test --workspace` run (a plain single-port `free_port`
-/// reserved only the base and flaked with bind panics).
+/// The configuration of a node whose shards have a port each (`cluster_mode = ShardOwners`, #517). It has all slots, so
+/// it serves every key at once.
+fn shard_owners_config_for_test(shards: usize) -> Config {
+    let config = Config {
+        cluster_enabled: true,
+        cluster_mode: ClusterMode::ShardOwners,
+        ..test_config(free_ports_in_a_row(shards), shards)
+    };
+    config
+        .validate()
+        .expect("shard-owners config must validate");
+    config
+}
+
+/// Start such a node. Returns the running `ShardSet` and the port of its first shard; those of the others are the next
+/// ones.
 #[must_use]
 pub fn run_shard_owners_node_for_test(shards: usize) -> (ShardSet, u16) {
-    for _ in 0..64 {
-        let base = free_contiguous_ports(shards);
-        let config = Config {
-            cluster_enabled: true,
-            cluster_mode: ClusterMode::ShardOwners,
-            ..test_config(base, shards)
-        };
-        config
-            .validate()
-            .expect("shard-owners config must validate");
-        // A bind race (an adjacent port taken between probe and bind) returns Err -> retry a fresh
-        // block; any OTHER boot error would also retry, but only a transient bind race is plausible.
-        if let Ok(set) = run_server(&config) {
-            return (set, base);
-        }
-    }
-    panic!("could not bind {shards} contiguous shard-owner ports after 64 attempts");
+    let config = shard_owners_config_for_test(shards);
+    let set = run_server(&config).expect("the shard-owners node failed to bind");
+    (set, config.port)
 }
 
 /// Like [`run_shard_owners_node_for_test`] but ALSO stands up the out-of-band `/metrics` endpoint on
@@ -666,8 +659,7 @@ pub fn run_shard_owners_node_for_test(shards: usize) -> (ShardSet, u16) {
 ///
 /// # Panics
 ///
-/// Panics if the config fails to validate, or the server / metrics listener fails to bind after the
-/// contiguous-port retries.
+/// Panics if the config fails to validate, or the server / metrics listener fails to bind.
 #[must_use]
 pub fn run_shard_owners_node_with_metrics_for_test(
     shards: usize,
@@ -675,78 +667,33 @@ pub fn run_shard_owners_node_with_metrics_for_test(
 ) -> (ShardSet, u16) {
     use crate::metrics_http::{self, MetricsState, ReadyState};
     use ironcache_observe::MetricsRegistry;
-    for _ in 0..64 {
-        let base = free_contiguous_ports(shards);
-        let config = Config {
-            cluster_enabled: true,
-            cluster_mode: ClusterMode::ShardOwners,
-            ..test_config(base, shards)
-        };
-        config
-            .validate()
-            .expect("shard-owners config must validate");
-        let registry = MetricsRegistry::new(shards);
-        let live = Arc::new(AtomicBool::new(false));
-        let ready = Arc::new(ReadyState::with_shards(shards));
-        // A bind race on the contiguous RESP block returns Err -> retry a fresh block (mirrors
-        // `run_shard_owners_node_for_test`). Only spawn the metrics endpoint once the RESP block bound.
-        let Ok(handles) = crate::serve::run_server_observed(
-            &config,
-            Some(registry.clone()),
-            Some(Arc::clone(&ready)),
-        ) else {
-            continue;
-        };
-        let runtime = Arc::clone(&handles.runtime);
-        let state = MetricsState::new(
-            registry,
-            Arc::clone(&live),
-            Arc::clone(&ready),
-            shards,
-            Arc::new(move || runtime.maxmemory()),
-            handles.raft.clone(),
-            handles.persist.clone(),
-            handles.topology.clone(),
-            Some(handles.inbox.clone()),
-            None,
-        );
-        let addr = format!("127.0.0.1:{metrics_port}");
-        metrics_http::spawn_metrics_server(&addr, state).expect("metrics endpoint failed to bind");
-        live.store(true, std::sync::atomic::Ordering::SeqCst);
-        return (handles.set, base);
-    }
-    panic!("could not bind {shards} contiguous shard-owner ports after 64 attempts");
-}
-
-/// Find a base port `b` such that `b .. b + n - 1` are ALL currently bindable on 127.0.0.1, by
-/// holding a listener on every one during the probe (so the block is momentarily reserved as a
-/// unit), then releasing them for the caller to bind. Retries until it finds a clean contiguous run.
-fn free_contiguous_ports(n: usize) -> u16 {
-    let span = u16::try_from(n.max(1)).expect("shard count fits u16");
-    for _ in 0..256 {
-        let Ok(l0) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
-            continue;
-        };
-        let base = l0.local_addr().expect("listener has a local addr").port();
-        if base.checked_add(span - 1).is_none() {
-            continue; // base too high for the block to fit u16; try another ephemeral port
-        }
-        let mut held = vec![l0];
-        let mut all_free = true;
-        for i in 1..span {
-            if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", base + i)) {
-                held.push(l);
-            } else {
-                all_free = false;
-                break;
-            }
-        }
-        drop(held); // release the block so the caller can bind it
-        if all_free {
-            return base;
-        }
-    }
-    panic!("could not find {n} contiguous free ports after 256 attempts");
+    let config = shard_owners_config_for_test(shards);
+    let registry = MetricsRegistry::new(shards);
+    let live = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(ReadyState::with_shards(shards));
+    let handles = crate::serve::run_server_observed(
+        &config,
+        Some(registry.clone()),
+        Some(Arc::clone(&ready)),
+    )
+    .expect("the shard-owners node failed to bind");
+    let runtime = Arc::clone(&handles.runtime);
+    let state = MetricsState::new(
+        registry,
+        Arc::clone(&live),
+        Arc::clone(&ready),
+        shards,
+        Arc::new(move || runtime.maxmemory()),
+        handles.raft.clone(),
+        handles.persist.clone(),
+        handles.topology.clone(),
+        Some(handles.inbox.clone()),
+        None,
+    );
+    let addr = format!("127.0.0.1:{metrics_port}");
+    metrics_http::spawn_metrics_server(&addr, state).expect("metrics endpoint failed to bind");
+    live.store(true, std::sync::atomic::Ordering::SeqCst);
+    (handles.set, config.port)
 }
 
 /// The configuration of a node of a cluster with Raft (HA-4c). `topology` names the first voters and says where
@@ -856,8 +803,9 @@ pub fn run_raft_joining_node_with_handle(
 ))]
 mod tests {
     use super::{RuntimeBackend, run_server_for_test, use_runtime};
+    use ironcache_runtime::test_ports::free_port;
     use std::io::{Read as _, Write as _};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
     use std::time::Duration;
 
     /// How many rings this program has.
@@ -872,13 +820,11 @@ mod tests {
     fn check(runtime: RuntimeBackend) {
         const SHARDS: usize = 2;
         use_runtime(runtime);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let server = run_server_for_test(addr.port(), SHARDS);
+        let port = free_port();
+        let server = run_server_for_test(port, SHARDS);
         // Each of them is with another shard. One that answers has its ring.
         for _ in 0..SHARDS {
-            let mut client = TcpStream::connect(addr).unwrap();
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
             let limit = Some(Duration::from_secs(20));
             client.set_read_timeout(limit).unwrap();
             client.write_all(b"PING\r\n").unwrap();

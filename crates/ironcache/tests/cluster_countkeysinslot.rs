@@ -11,6 +11,7 @@ use ironcache::test_support::run_cluster_node_for_test_shards;
 use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_protocol::key_slot;
 use ironcache_runtime::bootstrap::ShardSet;
+use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -32,14 +33,6 @@ fn one_node_topology(port: u16) -> ClusterTopology {
             slots: vec![[0, 16383]],
         }],
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 async fn connect_retry(port: u16) -> TcpStream {

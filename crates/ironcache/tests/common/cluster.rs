@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A cluster with Raft, all of its nodes in the process of the test.
 
-use super::{Client, ports_for_nodes};
+use super::{Client, port_for_node};
 use ironcache::raft_boot::{bus_port, raft_log_path};
 use ironcache::test_support::{raft_config_for_test, run_config_for_test};
 use ironcache_config::{ClusterNode, ClusterTopology, Config};
@@ -25,7 +25,7 @@ impl Cluster {
     /// Start one node for each element of `slots`, which says what slots it has at first, and wait until all
     /// of them know that. `setting` may change the configuration of each.
     pub async fn start(slots: &[&[[u16; 2]]], setting: impl Fn(&mut Config)) -> Self {
-        let ports = ports_for_nodes(slots.len());
+        let ports: Vec<u16> = slots.iter().map(|_| port_for_node()).collect();
         let nodes = std::iter::zip(slots, &ports).enumerate();
         let nodes = nodes.map(|(node, (slots, &port))| ClusterNode {
             id: id(node),
