@@ -81,6 +81,9 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    - In raft mode, the port for the other nodes (the port + 10000) is opened at the address in `bind`, like
      the other two. They took the one that the node has in `cluster_topology`. With `bind = "127.0.0.1"`,
      which is the default, the others can't connect any more; a warning in the log says so.
+   - The cluster's log in the `data_dir` (`ironcache-raft-*.log`) and its `.snap` have to be complete. They went
+     on without the damaged part, or took a log without its snapshot for a whole one.
+     [What to do](RUNBOOK.md#a-damaged-log-of-the-cluster) if a node says that there is something wrong with them.
 
 2. **The last snapshot committed cleanly.** In a persisted deployment, confirm the most
    recent background save succeeded before you swap, so a warm restart reloads a good
