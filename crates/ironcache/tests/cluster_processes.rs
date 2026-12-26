@@ -329,8 +329,8 @@ fn a_primary_that_hears_nothing_from_the_others_stops_until_they_are_back() {
         let mut client = cluster.nodes[0].client().await;
         set_all(&mut client, 0).await;
         assert_eq!(client.ask("WAIT 2 15000").await, ":2");
-        let mut waiting = cluster.nodes[0].client().await;
-        waiting.send(["BLPOP list 0"]).await;
+        let mut popper = cluster.nodes[0].client().await;
+        popper.send(["BLPOP list 0"]).await;
         client.until_waiting(1).await;
         let mut queueing = cluster.nodes[0].client().await;
         for command in ["MULTI", "SET 1 queued"] {
@@ -364,7 +364,7 @@ fn a_primary_that_hears_nothing_from_the_others_stops_until_they_are_back() {
         let info = client.ask("CLUSTER INFO").await;
         assert!(info.contains("cluster_state:fail"), "{info}");
         assert_eq!(queueing.ask("EXEC").await, DOWN);
-        assert_eq!(waiting.reply().await, DOWN);
+        assert_eq!(popper.reply().await, DOWN);
 
         for replica in &mut cluster.nodes[1..] {
             replica.thaw();

@@ -105,3 +105,5 @@ tokio = { workspace = true, features = [
     "sync",
     "test-util",
 ] }
+# How many files a test may open (`tests/all_shards_or_none.rs`), also where the crate itself does not need it.
+libc = { workspace = true }
