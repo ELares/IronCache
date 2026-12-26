@@ -2375,6 +2375,40 @@ fn follows(leader: &mut RaftNode<MemStorage>, from: u64, match_index: u64, now: 
 }
 
 #[test]
+fn a_leader_knows_without_whom_nothing_can_be_decided() {
+    let patience = RaftConfig::default().election_timeout_base;
+    let mut now = Monotonic::ZERO;
+    let mut leader = leader_of_three(now);
+    let can_go = |leader: &RaftNode<MemStorage>, now| {
+        let goes = [1, 2, 3].map(|node| MembershipChange::RemoveVoter(NodeId(node)));
+        goes.map(|goes| leader.can_decide_after(goes, now))
+    };
+    // It has only just been elected, and nobody has confirmed anything yet.
+    assert_eq!(can_go(&leader, now), [false; 3]);
+    follows(&mut leader, 2, 1, now);
+    assert_eq!(can_go(&leader, now), [false, false, true]);
+    follows(&mut leader, 3, 1, now);
+    assert_eq!(can_go(&leader, now), [true; 3]);
+
+    // Then the second one is not heard of any more.
+    now = now.saturating_add(patience);
+    follows(&mut leader, 3, 1, now);
+    assert_eq!(can_go(&leader, now), [false, true, false]);
+
+    // Somebody who joins changes nothing before it has a vote. Then three of four are needed.
+    let new = NodeId(4);
+    assert!(leader.can_decide_after(MembershipChange::AddLearner(new), now));
+    let index = propose_member(&mut leader, MembershipChange::AddLearner(new));
+    let gets_a_vote = MembershipChange::PromoteLearner(new);
+    assert!(!leader.can_decide_after(gets_a_vote, now));
+    follows(&mut leader, 4, index.unwrap(), now);
+    assert!(leader.can_decide_after(gets_a_vote, now));
+    now = now.saturating_add(patience);
+    assert!(!leader.can_decide_after(gets_a_vote, now));
+    assert!(leader.can_decide_after(MembershipChange::AddLearner(NodeId(5)), now));
+}
+
+#[test]
 fn identical_retransmit_does_not_truncate_the_log() {
     // G2(a): a duplicate/retransmitted AppendEntries whose entries the follower
     // already holds identically must leave the log byte-identical (truncate

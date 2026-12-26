@@ -62,12 +62,14 @@ impl Asker {
     }
 }
 
-/// The node that does not belong to the cluster any more after this, if there is one.
-fn leaves(payload: &EntryPayload) -> Option<NodeId> {
+/// The change of the members that this is about, if it is about one.
+fn change_of_members(payload: &EntryPayload) -> Option<MembershipChange> {
     match payload {
-        EntryPayload::ConfigChange(MembershipChange::RemoveVoter(node)) => Some(*node),
+        EntryPayload::ConfigChange(change) => Some(*change),
         // `CLUSTER FORGET` takes a node out of the table first, and then its vote away.
-        EntryPayload::Config(ConfigCmd::RemoveNode { id }) => Some(node_id_from_announce(id)),
+        EntryPayload::Config(ConfigCmd::RemoveNode { id }) => {
+            Some(MembershipChange::RemoveVoter(node_id_from_announce(id)))
+        }
         _ => None,
     }
 }
@@ -161,18 +163,12 @@ where
         } else {
             payload
         };
-        if leaves(&payload).is_some_and(|node| self.needs(node)) {
+        if change_of_members(&payload).is_some_and(|change| !raft.can_decide_after(change, now)) {
             return Err(ProposeOutcome::TooFew);
         }
         let rng: &mut dyn RaftRng = self.env.rng();
         let index = self.raft.propose(payload, now, rng, effects);
         index.ok_or(ProposeOutcome::NotLeader)
-    }
-
-    /// Whether the others would be too few to decide anything without `node`.
-    fn needs(&self, node: NodeId) -> bool {
-        let voters = self.raft.voters();
-        voters.contains(&node) && voters.len() == 1
     }
 
     /// Whoever waits for a proposal is told what has become of it, as soon as that is certain. This has to be asked after
@@ -261,10 +257,14 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&runtime, test());
     }
 
+    /// However slow the machine is, the others are not silent for that long in a test.
+    const SILENT: Duration = Duration::from_secs(600);
+
     /// This node, in a cluster with so many voters. It compacts its log after so many entries.
     fn node(voters: u64, snapshot_threshold: u64) -> Node {
         let config = RaftConfig {
             snapshot_threshold,
+            election_timeout_base: SILENT,
             ..RaftConfig::default()
         };
         let voters = (1..=voters).map(NodeId).collect();
@@ -614,16 +614,38 @@ mod tests {
             let there = asks_there(&mut node, 8, MembershipChange::RemoveVoter(NEW));
             assert_eq!(there, [(8, committed(&node))]);
 
-            // The last one can't go, not even out of the table.
+            // The last one can't go.
+            assert_has_to_stay(&mut node, ME);
+        });
+    }
+
+    /// Nobody can take away the vote of `who`, and it does not even leave the table.
+    fn assert_has_to_stay(node: &mut Node, who: NodeId) {
+        let at = last(node);
+        let id = format!("{:016x}{:024}", who.0, 0);
+        let leaves_the_table = asks_there(node, 1, ConfigCmd::RemoveNode { id });
+        assert_eq!(leaves_the_table, [(1, ProposeOutcome::TooFew)]);
+        let loses_its_vote = asks_there(node, 2, MembershipChange::RemoveVoter(who));
+        assert_eq!(loses_its_vote, [(2, ProposeOutcome::TooFew)]);
+        assert_eq!(last(node), at);
+    }
+
+    #[test]
+    fn a_node_can_not_go_if_too_many_of_the_others_are_down() {
+        on_a_local_set(async || {
+            // The third one does not answer.
+            let mut node = leader(3, 1000);
             let at = last(&node);
-            let name = format!("{:016x}{:024}", ME.0, 0);
-            let leaves_the_table = ConfigCmd::RemoveNode { id: name };
-            let loses_its_vote = MembershipChange::RemoveVoter(ME);
-            let there = asks_there(&mut node, 9, leaves_the_table);
-            assert_eq!(there, [(9, ProposeOutcome::TooFew)]);
-            let there = asks_there(&mut node, 10, loses_its_vote);
-            assert_eq!(there, [(10, ProposeOutcome::TooFew)]);
-            assert_eq!(last(&node), at);
+            confirms(&mut node, OTHER, at);
+            for needed in [ME, OTHER] {
+                assert_has_to_stay(&mut node, needed);
+            }
+
+            // That one can go, and after that, nobody needs the other one any more.
+            asks_there(&mut node, 3, MembershipChange::RemoveVoter(NEW));
+            confirms(&mut node, OTHER, at + 1);
+            asks_there(&mut node, 4, MembershipChange::RemoveVoter(OTHER));
+            assert_eq!(node.raft.voters(), &[ME].into());
         });
     }
 
@@ -653,6 +675,15 @@ mod tests {
             give(&mut node, Event::MembershipTick);
             assert_eq!(node.raft.voters(), &[ME, OTHER, NEW].into());
             assert!(node.raft.learners().is_empty());
+
+            // This one had everything, but it is gone. If it had a vote, nothing could be decided any more.
+            let mut node = leader(1, 1000);
+            asks_here(&mut node, MembershipChange::AddLearner(NEW));
+            let at = last(&node);
+            confirms(&mut node, NEW, at);
+            let later = node.contact.now().saturating_add(SILENT);
+            node.take(Event::MembershipTick, later);
+            assert_eq!(node.raft.voters(), &[ME].into());
         });
     }
 }

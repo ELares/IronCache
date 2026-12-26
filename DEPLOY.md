@@ -901,9 +901,10 @@ answer that question.
 refused, so move those to other nodes first. (Slots of a replica are its primary's, so a replica
 can go at any time.) If the node is gone for good, and has no replica that could take its place, the
 keys in its slots are lost. Then `CLUSTER DELSLOTSRANGE <first> <last>` takes the slots away from it,
-and `CLUSTER ADDSLOTSRANGE <first> <last>` gives them to the node that gets this command. If the leader
-goes, the others elect another one. Stop the node afterwards. Send the command only once: all nodes
-hear of it. `redis-cli --cluster del-node` can't be used, since it sends it to each of them. All of
+and `CLUSTER ADDSLOTSRANGE <first> <last>` gives them to the node that gets this command. It is refused,
+too, if most of the nodes that would be left are down, because then nothing could be decided any more. Let
+those go first that are gone for good. If the leader goes, the others elect another one. Stop the node
+afterwards. Send the command only once: all nodes hear of it. `redis-cli --cluster del-node` can't be used, since it sends it to each of them. All of
 this is integration-tested
 (`raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it` in
 `crates/ironcache/tests/raft_cluster.rs`, and with real processes in

@@ -545,6 +545,38 @@ fn a_node_can_only_go_without_slots() {
 }
 
 #[test]
+fn a_node_can_not_go_if_the_others_are_down() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, ALL), (1, &[]), (1, &[])];
+        let mut cluster = Processes::new("needed", "", nodes);
+        cluster.start().await;
+        one_leader(&cluster, &[0, 1, 2], None).await;
+        let forget = |node: usize| format!("CLUSTER FORGET {}", id(node));
+
+        // It takes the leader a second to notice that. If it was the leader itself, there is another one first.
+        cluster.nodes[2].kill();
+        sleep(Duration::from_millis(1500)).await;
+        one_leader(&cluster, &[0, 1], Some(2)).await;
+        let mut client = cluster.nodes[0].client().await;
+        let refusal = client.ask(forget(1)).await;
+        assert!(
+            refusal.starts_with("-ERR Can't forget this node: "),
+            "{refusal}"
+        );
+
+        // It still has its vote, so the two can decide something. They let the one go that is down.
+        for (goes, stay) in [(2, &[0, 1][..]), (1, &[0])] {
+            assert_eq!(client.ask(forget(goes)).await, "+OK");
+            for &node in stay {
+                until_it_counts(&cluster, node, stay.len()).await;
+            }
+            one_leader(&cluster, stay, Some(goes)).await;
+        }
+        assert_eq!(view(&mut client).await, with_slots(0, ALL));
+    });
+}
+
+#[test]
 fn nodes_that_have_joined_find_the_others_whoever_leads_them() {
     run(async {
         let begins_with: [(usize, &[[u16; 2]]); 3] = [(1, ALL), (1, &[]), (1, &[])];
