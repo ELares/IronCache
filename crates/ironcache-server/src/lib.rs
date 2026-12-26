@@ -93,12 +93,9 @@ pub use route::{CommandClass, KeySpec, Layout, classify, command_keys, single_ke
 
 // Re-export the Raft control-plane handle (HA-4c) carried by `ServerContext::raft`, so the
 // serve layer can name it via `ironcache_server::RaftHandle` without taking its own raft-net
-// dependency edge. `ProposeOutcome` is the typed result a raft-mode CLUSTER mutator maps to
-// `+OK` / `-CLUSTERDOWN`. `MembershipOutcome` + `ClusterConfig` carry the operator-driven dynamic
-// Raft membership path (HA-prod-membership): MEET -> AddLearner, auto-promote, FORGET -> RemoveVoter.
-pub use ironcache_raft_net::{
-    ClusterConfig, MembershipOutcome, ProposeOutcome, RaftHandle, Status, View,
-};
+// dependency edge. A `ProposeOutcome` says what has become of a change of the cluster, and a
+// `ClusterConfig` who belongs to it.
+pub use ironcache_raft_net::{ClusterConfig, ProposeOutcome, RaftHandle, Status, View};
 
 // Re-export the observe types the binary supplies to dispatch (the memory figures of the
 // process, and the per-command counter deltas the serve loop folds into the shard counters

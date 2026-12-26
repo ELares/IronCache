@@ -99,6 +99,18 @@ pub enum EntryPayload {
     Members(Members),
 }
 
+impl From<ConfigCmd> for EntryPayload {
+    fn from(command: ConfigCmd) -> Self {
+        EntryPayload::Config(command)
+    }
+}
+
+impl From<MembershipChange> for EntryPayload {
+    fn from(change: MembershipChange) -> Self {
+        EntryPayload::ConfigChange(change)
+    }
+}
+
 /// A SINGLE-SERVER Raft cluster-membership change (HA-3d, Raft section 6).
 ///
 /// Raft section 6 proves that adding or removing exactly ONE server at a time is safe
@@ -396,28 +408,22 @@ pub struct LogEntry {
 
 /// What has become of a proposal.
 ///
-/// The serve layer's CLUSTER mutator maps this to a wire reply: [`Committed`](ProposeOutcome::Committed)
-/// -> `+OK`, [`NotLeader`](ProposeOutcome::NotLeader) -> a `-CLUSTERDOWN` redirect.
+/// Except for [`Committed`](ProposeOutcome::Committed), whoever has made it can make it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposeOutcome {
-    /// The proposal is COMMITTED: the entry is durable on a MAJORITY at the carried 1-based log
-    /// index (and is therefore being applied by every node's state machine). The ack resolves on the
-    /// COMMIT-ADVANCE, not at leader-accept (append) time (HA-prod-commit-ack): the run loop parks
-    /// the proposal's ack keyed by its assigned log index and fulfils it only once the engine's
-    /// [`Effects::committed_through`](crate::Effects::committed_through) reaches that index
-    /// (a majority committed it), so `+OK` MEANS committed. If this node loses leadership before the
-    /// entry commits (a step-down), or the uncommitted entry is overwritten by a new leader, the
-    /// parked ack resolves [`NotLeader`](ProposeOutcome::NotLeader) instead and the idempotent
-    /// `ConfigCmd` is safely re-proposed. A single-voter cluster commits on append (the leader alone
-    /// is a majority), so the ack still resolves promptly there.
+    /// It is so now, for good. A majority has the entry with this index in its log, and every node applies it sooner or
+    /// later. For a change of the members that was not needed any more, this is the last entry that was committed before.
     Committed(u64),
-    /// This node was NOT the leader (or the control plane had stopped), so nothing was
-    /// proposed. The client should retry against the leader.
+    /// There is no leader, or nothing has been heard of it in time, or it has lost its place before the entry was
+    /// committed. The next leader may commit it nevertheless.
     NotLeader,
-    /// Nothing was proposed. A replica wants to take the place of its primary on its own
-    /// ([`ConfigCmd::FailOver`]), but the leader has heard from the primary not long ago, or does not lead for long
-    /// enough to know. The replica may ask again after this time, if there is still a reason for it then.
+    /// Nothing was proposed, but it can be after this time, if there is still a reason for it then. Either a replica wants to
+    /// take the place of its primary on its own ([`ConfigCmd::FailOver`]), but the leader has heard from the primary not long
+    /// ago, or does not lead for long enough to know. Or somebody wants to change the members ([`MembershipChange`]), and it
+    /// is not decided yet whether the last change of them counts.
     TooEarly(Duration),
+    /// Nothing was proposed. A node was to go, but without it the others would be too few to decide anything.
+    TooFew,
 }
 
 /// A Raft RPC message (the wire surface, modeled as plain values).
@@ -523,7 +529,7 @@ pub enum RaftMsg {
     /// A FOLLOWER-TO-LEADER proposal FORWARD (HA-9 leader-forwarding). This is NOT a
     /// consensus RPC and the pure engine never originates, consumes, or reacts to it:
     /// it is a TRANSPORT-LEVEL request carried on the same cluster bus so a follower
-    /// can hand a [`ConfigCmd`] proposal (a CLUSTER write, or a replica's
+    /// can hand a proposal (a CLUSTER write, or a replica's
     /// self-promotion) to the node it recognizes as leader, instead of failing with a
     /// bare redirect. The production adapter (`ironcache-raft-net`) intercepts it
     /// BEFORE the engine, proposes locally on the leader, and replies

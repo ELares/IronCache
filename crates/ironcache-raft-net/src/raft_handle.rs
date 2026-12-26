@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! [`RaftHandle`]: the clonable, `Send` handle the live serve path holds to PROPOSE cluster
-//! configuration changes through the Raft control plane (HA-4c).
+//! [`RaftHandle`]: what the rest of the server knows of the control plane, and how it changes something there.
 //!
-//! The serve path (`ironcache`'s `ServerContext`) must not touch the `!Send` engine that the
-//! control-plane run loop owns; it interacts ONLY through the `Send` [`NodeHandle`] (the inbox
-//! sender + the status watch). [`RaftHandle`] wraps that one level up for the CLUSTER command
-//! path: it turns a [`ConfigCmd`] into a proposal, awaits the commit, and reports leadership so
-//! the mutator handler can redirect when this node is not the leader.
-//!
-//! It is deliberately THIN: all the consensus + I/O lives behind the [`NodeHandle`] inbox.
-//! `RaftHandle` adds (a) the `ConfigCmd -> EntryPayload::Config` wrapping, (b) a typed
-//! [`ProposeOutcome`] the mutator maps to `+OK` / `-CLUSTERDOWN`, and (c) reads such as `is_leader()`.
+//! The engine belongs to one single task, and nobody else can touch it. The others leave it a message, or look at what it has
+//! made public ([`NodeHandle`]). A [`RaftHandle`] can be cloned and used from every thread. It adds what the commands of a
+//! cluster need on top of that: they wait for a leader, for the end of a change, or until this node has applied it.
 
 use core::time::Duration;
 
-use ironcache_raft::{ConfigCmd, EntryPayload, MembershipChange, NodeId, ProposeOutcome};
+use ironcache_raft::{EntryPayload, NodeId, ProposeOutcome};
+use tokio::sync::mpsc;
 
-use crate::{ClusterConfig, MembershipOutcome, NodeHandle, Status, View};
+use crate::{ClusterConfig, Event, NodeHandle, Status, View};
 
 /// So long whoever needs a leader waits for one if there is none. An election takes one to two seconds, and now and
 /// then nobody wins the first one.
@@ -54,9 +48,26 @@ impl RaftHandle {
         RaftHandle::new(NodeHandle::for_test(id, leader_id))
     }
 
-    /// Whether THIS node currently believes it is the Raft leader (a cheap, non-blocking read
-    /// of the published status snapshot). A mutator proposes only when this is true; a follower
-    /// redirects instead of proposing a doomed entry.
+    /// For tests: the handle of a leader, and `decides` says what becomes of each proposal.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn that_decides(
+        id: NodeId,
+        mut decides: impl FnMut(EntryPayload) -> ProposeOutcome + Send + 'static,
+    ) -> Self {
+        let mut raft = Self::for_test(id, Some(id));
+        let (inbox, mut events) = mpsc::unbounded_channel();
+        raft.inner.inbox = inbox;
+        std::thread::spawn(move || {
+            while let Some(Event::Propose { payload, ack }) = events.blocking_recv() {
+                let _ = ack.send(decides(payload));
+            }
+        });
+        raft
+    }
+
+    /// Whether this node leads the cluster, as far as it knows. Nobody has to ask that before a proposal
+    /// ([`Self::propose`]).
     #[must_use]
     pub fn is_leader(&self) -> bool {
         self.inner.status().is_leader()
@@ -81,24 +92,20 @@ impl RaftHandle {
         self.inner.status().leader_id
     }
 
-    /// Propose `cmd` through the Raft log (forwarding to the leader if this node is a follower,
-    /// HA-9) and await TRUE COMMIT.
+    /// Proposes a change of the cluster, which is a [`ConfigCmd`](ironcache_raft::ConfigCmd) or a
+    /// [`MembershipChange`](ironcache_raft::MembershipChange), and waits until it is certain what has become of it. It makes
+    /// no difference whether this node leads the others.
     ///
     /// If nobody leads the cluster at the moment, this waits for a leader, for 3 seconds at most.
     ///
-    /// Returns [`ProposeOutcome::Committed`] with the leader-assigned log index once the entry is
-    /// COMMITTED on a majority (HA-prod-commit-ack: the ack resolves on the commit-advance, not at
-    /// append; see the variant docs), or [`ProposeOutcome::NotLeader`] when the entry could not be
-    /// committed here -- no leader was reachable (no leader recognized, a forward timed out, or the
-    /// control plane stopped), this node lost leadership before the entry committed, or a new leader
-    /// overwrote the still-uncommitted entry. In every `NotLeader` case the idempotent `ConfigCmd`
-    /// is safely re-proposed. The await does NOT block the shard executor: it parks on the
-    /// proposal's one-shot ack channel, which the single control-plane task fulfills when the entry
-    /// commits (directly on the leader, or via the leader's forwarded reply on a follower).
-    pub async fn propose(&self, cmd: ConfigCmd) -> ProposeOutcome {
+    /// [`ProposeOutcome::Committed`] says that a majority has it, so that it can't get lost any more. This node itself may
+    /// hear of that a moment later ([`applied`](RaftHandle::applied)). After [`ProposeOutcome::NotLeader`] it may still
+    /// happen: whoever wants to be certain proposes it again.
+    pub async fn propose(&self, what: impl Into<EntryPayload>) -> ProposeOutcome {
+        let payload = what.into();
         // Without a leader it is up to the node to say no.
         self.until(|now| now.leader_id.is_some()).await;
-        self.inner.propose(EntryPayload::Config(cmd)).await
+        self.inner.propose(payload).await
     }
 
     /// The status of this node as soon as this is so. It does not wait for more than 3 seconds: then it is the status
@@ -158,30 +165,15 @@ impl RaftHandle {
         let decided = config.wait_for(|config| config.is_decided).await;
         decided.ok().map(|config| config.clone())
     }
-
-    /// Propose a single-server Raft [`MembershipChange`] and await its outcome (HA-prod-membership).
-    ///
-    /// This is the OPERATOR PATH that grows / shrinks the Raft VOTER / LEARNER set at runtime, the
-    /// quorum-affecting complement to [`propose`](RaftHandle::propose) (which moves the slot / node
-    /// TABLE). A node that joins has to be in that table before: this is how the others find it.
-    ///
-    /// Returns [`MembershipOutcome::Committed`] on true commit, [`MembershipOutcome::NotLeader`] when
-    /// this node is not the leader (a membership change is NOT forwarded; it is issued on the leader),
-    /// [`MembershipOutcome::InFlight`] when a previous change is still uncommitted (section-6
-    /// one-change-in-flight -- retryable), or [`MembershipOutcome::Refused`] when the adapter's
-    /// quorum-safety guard rejected a removal that would break majority.
-    pub async fn propose_membership(&self, change: MembershipChange) -> MembershipOutcome {
-        self.inner.propose_membership(change).await
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Contact, Event};
-    use ironcache_raft::Role;
+    use crate::Contact;
+    use ironcache_raft::{ConfigCmd, Role};
     use std::sync::Arc;
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::watch;
 
     #[test]
     fn a_proposal_waits_for_a_leader_but_not_for_ever() {
@@ -213,7 +205,7 @@ mod tests {
             });
             // What the node answers to the next proposal.
             let mut answer = async |outcome| {
-                let Some(Event::Propose { ack: Some(ack), .. }) = events.recv().await else {
+                let Some(Event::Propose { ack, .. }) = events.recv().await else {
                     panic!("this is no proposal");
                 };
                 ack.send(outcome).unwrap();

@@ -132,9 +132,7 @@ pub(super) async fn commit(
 ) -> Result<(), ErrorReply> {
     let mut last = None;
     for cmd in cmds {
-        let ProposeOutcome::Committed(index) = raft.propose(cmd.clone()).await else {
-            return Err(no_leader(ctx));
-        };
+        let index = index_of(ctx, raft.propose(cmd.clone()).await)?;
         last = Some((index, cmd));
     }
     match last {
@@ -143,12 +141,25 @@ pub(super) async fn commit(
     }
 }
 
+/// The index of the entry with a change that somebody has proposed, or the reply if it has not been made.
+pub(super) fn index_of(ctx: &ServerContext, outcome: ProposeOutcome) -> Result<u64, ErrorReply> {
+    match outcome {
+        ProposeOutcome::Committed(index) => Ok(index),
+        ProposeOutcome::TooFew => Err(ErrorReply::err(
+            "Can't forget this node: without it, the others would be too few to decide anything",
+        )),
+        // Commands do not propose anything for which it can be too early, except the changes of the members, and there
+        // it has been tried again.
+        ProposeOutcome::NotLeader | ProposeOutcome::TooEarly(_) => Err(no_leader(ctx)),
+    }
+}
+
 /// The reply when a change could not be committed: no leader is recognized, or a forward to it timed out (with
 /// HA-9 forwarding a follower normally COMMITS transparently).
 ///
 /// PROD-9: it names the leader's ADVERTISED CLIENT endpoint (the SAME host:port `CLUSTER SHARDS` reports,
 /// dial-able by an operator), not the cluster-bus port, which is not a client target.
-pub(super) fn no_leader(ctx: &ServerContext) -> ErrorReply {
+fn no_leader(ctx: &ServerContext) -> ErrorReply {
     ErrorReply::clusterdown(match ironcache_server::resolve_leader_hint(ctx) {
         // SelfIsLeader is unreachable here (a self-leader commits rather than redirecting), but fold it
         // into the no-leader retry text rather than panicking on an impossible state.
@@ -168,18 +179,21 @@ pub(super) fn no_leader(ctx: &ServerContext) -> ErrorReply {
 /// How long the reply to a change waits for this node's own copy of the map.
 const OWN_COPY: Duration = Duration::from_secs(2);
 
-/// Waits until this node has applied the entry `index`, `cmd`, so that whoever asks it after the reply finds the
-/// change, and looks whether the entry had an effect: it was checked before, but somebody else may have
-/// changed the cluster at the same time.
+/// Waits until this node has applied the entry `index`, so that whoever asks it after the reply finds the change. Returns
+/// whether it has: if that takes too long, the change has been made all the same.
+pub(super) async fn has_own_copy(raft: &RaftHandle, index: u64) -> bool {
+    tokio::time::timeout(OWN_COPY, raft.applied(index)).await == Ok(true)
+}
+
+/// Waits until this node has applied the entry `index`, `cmd`, and looks whether the entry had an effect: it was
+/// checked before, but somebody else may have changed the cluster at the same time.
 async fn applied_here(
     ctx: &ServerContext,
-    handle: &RaftHandle,
+    raft: &RaftHandle,
     index: u64,
     cmd: &ConfigCmd,
 ) -> Result<(), ErrorReply> {
-    let applied = tokio::time::timeout(OWN_COPY, handle.applied(index)).await;
-    if applied != Ok(true) {
-        // It is committed all the same.
+    if !has_own_copy(raft, index).await {
         return Ok(());
     }
     let map = slot_map(ctx)?;

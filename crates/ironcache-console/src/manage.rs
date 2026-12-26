@@ -665,7 +665,7 @@ pub const REBALANCE_APPLY_CONFIRM: &str = "REBALANCE";
 ///
 /// SAFE BY ENGINE CONSTRUCTION: `REBALANCE` is admin + dangerous-tier, the moves are capped per call,
 /// and the ownership flip stays a separate committed `SETSLOT NODE` step; a rejection (e.g. cluster
-/// support disabled, or not the leader) returns the node's verbatim `-ERR` (a `502`).
+/// support disabled, or no leader) returns the node's verbatim `-ERR` (a `502`).
 ///
 /// DESTRUCTIVE-CONFIRMATION: the body must carry `{"confirm":"REBALANCE"}`
 /// ([`REBALANCE_APPLY_CONFIRM`]) or it is a `400`, so a stray / replayed POST cannot start moving

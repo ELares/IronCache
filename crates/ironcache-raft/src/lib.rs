@@ -1138,11 +1138,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             let new_commit = leader_commit.min(last_new_index);
             if new_commit > self.commit_index {
                 self.commit_index = new_commit;
-                // HA-prod-commit-ack: notify the adapter of the new committed high-water
-                // (additive, no I/O). A follower carries no parked LOCAL propose ack, but
-                // the record is emitted uniformly at every commit-advance site so the
-                // adapter's commit-drain logic is identical regardless of role.
-                out.note_committed_through(new_commit);
                 self.apply_committed();
             }
         }
@@ -1684,9 +1679,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
         if new_commit > self.commit_index {
             self.commit_index = new_commit;
-            // HA-prod-commit-ack: notify the adapter that the committed high-water rose,
-            // so it can resolve a parked propose ack on TRUE COMMIT. Additive, no I/O.
-            out.note_committed_through(new_commit);
             self.apply_committed();
             // That was an entry of this term, so there is no older one above it.
             self.note_caught_up();
@@ -2044,7 +2036,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
         // INSTALL the fully-received snapshot atomically (the same install the pre-PROD-9
         // whole-snapshot path ran, now fed from the reassembled buffer).
-        self.install_assembled_snapshot(&rx, out);
+        self.install_assembled_snapshot(&rx);
 
         // ECHO the installed index (Figure 13): the leader advances our markers from exactly
         // what we installed, never from its own (possibly newer) snapshot meta.
@@ -2067,7 +2059,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// the config baseline, and advances the committed / applied watermarks. Reassembling the
     /// SAME bytes and installing them here is byte-identical to installing the whole snapshot
     /// in one message, so chunk count never changes the installed state.
-    fn install_assembled_snapshot(&mut self, rx: &SnapshotRx, out: &mut Effects) {
+    fn install_assembled_snapshot(&mut self, rx: &SnapshotRx) {
         let SnapshotRx {
             last_included_index,
             last_included_term,
@@ -2119,11 +2111,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // last_included_index > commit_index.
         self.commit_index = last_included_index;
         self.last_applied = last_included_index;
-        // HA-prod-commit-ack: the snapshot install raised the committed high-water, so
-        // record it for the adapter (additive, no I/O). Uniform with the other two
-        // commit-advance sites; a snapshot-installing follower holds no local propose
-        // ack, but the record is emitted at every site for a single drain path.
-        out.note_committed_through(last_included_index);
     }
 
     /// INSTALLSNAPSHOT response handler (Raft section 7 / Figure 13), PROD-9 CHUNKED.

@@ -70,7 +70,6 @@ impl Node {
                 TimerOp::Cancel { token } => self.timers.remove(&token),
             };
         }
-        self.raft.resolve_pending_commits(effects.committed_through);
         self.raft.publish_status();
         self.raft.publish_config();
     }
@@ -403,6 +402,8 @@ fn a_message_that_contradicts_itself_is_not_taken() {
         last_log_index,
         last_log_term,
     };
+    let asks_for = |payload| RaftMsg::ForwardPropose { corr: 1, payload };
+    let changes = |change: fn(NodeId) -> MembershipChange| EntryPayload::from(change(id(4)));
     for right in [
         log((0, 0), &[], 0),
         log((0, 0), &[(1, 1), (2, 1), (3, 5)], 9),
@@ -414,10 +415,14 @@ fn a_message_that_contradicts_itself_is_not_taken() {
         first(members(9, &[1, 2])),
         vote(1, 0, 0),
         vote(5, 9, 4),
+        // Any node can ask for this.
+        asks_for(changes(MembershipChange::AddLearner)),
+        asks_for(changes(MembershipChange::RemoveLearner)),
+        asks_for(changes(MembershipChange::RemoveVoter)),
+        asks_for(ConfigCmd::SetConfigEpoch(1).into()),
     ] {
         assert!(is_taken(&right), "{right:?}");
     }
-    let add_voter = EntryPayload::ConfigChange(MembershipChange::AddVoter(id(4)));
     for wrong in [
         // Only the beginning of a log has the term 0.
         log((3, 0), &[], 0),
@@ -449,10 +454,12 @@ fn a_message_that_contradicts_itself_is_not_taken() {
         log((u64::MAX, 5), &[(0, 5)], 0),
         snapshot(u64::MAX, 5),
         vote(u64::MAX, 9, 4),
-        // A node asks for this at the leader itself.
-        RaftMsg::ForwardPropose {
-            corr: 1,
-            payload: add_voter,
+        // Nobody but the leader can say this.
+        asks_for(changes(MembershipChange::AddVoter)),
+        asks_for(changes(MembershipChange::PromoteLearner)),
+        asks_for(EntryPayload::Members(members(9, &[1, 2]))),
+        RaftMsg::Propose {
+            payload: changes(MembershipChange::AddLearner),
         },
         RaftMsg::Propose {
             payload: EntryPayload::Members(members(9, &[1, 2])),

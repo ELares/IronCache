@@ -1575,11 +1575,6 @@ fn figure_8_commit_safety() {
         "FIGURE 8: a prior-term entry (index2, term2) on a MAJORITY must NOT be \
              committed by replica count (section 5.4.2)"
     );
-    // HA-prod-commit-ack: no commit advanced, so NO committed-through is recorded.
-    assert_eq!(
-        out.committed_through, None,
-        "no commit advanced -> no committed-through record"
-    );
 
     // STEP 2: the leader replicates its CURRENT-term entry (index3, term4) to a
     // majority. The moment index3 is on a majority, commit jumps to index3 - and
@@ -1593,13 +1588,6 @@ fn figure_8_commit_safety() {
         3,
         "once a CURRENT-term entry (index3, term4) is on a majority, commit \
              advances to it and carries index2 with it transitively"
-    );
-    // HA-prod-commit-ack: commit advanced to 3 exactly when commit_index did, so the
-    // step records committed_through == 3 (the adapter resolves a parked ack <= 3).
-    assert_eq!(
-        out2.committed_through,
-        Some(3),
-        "committed-through advances exactly when commit_index does"
     );
     assert_eq!(
         leader.last_applied(),
@@ -1625,17 +1613,13 @@ fn figure_8_commit_safety() {
     );
 }
 
-// -- HA-prod-commit-ack: the committed-through Effects record ------------
+// -- When an entry is committed ------------------------------------------
 //
-// These prove the engine NOTIFICATION the production adapter uses to resolve a
-// propose ack on TRUE COMMIT (not at append): an entry is NOT reported committed
-// until a majority has appended it; the record advances exactly when commit_index
-// does; a single voter commits on append; and an uncommitted entry overwritten by a
-// new leader is detectable (so the adapter can fail its parked ack).
+// Whoever has proposed something hears of it once it is committed: when a majority has it,
+// and not before.
 
 /// N=1: a single-voter leader is its own majority, so an entry commits the
-/// instant it is appended, and `propose` returns the assigned index with the same
-/// step recording `committed_through == index` (the adapter resolves promptly).
+/// instant it is appended.
 #[test]
 fn single_voter_commits_on_append() {
     let voters: BTreeSet<NodeId> = [NodeId(1)].into_iter().collect();
@@ -1651,30 +1635,22 @@ fn single_voter_commits_on_append() {
     node.on_timer(now, &mut rng, ELECTION_TIMEOUT, &mut out);
     assert!(node.is_leader(), "the lone voter self-elects");
     assert_eq!(node.commit_index(), 1, "N=1 commits its own no-op");
-    assert_eq!(out.committed_through, Some(1));
 
     // A client proposal commits ON APPEND: propose() runs maybe_advance_commit, and a
     // single voter is its own majority, so the proposal (index 2) commits within THIS
-    // step, and the step records committed_through == 2. The parked ack therefore
-    // resolves promptly.
+    // step.
     let mut out = Effects::new();
     let index = node
         .propose(payload(7), now, &mut rng, &mut out)
         .expect("leader accepts the proposal");
     assert_eq!(index, 2, "the proposal lands at index 2");
     assert_eq!(node.commit_index(), 2, "N=1 commits the proposal on append");
-    assert_eq!(
-        out.committed_through,
-        Some(2),
-        "N=1: propose's own step records the entry committed (resolves promptly)"
-    );
 }
 
-/// N=3: a proposed entry is NOT committed (no committed-through is recorded) until a
+/// N=3: a proposed entry is NOT committed until a
 /// MAJORITY has appended it. The leader plus ONE follower is only 2 of 3 (a
 /// majority), so the FIRST follower ack commits; before that ack arrives the entry is
-/// uncommitted and `committed_through` stays `None`. This is exactly what lets the
-/// adapter hold a parked ack until true commit.
+/// uncommitted.
 #[test]
 fn three_voter_commits_only_on_majority() {
     let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
@@ -1707,10 +1683,6 @@ fn three_voter_commits_only_on_majority() {
     // The election no-op is at the leader's last index, still uncommitted (no
     // follower has acked it yet), so winning the election records nothing committed.
     assert_eq!(leader.commit_index(), 0, "nothing committed before any ack");
-    assert_eq!(
-        out.committed_through, None,
-        "the no-op is appended but not yet on a majority"
-    );
 
     // Propose a client entry. It is APPENDED at the next index but NOT committed (it
     // is on only the leader, 1 of 3); propose's own step records NO commit.
@@ -1724,14 +1696,9 @@ fn three_voter_commits_only_on_majority() {
         0,
         "the proposed entry is on ONLY the leader (1/3): not committed on append"
     );
-    assert_eq!(
-        out.committed_through, None,
-        "HA-prod-commit-ack: a 3-voter proposal does NOT commit at append time"
-    );
 
     // ONE follower acks up to the proposal's index: leader + that follower = 2/3 = a
-    // majority. NOW commit advances to `index`, and the ack-step records it. (One
-    // follower acking is the moment the parked ack would resolve Committed.)
+    // majority. NOW commit advances to `index`.
     let mut out = Effects::new();
     leader.on_append_entries_resp(
         now,
@@ -1747,19 +1714,13 @@ fn three_voter_commits_only_on_majority() {
         index,
         "the first follower ack puts the entry on a majority -> committed"
     );
-    assert_eq!(
-        out.committed_through,
-        Some(index),
-        "committed-through is recorded exactly when commit_index reaches the entry"
-    );
 }
 
 /// An uncommitted entry that a NEW leader overwrites is DETECTABLE (the term at its
-/// index changes), which is how the adapter fails a parked ack with NotLeader. We
+/// index changes), which is how whoever has proposed it learns that it is lost. We
 /// build a follower holding an uncommitted term-1 entry at index 2, then deliver a
 /// higher-term AppendEntries from a new leader that truncates it and replaces it with
-/// a term-2 entry. The committed-through record never names the overwritten index, and
-/// `term_at(2)` now reads the NEW term, exactly the signal the adapter inspects.
+/// a term-2 entry. `term_at(2)` now reads the NEW term, exactly the signal the adapter inspects.
 #[test]
 fn overwritten_uncommitted_entry_is_detectable() {
     // Follower at term 1 with an uncommitted log [ (t1,i1), (t1,i2) ]; nothing is
@@ -1793,20 +1754,14 @@ fn overwritten_uncommitted_entry_is_detectable() {
         &mut out,
     );
     // The overwrite landed: index 2 now holds the NEW term. THIS is the signal the
-    // adapter reads (a parked ack at index 2 sees term_at(2) != its proposal's term).
+    // adapter reads.
     assert_eq!(
         node.storage().term_at(2),
         2,
         "the new leader OVERWROTE the uncommitted index-2 entry (term 1 -> 2)"
     );
-    // Commit advanced only to index 1 (what the new leader vouched as committed), so
-    // the committed-through record NEVER names the overwritten index 2.
+    // Commit advanced only to index 1 (what the new leader vouched as committed).
     assert_eq!(node.commit_index(), 1, "only index 1 committed");
-    assert_eq!(
-        out.committed_through,
-        Some(1),
-        "committed-through names index 1, NEVER the overwritten index 2"
-    );
 }
 
 /// A second, end-to-end Figure-8 witness over the FULL sim across a seed sweep:
