@@ -658,6 +658,10 @@ copy proposes to take its place, and does it if most of the nodes agree (`crates
 What the old primary has confirmed just before, and the replica did not have yet, is lost: see
 `min_replicas_to_write` and `WAIT` above. When the old primary is back, it is a replica of the new one.
 
+If the primary itself is well, but cut off from most of the nodes, it stops before that: it answers
+`-CLUSTERDOWN The cluster is down` to everything about its keys. So keep more than half of the nodes running at any time,
+or the primaries that have replicas stop as well (ADR-0039).
+
 With `replica_max_lag` a replica does not take over if it lacks more changes than that, as far as it
 knows. This is off by default: on a busy node that many changes are a moment, and nobody would serve the
 slots.
@@ -674,6 +678,8 @@ For an upgrade a `CLUSTER FAILOVER` is better: nobody waits for the timeout, and
   primary does not hear that another one has taken its place.
 - `failover_split_brain_gate` (`crates/ironcache-raft/src/lib_tests.rs`) simulates networks that break and
   heal: a slot never has two owners.
+- The tests in `crates/ironcache-raft-net/src/contact_tests.rs` simulate nodes that are cut off, stand still, hang or
+  are started again: whoever serves a slot is its owner by the newest decision that any node has heard of.
 - `tests/cluster-upgrade-smoke/` runs the command itself, with containers and two versions. It needs Docker and
   is started by hand.
 
@@ -910,7 +916,7 @@ rot as the code moves; symbols are greppable.
 | `CLUSTER FAILOVER` -> `FailOver` + refusals | `try_raft_cluster_mutator` / `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs` |
 | Older releases cannot read the new entries of the Raft log, this one can read theirs | `get_config` in `codec.rs` and `storage.rs`, `ConfigSm::apply` in `config_sm.rs`, all in `crates/ironcache-raft-net/src/` |
 | What `ironcache upgrade --cluster` does next, and when it stops | `Cluster::next` in `crates/ironcache/src/cluster_upgrade/plan.rs`; `Roll` in `roll.rs`; `UpgradeError` in `mod.rs` |
-| `failover_timeout_secs` (5), `replica_max_lag` (0: no limit), `min_replicas_to_write` (0), `min_replicas_max_lag` (10, in seconds) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
+| `failover_timeout_secs` (5, at least 4), `replica_max_lag` (0: no limit), `min_replicas_to_write` (0), `min_replicas_max_lag` (10, in seconds) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
 | #530 error text | `Problem::TooNew` and `Checked::log` in `crates/ironcache-persist/src/check.rs` |
 | #530 fail-closed at boot | `BootSnapshot::choose` in `crates/ironcache/src/boot_snapshot.rs` |
 | #530 `refuse_empty_start_on_version_mismatch` key | `Config::refuse_empty_start_on_version_mismatch` in `crates/ironcache-config/src/lib.rs` |

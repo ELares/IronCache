@@ -88,7 +88,7 @@ pass `--metrics-addr off`.
 | `cluster_mode` | `IRONCACHE_CLUSTER_MODE` | `static` (default), `raft`, or `shard-owners` (see note below) |
 | `cluster_announce_id` | `IRONCACHE_CLUSTER_ANNOUNCE_ID` | this node's stable 40-hex id |
 | `cluster_topology.nodes` | (TOML only) | the peer list + slot ownership |
-| `failover_timeout_secs` | `IRONCACHE_FAILOVER_TIMEOUT_SECS` | a replica takes the place of its primary when that has said nothing for so many seconds (default 5). It serves reads until its copy is twice as old |
+| `failover_timeout_secs` | `IRONCACHE_FAILOVER_TIMEOUT_SECS` | a replica takes the place of its primary when that has said nothing for so many seconds (default 5; less than 4 count as 4). It serves reads until its copy is twice as old. A primary with replicas that hears nothing from the majority of the nodes stops one second earlier. Give all nodes the same value |
 | `replica_max_lag` | `IRONCACHE_REPLICA_MAX_LAG` | how many changes a replica may lack for these two things (default 0 = that does not matter) |
 | `min_replicas_to_write` | `IRONCACHE_MIN_REPLICAS_TO_WRITE` | a primary refuses writes if fewer replicas than this have a recent copy (default 0 = off) |
 | `min_replicas_max_lag` | `IRONCACHE_MIN_REPLICAS_MAX_LAG` | how old such a copy may be, in seconds (default 10; 0 switches the check off) |
@@ -836,7 +836,9 @@ slots = []
 ```
 
 All six nodes vote. The cluster goes on as long as four of them are up, so any one host can
-fail.
+fail. If fewer are left, the primaries that have replicas stop, too: they refuse all commands about
+their keys with `-CLUSTERDOWN The cluster is down`, because somebody else may have their place, and
+go on when enough nodes are back (ADR-0039).
 
 The topology does not say whose replica it is. Tell each of them once, when the cluster is
 up. The Raft log remembers it:
@@ -851,7 +853,8 @@ the data of its primary. There is a second form, `CLUSTER REPLICATE <node-id> <s
 ...]`, which any node accepts for another one: that one becomes a replica of the node that
 owns these slots. (There is no `REPLICAOF`/`SLAVEOF`.) The replica then copies the data over
 the replication port, serves reads on connections that have sent `READONLY`, and takes over
-all slots of its primary when that has said nothing for `failover_timeout_secs`. A primary that
+all slots of its primary when that has said nothing for `failover_timeout_secs`, neither to it
+nor to the node that leads the cluster. A primary that
 is started again sooner than that asks its replicas before it serves. If one of them has newer
 data than the last snapshot, which is what mostly happens after a crash, that one takes over.
 

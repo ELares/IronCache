@@ -71,6 +71,11 @@ mechanics (#75).
   committed entry, which gives it all slots of the primary and bumps the epoch, and
   which has no effect if it is no replica of this primary any more when its turn
   comes.
+- The leader does not take such a proposal if a replica makes it on its own, and the
+  leader has heard from the primary itself not long ago. It says how long the replica
+  has to wait. A primary that hears nothing from the majority stops before that time is
+  over, so there is no moment at which two nodes serve the same slot (ADR-0039,
+  REPLICATION.md).
 
 ### The beginning of a cluster
 
@@ -95,9 +100,14 @@ mechanics (#75).
   connection, and 2 seconds to confirm what it was sent.
 - A leader shows up every 100 ms. A node that has heard nothing for 1 to 2 seconds (each time another value in
   between) wants a new election, and a leader that has not heard from a majority for 1 second steps down. So nothing
-  can be decided for 1 to 2 seconds when a leader is lost. Clients do not notice: a node needs no leader to serve
-  them, and a `CLUSTER` command that changes something waits for the next one. In return, a node that has to wait for
-  the processor or the disk for a moment stays the leader.
+  can be decided for 1 to 2 seconds when a leader is lost. Clients do not notice: a node can serve them for a few
+  seconds without a leader (a primary without replicas for as long as it likes), and a `CLUSTER` command that changes
+  something waits for the next one. In return, a node that has to wait for the processor or the disk for a moment
+  stays the leader.
+- If there are replicas, every message has one more part: when it was sent, and the last such time that has come from
+  the other node. The leader only sends that back together with everything that the other one lacks in its log. So a
+  node knows up to which moment it has heard of everything that was decided (ADR-0039,
+  `crates/ironcache-raft-net/src/contact.rs`).
 - A node that votes alone leads its cluster at once.
 
 ### Node-id scheme and the fresh-cluster-only upgrade posture

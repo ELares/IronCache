@@ -155,7 +155,7 @@ This is checked twice. The first time is when the command comes in. But it may h
 lock, or on its way to another shard, and the node may become a replica in that time. What it
 changed then would be lost without a word. So the shard asks again at the moment when it runs the
 command. When a node becomes a replica, clients that wait in a blocking command get the answer
-that they would get for the same command now.
+that they would get for the same command now. The same goes for a primary that is cut off (below).
 
 ### When a primary fails
 
@@ -166,8 +166,8 @@ before the nodes have agreed on it, so what it takes in the last moment is lost.
 `WAIT` until all replicas have everything, and only then asks the replica.
 
 **Unplanned.** One shard of each replica watches the primary. If nothing has come from it for
-`failover_timeout_secs` (5), the replica proposes to take its place. Three things have to be true
-for that:
+`failover_timeout_secs` (5, and at least 4), the replica proposes to take its place. Three things have
+to be true for that:
 
 - Its copy is complete. How old it is does not matter, unless `replica_max_lag` says so. That is a
   number of changes that may be missing, and 0, the default, means that there is no limit.
@@ -175,12 +175,39 @@ for that:
   off, and not the primary.
 - It was awake itself: only the time counts in which it looked.
 
+The leader of the cluster only agrees if it has not heard from the primary for as long itself
+(ADR-0039). If only the connection between the primary and this replica is broken, the primary is
+well, and what it has taken since then would be lost. Then the replica goes on trying to connect, and
+says so in its log. `CLUSTER FAILOVER` does not depend on any of this.
+
 If several replicas do that, the first entry in the log is the one that counts, since the others are
 no replicas of this primary any more when their turn comes.
 
 **The old primary** becomes a replica as soon as it hears of that, removes its data and copies the new
 one. A node that was cut off hears of all changes in a row, and may have been a replica for a moment
 only. So it waits for a second before it removes anything because of its role.
+
+### When a primary is cut off
+
+A primary that is cut off from the others can't hear that a replica has taken its place. So it stops before that can
+happen (ADR-0039, `ironcache-raft-net/src/contact.rs`):
+
+1. The nodes say with every message between them when they have sent it, and get the last time back that has arrived at
+   the other end. So each knows up to when it was in contact with the majority, however long a message was on its way.
+2. If that is `failover_timeout_secs` less one second ago, a primary with replicas refuses all commands about its keys
+   with `-CLUSTERDOWN The cluster is down`, reads as well. `CLUSTER INFO` says `cluster_state:fail`. The leader lets no
+   replica take the place earlier than half a second after that.
+3. If it goes on for another second, the primary closes the connections with its replicas, because none of them would
+   take its place as long as it hears from it. Clients that wait in a blocking command are sent away.
+4. When it is in contact again, it hears of what has happened. If its place is still its own, it goes on with all that
+   it has, and its replicas copy it again.
+
+It is the same for a machine that stands still for a while: when it goes on, the first command that it finds is refused
+already, unless it was only for a moment. A primary whose shards hang is replaced, too. It says to the others that
+it is not well, and does not serve any more when its shards go on.
+
+A primary without replicas has nobody who could take its place, so it goes on whatever happens. So does one in a cluster
+with only two nodes that vote: neither of them can decide anything without the other one.
 
 ### When a primary is started again
 
@@ -221,10 +248,12 @@ it stays where it is, its keys are removed from the destination a second later.
 - **Writes that the replica did not have yet when its primary failed.** That is what asynchronous means
   (ADR-0026) [redis-cluster-async-replication]. With `WAIT`, a client knows that a write is not one of
   them.
-- **Writes to a primary that is cut off.** It does not know that another one has its place, and takes
-  writes until it hears from the others again. A primary that stops by itself when it has not seen the
-  majority for a while is planned. Until then, `min_replicas_to_write` can limit this to
+- **What a primary takes between the moment when it is cut off and the moment when it stops,** if a replica
+  has its place after that. This is up to one second less than `failover_timeout_secs`. With
+  `min_replicas_to_write` it can be shorter: such a primary takes no writes any more after
   `min_replicas_max_lag` seconds.
+- **Writes to a primary that can't be reached during a `CLUSTER FAILOVER`.** That one does not wait for
+  anything. So the primary goes on until its time is over.
 - **What only a replica has that does not answer** when its primary is started again. The primary waits for it for
   `failover_timeout_secs`, but at most for 10 seconds, and then goes on without it.
 - **What came after the last snapshot of the primary, if all nodes were started again.** Then nobody has it in memory any
@@ -253,6 +282,7 @@ it stays where it is, its keys are removed from the destination a second later.
 | Signs of life | every second |
 | Silence before a replica connects again, or a primary closes the connection | 10 s, 30 s |
 | How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
+| How long a primary with replicas goes on without contact with the majority | 1 s less than `failover_timeout_secs` |
 | How long a primary remembers a shard that is away | 300 s |
 | Connections of a node that have only just begun | 256 |
 

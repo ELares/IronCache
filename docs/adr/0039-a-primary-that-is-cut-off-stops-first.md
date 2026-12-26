@@ -1,0 +1,97 @@
+# ADR-0039: A primary that is cut off stops before a replica takes its place
+
+Status: Accepted
+Issue: #77
+
+## Context
+
+If a primary says nothing for `failover_timeout_secs` (5 seconds by default), one of its
+replicas takes its place (ADR-0036, ADR-0037). Two things were wrong with that.
+
+- **The primary may be alive.** Maybe it is only cut off from the others, or its machine
+  stood still for a while. It can't hear then that another node has its place. So it went
+  on: it took writes and confirmed them, for as long as this lasted. When it heard from
+  the others again, it became a replica and removed all of it.
+- **The replica decided alone.** If only the connection between the two was broken, it
+  took the place of a primary that was perfectly well, and that clients still wrote to.
+  Everything was lost that had come since the connection broke.
+
+ADR-0026 names the writes on the minority side of a partition as something that can be
+lost, but nothing limited how many. In Redis, a master that does not see the majority
+stops after the node timeout, and a replica needs the votes of a majority that has not
+heard from the master for as long.
+
+## Decision
+
+**A primary with replicas only serves its keys for a certain time after its last contact
+with the majority. The leader of the cluster does not let a replica take a place on its
+own before that time is over.**
+
+- The time is `failover_timeout_secs`, but at least 4 seconds. The primary stops one
+  second before it ends. The leader counts from the last sign of life that it has got
+  itself, and agrees half a second before it ends.
+- A node is in contact as of some moment if everything that the cluster had decided until
+  then about its place is in its log. For the leader that is the moment at which a
+  majority still followed it. The others hear from the leader up to when it has heard from
+  them, together with everything that they lack in their logs.
+- When a message arrives says nothing about how old it is. After a standstill, a node
+  finds old ones in its buffers. So each node says when it has sent a message, by its own
+  clock, and gets the last such time back. The clocks need not agree about the time.
+- If an entry in the log gives the place of a primary to another node, the primary stops
+  at once, before it confirms that it has the entry.
+- Each node says with its messages whether it is well: whether its shards are at work, and
+  whether it hears anything from the others. If not, it is replaced like one that is gone,
+  and by then it does not serve any more either.
+- A primary whose time is over refuses all commands about its keys, reads as well, with
+  `-CLUSTERDOWN The cluster is down`. If that lasts for a second, it also closes the
+  connections with its replicas, because they would not take its place while they hear it,
+  and it sends away the clients that wait in a blocking command. When it is in contact
+  again, it goes on if it still has its place.
+- All this is checked when a command runs on its shard, after everything that it had to
+  wait for.
+- Every node says how long its own `failover_timeout_secs` is. For a primary the shortest
+  counts that it has heard of.
+
+## Rejected Alternatives
+
+- **`min_replicas_to_write` limits the loss.** It is off by default, and it stops the
+  writes as well when only a replica has failed. A primary can be cut off together with
+  a replica, and then it does not help at all.
+- **The primary stops when it sees no leader any more.** What it sees may be old, and a
+  leader can be cut off with it, or have been replaced without knowing it.
+- **Every command asks the majority first.** This is what the tier with strong consistency
+  is for (#78). It costs every command a round trip.
+- **Entries in the log that prolong the time.** Each of them is a write to the disk of
+  every node. The leader and the others exchange messages ten times a second anyway.
+- **The replicas agree among themselves that the primary is gone.** Mostly there is only
+  one. The leader hears from every node all the time.
+- **Reads go on.** Nobody could say how old they are. Redis refuses them as well, unless
+  `cluster-allow-reads-when-down` is set. Something like that can be added.
+
+## Consequences
+
+- A primary confirms nothing any more once a replica can have its place. What it takes
+  between the moment when it is cut off and the moment when it stops (up to 4 seconds by
+  default) is still lost if a replica takes over. `WAIT` tells a client whether a write is
+  one of those, as before.
+- A replica that can't reach its primary, while the others can, does not take over. It
+  goes on trying to connect, and its log says what is wrong.
+- A primary with replicas needs the majority of all nodes that vote. Without it, nobody
+  serves its keys. A cluster of two is an exception: neither of them can decide anything
+  without the other one, so the primary goes on. So does a primary without replicas.
+- If the primary was the leader as well, the next leader does not know when it was heard
+  for the last time, and waits from the moment at which it was elected. That is one or two
+  seconds more until a replica takes over.
+- If an election takes unusually long, primaries with replicas refuse commands for a
+  moment, although nothing is wrong with them. That is why less than 4 seconds count as 4.
+- All nodes should have the same `failover_timeout_secs`. Otherwise the shortest one
+  counts for the primaries, and that of the leader for the failover.
+- `CLUSTER FAILOVER` does not wait for this time. If the primary can't be reached at that
+  moment, it goes on until its time is over.
+- It does not help if a process stands still exactly between the check and the write, or
+  if the clock of a machine stands still, for example because it is suspended.
+- `CLUSTER INFO` says `cluster_state:fail` on every node that has no contact with the
+  majority, as in Redis.
+- The entry for a failover says whether the replica acts on its own, and the messages
+  between the nodes of a cluster with replicas have one more part. ADR-0036 says what a
+  new kind of entry means for upgrades.

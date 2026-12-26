@@ -44,6 +44,7 @@ in [OPEN.md](OPEN.md); research questions in [QUESTIONS.md](QUESTIONS.md).
 | [0036](0036-a-replica-copies-a-whole-node.md) | A replica copies a whole node | Accepted | #77 |
 | [0037](0037-a-replica-gets-what-has-changed.md) | A replica gets what has changed, not a log of writes | Accepted | #77 |
 | [0038](0038-a-restarted-primary-asks-its-replicas.md) | A primary that was started again asks its replicas first | Accepted | #77 |
+| [0039](0039-a-primary-that-is-cut-off-stops-first.md) | A primary that is cut off stops before a replica takes its place | Accepted | #77 |
 
 As `[DECISION]` issues close, each adds its row here and its `NNNN-*.md` record.
 The numbering is monotonic and never reused, even after supersession.
