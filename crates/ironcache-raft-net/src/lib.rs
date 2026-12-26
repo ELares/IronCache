@@ -55,7 +55,7 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ironcache_clusterbus::{PeerEndpoint, encode_command};
+use ironcache_clusterbus::PeerEndpoint;
 use ironcache_env::{Env, Monotonic, Rng, SystemEnv};
 use ironcache_raft::{
     ELECTION_TIMEOUT, Effects, EntryPayload, LogEntry, MembershipChange, RaftMsg, RaftNode,
@@ -232,21 +232,14 @@ pub enum Event {
     /// Raft voter / learner set at runtime. Funneled through the same single run loop so the
     /// quorum-affecting decision is serialized with every other engine step.
     ///
-    /// On the LEADER the run loop (a) for an `AddLearner` / `AddVoter` carrying `addr`, REGISTERS
-    /// the new node's cluster-bus address so the leader can replicate to it; (b) for a `RemoveVoter`
-    /// applies the QUORUM-SAFETY guard (refusing a removal that would break majority); (c) proposes
+    /// On the LEADER the run loop (a) for a `RemoveVoter`
+    /// applies the QUORUM-SAFETY guard (refusing a removal that would break majority); (b) proposes
     /// the change via [`RaftNode::propose_membership_change`] (which enforces one-change-in-flight),
     /// parking `ack` for resolution on TRUE COMMIT. A non-leader answers [`MembershipOutcome::NotLeader`]
     /// at once (a membership change is NOT forwarded; the operator targets the leader).
     Membership {
         /// The single-server change to apply.
         change: MembershipChange,
-        /// For a node being ADDED (`AddLearner` / `AddVoter`), its cluster-bus [`PeerEndpoint`]
-        /// (host + port) so the leader can open a connection and replicate the log to it (a
-        /// runtime-joined node is not in the static topology peer map). Held as host + port (NOT a
-        /// pre-resolved `SocketAddr`) so a hostname-addressed peer is RE-RESOLVED on each dial.
-        /// `None` for a removal or when the address is already known.
-        addr: Option<PeerEndpoint>,
         /// The one-shot the [`NodeHandle::propose_membership`] await parks on.
         ack: oneshot::Sender<MembershipOutcome>,
     },
@@ -283,8 +276,7 @@ pub struct Status {
     /// The leader this node currently recognizes for its term, if any (HA-9
     /// leader-forwarding). Mirrors the engine's passive [`RaftNode::leader_id`] record:
     /// `Some(self)` on a leader, the recognized peer on a follower, `None` on a
-    /// candidate / just-stepped-down node. A follower forwards a proposal to this peer;
-    /// [`NodeHandle::leader_hint`] resolves it to a `host:port` via the static peer map.
+    /// candidate / just-stepped-down node. A follower forwards a proposal to this peer.
     pub leader_id: Option<NodeId>,
 }
 
@@ -378,13 +370,6 @@ pub struct NodeHandle {
     /// step (HA-prod-membership). On its own watch channel so the `Copy` [`Status`] stays cheap;
     /// readers observe membership lock-free without racing the single-writer run loop.
     config: watch::Receiver<ClusterConfig>,
-    /// Every voter id (including self) to the [`PeerEndpoint`] (host + port) of its `RAFTMSG`
-    /// cluster-bus listener (HA-9). Shared so [`NodeHandle::leader_hint`] can resolve the watched
-    /// `leader_id` to a `host:port` for a redirect reply, without reaching into the run loop. Held
-    /// as host + port (NOT a resolved `SocketAddr`) so the redirect advertises the operator-facing
-    /// hostname verbatim. `Arc` because the handle is `Clone` (the listener task and the serve path
-    /// each hold one) and the map is immutable after boot.
-    addrs: Arc<BTreeMap<NodeId, PeerEndpoint>>,
     /// For how long the node may go on without a word from the others.
     contact: Arc<Contact>,
 }
@@ -448,22 +433,8 @@ impl NodeHandle {
             inbox,
             status: status_rx,
             config: config_rx,
-            addrs: Arc::new(BTreeMap::new()),
             contact: Arc::new(Contact::for_ever()),
         }
-    }
-
-    /// The current leader's cluster-bus `host:port`, resolved from the watched
-    /// `leader_id` via the static peer map, or `None` when no leader is recognized
-    /// (HA-9). Used by the serve path's redirect reply when a forward could not land.
-    /// The address is the leader's RAFTMSG (cluster-bus) endpoint, which is the only
-    /// per-node address this adapter holds; it is informational in the redirect.
-    #[must_use]
-    pub fn leader_hint(&self) -> Option<String> {
-        let leader = self.status().leader_id?;
-        self.addrs
-            .get(&leader)
-            .map(|ep| format!("{}:{}", ep.host, ep.port))
     }
 
     /// Submit a local proposal and await what becomes of it.
@@ -498,10 +469,8 @@ impl NodeHandle {
     }
 
     /// Propose a single-server [`MembershipChange`] through the control plane and await its outcome
-    /// (HA-prod-membership). `addr` is the new node's cluster-bus [`PeerEndpoint`] (host + port) for
-    /// an add (`AddLearner` / `AddVoter`) so the leader can replicate to a runtime-joined node not in
-    /// the static peer map; the host is RE-RESOLVED per dial (k8s). Pass `None` for a removal or an
-    /// already-known peer.
+    /// (HA-prod-membership). For an add, the state machine has to know the address of the new node already
+    /// ([`StateMachine::address_of`]), or nobody can reach it.
     ///
     /// Returns [`MembershipOutcome::Committed`] once the change commits on a majority (resolved on
     /// TRUE COMMIT), [`MembershipOutcome::NotLeader`] if this node is not the leader (a membership
@@ -510,19 +479,11 @@ impl NodeHandle {
     /// [`MembershipOutcome::Refused`] if the adapter's quorum-safety guard rejected a removal that
     /// would break majority. The await parks on a one-shot the single run loop fulfills; it does not
     /// block the caller's executor.
-    pub async fn propose_membership(
-        &self,
-        change: MembershipChange,
-        addr: Option<PeerEndpoint>,
-    ) -> MembershipOutcome {
+    pub async fn propose_membership(&self, change: MembershipChange) -> MembershipOutcome {
         let (tx, rx) = oneshot::channel();
         if self
             .inbox
-            .send(Event::Membership {
-                change,
-                addr,
-                ack: tx,
-            })
+            .send(Event::Membership { change, ack: tx })
             .is_err()
         {
             return MembershipOutcome::NotLeader;
@@ -597,8 +558,8 @@ where
     /// The runtime seam: all socket I/O (outbound connect/send/recv) and every timer
     /// go through this, never raw tokio.
     rt: R,
-    /// The static peer-address map: every OTHER voter's id to the [`PeerEndpoint`] (host + port) of
-    /// its `RAFTMSG` listener. Held as host + port (NOT a pre-resolved `SocketAddr`) so a
+    /// The nodes in the configuration of this one, and where they listen. Nodes can have joined later, too
+    /// ([`RaftClusterBusNode::endpoint_of`]). Held as host + port (NOT a pre-resolved `SocketAddr`) so a
     /// hostname-addressed peer is RE-RESOLVED on every (re)dial -- a restarted k8s pod that kept its
     /// stable DNS name but got a NEW IP is reached at its new address.
     peers: BTreeMap<NodeId, PeerEndpoint>,
@@ -628,7 +589,7 @@ where
     /// NEVER random (ADR-0003): it only needs to be unique among this node's in-flight
     /// forwards, and uniqueness from a counter is deterministic.
     next_corr: u64,
-    /// The way to each of `peers`, from the first message for it on.
+    /// The way to each other node, from the first message for it on.
     links: BTreeMap<NodeId, Link>,
     /// Per-token timer arm-epoch. Incremented on every (re)arm or cancel of a token;
     /// a fired [`Event::Timer`] whose `generation` is older than the current epoch for
@@ -689,7 +650,7 @@ where
     M: StateMachine,
 {
     /// Assemble a node: the pure `raft` engine, the `env` / `rt` seams, and the
-    /// `peers` address map (every other voter's listener address). Returns the node
+    /// `peers` address map (the other nodes in the configuration). Returns the node
     /// (to be driven by [`RaftClusterBusNode::run`]) and a [`NodeHandle`] the caller
     /// keeps to feed events and read status.
     ///
@@ -743,18 +704,11 @@ where
         };
         let (config_tx, config_rx) = watch::channel(initial_config);
 
-        // The peer-address map for leader_hint resolution (HA-9): the OTHER voters' bus endpoints.
-        // SELF is deliberately absent (its bus address is not in `peers`): the serve path only
-        // calls leader_hint on a NON-leader redirect, so the resolved leader is always a PEER; a
-        // self-leader never redirects. Immutable after boot, shared by Arc with every handle clone.
-        let addrs = Arc::new(peers.clone());
-
         let handle = NodeHandle {
             id,
             inbox: inbox_tx.clone(),
             status: status_rx,
             config: config_rx,
-            addrs,
             contact: Arc::clone(&contact),
         };
         let node = RaftClusterBusNode {
@@ -870,7 +824,7 @@ where
         match event {
             Event::Inbound { from, msg, times } => {
                 // Nothing is kept of strangers.
-                if self.peers.contains_key(&from) {
+                if self.is_member(from) {
                     if let Some(times) = &times {
                         self.heard.note(from, times, now);
                     }
@@ -919,12 +873,11 @@ where
                 // step, so no effects.
                 self.on_propose_commit_timeout(index, term);
             }
-            Event::Membership { change, addr, ack } => {
+            Event::Membership { change, ack } => {
                 // HA-prod-membership: an operator-driven grow / shrink of the voter / learner
-                // set. Registers a runtime peer's bus addr (for an add), applies the
-                // quorum-safety guard (for a removal), then proposes via the engine (one change
-                // in flight).
-                self.on_membership(change, addr, ack, now, &mut effects);
+                // set. Applies the quorum-safety guard (for a removal), then proposes via the
+                // engine (one change in flight).
+                self.on_membership(change, ack, now, &mut effects);
             }
             Event::MembershipTick => {
                 // HA-prod-membership: the auto-promote driver. On a leader with no change in
@@ -1007,7 +960,7 @@ where
         // node was handled above; leader_id() == Some(self) cannot occur on a non-leader.
         let leader = self.raft.leader_id();
         match (leader, ack) {
-            (Some(leader), Some(ack)) if self.peers.contains_key(&leader) => {
+            (Some(leader), Some(ack)) if self.can_reach(leader) => {
                 let corr = self.next_corr;
                 self.next_corr = self.next_corr.wrapping_add(1);
                 self.pending_forwards.insert(corr, ack);
@@ -1023,7 +976,7 @@ where
                 let msg = RaftMsg::ForwardPropose { corr, payload };
                 effects.sends.push((leader, msg));
             }
-            // A known leader that is not a configured peer (defensive), no leader at all, or no ack
+            // A known leader without a known address (defensive), no leader at all, or no ack
             // channel: there is nothing to forward to / nobody to answer. Resolve NotLeader now.
             (_, ack) => {
                 if let Some(ack) = ack {
@@ -1041,16 +994,12 @@ where
     ///    NEVER forwarded (UNLIKE a `ConfigCmd`): the quorum-affecting decision stays on the one node
     ///    that owns the configuration, and the operator path retries against the leader. This also
     ///    means the engine's append-time adoption only ever happens on the proposing leader.
-    /// 2. A node being ADDED carries its cluster-bus `addr`: REGISTER it in `peers` FIRST so the very
-    ///    next replication broadcast (the propose below) can actually reach a runtime-joined node
-    ///    that is not in the static topology peer map. Registering an address is harmless on its own
-    ///    (it does not change consensus); it only enables replication.
-    /// 3. A `RemoveVoter` is gated by [`would_break_quorum`](Self::would_break_quorum): a removal
+    /// 2. A `RemoveVoter` is gated by [`would_break_quorum`](Self::would_break_quorum): a removal
     ///    that would leave the voter set unable to form a majority is REFUSED
     ///    ([`MembershipOutcome::Refused`]) WITHOUT proposing -- the engine would technically accept
     ///    it (a removal is a valid single-server change), but losing quorum would wedge the cluster,
     ///    so the adapter refuses it as an operator-safety guard.
-    /// 4. Propose via [`RaftNode::propose_membership_change`], which enforces the section-6
+    /// 3. Propose via [`RaftNode::propose_membership_change`], which enforces the section-6
     ///    one-change-in-flight rule. `Some(index)` -> park the ack for TRUE COMMIT resolution (like
     ///    every proposal). `None` while leader -> a change is already in flight -> answer
     ///    [`MembershipOutcome::InFlight`] (retryable). The engine is the authority on the in-flight
@@ -1058,7 +1007,6 @@ where
     fn on_membership(
         &mut self,
         change: MembershipChange,
-        addr: Option<PeerEndpoint>,
         ack: oneshot::Sender<MembershipOutcome>,
         now: Monotonic,
         effects: &mut Effects,
@@ -1077,27 +1025,12 @@ where
         // AddVoter of an existing voter is idempotent in the engine, so it is left to proceed.
         if let MembershipChange::AddLearner(node) = change {
             if self.raft.voters().contains(&node) || self.raft.learners().contains(&node) {
-                // Still register the address (harmless) so the leader can reach it if needed.
-                if let Some(addr) = addr {
-                    if node != self.raft.id() {
-                        self.peers.entry(node).or_insert(addr);
-                    }
-                }
                 let _ = ack.send(MembershipOutcome::Committed(self.raft.commit_index()));
                 return;
             }
         }
 
-        // (2) Register a runtime-joined node's bus address so the leader can replicate to it. Only
-        // for an ADD that names a node not already a configured peer; a removal / known peer is a
-        // no-op. SELF is never registered (a leader does not dial itself).
-        if let (Some(addr), Some(node)) = (addr, added_node(&change)) {
-            if node != self.raft.id() {
-                self.peers.entry(node).or_insert(addr);
-            }
-        }
-
-        // (3) QUORUM-SAFETY GUARD: refuse a RemoveVoter that would break majority.
+        // (2) QUORUM-SAFETY GUARD: refuse a RemoveVoter that would break majority.
         if let MembershipChange::RemoveVoter(node) = change {
             if self.would_break_quorum(node) {
                 let _ = ack.send(MembershipOutcome::Refused(format!(
@@ -1108,7 +1041,7 @@ where
             }
         }
 
-        // (4) Propose (the engine enforces one-change-in-flight). On a leader, a None return means a
+        // (3) Propose (the engine enforces one-change-in-flight). On a leader, a None return means a
         // change is already in flight; classify it as InFlight (retryable), NOT NotLeader.
         let rng: &mut dyn RaftRng = self.env.rng();
         match self
@@ -1481,27 +1414,6 @@ where
         *generation
     }
 
-    /// Send `msg` to `to`. It goes its way in the background, and nobody hears whether it arrives:
-    /// Raft says again whatever still matters.
-    fn send_to_peer(&mut self, to: NodeId, msg: &RaftMsg) {
-        let times = self.times_for(to, msg, self.contact.now());
-        let Some(endpoint) = self.peers.get(&to) else {
-            // Not a configured peer (e.g. a stray id); nothing to do.
-            return;
-        };
-        let link = self
-            .links
-            .entry(to)
-            .or_insert_with(|| Link::new(&self.rt, endpoint.clone(), self.security.clone()));
-        // The RAFTMSG command: verb, OUR id as decimal, the encoded message bytes, the times.
-        let self_id = self.raft.id().0.to_string();
-        let encoded = encode_raft_msg(msg);
-        let times = times.map(Times::to_bytes);
-        let mut words: Vec<&[u8]> = vec![RAFTMSG, self_id.as_bytes(), &encoded];
-        words.extend(times.as_ref().map(<[u8; Times::LEN]>::as_slice));
-        link.send(encode_command(&words));
-    }
-
     /// Publish a fresh [`Status`] snapshot from the live engine to the watch channel.
     fn publish_status(&self) {
         let status = Status {
@@ -1550,18 +1462,6 @@ where
                 learners: learners.clone(),
             });
         }
-    }
-}
-
-/// The [`NodeId`] a membership change ADDS (an `AddVoter` / `AddLearner`), if any; `None` for a
-/// removal or a promotion (the node is already known). Used by the run loop to register a
-/// runtime-joined node's bus address before replicating to it.
-fn added_node(change: &MembershipChange) -> Option<NodeId> {
-    match *change {
-        MembershipChange::AddVoter(n) | MembershipChange::AddLearner(n) => Some(n),
-        MembershipChange::RemoveVoter(_)
-        | MembershipChange::PromoteLearner(_)
-        | MembershipChange::RemoveLearner(_) => None,
     }
 }
 
@@ -1906,6 +1806,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::rc::Rc;
 
+    use ironcache_clusterbus::encode_command;
     use ironcache_raft::{ConfigCmd, FoundingNode, MembershipChange, RaftMsg};
 
     /// A single round-trip assertion: encode then decode must reproduce the input
@@ -2836,7 +2737,6 @@ mod tests {
             let mut effects = Effects::new();
             node.on_membership(
                 MembershipChange::AddLearner(NodeId(2)),
-                None,
                 tx,
                 node.contact.now(),
                 &mut effects,
@@ -2885,7 +2785,6 @@ mod tests {
             let mut effects = Effects::new();
             node.on_membership(
                 MembershipChange::AddLearner(NodeId(2)),
-                None,
                 tx,
                 node.contact.now(),
                 &mut effects,
@@ -2916,14 +2815,14 @@ mod tests {
             let (tx1, _rx1) = oneshot::channel();
             let mut effects = Effects::new();
             let now = node.contact.now();
-            node.on_membership(MembershipChange::AddVoter(NodeId(2)), None, tx1, now, &mut effects);
+            node.on_membership(MembershipChange::AddVoter(NodeId(2)), tx1, now, &mut effects);
             assert!(
                 node.raft.has_membership_change_in_flight(),
                 "AddVoter(2) needs the new 2-voter majority (peer 2 unreachable), so it stays in flight"
             );
             let (tx2, rx2) = oneshot::channel();
             let mut effects2 = Effects::new();
-            node.on_membership(MembershipChange::AddLearner(NodeId(3)), None, tx2, now, &mut effects2);
+            node.on_membership(MembershipChange::AddLearner(NodeId(3)), tx2, now, &mut effects2);
             assert_eq!(
                 rx2.await.expect("resolves immediately"),
                 MembershipOutcome::InFlight,
@@ -2953,7 +2852,6 @@ mod tests {
             let mut effects = Effects::new();
             node.on_membership(
                 MembershipChange::RemoveVoter(NodeId(1)),
-                None,
                 tx,
                 node.contact.now(),
                 &mut effects,
@@ -2993,7 +2891,6 @@ mod tests {
             let mut effects = Effects::new();
             node.on_membership(
                 MembershipChange::AddLearner(NodeId(2)),
-                None,
                 tx,
                 node.contact.now(),
                 &mut effects,

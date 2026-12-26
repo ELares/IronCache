@@ -3,7 +3,6 @@
 
 use super::cluster::{AGREEMENT, id, view, with_slots};
 use super::{Client, ports_for_nodes};
-use std::fmt::Write as _;
 use std::fs::File;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -23,6 +22,10 @@ pub struct Processes {
     pub dir: PathBuf,
     /// How they see the cluster when they have agreed for the first time ([`view`]).
     first_view: String,
+    /// These lines are in the configuration of each.
+    settings: String,
+    /// The part of the configuration that names the nodes with which the cluster begins.
+    topology: String,
 }
 
 pub struct Node {
@@ -40,58 +43,66 @@ impl Processes {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let ports = ports_for_nodes(nodes.len());
-        let metrics_ports = ports_for_nodes(nodes.len());
-
         let mut topology = String::new();
         let mut views = Vec::new();
         for (node, (&(_, slots), port)) in nodes.iter().zip(&ports).enumerate() {
-            let id = id(node);
-            write!(
-                topology,
-                "[[cluster_topology.nodes]]\nid = {id:?}\nhost = \"127.0.0.1\"\nport = {port}\nslots = {slots:?}\n"
-            )
-            .unwrap();
+            topology += &in_topology(node, *port, slots);
             views.push(with_slots(node, slots));
         }
-
-        let ports = ports.into_iter().zip(metrics_ports);
-        let all = nodes.iter().zip(ports).enumerate();
-        let all = all.map(|(node, (&(shards, _), (port, metrics_port)))| {
-            let config = dir.join(format!("{node}.toml"));
-            let (id, data) = (id(node), dir.join(node.to_string()));
-            let data = data.display();
-            let lines = format!(
-                "bind = \"127.0.0.1\"\nport = {port}\nshards = {shards}\ndata_dir = \"{data}\"\n\
-                 cluster_enabled = true\ncluster_mode = \"raft\"\ncluster_announce_id = {id:?}\n\
-                 {settings}\n{topology}"
-            );
-            std::fs::write(&config, lines).unwrap();
-            let log = File::create(dir.join(format!("{node}.log"))).unwrap();
-            let mut command = Command::new(PROGRAM);
-            command
-                .args(["server", "--metrics-addr"])
-                .arg(format!("127.0.0.1:{metrics_port}"))
-                .arg("--config")
-                .arg(config)
-                // Whoever runs this test may be a service of systemd.
-                .env_remove("INVOCATION_ID")
-                .env_remove("SYSTEMD_EXEC_PID")
-                .env_remove("NOTIFY_SOCKET")
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().unwrap())
-                .stderr(log);
-            Node {
-                port,
-                metrics_port,
-                command,
-                process: None,
-            }
-        });
-        Processes {
-            nodes: all.collect(),
+        let mut cluster = Processes {
+            nodes: Vec::new(),
             dir,
             first_view: views.join(", "),
+            settings: settings.to_owned(),
+            topology,
+        };
+        for (&(shards, _), port) in nodes.iter().zip(ports) {
+            cluster.prepare(shards, port, "");
         }
+        cluster
+    }
+
+    /// Prepare one more, with so many shards. The others hear of it when somebody tells them (`CLUSTER MEET`).
+    pub fn add(&mut self, shards: usize) {
+        let port = ports_for_nodes(1)[0];
+        let itself = in_topology(self.nodes.len(), port, &[]);
+        self.prepare(shards, port, &itself);
+    }
+
+    /// `itself` is empty for the nodes with which the cluster begins, since the topology names them already.
+    fn prepare(&mut self, shards: usize, port: u16, itself: &str) {
+        let node = self.nodes.len();
+        let config = self.dir.join(format!("{node}.toml"));
+        let (id, data) = (id(node), self.dir.join(node.to_string()));
+        let (data, is_joining) = (data.display(), !itself.is_empty());
+        let (settings, topology) = (&self.settings, &self.topology);
+        let lines = format!(
+            "bind = \"127.0.0.1\"\nport = {port}\nshards = {shards}\ndata_dir = \"{data}\"\n\
+             cluster_enabled = true\ncluster_mode = \"raft\"\ncluster_announce_id = {id:?}\n\
+             cluster_raft_joining = {is_joining}\n{settings}\n{topology}{itself}"
+        );
+        std::fs::write(&config, lines).unwrap();
+        let log = File::create(self.dir.join(format!("{node}.log"))).unwrap();
+        let metrics_port = ports_for_nodes(1)[0];
+        let mut command = Command::new(PROGRAM);
+        command
+            .args(["server", "--metrics-addr"])
+            .arg(format!("127.0.0.1:{metrics_port}"))
+            .arg("--config")
+            .arg(config)
+            // Whoever runs this test may be a service of systemd.
+            .env_remove("INVOCATION_ID")
+            .env_remove("SYSTEMD_EXEC_PID")
+            .env_remove("NOTIFY_SOCKET")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        self.nodes.push(Node {
+            port,
+            metrics_port,
+            command,
+            process: None,
+        });
     }
 
     /// Start all of them for the first time, and wait until they agree.
@@ -130,6 +141,14 @@ impl Processes {
         let in_time = tokio::time::timeout(AGREEMENT, looking).await;
         in_time.unwrap_or_else(|_| panic!("not one of {expected:?}, but {views:#?}"))
     }
+}
+
+/// How the configuration names a node.
+fn in_topology(node: usize, port: u16, slots: &[[u16; 2]]) -> String {
+    let id = id(node);
+    format!(
+        "[[cluster_topology.nodes]]\nid = {id:?}\nhost = \"127.0.0.1\"\nport = {port}\nslots = {slots:?}\n"
+    )
 }
 
 impl Drop for Processes {
@@ -209,6 +228,11 @@ impl Node {
 
     /// What its metrics endpoint says when it is asked whether it is ready.
     pub async fn readiness(&self) -> String {
+        self.page("readyz").await
+    }
+
+    /// A page of its metrics endpoint.
+    pub async fn page(&self, name: &str) -> String {
         let connecting = async {
             loop {
                 if let Ok(stream) = TcpStream::connect(("127.0.0.1", self.metrics_port)).await {
@@ -219,8 +243,8 @@ impl Node {
         };
         let stream = tokio::time::timeout(AGREEMENT, connecting).await;
         let mut stream = stream.expect("it has no metrics");
-        let request = b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        stream.write_all(request).await.unwrap();
+        let request = format!("GET /{name} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
         let mut answer = String::new();
         stream.read_to_string(&mut answer).await.unwrap();
         answer

@@ -3,7 +3,7 @@
 
 use core::time::Duration;
 
-use crate::LogEntry;
+use crate::{LogEntry, NodeId};
 
 // ---------------------------------------------------------------------------
 // RNG seam.
@@ -120,6 +120,13 @@ pub trait StateMachine {
     /// For how long this node may go on as a primary without contact with the others.
     fn my_patience(&self) -> Duration {
         Duration::MAX
+    }
+
+    /// The host and the port of `node` for clients, if the state says so. The adapter asks this about nodes that have joined
+    /// after this one was configured; it makes no difference for the engine.
+    fn address_of(&self, node: NodeId) -> Option<(String, u16)> {
+        let _ = node;
+        None
     }
 }
 

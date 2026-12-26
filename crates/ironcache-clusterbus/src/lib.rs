@@ -41,6 +41,14 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// packet that got lost, and whoever wants the connection tries again anyway.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The port of the cluster bus of a node whose clients use `port`: 10,000 more, as in Redis. For the highest ports
+/// there is no such port, and it is 10,000 less.
+#[must_use]
+pub fn bus_port(port: u16) -> u16 {
+    const OFFSET: u16 = 10_000;
+    port.checked_add(OFFSET).unwrap_or_else(|| port - OFFSET)
+}
+
 /// A peer's ADVERTISED dial address held as `host` + `port`, NOT a pre-resolved
 /// [`SocketAddr`] (k8s StatefulSet support).
 ///

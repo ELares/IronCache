@@ -2177,6 +2177,14 @@ impl SlotMap {
         }
     }
 
+    /// The first known node with such an id.
+    #[must_use]
+    pub fn find_node(&self, is_it: impl Fn(&str) -> bool) -> Option<NodeEntry> {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let node = table.nodes.iter().find(|node| is_it(&node.id));
+        node.cloned()
+    }
+
     /// `CLUSTER MEET`: add `entry` to the node table. Appends if its id is new; a duplicate id is
     /// idempotent (Ok, no-op), matching Redis (MEET to a known node is harmless). Slice 3 only
     /// records the node locally; the actual handshake / gossip is slice 3b.
