@@ -100,6 +100,30 @@ fn every_node_gives_clients_the_same_addresses() {
     });
 }
 
+/// With a router in between, the others reach a node at an address that its machine does not have itself.
+#[test]
+fn a_node_listens_on_its_own_machine_wherever_the_others_find_it() {
+    const ELSEWHERE: &str = "192.0.2.1";
+    run(async {
+        let from_outside = |config: &mut Config| {
+            let me = config.cluster_announce_id.clone().unwrap();
+            let nodes = &mut config.cluster_topology.as_mut().unwrap().nodes;
+            let me = nodes.iter_mut().find(|node| node.id == me).unwrap();
+            me.host = ELSEWHERE.to_owned();
+        };
+        let cluster = Cluster::start(&[&[[0, 8191]], &[[8192, 16383]]], from_outside).await;
+        let mut nodes = cluster.clients().await;
+        for (node, client) in nodes.iter_mut().enumerate() {
+            let slots = client.ask("CLUSTER SLOTS").await;
+            let me = format!("[${ELSEWHERE} :{} ${}]", cluster.ports[node], id(node));
+            assert!(slots.contains(&me), "{slots}");
+        }
+
+        drop(nodes);
+        cluster.stop();
+    });
+}
+
 /// Send this again and again until the reply is the right one.
 async fn until(client: &mut Client, command: &str, expected: &str) {
     let mut reply = String::new();

@@ -104,6 +104,9 @@ mechanics (#75).
 - A node has the address for itself that its own configuration names in the topology. That is what it tells clients, and
   what is in the state that it sends to others. The address on which it listens is `0.0.0.0` in most cases, which is no
   address for anybody else.
+- A node listens for the others where it listens for its clients (`bind`), and not at its address in the topology. That
+  one may belong to a router, or mean something else on the machine itself: Debian gives a machine's own name the address
+  `127.0.1.1`, where nobody else can connect.
 - What can't be delivered is dropped, since Raft says again whatever still matters. A node has 2 seconds to accept a
   connection, and 2 seconds to confirm what it was sent.
 - A leader shows up every 100 ms. A node that has heard nothing for 1 to 2 seconds (each time another value in

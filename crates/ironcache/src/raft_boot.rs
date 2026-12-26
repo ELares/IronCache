@@ -20,7 +20,7 @@
 //! 3. Build the engine ([`RaftNode`]) with [`FileStorage`] (durable, fsync-backed), the
 //!    [`ConfigSm`] over the shared map, the voter set, and the peer bus-address map.
 //! 4. Spawn a DEDICATED OS thread with its own current-thread tokio runtime + `LocalSet`
-//!    running [`RaftClusterBusNode::run`] + [`run_listener`] (mirroring the per-shard
+//!    running [`RaftClusterBusNode::run`] + [`run_listener_secure`] (mirroring the per-shard
 //!    bootstrap and the HA-4a loopback proof), and hand a [`RaftHandle`] back to the caller to
 //!    place in `ServerContext`.
 //!
@@ -43,12 +43,12 @@
 //! start fresh (remove the log + sidecars) or migrate the persisted state.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
-use ironcache_config::{Config, TlsMode};
+use ironcache_config::{ClusterTopology, Config, TlsMode};
 use ironcache_env::SystemEnv;
 use ironcache_raft::{NodeId, RaftConfig, RaftNode};
 use ironcache_raft_net::{
@@ -56,7 +56,7 @@ use ironcache_raft_net::{
     run_listener_secure,
 };
 use ironcache_runtime::TokioRuntime;
-use ironcache_runtime::tokio_rt::bind_exclusive;
+use ironcache_runtime::tokio_rt::bind_exclusive_std;
 
 pub use ironcache_clusterbus::bus_port;
 
@@ -78,7 +78,8 @@ pub fn raft_log_path(data_dir: Option<&Path>, port: u16) -> PathBuf {
 }
 
 /// A FATAL raft-mode boot error: a condition under which a node must REFUSE to boot rather than
-/// silently join (or split-brain) the cluster (F1, the node-id-scheme guard). The control-plane
+/// silently join (or split-brain) the cluster (F1, the node-id-scheme guard), or run without being
+/// a part of it: its port is in use, or it can't open its log. The control-plane
 /// thread surfaces it back over the handle channel; `spawn_control_plane*` turn it into an
 /// `Err(BootError)` so `run_server` aborts boot with a clear, actionable operator message.
 #[derive(Debug)]
@@ -94,9 +95,7 @@ impl std::error::Error for BootError {}
 
 /// What the control-plane thread hands back to the spawning thread: either the live `NodeHandle`
 /// (boot proceeded) or a [`BootError`] (a fatal pre-flight refusal, e.g. the F1 node-id-scheme
-/// mismatch detected after recovering the persisted config). A bind / storage-open failure stays
-/// the pre-existing best-effort degradation (the thread logs and exits, the recv simply never
-/// arrives) and is NOT funneled through here; only a deterministic, must-refuse hazard is.
+/// mismatch detected after recovering the persisted config).
 type BootResult = Result<NodeHandle, BootError>;
 
 /// Derive a stable `NodeId(u64)` DETERMINISTICALLY from a node's 40-hex announce id
@@ -127,7 +126,7 @@ pub fn node_id_from_announce(id: &str) -> NodeId {
 /// voter set is still the same SET); only the specific integer changes from a sorted-position
 /// index to an id-derived value, which no consumer depends on (the serve layer + the acceptance
 /// tests address nodes by their 40-hex string id over the wire, never by the raw `NodeId`).
-fn node_id_map(topo: &ironcache_config::ClusterTopology) -> BTreeMap<String, NodeId> {
+fn node_id_map(topo: &ClusterTopology) -> BTreeMap<String, NodeId> {
     topo.nodes
         .iter()
         .map(|n| (n.id.clone(), node_id_from_announce(&n.id)))
@@ -207,15 +206,12 @@ pub(crate) fn build_cluster_security(
 /// `run_server`; `cluster` is the shared map the caller will ALSO install as `ctx.cluster`.
 ///
 /// `self_id` is this node's 40-hex announce id (already validated present in the topology by
-/// `Config::validate`). The boot is INFALLIBLE at this layer except for the listener bind (which
-/// happens on the control-plane thread: a bind failure there logs and the thread exits; the data
-/// path still runs, and Raft simply never forms, which is the safe degradation) AND the F1
-/// node-id-scheme guard, which can RETURN a [`BootError`] so an in-place upgrade onto an
-/// incompatible persisted state refuses to boot rather than silently split-brain.
+/// `Config::validate`).
 ///
 /// # Errors
 ///
-/// Returns [`BootError`] when this node has persisted Raft state whose committed voter/learner set
+/// Returns [`BootError`] when the port for the other nodes is in use, when the files for `cluster_tls` or the log can't
+/// be read, and when this node has persisted Raft state whose committed voter/learner set
 /// is DISJOINT from the voter set this build derives from `cluster_topology` (the F1 node-id-scheme
 /// mismatch: an in-place upgrade across the sorted-position -> announce-id-derived `NodeId` change).
 /// Raft-mode is FRESH-CLUSTER-ONLY across that change; the error tells the operator to start fresh
@@ -313,74 +309,39 @@ fn spawn_control_plane_inner(
     // `continue`d past a DNS hostname, quietly omitting that voter -- a hostname-addressed cluster
     // never formed and gave no error. Holding the endpoint defers (and never drops) resolution.
     let mut peers: BTreeMap<NodeId, PeerEndpoint> = BTreeMap::new();
-    let mut self_host: Option<(String, u16)> = None;
+    let mut own_port = config.port;
     for n in &topo.nodes {
         let nid = id_map[&n.id];
-        let bus = bus_port(n.port);
         if nid == self_node_id {
-            // Self's bus host+port is what THIS node binds its listener on (resolved below).
-            self_host = Some((n.host.clone(), bus));
+            own_port = n.port;
         } else {
             // A peer: keep host + port; the dial path resolves it fresh (and never drops it).
-            peers.insert(nid, PeerEndpoint::new(n.host.clone(), bus));
+            peers.insert(nid, PeerEndpoint::new(n.host.clone(), bus_port(n.port)));
         }
     }
-    // SELF's bind address MUST be a concrete `SocketAddr` now (the listener binds it at boot), so it
-    // is the one address resolved here. Resolve self's advertised bus host+port (accepting a DNS
-    // hostname OR an IP literal); if it does not resolve (e.g. a DNS name that resolves only inside
-    // the pod's own network, or a wildcard advertised host), fall back to the configured bind
-    // address + bus port so the listener still comes up on a routable local interface -- the
-    // byte-identical behavior an IP-literal `config.bind` already had. A non-resolving SELF host is
-    // logged so it is diagnosable, never silent.
-    //
-    // H1: `PeerEndpoint::resolve` is now ASYNC (it runs `getaddrinfo` on tokio's blocking pool,
-    // bounded by `RESOLVE_TIMEOUT`, so a wedged resolver cannot freeze the executor). This is the
-    // ONE boot-time, before-the-control-plane-thread resolution (it runs once on the boot thread,
-    // not on the single-threaded run loop), so drive the async resolve on a short-lived
-    // current-thread runtime here (boot is a plain sync `fn`, no ambient runtime), mirroring the
-    // CLI's `block_on` shape. An IP-literal host (the byte-identical default) completes immediately.
-    let listen_addr = self_host
-        .as_ref()
-        .and_then(|(host, port)| {
-            let endpoint = PeerEndpoint::new(host.clone(), *port);
-            let resolved = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-                .map(|boot_rt| {
-                    boot_rt.block_on(async { endpoint.resolve(&TokioRuntime::new()).await })
-                });
-            match resolved {
-                Some(Ok(addr)) => Some(addr),
-                Some(Err(e)) => {
-                    tracing::warn!(
-                        host, port, error = %e,
-                        "raft control plane: self bus host did not resolve; binding the \
-                         configured bind address instead"
-                    );
-                    None
-                }
-                None => {
-                    tracing::warn!(
-                        host,
-                        port,
-                        "raft control plane: could not build a runtime to resolve self bus host; \
-                         binding the configured bind address instead"
-                    );
-                    None
-                }
-            }
-        })
-        .unwrap_or_else(|| SocketAddr::new(config.bind, bus_port(config.port)));
+    // The others connect to this one at the address that the topology names. That does not have to be one of its machine:
+    // there may be a router in between, or the name means something else here than elsewhere (Debian gives a machine's own
+    // name the address 127.0.1.1). So this node listens where it listens for its clients, and for its replicas.
+    let address = SocketAddr::new(config.bind, bus_port(config.port));
+    if let Some(host) = out_of_reach(config.bind, topo) {
+        tracing::warn!(
+            bind = %config.bind,
+            host,
+            "only programs on this machine can reach this node, but the nodes of its cluster are not all on one machine: \
+             set bind"
+        );
+    }
+    let listener = bind_exclusive_std(address)
+        .map_err(|e| BootError(format!("the port for the other nodes of the cluster: {e}")))?;
 
     // (3) The durable storage path: <data_dir>/ironcache-raft-<bus-port>.log when a `data_dir` is
     // configured (durable across a reboot that clears /tmp), else <temp>/ironcache-raft-<bus-port>.log
     // (the byte-unchanged default). Either way it is keyed by the BUS port so co-located test nodes
-    // do not share a log. An OS path read / dir create is allowed by the determinism invariant
+    // do not share a log. It is the port in the topology, as it always was: with another name, the node
+    // would not find its log again. An OS path read / dir create is allowed by the determinism invariant
     // (which forbids only clocks/entropy); the directory is created on the control-plane thread
-    // beside FileStorage::open so an IO error logs and stops the control plane safely (a node that
-    // cannot persist its log must not vote), matching the existing storage-open degradation.
-    let storage_path = raft_log_path(config.data_dir.as_deref(), listen_addr.port());
+    // beside FileStorage::open.
+    let storage_path = raft_log_path(config.data_dir.as_deref(), bus_port(own_port));
 
     // The PRODUCTION RaftConfig: the engine's own default `snapshot_threshold` is 0 (compaction
     // OFF, so the determinism sweep + direct-`RaftConfig` tests stay byte-identical), but a real
@@ -417,29 +378,25 @@ fn spawn_control_plane_inner(
     std::thread::Builder::new()
         .name("ironcache-raft".to_string())
         .spawn(move || {
-            run_control_plane_thread(
-                ControlPlaneParams {
-                    self_node_id,
-                    voters,
-                    topology_node_ids,
-                    raft_config,
-                    security,
-                    is_at_work,
-                },
-                peers,
-                listen_addr,
-                storage_path,
-                state,
-                &handle_tx,
-            );
+            let params = ControlPlaneParams {
+                self_node_id,
+                voters,
+                topology_node_ids,
+                raft_config,
+                security,
+                is_at_work,
+            };
+            let ended =
+                run_control_plane_thread(params, peers, listener, &storage_path, state, &handle_tx);
+            if let Err(why) = ended {
+                let _ = handle_tx.send(Err(why));
+            }
         })
         .expect("spawn the raft control-plane thread");
 
     // Wait for the thread to publish its BootResult (it does so as the first thing on the runtime,
-    // right after recovering the persisted config and running the F1 scheme guard). A failed recv
-    // means the thread died before reporting (a bind / storage-open degradation that already logged
-    // on the thread); since ServerContext needs a handle in raft-mode, that stays an expect. A
-    // received Err is the F1 fatal refusal, surfaced to run_server so boot aborts cleanly.
+    // right after recovering the persisted config and running the F1 scheme guard). A
+    // received Err is surfaced to run_server so boot aborts cleanly.
     let handle = handle_rx
         .recv()
         .expect("the raft control-plane thread must hand back its BootResult")?;
@@ -469,8 +426,10 @@ struct ControlPlaneParams {
 }
 
 /// The body of the dedicated control-plane OS thread: build a current-thread tokio runtime + a
-/// `LocalSet`, bind the RAFTMSG listener, construct the engine (FileStorage + ConfigSm over the
-/// shared map), and run [`RaftClusterBusNode::run`] + [`run_listener`] until the process ends.
+/// `LocalSet`, construct the engine (FileStorage + ConfigSm over the
+/// shared map), and run [`RaftClusterBusNode::run`] + [`run_listener_secure`] until the process ends.
+///
+/// An error means that the node can't start. A node that can't keep its log must not vote.
 ///
 /// Mirrors the per-shard bootstrap (a current-thread runtime + LocalSet per OS thread) and the
 /// HA-4a loopback proof exactly. The `LocalSet` keeps the engine + connections shard-local
@@ -478,11 +437,11 @@ struct ControlPlaneParams {
 fn run_control_plane_thread(
     params: ControlPlaneParams,
     peers: BTreeMap<NodeId, PeerEndpoint>,
-    listen_addr: SocketAddr,
-    storage_path: std::path::PathBuf,
+    listener: std::net::TcpListener,
+    storage_path: &Path,
     state: ConfigSm,
     handle_tx: &std::sync::mpsc::Sender<BootResult>,
-) {
+) -> Result<(), BootError> {
     let ControlPlaneParams {
         self_node_id,
         voters,
@@ -491,57 +450,28 @@ fn run_control_plane_thread(
         security,
         is_at_work,
     } = params;
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            tracing::error!(error = %e, "raft control plane: failed to build runtime");
-            return;
-        }
-    };
+        .map_err(|e| BootError(format!("the event loop for the cluster's log: {e}")))?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
-        // Bind the RAFTMSG listener inside the runtime (registers it with the reactor).
-        let listener = match bind_exclusive(listen_addr) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(%listen_addr, error = %e, "raft control plane: failed to bind");
-                return;
-            }
-        };
+        // The runtime has to know the listener.
+        let listener = tokio::net::TcpListener::from_std(listener)
+            .map_err(|e| BootError(format!("the port for the other nodes of the cluster: {e}")))?;
 
-        // Ensure the log's parent directory exists. With the default (temp-dir) path this is a
-        // no-op (the OS temp dir always exists); with a configured `data_dir` this creates the
-        // durable directory if missing. A create failure is fatal to the control plane (it cannot
-        // persist its log there), so log a clear error and stop rather than run unsafe -- the same
-        // safe degradation as a storage-open failure below.
-        if let Some(parent) = storage_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    tracing::error!(
-                        dir = %parent.display(), error = %e,
-                        "raft control plane: failed to create data directory"
-                    );
-                    return;
-                }
-            }
-        }
-
-        // Durable, fsync-backed storage; replays any prior log on restart (HA-4b). A failure to
-        // open the log is fatal to the control plane (it cannot vote safely without persistence),
-        // so log and stop the control plane rather than run unsafe.
-        let storage = match FileStorage::open(&storage_path) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(
-                    path = %storage_path.display(), error = %e,
-                    "raft control plane: failed to open storage"
-                );
-                return;
-            }
+        // Durable, fsync-backed storage; replays any prior log on restart (HA-4b). With the default
+        // (temp-dir) path the directory is there already, a configured `data_dir` may be missing.
+        let open = || {
+            storage_path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)?;
+            FileStorage::open(storage_path)
         };
+        let storage = open().map_err(|e| {
+            let path = storage_path.display();
+            BootError(format!("the cluster's log in '{path}': {e}"))
+        })?;
 
         // The engine: this node's id, the static voter set, durable storage, the PRODUCTION
         // RaftConfig (default timing + the configured non-zero compaction threshold, HA-3c), and
@@ -568,13 +498,10 @@ fn run_control_plane_thread(
             raft.voters(),
             raft.learners(),
             &topology_node_ids,
-            &storage_path,
+            storage_path,
         ) {
-            // Report the fatal refusal back to the spawning thread (which turns it into an
-            // Err(BootError) so run_server aborts boot) and stop the control plane; do NOT proceed
-            // to form Raft on incompatible state.
-            let _ = handle_tx.send(Err(err));
-            return;
+            // Do NOT proceed to form Raft on incompatible state.
+            return Err(err);
         }
 
         let runtime = TokioRuntime::new();
@@ -606,7 +533,18 @@ fn run_control_plane_thread(
         // NodeHandle is dropped (process shutdown) the inbox closes and run() returns; here we
         // just await it so the LocalSet drives both tasks until then.
         node.run().await;
-    });
+        Ok(())
+    })
+}
+
+/// Whether the others can't reach a node that listens on `bind`: only programs on its own machine can, but this host of
+/// the topology is another one.
+fn out_of_reach(bind: IpAddr, topology: &ClusterTopology) -> Option<&str> {
+    let is_here = |host: &str| {
+        host == "localhost" || (host.parse::<IpAddr>()).is_ok_and(|address| address.is_loopback())
+    };
+    let mut hosts = topology.nodes.iter().map(|node| node.host.as_str());
+    hosts.find(|host| bind.is_loopback() && !is_here(host))
 }
 
 /// The F1 node-id-scheme guard (PURE, so it is unit-tested directly): given the RECOVERED committed
@@ -690,6 +628,27 @@ mod tests {
                     slots: vec![],
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn a_node_for_its_own_machine_only_is_out_of_reach_for_others() {
+        let mut topology = topo();
+        let out_of_reach = |bind: &str, topology: &ClusterTopology| {
+            out_of_reach(bind.parse().unwrap(), topology).map(str::to_owned)
+        };
+        for host in ["127.0.0.1", "127.0.1.1", "::1", "localhost"] {
+            topology.nodes[1].host = host.to_owned();
+            assert_eq!(out_of_reach("127.0.0.1", &topology), None);
+        }
+        for host in ["10.0.0.2", "fd00::2", "cache-2.example"] {
+            topology.nodes[1].host = host.to_owned();
+            for bind in ["127.0.0.1", "::1"] {
+                assert_eq!(out_of_reach(bind, &topology).as_deref(), Some(host));
+            }
+            for bind in ["0.0.0.0", "::", "10.0.0.1"] {
+                assert_eq!(out_of_reach(bind, &topology), None);
+            }
         }
     }
 
