@@ -82,77 +82,72 @@ impl PeerEndpoint {
         }
     }
 
-    /// Resolve this endpoint to a [`SocketAddr`] ASYNCHRONOUSLY, accepting BOTH a DNS hostname AND an
-    /// IP literal, preferring an IPv4 address, BOUNDED by [`RESOLVE_TIMEOUT`].
+    /// All addresses that the host has now, the IPv4 ones first. That is the kind at which a node listens by default, and
+    /// the system may name `::1` first for `localhost`. For an IP address nobody is asked.
     ///
-    /// H1 (consensus-freeze fix): the lookup runs through [`tokio::net::lookup_host`], which performs
-    /// `getaddrinfo` on tokio's BLOCKING pool, so it NEVER stalls the single-threaded raft
-    /// control-plane / shard executor the dial path runs on. The old `to_socket_addrs` was a
-    /// SYNCHRONOUS BLOCKING call made inline on that executor: a DNS outage on a peer reconnect froze
-    /// the run loop (no heartbeats / votes / appends / timers) until the resolver gave up. The lookup
-    /// is additionally bounded by `RESOLVE_TIMEOUT` through the [`Runtime`] timer seam (a `select!` of
-    /// the lookup vs the timer), so a WEDGED resolver cannot pin the task forever; a timeout is
-    /// surfaced as a [`ResolveError`] on the SAME loud-log + lazy-retry path as a resolution failure,
-    /// never a silent drop.
-    ///
-    /// L1 (family fix): among the resolved addresses an IPv4 address is PREFERRED when one exists,
-    /// else the FIRST address is taken. glibc `getaddrinfo` (RFC 3484) orders `::1` BEFORE
-    /// `127.0.0.1` for `localhost`, so taking the first address could dial v6 at a v4-only listener
-    /// (`config.bind` defaults to v4) and get connection-refused; preferring v4 dials the family a
-    /// v4 listener accepts, while a v6-only deployment still works via the fallback. An IP literal
-    /// resolves trivially to itself (no network, byte-identical to the old parse), so an
-    /// IP-addressed cluster is unchanged.
+    /// The lookup runs on tokio's blocking pool, and gets [`RESOLVE_TIMEOUT`], so nothing else has to wait for it.
     ///
     /// # Errors
     ///
-    /// Returns a [`ResolveError`] (naming the unresolvable `host:port`) when the OS resolver yields
-    /// NO address for the host, the lookup itself fails, OR the lookup exceeds [`RESOLVE_TIMEOUT`].
-    /// The caller MUST surface this loudly (a boot error or a logged dial failure) and NEVER silently
-    /// drop the peer: a dropped voter breaks quorum with no diagnostic.
-    pub async fn resolve<R: Runtime>(&self, rt: &R) -> Result<SocketAddr, ResolveError> {
-        // `(&str, u16)` is accepted by `lookup_host`: an IP literal resolves to itself (immediate, no
-        // network, byte-identical to the old parse), a DNS name goes through the OS resolver on
-        // tokio's blocking pool. Real I/O, so it belongs in this adapter, not the engine. Bound it by
-        // the Runtime timer seam so a wedged resolver cannot pin this (single-threaded) executor.
-        let lookup = tokio::net::lookup_host((self.host.as_str(), self.port));
-        let resolved = tokio::select! {
-            r = lookup => r,
+    /// If the system does not know any address, or does not say so in time. Whoever wants to reach the node should log
+    /// that: without this node there may be no majority.
+    pub async fn resolve<R: Runtime>(&self, rt: &R) -> Result<Vec<SocketAddr>, ResolveError> {
+        let failed = |cause: String| ResolveError {
+            host: self.host.clone(),
+            port: self.port,
+            cause,
+        };
+        let found = tokio::select! {
+            found = tokio::net::lookup_host((self.host.as_str(), self.port)) => {
+                found.map_err(|why| failed(why.to_string()))?
+            }
             () = rt.timer(RESOLVE_TIMEOUT) => {
-                return Err(ResolveError {
-                    host: self.host.clone(),
-                    port: self.port,
-                    cause: format!("the resolver did not answer within {RESOLVE_TIMEOUT:?}"),
-                });
+                let why = format!("the resolver did not answer within {RESOLVE_TIMEOUT:?}");
+                return Err(failed(why));
             }
         };
-        match resolved {
-            Ok(addrs) => Self::pick_addr(addrs).ok_or_else(|| ResolveError {
-                host: self.host.clone(),
-                port: self.port,
-                cause: "the resolver returned no addresses".to_owned(),
-            }),
-            Err(e) => Err(ResolveError {
-                host: self.host.clone(),
-                port: self.port,
-                cause: e.to_string(),
-            }),
+        let mut addresses: Vec<_> = found.collect();
+        if addresses.is_empty() {
+            return Err(failed("the resolver returned no addresses".to_owned()));
         }
+        addresses.sort_by_key(|address| !address.is_ipv4());
+        Ok(addresses)
     }
 
-    /// Pick the address to dial from the resolver's output: PREFER an IPv4 address when any exists,
-    /// else the FIRST address (L1). This avoids dialing `::1` at a v4-only listener (the common
-    /// localhost / default-`config.bind` case) while still working on a v6-only deployment.
-    fn pick_addr(addrs: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr> {
-        let mut first = None;
-        for addr in addrs {
-            if addr.is_ipv4() {
-                return Some(addr);
-            }
-            if first.is_none() {
-                first = Some(addr);
-            }
+    /// Connect to the node. If the host has several addresses, they are tried one after the other: a name often has one of
+    /// each kind, and the node listens at only one of them.
+    ///
+    /// # Errors
+    ///
+    /// [`BusError::Resolve`], or [`BusError::Unreachable`] if the node is at none of the addresses.
+    pub async fn connect<R: Runtime>(&self, rt: &R) -> Result<R::Stream, BusError<R::Error>> {
+        let addresses = self.resolve(rt).await.map_err(BusError::Resolve)?;
+        connect_to_one_of(rt, addresses).await
+    }
+}
+
+/// Connect to the first of these addresses at which somebody answers.
+async fn connect_to_one_of<R: Runtime>(
+    rt: &R,
+    addresses: Vec<SocketAddr>,
+) -> Result<R::Stream, BusError<R::Error>> {
+    let mut failed = Vec::new();
+    for address in addresses {
+        match open(rt, address).await {
+            Ok(stream) => return Ok(stream),
+            Err(why) => failed.push((address, why)),
         }
-        first
+    }
+    Err(BusError::Unreachable(failed))
+}
+
+/// Connect to this address, if the other side accepts that in time.
+async fn open<R: Runtime>(rt: &R, address: SocketAddr) -> Result<R::Stream, BusError<R::Error>> {
+    tokio::select! {
+        stream = rt.connect(address) => stream.map_err(BusError::Io),
+        () = rt.timer(CONNECT_TIMEOUT) => {
+            Err(BusError::NotInTime("accepted the connection", CONNECT_TIMEOUT))
+        }
     }
 }
 
@@ -221,6 +216,8 @@ pub enum BusError<E> {
     Secure(String),
     /// The peer has not done this in this time: "accepted the connection", for example.
     NotInTime(&'static str, Duration),
+    /// The peer is at none of the addresses that its host has. What went wrong with each of them.
+    Unreachable(Vec<(SocketAddr, BusError<E>)>),
 }
 
 impl<E: std::fmt::Display> std::fmt::Display for BusError<E> {
@@ -234,6 +231,17 @@ impl<E: std::fmt::Display> std::fmt::Display for BusError<E> {
             BusError::Secure(why) => f.write_str(why),
             BusError::NotInTime(what, time) => {
                 write!(f, "the other node has not {what} in {time:?}")
+            }
+            BusError::Unreachable(failed) => {
+                // Whoever logs this names the node anyway. With one address there is nothing to add.
+                if let [(_, why)] = &failed[..] {
+                    return write!(f, "{why}");
+                }
+                for (number, (address, why)) in failed.iter().enumerate() {
+                    let before = if number == 0 { "" } else { "; " };
+                    write!(f, "{before}{address}: {why}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -271,44 +279,19 @@ where
 {
     /// Open a PLAINTEXT connection to `addr` over the runtime seam (the default, byte-unchanged).
     pub async fn connect(rt: &R, addr: SocketAddr) -> Result<Self, BusError<R::Error>> {
-        let stream = Self::open(rt, addr).await?;
+        let stream = open(rt, addr).await?;
         Ok(Self {
             stream: BusStream::Runtime(stream),
             pending: Vec::new(),
         })
     }
 
-    /// The bare connection, if the other node accepts it in time.
-    async fn open(rt: &R, addr: SocketAddr) -> Result<R::Stream, BusError<R::Error>> {
-        tokio::select! {
-            stream = rt.connect(addr) => stream.map_err(BusError::Io),
-            () = rt.timer(CONNECT_TIMEOUT) => {
-                Err(BusError::NotInTime("accepted the connection", CONNECT_TIMEOUT))
-            }
-        }
-    }
-
-    /// Open a connection to a peer by its advertised [`PeerEndpoint`] (host + port), RESOLVING the
-    /// host FRESH on this call before dialing (k8s StatefulSet support).
-    ///
-    /// This is the reconnect-safe entry point: because the endpoint holds the HOSTNAME (not a
-    /// pre-resolved [`SocketAddr`]), every call re-runs DNS, so a restarted pod that kept its
-    /// hostname but got a NEW IP is dialed at its new address. A resolution failure is returned as a
-    /// [`BusError::Resolve`] (carrying the host:port), NEVER silently dropped. An IP-literal host
-    /// resolves to itself, so an IP-addressed peer dials byte-identically to [`PeerConn::connect`].
-    pub async fn connect_endpoint(
-        rt: &R,
-        endpoint: &PeerEndpoint,
-    ) -> Result<Self, BusError<R::Error>> {
-        let addr = endpoint.resolve(rt).await.map_err(BusError::Resolve)?;
-        Self::connect(rt, addr).await
-    }
-
     /// Open a connection to a peer by its advertised [`PeerEndpoint`], applying the optional cluster
     /// transport SECURITY (PROD-3): when `security` is `Some`, the dialed `TcpStream` is TLS-wrapped
     /// (if a connector is configured) and the shared-secret peer-authentication handshake runs
-    /// BEFORE any RAFTMSG byte; when `None`, this is byte-identical to [`Self::connect_endpoint`]
-    /// (plaintext over the runtime seam).
+    /// BEFORE any RAFTMSG byte; when `None`, the connection is plaintext over the runtime seam.
+    ///
+    /// The host is looked up anew every time: a pod that was started again has the same name, but another address.
     ///
     /// The secure path requires the runtime's `Stream` to be a tokio `TcpStream` (the production
     /// `TokioRuntime`), expressed by the `Into<tokio::net::TcpStream>` bound, because rustls wraps a
@@ -322,8 +305,7 @@ where
     where
         R::Stream: Into<tokio::net::TcpStream>,
     {
-        let addr = endpoint.resolve(rt).await.map_err(BusError::Resolve)?;
-        let raw = Self::open(rt, addr).await?;
+        let raw = endpoint.connect(rt).await?;
         let stream = match security {
             None => BusStream::Runtime(raw),
             Some(sec) => {
@@ -559,81 +541,54 @@ mod tests {
         assert!(parse_reply(b"*2\r\n").is_err());
     }
 
-    /// An IP-LITERAL endpoint resolves to itself, byte-identical to the old
-    /// `format!("{host}:{port}").parse::<SocketAddr>()` (so an IP-addressed cluster is unchanged).
-    /// `lookup_host` on an IP literal is immediate (no network), so the resolve completes without a
-    /// real DNS query.
+    /// An IP address is what it is, and `localhost` this machine. In both cases the IPv4 addresses come first.
     #[tokio::test(flavor = "current_thread")]
-    async fn resolve_accepts_ip_literal() {
+    async fn a_host_can_be_an_address_or_a_name() {
         let rt = TokioRuntime::new();
-        let ep = PeerEndpoint::new("127.0.0.1", 7001);
-        let addr = ep
-            .resolve(&rt)
-            .await
-            .expect("an IP literal must resolve to itself");
-        assert_eq!(addr, "127.0.0.1:7001".parse::<SocketAddr>().unwrap());
-        assert_eq!(addr.port(), 7001);
-        assert!(addr.ip().is_loopback());
-    }
-
-    /// A resolvable DNS HOSTNAME (`localhost`) resolves to a USABLE loopback `SocketAddr`. This is the
-    /// case the old IP-only `parse` SILENTLY dropped, so a StatefulSet (whose pods are addressed by
-    /// per-pod DNS names) could never form a cluster.
-    ///
-    /// L1: `localhost` is dual-stack on many hosts and glibc orders `::1` BEFORE `127.0.0.1`, but
-    /// [`PeerEndpoint::resolve`] PREFERS IPv4 when any v4 address exists, so a v4-only listener
-    /// (`config.bind` default) is dialed at a family it accepts. When a v4 address is present the
-    /// chosen address MUST be v4 (asserted below); on a v6-only host (no v4 record) it falls back to
-    /// v6, so we accept either family but require a usable loopback.
-    #[tokio::test(flavor = "current_thread")]
-    async fn resolve_accepts_dns_hostname() {
-        let rt = TokioRuntime::new();
-        let ep = PeerEndpoint::new("localhost", 7001);
-        let addr = ep
-            .resolve(&rt)
-            .await
-            .expect("localhost must resolve to a loopback address");
-        assert_eq!(addr.port(), 7001);
-        assert!(
-            addr.ip().is_loopback(),
-            "localhost should resolve to a loopback ip, got {addr}"
-        );
-        // If localhost has ANY v4 record (the overwhelmingly common case), resolve MUST pick the v4
-        // one so a v4-only listener is not dialed via ::1 (L1). Probe the raw resolver for whether a
-        // v4 record exists; only then is the v4-preference assertion meaningful (a v6-only host has
-        // no v4 to prefer).
-        let has_v4 = tokio::net::lookup_host(("localhost", 7001u16))
-            .await
-            .expect("localhost must resolve")
-            .any(|a| a.is_ipv4());
-        if has_v4 {
-            assert!(
-                addr.is_ipv4(),
-                "with a v4 record available, resolve must prefer v4 (L1), got {addr}"
-            );
+        for host in ["127.0.0.1", "::1"] {
+            let addresses = PeerEndpoint::new(host, 7001).resolve(&rt).await.unwrap();
+            assert_eq!(addresses, [SocketAddr::new(host.parse().unwrap(), 7001)]);
         }
+        let addresses = PeerEndpoint::new("localhost", 7001).resolve(&rt).await;
+        let addresses = addresses.expect("this machine does not know localhost");
+        assert!(
+            addresses
+                .iter()
+                .all(|address| address.ip().is_loopback() && address.port() == 7001),
+            "{addresses:?}"
+        );
+        assert!(
+            addresses.is_sorted_by_key(|address| !address.is_ipv4()),
+            "{addresses:?}"
+        );
     }
 
-    /// L1 unit: [`PeerEndpoint::pick_addr`] PREFERS an IPv4 address even when a v6 address comes
-    /// FIRST (the glibc `localhost` ordering), and falls back to the first address on a v6-only set.
-    #[test]
-    fn pick_addr_prefers_ipv4() {
-        let v6: SocketAddr = "[::1]:7001".parse().unwrap();
-        let v4: SocketAddr = "127.0.0.1:7001".parse().unwrap();
-        // v6 first (the RFC 3484 localhost order), v4 second: must still pick v4.
-        assert_eq!(
-            PeerEndpoint::pick_addr([v6, v4].into_iter()),
-            Some(v4),
-            "an IPv4 address must be preferred even when a v6 address is first"
+    /// The name of a node often has an IPv4 and an IPv6 address, while the node listens at only one of them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_node_may_be_at_any_address_of_its_name() {
+        let rt = TokioRuntime::new();
+        let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = node.local_addr().map(|address| (node, address)).unwrap();
+        // Nobody listens at port 1.
+        let nobody: Vec<SocketAddr> = ["127.0.0.1:1", "[::1]:1"]
+            .map(|a| a.parse().unwrap())
+            .into();
+        let addresses = [&nobody[..], &[node.1]].concat();
+        let stream = connect_to_one_of(&rt, addresses).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), node.1);
+
+        // If it is nowhere, the log says what was tried.
+        let why = connect_to_one_of(&rt, nobody.clone()).await.unwrap_err();
+        let why = why.to_string();
+        assert!(
+            why.starts_with("127.0.0.1:1: ") && why.contains("; [::1]:1: "),
+            "{why}"
         );
-        // v6-only: fall back to the (first) v6 address so a v6-only deployment still dials.
-        assert_eq!(
-            PeerEndpoint::pick_addr([v6].into_iter()),
-            Some(v6),
-            "a v6-only set must fall back to the v6 address"
-        );
-        // Empty: no address.
-        assert_eq!(PeerEndpoint::pick_addr(std::iter::empty()), None);
+        // The log names the node itself. So a single address says nothing new.
+        let why = connect_to_one_of(&rt, nobody[..1].to_vec())
+            .await
+            .unwrap_err();
+        assert!(!why.to_string().contains("127.0.0.1"), "{why}");
     }
 
     /// An UNRESOLVABLE host yields a CLEAR `Err` (not a silent `None` / dropped peer). The error

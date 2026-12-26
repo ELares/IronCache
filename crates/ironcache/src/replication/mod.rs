@@ -50,7 +50,6 @@ use ironcache_runtime::{Runtime as _, SecureStream, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{ScanCursor, UnixMillis};
 use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 use tokio::task::yield_now;
 use tokio::time::timeout;
 
@@ -229,10 +228,8 @@ async fn dial(
     security: Option<&ClusterSecurity>,
 ) -> io::Result<SecureStream> {
     let endpoint = PeerEndpoint::new(node.host.clone(), listener::port_for(node.port));
-    let address = endpoint.resolve(&TokioRuntime::new()).await;
-    let address = address.map_err(io::Error::other)?;
-    let mut tcp = in_time(PATIENCE, TcpStream::connect(address)).await?;
-    tcp.set_nodelay(true)?;
+    let connected = endpoint.connect(&TokioRuntime::new()).await;
+    let mut tcp = connected.map_err(|why| io::Error::other(why.to_string()))?;
     tcp.write_all(&preamble.to_bytes()).await?;
     match security {
         Some(security) => security.dial(tcp).await,

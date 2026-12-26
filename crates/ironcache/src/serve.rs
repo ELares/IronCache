@@ -592,6 +592,12 @@ pub fn run_server_observed(
         let n = config.shards.max(1);
         let base = config.port;
         let host = shard_owner_announce_host(config.bind);
+        if config.bind.is_unspecified() {
+            tracing::warn!(
+                "clients are told to find the shards at {host}, which only works on this machine: for others, set bind to \
+                 the address that they use"
+            );
+        }
         let nodes: Vec<(ironcache_cluster::NodeEntry, Vec<[u16; 2]>)> = (0..n)
             .map(|i| {
                 let [start, end_excl] = ironcache_server::route::shard_slot_range(i, n);

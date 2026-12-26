@@ -714,17 +714,25 @@ pub(crate) async fn learn_or_synth_meet_id(host: &str, port: u16) -> String {
     // H1: `resolve` is now ASYNC (getaddrinfo on tokio's blocking pool, bounded by RESOLVE_TIMEOUT
     // via the Runtime timer seam), so a wedged resolver can never freeze THIS serve task; it is
     // awaited with the same `rt` that bounds the id fetch below.
-    let Ok(addr) = ironcache_clusterbus::PeerEndpoint::new(host, port)
+    let Ok(addresses) = ironcache_clusterbus::PeerEndpoint::new(host, port)
         .resolve(&rt)
         .await
     else {
         return synth();
     };
+    let asked = async {
+        for address in addresses {
+            if let Ok(id) = ironcache_clusterbus::peer_node_id(&rt, address).await {
+                return Some(id);
+            }
+        }
+        None
+    };
     // Bound the fetch: whichever of the fetch or the timer completes first wins. The timer is the
     // sanctioned time seam (no `std::time` / `tokio::time` directly), matching the adapter's
     // FORWARD_TIMEOUT shape.
     let learned = tokio::select! {
-        r = ironcache_clusterbus::peer_node_id(&rt, addr) => r.ok(),
+        id = asked => id,
         () = rt.timer(MEET_ID_FETCH_TIMEOUT) => None,
     };
     match learned {
