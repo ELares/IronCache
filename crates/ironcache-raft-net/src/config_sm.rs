@@ -52,7 +52,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironcache_cluster::{NodeEntry, SHORTEST_PATIENCE, SlotMap};
+use ironcache_cluster::{CLUSTER_SLOTS, NodeEntry, SHORTEST_PATIENCE, SlotMap};
 use ironcache_raft::{ConfigCmd, EntryPayload, FoundingNode, LogEntry, NodeId, StateMachine};
 
 use crate::node_id_from_announce;
@@ -181,6 +181,7 @@ impl StateMachine for ConfigSm {
         // committed order never produces a spurious error (AddNode precedes any reference to
         // the node; ownership is moved away before a RemoveNode).
         match cmd {
+            _ if !has_real_slots(cmd) => {}
             ConfigCmd::Form { nodes } => {
                 // Whatever else has been decided was decided about a cluster that exists already.
                 if self.epoch == 1 {
@@ -371,6 +372,20 @@ impl StateMachine for ConfigSm {
     fn address_of(&self, node: NodeId) -> Option<(String, u16)> {
         let node = self.map.find_node(|id| node_id_from_announce(id) == node)?;
         Some((node.host.into(), node.port))
+    }
+}
+
+/// Whether all these slots exist. Where a command gives slots to a node, the map itself leaves out the ones that do not.
+fn has_real_slots(cmd: &ConfigCmd) -> bool {
+    let is_real = |slot: &u16| *slot < CLUSTER_SLOTS;
+    match cmd {
+        ConfigCmd::SetSlotMigrating { slot, .. }
+        | ConfigCmd::SetSlotImporting { slot, .. }
+        | ConfigCmd::SetSlotStable { slot } => is_real(slot),
+        ConfigCmd::UnassignSlots { slots }
+        | ConfigCmd::AssignReplica { slots, .. }
+        | ConfigCmd::PromoteReplica { slots, .. } => slots.iter().all(is_real),
+        _ => true,
     }
 }
 
@@ -816,6 +831,44 @@ mod tests {
             assert_eq!(shared.migration_state(4), MigrationState::Importing);
             assert_eq!(shared.moved_target(2), None);
         }
+    }
+
+    #[test]
+    fn nothing_happens_to_slots_that_do_not_exist() {
+        let map = empty();
+        let mut sm = ConfigSm::new(Arc::clone(&map));
+        apply_all(&mut sm, 1, &[add(ID1, 7001), assign(ID0, &[0, 16_383])]);
+        let before = map.serialize_committed();
+        let slot = 16_384;
+        let (src, dest) = (ID1.to_owned(), ID0.to_owned());
+        let commands = [
+            ConfigCmd::SetSlotMigrating {
+                slot,
+                dest: src.clone(),
+            },
+            ConfigCmd::SetSlotImporting { slot, src, dest },
+            ConfigCmd::SetSlotStable { slot },
+            ConfigCmd::UnassignSlots {
+                slots: vec![slot, u16::MAX],
+            },
+            assign(ID1, &[slot]),
+            ConfigCmd::SetSlotOwner {
+                slot,
+                node: ID1.to_owned(),
+            },
+            ConfigCmd::AssignReplica {
+                node: ID1.to_owned(),
+                slots: vec![slot],
+            },
+            ConfigCmd::PromoteReplica {
+                slots: vec![slot],
+                new_primary: ID1.to_owned(),
+            },
+        ];
+        apply_all(&mut sm, 3, &commands);
+        // They only count, like every entry.
+        assert_eq!(map.current_epoch(), 10);
+        assert!(map.serialize_committed()[8..] == before[8..]);
     }
 
     /// In its last run ID0 was the primary of ID1. This is its run number 2, and it has caught up.

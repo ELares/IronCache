@@ -1249,6 +1249,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             self.quorum_contact.insert(from, now);
             // Advance this peer's replicated/next markers. Take the MAX so a delayed
             // or duplicated older success can never rewind an already-higher marker.
+            // Nobody has more of this log than its leader.
+            let match_index = match_index.min(self.storage.last_log_index());
             let m = self.match_index.entry(from).or_insert(0);
             *m = (*m).max(match_index);
             let mi = *m;
@@ -2222,6 +2224,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // complete, so drop its per-follower progress. Advance its markers to the echoed
         // index (MAX-guarded against a reordered older reply), then continue with the tail.
         self.snapshot_next_offset.remove(&from);
+        let installed_index = installed_index.min(self.storage.last_log_index());
         let m = self.match_index.entry(from).or_insert(0);
         *m = (*m).max(installed_index);
         let mi = *m;

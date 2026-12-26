@@ -99,6 +99,10 @@ const PROPOSE_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// cheap no-op so a follower pays almost nothing for it.
 const MEMBERSHIP_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
+/// No other node can be ahead by more terms than this. Each election takes about a second and begins one new term, so this
+/// is enough for a hundred years.
+const MOST_TERMS_AHEAD: u64 = 1 << 32;
+
 pub mod codec;
 pub use codec::{decode_raft_msg, encode_raft_msg};
 
@@ -823,6 +827,10 @@ where
         let mut word = None;
         match event {
             Event::Inbound { from, msg, times } => {
+                let most = self.raft.current_term().saturating_add(MOST_TERMS_AHEAD);
+                if codec::term_of(&msg).is_some_and(|term| term > most) {
+                    return None;
+                }
                 // Nothing is kept of strangers.
                 if self.is_member(from) {
                     if let Some(times) = &times {
@@ -1806,6 +1814,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::rc::Rc;
 
+    use crate::codec::MOST;
     use ironcache_clusterbus::encode_command;
     use ironcache_raft::{ConfigCmd, FoundingNode, MembershipChange, RaftMsg};
 
@@ -1847,7 +1856,7 @@ mod tests {
             vote_granted: true,
         });
         assert_round_trips(&RaftMsg::RequestVoteResp {
-            term: u64::MAX,
+            term: MOST,
             vote_granted: false,
         });
 
@@ -1859,17 +1868,17 @@ mod tests {
             last_log_term: 6,
         });
         assert_round_trips(&RaftMsg::PreVote {
-            term: u64::MAX,
+            term: MOST,
             candidate: NodeId(u64::MAX),
-            last_log_index: u64::MAX,
-            last_log_term: u64::MAX,
+            last_log_index: MOST,
+            last_log_term: MOST,
         });
         assert_round_trips(&RaftMsg::PreVoteResp {
             term: 7,
             vote_granted: true,
         });
         assert_round_trips(&RaftMsg::PreVoteResp {
-            term: u64::MAX,
+            term: MOST,
             vote_granted: false,
         });
 
@@ -1882,7 +1891,7 @@ mod tests {
         assert_round_trips(&RaftMsg::AppendEntriesResp {
             term: 11,
             success: false,
-            match_index: u64::MAX,
+            match_index: MOST,
         });
 
         // Propose with each payload kind.
@@ -1942,7 +1951,7 @@ mod tests {
         // every ConfigCmd shape inside a Config payload. This is the field most
         // likely to be mis-framed, so cover the whole payload taxonomy here.
         assert_round_trips(&RaftMsg::AppendEntries {
-            term: 8,
+            term: 12,
             leader: NodeId(3),
             prev_log_index: 4,
             prev_log_term: 5,
@@ -1956,10 +1965,10 @@ mod tests {
         // byte-for-byte (the snapshot data is the field most likely to be mis-framed, so
         // cover the length-prefixed blob edges).
         assert_round_trips(&RaftMsg::InstallSnapshot {
-            term: 0,
+            term: 1,
             leader_id: NodeId(0),
-            last_included_index: 0,
-            last_included_term: 0,
+            last_included_index: 1,
+            last_included_term: 1,
             offset: 0,
             data: vec![],
             // A zero-length snapshot installs in one empty `done` chunk.
@@ -1982,10 +1991,10 @@ mod tests {
             learners: [NodeId(9)].into_iter().collect(),
         });
         assert_round_trips(&RaftMsg::InstallSnapshot {
-            term: u64::MAX,
+            term: MOST,
             leader_id: NodeId(u64::MAX),
-            last_included_index: u64::MAX,
-            last_included_term: u64::MAX,
+            last_included_index: MOST,
+            last_included_term: MOST,
             offset: u64::MAX,
             data: vec![7; 128],
             done: true,
@@ -2003,8 +2012,8 @@ mod tests {
             next_offset: 0,
         });
         assert_round_trips(&RaftMsg::InstallSnapshotResp {
-            term: u64::MAX,
-            last_included_index: u64::MAX,
+            term: MOST,
+            last_included_index: MOST,
             installed: true,
             next_offset: u64::MAX,
         });
@@ -2213,27 +2222,27 @@ mod tests {
             // payload, exercising the new wire discriminant + the one-NodeId tail.
             LogEntry {
                 term: 11,
-                index: 26,
+                index: 27,
                 payload: EntryPayload::ConfigChange(MembershipChange::AddVoter(NodeId(5))),
             },
             LogEntry {
                 term: 11,
-                index: 27,
+                index: 28,
                 payload: EntryPayload::ConfigChange(MembershipChange::RemoveVoter(NodeId(3))),
             },
             LogEntry {
                 term: 12,
-                index: 28,
+                index: 29,
                 payload: EntryPayload::ConfigChange(MembershipChange::AddLearner(NodeId(8))),
             },
             LogEntry {
                 term: 12,
-                index: 29,
+                index: 30,
                 payload: EntryPayload::ConfigChange(MembershipChange::PromoteLearner(NodeId(8))),
             },
             LogEntry {
                 term: 12,
-                index: 30,
+                index: 31,
                 payload: EntryPayload::ConfigChange(MembershipChange::RemoveLearner(NodeId(8))),
             },
         ]
