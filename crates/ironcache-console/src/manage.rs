@@ -27,7 +27,8 @@
 //! bounded (a non-empty argv, a per-arg length cap, and a total-bytes cap). The
 //! SCAN browser caps the page size and the pattern length and uses `SCAN` (never
 //! `KEYS`). Every node operation inherits [`NodeClient`]'s per-op timeout, so a
-//! hung node surfaces a `502` promptly rather than hanging the responder.
+//! hung node surfaces a `502` promptly rather than hanging the responder. What can
+//! take longer by its nature gets [`LONG`].
 //!
 //! ## Determinism (ADR-0003)
 //!
@@ -35,11 +36,19 @@
 //! nondeterminism is the bounded node I/O, which goes through the runtime timer
 //! seam inside [`NodeClient`].
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::api::ApiResponse;
 use crate::node::{NodeClient, NodeError};
 use crate::resp::RespValue;
+
+/// So long a command may take that changes the cluster, or that saves. The nodes
+/// have to agree to a change, and may have to elect a leader before that; and a
+/// node that is to be let in is asked who it is. If the console gave up earlier,
+/// nobody would hear what is wrong, or that the change was made all the same.
+const LONG: Duration = Duration::from_secs(30);
 
 /// The default `SCAN COUNT` hint when the request omits `?count=`. Used by the
 /// HTTP dispatch when the query has no `count` parameter.
@@ -189,7 +198,7 @@ pub struct MeetBody {
 /// (`CLUSTER FORGET node-id`). DESTRUCTIVE, so `confirm` must ECHO the exact `node_id`
 /// being forgotten (the "type the target to confirm" pattern): an operator cannot
 /// forget the wrong node by a stray POST, and the engine still validates that the id
-/// exists / is not self.
+/// exists and that the node has no slots any more.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ForgetBody {
     /// The 40-hex node id to forget (no CR/LF).
@@ -629,7 +638,8 @@ pub async fn cluster_failover(client: &mut NodeClient, body: &FailoverBody) -> A
             "destructive action: re-send with {\"confirm\":\"FAILOVER\"} to trigger a failover",
         );
     }
-    let reply = match client.command(&[b"CLUSTER", b"FAILOVER"]).await {
+    let failover: &[&[u8]] = &[b"CLUSTER", b"FAILOVER"];
+    let reply = match client.command_within(LONG, failover).await {
         Ok(r) => r,
         Err(e) => return node_error_response(&e),
     };
@@ -674,7 +684,8 @@ pub async fn cluster_rebalance_apply(
             "destructive action: re-send with {\"confirm\":\"REBALANCE\"} to arm a rebalance",
         );
     }
-    let reply = match client.command(&[b"CLUSTER", b"REBALANCE", b"APPLY"]).await {
+    let apply: &[&[u8]] = &[b"CLUSTER", b"REBALANCE", b"APPLY"];
+    let reply = match client.command_within(LONG, apply).await {
         Ok(r) => r,
         Err(e) => return node_error_response(&e),
     };
@@ -708,10 +719,8 @@ pub async fn cluster_meet(client: &mut NodeClient, body: &MeetBody) -> ApiRespon
     let port = body.port.to_string();
     // Send the TRIMMED host (we validated on the trim), so a stray space does not reach
     // the engine as part of the address and earn a confusing rejection.
-    let reply = match client
-        .command(&[b"CLUSTER", b"MEET", host.as_bytes(), port.as_bytes()])
-        .await
-    {
+    let meet: &[&[u8]] = &[b"CLUSTER", b"MEET", host.as_bytes(), port.as_bytes()];
+    let reply = match client.command_within(LONG, meet).await {
         Ok(r) => r,
         Err(e) => return node_error_response(&e),
     };
@@ -720,8 +729,8 @@ pub async fn cluster_meet(client: &mut NodeClient, body: &MeetBody) -> ApiRespon
 
 /// `POST /api/cluster/forget` (#361): remove a node via `CLUSTER FORGET node-id`.
 /// DESTRUCTIVE: `confirm` must ECHO the `node_id` (so a stray POST cannot forget the
-/// wrong node); the engine still rejects forgetting self / an unknown id. Admin-tier +
-/// audit-logged.
+/// wrong node); the engine still rejects an unknown id, and a node that has slots.
+/// Admin-tier + audit-logged.
 ///
 /// # Errors
 ///
@@ -737,10 +746,8 @@ pub async fn cluster_forget(client: &mut NodeClient, body: &ForgetBody) -> ApiRe
             "destructive action: set confirm to the exact node_id being forgotten",
         );
     }
-    let reply = match client
-        .command(&[b"CLUSTER", b"FORGET", node_id.as_bytes()])
-        .await
-    {
+    let forget: &[&[u8]] = &[b"CLUSTER", b"FORGET", node_id.as_bytes()];
+    let reply = match client.command_within(LONG, forget).await {
         Ok(r) => r,
         Err(e) => return node_error_response(&e),
     };
@@ -770,7 +777,7 @@ pub async fn cluster_setslot(client: &mut NodeClient, body: &SetslotBody) -> Api
         Err(msg) => return ApiResponse::bad_request(msg),
     };
     let argv: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-    let reply = match client.command(&argv).await {
+    let reply = match client.command_within(LONG, &argv).await {
         Ok(r) => r,
         Err(e) => return node_error_response(&e),
     };
@@ -1176,8 +1183,9 @@ pub async fn run_command(client: &mut NodeClient, body: &CommandBody) -> ApiResp
     );
     let arg_refs: Vec<&[u8]> = body.args.iter().map(String::as_bytes).collect();
     // A node `-ERR` reply must be SHOWN (not turned into a 502), so call the inner
-    // command and special-case the Command error into a rendered error reply.
-    match client.command(&arg_refs).await {
+    // command and special-case the Command error into a rendered error reply. Any
+    // command can stand there, also one that takes longer.
+    match client.command_within(LONG, &arg_refs).await {
         Ok(reply) => ApiResponse::ok(&CommandResponse {
             ok: true,
             command: command_name,
@@ -1438,7 +1446,7 @@ pub async fn persistence_get(client: &mut NodeClient) -> ApiResponse {
 /// Returns a `502` on a node error.
 pub async fn persistence_save(client: &mut NodeClient, body: &SaveBody) -> ApiResponse {
     let cmd: &[u8] = if body.background { b"BGSAVE" } else { b"SAVE" };
-    let reply = match client.command(&[cmd]).await {
+    let reply = match client.command_within(LONG, &[cmd]).await {
         Ok(r) => r,
         Err(e) => return node_error_response(&e),
     };

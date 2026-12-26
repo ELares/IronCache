@@ -9,7 +9,8 @@
 //! * the connect (TCP, and the TLS handshake when enabled) is wrapped in a
 //!   `connect_timeout`, and
 //! * EVERY operation (write the command + read one complete reply) is wrapped in
-//!   an `op_timeout`.
+//!   an `op_timeout`, or in a longer limit if whoever sends the command says so
+//!   ([`NodeClient::command_within`]).
 //!
 //! The read bound is load-bearing: a node that accepts a command but never
 //! replies must surface a [`NodeError::Timeout`] PROMPTLY, never hang the poll
@@ -301,10 +302,24 @@ impl NodeClient {
     /// [`NodeError::Protocol`] on transport / parse faults, or
     /// [`NodeError::Command`] on a `-ERR` reply.
     pub async fn command(&mut self, args: &[&[u8]]) -> Result<RespValue, NodeError> {
-        let op_timeout = self.op_timeout;
-        tokio::time::timeout(op_timeout, self.command_inner(args))
+        self.command_within(self.op_timeout, args).await
+    }
+
+    /// The same as [`Self::command`] for a command that may take longer than
+    /// others. It never gets less time than those.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`Self::command`].
+    pub async fn command_within(
+        &mut self,
+        limit: Duration,
+        args: &[&[u8]],
+    ) -> Result<RespValue, NodeError> {
+        let limit = limit.max(self.op_timeout);
+        tokio::time::timeout(limit, self.command_inner(args))
             .await
-            .map_err(|_| NodeError::Timeout(op_timeout))?
+            .map_err(|_| NodeError::Timeout(limit))?
     }
 
     /// The unbounded body of [`Self::command`]; the caller wraps it in the op
