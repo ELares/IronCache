@@ -361,16 +361,11 @@ impl Heard {
         self.served = self.served.max(at);
     }
 
-    /// The patience that this node reckons with: the shortest that it knows of. If the nodes have different
-    /// settings, a primary must not go on for longer than the leader waits.
-    fn shortest(&self, own: Duration, nodes: impl Iterator<Item = NodeId>) -> Duration {
-        if self.leads.is_some() {
-            nodes
-                .filter_map(|node| self.patience.get(&node).copied())
-                .fold(own, Duration::min)
-        } else {
-            self.told.map_or(own, |told| told.min(own))
-        }
+    /// The patience that this node reckons with: the shortest that it has heard of. If the nodes have different
+    /// settings, a primary must not go on for longer than the leader waits, also if that is another one by now.
+    fn shortest(&self, own: Duration) -> Duration {
+        let heard = self.patience.values().chain(&self.told);
+        heard.copied().fold(own, Duration::min)
     }
 
     /// For how long a replica still has to wait before it may take the place of `primary` on its own. `None`:
@@ -466,11 +461,7 @@ where
         }
 
         if let Some(own) = self.patience {
-            let nodes = voters.iter().chain(raft.learners()).copied();
-            let left = self
-                .heard
-                .shortest(own, nodes)
-                .saturating_sub(STOPS_EARLIER);
+            let left = heard.shortest(own).saturating_sub(STOPS_EARLIER);
             let served = self.heard.served.filter(|_| !self.is_being_replaced());
             self.contact
                 .lasts_until(served.map(|at| at.saturating_add(left)));
@@ -512,8 +503,7 @@ where
         }
         let own = self.patience.unwrap_or(Duration::MAX);
         let patience = if self.raft.is_leader() {
-            let nodes = self.raft.voters().iter().chain(self.raft.learners());
-            heard.shortest(own, nodes.copied())
+            heard.shortest(own)
         } else {
             own
         };

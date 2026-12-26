@@ -697,7 +697,8 @@ fn one_of_two_voters_can_go_on_alone_but_not_after_it_has_heard_of_its_end() {
                 assert!(made.serves(0), "{}", made.history.join("\n"));
             }
             made.thaw(1);
-            made.until("everybody is well again", Made::is_well);
+            // If it was the leader it gives that up first, so there may be an election.
+            made.go_on_for(SECOND * 5);
             made.until("the leader is back", |made| made.leads(0) || made.leads(1));
             made.go_on_for(SECOND);
 
@@ -708,7 +709,8 @@ fn one_of_two_voters_can_go_on_alone_but_not_after_it_has_heard_of_its_end() {
             let failover = made.takeover(1, false).unwrap();
             drop(made.propose(leader, failover));
             made.go_on_for(SECOND / 2);
-            assert!(!made.serves(0) && made.owner == Some(0));
+            let is_cut_short = !made.serves(0) && made.owner == Some(0);
+            assert!(is_cut_short, "{}", made.history.join("\n"));
             made.repair();
             made.until("it is replaced", has_lost_its_place);
             made.until("everybody is well again", Made::is_well);
