@@ -21,8 +21,8 @@
 //!
 //! - [`SetTerm`](Record::SetTerm) from [`set_current_term`](RaftStorage::set_current_term)
 //! - [`SetVote`](Record::SetVote) from [`set_voted_for`](RaftStorage::set_voted_for)
-//! - [`AppendEntry`](Record::AppendEntry) from [`append`](RaftStorage::append) and from
-//!   [`append_entries`](RaftStorage::append_entries) (one record per entry)
+//! - [`Append`](Record::Append) from [`append`](RaftStorage::append) and from
+//!   [`append_entries`](RaftStorage::append_entries) (one record for all of them)
 //! - [`Truncate`](Record::Truncate) from [`truncate_from`](RaftStorage::truncate_from)
 //!
 //! A log is never rewritten in place: a `truncate_from` is itself an APPENDED record
@@ -35,8 +35,10 @@
 //! Each record is length-delimited and checksummed so a partially-written trailing
 //! record (a "torn write": the process or machine died mid-append, after the length
 //! went down but before the body was fully flushed) is DETECTED and dropped on replay
-//! rather than mis-decoded into a fabricated state. Anything else that is wrong with the files is
-//! an error, since a node must not go on without what it has confirmed. The frame is:
+//! rather than mis-decoded into a fabricated state. Every write is one record, and the next one only
+//! begins when it is on the disk. So only the last one can be torn, and if anything comes after a
+//! broken record, that one is damaged. Damage is an error, like anything else that is wrong with the
+//! files, since a node must not go on without what it has confirmed. The frame is:
 //!
 //! ```text
 //!   [ u32 body_len ][ u32 crc32(body) ][ body_len bytes of body ]
@@ -54,8 +56,8 @@
 //!
 //! Every mutating method appends its record(s) and `fsync`s (`File::sync_all`) the file
 //! BEFORE returning and BEFORE the mirror read paths can observe the change as durable,
-//! exactly the Figure 2 ordering. `append_entries` batches all its records into a SINGLE
-//! fsync (one stable-storage barrier for the whole AppendEntries RPC). This blocks the
+//! exactly the Figure 2 ordering. `append_entries` has a SINGLE fsync for all its entries
+//! (one stable-storage barrier for the whole AppendEntries RPC). This blocks the
 //! caller until the data is on stable storage; that caller is the single Raft
 //! control-plane task (`ironcache-raft-net`'s run loop), NOT a data-path request, so the
 //! latency is acceptable and is the price of correctness.
@@ -75,7 +77,7 @@ use crate::entry::{
 // codec's message discriminants; these tag a PERSISTED MUTATION, not a wire message.
 const REC_SET_TERM: u8 = 1;
 const REC_SET_VOTE: u8 = 2;
-const REC_APPEND_ENTRY: u8 = 3;
+const REC_APPEND: u8 = 3;
 const REC_TRUNCATE: u8 = 4;
 
 // The fixed frame header: a u32 body length followed by a u32 CRC of the body.
@@ -126,8 +128,9 @@ enum Record {
     SetTerm(u64),
     /// `set_voted_for(v)`: the new persisted vote for the current term (`None` clears).
     SetVote(Option<NodeId>),
-    /// `append(entry)` / one element of `append_entries`: append this entry to the log.
-    AppendEntry(LogEntry),
+    /// `append(entry)` / `append_entries(entries)`: append these entries to the log. Older versions
+    /// have written each of them on its own.
+    Append(Vec<LogEntry>),
     /// `truncate_from(index)`: drop every log entry with `entry.index >= index`.
     Truncate(u64),
 }
@@ -152,9 +155,11 @@ fn encode_body(record: &Record) -> Vec<u8> {
                 }
             }
         }
-        Record::AppendEntry(entry) => {
-            out.push(REC_APPEND_ENTRY);
-            put_entry(&mut out, entry);
+        Record::Append(entries) => {
+            out.push(REC_APPEND);
+            for entry in entries {
+                put_entry(&mut out, entry);
+            }
         }
         Record::Truncate(index) => {
             out.push(REC_TRUNCATE);
@@ -202,7 +207,13 @@ fn decode_body(body: &[u8]) -> Option<Record> {
             };
             Record::SetVote(vote)
         }
-        REC_APPEND_ENTRY => Record::AppendEntry(get_entry(&mut cur)?),
+        REC_APPEND => {
+            let mut entries = vec![get_entry(&mut cur)?];
+            while !cur.at_end() {
+                entries.push(get_entry(&mut cur)?);
+            }
+            Record::Append(entries)
+        }
         REC_TRUNCATE => Record::Truncate(cur.u64()?),
         _ => return None,
     };
@@ -282,10 +293,10 @@ impl Mirror {
             // `apply` caller) is always at-or-above `start()`, so the guard is inert there
             // and the threshold-0 / no-sidecar path stays byte-identical (start() == 1, so
             // nothing is ever dropped).
-            Record::AppendEntry(entry) => {
-                if entry.index >= self.start() {
-                    self.log.push(entry);
-                }
+            Record::Append(entries) => {
+                let start = self.start();
+                self.log
+                    .extend(entries.into_iter().filter(|entry| entry.index >= start));
             }
             Record::Truncate(index) => {
                 // Drop entries with entry.index >= index. index at/below the compacted
@@ -409,6 +420,12 @@ impl FileStorage {
         // If a torn / partial tail was found, physically truncate the file to the last
         // good offset so future appends are clean and a re-open sees no torn record.
         if good_len < bytes.len() {
+            tracing::warn!(
+                path = %path.display(),
+                at = good_len,
+                bytes = bytes.len() - good_len,
+                "the last write to the cluster's log did not come to its end, so it does not count"
+            );
             file.set_len(good_len as u64)?;
             file.sync_all()?;
         }
@@ -494,11 +511,12 @@ impl FileStorage {
         // surviving entries. This is the ONE place the append-only file is rewritten; it
         // is safe because the snapshot already holds the dropped prefix and the rewrite
         // is atomic (tmp + rename).
-        let mut records: Vec<Record> = Vec::with_capacity(self.mirror.log.len() + 2);
-        records.push(Record::SetTerm(self.mirror.current_term));
-        records.push(Record::SetVote(self.mirror.voted_for));
-        for entry in &self.mirror.log {
-            records.push(Record::AppendEntry(entry.clone()));
+        let mut records = vec![
+            Record::SetTerm(self.mirror.current_term),
+            Record::SetVote(self.mirror.voted_for),
+        ];
+        if !self.mirror.log.is_empty() {
+            records.push(Record::Append(self.mirror.log.clone()));
         }
         let mut buf = Vec::new();
         for record in &records {
@@ -547,26 +565,6 @@ impl FileStorage {
         self.mirror.apply(record);
         Ok(())
     }
-
-    /// Append several framed records, then a SINGLE fsync, then apply them all to the
-    /// mirror. One stable-storage barrier for the whole batch (used by
-    /// [`append_entries`](RaftStorage::append_entries): one AppendEntries RPC = one
-    /// fsync).
-    fn append_records(&mut self, records: Vec<Record>) -> io::Result<()> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let mut buf = Vec::new();
-        for record in &records {
-            buf.extend_from_slice(&encode_frame(record));
-        }
-        self.file.write_all(&buf)?;
-        self.file.sync_all()?;
-        for record in records {
-            self.mirror.apply(record);
-        }
-        Ok(())
-    }
 }
 
 /// Replay raw log-file bytes into `mirror` (pre-seeded with the recovered
@@ -584,41 +582,55 @@ fn replay_into(mut mirror: Mirror, bytes: &[u8]) -> io::Result<(Mirror, usize)> 
             let why = format!("it has a record of a later version at byte {at}");
             return Err(damaged(why));
         };
-        if let Record::AppendEntry(entry) = &record {
-            let next = mirror.start() + mirror.log.len() as u64;
-            if entry.index >= mirror.start() && entry.index != next {
-                let why = format!("entry {next} is neither in it nor in the snapshot beside it");
-                return Err(damaged(why));
+        if let Record::Append(entries) = &record {
+            let mut next = mirror.start() + mirror.log.len() as u64;
+            for entry in entries {
+                if entry.index >= mirror.start() {
+                    if entry.index != next {
+                        let why =
+                            format!("entry {next} is neither in it nor in the snapshot beside it");
+                        return Err(damaged(why));
+                    }
+                    next += 1;
+                }
             }
         }
         mirror.apply(record);
         at += FRAME_HEADER_LEN + body.len();
     }
-    if !is_unfinished(bytes, at) {
+    if at < bytes.len() && !is_unfinished(bytes, at) {
         return Err(damaged(format!("it is damaged at byte {at}")));
     }
     Ok((mirror, at))
 }
 
 /// Whether what begins at `at`, where there is no record, can come from a write that did not come
-/// to its end, because the machine went down. The end of the file is missing then, or a sector has
-/// nothing but zeros. This does not count: nobody has heard of it, since the node says nothing
-/// before all of it is written.
+/// to its end, because the machine went down. This does not count: nobody has heard of it, since the
+/// node says nothing before all of it is written.
+///
+/// A part of it is missing then: the end of the file, or a sector, which has nothing but zeros. And
+/// nothing comes after it. Only damage to the very last record can look the same.
 fn is_unfinished(bytes: &[u8], at: usize) -> bool {
+    let is_missing = |sector: usize| {
+        let from = at.max(sector * SECTOR);
+        let to = bytes.len().min((sector + 1) * SECTOR);
+        bytes[from..to].iter().all(|&byte| byte == 0)
+    };
     let Some((body, _)) = header_at(bytes, at) else {
         return true;
     };
-    let mut from = at;
-    while from < body.end.min(bytes.len()) {
-        let to = bytes.len().min((from / SECTOR + 1) * SECTOR);
-        if bytes[from..to].iter().all(|&byte| byte == 0) {
-            return true;
-        }
-        from = to;
+    // It says itself where it ends, unless the sectors with its length are missing.
+    let has_length = !is_missing(at / SECTOR) && !is_missing((at + 3) / SECTOR);
+    let goes_on = has_length && body.end < bytes.len();
+    let is_a_record = |at| {
+        let (body, crc) = header_at(bytes, at)?;
+        let body = bytes.get(body)?;
+        decode_body(body).filter(|_| crc32(body) == crc)
+    };
+    if goes_on || (at + 1..bytes.len()).any(|at| is_a_record(at).is_some()) {
+        return false;
     }
-    // If a record comes later, it is the length that is damaged.
-    let is_a_record = |at| body_at(bytes, at).is_some_and(|body| decode_body(body).is_some());
-    body.end > bytes.len() && !(at + 1..bytes.len()).any(is_a_record)
+    body.end > bytes.len() || (at / SECTOR..bytes.len().div_ceil(SECTOR)).any(is_missing)
 }
 
 /// Where the body of the frame is that begins at `at`, and its checksum. `None` if the file ends
@@ -779,7 +791,7 @@ impl RaftStorage for FileStorage {
     }
 
     fn append(&mut self, entry: LogEntry) {
-        self.append_record(Record::AppendEntry(entry))
+        self.append_record(Record::Append(vec![entry]))
             .expect("FileStorage: fsync appended entry to stable storage");
     }
 
@@ -819,15 +831,11 @@ impl RaftStorage for FileStorage {
     }
 
     fn append_entries(&mut self, entries: &[LogEntry]) {
-        // One record per entry, one fsync for the whole batch (the AppendEntries RPC's
-        // single stable-storage barrier).
-        let records = entries
-            .iter()
-            .cloned()
-            .map(Record::AppendEntry)
-            .collect::<Vec<_>>();
-        self.append_records(records)
-            .expect("FileStorage: fsync appended entries to stable storage");
+        // One record, one fsync (the AppendEntries RPC's single stable-storage barrier).
+        if !entries.is_empty() {
+            self.append_record(Record::Append(entries.to_vec()))
+                .expect("FileStorage: fsync appended entries to stable storage");
+        }
     }
 
     fn entry_at(&self, index: u64) -> Option<LogEntry> {
@@ -871,6 +879,7 @@ impl RaftStorage for FileStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ironcache_env::{Rng, SplitMix64};
     use ironcache_raft::{ConfigCmd, EntryPayload, FoundingNode, MemStorage};
     use std::collections::BTreeSet;
 
@@ -951,26 +960,28 @@ mod tests {
     #[test]
     fn frame_round_trips_every_record_kind() {
         // Each record kind must frame -> replay back to itself. Build a buffer of one
-        // frame per kind (including every payload / config shape via an AppendEntry)
+        // frame per kind (including every payload / config shape via an Append)
         // and replay it; the mirror must reflect the applied sequence and the valid
         // prefix must be the whole buffer (nothing torn).
         let records = vec![
             Record::SetTerm(42),
             Record::SetVote(Some(NodeId(7))),
             Record::SetVote(None),
-            Record::AppendEntry(LogEntry {
-                term: 1,
-                index: 1,
-                payload: EntryPayload::Noop,
-            }),
-            Record::AppendEntry(LogEntry {
-                term: 2,
-                index: 2,
-                payload: EntryPayload::Config(ConfigCmd::AssignSlots {
-                    node: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-                    slots: vec![0, 1, 16_383],
-                }),
-            }),
+            Record::Append(vec![
+                LogEntry {
+                    term: 1,
+                    index: 1,
+                    payload: EntryPayload::Noop,
+                },
+                LogEntry {
+                    term: 2,
+                    index: 2,
+                    payload: EntryPayload::Config(ConfigCmd::AssignSlots {
+                        node: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                        slots: vec![0, 1, 16_383],
+                    }),
+                },
+            ]),
             Record::Truncate(2),
         ];
         let mut buf = Vec::new();
@@ -1378,39 +1389,133 @@ mod tests {
         storage.set_current_term(3);
         storage.set_voted_for(Some(NodeId(2)));
         let before = std::fs::read(&path).unwrap();
-        // All of these are written at once.
-        let entries: Vec<_> = (1..=30)
-            .map(|index| LogEntry {
-                term: 3,
-                index,
-                payload: EntryPayload::Bytes(format!("{index:>50}").into_bytes()),
-            })
-            .collect();
-        storage.append_entries(&entries);
+        storage.append_entries(&sample_entries());
         let right = std::fs::read(&path).unwrap();
-        let length = (right.len() - before.len()) / entries.len();
-        // The first `valid` bytes are right, and then something is missing.
-        let goes_on = |content: &[u8], valid: usize| {
-            std::fs::write(&path, content).unwrap();
+        for length in before.len()..right.len() {
+            std::fs::write(&path, &right[..length]).unwrap();
             let storage = FileStorage::open(&path).unwrap();
             let state = (storage.current_term(), storage.voted_for());
             assert_eq!(state, (3, Some(NodeId(2))));
-            let complete = (valid - before.len()) / length;
-            assert_eq!(storage.entries_from(1), entries[..complete], "{valid}");
-            let rest = before.len() + complete * length;
-            assert!(std::fs::read(&path).unwrap() == right[..rest], "{valid}");
-        };
-        for valid in (before.len()..=right.len()).step_by(11) {
-            goes_on(&right[..valid], valid);
-        }
-        // The disk writes its sectors in any order, so the end may be there without the middle.
-        for sector in 1..right.len().div_ceil(SECTOR) {
-            let from = sector * SECTOR;
-            let mut content = right.clone();
-            content[from..right.len().min(from + SECTOR)].fill(0);
-            goes_on(&content, from);
+            assert_eq!(storage.last_log_index(), 0, "{length}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{length}");
         }
         cleanup(&path);
+    }
+
+    /// The file of a node that has made some writes, with where each of them ends, and what it knows
+    /// after each.
+    fn some_writes(random: &mut SplitMix64) -> (Vec<u8>, Vec<(usize, Mirror)>) {
+        let mut knows = Mirror::default();
+        let mut file = Vec::new();
+        let mut writes = vec![(0, knows.clone())];
+        for _ in 0..20 {
+            let next = knows.log.len() as u64 + 1;
+            let record = match random.gen_below(6) {
+                0 => Record::SetTerm(knows.current_term + 1),
+                1 => Record::SetVote(Some(NodeId(random.next_u64()))),
+                2 => Record::Truncate(1 + random.gen_below(next)),
+                kind => {
+                    let count = 1 + random.gen_below([1, 1, 12][kind as usize - 3]);
+                    let mut one = |index| {
+                        let mut some = vec![0; random.gen_below(2000) as usize];
+                        let payload = match random.gen_below(5) {
+                            0 => EntryPayload::Bytes(some),
+                            1 => {
+                                some.fill_with(|| random.next_u64() as u8);
+                                EntryPayload::Bytes(some)
+                            }
+                            // These only look like other records.
+                            2 => {
+                                let mut other = encode_frame(&Record::SetTerm(index));
+                                other[4] ^= 1;
+                                EntryPayload::Bytes(other.repeat(50))
+                            }
+                            _ => EntryPayload::Config(ConfigCmd::SetConfigEpoch(index)),
+                        };
+                        let term = knows.current_term;
+                        LogEntry {
+                            term,
+                            index,
+                            payload,
+                        }
+                    };
+                    Record::Append((next..next + count).map(&mut one).collect())
+                }
+            };
+            file.extend(encode_frame(&record));
+            knows.apply(record);
+            writes.push((file.len(), knows.clone()));
+        }
+        (file, writes)
+    }
+
+    #[test]
+    fn of_the_last_write_there_is_all_or_nothing() {
+        let mut random = SplitMix64::new(1);
+        let mut complete = 0;
+        for _ in 0..400 {
+            let (file, writes) = some_writes(&mut random);
+            let [.., before, after] = &writes[..] else {
+                unreachable!()
+            };
+            for _ in 0..10 {
+                // The disk writes its sectors in any order, and the length of the file at any time.
+                let mut content = file.clone();
+                let most = random.gen_below(4);
+                for sector in before.0 / SECTOR..file.len().div_ceil(SECTOR) {
+                    if random.gen_below(4) < most {
+                        let to = file.len().min((sector + 1) * SECTOR);
+                        content[before.0.max(sector * SECTOR)..to].fill(0);
+                    }
+                }
+                if random.gen_below(2) == 0 {
+                    let written = (file.len() - before.0) as u64;
+                    content.truncate(before.0 + random.gen_below(written) as usize);
+                }
+                let (knows, length) = replay_into(Mirror::default(), &content).unwrap();
+                let is_complete = content == file;
+                complete += u32::from(is_complete);
+                let expected = if is_complete { after } else { before };
+                assert!((length, knows) == *expected, "{} bytes", content.len());
+            }
+        }
+        assert!((400..3600).contains(&complete), "{complete}");
+    }
+
+    #[test]
+    fn a_hole_in_the_log_is_damage() {
+        let mut random = SplitMix64::new(2);
+        let mut found = [0; 2];
+        for _ in 0..400 {
+            let (file, writes) = some_writes(&mut random);
+            for _ in 0..10 {
+                // One sector, or a block of a file system.
+                let size = [SECTOR, 4096][random.gen_below(2) as usize];
+                let from = random.gen_below(file.len().div_ceil(size) as u64) as usize * size;
+                let to = file.len().min(from + size);
+                let mut content = file.clone();
+                content[from..to].fill(0);
+                let Some(first) = (from..to).find(|&at| content[at] != file[at]) else {
+                    continue;
+                };
+                // The first record that is not right any more.
+                let broken = writes.iter().filter(|(end, _)| *end <= first).count() - 1;
+                let (begin, knows) = &writes[broken];
+                let result = replay_into(Mirror::default(), &content);
+                let is_last = broken + 2 == writes.len();
+                let has_length = from >= begin + 4;
+                let comes_more = writes[..writes.len() - 1].iter().any(|(end, _)| *end >= to);
+                if !is_last && (has_length || comes_more) {
+                    let expected = format!("it is damaged at byte {begin}");
+                    assert_eq!(result.unwrap_err().to_string(), expected);
+                    found[usize::from(comes_more)] += 1;
+                } else {
+                    // Nobody can tell this from a write that did not come to its end.
+                    assert!(result.unwrap() == (knows.clone(), *begin));
+                }
+            }
+        }
+        assert!(found.iter().all(|&count| count > 100), "{found:?}");
     }
 
     #[test]

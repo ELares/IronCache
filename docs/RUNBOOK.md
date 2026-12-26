@@ -726,8 +726,9 @@ record of a later version at byte <n>`.
 1. These files say who is in the cluster and who has which slots, and what this node has voted for
    and confirmed. The others go by that. If the node went on with less, the cluster could
    decide the same thing twice. So it does not start, and changes nothing in the files. (What was being
-   written when the power failed is no reason. It does not count, and is taken out.) The keys are
-   in other files, `dump.manifest` and `dump-shard-*`, which have nothing to do with this.
+   written when the power failed is no reason. The node takes it out, since nobody has heard of it, and
+   logs `the last write to the cluster's log did not come to its end, so it does not count`.) The keys
+   are in other files, `dump.manifest` and `dump-shard-*`, which have nothing to do with this.
 2. After `a record of a later version`, start that later version again.
 3. If the files come from a backup, the log and its `.snap` have to be from the same one.
 4. In all other cases the node gets the log from the others. Look on one of them that they have
@@ -736,6 +737,10 @@ record of a later version at byte <n>`.
    (or `IRONCACHE_CLUSTER_RAFT_JOINING=true`). It has the same slots and the same vote as before
    then, and its own keys. Once it is ready, the setting has no effect any more.
 5. Without that setting, a node with an empty log takes itself for one of the first ones of a new cluster.
+   That is only right if the cluster has exactly two votes (`ironcache_raft_voters` is 2 in the metrics of the
+   other node). Then the other one has no leader until this one is back, so step 4 cannot begin. But nothing
+   was decided without the other one, so it has everything: start this node with an empty log, and *without*
+   the setting. The topology in its configuration has to name both of them.
 6. Do this with one node at a time. If a majority has lost its log, nobody can give it back to them:
    [Lost raft quorum](#lost-raft-quorum-no-leader), step 6.
 7. A disk that has damaged one file may damage others. Look for its errors in the log of the system.
