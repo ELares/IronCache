@@ -320,6 +320,8 @@ pub struct SlotMap {
     migration_peer: Box<[AtomicU16; CLUSTER_SLOTS as usize]>,
     /// The number of the role that this node has ([`Role::number`]). Written with `table`.
     role: AtomicU64,
+    /// Whether this node has replicas ([`is_copied`](Self::is_copied)). Written with `table`.
+    is_copied: AtomicBool,
     /// The index into `table.nodes` of THIS node. An atomic because FORGET can shift indices.
     /// Used ONLY on the cold projection / MOVED / mutation paths; [`owns`](Self::owns) does not
     /// read it (it reads `mine` instead).
@@ -907,6 +909,7 @@ impl SlotMap {
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
             role: AtomicU64::new(0),
+            is_copied: AtomicBool::new(false),
             self_idx: AtomicU16::new(self_idx_u16),
             my_epoch: AtomicU64::new(0),
             current_epoch: AtomicU64::new(0),
@@ -944,6 +947,7 @@ impl SlotMap {
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
             role: AtomicU64::new(0),
+            is_copied: AtomicBool::new(false),
             self_idx: AtomicU16::new(0),
             my_epoch: AtomicU64::new(0),
             current_epoch: AtomicU64::new(0),
@@ -1066,11 +1070,22 @@ impl SlotMap {
         pair.is_some_and(|(primary, node)| table.is_same(primary, node))
     }
 
-    /// Whether this node has replicas.
+    /// Whether this node has replicas. This takes no lock, so every command can ask.
+    ///
+    /// When a replica takes the place of this node, or this node takes the place of its primary, this is `true` as
+    /// long as the slots change, and before and after that either this or [`is_replica`](Self::is_replica) is. Whoever
+    /// wants to know whether this node still has a slot, or somebody else may have it by now, asks that one first, then
+    /// this, and looks at the slot after both.
     #[must_use]
     pub fn is_copied(&self) -> bool {
+        self.is_copied.load(Ordering::Acquire)
+    }
+
+    /// Whether any node is a replica of another one.
+    #[must_use]
+    pub fn has_replicas(&self) -> bool {
         let table = self.table.lock().expect("slot-map node lock poisoned");
-        table.is_copied(self.self_idx.load(Ordering::Acquire) as usize)
+        table.primaries.iter().any(Option::is_some)
     }
 
     /// Whether this node is a primary that has to ask before it serves: it has slots and replicas, and others
@@ -1572,6 +1587,7 @@ impl SlotMap {
             self.migration_state[slot].store(mig_state_of[slot], Ordering::Release);
             self.migration_peer[slot].store(mig_peer_of[slot], Ordering::Release);
         }
+        self.note_copies(&table);
         // Publish the committed epoch (the log-driven counter) under the SAME lock, so a
         // reader that already holds a consistent table also reads the matching epoch.
         self.current_epoch.store(epoch, Ordering::Release);
@@ -1751,9 +1767,14 @@ impl SlotMap {
     }
 
     /// Gives the role of this node another number if it has another primary now than before. For whoever holds
-    /// the lock, before the slots change ([`Self::store_owner`], and see [`Self::role_number`]).
+    /// the lock, before the slots change ([`Self::store_owner`], and see [`Self::role_number`]). After that comes
+    /// [`Self::note_copies`].
     fn note_role(&self, table: &mut NodeTable) {
         let me = self.self_idx.load(Ordering::Acquire) as usize;
+        if table.is_copied(me) {
+            // This comes first ([`Self::is_copied`]).
+            self.is_copied.store(true, Ordering::Release);
+        }
         let primary = table.primary_of(me).map(|its| table.nodes[its].id.clone());
         if primary != table.my_primary {
             // The next number that is odd for a replica, and even for a node without a primary.
@@ -1762,6 +1783,12 @@ impl SlotMap {
             table.my_primary = primary;
             self.role.store(number, Ordering::Release);
         }
+    }
+
+    /// Stores whether this node has replicas now. For whoever holds the lock, after the slots have changed.
+    fn note_copies(&self, table: &NodeTable) {
+        let me = self.self_idx.load(Ordering::Acquire) as usize;
+        self.is_copied.store(table.is_copied(me), Ordering::Release);
     }
 
     /// Stores who owns `slot` ([`UNASSIGNED`]: nobody) and what follows from it for this node. For whoever
@@ -1887,7 +1914,8 @@ impl SlotMap {
     pub fn give_slots(&self, slots: &[u16], node_id: &str) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let node = table.find(node_id)?;
-        if table.primary_of(node).is_some() && !slots.is_empty() {
+        let was_replica = table.primary_of(node).is_some() && !slots.is_empty();
+        if was_replica {
             table.stop_copying(node);
             table.forget_runs();
             self.note_role(&mut table);
@@ -1899,6 +1927,9 @@ impl SlotMap {
             // HA-6: the FLIP completes (or aborts) any migration on this slot. Clear the parallel
             // migration arrays in lockstep with the owner store (cold path, never read by owns()).
             self.clear_migration(slot);
+        }
+        if was_replica {
+            self.note_copies(&table);
         }
         Ok(())
     }
@@ -1967,6 +1998,7 @@ impl SlotMap {
         table.forget_runs();
         self.note_role(&mut table);
         self.share_out(&table);
+        self.note_copies(&table);
         Ok(())
     }
 
@@ -2030,6 +2062,7 @@ impl SlotMap {
                 self.store_owner(slot as usize, owner, &shares);
             }
         }
+        self.note_copies(&table);
         Ok(())
     }
 
@@ -2146,6 +2179,7 @@ impl SlotMap {
         }
         table.forget_runs();
         self.note_role(&mut table);
+        self.note_copies(&table);
         Ok(())
     }
 
@@ -3348,6 +3382,40 @@ mod tests {
         assert!(is_unknown(5), "it has taken over");
         map.forget(ID1).unwrap();
         assert!(!is_unknown(5), "it has no replicas");
+    }
+
+    #[test]
+    fn a_node_knows_whether_it_has_replicas() {
+        let map = four_nodes(ID0);
+        // Whether this node has replicas, is one, and whether anybody is one.
+        let roles = |map: &SlotMap| (map.is_copied(), map.is_replica(), map.has_replicas());
+        assert_eq!(roles(&map), (false, false, false));
+        map.set_primary(ID2, ID1).unwrap();
+        assert_eq!(roles(&map), (false, false, true));
+        map.set_primary(ID1, ID0).unwrap();
+        assert_eq!(roles(&map), (true, false, true));
+        // Both of them go, the first because it gets slots.
+        map.give_slots(&[5], ID1).unwrap();
+        assert_eq!(roles(&map), (true, false, true));
+        map.forget(ID2).unwrap();
+        assert_eq!(roles(&map), (false, false, false));
+
+        map.clear_slot_owner(5);
+        map.give_slots(&[6], ID0).unwrap();
+        map.set_primary(ID1, ID0).unwrap();
+        let before = map.serialize_committed();
+        map.fail_over(ID0, ID1, None).unwrap();
+        assert_eq!(roles(&map), (false, true, true));
+        let after = map.serialize_committed();
+        map.fail_over(ID1, ID0, None).unwrap();
+        assert_eq!(roles(&map), (true, false, true));
+        // Whoever was away for longer gets all of that at once.
+        map.restore_committed(&after);
+        assert_eq!(roles(&map), (false, true, true));
+        map.restore_committed(&before);
+        assert_eq!(roles(&map), (true, false, true));
+        map.restore_committed(&four_nodes(ID1).serialize_committed());
+        assert_eq!(roles(&map), (false, false, false));
     }
 
     #[test]
