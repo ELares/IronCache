@@ -653,7 +653,7 @@ done that, as in step 2, and upgrade it. Then go on with the next primary.
 
 ### When a primary fails
 
-If a primary says nothing any more for `failover_timeout_secs` (default 5), a replica that has a complete
+If a primary says nothing any more for its `failover_timeout_secs` (default 5), a replica that has a complete
 copy proposes to take its place, and does it if most of the nodes agree (`crates/ironcache/src/replication/control.rs`).
 What the old primary has confirmed just before, and the replica did not have yet, is lost: see
 `min_replicas_to_write` and `WAIT` above. When the old primary is back, it is a replica of the new one.
