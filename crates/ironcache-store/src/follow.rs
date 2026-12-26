@@ -24,7 +24,9 @@
 //! news again the next time, so nothing is lost by that.
 //!
 //! **How far a copy is.** The store counts its changes ([`ShardStore::changes`]). Whoever has passed on
-//! all news when the count was `n` has everything up to the change `n`.
+//! all news when the count was `n` has everything up to the change `n`. A key that goes because its time is
+//! up is news, but not counted: a copy knows the deadline, too. So nothing is counted any more as soon as
+//! nobody may write, although clients that read still come across such keys.
 
 use crate::freeze::FrozenSlot;
 use crate::key_set::KeySet;
@@ -312,8 +314,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     }
 
     /// The number of changes so far. It goes on as long as the store lives, whether somebody follows it or
-    /// not, and other threads may look at it at any time. Every key that changes or goes counts as one, and so
-    /// does a database that is emptied.
+    /// not, and other threads may look at it at any time. Every key that changes or goes counts as one, unless
+    /// it goes because its time is up, and so does a database that is emptied.
     #[must_use]
     pub fn changes(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.changes)
@@ -366,6 +368,12 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     #[inline]
     pub(crate) fn tell_followers(&mut self, db_idx: usize, key: &[u8]) {
         self.count_change();
+        self.tell_followers_of_expiry(db_idx, key);
+    }
+
+    /// `key` in `db_idx` is gone, because its time was up.
+    #[inline]
+    pub(crate) fn tell_followers_of_expiry(&mut self, db_idx: usize, key: &[u8]) {
         // Most stores have none, and then this is all.
         if !self.followers.is_empty() {
             self.note_change(db_idx, key);
@@ -876,6 +884,20 @@ mod tests {
         assert_eq!(count(), 5);
         store.flush_db(1);
         assert_eq!(count(), 6);
+
+        // A key whose time is up is not counted, whoever comes across it.
+        let id = store.follow(BeginsWith::Everything);
+        let until = ExpireWrite::Set(UnixMillis(9));
+        for key in [&b"soon"[..], b"now"] {
+            store.upsert(0, key, NewValue::Int(1), until, NOW);
+        }
+        assert_eq!(store.take_news(id).unwrap().changed.len(), 2);
+        assert_eq!(count(), 8);
+        let later = UnixMillis(1_000);
+        assert!(store.read(0, b"now", later).is_none());
+        assert_eq!(store.expire_due(later, 10), 1);
+        assert_eq!(store.take_news(id).unwrap().changed.len(), 2);
+        assert_eq!(count(), 8);
     }
 
     #[test]

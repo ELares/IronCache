@@ -110,7 +110,9 @@ use std::sync::atomic::AtomicU64;
 enum Removal {
     /// Because of a command.
     Asked,
-    /// Its time is up, or its memory is needed.
+    /// Its memory is needed.
+    Evicted,
+    /// Its time is up.
     Due,
 }
 
@@ -1140,12 +1142,15 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // Because the lazy/active expiry paths reach here (expire_if_due / remove_due),
         // a watched key that expires is dirtied too.
         self.touch_watch(db, entry.key());
-        match why {
-            Removal::Asked => changes::tell(Changed::Key(entry.key())),
-            Removal::Due => changes::tell(Changed::Dropped(entry.key())),
-        }
+        changes::tell(match why {
+            Removal::Asked => Changed::Key(entry.key()),
+            Removal::Evicted | Removal::Due => Changed::Dropped(entry.key()),
+        });
         // Every single key that goes comes through here, whoever removes it.
-        self.tell_followers(place.0, entry.key());
+        match why {
+            Removal::Asked | Removal::Evicted => self.tell_followers(place.0, entry.key()),
+            Removal::Due => self.tell_followers_of_expiry(place.0, entry.key()),
+        }
         Some(entry)
     }
 

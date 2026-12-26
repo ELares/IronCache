@@ -13,6 +13,8 @@
 //!
 //! **If the connection breaks,** this shard remembers for a while how far the other one is ([`Session`]). When it
 //! comes back, it gets what it has missed, and not everything from scratch.
+//!
+//! The answers to the questions of other nodes ([`Question`]) come from here, too.
 
 use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
@@ -30,8 +32,11 @@ use ironcache_env::Monotonic;
 use ironcache_protocol::key_slot;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication};
-use ironcache_repl::wire::{self, ACK_LEN, Answer, Hello, Preamble, VERSION, Wants, Welcome};
+use ironcache_repl::wire::{
+    self, ACK_LEN, Answer, Has, Hello, Preamble, Question, Refusal, VERSION, Wants, Welcome,
+};
 use ironcache_runtime::SecureStream;
+use ironcache_server::View;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_store::{BeginsWith, ChangedKeys, Entry, FollowerId, FrozenSlot, News, Wanted};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -106,7 +111,7 @@ impl Session {
     /// receiver.
     fn take_up(
         ctx: &ServerContext,
-        run: &str,
+        run: u64,
         hello: &Hello,
         wanted: impl FnOnce() -> Option<Wanted>,
     ) -> (Rc<Self>, bool, oneshot::Receiver<()>) {
@@ -161,7 +166,7 @@ impl Session {
     }
 
     /// Whether the other shard has asked for this one, and there is nothing that it can't get any more.
-    fn can_go_on(&self, run: &str, hello: &Hello) -> bool {
+    fn can_go_on(&self, run: u64, hello: &Hello) -> bool {
         let asked = hello.session.as_ref();
         let has_enough = match (&self.hello.wants, &hello.wants) {
             (Wants::Everything, Wants::Everything) => true,
@@ -249,7 +254,7 @@ pub(crate) async fn serve(ctx: ServerContext, index: usize, connection: Connecti
     };
     let from = connection.from;
     if let Err(error) = source.serve(connection).await {
-        tracing::warn!(%from, %error, "ironcache: a node could not connect to copy from this one");
+        tracing::warn!(%from, %error, "ironcache: the connection of another node is over before it has begun");
     }
 }
 
@@ -271,6 +276,11 @@ impl Source {
             None => SecureStream::plain(tcp),
         };
         let hello = in_time(PATIENCE, read_block(&mut stream)).await?;
+        if connection.preamble.targets == 0 {
+            let question = Question::from_bytes(&hello).ok_or_else(unknown)?;
+            let answer = self.reply(&question).to_bytes();
+            return in_time(PATIENCE, say(&mut stream, &answer)).await;
+        }
         let hello = Hello::from_bytes(&hello)
             .filter(|hello| hello.preamble == connection.preamble)
             .ok_or_else(unknown)?;
@@ -279,7 +289,9 @@ impl Source {
             Err(why) => {
                 // This is nothing special: the two nodes do not hear of a change at the same moment.
                 tracing::debug!(from = %connection.from, why, "ironcache: this node can't be copied");
-                return in_time(PATIENCE, self.answer(&mut stream, &hello, Err(why))).await;
+                let is_up = self.is_up();
+                let refusal = Err(Refusal { why, is_up });
+                return in_time(PATIENCE, self.answer(&mut stream, &hello, refusal)).await;
             }
         };
         let run = self.replication.run();
@@ -296,7 +308,7 @@ impl Source {
         });
         let welcome = Welcome {
             session: wire::Session {
-                run: run.to_owned(),
+                run,
                 number: session.number,
             },
             goes_on,
@@ -360,8 +372,30 @@ impl Source {
         Ok(pairing)
     }
 
+    /// Whether this node knows its place in the cluster. If it does, it has a reason of its own to refuse something.
+    fn is_up(&self) -> bool {
+        let raft = self.ctx.raft.as_ref();
+        raft.is_none_or(|raft| raft.status().view == View::Shown)
+    }
+
+    /// The answer to a question of another node.
+    fn reply(&self, question: &Question) -> Has {
+        match question {
+            Question::CopyOf(node) => {
+                let role = self.map.role_number();
+                let copy = (self.replication.own(role)).filter(|_| self.map.is_replica_of(node));
+                Has(copy.and_then(|copy| copy.point()))
+            }
+        }
+    }
+
     /// Whether the other node still gets what it wants. This changes when the nodes agree on something else.
     fn check_again(&self, hello: &Hello) -> Result<(), String> {
+        if !self.is_up() {
+            return Err(
+                "this node was started a moment ago, and does not serve anybody yet".to_owned(),
+            );
+        }
         if let Some(primary) = self.map.my_primary() {
             return Err(format!("this node is a replica of {} itself", primary.id));
         }
@@ -387,16 +421,20 @@ impl Source {
         &self,
         stream: &mut SecureStream,
         hello: &Hello,
-        outcome: Result<Welcome, String>,
+        outcome: Result<Welcome, Refusal>,
     ) -> io::Result<()> {
         let answer = Answer {
             version: hello.preamble.version.min(VERSION),
             sources: self.shards(),
             outcome,
         };
-        stream.write_all(&answer.to_bytes()).await?;
-        stream.flush().await
+        say(stream, &answer.to_bytes()).await
     }
+}
+
+async fn say(stream: &mut SecureStream, bytes: &[u8]) -> io::Result<()> {
+    stream.write_all(bytes).await?;
+    stream.flush().await
 }
 
 /// Which of the keys of this shard the other one wants, if that is not all of them.
@@ -832,8 +870,11 @@ mod tests {
     use crate::test_shard::{
         Clients, Contents, LONG, contents, differences, item, on_a_shard, run, until,
     };
-    use crate::test_support::{PRIMARY, REPLICA, one_of_two};
+    use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two};
+    use ironcache_raft::NodeId;
+    use ironcache_repl::status::Point;
     use ironcache_repl::wire::{Change, Decoder, Message};
+    use ironcache_server::RaftHandle;
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
     use tokio::sync::Semaphore;
@@ -851,6 +892,32 @@ mod tests {
         news: Vec<String>,
         /// The last unit ended with this change.
         position: u64,
+    }
+
+    /// Connect with the only shard of this node, and begin with these words. Returns the answer, too.
+    async fn begin(
+        ctx: &ServerContext,
+        preamble: Preamble,
+        words: &[u8],
+    ) -> (SecureStream, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stream, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (tcp, from) = accepted.unwrap();
+        let beginnings = Arc::new(Semaphore::new(1));
+        let connection = Connection {
+            tcp: tcp.into_std().unwrap(),
+            from,
+            preamble,
+            security: None,
+            beginning: beginnings.try_acquire_owned().unwrap(),
+        };
+        spawn_local(serve(ctx.clone(), 0, connection));
+
+        let mut stream = SecureStream::plain(stream.unwrap());
+        stream.write_all(words).await.unwrap();
+        let answer = read_block(&mut stream).await.unwrap();
+        (stream, answer)
     }
 
     impl Target {
@@ -883,26 +950,11 @@ mod tests {
 
         /// Connect with the shard. It says whether it goes on with the session, or why there is nothing to get.
         async fn connect(&mut self) -> Result<bool, String> {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let (stream, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-            let (tcp, from) = accepted.unwrap();
-            let beginnings = Arc::new(Semaphore::new(1));
-            let connection = Connection {
-                tcp: tcp.into_std().unwrap(),
-                from,
-                preamble: self.hello.preamble,
-                security: None,
-                beginning: beginnings.try_acquire_owned().unwrap(),
-            };
-            spawn_local(serve(self.ctx.clone(), 0, connection));
-
-            let mut stream = SecureStream::plain(stream.unwrap());
-            stream.write_all(&self.hello.to_bytes()).await.unwrap();
-            let answer = read_block(&mut stream).await.unwrap();
+            let hello = self.hello.to_bytes();
+            let (stream, answer) = begin(&self.ctx, self.hello.preamble, &hello).await;
             let answer = Answer::from_bytes(&answer).unwrap();
             assert_eq!((answer.version, answer.sources), (VERSION, 1));
-            let Welcome { session, goes_on } = answer.outcome?;
+            let Welcome { session, goes_on } = answer.outcome.map_err(|refusal| refusal.why)?;
             if !goes_on {
                 self.contents.clear();
                 self.position = 0;
@@ -1039,7 +1091,7 @@ mod tests {
 
             // Nobody knows anything of these.
             let session = target.hello.session.clone().unwrap();
-            let run = "another run".to_owned();
+            let run = session.run + 1;
             let number = session.number + 1;
             let others = [
                 None,
@@ -1313,6 +1365,53 @@ mod tests {
             while target.message().await.is_some() {}
             let why = format!("this node is a replica of {REPLICA} itself");
             assert_eq!(target.connect().await, Err(why));
+        });
+    }
+
+    /// How much this node says that it has of the one with the id `node`.
+    async fn copy_of(node: &str, ctx: &ServerContext) -> Option<Point> {
+        let question = Question::CopyOf(node.to_owned()).to_bytes();
+        let (_, answer) = begin(ctx, Preamble::QUESTION, &question).await;
+        let Has(copy) = Has::from_bytes(&answer).unwrap();
+        copy
+    }
+
+    #[test]
+    fn a_replica_says_how_much_it_has_of_its_primary() {
+        on_a_shard(one_of_two(REPLICA), |ctx| async move {
+            assert_eq!(copy_of(PRIMARY, &ctx).await, None);
+            let link = link_to_primary(&ctx);
+            link.begin();
+            link.set_run(5);
+            assert_eq!(copy_of(PRIMARY, &ctx).await, None, "not everything yet");
+            link.complete(7, ctx.replication.as_ref().unwrap().now());
+            let point = Some(Point {
+                run: 5,
+                position: 7,
+            });
+            assert_eq!(copy_of(PRIMARY, &ctx).await, point);
+            assert_eq!(copy_of(REPLICA, &ctx).await, None);
+            drop(link);
+            assert_eq!(copy_of(PRIMARY, &ctx).await, point, "it keeps that");
+
+            // Now it has data of its own.
+            let map = ctx.cluster.clone().unwrap();
+            map.fail_over(PRIMARY, REPLICA, None).unwrap();
+            assert_eq!(copy_of(PRIMARY, &ctx).await, None);
+        });
+    }
+
+    #[test]
+    fn a_node_that_does_not_know_its_place_yet_says_so() {
+        let mut ctx = one_of_two(PRIMARY);
+        ctx.raft = Some(RaftHandle::for_test(NodeId(1), None));
+        on_a_shard(ctx, |ctx| async move {
+            let hello = Target::new(&ctx, 0, 1).hello;
+            let (_, answer) = begin(&ctx, hello.preamble, &hello.to_bytes()).await;
+            let answer = Answer::from_bytes(&answer).unwrap();
+            assert_eq!(answer.sources, 1);
+            let refusal = answer.outcome.unwrap_err();
+            assert!(!refusal.is_up, "{refusal:?}");
         });
     }
 

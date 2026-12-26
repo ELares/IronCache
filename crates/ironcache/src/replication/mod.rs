@@ -12,8 +12,10 @@
 //! - [`control`] finds out what this node has to copy, and from which one. That is what the slot map says, and so
 //!   what the nodes have agreed on. It also notices that a primary is gone.
 //! - [`import`] does the same for slots that are about to move to this node.
+//! - [`comeback`] is about a primary that was started again. It asks its replicas for newer data before it serves.
 //! - [`serving`] says what clients can do on a replica, and whether it has everything.
 
+mod comeback;
 mod control;
 mod import;
 pub mod listener;
@@ -23,7 +25,9 @@ mod serving;
 pub(crate) mod source;
 mod target;
 
-pub(crate) use serving::{check, copies_begun, is_current, is_incomplete, may_read};
+pub(crate) use serving::{
+    check, copies_begun, is_current, is_incomplete, may_read, point_of_a_save,
+};
 
 use std::cell::RefCell;
 use std::io;
@@ -32,17 +36,18 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ironcache_cluster::SlotMap;
-use ironcache_clusterbus::ClusterSecurity;
+use ironcache_cluster::{NodeEntry, SlotMap};
+use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
 use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_repl::status::Replication;
-use ironcache_repl::wire::LONGEST_BLOCK;
+use ironcache_repl::wire::{LONGEST_BLOCK, Preamble};
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
 use ironcache_runtime::{Runtime as _, SecureStream, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{ScanCursor, UnixMillis};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 use tokio::task::yield_now;
 use tokio::time::timeout;
 
@@ -81,16 +86,19 @@ pub struct Setup {
     listener: Mutex<Option<std::net::TcpListener>>,
     /// How the nodes of this cluster protect their connections, if they do.
     security: Option<ClusterSecurity>,
+    /// What the nodes have agreed on, also before this node may act on it
+    /// ([`ironcache_raft_net::ConfigSm::held_back`]).
+    applied: Arc<SlotMap>,
 }
 
 impl Setup {
-    /// Listen for other nodes.
+    /// Listen for other nodes. In `applied` this node finds what they have agreed on, at once.
     ///
     /// # Errors
     ///
     /// The port is in use, or something is wrong with the files for `cluster_tls`. A server that ran without this
     /// would look as if everything was fine, but nobody could have a copy of its data.
-    pub fn new(config: &Config) -> anyhow::Result<Self> {
+    pub fn new(config: &Config, applied: Arc<SlotMap>) -> anyhow::Result<Self> {
         if config.repl_backlog_disk_bytes > 0 {
             tracing::warn!(
                 "`repl_backlog_disk_bytes` has no effect any more: replicas need no such file"
@@ -103,6 +111,7 @@ impl Setup {
         Ok(Setup {
             listener: Mutex::new(Some(listener)),
             security,
+            applied,
         })
     }
 }
@@ -195,6 +204,8 @@ pub(crate) fn start(
         security: setup.security.clone(),
     });
     if index == 0 {
+        let applied = Arc::clone(&setup.applied);
+        runtime.spawn_on_shard(comeback::run(Rc::clone(&shard), applied));
         runtime.spawn_on_shard(control::keep_watch(Rc::clone(&shard)));
     }
     runtime.spawn_on_shard(control::run(shard));
@@ -211,6 +222,24 @@ async fn in_time<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) 
         let why = format!("the other side has said nothing for {limit:?}");
         Err(io::Error::new(io::ErrorKind::TimedOut, why))
     })
+}
+
+/// Connect to `node`, to the port for other nodes. The connection begins with `preamble`.
+async fn dial(
+    node: &NodeEntry,
+    preamble: Preamble,
+    security: Option<&ClusterSecurity>,
+) -> io::Result<SecureStream> {
+    let endpoint = PeerEndpoint::new(node.host.clone(), listener::port_for(node.port));
+    let address = endpoint.resolve(&TokioRuntime::new()).await;
+    let address = address.map_err(io::Error::other)?;
+    let mut tcp = in_time(PATIENCE, TcpStream::connect(address)).await?;
+    tcp.set_nodelay(true)?;
+    tcp.write_all(&preamble.to_bytes()).await?;
+    match security {
+        Some(security) => security.dial(tcp).await,
+        None => Ok(SecureStream::plain(tcp)),
+    }
 }
 
 /// Read something that begins with its length.

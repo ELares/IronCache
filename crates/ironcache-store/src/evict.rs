@@ -154,7 +154,7 @@ impl<A: AccountingHook> ShardStore<Policy, A> {
                 self.eviction.rank(entry.freq(), deadline) <= victim.rank
                     && (deadline.is_some() || !self.eviction.volatile_only())
             });
-        if !may_go || !self.remove_object(db, db_idx, key, Removal::Due) {
+        if !may_go || !self.remove_object(db, db_idx, key, Removal::Evicted) {
             return false;
         }
         // Costs one flag test unless keyspace notifications are on (PROD-8).

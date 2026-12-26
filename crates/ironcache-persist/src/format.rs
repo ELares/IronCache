@@ -39,6 +39,8 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use ironcache_repl::status::Point;
+
 use crate::data::DataFile;
 
 /// The magic at the head of the manifest and of every file of a full save: the ASCII `ICSS` (IronCache
@@ -54,9 +56,13 @@ pub const MANIFEST_VERSION_BASE: u32 = 1;
 /// The MANIFEST layout version written when the snapshot carries a per-shard DELTA CHAIN (#676).
 /// An older binary that does not understand deltas reports this as [`ManifestError::TooNew`] (#530)
 /// rather than loading the bases ALONE and silently serving STALE data (it cannot apply the deltas).
-/// This binary reads BOTH versions; a base-only save still writes [`MANIFEST_VERSION_BASE`] so nothing
+/// This binary reads ALL versions; a base-only save still writes [`MANIFEST_VERSION_BASE`] so nothing
 /// regresses until a delta is actually produced.
 pub const MANIFEST_VERSION_DELTA: u32 = 2;
+
+/// The MANIFEST layout version written when the snapshot also says how far it is ([`Manifest::point`]). Only a
+/// primary with replicas writes it. All others can still go back to an older version.
+pub const MANIFEST_VERSION_POINT: u32 = 3;
 
 /// Why a manifest cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +74,7 @@ pub enum ManifestError {
     TooNew {
         /// Its format.
         found: u32,
-        /// The newest format that this version reads ([`MANIFEST_VERSION_DELTA`]).
+        /// The newest format that this version reads ([`MANIFEST_VERSION_POINT`]).
         supported: u32,
     },
 }
@@ -256,12 +262,11 @@ pub struct DeltaManifestEntry {
 /// the prior good manifest (and the prior good files) intact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
-    /// The on-disk manifest layout version, AUTHORITATIVE on encode: the writer sets
-    /// [`MANIFEST_VERSION_BASE`] for a base-only save and [`MANIFEST_VERSION_DELTA`] for one with a
-    /// delta chain, and [`Self::encode`] writes the v2 delta section iff this is
-    /// [`MANIFEST_VERSION_DELTA`] (a `debug_assert` guards that it matches `deltas` presence). A
-    /// base-only manifest (`MANIFEST_VERSION_BASE`, empty `deltas`) encodes byte-identically to a
-    /// pre-delta manifest, so an older binary loads it unchanged.
+    /// The on-disk manifest layout version: the oldest one that has room for what is in here. It is
+    /// [`MANIFEST_VERSION_POINT`] if there is a [`Self::point`], [`MANIFEST_VERSION_DELTA`] if there are
+    /// `deltas`, and [`MANIFEST_VERSION_BASE`] otherwise (a `debug_assert` in [`Self::encode`] guards that).
+    /// So a base-only manifest encodes byte-identically to a pre-delta manifest, and an older binary loads
+    /// it unchanged.
     pub version: u32,
     /// The number of shards that this snapshot was taken from. The server that loads it may have another
     /// number of them ([`crate::load_shard`]).
@@ -284,6 +289,9 @@ pub struct Manifest {
     /// order (e.g. sorted by `(shard, delta_epoch)`, mirroring how `entries` is sorted by shard),
     /// since the manifest list-order is the authoritative chain-apply order (ADR-0003).
     pub deltas: Vec<DeltaManifestEntry>,
+    /// How far the node was, if it is a primary with replicas. A replica may have got more from it by the time
+    /// it is started again, and this is how it finds out. The snapshot has at least everything up to here.
+    pub point: Option<Point>,
 }
 
 impl Manifest {
@@ -316,6 +324,17 @@ impl Manifest {
             save_unix_secs,
             entries,
             deltas,
+            point: None,
+        }
+    }
+
+    /// The same with a [`Self::point`].
+    #[must_use]
+    pub fn at(self, point: Option<Point>) -> Self {
+        Manifest {
+            version: point.map_or(self.version, |_| MANIFEST_VERSION_POINT),
+            point,
+            ..self
         }
     }
 
@@ -332,17 +351,19 @@ impl Manifest {
     /// detected and treated as no-snapshot). All integers little-endian, matching the kvcodec.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        // `version` is authoritative: the writer sets BASE for a base-only save (byte-identical to a
-        // pre-delta manifest) and DELTA for a chain; the delta section is written iff it is DELTA.
-        // The guard catches a writer that set the version and the deltas inconsistently (a
-        // hypothetical future version > DELTA is exempt, since its layout is not ours to constrain).
-        let is_delta_version = self.version == MANIFEST_VERSION_DELTA;
+        // The guard catches a writer that set the version and the rest inconsistently (a hypothetical
+        // future version is exempt, since its layout is not ours to constrain).
+        let version = self.version;
         let has_deltas = !self.deltas.is_empty();
         debug_assert!(
-            is_delta_version == has_deltas || self.version > MANIFEST_VERSION_DELTA,
-            "manifest version must match delta presence"
+            match version {
+                MANIFEST_VERSION_BASE => !has_deltas && self.point.is_none(),
+                MANIFEST_VERSION_DELTA => has_deltas && self.point.is_none(),
+                MANIFEST_VERSION_POINT => self.point.is_some(),
+                _ => version > MANIFEST_VERSION_POINT,
+            },
+            "manifest version must match its contents"
         );
-        let version = self.version;
         let mut out = Vec::with_capacity(64 + self.entries.len() * 48 + self.deltas.len() * 56);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&version.to_le_bytes());
@@ -360,9 +381,9 @@ impl Manifest {
             out.extend_from_slice(&(name.len() as u32).to_le_bytes());
             out.extend_from_slice(name);
         }
-        // v2 DELTA SECTION: present ONLY when deltas exist, so a base-only manifest carries no extra
-        // bytes. Count-prefixed, then each entry; the trailing CRC below covers it as well.
-        if version == MANIFEST_VERSION_DELTA {
+        // DELTA SECTION: only from v2 on, so a base-only manifest carries no extra bytes. Count-prefixed,
+        // then each entry; the trailing CRC below covers it as well.
+        if version >= MANIFEST_VERSION_DELTA {
             #[allow(clippy::cast_possible_truncation)]
             out.extend_from_slice(&(self.deltas.len() as u32).to_le_bytes());
             for d in &self.deltas {
@@ -377,6 +398,11 @@ impl Manifest {
                 out.extend_from_slice(&(name.len() as u32).to_le_bytes());
                 out.extend_from_slice(name);
             }
+        }
+        // Only from v3 on, and then always.
+        if let Some(Point { run, position }) = self.point {
+            out.extend_from_slice(&run.to_le_bytes());
+            out.extend_from_slice(&position.to_le_bytes());
         }
         let crc = crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -404,13 +430,13 @@ impl Manifest {
             return Err(ManifestError::Damaged);
         }
         match r.u32().ok_or(ManifestError::Damaged)? {
-            version @ (MANIFEST_VERSION_BASE | MANIFEST_VERSION_DELTA) => {
+            version @ MANIFEST_VERSION_BASE..=MANIFEST_VERSION_POINT => {
                 Self::read_layout(version, r).ok_or(ManifestError::Damaged)
             }
             // Do not guess at its layout.
             found => Err(ManifestError::TooNew {
                 found,
-                supported: MANIFEST_VERSION_DELTA,
+                supported: MANIFEST_VERSION_POINT,
             }),
         }
     }
@@ -436,9 +462,9 @@ impl Manifest {
                 crc,
             });
         }
-        // v2 DELTA SECTION: present only for MANIFEST_VERSION_DELTA; a v1 manifest ends after the
+        // DELTA SECTION: present from MANIFEST_VERSION_DELTA on; a v1 manifest ends after the
         // base entries (its `deltas` is empty), preserving exact v1 decode.
-        let deltas = if version == MANIFEST_VERSION_DELTA {
+        let deltas = if version >= MANIFEST_VERSION_DELTA {
             let delta_count = r.u32()? as usize;
             let mut ds = Vec::with_capacity(delta_count.min(4096));
             for _ in 0..delta_count {
@@ -465,6 +491,13 @@ impl Manifest {
         } else {
             Vec::new()
         };
+        let mut point = None;
+        if version == MANIFEST_VERSION_POINT {
+            point = Some(Point {
+                run: r.u64()?,
+                position: r.u64()?,
+            });
+        }
         if !r.is_done() {
             return None; // trailing slop in the body is malformed
         }
@@ -475,6 +508,7 @@ impl Manifest {
             save_unix_secs,
             entries,
             deltas,
+            point,
         })
     }
 }
@@ -658,6 +692,7 @@ mod tests {
                 },
             ],
             deltas: Vec::new(),
+            point: None,
         };
         let bytes = m.encode();
         let decoded = Manifest::decode(&bytes).expect("a well-formed manifest decodes");
@@ -679,6 +714,7 @@ mod tests {
                 crc: 9,
             }],
             deltas: Vec::new(),
+            point: None,
         };
         let good = m.encode();
 
@@ -705,7 +741,7 @@ mod tests {
     #[test]
     fn a_manifest_that_is_too_new_is_not_a_damaged_one() {
         let newer = Manifest {
-            version: MANIFEST_VERSION_DELTA + 1,
+            version: MANIFEST_VERSION_POINT + 1,
             shards: 1,
             save_id: 7,
             save_unix_secs: 1,
@@ -716,10 +752,11 @@ mod tests {
                 crc: 0xABCD,
             }],
             deltas: Vec::new(),
+            point: None,
         };
         let too_new = ManifestError::TooNew {
-            found: MANIFEST_VERSION_DELTA + 1,
-            supported: MANIFEST_VERSION_DELTA,
+            found: MANIFEST_VERSION_POINT + 1,
+            supported: MANIFEST_VERSION_POINT,
         };
         assert_eq!(Manifest::read(&newer.encode()), Err(too_new));
 
@@ -764,6 +801,7 @@ mod tests {
                     delta_epoch: 11,
                 },
             ],
+            point: None,
         };
         let bytes = m.encode();
         // The wire version is the delta version.
@@ -792,6 +830,7 @@ mod tests {
                 crc: 7,
             }],
             deltas: Vec::new(),
+            point: None,
         };
         let bytes = base.encode();
         assert_eq!(
@@ -821,6 +860,49 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_that_says_how_far_it_is_has_a_version_of_its_own() {
+        let entry = ShardManifestEntry {
+            shard: 0,
+            file: shard_file_name(0, 42),
+            keys: 4,
+            crc: 7,
+        };
+        let delta = DeltaManifestEntry {
+            shard: 0,
+            file: "d.icsd".to_string(),
+            puts: 1,
+            tombstones: 0,
+            crc: 1,
+            base_epoch: 42,
+            delta_epoch: 1,
+        };
+        let point = Point {
+            run: u64::MAX - 3,
+            position: 1 << 33,
+        };
+        for (deltas, version) in [
+            (Vec::new(), MANIFEST_VERSION_BASE),
+            (vec![delta], MANIFEST_VERSION_DELTA),
+        ] {
+            let plain = Manifest::new(42, 100, vec![entry.clone()], deltas);
+            assert_eq!(plain.version, version);
+            assert_eq!(plain.clone().at(None), plain);
+
+            let with_point = plain.clone().at(Some(point));
+            assert_eq!(with_point.version, MANIFEST_VERSION_POINT);
+            let bytes = with_point.encode();
+            let read = Manifest::read(&bytes).unwrap();
+            assert_eq!(read, with_point);
+            assert_eq!((read.point, &read.deltas), (Some(point), &plain.deltas));
+            // Nobody takes it for whole if the end is not there.
+            assert_eq!(
+                Manifest::read(&bytes[..bytes.len() - 8]),
+                Err(ManifestError::Damaged)
+            );
+        }
+    }
+
+    #[test]
     fn v2_manifest_decode_rejects_torn_delta_section() {
         let m = Manifest {
             version: MANIFEST_VERSION_DELTA,
@@ -842,6 +924,7 @@ mod tests {
                 base_epoch: 1,
                 delta_epoch: 2,
             }],
+            point: None,
         };
         let good = m.encode();
         assert!(Manifest::decode(&good).is_some());

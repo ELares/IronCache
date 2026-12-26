@@ -1057,6 +1057,22 @@ impl SlotMap {
         table.run_of(table.position(node_id)?)
     }
 
+    /// Whether this node is a replica of `node_id`.
+    #[must_use]
+    pub fn is_replica_of(&self, node_id: &str) -> bool {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let primary = table.primary_of(self.self_idx.load(Ordering::Acquire) as usize);
+        let pair = primary.zip(table.position(node_id));
+        pair.is_some_and(|(primary, node)| table.is_same(primary, node))
+    }
+
+    /// Whether this node has replicas.
+    #[must_use]
+    pub fn is_copied(&self) -> bool {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        table.is_copied(self.self_idx.load(Ordering::Acquire) as usize)
+    }
+
     /// Whether this node is a primary that has to ask before it serves: it has slots and replicas, and others
     /// know it with another run than `run`. So it was started again, or has only just got its first replica
     /// or the place of its primary.

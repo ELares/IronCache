@@ -17,28 +17,25 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ironcache_cluster::SlotMap;
-use ironcache_clusterbus::PeerEndpoint;
 use ironcache_env::Monotonic;
 use ironcache_protocol::key_slot;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::Link;
 use ironcache_repl::wire::{
-    self, Answer, Change, Decoder, Hello, Message, Preamble, Session, SlotSet, VERSION, Wants,
-    Welcome,
+    self, Answer, Change, Decoder, Hello, Message, Preamble, Refusal, Session, SlotSet, VERSION,
+    Wants, Welcome,
 };
-use ironcache_runtime::{SecureStream, TokioRuntime};
+use ironcache_runtime::SecureStream;
 use ironcache_storage::{Keyspace as _, Store as _, UnixMillis};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
-use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::{JoinSet, yield_now};
 use tokio::time::sleep;
 
 use super::import::is_importing;
-use super::listener::port_for;
 use super::{
-    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, TURN, closed, in_time, read_block, unix_now,
-    unknown,
+    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, TURN, closed, dial, in_time, read_block,
+    unix_now, unknown,
 };
 use crate::locks::{self, Access, Held, LockSet};
 use crate::serve::ShardStoreImpl;
@@ -251,23 +248,13 @@ impl Stream {
         let mut nodes = map.nodes().into_iter();
         let node = nodes.find(|node| *node.id == *self.what.node());
         let node = node.ok_or_else(|| io::Error::other("no node has this id"))?;
-        let endpoint = PeerEndpoint::new(node.host, port_for(node.port));
-        let address = endpoint.resolve(&TokioRuntime::new()).await;
-        let address = address.map_err(io::Error::other)?;
-        let mut tcp = in_time(PATIENCE, TcpStream::connect(address)).await?;
-        tcp.set_nodelay(true)?;
-
         let preamble = Preamble {
             version: VERSION,
             target: self.shard.index,
             targets: self.shard.count(),
             k: self.k,
         };
-        tcp.write_all(&preamble.to_bytes()).await?;
-        let mut stream = match &self.shard.security {
-            Some(security) => security.dial(tcp).await?,
-            None => SecureStream::plain(tcp),
-        };
+        let mut stream = dial(&node, preamble, self.shard.security.as_ref()).await?;
         let hello = Hello {
             preamble,
             node: map.me().id.into(),
@@ -292,7 +279,9 @@ impl Stream {
         let pairing = pairing.filter(|_| version > 0 && version <= VERSION);
         let pairing = pairing.filter(|_| sources <= MOST_SHARDS);
         let pairing = pairing.ok_or_else(unknown)?;
-        if let What::Everything { role, .. } = &self.what {
+        let is_up = |refusal: &Refusal| refusal.is_up;
+        let is_there = outcome.as_ref().err().is_none_or(is_up);
+        if let (What::Everything { role, .. }, true) = (&self.what, is_there) {
             // Even if it refuses: the primary is still there.
             let replication = &self.shard.replication;
             if let Some(copy) = replication.own(*role) {
@@ -306,7 +295,7 @@ impl Stream {
             Err(_) if sources != self.sources && !is_enough => {
                 return Err(End::OtherCount(sources));
             }
-            Err(why) => return Err(io::Error::other(why).into()),
+            Err(refusal) => return Err(io::Error::other(refusal.why).into()),
         };
         let target = self.shard.index;
         let source = pairing.source(target, self.k).ok_or_else(unknown)?;
@@ -453,6 +442,7 @@ impl Copying<'_> {
         // Whatever is here is worth nothing from now on, so nobody reads it or saves it any more.
         let turn = self.turn().await?;
         link.begin();
+        link.set_run(self.session.run);
         drop(turn);
         if !self.is_alone() {
             let is_wanted = || self.stream.what.is_wanted(&shard.map);
@@ -607,13 +597,13 @@ impl Copying<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::made_up::{
-        Source, complete, emptied, gone, held, ping, put, session, with_a_primary, write,
+        RUN, Source, complete, emptied, gone, held, ping, put, session, with_a_primary, write,
     };
     use super::super::{is_current, is_incomplete, may_read};
     use super::*;
     use crate::test_shard::{LONG, until};
     use crate::test_support::{PRIMARY, REPLICA};
-    use ironcache_repl::status::NodeCopy;
+    use ironcache_repl::status::{NodeCopy, Point};
     use std::sync::Arc;
     use tokio::task::{JoinHandle, spawn_local};
     use tokio::time::timeout;
@@ -682,14 +672,26 @@ mod tests {
             source.send(&[put("a", "1"), complete(5)]).await;
             source.arrives(5).await;
             source.send(&[gone("a"), put("b", "1")]).await;
+            let copy = Point {
+                run: RUN,
+                position: 5,
+            };
+            assert_eq!(own(&shard).point(), Some(copy));
             drop(source);
 
-            // The primary does not want to at first.
+            // The primary was only just started, or it does not want to. Only the second one is a sign of life.
             let mut source = primary.accept().await;
             assert_eq!(source.hello.session, Some(session(7)));
+            let later = shard.replication.now().saturating_add(LONG);
+            let silence = own(&shard).silence(later);
+            source.is_not_up_yet(1).await;
+            let mut source = primary.accept().await;
+            assert_eq!(own(&shard).silence(later), silence);
             source.refuse(1, "not now").await;
             let mut source = primary.accept().await;
+            assert!(own(&shard).silence(later) < silence);
             assert_eq!(source.hello.session, Some(session(7)));
+            assert_eq!(own(&shard).point(), Some(copy));
             source.welcome(1, 7, true).await;
             source.send(&[put("c", "1"), complete(8)]).await;
             source.arrives(8).await;
@@ -701,6 +703,7 @@ mod tests {
             source.welcome(1, 1, false).await;
             until(|| held(&shard).is_empty()).await;
             assert!(is_incomplete(&shard.ctx));
+            assert_eq!(own(&shard).point(), None);
             source.send(&[put("d", "1"), complete(2)]).await;
             source.arrives(2).await;
             assert_eq!(held(&shard), ["d=1"]);

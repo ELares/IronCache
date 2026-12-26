@@ -494,7 +494,7 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `ironcache: this shard can't copy from the other node now, and tries again` (fields `shard`,
   `node`, `why`) -> it does not reach the replication port of its primary (its port + 20000), or that
   one refuses it. It goes on trying, and says so again only if the reason changes.
-- WARN `ironcache: a node could not connect to copy from this one` (fields `from`, `error`) -> the same,
+- WARN `ironcache: the connection of another node is over before it has begun` (fields `from`, `error`) -> the same,
   seen by the primary. The cluster secret or the TLS files of the two are different, or somebody
   else tries to connect.
 - WARN `ironcache: the primary has not said anything for too long, so this replica wants to take its

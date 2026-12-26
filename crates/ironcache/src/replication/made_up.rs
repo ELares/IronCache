@@ -5,7 +5,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use ironcache_repl::wire::{self, ACK_LEN, Answer, Hello, Preamble, Session, VERSION, Welcome};
+use ironcache_repl::wire::{
+    self, ACK_LEN, Answer, Hello, Preamble, Refusal, Session, VERSION, Welcome,
+};
 use ironcache_runtime::SecureStream;
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
 use ironcache_storage::{EncodingThresholds, ExpireWrite, NewValue, NewValueOwned, Store as _};
@@ -114,10 +116,17 @@ impl Source {
 
     /// It gets nothing.
     pub(super) async fn refuse(&mut self, sources: u32, why: &str) {
-        self.answer(sources, Err(why.to_owned())).await;
+        let (why, is_up) = (why.to_owned(), true);
+        self.answer(sources, Err(Refusal { why, is_up })).await;
     }
 
-    async fn answer(&mut self, sources: u32, outcome: Result<Welcome, String>) {
+    /// It gets nothing, because the other node has only just been started.
+    pub(super) async fn is_not_up_yet(&mut self, sources: u32) {
+        let (why, is_up) = ("wait".to_owned(), false);
+        self.answer(sources, Err(Refusal { why, is_up })).await;
+    }
+
+    async fn answer(&mut self, sources: u32, outcome: Result<Welcome, Refusal>) {
         let answer = Answer {
             version: VERSION,
             sources,
@@ -150,12 +159,12 @@ impl Source {
     }
 }
 
+/// In which run the primary is.
+pub(super) const RUN: u64 = 1000;
+
 /// The session with this number.
 pub(super) fn session(number: u64) -> Session {
-    Session {
-        run: "a run of the primary".to_owned(),
-        number,
-    }
+    Session { run: RUN, number }
 }
 
 /// This is at a key now.

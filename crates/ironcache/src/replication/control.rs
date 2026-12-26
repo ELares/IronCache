@@ -84,18 +84,21 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
         if needs_replicas {
             replication.count_good_replicas(now, most_age);
         }
-        let role = shard.map.role_number();
-        let own = replication.own(role);
+        let role = shard.map.role();
+        let primary = role.primary.as_ref();
+        let run = primary.and_then(|primary| shard.map.run_of(&primary.id));
+        let own = replication.own(role.number);
         let seen = own.map(|copy| Seen {
             silence: copy.silence(now),
             lag: copy.age(now).map(|_| copy.lag()),
         });
         let has_leader = raft.leader_id().is_some();
-        if !quiet.is_too_long(now, role, seen, has_leader, limits) || now < next_attempt {
+        let whom = (role.number, run);
+        if !quiet.is_too_long(now, whom, seen, has_leader, limits) || now < next_attempt {
             continue;
         }
         next_attempt = now.saturating_add(NEXT_ATTEMPT);
-        let Some(primary) = shard.map.my_primary() else {
+        let Some(primary) = role.primary else {
             continue;
         };
         let seconds = quiet.lasted.as_secs();
@@ -107,6 +110,7 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
         let take_over = ConfigCmd::FailOver {
             from: primary.id.into(),
             to: shard.map.me().id.into(),
+            run,
         };
         // If the others do not agree, there is another attempt.
         let _ = raft.propose(take_over).await;
@@ -131,11 +135,13 @@ struct Limits {
     lag: u64,
 }
 
+/// Whom a replica waits for: the number of its role, and the run with which its primary serves, as far as it knows.
+type Whom = (u64, Option<u64>);
+
 /// How long a replica has heard nothing from its primary.
 #[derive(Debug)]
 struct Quiet {
-    /// The number of the role.
-    role: u64,
+    whom: Whom,
     /// This is how long. Only the time counts in which this node was awake, and could see the rest of the cluster:
     /// otherwise it might be the one that is cut off.
     lasted: Duration,
@@ -146,7 +152,7 @@ struct Quiet {
 impl Quiet {
     fn new() -> Self {
         Quiet {
-            role: 0,
+            whom: (0, None),
             lasted: Duration::ZERO,
             looked: Monotonic::ZERO,
         }
@@ -156,16 +162,16 @@ impl Quiet {
     fn is_too_long(
         &mut self,
         now: Monotonic,
-        role: u64,
+        whom: Whom,
         seen: Option<Seen>,
         has_leader: bool,
         limits: Limits,
     ) -> bool {
         let since = now.saturating_duration_since(self.looked);
         self.looked = now;
-        let Some(seen) = seen.filter(|_| role == self.role) else {
-            // It has just begun, or there was no connection to the primary yet.
-            self.role = role;
+        let Some(seen) = seen.filter(|_| whom == self.whom) else {
+            // It has just begun, or there was no connection to the primary yet, or that one is back.
+            self.whom = whom;
             self.lasted = Duration::ZERO;
             return false;
         };
@@ -200,6 +206,8 @@ mod tests {
         heard: u64,
         lag: Option<u64>,
         has_leader: bool,
+        /// The run of the primary.
+        run: Option<u64>,
     }
 
     impl Replica {
@@ -210,6 +218,7 @@ mod tests {
                 heard: 1_000_000,
                 lag: Some(0),
                 has_leader: true,
+                run: None,
             };
             replica.look(0);
             replica
@@ -222,8 +231,8 @@ mod tests {
                 lag: self.lag,
             };
             let now = Monotonic::from_since_origin(Duration::from_millis(self.now));
-            let has_leader = self.has_leader;
-            (self.quiet).is_too_long(now, 3, Some(seen), has_leader, LIMITS)
+            let (whom, has_leader) = ((3, self.run), self.has_leader);
+            (self.quiet).is_too_long(now, whom, Some(seen), has_leader, LIMITS)
         }
 
         /// How long it takes until it wants to take the place of the primary, if that is less than a minute.
@@ -305,6 +314,18 @@ mod tests {
     }
 
     #[test]
+    fn a_primary_that_serves_again_gets_its_time() {
+        let mut replica = Replica::new();
+        for _ in 0..50 {
+            assert!(!replica.look(100));
+        }
+        // It has just said so, and there is no connection yet.
+        replica.run = Some(1);
+        assert!(!replica.look(100));
+        assert_eq!(replica.waits(), Some(5000));
+    }
+
+    #[test]
     fn a_replica_that_was_busy_itself_does_not_take_over() {
         let mut replica = Replica::new();
         for _ in 0..20 {
@@ -326,7 +347,7 @@ mod tests {
         let mut quiet = Quiet::new();
         for second in 0..100 {
             let now = Monotonic::from_since_origin(Duration::from_secs(second));
-            assert!(!quiet.is_too_long(now, 3, None, true, LIMITS));
+            assert!(!quiet.is_too_long(now, (3, None), None, true, LIMITS));
         }
     }
 }
