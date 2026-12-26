@@ -370,16 +370,13 @@ impl Made {
         }
     }
 
-    /// The leader lets in who is still missing.
+    /// Whoever sees that a node is missing asks the leader to let it in.
     fn join(&mut self, node: usize) {
-        let raft = &self.nodes[node].raft.raft;
-        let is_missing =
-            |&other: &NodeId| !raft.voters().contains(&other) && !raft.learners().contains(&other);
-        let missing = (0..self.nodes.len()).map(id).find(is_missing);
-        if let Some(other) = missing.filter(|_| self.may_join && raft.is_leader()) {
-            let change = MembershipChange::AddLearner(other);
-            let ack = oneshot::channel().0;
-            self.give(node, Event::Membership { change, ack });
+        let members = self.nodes[node].raft.raft.members();
+        let missing = (0..self.nodes.len()).map(id);
+        let missing = missing.filter(|_| self.may_join);
+        if let Some(other) = { missing }.find(|&other| !members.has(other)) {
+            drop(self.propose(node, MembershipChange::AddLearner(other)));
         }
     }
 
@@ -433,10 +430,13 @@ impl Made {
         })
     }
 
-    fn propose(&mut self, node: usize, cmd: ConfigCmd) -> oneshot::Receiver<ProposeOutcome> {
+    fn propose(
+        &mut self,
+        node: usize,
+        what: impl Into<EntryPayload>,
+    ) -> oneshot::Receiver<ProposeOutcome> {
         let (ack, outcome) = oneshot::channel();
-        let payload = EntryPayload::Config(cmd);
-        let ack = Some(ack);
+        let payload = what.into();
         self.give(node, Event::Propose { payload, ack });
         outcome
     }

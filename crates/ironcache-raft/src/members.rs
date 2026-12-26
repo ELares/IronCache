@@ -43,6 +43,33 @@ impl Members {
         (self.cluster != 0).then_some(self.cluster)
     }
 
+    /// Whether `node` is one of them.
+    #[must_use]
+    pub fn has(&self, node: NodeId) -> bool {
+        self.voters.contains(&node) || self.learners.contains(&node)
+    }
+
+    /// The change that is left to make for somebody who wants `change`, if there is one. Whoever wants a node to come or to
+    /// go may not know whether it is here already, and whether it has a vote by now.
+    #[must_use]
+    pub fn still_to_do(&self, change: MembershipChange) -> Option<MembershipChange> {
+        match change {
+            MembershipChange::AddLearner(node) => (!self.has(node)).then_some(change),
+            MembershipChange::RemoveVoter(node) | MembershipChange::RemoveLearner(node) => {
+                if self.voters.contains(&node) {
+                    Some(MembershipChange::RemoveVoter(node))
+                } else {
+                    let is_learner = self.learners.contains(&node);
+                    is_learner.then_some(MembershipChange::RemoveLearner(node))
+                }
+            }
+            MembershipChange::AddVoter(node) => (!self.voters.contains(&node)).then_some(change),
+            MembershipChange::PromoteLearner(node) => {
+                self.learners.contains(&node).then_some(change)
+            }
+        }
+    }
+
     /// Everybody, first the voters.
     pub fn all(&self) -> impl Iterator<Item = NodeId> {
         self.voters.iter().chain(&self.learners).copied()
@@ -69,6 +96,63 @@ impl Members {
             }
             MembershipChange::RemoveLearner(node) => {
                 self.learners.remove(&node);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_that_is_no_longer_needed_is_not_made() {
+        let [voter, learner, stranger] = [1, 2, 3].map(NodeId);
+        let members = Members {
+            cluster: 7,
+            voters: [voter].into(),
+            learners: [learner].into(),
+        };
+        let left = |change: fn(NodeId) -> MembershipChange| {
+            [voter, learner, stranger].map(|node| members.still_to_do(change(node)))
+        };
+        let [let_go, not_let_in] = [
+            MembershipChange::RemoveVoter(voter),
+            MembershipChange::RemoveLearner(learner),
+        ]
+        .map(Some);
+        // It is the same whether somebody thinks that the node has a vote or not.
+        assert_eq!(
+            left(MembershipChange::RemoveVoter),
+            [let_go, not_let_in, None]
+        );
+        assert_eq!(
+            left(MembershipChange::RemoveLearner),
+            [let_go, not_let_in, None]
+        );
+        let new = MembershipChange::AddLearner(stranger);
+        assert_eq!(left(MembershipChange::AddLearner), [None, None, Some(new)]);
+        let gets_a_vote = MembershipChange::PromoteLearner(learner);
+        assert_eq!(
+            left(MembershipChange::PromoteLearner),
+            [None, Some(gets_a_vote), None]
+        );
+
+        // Whatever is left to do has an effect, and then nothing is left.
+        for node in [voter, learner, stranger] {
+            for change in [
+                MembershipChange::AddVoter(node),
+                MembershipChange::RemoveVoter(node),
+                MembershipChange::AddLearner(node),
+                MembershipChange::PromoteLearner(node),
+                MembershipChange::RemoveLearner(node),
+            ] {
+                if let Some(left) = members.still_to_do(change) {
+                    let mut changed = members.clone();
+                    changed.change(left);
+                    assert_ne!(changed, members, "{change:?}");
+                    assert_eq!(changed.still_to_do(change), None, "{change:?}");
+                }
             }
         }
     }

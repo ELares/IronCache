@@ -88,7 +88,7 @@ where
 {
     /// Whether `node` has its part in the decisions of the cluster, or is about to get one.
     pub(crate) fn is_member(&self, node: NodeId) -> bool {
-        self.raft.voters().contains(&node) || self.raft.learners().contains(&node)
+        self.raft.members().has(node)
     }
 
     /// `node` says that the others can reach it at `address`.

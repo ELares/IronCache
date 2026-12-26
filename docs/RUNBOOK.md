@@ -788,11 +788,11 @@ says that the node can't be let in, because it belongs to another cluster, or do
 3. See with `cluster_raft_id` which nodes belong together, and decide which cluster stays. What clients have
    written to the other one is only there. Get it out first if it matters.
 4. Stop all nodes that have to change to the other cluster. If the one that they leave goes on without
-   them, remove them there (`CLUSTER FORGET <id>` on its leader), or it lets them in again.
+   them, remove them there (`CLUSTER FORGET <id>`), or it lets them in again.
 5. Then one after the other: move the whole `data_dir` of the node away, not only the log, since the keys in
    it are those of the other cluster, too. Start it with `cluster_raft_joining = true` (or
    `IRONCACHE_CLUSTER_RAFT_JOINING=true`). If `CLUSTER NODES` in the cluster that stays does not have it yet,
-   let it in with `CLUSTER MEET <host> <port>` on the leader. Once it is ready, the setting has no effect any more.
+   let it in with `CLUSTER MEET <host> <port>`. Once it is ready, the setting has no effect any more.
 6. A node that has no `cluster_raft_id` yet, but does not wait to be let in either, lacks that setting. It tries to begin
    a cluster with the nodes in its configuration. If its `data_dir` is a new one, it is enough to start it again with
    the setting.

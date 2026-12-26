@@ -8,8 +8,11 @@
 //! serve these slots without ever hearing that somebody else has got them.
 //!
 //! If only the first of the two comes about, no harm is done, and the same command does the rest when it is sent again.
+//!
+//! Every node can be asked for it. What this one knows of the others may be a moment old, so it only looks for reasons
+//! against a change, and leaves it to the leader whether there is anything left to do.
 
-use super::serve_cluster_cmd::{commit, just_changed, no_leader, refused, slot_map};
+use super::serve_cluster_cmd::{commit, has_own_copy, index_of, just_changed, refused, slot_map};
 use crate::raft_boot::{build_cluster_security, node_id_from_announce};
 use bytes::Bytes;
 use ironcache_cluster::{CLUSTER_SLOTS, SlotMap, SlotMutError};
@@ -20,12 +23,12 @@ use ironcache_raft_net::{Who, who_is};
 use ironcache_runtime::TokioRuntime;
 use ironcache_server::cmd_cluster::parse_address;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ClusterConfig, MembershipOutcome, RaftHandle, View};
+use ironcache_server::{ClusterConfig, ProposeOutcome, RaftHandle, View};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
 /// So long a command waits for the answer of another node, and so long until the others agree to a change of the members.
-/// Whoever has sent it may only wait for 5 seconds (our console, for example), and should hear what is wrong.
+/// Many clients only wait for 5 seconds, and whoever has sent the command should hear what is wrong.
 const PATIENCE: Duration = Duration::from_secs(4);
 
 /// The pause before it tries again.
@@ -67,20 +70,32 @@ pub(super) async fn meet(
         )));
     }
 
-    if !is_member {
-        must_lead(ctx, raft).await?;
+    let_in(ctx, raft, &who.id, &host, port).await
+}
+
+/// The node `id`, whose clients find it at this address, belongs to the cluster from now on.
+async fn let_in(
+    ctx: &ServerContext,
+    raft: &RaftHandle,
+    id: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), ErrorReply> {
+    let node = node_id_from_announce(id);
+    let map = slot_map(ctx)?;
+    let is_known = || map.find_node(|known| known == id).is_some();
+    // If another node has been told to forget it a moment ago, this one may only know that after the first time.
+    for _ in 0..2 {
+        if !is_known() {
+            let (id, host) = (id.to_owned(), host.to_owned());
+            commit(ctx, raft, vec![ConfigCmd::AddNode { id, host, port }]).await?;
+        }
+        let index = change_members(ctx, raft, MembershipChange::AddLearner(node)).await?;
+        if !has_own_copy(raft, index).await || is_known() {
+            return Ok(());
+        }
     }
-    if map.find_node(|id| id == who.id).is_none() {
-        let id = who.id;
-        commit(ctx, raft, vec![ConfigCmd::AddNode { id, host, port }]).await?;
-    }
-    if is_member {
-        return Ok(());
-    }
-    change_members(ctx, raft, |members| {
-        (!has(members, node)).then_some(MembershipChange::AddLearner(node))
-    })
-    .await
+    Err(just_changed())
 }
 
 /// `CLUSTER FORGET <id>`: this node does not belong to the cluster any more.
@@ -113,30 +128,20 @@ pub(super) async fn forget(
         Err(why) => return Err(refused(&why)),
     }
 
-    if is_member {
-        must_lead(ctx, raft).await?;
-    }
+    let is_me = node == raft.node_id();
     if is_known {
         commit(ctx, raft, vec![ConfigCmd::RemoveNode { id: id.clone() }]).await?;
         // Somebody may have given it slots at the last moment.
-        if node != raft.node_id() && map.find_node(|known| known == id).is_some() {
+        if !is_me && map.find_node(|known| known == id).is_some() {
             return Err(just_changed());
         }
     }
-    if !is_member {
-        return Ok(());
+    let index = change_members(ctx, raft, MembershipChange::RemoveVoter(node)).await?;
+    // The others do not tell this node anything any more if it is the one that has gone.
+    if !is_me {
+        has_own_copy(raft, index).await;
     }
-    change_members(ctx, raft, |members| removal(members, node)).await
-}
-
-/// The change after which `node` is no member any more, if it is one.
-fn removal(members: &ClusterConfig, node: NodeId) -> Option<MembershipChange> {
-    if members.voters.contains(&node) {
-        Some(MembershipChange::RemoveVoter(node))
-    } else {
-        let is_learner = members.learners.contains(&node);
-        is_learner.then_some(MembershipChange::RemoveLearner(node))
-    }
+    Ok(())
 }
 
 /// Who belongs to the cluster. While a change is on its way that could still be undone, nobody can say that, so this
@@ -152,7 +157,7 @@ fn has(members: &ClusterConfig, node: NodeId) -> bool {
 
 fn knows_too_little() -> ErrorReply {
     ErrorReply::clusterdown(
-        "This node does not know yet who belongs to its cluster. Send the command to the leader, or again in a moment",
+        "This node does not know yet who belongs to its cluster. Send the command to another node, or again in a moment",
     )
 }
 
@@ -160,16 +165,6 @@ fn not_agreed() -> ErrorReply {
     ErrorReply::clusterdown(
         "The others have not agreed to a change of the members yet. Send the command again",
     )
-}
-
-/// Only the leader can change the members. Whoever has asked another node has to know that before anything is changed.
-async fn must_lead(ctx: &ServerContext, raft: &RaftHandle) -> Result<(), ErrorReply> {
-    let now = raft.until(|now| now.leader_id.is_some()).await;
-    if now.is_leader() {
-        Ok(())
-    } else {
-        Err(no_leader(ctx))
-    }
 }
 
 /// Asks the node that listens for the others at `place` who it is. It may only just be starting, so whatever goes
@@ -223,23 +218,18 @@ fn objection(who: &Who, own: u64, is_member: bool, map: &SlotMap) -> Option<Stri
     }
 }
 
-/// Changes the members of the cluster until `next` has nothing to change any more. It is asked anew each time, because
-/// somebody else may have changed them meanwhile. There is only one change at a time.
+/// Changes the members of the cluster, and returns the index of the entry after which it is so. There is only one change at a
+/// time, so this may have to wait for the end of another one.
 async fn change_members(
     ctx: &ServerContext,
     raft: &RaftHandle,
-    next: impl Fn(&ClusterConfig) -> Option<MembershipChange>,
-) -> Result<(), ErrorReply> {
+    change: MembershipChange,
+) -> Result<u64, ErrorReply> {
     let work = async {
         loop {
-            let Some(change) = next(&members(raft).await?) else {
-                return Ok(());
-            };
-            match raft.propose_membership(change).await {
-                MembershipOutcome::Committed(_) => return Ok(()),
-                MembershipOutcome::NotLeader => return Err(no_leader(ctx)),
-                MembershipOutcome::Refused(why) => return Err(ErrorReply::err(why)),
-                MembershipOutcome::InFlight => sleep(PAUSE).await,
+            match raft.propose(change).await {
+                ProposeOutcome::TooEarly(wait) => sleep(wait).await,
+                outcome => return index_of(ctx, outcome),
             }
         }
     };
@@ -253,15 +243,18 @@ mod tests {
     use crate::test_support::context_of;
     use ironcache_cluster::NodeEntry;
     use ironcache_config::Config;
+    use ironcache_raft::EntryPayload;
+    use std::sync::{Arc, mpsc};
     use tokio::net::TcpListener;
+
+    fn run(test: impl Future<Output = ()>) {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().build().unwrap().block_on(test);
+    }
 
     #[test]
     fn a_node_that_gives_no_answer_is_asked_again() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
+        run(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let place = PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
             let ctx = context_of(Config::default());
@@ -278,17 +271,38 @@ mod tests {
     }
 
     #[test]
-    fn a_node_can_go_with_and_without_a_vote() {
-        let members = ClusterConfig {
-            voters: [NodeId(1)].into(),
-            learners: [NodeId(2)].into(),
-            is_decided: true,
+    fn a_node_is_let_in_right_after_it_was_forgotten() {
+        let [me, id] = ["0", "a"].map(|digit| digit.repeat(40));
+        let entry = NodeEntry {
+            id: id.as_str().into(),
+            host: "10.0.0.1".into(),
+            port: 2,
         };
-        let voter = Some(MembershipChange::RemoveVoter(NodeId(1)));
-        let learner = Some(MembershipChange::RemoveLearner(NodeId(2)));
-        assert_eq!(removal(&members, NodeId(1)), voter);
-        assert_eq!(removal(&members, NodeId(2)), learner);
-        assert_eq!(removal(&members, NodeId(3)), None);
+        let map = Arc::new(SlotMap::empty_self(&me, "", 1));
+        map.meet(entry.clone());
+        let mut ctx = context_of(Config::default());
+        ctx.cluster = Some(Arc::clone(&map));
+
+        // The node that was told to forget it leads the others. This one hears of that with the answer to its own proposal.
+        let (tell, proposals) = mpsc::channel();
+        let mut count = 0;
+        let raft = RaftHandle::that_decides(NodeId(1), move |what| {
+            count += 1;
+            match (count, &what) {
+                (1, _) => return ProposeOutcome::TooEarly(Duration::from_millis(1)),
+                (2, _) => map.forget(&entry.id).unwrap(),
+                (_, EntryPayload::Config(_)) => map.meet(entry.clone()),
+                _ => {}
+            }
+            tell.send(what).unwrap();
+            ProposeOutcome::Committed(0)
+        });
+        run(async { let_in(&ctx, &raft, &id, "10.0.0.1", 2).await.unwrap() });
+        let lets_in = EntryPayload::from(MembershipChange::AddLearner(node_id_from_announce(&id)));
+        let host = "10.0.0.1".to_owned();
+        let is_there = ConfigCmd::AddNode { id, host, port: 2 }.into();
+        let expected = [lets_in.clone(), is_there, lets_in];
+        assert_eq!(proposals.try_iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]

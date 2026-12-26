@@ -887,26 +887,23 @@ boots as a NON-VOTER (`cluster_raft_joining = true` in its TOML, or
 `IRONCACHE_CLUSTER_RAFT_JOINING=true` for per-pod injection in a stateful set, with
 `cluster_mode = "raft"` and the FULL topology including itself, which tells it where the
 others are; who has a vote it hears from the cluster), the operator runs
-`CLUSTER MEET <host> <client-port>` ON THE LEADER (a membership change is NOT
-forwarded like slot writes, any other node refuses it and names the leader; you also
-find it via `cluster_raft_leader` in `CLUSTER INFO` or the `,leader` mark in `CLUSTER
-NODES`), the joiner is staged as a non-voting LEARNER (the quorum stays 3), and
-AUTO-PROMOTES to a voter once its log catches up. The other nodes find the new one
-through the log, so their files need not change.
+`CLUSTER MEET <host> <client-port>` on any node of the cluster, the joiner is staged as a
+non-voting LEARNER (the quorum stays 3), and AUTO-PROMOTES to a voter once its log catches
+up. The other nodes find the new one through the log, so their files need not change.
 
-The leader asks the new node on its cluster-bus port (client port + 10000) for its id, and
-whether it is free. If it gets no answer within a few seconds, or if the node belongs to
+The node that gets the command asks the new one on its cluster-bus port (client port + 10000)
+for its id, and whether it is free. If it gets no answer within a few seconds, or if the node belongs to
 another cluster or is about to begin one, the command is an error that says why, and nothing
-has changed. The new node must not run an older version than the leader: 0.1.0 does not
+has changed. The new node must not run an older version than the others: 0.1.0 does not
 answer that question.
 
-`CLUSTER FORGET <id>`, on the leader, too, lets a node go. As long as it has slots it is
+`CLUSTER FORGET <id>`, also on any node, lets one go. As long as it has slots it is
 refused, so move those to other nodes first. (Slots of a replica are its primary's, so a replica
 can go at any time.) If the node is gone for good, and has no replica that could take its place, the
 keys in its slots are lost. Then `CLUSTER DELSLOTSRANGE <first> <last>` takes the slots away from it,
-and `CLUSTER ADDSLOTSRANGE <first> <last>` gives them to the node that gets this command. To let the
-leader itself go, send it the command with its own id: the others elect another one. Stop the node
-afterwards. `redis-cli --cluster del-node` can't be used: it sends the command to every node. All of
+and `CLUSTER ADDSLOTSRANGE <first> <last>` gives them to the node that gets this command. If the leader
+goes, the others elect another one. Stop the node afterwards. Send the command only once: all nodes
+hear of it. `redis-cli --cluster del-node` can't be used, since it sends it to each of them. All of
 this is integration-tested
 (`raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it` in
 `crates/ironcache/tests/raft_cluster.rs`, and with real processes in

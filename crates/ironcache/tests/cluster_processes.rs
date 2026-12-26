@@ -449,22 +449,30 @@ fn a_node_is_let_in_only_if_it_says_that_it_is_free() {
         assert_eq!(epochs, vec![epochs[0]; 4]);
         until_it_counts(&cluster, 0, 2).await;
 
-        // Another one comes, but only the leader can let it in.
+        // Another one comes. It makes no difference who is asked to let it in, or to let it go.
         cluster.nodes[3].start();
         drop(cluster.nodes[3].client().await);
-        let meet = meet(cluster.nodes[3].port);
-        let mut other = cluster.nodes[2].client().await;
-        let refusal = other.ask(&meet).await;
-        assert!(refusal.starts_with("-CLUSTERDOWN NOTLEADER"), "{refusal}");
-        assert_eq!(view(&mut client).await, both);
-        assert_eq!(client.ask(&meet).await, "+OK");
+        let leads = one_leader(&cluster, &[0, 2], None).await;
+        let mut leading = cluster.nodes[leads].client().await;
+        let mut other = cluster.nodes[2 - leads].client().await;
+        let (meet, forget) = (
+            meet(cluster.nodes[3].port),
+            format!("CLUSTER FORGET {}", id(3)),
+        );
         let all = "0 has 0-16383, 2 has nothing, 3 has nothing";
-        assert_eq!(view(&mut client).await, all);
-        // It fails before it has got a vote, and can go nevertheless.
+        assert_eq!(other.ask(&meet).await, "+OK");
+        assert_eq!(view(&mut other).await, all);
+        // The leader lets it go. The other node does not know that yet when it is asked to let it in again.
+        assert_eq!(leading.ask(&forget).await, "+OK");
+        assert_eq!(other.ask(&meet).await, "+OK");
+        assert_eq!(view(&mut other).await, all);
+        // It fails, maybe before it has got a vote, and can go nevertheless.
         cluster.nodes[3].kill();
-        assert_eq!(client.ask(format!("CLUSTER FORGET {}", id(3))).await, "+OK");
-        assert_eq!(view(&mut client).await, both);
-        until_it_counts(&cluster, 0, 2).await;
+        assert_eq!(other.ask(&forget).await, "+OK");
+        assert_eq!(view(&mut other).await, both);
+        for node in [0, 2] {
+            until_it_counts(&cluster, node, 2).await;
+        }
     });
 }
 
@@ -514,18 +522,13 @@ fn a_node_can_only_go_without_slots() {
             let unknown = leading.ask(format!("CLUSTER FORGET {name}")).await;
             assert_eq!(unknown, format!("-ERR Unknown node {name}"));
         }
-        // Whoever does not lead the others can't change who votes, and says who can.
-        let refusal = other.ask(forget(goes)).await;
-        let address = format!("127.0.0.1:{}", cluster.nodes[first].port);
-        assert!(refusal.starts_with("-CLUSTERDOWN NOTLEADER"), "{refusal}");
-        assert!(refusal.contains(&address), "{refusal}");
-        let views = (0..3).map(|node| with_slots(node, if node == stays { ALL } else { &[] }));
-        cluster.until(&views.collect::<Vec<_>>().join(", ")).await;
-        until_it_counts(&cluster, first, 3).await;
 
-        assert_eq!(leading.ask(forget(goes)).await, "+OK");
-        until_it_counts(&cluster, first, 2).await;
-        until_it_counts(&cluster, stays, 2).await;
+        // A node lets itself go. It does not lead the others.
+        let goes_by_itself = cluster.nodes[goes].client().await.ask(forget(goes)).await;
+        assert_eq!(goes_by_itself, "+OK");
+        for node in [first, stays] {
+            until_it_counts(&cluster, node, 2).await;
+        }
         let unknown = format!("-ERR Unknown node {}", id(goes));
         assert_eq!(leading.ask(forget(goes)).await, unknown);
 

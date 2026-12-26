@@ -91,7 +91,7 @@ const STOPS_EARLIER: Duration = Duration::from_secs(1);
 const AGREES_EARLIER: Duration = Duration::from_millis(500);
 
 /// A leader that has only just been elected does not know enough yet, but it will after about this time.
-const SOON: Duration = Duration::from_millis(100);
+pub(crate) const SOON: Duration = Duration::from_millis(100);
 
 /// A node that was not in contact for so long says that it is not well. That is longer than most elections
 /// take, and it is not longer than any primary goes on.

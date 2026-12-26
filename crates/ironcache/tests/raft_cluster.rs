@@ -1918,11 +1918,9 @@ fn raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it() {
             clients.push(connect_retry(p).await);
         }
 
-        // ---- (1) FORM the 3-voter cluster, then identify the PHYSICAL LEADER. A raft-mode CLUSTER
-        // MEET / FORGET also drives a Raft membership change, which (UNLIKE a slot ConfigCmd) is
-        // NOT forwarded -- it must be issued on the leader (the operator targets the leader). So we
-        // wait for a leader to emerge (via its RaftHandle status) and drive the membership ops there.
-        // We probe an idempotent MEET first to kick the cluster into forming.
+        // ---- (1) FORM the 3-voter cluster, then identify the PHYSICAL LEADER: it is the first to know
+        // who the members are, so its RaftHandle is the one to look at. We probe an idempotent MEET
+        // first to kick the cluster into forming.
         let leader_idx = {
             let start = env.now();
             let mut found = None;
@@ -2096,7 +2094,7 @@ fn raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it() {
 
         // ---- (4) FORGET the 4th node: CLUSTER FORGET <id> -> RemoveVoter(node3) (quorum-guarded:
         // 3 voters remain, so the removal is allowed). Assert it leaves the voter set. An earlier FORGET
-        // has only taken it out of the table.
+        // has only taken it out of the table. This one goes to another node than the leader.
         let remove = ConfigCmd::RemoveNode { id: ID3.to_owned() };
         let removed = leader.propose(remove).await;
         assert!(
@@ -2106,7 +2104,8 @@ fn raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it() {
         {
             let start = env.now();
             loop {
-                let r = cmd(&mut clients[leader_idx], &["CLUSTER", "FORGET", ID3]).await;
+                let other = &mut clients[(leader_idx + 1) % 3];
+                let r = cmd(other, &["CLUSTER", "FORGET", ID3]).await;
                 if r.starts_with("+OK") {
                     break;
                 }

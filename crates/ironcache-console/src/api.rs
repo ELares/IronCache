@@ -1285,7 +1285,7 @@ const OPENAPI_JSON: &str = r##"{
           "200": { "description": "The rebalance migrations were armed (committed).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
           "400": { "description": "Missing / wrong confirmation token.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "403": { "description": "Admin tier required.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
-          "502": { "description": "The node refused (e.g. cluster support disabled, not the leader) or is unreachable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+          "502": { "description": "The node refused (e.g. cluster support disabled, no leader) or is unreachable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
         }
       }
     },

@@ -37,7 +37,7 @@
 
 use core::time::Duration;
 
-use ironcache_raft::{EntryPayload, LogEntry, ProposeOutcome, RaftMsg};
+use ironcache_raft::{EntryPayload, LogEntry, MembershipChange, ProposeOutcome, RaftMsg};
 
 use crate::entry::{
     Cursor, get_entry, get_members_at_end, get_payload, put_blob, put_entry, put_members_at_end,
@@ -67,6 +67,7 @@ const MSG_PRE_VOTE_RESP: u8 = 11;
 const OUTCOME_NOT_LEADER: u8 = 0;
 const OUTCOME_COMMITTED: u8 = 1;
 const OUTCOME_TOO_EARLY: u8 = 2;
+const OUTCOME_TOO_FEW: u8 = 3;
 
 // ---------------------------------------------------------------------------
 // Encoding.
@@ -229,6 +230,7 @@ fn put_outcome(out: &mut Vec<u8>, outcome: ProposeOutcome) {
             let nanos = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
             (OUTCOME_TOO_EARLY, nanos)
         }
+        ProposeOutcome::TooFew => (OUTCOME_TOO_FEW, 0),
     };
     out.push(tag);
     put_u64(out, number);
@@ -387,13 +389,18 @@ fn is_sound(msg: &RaftMsg) -> bool {
             last_included_index,
             ..
         } => last_included_index <= MOST,
-        // Who belongs to the cluster is only changed at the leader itself.
-        RaftMsg::Propose { ref payload } | RaftMsg::ForwardPropose { ref payload, .. } => {
-            !matches!(
-                payload,
-                EntryPayload::ConfigChange(_) | EntryPayload::Members(_)
-            )
-        }
+        RaftMsg::Propose { ref payload } => !matches!(
+            payload,
+            EntryPayload::ConfigChange(_) | EntryPayload::Members(_)
+        ),
+        // Any node can ask for a node to come or to go. But only the leader knows which one has everything that it needs to
+        // get a vote, and it writes down who the members are without being asked.
+        RaftMsg::ForwardPropose { ref payload, .. } => !matches!(
+            payload,
+            EntryPayload::ConfigChange(
+                MembershipChange::AddVoter(_) | MembershipChange::PromoteLearner(_)
+            ) | EntryPayload::Members(_)
+        ),
         RaftMsg::RequestVoteResp { .. }
         | RaftMsg::PreVoteResp { .. }
         | RaftMsg::ForwardProposeResult { .. } => true,
@@ -425,6 +432,7 @@ fn get_outcome(cur: &mut Cursor<'_>) -> Option<ProposeOutcome> {
         OUTCOME_NOT_LEADER => Some(ProposeOutcome::NotLeader),
         OUTCOME_COMMITTED => Some(ProposeOutcome::Committed(number)),
         OUTCOME_TOO_EARLY => Some(ProposeOutcome::TooEarly(Duration::from_nanos(number))),
+        OUTCOME_TOO_FEW => Some(ProposeOutcome::TooFew),
         _ => None,
     }
 }
