@@ -28,7 +28,7 @@ use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_raft::{EntryPayload, MemStorage, NodeId, RaftConfig, RaftNode};
 use ironcache_raft_net::{
-    NodeHandle, RaftClusterBusNode, RecordingSm, Status, run_listener_secure,
+    NodeHandle, ProposeOutcome, RaftClusterBusNode, RecordingSm, Status, run_listener_secure,
 };
 use ironcache_runtime::TokioRuntime;
 use ironcache_runtime::tokio_rt::bind_exclusive;
@@ -269,7 +269,10 @@ fn propose_on(handle: &NodeHandle, payload: EntryPayload) -> Option<u64> {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(async move { handle.propose(payload).await })
+    match rt.block_on(handle.propose(payload)) {
+        ProposeOutcome::Committed(index) => Some(index),
+        _ => None,
+    }
 }
 
 #[test]

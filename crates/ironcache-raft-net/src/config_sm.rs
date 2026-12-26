@@ -217,7 +217,7 @@ impl StateMachine for ConfigSm {
             ConfigCmd::SetPrimary { node, primary } => {
                 let _ = self.map.set_primary(node, primary);
             }
-            ConfigCmd::FailOver { from, to, run } => {
+            ConfigCmd::FailOver { from, to, run, .. } => {
                 // The fence against two owners is exactly this apply: slots change hands in a failover ONLY
                 // through the committed log. A node that has not applied it yet is behind, at an older epoch;
                 // once it has, it owns nothing any more. Of two replicas that want to take over, the second one
@@ -337,6 +337,18 @@ impl StateMachine for ConfigSm {
 
     fn is_shown(&self) -> bool {
         self.held.is_none()
+    }
+
+    fn has_replicas(&self) -> bool {
+        self.map.has_replicas()
+    }
+
+    fn replaces_me(&self, entry: &LogEntry) -> bool {
+        // It may have no effect, but nobody knows that before it is applied.
+        match &entry.payload {
+            EntryPayload::Config(ConfigCmd::FailOver { from, .. }) => self.map.is_self(from),
+            _ => false,
+        }
     }
 }
 
@@ -585,6 +597,7 @@ mod tests {
             from: from.to_owned(),
             to: to.to_owned(),
             run,
+            on_its_own: false,
         }
     }
 
@@ -610,6 +623,24 @@ mod tests {
     fn apply_all(sm: &mut ConfigSm, first: u64, log: &[ConfigCmd]) {
         for (index, cmd) in (first..).zip(log) {
             sm.apply(&config_entry(index, cmd.clone()));
+        }
+    }
+
+    #[test]
+    fn a_failover_in_the_log_says_whose_place_it_takes() {
+        let (mut sm, _) = started_as(1);
+        let nodes = [add(ID1, 7001), add(ID2, 7002), assign(ID0, &[0])];
+        apply_all(&mut sm, 1, &nodes);
+        assert!(!sm.has_replicas());
+        apply_all(&mut sm, 4, &[set_primary(ID1, ID0)]);
+        assert!(sm.has_replicas());
+
+        for (cmd, is_mine) in [
+            (fail_over(ID0, ID1), true),
+            (fail_over(ID2, ID1), false),
+            (set_primary(ID0, ID1), false),
+        ] {
+            assert_eq!(sm.replaces_me(&config_entry(5, cmd)), is_mine);
         }
     }
 

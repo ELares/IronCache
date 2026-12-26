@@ -16,35 +16,13 @@
 use core::time::Duration;
 
 use ironcache_clusterbus::PeerEndpoint;
-use ironcache_raft::{ConfigCmd, EntryPayload, MembershipChange, NodeId};
+use ironcache_raft::{ConfigCmd, EntryPayload, MembershipChange, NodeId, ProposeOutcome};
 
 use crate::{ClusterConfig, MembershipOutcome, NodeHandle, Status, View};
 
 /// So long a proposal waits for a leader if there is none. An election takes one to two seconds, and now and then nobody
 /// wins the first one.
 const ELECTION: Duration = Duration::from_secs(3);
-
-/// The outcome of proposing a [`ConfigCmd`] through the Raft control plane.
-///
-/// The serve-layer CLUSTER mutator maps this to a wire reply: [`Committed`](ProposeOutcome::Committed)
-/// -> `+OK`, [`NotLeader`](ProposeOutcome::NotLeader) -> a `-CLUSTERDOWN` redirect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProposeOutcome {
-    /// The proposal is COMMITTED: the entry is durable on a MAJORITY at the carried 1-based log
-    /// index (and is therefore being applied by every node's `ConfigSm`). The ack resolves on the
-    /// COMMIT-ADVANCE, not at leader-accept (append) time (HA-prod-commit-ack): the run loop parks
-    /// the proposal's ack keyed by its assigned log index and fulfils it only once the engine's
-    /// [`Effects::committed_through`](ironcache_raft::Effects::committed_through) reaches that index
-    /// (a majority committed it), so `+OK` MEANS committed. If this node loses leadership before the
-    /// entry commits (a step-down), or the uncommitted entry is overwritten by a new leader, the
-    /// parked ack resolves [`NotLeader`](ProposeOutcome::NotLeader) instead and the idempotent
-    /// `ConfigCmd` is safely re-proposed. A single-voter cluster commits on append (the leader alone
-    /// is a majority), so the ack still resolves promptly there.
-    Committed(u64),
-    /// This node was NOT the leader (or the control plane had stopped), so nothing was
-    /// proposed. The client should retry against the leader.
-    NotLeader,
-}
 
 /// A clonable, `Send` handle the serve path holds to propose cluster-config changes through
 /// Raft (HA-4c). Wraps the lower-level [`NodeHandle`]; see the module docs.
@@ -142,10 +120,23 @@ impl RaftHandle {
         let leader = status.wait_for(|now| now.leader_id.is_some());
         // Without one it is up to the node to say no.
         let _ = tokio::time::timeout(ELECTION, leader).await;
-        match self.inner.propose(EntryPayload::Config(cmd)).await {
-            Some(index) => ProposeOutcome::Committed(index),
-            None => ProposeOutcome::NotLeader,
-        }
+        self.inner.propose(EntryPayload::Config(cmd)).await
+    }
+
+    /// Whether this node has been without contact with the majority of the cluster for so long that another node may
+    /// have taken its place by now without its knowledge. It is so from the start until it hears from them, too.
+    ///
+    /// It is an answer for this very moment, also if the process has just stood still for a while. Whoever acts on it
+    /// must not wait for anything in between.
+    #[must_use]
+    pub fn is_cut_off(&self) -> bool {
+        self.inner.contact.is_lost()
+    }
+
+    /// The node of a test loses contact, or has it again.
+    #[doc(hidden)]
+    pub fn cut_off_for_test(&self, is_cut_off: bool) {
+        self.inner.contact.set_lost(is_cut_off);
     }
 
     /// Waits until THIS node has applied the entry `index` to its own state machine, and shows it
@@ -199,7 +190,7 @@ impl RaftHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Event;
+    use crate::{Contact, Event};
     use ironcache_raft::Role;
     use std::sync::Arc;
     use tokio::sync::{mpsc, watch};
@@ -227,25 +218,26 @@ mod tests {
                 status: status_now,
                 config: watch::channel(ClusterConfig::default()).1,
                 addrs: Arc::default(),
+                contact: Arc::new(Contact::for_ever()),
             });
             // What the node answers to the next proposal.
-            let mut answer = async |index| {
+            let mut answer = async |outcome| {
                 let Some(Event::Propose { ack: Some(ack), .. }) = events.recv().await else {
                     panic!("this is no proposal");
                 };
-                ack.send(index).unwrap();
+                ack.send(outcome).unwrap();
             };
 
             // There is no leader, so the node says no in the end.
-            let (outcome, ()) =
-                tokio::join!(raft.propose(ConfigCmd::SetConfigEpoch(1)), answer(None));
+            let no = answer(ProposeOutcome::NotLeader);
+            let (outcome, ()) = tokio::join!(raft.propose(ConfigCmd::SetConfigEpoch(1)), no);
             assert_eq!(outcome, ProposeOutcome::NotLeader);
 
             // One is elected in the meantime.
             let elected = async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 status.send_modify(|status| status.leader_id = Some(NodeId(2)));
-                answer(Some(7)).await;
+                answer(ProposeOutcome::Committed(7)).await;
             };
             let (outcome, ()) = tokio::join!(raft.propose(ConfigCmd::SetConfigEpoch(1)), elected);
             assert_eq!(outcome, ProposeOutcome::Committed(7));

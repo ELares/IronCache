@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Made-up clusters, in which nobody may go on after its place is gone. Time, network and shards are made up,
+//! the rest is what a server has, too.
+//!
+//! All that matters is one slot. At first node 0 has it, and the others are its replicas. They want to take its
+//! place all the time, so it is up to the leader to say no. After everything that happens, whoever serves the
+//! slot has to be the one that has it by the newest decision that anybody knows of.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use ironcache_cluster::SlotMap;
+use ironcache_clusterbus::PeerEndpoint;
+use ironcache_env::{Rng, SplitMix64};
+use ironcache_raft::{
+    ELECTION_TIMEOUT, FoundingNode, MemStorage, MembershipChange, ProposeOutcome, RaftConfig,
+    RaftNode, TimerOp,
+};
+use ironcache_runtime::TokioRuntime;
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::{ConfigSm, Event};
+
+const SLOT: u16 = 0;
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// So often a node looks whether there is something to do.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// Nothing that has to happen takes longer.
+const LIMIT: Duration = Duration::from_secs(60);
+
+fn name(node: usize) -> String {
+    (node + 1).to_string().repeat(40)
+}
+
+fn number(name: &str) -> usize {
+    name[..1].parse::<usize>().unwrap() - 1
+}
+
+fn id(node: usize) -> NodeId {
+    node_id_from_announce(&name(node))
+}
+
+fn port(node: usize) -> u16 {
+    7000 + node as u16
+}
+
+struct Node {
+    raft: RaftClusterBusNode<TokioRuntime, MemStorage, ConfigSm>,
+    /// The map that its shards look at.
+    map: Arc<SlotMap>,
+    /// The number of this run of it, and since when its clock goes.
+    run: u64,
+    since: Duration,
+    /// Which timer goes off when.
+    timers: BTreeMap<u64, Duration>,
+    is_at_work: Arc<AtomicBool>,
+    /// What has arrived since it stands still, if it does.
+    waiting: Option<Vec<Event>>,
+    /// Of which other node it has a complete copy.
+    copy_of: Option<usize>,
+}
+
+impl Node {
+    /// `patience`: that of every node.
+    fn new(
+        me: usize,
+        voters: usize,
+        patience: &[Duration],
+        run: u64,
+        storage: MemStorage,
+        since: Duration,
+    ) -> Self {
+        let empty = || Arc::new(SlotMap::empty_self(&name(me), "node", port(me)));
+        let map = empty();
+        let config = RaftConfig {
+            heartbeat_interval: Duration::from_millis(100),
+            election_timeout_base: SECOND,
+            election_timeout_jitter: SECOND,
+            ..RaftConfig::default()
+        };
+        let sm = ConfigSm::held_back(Arc::clone(&map), empty(), run);
+        let voters = (0..voters).map(id).collect();
+        let raft = RaftNode::with_state_machine(id(me), voters, storage, config, sm);
+        let others = (0..patience.len()).filter(|&node| node != me);
+        let peers = others.map(|node| (id(node), PeerEndpoint::new("node", port(node))));
+        let (mut raft, _) =
+            RaftClusterBusNode::new(raft, SystemEnv::new(), TokioRuntime::new(), peers.collect());
+        let is_at_work = Arc::new(AtomicBool::new(true));
+        let shards = Arc::clone(&is_at_work);
+        raft.watch_contact(
+            patience[me],
+            Box::new(move || shards.load(Ordering::Relaxed)),
+        );
+        Node {
+            raft,
+            map,
+            run,
+            since,
+            timers: BTreeMap::new(),
+            is_at_work,
+            waiting: None,
+            copy_of: None,
+        }
+    }
+
+    /// The map with everything that is applied. Nobody else looks at it as long as the node has not caught up.
+    fn applied(&self) -> &SlotMap {
+        self.raft.raft.state_machine().map()
+    }
+}
+
+struct Made {
+    now: Duration,
+    next_look: Duration,
+    nodes: Vec<Node>,
+    /// So many of them are voters from the start.
+    voters: usize,
+    /// Whether the others may join.
+    may_join: bool,
+    /// Whether anybody is a replica.
+    has_replicas: bool,
+    patience: Vec<Duration>,
+    random: SplitMix64,
+    /// What arrives when, and where. The number is another one for each message.
+    on_their_way: BTreeMap<(Duration, u64), (usize, Event)>,
+    sent: u64,
+    /// The connections (from, to) that do not work. What is sent there is lost, or it waits until they work
+    /// again.
+    broken: BTreeMap<(usize, usize), Option<Vec<Event>>>,
+    /// Who has the slot by the newest decision that anybody has applied, and how many there were up to that
+    /// one.
+    owner: Option<usize>,
+    decisions: u64,
+    /// So often the slot has gone from one node to another one.
+    failovers: u32,
+    history: Vec<String>,
+}
+
+impl Made {
+    /// `leader` will lead the cluster. `patience` is that of each node, in seconds.
+    fn new(seed: u64, leader: usize, voters: usize, patience: &[u64]) -> Self {
+        let patience: Vec<_> = patience.iter().copied().map(Duration::from_secs).collect();
+        let now = Duration::from_secs(1000);
+        // The clock of each node has begun at another time.
+        let nodes = (0..patience.len()).map(|node| {
+            let since = SECOND * 200 * node as u32;
+            Node::new(node, voters, &patience, 1, MemStorage::new(), since)
+        });
+        let mut made = Made {
+            now,
+            next_look: now,
+            nodes: nodes.collect(),
+            voters,
+            may_join: false,
+            has_replicas: true,
+            random: SplitMix64::new(seed),
+            on_their_way: BTreeMap::new(),
+            sent: 0,
+            broken: BTreeMap::new(),
+            owner: None,
+            decisions: 0,
+            failovers: 0,
+            history: vec![format!("seed {seed}")],
+            patience,
+        };
+        for node in 0..made.nodes.len() {
+            made.start(node);
+        }
+        // The others wait for at least a second.
+        let timers = &mut made.nodes[leader].timers;
+        timers.insert(ELECTION_TIMEOUT, now + SECOND / 2);
+        made
+    }
+
+    fn start(&mut self, node: usize) {
+        let now = self.time_of(node);
+        let effects = self.nodes[node].raft.start(now);
+        self.pass_on(node, effects);
+    }
+
+    /// What its own clock tells a node.
+    fn time_of(&self, node: usize) -> Monotonic {
+        let since = self.nodes[node].since;
+        Monotonic::from_since_origin(self.now.saturating_sub(since))
+    }
+
+    fn leads(&self, node: usize) -> bool {
+        self.nodes[node].raft.raft.is_leader()
+    }
+
+    /// Whether the shards of a node would take a write. They ask the same questions in a server.
+    fn serves(&self, node: usize) -> bool {
+        let now = nanos(self.time_of(node).since_origin());
+        let Node { raft, map, .. } = &self.nodes[node];
+        let is_over = now >= raft.contact.until.load(Ordering::Acquire);
+        let is_cut_off = is_over && (map.is_replica() || map.is_copied());
+        map.owns(SLOT) && !is_cut_off
+    }
+
+    /// Whether somebody serves the slot, and all others are complete replicas.
+    fn is_well(&self) -> bool {
+        let has_joined = |&node: &usize| self.may_join || node < self.voters;
+        let is_replica = |node: usize| self.nodes[node].copy_of == self.owner;
+        self.owner.is_some_and(|owner| self.serves(owner))
+            && (0..self.nodes.len())
+                .filter(has_joined)
+                .all(|node| Some(node) == self.owner || is_replica(node))
+    }
+
+    fn note(&mut self, what: &str) {
+        let line = format!("{:9.3} s: {what}", self.now.as_secs_f64());
+        self.history.push(line);
+    }
+
+    fn fail(&self, why: &str) -> ! {
+        let history = self.history.join("\n");
+        panic!("{history}\n{:9.3} s: {why}", self.now.as_secs_f64());
+    }
+
+    /// Nobody may serve the slot but the one that has it.
+    fn check(&mut self) {
+        for node in 0..self.nodes.len() {
+            let applied = self.nodes[node].applied();
+            let decisions = applied.current_epoch();
+            if decisions > self.decisions {
+                let owner = applied.owner_id(SLOT).map(|owner| number(&owner));
+                self.decisions = decisions;
+                if owner != self.owner {
+                    self.failovers += u32::from(self.owner.is_some());
+                    self.owner = owner;
+                    self.note(&format!("node {node} knows that {owner:?} has the slot"));
+                }
+            }
+        }
+        for node in 0..self.nodes.len() {
+            if self.owner != Some(node) && self.serves(node) {
+                self.fail(&format!("node {node} still serves the slot"));
+            }
+        }
+    }
+
+    /// The next thing happens.
+    fn step(&mut self) {
+        let awake = (self.nodes.iter().enumerate()).filter(|(_, node)| node.waiting.is_none());
+        let timer = awake
+            .flat_map(|(node, it)| it.timers.iter().map(move |(&token, &at)| (at, node, token)))
+            .min();
+        let timer_at = timer.map_or(Duration::MAX, |(at, _, _)| at);
+        let arrives_at = (self.on_their_way.keys().next()).map_or(Duration::MAX, |&(at, _)| at);
+        let next = arrives_at.min(timer_at).min(self.next_look);
+        self.now = self.now.max(next);
+        if next == arrives_at {
+            let (_, (to, event)) = self.on_their_way.pop_first().unwrap();
+            match &mut self.nodes[to].waiting {
+                Some(waiting) => waiting.push(event),
+                None => self.give(to, event),
+            }
+        } else if let Some((_, node, token)) = timer.filter(|_| next == timer_at) {
+            self.fire(node, token);
+        } else {
+            self.next_look = self.now + LOOK;
+            self.look();
+        }
+        self.check();
+    }
+
+    fn go_on_for(&mut self, time: Duration) {
+        let end = self.now + time;
+        while self.now < end {
+            self.step();
+        }
+    }
+
+    /// Go on until it is so. Returns how long that has taken.
+    fn until(&mut self, what: &str, is_so: impl Fn(&Made) -> bool) -> Duration {
+        let begin = self.now;
+        while !is_so(self) {
+            self.step();
+            if self.now > begin + LIMIT {
+                self.fail(&format!("in vain: {what}"));
+            }
+        }
+        self.now.saturating_sub(begin)
+    }
+
+    /// Something happens at a node that is awake.
+    fn give(&mut self, node: usize, event: Event) {
+        let before = (self.leads(node), self.serves(node));
+        let now = self.time_of(node);
+        if let Some(effects) = self.nodes[node].raft.take(event, now) {
+            self.pass_on(node, effects);
+        }
+        let (leads, serves) = (self.leads(node), self.serves(node));
+        if before != (leads, serves) {
+            self.note(&format!("node {node}: leads {leads}, serves {serves}"));
+        }
+        self.check();
+    }
+
+    fn fire(&mut self, node: usize, token: u64) {
+        if self.nodes[node].timers.remove(&token).is_some() {
+            let generation = 0;
+            self.give(node, Event::Timer { token, generation });
+        }
+    }
+
+    fn pass_on(&mut self, node: usize, effects: Effects) {
+        for op in effects.timer_ops {
+            match op {
+                TimerOp::Set { token, mut after } => {
+                    if token == ELECTION_TIMEOUT {
+                        // The same every time that the test runs.
+                        after = Duration::from_millis(1000 + self.random.gen_below(1000));
+                    }
+                    self.nodes[node].timers.insert(token, self.now + after);
+                }
+                TimerOp::Cancel { token } => {
+                    self.nodes[node].timers.remove(&token);
+                }
+            }
+        }
+        let now = self.time_of(node);
+        for (to, msg) in effects.sends {
+            let times = self.nodes[node].raft.times_for(to, &msg, now);
+            let times = times.and_then(|times| Times::from_bytes(&times.to_bytes()));
+            let from = id(node);
+            let to = (0..self.nodes.len()).find(|&other| id(other) == to);
+            self.send(node, to.unwrap(), Event::Inbound { from, msg, times });
+        }
+    }
+
+    fn send(&mut self, from: usize, to: usize, event: Event) {
+        match self.broken.get_mut(&(from, to)) {
+            Some(None) => {}
+            Some(Some(held)) => held.push(event),
+            None => {
+                let arrives = self.now + Duration::from_millis(1 + self.random.gen_below(20));
+                self.sent += 1;
+                self.on_their_way.insert((arrives, self.sent), (to, event));
+            }
+        }
+    }
+
+    /// Every node does what has to be done now and then.
+    fn look(&mut self) {
+        for node in 0..self.nodes.len() {
+            if self.nodes[node].waiting.is_some() {
+                continue;
+            }
+            self.copy(node);
+            self.give(node, Event::MembershipTick);
+            self.join(node);
+            for command in self.wishes(node) {
+                drop(self.propose(node, command));
+            }
+        }
+    }
+
+    /// A replica gets everything from its primary, if they know each other and nothing is between them.
+    fn copy(&mut self, node: usize) {
+        let primary = self.nodes[node].map.my_primary();
+        let primary = primary.map(|primary| number(&primary.id));
+        if self.nodes[node].copy_of != primary {
+            self.nodes[node].copy_of = None;
+        }
+        let is_open = |from: usize, to: usize| !self.broken.contains_key(&(from, to));
+        if let Some(from) = primary.filter(|&from| is_open(from, node) && is_open(node, from)) {
+            let source = &self.nodes[from];
+            let its_primary = source.map.primary_of(&name(node));
+            if source.waiting.is_none() && its_primary.is_some_and(|its| number(&its) == from) {
+                self.nodes[node].copy_of = primary;
+            }
+        }
+    }
+
+    /// The leader lets in who is still missing.
+    fn join(&mut self, node: usize) {
+        let raft = &self.nodes[node].raft.raft;
+        let is_missing =
+            |&other: &NodeId| !raft.voters().contains(&other) && !raft.learners().contains(&other);
+        let missing = (0..self.nodes.len()).map(id).find(is_missing);
+        if let Some(other) = missing.filter(|_| self.may_join && raft.is_leader()) {
+            let change = MembershipChange::AddLearner(other);
+            let (ack, addr) = (oneshot::channel().0, None);
+            self.give(node, Event::Membership { change, addr, ack });
+        }
+    }
+
+    /// What a node wants to be decided.
+    fn wishes(&self, node: usize) -> Vec<ConfigCmd> {
+        let Node { raft, run, .. } = &self.nodes[node];
+        let applied = self.nodes[node].applied();
+        let mut wishes = Vec::new();
+        if !raft.raft.has_caught_up() {
+            return wishes;
+        }
+        if self.leads(node) && applied.current_epoch() == 0 {
+            let founding = |node: usize| FoundingNode {
+                id: name(node),
+                host: "node".to_owned(),
+                port: port(node),
+                slots: (node == 0).then_some([SLOT, SLOT]).into_iter().collect(),
+            };
+            let nodes = (0..self.nodes.len()).map(founding).collect();
+            wishes.push(ConfigCmd::Form { nodes });
+        }
+        if let Some(owner) = applied.owner_id(SLOT).filter(|_| self.leads(node)) {
+            let has_role = |node: &str| *node == *owner || applied.primary_of(node).is_some();
+            let others = (0..self.nodes.len()).map(name);
+            let new = others.filter(|other| self.has_replicas && !has_role(other));
+            wishes.extend(new.map(|node| ConfigCmd::SetPrimary {
+                node,
+                primary: owner.clone().into(),
+            }));
+        }
+        if applied.is_unknown_as(*run) {
+            wishes.push(ConfigCmd::Serves {
+                node: name(node),
+                run: *run,
+            });
+        }
+        wishes.extend(self.takeover(node, true));
+        wishes
+    }
+
+    /// What a replica with a complete copy proposes to take the place of its primary.
+    fn takeover(&self, node: usize, on_its_own: bool) -> Option<ConfigCmd> {
+        let Node { map, copy_of, .. } = &self.nodes[node];
+        let primary = map.my_primary().filter(|_| copy_of.is_some())?;
+        Some(ConfigCmd::FailOver {
+            run: map.run_of(&primary.id),
+            from: primary.id.into(),
+            to: name(node),
+            on_its_own,
+        })
+    }
+
+    fn propose(&mut self, node: usize, cmd: ConfigCmd) -> oneshot::Receiver<ProposeOutcome> {
+        let (ack, outcome) = oneshot::channel();
+        let payload = EntryPayload::Config(cmd);
+        let ack = Some(ack);
+        self.give(node, Event::Propose { payload, ack });
+        outcome
+    }
+
+    /// From now on, what `from` sends does not arrive at `to`: it is lost, or it waits until the connection
+    /// works again.
+    fn cut(&mut self, from: usize, to: usize, is_lost: bool) {
+        if from != to {
+            self.note(&format!("cut {from} -> {to}, lost: {is_lost}"));
+            let held = (!is_lost).then(Vec::new);
+            self.broken.entry((from, to)).or_insert(held);
+        }
+    }
+
+    fn cut_off(&mut self, node: usize, is_lost: bool) {
+        for other in 0..self.nodes.len() {
+            self.cut(node, other, is_lost);
+            self.cut(other, node, is_lost);
+        }
+    }
+
+    fn repair(&mut self) {
+        self.note("all connections work again");
+        for ((from, to), held) in std::mem::take(&mut self.broken) {
+            for event in held.into_iter().flatten() {
+                self.send(from, to, event);
+            }
+        }
+    }
+
+    fn freeze(&mut self, node: usize) {
+        self.note(&format!("node {node} stands still"));
+        self.nodes[node].waiting.get_or_insert_default();
+    }
+
+    fn thaw(&mut self, node: usize) {
+        let Some(waiting) = self.nodes[node].waiting.take() else {
+            return;
+        };
+        self.note(&format!("node {node} is awake again"));
+        // Its shards may be the first to be awake.
+        self.check();
+        // Its timers may be faster than what has arrived.
+        if self.random.gen_below(2) == 0 {
+            let mut due = self.nodes[node].timers.clone();
+            due.retain(|_, at| *at <= self.now);
+            for token in due.into_keys() {
+                self.fire(node, token);
+            }
+        }
+        for event in waiting {
+            self.give(node, event);
+        }
+    }
+
+    fn restart(&mut self, node: usize) {
+        self.note(&format!("node {node} is started again"));
+        let Node { raft, run, .. } = &self.nodes[node];
+        let (storage, run) = (raft.raft.storage().clone(), run + 1);
+        let new = Node::new(node, self.voters, &self.patience, run, storage, self.now);
+        self.nodes[node] = new;
+        // What the old process had not read yet is lost.
+        self.on_their_way.retain(|_, (to, _)| *to != node);
+        for (&(_, to), held) in &mut self.broken {
+            if let Some(held) = held.as_mut().filter(|_| to == node) {
+                held.clear();
+            }
+        }
+        self.start(node);
+    }
+
+    fn work(&mut self, node: usize, is_at_work: bool) {
+        self.note(&format!("shards of node {node} at work: {is_at_work}"));
+        let shards = &self.nodes[node].is_at_work;
+        shards.store(is_at_work, Ordering::Relaxed);
+    }
+
+    fn recover(&mut self) {
+        self.repair();
+        for node in 0..self.nodes.len() {
+            self.work(node, true);
+            self.thaw(node);
+        }
+    }
+
+    fn pick(&mut self) -> usize {
+        self.random.gen_below(self.nodes.len() as u64) as usize
+    }
+
+    /// Something bad happens, or it is over.
+    fn trouble(&mut self) {
+        let other = self.pick();
+        let is_lost = self.random.gen_below(2) == 0;
+        let node = match self.owner {
+            Some(owner) if self.random.gen_below(2) == 0 => owner,
+            _ => self.pick(),
+        };
+        match self.random.gen_below(12) {
+            0 => self.cut(node, other, is_lost),
+            1 => self.cut(other, node, is_lost),
+            2..=4 => self.cut_off(node, is_lost),
+            5 => self.freeze(node),
+            6 => self.thaw(node),
+            7 => self.restart(node),
+            8 => self.work(node, false),
+            9 => self.work(node, true),
+            10 => self.repair(),
+            _ => self.recover(),
+        }
+    }
+}
+
+/// The nodes start tasks for some time limits, which never get to run here.
+fn on_a_local_set(test: impl FnOnce()) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio::task::LocalSet::new().block_on(&runtime, async { test() });
+}
+
+/// In a cluster that works.
+fn made_up(
+    seed: u64,
+    leader: usize,
+    voters: usize,
+    patience: &[u64],
+    test: impl FnOnce(&mut Made),
+) {
+    on_a_local_set(|| {
+        let mut made = Made::new(seed, leader, voters, patience);
+        made.until("the cluster begins", Made::is_well);
+        assert_eq!((made.owner, made.leads(leader)), (Some(0), true));
+        test(&mut made);
+    });
+}
+
+fn has_lost_its_place(made: &Made) -> bool {
+    made.owner != Some(0)
+}
+
+#[test]
+fn a_primary_that_is_cut_off_stops_before_a_replica_takes_its_place() {
+    for leader in 0..3 {
+        made_up(1, leader, 3, &[5, 5, 5], |made| {
+            made.go_on_for(SECOND * 10);
+            made.cut_off(0, true);
+            let stopped = made.until("it stops", |made| !made.serves(0));
+            assert!(
+                stopped > SECOND * 3 && stopped < SECOND * 9 / 2,
+                "{stopped:?}"
+            );
+            let lost = stopped + made.until("it is replaced", has_lost_its_place);
+            assert!(lost > SECOND * 4 && lost < SECOND * 12, "{lost:?}");
+
+            // The new one gets the others as its replicas, and the old one is one of them in the end.
+            made.recover();
+            made.until("everybody is well again", Made::is_well);
+        });
+    }
+}
+
+#[test]
+fn a_replica_that_does_not_hear_its_primary_is_not_enough() {
+    for leader in 0..3 {
+        made_up(2, leader, 3, &[5, 5, 5], |made| {
+            let replica = if leader == 1 { 2 } else { 1 };
+            made.cut(0, replica, true);
+            made.cut(replica, 0, true);
+            let end = made.now + LIMIT;
+            while made.now < end {
+                made.step();
+                assert!(made.serves(0), "{}", made.history.join("\n"));
+            }
+            if leader > 0 {
+                let takeover = made.takeover(replica, true).unwrap();
+                let mut outcome = made.propose(replica, takeover);
+                made.go_on_for(SECOND);
+                let Ok(ProposeOutcome::TooEarly(wait)) = outcome.try_recv() else {
+                    panic!("the leader has not refused it");
+                };
+                assert!(wait > SECOND * 4 && wait <= SECOND * 9 / 2, "{wait:?}");
+            }
+        });
+    }
+}
+
+#[test]
+fn a_primary_that_stood_still_does_not_go_on_where_it_was() {
+    for leader in 0..3 {
+        made_up(3, leader, 3, &[5, 5, 5], |made| {
+            // Not for long: nobody else has its place.
+            made.freeze(0);
+            made.go_on_for(SECOND * 2);
+            made.thaw(0);
+            made.go_on_for(SECOND * 3);
+            assert!(made.serves(0));
+
+            // Everything that the others had said before it was replaced is still waiting for it when it wakes
+            // up.
+            made.freeze(0);
+            made.until("it is replaced", has_lost_its_place);
+            made.go_on_for(SECOND * 3);
+            assert!(!made.serves(0) && made.nodes[0].map.owns(SLOT));
+            made.thaw(0);
+            made.until("everybody is well again", Made::is_well);
+        });
+    }
+}
+
+#[test]
+fn a_node_is_replaced_if_its_shards_hang_or_if_nothing_reaches_it() {
+    for leader in 0..3 {
+        made_up(4, leader, 3, &[5, 5, 5], |made| {
+            made.work(0, false);
+            let took = made.until("it is replaced", has_lost_its_place);
+            assert!(took > SECOND * 4 && took < SECOND * 6, "{took:?}");
+        });
+        made_up(5, leader, 3, &[5, 5, 5], |made| {
+            made.cut(1, 0, true);
+            made.cut(2, 0, true);
+            let took = made.until("it is replaced", has_lost_its_place);
+            assert!(took > SECOND * 4 && took < SECOND * 14, "{took:?}");
+        });
+    }
+}
+
+#[test]
+fn the_shortest_patience_counts() {
+    for leader in 0..3 {
+        made_up(6, leader, 3, &[60, 5, 30], |made| {
+            made.cut_off(0, true);
+            let stopped = made.until("it stops", |made| !made.serves(0));
+            assert!(
+                stopped > SECOND * 3 && stopped < SECOND * 9 / 2,
+                "{stopped:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn one_of_two_voters_can_go_on_alone_but_not_after_it_has_heard_of_its_end() {
+    for leader in 0..2 {
+        made_up(7, leader, 2, &[5, 5], |made| {
+            made.freeze(1);
+            let end = made.now + LIMIT;
+            while made.now < end {
+                made.step();
+                assert!(made.serves(0), "{}", made.history.join("\n"));
+            }
+            made.thaw(1);
+            made.until("everybody is well again", Made::is_well);
+            made.until("the leader is back", |made| made.leads(0) || made.leads(1));
+
+            // Somebody wants it to be replaced. Nothing is decided yet, because what it says does not reach the
+            // other one.
+            made.cut(0, 1, false);
+            let leader = usize::from(made.leads(1));
+            let failover = made.takeover(1, false).unwrap();
+            drop(made.propose(leader, failover));
+            made.go_on_for(SECOND / 2);
+            assert!(!made.serves(0) && made.owner == Some(0));
+            made.repair();
+            made.until("it is replaced", has_lost_its_place);
+            made.until("everybody is well again", Made::is_well);
+        });
+    }
+}
+
+#[test]
+fn without_replicas_nobody_says_what_time_it_is() {
+    on_a_local_set(|| {
+        let mut made = Made::new(8, 1, 3, &[5, 5, 5]);
+        made.has_replicas = false;
+        made.until("the cluster begins", |made| made.serves(0));
+        for _ in 0..1000 {
+            made.step();
+            let mut events = made.on_their_way.values().map(|(_, event)| event);
+            let has_times = |event: &Event| matches!(event, Event::Inbound { times: Some(_), .. });
+            assert!(!events.any(has_times));
+        }
+        // Everybody still knows whether the cluster works.
+        let is_over = |made: &Made, node: usize| {
+            let now = nanos(made.time_of(node).since_origin());
+            now >= made.nodes[node].raft.contact.until.load(Ordering::Acquire)
+        };
+        assert!((0..3).all(|node| !is_over(&made, node)));
+        made.cut_off(0, true);
+        made.go_on_for(SECOND * 5);
+        assert!(is_over(&made, 0) && !is_over(&made, 1) && !is_over(&made, 2));
+        assert!(made.serves(0), "nobody else can have its slots");
+    });
+}
+
+#[test]
+fn a_node_that_joins_can_make_the_others_a_majority() {
+    for leader in 0..2 {
+        for wait in [0, 50, 100, 150, 200, 250, 300, 400, 500, 3000] {
+            made_up(wait, leader, 2, &[5, 5, 5], |made| {
+                made.may_join = true;
+                made.go_on_for(Duration::from_millis(wait));
+                made.cut_off(0, true);
+                made.go_on_for(SECOND * 20);
+                assert!(wait < 3000 || has_lost_its_place(made));
+                made.recover();
+                made.until("everybody is well again", Made::is_well);
+            });
+        }
+    }
+}
+
+/// Nobody goes on after its place is gone, whatever happens, and somebody serves the slot in the end.
+fn in_all_kinds_of_trouble(voters: usize, count: usize) {
+    let mut failovers = 0;
+    for seed in 0..40 {
+        let leader = seed as usize % voters;
+        made_up(seed, leader, voters, &vec![5; count], |made| {
+            for _ in 0..12 {
+                made.trouble();
+                let time = made.random.gen_below(8000);
+                made.go_on_for(Duration::from_millis(time));
+                made.may_join = true;
+                // Nothing can be decided without the consent of one of two voters, so it may also be asked to
+                // go.
+                let node = made.pick();
+                let is_awake = made.nodes[node].waiting.is_none();
+                if count == 2 && is_awake && made.random.gen_below(4) == 0 {
+                    if let Some(failover) = made.takeover(node, false) {
+                        made.note(&format!("somebody asks node {node} to take over"));
+                        drop(made.propose(node, failover));
+                    }
+                }
+            }
+            made.recover();
+            made.until("everybody is well again", Made::is_well);
+            failovers += made.failovers;
+        });
+    }
+    assert!(failovers >= 10, "only {failovers} failovers");
+}
+
+#[test]
+fn nobody_goes_on_after_its_place_is_gone() {
+    in_all_kinds_of_trouble(3, 3);
+}
+
+#[test]
+fn nobody_goes_on_after_its_place_is_gone_in_a_larger_cluster() {
+    in_all_kinds_of_trouble(5, 5);
+}
+
+#[test]
+fn nobody_goes_on_after_its_place_is_gone_with_two_voters() {
+    in_all_kinds_of_trouble(2, 2);
+}
+
+#[test]
+fn nobody_goes_on_after_its_place_is_gone_while_a_node_joins() {
+    in_all_kinds_of_trouble(2, 3);
+}

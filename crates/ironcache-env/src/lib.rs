@@ -80,6 +80,13 @@ impl Monotonic {
     pub fn saturating_add(self, d: Duration) -> Monotonic {
         Monotonic(self.0.saturating_add(d))
     }
+
+    /// `self - d`, or `None` if that is before the clock origin.
+    #[inline]
+    #[must_use]
+    pub fn checked_sub(self, d: Duration) -> Option<Monotonic> {
+        self.0.checked_sub(d).map(Monotonic)
+    }
 }
 
 /// The monotonic and wall clocks, behind the determinism seam.

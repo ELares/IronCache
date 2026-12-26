@@ -56,22 +56,22 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ironcache_clusterbus::{PeerEndpoint, encode_command};
-use ironcache_env::{Clock, Env, SystemEnv};
+use ironcache_env::{Env, Monotonic, Rng, SystemEnv};
 use ironcache_raft::{
     ELECTION_TIMEOUT, Effects, EntryPayload, LogEntry, MembershipChange, RaftMsg, RaftNode,
     RaftRng, RaftStorage, Role, StateMachine, TimerOp,
 };
-// `NodeId` is part of this adapter's PUBLIC surface (`Status::leader_id`, `RaftHandle::node_id` /
-// `leader_id`, `node_id_from_announce`), so re-export it for downstream crates (the serve layer's
-// PROD-9 leader-hint resolution) that hold a `RaftHandle` but do not depend on `ironcache-raft`
+// `NodeId` and `ProposeOutcome` are part of this adapter's PUBLIC surface (`Status::leader_id`,
+// `RaftHandle::node_id` / `leader_id` / `propose`, `node_id_from_announce`), so re-export them for
+// downstream crates (the serve layer) that hold a `RaftHandle` but do not depend on `ironcache-raft`
 // directly.
-pub use ironcache_raft::NodeId;
+pub use ironcache_raft::{NodeId, ProposeOutcome};
 use ironcache_runtime::Runtime;
 use std::collections::BTreeSet;
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// How long a follower waits for a [`RaftMsg::ForwardProposeResult`] before giving up and
-/// resolving the proposal [`NotLeader`](raft_handle::ProposeOutcome::NotLeader) (HA-9
+/// resolving the proposal [`NotLeader`](ProposeOutcome::NotLeader) (HA-9
 /// leader-forwarding). The await MUST be bounded: a lost forward, a leader change mid-flight, or a
 /// partitioned leader would otherwise hang the caller forever. A leader that is well needs a few
 /// milliseconds. On expiry the caller (a CLUSTER mutator, or the replica promotion task) simply
@@ -102,6 +102,10 @@ const MEMBERSHIP_TICK_INTERVAL: Duration = Duration::from_millis(250);
 pub mod codec;
 pub use codec::{decode_raft_msg, encode_raft_msg};
 
+mod contact;
+use contact::{Contact, Heard, Word};
+pub use contact::{IsAtWork, Times};
+
 mod links;
 use links::Link;
 
@@ -112,7 +116,7 @@ pub mod config_sm;
 pub use config_sm::ConfigSm;
 
 pub mod raft_handle;
-pub use raft_handle::{ProposeOutcome, RaftHandle};
+pub use raft_handle::RaftHandle;
 
 /// Derive a stable engine [`NodeId`] (`u64`) from a node's 40-hex announce id (the cluster's
 /// string node identity). The engine keys nodes by `NodeId`; the cluster's identity is the 40-hex
@@ -155,6 +159,7 @@ pub fn node_id_from_announce(id: &str) -> NodeId {
 /// receiver knows which peer the message is `from` without it being in the engine's
 /// wire `RaftMsg`, mirroring how real Raft learns a reply's sender from the
 /// transport), and the [`codec`]-encoded message bytes as the third bulk argument.
+/// If any node of the cluster has replicas there is a fourth one, the [`Times`].
 ///
 /// [`RaftMsg`]: ironcache_raft::RaftMsg
 pub const RAFTMSG: &[u8] = b"RAFTMSG";
@@ -175,6 +180,8 @@ pub enum Event {
         from: NodeId,
         /// The decoded message.
         msg: ironcache_raft::RaftMsg,
+        /// What its sender says about the time, if it does.
+        times: Option<Times>,
     },
     /// An armed timer fired. `generation` is the arm-epoch this fire belongs to; the
     /// run loop ignores a fire whose generation is stale (a timer that was re-armed
@@ -187,25 +194,23 @@ pub enum Event {
         /// The arm-epoch this fire was scheduled under.
         generation: u64,
     },
-    /// A LOCAL client proposal: append `payload` to the log. The optional `ack` reports back
-    /// the assigned log index (`Some(index)`) or `None` if the proposal could not land, so a
-    /// caller can learn where (and whether) its entry landed.
+    /// A LOCAL client proposal: append `payload` to the log. The optional `ack` reports back what
+    /// has become of it, so a caller can learn where (and whether) its entry landed.
     ///
     /// HA-9 LEADER-FORWARDING changed the non-leader case: the run loop no longer immediately
-    /// answers `None` on a follower. If this node IS the leader it proposes locally as before; if
+    /// answers `NotLeader` on a follower. If this node IS the leader it proposes locally as before; if
     /// it is a FOLLOWER that recognizes a leader, it FORWARDS the proposal to that leader over the
-    /// cluster bus and `ack` is fulfilled when the leader replies (or `None` on a bounded timeout);
-    /// only when NO leader is known does it answer `None` at once. So `ack = Some(index)` may now be
+    /// cluster bus and `ack` is fulfilled when the leader replies (or `NotLeader` on a bounded timeout);
+    /// only when NO leader is known does it answer `NotLeader` at once. So `Committed(index)` may be
     /// a commit that happened on the leader after a forward; the caller's contract is unchanged.
     Propose {
         /// The opaque payload to append (the engine never interprets it).
         payload: EntryPayload,
-        /// An optional one-shot to receive the proposed index (`None` = not leader / no leader /
-        /// forward timed out).
-        ack: Option<oneshot::Sender<Option<u64>>>,
+        /// An optional one-shot to receive the outcome.
+        ack: Option<oneshot::Sender<ProposeOutcome>>,
     },
     /// A pending forward (HA-9) has exceeded [`FORWARD_TIMEOUT`]: if `corr` is still pending, resolve
-    /// it `None` (the caller retries). Posted by the per-forward timeout task the run loop spawns so
+    /// it `NotLeader` (the caller retries). Posted by the per-forward timeout task the run loop spawns so
     /// a lost `ForwardProposeResult` (a partitioned / changed leader) cannot hang the caller. A
     /// `corr` already completed by its result is simply absent and the fire is a no-op.
     ForwardTimeout {
@@ -213,12 +218,9 @@ pub enum Event {
         corr: u64,
     },
     /// A parked propose (local or forwarded) has exceeded [`PROPOSE_COMMIT_TIMEOUT`] without its
-    /// entry committing. The engine has NO check-quorum step-down, so an isolated minority leader
-    /// would otherwise never resolve a parked ack (no commit, no higher-term message) and hang the
-    /// caller for the whole partition. This bounds that wait: if the entry at `index` is still
-    /// parked under `term`, resolve it `None` (the idempotent caller retries). An entry that already
-    /// committed / overwrote / re-armed under a different term is absent or term-mismatched, so the
-    /// fire is a no-op.
+    /// entry committing. This bounds the wait: if the entry at `index` is still parked under `term`,
+    /// resolve it `NotLeader` (the idempotent caller retries). An entry that already committed /
+    /// overwrote / re-armed under a different term is absent or term-mismatched, so the fire is a no-op.
     ProposeCommitTimeout {
         /// The log index of the parked entry whose deadline elapsed.
         index: u64,
@@ -383,6 +385,8 @@ pub struct NodeHandle {
     /// hostname verbatim. `Arc` because the handle is `Clone` (the listener task and the serve path
     /// each hold one) and the map is immutable after boot.
     addrs: Arc<BTreeMap<NodeId, PeerEndpoint>>,
+    /// For how long the node may go on without a word from the others.
+    contact: Arc<Contact>,
 }
 
 impl NodeHandle {
@@ -409,8 +413,8 @@ impl NodeHandle {
     /// Construct a STANDALONE handle with a FIXED status, for TESTS only (PROD-9). It is wired to
     /// no running control plane: `id` and the published `leader_id` are fixed so a caller can unit-
     /// test the leader-hint resolution + the CLUSTER introspection leader marking WITHOUT spinning up
-    /// a multi-node raft cluster. The inbox / config are inert (an `propose` here lands `None`); the
-    /// status watch's sender is dropped after the initial send, but a `watch::Receiver` keeps
+    /// a multi-node raft cluster. The inbox / config are inert (a `propose` here answers `NotLeader`);
+    /// the status watch's sender is dropped after the initial send, but a `watch::Receiver` keeps
     /// returning the last sent value, so `status()` / `leader_id()` read the fixed snapshot.
     #[doc(hidden)]
     #[must_use]
@@ -445,6 +449,7 @@ impl NodeHandle {
             status: status_rx,
             config: config_rx,
             addrs: Arc::new(BTreeMap::new()),
+            contact: Arc::new(Contact::for_ever()),
         }
     }
 
@@ -461,15 +466,15 @@ impl NodeHandle {
             .map(|ep| format!("{}:{}", ep.host, ep.port))
     }
 
-    /// Submit a local proposal and await the assigned log index, or `None` if it could not land.
+    /// Submit a local proposal and await what becomes of it.
     ///
     /// HA-9 LEADER-FORWARDING: on the LEADER this proposes locally as before; on a FOLLOWER that
     /// recognizes a leader the run loop FORWARDS the proposal to that leader and this await is
-    /// fulfilled by the leader's reply (so `Some(index)` may be a commit that happened on the
+    /// fulfilled by the leader's reply (so `Committed(index)` may be a commit that happened on the
     /// leader after a forward), bounded by [`FORWARD_TIMEOUT`]; with NO known leader it returns
-    /// `None` at once. Returns `None` too if the run loop has stopped (the inbox is closed). The
+    /// `NotLeader` at once. It does so too if the run loop has stopped (the inbox is closed). The
     /// await does NOT block the shard executor: it parks on the proposal's one-shot ack channel.
-    pub async fn propose(&self, payload: EntryPayload) -> Option<u64> {
+    pub async fn propose(&self, payload: EntryPayload) -> ProposeOutcome {
         let (tx, rx) = oneshot::channel();
         if self
             .inbox
@@ -479,9 +484,9 @@ impl NodeHandle {
             })
             .is_err()
         {
-            return None;
+            return ProposeOutcome::NotLeader;
         }
-        rx.await.ok().flatten()
+        rx.await.unwrap_or(ProposeOutcome::NotLeader)
     }
 
     /// The latest published cluster CONFIGURATION snapshot (voter + learner sets, HA-prod-membership):
@@ -533,13 +538,13 @@ impl NodeHandle {
 /// append time; it parks this, keyed by the assigned log index, and resolves it on the
 /// commit-advance. `term` is the term of the appended entry: if `term_at(index)` ever
 /// reads a DIFFERENT term the entry was overwritten by a new leader before committing,
-/// so the ack fails [`None`] (NotLeader). `ack` is the originating [`NodeHandle::propose`]
-/// one-shot: `Some(index)` on commit, `None` on overwrite / step-down / shutdown.
+/// so the outcome is `NotLeader`. `ack` is the originating [`NodeHandle::propose`]
+/// one-shot: `Committed` on commit, `NotLeader` on overwrite / step-down / shutdown.
 struct PendingCommit {
     /// The term of the appended entry, to detect a new leader overwriting the index.
     term: u64,
-    /// The originating local one-shot: `Some(index)` committed, `None` not-leader.
-    ack: oneshot::Sender<Option<u64>>,
+    /// The originating local one-shot.
+    ack: oneshot::Sender<ProposeOutcome>,
 }
 
 /// A FORWARDED proposal (HA-9) parked awaiting TRUE COMMIT (HA-prod-commit-ack).
@@ -547,8 +552,8 @@ struct PendingCommit {
 /// The leader-side analog of [`PendingCommit`] for a [`RaftMsg::ForwardPropose`]: rather
 /// than answering the origin with the index at append time, the leader parks this keyed by
 /// the assigned index and ships a [`RaftMsg::ForwardProposeResult`] only when the entry
-/// commits (`outcome = Some(index)`) or is overwritten / this node steps down
-/// (`outcome = None`), so a follower's forwarded `+OK` also means COMMITTED.
+/// commits (`Committed`) or is overwritten / this node steps down (`NotLeader`), so a
+/// follower's forwarded `+OK` also means COMMITTED.
 struct PendingForwardResult {
     /// The term of the appended entry, to detect a new leader overwriting the index.
     term: u64,
@@ -576,11 +581,20 @@ where
     /// The pure consensus engine. The adapter is the ONLY caller; every mutation
     /// happens on the single run-loop task, so the engine needs no internal locking.
     raft: RaftNode<S, M>,
-    /// The determinism seam: the run loop reads `now` from this clock and draws
-    /// election jitter from this RNG, passing both into each engine step. This is the
-    /// adapter's sanctioned source of real time and entropy (ADR-0003); the engine
-    /// owns neither.
+    /// The determinism seam: the run loop draws election jitter from this RNG and passes it
+    /// into each engine step. This is the adapter's sanctioned source of entropy (ADR-0003);
+    /// the engine owns none. What time it is says the clock of `contact`.
     env: SystemEnv,
+    /// For how long this node may go on without a word from the others. Its clock is the one that
+    /// all events and all [`Times`] go by.
+    contact: Arc<Contact>,
+    /// What `contact` is worked out from.
+    heard: Heard,
+    /// After how long a silence a replica takes the place of its primary, if anybody keeps an eye on that here
+    /// ([`RaftClusterBusNode::watch_contact`]).
+    patience: Option<Duration>,
+    /// Whether the shards of this node are at work.
+    is_at_work: IsAtWork,
     /// The runtime seam: all socket I/O (outbound connect/send/recv) and every timer
     /// go through this, never raw tokio.
     rt: R,
@@ -594,15 +608,15 @@ where
     /// [`NodeHandle::propose`] await parks on. Fulfilled (and removed) when the matching
     /// [`RaftMsg::ForwardProposeResult`] arrives or the forward's [`FORWARD_TIMEOUT`]
     /// elapses. Owned solely by the single run-loop task (no lock needed).
-    pending_forwards: BTreeMap<u64, oneshot::Sender<Option<u64>>>,
+    pending_forwards: BTreeMap<u64, oneshot::Sender<ProposeOutcome>>,
     /// LOCAL proposals appended on THIS leader but not yet COMMITTED (HA-prod-commit-ack):
     /// the assigned log index to the [`PendingCommit`] (the parked ack + the entry's term).
     /// Instead of fulfilling the [`Event::Propose`] ack at APPEND time, the run loop parks
     /// it here and resolves it on the COMMIT-ADVANCE: when a step's
     /// [`Effects::committed_through`](ironcache_raft::Effects::committed_through) reaches the
-    /// index it is answered `Some(index)` (committed), and if this node loses leadership or
-    /// the still-uncommitted entry is overwritten by a new leader it is answered `None`
-    /// (NotLeader, the idempotent caller retries). Owned solely by the run loop (no lock).
+    /// index it is answered `Committed(index)`, and if this node loses leadership or the
+    /// still-uncommitted entry is overwritten by a new leader it is answered `NotLeader`
+    /// (the idempotent caller retries). Owned solely by the run loop (no lock).
     pending_commits: BTreeMap<u64, PendingCommit>,
     /// FORWARDED proposals (HA-9) this leader accepted on a follower's behalf but has not
     /// yet COMMITTED (HA-prod-commit-ack): the assigned log index to the
@@ -640,7 +654,7 @@ where
     /// (HA-prod-membership): the assigned log index to the parked [`MembershipOutcome`] one-shot +
     /// the entry's term. Resolved in the SAME post-step pass as `pending_commits` (true commit ->
     /// `Committed`; step-down / overwrite -> `NotLeader`). Kept separate from `pending_commits`
-    /// because the resolved type differs (`MembershipOutcome`, not `Option<u64>`); owned solely by
+    /// because the resolved type differs (`MembershipOutcome`, not `ProposeOutcome`); owned solely by
     /// the run loop (no lock).
     pending_membership: BTreeMap<u64, PendingMembership>,
     /// The optional intra-cluster transport SECURITY (PROD-3): the TLS connector + the shared
@@ -700,13 +714,15 @@ where
     #[must_use]
     pub fn new_secure(
         raft: RaftNode<S, M>,
-        env: SystemEnv,
+        mut env: SystemEnv,
         rt: R,
         peers: BTreeMap<NodeId, PeerEndpoint>,
         security: Option<ironcache_clusterbus::ClusterSecurity>,
     ) -> (Self, NodeHandle) {
         let id = raft.id();
         let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
+        let contact = Arc::new(Contact::for_ever());
+        let heard = Heard::new(id, env.rng().next_u64());
 
         let initial = Status {
             role: raft.role(),
@@ -740,10 +756,15 @@ where
             status: status_rx,
             config: config_rx,
             addrs,
+            contact: Arc::clone(&contact),
         };
         let node = RaftClusterBusNode {
             raft,
             env,
+            contact,
+            heard,
+            patience: None,
+            is_at_work: Box::new(|| true),
             rt,
             peers,
             pending_forwards: BTreeMap::new(),
@@ -769,9 +790,8 @@ where
     /// [`RaftNode::start`] to arm the initial election timer (draining the resulting
     /// effects), then loops: pull the next [`Event`] off the inbox, run the matching
     /// SYNC engine step into a fresh [`Effects`] set, then DRAIN those effects (arm
-    /// timers, hand over messages) and publish a fresh [`Status`]. The engine borrow of
-    /// the env ends before any of that, so the engine never observes a clock mid-step and
-    /// stays the DST-verified pure function.
+    /// timers, hand over messages) and publish a fresh [`Status`]. The engine is told the
+    /// time and never observes a clock mid-step, so it stays the DST-verified pure function.
     ///
     /// The next event is all that this loop ever waits for. What takes time (the network)
     /// has tasks of its own, so that a node that hangs can't keep this one from hearing
@@ -786,25 +806,8 @@ where
             .take()
             .expect("run() called once: the inbox receiver is present exactly once");
 
-        // Arm the initial election timer (RaftNode::start). Read `now` from the env,
-        // run the (sync) start, drop the env borrow, then drain.
-        let mut effects = Effects::new();
-        {
-            let now = self.env.now();
-            let rng: &mut dyn RaftRng = self.env.rng();
-            self.raft.start(now, rng, &mut effects);
-            // If there is no other voter, nobody else can lead the cluster, and there is no reason to wait and
-            // see whether somebody does.
-            let voters = self.raft.voters();
-            if voters.len() == 1 && voters.contains(&self.raft.id()) {
-                self.raft.on_timer(now, rng, ELECTION_TIMEOUT, &mut effects);
-            }
-        }
-        let committed_through = effects.committed_through;
-        self.drain_effects(effects);
-        self.resolve_pending_commits(committed_through);
-        self.publish_status();
-        self.publish_config();
+        let effects = self.start(self.contact.now());
+        self.tell(effects);
 
         // Arm the auto-promote driver (HA-prod-membership): a self-rearming background task posts an
         // Event::MembershipTick every MEMBERSHIP_TICK_INTERVAL. It runs for the node's lifetime; a
@@ -824,80 +827,16 @@ where
         }
 
         while let Some(event) = inbox.recv().await {
-            let mut effects = Effects::new();
-            match event {
-                Event::Inbound { from, msg } => {
-                    // HA-9: intercept the transport-level forwarding messages BEFORE the engine
-                    // (the pure engine treats them as inert no-ops; the forwarding logic lives
-                    // here in the adapter). Everything else is a real RPC for the engine.
-                    match msg {
-                        RaftMsg::ForwardPropose { corr, payload } => {
-                            self.on_forward_propose(from, corr, payload, &mut effects);
-                        }
-                        RaftMsg::ForwardProposeResult { corr, outcome } => {
-                            self.on_forward_result(corr, outcome);
-                        }
-                        other => {
-                            let now = self.env.now();
-                            let rng: &mut dyn RaftRng = self.env.rng();
-                            self.raft.on_message(now, rng, from, other, &mut effects);
-                        }
-                    }
-                }
-                Event::Timer { token, generation } => {
-                    // Drop a superseded fire: if this token has been re-armed or
-                    // cancelled since `generation` was scheduled, the current epoch is
-                    // higher and this fire is stale. Equality means it is the live arm.
-                    if self.timer_gen.get(&token).copied().unwrap_or(0) != generation {
-                        continue;
-                    }
-                    let now = self.env.now();
-                    let rng: &mut dyn RaftRng = self.env.rng();
-                    self.raft.on_timer(now, rng, token, &mut effects);
-                }
-                Event::Propose { payload, ack } => {
-                    self.on_local_propose(payload, ack, &mut effects);
-                }
-                Event::ForwardTimeout { corr } => {
-                    // HA-9: a forward exceeded FORWARD_TIMEOUT. If still pending, resolve it
-                    // `None` so the caller stops waiting and retries; an already-answered corr is
-                    // absent and this is a no-op. No engine step, so no effects.
-                    if let Some(ack) = self.pending_forwards.remove(&corr) {
-                        let _ = ack.send(None);
-                    }
-                }
-                Event::ProposeCommitTimeout { index, term } => {
-                    // HA-prod-commit-ack: a parked propose exceeded PROPOSE_COMMIT_TIMEOUT without
-                    // committing (an isolated minority leader). Resolve it NotLeader if still parked
-                    // under the same term. No engine step, so no effects.
-                    self.on_propose_commit_timeout(index, term);
-                }
-                Event::Membership { change, addr, ack } => {
-                    // HA-prod-membership: an operator-driven grow / shrink of the voter / learner
-                    // set. Registers a runtime peer's bus addr (for an add), applies the
-                    // quorum-safety guard (for a removal), then proposes via the engine (one change
-                    // in flight). The engine step's replication effects are drained below.
-                    self.on_membership(change, addr, ack, &mut effects);
-                }
-                Event::MembershipTick => {
-                    // HA-prod-membership: the auto-promote driver. On a leader with no change in
-                    // flight, promote the first caught-up learner. Its propose effects drain below.
-                    self.on_membership_tick(&mut effects);
-                }
+            // Not before the event is there: whatever it tells of has happened by then.
+            let now = self.contact.now();
+            if let Some(effects) = self.take(event, now) {
+                self.tell(effects);
             }
-            // HA-prod-commit-ack: capture the commit high-water this step reached BEFORE
-            // the effects are drained (drain consumes them by value), then resolve any
-            // parked propose acks the advance (or a leadership change) settles.
-            let committed_through = effects.committed_through;
-            self.drain_effects(effects);
-            self.resolve_pending_commits(committed_through);
-            self.publish_status();
-            self.publish_config();
         }
 
         // The inbox closed (every NodeHandle dropped): the node is going away. Drop every
         // still-parked propose ack so its caller does not hang -- the dropped one-shot
-        // resolves the `NodeHandle::propose` await to `None` (NotLeader), and the dropped
+        // resolves the `NodeHandle::propose` await to `NotLeader`, and the dropped
         // forward-result map simply stops answering forwards (their origins time out and
         // retry). No leak: both maps are emptied as `self` is dropped.
         self.pending_commits.clear();
@@ -907,29 +846,140 @@ where
         self.pending_membership.clear();
     }
 
+    /// Arm the initial election timer (RaftNode::start).
+    fn start(&mut self, now: Monotonic) -> Effects {
+        self.heard.begin((self.is_at_work)(), now);
+        let mut effects = Effects::new();
+        let rng: &mut dyn RaftRng = self.env.rng();
+        self.raft.start(now, rng, &mut effects);
+        // If there is no other voter, nobody else can lead the cluster, and there is no reason to wait and
+        // see whether somebody does.
+        let voters = self.raft.voters();
+        if voters.len() == 1 && voters.contains(&self.raft.id()) {
+            self.raft.on_timer(now, rng, ELECTION_TIMEOUT, &mut effects);
+        }
+        self.note_contact(None, &effects, now);
+        effects
+    }
+
+    /// Take in one event, which has happened by `now`. Whoever calls this passes the effects on ([`Self::tell`]).
+    /// `None`: there is nothing to it.
+    fn take(&mut self, event: Event, now: Monotonic) -> Option<Effects> {
+        self.heard.begin((self.is_at_work)(), now);
+        let mut effects = Effects::new();
+        let mut word = None;
+        match event {
+            Event::Inbound { from, msg, times } => {
+                // Nothing is kept of strangers.
+                if self.peers.contains_key(&from) {
+                    if let Some(times) = &times {
+                        self.heard.note(from, times, now);
+                    }
+                    word = Word::of(from, &msg, times.as_ref());
+                }
+                // HA-9: intercept the transport-level forwarding messages BEFORE the engine
+                // (the pure engine treats them as inert no-ops; the forwarding logic lives
+                // here in the adapter). Everything else is a real RPC for the engine.
+                match msg {
+                    RaftMsg::ForwardPropose { corr, payload } => {
+                        self.on_forward_propose(from, corr, payload, now, &mut effects);
+                    }
+                    RaftMsg::ForwardProposeResult { corr, outcome } => {
+                        self.on_forward_result(corr, outcome);
+                    }
+                    other => {
+                        let rng: &mut dyn RaftRng = self.env.rng();
+                        self.raft.on_message(now, rng, from, other, &mut effects);
+                    }
+                }
+            }
+            Event::Timer { token, generation } => {
+                // Drop a superseded fire: if this token has been re-armed or
+                // cancelled since `generation` was scheduled, the current epoch is
+                // higher and this fire is stale. Equality means it is the live arm.
+                if self.timer_gen.get(&token).copied().unwrap_or(0) != generation {
+                    return None;
+                }
+                let rng: &mut dyn RaftRng = self.env.rng();
+                self.raft.on_timer(now, rng, token, &mut effects);
+            }
+            Event::Propose { payload, ack } => {
+                self.on_local_propose(payload, ack, now, &mut effects);
+            }
+            Event::ForwardTimeout { corr } => {
+                // HA-9: a forward exceeded FORWARD_TIMEOUT. If still pending, resolve it
+                // `NotLeader` so the caller stops waiting and retries; an already-answered corr is
+                // absent and this is a no-op. No engine step, so no effects.
+                if let Some(ack) = self.pending_forwards.remove(&corr) {
+                    let _ = ack.send(ProposeOutcome::NotLeader);
+                }
+            }
+            Event::ProposeCommitTimeout { index, term } => {
+                // HA-prod-commit-ack: a parked propose exceeded PROPOSE_COMMIT_TIMEOUT without
+                // committing. Resolve it NotLeader if still parked under the same term. No engine
+                // step, so no effects.
+                self.on_propose_commit_timeout(index, term);
+            }
+            Event::Membership { change, addr, ack } => {
+                // HA-prod-membership: an operator-driven grow / shrink of the voter / learner
+                // set. Registers a runtime peer's bus addr (for an add), applies the
+                // quorum-safety guard (for a removal), then proposes via the engine (one change
+                // in flight).
+                self.on_membership(change, addr, ack, now, &mut effects);
+            }
+            Event::MembershipTick => {
+                // HA-prod-membership: the auto-promote driver. On a leader with no change in
+                // flight, promote the first caught-up learner.
+                self.on_membership_tick(now, &mut effects);
+            }
+        }
+        // Before anybody hears of this step. If it is the end for this node as a primary, its shards have
+        // to know first.
+        self.note_contact(word.as_ref(), &effects, now);
+        Some(effects)
+    }
+
+    /// Pass on what a step has led to: to the other nodes, to whoever waits for a proposal, and to the readers.
+    fn tell(&mut self, effects: Effects) {
+        // HA-prod-commit-ack: capture the commit high-water this step reached BEFORE
+        // the effects are drained (drain consumes them by value), then resolve any
+        // parked propose acks the advance (or a leadership change) settles.
+        let committed_through = effects.committed_through;
+        self.drain_effects(effects);
+        self.resolve_pending_commits(committed_through);
+        self.publish_status();
+        self.publish_config();
+    }
+
     /// Handle a LOCAL [`Event::Propose`] (HA-9 leader-forwarding). Three cases:
     ///
     /// - THIS node IS the leader: propose locally exactly as before, ack the assigned index.
     /// - A FOLLOWER that recognizes a leader: FORWARD the proposal to that leader over the cluster
     ///   bus (a fresh correlation id, the ack parked in `pending_forwards`, a bounded timeout armed)
     ///   and DO NOT ack now; the ack is fulfilled by the leader's `ForwardProposeResult` or the
-    ///   timeout. No engine step runs (the follower's engine would just reject it), so `effects` is
-    ///   untouched here; the bus send happens immediately below.
-    /// - NO leader known (a candidate, or just after a step-down): ack `None` at once. The caller
+    ///   timeout. No engine step runs (the follower's engine would just reject it), so the forward
+    ///   is all that `effects` gets here.
+    /// - NO leader known (a candidate, or just after a step-down): ack `NotLeader` at once. The caller
     ///   retries, and by then a leader is usually known.
     fn on_local_propose(
         &mut self,
         payload: EntryPayload,
-        ack: Option<oneshot::Sender<Option<u64>>>,
+        ack: Option<oneshot::Sender<ProposeOutcome>>,
+        now: Monotonic,
         effects: &mut Effects,
     ) {
         if self.raft.is_leader() {
-            let now = self.env.now();
+            if let Some(wait) = self.is_too_early(&payload, now) {
+                if let Some(ack) = ack {
+                    let _ = ack.send(ProposeOutcome::TooEarly(wait));
+                }
+                return;
+            }
             let rng: &mut dyn RaftRng = self.env.rng();
             let index = self.raft.propose(payload, now, rng, effects);
             // HA-prod-commit-ack: do NOT ack at append time. Park the ack keyed by the
             // assigned index; the post-drain resolve pass fulfils it on the commit-advance
-            // (Some(index)) or fails it (None) if this node loses leadership / the entry is
+            // or fails it (NotLeader) if this node loses leadership / the entry is
             // overwritten. A single-voter cluster commits within THIS step, so the very next
             // resolve pass (committed_through >= index) answers it promptly, unchanged.
             match (index, ack) {
@@ -946,7 +996,7 @@ where
                 // propose() returned None (not leader after all -- a race the is_leader()
                 // guard makes unlikely, but handle it): nothing landed, so NotLeader now.
                 (None, Some(ack)) => {
-                    let _ = ack.send(None);
+                    let _ = ack.send(ProposeOutcome::NotLeader);
                 }
                 // No ack channel: a fire-and-forget propose, nothing to resolve.
                 (_, None) => {}
@@ -972,13 +1022,13 @@ where
                 // Send the forward over the cluster bus (best-effort, like any send; on drop the
                 // timeout resolves NotLeader and the caller retries).
                 let msg = RaftMsg::ForwardPropose { corr, payload };
-                self.send_to_peer(leader, &msg);
+                effects.sends.push((leader, msg));
             }
             // A known leader that is not a configured peer (defensive), no leader at all, or no ack
             // channel: there is nothing to forward to / nobody to answer. Resolve NotLeader now.
             (_, ack) => {
                 if let Some(ack) = ack {
-                    let _ = ack.send(None);
+                    let _ = ack.send(ProposeOutcome::NotLeader);
                 }
             }
         }
@@ -1011,6 +1061,7 @@ where
         change: MembershipChange,
         addr: Option<PeerEndpoint>,
         ack: oneshot::Sender<MembershipOutcome>,
+        now: Monotonic,
         effects: &mut Effects,
     ) {
         if !self.raft.is_leader() {
@@ -1060,7 +1111,6 @@ where
 
         // (4) Propose (the engine enforces one-change-in-flight). On a leader, a None return means a
         // change is already in flight; classify it as InFlight (retryable), NOT NotLeader.
-        let now = self.env.now();
         let rng: &mut dyn RaftRng = self.env.rng();
         match self
             .raft
@@ -1091,7 +1141,7 @@ where
     /// A promoted learner is NOT parked for an ack (no operator is awaiting it); the promotion's
     /// commit is observed through the published [`ClusterConfig`]. The propose's replication effects
     /// are drained by the run loop.
-    fn on_membership_tick(&mut self, effects: &mut Effects) {
+    fn on_membership_tick(&mut self, now: Monotonic, effects: &mut Effects) {
         if !self.raft.is_leader() || self.raft.has_membership_change_in_flight() {
             return;
         }
@@ -1105,7 +1155,6 @@ where
         else {
             return;
         };
-        let now = self.env.now();
         let rng: &mut dyn RaftRng = self.env.rng();
         // propose_membership_change re-checks one-change-in-flight + leader; a None here (a race) is
         // simply skipped and retried on the next tick. No ack to resolve (auto-driven).
@@ -1147,9 +1196,9 @@ where
     /// Handle an inbound [`RaftMsg::ForwardPropose`] (HA-9): a peer `from` asked us to propose
     /// `payload` on its behalf. If we are the leader, propose locally (the same engine machinery a
     /// local `Propose` uses) and PARK the result keyed by the assigned index (HA-prod-commit-ack):
-    /// the [`RaftMsg::ForwardProposeResult`] is shipped only when the entry COMMITS (`Some(index)`)
-    /// or can no longer commit here (`None`), so the follower's forwarded `+OK` also means COMMITTED.
-    /// If we are NOT the leader (or the propose did not land), reply `None` AT ONCE WITHOUT chaining
+    /// the [`RaftMsg::ForwardProposeResult`] is shipped only when the entry COMMITS or can no longer
+    /// commit here (`NotLeader`), so the follower's forwarded `+OK` also means COMMITTED.
+    /// If we are NOT the leader (or the propose did not land), say so AT ONCE WITHOUT chaining
     /// the forward onward (the ONE-HOP rule: the origin retries and by then knows the new leader, so
     /// a second hop would only add latency and risk a loop). The local propose's `effects` (the
     /// replication AppendEntries it triggers) are drained by the caller.
@@ -1158,16 +1207,21 @@ where
         from: NodeId,
         corr: u64,
         payload: EntryPayload,
+        now: Monotonic,
         effects: &mut Effects,
     ) {
-        if self.raft.is_leader() {
-            let now = self.env.now();
+        let outcome = if !self.raft.is_leader() {
+            // One-hop only: we do not re-forward; the origin retries.
+            ProposeOutcome::NotLeader
+        } else if let Some(wait) = self.is_too_early(&payload, now) {
+            ProposeOutcome::TooEarly(wait)
+        } else {
             let rng: &mut dyn RaftRng = self.env.rng();
             // propose() appends + replicates and returns the assigned index (Some) on a leader.
             if let Some(index) = self.raft.propose(payload, now, rng, effects) {
                 // HA-prod-commit-ack: do NOT answer the forward at append time. Park the
                 // result keyed by the assigned index; the resolve pass ships a
-                // ForwardProposeResult { Some(index) } on commit, or { None } if this node
+                // ForwardProposeResult { Committed } on commit, or { NotLeader } if this node
                 // steps down / the entry is overwritten, so the follower's forwarded +OK
                 // also means COMMITTED. (A single-voter leader commits within this step, so
                 // the very next resolve pass answers it at once.)
@@ -1187,25 +1241,21 @@ where
                 return;
             }
             // propose() returned None despite being leader (e.g. a one-change-in-flight
-            // membership refusal): nothing landed, answer NotLeader now.
-        }
-        // Not the leader (one-hop only: we do not re-forward; the origin retries), or the
-        // propose did not land. Answer None immediately, queued as an engine SEND so it ships
-        // through the same encode + PeerConn path as any other effect.
-        effects.sends.push((
-            from,
-            RaftMsg::ForwardProposeResult {
-                corr,
-                outcome: None,
-            },
-        ));
+            // membership refusal): nothing landed.
+            ProposeOutcome::NotLeader
+        };
+        // Answer immediately, queued as an engine SEND so it ships through the same encode +
+        // PeerConn path as any other effect.
+        effects
+            .sends
+            .push((from, RaftMsg::ForwardProposeResult { corr, outcome }));
     }
 
     /// Handle an inbound [`RaftMsg::ForwardProposeResult`] (HA-9): the leader answered a forward we
     /// sent. Complete and remove the matching pending one-shot so the originating
     /// [`NodeHandle::propose`] await resolves with the outcome. A `corr` we no longer hold (already
     /// timed out, or a duplicate result) is simply ignored.
-    fn on_forward_result(&mut self, corr: u64, outcome: Option<u64>) {
+    fn on_forward_result(&mut self, corr: u64, outcome: ProposeOutcome) {
         if let Some(ack) = self.pending_forwards.remove(&corr) {
             let _ = ack.send(outcome);
         }
@@ -1216,10 +1266,10 @@ where
     /// reached (`committed_through`, `None` if commit did not advance). Two passes:
     ///
     /// 1. COMMITTED: every parked entry whose index is `<= committed_through` is now on a
-    ///    majority. Fulfil its local ack with `Some(index)` (Committed) or ship its
-    ///    forwarded `ForwardProposeResult { Some(index) }`, and remove it.
+    ///    majority. Fulfil its local ack with `Committed(index)` or ship its forwarded
+    ///    `ForwardProposeResult`, and remove it.
     /// 2. FAILED: a parked entry that did NOT commit but can no longer commit HERE is
-    ///    resolved `None` (NotLeader, the idempotent caller retries). That is true when
+    ///    resolved `NotLeader` (the idempotent caller retries). That is true when
     ///    this node is no longer the leader (a step-down: it can no longer drive the entry
     ///    to commit), or the entry was OVERWRITTEN before committing (a different term now
     ///    occupies the index, or the index was truncated below the log's end) -- exactly the
@@ -1235,32 +1285,22 @@ where
         // advance commit past the index (when leader_commit covers it) -- all before this node
         // steps down. Acking Committed blindly would then report a FALSE commit for a proposal
         // that was discarded. So gate each pass-1 ack on `entry_overwritten`: if the index now
-        // holds a different term, OUR proposal lost the index -> fail it `None` (the idempotent
-        // caller retries); only the genuinely-still-ours entry acks `Some(index)`.
+        // holds a different term, OUR proposal lost the index -> fail it `NotLeader` (the idempotent
+        // caller retries); only the genuinely-still-ours entry acks `Committed(index)`.
         if let Some(hi) = committed_through {
             // Local proposals: split off the committed prefix [..=hi] and settle each.
             let mut committed = self.pending_commits.split_off(&(hi + 1));
             core::mem::swap(&mut committed, &mut self.pending_commits);
             for (index, pending) in committed {
-                let outcome = if self.entry_overwritten(index, pending.term) {
-                    None
-                } else {
-                    Some(index)
-                };
-                let _ = pending.ack.send(outcome);
+                let _ = pending.ack.send(self.outcome(index, pending.term));
             }
             // Forwarded proposals: same term-gated settlement, shipped to the origin.
             let mut committed_fwd = self.pending_forward_results.split_off(&(hi + 1));
             core::mem::swap(&mut committed_fwd, &mut self.pending_forward_results);
             for (index, pending) in committed_fwd {
-                let outcome = if self.entry_overwritten(index, pending.term) {
-                    None
-                } else {
-                    Some(index)
-                };
                 let msg = RaftMsg::ForwardProposeResult {
                     corr: pending.corr,
-                    outcome,
+                    outcome: self.outcome(index, pending.term),
                 };
                 self.send_to_peer(pending.origin, &msg);
             }
@@ -1291,7 +1331,7 @@ where
             .collect();
         for index in fail_local {
             if let Some(pending) = self.pending_commits.remove(&index) {
-                let _ = pending.ack.send(None);
+                let _ = pending.ack.send(ProposeOutcome::NotLeader);
             }
         }
         let fail_fwd: Vec<u64> = self
@@ -1304,7 +1344,7 @@ where
             if let Some(pending) = self.pending_forward_results.remove(&index) {
                 let msg = RaftMsg::ForwardProposeResult {
                     corr: pending.corr,
-                    outcome: None,
+                    outcome: ProposeOutcome::NotLeader,
                 };
                 self.send_to_peer(pending.origin, &msg);
             }
@@ -1321,6 +1361,16 @@ where
             if let Some(pending) = self.pending_membership.remove(&index) {
                 let _ = pending.ack.send(MembershipOutcome::NotLeader);
             }
+        }
+    }
+
+    /// What has become of the entry that was parked at `index` with `parked_term`, now that the log is committed
+    /// that far.
+    fn outcome(&self, index: u64, parked_term: u64) -> ProposeOutcome {
+        if self.entry_overwritten(index, parked_term) {
+            ProposeOutcome::NotLeader
+        } else {
+            ProposeOutcome::Committed(index)
         }
     }
 
@@ -1352,8 +1402,8 @@ where
 
     /// Resolve a parked propose whose [`PROPOSE_COMMIT_TIMEOUT`] elapsed (HA-prod-commit-ack). If the
     /// entry at `index` is still parked under `term` (it did not commit, overwrite, or re-arm under a
-    /// new term in the meantime) resolve it `NotLeader`: locally by acking `None`, or for a forward by
-    /// shipping `ForwardProposeResult { None }` to the origin. A term mismatch / absent entry (already
+    /// new term in the meantime) resolve it `NotLeader`: locally by acking that, or for a forward by
+    /// shipping a `ForwardProposeResult` to the origin. A term mismatch / absent entry (already
     /// settled) is a no-op.
     fn on_propose_commit_timeout(&mut self, index: u64, term: u64) {
         if self
@@ -1362,7 +1412,7 @@ where
             .is_some_and(|p| p.term == term)
         {
             if let Some(pending) = self.pending_commits.remove(&index) {
-                let _ = pending.ack.send(None);
+                let _ = pending.ack.send(ProposeOutcome::NotLeader);
             }
         }
         if self
@@ -1373,7 +1423,7 @@ where
             if let Some(pending) = self.pending_forward_results.remove(&index) {
                 let msg = RaftMsg::ForwardProposeResult {
                     corr: pending.corr,
-                    outcome: None,
+                    outcome: ProposeOutcome::NotLeader,
                 };
                 self.send_to_peer(pending.origin, &msg);
             }
@@ -1435,6 +1485,7 @@ where
     /// Send `msg` to `to`. It goes its way in the background, and nobody hears whether it arrives:
     /// Raft says again whatever still matters.
     fn send_to_peer(&mut self, to: NodeId, msg: &RaftMsg) {
+        let times = self.times_for(to, msg, self.contact.now());
         let Some(endpoint) = self.peers.get(&to) else {
             // Not a configured peer (e.g. a stray id); nothing to do.
             return;
@@ -1443,10 +1494,13 @@ where
             .links
             .entry(to)
             .or_insert_with(|| Link::new(&self.rt, endpoint.clone(), self.security.clone()));
-        // The RAFTMSG command: verb, OUR id as decimal, the encoded message bytes.
+        // The RAFTMSG command: verb, OUR id as decimal, the encoded message bytes, the times.
         let self_id = self.raft.id().0.to_string();
         let encoded = encode_raft_msg(msg);
-        link.send(encode_command(&[RAFTMSG, self_id.as_bytes(), &encoded]));
+        let times = times.map(Times::to_bytes);
+        let mut words: Vec<&[u8]> = vec![RAFTMSG, self_id.as_bytes(), &encoded];
+        words.extend(times.as_ref().map(<[u8; Times::LEN]>::as_slice));
+        link.send(encode_command(&words));
     }
 
     /// Publish a fresh [`Status`] snapshot from the live engine to the watch channel.
@@ -1520,10 +1574,10 @@ fn added_node(change: &MembershipChange) -> Option<NodeId> {
 ///
 /// One dedicated listener per node. It accepts connections (each peer keeps one open
 /// for its outbound sends) and, per connection, recv-loops: it parses RESP command
-/// frames, and for each `["RAFTMSG", <from-id>, <encoded-bytes>]` it [`decode`]s the
-/// message, forwards an [`Event::Inbound`] to the run loop's inbox, and replies
-/// `+OK`. A malformed frame or a decode failure closes that connection (the peer
-/// reconnects); the listener keeps accepting.
+/// frames, and for each [`RAFTMSG`] it [`decode`]s the message, forwards an
+/// [`Event::Inbound`] to the run loop's inbox, and replies `+OK`. A malformed frame or a
+/// decode failure closes that connection (the peer reconnects); the listener keeps
+/// accepting.
 ///
 /// [`decode`]: decode_raft_msg
 pub async fn run_listener<R>(rt: R, listener: R::Listener, inbox: mpsc::UnboundedSender<Event>)
@@ -1624,10 +1678,10 @@ async fn serve_conn<R>(
     loop {
         // Try to parse a complete command out of what we already have.
         match parse_raftmsg_command(&pending) {
-            Ok(Some((from, msg, consumed))) => {
+            Ok(Some((from, msg, times, consumed))) => {
                 pending.drain(..consumed);
                 // Forward to the run loop; a closed inbox means the node stopped.
-                if inbox.send(Event::Inbound { from, msg }).is_err() {
+                if inbox.send(Event::Inbound { from, msg, times }).is_err() {
                     return;
                 }
                 // Acknowledge it: the sender waits for that before it sends more, and takes a
@@ -1657,13 +1711,13 @@ async fn serve_conn<R>(
     }
 }
 
-/// A parsed `RAFTMSG` command: the sending peer id, the decoded message, and the
-/// number of bytes the command occupied in the buffer.
-type ParsedRaftMsg = (NodeId, ironcache_raft::RaftMsg, usize);
+/// A parsed `RAFTMSG` command: the sending peer id, the decoded message, what the peer
+/// says about the time, and the number of bytes the command occupied in the buffer.
+type ParsedRaftMsg = (NodeId, ironcache_raft::RaftMsg, Option<Times>, usize);
 
-/// Try to parse one `["RAFTMSG", <from-id>, <encoded-bytes>]` command from `buf`.
+/// Try to parse one [`RAFTMSG`] command from `buf`.
 ///
-/// Returns `Ok(Some((from, msg, consumed)))` when a full, well-formed RAFTMSG command
+/// Returns `Ok(Some((from, msg, times, consumed)))` when a full, well-formed RAFTMSG command
 /// is present (with the byte length it occupied), `Ok(None)` when more bytes are
 /// needed, and `Err(())` for a framing error or a command that is not a decodable
 /// RAFTMSG (a non-array, a wrong verb / arity, a non-numeric sender id, or bytes that
@@ -1674,8 +1728,8 @@ fn parse_raftmsg_command(buf: &[u8]) -> Result<Option<ParsedRaftMsg>, ()> {
     let Some((args, consumed)) = parse_command_array(buf)? else {
         return Ok(None);
     };
-    // Exactly three args: the verb, the sender id, the encoded message.
-    if args.len() != 3 || !args[0].eq_ignore_ascii_case(RAFTMSG) {
+    // The verb, the sender id, the encoded message, and perhaps the times.
+    if !(3..=4).contains(&args.len()) || !args[0].eq_ignore_ascii_case(RAFTMSG) {
         return Err(());
     }
     let from_id: u64 = core::str::from_utf8(&args[1])
@@ -1683,7 +1737,8 @@ fn parse_raftmsg_command(buf: &[u8]) -> Result<Option<ParsedRaftMsg>, ()> {
         .and_then(|s| s.parse().ok())
         .ok_or(())?;
     let msg = decode_raft_msg(&args[2]).ok_or(())?;
-    Ok(Some((NodeId(from_id), msg, consumed)))
+    let times = args.get(3).and_then(|times| Times::from_bytes(times));
+    Ok(Some((NodeId(from_id), msg, times, consumed)))
 }
 
 /// A parsed RESP command: its bulk-string args plus the number of bytes it occupied.
@@ -1967,23 +2022,21 @@ mod tests {
                 from: "abababababababababababababababababababab".to_owned(),
                 to: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".to_owned(),
                 run: None,
+                on_its_own: true,
             }),
         });
 
-        // HA-9 ForwardProposeResult: BOTH outcomes (Some(index) accepted, None
-        // not-leader) + the zero/large edges must round-trip byte-for-byte.
-        assert_round_trips(&RaftMsg::ForwardProposeResult {
-            corr: 7,
-            outcome: Some(42),
-        });
-        assert_round_trips(&RaftMsg::ForwardProposeResult {
-            corr: u64::MAX,
-            outcome: Some(0),
-        });
-        assert_round_trips(&RaftMsg::ForwardProposeResult {
-            corr: 0,
-            outcome: None,
-        });
+        // HA-9 ForwardProposeResult: every outcome + the zero/large edges must
+        // round-trip byte-for-byte.
+        for (corr, outcome) in [
+            (7, ProposeOutcome::Committed(42)),
+            (u64::MAX, ProposeOutcome::Committed(0)),
+            (0, ProposeOutcome::NotLeader),
+            (1, ProposeOutcome::TooEarly(Duration::from_nanos(1))),
+            (2, ProposeOutcome::TooEarly(Duration::from_secs(3600))),
+        ] {
+            assert_round_trips(&RaftMsg::ForwardProposeResult { corr, outcome });
+        }
 
         // AppendEntries: a vector with a LogEntry of EVERY payload kind, including
         // every ConfigCmd shape inside a Config payload. This is the field most
@@ -2227,6 +2280,7 @@ mod tests {
                     from: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
                     to: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
                     run: Some(u64::MAX - 7),
+                    on_its_own: false,
                 }),
             },
             LogEntry {
@@ -2340,12 +2394,27 @@ mod tests {
         // A partial frame needs more bytes.
         assert_eq!(parse_raftmsg_command(&frame[..frame.len() - 3]), Ok(None));
 
-        let (got_from, got_msg, consumed) = parse_raftmsg_command(&frame)
-            .expect("well-formed frame")
-            .expect("complete frame");
-        assert_eq!(got_from, NodeId(2));
-        assert_eq!(got_msg, msg);
-        assert_eq!(consumed, frame.len());
+        let parsed = parse_raftmsg_command(&frame).expect("well-formed frame");
+        assert_eq!(parsed, Some((NodeId(2), msg.clone(), None, frame.len())));
+
+        // With the times. A later version may say more there, and what is too short says nothing.
+        let times = Times {
+            sent: Some(u64::MAX),
+            is_well: true,
+            known: None,
+            patience: Duration::from_secs(5),
+        };
+        let exact = times.to_bytes();
+        let more = [&exact[..], b"and more"].concat();
+        let words: [(&[u8], Option<Times>); 3] =
+            [(&exact, Some(times)), (&more, Some(times)), (b"less", None)];
+        for (word, times) in words {
+            let frame = encode_command(&[RAFTMSG, from, &encoded, word]);
+            let parsed = parse_raftmsg_command(&frame).expect("well-formed frame");
+            assert_eq!(parsed, Some((NodeId(2), msg.clone(), times, frame.len())));
+        }
+        let frame = encode_command(&[RAFTMSG, from, &encoded, &more, &more]);
+        assert_eq!(parse_raftmsg_command(&frame), Err(()));
     }
 
     /// PROD-3 FRAME BOUND: a RAFTMSG frame whose per-arg length header claims MORE than
@@ -2467,7 +2536,7 @@ mod tests {
     /// Drive the engine to LEADER (a lone voter self-elects on its election timeout).
     fn drive_to_leader(node: &mut RaftClusterBusNode<TokioRuntime, MemStorage, RecordingSm>) {
         let mut effects = Effects::new();
-        let now = node.env.now();
+        let now = node.contact.now();
         let rng: &mut dyn RaftRng = node.env.rng();
         node.raft.on_timer(now, rng, ELECTION_TIMEOUT, &mut effects);
         assert!(node.raft.is_leader(), "the lone voter must self-elect");
@@ -2517,7 +2586,7 @@ mod tests {
     }
 
     /// A propose on a 1-voter leader commits within the step, so the ack resolves
-    /// `Some(index)` (Committed) on the very next resolve pass -- the N=1 prompt path.
+    /// `Committed` on the very next resolve pass -- the N=1 prompt path.
     #[test]
     fn local_propose_resolves_committed_on_commit_advance() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2533,7 +2602,8 @@ mod tests {
             // commits within this step, recording committed_through.
             let (tx, rx) = oneshot::channel();
             let mut effects = Effects::new();
-            node.on_local_propose(EntryPayload::Noop, Some(tx), &mut effects);
+            let now = node.contact.now();
+            node.on_local_propose(EntryPayload::Noop, Some(tx), now, &mut effects);
             let committed_through = effects.committed_through;
             // The ack must be PARKED, not yet answered (resolution happens post-drain).
             assert!(
@@ -2541,12 +2611,10 @@ mod tests {
                 "the ack must be parked awaiting commit, not answered at append"
             );
 
-            // Resolve: the entry is committed (N=1), so the parked ack fires Some(index).
+            // Resolve: the entry is committed (N=1), so the parked ack fires with its index.
             node.resolve_pending_commits(committed_through);
-            let index = rx
-                .await
-                .expect("the parked ack must resolve")
-                .expect("a committed entry resolves Some(index)");
+            let index = node.raft.storage().last_log_index();
+            assert_eq!(rx.await, Ok(ProposeOutcome::Committed(index)));
             assert!(index >= 1, "the committed index is 1-based");
             assert!(
                 node.pending_commits.is_empty(),
@@ -2556,7 +2624,7 @@ mod tests {
     }
 
     /// A parked ack whose entry is OVERWRITTEN before committing (a different term now
-    /// occupies its index, or the index no longer exists) resolves `None` (NotLeader),
+    /// occupies its index, or the index no longer exists) resolves `NotLeader`,
     /// even while this node is still leader. We park an ack at an index the log does NOT
     /// hold at the parked term, so `entry_overwritten` is true and pass 2 fails it.
     #[test]
@@ -2579,11 +2647,12 @@ mod tests {
                 .insert(999, PendingCommit { term: 7, ack: tx });
 
             // No commit advanced (committed_through None); pass 2 must FAIL the overwritten
-            // entry None.
+            // entry.
             node.resolve_pending_commits(None);
             let outcome = rx.await.expect("the parked ack must resolve");
             assert_eq!(
-                outcome, None,
+                outcome,
+                ProposeOutcome::NotLeader,
                 "an overwritten (term-mismatched) parked index resolves NotLeader"
             );
             assert!(
@@ -2598,7 +2667,7 @@ mod tests {
     /// truncate this leader's uncommitted term-T entry, append + commit a DIFFERENT entry at the
     /// index, all before it steps down. We park an ack at an index the log does not hold at the
     /// parked term, then resolve with `committed_through` COVERING it (the pass-1 path): it must
-    /// resolve `None` (our proposal was discarded), NOT a false `Some(index)`.
+    /// resolve `NotLeader` (our proposal was discarded), NOT a false `Committed`.
     #[test]
     fn pass1_commit_for_overwritten_index_resolves_not_leader() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2612,16 +2681,17 @@ mod tests {
 
             // Park at index 999 / term 7; term_at(999) reads 0 (past the log end) != 7, so the
             // entry is "overwritten". committed_through COVERS 999, so pass 1 (not pass 2) handles
-            // it: before the fix pass 1 blindly acked Some(999) (the false commit); the term guard
-            // now fails it None.
+            // it: before the fix pass 1 blindly acked 999 (the false commit); the term guard now
+            // fails it.
             let (tx, rx) = oneshot::channel();
             node.pending_commits
                 .insert(999, PendingCommit { term: 7, ack: tx });
             node.resolve_pending_commits(Some(999));
             let outcome = rx.await.expect("the parked ack must resolve");
             assert_eq!(
-                outcome, None,
-                "a committed-past but OVERWRITTEN parked index must resolve NotLeader, not a false Some(index)"
+                outcome,
+                ProposeOutcome::NotLeader,
+                "a committed-past but OVERWRITTEN parked index must resolve NotLeader, not a false commit"
             );
             assert!(
                 node.pending_commits.is_empty(),
@@ -2661,7 +2731,8 @@ mod tests {
             node.on_propose_commit_timeout(5, 3);
             let outcome = rx.await.expect("the parked ack must resolve on timeout");
             assert_eq!(
-                outcome, None,
+                outcome,
+                ProposeOutcome::NotLeader,
                 "a parked propose that times out without committing resolves NotLeader"
             );
             assert!(
@@ -2671,8 +2742,8 @@ mod tests {
         });
     }
 
-    /// A parked ack on a node that has STEPPED DOWN (no longer leader) resolves `None`
-    /// (NotLeader): a deposed leader can no longer drive its uncommitted entry to commit,
+    /// A parked ack on a node that has STEPPED DOWN (no longer leader) resolves
+    /// `NotLeader`: a deposed leader can no longer drive its uncommitted entry to commit,
     /// so the idempotent caller must retry. We park an ack, force the engine to Follower,
     /// then resolve: pass 2's step-down branch fails every pending ack.
     #[test]
@@ -2691,11 +2762,14 @@ mod tests {
             // (it resolves committed) so the maps are clean before we isolate step-down.
             let (tx, rx) = oneshot::channel();
             let mut effects = Effects::new();
-            node.on_local_propose(EntryPayload::Bytes(vec![1, 2, 3]), Some(tx), &mut effects);
+            let now = node.contact.now();
+            let payload = EntryPayload::Bytes(vec![1, 2, 3]);
+            node.on_local_propose(payload, Some(tx), now, &mut effects);
             node.resolve_pending_commits(effects.committed_through);
-            rx.await
-                .expect("the first ack resolves")
-                .expect("the 1-voter leader commits the first entry");
+            assert!(
+                matches!(rx.await, Ok(ProposeOutcome::Committed(_))),
+                "the 1-voter leader commits the first entry"
+            );
 
             // Park a fresh ack at the REAL last log index with its REAL term, so the entry
             // is genuinely present (entry_overwritten is FALSE for it) -- this isolates the
@@ -2707,7 +2781,7 @@ mod tests {
                 .insert(idx, PendingCommit { term, ack: tx2 });
             // Force a step-down by observing a higher term via an AppendEntries from a peer.
             let mut effects = Effects::new();
-            let now = node.env.now();
+            let now = node.contact.now();
             let rng: &mut dyn RaftRng = node.env.rng();
             node.raft.on_message(
                 now,
@@ -2732,7 +2806,8 @@ mod tests {
             node.resolve_pending_commits(effects.committed_through);
             let outcome = rx2.await.expect("the parked ack must resolve");
             assert_eq!(
-                outcome, None,
+                outcome,
+                ProposeOutcome::NotLeader,
                 "a parked ack on a stepped-down node resolves NotLeader"
             );
             assert!(
@@ -2764,6 +2839,7 @@ mod tests {
                 MembershipChange::AddLearner(NodeId(2)),
                 None,
                 tx,
+                node.contact.now(),
                 &mut effects,
             );
             assert!(
@@ -2812,6 +2888,7 @@ mod tests {
                 MembershipChange::AddLearner(NodeId(2)),
                 None,
                 tx,
+                node.contact.now(),
                 &mut effects,
             );
             assert_eq!(
@@ -2839,14 +2916,15 @@ mod tests {
             drive_to_leader(&mut node);
             let (tx1, _rx1) = oneshot::channel();
             let mut effects = Effects::new();
-            node.on_membership(MembershipChange::AddVoter(NodeId(2)), None, tx1, &mut effects);
+            let now = node.contact.now();
+            node.on_membership(MembershipChange::AddVoter(NodeId(2)), None, tx1, now, &mut effects);
             assert!(
                 node.raft.has_membership_change_in_flight(),
                 "AddVoter(2) needs the new 2-voter majority (peer 2 unreachable), so it stays in flight"
             );
             let (tx2, rx2) = oneshot::channel();
             let mut effects2 = Effects::new();
-            node.on_membership(MembershipChange::AddLearner(NodeId(3)), None, tx2, &mut effects2);
+            node.on_membership(MembershipChange::AddLearner(NodeId(3)), None, tx2, now, &mut effects2);
             assert_eq!(
                 rx2.await.expect("resolves immediately"),
                 MembershipOutcome::InFlight,
@@ -2878,6 +2956,7 @@ mod tests {
                 MembershipChange::RemoveVoter(NodeId(1)),
                 None,
                 tx,
+                node.contact.now(),
                 &mut effects,
             );
             match rx.await.expect("resolves immediately") {
@@ -2917,6 +2996,7 @@ mod tests {
                 MembershipChange::AddLearner(NodeId(2)),
                 None,
                 tx,
+                node.contact.now(),
                 &mut effects,
             );
             node.resolve_pending_commits(effects.committed_through);
@@ -2933,7 +3013,7 @@ mod tests {
             );
             // Tick: the caught-up learner is promoted (PromoteLearner proposed + committed at once).
             let mut tick_effects = Effects::new();
-            node.on_membership_tick(&mut tick_effects);
+            node.on_membership_tick(node.contact.now(), &mut tick_effects);
             node.resolve_pending_commits(tick_effects.committed_through);
             assert!(
                 node.raft.voters().contains(&NodeId(2)),
@@ -3023,10 +3103,10 @@ mod tests {
             );
             link.send(encode_command(&[RAFTMSG, b"7", &encode_raft_msg(&vote)]));
             let event = tokio::time::timeout(Duration::from_secs(30), events.recv()).await;
-            let Ok(Some(Event::Inbound { from, msg })) = event else {
+            let Ok(Some(Event::Inbound { from, msg, times })) = event else {
                 panic!("it does not hear the other node");
             };
-            assert_eq!((from, msg), (NodeId(7), vote));
+            assert_eq!((from, msg, times), (NodeId(7), vote, None));
         });
     }
 

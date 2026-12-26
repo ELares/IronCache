@@ -334,12 +334,18 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             put_str(out, node);
             put_str(out, primary);
         }
-        ConfigCmd::FailOver { from, to, run } => {
+        ConfigCmd::FailOver {
+            from,
+            to,
+            run,
+            on_its_own,
+        } => {
             out.push(CFG_FAIL_OVER);
             put_str(out, from);
             put_str(out, to);
             out.push(u8::from(run.is_some()));
             put_u64(out, run.unwrap_or(0));
+            out.push(u8::from(*on_its_own));
         }
         ConfigCmd::Serves { node, run } => {
             out.push(CFG_SERVES);
@@ -568,6 +574,7 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
                 let is_known = cur.u8()? != 0;
                 Some(cur.u64()?).filter(|_| is_known)
             },
+            on_its_own: cur.u8()? != 0,
         }),
         CFG_SERVES => Some(ConfigCmd::Serves {
             node: cur.string()?,
@@ -1543,11 +1550,13 @@ mod tests {
                 from: "b".repeat(40),
                 to: "a".repeat(40),
                 run: Some(u64::MAX - 7),
+                on_its_own: true,
             },
             ConfigCmd::FailOver {
                 from: "a".repeat(40),
                 to: "b".repeat(40),
                 run: None,
+                on_its_own: false,
             },
             ConfigCmd::Serves {
                 node: "b".repeat(40),

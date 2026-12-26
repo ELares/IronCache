@@ -5,6 +5,7 @@
 //! identical to their former in-`lib.rs` definitions; re-exported from the crate root so every
 //! `ironcache_raft::X` path resolves unchanged.
 
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
@@ -278,6 +279,10 @@ pub enum ConfigCmd {
         to: String,
         /// The run with which `from` serves, as far as the node knew that has proposed this.
         run: Option<u64>,
+        /// Nobody has asked for it: `to` has not heard from `from` for too long. The leader only takes such a
+        /// proposal if it has not heard from `from` either ([`ProposeOutcome::TooEarly`]). In the log it makes
+        /// no difference.
+        on_its_own: bool,
     },
     /// The primary `node` serves its clients with what it has in its run `run` from now on (drives
     /// `SlotMap::serves`). A run lasts from a start of the server to its end, and every one has another number.
@@ -376,6 +381,32 @@ pub struct LogEntry {
     pub index: u64,
     /// The entry's payload (only [`EntryPayload::Noop`] in 3a).
     pub payload: EntryPayload,
+}
+
+/// What has become of a proposal.
+///
+/// The serve layer's CLUSTER mutator maps this to a wire reply: [`Committed`](ProposeOutcome::Committed)
+/// -> `+OK`, [`NotLeader`](ProposeOutcome::NotLeader) -> a `-CLUSTERDOWN` redirect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposeOutcome {
+    /// The proposal is COMMITTED: the entry is durable on a MAJORITY at the carried 1-based log
+    /// index (and is therefore being applied by every node's state machine). The ack resolves on the
+    /// COMMIT-ADVANCE, not at leader-accept (append) time (HA-prod-commit-ack): the run loop parks
+    /// the proposal's ack keyed by its assigned log index and fulfils it only once the engine's
+    /// [`Effects::committed_through`](crate::Effects::committed_through) reaches that index
+    /// (a majority committed it), so `+OK` MEANS committed. If this node loses leadership before the
+    /// entry commits (a step-down), or the uncommitted entry is overwritten by a new leader, the
+    /// parked ack resolves [`NotLeader`](ProposeOutcome::NotLeader) instead and the idempotent
+    /// `ConfigCmd` is safely re-proposed. A single-voter cluster commits on append (the leader alone
+    /// is a majority), so the ack still resolves promptly there.
+    Committed(u64),
+    /// This node was NOT the leader (or the control plane had stopped), so nothing was
+    /// proposed. The client should retry against the leader.
+    NotLeader,
+    /// Nothing was proposed. A replica wants to take the place of its primary on its own
+    /// ([`ConfigCmd::FailOver`]), but the leader has heard from the primary not long ago, or does not lead for long
+    /// enough to know. The replica may ask again after this time, if there is still a reason for it then.
+    TooEarly(Duration),
 }
 
 /// A Raft RPC message (the wire surface, modeled as plain values).
@@ -497,17 +528,15 @@ pub enum RaftMsg {
         payload: EntryPayload,
     },
     /// The LEADER-TO-FOLLOWER reply to a [`RaftMsg::ForwardPropose`] (HA-9). Like its
-    /// request, this is transport-level and inert to the pure engine. `outcome` is
-    /// `Some(index)` when the leader accepted the forwarded proposal (the assigned
-    /// 1-based log index, exactly as a local `Propose` ack reports) or `None` when the
-    /// recipient was NOT the leader (ONE-HOP rule: a non-leader that receives a
-    /// `ForwardPropose` does not chain it onward; it replies `None` and the origin
-    /// retries, by then knowing the new leader).
+    /// request, this is transport-level and inert to the pure engine. `outcome` is the
+    /// same that a local `Propose` reports. A recipient that is NOT the leader says so
+    /// (ONE-HOP rule: a non-leader that receives a `ForwardPropose` does not chain it
+    /// onward; the origin retries, by then knowing the new leader).
     ForwardProposeResult {
         /// The correlation id from the originating [`RaftMsg::ForwardPropose`].
         corr: u64,
-        /// `Some(index)` if the leader accepted the forwarded proposal, else `None`.
-        outcome: Option<u64>,
+        /// What has become of the forwarded proposal.
+        outcome: ProposeOutcome,
     },
     /// The INSTALLSNAPSHOT RPC (Raft section 7 / Figure 13): a leader ships its
     /// state-machine snapshot to a follower whose required log entries the leader has
