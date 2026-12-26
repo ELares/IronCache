@@ -10,7 +10,9 @@ use crate::coordinator;
 // The per-command hooks + the crate-local `ShardState` live in `serve` (widened to `pub(crate)` for
 // this sibling); the wire/context types come from their origin crates, exactly as `serve` imports
 // them.
-use crate::serve::{ShardState, record_command_stats, record_hotkeys, record_slow_command};
+use crate::serve::{
+    ShardState, note_write, record_command_stats, record_hotkeys, record_slow_command,
+};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, ProtoVersion, Request, Value};
@@ -45,6 +47,8 @@ pub(crate) struct DeferredHop {
     pub(crate) proto: ProtoVersion,
     /// Whether the client does not want the reply (`CLIENT REPLY`).
     pub(crate) silent: bool,
+    /// The role in which this node writes, if this is a write ([`crate::serve::RoutePlan::writes_as`]).
+    pub(crate) wrote_as: Option<u64>,
 }
 
 /// A per-shard reply RECEIVER collected by [`drain_deferred_hops`] after it issues the run's sends: a
@@ -99,6 +103,7 @@ fn encode_and_run_hooks(
     if d.silent {
         out.truncate(out_before);
     }
+    note_write(conn, d.wrote_as, &out[out_before..]);
 }
 
 /// Drain a run of [`DeferredHop`]s (in FIFO order) into `out`: send them, await + encode each reply,

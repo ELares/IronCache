@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
-use crate::test_support::{PRIMARY, REPLICA, context_of, link_to_primary, one_of_two};
+use crate::coordinator::{ShardReply, ShardWork};
+use crate::test_shard::{on_a_shard, run, until};
+use crate::test_support::{
+    PRIMARY, REPLICA, context_of, link_to_primary, one_of_two, one_of_two_with_raft,
+};
 use ironcache_env::{Clock, Env, Rng};
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication};
-use ironcache_runtime::TokioRuntime;
+use ironcache_runtime::tls::ClientStream;
+use ironcache_runtime::{ShardId, TokioRuntime};
+use ironcache_server::{CounterDeltas, Value};
 use ironcache_storage::{ExpireWrite, NewValue, Store};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
 
 /// The per-shard handles that the steps of the background task work on.
 type TimerFixtures = (
@@ -1989,4 +1997,103 @@ fn meet_id_learn_falls_back_to_synth_on_unreachable_peer() {
         id, expect_synth,
         "an unreachable-peer MEET must FALL BACK to the deterministic synth id (no hang)"
     );
+}
+
+/// What a client is sent for `commands`, up to the reply to a `PING` that it sends afterwards. Or it is cut off before
+/// that.
+///
+/// Its connection is on one of the two shards of a primary, which has the key `b`. The test itself is the other one, which
+/// has the key `a`. When it gets a command, `happens` comes first, and its `answer` after that. Without one, the client
+/// waits for an element of `b`. It gets one just before `happens`.
+fn is_sent(
+    commands: &'static str,
+    happens: fn(&ServerContext, &ironcache_server::RaftHandle),
+    answer: Option<Value>,
+) -> String {
+    let (mut ctx, raft) = one_of_two_with_raft(PRIMARY);
+    ctx.shards = 2;
+    raft.cut_off_for_test(false);
+    let (tell, told) = std::sync::mpsc::channel();
+    on_a_shard(ctx, move |ctx| async move {
+        let (inbox, mut shards) = coordinator::build_inboxes(2);
+        let mut other = shards.pop().unwrap();
+        let home = ShardId { index: 0, total: 2 };
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TokioTcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let stream = ClientStream::plain(listener.accept().await.unwrap().0);
+        let (proto, stop) = (ProtoVersion::Resp2, Arc::default());
+        let to_all = inbox.clone();
+        let serving = serve_connection(stream, home, ctx.clone(), proto, to_all, None, stop);
+        let serving = tokio::task::spawn_local(serving);
+        client.write_all(commands.as_bytes()).await.unwrap();
+
+        if let Some(value) = answer {
+            let Some(ShardWork::Single { reply, .. }) = other.recv().await else {
+                panic!("there is one command for the other shard");
+            };
+            happens(&ctx, &raft);
+            let deltas = CounterDeltas::default();
+            reply.send(ShardReply { value, deltas }).unwrap();
+        } else {
+            until(|| shard_state().borrow().counters.snapshot().blocked_clients == 1).await;
+            assert_eq!(run(&ctx, 0, "RPUSH b 1"), Some(true));
+            coordinator::follow_up(&ctx, &inbox, 0, None);
+            happens(&ctx, &raft);
+        }
+        // It may be gone already.
+        let _ = client.write_all(b"PING\r\n").await;
+        let (mut sent, end) = (Vec::new(), b"+PONG\r\n");
+        while !sent.ends_with(end) {
+            if client.read_buf(&mut sent).await.unwrap_or(0) == 0 {
+                break;
+            }
+        }
+        drop(client);
+        serving.await.unwrap();
+        tell.send(String::from_utf8(sent).unwrap()).unwrap();
+    });
+    told.recv().unwrap()
+}
+
+/// If a machine stands still for a while, another node can have its place when it goes on, without the last writes.
+#[test]
+fn nobody_hears_of_a_write_that_may_be_lost_by_then() {
+    let nothing = |_: &ServerContext, _: &ironcache_server::RaftHandle| {};
+    let cut_off = |_: &ServerContext, raft: &ironcache_server::RaftHandle| {
+        raft.cut_off_for_test(true);
+    };
+    let replaced = |ctx: &ServerContext, _: &ironcache_server::RaftHandle| {
+        let map = ctx.cluster.as_ref().unwrap();
+        map.fail_over(PRIMARY, REPLICA, None).unwrap();
+    };
+    let (ok, nil) = (Some(Value::ok()), Some(Value::Null));
+    let down = ironcache_server::ErrorReply::clusterdown("The cluster is down");
+    let error = Some(Value::error(down));
+
+    let writes = "SET b 1\r\nSET a 1\r\n";
+    let all = "+OK\r\n+OK\r\n+PONG\r\n";
+    assert_eq!(is_sent(writes, nothing, ok.clone()), all);
+    let waits = "BLPOP b 0\r\n";
+    let element = "*2\r\n$1\r\nb\r\n$1\r\n1\r\n+PONG\r\n";
+    assert_eq!(is_sent(waits, nothing, None), element);
+    for happens in [cut_off, replaced] {
+        for (commands, answer) in [
+            (writes, &ok),
+            ("GET b\r\nSET a 1\r\n", &ok),
+            ("SET b 1\r\nGET a\r\n", &nil),
+            ("SET b 1\r\nSET a 1\r\n", &error),
+            ("MULTI\r\nSET b 1\r\nEXEC\r\nGET a\r\n", &nil),
+            (waits, &None),
+        ] {
+            assert_eq!(is_sent(commands, happens, answer.clone()), "", "{commands}");
+        }
+        // It was right when it was read. And nobody takes an error for a write.
+        let reads = is_sent("GET b\r\nGET a\r\n", happens, nil.clone());
+        assert_eq!(reads, "$-1\r\n$-1\r\n+PONG\r\n");
+        let refused = is_sent("GET b\r\nSET a 1\r\n", happens, error.clone());
+        let expected = "$-1\r\n-CLUSTERDOWN The cluster is down\r\n+PONG\r\n";
+        assert_eq!(refused, expected);
+    }
 }

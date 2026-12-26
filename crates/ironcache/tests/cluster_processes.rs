@@ -211,7 +211,7 @@ fn a_replica_takes_over(name: &str, trouble: Trouble) {
                 cluster.nodes[0].freeze();
                 client.send([late]).await;
             }
-            Trouble::Busy => client.send(["DEBUG SLEEP 12", late]).await,
+            Trouble::Busy => client.send(["DEBUG SLEEP 15", late]).await,
         }
         let views = [led_by(1), led_by(2)];
         let which = cluster.until_one_of(1..3, &[&views[0], &views[1]]).await;

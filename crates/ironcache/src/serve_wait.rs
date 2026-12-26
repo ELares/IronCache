@@ -157,6 +157,10 @@ impl<C: Connection> ClientSide<'_, C> {
     /// what this one is doing. `false` if the connection has to be closed: it is broken, or it must not stay
     /// any longer ([`must_go`]).
     ///
+    /// It is closed as well if the client would hear of a write now, and another node may have taken the place of this one
+    /// since then, perhaps without that write. A machine that stands still for a while does not notice it. So nothing is
+    /// sent then, as if this node had crashed, and the client knows that it does not know.
+    ///
     /// A client may send any number of commands before it reads the first reply. So what it sends in the
     /// meantime is taken in. If it does not read at all, `timeout` counts.
     pub(crate) async fn send(&mut self, large: LargeValues) -> bool {
@@ -188,6 +192,11 @@ impl<C: Connection> ClientSide<'_, C> {
             arrived: &has_arrived,
         };
         let out = std::mem::take(self.out);
+        // This has to be the last thing before the replies are gone.
+        let wrote_as = self.conn.wrote_as.take();
+        if wrote_as.is_some_and(|role| !self.ctx.still_has_role(role)) {
+            return false;
+        }
         let sent = {
             let mut sending = pin!(self.stream.send(out, large, meanwhile));
             let mut is_slow = false;

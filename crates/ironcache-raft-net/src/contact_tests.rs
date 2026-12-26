@@ -650,6 +650,32 @@ fn a_primary_that_stood_still_does_not_go_on_where_it_was() {
     }
 }
 
+/// A new leader does not know how much of its log is decided, so it does not know what the primary has said either.
+#[test]
+fn a_leader_agrees_to_nothing_before_something_of_its_own_is_decided() {
+    for seed in 0..10 {
+        made_up(seed, 0, 3, &[5, 5, 5], |made| {
+            let takeover = EntryPayload::Config(made.takeover(1, true).unwrap());
+            made.freeze(0);
+            made.until("there is another leader", |made| {
+                made.leads(1) || made.leads(2)
+            });
+            let leader = if made.leads(1) { 1 } else { 2 };
+            let its_answer = |made: &Made| {
+                // It would be time by then.
+                let later = made.time_of(leader).saturating_add(LIMIT);
+                made.nodes[leader].raft.is_too_early(&takeover, later)
+            };
+            assert_eq!(its_answer(made), Some(SOON));
+            made.until("it has decided something", |made| {
+                let raft = &made.nodes[leader].raft.raft;
+                raft.storage().term_at(raft.commit_index()) == raft.current_term()
+            });
+            assert_eq!(its_answer(made), None);
+        });
+    }
+}
+
 #[test]
 fn a_node_is_replaced_if_its_shards_hang_or_if_nothing_reaches_it() {
     for leader in 0..3 {

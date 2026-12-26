@@ -111,3 +111,21 @@ has committed an entry of its own, because only then it has applied everything t
 decided before.
 
 So the nodes may have different settings, and that of the primary counts.
+
+## Amendment (2026-12-25): a primary looks again before it confirms a write
+
+Every command looks whether the primary may still go on. But a machine can also stand
+still after a write, and before the reply to it. Then the primary went on where it had
+stopped, and confirmed writes that the new primary does not have.
+
+Now it looks once more right before it sends the reply to a write, both at its contact and
+at its role. If a replica may have its place, it closes the connection and sends nothing.
+That is what a client sees after a crash, too: it does not know whether its last writes
+are done. Replies to reads are sent, because they were right when the primary had read
+them.
+
+So what does not help any more is only a process that stands still exactly between this
+second look and the system call that sends the reply.
+
+There is another gap that this record has not named: `CLUSTER FORGET` of one of two nodes
+that vote. If that one is alive, but can't be reached, it does not hear of it, and goes on.

@@ -10,9 +10,9 @@ use super::{
     BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, HomeShard, MAX_PARKED_HOPS, Parked,
     RoutePlan, adopt_metrics_cell, adopt_process_memory_gauge, count_error,
     deregister_all_subscriptions, drain_deferred_hops, encode_into, end_watches,
-    ensure_shard_started, hides_reply, record_command_stats, record_hotkeys, record_slow_command,
-    release_watches, route_and_dispatch, scan_reserved_bits, shard_env, shard_started_at,
-    shard_state, shard_store, stop_tracking, tell_shards,
+    ensure_shard_started, hides_reply, note_write, record_command_stats, record_hotkeys,
+    record_slow_command, release_watches, route_and_dispatch, scan_reserved_bits, shard_env,
+    shard_started_at, shard_state, shard_store, stop_tracking, tell_shards,
 };
 use crate::connection::{Connection, LargeValues};
 use crate::coordinator;
@@ -303,6 +303,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     let mut out_before = out.len();
                     // CLIENT TRACKING: whatever the shards do now, they do for this client.
                     inbox.work_for(conn.on_behalf());
+                    let wrote_as = plan.writes_as(&ctx, &conn);
                     // Route + dispatch one decoded request (COORDINATOR.md #107, Stage 1),
                     // appending its encoded reply to `out`; returns whether to close (QUIT).
                     // Factored out of the serve loop so the connection loop stays small.
@@ -348,6 +349,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                             slow_threshold,
                             proto: conn.proto,
                             silent: conn.hides_reply(),
+                            wrote_as,
                         });
                         input.advance(consumed);
                         continue;
@@ -402,6 +404,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                         out.truncate(out_before);
                         large.truncate(large_before);
                     }
+                    note_write(&mut conn, wrote_as, &out[out_before..]);
                     // The watches of a transaction that is over, on other shards.
                     if !conn.unwatch_elsewhere.is_empty() {
                         release_watches(&inbox, &mut conn).await;
@@ -445,7 +448,9 @@ pub(crate) async fn serve_connection<C: Connection>(
                             count_error(&state_rc, error);
                         }
                         if !silent {
+                            let begin = out.len();
                             encode_into(&mut out, &reply, conn.proto);
+                            note_write(&mut conn, wrote_as, &out[begin..]);
                         }
                         continue;
                     }
