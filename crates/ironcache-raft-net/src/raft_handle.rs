@@ -108,6 +108,16 @@ impl RaftHandle {
         self.inner.propose(payload).await
     }
 
+    /// The others are gone for good. This node goes on without them, as the only member of a new cluster, with all that it
+    /// knows. Returns whether it does: not if it hears from a leader, and not if it knows nothing itself.
+    pub async fn go_on_alone(&self) -> bool {
+        let goes_on = self.inner.go_on_alone().await;
+        if goes_on {
+            self.until(Status::is_leader).await;
+        }
+        goes_on
+    }
+
     /// The status of this node as soon as this is so. It does not wait for more than 3 seconds: then it is the status
     /// as it is.
     pub async fn until(&self, is_so: impl Fn(&Status) -> bool) -> Status {

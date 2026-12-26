@@ -498,6 +498,10 @@ indexed below with the file that emits them. Message text is verbatim.
   most likely; it tries again.
 - INFO `ironcache: the new cluster has the nodes and slots of the configuration now` -> once in the life
   of a cluster, on the node that leads it at that moment.
+- WARN `raft: from now on this node is the only member of a new cluster, as somebody has told it to go on without the
+  others` (field `cluster`: its new number) -> the node got a `CLUSTER RECOVER`
+  ([Lost raft quorum](#lost-raft-quorum-no-leader), step 6). If the others were not gone after all, there are two clusters
+  now: [A node of another cluster](#a-node-of-another-cluster).
 
 ### Replication (`crates/ironcache/src/replication/`)
 - INFO `ironcache: this shard begins to copy from another node`, later `ironcache: this shard has a
@@ -700,9 +704,23 @@ answer `-CLUSTERDOWN The cluster is down`.
 5. Do not restart the nodes that still work: a node that starts without a quorum cannot know
    whether its slots are still its own, so it refuses every key with `-CLUSTERDOWN Hash slot not
    served` until it has one.
-6. If the other voters are gone for good, take the data out of the nodes that are left. The `data_dir`
-   of a node has what it saved last, so send it `SAVE` first if it still runs. A server that is started
-   with a copy of that folder and without cluster mode (`cluster_enabled = false`) has all of these keys.
+6. If so many of them are gone for good, or have lost their logs of the cluster, that there will never be a majority again,
+   one node has to go on without the others:
+   1. Compare `cluster_current_epoch` in `CLUSTER INFO` on the nodes that are left. The one with the highest number has
+      heard of the most changes. Whatever the others have decided without it is lost.
+   2. Stop all the others, also those that you can't reach. If they were only cut off, there would be two clusters
+      afterwards, and both would serve the same slots.
+   3. Send `CLUSTER RECOVER` to that one node, and to no other. It answers `OK` after 3 seconds. From now on it is the only
+      member of a new cluster (`cluster_raft_id` is another one), and leads it. The nodes and slots in `CLUSTER NODES` are
+      the same as before.
+   4. If that node is a replica of one that is gone, and was not restarted since then, it takes its place by itself after
+      `failover_timeout_secs`.
+   5. The other nodes that are left join the new cluster. On each of them, move `ironcache-raft-<port>.log` and, if they
+      are there, the same name with `.snap` and `.cfg` out of the `data_dir`, and nothing else: its keys are in other files.
+      Start it with `cluster_raft_joining = true` (or `IRONCACHE_CLUSTER_RAFT_JOINING=true`), and send `CLUSTER MEET <host>
+      <port>` to the new cluster. Then it has the same slots as before.
+   6. Remove those that do not come back (`CLUSTER FORGET <id>`), but first give their slots to somebody else if they still
+      have any (DEPLOY.md, "Scale-out").
 
 ### Raft node refuses to boot: incompatible node-id scheme (fresh-cluster-only)
 Symptom: after an in-place binary upgrade, a raft-mode node exits at boot with
@@ -746,12 +764,11 @@ record of a later version at byte <n>`.
    After the `OK`, move `<log>`, `<log>.snap` and, if it is there, `<log>.cfg` out of the `data_dir`, and
    start the node with `cluster_raft_joining = true` (or `IRONCACHE_CLUSTER_RAFT_JOINING=true`). It has the
    same slots and the same vote as before then, and its own keys. Once it is ready, the setting has no effect
-   any more.
-5. Without that setting, a node with an empty log takes itself for one of the first ones of a new cluster.
-   That is only right if the cluster has exactly two votes (`ironcache_raft_voters` is 2 in the metrics of the
-   other node). Then the other one can decide nothing until this one is back, so there is no `OK` in step 4. But
-   nothing was decided without the other one either, so it has everything: start this node with an empty log, and
-   *without* the setting. The topology in its configuration has to name both of them, and nobody else.
+   any more. Without the setting, a node with an empty log takes itself for one of the first ones of a new cluster.
+5. If the cluster has exactly two votes (`ironcache_raft_voters` is 2 in the metrics of the other node), the
+   other one can decide nothing until this one is back, so there is no `OK` in step 4. But nothing was decided
+   without the other one either, so it has everything. Send it `CLUSTER RECOVER`: then it goes on alone, as
+   the first node of a new cluster. Start this node as in step 4, and let it in with `CLUSTER MEET <host> <port>`.
 6. Do this with one node at a time. If a majority has lost its log, nobody can give it back to them:
    [Lost raft quorum](#lost-raft-quorum-no-leader), step 6.
 7. A disk that has damaged one file may damage others. Look for its errors in the log of the system.
@@ -780,17 +797,18 @@ says that the node can't be let in, because it belongs to another cluster, or do
 1. A cluster gets a number when it begins, and its nodes keep it with their log. They take nothing that another
    cluster says. So there are two clusters here, and each of them knows on its own who belongs to it and who
    has which slots, and has its own keys. Nothing can make one of the two.
-2. There are two ways to get there. A node was part of another cluster, or one of its own, and then got a new
+2. There are three ways to get there. A node was part of another cluster, or one of its own, and then got a new
    configuration, but has kept its `data_dir`. Or a cluster has begun twice, because
    the configurations of its first nodes did not name the same ones. That is what happens if a cluster with
    one node gets two more by a change of the configurations. Later nodes have to join instead (DEPLOY.md,
-   "Scale-out").
+   "Scale-out"). Or somebody has sent `CLUSTER RECOVER` to a node, and the others were not gone.
 3. See with `cluster_raft_id` which nodes belong together, and decide which cluster stays. What clients have
    written to the other one is only there. Get it out first if it matters.
 4. Stop all nodes that have to change to the other cluster. If the one that they leave goes on without
    them, remove them there (`CLUSTER FORGET <id>`), or it lets them in again.
 5. Then one after the other: move the whole `data_dir` of the node away, not only the log, since the keys in
-   it are those of the other cluster, too. Start it with `cluster_raft_joining = true` (or
+   it are those of the other cluster, too. (But after a `CLUSTER RECOVER` only the log, and its `.snap` and `.cfg`: the
+   node had its keys before that.) Start it with `cluster_raft_joining = true` (or
    `IRONCACHE_CLUSTER_RAFT_JOINING=true`). If `CLUSTER NODES` in the cluster that stays does not have it yet,
    let it in with `CLUSTER MEET <host> <port>`. Once it is ready, the setting has no effect any more.
 6. A node that has no `cluster_raft_id` yet, but does not wait to be let in either, lacks that setting. It tries to begin

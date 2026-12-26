@@ -380,6 +380,69 @@ fn a_node_of_another_cluster_is_not_let_in_before_its_log_is_gone() {
     });
 }
 
+/// The others have lost their logs of the cluster, but not their keys. This is what docs/RUNBOOK.md says under "Lost raft
+/// quorum".
+#[test]
+fn a_node_goes_on_alone_and_lets_the_others_in_again() {
+    run(async {
+        let mut cluster = Processes::new("alone", "", &[(1, LOW), (1, HIGH), (1, &[])]);
+        cluster.start().await;
+        one_leader(&cluster, &[0, 1, 2], None).await;
+        let before = number_of(&cluster, 0).await;
+        let mut client = cluster.nodes[0].client().await;
+        assert_eq!(client.ask("SET b 1").await, "+OK");
+        let mut other = cluster.nodes[1].client().await;
+        assert_eq!(other.ask("SET a 1").await, "+OK");
+        drop(other);
+        let refusal = |why: &str| format!("-ERR Nothing was changed. {why}");
+        assert_eq!(
+            client.ask("CLUSTER RECOVER").await,
+            refusal("The cluster has a leader, so there is nothing to recover from")
+        );
+
+        for node in [1, 2] {
+            cluster.nodes[node].stop();
+        }
+        let nobody_leads = async {
+            while leader(&cluster, 0).await.is_some() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, nobody_leads).await;
+        in_time.expect("it can not lead anybody");
+        for node in [1, 2] {
+            cluster.joins_again(node);
+            cluster.nodes[node].start();
+        }
+        let mut other = cluster.nodes[1].client().await;
+        let (knows_nothing, goes_on) =
+            tokio::join!(other.ask("CLUSTER RECOVER"), client.ask("CLUSTER RECOVER"));
+        assert_eq!(
+            knows_nothing,
+            refusal(
+                "This node does not know anything about the cluster, so it can not go on with it"
+            )
+        );
+        assert_eq!(goes_on, "+OK");
+        let now = number_of(&cluster, 0).await;
+        assert_ne!(now, before);
+
+        for node in [1, 2] {
+            let_in(&cluster, 0, node).await;
+        }
+        let all = "0 has 0-8191, 1 has 8192-16383, 2 has nothing";
+        cluster.until(all).await;
+        for node in [1, 2] {
+            assert_eq!(number_of(&cluster, node).await, now);
+        }
+        assert_eq!(client.ask("GET b").await, "$1");
+        assert_eq!(other.ask("GET a").await, "$1");
+        // From now on it is a cluster like any other.
+        cluster.nodes[0].kill();
+        one_leader(&cluster, &[1, 2], Some(0)).await;
+    });
+}
+
 #[test]
 fn a_node_is_let_in_only_if_it_says_that_it_is_free() {
     run(async {

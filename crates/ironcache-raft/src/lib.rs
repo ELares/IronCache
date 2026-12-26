@@ -75,6 +75,7 @@ use ironcache_env::Monotonic;
 
 // Split-out modules (#625): pure relocations of what were inline definitions. Each is re-exported
 // from this crate root so every existing `ironcache_raft::X` and in-crate path resolves unchanged.
+mod beginning;
 mod members;
 mod raft_config;
 mod raft_effects;

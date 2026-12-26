@@ -910,6 +910,11 @@ this is integration-tested
 `crates/ironcache/tests/raft_cluster.rs`, and with real processes in
 `crates/ironcache/tests/cluster_processes.rs`).
 
+**If most of the nodes are gone for good**, the others can't elect a leader any more. Then `CLUSTER RECOVER` tells one of
+them to go on alone. It keeps its keys and what it knows of the nodes and slots, and the others can join it again. Send it to
+one node only, and only when all the others are stopped: see "Lost raft quorum" in
+[docs/RUNBOOK.md](docs/RUNBOOK.md#lost-raft-quorum-no-leader).
+
 **Moving slots after growth**: `CLUSTER REBALANCE` (or `... DRYRUN`) prints the
 read-only per-node plan (`current_slots` / `target_slots` / `slots_to_move`).
 `CLUSTER REBALANCE APPLY` (raft mode only) ARMS up to 128 moves per call as
