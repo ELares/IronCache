@@ -76,6 +76,9 @@ use std::time::Duration;
 /// CRC16/XMODEM reduced into this range; this map assigns each of those 16384 slots an owner.
 pub const CLUSTER_SLOTS: u16 = ironcache_protocol::CLUSTER_SLOTS;
 
+/// A cluster has no use for more nodes than slots.
+const MOST_NODES: u16 = CLUSTER_SLOTS;
+
 /// If a primary says nothing any more, nobody takes its place before this time is over, whatever its own setting says
 /// ([`SlotMap::patience_of`]). When the leader of the cluster is gone, it takes up to about two seconds until there is
 /// another one, and no primary should stop only because of that.
@@ -588,6 +591,12 @@ impl<'a> De<'a> {
         Some(u64::from_le_bytes(bytes))
     }
 
+    /// How many of something follow. There can't be more than `most`.
+    fn count(&mut self, most: u16) -> Option<usize> {
+        let count = self.u64()?;
+        usize::try_from(count).ok().filter(|_| count <= most.into())
+    }
+
     fn string(&mut self) -> Option<String> {
         let len = usize::try_from(self.u64()?).ok()?;
         let end = self.pos.checked_add(len)?;
@@ -647,14 +656,15 @@ fn primaries_of_slots(
 }
 
 /// Decode a committed-config snapshot (the inverse of [`SlotMap::serialize_committed`]) into
-/// owned buffers, or `None` on ANY short / malformed read. PURE: it touches no map state, so a
+/// owned buffers, or `None` on ANY short / malformed read, or if there is more of something than a
+/// cluster can have (each slot is there once, and so is each node). PURE: it touches no map state, so a
 /// `None` lets the caller leave the live map untouched (atomic-on-garbage). Mirrors the
 /// bounds-checked, no-serde decode style the rest of the crate uses.
 fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
     let mut cur = De::new(data);
     let epoch = cur.u64()?;
-    let node_count = usize::try_from(cur.u64()?).ok()?;
-    let mut snap_nodes: Vec<NodeEntry> = Vec::with_capacity(node_count.min(CLUSTER_SLOTS as usize));
+    let node_count = cur.count(MOST_NODES)?;
+    let mut snap_nodes: Vec<NodeEntry> = Vec::with_capacity(node_count);
     for _ in 0..node_count {
         snap_nodes.push(NodeEntry {
             id: cur.string()?.as_str().into(),
@@ -662,20 +672,17 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
             port: cur.u16()?,
         });
     }
-    let owner_count = cur.u64()?;
     let mut owners: Vec<(u16, String)> = Vec::new();
-    for _ in 0..owner_count {
+    for _ in 0..cur.count(CLUSTER_SLOTS)? {
         owners.push((cur.u16()?, cur.string()?));
     }
     // Only older versions have something here.
-    let rep_count = cur.u64()?;
     let mut reps: Vec<(u16, String)> = Vec::new();
-    for _ in 0..rep_count {
+    for _ in 0..cur.count(CLUSTER_SLOTS)? {
         reps.push((cur.u16()?, cur.string()?));
     }
-    let mig_count = cur.u64()?;
     let mut migs: Vec<(u16, u8, String)> = Vec::new();
-    for _ in 0..mig_count {
+    for _ in 0..cur.count(CLUSTER_SLOTS)? {
         migs.push((cur.u16()?, cur.u8()?, cur.string()?));
     }
     let mut primaries: Vec<(String, String)> = Vec::new();
@@ -685,13 +692,13 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
         // An older version ends here.
         primaries = primaries_of_slots(&owners, &reps);
     } else {
-        for _ in 0..cur.u64()? {
+        for _ in 0..cur.count(MOST_NODES)? {
             primaries.push((cur.string()?, cur.string()?));
         }
-        for _ in 0..cur.u64()? {
+        for _ in 0..cur.count(MOST_NODES)? {
             runs.push((cur.string()?, cur.u64()?));
         }
-        for _ in 0..cur.u64()? {
+        for _ in 0..cur.count(MOST_NODES)? {
             let (node, run, millis) = (cur.string()?, cur.u64()?, cur.u64()?);
             patience.push((node, Patience { run, millis }));
         }
@@ -3972,6 +3979,37 @@ mod tests {
     /// publish, so a bad snapshot is rejected DURING the decode phase before ANY mutation: a
     /// malformed snapshot can no longer half-wipe a good committed view (strictly safer than the
     /// prior clear-to-baseline behaviour, and an extension of the atomic-restore property).
+    #[test]
+    fn a_snapshot_does_not_have_more_nodes_or_slots_than_a_cluster() {
+        let map = four_nodes(ID0);
+        let before = map.serialize_committed();
+        // A snapshot with so many nodes, whose slots are given away so many times. After the slots there is
+        // nothing but zeros: no replicas, and nothing on its way.
+        let snapshot = |nodes: u16, slots: u32| {
+            let mut out = Vec::new();
+            ser_u64(&mut out, 9);
+            ser_u64(&mut out, nodes.into());
+            for node in 0..nodes {
+                ser_str(&mut out, &format!("{node:040}"));
+                ser_str(&mut out, "node");
+                ser_u16(&mut out, 7000);
+            }
+            ser_u64(&mut out, slots.into());
+            for slot in 0..slots {
+                ser_u16(&mut out, (slot % 16_384) as u16);
+                ser_str(&mut out, &format!("{:040}", 1));
+            }
+            out.extend([0; 16]);
+            out
+        };
+        for (nodes, slots) in [(16_385, 0), (2, 16_385)] {
+            map.restore_committed(&snapshot(nodes, slots));
+            assert_eq!(map.serialize_committed(), before);
+        }
+        map.restore_committed(&snapshot(2, 16_384));
+        assert_eq!((map.current_epoch(), map.slots_assigned()), (9, 16_384));
+    }
+
     #[test]
     fn restore_of_garbage_is_total_and_leaves_the_map_unchanged() {
         let map = SlotMap::empty_self(ID0, "10.0.0.0", 7000);

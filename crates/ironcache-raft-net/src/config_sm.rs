@@ -173,7 +173,7 @@ impl StateMachine for ConfigSm {
         // property). Surface it through the unchecked `set_committed_epoch` setter, NOT
         // `bump_epoch` / `set_config_epoch` (whose Redis admin semantics would let distinct
         // ownership states share an epoch).
-        self.epoch += 1;
+        self.epoch = self.epoch.saturating_add(1);
         self.map.set_committed_epoch(self.epoch);
         // Mutation errors from the SlotMap are DETERMINISTIC across nodes (same map state +
         // same command), so swallowing them keeps every node's apply identical. The proposal
@@ -385,8 +385,22 @@ fn has_real_slots(cmd: &ConfigCmd) -> bool {
         ConfigCmd::UnassignSlots { slots }
         | ConfigCmd::AssignReplica { slots, .. }
         | ConfigCmd::PromoteReplica { slots, .. } => slots.iter().all(is_real),
+        ConfigCmd::Form { nodes } => can_form(nodes),
         _ => true,
     }
+}
+
+/// Whether a cluster can begin with these nodes: no slot is given away twice, so there are not more of them than exist.
+fn can_form(nodes: &[FoundingNode]) -> bool {
+    let mut left = u32::from(CLUSTER_SLOTS);
+    let mut ranges = nodes.iter().flat_map(|node| &node.slots);
+    let has_room = ranges.all(|&[first, last]| {
+        let count = (u32::from(last) + 1).saturating_sub(first.into());
+        let is_left = last < CLUSTER_SLOTS && count <= left;
+        left = left.saturating_sub(count);
+        is_left
+    });
+    has_room && nodes.len() <= CLUSTER_SLOTS.into()
 }
 
 #[cfg(test)]
@@ -869,6 +883,43 @@ mod tests {
         // They only count, like every entry.
         assert_eq!(map.current_epoch(), 10);
         assert!(map.serialize_committed()[8..] == before[8..]);
+    }
+
+    #[test]
+    fn no_cluster_begins_with_more_slots_than_exist() {
+        let form = |slots: &[&[[u16; 2]]]| {
+            let nodes = [(ID0, 7000), (ID1, 7001)].into_iter().zip(slots);
+            let nodes = nodes.map(|((id, port), slots)| FoundingNode {
+                id: id.to_owned(),
+                host: "10.0.0.1".to_owned(),
+                port,
+                slots: slots.to_vec(),
+            });
+            let nodes = nodes.collect();
+            let map = empty();
+            let mut sm = ConfigSm::new(Arc::clone(&map));
+            apply_all(&mut sm, 1, &[ConfigCmd::Form { nodes }]);
+            assert_eq!(map.current_epoch(), 1);
+            (map.known_nodes(), map.slots_assigned())
+        };
+        assert_eq!(form(&[&[[0, 16_383]], &[]]), (2, 16_384));
+        assert_eq!(form(&[&[[0, 9], [20, 29]], &[[10, 19]]]), (2, 30));
+        let nothing = (1, 0);
+        assert_eq!(form(&[&[[16_384, 16_384]], &[]]), nothing);
+        assert_eq!(form(&[&[[0, 16_383]], &[[7, 7]]]), nothing);
+        assert_eq!(form(&[&[[0, 9000], [0, 9000]], &[]]), nothing);
+    }
+
+    /// Nobody has decided so many things. But if somebody says so, this node has to go on all the same.
+    #[test]
+    fn the_epoch_of_a_snapshot_can_be_any_number() {
+        let map = empty();
+        let mut sm = ConfigSm::new(Arc::clone(&map));
+        let mut snapshot = sm.snapshot();
+        snapshot[..8].fill(0xff);
+        sm.restore(&snapshot);
+        apply_all(&mut sm, 1, &[add(ID1, 7001), assign(ID1, &[5])]);
+        assert_eq!((map.current_epoch(), map.slots_assigned()), (u64::MAX, 1));
     }
 
     /// In its last run ID0 was the primary of ID1. This is its run number 2, and it has caught up.

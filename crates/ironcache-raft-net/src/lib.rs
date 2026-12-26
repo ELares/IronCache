@@ -103,6 +103,16 @@ const MEMBERSHIP_TICK_INTERVAL: Duration = Duration::from_millis(250);
 /// is enough for a hundred years.
 const MOST_TERMS_AHEAD: u64 = 1 << 32;
 
+/// The latest term that another node can be in, for one that is in the term `own`.
+fn latest_term(own: u64) -> u64 {
+    if own == 0 {
+        // This node is new, and the cluster that it joins may have got anywhere by now.
+        codec::MOST / 2
+    } else {
+        own.saturating_add(MOST_TERMS_AHEAD)
+    }
+}
+
 pub mod codec;
 pub use codec::{decode_raft_msg, encode_raft_msg};
 
@@ -827,8 +837,8 @@ where
         let mut word = None;
         match event {
             Event::Inbound { from, msg, times } => {
-                let most = self.raft.current_term().saturating_add(MOST_TERMS_AHEAD);
-                if codec::term_of(&msg).is_some_and(|term| term > most) {
+                let latest = latest_term(self.raft.current_term());
+                if codec::term_of(&msg).is_some_and(|term| term > latest) {
                     return None;
                 }
                 // Nothing is kept of strangers.
