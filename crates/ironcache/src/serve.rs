@@ -235,6 +235,21 @@ impl Service {
     }
 }
 
+/// Where the others and the clients reach the node `id`, which is this one. That is what its topology says. `bind` may be
+/// `0.0.0.0`, and nobody can connect to that. Without a topology the host is empty then, as in Redis: a client goes on with
+/// the one that it uses already.
+fn own_address(config: &Config, id: &str) -> (String, u16) {
+    let nodes = config.cluster_topology.iter().flat_map(|its| &its.nodes);
+    if let Some(node) = nodes.into_iter().find(|node| node.id == id) {
+        return (node.host.clone(), node.port);
+    }
+    let host = match config.bind {
+        any if any.is_unspecified() => String::new(),
+        bind => bind.to_string(),
+    };
+    (host, config.port)
+}
+
 /// Format a 40-lowercase-hex cluster node id from the determinism seam's RNG
 /// (CLUSTER_CONTRACT.md #70). It draws THREE `u64`s (192 bits) and renders 160 of them as
 /// 40 lowercase hex chars: the full first two words plus the LOW 32 bits of the third
@@ -628,11 +643,11 @@ pub fn run_server_observed(
             }
             // No topology, OR raft-mode (the static build is skipped): an EMPTY single-node map.
             // The raft block below REPLACES this with the shared, control-plane-governed map.
-            Some(_) | None => Some(Arc::new(ironcache_cluster::SlotMap::empty_self(
-                cluster_node_id,
-                &config.bind.to_string(),
-                config.port,
-            ))),
+            Some(_) | None => {
+                let (host, port) = own_address(config, cluster_node_id);
+                let map = ironcache_cluster::SlotMap::empty_self(cluster_node_id, &host, port);
+                Some(Arc::new(map))
+            }
         }
     } else {
         None
@@ -659,10 +674,13 @@ pub fn run_server_observed(
         // empty_self for THIS node; the topology only supplies the voter set + peer bus addrs
         // (slot ownership is established at runtime through committed proposals, not the static
         // ranges). The `cluster_node_id` is the validated announce id (== this node's id).
+        let (host, port) = own_address(config, cluster_node_id);
         let empty = || {
-            let host = config.bind.to_string();
-            let map = ironcache_cluster::SlotMap::empty_self(cluster_node_id, &host, config.port);
-            Arc::new(map)
+            Arc::new(ironcache_cluster::SlotMap::empty_self(
+                cluster_node_id,
+                &host,
+                port,
+            ))
         };
         // Until this node may act on what the cluster has decided, that is only in the second one.
         let (shared, applied) = (empty(), empty());

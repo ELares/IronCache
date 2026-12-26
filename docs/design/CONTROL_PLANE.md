@@ -101,6 +101,9 @@ mechanics (#75).
   (`CLUSTER MEET`) are found through the log, which has the address of each of them, also through its entries that are
   not known to be committed yet: after a start, a node hears what is committed only from a leader, and there may be none
   without that vote. The port is always the one for clients plus 10,000 (minus 10,000 if there is no such port).
+- A node has the address for itself that its own configuration names in the topology. That is what it tells clients, and
+  what is in the state that it sends to others. The address on which it listens is `0.0.0.0` in most cases, which is no
+  address for anybody else.
 - What can't be delivered is dropped, since Raft says again whatever still matters. A node has 2 seconds to accept a
   connection, and 2 seconds to confirm what it was sent.
 - A leader shows up every 100 ms. A node that has heard nothing for 1 to 2 seconds (each time another value in

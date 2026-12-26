@@ -66,6 +66,7 @@
 //!   clock; atomics and `std::sync::Mutex` carry no nondeterminism.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
@@ -127,6 +128,14 @@ pub struct NodeEntry {
     pub host: Box<str>,
     /// The advertised TCP port clients dial.
     pub port: u16,
+}
+
+impl NodeEntry {
+    /// Whether this names a server at all. One without a topology may not know its own host.
+    fn has_address(&self) -> bool {
+        let host = self.host.parse::<IpAddr>();
+        !self.host.is_empty() && !host.is_ok_and(|host| host.is_unspecified())
+    }
 }
 
 /// What this node is to the others ([`SlotMap::role`]).
@@ -194,8 +203,9 @@ impl NodeTable {
     /// Whether two entries are the same server. There may be two for one: `CLUSTER MEET` makes up an id
     /// if it cannot ask the server for its own.
     fn is_same(&self, a: usize, b: usize) -> bool {
-        let address = |node: usize| (&self.nodes[node].host, self.nodes[node].port);
-        a == b || address(a) == address(b)
+        let (one, other) = (&self.nodes[a], &self.nodes[b]);
+        let is_there = one.host == other.host && one.port == other.port;
+        a == b || (is_there && one.has_address())
     }
 
     /// Everything the table has about the server of the entry `node`.
@@ -3224,6 +3234,17 @@ mod tests {
     // ----- replicas: each node may be the copy of another one -----
 
     /// The map of the node `me` in a cluster of ID0, ID1, ID2 and ID3 without slots.
+    #[test]
+    fn nodes_that_name_no_host_are_not_the_same() {
+        for host in ["0.0.0.0", "::", ""] {
+            let map = SlotMap::empty_self(ID0, host, 6379);
+            map.meet(node(ID1, host, 6379));
+            map.give_slots(&[5], ID1).unwrap();
+            assert!(!map.is_self(ID1), "{host:?}");
+            assert!(!map.owns(5), "{host:?}");
+        }
+    }
+
     fn four_nodes(me: &str) -> SlotMap {
         let nodes = [ID0, ID1, ID2, ID3].map(|id| {
             let last = id.as_bytes()[0] - b'0';

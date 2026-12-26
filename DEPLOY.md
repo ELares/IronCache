@@ -796,6 +796,10 @@ port = 6379
 slots = [[10923, 16383]]
 ```
 
+`host` and `port` are what the other nodes connect to, and what every node tells its clients
+(`CLUSTER SLOTS`, `-MOVED`). So clients have to reach the nodes there, too. `bind` only says where
+a node listens.
+
 **2. Network**: open THREE ports between the hosts -- `6379` (client), `16379`
 (cluster bus, `port + 10000`), `26379` (replication, `port + 20000`) -- plus
 `9121` from your monitoring network if you scrape metrics. The bus/repl ports are
