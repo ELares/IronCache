@@ -558,7 +558,8 @@ fn cluster_myid(ctx: &ServerContext) -> Value {
 /// Reachable only when cluster mode is ENABLED (the disabled gate in [`cmd_cluster`] runs first).
 /// The counts/epochs/state come from the live map (slice 3: always present when cluster mode is on):
 /// `cluster_slots_assigned` / `cluster_known_nodes` / `cluster_size` from the map, `cluster_state`
-/// is `ok` iff every slot is owned (a fresh / mid-formation node is `fail`), and the epochs from
+/// is `ok` iff every slot is owned (a fresh / mid-formation node is `fail`) and, in raft mode, this
+/// node has contact with the majority of the cluster, and the epochs from
 /// `current_epoch()` / `my_epoch()`. Message counters are zero (no gossip yet). Redis replies
 /// CLUSTER INFO via `addReplyVerbatim(..., "txt")`, so this is a `VerbatimString` (it degrades to a
 /// bulk string under RESP2 automatically).
@@ -570,14 +571,17 @@ fn cluster_myid(ctx: &ServerContext) -> Value {
 fn cluster_info(ctx: &ServerContext) -> Value {
     // Map-driven counts/epochs/state when a map is present (slice 3: always present when cluster
     // mode is enabled); else the slice-1 single-node-owns-all picture with `None` epochs.
+    let raft = ctx.raft.as_ref();
+    let is_cut_off = raft.is_some_and(ironcache_raft_net::RaftHandle::is_cut_off);
     let info = match &ctx.cluster {
         Some(map) => ClusterInfoFields {
             slots_assigned: map.slots_assigned(),
             known_nodes: map.known_nodes(),
             cluster_size: map.cluster_size(),
             // A node with every slot owned is `ok`; a fresh / mid-formation node is `fail`
-            // (matches real Redis, which is `fail` until all 16384 slots are assigned).
-            state_ok: map.is_fully_assigned(),
+            // (matches real Redis, which is `fail` until all 16384 slots are assigned, and also
+            // on the side of a partition that has no majority).
+            state_ok: map.is_fully_assigned() && !is_cut_off,
             current_epoch: map.current_epoch(),
             my_epoch: map.my_epoch(),
         },
@@ -617,7 +621,7 @@ struct ClusterInfoFields {
 
 /// Build the `CLUSTER INFO` `field:value` body (each line `\r\n`-terminated) from the resolved
 /// fields, shared by the map-driven and single-node paths. The message counters are zero (no
-/// gossip yet); `cluster_state` is `ok` iff every slot is assigned. The optional PROD-9
+/// gossip yet); `cluster_state` is `ok` iff `state_ok`. The optional PROD-9
 /// `cluster_raft_leader` line (raft mode only) is appended by the caller AFTER this Redis-parity
 /// body, so this function stays byte-exact to Redis.
 fn cluster_info_body(f: &ClusterInfoFields) -> String {

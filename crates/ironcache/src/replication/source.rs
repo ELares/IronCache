@@ -289,7 +289,7 @@ impl Source {
             Err(why) => {
                 // This is nothing special: the two nodes do not hear of a change at the same moment.
                 tracing::debug!(from = %connection.from, why, "ironcache: this node can't be copied");
-                let is_up = self.is_up();
+                let is_up = self.is_up() && !self.ctx.is_cut_off();
                 let refusal = Err(Refusal { why, is_up });
                 return in_time(PATIENCE, self.answer(&mut stream, &hello, refusal)).await;
             }
@@ -367,6 +367,10 @@ impl Source {
             if !slots.iter().all(|slot| self.map.owns(slot)) {
                 return Err("this node does not have all of these slots".to_owned());
             }
+        }
+        if self.ctx.is_cut_off() {
+            // Who has a connection already keeps it for a moment ([`super::contact`]).
+            return Err("this node has no contact with the majority of the cluster".to_owned());
         }
         self.check_again(hello)?;
         Ok(pairing)

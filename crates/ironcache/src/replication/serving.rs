@@ -5,14 +5,16 @@
 //! go there. After that the command may have to wait, for a lock or on its way to another shard. If this node
 //! becomes a replica in the meantime, the command must not change anything any more: that would be lost without a
 //! word. So the shard that runs it asks again, at the very moment when it does ([`check`]).
+//!
+//! The same goes for a primary that can't hear of its end, because it is cut off from the others ([`is_down`]).
 
 use ironcache_cluster::SlotMap;
-use ironcache_protocol::key_slot;
+use ironcache_protocol::{ErrorReply, key_slot};
 use ironcache_repl::status::{Point, Replication};
 use ironcache_server::View;
 use ironcache_server::dispatch::ServerContext;
 
-use super::{SIGN_OF_LIFE, longest_silence};
+use super::SIGN_OF_LIFE;
 use crate::locks::{Access, LockSet};
 use crate::serve::moved_if_unowned;
 use crate::session::Refusal;
@@ -24,7 +26,7 @@ pub(crate) fn may_read(ctx: &ServerContext, slot: u16) -> bool {
     else {
         return false;
     };
-    let most_age = longest_silence(&ctx.boot).saturating_mul(2);
+    let most_age = ctx.boot.failover_timeout().saturating_mul(2);
     let most_lag = ctx.boot.replica_max_lag;
     // The number of the role comes after the slot: when a role begins, it changes before the slots do.
     map.copies(slot) && replication.may_read(map.role_number(), slot, most_age, most_lag)
@@ -68,19 +70,47 @@ pub(crate) fn point_of_a_save(ctx: &ServerContext, loaded: Option<Point>) -> Opt
     is_copied.then(|| replication.point())
 }
 
+/// Whether this node can't tell at the moment which slots it has: somebody else may have them by now
+/// ([`ServerContext::is_cut_off`]), or it was started a moment ago, and has not heard yet what the nodes have agreed on.
+///
+/// It is so for as long as nobody has waited for anything since.
+pub(crate) fn is_down(ctx: &ServerContext) -> bool {
+    let is_new = |map: &SlotMap| {
+        let raft = ctx.raft.as_ref();
+        // The first thing that they agree on is the first epoch.
+        map.current_epoch() == 0 && raft.is_some_and(|raft| raft.status().view != View::Shown)
+    };
+    ctx.is_cut_off() || ctx.cluster.as_deref().is_some_and(is_new)
+}
+
 /// Whether something that `touches` this may happen on this shard now, or why not.
 pub(crate) fn check(ctx: &ServerContext, touches: impl FnOnce() -> LockSet) -> Result<(), Refusal> {
-    let Some(map) = ctx.cluster.as_deref().filter(|map| map.is_replica()) else {
+    let Some(map) = ctx.cluster.as_deref() else {
         return Ok(());
     };
+    // This comes before the look at the role and at the slots. If they change in between, it was the truth.
+    let is_down = is_down(ctx);
+    if !is_down && !map.is_replica() {
+        return Ok(());
+    }
+    let down = || Refusal::Elsewhere(ErrorReply::clusterdown("The cluster is down"));
     let touches = touches();
     if touches.changes_everything() {
-        return Err(Refusal::ReadOnly);
+        let is_replica = map.is_replica();
+        return Err(if is_replica {
+            Refusal::ReadOnly
+        } else {
+            down()
+        });
     }
     for (key, access) in touches.uses() {
+        let slot = key_slot(key);
         let may_read = |slot| access == Access::Read && may_read(ctx, slot);
-        if let Some(error) = moved_if_unowned(map, key_slot(key), may_read, None) {
+        if let Some(error) = moved_if_unowned(map, slot, may_read, None) {
             return Err(Refusal::Elsewhere(error));
+        }
+        if is_down && !map.copies(slot) {
+            return Err(down());
         }
     }
     Ok(())

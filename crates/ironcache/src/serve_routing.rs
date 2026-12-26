@@ -11,7 +11,7 @@ use super::{
     run_by_itself, try_handle_pubsub, try_raft_cluster_mutator, watch_across_shards,
 };
 use crate::coordinator;
-use crate::locks::{Access, whole_shard};
+use crate::locks::{Access, LockSet, whole_shard};
 use crate::replication;
 use ironcache_env::{Clock, Monotonic, SystemEnv};
 use ironcache_protocol::ErrorReply;
@@ -490,6 +490,9 @@ pub(crate) fn consume_one_shot_asking(cmd_upper: &[u8], conn: &mut ConnState) ->
 /// A command that changes everything on a node, like `FLUSHALL`, belongs to no node in particular. A replica only
 /// refuses it: `-READONLY`.
 ///
+/// A node that can't tell whether it still has its slots ([`replication::is_down`]) refuses what it would have done:
+/// `-CLUSTERDOWN`.
+///
 /// `ctx.cluster` is `Some` ONLY when cluster mode is enabled AND a topology is configured, so a
 /// standalone (or topology-less) node skips this entirely (Redis parity: a non-cluster node never sends
 /// MOVED).
@@ -501,11 +504,31 @@ pub(crate) async fn redirect_elsewhere(
     request: &Request,
     asking: bool,
 ) -> Option<ironcache_protocol::ErrorReply> {
-    let (ctx, home) = (here.ctx, here.id);
+    let ctx = here.ctx;
     let map = ctx.cluster.as_deref()?;
     if map.is_replica() && whole_shard(cmd_upper, request) == Some(Access::Write) {
         return Some(ErrorReply::read_only());
     }
+    let redirect = redirect_by_slots(here, map, conn, class, cmd_upper, request, asking).await;
+    if redirect.is_some() || !replication::is_down(ctx) {
+        return redirect;
+    }
+    // The shard that runs the command says the same then. But a transaction should hear of it before it is complete.
+    let refusal = replication::check(ctx, || LockSet::of_all([request])).err()?;
+    Some(refusal.into_error())
+}
+
+/// The same for a command with keys, if all that counts is who has their slots.
+async fn redirect_by_slots(
+    here: HomeShard<'_>,
+    map: &ironcache_cluster::SlotMap,
+    conn: &ConnState,
+    class: route::CommandClass,
+    cmd_upper: &[u8],
+    request: &Request,
+    asking: bool,
+) -> Option<ErrorReply> {
+    let (ctx, home) = (here.ctx, here.id);
     if cmd_upper == b"WATCH" || ironcache_server::is_blocking_pop(cmd_upper) {
         // These have keys, though they are not routed by them. A replica may not serve either: WATCH
         // guards a write, and a pop is one. Neither takes part in the ASK handshake of a migration: they

@@ -648,7 +648,9 @@ pub fn run_server_observed(
     // projection read committed state with NO change to those readers) AND the config state
     // machine's map, then spawn the per-node control-plane task. A CLUSTER mutator then PROPOSES a
     // ConfigCmd through the log; on commit every node applies the same change into its shared map.
-    let mut replication_setup = None;
+    //
+    // Only then the nodes agree on who has a copy of this node, and whose copy it is itself ([`crate::replication`]).
+    let (mut replication, mut replication_setup) = (None, None);
     let raft: Option<ironcache_server::RaftHandle> = if config.cluster_enabled
         && config.cluster_mode == ironcache_config::ClusterMode::Raft
         && config.cluster_topology.is_some()
@@ -668,6 +670,10 @@ pub fn run_server_observed(
         let setup = crate::replication::Setup::new(config, Arc::clone(&applied))?;
         replication_setup = Some(Arc::new(setup));
         let state = ironcache_raft_net::ConfigSm::held_back(Arc::clone(&shared), applied, run);
+        let shards = config.shards.max(1);
+        let copies = Arc::new(ironcache_repl::status::Replication::new(run, shards));
+        replication = Some(Arc::clone(&copies));
+        let is_at_work = Box::new(move || copies.is_at_work(copies.now()));
         // A JOINING node (HA-prod-membership) boots as a non-voter that learns its membership from
         // the replicated log (after an operator CLUSTER MEET); the default boot makes every topology
         // node an initial voter (byte-unchanged). The F1 node-id-scheme guard can REFUSE boot here
@@ -675,9 +681,14 @@ pub fn run_server_observed(
         // it as a fatal boot error so the operator gets the actionable message instead of a silent
         // split brain.
         let raft = if config.cluster_raft_joining {
-            crate::raft_boot::spawn_control_plane_joining(config, cluster_node_id, state)?
+            crate::raft_boot::spawn_control_plane_joining(
+                config,
+                cluster_node_id,
+                state,
+                is_at_work,
+            )?
         } else {
-            crate::raft_boot::spawn_control_plane(config, cluster_node_id, state)?
+            crate::raft_boot::spawn_control_plane(config, cluster_node_id, state, is_at_work)?
         };
         // Install the SHARED map as ctx.cluster (replacing the static/empty map built above) so
         // every shard's routing + projection reads the SAME map the ConfigSm converges.
@@ -686,13 +697,6 @@ pub fn run_server_observed(
     } else {
         None
     };
-
-    // Who has a copy of this node, and whose copy it is itself ([`crate::replication`]). Only in raft mode the nodes
-    // agree on that.
-    let replication = raft.as_ref().map(|_| {
-        let shards = config.shards.max(1);
-        Arc::new(ironcache_repl::status::Replication::new(run, shards))
-    });
 
     // PERSISTENCE node-level state (#58): `Some` ONLY when a `data_dir` is configured (the single
     // enable switch). Created BEFORE the server context so the context can carry the SHARED

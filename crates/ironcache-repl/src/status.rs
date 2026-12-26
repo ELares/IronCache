@@ -314,6 +314,10 @@ struct Own {
     copy: Arc<NodeCopy>,
 }
 
+/// A node is at work as long as one of its shards has said so not longer ago than this. They do that ten times a second,
+/// but with many busy clients it can take a while until it is their turn.
+const AT_WORK: Duration = Duration::from_secs(1);
+
 /// Nobody has counted the good replicas yet.
 const NOT_COUNTED: usize = usize::MAX;
 
@@ -324,6 +328,8 @@ pub struct Replication {
     clock: SystemEnv,
     /// How many changes each shard has had.
     heads: Box<[OnceLock<Arc<AtomicU64>>]>,
+    /// When a shard has last said that it is at work ([`to_time`]). 0: never.
+    beat: AtomicU64,
     /// The copies of the replicas that have a connection. Whoever makes a [`Link`] of any kind has this lock.
     replicas: Mutex<Vec<Arc<NodeCopy>>>,
     /// The copy that this node has, or had in an earlier role. Every read on a replica looks at it.
@@ -350,6 +356,7 @@ impl Replication {
             run,
             clock: SystemEnv::new(),
             heads: (0..shards).map(|_| OnceLock::new()).collect(),
+            beat: AtomicU64::new(0),
             replicas: Mutex::default(),
             own: ArcSwapOption::empty(),
             begun: AtomicU64::new(0),
@@ -380,6 +387,20 @@ impl Replication {
     #[must_use]
     pub fn has_all_heads(&self) -> bool {
         self.heads.iter().all(|head| head.get().is_some())
+    }
+
+    /// A shard says that it is at work `now`.
+    pub fn beat(&self, now: Monotonic) {
+        self.beat.store(to_time(now), Ordering::Release);
+    }
+
+    /// Whether this node is at work: all its shards have loaded their data, and one of them has said not long ago that
+    /// it is at work. One is enough, because the replicas hear from a node, too, as long as one of its shards says
+    /// something.
+    #[must_use]
+    pub fn is_at_work(&self, now: Monotonic) -> bool {
+        let is_recent = time_since(&self.beat, now).is_some_and(|since| since <= AT_WORK);
+        is_recent && self.has_all_heads()
     }
 
     /// The time, by the clock of everything in here.
@@ -673,6 +694,24 @@ mod tests {
         assert_eq!((copy.age(at(1000)), copy.position()), (None, 100));
         assert!(!copy.has(&[0, 0]));
         assert_eq!(copy.missing(&[100, 102]), 102);
+    }
+
+    #[test]
+    fn a_node_is_at_work_as_long_as_one_of_its_shards_says_so() {
+        let node = Replication::new(RUN, 2);
+        node.beat(at(0));
+        node.set_head(0, Arc::default());
+        assert!(!node.is_at_work(at(0)), "a shard still loads its data");
+        node.set_head(1, Arc::default());
+        for (time, is_at_work) in [(0, true), (1000, true), (1001, false)] {
+            assert_eq!(node.is_at_work(at(time)), is_at_work, "{time}");
+        }
+        node.beat(at(5000));
+        assert!(node.is_at_work(at(5001)));
+        assert!(
+            !at_changes([7]).0.is_at_work(at(0)),
+            "no shard has said anything"
+        );
     }
 
     #[test]

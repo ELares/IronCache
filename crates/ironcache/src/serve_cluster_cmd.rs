@@ -522,6 +522,7 @@ pub(crate) fn build_failover(
         from: primary.id.into(),
         to: self_node_endpoint(ctx).0,
         run,
+        on_its_own: false,
     }])
 }
 
