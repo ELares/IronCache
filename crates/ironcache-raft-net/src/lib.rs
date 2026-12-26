@@ -297,6 +297,9 @@ pub struct Status {
     /// `Some(self)` on a leader, the recognized peer on a follower, `None` on a
     /// candidate / just-stepped-down node. A follower forwards a proposal to this peer.
     pub leader_id: Option<NodeId>,
+    /// The number of the cluster that this node belongs to, once it is certain of it
+    /// ([`RaftNode::cluster`]).
+    pub cluster: Option<u64>,
 }
 
 /// What the rest of a node sees of what the cluster has decided.
@@ -440,6 +443,7 @@ impl NodeHandle {
                 View::Unknown
             },
             leader_id,
+            cluster: None,
         };
         let (status_tx, status_rx) = watch::channel(status);
         // Keep the published value readable: leak the sender so the receiver never observes a closed
@@ -586,6 +590,10 @@ where
     peers: BTreeMap<NodeId, PeerEndpoint>,
     /// Where other nodes can be reached, as they say themselves.
     told: BTreeMap<NodeId, PeerEndpoint>,
+    /// Nodes that have sent something about another cluster, and about which one.
+    strangers: BTreeSet<(NodeId, u64)>,
+    /// Which cluster the message is about that this node takes in right now ([`Envelope::cluster`]).
+    asked: Option<u64>,
     /// Pending follower-side forwards (HA-9): the correlation id of each in-flight
     /// [`RaftMsg::ForwardPropose`] to the one-shot that the originating
     /// [`NodeHandle::propose`] await parks on. Fulfilled (and removed) when the matching
@@ -715,6 +723,7 @@ where
             applied_count: raft.applied_count(),
             view: View::of(&raft),
             leader_id: raft.leader_id(),
+            cluster: raft.cluster(),
         };
         let (status_tx, status_rx) = watch::channel(initial);
 
@@ -745,6 +754,8 @@ where
             address: None,
             peers,
             told: BTreeMap::new(),
+            strangers: BTreeSet::new(),
+            asked: None,
             pending_forwards: BTreeMap::new(),
             pending_commits: BTreeMap::new(),
             pending_forward_results: BTreeMap::new(),
@@ -851,12 +862,18 @@ where
         self.heard.begin((self.is_at_work)(), now);
         let mut effects = Effects::new();
         let mut word = None;
+        self.asked = None;
         match event {
             Event::Inbound {
                 from,
                 msg,
                 envelope,
             } => {
+                if envelope.is_about_another(&self.raft, &msg) {
+                    self.note_stranger(from, &envelope);
+                    return None;
+                }
+                self.asked = envelope.cluster;
                 let latest = latest_term(self.raft.current_term());
                 if codec::term_of(&msg).is_some_and(|term| term > latest) {
                     return None;
@@ -1466,6 +1483,7 @@ where
             applied_count: self.raft.applied_count(),
             view: View::of(&self.raft),
             leader_id: self.raft.leader_id(),
+            cluster: self.raft.cluster(),
         };
         let leader_before = self.status_tx.borrow().leader_id;
         if status.leader_id != leader_before {
@@ -1511,29 +1529,25 @@ where
 // The RAFTMSG listener.
 // ---------------------------------------------------------------------------
 
-/// Serve the inbound `RAFTMSG` stream of `listener` into `inbox` until the process ends. This is the
-/// listener of the node `me`, so it does not take what is for another one.
+/// Serve the inbound `RAFTMSG` stream of `listener`, which belongs to `node`, until the process ends. It does not take
+/// what is for another node, or about another cluster.
 ///
 /// One dedicated listener per node. It accepts connections (each peer keeps one open
 /// for its outbound sends) and, per connection, recv-loops: it parses RESP command
 /// frames, and for each [`RAFTMSG`] it [`decode`]s the message, forwards an
-/// [`Event::Inbound`] to the run loop's inbox, and replies `+OK`. A malformed frame or a
+/// [`Event::Inbound`] to the node's inbox, and replies `+OK`. A malformed frame or a
 /// decode failure closes that connection (the peer reconnects); the listener keeps
 /// accepting.
 ///
 /// [`decode`]: decode_raft_msg
-pub async fn run_listener<R>(
-    rt: R,
-    listener: R::Listener,
-    me: NodeId,
-    inbox: mpsc::UnboundedSender<Event>,
-) where
+pub async fn run_listener<R>(rt: R, listener: R::Listener, node: NodeHandle)
+where
     R: Runtime + Clone + 'static,
     R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
     R::Stream: Into<tokio::net::TcpStream>,
     R::Error: std::fmt::Display,
 {
-    run_listener_secure::<R>(rt, listener, me, inbox, None).await;
+    run_listener_secure::<R>(rt, listener, node, None).await;
 }
 
 /// Like [`run_listener`] but applies the optional intra-cluster transport SECURITY (PROD-3): when
@@ -1548,8 +1562,7 @@ pub async fn run_listener<R>(
 pub async fn run_listener_secure<R>(
     rt: R,
     listener: R::Listener,
-    me: NodeId,
-    inbox: mpsc::UnboundedSender<Event>,
+    node: NodeHandle,
     security: Option<ironcache_clusterbus::ClusterSecurity>,
 ) where
     R: Runtime + Clone + 'static,
@@ -1579,7 +1592,7 @@ pub async fn run_listener_secure<R>(
         // Each connection is served on its own shard-local task so a slow or stuck
         // peer cannot block accepting the others.
         let rt2 = rt.clone();
-        let inbox2 = inbox.clone();
+        let node2 = node.clone();
         let security2 = security.clone();
         rt.spawn_on_shard(async move {
             // SECURITY (PROD-3): wrap the accepted stream. When configured, the rustls SERVER
@@ -1604,22 +1617,18 @@ pub async fn run_listener_secure<R>(
                 #[cfg(not(feature = "tls"))]
                 Some(_) => ironcache_clusterbus::BusStream::<R>::Runtime(stream),
             };
-            serve_conn::<R>(&rt2, bus, me, &inbox2).await;
+            serve_conn::<R>(&rt2, bus, &node2).await;
         });
     }
 }
 
 /// Serve one accepted connection: decode `RAFTMSG` commands, feed [`Event::Inbound`]
-/// to the inbox, reply `+OK`, or an error if it is not for the node `me`. Returns when the
+/// to the inbox of `node`, reply `+OK`, or why the node does not take it ([`refusal`]). Returns when the
 /// peer closes or sends a malformed / undecodable frame. Reads / writes through
 /// [`ironcache_clusterbus::BusStream`] so the plaintext and the secure (TLS / secret)
 /// transports share one serve loop.
-async fn serve_conn<R>(
-    rt: &R,
-    mut stream: ironcache_clusterbus::BusStream<R>,
-    me: NodeId,
-    inbox: &mpsc::UnboundedSender<Event>,
-) where
+async fn serve_conn<R>(rt: &R, mut stream: ironcache_clusterbus::BusStream<R>, node: &NodeHandle)
+where
     R: Runtime,
     R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
 {
@@ -1629,26 +1638,25 @@ async fn serve_conn<R>(
         match parse_raftmsg_command(&pending) {
             Ok(Some((from, msg, envelope, consumed))) => {
                 pending.drain(..consumed);
-                let answer = match envelope.to {
-                    // The sender has to know that it has a wrong address.
-                    Some(to) if to != me => {
-                        format!("-ERR this is node {:016x}, not {:016x}\r\n", me.0, to.0)
-                    }
-                    _ => {
-                        // Forward to the run loop; a closed inbox means the node stopped.
-                        let event = Event::Inbound {
-                            from,
-                            msg,
-                            envelope,
-                        };
-                        if inbox.send(event).is_err() {
-                            return;
-                        }
-                        // Acknowledge it: the sender waits for that before it sends more, and takes a
-                        // node that confirms nothing for one that is gone.
-                        "+OK\r\n".to_owned()
-                    }
+                let answer = match refusal(node, &envelope) {
+                    Some(why) => format!("-ERR {why}\r\n"),
+                    // Acknowledge it: the sender waits for that before it sends more, and takes a
+                    // node that confirms nothing for one that is gone.
+                    None => "+OK\r\n".to_owned(),
                 };
+                // The node itself writes in its log that somebody from another cluster talks to it. But what is
+                // for another node is none of its business.
+                if envelope.to.is_none_or(|to| to == node.id()) {
+                    // A closed inbox means the node stopped.
+                    let event = Event::Inbound {
+                        from,
+                        msg,
+                        envelope,
+                    };
+                    if node.inbox().send(event).is_err() {
+                        return;
+                    }
+                }
                 if stream.send(rt, answer.into_bytes()).await.is_err() {
                     return;
                 }
@@ -1671,6 +1679,20 @@ async fn serve_conn<R>(
             Err(_) => return,
         }
     }
+}
+
+/// Why `node` does not take the message in `envelope`, if it doesn't. Its sender has to hear that: it may know a better
+/// address, and its log says what is wrong.
+fn refusal(node: &NodeHandle, envelope: &Envelope) -> Option<String> {
+    let me = node.id();
+    if let Some(to) = envelope.to.filter(|to| *to != me) {
+        return Some(format!("this is node {:016x}, not {:016x}", me.0, to.0));
+    }
+    let own = node.status().cluster;
+    let (own, other) = own.zip(envelope.other_cluster(own))?;
+    Some(format!(
+        "this node belongs to the cluster {own:016x}, not to {other:016x}"
+    ))
 }
 
 /// A parsed `RAFTMSG` command: the sending peer id, the decoded message, what is on its
@@ -2150,7 +2172,7 @@ mod tests {
         let envelope = Envelope {
             to: Some(NodeId(3)),
             address: Some(PeerEndpoint::new("two", 17_002)),
-            times: None,
+            ..Envelope::default()
         };
         let bytes = envelope.to_bytes();
         let frame = encode_command(&[RAFTMSG, from, &encoded, &bytes]);
@@ -2824,6 +2846,21 @@ mod tests {
         }
     }
 
+    /// The handle of the node `id`, which belongs to `cluster`, and what arrives at that node.
+    fn a_node(id: u64, cluster: Option<u64>) -> (NodeHandle, mpsc::UnboundedReceiver<Event>) {
+        let (inbox, events) = mpsc::unbounded_channel();
+        let handle = NodeHandle::for_test(NodeId(id), None);
+        let mut status = handle.status();
+        status.cluster = cluster;
+        let (_, status) = watch::channel(status);
+        let node = NodeHandle {
+            inbox,
+            status,
+            ..handle
+        };
+        (node, events)
+    }
+
     #[test]
     fn a_node_hears_the_others_again_after_it_could_not_take_their_connections() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2833,9 +2870,9 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&rt, async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let (inbox, mut events) = mpsc::unbounded_channel();
+            let (node, mut events) = a_node(1, None);
             let stumbling = Stumbling(Rc::new(Cell::new(2)));
-            tokio::task::spawn_local(run_listener(stumbling, listener, NodeId(1), inbox));
+            tokio::task::spawn_local(run_listener(stumbling, listener, node));
 
             let vote = RaftMsg::RequestVoteResp {
                 term: 3,
@@ -2879,8 +2916,11 @@ mod tests {
             };
             let message = |to| {
                 let to = Some(NodeId(to));
-                let (address, times) = (None, None);
-                let envelope = Envelope { to, address, times }.to_bytes();
+                let envelope = Envelope {
+                    to,
+                    ..Envelope::default()
+                };
+                let envelope = envelope.to_bytes();
                 encode_command(&[RAFTMSG, b"7", &encode_raft_msg(&vote), &envelope])
             };
             let (mut places, mut events) = (Vec::new(), Vec::new());
@@ -2888,9 +2928,9 @@ mod tests {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 places.push(PeerEndpoint::new("127.0.0.1", port));
-                let (inbox, received) = mpsc::unbounded_channel();
+                let (node, received) = a_node(me, None);
                 events.push(received);
-                let listening = run_listener(TokioRuntime::new(), listener, NodeId(me), inbox);
+                let listening = run_listener(TokioRuntime::new(), listener, node);
                 tokio::task::spawn_local(listening);
             }
 
@@ -2924,6 +2964,52 @@ mod tests {
                 };
                 let which = tokio::time::timeout(limit, arrives).await;
                 assert_eq!(which, Ok(is_first), "{to}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_node_says_that_it_belongs_to_another_cluster() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let vote = RaftMsg::PreVoteResp {
+                term: 3,
+                vote_granted: true,
+            };
+            let names = [None, Some(0), Some(7), Some(8)];
+            let messages = names.map(|cluster| {
+                let envelope = Envelope {
+                    cluster,
+                    ..Envelope::default()
+                };
+                let envelope = envelope.to_bytes();
+                encode_command(&[RAFTMSG, b"2", &encode_raft_msg(&vote), &envelope])
+            });
+            let refusal = "-ERR this node belongs to the cluster 0000000000000007, \
+                           not to 0000000000000008\r\n";
+            for (own, last) in [(None, "+OK\r\n"), (Some(7), refusal)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let place = listener.local_addr().unwrap();
+                let (node, mut events) = a_node(1, own);
+                tokio::task::spawn_local(run_listener(TokioRuntime::new(), listener, node));
+                let mut stream = tokio::net::TcpStream::connect(place).await.unwrap();
+                stream.write_all(&messages.concat()).await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut answers = String::new();
+                stream.read_to_string(&mut answers).await.unwrap();
+                assert_eq!(answers, ["+OK\r\n", "+OK\r\n", "+OK\r\n", last].concat());
+                // It is the node that decides, and its log says it as well.
+                for cluster in names {
+                    let Some(Event::Inbound { envelope, .. }) = events.recv().await else {
+                        panic!("the node does not get it");
+                    };
+                    assert_eq!(envelope.cluster, cluster);
+                }
             }
         });
     }

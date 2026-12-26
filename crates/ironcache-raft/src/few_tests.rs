@@ -315,6 +315,7 @@ fn a_snapshot_says_what_there_is_and_who_the_members_are() {
         assert_eq!((has.last_log_index(), has.last_log_term()), last, "{log:?}");
         assert_eq!((has.log_start_index(), node.commit_index()), (5, 4));
         assert_eq!(node.members(), &members);
+        assert_eq!(node.cluster(), Some(77));
     }
 }
 
@@ -425,6 +426,37 @@ fn the_first_leader_writes_down_who_the_members_are() {
     let out = &mut Effects::new();
     let nobody_else = leader.propose(all, Monotonic::ZERO, &mut ZeroRng, out);
     assert_eq!(nobody_else, None);
+}
+
+/// Two of them have led the new cluster, one after the other, and the second one has never heard what the first one has
+/// written down.
+#[test]
+fn a_node_is_certain_of_its_cluster_once_nobody_can_replace_its_beginning() {
+    let configuration = [1, 2, 3];
+    let mut few = Few::new([started(3, &configuration, MemStorage::new())]);
+    let mut hears = |leader, cluster, leader_commit| {
+        let beginning = LogEntry {
+            term: leader,
+            index: 1,
+            payload: EntryPayload::Members(members(cluster, &configuration, &[])),
+        };
+        let msg = RaftMsg::AppendEntries {
+            term: leader,
+            leader: NodeId(leader),
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![beginning],
+            leader_commit,
+        };
+        few.hears(3, leader, msg);
+        let node = few.node(3);
+        let again = started(3, &configuration, node.storage().clone());
+        assert_eq!(again.cluster(), node.cluster());
+        (node.members().cluster, node.cluster())
+    };
+    assert_eq!(hears(1, 77, 0), (77, None));
+    assert_eq!(hears(2, 88, 0), (88, None));
+    assert_eq!(hears(2, 88, 1), (88, Some(88)));
 }
 
 /// Somebody has put two more nodes into the configuration of one of them. It would need three votes from now on, and

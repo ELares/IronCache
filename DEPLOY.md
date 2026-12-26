@@ -830,7 +830,8 @@ formation above): no `CLUSTER MEET`, no `ADDSLOTS`.
 
 ```sh
 redis-cli -c -h 10.0.0.1 cluster info    # cluster_state:ok, cluster_slots_assigned:16384,
-                                         # cluster_known_nodes:3, cluster_raft_leader:<id>
+                                         # cluster_known_nodes:3, cluster_raft_leader:<id>,
+                                         # and the same cluster_raft_id on every node
 redis-cli -c -h 10.0.0.1 cluster slots   # the three ranges above
 redis-cli -c -h 10.0.0.1 set smoke ok    # -c follows the -MOVED redirect to the owner
 ```

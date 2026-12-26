@@ -5,6 +5,9 @@
 //! who belongs to the cluster, and that may not be itself.
 //!
 //! All nodes have to agree on what was decided, and once nothing goes wrong any more, everybody has to get on.
+//!
+//! There can also be two clusters whose nodes have the same names, and all that the nodes of one of them say gets to those
+//! of the other one as well.
 
 use core::time::Duration;
 use std::cell::{Cell, RefCell};
@@ -20,10 +23,15 @@ use ironcache_raft::{
     TimerOp,
 };
 
+use crate::Envelope;
 use crate::codec::{decode_raft_msg, encode_raft_msg};
+use crate::envelope::{cluster_of, is_answer};
 
 /// So many clusters are made up.
 const CLUSTERS: u64 = 200;
+
+/// And so many pairs of clusters.
+const PAIRS: u64 = 60;
 
 /// The nodes are 1 to 6. The first ones are the voters at the beginning. The others join later, if they are asked to.
 const NODES: u64 = 6;
@@ -134,6 +142,12 @@ impl RaftStorage for Disk {
     fn snapshot_members(&self) -> Option<Members> {
         self.has.snapshot_members()
     }
+    fn cluster(&self) -> Option<u64> {
+        self.has.cluster()
+    }
+    fn set_cluster(&mut self, cluster: u64) {
+        self.write(|disk| disk.set_cluster(cluster));
+    }
     fn compact_to(&mut self, index: u64) {
         self.write(|disk| disk.compact_to(index));
     }
@@ -144,12 +158,19 @@ impl RaftStorage for Disk {
 
 type Node = RaftNode<Disk, Applied>;
 
+#[derive(Clone)]
+struct Message {
+    from: NodeId,
+    to: NodeId,
+    bytes: Vec<u8>,
+    /// Which cluster it is about ([`Envelope::cluster`]).
+    cluster: Option<u64>,
+}
+
 enum What {
-    Arrives {
-        from: NodeId,
-        to: NodeId,
-        msg: Vec<u8>,
-    },
+    Arrives(Message),
+    /// This one is from a node of the other cluster.
+    GoesAstray(Message),
     /// A timer that was set the `nth` time. If it was set again since then, nothing happens.
     GoesOff {
         node: NodeId,
@@ -180,6 +201,12 @@ struct Made {
     /// Until when these nodes stand still. What happens to them meanwhile, they notice then.
     still: BTreeMap<NodeId, Duration>,
     all: Rc<RefCell<BTreeMap<u64, u64>>>,
+    /// Which cluster the message is about that a node takes in right now.
+    asked: Option<u64>,
+    /// What the nodes of the other cluster still have to get, if there is one.
+    astray: Option<Vec<Message>>,
+    /// So many messages from there nobody has taken.
+    refused: u64,
     /// Whether anything goes wrong.
     has_trouble: bool,
     is_at_work: bool,
@@ -216,6 +243,9 @@ impl Made {
             away: BTreeMap::new(),
             still: BTreeMap::new(),
             all: Rc::default(),
+            asked: None,
+            astray: None,
+            refused: 0,
             has_trouble: true,
             is_at_work: true,
         };
@@ -316,11 +346,21 @@ impl Made {
                 Some(&msg),
                 "nobody would take it"
             );
-            self.send(id, to, &bytes);
+            let cluster = cluster_of(&self.nodes[&id], &msg, self.asked);
+            let from = id;
+            self.send(&Message {
+                from,
+                to,
+                bytes,
+                cluster,
+            });
         }
     }
 
-    fn send(&mut self, from: NodeId, to: NodeId, msg: &[u8]) {
+    fn send(&mut self, message: &Message) {
+        if let Some(astray) = &mut self.astray {
+            astray.push(message.clone());
+        }
         let mut copies = 1;
         if self.has_trouble {
             copies += u64::from(self.one_in(40));
@@ -329,9 +369,40 @@ impl Made {
         for _ in 0..copies {
             let is_late = self.has_trouble && self.one_in(60);
             let time = self.at_most(if is_late { 4000 } else { 25 });
-            let msg = msg.to_vec();
-            self.later(time, What::Arrives { from, to, msg });
+            self.later(time, What::Arrives(message.clone()));
         }
+    }
+
+    /// Returns whether the node has taken it.
+    fn arrives(&mut self, message: Message) -> bool {
+        let Message {
+            from,
+            to,
+            bytes,
+            cluster,
+        } = message;
+        let msg = decode_raft_msg(&bytes).unwrap();
+        let envelope = Envelope {
+            cluster,
+            ..Envelope::default()
+        };
+        if envelope.is_about_another(&self.nodes[&to], &msg) {
+            return false;
+        }
+        self.asked = cluster;
+        self.step(to, |node, now, random, out| {
+            node.on_message(now, random, from, msg, out);
+        });
+        self.asked = None;
+        true
+    }
+
+    /// Whether a node can tell that this is from another cluster. As long as it is not certain where it belongs, it may still
+    /// follow any leader. But it knows what it has asked for.
+    fn can_tell(&self, message: &Message) -> bool {
+        let is_certain = self.nodes[&message.to].cluster().is_some();
+        let msg = decode_raft_msg(&message.bytes).unwrap();
+        is_certain || (is_answer(&msg) && message.cluster != Some(0))
     }
 
     fn is_away(&self, node: NodeId) -> bool {
@@ -344,12 +415,15 @@ impl Made {
         until.saturating_sub(self.now)
     }
 
-    fn go_on_for(&mut self, seconds: u64) {
-        let end = self.now + Duration::from_secs(seconds);
+    fn go_on_for(&mut self, time: Duration) {
+        let end = self.now + time;
         while let Some(next) = self.agenda.first_entry().filter(|next| next.key().0 <= end) {
             let ((at, _), what) = next.remove_entry();
             self.now = at;
-            if let What::Arrives { to: node, .. } | What::GoesOff { node, .. } = what {
+            if let What::Arrives(Message { to: node, .. })
+            | What::GoesAstray(Message { to: node, .. })
+            | What::GoesOff { node, .. } = what
+            {
                 let wait = self.stands_still_for(node);
                 if !wait.is_zero() {
                     self.later(wait, what);
@@ -357,12 +431,14 @@ impl Made {
                 }
             }
             match what {
-                What::Arrives { from, to, msg } => {
-                    if !self.is_away(from) && !self.is_away(to) {
-                        let msg = decode_raft_msg(&msg).unwrap();
-                        self.step(to, |node, now, random, out| {
-                            node.on_message(now, random, from, msg, out);
-                        });
+                What::Arrives(message) => {
+                    if !self.is_away(message.from) && !self.is_away(message.to) {
+                        self.arrives(message);
+                    }
+                }
+                What::GoesAstray(message) => {
+                    if self.can_tell(&message) && !self.arrives(message) {
+                        self.refused += 1;
                     }
                 }
                 What::GoesOff { node, timer, nth } => {
@@ -424,6 +500,20 @@ impl Made {
         }
     }
 
+    /// Nothing goes wrong any more, and there is nothing to do. Everybody has to know everything by now. Returns how much
+    /// was decided.
+    fn has_come_to_rest(&self) -> u64 {
+        let leaders = self.leaders();
+        assert_eq!(leaders.len(), 1, "who leads the cluster? {leaders:?}");
+        let leader = &self.nodes[&leaders[0]];
+        for member in leader.voters().iter().chain(leader.learners()) {
+            let member = &self.nodes[member];
+            let knows = |node: &Node| (node.last_applied(), node.members().clone());
+            assert_eq!(knows(member), knows(leader), "{:?}", member.id());
+        }
+        leader.last_applied()
+    }
+
     fn trouble(&mut self) {
         let node = self.pick();
         match self.random.gen_below(7) {
@@ -459,28 +549,66 @@ impl Made {
     }
 }
 
+/// Time goes by for these clusters. What the nodes of one of them say gets to the others a moment later.
+fn go_on(clusters: &mut [Made], seconds: u64) {
+    let moment = Duration::from_millis(100);
+    for _ in 0..seconds * 10 {
+        for number in 0..clusters.len() {
+            clusters[number].go_on_for(moment);
+            let astray = clusters[number].astray.as_mut().map(core::mem::take);
+            let others = clusters.iter_mut().enumerate();
+            for (_, other) in others.filter(|(other, _)| *other != number) {
+                for message in astray.iter().flatten() {
+                    let time = other.at_most(100);
+                    other.later(time, What::GoesAstray(message.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// A lot goes wrong, and then nothing any more. Returns how much they have decided.
+fn live_through(clusters: &mut [Made]) -> u64 {
+    go_on(clusters, 40);
+    for made in &mut *clusters {
+        made.has_trouble = false;
+    }
+    go_on(clusters, 20);
+    for made in &mut *clusters {
+        made.is_at_work = false;
+    }
+    // The last thing that was decided may have been that the leader goes.
+    go_on(clusters, 10);
+    clusters.iter().map(Made::has_come_to_rest).sum()
+}
+
 #[test]
 fn everybody_agrees_and_gets_on_whatever_goes_wrong() {
     let mut decided = 0;
     for seed in 0..CLUSTERS {
         println!("cluster {seed}");
-        let mut made = Made::new(seed);
-        made.go_on_for(40);
-        made.has_trouble = false;
-        made.go_on_for(20);
-        made.is_at_work = false;
-        // The last thing that was decided may have been that the leader goes.
-        made.go_on_for(10);
-        let leaders = made.leaders();
-        assert_eq!(leaders.len(), 1, "who leads the cluster? {leaders:?}");
-        let leader = &made.nodes[&leaders[0]];
-        for member in leader.voters().iter().chain(leader.learners()) {
-            let member = &made.nodes[member];
-            let knows = |node: &Node| (node.last_applied(), node.members().clone());
-            assert_eq!(knows(member), knows(leader), "{:?}", member.id());
-        }
-        decided += leader.last_applied();
+        decided += live_through(&mut [Made::new(seed)]);
     }
     // Enough has happened.
     assert!(decided > 100 * CLUSTERS, "{decided}");
+}
+
+/// Somebody has begun a second one with nodes of the same names, and nobody can reach the right ones only.
+#[test]
+fn two_clusters_do_not_get_mixed() {
+    let (mut decided, mut refused) = (0, 0);
+    for seed in 0..PAIRS {
+        println!("clusters {seed}");
+        let begin = |seed| Made {
+            astray: Some(vec![]),
+            ..Made::new(seed)
+        };
+        let mut clusters = vec![begin(2 * seed)];
+        go_on(&mut clusters, seed % 10);
+        clusters.push(begin(2 * seed + 1));
+        decided += live_through(&mut clusters);
+        refused += clusters.iter().map(|made| made.refused).sum::<u64>();
+    }
+    assert!(decided > 200 * PAIRS, "{decided}");
+    assert!(refused > 1000 * PAIRS, "{refused}");
 }

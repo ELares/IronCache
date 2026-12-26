@@ -244,6 +244,64 @@ fn only_the_members_have_a_vote_whatever_the_configurations_say() {
     });
 }
 
+/// The number of the cluster to which this node belongs.
+async fn number_of(cluster: &Processes, node: usize) -> String {
+    let info = cluster.nodes[node].client().await.ask("CLUSTER INFO").await;
+    let (_, number) = info.split_once("cluster_raft_id:").unwrap();
+    number.chars().take(16).collect()
+}
+
+/// Somebody has tried it out alone before. That was a cluster, too, and all of them begin in the same way, so to the
+/// others its log would look like the beginning of theirs.
+#[test]
+fn a_node_of_another_cluster_is_not_let_in_before_its_log_is_gone() {
+    run(async {
+        let mut cluster = Processes::new("another", "", &[(1, LOW), (1, HIGH)]);
+        cluster.start().await;
+        let first = one_leader(&cluster, &[0, 1], None).await;
+        cluster.add(1);
+        cluster.try_alone(2).await;
+        cluster.nodes[2].start();
+        drop(cluster.nodes[2].client().await);
+        let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[2].port);
+        change(&mut cluster.nodes[first].client().await, meet).await;
+
+        let mut numbers = Vec::new();
+        for node in 0..3 {
+            numbers.push(number_of(&cluster, node).await);
+        }
+        let [zero, one, two] = &numbers[..] else {
+            unreachable!()
+        };
+        assert!(zero == one && zero != two, "{numbers:?}");
+        // Both sides say what is wrong.
+        let refusal = format!("this node belongs to the cluster {two}, not to {zero}");
+        let both_know = async {
+            while !cluster.log(first).contains(&refusal)
+                || !cluster.log(2).contains("a node of another cluster sends")
+            {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, both_know).await;
+        in_time.expect("nobody says what is wrong");
+        for (node, voters) in [(0, 2), (1, 2), (2, 1)] {
+            until_it_counts(&cluster, node, voters).await;
+        }
+        assert_eq!(leader(&cluster, first).await, Some(first));
+        assert_eq!(leader(&cluster, 2).await, Some(2));
+
+        cluster.nodes[2].stop();
+        cluster.joins_again(2);
+        cluster.nodes[2].start();
+        cluster
+            .until("0 has 0-8191, 1 has 8192-16383, 2 has nothing")
+            .await;
+        until_it_counts(&cluster, first, 3).await;
+        assert_eq!(&number_of(&cluster, 2).await, zero);
+    });
+}
+
 #[test]
 fn nodes_that_have_joined_find_the_others_whoever_leads_them() {
     run(async {

@@ -73,3 +73,29 @@ the log. From then on only the log counts.**
 - Older versions can't read the entry. While a cluster of theirs is upgraded one node after
   the other, a new node can only lead if most of the others are new as well. Then the old
   ones hear nothing new until they are upgraded, too. No nodes should be added meanwhile.
+
+## Amendment (2026-12-26): a node ignores what another cluster says
+
+To Raft, the first entries of two clusters are the same: the first one of the first term.
+So if a node had been a cluster of its own before, and then got a new configuration or a
+`CLUSTER MEET` without losing its old log, it followed the leader of the other cluster. But
+it went on counting the voters of its old one, which was only itself. It said that all was
+well, and decided on its own who has which slots.
+
+Now every message between nodes says which cluster it is about, by the number from the first
+entry of the log.
+
+- A node is certain of its cluster once this entry is committed, or once it has a snapshot
+  that names the number. It stores that. From then on it refuses every message about another
+  cluster, and nothing changes because of it. Its own log says so, and the sender hears it.
+- Before that, it takes what any leader sends. If two nodes have led a new cluster one
+  after the other, both may have written the entry, and only one of the two will stay.
+- Whoever asks for a vote, or sends entries, names the cluster of its own log. The answer
+  names the same one, whatever the other node belongs to, and it counts only if that is
+  still the cluster of the log. If answers were not checked, a vote for the leader of one
+  cluster could count for that of the other. In a simulation of two clusters whose
+  messages all got to the other one, too, that happened to 1 pair in 100.
+- Messages that say nothing about it are taken. Older versions send them.
+
+Two clusters can still begin side by side if the files of the first nodes do not agree.
+But they stay apart, and the logs of their nodes say so.

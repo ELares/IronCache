@@ -487,7 +487,11 @@ indexed below with the file that emits them. Message text is verbatim.
   `cluster_tls`, or different versions. Or it says `this is node ..., not ...` (the first 16 digits of
   their ids): another node is at this address, so look at the topology in the configurations. If the node
   may be at more than one address, `why` has the reason for each of them. It is tried again all the time,
-  and the log says so again only when the reason changes.
+  and the log says so again only when the reason changes. For `this node belongs to the cluster ..., not to ...`,
+  see [A node of another cluster](#a-node-of-another-cluster).
+- WARN `raft cluster-bus: a node of another cluster sends messages to this one, which does not take them`
+  (fields `node`, `address`, `its_cluster`, `this_cluster`) -> [A node of another
+  cluster](#a-node-of-another-cluster). It says so once for each such node.
 - WARN `raft cluster-bus: can't take the connection of another node` (field `why`) -> too many open files,
   most likely; it tries again.
 - INFO `ironcache: the new cluster has the nodes and slots of the configuration now` -> once in the life
@@ -749,6 +753,27 @@ record of a later version at byte <n>`.
 6. Do this with one node at a time. If a majority has lost its log, nobody can give it back to them:
    [Lost raft quorum](#lost-raft-quorum-no-leader), step 6.
 7. A disk that has damaged one file may damage others. Look for its errors in the log of the system.
+
+### A node of another cluster
+Symptom: a raft-mode node logs `raft cluster-bus: a node of another cluster sends messages to this one,
+which does not take them`, or `this node belongs to the cluster <a>, not to <b>` as the reason why another
+one can't be reached. The nodes do not all have the same `cluster_raft_id` in `CLUSTER INFO`.
+1. A cluster gets a number when it begins, and its nodes keep it with their log. They take nothing that another
+   cluster says. So there are two clusters here, and each of them knows on its own who belongs to it and who
+   has which slots, and has its own keys. Nothing can make one of the two.
+2. There are two ways to get there. A node was part of another cluster, or one of its own, and then got a new
+   configuration or a `CLUSTER MEET`, but has kept its `data_dir`. Or a cluster has begun twice, because
+   the configurations of its first nodes did not name the same ones. That is what happens if a cluster with
+   one node gets two more by a change of the configurations. Later nodes have to join instead (DEPLOY.md,
+   "Scale-out").
+3. See with `cluster_raft_id` which nodes belong together, and decide which cluster stays. What clients have
+   written to the other one is only there. Get it out first if it matters.
+4. Stop all nodes that have to change to the other cluster. If the one that they leave goes on without
+   them, remove them there (`CLUSTER FORGET <id>` on its leader), or it lets them in again.
+5. Then one after the other: move the whole `data_dir` of the node away, not only the log, since the keys in
+   it are those of the other cluster, too. Start it with `cluster_raft_joining = true` (or
+   `IRONCACHE_CLUSTER_RAFT_JOINING=true`). If `CLUSTER NODES` in the cluster that stays does not have it yet,
+   let it in with `CLUSTER MEET <host> <port>` on the leader. Once it is ready, the setting has no effect any more.
 
 ### Full-disk SAVE failure
 Symptom: `SAVE` answers with an error, the log says `A SAVE HAS FAILED` with the reason (for

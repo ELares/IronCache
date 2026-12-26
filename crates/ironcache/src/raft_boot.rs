@@ -543,10 +543,9 @@ fn run_control_plane_thread(
 
         // The listener feeds Event::Inbound into the run loop's inbox. The accepted RAFTMSG
         // connections are TLS-terminated + secret-verified when `security` is configured.
-        let inbox = handle.inbox().clone();
         let lrt = TokioRuntime::new();
         tokio::task::spawn_local(async move {
-            run_listener_secure::<TokioRuntime>(lrt, listener, self_node_id, inbox, security).await;
+            run_listener_secure::<TokioRuntime>(lrt, listener, handle, security).await;
         });
 
         // The control-plane run loop owns the engine for the process lifetime. When every
