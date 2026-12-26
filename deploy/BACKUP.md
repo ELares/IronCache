@@ -35,7 +35,7 @@ copy of that directory. It contains:
 | `dump-shard-<n>-<id>.icss` | Per-shard base snapshot (one file per shard) | Binary "ICSS" format, CRC-32 per file. `<id>` is a new one in every save |
 | `dump-shard-<n>-<id>-delta-<k>.icsd` | Incremental delta snapshots | Only when `snapshot_deltas` is enabled |
 | `ironcache-raft-<port>.log` | The durable raft log (cluster mode) | `<port>` = the raft BUS port (clientPort+10000). Carries committed cluster MEMBERSHIP + slot-ownership config, NOT key writes |
-| `ironcache-raft-<port>.log.snap` | The raft log's snapshot sidecar | Co-located with the log under `data_dir`. Says what the log no longer has: the slots and the cluster members up to there. Restore-relevant: without it the log is not usable |
+| `ironcache-raft-<port>.log.snap` | The raft log's snapshot sidecar | Co-located with the log under `data_dir`. Says what the log no longer has: the slots and the cluster members up to there. Restore-relevant: a node does not start with a log whose snapshot is missing |
 
 What makes this safe to copy:
 

@@ -852,6 +852,7 @@ mod tests {
                 last_included_index: 1,
                 last_included_term: 1,
             };
+            storage.set_current_term(1);
             storage.save_snapshot(meta, &Members::of(old_scheme.clone()), b"");
         }
 

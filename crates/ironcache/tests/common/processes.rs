@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -91,6 +91,29 @@ impl Processes {
             let more = in_topology(other, self.nodes[other].port, &[]);
             config.write_all(more.as_bytes()).unwrap();
         }
+    }
+
+    /// Start `node`, which cannot go on with its files. Returns what it says before it ends.
+    pub fn refuses(&mut self, node: usize) -> String {
+        let log = self.dir.join(format!("{node}.log"));
+        let before = std::fs::read_to_string(&log).unwrap().len();
+        let node = &mut self.nodes[node];
+        node.start();
+        assert!(!node.end().success());
+        std::fs::read_to_string(&log).unwrap().split_off(before)
+    }
+
+    /// From its next start on, `node` has nothing of its log of the cluster any more, and joins it.
+    pub fn joins_again(&self, node: usize) {
+        for file in std::fs::read_dir(self.dir.join(node.to_string())).unwrap() {
+            let file = file.unwrap();
+            if file.file_name().to_string_lossy().contains("raft") {
+                std::fs::remove_file(file.path()).unwrap();
+            }
+        }
+        let config = std::fs::read_to_string(self.config(node)).unwrap();
+        let [first, joins] = [false, true].map(|joins| format!("cluster_raft_joining = {joins}"));
+        std::fs::write(self.config(node), config.replace(&first, &joins)).unwrap();
     }
 
     fn config(&self, node: usize) -> PathBuf {
@@ -206,13 +229,19 @@ impl Node {
     /// Stop it, as the system does. It saves everything it has, and ends without an error.
     pub fn stop(&mut self) {
         self.signal(libc::SIGTERM);
+        let status = self.end();
+        assert!(status.success(), "{status}");
+    }
+
+    /// Wait until it has ended.
+    fn end(&mut self) -> ExitStatus {
         let process = self.process.as_mut().expect("it does not run");
         let status = (0..3_000).find_map(|_| {
             std::thread::sleep(LOOK);
             process.try_wait().unwrap()
         });
-        assert!(status.expect("it does not end").success(), "{status:?}");
-        self.process = None;
+        self.process.take_if(|_| status.is_some());
+        status.expect("it does not end")
     }
 
     /// End it at once, as in a crash.

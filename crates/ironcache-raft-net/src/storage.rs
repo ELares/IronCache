@@ -35,7 +35,8 @@
 //! Each record is length-delimited and checksummed so a partially-written trailing
 //! record (a "torn write": the process or machine died mid-append, after the length
 //! went down but before the body was fully flushed) is DETECTED and dropped on replay
-//! rather than mis-decoded into a fabricated state. The frame is:
+//! rather than mis-decoded into a fabricated state. Anything else that is wrong with the files is
+//! an error, since a node must not go on without what it has confirmed. The frame is:
 //!
 //! ```text
 //!   [ u32 body_len ][ u32 crc32(body) ][ body_len bytes of body ]
@@ -61,6 +62,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ironcache_raft::{LogEntry, Members, NodeId, RaftStorage, SnapshotMeta};
@@ -78,6 +80,9 @@ const REC_TRUNCATE: u8 = 4;
 
 // The fixed frame header: a u32 body length followed by a u32 CRC of the body.
 const FRAME_HEADER_LEN: usize = 8;
+
+/// Of a write that did not come to its end, a disk has some of these, and others not.
+const SECTOR: usize = 512;
 
 // ---------------------------------------------------------------------------
 // CRC-32 (IEEE 802.3 / zlib polynomial), small and inline.
@@ -183,8 +188,7 @@ fn frame(body: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// Decode a record from its body bytes (the CRC-verified frame payload). Returns `None`
-/// for an unknown kind, a truncated body, or trailing bytes after a complete record;
-/// the caller treats that as the end of the valid prefix.
+/// for an unknown kind, a truncated body, or trailing bytes after a complete record.
 fn decode_body(body: &[u8]) -> Option<Record> {
     let mut cur = Cursor::new(body);
     let record = match cur.u8()? {
@@ -353,13 +357,18 @@ impl FileStorage {
     /// Open (creating if absent) the record log at `path` and REPLAY it to recover the
     /// persisted Raft state.
     ///
-    /// Replay reads frames in order, verifying each frame's length and CRC; it applies
-    /// every valid record to the mirror and STOPS at the first record that is torn
-    /// (a short header, a body shorter than its declared length, a CRC mismatch, or a
-    /// body that does not decode). At that point it TRUNCATES the file to the offset
+    /// Replay reads frames in order, verifying each frame's length and CRC, and applies the
+    /// records to the mirror. If the file ends with a write that did not come to its end
+    /// ([`is_unfinished`]), it TRUNCATES the file to the offset
     /// just past the last good record, so the next append starts from a clean boundary
     /// and the torn tail can never be replayed again. A brand-new or empty file
     /// recovers to the initial state (term 0, no vote, empty log).
+    ///
+    /// # Errors
+    ///
+    /// If a file cannot be read or is damaged, or if the log and its snapshot do not belong
+    /// together. The node has told others what was in there, for example its vote. If it went on
+    /// with less, the cluster could decide the same thing twice.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         // Open read+write, creating if absent. We read the whole file to replay, then
@@ -377,7 +386,7 @@ impl FileStorage {
         // RECOVER THE SNAPSHOT FIRST (Raft section 7): if the sidecar holds a valid
         // snapshot, seed the mirror's snapshot + `log_start` from it BEFORE replaying the
         // log, so the surviving log tail (the records still in the file after the last
-        // compaction) is positioned just above `last_included_index`. A torn / absent
+        // compaction) is positioned just above `last_included_index`. An absent
         // sidecar yields no snapshot (the whole-log path, byte-identical to pre-3c).
         let snapshot = load_snapshot_file(&beside(&path, SNAPSHOT_SUFFIX))?;
         let mut seed = Mirror::default();
@@ -391,7 +400,11 @@ impl FileStorage {
             seed.snap_data = snapshot.data;
         }
 
-        let (mirror, good_len) = replay_into(seed, &bytes);
+        let (mirror, good_len) = replay_into(seed, &bytes)?;
+        let snapshot_term = mirror.snap_meta.map_or(0, |meta| meta.last_included_term);
+        if mirror.current_term < snapshot_term {
+            return Err(damaged("it is older than the snapshot beside it"));
+        }
 
         // If a torn / partial tail was found, physically truncate the file to the last
         // good offset so future appends are clean and a re-open sees no torn record.
@@ -445,7 +458,8 @@ impl FileStorage {
         }
         std::fs::rename(&tmp_path, &snap_path)?;
         // Fsync the PARENT DIR so the rename's directory-entry update is durable (a crash right
-        // after a rename can otherwise lose it on some filesystems even though the bytes are synced).
+        // after a rename can otherwise lose it on some filesystems even though the bytes are
+        // synced).
         fsync_dir(&snap_path);
         // What an older version may have left there does not count any more.
         let _ = std::fs::remove_file(beside(&self.path, OLD_MEMBERS_SUFFIX));
@@ -555,64 +569,79 @@ impl FileStorage {
     }
 }
 
-/// Replay raw file bytes into a fresh (default) [`Mirror`]. The no-snapshot entry
-/// point used by the frame round-trip test; the live [`FileStorage::open`] path uses
-/// [`replay_into`] with a snapshot-seeded mirror.
-#[cfg(test)]
-fn replay(bytes: &[u8]) -> (Mirror, usize) {
-    replay_into(Mirror::default(), bytes)
-}
-
-/// Replay raw log-file bytes into `seed` (a mirror pre-seeded with the recovered
+/// Replay raw log-file bytes into `mirror` (pre-seeded with the recovered
 /// snapshot + `log_start`), returning the rebuilt mirror and the byte length of the
 /// VALID prefix (the offset just past the last good record).
 ///
-/// Stops at the first torn / invalid record: a header shorter than 8 bytes, a body
-/// shorter than its declared length, a CRC mismatch, or a body that does not decode to
-/// a known record. The returned length is where the file should be truncated so the
-/// torn tail is discarded. Seeding (rather than starting from `Mirror::default`) is how
+/// The returned length is where the file should be truncated, as anything after that comes from a
+/// write that did not come to its end. Seeding (rather than starting from `Mirror::default`) is how
 /// a compacted log's surviving suffix lines up just above the snapshot's
 /// `last_included_index` (Raft section 7).
-fn replay_into(seed: Mirror, bytes: &[u8]) -> (Mirror, usize) {
-    let mut mirror = seed;
-    let mut pos = 0usize;
-    loop {
-        // Need a full fixed header (u32 len + u32 crc) to even know the body length.
-        if pos + FRAME_HEADER_LEN > bytes.len() {
-            break;
-        }
-        let body_len =
-            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                as usize;
-        let stored_crc = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]);
-        let body_start = pos + FRAME_HEADER_LEN;
-        // A corrupt length that would overflow on add is a torn trailing record.
-        let Some(body_end) = body_start.checked_add(body_len) else {
-            break;
-        };
-        // A body that runs past the end of the file is a torn trailing write.
-        if body_end > bytes.len() {
-            break;
-        }
-        let body = &bytes[body_start..body_end];
-        // CRC mismatch: bit-rot or a torn body whose length happened to fit. Reject.
-        if crc32(body) != stored_crc {
-            break;
-        }
-        // A CRC-clean body that nonetheless fails to decode would mean a writer bug;
-        // treat it like a torn record (stop) rather than fabricate state.
+fn replay_into(mut mirror: Mirror, bytes: &[u8]) -> io::Result<(Mirror, usize)> {
+    let mut at = 0;
+    while let Some(body) = body_at(bytes, at) {
         let Some(record) = decode_body(body) else {
-            break;
+            let why = format!("it has a record of a later version at byte {at}");
+            return Err(damaged(why));
         };
+        if let Record::AppendEntry(entry) = &record {
+            let next = mirror.start() + mirror.log.len() as u64;
+            if entry.index >= mirror.start() && entry.index != next {
+                let why = format!("entry {next} is neither in it nor in the snapshot beside it");
+                return Err(damaged(why));
+            }
+        }
         mirror.apply(record);
-        pos = body_end;
+        at += FRAME_HEADER_LEN + body.len();
     }
-    (mirror, pos)
+    if !is_unfinished(bytes, at) {
+        return Err(damaged(format!("it is damaged at byte {at}")));
+    }
+    Ok((mirror, at))
+}
+
+/// Whether what begins at `at`, where there is no record, can come from a write that did not come
+/// to its end, because the machine went down. The end of the file is missing then, or a sector has
+/// nothing but zeros. This does not count: nobody has heard of it, since the node says nothing
+/// before all of it is written.
+fn is_unfinished(bytes: &[u8], at: usize) -> bool {
+    let Some((body, _)) = header_at(bytes, at) else {
+        return true;
+    };
+    let mut from = at;
+    while from < body.end.min(bytes.len()) {
+        let to = bytes.len().min((from / SECTOR + 1) * SECTOR);
+        if bytes[from..to].iter().all(|&byte| byte == 0) {
+            return true;
+        }
+        from = to;
+    }
+    // If a record comes later, it is the length that is damaged.
+    let is_a_record = |at| body_at(bytes, at).is_some_and(|body| decode_body(body).is_some());
+    body.end > bytes.len() && !(at + 1..bytes.len()).any(is_a_record)
+}
+
+/// Where the body of the frame is that begins at `at`, and its checksum. `None` if the file ends
+/// before.
+fn header_at(bytes: &[u8], at: usize) -> Option<(Range<usize>, u32)> {
+    let (length, rest) = bytes.get(at..)?.split_first_chunk()?;
+    let (crc, _) = rest.split_first_chunk()?;
+    let from = at + FRAME_HEADER_LEN;
+    let to = from.saturating_add(u32::from_le_bytes(*length) as usize);
+    Some((from..to, u32::from_le_bytes(*crc)))
+}
+
+/// The body of the frame that begins at `at`. `None` if there is none, or if it is damaged.
+fn body_at(bytes: &[u8], at: usize) -> Option<&[u8]> {
+    let (body, crc) = header_at(bytes, at)?;
+    let body = bytes.get(body)?;
+    // Zeros would be a frame without anything in it.
+    (!body.is_empty() && crc32(body) == crc).then_some(body)
+}
+
+/// Why a node cannot go on with what it has written before.
+fn damaged(why: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -629,9 +658,7 @@ fn beside(log_path: &Path, suffix: &str) -> PathBuf {
 /// Frame a snapshot for the sidecar file: the SAME `[u32 body_len][u32 crc32(body)][body]`
 /// framing as a log record, where `body` is `[u64 last_included_index][u64
 /// last_included_term][blob data]`, then who the members are
-/// ([`put_members_at_end`]). The CRC lets a reopen reject a torn
-/// snapshot (a crash mid-write, though the atomic rename normally prevents that) and fall
-/// back to no snapshot rather than fabricating one.
+/// ([`put_members_at_end`]). The CRC lets a reopen reject a damaged one.
 fn encode_snapshot_frame(meta: SnapshotMeta, members: &Members, data: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(16 + data.len());
     put_u64(&mut body, meta.last_included_index);
@@ -641,25 +668,26 @@ fn encode_snapshot_frame(meta: SnapshotMeta, members: &Members, data: &[u8]) -> 
     frame(&body)
 }
 
-/// The body of the frame in the file at `path`. `None` if there is no such file, or if it is damaged.
-fn read_framed(path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// What `read` finds in the frame in the file at `path`, which is beside the log. `None` if there
+/// is no such file.
+fn read_beside<T>(
+    path: &Path,
+    read: impl FnOnce(&mut Cursor<'_>) -> Option<T>,
+) -> io::Result<Option<T>> {
     let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => {
+            let why = format!("'{}' beside it: {e}", path.display());
+            return Err(io::Error::new(e.kind(), why));
+        }
     };
-    if bytes.len() < FRAME_HEADER_LEN {
-        return Ok(None);
-    }
-    let body_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let stored_crc = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let Some(body_end) = FRAME_HEADER_LEN.checked_add(body_len) else {
-        return Ok(None);
-    };
-    let body = bytes.get(FRAME_HEADER_LEN..body_end);
-    Ok(body
-        .filter(|body| crc32(body) == stored_crc)
-        .map(<[u8]>::to_vec))
+    let content = body_at(&bytes, 0).and_then(|body| {
+        let mut cur = Cursor::new(body);
+        read(&mut cur).filter(|_| cur.at_end())
+    });
+    let is_damaged = || damaged(format!("'{}' beside it is damaged", path.display()));
+    content.map(Some).ok_or_else(is_damaged)
 }
 
 /// What is in the snapshot sidecar.
@@ -670,38 +698,25 @@ struct Snapshot {
     data: Vec<u8>,
 }
 
-/// Load the snapshot sidecar at `path`, or `None` if the
-/// file is absent, empty, or torn (a CRC mismatch / short body / structurally invalid
-/// body). A torn snapshot recovers as "no snapshot" rather than an error, so a node
-/// boots from the log alone, exactly the pre-3c behaviour.
+/// Load the snapshot sidecar at `path`, or `None` if there is none.
 fn load_snapshot_file(path: &Path) -> io::Result<Option<Snapshot>> {
-    let Some(body) = read_framed(path)? else {
-        return Ok(None);
-    };
-    let mut cur = Cursor::new(&body);
-    let (Some(last_included_index), Some(last_included_term)) = (cur.u64(), cur.u64()) else {
-        return Ok(None);
-    };
-    let Some(data) = cur.blob() else {
-        return Ok(None);
-    };
-    let members = if cur.at_end() {
-        None
-    } else {
-        let members = get_members_at_end(&mut cur);
-        if members.is_none() || !cur.at_end() {
-            return Ok(None);
-        }
-        members
-    };
-    Ok(Some(Snapshot {
-        meta: SnapshotMeta {
-            last_included_index,
-            last_included_term,
-        },
-        members,
-        data,
-    }))
+    read_beside(path, |cur| {
+        let meta = SnapshotMeta {
+            last_included_index: cur.u64()?,
+            last_included_term: cur.u64()?,
+        };
+        let data = cur.blob()?;
+        let members = if cur.at_end() {
+            None
+        } else {
+            Some(get_members_at_end(cur)?)
+        };
+        Some(Snapshot {
+            meta,
+            members,
+            data,
+        })
+    })
 }
 
 /// Best-effort fsync of `path`'s PARENT directory so a rename's directory-entry update is durable
@@ -724,15 +739,10 @@ fn fsync_dir(path: &Path) {
     }
 }
 
-/// Who the members are as of the snapshot of an older version, see [`OLD_MEMBERS_SUFFIX`]. If that
-/// file is missing or damaged, the engine goes by the configuration.
+/// Who the members are as of the snapshot of an older version, see [`OLD_MEMBERS_SUFFIX`]. If there
+/// is no such file, the engine goes by the configuration.
 fn load_old_members(path: &Path) -> io::Result<Option<Members>> {
-    let Some(body) = read_framed(path)? else {
-        return Ok(None);
-    };
-    let mut cur = Cursor::new(&body);
-    let members = get_members_at_end(&mut cur);
-    Ok(members.filter(|_| cur.at_end()))
+    read_beside(path, get_members_at_end)
 }
 
 impl RaftStorage for FileStorage {
@@ -967,7 +977,7 @@ mod tests {
         for r in &records {
             buf.extend_from_slice(&encode_frame(r));
         }
-        let (mirror, good_len) = replay(&buf);
+        let (mirror, good_len) = replay_into(Mirror::default(), &buf).unwrap();
         assert_eq!(good_len, buf.len(), "every frame must be valid");
         // After SetTerm(42), SetVote(7), SetVote(None), append 2 entries, Truncate(2):
         // term 42, no vote, log holds only the index-1 entry.
@@ -1042,10 +1052,10 @@ mod tests {
 
     #[test]
     fn entries_about_replicas_survive_fsync_log_reopen() {
-        // A node that crashes in the middle of a failover must read the committed entry again after its
-        // restart and come to the NEW owner (it must NOT resurrect the old one). The fsync log is a SEPARATE
-        // codec from the wire codec, so it is proven separately here. The last two are entries of versions
-        // that had replicas of single slots.
+        // A node that crashes in the middle of a failover must read the committed entry again after
+        // its restart and come to the NEW owner (it must NOT resurrect the old one). The fsync log
+        // is a SEPARATE codec from the wire codec, so it is proven separately here. The last two
+        // are entries of versions that had replicas of single slots.
         let path = fresh_path("entries_about_replicas_survive_fsync_log_reopen");
         let commands = [
             ConfigCmd::SetPrimary {
@@ -1152,12 +1162,12 @@ mod tests {
 
     #[test]
     fn unassign_slots_entry_survives_fsync_log_reopen() {
-        // A committed `UnassignSlots` (the CLUSTER DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS analog) MUST
-        // round-trip through the fsync log codec so a node that crashes after committing an UN-assign
-        // replays it on restart and converges to the slot being unassigned (it must NOT resurrect the
-        // old owner). The fsync log is a SEPARATE codec from the wire codec, so it is proven
-        // separately here. Covers the empty-slots edge and a multi-slot batch (incl. the boundary
-        // slot 16383).
+        // A committed `UnassignSlots` (the CLUSTER DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS analog)
+        // MUST round-trip through the fsync log codec so a node that crashes after committing an
+        // UN-assign replays it on restart and converges to the slot being unassigned (it must NOT
+        // resurrect the old owner). The fsync log is a SEPARATE codec from the wire codec, so it is
+        // proven separately here. Covers the empty-slots edge and a multi-slot batch (incl. the
+        // boundary slot 16383).
         let path = fresh_path("unassign_slots_entry_survives_fsync_log_reopen");
         let entries = vec![
             LogEntry {
@@ -1306,6 +1316,169 @@ mod tests {
         cleanup(&path);
     }
 
+    /// A node cannot go on with these files. Why not?
+    fn why_not(path: &Path) -> String {
+        let before = std::fs::read(path).unwrap();
+        let why = FileStorage::open(path).unwrap_err().to_string();
+        assert!(
+            before == std::fs::read(path).unwrap(),
+            "it has changed: {why}"
+        );
+        why
+    }
+
+    #[test]
+    fn a_damaged_log_is_not_taken_for_a_shorter_one() {
+        let path = fresh_path("a_damaged_log_is_not_taken_for_a_shorter_one");
+        let mut storage = FileStorage::open(&path).unwrap();
+        storage.set_current_term(3);
+        storage.append_entries(&sample_entries());
+        let last = usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap();
+        storage.set_voted_for(Some(NodeId(2)));
+        let right = std::fs::read(&path).unwrap();
+        for at in 0..last {
+            for bit in 0..8 {
+                let mut content = right.clone();
+                content[at] ^= 1 << bit;
+                std::fs::write(&path, content).unwrap();
+                let why = why_not(&path);
+                assert!(why.starts_with("it is damaged at byte "), "{at}: {why}");
+            }
+        }
+        // If the length of the last record is too large now, this looks like a write that has no
+        // end.
+        for at in last + 4..right.len() {
+            let mut content = right.clone();
+            content[at] ^= 1;
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(why_not(&path), format!("it is damaged at byte {last}"));
+        }
+
+        // Some of these begin in one sector, and have only zeros in the next one.
+        let many = encode_frame(&Record::SetTerm(3)).repeat(200);
+        for at in (0..many.len()).step_by(many.len() / 200) {
+            let mut content = many.clone();
+            content[at + FRAME_HEADER_LEN + 1] ^= 1;
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(why_not(&path), format!("it is damaged at byte {at}"));
+        }
+
+        let mut content = right.clone();
+        content.extend(frame(&[REC_TRUNCATE + 1, 0]));
+        std::fs::write(&path, content).unwrap();
+        let expected = format!("it has a record of a later version at byte {}", right.len());
+        assert_eq!(why_not(&path), expected);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_write_that_did_not_come_to_its_end_does_not_count() {
+        let path = fresh_path("a_write_that_did_not_come_to_its_end_does_not_count");
+        let mut storage = FileStorage::open(&path).unwrap();
+        storage.set_current_term(3);
+        storage.set_voted_for(Some(NodeId(2)));
+        let before = std::fs::read(&path).unwrap();
+        // All of these are written at once.
+        let entries: Vec<_> = (1..=30)
+            .map(|index| LogEntry {
+                term: 3,
+                index,
+                payload: EntryPayload::Bytes(format!("{index:>50}").into_bytes()),
+            })
+            .collect();
+        storage.append_entries(&entries);
+        let right = std::fs::read(&path).unwrap();
+        let length = (right.len() - before.len()) / entries.len();
+        // The first `valid` bytes are right, and then something is missing.
+        let goes_on = |content: &[u8], valid: usize| {
+            std::fs::write(&path, content).unwrap();
+            let storage = FileStorage::open(&path).unwrap();
+            let state = (storage.current_term(), storage.voted_for());
+            assert_eq!(state, (3, Some(NodeId(2))));
+            let complete = (valid - before.len()) / length;
+            assert_eq!(storage.entries_from(1), entries[..complete], "{valid}");
+            let rest = before.len() + complete * length;
+            assert!(std::fs::read(&path).unwrap() == right[..rest], "{valid}");
+        };
+        for valid in (before.len()..=right.len()).step_by(11) {
+            goes_on(&right[..valid], valid);
+        }
+        // The disk writes its sectors in any order, so the end may be there without the middle.
+        for sector in 1..right.len().div_ceil(SECTOR) {
+            let from = sector * SECTOR;
+            let mut content = right.clone();
+            content[from..right.len().min(from + SECTOR)].fill(0);
+            goes_on(&content, from);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_damaged_snapshot_is_not_taken_for_none() {
+        let path = fresh_path("a_damaged_snapshot_is_not_taken_for_none");
+        let snapshot = beside(&path, SNAPSHOT_SUFFIX);
+        let mut storage = FileStorage::open(&path).unwrap();
+        storage.set_current_term(2);
+        let meta = SnapshotMeta {
+            last_included_index: 3,
+            last_included_term: 2,
+        };
+        storage.save_snapshot(meta, &members(&[1, 2], &[3]), b"state");
+        let right = std::fs::read(&snapshot).unwrap();
+        let expected = format!("'{}' beside it is damaged", snapshot.display());
+        for at in 0..right.len() {
+            let mut damaged = right.clone();
+            damaged[at] ^= 1;
+            for content in [&damaged, &right[..at]] {
+                std::fs::write(&snapshot, content).unwrap();
+                assert_eq!(why_not(&path), expected, "{at}");
+            }
+        }
+        std::fs::write(&snapshot, &right).unwrap();
+        let storage = FileStorage::open(&path).unwrap();
+        assert_eq!(storage.load_snapshot(), Some((meta, &b"state"[..])));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_log_goes_only_with_its_own_snapshot() {
+        let path = fresh_path("a_log_goes_only_with_its_own_snapshot");
+        let snapshot = beside(&path, SNAPSHOT_SUFFIX);
+        let mut storage = FileStorage::open(&path).unwrap();
+        storage.set_current_term(2);
+        for index in 1..=6 {
+            let payload = EntryPayload::Noop;
+            storage.append(LogEntry {
+                term: 2,
+                index,
+                payload,
+            });
+        }
+        let mut snapshots = Vec::new();
+        for last_included_index in [3, 5] {
+            let meta = SnapshotMeta {
+                last_included_index,
+                last_included_term: 2,
+            };
+            storage.save_snapshot(meta, &members(&[1], &[]), b"state");
+            storage.compact_to(last_included_index);
+            snapshots.push(std::fs::read(&snapshot).unwrap());
+        }
+        std::fs::write(&snapshot, &snapshots[0]).unwrap();
+        let expected = "entry 4 is neither in it nor in the snapshot beside it";
+        assert_eq!(why_not(&path), expected);
+        std::fs::remove_file(&snapshot).unwrap();
+        let expected = "entry 1 is neither in it nor in the snapshot beside it";
+        assert_eq!(why_not(&path), expected);
+        std::fs::write(&snapshot, &snapshots[1]).unwrap();
+        let log = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(why_not(&path), "it is older than the snapshot beside it");
+        std::fs::write(&path, log).unwrap();
+        assert_eq!(FileStorage::open(&path).unwrap().entries_from(1).len(), 1);
+        cleanup(&path);
+    }
+
     #[test]
     fn snapshot_save_load_and_compaction_survive_reopen() {
         // HA-3c: a FileStorage saves a snapshot, compacts the log below it, and on reopen
@@ -1410,10 +1583,12 @@ mod tests {
         put_u64(&mut written, 3);
         put_u64(&mut written, 2);
         put_blob(&mut written, b"state");
+        FileStorage::open(&path).unwrap().set_current_term(2);
         std::fs::write(&snapshot, frame(&written)).unwrap();
         has(b"state", 3, None);
         std::fs::write(&beside_it, b"damaged").unwrap();
-        has(b"state", 3, None);
+        let expected = format!("'{}' beside it is damaged", beside_it.display());
+        assert_eq!(why_not(&path), expected);
         let old = members(&[1, 2], &[3]);
         let mut written = Vec::new();
         put_members_at_end(&mut written, &old);
@@ -1432,13 +1607,13 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Production durability fix #3: the snapshot / compaction renames each fsync
-    /// the PARENT DIRECTORY, so a crash right after a rename cannot lose the directory-entry update.
-    /// We exercise both rename paths (`persist_snapshot`,
-    /// `compact_log_to`), then REOPEN the store and assert it is FULLY CONSISTENT -- the snapshot,
-    /// the members, and the surviving tail all recover. `fsync_dir` is best-effort (silent on a
-    /// platform that refuses to open a dir for sync), so the load-bearing assertion is the
-    /// post-rename consistency the dir-fsync protects, which holds on every platform.
+    /// Production durability fix #3: the snapshot / compaction renames each fsync the PARENT
+    /// DIRECTORY, so a crash right after a rename cannot lose the directory-entry update. We
+    /// exercise both rename paths (`persist_snapshot`, `compact_log_to`), then REOPEN the store and
+    /// assert it is FULLY CONSISTENT -- the snapshot, the members, and the surviving tail all
+    /// recover. `fsync_dir` is best-effort (silent on a platform that refuses to open a dir for
+    /// sync), so the load-bearing assertion is the post-rename consistency the dir-fsync protects,
+    /// which holds on every platform.
     #[test]
     fn snapshot_and_compaction_renames_leave_a_consistent_reopen() {
         let path = fresh_path("snapshot_and_compaction_renames_consistent_reopen");
@@ -1455,6 +1630,7 @@ mod tests {
         }];
         {
             let mut s = FileStorage::open(&path).expect("open fresh");
+            s.set_current_term(3);
             for i in 1..=5u64 {
                 s.append(LogEntry {
                     term: 3,
@@ -1473,7 +1649,8 @@ mod tests {
             );
         }
 
-        // REOPEN: every renamed artifact recovers consistently (the property the dir-fsync protects).
+        // REOPEN: every renamed artifact recovers consistently (the property the dir-fsync
+        // protects).
         let s = FileStorage::open(&path).expect("reopen recovers");
         assert!(s.load_snapshot().is_some(), "the snapshot recovers");
         assert_eq!(

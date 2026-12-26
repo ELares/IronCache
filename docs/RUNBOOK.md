@@ -439,8 +439,9 @@ indexed below with the file that emits them. Message text is verbatim.
   [Raft node refuses to boot](#raft-node-refuses-to-boot-incompatible-node-id-scheme-fresh-cluster-only).
 - `the port for the other nodes of the cluster: cannot listen on <address>: <reason>` -- the server does not start,
   because the port for the cluster bus is in use, or `bind` is not an address of this machine.
-- `the cluster's log in '<file>': <reason>` -- the server does not start, because it can't write to its `data_dir`;
-  fix permissions / the mount.
+- `the cluster's log in '<file>': <reason>` -- the server does not start. If it can't write to its `data_dir`, fix
+  permissions / the mount. If the log or the snapshot beside it is damaged, or not complete:
+  [A damaged log of the cluster](#a-damaged-log-of-the-cluster).
 - WARN `only programs on this machine can reach this node, but the nodes of its cluster are not all on one machine: set
   bind` (fields `bind`, `host`) -- the others can't connect to this node, and it says `cluster_state:fail` sooner or
   later. Set `bind` to the address of its machine, or to `0.0.0.0`.
@@ -714,6 +715,28 @@ any <log>.snap) or migrate the persisted state.`
    the wiped raft state and must be re-applied.
 3. A fresh node (no persisted raft state) never hits this; it only fires when non-empty
    recovered state is fully disjoint from the topology-derived id set.
+
+### A damaged log of the cluster
+Symptom: a raft-mode node exits at boot with `the cluster's log in '<log>': <reason>`, and the
+reason is one of these: `it is damaged at byte <n>`, `'<log>.snap' beside it is damaged`, `entry <n>
+is neither in it nor in the snapshot beside it`, `it is older than the snapshot beside it`, `it has a
+record of a later version at byte <n>`.
+1. These files say who is in the cluster and who has which slots, and what this node has voted for
+   and confirmed. The others go by that. If the node went on with less, the cluster could
+   decide the same thing twice. So it does not start, and changes nothing in the files. (What was being
+   written when the power failed is no reason. It does not count, and is taken out.) The keys are
+   in other files, `dump.manifest` and `dump-shard-*`, which have nothing to do with this.
+2. After `a record of a later version`, start that later version again.
+3. If the files come from a backup, the log and its `.snap` have to be from the same one.
+4. In all other cases the node gets the log from the others. Look on one of them that they have
+   a leader: `cluster_raft_leader` in `CLUSTER INFO` is not `none`. Then move `<log>`, `<log>.snap` and, if
+   it is there, `<log>.cfg` out of the `data_dir`, and start the node with `cluster_raft_joining = true`
+   (or `IRONCACHE_CLUSTER_RAFT_JOINING=true`). It has the same slots and the same vote as before
+   then, and its own keys. Once it is ready, the setting has no effect any more.
+5. Without that setting, a node with an empty log takes itself for one of the first ones of a new cluster.
+6. Do this with one node at a time. If a majority has lost its log, nobody can give it back to them:
+   [Lost raft quorum](#lost-raft-quorum-no-leader), step 6.
+7. A disk that has damaged one file may damage others. Look for its errors in the log of the system.
 
 ### Full-disk SAVE failure
 Symptom: `SAVE` answers with an error, the log says `A SAVE HAS FAILED` with the reason (for

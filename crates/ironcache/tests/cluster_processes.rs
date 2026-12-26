@@ -97,6 +97,49 @@ fn a_node_serves_nothing_before_it_has_heard_from_the_others() {
     });
 }
 
+/// It has confirmed more than there is, and the others go by that. They still have all of it.
+async fn a_node_gets_its_log_back(name: &str, settings: &str, damaged: &str) {
+    let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
+    let mut cluster = Processes::new(name, settings, nodes);
+    cluster.start().await;
+    let mut client = cluster.nodes[1].client().await;
+    assert_eq!(client.ask("SET a 1").await, "+OK");
+    drop(client);
+    cluster.nodes[1].stop();
+
+    let log = format!("ironcache-raft-{}", cluster.nodes[1].port + 10_000);
+    let file = cluster.dir.join("1").join(log + damaged);
+    let mut content = std::fs::read(&file).unwrap();
+    content[20] ^= 1;
+    std::fs::write(&file, content).unwrap();
+    let said = cluster.refuses(1);
+    assert!(said.contains("the cluster's log in '"), "{said}");
+    assert!(said.contains(&format!("{}'", file.display())), "{said}");
+    assert!(said.contains("is damaged"), "{said}");
+
+    cluster.joins_again(1);
+    cluster.nodes[1].start();
+    cluster
+        .until("0 has 0-8191, 1 has 8192-16383, 2 has nothing")
+        .await;
+    let mut client = cluster.nodes[1].client().await;
+    assert_eq!(client.ask("GET a").await, "$1");
+    // It has its vote again, too: these two are a majority.
+    cluster.nodes[0].kill();
+    one_leader(&cluster, &[1, 2], Some(0)).await;
+}
+
+#[test]
+fn a_node_with_a_damaged_log_gets_it_from_the_others() {
+    run(a_node_gets_its_log_back("damaged", "", ".log"));
+}
+
+#[test]
+fn a_node_with_a_damaged_snapshot_of_the_log_gets_it_from_the_others() {
+    let settings = "raft_snapshot_threshold = 1";
+    run(a_node_gets_its_log_back("snapshot", settings, ".log.snap"));
+}
+
 /// Which node leads the cluster, as this one sees it.
 async fn leader(cluster: &Processes, node: usize) -> Option<usize> {
     let info = cluster.nodes[node].client().await.ask("CLUSTER INFO").await;
