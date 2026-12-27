@@ -1390,19 +1390,26 @@ fn a_node_gets_slots_that_were_given_away_a_moment_ago() {
             host: "10.0.0.6".into(),
             port: 7006,
         });
-        map.give_slots(&[5, 6, 7], &"c".repeat(40)).unwrap();
-        let mut is_first = true;
-        ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |what| {
-            if std::mem::take(&mut is_first) {
-                // The others have agreed on this before.
-                map.del_slots(&[5]).unwrap();
-            }
-            let EntryPayload::Config(ConfigCmd::AddSlots { node, slots }) = what else {
-                return ProposeOutcome::Committed(0);
+        map.give_slots(&[5, 6, 7, 8], &"c".repeat(40)).unwrap();
+        let its = Arc::clone(&map);
+        ctx.raft = Some(RaftHandle::with_a_log(NodeId(1), map, move |log, what| {
+            let EntryPayload::Config(ConfigCmd::AddSlots { slots, .. }) = &what else {
+                return log.append(what);
             };
-            let _ = map.add_slots_to(&node, &slots);
-            // Of this one, the node never hears that it is decided.
-            ProposeOutcome::Committed(slots.contains(&7).into())
+            match slots[..] {
+                // The others have agreed on this before.
+                [4, 5] => its.del_slots(&[5]).unwrap(),
+                // Of this one, the node never hears that it is decided.
+                [7] => return ProposeOutcome::Committed(u64::MAX),
+                _ => {}
+            }
+            let is_lost = *slots == [9];
+            let done = log.append(what);
+            if is_lost {
+                // Somebody takes it away again before the client has its reply.
+                its.clear_slot_owners(&[9]);
+            }
+            done
         }));
         let inbox = crate::coordinator::build_inboxes(1).0;
         let mut client = Client::connect(&ctx, &inbox).await;
@@ -1413,6 +1420,8 @@ fn a_node_gets_slots_that_were_given_away_a_moment_ago() {
         let reply = client.ask("CLUSTER ADDSLOTS 7").await;
         let uncertain = "-CLUSTERDOWN The nodes have agreed on this command, but";
         assert!(reply.starts_with(uncertain), "{reply}");
+        assert_eq!(client.ask("CLUSTER ADDSLOTS 9").await, "+OK");
+        assert_eq!(ctx.cluster.as_ref().unwrap().owner_id(9), None);
     });
 }
 
@@ -1424,27 +1433,29 @@ fn a_node_says_why_a_slot_does_not_move() {
 
     on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
         let map = ctx.cluster.clone().unwrap();
+        let its = Arc::clone(&map);
         let mut is_first = true;
         let (orders, heard) = std::sync::mpsc::channel();
-        ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |what| {
+        ctx.raft = Some(RaftHandle::with_a_log(NodeId(1), map, move |log, what| {
             orders.send(what.clone()).unwrap();
             if std::mem::take(&mut is_first) {
                 // The others have agreed on this before, and this node has not heard of it yet.
-                map.give_slots(&[0], REPLICA).unwrap();
+                its.give_slots(&[0], REPLICA).unwrap();
             }
-            match what {
-                EntryPayload::Config(ConfigCmd::MoveSlots { moves }) => {
-                    let its = &moves[0];
-                    let _ = map.move_slots(&[its.parts()]);
-                    // Of this one, the node never hears that it is decided.
-                    ProposeOutcome::Committed(its.slots.contains(&9).into())
-                }
-                EntryPayload::Config(ConfigCmd::KeepSlots { slots }) => {
-                    map.keep_slots(&slots);
-                    ProposeOutcome::Committed(0)
-                }
-                _ => ProposeOutcome::Committed(0),
+            let moves = |slot| match &what {
+                EntryPayload::Config(ConfigCmd::MoveSlots { moves }) => moves[0].slots == [slot],
+                _ => false,
+            };
+            if moves(9) {
+                // Of this one, the node never hears that it is decided.
+                return ProposeOutcome::Committed(u64::MAX);
             }
+            let is_called_off = moves(4);
+            let done = log.append(what);
+            if is_called_off {
+                its.keep_slots(&[4]);
+            }
+            done
         }));
         let inbox = crate::coordinator::build_inboxes(1).0;
         let mut client = Client::connect(&ctx, &inbox).await;
@@ -1458,6 +1469,9 @@ fn a_node_says_why_a_slot_does_not_move() {
         // It is no error if it is there already.
         assert_eq!(client.ask(&to(0, REPLICA)).await, "+OK");
         assert_eq!(goes(0), None);
+        // Somebody calls it off before the client has its reply. All the same, it was about to move.
+        assert_eq!(client.ask(&to(4, REPLICA)).await, "+OK");
+        assert_eq!(goes(4), None);
 
         // The one that has it may be told the rest of it, too, if that is true.
         let from = |slot, node: &str| format!("CLUSTER SETSLOT {slot} IMPORTING {node}");
@@ -1488,8 +1502,6 @@ fn a_node_says_why_a_slot_does_not_move() {
         let unknown = "c".repeat(40);
         let expected = format!("-ERR Unknown node {unknown}");
         assert_eq!(client.ask(&to(5, &unknown)).await, expected);
-        let reply = client.ask(&to(9, REPLICA)).await;
-        assert_eq!(reply, "+OK", "it is so, however this node has heard of it");
         let all: Vec<u16> = (0..ironcache_protocol::CLUSTER_SLOTS).collect();
         map.give_slots(&all, PRIMARY).unwrap();
         map.set_primary(REPLICA, PRIMARY).unwrap();
@@ -1501,10 +1513,71 @@ fn a_node_says_why_a_slot_does_not_move() {
     });
 }
 
+/// Whether another node is there, and whether somebody can copy it, is not up to what the one knows that is asked.
+#[test]
+fn a_node_copies_one_that_was_let_in_a_moment_ago() {
+    use ironcache_raft::{ConfigCmd, EntryPayload, NodeId};
+    use ironcache_server::RaftHandle;
+
+    on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
+        let map = ctx.cluster.clone().unwrap();
+        let [new, newer, unknown] = ["c", "d", "e"].map(|digit| digit.repeat(40));
+        ctx.raft = Some(RaftHandle::with_a_log(NodeId(1), Arc::clone(&map), {
+            let (map, new) = (Arc::clone(&map), [new.clone(), newer.clone()]);
+            move |log, what| {
+                if let EntryPayload::Config(ConfigCmd::SetPrimary { node, primary }) = &what {
+                    for id in new.iter().filter(|&id| [node, primary].contains(&id)) {
+                        // The others have agreed on this before.
+                        map.meet(ironcache_cluster::NodeEntry {
+                            id: id.as_str().into(),
+                            host: "10.0.0.6".into(),
+                            port: 7006,
+                        });
+                    }
+                }
+                log.append(what)
+            }
+        }));
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        let copy = |id: &str| format!("CLUSTER REPLICATE {id}");
+        let is_unknown = format!("-ERR Unknown node {unknown}");
+        let not_empty = "-ERR To set a master the node must be empty and without assigned slots.";
+
+        // It has keys. That is the last thing that counts, as in Redis.
+        assert_eq!(client.ask("SET a 1").await, "+OK");
+        let all: Vec<u16> = (0..ironcache_protocol::CLUSTER_SLOTS).collect();
+        map.give_slots(&all, REPLICA).unwrap();
+        assert_eq!(client.ask(&copy(REPLICA)).await, not_empty);
+        assert_eq!(client.ask(&copy(&unknown)).await, is_unknown);
+        let myself = "-ERR Can't replicate myself";
+        assert_eq!(client.ask(&copy(PRIMARY)).await, myself);
+        assert_eq!(client.ask("FLUSHALL").await, "+OK");
+
+        let is_there = |id: &str| map.find_node(|known| known == id).is_some();
+        assert!(!is_there(&new), "nobody has said anything yet");
+        assert_eq!(client.ask(&copy(&new)).await, "+OK");
+        let primary_of = |id: &str| map.primary_of(id).map(String::from);
+        assert_eq!(primary_of(PRIMARY), Some(new.clone()));
+        assert_eq!(client.ask(&copy(&unknown)).await, is_unknown);
+        assert_eq!(client.ask(&copy(REPLICA)).await, "+OK");
+        assert_eq!(primary_of(PRIMARY).as_deref(), Some(REPLICA));
+
+        // The other form is for any node: it copies the one that has these slots.
+        assert!(!is_there(&newer));
+        let of_a_slot = |id: &str| format!("CLUSTER REPLICATE {id} 5");
+        assert_eq!(client.ask(&of_a_slot(&newer)).await, "+OK");
+        assert_eq!(primary_of(&newer).as_deref(), Some(REPLICA));
+        assert_eq!(client.ask(&of_a_slot(&unknown)).await, is_unknown);
+        let no_primary = "-ERR I can only replicate a master, not a replica.";
+        assert_eq!(client.ask(&copy(&newer)).await, no_primary);
+    });
+}
+
 #[test]
 fn many_slots_begin_to_move_with_one_command() {
     use ironcache_raft::{ConfigCmd, EntryPayload, NodeId, SlotMove};
-    use ironcache_server::{ProposeOutcome, RaftHandle};
+    use ironcache_server::RaftHandle;
 
     on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
         let map = ctx.cluster.clone().unwrap();
@@ -1517,26 +1590,23 @@ fn many_slots_begin_to_move_with_one_command() {
         let its: Vec<u16> = (8192..16384).collect();
         map.give_slots(&its, REPLICA).unwrap();
         let (orders, heard) = std::sync::mpsc::channel();
-        ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |what| {
-            match &what {
+        ctx.raft = Some(RaftHandle::with_a_log(NodeId(1), map, move |log, what| {
+            let order = match &what {
                 EntryPayload::Config(ConfigCmd::MoveSlots { moves }) => {
                     let order =
                         |its: &SlotMove| (its.from.clone(), its.to.clone(), its.slots.len());
-                    orders.send(moves.iter().map(order).collect()).unwrap();
-                    let moves: Vec<_> = moves.iter().map(SlotMove::parts).collect();
-                    let _ = map.move_slots(&moves);
+                    moves.iter().map(order).collect()
                 }
                 EntryPayload::Config(ConfigCmd::KeepSlots { slots }) => {
-                    let order = (None, String::new(), slots.len());
-                    orders.send(vec![order]).unwrap();
-                    map.keep_slots(slots);
+                    vec![(None, String::new(), slots.len())]
                 }
                 EntryPayload::Config(ConfigCmd::AddNode { id, .. }) => {
-                    orders.send(vec![(None, id.clone(), 0)]).unwrap();
+                    vec![(None, id.clone(), 0)]
                 }
                 other => panic!("nobody wants that: {other:?}"),
-            }
-            ProposeOutcome::Committed(0)
+            };
+            orders.send(order).unwrap();
+            log.append(what)
         }));
         let map = ctx.cluster.as_ref().unwrap();
         let heard = || heard.try_iter().collect::<Vec<_>>();
@@ -1606,26 +1676,27 @@ fn many_slots_begin_to_move_with_one_command() {
 #[test]
 fn a_node_waits_until_a_slot_has_arrived() {
     use ironcache_raft::{ConfigCmd, EntryPayload, NodeId};
-    use ironcache_server::{ProposeOutcome, RaftHandle};
+    use ironcache_server::RaftHandle;
 
     on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
         let map = ctx.cluster.clone().unwrap();
         map.give_slots(&[0], REPLICA).unwrap();
         map.del_slots(&[8, 9]).unwrap();
-        ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |what| {
-            match what {
+        let its = Arc::clone(&map);
+        ctx.raft = Some(RaftHandle::with_a_log(NodeId(1), map, move |log, what| {
+            match &what {
                 EntryPayload::Config(ConfigCmd::MoveSlots { moves }) => {
                     assert_eq!(moves[0].from, None);
-                    map.move_slots(&[moves[0].parts()]).unwrap();
                 }
-                EntryPayload::Config(ConfigCmd::AddSlots { node, slots }) => {
-                    // Somebody was faster with the second one.
-                    let node = if slots == [9] { PRIMARY } else { &*node };
-                    map.add_slots_to(node, &slots).unwrap();
+                EntryPayload::Config(ConfigCmd::AddSlots { slots, .. }) => {
+                    if *slots == [9] {
+                        // Somebody was faster.
+                        its.add_slots_to(PRIMARY, slots).unwrap();
+                    }
                 }
                 other => panic!("nobody wants that: {other:?}"),
             }
-            ProposeOutcome::Committed(0)
+            log.append(what)
         }));
         let map = ctx.cluster.as_ref().unwrap();
         let inbox = crate::coordinator::build_inboxes(1).0;

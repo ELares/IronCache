@@ -6,11 +6,17 @@
 //! cluster need on top of that: they wait for a leader, for the end of a change, or until this node has applied it.
 
 use core::time::Duration;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use ironcache_raft::{EntryPayload, NodeId, ProposeOutcome};
-use tokio::sync::mpsc;
+use ironcache_cluster::SlotMap;
+use ironcache_raft::{EntryPayload, LogEntry, NodeId, ProposeOutcome, StateMachine as _};
+use tokio::sync::{mpsc, watch};
 
-use crate::{ClusterConfig, Event, NodeHandle, Status, View, WhyNot, node_id_from_announce};
+use crate::{
+    ClusterConfig, ConfigSm, Event, NodeHandle, Outcome, Outcomes, Status, View, WhyNot,
+    node_id_from_announce,
+};
 
 /// So long whoever needs a leader waits for one if there is none. An election takes one to two seconds, and now and
 /// then nobody wins the first one.
@@ -21,6 +27,7 @@ const ELECTION: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub struct RaftHandle {
     inner: NodeHandle,
+    outcomes: Outcomes,
 }
 
 impl std::fmt::Debug for RaftHandle {
@@ -28,15 +35,16 @@ impl std::fmt::Debug for RaftHandle {
         f.debug_struct("RaftHandle")
             .field("node_id", &self.inner.id().0)
             .field("is_leader", &self.is_leader())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl RaftHandle {
-    /// Wrap a [`NodeHandle`] (the one the control-plane run loop handed out at boot).
+    /// Wrap a [`NodeHandle`] (the one the control-plane run loop handed out at boot). The state machine of that node writes
+    /// down in `outcomes` what has come of the changes ([`ConfigSm::outcomes`]).
     #[must_use]
-    pub fn new(inner: NodeHandle) -> Self {
-        RaftHandle { inner }
+    pub fn new(inner: NodeHandle, outcomes: Outcomes) -> Self {
+        RaftHandle { inner, outcomes }
     }
 
     /// Construct a handle with a FIXED node id + recognized leader, for TESTS only (PROD-9): it lets
@@ -45,7 +53,7 @@ impl RaftHandle {
     #[doc(hidden)]
     #[must_use]
     pub fn for_test(id: NodeId, leader_id: Option<NodeId>) -> Self {
-        RaftHandle::new(NodeHandle::for_test(id, leader_id))
+        RaftHandle::new(NodeHandle::for_test(id, leader_id), Outcomes::default())
     }
 
     /// For tests: the handle of a leader, and `decides` says what becomes of each proposal.
@@ -64,6 +72,38 @@ impl RaftHandle {
             }
         });
         raft
+    }
+
+    /// For tests: the same, but there is a log, and what is in there is applied to `map` as in a real node. `decides` has to put
+    /// it there ([`MadeUpLog::append`]), so something else can happen right before that, and right after.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_a_log(
+        id: NodeId,
+        map: Arc<SlotMap>,
+        mut decides: impl FnMut(&mut MadeUpLog, EntryPayload) -> ProposeOutcome + Send + 'static,
+    ) -> Self {
+        let state = ConfigSm::new(map);
+        let outcomes = state.outcomes();
+        let (status, status_now) = watch::channel(Self::for_test(id, Some(id)).status());
+        let mut log = MadeUpLog { state, status };
+        let mut raft = Self::that_decides(id, move |what| decides(&mut log, what));
+        raft.inner.status = status_now;
+        raft.outcomes = outcomes;
+        raft
+    }
+
+    /// For a test: these nodes have a vote, and nobody is about to change that.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_voters(mut self, voters: BTreeSet<NodeId>) -> Self {
+        let members = ClusterConfig {
+            voters,
+            is_decided: true,
+            ..ClusterConfig::default()
+        };
+        self.inner.config = watch::channel(members).1;
+        self
     }
 
     /// Whether this node leads the cluster, as far as it knows. Nobody has to ask that before a proposal
@@ -185,6 +225,16 @@ impl RaftHandle {
         applied.await.is_ok()
     }
 
+    /// What has come of the change in the entry `index`, as soon as this node has applied it and shows it
+    /// ([`applied`](RaftHandle::applied)). That does not depend on what others change right after it.
+    ///
+    /// `None`: this node does not know that, and never will. If it is far behind the others, it gets the state of the cluster as
+    /// a whole, and not every change.
+    pub async fn outcome_of(&self, index: u64) -> Option<Outcome> {
+        let is_applied = self.applied(index).await;
+        is_applied.then(|| self.outcomes.of(index)).flatten()
+    }
+
     /// This node's Raft [`NodeId`]. A command that changes the members has to know whether it is about this node.
     #[must_use]
     pub fn node_id(&self) -> NodeId {
@@ -209,11 +259,71 @@ impl RaftHandle {
     }
 }
 
+/// The log of [`RaftHandle::with_a_log`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct MadeUpLog {
+    state: ConfigSm,
+    status: watch::Sender<Status>,
+}
+
+impl MadeUpLog {
+    /// Everybody agrees to `payload`, and the node applies it at once.
+    pub fn append(&mut self, payload: EntryPayload) -> ProposeOutcome {
+        let index = self.status.borrow().last_applied + 1;
+        self.state.apply(&LogEntry {
+            term: 1,
+            index,
+            payload,
+        });
+        self.status.send_modify(|now| now.last_applied = index);
+        ProposeOutcome::Committed(index)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironcache_raft::ConfigCmd;
-    use tokio::sync::watch;
+    use ironcache_cluster::SlotMutError;
+    use ironcache_raft::{ConfigCmd, MembershipChange};
+    use tokio::time::timeout;
+
+    #[test]
+    fn whoever_proposes_a_change_hears_what_has_come_of_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let me = "0".repeat(40);
+            let map = Arc::new(SlotMap::empty_self(&me, "", 1));
+            let its = Arc::clone(&map);
+            let raft = RaftHandle::with_a_log(NodeId(1), map, move |log, what| {
+                let done = log.append(what);
+                // Whatever others do next has nothing to do with it.
+                its.clear_slot_owners(&[7]);
+                done
+            });
+            let add_slots = |node: &str| ConfigCmd::AddSlots {
+                node: node.to_owned(),
+                slots: vec![7],
+            };
+            assert_eq!(
+                raft.propose(add_slots(&me)).await,
+                ProposeOutcome::Committed(1)
+            );
+            assert_eq!(raft.outcome_of(1).await, Some(Ok(())));
+            let nobody = SlotMutError::UnknownNode("x".to_owned());
+            raft.propose(add_slots("x")).await;
+            assert_eq!(raft.outcome_of(2).await, Some(Err(nobody)));
+
+            // It waits until the node has applied the entry. Some of them are not about the slots.
+            let moment = Duration::from_millis(50);
+            assert!(timeout(moment, raft.outcome_of(3)).await.is_err());
+            raft.propose(MembershipChange::AddLearner(NodeId(2))).await;
+            assert_eq!(raft.outcome_of(3).await, None);
+        });
+    }
 
     #[test]
     fn a_proposal_waits_for_a_leader_but_not_for_ever() {
@@ -226,12 +336,13 @@ mod tests {
             let handle = NodeHandle::for_test(NodeId(1), None);
             let (status, status_now) = watch::channel(handle.status());
             let (config, config_now) = watch::channel(ClusterConfig::default());
-            let raft = RaftHandle::new(NodeHandle {
+            let node = NodeHandle {
                 inbox,
                 status: status_now,
                 config: config_now,
                 ..handle
-            });
+            };
+            let raft = RaftHandle::new(node, Outcomes::default());
             // What the node answers to the next proposal.
             let mut answer = async |outcome| {
                 let Some(Event::Propose { ack, .. }) = events.recv().await else {

@@ -12,7 +12,9 @@
 //! Every node can be asked for it. What this one knows of the others may be a moment old, so it only looks for reasons
 //! against a change, and leaves it to the leader whether there is anything left to do.
 
-use super::serve_cluster_cmd::{commit, has_own_copy, index_of, just_changed, refused, slot_map};
+use super::serve_cluster_cmd::{
+    commit, decide, has_own_copy, index_of, just_changed, refused, slot_map,
+};
 use crate::raft_boot::{build_cluster_security, node_id_from_announce};
 use bytes::Bytes;
 use ironcache_cluster::{CLUSTER_SLOTS, SlotMap, SlotMutError};
@@ -115,13 +117,14 @@ pub(super) async fn forget(
     let is_known = map
         .find_node(|id| node_id_from_announce(id) == node)
         .is_some();
+    let has_slots = || (0..CLUSTER_SLOTS).any(|slot| map.owns(slot));
     match map.may_forget(&id) {
         Ok(()) => {}
         // A command before this one has not come to its end.
         Err(SlotMutError::UnknownNode(_)) if is_member && !is_known => {}
         // A node can't leave its own table. But if it leads the others, nobody else can let it go.
         Err(SlotMutError::ForgetSelf) if is_member && members.voters.len() > 1 => {
-            if (0..CLUSTER_SLOTS).any(|slot| map.owns(slot)) {
+            if has_slots() {
                 return Err(refused(&SlotMutError::NodeOwnsSlots(id)));
             }
         }
@@ -130,10 +133,19 @@ pub(super) async fn forget(
 
     let is_me = node == raft.node_id();
     if is_known {
-        commit(ctx, raft, vec![ConfigCmd::RemoveNode { id: id.clone() }]).await?;
-        // Somebody may have given it slots at the last moment.
-        if !is_me && map.find_node(|known| known == id).is_some() {
-            return Err(just_changed());
+        let outcome = decide(ctx, raft, ConfigCmd::RemoveNode { id: id.clone() }).await?;
+        let why = match outcome {
+            // Somebody else was faster.
+            Ok(()) | Err(SlotMutError::UnknownNode(_)) => None,
+            // This node stays in its own table, whatever the others do.
+            Err(SlotMutError::ForgetSelf) => {
+                has_slots().then(|| SlotMutError::NodeOwnsSlots(id.clone()))
+            }
+            // Somebody has given it slots at the last moment.
+            Err(why) => Some(why),
+        };
+        if let Some(why) = why {
+            return Err(refused(&why));
         }
     }
     let index = change_members(ctx, raft, MembershipChange::RemoveVoter(node)).await?;
@@ -330,16 +342,15 @@ mod tests {
         // The node that was told to forget it leads the others. This one hears of that with the answer to its own proposal.
         let (tell, proposals) = mpsc::channel();
         let mut count = 0;
-        let raft = RaftHandle::that_decides(NodeId(1), move |what| {
+        let raft = RaftHandle::with_a_log(NodeId(1), Arc::clone(&map), move |log, what| {
             count += 1;
-            match (count, &what) {
-                (1, _) => return ProposeOutcome::TooEarly(Duration::from_millis(1)),
-                (2, _) => map.forget(&entry.id).unwrap(),
-                (_, EntryPayload::Config(_)) => map.meet(entry.clone()),
+            match count {
+                1 => return ProposeOutcome::TooEarly(Duration::from_millis(1)),
+                2 => map.forget(&entry.id).unwrap(),
                 _ => {}
             }
-            tell.send(what).unwrap();
-            ProposeOutcome::Committed(0)
+            tell.send(what.clone()).unwrap();
+            log.append(what)
         });
         run(async { let_in(&ctx, &raft, &id, "10.0.0.1", 2).await.unwrap() });
         let lets_in = EntryPayload::from(MembershipChange::AddLearner(node_id_from_announce(&id)));
@@ -347,6 +358,55 @@ mod tests {
         let is_there = ConfigCmd::AddNode { id, host, port: 2 }.into();
         let expected = [lets_in.clone(), is_there, lets_in];
         assert_eq!(proposals.try_iter().collect::<Vec<_>>(), expected);
+    }
+
+    /// Whether a node can go is certain when the nodes apply that. What the one that is asked knows may be a moment old.
+    #[test]
+    fn a_node_only_goes_if_it_has_no_slots_by_then() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Before {
+            Nothing,
+            GetsSlots,
+            IsForgotten,
+        }
+        let [me, other] = ["0", "a"].map(|digit| digit.repeat(40));
+        let goes = |id: &str, before: Before| {
+            let id = id.to_owned();
+            let map = Arc::new(SlotMap::empty_self(&me, "", 1));
+            map.meet(NodeEntry {
+                id: other.as_str().into(),
+                host: "10.0.0.1".into(),
+                port: 2,
+            });
+            let mut ctx = context_of(Config::default());
+            ctx.cluster = Some(Arc::clone(&map));
+            let voters = [&me, &other].map(|id| node_id_from_announce(id));
+            let (tell, proposals) = mpsc::channel();
+            let (its, node) = (id.clone(), Arc::clone(&map));
+            let raft = RaftHandle::with_a_log(voters[0], map, move |log, what| {
+                let is_first =
+                    tell.send(what.clone()).is_ok() && matches!(what, EntryPayload::Config(_));
+                match before {
+                    Before::GetsSlots if is_first => node.give_slots(&[5], &its).unwrap(),
+                    Before::IsForgotten if is_first => node.forget(&its).unwrap(),
+                    _ => {}
+                }
+                log.append(what)
+            });
+            let raft = raft.with_voters(voters.into());
+            let mut done = Ok(());
+            run(async { done = forget(&ctx, &raft, id.as_bytes()).await });
+            let its_vote = MembershipChange::RemoveVoter(node_id_from_announce(&id)).into();
+            let has_lost_its_vote = proposals.try_iter().any(|what| what == its_vote);
+            (done.map_err(|why| why.line()), has_lost_its_vote)
+        };
+        let gone = (Ok(()), true);
+        for id in [&me, &other] {
+            assert_eq!(goes(id, Before::Nothing), gone);
+            let why = format!("-ERR Can't forget node {id} while it still serves slots");
+            assert_eq!(goes(id, Before::GetsSlots), (Err(why), false));
+        }
+        assert_eq!(goes(&other, Before::IsForgotten), gone);
     }
 
     #[test]

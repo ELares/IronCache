@@ -1845,17 +1845,6 @@ impl SlotMap {
         Ok(())
     }
 
-    /// Whether [`add_slots_to`](Self::add_slots_to) with this node and these slots would work.
-    ///
-    /// # Errors
-    ///
-    /// The same.
-    pub fn may_add_slots_to(&self, node_id: &str, slots: &[u16]) -> Result<(), SlotMutError> {
-        let table = self.table.lock().expect("slot-map node lock poisoned");
-        self.free_slots(&table, node_id, slots)?;
-        Ok(())
-    }
-
     /// `CLUSTER ADDSLOTS / ADDSLOTSRANGE` in a cluster whose nodes decide together: from now on `node_id` has all of
     /// `slots`. Those that it has already stay as they are, so the same command may come twice.
     ///
@@ -2103,7 +2092,7 @@ impl SlotMap {
     /// Only the replica of `from_id` can do that. So if two replicas want to take over at the same time, the
     /// second order changes nothing: by then both are replicas of the first one, or its primary. `run` is what
     /// [`Self::run_of`] says of `from_id` where the order comes from. If that one serves with another run by
-    /// now, the order changes nothing either.
+    /// now, the order changes nothing either. And it is no error if it has happened already.
     ///
     /// # Errors
     ///
@@ -2117,8 +2106,14 @@ impl SlotMap {
     ) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let (from, to) = (table.find(from_id)?, table.find(to_id)?);
-        let primary = table.primary_of(to);
-        if !primary.is_some_and(|primary| table.is_same(primary, from)) {
+        let copies = |node: usize, other: usize| {
+            let primary = table.primary_of(node);
+            primary.is_some_and(|primary| table.is_same(primary, other))
+        };
+        if copies(from, to) {
+            return Ok(());
+        }
+        if !copies(to, from) {
             let (to_id, from_id) = (to_id.to_owned(), from_id.to_owned());
             return Err(SlotMutError::NotItsReplica(to_id, from_id));
         }
@@ -3187,9 +3182,10 @@ mod tests {
             assert_eq!(map.owns(100), me == ID3);
             assert_eq!(map.slots_assigned(), 5);
 
-            // The same order once more, and that of a replica that was too late, change nothing.
+            // The same order once more changes nothing, and is no error. That of a replica that was too late is one.
             let after = map.serialize_committed();
-            for (from, to) in [(ID0, ID1), (ID0, ID2), (ID3, ID0)] {
+            assert_eq!(map.fail_over(ID0, ID1, None), Ok(()));
+            for (from, to) in [(ID0, ID2), (ID3, ID0)] {
                 let refused = SlotMutError::NotItsReplica(to.to_owned(), from.to_owned());
                 assert_eq!(map.fail_over(from, to, None), Err(refused));
             }
@@ -3385,14 +3381,12 @@ mod tests {
                 SlotMutError::UnknownNode("nobody".to_owned()),
             ),
         ] {
-            assert_eq!(map.may_add_slots_to(node, slots), Err(why.clone()));
             assert_eq!(map.add_slots_to(node, slots), Err(why));
             assert_eq!(map.serialize_committed(), before, "nothing has changed");
         }
 
         // The second time, there is nothing left to do.
         for _ in 0..2 {
-            assert_eq!(map.may_add_slots_to(ID0, &[1, 2, 8, 9]), Ok(()));
             map.add_slots_to(ID0, &[1, 2, 8, 9]).unwrap();
             map.add_slots_to(ID1, &[7, 6]).unwrap();
             for slot in 0..CLUSTER_SLOTS {

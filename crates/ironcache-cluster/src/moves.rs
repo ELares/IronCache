@@ -209,19 +209,6 @@ impl SlotMap {
         Ok(())
     }
 
-    /// Whether [`move_slots`](Self::move_slots) with the same would work.
-    ///
-    /// # Errors
-    ///
-    /// The same.
-    pub fn may_move_slots(&self, moves: &[SlotsTo<'_>]) -> Result<(), SlotMutError> {
-        let table = self.table.lock().expect("slot-map node lock poisoned");
-        for &(slots, from, to) in moves {
-            self.where_to(&table, slots, from, to)?;
-        }
-        Ok(())
-    }
-
     /// The place of the node `to` in the table, if these slots may move there.
     fn where_to(
         &self,
@@ -574,8 +561,7 @@ pub(crate) mod tests {
             let good: SlotsTo<'_> = (&[4], None, ID2);
             let bad = (slots, from, to);
             let mut whys = [&[bad][..], &[good, bad], &[bad, good]].map(|moves| {
-                let why = map.may_move_slots(moves).unwrap_err();
-                assert_eq!(map.move_slots(moves), Err(why.clone()));
+                let why = map.move_slots(moves).unwrap_err();
                 assert!(map.own_moves().is_empty(), "nothing has changed");
                 why.to_string()
             });

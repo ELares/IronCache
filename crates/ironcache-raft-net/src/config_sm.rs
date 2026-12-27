@@ -37,6 +37,12 @@
 //! (`crates/ironcache/src/replication/comeback.rs`). It ends with another entry of the log: either the node serves with
 //! this run now, or the replica that has more takes its place.
 //!
+//! ## What has come of a change
+//!
+//! Others may have changed something before it, so that it is not possible any more. Then it has no effect, on no node. The
+//! machine writes down for each one whether it had one ([`ConfigSm::outcomes`]), and whoever has proposed it says that to
+//! the client.
+//!
 //! ## Epoch policy (mirrors HA-3e)
 //!
 //! A MONOTONIC, LOG-DRIVEN epoch is bumped `+1` per applied config entry, so it is a
@@ -57,7 +63,7 @@ use ironcache_raft::{
     ConfigCmd, EntryPayload, FoundingNode, LogEntry, NodeId, SlotMove, StateMachine,
 };
 
-use crate::node_id_from_announce;
+use crate::{Outcome, Outcomes, node_id_from_announce};
 
 /// The production config state machine: drives the SHARED `Arc<SlotMap>` (which is also
 /// `ctx.cluster` on every shard) from the committed log (HA-4c). See the module docs.
@@ -77,6 +83,8 @@ pub struct ConfigSm {
     /// function of the applied prefix). Published into the map via `set_committed_epoch`. NOT
     /// the `SlotMap`'s Redis-client epoch primitives (whose admin semantics are wrong here).
     epoch: u64,
+    /// What has come of the last changes.
+    outcomes: Outcomes,
 }
 
 /// The others do not see what is applied.
@@ -100,6 +108,7 @@ impl ConfigSm {
             held: None,
             run: None,
             epoch: 0,
+            outcomes: Outcomes::default(),
         }
     }
 
@@ -118,6 +127,7 @@ impl ConfigSm {
             }),
             run: Some(run),
             epoch: 0,
+            outcomes: Outcomes::default(),
         }
     }
 
@@ -146,6 +156,12 @@ impl ConfigSm {
         self.epoch
     }
 
+    /// What has come of the last changes that this machine has applied. It goes on writing there.
+    #[must_use]
+    pub fn outcomes(&self) -> Outcomes {
+        self.outcomes.clone()
+    }
+
     /// A new cluster begins with these nodes, each with its slots.
     fn form(&self, nodes: &[FoundingNode]) {
         for node in nodes {
@@ -156,6 +172,106 @@ impl ConfigSm {
             });
             let slots = node.slots.iter().flat_map(|&[first, last]| first..=last);
             let _ = self.map.give_slots(&slots.collect::<Vec<u16>>(), &node.id);
+        }
+    }
+
+    /// Change the map as `cmd` says.
+    ///
+    /// Whether that is possible is the same on every node, for all have the same map at this point of the log. Only a node
+    /// that is to be forgotten itself still knows itself after that.
+    fn carry_out(&self, cmd: &ConfigCmd) -> Outcome {
+        match cmd {
+            ConfigCmd::Form { nodes } => {
+                // Whatever else has been decided was decided about a cluster that exists already.
+                if self.epoch == 1 {
+                    self.form(nodes);
+                }
+                Ok(())
+            }
+            ConfigCmd::AddNode { id, host, port } => {
+                // Idempotent: a node applying AddNode for its OWN id (already in its empty_self
+                // table) is a no-op in the cluster crate.
+                self.map.meet(NodeEntry {
+                    id: id.as_str().into(),
+                    host: host.as_str().into(),
+                    port: *port,
+                });
+                Ok(())
+            }
+            ConfigCmd::RemoveNode { id } => self.map.forget(id),
+            ConfigCmd::SetSlotOwner { slot, node } => self.map.set_slot_node(*slot, node),
+            // Without effect if somebody else was faster.
+            ConfigCmd::AddSlots { node, slots } => self.map.add_slots_to(node, slots),
+            ConfigCmd::AssignSlots { node, slots } => self.map.give_slots(slots, node),
+            ConfigCmd::UnassignSlots { slots } => {
+                // The inverse of AddSlots (the committed analog of CLUSTER DELSLOTS /
+                // DELSLOTSRANGE / FLUSHSLOTS): clear each slot's owner so it is owned by NOBODY.
+                // `clear_slot_owners` sets owner[slot]=UNASSIGNED and mine[slot]=false in LOCKSTEP
+                // (the same invariant set_slot_node keeps), so a node that owned the slot loses it
+                // (owns() -> false) and a node that did not is unaffected. NODE-RELATIVE is
+                // automatic: every node clears the SAME slots from the shared committed map, so no
+                // node id is carried. IDEMPOTENT: clearing an already-unassigned slot is a no-op,
+                // so re-applying a committed entry yields the identical map.
+                self.map.clear_slot_owners(slots);
+                Ok(())
+            }
+            ConfigCmd::SetPrimary { node, primary } => self.map.set_primary(node, primary),
+            ConfigCmd::FailOver { from, to, run, .. } => {
+                // The fence against two owners is exactly this apply: slots change hands in a failover ONLY
+                // through the committed log. A node that has not applied it yet is behind, at an older epoch;
+                // once it has, it owns nothing any more. Of two replicas that want to take over, the second one
+                // finds that it is no replica of `from` any more, and nothing happens. The same is true if `from`
+                // was started again and serves by now, which the replica had not heard.
+                self.map.fail_over(from, to, *run)
+            }
+            ConfigCmd::Serves {
+                node,
+                run,
+                patience,
+            } => {
+                // Without effect if a replica was faster.
+                self.map.serves(node, *run, *patience)
+            }
+            ConfigCmd::AssignReplica { node, slots } => {
+                // From the log of an older version: a replica of single slots. It copies their owner now.
+                let owner = slots.iter().find_map(|&slot| self.map.owner_id(slot));
+                owner.map_or(Ok(()), |owner| self.map.set_primary(node, &owner))
+            }
+            ConfigCmd::PromoteReplica { slots, new_primary } => {
+                // From the log of an older version: a failover of single slots. Whoever had them becomes the
+                // replica of the new owner, unless it has other slots left (that is refused).
+                let owners: BTreeSet<Box<str>> = slots
+                    .iter()
+                    .filter_map(|&slot| self.map.owner_id(slot))
+                    .collect();
+                let done = self.map.give_slots(slots, new_primary);
+                for owner in owners {
+                    let _ = self.map.set_primary(&owner, new_primary);
+                }
+                done
+            }
+            ConfigCmd::MoveSlots { moves } => {
+                let moves: Vec<_> = moves.iter().map(SlotMove::parts).collect();
+                self.map.move_slots(&moves)
+            }
+            ConfigCmd::KeepSlots { slots } => {
+                self.map.keep_slots(slots);
+                Ok(())
+            }
+            ConfigCmd::HandOverSlots {
+                slots,
+                from,
+                to,
+                run,
+                as_of,
+            } => (self.map).hand_over_slots(slots, from, to, *run, *as_of),
+            // What the nodes of an older version have noted, each for itself, does not count any more. And the
+            // Raft-driven config epoch is the log-driven counter above; the SlotMap's
+            // own (Redis-client) epoch is not used for the linearizable-ownership property.
+            ConfigCmd::SetSlotMigrating { .. }
+            | ConfigCmd::SetSlotImporting { .. }
+            | ConfigCmd::SetSlotStable { .. }
+            | ConfigCmd::SetConfigEpoch(_) => Ok(()),
         }
     }
 }
@@ -177,111 +293,9 @@ impl StateMachine for ConfigSm {
         // ownership states share an epoch).
         self.epoch = self.epoch.saturating_add(1);
         self.map.set_committed_epoch(self.epoch);
-        // Mutation errors from the SlotMap are DETERMINISTIC across nodes (same map state +
-        // same command), so swallowing them keeps every node's apply identical. The proposal
-        // path validates a command's preconditions on the leader before proposing, so the
-        // committed order never produces a spurious error (AddNode precedes any reference to
-        // the node; ownership is moved away before a RemoveNode).
-        match cmd {
-            _ if !has_real_slots(cmd) => {}
-            ConfigCmd::Form { nodes } => {
-                // Whatever else has been decided was decided about a cluster that exists already.
-                if self.epoch == 1 {
-                    self.form(nodes);
-                }
-            }
-            ConfigCmd::AddNode { id, host, port } => {
-                // Idempotent: a node applying AddNode for its OWN id (already in its empty_self
-                // table) is a no-op in the cluster crate.
-                self.map.meet(NodeEntry {
-                    id: id.as_str().into(),
-                    host: host.as_str().into(),
-                    port: *port,
-                });
-            }
-            ConfigCmd::RemoveNode { id } => {
-                let _ = self.map.forget(id);
-            }
-            ConfigCmd::SetSlotOwner { slot, node } => {
-                let _ = self.map.set_slot_node(*slot, node);
-            }
-            ConfigCmd::AddSlots { node, slots } => {
-                // Without effect if somebody else was faster.
-                let _ = self.map.add_slots_to(node, slots);
-            }
-            ConfigCmd::AssignSlots { node, slots } => {
-                let _ = self.map.give_slots(slots, node);
-            }
-            ConfigCmd::UnassignSlots { slots } => {
-                // The inverse of AddSlots (the committed analog of CLUSTER DELSLOTS /
-                // DELSLOTSRANGE / FLUSHSLOTS): clear each slot's owner so it is owned by NOBODY.
-                // `clear_slot_owners` sets owner[slot]=UNASSIGNED and mine[slot]=false in LOCKSTEP
-                // (the same invariant set_slot_node keeps), so a node that owned the slot loses it
-                // (owns() -> false) and a node that did not is unaffected. NODE-RELATIVE is
-                // automatic: every node clears the SAME slots from the shared committed map, so no
-                // node id is carried. IDEMPOTENT: clearing an already-unassigned slot is a no-op,
-                // so re-applying a committed entry yields the identical map.
-                self.map.clear_slot_owners(slots);
-            }
-            ConfigCmd::SetPrimary { node, primary } => {
-                let _ = self.map.set_primary(node, primary);
-            }
-            ConfigCmd::FailOver { from, to, run, .. } => {
-                // The fence against two owners is exactly this apply: slots change hands in a failover ONLY
-                // through the committed log. A node that has not applied it yet is behind, at an older epoch;
-                // once it has, it owns nothing any more. Of two replicas that want to take over, the second one
-                // finds that it is no replica of `from` any more, and nothing happens. The same is true if `from`
-                // was started again and serves by now, which the replica had not heard.
-                let _ = self.map.fail_over(from, to, *run);
-            }
-            ConfigCmd::Serves {
-                node,
-                run,
-                patience,
-            } => {
-                // Without effect if a replica was faster.
-                let _ = self.map.serves(node, *run, *patience);
-            }
-            ConfigCmd::AssignReplica { node, slots } => {
-                // From the log of an older version: a replica of single slots. It copies their owner now.
-                let owner = slots.iter().find_map(|&slot| self.map.owner_id(slot));
-                if let Some(owner) = owner {
-                    let _ = self.map.set_primary(node, &owner);
-                }
-            }
-            ConfigCmd::PromoteReplica { slots, new_primary } => {
-                // From the log of an older version: a failover of single slots. Whoever had them becomes the
-                // replica of the new owner, unless it has other slots left (that is refused).
-                let owners: BTreeSet<Box<str>> = slots
-                    .iter()
-                    .filter_map(|&slot| self.map.owner_id(slot))
-                    .collect();
-                let _ = self.map.give_slots(slots, new_primary);
-                for owner in owners {
-                    let _ = self.map.set_primary(&owner, new_primary);
-                }
-            }
-            ConfigCmd::MoveSlots { moves } => {
-                let moves: Vec<_> = moves.iter().map(SlotMove::parts).collect();
-                let _ = self.map.move_slots(&moves);
-            }
-            ConfigCmd::KeepSlots { slots } => self.map.keep_slots(slots),
-            ConfigCmd::HandOverSlots {
-                slots,
-                from,
-                to,
-                run,
-                as_of,
-            } => {
-                let _ = self.map.hand_over_slots(slots, from, to, *run, *as_of);
-            }
-            // What the nodes of an older version have noted, each for itself, does not count any more. And the
-            // Raft-driven config epoch is the log-driven counter above; the SlotMap's
-            // own (Redis-client) epoch is not used for the linearizable-ownership property.
-            ConfigCmd::SetSlotMigrating { .. }
-            | ConfigCmd::SetSlotImporting { .. }
-            | ConfigCmd::SetSlotStable { .. }
-            | ConfigCmd::SetConfigEpoch(_) => {}
+        // A command about slots that do not exist has no effect. No node of this version proposes one.
+        if has_real_slots(cmd) {
+            self.outcomes.note(entry.index, self.carry_out(cmd));
         }
         self.show();
     }
@@ -1123,6 +1137,110 @@ mod tests {
         assert_eq!(maps[1].departures_to(ID0), BTreeMap::from([(8, since)]));
         assert_eq!(maps[0].arriving_since(8), Some(since));
         assert_eq!(maps[2].arriving_since(7), Some(since));
+    }
+
+    #[test]
+    fn all_nodes_know_what_has_come_of_a_change() {
+        use ironcache_cluster::SlotMutError as Why;
+        let id = str::to_owned;
+        let add_slots = |node, slots: &[u16]| ConfigCmd::AddSlots {
+            node: id(node),
+            slots: slots.to_vec(),
+        };
+        let set_owner = |slot, node| ConfigCmd::SetSlotOwner {
+            slot,
+            node: id(node),
+        };
+        let hand_over = |run| ConfigCmd::HandOverSlots {
+            slots: vec![7],
+            from: id(ID0),
+            to: id(ID1),
+            run,
+            as_of: 0,
+        };
+        let [remove, keep, unassign] = [
+            ConfigCmd::RemoveNode { id: id(ID1) },
+            ConfigCmd::KeepSlots {
+                slots: vec![7, 8, 9],
+            },
+            ConfigCmd::UnassignSlots { slots: vec![9, 10] },
+        ];
+        let changes = [
+            (assign(ID0, &[7, 8]), Ok(())),
+            (assign("x", &[9]), Err(Why::UnknownNode(id("x")))),
+            (add_slots(ID1, &[9, 7]), Err(Why::SlotBusy(7))),
+            (add_slots(ID1, &[9]), Ok(())),
+            (set_owner(9, "x"), Err(Why::UnknownNode(id("x")))),
+            (set_owner(9, ID1), Ok(())),
+            (move_slots(&[10], None, ID1), Err(Why::NobodysSlot(10))),
+            (move_slots(&[7], None, ID1), Ok(())),
+            (keep, Ok(())),
+            (set_primary(ID1, ID0), Err(Why::ReplicaNotEmpty)),
+            (set_primary(ID2, ID0), Ok(())),
+            (move_slots(&[7], None, ID2), Err(Why::MoveToReplica)),
+            (serves(ID1, 1), Err(Why::NobodyCopies(id(ID1)))),
+            (serves(ID0, 5), Ok(())),
+            (hand_over(4), Err(Why::ServesAgain(id(ID0)))),
+            (hand_over(5), Ok(())),
+            (fail_over(ID0, ID2), Err(Why::ServesAgain(id(ID0)))),
+            (
+                fail_over(ID1, ID2),
+                Err(Why::NotItsReplica(id(ID2), id(ID1))),
+            ),
+            (fail_over_in(ID0, Some(5), ID2), Ok(())),
+            // Somebody else has done the same a moment before.
+            (fail_over_in(ID0, Some(5), ID2), Ok(())),
+            (unassign, Ok(())),
+            // From the logs of older versions.
+            (
+                ConfigCmd::AssignReplica {
+                    node: id(ID2),
+                    slots: vec![7],
+                },
+                Err(Why::ReplicateSelf),
+            ),
+            (
+                ConfigCmd::PromoteReplica {
+                    slots: vec![7],
+                    new_primary: id("x"),
+                },
+                Err(Why::UnknownNode(id("x"))),
+            ),
+            (ConfigCmd::SetSlotStable { slot: 7 }, Ok(())),
+        ];
+        let nodes = [(ID0, 7000), (ID1, 7001), (ID2, 7002)];
+        for (me, port) in nodes {
+            let mut sm = ConfigSm::new(Arc::new(SlotMap::empty_self(me, "127.0.0.1", port)));
+            let outcomes = sm.outcomes();
+            apply_all(&mut sm, 1, &nodes.map(|(id, port)| add(id, port)));
+            assert_eq!(
+                [1, 3, 4].map(|index| outcomes.of(index).is_some()),
+                [true, true, false]
+            );
+            let mut index = 3;
+            for (cmd, expected) in &changes {
+                index += 1;
+                sm.apply(&config_entry(index, cmd.clone()));
+                assert_eq!(outcomes.of(index).as_ref(), Some(expected), "{cmd:?}");
+            }
+
+            // Only a node that has to go says something else than the others: it does not forget itself.
+            sm.apply(&config_entry(index + 1, remove.clone()));
+            let gone = if me == ID1 {
+                Err(Why::ForgetSelf)
+            } else {
+                Ok(())
+            };
+            assert_eq!(outcomes.of(index + 1), Some(gone));
+            // A command that no node of this version proposes, and an entry that is not about the slots.
+            sm.apply(&config_entry(index + 2, add_slots(ID0, &[CLUSTER_SLOTS])));
+            sm.apply(&LogEntry {
+                term: 1,
+                index: index + 3,
+                payload: EntryPayload::Noop,
+            });
+            assert_eq!([2, 3].map(|n| outcomes.of(index + n)), [None, None]);
+        }
     }
 
     #[test]

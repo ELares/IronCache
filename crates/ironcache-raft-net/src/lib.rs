@@ -121,8 +121,11 @@ pub use storage::FileStorage;
 pub mod config_sm;
 pub use config_sm::ConfigSm;
 
+mod outcomes;
+pub use outcomes::{Outcome, Outcomes};
+
 pub mod raft_handle;
-pub use raft_handle::RaftHandle;
+pub use raft_handle::{MadeUpLog, RaftHandle};
 
 /// Derive a stable engine [`NodeId`] (`u64`) from a node's 40-hex announce id (the cluster's
 /// string node identity). The engine keys nodes by `NodeId`; the cluster's identity is the 40-hex
