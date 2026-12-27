@@ -666,8 +666,9 @@ that the old primary still confirms before it knows that it is none any more.
 
 - the node is not a replica: `You should send CLUSTER FAILOVER to a replica`;
 - the replica is not connected, or does not have everything: `CLUSTER FAILOVER refused: this replica is
-  not in sync ...`;
-- there is a `FORCE` or a `TAKEOVER`: these are not supported.
+  not in sync: ...`, and then what it has. `FORCE` would let it take over all the same. That is for a primary that is
+  gone for good (docs/RUNBOOK.md, "A primary is gone, and no replica takes its place"), and not for an upgrade;
+- there is a `TAKEOVER`: this is not supported.
 
 An error that begins with `CLUSTERDOWN` means that the nodes have no leader at the moment. The replica
 may still take over a little later, so look at `CLUSTER NODES` before you try again.
@@ -940,7 +941,7 @@ rot as the code moves; symbols are greppable.
 | `/metrics` `ironcache_uptime_seconds`, repl gauges (#549) | `render_prometheus` in `crates/ironcache-observe/src/lib.rs` |
 | `/readyz` / `/livez` semantics | `ReadyState` in `crates/ironcache/src/metrics_http.rs` |
 | `CLUSTER REPLICATE` -> `SetPrimary` + refusals | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve_cluster_cmd.rs`; `SlotMap::may_replicate` in `crates/ironcache-cluster/src/lib.rs` |
-| `CLUSTER FAILOVER` -> `FailOver` + refusals | `try_raft_cluster_mutator` / `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs` |
+| `CLUSTER FAILOVER [FORCE]` -> `FailOver` + refusals | `try_raft_cluster_mutator` / `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs` |
 | Older releases cannot read the new entries of the Raft log, this one can read theirs | `get_config` in `codec.rs` and `storage.rs`, `ConfigSm::apply` in `config_sm.rs`, all in `crates/ironcache-raft-net/src/` |
 | What `ironcache upgrade --cluster` does next, and when it stops | `Cluster::next` in `crates/ironcache/src/cluster_upgrade/plan.rs`; `Roll` in `roll.rs`; `UpgradeError` in `mod.rs` |
 | `failover_timeout_secs` (5, at least 4), `replica_max_lag` (0: no limit), `min_replicas_to_write` (0), `min_replicas_max_lag` (10, in seconds) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |

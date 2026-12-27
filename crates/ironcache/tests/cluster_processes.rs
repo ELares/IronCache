@@ -1033,6 +1033,52 @@ fn a_primary_goes_on_after_a_restart_if_nobody_has_newer_data() {
     });
 }
 
+/// The primary is gone, and its replicas were started again since then. So none of them takes its place by itself, and one
+/// of them has saved more than the other.
+#[test]
+fn a_replica_takes_over_by_force_with_what_it_has() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("force", [2, 1, 3], NEVER).await;
+        let mut primary = cluster.nodes[0].client().await;
+        for more in [0, 1_000_000] {
+            set_all(&mut primary, more).await;
+            assert_eq!(primary.ask("WAIT 2 15000").await, ":2");
+            if more == 0 {
+                let mut replica = cluster.nodes[2].client().await;
+                assert_eq!(replica.ask("SAVE").await, "+OK");
+            }
+        }
+        for node in &mut cluster.nodes {
+            node.kill();
+        }
+        for node in &mut cluster.nodes[1..] {
+            node.start();
+        }
+        cluster.until_one_of(1..3, &[&led_by(0)]).await;
+        let mut replica = cluster.nodes[2].client().await;
+        let refusal = replica.ask("CLUSTER FAILOVER").await;
+        assert!(
+            refusal.contains("only has what was here before"),
+            "{refusal}"
+        );
+        change(&mut replica, "CLUSTER FAILOVER FORCE").await;
+        assert!(
+            cluster
+                .log(2)
+                .contains("somebody wants this replica to take the place")
+        );
+        cluster.until_one_of(1..3, &[&led_by(2)]).await;
+        // Its leader is so new that this node may not have heard yet that it is in contact with the others.
+        until_it_serves(&mut replica).await;
+        check_all(&mut replica, 0).await;
+
+        // It takes writes, and whoever comes back copies it.
+        set_all(&mut replica, 2_000_000).await;
+        cluster.nodes[0].start();
+        check_all_nodes(&cluster, 2, 2_000_000).await;
+    });
+}
+
 #[test]
 fn a_primary_does_not_wait_for_ever_for_a_replica_that_says_nothing() {
     run(async {
@@ -1084,6 +1130,17 @@ async fn set_all(client: &mut Client, more: usize) {
     for _ in 0..COUNT {
         assert_eq!(client.reply().await, "+OK");
     }
+}
+
+/// Wait until this primary, which has replicas, is in contact with the others.
+async fn until_it_serves(client: &mut Client) {
+    let is_refused = async {
+        while client.ask("GET 0").await == DOWN {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let in_time = timeout(AGREEMENT, is_refused).await;
+    in_time.expect("it does not serve anybody");
 }
 
 /// Check that this node has them, and nothing else.
@@ -1158,13 +1215,7 @@ fn a_primary_that_hears_nothing_from_the_others_stops_until_they_are_back() {
         for replica in &mut cluster.nodes[1..] {
             replica.thaw();
         }
-        let is_refused = async {
-            while client.ask("GET 0").await == DOWN {
-                sleep(Duration::from_millis(20)).await;
-            }
-        };
-        let in_time = timeout(AGREEMENT, is_refused).await;
-        in_time.expect("it does not go on");
+        until_it_serves(&mut client).await;
         cluster.until(&led_by(0)).await;
         assert_eq!(client.ask("WAIT 2 15000").await, ":2");
         for node in &cluster.nodes {

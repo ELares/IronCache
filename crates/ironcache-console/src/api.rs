@@ -1267,7 +1267,7 @@ const OPENAPI_JSON: &str = r##"{
     },
     "/api/cluster/failover": {
       "post": {
-        "summary": "Trigger a bare CLUSTER FAILOVER (ADMIN, MUTATING). Engine-gated to an in-sync replica; FORCE/TAKEOVER not offered. Requires confirm=FAILOVER. #361.",
+        "summary": "Trigger a bare CLUSTER FAILOVER (ADMIN, MUTATING). Engine-gated to an in-sync replica; FORCE is not offered. Requires confirm=FAILOVER. #361.",
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FailoverBody" } } } },
         "responses": {
           "200": { "description": "The failover was proposed/accepted by the node.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },

@@ -45,6 +45,21 @@ pub(crate) fn is_current(ctx: &ServerContext, role: u64) -> bool {
     })
 }
 
+/// What this node, in the role with this number, has of its primary. This is for whoever has to decide whether that is
+/// good enough.
+pub(crate) fn what_it_has(ctx: &ServerContext, role: u64) -> String {
+    let replication = ctx.replication.as_deref();
+    let own = replication.and_then(|replication| Some((replication, replication.own(role)?)));
+    let Some((replication, copy)) = own else {
+        return "it has had no connection with its primary yet, and only has what was here before"
+            .to_owned();
+    };
+    match copy.age(replication.now()) {
+        None => "it has only got a part of what its primary has".to_owned(),
+        Some(age) => format!("it last had everything {} seconds ago", age.as_secs()),
+    }
+}
+
 /// Whether this node is a replica that has begun to copy its primary, and does not have everything yet. Then it can't
 /// save anything: the last snapshot has more.
 pub(crate) fn is_incomplete(ctx: &ServerContext) -> bool {

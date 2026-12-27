@@ -169,6 +169,11 @@ before the nodes have agreed on it, so what it takes in the last moment is lost.
 `ironcache upgrade --cluster` avoids that: it holds writes back with `CLIENT PAUSE`, waits with
 `WAIT` until all replicas have everything, and only then asks the replica.
 
+**By force.** If the primary is gone, and no replica takes its place by itself, somebody has to decide whether what a
+replica has is good enough. The refusal of a `CLUSTER FAILOVER` says how much that is. With `CLUSTER FAILOVER FORCE`,
+the replica goes on with it, whatever that is: an old copy, a part of a copy, or only its own last snapshot after a
+restart. A majority of the nodes has to agree, as always. `TAKEOVER`, which does without that in Redis, does not exist.
+
 **Unplanned.** One shard of each replica watches the primary. If nothing has come from it for
 `failover_timeout_secs` (5, and at least 4), the replica proposes to take its place. This is the setting
 of the primary: it writes it to the log of the cluster when it begins to serve its replicas, so
@@ -262,6 +267,8 @@ it stays where it is, its keys are removed from the destination a second later.
   `min_replicas_max_lag` seconds.
 - **Writes to a primary that can't be reached during a `CLUSTER FAILOVER`.** That one does not wait for
   anything. So the primary goes on until its time is over.
+- **Everything that a replica lacks if it takes the place of its primary with `FORCE`.** When the old primary comes
+  back, it copies the new one, and what only it had is gone.
 - **What only a replica has that does not answer** when its primary is started again. The primary waits for it for
   `failover_timeout_secs`, but at most for 10 seconds, and then goes on without it.
 - **What came after the last snapshot of the primary, if all nodes were started again.** Then nobody has it in memory any

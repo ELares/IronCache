@@ -29,7 +29,7 @@ pub(crate) mod source;
 mod target;
 
 pub(crate) use serving::{
-    check, copies_begun, is_current, is_down, is_incomplete, may_read, point_of_a_save,
+    check, copies_begun, is_current, is_down, is_incomplete, may_read, point_of_a_save, what_it_has,
 };
 
 use std::cell::RefCell;
