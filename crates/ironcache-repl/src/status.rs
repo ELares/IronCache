@@ -347,6 +347,8 @@ pub struct Replication {
     good_replicas: AtomicUsize,
     /// See [`Self::hand_over`].
     handed_over: ArcSwapOption<HandedOver>,
+    /// How many there are who want this node to stop ([`Self::leave`]).
+    leaving: AtomicUsize,
     /// How many clients wait in [`Self::wait_for_acks`].
     waiting: AtomicUsize,
     /// They wait for all changes up to this one, or an earlier one, for each shard.
@@ -371,6 +373,7 @@ impl Replication {
             begun: AtomicU64::new(0),
             good_replicas: AtomicUsize::new(NOT_COUNTED),
             handed_over: ArcSwapOption::empty(),
+            leaving: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             waited_for: (0..shards).map(|_| AtomicU64::new(0)).collect(),
             hurry: Notify::new(),
@@ -585,6 +588,23 @@ impl Replication {
         Some(Arc::clone(&its.to))
     }
 
+    /// This node is about to stop, until the answer is dropped.
+    ///
+    /// Its last snapshot may be there already. So from now on it says nothing any more about how far its copy is: others
+    /// would count on that, also when this node is back. And it does not take the place of its primary on its own,
+    /// which may have been stopped, too, but later, and with more in its last snapshot.
+    #[must_use]
+    pub fn leave(&self) -> Leaving<'_> {
+        self.leaving.fetch_add(1, Ordering::SeqCst);
+        Leaving(self)
+    }
+
+    /// Whether this node is about to stop ([`Self::leave`]).
+    #[must_use]
+    pub fn is_leaving(&self) -> bool {
+        self.leaving.load(Ordering::SeqCst) > 0
+    }
+
     /// How many replicas have everything that has changed by now.
     #[must_use]
     pub fn count_up_to_date(&self) -> usize {
@@ -629,6 +649,16 @@ impl Replication {
     /// A replica has got something, or this node has another role now. Whoever waits for replicas looks again.
     pub fn tell_waiting(&self) {
         self.acked.notify_waiters();
+    }
+}
+
+/// As long as this is there, the node is about to stop ([`Replication::leave`]).
+#[derive(Debug)]
+pub struct Leaving<'a>(&'a Replication);
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        self.0.leaving.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

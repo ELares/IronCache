@@ -263,6 +263,15 @@ primary that is allowed to go on cannot lose its place because of something that
 A replica that says nothing may be gone for good. The answer "connection refused" says that no server is there, so there
 is no copy either, for a copy is only in memory.
 
+### When a replica is stopped
+
+Before a node that is told to stop takes its last snapshots, it ends its copying, and from this moment on it confirms
+nothing any more. So whatever it has confirmed is in its last snapshot, and whoever counts on that is right also after all
+nodes were stopped: a client that has waited for it (`WAIT`), and a primary that has given it its place.
+
+It does not take the place of its primary by itself any more either. That one may have been stopped, too, but a little
+later. Then it has saved more.
+
 ### Slots that move
 
 `CLUSTER SETSLOT <slot> IMPORTING <node>` makes the shards of the destination open such connections,

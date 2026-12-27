@@ -155,13 +155,13 @@ pub(crate) use serve_shard_state::{
 // coordinator path + every sibling serve submodule resolve them unchanged.
 pub(crate) use serve_util::{ascii_upper, encode_into};
 // `main.rs` calls `serve::wait_for_signal` and matches `serve::SignalOutcome`; `serve_tests.rs`
-// (via `use super::*`) references `resolve_signal` / `apply_signal_flag`. Re-export the whole module
-// so all of those paths resolve unchanged.
+// (via `use super::*`) references `resolve_signal`. Re-export the whole module so all of those paths
+// resolve unchanged.
 pub use serve_signal::{SignalOutcome, Signals, wait_for_signal};
-// `apply_signal_flag` and `resolve_signal` are referenced ONLY by the (deterministic) signal-seam
-// unit tests in `serve_tests.rs` (which `use super::*`), so their re-exports are `#[cfg(test)]`.
+// `resolve_signal` is referenced ONLY by the (deterministic) signal-seam unit test in `serve_tests.rs`
+// (which does `use super::*`), so its re-export is `#[cfg(test)]`.
 #[cfg(test)]
-pub(crate) use serve_signal::{apply_signal_flag, resolve_signal};
+pub(crate) use serve_signal::resolve_signal;
 
 /// The name of the global allocator selected at build time, for INFO
 /// `mem_allocator`. This MUST track the `#[global_allocator]` cfg in `main.rs`

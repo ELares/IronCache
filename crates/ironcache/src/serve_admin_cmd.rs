@@ -329,6 +329,7 @@ pub(crate) async fn handle_shutdown_command(
     };
 
     // 4. Save. On a failure the server stays up and takes writes again.
+    let _leaving = (ctx.replication.as_deref()).map(ironcache_repl::status::Replication::leave);
     if let Some(persist) = persist.filter(|_| want_save) {
         let saved = crate::final_save::save_before_exit(persist, inbox, ctx, home, conn.db).await;
         if let Err(msg) = saved {

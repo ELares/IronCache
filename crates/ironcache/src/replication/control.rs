@@ -25,6 +25,7 @@ pub(super) async fn run(shard: Rc<Shard>) {
     let store = shard.store();
     loop {
         let role = shard.map.role();
+        let is_leaving = shard.replication.is_leaving();
         // It may have replaced the one in which clients have begun to wait for replicas.
         shard.replication.tell_waiting();
         let Some(primary) = role.primary else {
@@ -36,11 +37,17 @@ pub(super) async fn run(shard: Rc<Shard>) {
         // of a key is up.
         source::end_all();
         store.borrow_mut().set_passive(true);
+        let another = || until_another_role(&shard, role.number, is_leaving);
+        if is_leaving {
+            // What came now might not be in the last snapshot. And whoever has just given away its place would remove
+            // all that it has, before it is saved.
+            another().await;
+            continue;
+        }
         if !store.borrow().is_empty() {
             // A node that was cut off hears of everything that it has missed at once, and goes through all the roles
             // that it has had meanwhile. It would be bad to remove the data because of one that is over already.
-            let another = until_another_role(&shard, role.number);
-            if timeout(CERTAIN, another).await.is_ok() {
+            if timeout(CERTAIN, another()).await.is_ok() {
                 continue;
             }
         }
@@ -52,17 +59,17 @@ pub(super) async fn run(shard: Rc<Shard>) {
         tokio::join!(
             target::copy(Rc::clone(&shard), what, stop.subscribe()),
             async {
-                until_another_role(&shard, role.number).await;
+                another().await;
                 stop.send_replace(true);
             }
         );
     }
 }
 
-/// Wait until this is not the number of the role of this node any more. Until then it is a replica, so nobody can wait
-/// here for something that only its primary gets.
-async fn until_another_role(shard: &Shard, number: u64) {
-    while shard.map.role_number() == number {
+/// Wait until this is not the number of the role of this node any more, or not the answer any more to whether it is about
+/// to stop. Until then it is a replica, so nobody can wait here for something that only its primary gets.
+async fn until_another_role(shard: &Shard, number: u64, is_leaving: bool) {
+    while shard.map.role_number() == number && shard.replication.is_leaving() == is_leaving {
         blocking::send_away(&shard.ctx);
         sleep(LOOK).await;
     }
@@ -103,7 +110,7 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
         if quiet.lasted < limits.silence {
             (says_why, says_why_not) = (false, false);
         }
-        if !is_too_long || now < next_attempt {
+        if !is_too_long || now < next_attempt || replication.is_leaving() {
             continue;
         }
         let Some(primary) = role.primary else {
@@ -217,7 +224,12 @@ mod tests {
     use super::super::made_up::{complete, held, put, with_a_primary, write};
     use super::*;
     use crate::test_shard::until;
-    use crate::test_support::{PRIMARY, REPLICA};
+    use crate::test_support::{PRIMARY, REPLICA, link_to_primary};
+    use ironcache_cluster::SHORTEST_PATIENCE;
+    use ironcache_raft::NodeId;
+    use ironcache_server::RaftHandle;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::task::spawn_local;
 
     const LIMITS: Limits = Limits {
@@ -299,6 +311,56 @@ mod tests {
             source.until_closed().await;
             until(|| !is_passive()).await;
             assert_eq!(held(&shard), ["b=1"]);
+        });
+    }
+
+    #[test]
+    fn a_replica_that_is_about_to_stop_does_not_copy() {
+        with_a_primary(|shard, primary| async move {
+            spawn_local(run(Rc::clone(&shard)));
+            let mut source = primary.accept().await;
+            source.welcome(1, 1, false).await;
+            source.send(&[put("a", "1"), complete(1)]).await;
+            source.arrives(1).await;
+            let leaving = shard.replication.leave();
+            source.until_closed().await;
+            let another = timeout(CERTAIN + 5 * LOOK, primary.accept()).await;
+            assert!(another.is_err(), "it does not begin again");
+            assert_eq!(held(&shard), ["a=1"]);
+
+            // It stays after all.
+            drop(leaving);
+            let mut source = primary.accept().await;
+            source.welcome(1, 2, false).await;
+            source.send(&[put("b", "1"), complete(2)]).await;
+            source.arrives(2).await;
+            assert_eq!(held(&shard), ["b=1"]);
+        });
+    }
+
+    #[test]
+    fn a_replica_that_is_about_to_stop_does_not_take_over() {
+        with_a_primary(|shard, _primary| async move {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let mut shard = Rc::into_inner(shard).unwrap();
+            shard.ctx.raft = Some(RaftHandle::that_decides(NodeId(1), {
+                let asked = Arc::clone(&asked);
+                move |_| {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    ProposeOutcome::NotLeader
+                }
+            }));
+            // It has everything from its primary, which says nothing.
+            let link = link_to_primary(&shard.ctx);
+            link.begin();
+            link.complete(1, shard.replication.now());
+            let shard = Rc::new(shard);
+            let leaving = shard.replication.leave();
+            spawn_local(keep_watch(Rc::clone(&shard)));
+            sleep(SHORTEST_PATIENCE + Duration::from_secs(1)).await;
+            assert_eq!(asked.load(Ordering::Relaxed), 0);
+            drop(leaving);
+            until(|| asked.load(Ordering::Relaxed) > 0).await;
         });
     }
 

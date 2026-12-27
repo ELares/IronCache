@@ -268,9 +268,31 @@ impl Node {
 
     /// Stop it, as the system does. It saves everything it has, and ends without an error.
     pub fn stop(&mut self) {
-        self.signal(libc::SIGTERM);
+        self.is_to_stop();
         let status = self.end();
         assert!(status.success(), "{status}");
+    }
+
+    /// Tell it to stop, as the system does.
+    pub fn is_to_stop(&self) {
+        self.signal(libc::SIGTERM);
+    }
+
+    /// Wait until it has ended without an error. Other tasks of the test go on meanwhile.
+    pub async fn until_stopped(&mut self) {
+        let process = self.process.as_mut().expect("it does not run");
+        let ending = async {
+            loop {
+                if let Some(status) = process.try_wait().unwrap() {
+                    return status;
+                }
+                tokio::time::sleep(LOOK).await;
+            }
+        };
+        let status = tokio::time::timeout(AGREEMENT, ending).await;
+        let status = status.expect("it does not end");
+        assert!(status.success(), "{status}");
+        self.process = None;
     }
 
     /// Wait until it has ended.
