@@ -51,7 +51,7 @@ fn run<E: Clock>(
         (b"INFO", []) => {
             let mut line = String::new();
             describe(&mut line, &state.client, env.now().as_millis());
-            Ok(text(line))
+            Ok(Value::text(line))
         }
         (b"KILL", [_, ..]) => kill(ctx, state, env.now().as_millis(), args),
         (b"LIST", _) => list(ctx, env.now().as_millis(), args),
@@ -88,14 +88,6 @@ fn is_on(arg: &[u8]) -> Result<bool, ErrorReply> {
         b"ON" => Ok(true),
         b"OFF" => Ok(false),
         _ => Err(ErrorReply::syntax_error()),
-    }
-}
-
-/// Text that a client may show as it is.
-fn text(text: String) -> Value {
-    Value::VerbatimString {
-        format: *b"txt",
-        data: text.into(),
     }
 }
 
@@ -211,7 +203,7 @@ fn list(ctx: &ServerContext, now_ms: u64, args: &[Bytes]) -> Result<Value, Error
     for client in &clients {
         describe(&mut lines, client, now_ms);
     }
-    Ok(text(lines))
+    Ok(Value::text(lines))
 }
 
 fn by_id(ctx: &ServerContext, id: i64) -> Option<std::sync::Arc<ClientHandle>> {

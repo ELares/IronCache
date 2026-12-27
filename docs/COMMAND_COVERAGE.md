@@ -21,7 +21,8 @@ If this table and the code ever disagree, the code and the live `COMMAND` output
 
 **RESP2 / RESP3.** Every command works over both RESP2 and RESP3; a connection starts in RESP2
 and switches to RESP3 on `HELLO 3`. The command set and the returned values are identical across
-the two; only the reply framing differs (RESP3 adds map, set, and push reply types). See
+the two; only the types of the replies differ (RESP3 adds maps, sets, doubles, booleans, texts and push
+messages). They are those of Redis 7.4, which a test compares in both protocols. See
 [docs/CLIENT_LIBRARIES.md](CLIENT_LIBRARIES.md).
 
 ## By category

@@ -26,10 +26,10 @@ pub(crate) fn cmd_echo(req: &Request) -> Value {
     Value::BulkString(Some(req.args[1].clone()))
 }
 
-/// `LOLWUT [VERSION version]` -> a bulk string naming the server and its version. Redis
+/// `LOLWUT [VERSION version]` -> a text naming the server and its version. Redis
 /// renders generative ASCII art selected by the optional VERSION argument; IronCache returns
-/// a small, stable banner so clients and health probes that call LOLWUT get a non-error bulk
-/// reply (the observable contract here is a bulk string, never an error, for any probe form).
+/// a small, stable banner so clients and health probes that call LOLWUT get a non-error
+/// reply (the observable contract here is a text, never an error, for any probe form).
 /// Redis is lenient about the arguments: it draws art for any argument shape and errors ONLY
 /// when the VERSION option is given a non-integer value (it parses argv[2] as a long). This
 /// matches that leniency, so the only error path is `LOLWUT VERSION <non-integer>`. The art
@@ -42,7 +42,7 @@ pub(crate) fn cmd_lolwut(req: &Request) -> Value {
         return Value::error(ErrorReply::not_an_integer());
     }
     let banner = format!("IronCache ver. {}\n", ironcache_observe::SERVER_VERSION);
-    Value::bulk(banner)
+    Value::text(banner)
 }
 
 /// `SAVE` without a `data_dir` (#58). With one, the serve layer has intercepted it, since it holds the

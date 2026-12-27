@@ -207,23 +207,17 @@ fn ping_variants() {
 fn lolwut_returns_version_banner() {
     let c = ctx(None);
     let mut s = state(&c);
-    // Bare form: a non-error bulk string naming the server (health probes rely on this).
-    match run(&c, &mut s, &[b"LOLWUT"]) {
-        Value::BulkString(Some(b)) => {
-            assert!(b.starts_with(b"IronCache ver. "), "got {b:?}");
-        }
-        other => panic!("expected bulk, got {other:?}"),
-    }
-    // VERSION option with an integer: banner. Command name is case-insensitive.
-    match run(&c, &mut s, &[b"lolwut", b"version", b"5"]) {
-        Value::BulkString(Some(b)) => assert!(b.starts_with(b"IronCache ver. ")),
-        other => panic!("expected bulk, got {other:?}"),
-    }
-    // Redis is lenient: any non-VERSION trailing args still draw the banner (no error),
-    // so a health probe never fails.
-    match run(&c, &mut s, &[b"LOLWUT", b"NOPE"]) {
-        Value::BulkString(Some(b)) => assert!(b.starts_with(b"IronCache ver. ")),
-        other => panic!("expected bulk, got {other:?}"),
+    // A text naming the server, and no error (health probes rely on this): in the bare form, for a VERSION
+    // with an integer (the name of the command may have small letters), and, as Redis is lenient, with any
+    // other words.
+    for command in [
+        &[&b"LOLWUT"[..]][..],
+        &[b"lolwut", b"version", b"5"],
+        &[b"LOLWUT", b"NOPE"],
+    ] {
+        let reply = run(&c, &mut s, command);
+        assert!(matches!(reply, Value::VerbatimString { .. }), "{reply:?}");
+        assert!(text(&reply).starts_with("IronCache ver. "), "{reply:?}");
     }
     // The ONE error path, byte-faithful to Redis: VERSION with a non-integer value.
     match run(&c, &mut s, &[b"LOLWUT", b"VERSION", b"notanint"]) {
@@ -536,22 +530,16 @@ fn reset_clears_state() {
 fn info_delegates_and_includes_port() {
     let c = ctx(None);
     let mut s = state(&c);
-    match run(&c, &mut s, &[b"INFO"]) {
-        Value::BulkString(Some(b)) => {
-            assert!(String::from_utf8_lossy(&b).contains("tcp_port:6379"));
-        }
-        other => panic!("expected bulk, got {other:?}"),
-    }
+    assert!(info_text(&c, &mut s, &[]).contains("tcp_port:6379"));
 }
 
-/// The INFO body as a `String` (the test reads the bulk reply text).
+/// What INFO says.
 fn info_text(c: &ServerContext, s: &mut ConnState, section: &[&[u8]]) -> String {
     let mut args: Vec<&[u8]> = vec![b"INFO"];
     args.extend_from_slice(section);
-    match run(c, s, &args) {
-        Value::BulkString(Some(b)) => String::from_utf8_lossy(&b).into_owned(),
-        other => panic!("expected bulk INFO, got {other:?}"),
-    }
+    let reply = run(c, s, &args);
+    assert!(matches!(reply, Value::VerbatimString { .. }), "{reply:?}");
+    text(&reply)
 }
 
 #[test]
@@ -5873,21 +5861,38 @@ fn memory_usage_doctor_stats_help() {
         ),
         Value::Error(_)
     ));
-    // MEMORY DOCTOR is a human bulk string.
+    // MEMORY DOCTOR is a text for people.
     assert!(matches!(
         run(&c, &mut s, &[b"MEMORY", b"DOCTOR"]),
-        Value::BulkString(Some(_))
-    ));
-    // MEMORY STATS is a field/value map.
-    assert!(matches!(
-        run(&c, &mut s, &[b"MEMORY", b"STATS"]),
-        Value::Map(_)
+        Value::VerbatimString { .. }
     ));
     // MEMORY HELP is an array.
     assert!(matches!(
         run(&c, &mut s, &[b"MEMORY", b"HELP"]),
         Value::Array(Some(_))
     ));
+}
+
+/// Each figure of `MEMORY STATS` is a number, and what its name says in Redis.
+#[test]
+fn memory_stats_has_true_figures_only() {
+    let stats = |used_memory, used_memory_rss| {
+        let memory = || MemoryInfo {
+            used_memory,
+            used_memory_rss,
+        };
+        cmd_memory(&memory, &req(&[b"MEMORY", b"STATS"]))
+    };
+    let of_1000 = stats(1_000, 1_500);
+    assert!(matches!(of_1000, Value::Map(_)), "{of_1000:?}");
+    assert_eq!(
+        text(&of_1000),
+        "[total.allocated 1000 allocator.allocated 1000 allocator.resident 1500 \
+         fragmentation Double(1.5) fragmentation.bytes 500]"
+    );
+    // Before the allocator has been asked for the first time, and with less in memory than given out.
+    assert!(text(&stats(0, 0)).ends_with("fragmentation Double(0.0) fragmentation.bytes 0]"));
+    assert!(text(&stats(4, 2)).ends_with("fragmentation Double(0.5) fragmentation.bytes -2]"));
 }
 
 /// What the process takes in memory is read for the commands that show it, also in a transaction. The
@@ -6071,11 +6076,14 @@ fn latency_reset_latest_history_doctor() {
         Value::Array(Some(samples)) => assert_eq!(samples.len(), 2),
         other => panic!("expected HISTORY array, got {other:?}"),
     }
-    // LATENCY DOCTOR is a bulk string.
-    assert!(matches!(
-        run(&c, &mut s, &[b"LATENCY", b"DOCTOR"]),
-        Value::BulkString(Some(_))
-    ));
+    // LATENCY DOCTOR and GRAPH are texts for people.
+    for command in [
+        &[&b"LATENCY"[..], b"DOCTOR"][..],
+        &[b"LATENCY", b"GRAPH", b"command"],
+    ] {
+        let reply = run(&c, &mut s, command);
+        assert!(matches!(reply, Value::VerbatimString { .. }), "{reply:?}");
+    }
     // LATENCY RESET command returns the count reset (1).
     assert_eq!(
         run(&c, &mut s, &[b"LATENCY", b"RESET", b"command"]),
@@ -6101,24 +6109,23 @@ fn latency_reset_latest_history_doctor() {
 fn info_completeness_has_new_fields_and_sections() {
     let c = ctx_full(None, 1024, "allkeys-lru");
     let mut s = state(&c);
-    match run(&c, &mut s, &[b"INFO"]) {
-        Value::BulkString(Some(b)) => {
-            let body = String::from_utf8_lossy(&b);
-            // Clients section gained maxclients + blocked_clients.
-            assert!(body.contains("maxclients:"));
-            assert!(body.contains("blocked_clients:"));
-            // Stats section gained instantaneous_ops + rejected_connections.
-            assert!(body.contains("instantaneous_ops_per_sec:"));
-            assert!(body.contains("rejected_connections:"));
-            assert!(body.contains("total_commands_processed:"));
-            // Memory section reports maxmemory + fragmentation ratio.
-            assert!(body.contains("maxmemory:"));
-            assert!(body.contains("mem_fragmentation_ratio:"));
-            // The new CPU section is present.
-            assert!(body.contains("# CPU\r\n"));
-            assert!(body.contains("used_cpu_sys:"));
-        }
-        other => panic!("expected INFO bulk, got {other:?}"),
+    let body = info_text(&c, &mut s, &[]);
+    for field in [
+        // In the section on clients.
+        "maxclients:",
+        "blocked_clients:",
+        // The statistics.
+        "instantaneous_ops_per_sec:",
+        "rejected_connections:",
+        "total_commands_processed:",
+        // The memory.
+        "maxmemory:",
+        "mem_fragmentation_ratio:",
+        // The processor.
+        "# CPU\r\n",
+        "used_cpu_sys:",
+    ] {
+        assert!(body.contains(field), "{field}");
     }
 }
 
@@ -6138,10 +6145,7 @@ fn info_instantaneous_ops_per_sec_tracks_driven_load() {
     let keyspace = || None;
     let keyspace_fn: KeyspaceFn<'_> = &keyspace;
     let info_req = req(&[b"INFO", b"stats"]);
-    let body_of = |v: Value| match v {
-        Value::BulkString(Some(b)) => String::from_utf8_lossy(&b).into_owned(),
-        other => panic!("expected INFO bulk, got {other:?}"),
-    };
+    let body_of = |reply: Value| text(&reply);
     // First read at t=0 with 0 commands: seeds the sampler, so the rate is still 0.
     let first = body_of(cmd_info(
         &c,

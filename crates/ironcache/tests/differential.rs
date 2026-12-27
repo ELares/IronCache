@@ -2,9 +2,9 @@
 //! PROD-8: a DIFFERENTIAL wire-compatibility test. It boots the REAL IronCache server (the
 //! `run_server_for_test` thread-per-core topology) on one ephemeral port, spawns a
 //! REAL `redis-server` on another, and replays a CURATED, DETERMINISTIC command corpus against
-//! BOTH, comparing the RESP2 replies. A divergence the corpus does not explicitly allow is a test
-//! FAILURE; so this file is a mergeable gate that says "IronCache answers like Redis for this
-//! surface".
+//! BOTH, comparing the replies, once in RESP2 and once in RESP3. A divergence the corpus does not
+//! explicitly allow is a test FAILURE; so this file is a mergeable gate that says "IronCache answers like
+//! Redis for this surface".
 //!
 //! WHY a real redis (not a golden file): a golden file rots against the Redis version it was
 //! captured on and cannot catch a regression that BOTH the captured bytes and the new code happen
@@ -60,16 +60,15 @@ use std::time::Duration;
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 // ===========================================================================
-// A minimal, SYNCHRONOUS RESP2 client. The two servers run on their own OS
+// A minimal, SYNCHRONOUS RESP client. The two servers run on their own OS
 // threads (IronCache's thread-per-core accept loops; redis-server is a separate
 // process), so the comparing client can be a plain blocking socket -- no tokio
 // runtime needed here. A blocking client also makes the corpus read top-to-bottom
 // as a straight-line script, which is exactly what a deterministic corpus wants.
 // ===========================================================================
 
-/// A decoded RESP2 value. Pinned to RESP2 (the default, no `HELLO 3`): both servers reply in RESP2
-/// so the representations line up. `Null` is the RESP3 `_` form and should not appear in RESP2, but
-/// the decoder accepts it for completeness; RESP2 nil is `Bulk(None)` / `Array(None)`.
+/// A decoded reply. Without a `HELLO 3` both servers reply in RESP2, which has only the first five. There,
+/// nil is `Bulk(None)` or `Array(None)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Resp {
     Simple(Vec<u8>),
@@ -77,7 +76,16 @@ enum Resp {
     Integer(i64),
     Bulk(Option<Vec<u8>>),
     Array(Option<Vec<Resp>>),
+    // From here on they are only in RESP3.
     Null,
+    /// A number, as it was sent.
+    Double(Vec<u8>),
+    Boolean(bool),
+    /// A text, with the three letters that say what it is and the colon behind them.
+    Verbatim(Vec<u8>),
+    Set(Vec<Resp>),
+    /// Each key, with its value behind it.
+    Map(Vec<Resp>),
 }
 
 /// A blocking RESP client over one socket, with its own read buffer.
@@ -143,7 +151,12 @@ impl Client {
         body
     }
 
-    /// Decode exactly one RESP2 reply.
+    /// Decode so many replies.
+    fn read_replies(&mut self, count: i64) -> Vec<Resp> {
+        (0..count).map(|_| self.read_reply()).collect()
+    }
+
+    /// Decode exactly one reply.
     fn read_reply(&mut self) -> Resp {
         let line = self.read_line();
         let (tag, rest) = line.split_first().expect("empty reply line");
@@ -165,12 +178,13 @@ impl Client {
                 if len < 0 {
                     return Resp::Array(None);
                 }
-                let mut items = Vec::with_capacity(len as usize);
-                for _ in 0..len {
-                    items.push(self.read_reply());
-                }
-                Resp::Array(Some(items))
+                Resp::Array(Some(self.read_replies(len)))
             }
+            b',' => Resp::Double(rest.to_vec()),
+            b'#' => Resp::Boolean(rest == b"t"),
+            b'=' => Resp::Verbatim(self.read_body(parse_i64(rest) as usize)),
+            b'~' => Resp::Set(self.read_replies(parse_i64(rest))),
+            b'%' => Resp::Map(self.read_replies(2 * parse_i64(rest))),
             other => panic!("unexpected RESP tag {:?}", *other as char),
         }
     }
@@ -304,6 +318,11 @@ fn kind(r: &Resp) -> &'static str {
         Resp::Bulk(Some(_)) => "bulk",
         Resp::Array(None) => "nil-array",
         Resp::Array(Some(_)) => "array",
+        Resp::Double(_) => "double",
+        Resp::Boolean(_) => "boolean",
+        Resp::Verbatim(_) => "verbatim",
+        Resp::Set(_) => "set",
+        Resp::Map(_) => "map",
     }
 }
 
@@ -709,6 +728,59 @@ fn corpus() -> Vec<Step> {
         args: vec![b"STRLEN".to_vec(), vec![0u8, 159, 146, 150]],
         cmp: Exact,
     });
+
+    // ----- REPLY TYPES -----
+    // An array in RESP2 can be a set, a map, or an array of pairs in RESP3, and a bulk string a number or a
+    // text. Which one it is can depend on the options.
+    v.push(s(&["SADD", "t:s", "a", "b", "c"], Exact));
+    v.push(s(&["SPOP", "t:s", "0"], Exact)); // a set, also if it is empty
+    v.push(s(&["SPOP", "no:set", "2"], Exact));
+    v.push(s(&["SPOP", "t:s", "2"], SameKind));
+    v.push(s(&["SRANDMEMBER", "t:s", "1"], SameKind)); // no set: a negative count repeats members
+    v.push(s(&["SRANDMEMBER", "no:set", "1"], Exact));
+    v.push(s(&["SUNION", "no:set", "no:set2"], Exact));
+    v.push(s(&["SMISMEMBER", "set:b", "3", "99"], Exact));
+    v.push(s(&["HSET", "t:h", "f", "1"], Exact));
+    v.push(s(&["HGETALL", "t:h"], Exact)); // a map
+    v.push(s(&["HRANDFIELD", "t:h", "1", "WITHVALUES"], Exact)); // pairs
+    v.push(s(&["HRANDFIELD", "t:h", "1"], Exact));
+    v.push(s(&["HRANDFIELD", "no:hash"], Exact)); // nil
+    v.push(s(
+        &["ZADD", "t:z", "1", "a", "2.5", "b", "3", "c", "4", "d"],
+        Exact,
+    ));
+    v.push(s(&["ZADD", "t:z", "INCR", "0.5", "c"], Exact)); // a double
+    v.push(s(&["ZADD", "t:z", "XX", "INCR", "1", "none"], Exact)); // nil
+    v.push(s(&["ZMSCORE", "t:z", "c", "none"], Exact));
+    v.push(s(&["ZRANK", "t:z", "c", "WITHSCORE"], Exact));
+    v.push(s(&["ZRANK", "t:z", "none", "WITHSCORE"], Exact)); // a nil array
+    v.push(s(&["ZREVRANGE", "t:z", "0", "1", "WITHSCORES"], Exact)); // pairs
+    v.push(s(&["ZUNION", "2", "t:z", "no:z", "WITHSCORES"], Exact));
+    v.push(s(&["ZDIFF", "1", "t:z"], Exact));
+    v.push(s(&["ZRANDMEMBER", "t:z", "1", "WITHSCORES"], SameKind));
+    v.push(s(&["ZSCAN", "t:z", "0"], Exact)); // the scores are strings here
+    v.push(s(&["ZPOPMIN", "t:z", "1"], Exact)); // pairs with a count, else a member and its score
+    v.push(s(&["ZPOPMIN", "t:z"], Exact));
+    v.push(s(&["ZPOPMAX", "t:z"], Exact));
+    v.push(s(&["ZPOPMIN", "no:z"], Exact));
+    v.push(s(&["ZPOPMAX", "no:z", "1"], Exact));
+    v.push(s(&["BZPOPMIN", "t:z", "1"], Exact)); // the last one, with its key
+    v.push(s(&["CONFIG", "GET", "maxmemory-samples"], SameKind)); // a map
+    v.push(s(&["CONFIG", "GET", "no-such-setting"], Exact));
+    v.push(s(&["CLIENT", "TRACKINGINFO"], Exact));
+    v.push(s(&["ACL", "GETUSER", "default"], SameKind));
+    v.push(s(&["ACL", "GETUSER", "nobody"], Exact)); // nil
+    v.push(s(&["COMMAND", "DOCS", "get"], SameKind));
+    v.push(s(&["MEMORY", "STATS"], SameKind));
+    v.push(s(&["PUBSUB", "NUMSUB", "channel"], Exact));
+    // These are texts for people.
+    v.push(s(&["INFO"], SameKind));
+    v.push(s(&["INFO", "server"], SameKind));
+    v.push(s(&["CLIENT", "LIST"], SameKind));
+    v.push(s(&["CLIENT", "INFO"], SameKind));
+    v.push(s(&["MEMORY", "DOCTOR"], SameKind));
+    v.push(s(&["LATENCY", "DOCTOR"], SameKind));
+    v.push(s(&["LOLWUT"], SameKind));
 
     // ----- PING / ECHO (simple-string + bulk identity, no server-identity fields) -----
     v.push(s(&["PING"], Exact)); // +PONG
@@ -1531,11 +1603,13 @@ fn differential_corpus_against_real_redis() {
     };
     // With one shard every key is on the shard of the connection. With several most are not.
     for shards in [1, 4] {
-        compare_corpus(&redis, shards);
+        for protocol in [2, 3] {
+            compare_corpus(&redis, shards, protocol);
+        }
     }
 }
 
-fn compare_corpus(redis: &RedisServer, shards: usize) {
+fn compare_corpus(redis: &RedisServer, shards: usize, protocol: u8) {
     let iron_port = free_port();
     let iron_set = run_server_for_test(iron_port, shards);
 
@@ -1549,6 +1623,11 @@ fn compare_corpus(redis: &RedisServer, shards: usize) {
     // Start from a clean keyspace on both.
     iron.cmd(&[b"FLUSHALL"]);
     rds.cmd(&[b"FLUSHALL"]);
+    if protocol == 3 {
+        for client in [&mut iron, &mut rds] {
+            assert!(matches!(client.cmd(&[b"HELLO", b"3"]), Resp::Map(_)));
+        }
+    }
 
     let steps = corpus();
     let mut divergences: Vec<Divergence> = Vec::new();
@@ -1565,12 +1644,14 @@ fn compare_corpus(redis: &RedisServer, shards: usize) {
     // DUMP/RESTORE cross-server INTEROP (#129, #242 part 2): the corpus loop can only send the SAME
     // command to both, but the serialization blob's whole point is that a blob one server emits, the
     // OTHER accepts. So we do explicit cross-server round trips here, feeding any divergence into the
-    // same report.
-    compared += dump_restore_interop(&mut iron, &mut rds, &mut divergences);
+    // same report. The blobs are the same whatever the protocol is.
+    if protocol == 2 {
+        compared += dump_restore_interop(&mut iron, &mut rds, &mut divergences);
+    }
 
     // Always print the run summary, so a developer sees the coverage + any divergences.
     eprintln!(
-        "differential: compared {compared} commands against redis-server on port {}, {shards} shard(s)",
+        "differential: compared {compared} commands against redis-server on port {}, {shards} shard(s), RESP{protocol}",
         redis.port
     );
     if divergences.is_empty() {
@@ -1597,7 +1678,7 @@ fn compare_corpus(redis: &RedisServer, shards: usize) {
 
     assert!(
         divergences.is_empty(),
-        "{} differential divergence(s) with {shards} shard(s) violated the comparison policy; see the report above",
+        "{} differential divergence(s) with {shards} shard(s) in RESP{protocol} violated the comparison policy; see the report above",
         divergences.len()
     );
 }

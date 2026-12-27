@@ -34,14 +34,16 @@ CLIENT/COMMAND family (#150).
 
 ### MEMORY STATS
 
-- Returns a map of memory metrics with Redis-recognized field names where they
-  map: total allocator-attributed bytes, dataset bytes, overhead, and the
-  `mem_fragmentation_ratio` (RSS/used, [redis-fragmentation-ratio]). Fields with
-  no thread-per-core analog are synthesized to a sane value rather than faked: a
-  single-threaded `peak.allocated` becomes the per-shard peaks rolled up, and
-  IronCache-native fields (per-shard balance/skew, compression ratio, tier
-  occupancy) are additive so an older parser ignores them safely (ADR-0009). The
-  field catalog is pinned in the OBSERVABILITY registry (#86, #152) and versioned.
+- Returns a map of memory metrics under the names that they have in Redis. Built so
+  far: `total.allocated`, `allocator.allocated`, `allocator.resident`,
+  `fragmentation` (RSS/used, [redis-fragmentation-ratio]) and `fragmentation.bytes`,
+  all about the whole process.
+- A figure is only there if it is what its name says in Redis, and each one is a
+  number, since clients parse them as numbers. What is not known (the peak, the bytes
+  of the clients' buffers) is left out, not made up. What Redis has elsewhere (the
+  limit, the policy) is in `INFO` and `CONFIG GET` only.
+- Still open: dataset bytes and overhead, and IronCache-native fields (per-shard
+  balance/skew), which an older parser would ignore safely (ADR-0009).
 
 ### MEMORY DOCTOR
 

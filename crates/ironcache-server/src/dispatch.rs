@@ -769,9 +769,9 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // lives in the serve layer (it needs the command's elapsed micros + keys). `now` supplies the
         // Env-clock unix-ms for the session timestamps. AlwaysHome, no key.
         b"HOTKEYS" => cmd_hotkeys(ctx, now, req),
-        // MEMORY DOCTOR/STATS/HELP (PROD-7). STATS reuses the observe gauges; DOCTOR is a human string.
+        // MEMORY DOCTOR/STATS/HELP (PROD-7), about what the process takes from the allocator.
         // USAGE is about a key and runs below, with the other commands that are.
-        b"MEMORY" if !names_a_key(cmd, req) => cmd_memory(ctx, mem, req),
+        b"MEMORY" if !names_a_key(cmd, req) => cmd_memory(mem, req),
         // LATENCY RESET/HISTORY/LATEST/DOCTOR/HELP (PROD-7). Reads/resets the node-level monitor in
         // `ctx.latency`; the per-command SAMPLE that feeds it lives in the serve layer. AlwaysHome.
         b"LATENCY" => cmd_latency(ctx, req),

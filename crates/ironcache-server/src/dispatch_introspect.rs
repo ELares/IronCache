@@ -290,13 +290,13 @@ fn hotkeys_pairs_array(pairs: &[(bytes::Bytes, u64)]) -> Value {
 
 // -- MEMORY (PROD-7) ---------------------------------------------------------------------------
 
-/// `MEMORY DOCTOR | STATS | HELP` (PROD-7). STATS reuses the observe gauges + the process-global
-/// allocator figures of `mem`; DOCTOR is a human string. For USAGE see [`memory_usage`].
-pub(crate) fn cmd_memory(ctx: &ServerContext, mem: MemoryFn<'_>, req: &Request) -> Value {
+/// `MEMORY DOCTOR | STATS | HELP` (PROD-7). The first two are about what the whole process takes from the
+/// allocator (`mem`). For USAGE see [`memory_usage`].
+pub(crate) fn cmd_memory(mem: MemoryFn<'_>, req: &Request) -> Value {
     let (sub, args) = split(req);
     match (sub.as_slice(), args) {
         (b"DOCTOR", []) => memory_doctor(mem()),
-        (b"STATS", []) => memory_stats(ctx, mem()),
+        (b"STATS", []) => memory_stats(mem()),
         (b"HELP", []) => help(
             "MEMORY",
             &[
@@ -348,7 +348,7 @@ pub(crate) fn memory_usage<S: Store>(
 /// assessment with the live used/RSS figures (a real fragmentation-ratio judgment is a follow-up).
 fn memory_doctor(mem: MemoryInfo) -> Value {
     if mem.used_memory == 0 {
-        return Value::bulk_str(
+        return Value::text(
             "Sam, I detected a few issues in this Redis instance memory implants:\n\n \
              * No memory figure is available yet (no allocator stats published). Run me again \
              after the instance has served some traffic.\n",
@@ -365,57 +365,32 @@ fn memory_doctor(mem: MemoryInfo) -> Value {
          looks healthy.",
         mem.used_memory, mem.used_memory_rss, frag
     );
-    Value::bulk(msg.into_bytes())
+    Value::text(msg)
 }
 
-/// `MEMORY STATS` -> a flat field/value array (Redis MEMORY STATS shape, a subset) reusing the
-/// observe figures: the process-global allocator `used_memory` / RSS, the effective `maxmemory`
-/// ceiling, the policy, the live connection count, and the fragmentation ratio. RESP2 renders the
-/// `Map` as a flat array; RESP3 as a map (the canonical MEMORY STATS shapes).
-fn memory_stats(ctx: &ServerContext, mem: MemoryInfo) -> Value {
-    let frag = if mem.used_memory > 0 {
-        mem.used_memory_rss as f64 / mem.used_memory as f64
+/// `MEMORY STATS` -> those figures of Redis's that are known here, under the names that they have there: what
+/// the allocator has given out, and how much of the memory is in use for that. Each of them is a number. (The
+/// limit and the policy are in `INFO` and `CONFIG GET`.)
+fn memory_stats(mem: MemoryInfo) -> Value {
+    let given_out = mem.used_memory as i64;
+    let in_use = mem.used_memory_rss as i64;
+    let ratio = if given_out > 0 {
+        in_use as f64 / given_out as f64
     } else {
         0.0
     };
-    let policy = ctx.runtime.policy_name();
-    let pairs: Vec<(Value, Value)> = vec![
+    let figures = [
+        ("total.allocated", Value::Integer(given_out)),
+        ("allocator.allocated", Value::Integer(given_out)),
+        ("allocator.resident", Value::Integer(in_use)),
+        ("fragmentation", Value::Double(ratio)),
         (
-            Value::bulk_str("peak.allocated"),
-            Value::Integer(mem.used_memory_rss as i64),
+            "fragmentation.bytes",
+            Value::Integer(in_use.saturating_sub(given_out)),
         ),
-        (
-            Value::bulk_str("total.allocated"),
-            Value::Integer(mem.used_memory as i64),
-        ),
-        (Value::bulk_str("startup.allocated"), Value::Integer(0)),
-        (
-            Value::bulk_str("clients.normal"),
-            Value::Integer(ctx.clients.len() as i64),
-        ),
-        (
-            Value::bulk_str("maxmemory"),
-            Value::Integer(ctx.runtime.maxmemory() as i64),
-        ),
-        (
-            Value::bulk_str("maxmemory.policy"),
-            Value::bulk_str(&policy),
-        ),
-        (
-            Value::bulk_str("allocator.allocated"),
-            Value::Integer(mem.used_memory as i64),
-        ),
-        (
-            Value::bulk_str("allocator.resident"),
-            Value::Integer(mem.used_memory_rss as i64),
-        ),
-        (
-            Value::bulk_str("number.of.cached.scripts"),
-            Value::Integer(0),
-        ),
-        (Value::bulk_str("fragmentation"), Value::Double(frag)),
     ];
-    Value::Map(pairs)
+    let named = figures.map(|(name, figure)| (Value::bulk_str(name), figure));
+    Value::Map(named.into())
 }
 
 // -- LATENCY (PROD-7) --------------------------------------------------------------------------
@@ -475,11 +450,11 @@ pub(crate) fn cmd_latency(ctx: &ServerContext, req: &Request) -> Value {
                      LATEST and LATENCY HISTORY <event> to inspect the worst spikes."
                 )
             };
-            Value::bulk(msg.into_bytes())
+            Value::text(msg)
         }
-        // The ASCII spark-graph is a cosmetic follow-up; return an empty bulk rather than an error so a
+        // The ASCII spark-graph is a cosmetic follow-up; return an empty text rather than an error so a
         // client probing it does not fail (documented partial).
-        (b"GRAPH", [_]) => Value::bulk_str(""),
+        (b"GRAPH", [_]) => Value::text(""),
         (b"HELP", []) => help(
             "LATENCY",
             &[
@@ -620,5 +595,5 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
         }
         body.push_str("\r\n");
     }
-    Value::bulk(body.into_bytes())
+    Value::text(body)
 }

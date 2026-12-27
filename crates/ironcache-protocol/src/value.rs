@@ -100,6 +100,16 @@ impl Value {
         Value::BulkString(Some(Bytes::copy_from_slice(s.as_bytes())))
     }
 
+    /// A text for people, which a client may show as it is: a verbatim string with the format `txt`. Under
+    /// RESP2 it is a bulk string like any other.
+    #[must_use]
+    pub fn text(data: impl Into<Bytes>) -> Value {
+        Value::VerbatimString {
+            format: *b"txt",
+            data: data.into(),
+        }
+    }
+
     /// A simple string from a `&str`.
     #[must_use]
     pub fn simple(s: &str) -> Value {
