@@ -132,3 +132,21 @@ What else was possible:
 What this record says about the first nodes has changed with ADR-0041. A node with nothing in its
 log does not go by its file at once, but asks the others first. So if the files of the first
 nodes do not agree, no cluster begins, and the logs say why.
+
+## Amendment (2026-12-27): it asks the others before that
+
+`CLUSTER RECOVER` did what it was told. Whoever sent it had to find out which of the nodes that
+were left knew the most, and to send it to one of them only. A mistake cost decisions of the
+cluster, or made two clusters out of one.
+
+- The node asks all members that it knows who they are now, while it waits for a leader.
+  Whoever does not answer within 3 seconds is taken for gone.
+- It is refused if enough of them answer to elect a leader, if one of them has more in its log,
+  or if one belongs to another cluster, which mostly is one that has got the same command
+  before. The error names that one.
+- Who has a vote is up to the one with the most in its log. Nodes that have lost their logs do
+  not count as votes, since they give none before they have heard from everybody.
+
+What it can't find out is whether those that do not answer are really gone. If two nodes that
+can't reach each other, or two at the same moment, get the command, there still are two
+clusters.

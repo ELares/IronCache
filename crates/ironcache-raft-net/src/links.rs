@@ -129,6 +129,17 @@ where
         places
     }
 
+    /// The same, and where the others say that it is, if this node has asked them.
+    pub(crate) fn all_places_of(&self, node: NodeId) -> Vec<PeerEndpoint> {
+        let mut places = self.places_of(node);
+        for place in self.roll_call.iter().flat_map(|call| call.places_of(node)) {
+            if !places.contains(place) {
+                places.push(place.clone());
+            }
+        }
+        places
+    }
+
     /// Whether there is a way to `node`.
     pub(crate) fn can_reach(&self, node: NodeId) -> bool {
         self.links.contains_key(&node) || !self.places_of(node).is_empty()

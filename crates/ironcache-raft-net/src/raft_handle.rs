@@ -10,7 +10,7 @@ use core::time::Duration;
 use ironcache_raft::{EntryPayload, NodeId, ProposeOutcome};
 use tokio::sync::mpsc;
 
-use crate::{ClusterConfig, Event, NodeHandle, Status, View, node_id_from_announce};
+use crate::{ClusterConfig, Event, NodeHandle, Status, View, WhyNot, node_id_from_announce};
 
 /// So long whoever needs a leader waits for one if there is none. An election takes one to two seconds, and now and
 /// then nobody wins the first one.
@@ -109,13 +109,27 @@ impl RaftHandle {
     }
 
     /// The others are gone for good. This node goes on without them, as the only member of a new cluster, with all that it
-    /// knows. Returns whether it does: not if it hears from a leader, and not if it knows nothing itself.
-    pub async fn go_on_alone(&self) -> bool {
-        let goes_on = self.inner.go_on_alone().await;
-        if goes_on {
-            self.until(Status::is_leader).await;
+    /// knows. But first it asks them, and waits for a leader, for 3 seconds at most.
+    ///
+    /// # Errors
+    ///
+    /// They are not gone, or this node does not know enough. Then nothing has changed.
+    pub async fn go_on_alone(&self) -> Result<(), WhyNot> {
+        let others = self.inner.ask_others();
+        let has_leader = |now: &Status| now.leader_id.is_some();
+        // Maybe the others are just electing somebody.
+        if has_leader(&self.until(has_leader).await) {
+            return Err(WhyNot::HasLeader);
         }
-        goes_on
+        let others = others.await.map_err(|_| WhyNot::KnowsNothing)?;
+        if let Some(why) = others.objection() {
+            return Err(why);
+        }
+        if !self.inner.go_on_alone().await {
+            return Err(WhyNot::HasLeader);
+        }
+        self.until(Status::is_leader).await;
+        Ok(())
     }
 
     /// The status of this node as soon as this is so. It does not wait for more than 3 seconds: then it is the status

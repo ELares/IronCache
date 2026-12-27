@@ -801,17 +801,23 @@ answer `-CLUSTERDOWN The cluster is down`.
    nobody knows any more is lost. If all of them are up, and there still is no leader after a minute, the one that knows the
    most has no vote. It had just been let in, most likely. Then go on with that one, as in the next step.
 7. If so many of them are gone for good that there will never be a majority again, one node has to go on without the others:
-   1. Compare `cluster_current_epoch` in `CLUSTER INFO` on the nodes that are left. The one with the highest number has
-      heard of the most changes. Whatever the others have decided without it is lost.
-   2. Stop all the others, also those that you can't reach. If they were only cut off, there would be two clusters
-      afterwards, and both would serve the same slots.
-   3. Send `CLUSTER RECOVER` to that one node, and to no other. It answers `OK` after 3 seconds. From now on it is the only
-      member of a new cluster (`cluster_raft_id` is another one), and leads it. The nodes and slots in `CLUSTER NODES` are
-      the same as before.
+   1. Make sure that those that are gone stay away, above all if you just can't reach them: switch them off, or take them
+      off the network. If they were only cut off, there would be two clusters afterwards, and both would serve the same
+      slots.
+   2. Send `CLUSTER RECOVER` to one of the nodes that are left. It asks all the others first, for up to 3 seconds. If one of
+      them gives a reason against it, nothing is changed, and the error says what it is:
+      - `The node <id> ... knows more about the cluster than this one`: send the command to that one. What was decided
+        without the node that goes on is lost.
+      - `<n> of the <m> nodes with a vote are there`: these can elect a leader. If they do not do that within a few seconds,
+        they can't reach each other (step 3 above). Only if you want to give the others up all the same, stop them first.
+      - `The node <id> ... belongs to the cluster ...`: that one was sent the command before, and is alone in a new cluster.
+        This node has to join it, as in step 5 below.
+   3. If it answers `OK`, this node is the only member of a new cluster now (`cluster_raft_id` is another one), and leads it.
+      The nodes and slots in `CLUSTER NODES` are the same as before.
    4. If that node is a replica of one that is gone, and was not restarted since then, it takes its place by itself after
       `failover_timeout_secs`. If it was, `CLUSTER FAILOVER FORCE` lets it go on with what it has saved
       ([A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place)).
-   5. The other nodes that are left join the new cluster. On each of them, move `ironcache-raft-<port>.log` and, if they
+   5. The other nodes that are left join the new cluster. Stop each of them, and move `ironcache-raft-<port>.log` and, if they
       are there, the same name with `.snap` and `.cfg` out of the `data_dir`, and nothing else: its keys are in other files.
       Start it again, and send `CLUSTER MEET <host> <port>` to the new cluster. Then it has the same slots as before.
    6. Remove those that do not come back (`CLUSTER FORGET <id>`), but first give their slots to somebody else if they still

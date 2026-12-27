@@ -19,11 +19,11 @@ use ironcache_cluster::{CLUSTER_SLOTS, SlotMap, SlotMutError};
 use ironcache_clusterbus::{PeerEndpoint, bus_port};
 use ironcache_protocol::ErrorReply;
 use ironcache_raft::{ConfigCmd, MembershipChange, NodeId};
-use ironcache_raft_net::{Who, who_is};
+use ironcache_raft_net::{Other, Who, WhyNot, who_is};
 use ironcache_runtime::TokioRuntime;
 use ironcache_server::cmd_cluster::parse_address;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ClusterConfig, ProposeOutcome, RaftHandle, Status, View};
+use ironcache_server::{ClusterConfig, ProposeOutcome, RaftHandle, View};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
@@ -148,16 +148,35 @@ pub(super) async fn forget(
 /// node goes on alone, as the first one of a new cluster.
 ///
 /// The table of the nodes stays as it is, so all slots stay where they are. Whoever comes back is let in again ([`meet`]).
+///
+/// The node asks all others first. If this should better not happen, one of them mostly can tell.
 pub(super) async fn recover(raft: &RaftHandle) -> Result<(), ErrorReply> {
-    // Maybe the others are just electing somebody.
-    let has_leader = |now: &Status| now.leader_id.is_some();
-    if !has_leader(&raft.until(has_leader).await) && raft.go_on_alone().await {
+    let Err(why) = raft.go_on_alone().await else {
         return Ok(());
-    }
-    let why = if has_leader(&raft.status()) {
-        "The cluster has a leader, so there is nothing to recover from"
-    } else {
-        "This node does not know anything about the cluster, so it can not go on with it"
+    };
+    let name =
+        |Other { id, place }| format!("The node {id}, which listens for the others at {place},");
+    let why = match why {
+        WhyNot::HasLeader => {
+            "The cluster has a leader, so there is nothing to recover from".to_owned()
+        }
+        WhyNot::KnowsNothing => {
+            "This node does not know anything about the cluster, so it can not go on with it"
+                .to_owned()
+        }
+        WhyNot::EnoughAreThere { count, of } => format!(
+            "{count} of the {of} nodes with a vote are there. That is enough to elect a leader, so wait for that. If the \
+             others are to be given up, stop them first"
+        ),
+        WhyNot::KnowsLess(who) => format!(
+            "{} knows more about the cluster than this one. Send the command to that one",
+            name(who)
+        ),
+        WhyNot::OtherCluster { who, its, own } => format!(
+            "{} belongs to the cluster {its:016x}, and this one to {own:016x}. If that one was sent the command before, \
+             this one has to join it (docs/RUNBOOK.md, \"Lost raft quorum\")",
+            name(who)
+        ),
     };
     Err(ErrorReply::err(format!("Nothing was changed. {why}")))
 }

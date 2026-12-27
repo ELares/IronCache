@@ -940,8 +940,9 @@ this is integration-tested
 
 **If most of the nodes are gone for good**, and not only their disks, the others can't elect a leader any more. Then
 `CLUSTER RECOVER` tells one of them to go on alone. It keeps its keys and what it knows of the nodes and slots, and the
-others can join it again. Send it to one node only, and only when all the others are stopped: see "Lost raft quorum" in
-[docs/RUNBOOK.md](docs/RUNBOOK.md#lost-raft-quorum-no-leader).
+others can join it again. Before that, it asks all others whether one of them knows more, and whether there are enough of
+them after all. But it can't tell whether those that do not answer are really gone, so make sure of that first: see "Lost
+raft quorum" in [docs/RUNBOOK.md](docs/RUNBOOK.md#lost-raft-quorum-no-leader).
 
 **Moving slots after growth**: `CLUSTER REBALANCE` (or `... DRYRUN`) prints the
 read-only per-node plan (`current_slots` / `target_slots` / `slots_to_move`).
