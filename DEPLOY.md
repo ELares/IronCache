@@ -986,6 +986,19 @@ that is about to move to that node, and `[5-<-<id>]` for one that is about to co
   `CLUSTER DELSLOTSRANGE` takes them away from it, and `CLUSTER ADDSLOTSRANGE` at another node gives them
   to that one, without their keys.
 
+**From a single server to a cluster** (raft mode), with its data:
+
+1. Write the configuration of all nodes with the same topology. The server that has the data gets all slots in it
+   (`slots = [[0, 16383]]`), and the others get none (`slots = []`).
+2. Stop the server (it saves everything if it has a `data_dir`), and start all nodes: this one with the `data_dir` that it had,
+   and the others with new, empty ones. The number of shards may be another one.
+3. When `CLUSTER INFO` says `cluster_state:ok`, send `CLUSTER REBALANCE APPLY` to one of them. The slots move to the others, with
+   their keys, while clients go on.
+
+Do not divide the slots in the topology instead. Then clients go to the other nodes for their slots from the beginning, but the
+keys are still at this one. It says so in its log: see "Keys that nobody can reach" in
+[docs/RUNBOOK.md](docs/RUNBOOK.md#keys-that-nobody-can-reach).
+
 ---
 
 ## 10. What is validated vs what needs a live cluster

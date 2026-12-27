@@ -28,6 +28,8 @@ mod connection;
 pub mod coordinator;
 /// The save that a server makes before it ends, after a signal or for `SHUTDOWN`.
 pub mod final_save;
+/// After a start: are there keys whose slot belongs to another node?
+mod foreign_keys;
 /// A new process takes over from the running one (`SIGUSR1`), and clients hardly notice.
 pub mod live_upgrade;
 /// The key locks of one shard, which keep a transaction across shards apart from everybody else.
