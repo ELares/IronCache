@@ -37,7 +37,7 @@ use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, key_slot};
 use ironcache_storage::{
-    DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+    DataType, ExpireWrite, NewValueOwned, RmwAction, RmwStep, Store, UnixMillis,
 };
 
 /// A `BY` or `GET` pattern that leads from an element to a key: the element takes the place of the first
@@ -324,31 +324,23 @@ pub fn read_elements<S: Store>(
     now: UnixMillis,
     key: &[u8],
 ) -> Result<Elements, ErrorReply> {
-    let of_a_set = match store.type_of(db, key, now) {
-        None => return Ok(Elements::default()),
-        Some(kind @ (DataType::List | DataType::Set | DataType::ZSet)) => kind == DataType::Set,
-        Some(_) => return Err(ErrorReply::wrong_type()),
+    let Some(value) = store.read(db, key, now) else {
+        return Ok(Elements::default());
     };
-    let all = store.rmw_mut(db, key, now, |entry| {
-        let elements = match entry {
-            RmwEntry::OccupiedMut(mut value) => {
-                if let Some(list) = value.as_list_mut() {
-                    list.range(0, -1)
-                } else if let Some(set) = value.as_set_mut() {
-                    set.members()
-                } else if let Some(zset) = value.as_zset_mut() {
-                    let members = zset.members_with_scores().into_iter();
-                    members.map(|(member, _)| member).collect()
-                } else {
-                    Vec::new()
-                }
-            }
-            RmwEntry::Vacant => Vec::new(),
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        keep(elements)
-    });
-    Ok(Elements { all, of_a_set })
+    let all = if let Some(list) = value.as_list() {
+        list.range(0, -1)
+    } else if let Some(set) = value.as_set() {
+        set.members()
+    } else if let Some(zset) = value.as_zset() {
+        let members = zset.members_with_scores().into_iter();
+        members.map(|(member, _)| member).collect()
+    } else {
+        return Err(ErrorReply::wrong_type());
+    };
+    Ok(Elements {
+        all,
+        of_a_set: value.data_type() == DataType::Set,
+    })
 }
 
 /// Find the value of `key`: that of a string, or with a `field` that of the field of a hash. A key that
@@ -366,15 +358,6 @@ pub fn look_up<S: Store>(
             (value.data_type() == DataType::String).then(|| value.as_bytes().to_vec())
         }
         Some(field) => value_of_field(store, db, now, key, field),
-    }
-}
-
-/// Answer `reply` and leave the key as it is.
-fn keep<T>(reply: T) -> RmwStep<T> {
-    RmwStep {
-        action: RmwAction::Keep,
-        expire: ExpireWrite::Unchanged,
-        reply,
     }
 }
 

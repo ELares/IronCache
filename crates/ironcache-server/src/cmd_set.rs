@@ -11,13 +11,12 @@
 //! key (SADD/SMOVE-into-dst/*STORE on a vacant key), or [`RmwAction::Delete`] when the
 //! handler knows the post-edit count is zero (e.g. SREM/SPOP that drains the last
 //! member). READ-ONLY set commands (SMEMBERS/SISMEMBER/SMISMEMBER/SCARD/SRANDMEMBER/
-//! SSCAN, and the source reads of SINTER/SUNION/SDIFF) also go through `rmw_mut` with
-//! [`RmwAction::Keep`] (no write, no accounting change): the typed view is the only way
-//! to read set contents through the waist, and `Keep` leaves the value untouched.
+//! SSCAN, and the source reads of SINTER/SUNION/SDIFF) only borrow the set
+//! ([`Store::read`]).
 //!
 //! WRONGTYPE is checked before any mutation: a set command on a non-set key returns
 //! `-WRONGTYPE` with no write (the typed [`OccupiedEntryMut::as_set_mut`] returns `None`
-//! for a non-set, and the handler maps that to WRONGTYPE + `Keep`). A MISSING key is
+//! for a non-set, and the handler maps that to WRONGTYPE + [`RmwAction::Keep`]). A MISSING key is
 //! treated as an EMPTY set for the read/algebra commands (SISMEMBER/SCARD/SMEMBERS/
 //! SINTER/SUNION/SDIFF), matching Redis.
 //!
@@ -44,7 +43,7 @@
 
 use crate::cmd_keyspace::remove_key;
 use crate::cmd_util::{
-    ascii_upper, count_distinct, parse_i64, pick_distinct, pick_random, random_numbers,
+    ascii_upper, count_distinct, look_at, parse_i64, pick_distinct, pick_random, random_numbers,
 };
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
@@ -52,7 +51,7 @@ use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
     ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor, SetValue, Store,
-    UnixMillis,
+    UnixMillis, ValueRef,
 };
 use std::collections::BTreeSet;
 
@@ -187,16 +186,8 @@ pub fn cmd_smembers<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Req
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("smembers"));
     }
-    store.rmw_mut(db, &req.args[1], now, |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Set(Vec::new())),
-        RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
-            Some(set) => {
-                let out = set.members().into_iter().map(bulk).collect();
-                keep(Value::Set(out))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    read_members(store, db, now, &req.args[1]).map_or_else(Value::error, |members| {
+        Value::Set(members.into_iter().map(bulk).collect())
     })
 }
 
@@ -206,14 +197,9 @@ pub fn cmd_sismember<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Re
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("sismember"));
     }
-    let member = req.args[2].clone();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
-            Some(set) => keep(Value::Integer(i64::from(set.contains(&member)))),
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_set).map_or_else(Value::error, |set| {
+        let is_member = set.is_some_and(|set| set.contains(&req.args[2]));
+        Value::Integer(i64::from(is_member))
     })
 }
 
@@ -223,22 +209,12 @@ pub fn cmd_smismember<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &R
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("smismember"));
     }
-    let members: Vec<Bytes> = req.args[2..].to_vec();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Array(Some(
-            members.iter().map(|_| Value::Integer(0)).collect(),
-        ))),
-        RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
-            Some(set) => {
-                let out: Vec<Value> = members
-                    .iter()
-                    .map(|m| Value::Integer(i64::from(set.contains(m))))
-                    .collect();
-                keep(Value::Array(Some(out)))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_set).map_or_else(Value::error, |set| {
+        let is_member = |member: &Bytes| {
+            let is_member = set.is_some_and(|set| set.contains(member));
+            Value::Integer(i64::from(is_member))
+        };
+        Value::Array(Some(req.args[2..].iter().map(is_member).collect()))
     })
 }
 
@@ -247,13 +223,8 @@ pub fn cmd_scard<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("scard"));
     }
-    store.rmw_mut(db, &req.args[1], now, |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
-            Some(set) => keep(Value::Integer(set.len() as i64)),
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_set).map_or_else(Value::error, |set| {
+        Value::Integer(set.map_or(0, |set| set.len() as i64))
     })
 }
 
@@ -353,29 +324,22 @@ pub fn cmd_srandmember<S: Store>(
         None
     };
 
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(match count {
-            None => Value::Null,
-            Some(_) => Value::Array(Some(Vec::new())),
-        }),
-        RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
-            Some(set) => {
-                let size = |place| set.member_at(place).map_or(0, |member| member.len());
-                let places = match pick_random(count, set.len(), seed, size) {
-                    Ok(places) => places,
-                    Err(error) => return keep(Value::error(error)),
-                };
-                let mut members = members_at(set, &places);
-                // An array and not a set, because a member can be in it more than once.
-                keep(match count {
-                    None => members.pop().unwrap_or(Value::Null),
-                    Some(_) => Value::Array(Some(members)),
-                })
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+    let set = match look_at(store, db, now, &req.args[1], ValueRef::as_set) {
+        Ok(Some(set)) => set,
+        Ok(None) => return count.map_or(Value::Null, |_| Value::Array(Some(Vec::new()))),
+        Err(error) => return Value::error(error),
+    };
+    let size = |place| set.member_at(place).map_or(0, |member| member.len());
+    let places = match pick_random(count, set.len(), seed, size) {
+        Ok(places) => places,
+        Err(error) => return Value::error(error),
+    };
+    let mut members = members_at(set, &places);
+    // An array and not a set, because a member can be in it more than once.
+    match count {
+        None => members.pop().unwrap_or(Value::Null),
+        Some(_) => Value::Array(Some(members)),
+    }
 }
 
 /// The members at these places, as a client gets them.
@@ -402,34 +366,25 @@ pub fn cmd_smove<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     let dst = req.args[2].clone();
     let member = req.args[3].clone();
 
-    // (1) Probe SRC first, in Redis's `smoveCommand` order: a MISSING src short-circuits to
+    // (1) Look at SRC first, in Redis's `smoveCommand` order: a MISSING src short-circuits to
     // 0 BEFORE the dst type is ever checked (so `SMOVE missing-src nonset-dst member` is 0,
     // NOT WRONGTYPE); a NON-SET src is WRONGTYPE. ONLY THEN is dst's type checked (a non-set
     // dst is WRONGTYPE). A missing dst is fine (created on the add).
-    match probe_set(store, db, now, &src) {
-        KeyState::Missing => return Value::Integer(0),
-        KeyState::NonSet => return Value::error(ErrorReply::wrong_type()),
-        KeyState::Set => {}
+    let is_member = match look_at(store, db, now, &src, ValueRef::as_set) {
+        Ok(Some(set)) => set.contains(&member),
+        Ok(None) => return Value::Integer(0),
+        Err(error) => return Value::error(error),
+    };
+    if let Err(error) = look_at(store, db, now, &dst, ValueRef::as_set) {
+        return Value::error(error);
     }
-    if let Some(reply) = wrongtype_if_non_set(store, db, now, &dst) {
-        return reply;
-    }
-
     // src == dst: SMOVE of a member to its own set is a no-op success iff present.
-    if src == dst {
-        return store.rmw_mut(db, &src, now, move |entry| match entry {
-            RmwEntry::Vacant => keep(Value::Integer(0)),
-            RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
-                Some(set) => keep(Value::Integer(i64::from(set.contains(&member)))),
-                None => wrong_type(),
-            },
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        });
+    if !is_member || src == dst {
+        return Value::Integer(i64::from(is_member));
     }
 
-    // (2) Remove the member from src (src is a set, probed above). If the member was not in
-    // src, reply 0 WITHOUT touching dst. (The Vacant/non-set arms cannot fire after the
-    // probe above, but remain as defensive no-ops returning 0 / WRONGTYPE.)
+    // (2) Remove the member from src, which is a set and has it. (So the other arms are only
+    // defensive no-ops.)
     let removed = store.rmw_mut(db, &src, now, |entry| match entry {
         RmwEntry::Vacant => keep(Value::Integer(0)),
         RmwEntry::OccupiedMut(mut o) => {
@@ -455,8 +410,6 @@ pub fn cmd_smove<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
         RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     });
     if removed != Value::Integer(1) {
-        // Not a member of src (or src was a non-set, already returned above) -> 0, dst
-        // untouched.
         return removed;
     }
 
@@ -488,76 +441,13 @@ pub fn cmd_smove<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     Value::Integer(1)
 }
 
-/// The type-probe state of a key for SMOVE's Redis-order checks: absent, a non-set value, or
-/// a set.
-#[derive(PartialEq)]
-enum KeyState {
-    Missing,
-    NonSet,
-    Set,
-}
-
-/// Probe `key`'s state ([`KeyState`]) without mutating it (routes through `rmw_mut` + Keep,
-/// no write). SMOVE uses this to apply Redis's `smoveCommand` ordering: a MISSING src
-/// short-circuits to 0 BEFORE dst's type is checked, distinct from a NON-SET src (WRONGTYPE).
-fn probe_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> KeyState {
-    store.rmw_mut(db, key, now, |entry| {
-        let state = match entry {
-            RmwEntry::Vacant => KeyState::Missing,
-            RmwEntry::OccupiedMut(mut o) => {
-                if o.as_set_mut().is_some() {
-                    KeyState::Set
-                } else {
-                    KeyState::NonSet
-                }
-            }
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        RmwStep {
-            action: RmwAction::Keep,
-            expire: ExpireWrite::Unchanged,
-            reply: state,
-        }
-    })
-}
-
-/// If `key` holds a NON-set value, return `Some(WRONGTYPE)`; otherwise `None` (a set, or
-/// absent). Used by SMOVE to type-check the DST key (after the src probe). Routes through
-/// `rmw_mut` + Keep so it makes no write.
-fn wrongtype_if_non_set<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    key: &[u8],
-) -> Option<Value> {
-    let is_non_set = store.rmw_mut(db, key, now, |entry| match entry {
-        RmwEntry::Vacant => keep_bool(false),
-        RmwEntry::OccupiedMut(mut o) => keep_bool(o.as_set_mut().is_none()),
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    });
-    if is_non_set {
-        Some(Value::error(ErrorReply::wrong_type()))
-    } else {
-        None
-    }
-}
-
-/// A no-write rmw step returning a `bool` reply (used by the type-probe helpers).
-fn keep_bool(reply: bool) -> RmwStep<bool> {
-    RmwStep {
-        action: RmwAction::Keep,
-        expire: ExpireWrite::Unchanged,
-        reply,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Set algebra: SINTER / SUNION / SDIFF (variadic keys -> array) and SINTERCARD
 // (numkeys key... [LIMIT n]). A missing source = empty set.
 // ---------------------------------------------------------------------------
 
 /// Read the members of the set at `key`, one source of a set-algebra command. A key that does not exist
-/// is an empty set, anything but a set is an error. Routes through `rmw_mut` + Keep (no write).
+/// is an empty set, anything but a set is an error.
 ///
 /// When the sources are on several shards, each of them reads its own with this too.
 pub fn read_members<S: Store>(
@@ -566,21 +456,8 @@ pub fn read_members<S: Store>(
     now: UnixMillis,
     key: &[u8],
 ) -> Result<Vec<Vec<u8>>, ErrorReply> {
-    store.rmw_mut(db, key, now, |entry| {
-        let r = match entry {
-            RmwEntry::Vacant => Ok(Vec::new()),
-            RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
-                Some(set) => Ok(set.members()),
-                None => Err(ErrorReply::wrong_type()),
-            },
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        RmwStep {
-            action: RmwAction::Keep,
-            expire: ExpireWrite::Unchanged,
-            reply: r,
-        }
-    })
+    let set = look_at(store, db, now, key, ValueRef::as_set)?;
+    Ok(set.map_or_else(Vec::new, SetValue::members))
 }
 
 /// The set-algebra operation requested.
@@ -875,24 +752,22 @@ pub fn cmd_sscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     let Some(cursor) = ScanCursor::from_token(&req.args[2]) else {
         return Value::error(ErrorReply::invalid_cursor());
     };
-    let options = ScanOptions::parse(&req.args[3..], Scanned::Members);
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(scan_reply(ScanCursor::START, Vec::new())),
-        RmwEntry::OccupiedMut(mut o) => match (o.as_set_mut(), options) {
-            (None, _) => wrong_type(),
-            (_, Err(error)) => keep(Value::error(error)),
-            (Some(set), Ok(options)) => {
-                let mut found = Vec::new();
-                let next = set.scan(cursor, options.count, &mut |member| {
-                    if options.matches(member) {
-                        found.push(bulk(member.to_vec()));
-                    }
-                });
-                keep(scan_reply(next, found))
-            }
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+    let set = match look_at(store, db, now, &req.args[1], ValueRef::as_set) {
+        Ok(Some(set)) => set,
+        Ok(None) => return scan_reply(ScanCursor::START, Vec::new()),
+        Err(error) => return Value::error(error),
+    };
+    let options = match ScanOptions::parse(&req.args[3..], Scanned::Members) {
+        Ok(options) => options,
+        Err(error) => return Value::error(error),
+    };
+    let mut found = Vec::new();
+    let next = set.scan(cursor, options.count, &mut |member| {
+        if options.matches(member) {
+            found.push(bulk(member.to_vec()));
+        }
+    });
+    scan_reply(next, found)
 }
 
 #[cfg(test)]

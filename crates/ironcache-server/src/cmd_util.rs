@@ -4,7 +4,24 @@
 //! modules do not each re-roll case-folding and integer parsing.
 
 use ironcache_protocol::ErrorReply;
+use ironcache_storage::{Store, UnixMillis, ValueRef};
 use std::collections::HashMap;
+
+/// What is at `key`, for a command that changes nothing. `kind` says what it has to be:
+/// [`ValueRef::as_set`], for example. This is `None` if there is nothing, and WRONGTYPE if it is
+/// something else.
+pub(crate) fn look_at<'s, S: Store, T>(
+    store: &'s mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    kind: impl FnOnce(ValueRef<'s>) -> Option<T>,
+) -> Result<Option<T>, ErrorReply> {
+    let Some(value) = store.read(db, key, now) else {
+        return Ok(None);
+    };
+    kind(value).map(Some).ok_or_else(ErrorReply::wrong_type)
+}
 
 /// The most memory a reply may take in which elements of a collection come up more than once
 /// (`SRANDMEMBER key -100`). How many the client gets has nothing to do with how much data there is, so

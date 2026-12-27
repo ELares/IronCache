@@ -30,8 +30,7 @@
 //! emit the compact forms as a size optimization; out of scope here.) DUMP of a LIST likewise emits its
 //! PLAIN `RDB_TYPE_LIST` form, and this needs NO listpack writer: redis's RESTORE fully loads the plain
 //! list (reading the length as an element count, pushing each RDB string to the tail, then
-//! auto-converting the encoding), so the plain form is always redis-loadable. DUMP of the STREAM type
-//! is not yet emitted.
+//! auto-converting the encoding), so the plain form is always redis-loadable. (There is no STREAM type.)
 //!
 //! RESTORE (decode) additionally accepts the SET type in all three RDB encodings -- the plain
 //! `RDB_TYPE_SET`, the `RDB_TYPE_SET_INTSET`, and the `RDB_TYPE_SET_LISTPACK` -- the HASH type in
@@ -74,7 +73,7 @@ use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
-    DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+    ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
 
 use crate::cmd_hash::{HashView, read_hash};
@@ -872,68 +871,33 @@ fn deserialize_list(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
 // The commands.
 // ---------------------------------------------------------------------------
 
-/// `DUMP key` -> the serialized value as a bulk string, or the null bulk string for a missing key.
-/// Serializes the STRING type (an HLL is a string, so it works too) and the SET / HASH / ZSET / LIST
-/// aggregate types in their plain RDB forms (a hash with its field deadlines); DUMP of a STREAM is still
-/// a typed "unsupported" error rather than a wrong blob (a tracked follow-up). DUMP has no WRONGTYPE (it
-/// serializes whatever type is present). READ-ONLY: a STRING serializes straight from the read view, and a collection is read
-/// through the typed mutable view with [`RmwAction::Keep`] (the established read-via-`rmw_mut`
-/// pattern), so no write / dirty / replication happens. A hash is read like by HGETALL: fields whose time
-/// is up are removed and not in the blob, and if there is nothing else, there is no such key.
+/// `DUMP key` -> the serialized value as a bulk string, or the null bulk string for a missing key. (An
+/// HLL is a string, so it works too.) There is no WRONGTYPE: whatever is there is serialized, the
+/// collections in their plain RDB forms, and a hash with the deadlines of its fields.
+///
+/// READ-ONLY. A hash is read like by HGETALL: fields whose time is up are removed and not in the blob, and
+/// if there is nothing else, there is no such key.
 pub fn cmd_dump<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("dump"));
     }
     let key = &req.args[1];
-    // A STRING (and thus an HLL) serializes directly from the read view's bytes, unchanged from the
-    // original string-only path; a missing key is the null bulk. The collection accessors live only on
-    // the typed MUTABLE view (`OccupiedEntryMut` carries no string-bytes accessor), so a NON-string
-    // value falls through to the `rmw_mut` read below. The read borrow ends before that call.
-    let data_type = match store.read(db, key, now) {
-        None => return Value::Null,
-        Some(v) if v.data_type() == DataType::String => {
-            return Value::BulkString(Some(Bytes::from(serialize_string(v.as_bytes()))));
-        }
-        Some(v) => v.data_type(),
+    let Some(value) = store.read(db, key, now) else {
+        return Value::Null;
     };
-    if data_type == DataType::Hash {
+    let blob = if let Some(set) = value.as_set() {
+        serialize_set(&set.members())
+    } else if let Some(zset) = value.as_zset() {
+        serialize_zset(&zset.members_with_scores())
+    } else if let Some(list) = value.as_list() {
+        // From the head to the tail, which is how they are in the blob too.
+        serialize_list(&list.range(0, -1))
+    } else if value.as_hash().is_some() {
         return read_hash(store, db, now, key, dump_hash);
-    }
-    // A collection: read its contents through the typed mutable view and encode the matching plain RDB
-    // form. `Keep` means no mutation, so this is a pure read despite using `rmw_mut`.
-    store.rmw_mut(db, key, now, |entry| {
-        let reply = match entry {
-            // The store is held `&mut` for the whole command, so a value present at the `read` above is
-            // still present here (nothing runs between the two calls on this core); `Vacant` is only a
-            // defensive fallback and maps to the missing-key null.
-            RmwEntry::Vacant => Value::Null,
-            RmwEntry::OccupiedMut(mut o) => match o.data_type() {
-                DataType::Set => o.as_set_mut().map_or(Value::Null, |s| {
-                    Value::BulkString(Some(Bytes::from(serialize_set(&s.members()))))
-                }),
-                DataType::ZSet => o.as_zset_mut().map_or(Value::Null, |z| {
-                    Value::BulkString(Some(Bytes::from(serialize_zset(&z.members_with_scores()))))
-                }),
-                // A LIST reads its elements head-to-tail via `range(0, -1)` (the same whole-list read
-                // `cmd_lrange` uses) and encodes the plain `RDB_TYPE_LIST` form, which preserves that
-                // insertion order.
-                DataType::List => o.as_list_mut().map_or(Value::Null, |l| {
-                    Value::BulkString(Some(Bytes::from(serialize_list(&l.range(0, -1)))))
-                }),
-                // STREAM DUMP is not emitted yet. A STRING or a HASH here would be the impossible race
-                // noted above.
-                DataType::Stream | DataType::String | DataType::Hash => Value::error(
-                    ErrorReply::err("DUMP of this value type is not yet supported"),
-                ),
-            },
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        RmwStep {
-            action: RmwAction::Keep,
-            expire: ExpireWrite::Unchanged,
-            reply,
-        }
-    })
+    } else {
+        serialize_string(value.as_bytes())
+    };
+    Value::BulkString(Some(Bytes::from(blob)))
 }
 
 /// The DUMP reply for a hash: the null bulk string if it has no fields any more.

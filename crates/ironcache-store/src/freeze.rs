@@ -13,7 +13,7 @@
 //! accounting hook hears of them all the same ([`AccountingHook::set_held`]).
 
 use crate::hash::TableHash;
-use crate::kvobj::Entry;
+use crate::kvobj::{CollVal, Entry};
 use crate::{HashTable, ShardStore, slot_index};
 use ironcache_storage::{AccountingHook, EvictionHook};
 use std::hash::BuildHasher;
@@ -90,8 +90,12 @@ pub(crate) fn may_count(table: &Arc<HashTable<Entry>>, lent: bool) -> bool {
 ///    shares: as long as there is any `FrozenSlot`, [`Lent::any`] is set, and then it is written only
 ///    when the live table has no other holder ([`may_count`]). So no counter is mutated under the
 ///    other thread's read.
+/// 3. The shard goes on READING the table too: a command that only wants to know something borrows the
+///    value from it, a collection as well ([`ironcache_storage::Store::read`]). Then both threads have a
+///    `&` to the same thing, which is fine for bytes, and for a [`CollVal`] because it is `Sync` (the
+///    compiler checks that, below).
 ///
-/// Thus that thread has exclusive, read-only access to immutable data: no `&mut` and
+/// Thus that thread has read-only access to immutable data: no `&mut` and
 /// no free of those pointees occurs until it DROPS the `FrozenSlot`. The `Arc` refcounts themselves are
 /// atomic, so the cross-thread clone/drop is data-race-free; and dropping a `FrozenSlot` only frees
 /// pointees when its `strong_count` reached 1 (the shard has another table by then, so no datapath
@@ -116,10 +120,16 @@ pub struct FrozenSlot {
 
 // SAFETY: see the `FrozenSlot` type doc. The datapath never mutates a table that a `FrozenSlot` shares, or
 // its entries' pointees (every write copies the table first, in `fork_table`, and the usage counter is not
-// written on a table that is still shared), so handing the `Arc` to another thread grants exclusive
+// written on a table that is still shared), so handing the `Arc` to another thread grants
 // de-facto-immutable READ access. No `&mut` and no free of those pointees races that thread's reads. The
 // `Arc` refcounts are atomic, so the cross-thread move + drop is sound.
 unsafe impl Send for FrozenSlot {}
+
+/// Two threads may look at the same collection at the same time (the third point at [`FrozenSlot`]).
+const _: () = {
+    const fn by_two_threads<T: Sync>() {}
+    by_two_threads::<CollVal>();
+};
 
 impl FrozenSlot {
     /// The database that the table belongs to.

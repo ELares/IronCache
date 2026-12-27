@@ -11,16 +11,14 @@
 //! missing key (HSET/HSETNX/HINCRBY/... on a vacant key), or [`RmwAction::Delete`]
 //! when the handler knows the post-edit count is zero (e.g. HDEL that drains the last
 //! field). READ-ONLY hash commands (HGET/HMGET/HGETALL/HKEYS/HVALS/HLEN/HEXISTS/
-//! HSTRLEN/HRANDFIELD/HSCAN) also go through `rmw_mut` with [`RmwAction::Keep`] (no
-//! write, no accounting change): the typed view is the only way to read hash contents
-//! through the waist, and `Keep` leaves the value untouched.
+//! HSTRLEN/HRANDFIELD/HSCAN) only borrow the hash ([`Store::read`]).
 //!
 //! Every command gets at the hash through [`read_hash`] or [`edit_hash`]. These two make sure that
 //! no command uses or shows a field whose time is up.
 //!
 //! WRONGTYPE is checked before any mutation: a hash command on a non-hash key returns
 //! `-WRONGTYPE` with no write (the typed [`OccupiedEntryMut::as_hash_mut`] returns
-//! `None` for a non-hash, and the handler maps that to WRONGTYPE + `Keep`).
+//! `None` for a non-hash, and the handler maps that to WRONGTYPE + [`RmwAction::Keep`]).
 //!
 //! A hash is NEVER stored empty: when the last field is removed (HDEL to empty) the
 //! key is deleted (the store's empty-collection-deletes-key backstop, plus the explicit
@@ -36,7 +34,7 @@
 
 use crate::cmd_expire::{ExpireKind, resolve_expire_at};
 use crate::cmd_util::{
-    ascii_upper, count_distinct, parse_f64, parse_i64, parse_i64_strict, pick_random,
+    ascii_upper, count_distinct, look_at, parse_f64, parse_i64, parse_i64_strict, pick_random,
 };
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
@@ -44,7 +42,7 @@ use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
     EncodingThresholds, ExpireWrite, HashValue, NewValueOwned, RmwAction, RmwEntry, RmwStep,
-    ScanCursor, Store, UnixMillis,
+    ScanCursor, Store, UnixMillis, ValueRef,
 };
 
 /// A field and its value.
@@ -173,21 +171,24 @@ pub(crate) fn read_hash<S: Store>(
     answer: impl FnOnce(&HashView<'_>) -> Value,
 ) -> Value {
     let passive = store.is_passive();
+    match look_at(store, db, now, key, ValueRef::as_hash) {
+        Err(error) => return Value::error(error),
+        Ok(hash) => {
+            let is_over = hash.is_some_and(|hash| hash.may_have_expired(now));
+            if passive || !is_over {
+                let leave_out = is_over.then_some(now);
+                return answer(&HashView { hash, leave_out });
+            }
+        }
+    }
+    // Only now is something changed.
     store.rmw_mut(db, key, now, |entry| {
-        let RmwEntry::OccupiedMut(mut value) = entry else {
-            return keep(answer(&HashView {
-                hash: None,
-                leave_out: None,
-            }));
+        let removed = match entry {
+            RmwEntry::OccupiedMut(mut value) => value
+                .as_hash_mut()
+                .is_some_and(|hash| remove_expired_fields(hash, now, key, db)),
+            _ => false,
         };
-        let Some(hash) = value.as_hash_mut() else {
-            return wrong_type();
-        };
-        let removed = !passive && remove_expired_fields(hash, now, key, db);
-        let reply = answer(&HashView {
-            hash: Some(&*hash),
-            leave_out: (passive && hash.has_field_ttls()).then_some(now),
-        });
         RmwStep {
             // If that was the last field, the store deletes the key.
             action: if removed {
@@ -196,8 +197,14 @@ pub(crate) fn read_hash<S: Store>(
                 RmwAction::Keep
             },
             expire: ExpireWrite::Unchanged,
-            reply,
+            reply: (),
         }
+    });
+    look_at(store, db, now, key, ValueRef::as_hash).map_or_else(Value::error, |hash| {
+        answer(&HashView {
+            hash,
+            leave_out: None,
+        })
     })
 }
 

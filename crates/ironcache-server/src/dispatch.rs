@@ -967,7 +967,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         | b"BZMPOP" => crate::cmd_block::cmd_block_nonblocking(store, db, now, cmd, req),
         // -- List commands (PR-5) over the in-place-mutation RMW extension. Mutating
         // commands route through `rmw_mut` (OccupiedMut/Mutated) or Insert (create) /
-        // Delete (emptied); reads through `rmw_mut` with Keep. WRONGTYPE on a non-list. --
+        // Delete (emptied); reads only borrow. WRONGTYPE on a non-list. --
         b"LPUSH" => cmd_list::cmd_lpush(store, db, now, req),
         b"RPUSH" => cmd_list::cmd_rpush(store, db, now, req),
         b"LPUSHX" => cmd_list::cmd_lpushx(store, db, now, req),
@@ -989,7 +989,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"LMPOP" => cmd_list::cmd_lmpop(store, db, now, req),
         // -- Hash commands (PR-6) over the in-place-mutation RMW extension. Mutating
         // commands route through `rmw_mut` (OccupiedMut/Mutated) or Insert (create) /
-        // Delete (emptied); reads through `rmw_mut` with Keep. WRONGTYPE on a non-hash.
+        // Delete (emptied); reads only borrow. WRONGTYPE on a non-hash.
         // HRANDFIELD's randomness enters through the Env RNG seam (the caller draws the
         // seed here, like RANDOMKEY). --
         b"HSET" => cmd_hash::cmd_hset(store, db, now, req),
@@ -1029,7 +1029,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"HSCAN" => cmd_hash::cmd_hscan(store, db, now, req),
         // -- Set commands (PR-7) over the in-place-mutation RMW extension. Mutating
         // commands route through `rmw_mut` (OccupiedMut/Mutated) or Insert (create) /
-        // Delete (emptied); reads through `rmw_mut` with Keep. WRONGTYPE on a non-set; a
+        // Delete (emptied); reads only borrow. WRONGTYPE on a non-set; a
         // MISSING source key is treated as an EMPTY set for the read/algebra commands.
         // SPOP/SRANDMEMBER randomness enters through the Env RNG seam (the caller draws the
         // seed here, like HRANDFIELD/RANDOMKEY). The multi-key reads (SINTER/...) and the *STORE

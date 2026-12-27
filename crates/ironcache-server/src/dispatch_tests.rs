@@ -5486,6 +5486,25 @@ fn sort_sorts_sets_and_zsets() {
     );
 }
 
+/// What a `SORT` stores does not depend on the order in which a set has its members, even if it is not to sort
+/// them.
+#[test]
+fn the_members_of_a_set_are_stored_in_order() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    for (command, expected) in [
+        ("SADD set b c a", "3"),
+        ("SORT set BY nosort", "[b c a]"),
+        ("SORT set BY nosort STORE list", "3"),
+        ("LRANGE list 0 -1", "[a b c]"),
+    ] {
+        let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        let reply = run_on(&c, &mut s, &mut st, UnixMillis(1_000), &words);
+        assert_eq!(text(&reply), expected, "{command}");
+    }
+}
+
 #[test]
 fn sort_by_get_and_store() {
     let c = ctx(None);

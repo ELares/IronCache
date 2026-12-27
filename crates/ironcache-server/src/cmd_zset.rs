@@ -10,13 +10,11 @@
 //! the edit emptied the zset), or [`RmwAction::Insert`] to create the zset on a missing
 //! key (ZADD/ZINCRBY/*STORE on a vacant key), or [`RmwAction::Delete`] when the handler
 //! knows the post-edit count is zero (e.g. ZREM/ZPOPMIN that drains the last member).
-//! READ-ONLY zset commands also go through `rmw_mut` with [`RmwAction::Keep`] (no write,
-//! no accounting change): the typed view is the only way to read zset contents through
-//! the waist, and `Keep` leaves the value untouched.
+//! READ-ONLY zset commands only borrow the zset ([`Store::read`]).
 //!
 //! WRONGTYPE is checked before any mutation: a zset command on a non-zset key returns
 //! `-WRONGTYPE` with no write (the typed [`OccupiedEntryMut::as_zset_mut`] returns `None`
-//! for a non-zset, and the handler maps that to WRONGTYPE + `Keep`). A MISSING key is
+//! for a non-zset, and the handler maps that to WRONGTYPE + [`RmwAction::Keep`]). A MISSING key is
 //! treated as an EMPTY zset for the read/range commands, matching Redis.
 //!
 //! A zset is NEVER stored empty: when the last member is removed (ZREM/ZPOPMIN/
@@ -58,7 +56,7 @@
 use crate::cmd_keyspace::remove_key;
 use crate::cmd_set::parse_limit;
 use crate::cmd_util::{
-    ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_random,
+    ascii_upper, look_at, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_random,
 };
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
@@ -66,7 +64,7 @@ use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
 use ironcache_storage::{
     ExpireWrite, IncrOutcome, LexBound, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor,
-    ScoreBound, Store, UnixMillis, ZAddFlags, ZSetValue,
+    ScoreBound, Store, UnixMillis, ValueRef, ZAddFlags, ZSetValue,
 };
 use std::collections::BTreeMap;
 
@@ -407,15 +405,10 @@ pub fn cmd_zscore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("zscore"));
     }
-    let member = req.args[2].clone();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Null),
-        RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-            // ZSCORE replies the score as a Double (RESP3 `,`; RESP2 bulk), nil if absent.
-            Some(zset) => keep(zset.score(&member).map_or(Value::Null, score_double)),
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(Value::error, |zset| {
+        // ZSCORE replies the score as a Double (RESP3 `,`; RESP2 bulk), nil if absent.
+        let found = zset.and_then(|zset| zset.score(&req.args[2]));
+        found.map_or(Value::Null, score_double)
     })
 }
 
@@ -425,24 +418,14 @@ pub fn cmd_zmscore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("zmscore"));
     }
-    let members: Vec<Bytes> = req.args[2..].to_vec();
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Array(Some(
-            members.iter().map(|_| Value::Null).collect(),
-        ))),
-        RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-            Some(zset) => {
-                // ZMSCORE replies each score as a Double (RESP3 `,`; RESP2 bulk), nil if
-                // the member is absent.
-                let out: Vec<Value> = members
-                    .iter()
-                    .map(|m| zset.score(m).map_or(Value::Null, score_double))
-                    .collect();
-                keep(Value::Array(Some(out)))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(Value::error, |zset| {
+        // ZMSCORE replies each score as a Double (RESP3 `,`; RESP2 bulk), nil if
+        // the member is absent.
+        let look_up = |member: &Bytes| {
+            let found = zset.and_then(|zset| zset.score(member));
+            found.map_or(Value::Null, score_double)
+        };
+        Value::Array(Some(req.args[2..].iter().map(look_up).collect()))
     })
 }
 
@@ -451,13 +434,8 @@ pub fn cmd_zcard<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("zcard"));
     }
-    store.rmw_mut(db, &req.args[1], now, |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-            Some(zset) => keep(Value::Integer(zset.len() as i64)),
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(Value::error, |zset| {
+        Value::Integer(zset.map_or(0, |zset| zset.len() as i64))
     })
 }
 
@@ -484,30 +462,19 @@ fn rank_generic<S: Store>(
     } else {
         false
     };
-    let member = req.args[2].clone();
-    let nothing = if with_score {
-        Value::Array(None)
-    } else {
-        Value::Null
-    };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(nothing),
-        RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-            Some(z) => {
-                let r = z.rank(&member, rev);
-                let s = z.score(&member);
-                keep(match r {
-                    None => nothing,
-                    Some(rank) if with_score => Value::Array(Some(vec![
-                        Value::Integer(rank as i64),
-                        Value::Double(s.unwrap_or(0.0)),
-                    ])),
-                    Some(rank) => Value::Integer(rank as i64),
-                })
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    let member = &req.args[2];
+    look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(Value::error, |zset| {
+        let rank = zset.and_then(|zset| zset.rank(member, rev));
+        let rank = rank.map(|rank| Value::Integer(rank as i64));
+        if !with_score {
+            return rank.unwrap_or(Value::Null);
+        }
+        let its_score = zset.and_then(|zset| zset.score(member));
+        // Without the member this is a nil array.
+        Value::Array(
+            rank.zip(its_score.map(Value::Double))
+                .map(|(rank, its_score)| vec![rank, its_score]),
+        )
     })
 }
 
@@ -681,13 +648,8 @@ pub fn cmd_zcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     ) else {
         return Value::error(ErrorReply::min_or_max_not_a_float());
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-            Some(zset) => keep(Value::Integer(zset.count_by_score(min, max) as i64)),
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(Value::error, |zset| {
+        Value::Integer(zset.map_or(0, |zset| zset.count_by_score(min, max) as i64))
     })
 }
 
@@ -701,13 +663,8 @@ pub fn cmd_zlexcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Re
     else {
         return Value::error(ErrorReply::min_or_max_not_valid_string_range());
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-            Some(zset) => keep(Value::Integer(zset.count_by_lex(&min, &max) as i64)),
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(Value::error, |zset| {
+        Value::Integer(zset.map_or(0, |zset| zset.count_by_lex(&min, &max) as i64))
     })
 }
 
@@ -744,28 +701,21 @@ fn eval_range<S: Store>(
     db: u32,
     now: UnixMillis,
     key: &[u8],
-    spec: RangeSpec,
+    spec: &RangeSpec,
 ) -> Value {
-    store.rmw_mut(db, key, now, move |entry| match entry {
-        RmwEntry::Vacant => keep(members_reply(Vec::new(), spec.with_scores)),
-        RmwEntry::OccupiedMut(mut o) => {
-            let Some(zset) = o.as_zset_mut() else {
-                return wrong_type();
-            };
-            let pairs: Vec<(Vec<u8>, f64)> = match &spec.kind {
-                RangeKind::Rank(s, e) => zset.range_by_rank(*s, *e, spec.rev),
-                RangeKind::Score(min, max) => zset.range_by_score(*min, *max, spec.rev, spec.limit),
-                RangeKind::Lex(min, max) => zset
-                    .range_by_lex(min, max, spec.rev, spec.limit)
-                    .into_iter()
-                    // Lex ranges never carry scores in the reply, but WITHSCORES is
-                    // illegal with BYLEX (rejected at parse); fill 0.0 defensively.
-                    .map(|m| (m, 0.0))
-                    .collect(),
-            };
-            keep(members_reply(pairs, spec.with_scores))
-        }
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, key, ValueRef::as_zset).map_or_else(Value::error, |zset| {
+        let range = |zset: &dyn ZSetValue| match &spec.kind {
+            RangeKind::Rank(s, e) => zset.range_by_rank(*s, *e, spec.rev),
+            RangeKind::Score(min, max) => zset.range_by_score(*min, *max, spec.rev, spec.limit),
+            RangeKind::Lex(min, max) => zset
+                .range_by_lex(min, max, spec.rev, spec.limit)
+                .into_iter()
+                // Lex ranges never carry scores in the reply, but WITHSCORES is
+                // illegal with BYLEX (rejected at parse); fill 0.0 defensively.
+                .map(|m| (m, 0.0))
+                .collect(),
+        };
+        members_reply(zset.map_or_else(Vec::new, range), spec.with_scores)
     })
 }
 
@@ -845,7 +795,7 @@ pub fn cmd_zrange<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
         db,
         now,
         &req.args[1],
-        RangeSpec {
+        &RangeSpec {
             kind,
             rev,
             limit,
@@ -871,7 +821,7 @@ pub fn cmd_zrevrange<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Re
         db,
         now,
         &req.args[1],
-        RangeSpec {
+        &RangeSpec {
             kind: RangeKind::Rank(start, stop),
             rev: true,
             limit: None,
@@ -946,7 +896,7 @@ fn rangebyscore_generic<S: Store>(
         db,
         now,
         &req.args[1],
-        RangeSpec {
+        &RangeSpec {
             kind: RangeKind::Score(min, max),
             rev,
             limit,
@@ -1021,7 +971,7 @@ fn rangebylex_generic<S: Store>(
         db,
         now,
         &req.args[1],
-        RangeSpec {
+        &RangeSpec {
             kind: RangeKind::Lex(min, max),
             rev,
             limit,
@@ -1216,17 +1166,14 @@ pub fn cmd_zrandmember<S: Store>(
     } else {
         false
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(match count {
-            None => Value::Null,
-            Some(_) => Value::Array(Some(Vec::new())),
-        }),
-        RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-            Some(zset) => keep(zrandmember_reply(zset, count, with_scores, seed)),
-            None => wrong_type(),
+    look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(
+        Value::error,
+        |zset| match (zset, count) {
+            (Some(zset), _) => zrandmember_reply(zset, count, with_scores, seed),
+            (None, None) => Value::Null,
+            (None, Some(_)) => Value::Array(Some(Vec::new())),
         },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+    )
 }
 
 /// The reply to ZRANDMEMBER with this `count`. `seed` stands for the random numbers.
@@ -1267,25 +1214,23 @@ pub fn cmd_zscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     let Some(cursor) = ScanCursor::from_token(&req.args[2]) else {
         return Value::error(ErrorReply::invalid_cursor());
     };
-    let options = ScanOptions::parse(&req.args[3..], Scanned::Members);
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(scan_reply(ScanCursor::START, Vec::new())),
-        RmwEntry::OccupiedMut(mut o) => match (o.as_zset_mut(), options) {
-            (None, _) => wrong_type(),
-            (_, Err(error)) => keep(Value::error(error)),
-            (Some(zset), Ok(options)) => {
-                let mut found = Vec::new();
-                let next = zset.scan(cursor, options.count, &mut |member, score| {
-                    if options.matches(member) {
-                        found.push(bulk(member.to_vec()));
-                        found.push(score_bulk(score));
-                    }
-                });
-                keep(scan_reply(next, found))
-            }
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-    })
+    let zset = match look_at(store, db, now, &req.args[1], ValueRef::as_zset) {
+        Ok(Some(zset)) => zset,
+        Ok(None) => return scan_reply(ScanCursor::START, Vec::new()),
+        Err(error) => return Value::error(error),
+    };
+    let options = match ScanOptions::parse(&req.args[3..], Scanned::Members) {
+        Ok(options) => options,
+        Err(error) => return Value::error(error),
+    };
+    let mut found = Vec::new();
+    let next = zset.scan(cursor, options.count, &mut |member, score| {
+        if options.matches(member) {
+            found.push(bulk(member.to_vec()));
+            found.push(score_bulk(score));
+        }
+    });
+    scan_reply(next, found)
 }
 
 // ===========================================================================
@@ -1423,32 +1368,21 @@ impl RangeToStore {
             rev,
             limit,
         } = self;
-        store.rmw_mut(db, key, now, |entry| {
-            let r = match entry {
-                RmwEntry::Vacant => Ok(Vec::new()),
-                RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-                    Some(zset) => Ok(match kind {
-                        RangeKind::Rank(s, e) => zset.range_by_rank(*s, *e, rev),
-                        RangeKind::Score(min, max) => zset.range_by_score(*min, *max, rev, limit),
-                        // This one comes without the scores, so look them up.
-                        RangeKind::Lex(min, max) => zset
-                            .range_by_lex(min, max, rev, limit)
-                            .into_iter()
-                            .map(|m| {
-                                let s = zset.score(&m).unwrap_or(0.0);
-                                (m, s)
-                            })
-                            .collect(),
-                    }),
-                    None => Err(ErrorReply::wrong_type()),
-                },
-                RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-            };
-            RmwStep {
-                action: RmwAction::Keep,
-                expire: ExpireWrite::Unchanged,
-                reply: r,
-            }
+        let Some(zset) = look_at(store, db, now, key, ValueRef::as_zset)? else {
+            return Ok(Vec::new());
+        };
+        Ok(match kind {
+            RangeKind::Rank(s, e) => zset.range_by_rank(*s, *e, rev),
+            RangeKind::Score(min, max) => zset.range_by_score(*min, *max, rev, limit),
+            // This one comes without the scores, so look them up.
+            RangeKind::Lex(min, max) => zset
+                .range_by_lex(min, max, rev, limit)
+                .into_iter()
+                .map(|m| {
+                    let s = zset.score(&m).unwrap_or(0.0);
+                    (m, s)
+                })
+                .collect(),
         })
     }
 }
@@ -1517,27 +1451,14 @@ pub fn read_agg_source<S: Store>(
     now: UnixMillis,
     key: &[u8],
 ) -> Result<Vec<ScoredMember>, ErrorReply> {
-    store.rmw_mut(db, key, now, |entry| {
-        let r = match entry {
-            RmwEntry::Vacant => Ok(Vec::new()),
-            RmwEntry::OccupiedMut(mut o) => {
-                if let Some(zset) = o.as_zset_mut() {
-                    Ok(zset.members_with_scores())
-                } else if let Some(set) = o.as_set_mut() {
-                    // Redis: a SET source counts each member with score 1.0.
-                    Ok(set.members().into_iter().map(|m| (m, 1.0)).collect())
-                } else {
-                    Err(ErrorReply::wrong_type())
-                }
-            }
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        RmwStep {
-            action: RmwAction::Keep,
-            expire: ExpireWrite::Unchanged,
-            reply: r,
-        }
-    })
+    let Some(value) = store.read(db, key, now) else {
+        return Ok(Vec::new());
+    };
+    if let Some(zset) = value.as_zset() {
+        return Ok(zset.members_with_scores());
+    }
+    let set = value.as_set().ok_or_else(ErrorReply::wrong_type)?;
+    Ok(set.members().into_iter().map(|m| (m, 1.0)).collect())
 }
 
 /// Combine two scores under the aggregate function. SUM coerces a NaN result to 0, matching
@@ -2522,9 +2443,36 @@ mod tests {
             0
         );
         assert!(!s.contains(0, b"dst2", NOW), "empty result deletes dst");
+        // The scores come along, whatever the range goes by.
+        for range in [
+            &[&b"1"[..], b"-1"][..],
+            &[b"2", b"3", b"BYSCORE"],
+            &[b"[b", b"+", b"BYLEX"],
+        ] {
+            let command = [&[&b"ZRANGESTORE"[..], b"dst3", b"src"][..], range].concat();
+            assert_eq!(int(&cmd_zrangestore(&mut s, 0, NOW, &req(&command))), 2);
+            let all = req(&[b"ZRANGE", b"dst3", b"0", b"-1", b"WITHSCORES"]);
+            assert_eq!(
+                pairs(&cmd_zrange(&mut s, 0, NOW, &all)),
+                vec![("b".to_owned(), 2.0), ("c".to_owned(), 3.0)]
+            );
+        }
     }
 
     // ---- Aggregations: ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE + WEIGHTS + AGGREGATE. ----
+
+    #[test]
+    fn the_members_of_a_set_count_as_one() {
+        let mut s = test_store();
+        zadd(&mut s, &[b"ZADD", b"z", b"5", b"a"]);
+        let members_of_a_set = req(&[b"SADD", b"set", b"a", b"b"]);
+        crate::cmd_set::cmd_sadd(&mut s, 0, NOW, &members_of_a_set);
+        let both = req(&[b"ZUNION", b"2", b"z", b"set", b"WITHSCORES"]);
+        assert_eq!(
+            pairs(&cmd_zunion(&mut s, 0, NOW, &both)),
+            vec![("b".to_owned(), 1.0), ("a".to_owned(), 6.0)]
+        );
+    }
 
     #[test]
     fn zunionstore_weights_aggregate_and_empty_deletes() {
@@ -2871,6 +2819,16 @@ mod tests {
             .is_some()
         );
         assert_eq!(int(&cmd_zcard(&mut s, 0, NOW, &req(&[b"ZCARD", b"z"]))), 3);
+        // Of nothing it is nil, and with a count an empty list.
+        for (words, expected) in [
+            (&[&b"ZRANDMEMBER"[..], b"none"][..], Value::Null),
+            (
+                &[b"ZRANDMEMBER", b"none", b"3"],
+                Value::Array(Some(Vec::new())),
+            ),
+        ] {
+            assert_eq!(cmd_zrandmember(&mut s, 0, SEED, NOW, &req(words)), expected);
+        }
     }
 
     // ---- WITHSCORES RESP2 flat vs RESP3 nested-pairs (encode in both modes). ----
