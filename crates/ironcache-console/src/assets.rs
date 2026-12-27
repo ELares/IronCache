@@ -342,7 +342,7 @@ mod tests {
             "id=\"section-persistence\"",
             "id=\"persistence-save\"",
             "data-section=\"persistence\"",
-            // Cluster rebalance dry-run card (#361) + the APPLY arm (#371, destructive: typed confirm).
+            // Cluster rebalance dry-run card (#361) + APPLY (#371, destructive: typed confirm).
             "id=\"rebalance-load\"",
             "id=\"rebalance-body\"",
             "id=\"rebalance-summary\"",
@@ -357,7 +357,7 @@ mod tests {
             "id=\"meet-add\"",
             "id=\"forget-node-id\"",
             "id=\"forget-remove\"",
-            // Cluster slot migration / FLIP (#361, CLUSTER SETSLOT).
+            // Cluster slot migration (#361, CLUSTER SETSLOT).
             "id=\"setslot-slot\"",
             "id=\"setslot-action\"",
             "id=\"setslot-node-id\"",

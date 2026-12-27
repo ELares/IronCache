@@ -366,8 +366,8 @@ pub(crate) mod tests {
         shows("");
         let map = ctx.cluster.as_ref().unwrap();
         map.give_slots(&[42], REPLICA).unwrap();
-        map.move_slots(&[42], None, PRIMARY).unwrap();
-        map.move_slots(&[7], None, REPLICA).unwrap();
+        map.move_slots(&[(&[42], None, PRIMARY)]).unwrap();
+        map.move_slots(&[(&[7], None, REPLICA)]).unwrap();
         let other =
             format!("\"peer_id\":\"{REPLICA}\",\"peer_host\":\"10.0.0.5\",\"peer_port\":7005");
         shows(&format!(

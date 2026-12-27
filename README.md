@@ -121,7 +121,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 - **Online slot migration**: the new node copies a slot while the old one goes on serving
   all its keys, so no client is sent back and forth (`-ASK`). When it has everything, the old
   node holds up its clients for some milliseconds, and a single committed entry gives the slot
-  away: no confirmed write is lost, and there is exactly one owner at any time.
+  away: no confirmed write is lost, and there is exactly one owner at any time. One command
+  (`CLUSTER REBALANCE APPLY`) divides all slots evenly after a new node has joined.
 - **Turnkey formation**: in raft mode a fresh cluster auto-applies its static
   topology (node table + slot ownership) through the log and reaches
   `cluster_state:ok` with no operator `CLUSTER MEET` / `ADDSLOTS`; the auto-apply is

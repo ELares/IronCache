@@ -973,10 +973,10 @@ mod tests {
             shard.map.give_slots(&[0, 11298], REPLICA).unwrap();
             let (a, b, c) = (15495, 3300, 7365);
             shard.map.set_committed_epoch(6);
-            shard.map.move_slots(&[a, b], None, REPLICA).unwrap();
+            shard.map.move_slots(&[(&[a, b], None, REPLICA)]).unwrap();
             // This is another move than the one that the copy is for.
             shard.map.set_committed_epoch(8);
-            shard.map.move_slots(&[c], None, REPLICA).unwrap();
+            shard.map.move_slots(&[(&[c], None, REPLICA)]).unwrap();
             // What was here of the slots that come is worth nothing.
             for key in ["b", "c", "d"] {
                 write(&shard, key);
@@ -1007,7 +1007,7 @@ mod tests {
             assert_eq!(held(&shard), ["a=1", "b=2", "c=0", "d=0"]);
             // Somebody has called this one off, and has begun again at once.
             shard.map.keep_slots(&[b]);
-            shard.map.move_slots(&[b], None, REPLICA).unwrap();
+            shard.map.move_slots(&[(&[b], None, REPLICA)]).unwrap();
             source.send(&[gone("b"), complete(5)]).await;
             source.until_closed().await;
             timeout(LONG, copying).await.unwrap().unwrap();

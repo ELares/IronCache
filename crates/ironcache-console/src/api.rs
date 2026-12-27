@@ -1259,7 +1259,7 @@ const OPENAPI_JSON: &str = r##"{
       "get": {
         "summary": "Cluster rebalance DRY-RUN plan: per-node current vs balanced target slots + signed move (ADMIN, read-only). #361 over engine CLUSTER REBALANCE DRYRUN.",
         "responses": {
-          "200": { "description": "The per-node plan + rollup (dry_run is always true; the engine refuses APPLY).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RebalancePlanResponse" } } } },
+          "200": { "description": "The per-node plan + rollup (dry_run is always true).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RebalancePlanResponse" } } } },
           "403": { "description": "Admin tier required.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "502": { "description": "Node error, cluster support disabled, or an unexpected reply.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
         }
@@ -1279,10 +1279,10 @@ const OPENAPI_JSON: &str = r##"{
     },
     "/api/cluster/rebalance": {
       "post": {
-        "summary": "Arm a planned rebalance: CLUSTER REBALANCE APPLY (ADMIN, MUTATING). The nodes that get the planned slots begin to copy them; does NOT flip ownership. Requires confirm=REBALANCE. #361 over engine #371.",
+        "summary": "Begin a planned rebalance: CLUSTER REBALANCE APPLY (ADMIN, MUTATING). The nodes that get the planned slots copy them, and then the old ones give them away; the reply does not wait for that. Requires confirm=REBALANCE. #361 over engine #371.",
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RebalanceApplyBody" } } } },
         "responses": {
-          "200": { "description": "The rebalance migrations were armed (committed).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
+          "200": { "description": "The nodes have agreed on it, and the slots are on their way.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
           "400": { "description": "Missing / wrong confirmation token.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "403": { "description": "Admin tier required.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "502": { "description": "The node refused (e.g. cluster support disabled, no leader) or is unreachable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
@@ -1315,10 +1315,10 @@ const OPENAPI_JSON: &str = r##"{
     },
     "/api/cluster/setslot": {
       "post": {
-        "summary": "Online-migration / slot FLIP: CLUSTER SETSLOT slot {NODE|MIGRATING|IMPORTING} node-id, or slot STABLE (ADMIN, DESTRUCTIVE). confirm must echo the slot. #361.",
+        "summary": "Move one slot with its keys: CLUSTER SETSLOT slot {MIGRATING|IMPORTING|NODE} node-id, or keep it: slot STABLE (ADMIN, DESTRUCTIVE). NODE waits until the slot is there. confirm must echo the slot. #361.",
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SetslotBody" } } } },
         "responses": {
-          "200": { "description": "The slot transition was applied.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
+          "200": { "description": "The slot is on its way (MIGRATING, IMPORTING), is there (NODE), or stays (STABLE).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
           "400": { "description": "Out-of-range slot, unknown action, missing node_id, or confirm does not echo the slot.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "403": { "description": "Admin tier required.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "502": { "description": "The node refused the transition (unknown node, etc.) or is unreachable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }

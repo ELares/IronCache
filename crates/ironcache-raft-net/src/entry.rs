@@ -9,6 +9,7 @@
 
 use ironcache_raft::{
     Claim, ConfigCmd, EntryPayload, FoundingNode, LogEntry, Members, MembershipChange, NodeId,
+    SlotMove,
 };
 
 // Payload discriminants (the `EntryPayload` variant tag).
@@ -148,6 +149,18 @@ fn put_founding_nodes(out: &mut Vec<u8>, nodes: &[FoundingNode]) {
     }
 }
 
+fn put_moves(out: &mut Vec<u8>, moves: &[SlotMove]) {
+    put_u64(out, moves.len() as u64);
+    for its in moves {
+        put_slots(out, &its.slots);
+        out.push(u8::from(its.from.is_some()));
+        if let Some(from) = &its.from {
+            put_str(out, from);
+        }
+        put_str(out, &its.to);
+    }
+}
+
 /// How many slots there are, then each of them.
 fn put_slots(out: &mut Vec<u8>, slots: &[u16]) {
     put_u64(out, slots.len() as u64);
@@ -240,14 +253,7 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             put_u64(out, *run);
             put_u64(out, *patience);
         }
-        ConfigCmd::MoveSlots { slots, from, to } => {
-            put_slots(out, slots);
-            out.push(u8::from(from.is_some()));
-            if let Some(from) = from {
-                put_str(out, from);
-            }
-            put_str(out, to);
-        }
+        ConfigCmd::MoveSlots { moves } => put_moves(out, moves),
         ConfigCmd::HandOverSlots {
             slots,
             from,
@@ -439,6 +445,23 @@ fn get_founding_nodes(cur: &mut Cursor<'_>) -> Option<Vec<FoundingNode>> {
     Some(nodes)
 }
 
+/// The inverse of [`put_moves`].
+fn get_moves(cur: &mut Cursor<'_>) -> Option<Vec<SlotMove>> {
+    let mut moves = Vec::new();
+    for _ in 0..cur.u64()? {
+        moves.push(SlotMove {
+            slots: get_slots(cur)?,
+            from: if cur.bool()? {
+                Some(cur.string()?)
+            } else {
+                None
+            },
+            to: cur.string()?,
+        });
+    }
+    Some(moves)
+}
+
 /// The inverse of [`put_slots`].
 fn get_slots(cur: &mut Cursor<'_>) -> Option<Vec<u16>> {
     let count = usize::try_from(cur.u64()?).ok()?;
@@ -510,13 +533,7 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
             new_primary: cur.string()?,
         }),
         CFG_MOVE_SLOTS => Some(ConfigCmd::MoveSlots {
-            slots: get_slots(cur)?,
-            from: if cur.bool()? {
-                Some(cur.string()?)
-            } else {
-                None
-            },
-            to: cur.string()?,
+            moves: get_moves(cur)?,
         }),
         CFG_KEEP_SLOTS => Some(ConfigCmd::KeepSlots {
             slots: get_slots(cur)?,
@@ -797,19 +814,24 @@ pub(crate) mod tests {
                 term: 12,
                 index: 35,
                 payload: EntryPayload::Config(ConfigCmd::MoveSlots {
-                    slots: vec![16_383, 0, 77],
-                    from: Some("d".repeat(40)),
-                    to: "e".repeat(40),
+                    moves: vec![
+                        SlotMove {
+                            slots: vec![16_383, 0, 77],
+                            from: Some("d".repeat(40)),
+                            to: "e".repeat(40),
+                        },
+                        SlotMove {
+                            slots: vec![],
+                            from: None,
+                            to: "f".repeat(40),
+                        },
+                    ],
                 }),
             },
             LogEntry {
                 term: 12,
                 index: 36,
-                payload: EntryPayload::Config(ConfigCmd::MoveSlots {
-                    slots: vec![],
-                    from: None,
-                    to: "f".repeat(40),
-                }),
+                payload: EntryPayload::Config(ConfigCmd::MoveSlots { moves: vec![] }),
             },
             LogEntry {
                 term: 12,
@@ -864,8 +886,8 @@ pub(crate) mod tests {
             (31, 1817, 0x2efa_d382),
             (33, 2006, 0x2e66_bcab),
             (34, 2088, 0xd2cc_b71d),
-            (37, 2322, 0xa975_341d),
-            (38, 2464, 0xfde2_3a33),
+            (37, 2338, 0x8e5c_0ec2),
+            (38, 2480, 0xdd4e_bf59),
         ]
         .into_iter()
         .peekable();

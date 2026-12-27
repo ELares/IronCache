@@ -800,16 +800,16 @@
     });
   }
 
-  // POST /api/cluster/rebalance (#361 over engine #371): arm a planned rebalance
-  // (CLUSTER REBALANCE APPLY), gated by a typed confirmation. It arms MIGRATING/IMPORTING
-  // (the engine auto-copies via HA-6) but does NOT flip ownership, so it cannot lose a write.
+  // POST /api/cluster/rebalance (#361 over engine #371): begin a planned rebalance
+  // (CLUSTER REBALANCE APPLY), gated by a typed confirmation. The nodes copy the slots and
+  // hand them over by themselves, without losing a write. The reply does not wait for that.
   function triggerRebalanceApply() {
     var input = byId("rebalance-confirm");
     var status = byId("rebalance-status");
     var confirm = input ? (input.value || "").trim() : "";
     if (status) {
       status.hidden = false;
-      setText(status, "Arming rebalance...");
+      setText(status, "Beginning the rebalance...");
     }
     fetchMethod("POST", "/api/cluster/rebalance", { confirm: confirm }).then(function (r) {
       if (input) {
@@ -820,7 +820,7 @@
       }
       status.hidden = false;
       if (r.status === 200) {
-        setText(status, "Rebalance armed. Finalize each slot with SETSLOT NODE once caught up.");
+        setText(status, "The slots are on their way. Load the plan again to see what is left.");
       } else {
         // 400 = missing/wrong confirmation; 502 = the node refused (e.g. cluster disabled).
         setText(status, apiError(r, "Rebalance failed."));
@@ -903,8 +903,8 @@
   }
 
   // ----- Cluster: migrate slot (admin, destructive) ------------------------
-  // POST /api/cluster/setslot (#361): the online-migration / FLIP control. The operator
-  // entering the EXACT slot IS the confirmation; the UI echoes it as confirm.
+  // POST /api/cluster/setslot (#361): moves one slot with its keys, or calls that off. The
+  // operator entering the EXACT slot IS the confirmation; the UI echoes it as confirm.
 
   function updateSetslotGate() {
     var gate = byId("setslot-gate");

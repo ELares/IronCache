@@ -330,9 +330,9 @@ later. Then it has saved more.
 ### Slots that move
 
 A slot can move to another node while clients use it (ADR-0046). The nodes agree on that through the Raft log
-(`MoveSlots`), so all of
-them know the same: this slot is about to move to that node (`crates/ironcache-cluster/src/moves.rs`). Who has it now is
-not part of this. It is whoever owns the slot, also after a failover.
+(`MoveSlots`), so all of them know the same: this slot is about to move to that node
+(`crates/ironcache-cluster/src/moves.rs`). Who has it now is not part of this. It is whoever owns the slot, also after a
+failover. REBALANCE_APPLY.md describes the commands that begin many moves at once.
 
 The shards of the new node open connections as those of a replica do, but only for these slots
 (`crates/ironcache/src/replication/import.rs`). First they remove what they have in them, so nothing can come back

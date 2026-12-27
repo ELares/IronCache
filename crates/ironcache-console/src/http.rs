@@ -629,7 +629,7 @@ async fn dispatch_manage(
     match (method, bare) {
         // ---- cluster management (#361) ----
         // Read-only rebalance dry-run plan (the slot diff before any apply). Admin-tier
-        // via ADMIN_READ_ROUTES; the engine refuses APPLY, so this never mutates.
+        // via ADMIN_READ_ROUTES; this never mutates.
         ("GET", "/api/cluster/rebalance-plan") => manage::cluster_rebalance_plan(client).await,
         // MUTATING: trigger a bare CLUSTER FAILOVER (engine-gated to in-sync replicas).
         // Admin-tier (a write) + a typed destructive-confirmation in the body.
@@ -637,8 +637,8 @@ async fn dispatch_manage(
             Ok(b) => manage::cluster_failover(client, &b).await,
             Err(resp) => resp,
         },
-        // MUTATING: arm a planned rebalance (CLUSTER REBALANCE APPLY, #371). Destructive-confirm
-        // (`{"confirm":"REBALANCE"}`); the engine caps the moves + does not flip ownership. Admin-tier.
+        // MUTATING: begin a planned rebalance (CLUSTER REBALANCE APPLY, #371). Destructive-confirm
+        // (`{"confirm":"REBALANCE"}`). Admin-tier.
         ("POST", "/api/cluster/rebalance") => {
             match parse_body::<manage::RebalanceApplyBody>(body) {
                 Ok(b) => manage::cluster_rebalance_apply(client, &b).await,
@@ -655,7 +655,7 @@ async fn dispatch_manage(
             Ok(b) => manage::cluster_forget(client, &b).await,
             Err(resp) => resp,
         },
-        // MUTATING: the online-migration / slot-FLIP control (CLUSTER SETSLOT). Destructive:
+        // MUTATING: move one slot, or keep it where it is (CLUSTER SETSLOT). Destructive:
         // confirm must echo the slot. Admin-tier write.
         ("POST", "/api/cluster/setslot") => match parse_body::<manage::SetslotBody>(body) {
             Ok(b) => manage::cluster_setslot(client, &b).await,

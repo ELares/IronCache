@@ -10,7 +10,7 @@ use ironcache_clusterbus::PeerEndpoint;
 use ironcache_env::{Monotonic, Rng, SplitMix64, SystemEnv};
 use ironcache_raft::{
     Claim, ConfigCmd, ELECTION_TIMEOUT, Effects, FoundingNode, HEARTBEAT, MemStorage, Members,
-    MembershipChange, NodeId, RaftConfig, RaftNode, RaftStorage, StateMachine, TimerOp,
+    MembershipChange, NodeId, RaftConfig, RaftNode, RaftStorage, SlotMove, StateMachine, TimerOp,
 };
 use ironcache_runtime::TokioRuntime;
 
@@ -153,6 +153,14 @@ impl Nonsense {
         (0..self.below(4)).map(|_| self.slot()).collect()
     }
 
+    fn slot_move(&mut self) -> SlotMove {
+        SlotMove {
+            slots: self.slots(),
+            from: (self.below(2) == 0).then(|| self.name()),
+            to: self.name(),
+        }
+    }
+
     fn founding_node(&mut self) -> FoundingNode {
         FoundingNode {
             id: self.name(),
@@ -226,9 +234,7 @@ impl Nonsense {
                 slots: self.slots(),
             },
             16 => ConfigCmd::MoveSlots {
-                slots: self.slots(),
-                from: (self.below(2) == 0).then(|| self.name()),
-                to: self.name(),
+                moves: (0..self.below(4)).map(|_| self.slot_move()).collect(),
             },
             17 => ConfigCmd::KeepSlots {
                 slots: self.slots(),

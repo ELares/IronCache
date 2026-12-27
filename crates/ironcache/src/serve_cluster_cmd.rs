@@ -11,10 +11,11 @@ use crate::whole_keyspace::gather_node_keyspace;
 use bytes::Bytes;
 use ironcache_cluster::{SlotMap, SlotMutError};
 use ironcache_protocol::ErrorReply;
-use ironcache_raft::ConfigCmd;
+use ironcache_raft::{ConfigCmd, SlotMove};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_cluster::{
-    parse_config_epoch, parse_slot_list, parse_slot_ranges, parse_slot_strict, setslot_error,
+    parse_config_epoch, parse_slot_list, parse_slot_moves, parse_slot_ranges, parse_slot_strict,
+    setslot_error,
 };
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::split;
@@ -34,9 +35,12 @@ use std::time::Duration;
 /// mutator -> ConfigCmd mapping (CONTROL_PLANE.md / the HA-3e `ConfigCmd` taxonomy):
 ///   * `ADDSLOTS` / `ADDSLOTSRANGE`  -> `AddSlots { node: self_id, slots }`
 ///   * `SETSLOT <slot> NODE <id>`    -> `AddSlots { node: id, slots }` if nobody has the slot. Otherwise
-///     `MoveSlots { slots, to: id }`, and the reply comes when it has arrived
-///   * `SETSLOT <slot> MIGRATING <id>` / `IMPORTING <id>` -> `MoveSlots { slots, from, to }`
+///     `MoveSlots` to that node, and the reply comes when it has arrived
+///   * `SETSLOT <slot> MIGRATING <id>` / `IMPORTING <id>` -> `MoveSlots`
 ///   * `SETSLOT <slot> STABLE`       -> `KeepSlots { slots }`
+///   * `MIGRATESLOTS`                -> one `MoveSlots` for all of them, whichever nodes get some
+///   * `CANCELSLOTMIGRATIONS`        -> `KeepSlots { slots }` for all that are about to leave this node
+///   * `REBALANCE APPLY`             -> one `MoveSlots` for all that have to move
 ///   * `MEET <ip> <port> [bus]`      -> `AddNode { id, host, port }`, and the node becomes a member
 ///   * `FORGET <id>`                 -> `RemoveNode { id }`, and the node is no member any more
 ///   * `RECOVER`                     -> no `ConfigCmd`: this node is the only member from now on
@@ -118,6 +122,8 @@ async fn build(
             parse_slot_ranges(ranges, "cluster|delslotsrange").map(build_unassign)
         }
         (b"FLUSHSLOTS", []) => Ok(build_flushslots(ctx)),
+        (b"MIGRATESLOTS", moves) => parse_slot_moves(moves).map(build_migrate),
+        (b"CANCELSLOTMIGRATIONS", []) => build_cancel(ctx),
         // The DRYRUN / default form only shows the plan, which the home dispatch does.
         (b"REBALANCE", [mode]) if ascii_upper(mode) == b"APPLY" => build_rebalance_apply(ctx),
         // Any other subcommand (the introspection set, BUMPEPOCH, HELP, ...) is NOT a
@@ -206,8 +212,9 @@ async fn applied_here(
         }
         ConfigCmd::FailOver { to, .. } => map.primary_of(to).is_none(),
         ConfigCmd::AddSlots { node, slots } => slots.iter().all(|&slot| has_slot(map, node, slot)),
-        ConfigCmd::MoveSlots { slots, from, to } => {
-            map.may_move_slots(slots, from.as_deref(), to).is_ok() && map.are_going_to(to, slots)
+        ConfigCmd::MoveSlots { moves } => {
+            let is_so = |its: &SlotMove| map.are_going_to(&its.to, &its.slots);
+            may_move(map, moves).is_ok() && moves.iter().all(is_so)
         }
         _ => true,
     };
@@ -221,12 +228,16 @@ async fn applied_here(
     }
     let why = match cmd {
         ConfigCmd::AddSlots { node, slots } => map.may_add_slots_to(node, slots).err(),
-        ConfigCmd::MoveSlots { slots, from, to } => {
-            map.may_move_slots(slots, from.as_deref(), to).err()
-        }
+        ConfigCmd::MoveSlots { moves } => may_move(map, moves).err(),
         _ => None,
     };
     Err(why.map_or_else(just_changed, |why| refused(&why)))
+}
+
+/// Whether these slots may move.
+fn may_move(map: &SlotMap, moves: &[SlotMove]) -> Result<(), SlotMutError> {
+    let moves: Vec<_> = moves.iter().map(SlotMove::parts).collect();
+    map.may_move_slots(&moves)
 }
 
 /// Whether the node `node` has `slot`.
@@ -261,7 +272,7 @@ fn introducing_this_node(ctx: &ServerContext, mut cmds: Vec<ConfigCmd>) -> Vec<C
     let (id, host, port) = self_node_endpoint(ctx);
     let names_it = |cmd: &ConfigCmd| match cmd {
         ConfigCmd::AddSlots { node, .. } => *node == id,
-        ConfigCmd::MoveSlots { to, .. } => *to == id,
+        ConfigCmd::MoveSlots { moves } => moves.iter().any(|its| its.to == id),
         ConfigCmd::SetPrimary { node, primary } => *node == id || *primary == id,
         _ => false,
     };
@@ -445,11 +456,7 @@ fn build_setslot(
     let id = |node: &Bytes| String::from_utf8_lossy(node).into_owned();
     let map = slot_map(ctx)?;
     match (ascii_upper(action).as_slice(), node) {
-        (b"MIGRATING", [dest]) => Ok(ConfigCmd::MoveSlots {
-            slots: vec![slot],
-            from: None,
-            to: id(dest),
-        }),
+        (b"MIGRATING", [dest]) => Ok(move_slot(slot, None, id(dest))),
         (b"IMPORTING", [src]) => {
             let to = match map.destination_of(slot) {
                 Some(to) => to.into(),
@@ -459,14 +466,18 @@ fn build_setslot(
                 }
                 None => self_node_endpoint(ctx).0,
             };
-            Ok(ConfigCmd::MoveSlots {
-                slots: vec![slot],
-                from: Some(id(src)),
-                to,
-            })
+            Ok(move_slot(slot, Some(id(src)), to))
         }
         (b"STABLE", []) => Ok(ConfigCmd::KeepSlots { slots: vec![slot] }),
         _ => Err(setslot_error()),
+    }
+}
+
+/// The order that a single slot is about to move.
+fn move_slot(slot: u16, from: Option<String>, to: String) -> ConfigCmd {
+    let slots = vec![slot];
+    ConfigCmd::MoveSlots {
+        moves: vec![SlotMove { slots, from, to }],
     }
 }
 
@@ -487,13 +498,11 @@ async fn bring_slot(
     let slot = parse_slot_strict(slot)?;
     let node = String::from_utf8_lossy(node).into_owned();
     let map = slot_map(ctx)?;
-    let slots = vec![slot];
     let command = if map.owner_id(slot).is_none() {
-        let node = node.clone();
+        let (node, slots) = (node.clone(), vec![slot]);
         ConfigCmd::AddSlots { node, slots }
     } else {
-        let (from, to) = (None, node.clone());
-        ConfigCmd::MoveSlots { slots, from, to }
+        move_slot(slot, None, node.clone())
     };
     commit(ctx, raft, introducing_this_node(ctx, vec![command])).await?;
     let has_arrived = async {
@@ -514,33 +523,45 @@ async fn bring_slot(
     })
 }
 
-/// So many slots begin to move with one `CLUSTER REBALANCE APPLY`.
-const MOST_MOVES: usize = 128;
-
-/// `CLUSTER REBALANCE APPLY` (#371, REBALANCE_APPLY.md): the slots that have to move so that all nodes have the same number
-/// of them are about to do so from now on. With the next call, the next ones begin.
-fn build_rebalance_apply(ctx: &ServerContext) -> Result<Vec<ConfigCmd>, ErrorReply> {
-    Ok(moves_to_balance(slot_map(ctx)?, MOST_MOVES))
+/// `CLUSTER MIGRATESLOTS`: these slots are about to move to these nodes, each of them as after `SETSLOT <slot> MIGRATING`. Those
+/// that are there already stay there. In Valkey 9, only the node that has the slots can do that. Here any node can, and they
+/// may belong to several ones.
+fn build_migrate(moves: Vec<(Vec<u16>, String)>) -> Vec<ConfigCmd> {
+    let moves = moves.into_iter();
+    let moves = moves.map(|(slots, to)| SlotMove {
+        slots,
+        from: None,
+        to,
+    });
+    vec![ConfigCmd::MoveSlots {
+        moves: moves.collect(),
+    }]
 }
 
-/// The first `most` of the [planned moves](SlotMap::rebalance_moves) that have not begun yet, one command for each pair of
-/// nodes.
-pub(crate) fn moves_to_balance(map: &SlotMap, most: usize) -> Vec<ConfigCmd> {
-    let planned = map.rebalance_moves().into_iter();
-    let new = planned.filter(|its| map.destination_of(its.slot).is_none());
-    let mut moves: BTreeMap<(String, String), Vec<u16>> = BTreeMap::new();
-    for its in new.take(most) {
-        let nodes = (its.src_node_id, its.dst_node_id);
-        moves.entry(nodes).or_default().push(its.slot);
+/// `CLUSTER CANCELSLOTMIGRATIONS`, as in Valkey 9: all slots that are about to leave this node stay here after all.
+fn build_cancel(ctx: &ServerContext) -> Result<Vec<ConfigCmd>, ErrorReply> {
+    let departures = slot_map(ctx)?.departures().into_values();
+    let slots: Vec<u16> = departures.flat_map(BTreeMap::into_keys).collect();
+    if slots.is_empty() {
+        return Err(ErrorReply::err("No migrations ongoing"));
     }
-    let moves = moves.into_iter();
-    moves
-        .map(|((from, to), slots)| ConfigCmd::MoveSlots {
-            slots,
-            from: Some(from),
-            to,
-        })
-        .collect()
+    Ok(vec![ConfigCmd::KeepSlots { slots }])
+}
+
+/// `CLUSTER REBALANCE APPLY` (#371): all slots that have to move so that they are divided evenly are about to do so from now on
+/// ([`SlotMap::rebalance_moves`]).
+fn build_rebalance_apply(ctx: &ServerContext) -> Result<Vec<ConfigCmd>, ErrorReply> {
+    let moves = slot_map(ctx)?.rebalance_moves().into_iter();
+    let moves = moves.map(|((from, to), slots)| SlotMove {
+        slots,
+        from: Some(from.into()),
+        to: to.into(),
+    });
+    let moves: Vec<SlotMove> = moves.collect();
+    if moves.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![ConfigCmd::MoveSlots { moves }])
 }
 
 /// THIS node's committed identity `(id, host, port)` for a self-`AddNode` / `AddSlots`,

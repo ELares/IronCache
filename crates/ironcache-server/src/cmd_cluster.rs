@@ -49,9 +49,10 @@ use crate::dispatch::ServerContext;
 use crate::replication::replication_info;
 use crate::subcommands::{help, no_such, split, syntax_error};
 use bytes::Bytes;
-use ironcache_cluster::{Member, NodeEntry, OwnMove};
+use ironcache_cluster::{Member, NodeEntry, OwnMove, SlotMutError};
 use ironcache_observe::ReplicationInfo;
 use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 /// `CLUSTER <subcommand> [args]` (CLUSTER_CONTRACT.md #70, slice 1). Matches on the
@@ -112,25 +113,25 @@ pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
         (b"FORGET", [node_id]) => cluster_forget(ctx, node_id),
         (b"BUMPEPOCH", []) => cluster_bumpepoch(ctx),
         (b"SET-CONFIG-EPOCH", [epoch]) => cluster_set_config_epoch(ctx, epoch),
-        // REBALANCE (#371) is a READ-ONLY planner here: it computes the balanced slot target per
-        // node and reports the per-node move count for an operator to inspect. It mutates nothing;
-        // the slot-moving APPLY driver is a tracked follow-up and is rejected below.
+        // This only shows the plan. With Raft, `REBALANCE APPLY` has been dealt with before this.
         (b"REBALANCE", []) => cluster_rebalance(ctx, None),
         (b"REBALANCE", [mode]) => cluster_rebalance(ctx, Some(mode)),
-        // In RAFT-governance mode, REPLICATE and FAILOVER (#371) are handled BEFORE this point by
-        // the serve-layer raft mutator (`try_raft_cluster_mutator` proposes the committed
-        // `SetPrimary` / `FailOver`), so they only reach here on a NON-raft single node,
-        // where there are no replicas / no consensus path: keep the not-supported reply. It is the same with RECOVER.
-        // RESET is still deferred.
-        (b"REPLICATE" | b"FAILOVER" | b"RECOVER" | b"RESET", _) => {
-            Value::error(ErrorReply::err(format!(
-                "{} is not supported on a single-node cluster",
-                String::from_utf8_lossy(&sub)
-            )))
-        }
+        // With Raft, these have been dealt with before this, too.
+        (
+            b"REPLICATE" | b"FAILOVER" | b"RECOVER" | b"MIGRATESLOTS" | b"CANCELSLOTMIGRATIONS",
+            _,
+        ) => Value::error(needs_raft(&String::from_utf8_lossy(&sub))),
+        (b"RESET", _) => Value::error(ErrorReply::err("CLUSTER RESET is not supported")),
         (b"MEET" | b"REBALANCE", _) => Value::error(syntax_error(req)),
         _ => Value::error(no_such(req)),
     }
+}
+
+/// The reply to a command that is about something the nodes have to agree on, if there is no Raft.
+fn needs_raft(what: &str) -> ErrorReply {
+    ErrorReply::err(format!(
+        "CLUSTER {what} needs a cluster whose nodes decide together (cluster_mode = \"raft\")"
+    ))
 }
 
 /// The resolved leadership picture for a raft-LEADER-only operation issued on this node
@@ -231,11 +232,11 @@ fn cluster_map<'a>(
     })
 }
 
-/// Wrap a [`SlotMutError`](ironcache_cluster::SlotMutError) into the `-ERR <message>` reply.
+/// Wrap a [`SlotMutError`] into the `-ERR <message>` reply.
 /// `SlotMutError::Display` is byte-exact to Redis's `clusterCommand` message (cluster_legacy.c),
 /// so the reply matches Redis on the parity cases (busy / unassigned / unknown-node / forget-self
 /// / the epoch errors).
-fn mut_err(e: &ironcache_cluster::SlotMutError) -> Value {
+fn mut_err(e: &SlotMutError) -> Value {
     Value::error(ErrorReply::err(e.to_string()))
 }
 
@@ -479,23 +480,39 @@ pub fn parse_config_epoch(epoch: &[u8]) -> Result<u64, ErrorReply> {
         .map_err(|_| ErrorReply::err(format!("Invalid config epoch specified: {epoch}")))
 }
 
+/// `slot`, unless the command has named it before. That is an error in Redis, too. So a command never names more slots than
+/// there are, however long it is.
+fn once(slot: u16, named: &mut BTreeSet<u16>) -> Result<u16, ErrorReply> {
+    if named.insert(slot) {
+        return Ok(slot);
+    }
+    let why = SlotMutError::SlotDuplicate(slot).to_string();
+    Err(ErrorReply::err(why))
+}
+
 /// Parse a list of slot arguments for the MUTATOR paths (ADDSLOTS / DELSLOTS), each
 /// `parse_slot_strict`-validated (the single `Invalid or out of range slot` message Redis's
 /// `getSlotOrReply` emits for both a non-integer and an out-of-range value). Returns the first
 /// error encountered, matching Redis's left-to-right validation.
 pub fn parse_slot_list(args: &[Bytes]) -> Result<Vec<u16>, ErrorReply> {
-    args.iter().map(|a| parse_slot_strict(a)).collect()
+    let mut named = BTreeSet::new();
+    args.iter()
+        .map(|slot| once(parse_slot_strict(slot)?, &mut named))
+        .collect()
 }
 
-/// Parse the `<start> <end> [<start> <end> ...]` pairs of ADDSLOTSRANGE / DELSLOTSRANGE into the
-/// expanded, deduplicated-by-position slot list. Each `start`/`end` is a valid slot (strict
-/// getSlotOrReply parse) and `start <= end`. An odd number of them is a wrong number of arguments for
-/// `cmd` (e.g. `cluster|addslotsrange`), as in Redis.
+/// The slots of the `<start> <end> [<start> <end> ...]` of ADDSLOTSRANGE / DELSLOTSRANGE. An odd number of words is a wrong
+/// number of arguments for `cmd` (e.g. `cluster|addslotsrange`), as in Redis.
 pub fn parse_slot_ranges(pairs: &[Bytes], cmd: &str) -> Result<Vec<u16>, ErrorReply> {
     if pairs.len() % 2 != 0 {
         return Err(ErrorReply::wrong_arity(cmd));
     }
-    let mut out = Vec::new();
+    slots_of(pairs, &mut BTreeSet::new())
+}
+
+/// The slots of these pairs of a `<start>` and an `<end>`, both included.
+fn slots_of(pairs: &[Bytes], named: &mut BTreeSet<u16>) -> Result<Vec<u16>, ErrorReply> {
+    let mut slots = Vec::new();
     for pair in pairs.chunks_exact(2) {
         let start = parse_slot_strict(&pair[0])?;
         let end = parse_slot_strict(&pair[1])?;
@@ -505,9 +522,43 @@ pub fn parse_slot_ranges(pairs: &[Bytes], cmd: &str) -> Result<Vec<u16>, ErrorRe
                 "start slot number {start} is greater than end slot number {end}"
             )));
         }
-        out.extend(start..=end);
+        for slot in start..=end {
+            slots.push(once(slot, named)?);
+        }
     }
-    Ok(out)
+    Ok(slots)
+}
+
+/// The words after `CLUSTER MIGRATESLOTS`: `SLOTSRANGE <first> <last> [<first> <last> ...] NODE <id>`, once or several times.
+/// For each of them the slots, and the id of the node that gets them.
+///
+/// This is a command of Valkey 9. Its `AUTH <user> <password>` after a node does not exist here: the nodes know each other by
+/// the secret of the cluster.
+pub fn parse_slot_moves(words: &[Bytes]) -> Result<Vec<(Vec<u16>, String)>, ErrorReply> {
+    let is = |word: &Bytes, name: &[u8]| ascii_upper(word).as_slice() == name;
+    let mut named = BTreeSet::new();
+    let mut moves = Vec::new();
+    let mut words = words;
+    while let [first, rest @ ..] = words {
+        let ranges = rest.iter().take_while(|word| !is(word, b"NODE")).count();
+        let (ranges, rest) = rest.split_at(ranges);
+        let [_, node, rest @ ..] = rest else {
+            return Err(ErrorReply::syntax_error());
+        };
+        if !is(first, b"SLOTSRANGE") {
+            return Err(ErrorReply::syntax_error());
+        }
+        if ranges.is_empty() {
+            return Err(ErrorReply::err("No slot ranges specified"));
+        }
+        if ranges.len() % 2 != 0 {
+            return Err(ErrorReply::err("No end slot for final slot range"));
+        }
+        let slots = slots_of(ranges, &mut named)?;
+        moves.push((slots, String::from_utf8_lossy(node).into_owned()));
+        words = rest;
+    }
+    Ok(moves)
 }
 
 /// Synthesize a deterministic 40-lowercase-hex placeholder node id from a MEET endpoint, so the
@@ -656,25 +707,20 @@ fn cluster_info_body(f: &ClusterInfoFields) -> String {
     )
 }
 
-/// `CLUSTER REBALANCE [DRYRUN]` (#371) -> a READ-ONLY plan: for every known node, the slots it owns
-/// now, the balanced target, and the signed move count (`target - current`; negative sheds, positive
-/// receives). The plan mutates nothing. The slot-moving APPLY driver is a tracked follow-up, so
-/// `APPLY` is rejected here rather than silently dry-running (an operator who asked to apply must
-/// learn it did not, not assume it did).
+/// `CLUSTER REBALANCE [DRYRUN]` (#371): how many slots each node has, how many it should have so that they are divided evenly
+/// ([`SlotMap::rebalance_plan`](ironcache_cluster::SlotMap::rebalance_plan)), and the difference: less than zero if it gives some
+/// away. This changes nothing. Slots only move with Raft, and there `APPLY` does not come here.
 ///
 /// Output is an array of one map per node: `{node, current_slots, target_slots, slots_to_move}`.
 /// A single-node cluster (cluster enabled, the cluster-disabled gate runs upstream, but no
 /// multi-node `SlotMap` installed) auto-owns the whole space and is trivially balanced (one entry,
 /// zero moves), matching the other single-node CLUSTER projections.
 fn cluster_rebalance(ctx: &ServerContext, mode: Option<&Bytes>) -> Value {
-    // DRYRUN is the default and the only supported mode.
     match mode.map(|mode| ascii_upper(mode)) {
         None => {}
         Some(mode) if mode.as_slice() == b"DRYRUN" => {}
         Some(mode) if mode.as_slice() == b"APPLY" => {
-            return Value::error(ErrorReply::err(
-                "CLUSTER REBALANCE supports only DRYRUN; the slot-moving APPLY driver is a tracked follow-up",
-            ));
+            return Value::error(needs_raft("REBALANCE APPLY"));
         }
         Some(_) => {
             return Value::error(ErrorReply::syntax_error());
@@ -1076,8 +1122,8 @@ fn cluster_help() -> Value {
         "GETKEYSINSLOT <slot> <count>",
         "    Return key names stored by current node in a slot.",
         "REBALANCE [DRYRUN]",
-        "    Report the per-node balanced-slot plan (current, target, slots-to-move). DRYRUN only.",
-        "The following mutate cluster state and require raft or shard-owners mode:",
+        "    Show how many slots each node has, and how many it should have so that they are divided evenly.",
+        "The following change the cluster, some of them only in raft mode:",
         "MEET <ip> <port> [<bus-port>]",
         "    Introduce another node into this node's cluster.",
         "FORGET <node-id>",
@@ -1102,8 +1148,12 @@ fn cluster_help() -> Value {
         "    Set the owner of a slot, or mark it migrating/importing/stable for resharding.",
         "FLUSHSLOTS",
         "    Remove all slot assignments from this node.",
+        "MIGRATESLOTS SLOTSRANGE <first> <last> [<first> <last> ...] NODE <node-id> [SLOTSRANGE ...]",
+        "    Move these slots with their keys to <node-id>, while they are being served (raft mode).",
+        "CANCELSLOTMIGRATIONS",
+        "    Let all slots stay that are about to move from this node to others (raft mode).",
         "REBALANCE APPLY",
-        "    Propose the balanced-slot plan as committed migrations (raft mode).",
+        "    Move slots until all nodes have the same number of them (raft mode).",
         "BUMPEPOCH",
         "    Advance this node's config epoch.",
         "SET-CONFIG-EPOCH <epoch>",
@@ -1584,31 +1634,33 @@ mod tests {
         }
     }
 
-    /// REPLICATE / FAILOVER / RECOVER / RESET (they need Raft; RESET is still deferred) still return
-    /// the documented `-ERR <SUBCOMMAND> is not supported on a single-node cluster`. They are
-    /// reachable only because cluster mode is ENABLED here; when DISABLED they hit the
-    /// cluster-disabled gate instead. (The slot/membership/epoch mutators are now SUPPORTED in
-    /// slice 3 and tested in the empty-self section below.)
     #[test]
-    fn enabled_replication_subcommands_are_not_supported() {
+    fn without_raft_nobody_decides_what_the_nodes_have_to_agree_on() {
         let c = enabled(6390);
-        for sub in [b"REPLICATE".as_slice(), b"FAILOVER", b"RECOVER", b"RESET"] {
-            match cmd_cluster(&c, &req(&[b"CLUSTER", sub])) {
-                Value::Error(e) => {
-                    let want = format!(
-                        "-ERR {} is not supported on a single-node cluster",
-                        String::from_utf8_lossy(sub)
-                    );
-                    assert_eq!(
-                        e.line(),
-                        want,
-                        "subcommand {:?}",
-                        String::from_utf8_lossy(sub)
-                    );
-                }
-                other => panic!("expected not-supported for {sub:?}, got {other:?}"),
+        let line = |command: &str| {
+            let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+            match run(&c, &words) {
+                Value::Error(e) => e.line(),
+                other => panic!("{command}: {other:?}"),
             }
+        };
+        for what in [
+            "REPLICATE",
+            "FAILOVER",
+            "RECOVER",
+            "MIGRATESLOTS",
+            "CANCELSLOTMIGRATIONS",
+            "REBALANCE APPLY",
+        ] {
+            let expected = format!(
+                "-ERR CLUSTER {what} needs a cluster whose nodes decide together (cluster_mode = \"raft\")"
+            );
+            assert_eq!(line(&format!("CLUSTER {what}")), expected);
         }
+        let more = "CLUSTER MIGRATESLOTS SLOTSRANGE 0 5 NODE x";
+        assert!(line(more).starts_with("-ERR CLUSTER MIGRATESLOTS needs"));
+        let reset = "-ERR CLUSTER RESET is not supported";
+        assert_eq!(line("CLUSTER RESET HARD"), reset);
     }
 
     #[test]
@@ -1778,21 +1830,6 @@ mod tests {
         );
     }
 
-    /// #371: APPLY is rejected (the slot-moving driver is a tracked follow-up) so an operator who
-    /// asked to apply learns it did NOT, rather than silently getting a dry-run.
-    #[test]
-    fn rebalance_apply_is_rejected_as_a_tracked_followup() {
-        let c = ctx_with_map();
-        match run(&c, &[b"CLUSTER", b"REBALANCE", b"APPLY"]) {
-            Value::Error(e) => assert!(
-                e.line().contains("APPLY") && e.line().contains("DRYRUN"),
-                "APPLY rejection should name the supported mode: {:?}",
-                e.line()
-            ),
-            other => panic!("expected an error, got {other:?}"),
-        }
-    }
-
     /// #371: an unrecognized mode is the canonical syntax error (not a silent dry-run).
     #[test]
     fn rebalance_rejects_an_unknown_mode() {
@@ -1936,8 +1973,8 @@ mod tests {
         expected(&format!("6000 6002 [5-<-{MAP_ID0}] [6002->-{MAP_ID2}]"));
         map.clear_migration(5);
         map.clear_migration(6002);
-        map.move_slots(&[5], None, MAP_ID1).unwrap();
-        map.move_slots(&[6002], None, MAP_ID2).unwrap();
+        map.move_slots(&[(&[5], None, MAP_ID1)]).unwrap();
+        map.move_slots(&[(&[6002], None, MAP_ID2)]).unwrap();
         expected(&format!("6000 6002 [5-<-{MAP_ID0}] [6002->-{MAP_ID2}]"));
         // The other nodes do not tell that of themselves here.
         let body = text_body(&run(&c, &[b"CLUSTER", b"NODES"]));
@@ -2264,6 +2301,70 @@ mod tests {
         assert_eq!(slots, Ok(vec![0, 1, 2, 10, 11, 7]));
         let odd = parse_slot_ranges(&words("0 2 10"), "cluster|delslotsrange");
         assert_eq!(odd, Err(ErrorReply::wrong_arity("cluster|delslotsrange")));
+
+        let twice = |slot: u16| Err(SlotMutError::SlotDuplicate(slot).to_string());
+        let why = |slots: Result<_, ErrorReply>| slots.map_err(|why| why.message().to_owned());
+        assert_eq!(why(parse_slot_list(&words("7 3 7 x"))), twice(7));
+        let slots = parse_slot_ranges(&words("5 9 0 6 x x"), "cluster|addslotsrange");
+        assert_eq!(why(slots), twice(5));
+    }
+
+    #[test]
+    fn slots_may_go_to_several_nodes_with_one_command() {
+        let parse = |text: &str| {
+            let words: Vec<Bytes> = (text.split(' '))
+                .map(|word| Bytes::copy_from_slice(word.as_bytes()))
+                .collect();
+            parse_slot_moves(&words)
+        };
+        let moves = parse("SLOTSRANGE 0 2 10 11 NODE a slotsrange 7 7 node B");
+        let expected = [(vec![0, 1, 2, 10, 11], "a"), (vec![7], "B")];
+        let expected = expected.map(|(slots, node)| (slots, node.to_owned()));
+        assert_eq!(moves, Ok(expected.to_vec()));
+
+        let no_slot = "Invalid or out of range slot";
+        for (text, expected) in [
+            ("SLOTSRANGE 0 2", "syntax error"),
+            ("SLOTSRANGE 0 2 NODE", "syntax error"),
+            ("RANGE 0 2 NODE a", "syntax error"),
+            ("SLOTSRANGE 0 2 NODE a AUTH b c", "syntax error"),
+            ("SLOTSRANGE NODE a", "No slot ranges specified"),
+            (
+                "SLOTSRANGE 0 2 5 NODE a",
+                "No end slot for final slot range",
+            ),
+            ("SLOTSRANGE 0 x NODE a", no_slot),
+            ("SLOTSRANGE 0 16384 NODE a", no_slot),
+            (
+                "SLOTSRANGE 2 0 NODE a",
+                "start slot number 2 is greater than end slot number 0",
+            ),
+            (
+                "SLOTSRANGE 0 2 2 3 NODE a",
+                "Slot 2 specified multiple times",
+            ),
+            (
+                "SLOTSRANGE 0 2 NODE a SLOTSRANGE 1 1 NODE b",
+                "Slot 1 specified multiple times",
+            ),
+        ] {
+            let why = parse(text).unwrap_err().line();
+            assert_eq!(why, format!("-ERR {expected}"), "{text}");
+        }
+    }
+
+    #[test]
+    fn whoever_moves_many_slots_has_to_say_which_ones_and_where_to() {
+        for (text, name) in [
+            ("MIGRATESLOTS", "cluster|migrateslots"),
+            ("migrateslots SLOTSRANGE", "cluster|migrateslots"),
+            ("CANCELSLOTMIGRATIONS 7", "cluster|cancelslotmigrations"),
+        ] {
+            let words = std::iter::once("CLUSTER").chain(text.split(' '));
+            let request = req(&words.map(str::as_bytes).collect::<Vec<_>>());
+            let answer = crate::command_spec::check(b"CLUSTER", &request);
+            assert_eq!(answer.err(), Some(ErrorReply::wrong_arity(name)), "{text}");
+        }
     }
 
     /// ADDSLOTSRANGE / DELSLOTSRANGE with enough args but an ODD count is a wrong-arity

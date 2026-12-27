@@ -49,8 +49,8 @@ not stale text). The chart is production-safe for **fixed-size** clusters.
   or corrupt a runtime reshard -- the Raft log wins on restart (turnkey bootstrap is fresh-only
   gated; a conflicting topology refuses to boot); the ConfigMap-divergence risk is real but
   narrower (stale source-of-truth / fresh-re-provision fallback / boot refusal). (2) `CLUSTER
-  REBALANCE APPLY` IS implemented (it moves up to 128 slots per call, ADR-0046); scale-in remains manual per-slot because APPLY spreads evenly and cannot
-  drain a node.
+  REBALANCE APPLY` IS implemented (it divides all slots evenly, ADR-0046); scale-in remains manual because APPLY spreads evenly and cannot
+  drain a node (`CLUSTER MIGRATESLOTS` can).
 - **P2 packaging polish (partially shipped -- see Section 3 for the P2-1..P2-8 list):**
   P2-1 Grafana dashboard auto-provisioned as a sidecar ConfigMap (#758); P2-2 `values.schema.json`
   (#756); P2-4 the workflow for the OCI chart publish + keyless cosign signing (#760; it publishes
@@ -105,7 +105,7 @@ not stale text). The chart is production-safe for **fixed-size** clusters.
 | Turnkey fresh-cluster auto-apply (fresh-only, idempotent) | **DONE** | Integration-tested; restart doesn't re-bootstrap. |
 | Readiness-gated one-at-a-time rolling upgrade | **DONE** | `/readyz` gate + ordinal serialization pace the rollout (NOT the PDB). |
 | Primary-failover-before-drain (RPO=0) | **DONE** | A primary with replicas gives its place to one of them before it stops, whoever stops it (ADR-0043). It needs a replica with a complete copy, and a rollout does not wait for that by itself: see `docs/UPGRADE.md`. |
-| Online scale-out (learner-join + reshard) | **PARTIAL (documented; by design)** | Primitives exist but are manual; a bare `kubectl scale` UP crash-loops (off-topology pod) and DOWN orphans slots. `REBALANCE APPLY` moves at most 128 slots per call and cannot drain a node. Documented in `deploy/SCALING.md` (#749). **Corrected:** a restart does NOT silently revert a reshard -- the Raft log wins (see S2 below). |
+| Online scale-out (learner-join + reshard) | **PARTIAL (documented; by design)** | Primitives exist but are manual; a bare `kubectl scale` UP crash-loops (off-topology pod) and DOWN orphans slots. `REBALANCE APPLY` cannot drain a node (`MIGRATESLOTS` can). Documented in `deploy/SCALING.md` (#749). **Corrected:** a restart does NOT silently revert a reshard -- the Raft log wins (see S2 below). |
 | CPU cgroup awareness (shards) | **DONE** | `available_parallelism()` honors CFS quota. |
 | Memory cgroup awareness (maxmemory from limit) | **DONE** | cgroup v2/v1 reader derives `maxmemory` = 70% of the limit at boot (tunable); default policy is already `allkeys-lru`, so it evicts instead of OOMKilling (#743). **Corrected 2026-12-24:** until ADR-0034 the shards did not count all of their data, so with small values a node could use two and a half times `maxmemory` before it evicted anything, and be OOMKilled after all. |
 | No HPA / VPA-caution documented | **DONE** | `deploy/SCALING.md` forbids HPA outright and restricts VPA to Off/Initial (#749). |
@@ -191,9 +191,9 @@ This is the single biggest correctness gap. Two halves; **prefer the Downward-AP
 
 The draft's instinct was right but understated how un-`kubectl scale`-safe this is. The runbook (`deploy/SCALING.md`) must state plainly:
 
-- **Scale-in cannot use `kubectl scale` at all.** A StatefulSet scale-down deletes the **highest-ordinal pod first, immediately, with no slot-drain hook**  -- so "migrate slots off + FORGET *before* deleting" is impossible to sequence against `kubectl scale --replicas`. The only safe scale-in: (1) `CLUSTER SETSLOT`/`REBALANCE` to migrate all slots off the target ordinal, (2) `CLUSTER FORGET` it, once, on any node, (3) *then* scale the StatefulSet down, (4) the removed ordinal's PVC **persists by design** (StatefulSet never auto-deletes PVCs unless `persistentVolumeClaimRetentionPolicy: whenScaled: Delete`  -- which must be explicitly left `Retain` here; see S1/P0-checklist).
-- **Scale-out:** new pod boots as non-voter → `CLUSTER MEET` → learner auto-promotes → `CLUSTER REBALANCE APPLY` until all nodes have the same number of slots.
-- **The static ConfigMap diverges from the live map after any online reshard (S2).** Topology is rendered statically at install; runtime `REBALANCE`/`SETSLOT` is the *authoritative* owner map. After any online reshard the **ConfigMap is stale/informational only**  -- a subsequent `helm upgrade` or pod-roll that re-applies the ConfigMap slot map will *revert* live slot ownership and corrupt the cluster. Document that once online reshard has occurred, the ConfigMap slot ranges must be re-rendered to match (or the operator must own the map). **This sharp edge is the core reason an operator is genuinely needed (§5).**
+- **Scale-in cannot use `kubectl scale` at all.** A StatefulSet scale-down deletes the **highest-ordinal pod first, immediately, with no slot-drain hook**  -- so "migrate slots off + FORGET *before* deleting" is impossible to sequence against `kubectl scale --replicas`. The only safe scale-in: (1) `CLUSTER MIGRATESLOTS` to move all slots off the target ordinal, (2) `CLUSTER FORGET` it, once, on any node, (3) *then* scale the StatefulSet down, (4) the removed ordinal's PVC **persists by design** (StatefulSet never auto-deletes PVCs unless `persistentVolumeClaimRetentionPolicy: whenScaled: Delete`  -- which must be explicitly left `Retain` here; see S1/P0-checklist).
+- **Scale-out:** new pod boots as non-voter → `CLUSTER MEET` → learner auto-promotes → `CLUSTER REBALANCE APPLY`, once; the nodes then divide the slots evenly.
+- **The static ConfigMap diverges from the live map after any online reshard (S2).** Topology is rendered statically at install; runtime `REBALANCE`/`SETSLOT` is the *authoritative* owner map. After any online reshard the **ConfigMap is stale/informational only**  -- a subsequent `helm upgrade` or pod-roll does *not* revert live slot ownership (the Raft log wins, see §5), but a fresh re-provision falls back to it. Document that once online reshard has occurred, the ConfigMap slot ranges must be re-rendered to match (or the operator must own the map). **This sharp edge is the core reason an operator is genuinely needed (§5).**
 - **Files:** new `deploy/SCALING.md`, DEPLOY.md link, `values.yaml` replica comment.
 - **Why:** naive scaling orphans slots (data loss, `cluster_state:fail`)  -- the exact long-standing Bitnami redis-cluster pain.
 

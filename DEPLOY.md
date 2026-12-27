@@ -946,13 +946,28 @@ raft quorum" in [docs/RUNBOOK.md](docs/RUNBOOK.md#lost-raft-quorum-no-leader).
 
 **Moving slots after growth**: `CLUSTER REBALANCE` (or `... DRYRUN`) prints the
 read-only per-node plan (`current_slots` / `target_slots` / `slots_to_move`).
-`CLUSTER REBALANCE APPLY` (raft mode only) begins up to 128 moves per call, and the nodes do the
-rest. The new node of a slot copies its keys, and then everything that changes in them, while the old
-one serves them as before. As soon as the new node has everything, the old one gives it the slot. For
-that, all clients of the old node wait for a moment, usually some milliseconds, and whoever wants something of the
-slot is sent on (`-MOVED`). Everything that was confirmed to them is there. After that the old node removes
-the keys of the slot, a few at a time, so its memory gets free a little later. Run APPLY again for
-the next slots when no more are on their way.
+`CLUSTER REBALANCE APPLY` (raft mode only) has the slots divided evenly. Once is enough: all slots that have
+to move begin with it at the same time, and the nodes do the rest. The new node of a slot copies its keys, and then
+everything that changes in them, while the old one serves them as before. As soon as the new node has everything, the
+old one gives it the slots. For that, all clients of the old node wait for a moment, usually some milliseconds, and up to
+some tens of them if more than a thousand slots go together. Whoever then wants something of these slots is sent on
+(`-MOVED`). Everything that was confirmed to them is there. After that the old node removes the keys of the slots, a few at
+a time, so its memory gets free a little later.
+
+The command answers when the nodes have agreed on what moves, and not when it is there. It can be sent again at any time:
+slots that are on their way count for the node that gets them.
+
+`CLUSTER MIGRATESLOTS SLOTSRANGE <first> <last> [<first> <last> ...] NODE <dest-id>` moves the slots that you name, as in
+Valkey 9. More `SLOTSRANGE ... NODE ...` for other nodes can follow in the same command. Any node can get it, whoever has the
+slots now (in Valkey, that must be the one that has them). **To take a node out**, give all of its slots to the others in this
+way. When `CLUSTER NODES` shows none for it any more, `CLUSTER FORGET <id>` lets it go. This, for example, empties a
+fourth node that got its slots with `REBALANCE APPLY`:
+
+```
+CLUSTER MIGRATESLOTS SLOTSRANGE 0 1364 NODE <a> SLOTSRANGE 5461 6825 NODE <b> SLOTSRANGE 10922 12287 NODE <c>
+```
+
+`CLUSTER CANCELSLOTMIGRATIONS` calls off all moves of slots that are about to leave the node that gets the command.
 
 `CLUSTER SETSLOT <slot> MIGRATING <dest-id>` moves a single slot in the same way. Any node can get this
 command, and it answers at once. `CLUSTER SETSLOT <slot> NODE <dest-id>` does the same, but answers when the
@@ -963,6 +978,8 @@ that is about to move to that node, and `[5-<-<id>]` for one that is about to co
 
 - If slots do not arrive, the log of the new node says why it can't copy them, and the log of the old node
   why it does not give them away. Until then the old one goes on with them.
+- The new node needs memory for the keys. If it has too little (`maxmemory`), it evicts keys as usual, and these can be some
+  that have just arrived.
 - The new node has the keys only in its memory at first, like everything that clients write. A replica or a
   snapshot (`BGSAVE`) keeps them if it crashes.
 - A node that is gone for good can't give its slots away. If it had no replica,

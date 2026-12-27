@@ -3465,8 +3465,9 @@ impl StateMachine for ConfigSm {
             } => {
                 let _ = self.map.serves(node, *run, *patience);
             }
-            ConfigCmd::MoveSlots { slots, from, to } => {
-                let _ = self.map.move_slots(slots, from.as_deref(), to);
+            ConfigCmd::MoveSlots { moves } => {
+                let moves: Vec<_> = moves.iter().map(SlotMove::parts).collect();
+                let _ = self.map.move_slots(&moves);
             }
             ConfigCmd::KeepSlots { slots } => self.map.keep_slots(slots),
             ConfigCmd::HandOverSlots {
@@ -4586,9 +4587,11 @@ fn run_migration_crash_at_flip_gate(
     cluster.propose(
         src,
         ConfigCmd::MoveSlots {
-            slots: slots.to_vec(),
-            from: None,
-            to: slot_id(dest),
+            moves: vec![SlotMove {
+                slots: slots.to_vec(),
+                from: None,
+                to: slot_id(dest),
+            }],
         },
     );
     cluster.run_steps(3_000);
@@ -4795,9 +4798,11 @@ fn run_migration_abort_leaves_one_owner_gate(
         );
     }
     let to_dest = ConfigCmd::MoveSlots {
-        slots: slots.to_vec(),
-        from: Some(slot_id(src)),
-        to: slot_id(dest),
+        moves: vec![SlotMove {
+            slots: slots.to_vec(),
+            from: Some(slot_id(src)),
+            to: slot_id(dest),
+        }],
     };
     propose_and_settle(&mut cluster, to_dest);
     assert_3e_invariants(&cluster, &mut epochs);
@@ -5126,9 +5131,11 @@ fn config_sm_snapshot_restore_round_trips() {
             primary: slot_id(id),
         },
         ConfigCmd::MoveSlots {
-            slots: vec![2],
-            from: Some(slot_id(id)),
-            to: slot_id(peer2),
+            moves: vec![SlotMove {
+                slots: vec![2],
+                from: Some(slot_id(id)),
+                to: slot_id(peer2),
+            }],
         },
     ];
     for (i, cmd) in seq.iter().enumerate() {
