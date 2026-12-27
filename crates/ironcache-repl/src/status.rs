@@ -321,6 +321,13 @@ const AT_WORK: Duration = Duration::from_secs(1);
 /// Nobody has counted the good replicas yet.
 const NOT_COUNTED: usize = usize::MAX;
 
+/// What [`Replication::hand_over`] is about.
+#[derive(Debug)]
+struct HandedOver {
+    role: u64,
+    to: Arc<str>,
+}
+
 /// What a node knows about its copies.
 #[derive(Debug)]
 pub struct Replication {
@@ -338,6 +345,8 @@ pub struct Replication {
     begun: AtomicU64,
     /// See [`Self::good_replicas`]. [`NOT_COUNTED`] in the beginning.
     good_replicas: AtomicUsize,
+    /// See [`Self::hand_over`].
+    handed_over: ArcSwapOption<HandedOver>,
     /// How many clients wait in [`Self::wait_for_acks`].
     waiting: AtomicUsize,
     /// They wait for all changes up to this one, or an earlier one, for each shard.
@@ -361,6 +370,7 @@ impl Replication {
             own: ArcSwapOption::empty(),
             begun: AtomicU64::new(0),
             good_replicas: AtomicUsize::new(NOT_COUNTED),
+            handed_over: ArcSwapOption::empty(),
             waiting: AtomicUsize::new(0),
             waited_for: (0..shards).map(|_| AtomicU64::new(0)).collect(),
             hurry: Notify::new(),
@@ -554,6 +564,27 @@ impl Replication {
         (count != NOT_COUNTED).then_some(count)
     }
 
+    /// The replica `to` has everything that this node has written in the role with this number (`SlotMap::role_number`), and
+    /// may have its place from now on. So this node must not do anything any more in this role.
+    pub fn hand_over(&self, role: u64, to: &str) {
+        let to = to.into();
+        self.handed_over
+            .store(Some(Arc::new(HandedOver { role, to })));
+    }
+
+    /// The replica has not got the place, and is not going to. So this node goes on in its role.
+    pub fn keep_role(&self) {
+        self.handed_over.store(None);
+    }
+
+    /// The replica to which this node has handed over what it had in the role with this number ([`Self::hand_over`]).
+    #[must_use]
+    pub fn successor(&self, role: u64) -> Option<Arc<str>> {
+        let handed_over = self.handed_over.load();
+        let its = handed_over.as_ref().filter(|its| its.role == role)?;
+        Some(Arc::clone(&its.to))
+    }
+
     /// How many replicas have everything that has changed by now.
     #[must_use]
     pub fn count_up_to_date(&self) -> usize {
@@ -615,8 +646,16 @@ impl Waiter<'_> {
         self.replication.count_with(&self.heads)
     }
 
+    /// Whether the replica with this id has it.
+    #[must_use]
+    pub fn has_come_to(&self, node: &str) -> bool {
+        let replicas = lock(&self.replication.replicas);
+        let mut copies = replicas.iter().filter(|copy| copy.node() == node);
+        copies.any(|copy| copy.has(&self.heads))
+    }
+
     /// Is over as soon as somebody has said after this call that there is something to look at
-    /// ([`Replication::tell_waiting`]). So this comes first, and then [`Self::count`].
+    /// ([`Replication::tell_waiting`]). So this comes first, and then the look.
     pub fn news(&self) -> Notified<'_> {
         self.replication.acked.notified()
     }
@@ -939,6 +978,8 @@ mod tests {
         replication.tell_waiting();
         assert!(is_over(news));
         assert_eq!(waiter.count(), 1);
+        let has_it = ["a", "b", "c"].map(|node| waiter.has_come_to(node));
+        assert_eq!(has_it, [true, false, false]);
         links[1][1].complete(21, at(0));
         assert_eq!(waiter.count(), 2);
         assert_eq!(replication.wait_for_acks().count(), 0);
@@ -948,6 +989,17 @@ mod tests {
         assert!(replication.is_waited_for(1, 19));
         drop(waiter);
         assert!(!replication.is_waited_for(1, 19));
+    }
+
+    #[test]
+    fn a_node_hands_over_one_role_and_not_the_next_one() {
+        let (replication, _) = at_changes([0]);
+        let successors = || [0, 2, 4].map(|role| replication.successor(role));
+        assert_eq!(successors(), [None, None, None]);
+        replication.hand_over(2, "a");
+        assert_eq!(successors(), [None, Some("a".into()), None]);
+        replication.keep_role();
+        assert_eq!(successors(), [None, None, None]);
     }
 
     #[test]

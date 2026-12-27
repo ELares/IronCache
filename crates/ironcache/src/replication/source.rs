@@ -35,7 +35,7 @@ use ironcache_repl::status::{Link, Replication};
 use ironcache_repl::wire::{
     self, ACK_LEN, Answer, Has, Hello, Preamble, Question, Refusal, VERSION, Wants, Welcome,
 };
-use ironcache_runtime::SecureStream;
+use ironcache_runtime::{SecureStream, ShardId};
 use ironcache_server::View;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_store::{BeginsWith, ChangedKeys, Entry, FollowerId, FrozenSlot, News, Wanted};
@@ -45,11 +45,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
+use super::hand_over::hand_over;
 use super::listener::Connection;
 use super::{
     MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, closed, in_time, read_block, unix_now, unknown,
 };
-use crate::coordinator::this_shards_store;
+use crate::coordinator::{Inbox, this_shards_store};
 use crate::locks::{self, Access, Held, LockSet};
 use crate::serve::ShardStoreImpl;
 
@@ -242,12 +243,13 @@ pub(super) fn tidy(now: Monotonic) {
 
 /// Give the shard at the other end of `connection` what it wants, as long as it is there. This runs on the shard
 /// number `index` of this node, which is the one that the other one has asked for.
-pub(crate) async fn serve(ctx: ServerContext, index: usize, connection: Connection) {
+pub(crate) async fn serve(ctx: ServerContext, inbox: Inbox, index: usize, connection: Connection) {
     let (Some(map), Some(replication)) = (ctx.cluster.clone(), ctx.replication.clone()) else {
         return;
     };
     let source = Source {
         ctx,
+        inbox,
         index: index as u32,
         map,
         replication,
@@ -261,6 +263,7 @@ pub(crate) async fn serve(ctx: ServerContext, index: usize, connection: Connecti
 /// A shard that has data for other nodes.
 struct Source {
     ctx: ServerContext,
+    inbox: Inbox,
     index: u32,
     map: Arc<SlotMap>,
     replication: Arc<Replication>,
@@ -277,9 +280,20 @@ impl Source {
         };
         let hello = in_time(PATIENCE, read_block(&mut stream)).await?;
         if connection.preamble.targets == 0 {
-            let question = Question::from_bytes(&hello).ok_or_else(unknown)?;
-            let answer = self.reply(&question).to_bytes();
-            return in_time(PATIENCE, say(&mut stream, &answer)).await;
+            return match Question::from_bytes(&hello).ok_or_else(unknown)? {
+                Question::CopyOf(node) => {
+                    let has = self.copy_of(&node).to_bytes();
+                    in_time(PATIENCE, say(&mut stream, &has)).await
+                }
+                Question::HandOver(replica) => {
+                    drop(connection.beginning);
+                    let home = ShardId {
+                        index: self.index as usize,
+                        total: self.ctx.shards,
+                    };
+                    hand_over(&self.ctx, &self.inbox, home, &replica, stream).await
+                }
+            };
         }
         let hello = Hello::from_bytes(&hello)
             .filter(|hello| hello.preamble == connection.preamble)
@@ -382,15 +396,11 @@ impl Source {
         raft.is_none_or(|raft| raft.status().view == View::Shown)
     }
 
-    /// The answer to a question of another node.
-    fn reply(&self, question: &Question) -> Has {
-        match question {
-            Question::CopyOf(node) => {
-                let role = self.map.role_number();
-                let copy = (self.replication.own(role)).filter(|_| self.map.is_replica_of(node));
-                Has(copy.and_then(|copy| copy.point()))
-            }
-        }
+    /// How much this node has of `node`.
+    fn copy_of(&self, node: &str) -> Has {
+        let role = self.map.role_number();
+        let copy = (self.replication.own(role)).filter(|_| self.map.is_replica_of(node));
+        Has(copy.and_then(|copy| copy.point()))
     }
 
     /// Whether the other node still gets what it wants. This changes when the nodes agree on something else.
@@ -436,7 +446,7 @@ impl Source {
     }
 }
 
-async fn say(stream: &mut SecureStream, bytes: &[u8]) -> io::Result<()> {
+pub(super) async fn say(stream: &mut SecureStream, bytes: &[u8]) -> io::Result<()> {
     stream.write_all(bytes).await?;
     stream.flush().await
 }
@@ -869,7 +879,7 @@ async fn write_pieces(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{Shard, contact};
     use super::*;
     use crate::coordinator::build_inboxes;
@@ -890,7 +900,7 @@ mod tests {
 
     /// A shard of the replica, or of a node that gets some slots. It has everything as soon as it comes, and not only
     /// at the end of a unit.
-    struct Target {
+    pub(crate) struct Target {
         ctx: ServerContext,
         hello: Hello,
         stream: Option<SecureStream>,
@@ -902,12 +912,12 @@ mod tests {
         position: u64,
     }
 
-    /// Connect with the only shard of this node, and begin with these words. Returns the answer, too.
-    async fn begin(
+    /// Connect with the only shard of this node, and begin with these words.
+    pub(crate) async fn open(
         ctx: &ServerContext,
         preamble: Preamble,
         words: &[u8],
-    ) -> (SecureStream, Vec<u8>) {
+    ) -> SecureStream {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stream, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
@@ -920,17 +930,27 @@ mod tests {
             security: None,
             beginning: beginnings.try_acquire_owned().unwrap(),
         };
-        spawn_local(serve(ctx.clone(), 0, connection));
+        spawn_local(serve(ctx.clone(), build_inboxes(1).0, 0, connection));
 
         let mut stream = SecureStream::plain(stream.unwrap());
         stream.write_all(words).await.unwrap();
+        stream
+    }
+
+    /// The same, and the answer.
+    async fn begin(
+        ctx: &ServerContext,
+        preamble: Preamble,
+        words: &[u8],
+    ) -> (SecureStream, Vec<u8>) {
+        let mut stream = open(ctx, preamble, words).await;
         let answer = read_block(&mut stream).await.unwrap();
         (stream, answer)
     }
 
     impl Target {
         /// One of so many shards that copy from the one that `ctx` is about.
-        fn new(ctx: &ServerContext, target: u32, targets: u32) -> Self {
+        pub(crate) fn new(ctx: &ServerContext, target: u32, targets: u32) -> Self {
             let preamble = Preamble {
                 version: VERSION,
                 target,
@@ -957,7 +977,7 @@ mod tests {
         }
 
         /// Connect with the shard. It says whether it goes on with the session, or why there is nothing to get.
-        async fn connect(&mut self) -> Result<bool, String> {
+        pub(crate) async fn connect(&mut self) -> Result<bool, String> {
             let hello = self.hello.to_bytes();
             let (stream, answer) = begin(&self.ctx, self.hello.preamble, &hello).await;
             let answer = Answer::from_bytes(&answer).unwrap();
@@ -991,7 +1011,7 @@ mod tests {
         }
 
         /// Take what comes next. Whether that was the end of a unit: nobody tells the shard that it has arrived.
-        async fn take_next(&mut self) -> bool {
+        pub(crate) async fn take_next(&mut self) -> bool {
             match self.message().await.expect("the connection is closed") {
                 Message::Change(change) => {
                     self.change(change);
@@ -1026,8 +1046,13 @@ mod tests {
         }
 
         /// Take the rest of a unit, and tell the shard that it has arrived. What was in it?
-        async fn unit(&mut self) -> Vec<String> {
+        pub(crate) async fn unit(&mut self) -> Vec<String> {
             while !self.take_next().await {}
+            self.confirm().await
+        }
+
+        /// Tell the shard that the last unit has arrived. What was in it?
+        pub(crate) async fn confirm(&mut self) -> Vec<String> {
             let stream = self.stream.as_mut().unwrap();
             stream.write_all(&wire::ack(self.position)).await.unwrap();
             let mut news = take(&mut self.news);
@@ -1036,7 +1061,7 @@ mod tests {
         }
 
         /// Take units until there is something in one. (If nothing is new, there is an empty one every second.)
-        async fn changes(&mut self) -> Vec<String> {
+        pub(crate) async fn changes(&mut self) -> Vec<String> {
             loop {
                 let news = self.unit().await;
                 if !news.is_empty() {
@@ -1473,6 +1498,7 @@ mod tests {
         let hello = Target::new(&ctx, 0, 1).hello;
         let map = ctx.cluster.clone().unwrap();
         let source = Source {
+            inbox: build_inboxes(1).0,
             index: 0,
             map: Arc::clone(&map),
             replication: ctx.replication.clone().unwrap(),

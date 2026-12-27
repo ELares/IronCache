@@ -4,7 +4,8 @@ Issues: #77 (replication), #365 (what a primary knows about its replicas).
 Decisions: ADR-0026 (replication is asynchronous, and `WAIT` limits what can be lost
 without being strong consistency), ADR-0036 (a replica copies a whole node), ADR-0037
 (it gets what has changed, not a log of writes), ADR-0038 (a primary that was started
-again asks its replicas first). Related: REPLICA_READ.md (#147, reading
+again asks its replicas first), ADR-0039 (a primary that is cut off stops), ADR-0042 (a primary
+hands over its place itself). Related: REPLICA_READ.md (#147, reading
 from a replica), CONTROL_PLANE.md (#73, the Raft log, which says who copies whom),
 MIGRATION.md (#75), LIVE_UPGRADE.md (a new process copies the old one in much the same
 way), #78 (an opt-in tier with strong consistency, which is not built).
@@ -161,13 +162,26 @@ changed then would be lost without a word. So the shard asks again at the moment
 command. When a node becomes a replica, clients that wait in a blocking command get the answer
 that they would get for the same command now. The same goes for a primary that is cut off (below).
 
-### When a primary fails
+### When somebody wants a replica to take over
 
-**Planned.** `CLUSTER FAILOVER` at a replica lets it take the place of its primary, if it has all
-of its connections and its copy is at most two seconds old. The primary does not know of this
-before the nodes have agreed on it, so what it takes in the last moment is lost. The command
-`ironcache upgrade --cluster` avoids that: it holds writes back with `CLIENT PAUSE`, waits with
-`WAIT` until all replicas have everything, and only then asks the replica.
+`CLUSTER FAILOVER`, sent to a replica, gives it the place of its primary, and nothing is lost (ADR-0042,
+`replication/hand_over.rs`). It has to have all of its connections, and a copy that is at most two seconds old. Then it
+asks the primary, on the port from which it copies, and that one does the rest:
+
+1. It waits until the replica has everything that has changed by now. Clients do not notice that. If this takes longer than
+   5 seconds, the replica takes nothing at the moment, and the primary refuses.
+2. It holds up all commands that write, waits until those are done that have begun, and until the replica has the rest. If
+   it still lacks something after 5 seconds, everybody goes on. Otherwise the primary holds up all other commands, too.
+3. It proposes the entry `FailOver`. From now on the replica may have its place, whether this node hears of it or not. So it
+   counts as cut off (see below) until it knows what has come of the entry. If nobody can say that, it proposes it again.
+   After 2 seconds it lets its clients go on, but refuses commands about its keys until it knows.
+4. As soon as the replica serves its clients, it closes the connection. Then the old primary lets its own clients go on, and
+   sends them there (`-MOVED`).
+
+Until the third step the replica can call it off by closing the connection. In a test with 16 busy clients and all nodes on
+one machine, clients had to wait for about 20 milliseconds.
+
+### When a primary fails
 
 **By force.** If the primary is gone, and no replica takes its place by itself, somebody has to decide whether what a
 replica has is good enough. The refusal of a `CLUSTER FAILOVER` says how much that is. With `CLUSTER FAILOVER FORCE`,
@@ -265,10 +279,9 @@ it stays where it is, its keys are removed from the destination a second later.
   has its place after that. This is up to one second less than `failover_timeout_secs`. With
   `min_replicas_to_write` it can be shorter: such a primary takes no writes any more after
   `min_replicas_max_lag` seconds.
-- **Writes to a primary that can't be reached during a `CLUSTER FAILOVER`.** That one does not wait for
-  anything. So the primary goes on until its time is over.
-- **Everything that a replica lacks if it takes the place of its primary with `FORCE`.** When the old primary comes
-  back, it copies the new one, and what only it had is gone.
+- **Everything that a replica lacks if it takes the place of its primary with `CLUSTER FAILOVER FORCE`.** Nobody asks the
+  primary. If it is still there, and only can't be reached, it goes on until its time is over. As soon as it hears of the
+  failover, it copies the new one, and what only it had is gone.
 - **What only a replica has that does not answer** when its primary is started again. The primary waits for it for
   `failover_timeout_secs`, but at most for 10 seconds, and then goes on without it.
 - **What came after the last snapshot of the primary, if all nodes were started again.** Then nobody has it in memory any
@@ -298,6 +311,7 @@ it stays where it is, its keys are removed from the destination a second later.
 | Silence before a replica connects again, or a primary closes the connection | 10 s, 30 s |
 | How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
 | How long a primary with replicas goes on without contact with the majority | 1 s less than `failover_timeout_secs` |
+| How long the clients of a primary may have to wait while it hands over its place | 5 s for the replica, 2 s for the other nodes, 1 s until the replica serves them |
 | How long a primary remembers a shard that is away | 300 s |
 | Connections of a node that have only just begun | 256 |
 
@@ -306,10 +320,6 @@ it stays where it is, its keys are removed from the destination a second later.
 - Large collections: which changes can be sent as such, instead of the whole value.
 - A unit does not end if clients change more than can be sent in the same time. The rounds get shorter only
   up to a point. It could be ended with frozen tables, as a snapshot is.
-- A primary that has not heard from the majority for some seconds should stop taking writes, and the leader
-  should ask itself whether the primary is gone before it lets a replica take over.
-- A planned failover that needs nobody to hold writes back: the primary could do so itself, and give the rest
-  to the replica.
 - Going on without a new copy after a failover or a restart, if a replica had everything.
 - A key that is deleted while a slot begins to move can come back at the destination, because what comes is
   added to what is there.
@@ -323,6 +333,9 @@ it stays where it is, its keys are removed from the destination a second later.
 - `tests/replicas.rs`: whole nodes with different numbers of shards, each of which is the primary once. Readers
   never see half of a transaction, and no value goes back.
 - `replication/comeback.rs`: which data is the newest after a start.
+- `replication/hand_over.rs`: what a primary does with its clients when a replica is to have its place, also if the replica
+  takes nothing or goes away, or if the others say nothing or do not agree. In `tests/replicas.rs`, clients go on writing
+  while the nodes hand over to each other several times. Nothing that was confirmed is lost.
 - `tests/cluster_processes.rs`: nodes that crash, stand still, are started again at once, or are upgraded one after the
   other while clients write. Nothing that was confirmed with `WAIT` is lost in a failover or a restart, and nothing at
   all in an upgrade.

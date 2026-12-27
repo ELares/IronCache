@@ -168,7 +168,7 @@ impl Default for SaveBody {
 /// `POST /api/cluster/failover` body (#361): the typed destructive-confirmation. The
 /// operator must echo the literal token [`FAILOVER_CONFIRM`] (`"FAILOVER"`) so a stray
 /// or replayed POST cannot trigger a promotion. No options are accepted: the console
-/// only ever issues a BARE `CLUSTER FAILOVER` (the safe, in-sync-gated form). With
+/// only ever issues a BARE `CLUSTER FAILOVER`, with which nothing is lost. With
 /// `FORCE`, what the replica lacks is lost, so whoever wants that has to type it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FailoverBody {
@@ -621,12 +621,12 @@ pub async fn cluster_rebalance_plan(client: &mut NodeClient) -> ApiResponse {
 pub const FAILOVER_CONFIRM: &str = "FAILOVER";
 
 /// `POST /api/cluster/failover` (#361, the first MUTATING cluster action): issue a BARE
-/// `CLUSTER FAILOVER` to the configured node. In raft mode the engine proposes a
-/// committed `FailOver` from its primary to this node through the leader (#443).
+/// `CLUSTER FAILOVER` to the configured node. In raft mode that one asks its primary, which
+/// lets its clients wait for a moment, and hands over its place (ADR-0042).
 ///
 /// SAFE BY ENGINE CONSTRUCTION: the engine refuses the failover unless THIS node is an
-/// in-sync replica (ADR-0026). A rejected failover comes back as the node's verbatim
-/// `-ERR` (a `502`), which says what the replica has.
+/// in-sync replica, and the primary can be reached. A rejected failover comes back as the
+/// node's verbatim `-ERR` (a `502`), which says why.
 ///
 /// DESTRUCTIVE-CONFIRMATION: the body must carry `{"confirm":"FAILOVER"}` ([`FAILOVER_CONFIRM`])
 /// or it is a `400`, so a stray / replayed POST cannot trigger a promotion. The route is

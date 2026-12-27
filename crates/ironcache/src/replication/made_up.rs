@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 
 use ironcache_repl::wire::{
-    self, ACK_LEN, Answer, Hello, Preamble, Refusal, Session, VERSION, Welcome,
+    self, ACK_LEN, Answer, Hello, Preamble, Question, Refusal, Session, VERSION, Welcome,
 };
 use ironcache_runtime::SecureStream;
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
@@ -80,14 +80,33 @@ impl Primary {
     /// The next connection.
     pub(super) async fn accept(&self) -> Source {
         loop {
-            let accepted = timeout(LONG, self.listener.accept()).await;
-            let (tcp, _) = accepted.expect("nobody connects").unwrap();
             // The shard may have found out in the meantime that it does not need this one.
-            if let Ok(source) = Source::take_up(tcp).await {
+            if let Ok(source) = Source::take_up(self.next().await).await {
                 return source;
             }
         }
     }
+
+    /// The next connection, if it is for a question.
+    pub(super) async fn hears(&self) -> (SecureStream, Question) {
+        let (preamble, words, stream) = beginning(self.next().await).await.unwrap();
+        assert_eq!(preamble, Preamble::QUESTION);
+        (stream, Question::from_bytes(&words).unwrap())
+    }
+
+    async fn next(&self) -> TcpStream {
+        let accepted = timeout(LONG, self.listener.accept()).await;
+        accepted.expect("nobody connects").unwrap().0
+    }
+}
+
+/// What the other one begins a connection with.
+async fn beginning(mut tcp: TcpStream) -> io::Result<(Preamble, Vec<u8>, SecureStream)> {
+    let mut preamble = [0; Preamble::LEN];
+    tcp.read_exact(&mut preamble).await?;
+    let mut stream = SecureStream::plain(tcp);
+    let words = read_block(&mut stream).await?;
+    Ok((Preamble::from_bytes(preamble).unwrap(), words, stream))
 }
 
 /// A shard of the other node, with its connection.
@@ -98,13 +117,10 @@ pub(super) struct Source {
 }
 
 impl Source {
-    async fn take_up(mut tcp: TcpStream) -> io::Result<Self> {
-        let mut preamble = [0; Preamble::LEN];
-        tcp.read_exact(&mut preamble).await?;
-        let mut stream = SecureStream::plain(tcp);
-        let hello = read_block(&mut stream).await?;
+    async fn take_up(tcp: TcpStream) -> io::Result<Self> {
+        let (preamble, hello, stream) = beginning(tcp).await?;
         let hello = Hello::from_bytes(&hello).unwrap();
-        assert_eq!(Preamble::from_bytes(preamble), Some(hello.preamble));
+        assert_eq!(preamble, hello.preamble);
         Ok(Source { stream, hello })
     }
 

@@ -19,7 +19,7 @@ use std::sync::Mutex; // lint-allow: shared-nothing -- the ops/sec sampler ring 
 /// The clients that are connected, and what they can do to each other (`CLIENT LIST`, `CLIENT KILL`, ...).
 pub mod clients;
 
-pub use clients::{ClientHandle, ClientRegistry};
+pub use clients::{ClientHandle, ClientRegistry, Hold};
 
 mod sections;
 

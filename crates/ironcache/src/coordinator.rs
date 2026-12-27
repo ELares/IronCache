@@ -721,7 +721,8 @@ pub(crate) fn run_shard_work(
             ironcache_runtime::TokioRuntime::new().spawn_on_shard(task.run(ctx.clone()));
         }
         ShardWork::Replicate(connection) => {
-            let serve = crate::replication::source::serve(ctx.clone(), shard_index, *connection);
+            let (ctx, inbox) = (ctx.clone(), inbox.clone());
+            let serve = crate::replication::source::serve(ctx, inbox, shard_index, *connection);
             ironcache_runtime::TokioRuntime::new().spawn_on_shard(serve);
         }
     }

@@ -792,7 +792,7 @@
       }
       status.hidden = false;
       if (r.status === 200) {
-        setText(status, "Failover proposed.");
+        setText(status, "This node is the primary now.");
       } else {
         // 400 = missing/wrong confirmation; 502 = the node refused (e.g. not in-sync).
         setText(status, apiError(r, "Failover failed."));

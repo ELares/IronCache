@@ -197,7 +197,7 @@ impl<C: Connection> ClientSide<'_, C> {
         };
         let out = std::mem::take(self.out);
         let (ctx, wrote_as) = (self.ctx, self.conn.wrote_as.take());
-        let may_be_lost = || wrote_as.is_some_and(|role| !ctx.still_has_role(role));
+        let may_be_lost = || wrote_as.is_some_and(|role| ctx.may_have_lost(role));
         let sent = {
             let mut all = pin!(self.stream.send(out, large, meanwhile));
             // This look has to be the last thing before the next part of the replies is gone.

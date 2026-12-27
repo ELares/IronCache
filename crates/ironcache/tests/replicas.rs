@@ -209,6 +209,105 @@ fn a_replica_takes_the_place_of_its_primary() {
     fail_over(|_| ());
 }
 
+/// Write numbers that go up to `key` until it is time to `stop`, so many at once, wherever the key is. `sure` is the last
+/// one that somebody has confirmed.
+async fn write_on(
+    ports: Vec<u16>,
+    key: String,
+    depth: u64,
+    sure: Rc<Cell<u64>>,
+    stop: Rc<Cell<bool>>,
+) {
+    let (mut port, mut next) = (ports[0], 1);
+    while !stop.get() {
+        let mut client = Client::connect(port).await;
+        let found = client.ask(format!("GET {key}")).await;
+        let mut moved = found.starts_with("-MOVED ").then_some(found.clone());
+        if moved.is_none() && found != "-CLUSTERDOWN The cluster is down" {
+            // Whatever was confirmed is there, and nothing else.
+            let expected = match sure.get() {
+                0 => "$-1".to_owned(),
+                sure => format!("${sure}"),
+            };
+            assert_eq!(found, expected, "{key} at {port}");
+        }
+        while moved.is_none() && !stop.get() {
+            let numbers = next..next + depth;
+            next = numbers.end;
+            let writes = numbers.clone().map(|number| format!("SET {key} {number}"));
+            client.send(writes).await;
+            for number in numbers {
+                match client.reply().await.as_str() {
+                    "+OK" => sure.set(number),
+                    // The nodes may need longer than usual until they agree.
+                    "-CLUSTERDOWN The cluster is down" => sleep(Duration::from_millis(1)).await,
+                    reply => {
+                        assert!(reply.starts_with("-MOVED "), "{reply}");
+                        moved = Some(reply.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(moved) = moved {
+            let (_, to) = moved.rsplit_once(':').unwrap();
+            port = to.parse().unwrap();
+            assert!(ports.contains(&port), "{moved}");
+        }
+    }
+}
+
+/// `CLUSTER FAILOVER` while clients write all the time. They have to wait for a moment, and then they go where the keys are.
+/// Everything that they have written is there.
+#[test]
+fn nothing_is_lost_when_a_replica_takes_the_place_of_its_primary() {
+    run(async {
+        let slots: [&[[u16; 2]]; 3] = [&[[0, 16383]], &[], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 3, 1])).await;
+        let mut nodes = cluster.clients().await;
+        for replica in [1, 2] {
+            change(&mut nodes[replica], format!("CLUSTER REPLICATE {}", id(0))).await;
+        }
+        let stop = Rc::new(Cell::new(false));
+        let (mut confirmed, mut writers) = (Vec::new(), Vec::new());
+        for (client, key) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+            let sure = Rc::new(Cell::new(0));
+            confirmed.push(Rc::clone(&sure));
+            let depth = [1, 10][client % 2];
+            let (ports, stop) = (cluster.ports.clone(), Rc::clone(&stop));
+            writers.push(spawn_local(write_on(
+                ports,
+                key.to_owned(),
+                depth,
+                sure,
+                stop,
+            )));
+        }
+        for primary in [0, 1, 0, 2, 1, 2, 0] {
+            if primary > 0 || confirmed[0].get() > 0 {
+                take_over(&mut nodes[primary]).await;
+            }
+            // Everybody has written something there before it goes on.
+            for sure in &confirmed {
+                let before = sure.get();
+                let goes_on = async {
+                    while sure.get() == before {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                let in_time = timeout(DEADLINE, goes_on).await.is_ok();
+                assert!(in_time, "nobody can write to node {primary}");
+            }
+        }
+        stop.set(true);
+        for writer in writers {
+            writer.await.unwrap();
+        }
+
+        drop(nodes);
+        cluster.stop();
+    });
+}
+
 /// Once another node had the place of a primary, nobody can say any more whether replicas have what a client has written.
 #[test]
 fn nobody_waits_for_the_replicas_of_a_primary_that_is_none_any_more() {
@@ -308,8 +407,8 @@ async fn read(port: u16, stop: Rc<Cell<bool>>) -> Option<usize> {
     while !stop.get() {
         sleep(Duration::from_millis(1)).await;
         let reply = client.ask("MGET {pair}:1 {pair}:2").await;
-        // A replica that does not have everything yet sends its clients to the primary. A primary that is about to be
-        // replaced does not know for a moment whether that has happened.
+        // A replica that does not have everything yet sends its clients to the primary. A primary that does not hear from
+        // the others for a moment does not know whether it still is one.
         if reply.starts_with("-MOVED ") || reply == "-CLUSTERDOWN The cluster is down" {
             continue;
         }
