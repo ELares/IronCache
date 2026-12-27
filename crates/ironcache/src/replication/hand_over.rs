@@ -88,9 +88,9 @@ pub(super) async fn hand_over(
 }
 
 /// The replica `to` of this node has everything, and nobody can change anything until this is gone.
-struct Ready<'a> {
+pub(super) struct Ready<'a> {
     ctx: &'a ServerContext,
-    to: &'a str,
+    to: String,
     hold: Hold<'a>,
     /// The number of the role in which this is so.
     role: u64,
@@ -100,11 +100,11 @@ impl<'a> Ready<'a> {
     /// Hold up the clients of this node, and wait until its replica `to` has everything. Or say why that is not possible.
     ///
     /// This and everything else here that says why is for the logs of both nodes.
-    async fn for_replica(
+    pub(super) async fn for_replica(
         ctx: &'a ServerContext,
         inbox: &Inbox,
         home: ShardId,
-        to: &'a str,
+        to: &str,
     ) -> Result<Self, String> {
         let (map, _, replication) = parts(ctx)?;
         let role = map.role_number();
@@ -136,15 +136,15 @@ impl<'a> Ready<'a> {
         check(ctx, to)?;
         Ok(Ready {
             ctx,
-            to,
+            to: to.to_owned(),
             hold,
             role,
         })
     }
 
-    /// The replica gets the place of this node, unless the cluster is not the same any more. It `hangs_up` as soon as it
-    /// serves its clients.
-    async fn hand_over(self, hangs_up: impl Future<Output = ()>) -> Result<(), String> {
+    /// The replica gets the place of this node, unless the cluster is not the same any more. When `it_serves` its clients,
+    /// those of this node go on.
+    pub(super) async fn hand_over(self, it_serves: impl Future<Output = ()>) -> Result<(), String> {
         let Ready {
             ctx,
             to,
@@ -156,11 +156,11 @@ impl<'a> Ready<'a> {
         let command = ConfigCmd::FailOver {
             run: map.run_of(&me),
             from: me.into(),
-            to: to.to_owned(),
+            to: to.clone(),
             on_its_own: false,
         };
         // From here on, this node may have been replaced at any moment, until it is certain that nothing has come of it.
-        replication.hand_over(role, to);
+        replication.hand_over(role, &to);
         let mut is_certain = pin!(async {
             while map.role_number() == role {
                 // If this is not decided, or if nobody says so, it may still happen. So it has to be decided.
@@ -187,7 +187,7 @@ impl<'a> Ready<'a> {
             return Err(HAS_CHANGED.to_owned());
         }
         // If the clients went to the replica before it knows, it would send them back.
-        let _ = timeout(SIGN_OF_LIFE, hangs_up).await;
+        let _ = timeout(SIGN_OF_LIFE, it_serves).await;
         drop(hold);
         tracing::info!(
             replica = to,
@@ -198,7 +198,7 @@ impl<'a> Ready<'a> {
 }
 
 /// What there is only in a cluster whose nodes can have replicas.
-fn parts(ctx: &ServerContext) -> Result<(&SlotMap, &RaftHandle, &Replication), String> {
+pub(super) fn parts(ctx: &ServerContext) -> Result<(&SlotMap, &RaftHandle, &Replication), String> {
     let (Some(map), Some(raft), Some(replication)) = (&ctx.cluster, &ctx.raft, &ctx.replication)
     else {
         return Err("the primary can not have replicas".to_owned());
@@ -298,7 +298,7 @@ fn nobody_knows() -> ErrorReply {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::made_up::with_a_primary;
     use super::super::source::tests::{Target, open};
     use super::*;
@@ -320,7 +320,7 @@ mod tests {
 
     /// What the other nodes say when the primary wants to give its place away.
     #[derive(Debug, Clone, Copy)]
-    enum Others {
+    pub(crate) enum Others {
         Agree,
         Silent,
         /// They agree, but nothing comes of it, because the cluster has changed in the meantime.
@@ -333,21 +333,30 @@ mod tests {
     const ANOTHER: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
     /// The only shard of a primary, its replica, and a client.
-    struct Pair {
-        ctx: ServerContext,
-        map: Arc<SlotMap>,
-        inbox: Inbox,
-        others: Arc<Mutex<Others>>,
+    pub(crate) struct Pair {
+        pub(crate) ctx: ServerContext,
+        pub(crate) map: Arc<SlotMap>,
+        pub(crate) inbox: Inbox,
+        pub(crate) others: Arc<Mutex<Others>>,
         /// How often the primary has asked them.
-        asked: Arc<AtomicUsize>,
-        replica: Target,
-        client: Client,
+        pub(crate) asked: Arc<AtomicUsize>,
+        pub(crate) replica: Target,
+        pub(crate) client: Client,
     }
 
     /// Run `test` on the only shard of a primary. Its replica has everything, but does not take anything new before the
     /// test wants that.
     fn with_a_replica(others: Others, test: impl AsyncFnOnce(&mut Pair) + Send + 'static) {
-        on_a_shard(one_of_two(PRIMARY), move |mut ctx| async move {
+        with_a_replica_of(one_of_two(PRIMARY), others, test);
+    }
+
+    /// The same for the primary that `ctx` is about.
+    pub(crate) fn with_a_replica_of(
+        ctx: ServerContext,
+        others: Others,
+        test: impl AsyncFnOnce(&mut Pair) + Send + 'static,
+    ) {
+        on_a_shard(ctx, move |mut ctx| async move {
             let map = ctx.cluster.clone().unwrap();
             let others = Arc::new(Mutex::new(others));
             let asked = Arc::new(AtomicUsize::new(0));
@@ -408,12 +417,21 @@ mod tests {
     }
 
     impl Pair {
-        /// The replica wants to have the place, but it does not have the last change yet. For the change before that nobody
-        /// has had to wait, and now the primary holds up whoever wants to write.
+        /// The replica wants to have the place, but it does not have the last change yet.
         async fn until_held_up(&mut self) -> SecureStream {
+            let begins = async |pair: &Pair| wants_the_place(&pair.ctx, REPLICA).await;
+            self.until_held_up_by(begins).await
+        }
+
+        /// Somebody `begins` to give the place to the replica, but that one does not have the last change yet. For the
+        /// change before that nobody has had to wait, and now the primary holds up whoever wants to write.
+        pub(crate) async fn until_held_up_by<T>(
+            &mut self,
+            begins: impl AsyncFnOnce(&Self) -> T,
+        ) -> T {
             assert_eq!(self.client.ask("SET a 1").await, "+OK");
             while !self.replica.take_next().await {}
-            let stream = wants_the_place(&self.ctx, REPLICA).await;
+            let begun = begins(self).await;
             let replication = self.ctx.replication.as_ref().unwrap();
             until(|| replication.is_waited_for(0, 0)).await;
             assert_eq!(self.client.ask("SET a 2").await, "+OK");
@@ -421,7 +439,7 @@ mod tests {
             assert_eq!(self.replica.confirm().await, ["0 a"]);
             until(|| self.is_holding_up().is_some()).await;
             assert_eq!(self.is_holding_up(), Some("writes"));
-            stream
+            begun
         }
 
         /// Whether the primary holds up its clients. Those who only read may still go on.
@@ -431,7 +449,7 @@ mod tests {
         }
 
         /// The primary goes on as if nothing had happened.
-        async fn goes_on(&mut self) {
+        pub(crate) async fn goes_on(&mut self) {
             assert_eq!(self.is_holding_up(), None);
             assert!(!self.map.is_replica() && !self.ctx.is_cut_off());
             assert_eq!(self.client.ask("SET a last").await, "+OK");
@@ -452,7 +470,7 @@ mod tests {
     }
 
     /// A client whose commands all have a reply of one line.
-    struct Client(TcpStream);
+    pub(crate) struct Client(TcpStream);
 
     impl Client {
         async fn connect(ctx: &ServerContext, inbox: &Inbox) -> Self {
@@ -463,12 +481,12 @@ mod tests {
             )
         }
 
-        async fn send(&mut self, command: &str) {
+        pub(crate) async fn send(&mut self, command: &str) {
             let line = format!("{command}\r\n");
             self.0.write_all(line.as_bytes()).await.unwrap();
         }
 
-        async fn reply(&mut self) -> String {
+        pub(crate) async fn reply(&mut self) -> String {
             let mut line = Vec::new();
             while !line.ends_with(b"\r\n") {
                 let next = timeout(LONG, self.0.read_u8()).await;
@@ -477,13 +495,13 @@ mod tests {
             String::from_utf8_lossy(&line).trim_end().to_owned()
         }
 
-        async fn ask(&mut self, command: &str) -> String {
+        pub(crate) async fn ask(&mut self, command: &str) -> String {
             self.send(command).await;
             self.reply().await
         }
 
         /// Whether nothing comes for a while.
-        async fn has_to_wait(&self) -> bool {
+        pub(crate) async fn has_to_wait(&self) -> bool {
             let while_ = Duration::from_millis(50);
             timeout(while_, self.0.peek(&mut [0])).await.is_err()
         }

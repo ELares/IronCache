@@ -20,7 +20,7 @@ use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
-use tokio::task::{spawn_blocking, spawn_local};
+use tokio::task::{JoinHandle, spawn_blocking, spawn_local};
 use tokio::time::{sleep, timeout};
 
 /// Half of all slots, and the others.
@@ -1014,8 +1014,11 @@ fn a_primary_that_is_back_at_once_gives_way_to_a_replica_with_newer_data() {
 fn a_primary_goes_on_after_a_restart_if_nobody_has_newer_data() {
     run(async {
         let mut cluster = a_primary_with_two_replicas("restart", [2, 1, 3], NEVER).await;
-        set_all(&mut cluster.nodes[0].client().await, 0).await;
-        cluster.nodes[0].stop();
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        // So it does not give its place to a replica.
+        client.send(["SHUTDOWN NOW"]).await;
+        cluster.nodes[0].until_stopped().await;
         cluster.nodes[0].start();
         check_all_nodes(&cluster, 0, 0).await;
 
@@ -1030,6 +1033,122 @@ fn a_primary_goes_on_after_a_restart_if_nobody_has_newer_data() {
             node.start();
         }
         check_all_nodes(&cluster, 0, 1_000_000).await;
+    });
+}
+
+/// Four clients that write all the time, to whatever node has the slots.
+struct Writers {
+    stop: Rc<Cell<bool>>,
+    /// They say in the end how much they have written.
+    writing: [(char, JoinHandle<usize>); 4],
+}
+
+impl Writers {
+    fn start(cluster: &Processes) -> Self {
+        let ports: Rc<[u16]> = cluster.nodes.iter().map(|node| node.port).collect();
+        let stop = Rc::new(Cell::new(false));
+        let writing = ['a', 'b', 'c', 'd'].map(|writer| {
+            let writing = write(writer, Rc::clone(&ports), Rc::clone(&stop));
+            (writer, spawn_local(writing))
+        });
+        Writers { stop, writing }
+    }
+
+    /// Everything that a node has confirmed is on the one that has all slots now.
+    async fn have_lost_nothing(self, cluster: &Processes, primary: usize) {
+        self.stop.set(true);
+        let mut client = cluster.nodes[primary].client().await;
+        for (writer, writing) in self.writing {
+            check(writer, writing.await.unwrap(), ALL, &mut client).await;
+        }
+    }
+}
+
+#[test]
+fn a_primary_that_gets_a_signal_to_stop_gives_its_place_away_first() {
+    a_primary_gives_its_place_away_first("signal-primary", None);
+}
+
+#[test]
+fn a_primary_that_is_shut_down_gives_its_place_away_first() {
+    a_primary_gives_its_place_away_first("shutdown-primary", Some("SHUTDOWN"));
+}
+
+/// It is stopped by this command, or by a signal. Its replicas would not notice for a long time that it is gone.
+fn a_primary_gives_its_place_away_first(name: &str, stop: Option<&'static str>) {
+    run(async move {
+        let mut cluster = a_primary_with_two_replicas(name, [2, 1, 3], NEVER).await;
+        let writers = Writers::start(&cluster);
+        sleep(Duration::from_millis(300)).await;
+        let old = &mut cluster.nodes[0];
+        match stop {
+            Some(command) => old.client().await.send([command]).await,
+            None => old.is_to_stop(),
+        }
+        old.until_stopped().await;
+        let which = cluster.until_one_of(1..3, &[&led_by(1), &led_by(2)]).await;
+        let primary = which + 1;
+        sleep(Duration::from_millis(300)).await;
+
+        // It is a replica when it is back.
+        cluster.nodes[0].start();
+        cluster.until(&led_by(primary)).await;
+        writers.have_lost_nothing(&cluster, primary).await;
+        let mut client = cluster.nodes[primary].client().await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        let size = client.ask("DBSIZE").await;
+        assert_eq!(cluster.nodes[0].client().await.ask("DBSIZE").await, size);
+    });
+}
+
+#[test]
+fn a_cluster_whose_nodes_all_stop_at_once_loses_nothing() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("all", [2, 1, 3], NEVER).await;
+        let writers = Writers::start(&cluster);
+        sleep(Duration::from_millis(300)).await;
+        for node in &cluster.nodes {
+            node.is_to_stop();
+        }
+        let nodes = &mut cluster.nodes;
+        let ending = async {
+            for node in nodes.iter_mut() {
+                node.until_stopped().await;
+            }
+        };
+        // A primary would try for ten seconds to give its place to somebody.
+        let in_time = timeout(Duration::from_secs(9), ending).await;
+        in_time.expect("a primary waits for replicas that stop as well");
+
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        // If the signal has come to a replica a moment later, it may have got the place.
+        let views = [0, 1, 2].map(led_by);
+        let views = views.each_ref().map(String::as_str);
+        let primary = cluster.until_one_of(0..3, &views).await;
+        writers.have_lost_nothing(&cluster, primary).await;
+    });
+}
+
+#[test]
+fn a_replica_that_stands_still_does_not_get_the_place_of_a_primary() {
+    run(async {
+        for (frozen, other) in [(1, 2), (2, 1)] {
+            let name = format!("still-{frozen}");
+            let mut cluster = a_primary_with_two_replicas(&name, [2, 1, 3], NEVER).await;
+            let mut client = cluster.nodes[0].client().await;
+            set_all(&mut client, 0).await;
+            assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+            cluster.nodes[frozen].freeze();
+            cluster.nodes[0].is_to_stop();
+            cluster.nodes[0].until_stopped().await;
+            let view = led_by(other);
+            cluster.until_one_of(other..other + 1, &[&view]).await;
+            cluster.nodes[frozen].thaw();
+            cluster.nodes[0].start();
+            check_all_nodes(&cluster, other, 0).await;
+        }
     });
 }
 

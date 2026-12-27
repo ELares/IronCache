@@ -148,6 +148,9 @@ pub enum ShardWork {
     LiveUpgrade(crate::live_upgrade::send::Task),
     /// Give another node of the cluster a copy of what is here, as long as it wants one ([`crate::replication`]).
     Replicate(Box<crate::replication::listener::Connection>),
+    /// This node is about to stop. If it is a primary, give its place to a replica, and say when that is over
+    /// ([`crate::replication::leave_for_good`]).
+    Leave(oneshot::Sender<()>),
 }
 
 impl ShardWork {
@@ -177,7 +180,8 @@ impl ShardWork {
             | ShardWork::StopWaiting(_)
             | ShardWork::Track { .. }
             | ShardWork::LiveUpgrade(_)
-            | ShardWork::Replicate(_) => {}
+            | ShardWork::Replicate(_)
+            | ShardWork::Leave(_) => {}
         }
         set
     }
@@ -724,6 +728,14 @@ pub(crate) fn run_shard_work(
             let (ctx, inbox) = (ctx.clone(), inbox.clone());
             let serve = crate::replication::source::serve(ctx, inbox, shard_index, *connection);
             ironcache_runtime::TokioRuntime::new().spawn_on_shard(serve);
+        }
+        ShardWork::Leave(done) => {
+            let (ctx, inbox) = (ctx.clone(), inbox.clone());
+            let (index, total) = (shard_index, inbox.len());
+            ironcache_runtime::TokioRuntime::new().spawn_on_shard(async move {
+                crate::replication::give_place_away(&ctx, &inbox, ShardId { index, total }).await;
+                let _ = done.send(());
+            });
         }
     }
     follow_up(ctx, inbox, shard_index, held);

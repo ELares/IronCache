@@ -105,7 +105,7 @@ not stale text). The chart is production-safe for **fixed-size** clusters.
 | Init-container ordinal identity stamp | **DONE** | `stamp-identity.sh`; TOML prepend gotcha handled. |
 | Turnkey fresh-cluster auto-apply (fresh-only, idempotent) | **DONE** | Integration-tested; restart doesn't re-bootstrap. |
 | Readiness-gated one-at-a-time rolling upgrade | **DONE** | `/readyz` gate + ordinal serialization pace the rollout (NOT the PDB). |
-| Primary-failover-before-drain (RPO=0) | **PARTIAL (documented; by design)** | Still CLI-only (#392). A preStop CANNOT self-fence: no self-failover command exists and a safe handoff needs cluster orchestration (find the leader, drain a candidate to lag 0, `CLUSTER FAILOVER` the candidate). Gap + the out-of-band procedure documented in `docs/UPGRADE.md` (#751); automating it is operator charter. |
+| Primary-failover-before-drain (RPO=0) | **DONE** | A primary with replicas gives its place to one of them before it stops, whoever stops it (ADR-0043). It needs a replica with a complete copy, and a rollout does not wait for that by itself: see `docs/UPGRADE.md`. |
 | Online scale-out (learner-join + reshard) | **PARTIAL (documented; by design)** | Primitives exist but are manual; a bare `kubectl scale` UP crash-loops (off-topology pod) and DOWN orphans slots. `REBALANCE APPLY` arms copies but never auto-flips and cannot drain a node. Documented in `deploy/SCALING.md` (#749). **Corrected:** a restart does NOT silently revert a reshard -- the Raft log wins (see S2 below). |
 | CPU cgroup awareness (shards) | **DONE** | `available_parallelism()` honors CFS quota. |
 | Memory cgroup awareness (maxmemory from limit) | **DONE** | cgroup v2/v1 reader derives `maxmemory` = 70% of the limit at boot (tunable); default policy is already `allkeys-lru`, so it evicts instead of OOMKilling (#743). **Corrected 2026-12-24:** until ADR-0034 the shards did not count all of their data, so with small values a node could use two and a half times `maxmemory` before it evicted anything, and be OOMKilled after all. |
@@ -184,9 +184,9 @@ This is the single biggest correctness gap. Two halves; **prefer the Downward-AP
 - **Files:** `secret.yaml`, `values.schema.json` (P2-2), `NOTES.txt` (keep the warning prominent).
 - **Why:** a bare upgrade regenerates the peer-handshake secret and split-brains the mesh  -- a correctness issue, not just security.
 
-**P1-6 · Wire #392 failover-freeze as a preStop / document the rolling-restart gap**  -- effort **M/L**
-- Investigate wiring the RPO=0 fence into a preStop step for a leader/primary pod (needs a shell-free trigger  -- the admin/metrics HTTP surface or a signal, as SIGUSR1 is one for a live upgrade). At minimum, document that a *plain* StatefulSet rollout does NOT auto-fence the leader (use `ironcache upgrade --cluster`).
-- **Why:** a naive pod delete forces a post-death election + MOVED storm and risks RPO>0; the mechanism exists but isn't StatefulSet-native. Strongest operator argument (§5).
+**P1-6 · Failover before a pod stops**  -- **DONE**, by the server itself (ADR-0043)
+- A primary with replicas gives its place to one of them when it is stopped, and nothing is lost. So a *plain* StatefulSet rollout does this, too, and so does every other restart. No preStop step is needed.
+- What is left: a rollout goes on as soon as a pod is ready, and a replica is ready before it has copied everything again. `ironcache upgrade --cluster` waits for that.
 
 **P1-7 · Scaling / reslot runbook (interim) + hard safety documentation**  -- effort **M**
 
@@ -269,7 +269,7 @@ k3s is a *named* target (edge/ARM/single-node/air-gapped) but has **zero** curre
 
 **Where the chart genuinely can't reach  -- the operator's real charter (observe→decide→act loops Helm cannot express):**
 1. **Safe scale-out / scale-in**  -- learner-join, online reshard (`REBALANCE APPLY` arms the copies + per-slot `SETSLOT NODE` finalized by polling `COUNTKEYSINSLOT`), and drain-slots-then-`FORGET`-then-scale-then-retain-PVC. This is the biggest chart shortfall (§P1-7) and the classic Bitnami redis-cluster failure mode. **The decisive sharp edge: after any online reshard the runtime slot map diverges from the static ConfigMap (S2).** The Raft log wins on restart (turnkey bootstrap is fresh-only gated, and a conflicting topology refuses to boot rather than overwriting committed membership), so a routine `helm upgrade`/pod-roll does **not** silently revert ownership  -- but the stale ConfigMap becomes a misleading source of truth, a *fresh re-provision* (wiped PVCs/logs) falls back to the pre-reshard layout, and a conflicting topology edit can block boot (see `SCALING.md` §5). A declarative chart *cannot* own a slot map that mutates at runtime; an operator reconciling desired-vs-actual slot ownership is the only correct home for it. This is the strongest single argument for the operator.
-2. **Failover-before-drain on every restart**  -- reuse the #392 fence automatically on a StatefulSet pod deletion (not just the CLI path), turning a timeout-driven election into an instant handoff.
+2. **Waiting for a complete copy before the next pod is stopped.** A primary gives its place to a replica by itself when it is stopped (ADR-0043), but only a replica that has everything can have it.
 3. **Rebalance orchestration, health-regression-paused rolling upgrades, and snapshot+raft-log backup/restore (P1-8) driven from cluster state.**
 
 **The decisive fact:** IronCache is *unusually well-positioned* for an operator because **the hard runtime mechanisms already exist and are tested**  -- RPO=0 failover-freeze fence, learner-join (MEET-stages-a-learner-auto-promotes-then-FORGET), online `REBALANCE`/`SETSLOT`. An operator would be a **thin control loop** invoking existing primitives from a desired-state `IronCacheCluster` CRD  -- *not* new data-plane work. That lowers the risk/cost and changes the recommendation from "maybe someday" to "a well-bounded, high-value follow-on once P0/P1 land."

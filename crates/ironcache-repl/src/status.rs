@@ -510,6 +510,14 @@ impl Replication {
         lock(&self.replicas).clone()
     }
 
+    /// The same. The one that lacks the least comes first.
+    #[must_use]
+    pub fn nearest_replicas(&self) -> Vec<Arc<NodeCopy>> {
+        let (heads, mut replicas) = (self.heads(), self.replicas());
+        replicas.sort_by_cached_key(|copy| copy.missing(&heads));
+        replicas
+    }
+
     /// The copy that this node has of its primary in this role. `None`: it has not been connected with it yet.
     #[must_use]
     pub fn own(&self, role: u64) -> Option<Arc<NodeCopy>> {
@@ -980,6 +988,27 @@ mod tests {
         assert_eq!(count(15_001), 1);
         drop((b0, b1));
         assert_eq!(count(15_000), 1);
+    }
+
+    #[test]
+    fn the_replica_that_lacks_the_least_comes_first() {
+        let (replication, _heads) = at_changes([10, 20]);
+        let links = [("a", [9, 18]), ("b", [10, 19]), ("c", [0, 20])];
+        let links = links.map(|(node, positions)| {
+            [0, 1].map(|shard| {
+                let link = replication.link_to_replica(node, pairing(2, 2), (shard, shard));
+                link.complete(positions[shard as usize], at(0));
+                link
+            })
+        });
+        let order = || {
+            let nearest = replication.nearest_replicas();
+            let nodes = nearest.iter().map(|copy| copy.node().to_owned());
+            nodes.collect::<Vec<_>>()
+        };
+        assert_eq!(order(), ["b", "a", "c"]);
+        links[2][0].complete(10, at(1));
+        assert_eq!(order(), ["c", "b", "a"]);
     }
 
     #[test]

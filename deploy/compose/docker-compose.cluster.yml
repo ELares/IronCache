@@ -58,9 +58,10 @@ services:
       timeout: 3s
       retries: 5
       start_period: 20s
-    # The server saves when it is stopped, for up to 45s (shutdown_save_timeout_secs). Docker
-    # would kill it after 10s.
-    stop_grace_period: 60s
+    # When the server is stopped, a primary first gives its place to a replica, if it has one, for up
+    # to 10s (shutdown_failover_timeout_secs). Then it saves, for up to 45s
+    # (shutdown_save_timeout_secs). Docker would kill it after 10s.
+    stop_grace_period: 75s
     restart: unless-stopped
 
   ironcache-2:
@@ -86,7 +87,7 @@ services:
       timeout: 3s
       retries: 5
       start_period: 20s
-    stop_grace_period: 60s
+    stop_grace_period: 75s
     restart: unless-stopped
 
   ironcache-3:
@@ -112,7 +113,7 @@ services:
       timeout: 3s
       retries: 5
       start_period: 20s
-    stop_grace_period: 60s
+    stop_grace_period: 75s
     restart: unless-stopped
 
 # --- OPTIONAL: encrypt the intra-cluster bus + replication links (cluster_tls) --

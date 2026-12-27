@@ -192,9 +192,10 @@ spec:
       labels:
         app.kubernetes.io/name: ironcache
     spec:
-      # The preStop sleep + the save when the server stops (shutdown_save_timeout_secs, 45 by
-      # default). Raise both limits for a large dataset.
-      terminationGracePeriodSeconds: 60
+      # The preStop sleep + the time for a primary to give its place to a replica
+      # (shutdown_failover_timeout_secs, 10 by default) + the save when the server stops
+      # (shutdown_save_timeout_secs, 45 by default). Raise this and the last one for a large dataset.
+      terminationGracePeriodSeconds: 75
       # Cache pods need no k8s API access -- restricted-PSS hardening.
       automountServiceAccountToken: false
       securityContext:

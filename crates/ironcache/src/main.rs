@@ -383,10 +383,9 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
         }
     }
     tracing::info!("ironcache: shutting down");
-    if let Some(replication) = &handles.ctx.replication {
-        // For good, and before the shards take their last snapshots.
-        std::mem::forget(replication.leave());
-    }
+    // In a cluster this node confirms nothing any more that it copies from now on. If others copy it, one of them gets its
+    // place first, while everything else goes on as always.
+    ironcache::replication::leave_for_good(&handles.ctx, &handles.inbox);
 
     // GRACEFUL STOP (#139, SHUTDOWN.md). From now on the shards know of it. With persistence the server saves
     // first, and the process ends as soon as that is over: it does not wait for connections that are still open.

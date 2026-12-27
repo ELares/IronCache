@@ -268,11 +268,14 @@ fn save_aclfile(path: &std::path::Path, acl: &ironcache_server::AclState) -> std
 ///      * `SHUTDOWN NOSAVE` -> exit 0 IMMEDIATELY without saving (even with a save policy).
 ///      * bare `SHUTDOWN`   -> save if persistence is configured (a `data_dir`), else exit without
 ///        saving.
-/// 4. If saving was resolved, make the save before the end
+/// 4. In a cluster, a primary with replicas gives its place to one of them first
+///    ([`crate::replication::give_place_away`]), unless this is a `SHUTDOWN NOW`. If the save fails after
+///    that, the server stays up as a replica.
+/// 5. If saving was resolved, make the save before the end
 ///    ([`crate::final_save::save_before_exit`], the same one that a signal leads to). If it FAILS or
 ///    takes too long, reply `-ERR ...` and do NOT exit (fail-closed: an orchestrator must not record a
 ///    clean stop that lost data).
-/// 5. On a resolved clean stop the process exits with code 0 (the orchestrator contract): SHUTDOWN
+/// 6. On a resolved clean stop the process exits with code 0 (the orchestrator contract): SHUTDOWN
 ///    does NOT reply on success (Redis: the process is gone). The committed manifest is durable
 ///    BEFORE the exit, and the atomic rename means killed background tasks leave no torn file.
 ///
@@ -288,7 +291,7 @@ pub(crate) async fn handle_shutdown_command(
     request: &Request,
     out: &mut Vec<u8>,
 ) {
-    use ironcache_server::{ShutdownMode, Value};
+    use ironcache_server::{Shutdown, ShutdownMode, Value};
     shard_state().borrow_mut().counters.on_command();
 
     // 1. AUTH. The old inline NOAUTH gate here was REMOVED when the gate was hoisted to the single
@@ -299,8 +302,8 @@ pub(crate) async fn handle_shutdown_command(
 
     // 2. PARSE the modifier (shared grammar with the dispatch fallback). A bad modifier is a syntax
     // error and does NOT shut down.
-    let mode = match ironcache_server::parse_shutdown(request) {
-        Ok(mode) => mode,
+    let Shutdown { mode, is_now } = match ironcache_server::parse_shutdown(request) {
+        Ok(shutdown) => shutdown,
         Err(e) => {
             encode_into(out, &Value::error(e), conn.proto);
             return;
@@ -328,8 +331,13 @@ pub(crate) async fn handle_shutdown_command(
         ShutdownMode::Default => persist.is_some(),
     };
 
-    // 4. Save. On a failure the server stays up and takes writes again.
+    // 4. In a cluster, one of the replicas of this node gets its place, if it has any.
     let _leaving = (ctx.replication.as_deref()).map(ironcache_repl::status::Replication::leave);
+    if !is_now {
+        crate::replication::give_place_away(ctx, inbox, home).await;
+    }
+
+    // 5. Save. On a failure the server stays up and takes writes again.
     if let Some(persist) = persist.filter(|_| want_save) {
         let saved = crate::final_save::save_before_exit(persist, inbox, ctx, home, conn.db).await;
         if let Err(msg) = saved {
@@ -345,7 +353,7 @@ pub(crate) async fn handle_shutdown_command(
         }
     }
 
-    // 5. CLEAN STOP. The resolved save (if any) is committed + durable; exit 0 (the orchestrator
+    // 6. CLEAN STOP. The resolved save (if any) is committed + durable; exit 0 (the orchestrator
     // contract). SHUTDOWN does NOT reply on success (Redis: the process is gone). `process::exit`
     // is faithful to Redis's own SHUTDOWN handler (it exits from the command path after the save);
     // the committed manifest's atomic rename means the killed background tasks leave no torn file.

@@ -99,13 +99,21 @@ pub(crate) fn cmd_persist_lastsave_fallback(ctx: &ServerContext, req: &Request) 
     Value::Integer(i64::try_from(secs).unwrap_or(i64::MAX))
 }
 
-/// The resolved save decision a `SHUTDOWN [NOSAVE|SAVE]` carries (#139, SHUTDOWN.md). The serve
-/// layer resolves the modifier ONCE via [`parse_shutdown`], then drives the stop sequence. A
-/// `data_dir` counts as a save point here, with or without a save interval
-/// [redis-shutdown-save-nosave-default].
+/// What a `SHUTDOWN [NOSAVE|SAVE] [NOW]` asks for (#139, SHUTDOWN.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shutdown {
+    /// Whether to save first.
+    pub mode: ShutdownMode,
+    /// `NOW`: a primary does not try to give its place to a replica first.
+    pub is_now: bool,
+}
+
+/// The resolved save decision a `SHUTDOWN` carries. The serve layer resolves the words ONCE via
+/// [`parse_shutdown`], then drives the stop sequence. A `data_dir` counts as a save point here, with or
+/// without a save interval [redis-shutdown-save-nosave-default].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownMode {
-    /// Bare `SHUTDOWN`: save iff a `data_dir` is configured, else exit without saving.
+    /// Neither `SAVE` nor `NOSAVE`: save iff a `data_dir` is configured, else exit without saving.
     Default,
     /// `SHUTDOWN SAVE`: save, or refuse to exit if there is no `data_dir`.
     Save,
@@ -113,33 +121,31 @@ pub enum ShutdownMode {
     NoSave,
 }
 
-/// Parse a `SHUTDOWN [NOSAVE|SAVE]` request into its resolved [`ShutdownMode`], or an `-ERR syntax
-/// error` for a bad/extra modifier (#139). `SAVE` and `NOSAVE` are the ONLY two modifiers v1 honors
-/// (SHUTDOWN.md "the only two modifiers"); the Redis ABORT / FORCE / NOW grammar is deferred (#150).
-/// The token is matched case-insensitively (RESP command args are byte slices; Redis matches the
-/// SHUTDOWN modifier with a case-insensitive compare). Shared by the serve-layer interception and
-/// the [`cmd_shutdown_fallback`] dispatch arm so the two cannot disagree on the grammar.
+/// What this `SHUTDOWN` asks for. As in Redis, the words can come in any order, and more than once; its
+/// `FORCE` and `ABORT` do not exist here (#150). Shared by the serve-layer interception and the
+/// [`cmd_shutdown_fallback`] dispatch arm so the two cannot disagree on the grammar.
 ///
 /// # Errors
 ///
-/// Returns an `-ERR syntax error` when there is more than one modifier or the single modifier is
-/// neither `SAVE` nor `NOSAVE`.
-pub fn parse_shutdown(req: &Request) -> Result<ShutdownMode, ErrorReply> {
-    match req.args.get(1..) {
-        // Bare `SHUTDOWN`: the default save-iff-policy-configured decision.
-        Some([]) | None => Ok(ShutdownMode::Default),
-        Some([modifier]) => {
-            if modifier.eq_ignore_ascii_case(b"SAVE") {
-                Ok(ShutdownMode::Save)
-            } else if modifier.eq_ignore_ascii_case(b"NOSAVE") {
-                Ok(ShutdownMode::NoSave)
-            } else {
-                Err(ErrorReply::syntax_error())
+/// Returns an `-ERR syntax error` for any other word, and for `SAVE` together with `NOSAVE`.
+pub fn parse_shutdown(req: &Request) -> Result<Shutdown, ErrorReply> {
+    let (mut mode, mut is_now) = (ShutdownMode::Default, false);
+    for word in req.args.iter().skip(1) {
+        let wants = match &*ascii_upper(word) {
+            b"NOW" => {
+                is_now = true;
+                continue;
             }
+            b"SAVE" => ShutdownMode::Save,
+            b"NOSAVE" => ShutdownMode::NoSave,
+            _ => return Err(ErrorReply::syntax_error()),
+        };
+        if mode != ShutdownMode::Default && mode != wants {
+            return Err(ErrorReply::syntax_error());
         }
-        // More than one modifier (e.g. `SHUTDOWN SAVE NOSAVE`) is a syntax error.
-        Some(_) => Err(ErrorReply::syntax_error()),
+        mode = wants;
     }
+    Ok(Shutdown { mode, is_now })
 }
 
 /// `SHUTDOWN [NOSAVE|SAVE]` NEVER-INTERCEPTED fallback (#139, SHUTDOWN.md): reached ONLY when the

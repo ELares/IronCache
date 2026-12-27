@@ -400,7 +400,10 @@ impl Source {
     fn copy_of(&self, node: &str) -> Has {
         let role = self.map.role_number();
         let copy = (self.replication.own(role)).filter(|_| self.map.is_replica_of(node));
-        Has(copy.and_then(|copy| copy.point()))
+        Has {
+            copy: copy.and_then(|copy| copy.point()),
+            is_leaving: self.replication.is_leaving(),
+        }
     }
 
     /// Whether the other node still gets what it wants. This changes when the nodes agree on something else.
@@ -1405,8 +1408,12 @@ pub(super) mod tests {
     async fn copy_of(node: &str, ctx: &ServerContext) -> Option<Point> {
         let question = Question::CopyOf(node.to_owned()).to_bytes();
         let (_, answer) = begin(ctx, Preamble::QUESTION, &question).await;
-        let Has(copy) = Has::from_bytes(&answer).unwrap();
-        copy
+        let has = Has::from_bytes(&answer).unwrap();
+        assert_eq!(
+            has.is_leaving,
+            ctx.replication.as_ref().unwrap().is_leaving()
+        );
+        has.copy
     }
 
     #[test]
@@ -1426,6 +1433,8 @@ pub(super) mod tests {
             assert_eq!(copy_of(REPLICA, &ctx).await, None);
             drop(link);
             assert_eq!(copy_of(PRIMARY, &ctx).await, point, "it keeps that");
+            let _leaving = ctx.replication.as_ref().unwrap().leave();
+            assert_eq!(copy_of(PRIMARY, &ctx).await, point, "and says so");
 
             // Now it has data of its own.
             let map = ctx.cluster.clone().unwrap();

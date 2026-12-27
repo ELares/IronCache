@@ -348,17 +348,22 @@ impl Question {
     }
 }
 
-/// So much a node has of another one. `None`: nothing, or not a complete copy.
+/// So much a node has of another one ([`Question::CopyOf`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Has(pub Option<Point>);
+pub struct Has {
+    /// `None`: nothing, or not a complete copy.
+    pub copy: Option<Point>,
+    /// It is about to stop itself.
+    pub is_leaving: bool,
+}
 
 impl Has {
     /// What it looks like, with its length in front of it.
     #[must_use]
     pub fn to_bytes(self) -> Vec<u8> {
         block(|out| {
-            out.push(u8::from(self.0.is_some()));
-            if let Some(Point { run, position }) = self.0 {
+            out.extend([self.is_leaving, self.copy.is_some()].map(u8::from));
+            if let Some(Point { run, position }) = self.copy {
                 out.extend_from_slice(&run.to_le_bytes());
                 out.extend_from_slice(&position.to_le_bytes());
             }
@@ -369,12 +374,14 @@ impl Has {
     #[must_use]
     pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
         let source = &mut bytes;
-        let is_there = source.take_u8()? != 0;
-        if !is_there {
-            return Some(Has(None));
-        }
-        let (run, position) = (source.take_u64()?, source.take_u64()?);
-        Some(Has(Some(Point { run, position })))
+        let is_leaving = source.take_u8()? != 0;
+        let copy = if source.take_u8()? != 0 {
+            let (run, position) = (source.take_u64()?, source.take_u64()?);
+            Some(Point { run, position })
+        } else {
+            None
+        };
+        Some(Has { copy, is_leaving })
     }
 }
 
@@ -721,7 +728,9 @@ mod tests {
         assert_eq!(Question::from_bytes(b"\x03what is this?"), None);
 
         let (run, position) = (1 << 60, 5);
-        for has in [Has(None), Has(Some(Point { run, position }))] {
+        let copies = [(None, true), (Some(Point { run, position }), false)];
+        for (copy, is_leaving) in copies {
+            let has = Has { copy, is_leaving };
             let bytes = has.to_bytes();
             let block = &bytes[4..];
             assert_eq!(Has::from_bytes(block), Some(has));

@@ -340,11 +340,13 @@ containerSecurityContext:
 # must cover preStop.sleepSeconds + the save that the server makes when it stops; if it is
 # too small the kubelet SIGKILLs mid-save. The server limits that save itself, to 45s by
 # default (`shutdown_save_timeout_secs`, or the env var IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS),
-# and exits with a non-zero code if it does not make it. Size both (and the startupProbe
+# and exits with a non-zero code if it does not make it. If the pod is a primary with replicas, it
+# first gives its place to one of them, for which it has another 10s
+# (`shutdown_failover_timeout_secs`; releases after 2026.0921.1). Size all this (and the startupProbe
 # budget below) from your worst-case dataset: roughly (snapshot_bytes / save_throughput) +
-# margin for the limit, and preStopSleep + limit + 5s here. Raise this one to 120-180s, and the
+# margin for the limit, and preStopSleep + 10s + limit + 10s here. Raise this one to 120-180s, and the
 # limit with it, for datasets over ~5GB or slow storage.
-terminationGracePeriodSeconds: 60
+terminationGracePeriodSeconds: 75
 
 # --- Graceful lifecycle (P0 hardening) ----------------------------------------
 # Startup probe: a large snapshot RELOAD on boot can take far longer than the liveness
@@ -377,13 +379,12 @@ preStop:
 # readinessProbe + minReadySeconds. `partition` is a canary lever: freeze ordinals < partition,
 # verify, then patch it down to 0 to roll the rest. 0 = roll everything (the normal case).
 #
-# UPGRADE SEMANTICS: a `helm upgrade` that changes image.tag rolls the StatefulSet, but the
-# native rollout has NO failover-before-drain hook and the preStop is a lame-duck sleep only.
+# UPGRADE SEMANTICS: a `helm upgrade` that changes image.tag rolls the StatefulSet.
 # With the default no-replica topology, each node's slots are briefly UNAVAILABLE during its
-# graceful restart (RPO=0 -- save-on-exit + retained PVC). For a zero-downtime upgrade of a
-# REPLICATED cluster, drive the controlled `CLUSTER FAILOVER` fence out of band (the
-# `ironcache upgrade --cluster` driver), not a bare `helm upgrade`. See docs/UPGRADE.md
-# "Kubernetes (Helm) rolling upgrades".
+# graceful restart (RPO=0 -- save-on-exit + retained PVC). A node with replicas gives its place to
+# one of them when it is stopped, but the rollout does not wait until a new pod has copied everything
+# again. For a zero-downtime upgrade of a REPLICATED cluster, use `ironcache upgrade --cluster`, which
+# does, not a bare `helm upgrade`. See docs/UPGRADE.md "Kubernetes (Helm) rolling upgrades".
 updateStrategy:
   partition: 0
 # A "ready" pod must stay ready this long before the rollout advances to the next ordinal, so a

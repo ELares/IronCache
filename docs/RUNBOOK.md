@@ -411,6 +411,14 @@ indexed below with the file that emits them. Message text is verbatim.
   and the save policy. See [Full-disk SAVE failure](#full-disk-save-failure).
 
 ### Graceful shutdown and its save (#139/#543, `main.rs` + `final_save.rs`)
+- INFO `ironcache: this node is about to stop, so one of its replicas is to have its place first` -- a primary with
+  replicas. What comes next is the same as after a [`CLUSTER FAILOVER`](#replication-cratesironcachesrcreplication), and maybe one of these:
+  - INFO `ironcache: a replica can not have the place of this node yet` (fields `replica`, `why`) -- it goes on trying,
+    for up to `shutdown_failover_timeout_secs`.
+  - WARN `ironcache: this node stops without knowing that one of its replicas has its place. Nobody has its slots until one
+    does, or until it is back` -- the INFO lines before it say why. If there are none, no replica was connected, or all of
+    them were about to stop as well. Start this node again soon: with the default settings a replica takes its place after 5
+    seconds, and what that one lacks is lost.
 - INFO `ironcache: everything is saved -> exit 0` / `ironcache: SHUTDOWN -> exit 0`
   (field `mode`) -- a clean stop.
 - ERROR `ironcache: STOPPED WITHOUT SAVING; everything written since the last good snapshot
@@ -540,7 +548,7 @@ indexed below with the file that emits them. Message text is verbatim.
   is cut off from it in some other way. Clients notice nothing, but the copy gets older and older, and what is not in it
   is lost if the primary fails now. So look at the network between the two.
 - INFO `ironcache: a replica is to have the place of this node, which holds up its clients until then` (field `replica`) ->
-  somebody has sent `CLUSTER FAILOVER` to that replica. What comes next is one of these:
+  somebody has sent `CLUSTER FAILOVER` to that replica, or this node is about to stop. What comes next is one of these:
   - INFO `ironcache: a replica has the place of this node now, and has everything` -> it has worked, usually after some
     milliseconds. This node is a replica now.
   - INFO `ironcache: a replica does not get the place of this node` (field `why`), or `ironcache: a replica does not want the
@@ -640,15 +648,17 @@ hang in this path.
 1. In the log, find the last shutdown line: `ironcache: shutting down` then either
    `... -> exit 0` (clean), `STOPPED WITHOUT SAVING`, or the `second stop signal -> forcing
    immediate exit` WARN. Nothing after `shutting down` means that the supervisor killed it.
-2. A slow stop is almost always the SAVE that every stop makes if a `data_dir` is
+2. A primary with replicas gives its place to one of them first. If the log says `a replica can not have the place of this
+   node yet`, it has tried that for up to `shutdown_failover_timeout_secs` (default 10). `SHUTDOWN NOW` does not try it.
+3. Otherwise a slow stop is almost always the SAVE that every stop makes if a `data_dir` is
    configured. It may take `shutdown_save_timeout_secs` (default 45), with the wait for a
    save that is already running. For a large keyspace raise that limit, and with it what the
    supervisor grants: Kubernetes `terminationGracePeriodSeconds` (which also has to cover the
    preStop sleep), systemd `TimeoutStopSec`, `docker stop -t`. Or stop with `SHUTDOWN NOSAVE`
    when you do not need the snapshot.
-3. If you must stop NOW, a second SIGTERM/SIGINT ends the process at once (the WARN above),
+4. If you must stop NOW, a second SIGTERM/SIGINT ends the process at once (the WARN above),
    with exit code 1 if that cut off the save.
-4. `STOPPED WITHOUT SAVING` -> its `reason` says why; for a write error see
+5. `STOPPED WITHOUT SAVING` -> its `reason` says why; for a write error see
    [Full-disk SAVE failure](#full-disk-save-failure).
 
 ### Damaged snapshot

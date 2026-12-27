@@ -82,10 +82,10 @@ pub use command_stats::{command_number, was_refused};
 pub use conn::{ConnState, with_its_own_memory};
 pub use dispatch::{
     EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE, MemoryFn,
-    RollupFn, ServerContext, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce, acl_resolve_if_stale,
-    dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace, dispatch_with_cmd,
-    exec_denies, is_logged_out, look_up, maybe_hot_swap_policy, must_log_in, parse_bgsave,
-    parse_shutdown, refuse, replicas_up_to_date, subscription_denies,
+    RollupFn, ServerContext, Shutdown, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce,
+    acl_resolve_if_stale, dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace,
+    dispatch_with_cmd, exec_denies, is_logged_out, look_up, maybe_hot_swap_policy, must_log_in,
+    parse_bgsave, parse_shutdown, refuse, replicas_up_to_date, subscription_denies,
 };
 pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room, room_needed};
 pub use replication::replication_info;

@@ -490,7 +490,7 @@
     "terminationGracePeriodSeconds": {
       "type": "integer",
       "minimum": 0,
-      "description": "Graceful termination window. Must exceed preStop.sleepSeconds + connection drain + save-on-exit or the kubelet SIGKILLs mid-save and truncates the snapshot (arithmetic relation not schema-enforceable). Raise to 120-180 for datasets over ~5GB or slow storage."
+      "description": "Graceful termination window. Must exceed preStop.sleepSeconds + the time for a primary to give its place to a replica (10s) + save-on-exit or the kubelet SIGKILLs mid-save and truncates the snapshot (arithmetic relation not schema-enforceable). Raise to 120-180 for datasets over ~5GB or slow storage."
     },
     "startupProbe": {
       "type": "object",

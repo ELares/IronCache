@@ -299,7 +299,8 @@ kept in a folder in the `data_dir`. Stop the server with `SHUTDOWN NOSAVE`, dele
   logical-corruption you notice late; object-lock / versioned buckets defend
   backups against the same credential compromise that could delete your cluster.
 - **Right-size the safety budgets.** `shutdown_save_timeout_secs` (default 45) limits the
-  save when the server stops, `terminationGracePeriodSeconds` must cover the preStop sleep
+  save when the server stops, `terminationGracePeriodSeconds` must cover the preStop sleep,
+  the time for a primary to give its place to a replica (10 seconds)
   and that save, and the `startupProbe` must cover the reload, or a large dataset loses its
   shutdown save or CrashLoops on restore. A stop that did not save exits with a non-zero
   code. See `deploy/helm/ironcache/values.yaml` and `docs/UPGRADE.md`.

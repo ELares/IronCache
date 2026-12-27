@@ -67,6 +67,9 @@ HISTOGRAM`, `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an em
   than `query-buffer-limit` (1 GiB) ahead of its replies, its connection is closed. Redis goes on, and
   keeps all the replies in memory. A single command may have 1,048,576 words, and in Redis 7.4 any
   number ([PROTOCOL.md](design/PROTOCOL.md), [HARDENING.md](design/HARDENING.md)).
+- **`SHUTDOWN` knows `SAVE`, `NOSAVE` and `NOW`**, but not `FORCE` and `ABORT`. If the node is a primary with
+  replicas, it gives its place to one of them first, unless it is told to stop `NOW`. Redis only waits until they
+  have everything ([SHUTDOWN.md](design/SHUTDOWN.md)).
 - **Transactions take any keys of a node.** The keys of a `MULTI`/`EXEC` block and of its `WATCH` may
   be on any shard, and neither another transaction nor a command about a single key sees only some
   of its changes ([TRANSACTIONS.md](design/TRANSACTIONS.md)). In cluster mode the node has to own all
