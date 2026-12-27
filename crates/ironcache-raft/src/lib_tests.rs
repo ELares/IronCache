@@ -1191,24 +1191,16 @@ fn up_to_date_check_is_term_then_index() {
     });
     let node = RaftNode::new(NodeId(1), voters, storage, RaftConfig::default());
     // Our last entry is (index 3, term 2).
+    let is_enough = |term, index| node.may_vote_for(LogEnd { term, index });
     assert!(
-        !node.candidate_log_up_to_date(99, 1),
+        !is_enough(1, 99),
         "a lower last term is stale even with a longer index"
     );
+    assert!(!is_enough(2, 2), "same term, shorter index is stale");
+    assert!(is_enough(2, 3), "same term, equal index is up-to-date");
+    assert!(is_enough(2, 4), "same term, longer index is up-to-date");
     assert!(
-        !node.candidate_log_up_to_date(2, 2),
-        "same term, shorter index is stale"
-    );
-    assert!(
-        node.candidate_log_up_to_date(3, 2),
-        "same term, equal index is up-to-date"
-    );
-    assert!(
-        node.candidate_log_up_to_date(4, 2),
-        "same term, longer index is up-to-date"
-    );
-    assert!(
-        node.candidate_log_up_to_date(1, 3),
+        is_enough(3, 1),
         "a higher last term is up-to-date even with a shorter index"
     );
 }

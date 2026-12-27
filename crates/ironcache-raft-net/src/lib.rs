@@ -58,8 +58,8 @@ use std::sync::Arc;
 use ironcache_clusterbus::PeerEndpoint;
 use ironcache_env::{Env, Monotonic, Rng, SystemEnv};
 use ironcache_raft::{
-    ELECTION_TIMEOUT, Effects, EntryPayload, LogEntry, RaftMsg, RaftNode, RaftRng, RaftStorage,
-    Role, StateMachine, TimerOp,
+    ELECTION_TIMEOUT, Effects, EntryPayload, LogEnd, LogEntry, RaftMsg, RaftNode, RaftRng,
+    RaftStorage, Role, StateMachine, TimerOp,
 };
 // `NodeId` and `ProposeOutcome` are part of this adapter's PUBLIC surface (`Status::leader_id`,
 // `RaftHandle::node_id` / `leader_id` / `propose`, `node_id_from_announce`), so re-export them for
@@ -105,6 +105,9 @@ use links::Link;
 mod proposals;
 use proposals::{Asker, Pending};
 
+mod roll_call;
+use roll_call::RollCall;
+
 mod who;
 pub use who::{Who, who_is};
 
@@ -141,14 +144,15 @@ pub fn node_id_from_announce(id: &str) -> NodeId {
     if let Some(Ok(v)) = first {
         return NodeId(v);
     }
-    // The fallback for a non-hex id: a deterministic FNV-1a over the bytes (no time / entropy, so
-    // determinism is preserved).
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in id.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    NodeId(h)
+    // The fallback for a non-hex id (no time / entropy, so determinism is preserved).
+    NodeId(fnv(id.bytes()))
+}
+
+/// The FNV-1a hash of these bytes: the same on every node, and in every version.
+fn fnv(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// The cluster-bus command verb that carries an encoded [`RaftMsg`].
@@ -221,6 +225,14 @@ pub enum Event {
         /// Gets whether it does.
         ack: oneshot::Sender<bool>,
     },
+    /// This node may have forgotten something, and has asked another one how far that has got
+    /// ([`RaftClusterBusNode::begin_with`]).
+    Answer {
+        /// Who was asked.
+        from: NodeId,
+        /// Its answer, or why there is none.
+        answer: Result<Who, String>,
+    },
 }
 
 /// A point-in-time snapshot of the engine state, published to a [`watch`] channel
@@ -256,6 +268,14 @@ pub struct Status {
     /// The leader that has decided something else than what this node knows to be decided, if there is one, and at which
     /// entry of the log ([`RaftNode::contradicted_by`]).
     pub contradicted_by: Option<(NodeId, u64)>,
+    /// Where the log of this node ends.
+    pub log_end: LogEnd,
+    /// Whether this node has everything in it that it has ever confirmed ([`RaftNode::is_whole`]).
+    pub is_whole: bool,
+    /// A number for the nodes whose votes count, or for those that this one would begin a cluster with ([`Who::voters`]).
+    pub voters: Option<u64>,
+    /// Whether this node waits for a cluster that lets it in ([`Who::is_waiting`]).
+    pub is_waiting: bool,
 }
 
 /// What the rest of a node sees of what the cluster has decided.
@@ -284,6 +304,33 @@ impl View {
 }
 
 impl Status {
+    fn of<S: RaftStorage, M: StateMachine>(
+        raft: &RaftNode<S, M>,
+        roll_call: Option<&RollCall>,
+    ) -> Self {
+        let are_known = raft.members().are_known();
+        let voters = if are_known && raft.is_whole() {
+            Some(raft.voters())
+        } else {
+            roll_call.map(RollCall::nodes)
+        };
+        Status {
+            role: raft.role(),
+            current_term: raft.current_term(),
+            commit_index: raft.commit_index(),
+            last_applied: raft.last_applied(),
+            applied_count: raft.applied_count(),
+            view: View::of(raft),
+            leader_id: raft.leader_id(),
+            cluster: raft.cluster(),
+            contradicted_by: raft.contradicted_by(),
+            log_end: raft.reached().log,
+            is_whole: raft.is_whole(),
+            voters: voters.map(who::mark_of),
+            is_waiting: !are_known && roll_call.is_none_or(RollCall::is_elsewhere),
+        }
+    }
+
     /// Whether the node currently believes it is leader.
     #[must_use]
     pub fn is_leader(&self) -> bool {
@@ -321,6 +368,8 @@ pub struct NodeHandle {
     id: NodeId,
     /// All 40 digits of the id (`cluster_announce_id`), if somebody has told them ([`Self::with_name`]).
     name: Option<Arc<str>>,
+    /// See [`Who::life`].
+    life: u64,
     inbox: mpsc::UnboundedSender<Event>,
     status: watch::Receiver<Status>,
     /// The live cluster CONFIGURATION (voter + learner sets) the run loop publishes after every
@@ -347,11 +396,7 @@ impl NodeHandle {
 
     /// What this node says about itself.
     fn who(&self) -> Option<Who> {
-        Some(Who {
-            id: self.name.as_deref()?.to_owned(),
-            cluster: self.status().cluster,
-            is_waiting: self.config.borrow().voters.is_empty(),
-        })
+        Some(Who::new(self.name.as_deref()?, self.life, &self.status()))
     }
 
     /// The inbox sender, for feeding [`Event`]s (the listener forwards decoded
@@ -396,6 +441,10 @@ impl NodeHandle {
             leader_id,
             cluster: None,
             contradicted_by: None,
+            log_end: LogEnd::default(),
+            is_whole: false,
+            voters: None,
+            is_waiting: false,
         };
         let (status_tx, status_rx) = watch::channel(status);
         // Keep the published value readable: leak the sender so the receiver never observes a closed
@@ -406,6 +455,7 @@ impl NodeHandle {
         NodeHandle {
             id,
             name: None,
+            life: 0,
             inbox,
             status: status_rx,
             config: config_rx,
@@ -487,6 +537,8 @@ where
     strangers: BTreeSet<(NodeId, u64)>,
     /// Which cluster the message is about that this node takes in right now ([`Envelope::cluster`]).
     asked: Option<u64>,
+    /// As long as this node may have forgotten something, and does not have to wait until somebody lets it in.
+    roll_call: Option<RollCall>,
     /// The proposals that this node, the leader, has added to its log, by the index of the entry. It is not certain yet
     /// whether they count.
     pending: BTreeMap<u64, Pending>,
@@ -572,18 +624,7 @@ where
         let contact = Arc::new(Contact::for_ever());
         let heard = Heard::new(id, env.rng().next_u64());
 
-        let initial = Status {
-            role: raft.role(),
-            current_term: raft.current_term(),
-            commit_index: raft.commit_index(),
-            last_applied: raft.last_applied(),
-            applied_count: raft.applied_count(),
-            view: View::of(&raft),
-            leader_id: raft.leader_id(),
-            cluster: raft.cluster(),
-            contradicted_by: raft.contradicted_by(),
-        };
-        let (status_tx, status_rx) = watch::channel(initial);
+        let (status_tx, status_rx) = watch::channel(Status::of(&raft, None));
 
         // The initial cluster configuration (HA-prod-membership): the engine's boot voter / learner
         // sets. Published on its own watch channel so readers observe membership without racing the
@@ -598,6 +639,7 @@ where
         let handle = NodeHandle {
             id,
             name: None,
+            life: env.rng().next_u64(),
             inbox: inbox_tx.clone(),
             status: status_rx,
             config: config_rx,
@@ -616,6 +658,7 @@ where
             told: BTreeMap::new(),
             strangers: BTreeSet::new(),
             asked: None,
+            roll_call: None,
             pending: BTreeMap::new(),
             passed_on: BTreeMap::new(),
             next_corr: 0,
@@ -693,6 +736,7 @@ where
         if voters.len() == 1 && voters.contains(&self.raft.id()) {
             self.raft.on_timer(now, rng, ELECTION_TIMEOUT, &mut effects);
         }
+        self.call_the_roll(now);
         self.note_contact(None, &effects, now);
         effects
     }
@@ -718,6 +762,11 @@ where
                 let latest = latest_term(self.raft.current_term());
                 if codec::term_of(&msg).is_some_and(|term| term > latest) {
                     return None;
+                }
+                if let Some(call) = &mut self.roll_call {
+                    if !call.listens_to(from, &msg, envelope.cluster, now) {
+                        return None;
+                    }
                 }
                 if let Some(address) = envelope.address {
                     self.note_address(from, address);
@@ -762,7 +811,11 @@ where
             Event::ProposeCommitTimeout { index, term } => {
                 self.on_propose_commit_timeout(index, term, &mut effects);
             }
-            Event::MembershipTick => self.on_membership_tick(now, &mut effects),
+            Event::MembershipTick => {
+                self.on_membership_tick(now, &mut effects);
+                self.call_the_roll(now);
+            }
+            Event::Answer { from, answer } => self.on_answer(from, answer, now, &mut effects),
             Event::GoOnAlone { ack } => {
                 let rng: &mut dyn RaftRng = self.env.rng();
                 let goes_on = self.raft.go_on_alone(now, rng, &mut effects);
@@ -827,17 +880,7 @@ where
 
     /// Publish a fresh [`Status`] snapshot from the live engine to the watch channel.
     fn publish_status(&self) {
-        let status = Status {
-            role: self.raft.role(),
-            current_term: self.raft.current_term(),
-            commit_index: self.raft.commit_index(),
-            last_applied: self.raft.last_applied(),
-            applied_count: self.raft.applied_count(),
-            view: View::of(&self.raft),
-            leader_id: self.raft.leader_id(),
-            cluster: self.raft.cluster(),
-            contradicted_by: self.raft.contradicted_by(),
-        };
+        let status = Status::of(&self.raft, self.roll_call.as_ref());
         let before = *self.status_tx.borrow();
         if status.leader_id != before.leader_id {
             let term = status.current_term;
@@ -1780,12 +1823,13 @@ mod tests {
         }
     }
 
-    /// The handle of the node `id`, which belongs to `cluster`, and what arrives at that node.
+    /// The handle of the node `id`, which belongs to `cluster`, or waits to be let in by one, and what arrives at that node.
     fn a_node(id: u64, cluster: Option<u64>) -> (NodeHandle, mpsc::UnboundedReceiver<Event>) {
         let (inbox, events) = mpsc::unbounded_channel();
         let handle = NodeHandle::for_test(NodeId(id), None);
         let mut status = handle.status();
         status.cluster = cluster;
+        status.is_waiting = cluster.is_none();
         let (_, status) = watch::channel(status);
         let node = NodeHandle {
             inbox,
@@ -1807,10 +1851,6 @@ mod tests {
             let (waits, _events) = a_node(1, None);
             let (_node, founds) = lone_voter_node();
             let (knows, _events) = a_node(1, Some(5));
-            let knows = NodeHandle {
-                config: founds.config.clone(),
-                ..knows
-            };
             let nodes = [
                 (waits, None, true),
                 (founds, None, false),
@@ -1820,13 +1860,10 @@ mod tests {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let place = PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
                 let node = node.with_name(name);
+                let who = node.who().unwrap();
+                assert_eq!((who.cluster, who.is_waiting), (cluster, is_waiting));
                 let ends =
                     tokio::task::spawn_local(run_listener(TokioRuntime::new(), listener, node));
-                let who = Who {
-                    id: name.to_owned(),
-                    cluster,
-                    is_waiting,
-                };
                 let answer = who_is(&TokioRuntime::new(), &place, None).await;
                 assert_eq!(answer.map_err(|why| why.to_string()), Ok(who));
                 ends.abort();

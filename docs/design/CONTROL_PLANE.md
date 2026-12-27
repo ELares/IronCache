@@ -83,9 +83,20 @@ mechanics (#75).
   have to know before anything can be decided. The first leader writes that down as the first entry of the log
   (`EntryPayload::Members`, ADR-0040). From then on, a node goes by its log, whatever its configuration says. This entry
   also gives the cluster a number, drawn at random.
-- A node that joins a cluster later (`cluster_raft_joining`) does not take from its configuration who votes, since it may
-  be wrong by now. It neither votes nor wants to be elected before a leader has told it who does.
-- It is let in with `CLUSTER MEET`, which names no more than an address. Whoever gets the command asks the node that
+- A node with nothing in its log can't tell whether it is one of the first nodes of a new cluster, or has lost its disk, or
+  is to join a cluster that is there already. So it asks the others in its topology how far they have got (ADR-0041,
+  `crates/ironcache-raft-net/src/roll_call.rs`):
+  1. All of them are there, have nothing in their logs either, and name the same nodes. Then they begin a cluster.
+  2. Some have a log, and the members in there are the nodes that this one names. Then it is one of them, and whoever leads
+     them tells it everything. If nobody leads them, and all are there, it takes part in the election after a while. But it
+     votes only for those who know enough (`RaftNode::begin_with`, `crates/ironcache-raft/src/beginning.rs`).
+  3. One of them belongs to a cluster with other members. Then this node waits until a leader tells it everything, because
+     it is a member of that one, or somebody lets it in.
+- Until a leader has sent it the whole log, a node like this has no vote of its own (`RaftNode::is_whole`), except in the
+  second case. It may have voted for somebody before, and confirmed something, without knowing it now.
+- With `cluster_raft_joining` a node does not ask, and begins nothing. It only waits until a leader has told it who the
+  members are.
+- A new node is let in with `CLUSTER MEET`, which names no more than an address. Whoever gets the command asks the node that
   listens for the others there (`RAFTWHO`, `crates/ironcache-raft-net/src/who.rs`) for its id, for its cluster, and whether
   it waits to be let in. If it belongs to another cluster, or is about to begin one, or can't be asked, nothing changes. At
   first an id was made up if there was no answer at once. Then the cluster had a member that did not exist, and the node
@@ -101,14 +112,14 @@ mechanics (#75).
   too few of the voters would be up. If one of three nodes is down, for example, neither of the other two can go before it.
   Otherwise the change could neither be decided nor taken back, and the cluster would stand still until the node is up
   again. For the same reason, a node that has joined gets its vote only while it answers.
-- If most of the nodes are gone for good, or have lost their logs, nobody can win an election any more. Then somebody can
-  tell one of the others to go on alone (`CLUSTER RECOVER`, `RaftNode::go_on_alone`,
-  `crates/ironcache-raft/src/beginning.rs`). Nobody can say any more which of the last entries in its log were committed, so
-  from then on all of them are. It writes a snapshot of that state, with itself as the only member and with a new number for
-  the cluster. This one write is the beginning of a new cluster that has the nodes and slots of the old one. The others
-  join it without a log. If they were not gone after all, there are two clusters, which take nothing from each other.
-- No node does that by itself, as it can't tell whether the others are gone or only cut off. And a node without a log does
-  not help to elect somebody (ADR-0040, second amendment).
+- If most of the nodes are gone for good, nobody can win an election any more. Then somebody can tell one of the others to
+  go on alone (`CLUSTER RECOVER`, `RaftNode::go_on_alone`, `crates/ironcache-raft/src/beginning.rs`). Nobody can say any
+  more which of the last entries in its log were committed, so from then on all of them are. It writes a snapshot of that
+  state, with itself as the only member and with a new number for the cluster. This one write is the beginning of a new
+  cluster that has the nodes and slots of the old one. The others join it without a log. If they were not gone after all,
+  there are two clusters, which take nothing from each other.
+- No node does that by itself, as it can't tell whether the others are gone or only cut off. It is not needed if the others
+  have only lost their disks, and are all up again.
 - Which nodes the slot map has, and who owns which slots, is decided in the log, too, like every later change of it. At
   first it has none.
 - If the topology gives slots to somebody, the leader proposes all of it as one entry (`ConfigCmd::Form`). That has

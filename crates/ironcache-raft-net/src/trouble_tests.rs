@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Made-up clusters in which everything goes wrong that can. Messages are lost, come twice, or come so late that they are
 //! from another time. Nodes are cut off for a while, or stand still, or go down, also in the middle of something, and start
-//! again, and then their configurations may name other nodes than before. Meanwhile the leader goes on deciding things, also
-//! who belongs to the cluster, and that may not be itself.
+//! again, and then their configurations may name other nodes than before. Or they have lost their disks, and have to ask
+//! the others first. Meanwhile the leader goes on deciding things, also who belongs to the cluster, and that may not be
+//! itself.
 //!
 //! All nodes have to agree on what was decided, and once nothing goes wrong any more, everybody has to get on.
 //!
@@ -18,14 +19,15 @@ use std::rc::Rc;
 
 use ironcache_env::{Monotonic, Rng, SplitMix64};
 use ironcache_raft::{
-    ConfigCmd, ELECTION_TIMEOUT, Effects, EntryPayload, HEARTBEAT, LogEntry, MemStorage, Members,
-    MembershipChange, NodeId, RaftConfig, RaftNode, RaftStorage, SnapshotMeta, StateMachine,
-    TimerOp,
+    ConfigCmd, ELECTION_TIMEOUT, Effects, EntryPayload, HEARTBEAT, LogEnd, LogEntry, MemStorage,
+    Members, MembershipChange, NodeId, RaftConfig, RaftNode, RaftStorage, SnapshotMeta,
+    StateMachine, TimerOp,
 };
 
-use crate::Envelope;
 use crate::codec::{decode_raft_msg, encode_raft_msg};
 use crate::envelope::{cluster_of, is_answer};
+use crate::roll_call::{Next, RollCall};
+use crate::{Envelope, MEMBERSHIP_TICK_INTERVAL, Status, Who};
 
 /// So many clusters are made up.
 const CLUSTERS: u64 = 200;
@@ -42,12 +44,14 @@ const NODES: u64 = 6;
 /// A snapshot is a number, so many times. So one can see whether all its pieces are from the same one.
 const COPIES: usize = 50;
 
+/// The entries that somebody has applied: their terms, and the state after each of them, by whoever was the first.
+type All = Rc<RefCell<BTreeMap<u64, (u64, u64)>>>;
+
 /// The state of a node is one number for everything that it has applied.
 #[derive(Default)]
 struct Applied {
     state: u64,
-    /// The state after each entry, by whoever was the first to apply it.
-    all: Rc<RefCell<BTreeMap<u64, u64>>>,
+    all: All,
 }
 
 impl StateMachine for Applied {
@@ -60,9 +64,10 @@ impl StateMachine for Applied {
         (self.state, format!("{entry:?}")).hash(&mut hasher);
         self.state = hasher.finish();
         let mut all = self.all.borrow_mut();
-        let first = all.entry(entry.index).or_insert(self.state);
+        let own = (entry.term, self.state);
+        let first = all.entry(entry.index).or_insert(own);
         assert_eq!(
-            *first, self.state,
+            *first, own,
             "somebody has applied something else than {entry:?}"
         );
     }
@@ -170,6 +175,16 @@ struct Message {
     cluster: Option<u64>,
 }
 
+/// A node that may have forgotten something wants to know how far another one has got.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Question {
+    from: NodeId,
+    /// If `from` was started again since then, nobody waits for the answer.
+    life: u64,
+    to: NodeId,
+    asked_at: Duration,
+}
+
 enum What {
     Arrives(Message),
     /// This one is from a node of the other cluster.
@@ -180,8 +195,28 @@ enum What {
         timer: u64,
         nth: u64,
     },
+    /// It is time to look whether this node, if it still is in this life, has to ask the others.
+    Tick(NodeId, u64),
+    Asks(Question),
+    /// What it hears, or that it has waited for too long.
+    Answers(Question, Option<Vec<u8>>),
     Work,
     Trouble,
+}
+
+impl What {
+    /// The node that this happens to.
+    fn node(&self) -> Option<NodeId> {
+        match self {
+            What::Arrives(Message { to: node, .. })
+            | What::GoesAstray(Message { to: node, .. })
+            | What::GoesOff { node, .. }
+            | What::Tick(node, _)
+            | What::Asks(Question { to: node, .. })
+            | What::Answers(Question { from: node, .. }, _) => Some(*node),
+            What::Work | What::Trouble => None,
+        }
+    }
 }
 
 struct Made {
@@ -191,6 +226,8 @@ struct Made {
     first: u64,
     /// Nobody makes it smaller than that.
     least: u64,
+    /// Whether these always are the members.
+    is_fixed: bool,
     /// One of so many messages is lost. 0: none.
     lost: u64,
     now: Duration,
@@ -199,11 +236,23 @@ struct Made {
     count: u64,
     nodes: BTreeMap<NodeId, Node>,
     timers: BTreeMap<(NodeId, u64), u64>,
+    /// How often each node was started.
+    lives: BTreeMap<NodeId, u64>,
+    /// These nodes have lost their disks, and still lack something that somebody knew then: the log goes on until here.
+    blank: BTreeMap<NodeId, LogEnd>,
+    /// What the nodes that have to ask the others know about them.
+    calls: BTreeMap<NodeId, RollCall>,
+    /// What they are waiting for.
+    questions: BTreeSet<Question>,
+    /// So many disks were lost.
+    wiped: u64,
+    /// How often one of these nodes took part because nobody led the others.
+    helped: u64,
     /// Until when these nodes are cut off from the others.
     away: BTreeMap<NodeId, Duration>,
     /// Until when these nodes stand still. What happens to them meanwhile, they notice then.
     still: BTreeMap<NodeId, Duration>,
-    all: Rc<RefCell<BTreeMap<u64, u64>>>,
+    all: All,
     /// Which cluster the message is about that a node takes in right now.
     asked: Option<u64>,
     /// What the nodes of the other cluster still have to get, if there is one.
@@ -236,6 +285,7 @@ impl Made {
             lost,
             first,
             least: 1 + random.gen_below(first.min(3)),
+            is_fixed: random.gen_below(3) == 0,
             random,
             config,
             now: Duration::ZERO,
@@ -243,6 +293,12 @@ impl Made {
             count: 0,
             nodes: BTreeMap::new(),
             timers: BTreeMap::new(),
+            lives: BTreeMap::new(),
+            blank: BTreeMap::new(),
+            calls: BTreeMap::new(),
+            questions: BTreeSet::new(),
+            wiped: 0,
+            helped: 0,
             away: BTreeMap::new(),
             still: BTreeMap::new(),
             all: Rc::default(),
@@ -277,38 +333,190 @@ impl Made {
         self.agenda.insert((self.now + after, self.count), what);
     }
 
-    /// Who belongs to the cluster, according to the configuration of this node. It has to be right as long as nothing has
-    /// been decided yet. Later it may name anybody.
+    /// Who belongs to the cluster, according to the configuration of this node. If there is nothing in its log, that has to
+    /// be right, or it names nobody. Then the node waits until a cluster lets it in.
     fn configuration(&mut self, id: NodeId, has: &MemStorage) -> BTreeSet<NodeId> {
-        let is_new = has.last_log_index() == 0;
-        let first = self.first;
-        let all = (1..=NODES).map(NodeId);
-        all.filter(|node| {
-            if is_new {
-                id.0 <= first && node.0 <= first
-            } else {
-                self.random.gen_below(2) == 0
-            }
-        })
-        .collect()
+        if has.last_log_index() != 0 {
+            let all = (1..=NODES).map(NodeId);
+            return all.filter(|_| self.random.gen_below(2) == 0).collect();
+        }
+        let first: BTreeSet<_> = (1..=self.first).map(NodeId).collect();
+        let is_first = first.contains(&id);
+        if !self.has_begun() || !self.blank.contains_key(&id) || self.is_fixed {
+            return if is_first { first } else { BTreeSet::new() };
+        }
+        // Who knows what somebody has written into it since then.
+        let now = self.nodes[&self.newest()].voters().clone();
+        let nodes = match self.random.gen_below(3) {
+            0 => first,
+            1 => now,
+            _ => BTreeSet::new(),
+        };
+        if nodes.contains(&id) && self.names_somebody(&nodes, [id, id]) {
+            nodes
+        } else {
+            BTreeSet::new()
+        }
     }
 
     /// All that a node still has from before is what is on its disk.
     fn start(&mut self, id: NodeId, has: MemStorage) {
         let writes = Cell::default();
-        let voters = self.configuration(id, &has);
+        let configuration = self.configuration(id, &has);
+        // As in a server (`raft_boot.rs`).
+        let has_to_ask = has.last_log_index() == 0 && configuration.len() > 1;
+        let voters = if has_to_ask {
+            BTreeSet::new()
+        } else {
+            configuration.clone()
+        };
         let storage = Disk { has, writes };
         let applied = Applied {
             all: Rc::clone(&self.all),
             ..Applied::default()
         };
         let node = RaftNode::with_state_machine(id, voters, storage, self.config, applied);
+        self.calls.remove(&id);
+        if has_to_ask {
+            self.calls.insert(id, RollCall::new(&node, configuration));
+        }
         self.nodes.insert(id, node);
         self.still.remove(&id);
         for timer in [ELECTION_TIMEOUT, HEARTBEAT] {
             *self.timers.entry((id, timer)).or_default() += 1;
         }
+        let life = self.lives.entry(id).or_default();
+        *life += 1;
+        let life = *life;
         self.step(id, |node, now, random, out| node.start(now, random, out));
+        self.later(Duration::ZERO, What::Tick(id, life));
+    }
+
+    /// The process of this node ends, and there is another one with the same disk.
+    ///
+    /// If it had lost everything before and has not got back all of it, it loses it again.
+    fn starts_again(&mut self, id: NodeId) {
+        let has = if self.blank.contains_key(&id) {
+            MemStorage::new()
+        } else {
+            self.nodes[&id].storage().has.clone()
+        };
+        self.start(id, has);
+    }
+
+    /// Whether there is anything in the log of a node.
+    fn has_begun(&self) -> bool {
+        let mut ends = self.nodes.values().map(|node| node.reached().log);
+        ends.any(|end| end != LogEnd::default())
+    }
+
+    /// Whether this node has on its disk what it has ever confirmed, and knows that. If there is a cluster already, it has to
+    /// have something.
+    fn is_whole(&self, id: NodeId) -> bool {
+        let node = &self.nodes[&id];
+        let has_all = node.is_whole() && node.reached().log != LogEnd::default();
+        !self.blank.contains_key(&id) && (has_all || !self.has_begun())
+    }
+
+    /// Whether one of these nodes is whole, apart from two of them. If not, a node whose configuration names them, but has
+    /// nothing in its log, would begin another cluster with them.
+    fn names_somebody(&self, nodes: &BTreeSet<NodeId>, besides: [NodeId; 2]) -> bool {
+        let mut others = nodes.iter().filter(|node| !besides.contains(node));
+        others.any(|node| self.is_whole(*node))
+    }
+
+    /// Whether most of these nodes are whole, also without the one that is `gone`.
+    fn has_majority(&self, voters: &BTreeSet<NodeId>, gone: Option<NodeId>) -> bool {
+        let whole = |node: &&NodeId| Some(**node) != gone && self.is_whole(**node);
+        voters.is_empty() || voters.iter().filter(whole).count() > voters.len() / 2
+    }
+
+    /// Whether the others can do without the disk of this node. Nothing that was decided may be lost with it. And if they
+    /// change who belongs to the cluster, there still has to be a majority of them with everything on their disks, whoever
+    /// one asks.
+    fn can_do_without(&self, id: NodeId) -> bool {
+        let all = self.all.borrow();
+        let has_everything = |node: &Node| {
+            all.last_key_value().is_none_or(|(index, (term, _))| {
+                let log = node.storage();
+                log.term_at(*index) == *term || log.log_start_index() > *index
+            })
+        };
+        let mut others = self.nodes.values().filter(|node| node.id() != id);
+        let can_vote = |node: &Node| self.has_majority(node.voters(), Some(id));
+        let mut calls = self.calls.iter().filter(|(node, _)| **node != id);
+        others.any(|node| self.is_whole(node.id()) && has_everything(node))
+            && (self.is_fixed || self.nodes.values().all(can_vote))
+            && calls.all(|(node, call)| self.names_somebody(call.nodes(), [*node, id]))
+    }
+
+    fn loses_its_disk(&mut self, id: NodeId) {
+        let others = self.nodes.values().filter(|node| node.id() != id);
+        let has = others.map(|node| node.reached().log).max().unwrap();
+        self.blank.insert(id, has);
+        self.wiped += 1;
+        self.start(id, MemStorage::new());
+    }
+
+    /// If this node may have forgotten something, and does not have to wait until somebody lets it in, it asks the others.
+    fn asks(&mut self, from: NodeId, is_time: impl FnOnce(&RollCall, Monotonic) -> bool) {
+        if self.nodes[&from].is_whole() {
+            self.calls.remove(&from);
+        }
+        let now = Monotonic::from_since_origin(self.now);
+        let call = self.calls.get_mut(&from);
+        let Some(call) = call.filter(|call| is_time(call, now)) else {
+            return;
+        };
+        let others = call.begin_round(now);
+        let life = self.lives[&from];
+        for to in others {
+            let question = Question {
+                from,
+                life,
+                to,
+                asked_at: self.now,
+            };
+            self.questions.insert(question);
+            let time = self.travel_time();
+            self.later(time, What::Asks(question));
+            self.later(Duration::from_secs(2), What::Answers(question, None));
+        }
+    }
+
+    /// How far this node has got.
+    fn who(&self, node: NodeId) -> Vec<u8> {
+        let status = Status::of(&self.nodes[&node], self.calls.get(&node));
+        let id = format!("{:016x}{:024}", node.0, 0);
+        Who::new(&id, self.lives[&node], &status).to_bytes()
+    }
+
+    fn hears(&mut self, question: Question, answer: Option<Vec<u8>>) {
+        let Question { from, life, to, .. } = question;
+        if !self.questions.remove(&question) || self.lives[&from] != life {
+            return;
+        }
+        let Some(mut call) = self.calls.remove(&from) else {
+            return;
+        };
+        let answer = answer.map(|bytes| Who::from_bytes(&bytes).unwrap());
+        let answer = answer.ok_or_else(|| "it does not answer".to_owned());
+        let mut next = Next::Wait;
+        self.step(from, |node, now, random, out| {
+            next = call.hears(node, (to, answer), now, random, out);
+        });
+        if self.lives[&from] != life {
+            return;
+        }
+        self.calls.insert(from, call);
+        match next {
+            Next::Wait => {}
+            Next::AskAgain => self.asks(from, |_, _| true),
+            Next::Begin(_) if self.nodes[&from].is_whole() => {
+                self.calls.remove(&from);
+            }
+            Next::Begin(_) => self.helped += 1,
+        }
     }
 
     /// Something happens at a node.
@@ -327,10 +535,13 @@ impl Made {
                 resume_unwind(why);
             }
             // What it was about to do does not happen any more.
-            let has = node.storage().has.clone();
-            return self.start(id, has);
+            return self.starts_again(id);
         }
         assert_eq!(node.contradicted_by(), None, "nobody forgets anything");
+        let has = node.reached().log;
+        if self.blank.get(&id).is_some_and(|all| has >= *all) {
+            self.blank.remove(&id);
+        }
         for op in out.timer_ops {
             let (timer, after) = match op {
                 TimerOp::Set { token, after } => (token, Some(after)),
@@ -371,10 +582,14 @@ impl Made {
             copies *= u64::from(self.lost == 0 || !self.one_in(self.lost));
         }
         for _ in 0..copies {
-            let is_late = self.has_trouble && self.one_in(60);
-            let time = self.at_most(if is_late { 4000 } else { 25 });
+            let time = self.travel_time();
             self.later(time, What::Arrives(message.clone()));
         }
+    }
+
+    fn travel_time(&mut self) -> Duration {
+        let is_late = self.has_trouble && self.one_in(60);
+        self.at_most(if is_late { 4000 } else { 25 })
     }
 
     /// Returns whether the node has taken it.
@@ -392,6 +607,12 @@ impl Made {
         };
         if envelope.is_about_another(&self.nodes[&to], &msg) {
             return false;
+        }
+        if let Some(call) = self.calls.get_mut(&to) {
+            let now = Monotonic::from_since_origin(self.now);
+            if !call.listens_to(from, &msg, cluster, now) {
+                return false;
+            }
         }
         self.asked = cluster;
         self.step(to, |node, now, random, out| {
@@ -424,15 +645,10 @@ impl Made {
         while let Some(next) = self.agenda.first_entry().filter(|next| next.key().0 <= end) {
             let ((at, _), what) = next.remove_entry();
             self.now = at;
-            if let What::Arrives(Message { to: node, .. })
-            | What::GoesAstray(Message { to: node, .. })
-            | What::GoesOff { node, .. } = what
-            {
-                let wait = self.stands_still_for(node);
-                if !wait.is_zero() {
-                    self.later(wait, what);
-                    continue;
-                }
+            let wait = what.node().map(|node| self.stands_still_for(node));
+            if let Some(wait) = wait.filter(|wait| !wait.is_zero()) {
+                self.later(wait, what);
+                continue;
             }
             match what {
                 What::Arrives(message) => {
@@ -450,6 +666,25 @@ impl Made {
                         self.step(node, |node, now, random, out| {
                             node.on_timer(now, random, timer, out);
                         });
+                    }
+                }
+                What::Tick(node, life) => {
+                    if self.lives[&node] == life {
+                        self.asks(node, RollCall::is_due);
+                        self.later(MEMBERSHIP_TICK_INTERVAL, What::Tick(node, life));
+                    }
+                }
+                What::Asks(question) => {
+                    if !self.is_away(question.from) && !self.is_away(question.to) {
+                        let who = self.who(question.to);
+                        let time = self.travel_time();
+                        self.later(time, What::Answers(question, Some(who)));
+                    }
+                }
+                What::Answers(question, answer) => {
+                    let is_lost = self.is_away(question.from) || self.is_away(question.to);
+                    if answer.is_none() || !is_lost {
+                        self.hears(question, answer);
                     }
                 }
                 What::Work if self.is_at_work => {
@@ -488,15 +723,19 @@ impl Made {
         }
         let (other, is_time) = (self.pick(), self.one_in(4));
         let node = &self.nodes[&leader];
+        let mut voters = node.voters().clone();
         let change = if node.learners().contains(&other) {
+            voters.insert(other);
             let is_ready = node.learner_caught_up(other);
             is_ready.then_some(MembershipChange::PromoteLearner(other))
-        } else if node.voters().contains(&other) {
-            let is_spare = node.voters().len() as u64 > self.least;
+        } else if voters.remove(&other) {
+            let is_spare = voters.len() as u64 >= self.least;
             is_spare.then_some(MembershipChange::RemoveVoter(other))
         } else {
             Some(MembershipChange::AddLearner(other))
         };
+        // Otherwise it could stop the whole cluster. (`proposals.rs` looks at who is there. It can't know about their disks.)
+        let is_time = is_time && !self.is_fixed && self.has_majority(&voters, None);
         if let Some(change) = change.filter(|_| is_time) {
             self.step(leader, |node, now, random, out| {
                 node.propose_membership_change(change, now, random, out);
@@ -525,7 +764,7 @@ impl Made {
         while self.nodes[&self.newest()].storage().last_log_index() == 0 {
             self.go_on_for(Duration::from_secs(1));
         }
-        self.first = 0;
+        (self.first, self.is_fixed) = (0, false);
         self.others_lose_everything(self.newest());
 
         // One can only tell what will become of them if nothing goes wrong meanwhile, and no leader has to go.
@@ -573,11 +812,8 @@ impl Made {
 
     fn trouble(&mut self) {
         let node = self.pick();
-        match self.random.gen_below(7) {
-            0 => {
-                let has = self.nodes[&node].storage().has.clone();
-                self.start(node, has);
-            }
+        match self.random.gen_below(8) {
+            0 => self.starts_again(node),
             1 => {
                 let writes = 1 + self.random.gen_below(6);
                 self.nodes[&node].storage().writes.set(writes);
@@ -595,6 +831,11 @@ impl Made {
                     .unwrap_or(node);
                 let until = self.now + self.at_most(5000);
                 self.still.insert(node, until);
+            }
+            5 => {
+                if self.can_do_without(node) {
+                    self.loses_its_disk(node);
+                }
             }
             _ => {
                 for leader in self.leaders() {
@@ -641,13 +882,17 @@ fn live_through(clusters: &mut [Made]) -> u64 {
 
 #[test]
 fn everybody_agrees_and_gets_on_whatever_goes_wrong() {
-    let mut decided = 0;
+    let (mut decided, mut wiped, mut helped) = (0, 0, 0);
     for seed in 0..CLUSTERS {
         println!("cluster {seed}");
-        decided += live_through(&mut [Made::new(seed)]);
+        let mut clusters = [Made::new(seed)];
+        decided += live_through(&mut clusters);
+        wiped += clusters[0].wiped;
+        helped += clusters[0].helped;
     }
     // Enough has happened.
     assert!(decided > 100 * CLUSTERS, "{decided}");
+    assert!(wiped > CLUSTERS && helped > 20, "{wiped} {helped}");
 }
 
 /// Everybody has to agree with what was decided before that as well.

@@ -126,10 +126,7 @@ async fn a_node_gets_its_log_back(name: &str, settings: &str, damaged: &str) {
     assert!(said.contains(&format!("{}'", file.display())), "{said}");
     assert!(said.contains("is damaged"), "{said}");
 
-    // First the others have to show that they can decide without it, so that they have all of it.
-    let mut client = cluster.nodes[0].client().await;
-    change(&mut client, "CLUSTER SETSLOT 0 STABLE").await;
-    cluster.joins_again(1);
+    cluster.loses_its_log(1);
     cluster.nodes[1].start();
     cluster
         .until("0 has 0-8191, 1 has 8192-16383, 2 has nothing")
@@ -201,13 +198,8 @@ fn a_node_says_that_the_others_have_forgotten_something() {
         in_time.expect("it says that all is well");
 
         // It has to take over what the others have.
-        change(
-            &mut cluster.nodes[0].client().await,
-            "CLUSTER SETSLOT 0 STABLE",
-        )
-        .await;
         cluster.nodes[2].stop();
-        cluster.joins_again(2);
+        cluster.loses_its_log(2);
         cluster.nodes[2].start();
         cluster
             .until("0 has 0-8191, 1 has 8192-16383, 2 has nothing")
@@ -349,7 +341,7 @@ fn a_node_of_another_cluster_is_not_let_in_before_its_log_is_gone() {
         drop(client);
 
         cluster.nodes[2].stop();
-        cluster.joins_again(2);
+        cluster.loses_its_log(2);
         cluster.nodes[2].start();
         let_in(&cluster, first, 2).await;
         let all = "0 has 0-8191, 1 has 8192-16383, 2 has nothing";
@@ -358,7 +350,7 @@ fn a_node_of_another_cluster_is_not_let_in_before_its_log_is_gone() {
 
         // Later it gets the log of another cluster after all. Then both sides say what is wrong.
         cluster.nodes[2].stop();
-        cluster.joins_again(2);
+        cluster.loses_its_log(2);
         cluster.try_alone(2).await;
         cluster.nodes[2].start();
         let its = number_of(&cluster, 2).await;
@@ -402,6 +394,7 @@ fn a_node_goes_on_alone_and_lets_the_others_in_again() {
 
         for node in [1, 2] {
             cluster.nodes[node].stop();
+            cluster.loses_its_log(node);
         }
         let nobody_leads = async {
             while leader(&cluster, 0).await.is_some() {
@@ -410,10 +403,8 @@ fn a_node_goes_on_alone_and_lets_the_others_in_again() {
         };
         let in_time = timeout(AGREEMENT, nobody_leads).await;
         in_time.expect("it can not lead anybody");
-        for node in [1, 2] {
-            cluster.joins_again(node);
-            cluster.nodes[node].start();
-        }
+        // Alone, this one can't help. For all that it knows, the last one has more in its log.
+        cluster.nodes[1].start();
         let mut other = cluster.nodes[1].client().await;
         let (knows_nothing, goes_on) =
             tokio::join!(other.ask("CLUSTER RECOVER"), client.ask("CLUSTER RECOVER"));
@@ -427,6 +418,7 @@ fn a_node_goes_on_alone_and_lets_the_others_in_again() {
         let now = number_of(&cluster, 0).await;
         assert_ne!(now, before);
 
+        cluster.nodes[2].start();
         for node in [1, 2] {
             let_in(&cluster, 0, node).await;
         }
@@ -465,6 +457,7 @@ fn a_node_is_let_in_only_if_it_says_that_it_is_free() {
         // This one would begin a cluster with two others, but they are not there.
         cluster.add_together(&[1; 3]);
         cluster.founds(1);
+        cluster.names_only(1, 1..4);
         cluster.nodes[1].start();
         drop(cluster.nodes[1].client().await);
         let refusal = client.ask(meet(cluster.nodes[1].port)).await;
@@ -536,6 +529,134 @@ fn a_node_is_let_in_only_if_it_says_that_it_is_free() {
         for node in [0, 2] {
             until_it_counts(&cluster, node, 2).await;
         }
+    });
+}
+
+/// Their configurations are the same as at the beginning. But if they began again with those, most of them could agree on
+/// something that the others know better.
+#[test]
+fn nodes_that_have_lost_their_logs_only_have_to_be_started_again() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("lost", "", nodes);
+        cluster.start().await;
+        let first = one_leader(&cluster, &[0, 1, 2], None).await;
+        let number = number_of(&cluster, first).await;
+
+        for (moves, to, view, lost) in [
+            (
+                100,
+                1,
+                "0 has 0-99 101-8191, 1 has 100 8192-16383, 2 has nothing",
+                vec![first],
+            ),
+            // From here on, only one of them still knows what was decided last.
+            (
+                200,
+                1,
+                "0 has 0-99 101-199 201-8191, 1 has 100 200 8192-16383, 2 has nothing",
+                vec![0, 1],
+            ),
+            (
+                100,
+                0,
+                "0 has 0-199 201-8191, 1 has 200 8192-16383, 2 has nothing",
+                vec![1, 2],
+            ),
+        ] {
+            let moves = format!("CLUSTER SETSLOT {moves} NODE {}", id(to));
+            change(&mut cluster.nodes[0].client().await, moves).await;
+            cluster.until(view).await;
+            for node in 0..3 {
+                cluster.nodes[node].kill();
+            }
+            for node in lost {
+                cluster.loses_its_log(node);
+            }
+            for node in 0..3 {
+                cluster.nodes[node].start();
+            }
+            cluster.until(view).await;
+            for node in 0..3 {
+                until_it_counts(&cluster, node, 3).await;
+                assert_eq!(number_of(&cluster, node).await, number);
+            }
+        }
+    });
+}
+
+/// If some of them began before that, the last one could take the place of one that has lost its log, and nobody would
+/// know.
+#[test]
+fn a_new_cluster_waits_for_all_of_its_nodes() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("waits", "", nodes);
+        for node in [0, 1] {
+            cluster.nodes[node].start();
+        }
+        let missing = format!("127.0.0.1:{}", cluster.nodes[2].port + 10_000);
+        let says_it = async {
+            while !(0..2).all(|node| {
+                let log = cluster.log(node);
+                let why = "it waits until all nodes in its configuration are there";
+                log.contains(why) && log.contains(&missing)
+            }) {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, says_it).await;
+        in_time.expect("nobody says who is missing");
+        for node in [0, 1] {
+            assert!(number_of(&cluster, node).await.starts_with("none"));
+            until_it_counts(&cluster, node, 0).await;
+        }
+        cluster.nodes[2].start();
+        cluster
+            .until("0 has 0-8191, 1 has 8192-16383, 2 has nothing")
+            .await;
+        let number = number_of(&cluster, 0).await;
+        assert_eq!(number_of(&cluster, 2).await, number);
+    });
+}
+
+/// Somebody has written two more nodes into all configurations, also into those of the new ones. Together these two would
+/// be the majority.
+#[test]
+fn a_cluster_does_not_get_a_second_one_beside_it_when_it_grows() {
+    run(async {
+        let mut cluster = Processes::new("grows", "", &[(1, ALL)]);
+        cluster.start().await;
+        let alone = "0 has 0-16383";
+        let number = number_of(&cluster, 0).await;
+        cluster.add_together(&[1; 2]);
+        cluster.also_name(0, 1..3);
+        cluster.nodes[0].stop();
+        for node in [1, 2] {
+            cluster.founds(node);
+            cluster.nodes[node].start();
+        }
+        // For all that they know, the first one may have nothing in its log either.
+        sleep(Duration::from_secs(4)).await;
+        for node in [1, 2] {
+            assert_eq!(leader(&cluster, node).await, None);
+        }
+        cluster.nodes[0].start();
+        cluster.until_one_of(0..1, &[alone]).await;
+        for node in [1, 2] {
+            // It may not know yet that it has to wait for this. Then the command waits, too.
+            let_in(&cluster, 0, node).await;
+            assert!(cluster.log(node).contains("there is a cluster already"));
+        }
+        cluster
+            .until("0 has 0-16383, 1 has nothing, 2 has nothing")
+            .await;
+        for node in 0..3 {
+            assert_eq!(number_of(&cluster, node).await, number);
+        }
+        // By now it does not need the first one any more.
+        cluster.nodes[0].kill();
+        one_leader(&cluster, &[1, 2], Some(0)).await;
     });
 }
 

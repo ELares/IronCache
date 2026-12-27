@@ -730,18 +730,30 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
 
 - **Formation (TURNKEY)**: in raft mode every node boots from the SAME topology
   (the voter set + the peer bus addresses, `host:(port+10000)`, AND each node's
-  declared `slots`). The nodes elect a leader, which takes one to two seconds. In a
-  new cluster the leader then has the topology's nodes and slots decided, all of it
-  at once, through the replicated log, so all nodes converge on one ownership view
-  -- `cluster_state:ok` with all 16384 slots assigned -- with NO operator action.
+  declared `slots`). A new cluster begins as soon as ALL of them are up. Then they elect a
+  leader, which takes one to two seconds. In a new cluster the leader has the topology's
+  nodes and slots decided, all of it at once, through the replicated log, so all nodes
+  converge on one ownership view -- `cluster_state:ok` with all 16384 slots assigned --
+  with NO operator action.
   You do NOT hand-run `CLUSTER MEET` / `CLUSTER ADDSLOTS` for the shipped static
   topology; those commands are reserved for RUNTIME changes (adding a node,
   rebalancing). The declared slots only count if nothing has ever been decided about
   the cluster, so a node RESTART does not take back any runtime change / migration.
   The same is true of who has a vote: the first leader writes that to the log, and after
   that only `CLUSTER MEET` and `CLUSTER FORGET` change it. So the topology has to be the
-  same on all nodes when the cluster begins. Later on it only says where the nodes are.
-  Peer DNS is resolved LAZILY at dial time, so a peer that is not up yet does not
+  same on all nodes when the cluster begins. Later on it says where the nodes are, and whom
+  a node has to ask that has lost its disk.
+- **Why all of them have to be up at first**: a node with nothing in its log can't tell
+  whether it is new, or has lost its disk. So it asks the others how far they have got
+  (ADR-0041). One that does not answer may be the only one that knows more. If that takes
+  longer than 5 seconds, the log of each waiting node says which one is missing, and why. Once
+  the cluster has begun, a majority is enough.
+- **A node that has lost its disk** only has to be started again, with the same
+  configuration. It asks the others, and the leader tells it everything. If most of the nodes
+  have lost their disks, and all are up again, they go on with what the one knows that
+  knows the most. As long as too many are missing for that, the node waits, and says so
+  in its log.
+- **Names**: peer DNS is resolved LAZILY at dial time, so a peer that is not up yet does not
   abort another node's boot -- the others try again and again. If a name has an IPv4 and
   an IPv6 address, both are tried, the IPv4 one first. (If a topology declares
   NO slots at all, slot ownership is established entirely by runtime `CLUSTER
@@ -821,9 +833,9 @@ drop-in `Environment=` line, or TOML `cluster_secret`); without it the node boot
 with a LOUD unauthenticated-bus warning. Add `cluster_tls` (section 6) when the
 inter-host network is not trusted.
 
-**4. Boot all three** (`systemctl restart ironcache`), in ANY order -- peer
-addresses resolve lazily at dial time, so an early node waits for the others. On a
-FRESH cluster the elected leader auto-applies the declared topology (the turnkey
+**4. Boot all three** (`systemctl restart ironcache`), in ANY order -- an early node waits
+for the others, and the cluster begins when the last one is up. (After that, two of them are
+enough.) The elected leader auto-applies the declared topology (the turnkey
 formation above): no `CLUSTER MEET`, no `ADDSLOTS`.
 
 **5. Verify** from any host:
@@ -882,14 +894,19 @@ A replica and its primary may have different numbers of `shards`. But there is a
 two of them that can have the same keys: 8 for 8 and 8 shards, also 8 for 8 and 4, but 56 for 8 and
 7. So give them the same number, or let one be a multiple of the other.
 
-**Scale-out (adding a fourth host).** The Raft-native join flow is: the new node
-boots as a NON-VOTER (`cluster_raft_joining = true` in its TOML, or
-`IRONCACHE_CLUSTER_RAFT_JOINING=true` for per-pod injection in a stateful set, with
-`cluster_mode = "raft"` and the FULL topology including itself, which tells it where the
-others are; who has a vote it hears from the cluster), the operator runs
+**Scale-out (adding a fourth host).** The Raft-native join flow is: the new node boots with
+`cluster_mode = "raft"`, an empty `data_dir`, and the FULL topology including itself, which
+tells it where the others are. It asks them, hears that there is a cluster without it, and
+waits as a NON-VOTER. Its log says so. The operator runs
 `CLUSTER MEET <host> <client-port>` on any node of the cluster, the joiner is staged as a
 non-voting LEARNER (the quorum stays 3), and AUTO-PROMOTES to a voter once its log catches
-up. The other nodes find the new one through the log, so their files need not change.
+up. The other nodes find the new one through the log, so the cluster goes on without a change
+of their files. But add the new node to them, too, when there is an occasion: they are what a
+node goes by that has lost its disk.
+
+With `cluster_raft_joining = true` (or `IRONCACHE_CLUSTER_RAFT_JOINING=true`), the new node
+asks nobody, and only waits until it is let in. It is not needed, but it makes sure that the
+node does not begin a cluster, whatever is in its topology.
 
 The node that gets the command asks the new one on its cluster-bus port (client port + 10000)
 for its id, and whether it is free. If it gets no answer within a few seconds, or if the node belongs to
@@ -910,9 +927,9 @@ this is integration-tested
 `crates/ironcache/tests/raft_cluster.rs`, and with real processes in
 `crates/ironcache/tests/cluster_processes.rs`).
 
-**If most of the nodes are gone for good**, the others can't elect a leader any more. Then `CLUSTER RECOVER` tells one of
-them to go on alone. It keeps its keys and what it knows of the nodes and slots, and the others can join it again. Send it to
-one node only, and only when all the others are stopped: see "Lost raft quorum" in
+**If most of the nodes are gone for good**, and not only their disks, the others can't elect a leader any more. Then
+`CLUSTER RECOVER` tells one of them to go on alone. It keeps its keys and what it knows of the nodes and slots, and the
+others can join it again. Send it to one node only, and only when all the others are stopped: see "Lost raft quorum" in
 [docs/RUNBOOK.md](docs/RUNBOOK.md#lost-raft-quorum-no-leader).
 
 **Moving slots after growth**: `CLUSTER REBALANCE` (or `... DRYRUN`) prints the

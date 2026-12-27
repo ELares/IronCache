@@ -82,6 +82,8 @@ mod raft_effects;
 mod raft_sm;
 mod raft_storage;
 mod raft_types;
+use beginning::Blank;
+pub use beginning::{LogEnd, Reached};
 pub use members::Members;
 pub use raft_config::*;
 pub use raft_effects::*;
@@ -235,6 +237,8 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     leader_id: Option<NodeId>,
     /// See [`contradicted_by`](RaftNode::contradicted_by).
     contradicted_by: Option<(NodeId, u64)>,
+    /// `None`: this node has everything that it has ever confirmed ([`is_whole`](RaftNode::is_whole)).
+    blank: Option<Blank>,
     /// Timing parameters.
     config: RaftConfig,
     /// Persistent state (term, vote, log).
@@ -350,6 +354,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             quorum_contact: BTreeMap::new(),
             leader_id: None,
             contradicted_by: None,
+            blank: None,
             config,
             storage,
             commit_index,
@@ -370,6 +375,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // no `ConfigChange` entries this is exactly `config_baseline`, so the default /
         // static-membership path keeps `voters` == the constructor argument byte-for-byte.
         node.recompute_config_from_log();
+        if !node.members.are_known() {
+            node.blank = Some(Blank::default());
+        }
         node
     }
 
@@ -660,7 +668,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         //
         // But a node that is being removed goes on until that is committed. Its own vote does not
         // count any more.
-        if !self.is_still_needed() {
+        //
+        // And a node that may have forgotten something would not be the right one either.
+        if !self.is_still_needed() || !self.may_vote_for(self.log_end()) {
             self.arm_election_timer(rng, out);
             return;
         }
@@ -844,14 +854,17 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         self.observe_term(term, rng, out);
         let current = self.storage.current_term();
 
-        let grant = if term < current || !self.members.are_known() {
-            // Rule 1: a stale candidate term, or this node has no say yet. Never grant.
+        let grant = if term < current {
+            // Rule 1: a stale candidate term. Never grant.
             false
         } else {
             // term == current here (observe_term raised us if it was greater).
             let already = self.storage.voted_for();
             let free = already.is_none() || already == Some(candidate);
-            free && self.candidate_log_up_to_date(last_log_index, last_log_term)
+            free && self.may_vote_for(LogEnd {
+                term: last_log_term,
+                index: last_log_index,
+            })
         };
 
         if grant {
@@ -894,12 +907,14 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // A pre-vote NEVER mutates persistent state: do not call `observe_term`, do not set
         // `votedFor`. Grant only if (a) the hypothetical term is not stale relative to ours
         // (a pre-vote at a term we already exceed cannot help), (b) the candidate's log is
-        // up-to-date, and (c) no fresh leader makes an election pointless (stickiness). And (d) the
-        // real vote would not be granted either if this node does not know who the members are.
+        // up-to-date, and (c) no fresh leader makes an election pointless (stickiness).
+        let its = LogEnd {
+            term: last_log_term,
+            index: last_log_index,
+        };
         let grant = term > self.storage.current_term()
-            && self.candidate_log_up_to_date(last_log_index, last_log_term)
-            && !self.leader_is_fresh(now)
-            && self.members.are_known();
+            && self.may_vote_for(its)
+            && !self.leader_is_fresh(now);
         let term = if grant {
             term
         } else {
@@ -1154,6 +1169,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // If this entry was there to compare it.
         if self.storage.term_at(last_new_index) != 0 {
             self.contradicted_by = None;
+        }
+        if !is_sign_of_life {
+            self.note_everything();
         }
 
         out.send(
@@ -1442,6 +1460,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // routed here proposes locally rather than chaining. A record only.
         self.leader_id = Some(self.id);
         self.contradicted_by = None;
+        self.blank = None;
         out.cancel_timer(ELECTION_TIMEOUT);
 
         // Initialize leader replication state for every peer (Figure 2, "Leaders":
@@ -2244,22 +2263,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let extra = rng.gen_below(jitter_ms);
         let after = base.saturating_add(Duration::from_millis(extra));
         out.set_timer(ELECTION_TIMEOUT, after);
-    }
-
-    /// The up-to-date comparison (section 5.4.1): the candidate's log is at least
-    /// as up-to-date as ours iff its last entry has a HIGHER term, or the SAME term
-    /// and an index `>=` ours.
-    fn candidate_log_up_to_date(&self, cand_last_index: u64, cand_last_term: u64) -> bool {
-        let my_term = self.storage.last_log_term();
-        let my_index = self.storage.last_log_index();
-        if cand_last_term == my_term {
-            // Same last-entry term: the longer (>= index) log is at least as
-            // up-to-date.
-            cand_last_index >= my_index
-        } else {
-            // Different last-entry terms: the higher term is more up-to-date.
-            cand_last_term > my_term
-        }
     }
 
     /// The MINIMUM election timeout (the base, the floor before any jitter). This is the
