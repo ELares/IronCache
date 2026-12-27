@@ -929,7 +929,7 @@ impl RaftStorage for FileStorage {
 mod tests {
     use super::*;
     use ironcache_env::{Rng, SplitMix64};
-    use ironcache_raft::{Claim, ConfigCmd, EntryPayload, FoundingNode, MemStorage};
+    use ironcache_raft::{ConfigCmd, EntryPayload, MemStorage};
     use std::collections::BTreeSet;
 
     /// A deterministic temp-file path for a test, derived from the TEST NAME plus this
@@ -1087,184 +1087,18 @@ mod tests {
     }
 
     #[test]
-    fn the_beginning_of_a_cluster_survives_fsync_log_reopen() {
-        let path = fresh_path("the_beginning_of_a_cluster_survives_fsync_log_reopen");
-        let node = |digit: &str, port, slots: &[[u16; 2]]| FoundingNode {
-            id: digit.repeat(40),
-            host: format!("node-{digit}.example"),
-            port,
-            slots: slots.to_vec(),
-        };
-        let entry = LogEntry {
-            term: 1,
-            index: 1,
-            payload: EntryPayload::Config(ConfigCmd::Form {
-                nodes: vec![
-                    node("a", 6379, &[[0, 100], [102, 16_383]]),
-                    node("b", 6380, &[]),
-                    node("c", 6381, &[[101, 101]]),
-                ],
-            }),
-        };
-        FileStorage::open(&path)
-            .expect("open fresh")
-            .append(entry.clone());
-        let s = FileStorage::open(&path).expect("reopen recovers");
-        assert_eq!(s.entries_from(1), [entry]);
-
-        cleanup(&path);
-    }
-
-    #[test]
-    fn entries_about_replicas_survive_fsync_log_reopen() {
-        // A node that crashes in the middle of a failover must read the committed entry again after
-        // its restart and come to the NEW owner (it must NOT resurrect the old one). The fsync log
-        // is a SEPARATE codec from the wire codec, so it is proven separately here. The last two
-        // are entries of versions that had replicas of single slots.
-        let path = fresh_path("entries_about_replicas_survive_fsync_log_reopen");
-        let commands = [
-            ConfigCmd::SetPrimary {
-                node: "a".repeat(40),
-                primary: "b".repeat(40),
-            },
-            ConfigCmd::FailOver {
-                from: "b".repeat(40),
-                to: "a".repeat(40),
-                run: Some(u64::MAX - 7),
-                on_its_own: Some(Claim {
-                    others_first: false,
-                }),
-            },
-            ConfigCmd::FailOver {
-                from: "a".repeat(40),
-                to: "b".repeat(40),
-                run: None,
-                on_its_own: None,
-            },
-            ConfigCmd::Serves {
-                node: "b".repeat(40),
-                run: 1 << 40,
-                patience: 5000,
-            },
-            ConfigCmd::AssignReplica {
-                node: "c".repeat(40),
-                slots: vec![],
-            },
-            ConfigCmd::PromoteReplica {
-                slots: vec![0, 1, 16_383],
-                new_primary: "c".repeat(40),
-            },
-        ];
-        let entries: Vec<LogEntry> = (1..)
-            .zip(commands)
-            .map(|(index, command)| LogEntry {
-                term: 4,
-                index,
-                payload: EntryPayload::Config(command),
-            })
+    fn every_kind_of_entry_survives_a_restart() {
+        let path = fresh_path("every_kind_of_entry_survives_a_restart");
+        let entries = (1..).zip(crate::entry::tests::every_kind_of_entry());
+        let entries: Vec<LogEntry> = entries
+            .map(|(index, entry)| LogEntry { index, ..entry })
             .collect();
-        {
-            let mut s = FileStorage::open(&path).expect("open fresh");
-            for e in &entries {
-                s.append(e.clone());
-            }
+        let mut s = FileStorage::open(&path).expect("open fresh");
+        for entry in &entries {
+            s.append(entry.clone());
         }
+        drop(s);
         let s = FileStorage::open(&path).expect("reopen recovers");
-        assert_eq!(s.last_log_index(), 6);
-        assert_eq!(s.entries_from(1), entries);
-        cleanup(&path);
-    }
-
-    #[test]
-    fn migration_entries_survive_fsync_log_reopen() {
-        // HA-6 crash-survival: the three committed migration ConfigCmds (SetSlotMigrating /
-        // SetSlotImporting / SetSlotStable) MUST round-trip through the fsync log codec so a node
-        // that crashes mid-migration replays the committed migration tag / FLIP correctly. The
-        // fsync log is a SEPARATE codec from the wire codec, so it is proven separately here.
-        let path = fresh_path("migration_entries_survive_fsync_log_reopen");
-        let entries = vec![
-            LogEntry {
-                term: 5,
-                index: 1,
-                payload: EntryPayload::Config(ConfigCmd::SetSlotMigrating {
-                    slot: 16_383,
-                    dest: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
-                }),
-            },
-            LogEntry {
-                term: 5,
-                index: 2,
-                payload: EntryPayload::Config(ConfigCmd::SetSlotImporting {
-                    // HA-6: slot-then-src-then-dest must survive the fsync-log reopen; distinct
-                    // src/dest ids prove both string fields recover in order.
-                    slot: 0,
-                    src: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                    dest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
-                }),
-            },
-            LogEntry {
-                term: 5,
-                index: 3,
-                payload: EntryPayload::Config(ConfigCmd::SetSlotStable { slot: 8192 }),
-            },
-        ];
-        {
-            let mut s = FileStorage::open(&path).expect("open fresh");
-            for e in &entries {
-                s.append(e.clone());
-            }
-        }
-        let s = FileStorage::open(&path).expect("reopen recovers");
-        assert_eq!(s.last_log_index(), 3);
-        for e in &entries {
-            assert_eq!(
-                s.entry_at(e.index).as_ref(),
-                Some(e),
-                "the committed migration entry must replay byte-identical after a reopen"
-            );
-        }
-        assert_eq!(s.entries_from(1), entries);
-        cleanup(&path);
-    }
-
-    #[test]
-    fn unassign_slots_entry_survives_fsync_log_reopen() {
-        // A committed `UnassignSlots` (the CLUSTER DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS analog)
-        // MUST round-trip through the fsync log codec so a node that crashes after committing an
-        // UN-assign replays it on restart and converges to the slot being unassigned (it must NOT
-        // resurrect the old owner). The fsync log is a SEPARATE codec from the wire codec, so it is
-        // proven separately here. Covers the empty-slots edge and a multi-slot batch (incl. the
-        // boundary slot 16383).
-        let path = fresh_path("unassign_slots_entry_survives_fsync_log_reopen");
-        let entries = vec![
-            LogEntry {
-                term: 6,
-                index: 1,
-                payload: EntryPayload::Config(ConfigCmd::UnassignSlots {
-                    slots: vec![0, 1, 16_383],
-                }),
-            },
-            LogEntry {
-                term: 6,
-                index: 2,
-                payload: EntryPayload::Config(ConfigCmd::UnassignSlots { slots: vec![] }),
-            },
-        ];
-        {
-            let mut s = FileStorage::open(&path).expect("open fresh");
-            for e in &entries {
-                s.append(e.clone());
-            }
-        }
-        let s = FileStorage::open(&path).expect("reopen recovers");
-        assert_eq!(s.last_log_index(), 2);
-        for e in &entries {
-            assert_eq!(
-                s.entry_at(e.index).as_ref(),
-                Some(e),
-                "the committed UnassignSlots must replay byte-identical after a reopen"
-            );
-        }
         assert_eq!(s.entries_from(1), entries);
         cleanup(&path);
     }

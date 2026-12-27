@@ -108,8 +108,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 - **Raft-governed control plane**: the 16384-slot ownership map, the config epoch,
   the node roster, and replica roles live in a replicated log. User data never enters
   the Raft log; only the cluster control state does.
-- **Slot routing**: CRC16 slot hashing (Redis-identical), with `-MOVED` and `-ASK`
-  redirects exactly like Redis Cluster.
+- **Slot routing**: CRC16 slot hashing (Redis-identical), with `-MOVED` redirects like
+  Redis Cluster.
 - **Replication**: asynchronous, without a fork. A replica has a copy of everything that
   its primary has. Each shard gets its data straight from the shards of the primary that
   have it, and after a broken connection only what has changed meanwhile. A replica serves
@@ -118,9 +118,10 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 - **Automatic failover**: when a primary says nothing any more, a replica with a complete
   copy takes its place through a committed `FailOver` entry. The committed apply is the
   fence, so there are never two owners of a slot.
-- **Online slot migration**: `MIGRATING` / `IMPORTING` + `ASK` / `ASKING` + a single
-  committed ownership flip, with zero downtime and exactly one owner at the flip
-  boundary.
+- **Online slot migration**: the new node copies a slot while the old one goes on serving
+  all its keys, so no client is sent back and forth (`-ASK`). When it has everything, the old
+  node holds up its clients for some milliseconds, and a single committed entry gives the slot
+  away: no confirmed write is lost, and there is exactly one owner at any time.
 - **Turnkey formation**: in raft mode a fresh cluster auto-applies its static
   topology (node table + slot ownership) through the log and reaches
   `cluster_state:ok` with no operator `CLUSTER MEET` / `ADDSLOTS`; the auto-apply is

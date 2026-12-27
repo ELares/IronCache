@@ -346,55 +346,64 @@ pub enum ConfigCmd {
         /// The id of their new owner.
         new_primary: String,
     },
-    /// Tag `slot` MIGRATING toward `dest` (HA-6 online slot migration; drives
-    /// `SlotMap::set_migrating`). This is the SOURCE-side step of `CLUSTER SETSLOT <slot> MIGRATING
-    /// <dest>`: the slot stays OWNED by its current owner, but the owner begins shipping its keys to
-    /// `dest` and answers `-ASK <slot> <dest>` for a key that has already migrated away. It records
-    /// migration STATE only (a NEW parallel structure, NOT the hot `owns()` bitmap), so ownership is
-    /// unchanged and the hot path is byte-unchanged until the committed FLIP
-    /// ([`ConfigCmd::SetSlotOwner`]). `dest` MUST already be known (a prior committed
-    /// [`ConfigCmd::AddNode`]); the committed-log order guarantees that. Advances the config epoch
-    /// once on apply (every committed config entry does). IDEMPOTENT (re-applying re-tags the same).
+    /// These slots are about to move to the node `to` (drives `SlotMap::move_slots`). Nothing else is different until
+    /// they are there: the node that has one of them goes on serving it, and `to` copies its keys. When it has all of them,
+    /// the first one gives it the slot ([`ConfigCmd::HandOverSlots`]).
+    ///
+    /// Without effect if `to` is unknown or a replica, if nobody has one of these slots, or if somebody else than `from`
+    /// has it. What `to` has already just stays there.
+    MoveSlots {
+        /// The slots.
+        slots: Vec<u16>,
+        /// The id of the node that has them, as far as the one knew that has ordered this. `None`: whoever has them.
+        from: Option<String>,
+        /// The id of the node that gets them.
+        to: String,
+    },
+    /// These slots stay where they are, if they were about to move (drives `SlotMap::keep_slots`).
+    KeepSlots {
+        /// The slots.
+        slots: Vec<u16>,
+    },
+    /// The node `to` has everything that `from` has in these slots, and `from` does not serve them any more, so they belong
+    /// to `to` now (drives `SlotMap::hand_over_slots`). Only `from` itself can say so.
+    ///
+    /// It counts for those slots that are still about to move there, in moves with numbers up to `as_of`, and not at all if
+    /// `from` serves with another run than `run` by now ([`ConfigCmd::Serves`]).
+    HandOverSlots {
+        /// The slots.
+        slots: Vec<u16>,
+        /// The id of the node that has them.
+        from: String,
+        /// The id of the node that gets them.
+        to: String,
+        /// The run in which `from` says this.
+        run: u64,
+        /// The number of the change of the cluster since which these moves are about to happen, or the greatest one if there
+        /// are several.
+        as_of: u64,
+    },
+    /// From the logs of older versions (`CLUSTER SETSLOT <slot> MIGRATING <dest>`), and without effect. The node that had
+    /// the slot made a note of it. It never changed who has the slot, and an upgrade ends it: only what all nodes know
+    /// counts now ([`ConfigCmd::MoveSlots`]).
     SetSlotMigrating {
-        /// The slot to tag MIGRATING.
+        /// The slot.
         slot: u16,
-        /// The id of the DESTINATION node (the `-ASK` target keys are being shipped to).
+        /// The id of the node that was to get it.
         dest: String,
     },
-    /// Tag `slot` IMPORTING from `src` ON `dest` (HA-6; drives `SlotMap::set_importing`). The
-    /// DESTINATION-side step of `CLUSTER SETSLOT <slot> IMPORTING <src>`: the `dest` node is
-    /// RECEIVING the slot but does NOT yet own it (ownership stays with `src` until the committed
-    /// FLIP). A normal command on the slot is MOVED to the real owner UNLESS the connection set the
-    /// one-shot `ASKING` flag. Records migration STATE only (the parallel structure), so the hot path
-    /// is byte-unchanged.
-    ///
-    /// `dest` is carried so apply tags IMPORTING on EXACTLY the destination node. The earlier dest-
-    /// less form tagged IMPORTING on EVERY non-owner (anything where `!owns(slot)`), so in an N>=3
-    /// cluster a BYSTANDER (a third node that is neither `src` nor the real `dest`) was ALSO tagged
-    /// IMPORTING(src) -- which, combined with a leaked one-shot `ASKING`, would serve a key on a
-    /// wrong-owner node (a lost write on migration abort). Apply now gates the IMPORTING tag on
-    /// `SlotMap::is_self(dest)` (an endpoint compare against `me()`, mirroring how `set_slot_node`
-    /// recognizes self under the dual announce-id / synth-id identity). MIGRATING
-    /// stays gated on `owns(slot)`, which is uniquely the source, so it needs no dest.
-    ///
-    /// Both `src` and `dest` MUST already be known (prior committed [`ConfigCmd::AddNode`]s). Advances
-    /// the config epoch once on apply. IDEMPOTENT.
+    /// The same for `CLUSTER SETSLOT <slot> IMPORTING <src>` and the node `dest`.
     SetSlotImporting {
-        /// The slot to tag IMPORTING.
+        /// The slot.
         slot: u16,
-        /// The id of the SOURCE node (the current owner the importer adopts from).
+        /// The id of the node that had it.
         src: String,
-        /// The id of the DESTINATION node (the ONLY node that tags IMPORTING on apply).
+        /// The id of the node that was to get it.
         dest: String,
     },
-    /// Clear `slot`'s migration state back to NONE (HA-6; drives `SlotMap::clear_migration`). The
-    /// `CLUSTER SETSLOT <slot> STABLE` step, used to ABORT a migration that has not flipped (a
-    /// committed FLIP [`ConfigCmd::SetSlotOwner`] clears the migration on its own, so STABLE is for
-    /// the abort path). Records migration STATE only; ownership and the hot path are unchanged.
-    /// Advances the config epoch once on apply. IDEMPOTENT (clearing an already-clear slot is a
-    /// no-op).
+    /// The same for `CLUSTER SETSLOT <slot> STABLE`: see [`ConfigCmd::KeepSlots`].
     SetSlotStable {
-        /// The slot whose migration state to clear.
+        /// The slot.
         slot: u16,
     },
 }

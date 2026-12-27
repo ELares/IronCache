@@ -117,26 +117,23 @@ If you must grow in place and accept the manual steps and risks:
    and is auto-promoted to voter once caught up (`docs/design/NODE_LIFECYCLE.md`).
    If the pod can't be asked who it is within a few seconds, or belongs to another
    cluster, the command is an error that says why, and nothing has changed.
-3. **Arm the slot copies.** `CLUSTER REBALANCE DRYRUN` prints the target
-   distribution; `CLUSTER REBALANCE APPLY` then arms the migration copies
-   (`SETSLOT ... MIGRATING`/`IMPORTING`, batched) toward an even spread across all
-   known nodes. Note APPLY balances toward **equal** ownership; it has no per-node
-   weighting.
-4. **Finalize each slot by hand.** APPLY does **not** commit the ownership flip.
-   For each slot, once `CLUSTER COUNTKEYSINSLOT <slot>` shows the destination
-   caught up, run `CLUSTER SETSLOT <slot> NODE <new-id>` to flip ownership
-   (Raft-committed, atomic; `docs/design/MIGRATION.md`). A background auto-flip
-   controller is a tracked follow-up (`docs/design/REBALANCE_APPLY.md`).
-5. **Verify** with `CLUSTER SLOTS` that all 16384 slots are owned and the new node
+3. **Move the slots.** `CLUSTER REBALANCE DRYRUN` prints the target
+   distribution; `CLUSTER REBALANCE APPLY` then begins to move slots (at most 128 at a time)
+   toward an even spread across all known nodes. Their new nodes copy them, and the old ones
+   serve them until the new ones have everything, and then give them away (DEPLOY.md, "Moving
+   slots after growth"). `CLUSTER NODES` on a pod shows its slots that are on their way
+   (`[5->-<id>]`). When there are none any more, run APPLY again, until DRYRUN has nothing left
+   to move. Note APPLY balances toward **equal** ownership; it has no per-node weighting.
+4. **Verify** with `CLUSTER SLOTS` that all 16384 slots are owned and the new node
    carries its share.
-6. **Reconcile the rendered topology** (section 5) so a future re-provision does
+5. **Reconcile the rendered topology** (section 5) so a future re-provision does
    not fall back to the old layout.
 
 **Gaps to be aware of (all pending the planned operator):** (a) a new pod takes no part
-until somebody lets it in; (b) `REBALANCE APPLY` never
-finalizes -- you flip every slot by hand; (c) letting new nodes in is tested with
-real processes (`crates/ironcache/tests/cluster_processes.rs`), but not together
-with the move of the slots, and not on Kubernetes, so exercise it in staging.
+until somebody lets it in; (b) `REBALANCE APPLY` begins 128 moves at a time, so it has to be
+run again and again; (c) letting new nodes in and moving slots are tested with
+real processes (`crates/ironcache/tests/cluster_processes.rs`), but not one after the
+other, and not on Kubernetes, so exercise it in staging.
 
 ### A single node is not a cluster of one
 
@@ -149,7 +146,7 @@ third of the slots are served from then on.
 
 ---
 
-## 4. Horizontal scale-IN (remove nodes) -- fully manual per-slot
+## 4. Horizontal scale-IN (remove nodes) -- manual, slot by slot
 
 > **`kubectl scale --replicas N-1` on a live cluster causes data loss.**
 
@@ -162,18 +159,17 @@ step.
 
 `CLUSTER REBALANCE APPLY` does **not** help here: it spreads slots evenly across
 all known nodes and cannot target a node to zero, so it will never drain a node
-for decommission. Scale-in is entirely manual.
+for decommission. Which slot goes where has to be said by hand.
 
 ### Safe decommission sequence
 
 Do this **before** reducing the replica count. To drain the highest-ordinal node
 `-N` to zero slots:
 
-1. **Migrate every slot off the target.** For each slot `-N` owns:
-   `CLUSTER SETSLOT <slot> MIGRATING <survivor-id>` on the source and
-   `CLUSTER SETSLOT <slot> IMPORTING <target-id>` on the destination (arms the
-   copy); once `CLUSTER COUNTKEYSINSLOT <slot>` shows the survivor caught up,
-   `CLUSTER SETSLOT <slot> NODE <survivor-id>` to flip. Repeat until
+1. **Move every slot off the target.** For each slot `-N` owns:
+   `CLUSTER SETSLOT <slot> MIGRATING <survivor-id>` on any node. It answers at once, so send it for
+   all of them, one after the other, and they move together. Each survivor copies its slots, and
+   the target gives them away as soon as it has everything. Wait until
    `CLUSTER SLOTS` shows the target owns **zero** slots.
 2. **Leave the quorum cleanly.** `CLUSTER FORGET <target-id>` once, on any node:
    the others hear of it through the Raft log. FORGET is **refused while the node
@@ -235,7 +231,7 @@ slots is another matter: the chart does not set up replicas, so that is gone.
    source before any re-provision.
 3. **Adopt an operator (planned).** The durable fix is a controller that owns the
    slot map, reconciles desired vs. live membership, and drives
-   MEET / REBALANCE / SETSLOT / FORGET (including the ownership flips)
+   MEET / REBALANCE / SETSLOT / FORGET
    automatically -- so `replicas` becomes a safe declarative intent again. This is
    the P2 operator track in `deploy/K8S_READINESS_PLAN.md`.
 
@@ -268,14 +264,14 @@ that pipeline and spread across nodes, not reactive replica autoscaling.
 | --- | --- | --- |
 | More CPU / RAM per node | `helm upgrade` (resources.*), replicas unchanged | -- |
 | Bigger disk | `helm upgrade` (persistence.size) + expandable StorageClass | PVC shrink |
-| Add a node | `helm upgrade` (replicas) -> MEET -> REBALANCE APPLY -> **manual per-slot SETSLOT NODE** -> reconcile | `kubectl scale`, HPA |
-| Remove a node | drain slots (manual per-slot SETSLOT) -> FORGET -> `kubectl scale N-1` -> reconcile | `kubectl scale` first |
+| Add a node | `helm upgrade` (replicas) -> MEET -> REBALANCE APPLY, again and again -> reconcile | `kubectl scale`, HPA |
+| Remove a node | SETSLOT MIGRATING for each of its slots -> FORGET -> `kubectl scale N-1` -> reconcile | `kubectl scale` first |
 | Autoscaling | none (size correctly; vertical headroom) | HPA (any), VPA Auto/Recreate |
 
 Online scale-out and scale-in are **manual, operator-supervised** procedures
 today: the Raft primitives (MEET / REBALANCE APPLY / SETSLOT / FORGET) each work,
 but stitching them into a safe end-to-end resize -- letting a new pod in,
-finalizing each slot flip, draining a node -- is not yet automated or
+moving slots until the nodes are even, draining a node -- is not yet automated or
 end-to-end-tested. When in doubt, prefer standing up a correctly-sized new cluster
 and migrating clients. See `deploy/K8S_READINESS_PLAN.md` for the broader
 operational picture and the planned operator that will make declarative scaling

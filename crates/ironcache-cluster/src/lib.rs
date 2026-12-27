@@ -26,6 +26,11 @@
 //! primary has, and no slots of its own. So the map knows for each node the primary it copies, if any
 //! ([`SlotMap::set_primary`]), and a failover moves everything at once ([`SlotMap::fail_over`]).
 //!
+//! ## Slots that move
+//!
+//! With Raft, all nodes know which slots are about to move, and to which node ([`SlotMap::move_slots`]). Without, each
+//! node only has its own notes ([`SlotMap::migration_state`]).
+//!
 //! ## Why a dedicated leaf crate
 //!
 //! The slot map has THREE consumers: the router (in `ironcache`), the projection (in
@@ -53,7 +58,8 @@
 //!   `Release` store. `owns()` does NOT read it.
 //! * `copied` is a second bitmap of the same kind: whether this node is a replica and `slot` belongs to
 //!   its primary, so that it may serve reads ([`copies`](SlotMap::copies)). It is kept with `mine`.
-//! * `nodes` (and the parallel `config_epochs`, `primaries`, `runs` and `patience`) live behind a `std::sync::Mutex`. They
+//! * `nodes` (and the parallel `config_epochs`, `primaries`, `runs` and `patience`, and the `moves`) live behind a
+//!   `std::sync::Mutex`. They
 //!   are mutated only by MEET / FORGET / REPLICATE / SETSLOT-bookkeeping and read only on the COLD projection /
 //!   MOVED path (`CLUSTER SLOTS / SHARDS / NODES`, and `moved_target`, which now reads `owner[]`
 //!   INSIDE the lock). `owns()` NEVER takes the lock. This crate is NOT in the hot-path-crate set
@@ -65,11 +71,16 @@
 //!   the epochs are scalar counters). ADR-0003 determinism holds: no rand, no `std::time`, no
 //!   clock; atomics and `std::sync::Mutex` carry no nondeterminism.
 
+mod moves;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
+
+pub use moves::OwnMove;
+use moves::{Move, STAYS_AWAY};
 
 /// The number of hash slots in the Redis-Cluster wire space (16384), re-exported from the
 /// protocol crate (the single source of the wire constant). A key's slot is its
@@ -90,11 +101,12 @@ pub const SHORTEST_PATIENCE: Duration = Duration::from_secs(4);
 /// returns `None` for it rather than indexing a bogus node.
 const UNASSIGNED: u16 = u16::MAX;
 
-/// The per-slot migration phase tag (HA-6 online slot migration). A COLD, purely-additive
-/// scalar stored in `migration_state[slot]` (an `AtomicU8`) PARALLEL to `owner`,
-/// NEVER read by the hot [`owns`](SlotMap::owns) path. The default static path (and raft mode
-/// before any `SETSLOT MIGRATING/IMPORTING` commits) leaves every slot at [`MigrationState::None`],
-/// so it is entirely inert and the routing is byte-unchanged.
+/// What this node has noted about a slot that is about to move, in a cluster WITHOUT Raft. There, as in Redis, each node
+/// is told on its own (`CLUSTER SETSLOT`), and whoever moves the slot moves its keys one by one. With Raft, it is always
+/// [`MigrationState::None`]: see [`SlotMap::move_slots`].
+///
+/// It is stored in `migration_state[slot]` (an `AtomicU8`) PARALLEL to `owner`, NEVER read by the hot
+/// [`owns`](SlotMap::owns) path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationState {
     /// Not migrating. The default for every slot; the static path never leaves this.
@@ -165,14 +177,16 @@ struct NodeTable {
     /// For each node that is a replica the id of its primary, parallel to `nodes`. By id, because FORGET
     /// moves the nodes behind the one that it removes. A primary is never a replica itself.
     primaries: Vec<Option<Box<str>>>,
-    /// For each node that has replicas the run with which it serves, if it has said so ([`SlotMap::serves`]),
-    /// parallel to `nodes`.
+    /// For each node from which another one copies something ([`SlotMap::is_followed`]) the run with which it serves, if
+    /// it has said so ([`SlotMap::serves`]), parallel to `nodes`.
     runs: Vec<Option<u64>>,
     /// What each node has said last about its patience ([`SlotMap::serves`]), parallel to `nodes`. This is not
     /// forgotten with the run: a primary that is cut off, and has not heard of that, still goes by it.
     patience: Vec<Option<Patience>>,
     /// The id of the primary of THIS node, as it was when the present role began ([`SlotMap::note_role`]).
     my_primary: Option<Box<str>>,
+    /// The slots that are about to move ([`SlotMap::move_slots`]).
+    moves: BTreeMap<u16, Move>,
 }
 
 /// For how long a primary goes on without contact with the others.
@@ -218,6 +232,12 @@ impl NodeTable {
             .collect()
     }
 
+    /// All ids of the server of the entry `node`.
+    fn names_of(&self, node: usize) -> Vec<&str> {
+        let entries = self.entries_of(node).into_iter();
+        entries.map(|entry| &*self.nodes[entry].id).collect()
+    }
+
     /// The primary of `node`, if it is a replica.
     fn primary_of(&self, node: usize) -> Option<usize> {
         self.entries_of(node)
@@ -245,7 +265,7 @@ impl NodeTable {
         }
     }
 
-    /// The run with which `node` serves, if it has said so since it has replicas.
+    /// The run with which `node` serves, if it has said so since another one copies something from it.
     fn run_of(&self, node: usize) -> Option<u64> {
         let mut entries = self.entries_of(node).into_iter();
         entries.find_map(|entry| self.runs[entry])
@@ -281,16 +301,6 @@ impl NodeTable {
             let its = self.primary_of(other);
             its.is_some_and(|its| self.is_same(its, node))
         })
-    }
-
-    /// Forgets the runs of the nodes that have no replicas any more: from now on they may be started again
-    /// and serve without telling anybody.
-    fn forget_runs(&mut self) {
-        for node in 0..self.nodes.len() {
-            if self.runs[node].is_some() && !self.is_copied(node) {
-                self.runs[node] = None;
-            }
-        }
     }
 }
 
@@ -353,26 +363,29 @@ pub struct SlotMap {
     /// primaries in `table`, and is written with `mine` ([`store_owner`](Self::store_owner)). All `false` on
     /// a node that is no replica. Never read by the hot `owns()` path.
     copied: Box<[AtomicBool; CLUSTER_SLOTS as usize]>,
-    /// Dense per-slot MIGRATION-PHASE tag (16 KiB of `AtomicU8`, boxed off-stack), PARALLEL to
-    /// `owner` (HA-6). `migration_state[slot]` is one of [`MIG_NONE`] / [`MIG_MIGRATING`] /
+    /// What this node has noted about each slot that is about to move, in a cluster without Raft
+    /// ([`MigrationState`]; 16 KiB of `AtomicU8`, boxed off-stack), PARALLEL to
+    /// `owner`. `migration_state[slot]` is one of [`MIG_NONE`] / [`MIG_MIGRATING`] /
     /// [`MIG_IMPORTING`]. This is a COLD structure: it is read ONLY on the cold redirect path
-    /// ([`migration_state`](Self::migration_state)), written ONLY by the Raft apply path
+    /// ([`migration_state`](Self::migration_state)), written ONLY by `CLUSTER SETSLOT`
     /// ([`set_migrating`](Self::set_migrating) / [`set_importing`](Self::set_importing) /
     /// [`clear_migration`](Self::clear_migration)), and NEVER touched by the hot `owns()` path or
-    /// the `mine[]` bitmap. So `owns()` stays a single `mine[slot]` atomic load and the default
-    /// static path is byte-unchanged (this array is all-[`MIG_NONE`] until a `SETSLOT MIGRATING /
-    /// IMPORTING` is committed). It is reset to [`MIG_NONE`] for a slot whenever its OWNER flips
+    /// the `mine[]` bitmap. It is reset to [`MIG_NONE`] for a slot whenever its OWNER flips
     /// (the FLIP clears any in-flight migration) and renumber-safe on FORGET (the tag is a phase,
     /// not a node index, so a FORGET renumber does not touch it; the PEER index below IS renumbered).
     migration_state: Box<[AtomicU8; CLUSTER_SLOTS as usize]>,
     /// Dense per-slot MIGRATION-PEER node-index map (32 KiB of `AtomicU16`, boxed off-stack),
-    /// PARALLEL to `owner` (HA-6). For a slot tagged [`MIG_MIGRATING`] this is the DEST node index
+    /// PARALLEL to `owner`. For a slot tagged [`MIG_MIGRATING`] this is the DEST node index
     /// (where keys are being shipped, the `-ASK` target); for [`MIG_IMPORTING`] it is the SRC node
     /// index (the current owner the importer will adopt from). [`UNASSIGNED`] when the slot is not
     /// migrating. Read only alongside `migration_state` on the cold redirect path; renumbered on
     /// FORGET exactly like `owner` (an index above the removed shifts down; an index equal to
     /// the removed clears the migration). NEVER read by `owns()`.
     migration_peer: Box<[AtomicU16; CLUSTER_SLOTS as usize]>,
+    /// For each slot that is about to move to this node the number of the change since which that is so, and otherwise
+    /// [`STAYS_AWAY`] ([`arriving_since`](Self::arriving_since)). It follows from the moves in `table`, and is written with
+    /// them.
+    arriving: Box<[AtomicU64; CLUSTER_SLOTS as usize]>,
     /// The number of the role that this node has ([`Role::number`]). Written with `table`.
     role: AtomicU64,
     /// Whether this node has replicas ([`is_copied`](Self::is_copied)). Written with `table`.
@@ -476,14 +489,21 @@ pub enum SlotMutError {
     ReplicaNotEmpty,
     /// ADDSLOTS on a replica. With slots of its own it would not be one any more.
     SlotsForReplica,
+    /// The same for slots that should move to one.
+    /// Redis: `addReplyError(c,"Target node is not a master")`.
+    MoveToReplica,
+    /// A slot should move, but no node has it.
+    NobodysSlot(u16),
+    /// A slot should move away from a node that does not have it. Carries the id of that node.
+    NotItsSlot(u16, String),
     /// A failover to a node that is no replica of the one it should replace. Redis does not have this one:
     /// its nodes do not agree on a failover before it happens. Carries the ids of both.
     NotItsReplica(String, String),
-    /// A failover away from a primary that serves with another run than whoever ordered it knew. Carries the
-    /// id of the primary.
+    /// A failover away from a primary that serves with another run than whoever ordered it knew, or slots that it has given
+    /// away in an earlier run. Carries the id of the primary.
     ServesAgain(String),
-    /// A node that says with which run it serves, but has no replicas (any more). Carries its id.
-    HasNoReplicas(String),
+    /// A node says with which run it serves, but nobody copies anything of it (any more). Carries its id.
+    NobodyCopies(String),
     /// SET-CONFIG-EPOCH when this node already knows other nodes.
     /// Redis: `addReplyError(c,"The user can assign a config epoch only when the node does not know any other node.")`.
     EpochKnowsOthers,
@@ -517,13 +537,18 @@ impl core::fmt::Display for SlotMutError {
             SlotMutError::SlotsForReplica => {
                 write!(f, "Please use ADDSLOTS only with masters.")
             }
+            SlotMutError::MoveToReplica => write!(f, "Target node is not a master"),
+            SlotMutError::NobodysSlot(n) => write!(f, "Hash slot {n} belongs to no node"),
+            SlotMutError::NotItsSlot(n, id) => {
+                write!(f, "Hash slot {n} does not belong to node {id}")
+            }
             SlotMutError::NotItsReplica(to, from) => {
                 write!(f, "Node {to} is not a replica of {from}")
             }
             SlotMutError::ServesAgain(id) => {
                 write!(f, "Node {id} has been started again and serves")
             }
-            SlotMutError::HasNoReplicas(id) => write!(f, "Node {id} has no replicas"),
+            SlotMutError::NobodyCopies(id) => write!(f, "Nobody copies node {id}"),
             SlotMutError::EpochKnowsOthers => write!(
                 f,
                 "The user can assign a config epoch only when the node does not know any other node."
@@ -627,14 +652,14 @@ struct CommittedSnapshot {
     snap_nodes: Vec<NodeEntry>,
     /// `(slot, owner_id)` for each assigned slot.
     owners: Vec<(u16, String)>,
-    /// `(slot, state_byte, peer_id)` for each migrating slot.
-    migs: Vec<(u16, u8, String)>,
     /// `(replica_id, primary_id)` for each replica.
     primaries: Vec<(String, String)>,
     /// `(node_id, run)` for each node that has said with which run it serves its replicas.
     runs: Vec<(String, u64)>,
     /// `(node_id, patience)` for each node that has ever said that.
     patience: Vec<(String, Patience)>,
+    /// `(slot, since, node_id)` for each slot that is about to move to that node.
+    moves: Vec<(u16, u64, String)>,
 }
 
 /// Who copies whom, according to a snapshot of a version that knew a replica for each SLOT: a replica belongs
@@ -686,13 +711,17 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
     for _ in 0..cur.count(CLUSTER_SLOTS)? {
         reps.push((cur.u16()?, cur.string()?));
     }
-    let mut migs: Vec<(u16, u8, String)> = Vec::new();
+    // Here as well: what the node that made the snapshot had noted for itself about slots that were moving. That is
+    // over with the upgrade: all have to begin with the same.
     for _ in 0..cur.count(CLUSTER_SLOTS)? {
-        migs.push((cur.u16()?, cur.u8()?, cur.string()?));
+        cur.u16()?;
+        cur.u8()?;
+        cur.string()?;
     }
     let mut primaries: Vec<(String, String)> = Vec::new();
     let mut runs: Vec<(String, u64)> = Vec::new();
     let mut patience: Vec<(String, Patience)> = Vec::new();
+    let mut moves: Vec<(u16, u64, String)> = Vec::new();
     if cur.is_at_the_end() {
         // An older version ends here.
         primaries = primaries_of_slots(&owners, &reps);
@@ -707,15 +736,18 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
             let (node, run, millis) = (cur.string()?, cur.u64()?, cur.u64()?);
             patience.push((node, Patience { run, millis }));
         }
+        for _ in 0..cur.count(CLUSTER_SLOTS)? {
+            moves.push((cur.u16()?, cur.u64()?, cur.string()?));
+        }
     }
     Some(CommittedSnapshot {
         epoch,
         snap_nodes,
         owners,
-        migs,
         primaries,
         runs,
         patience,
+        moves,
     })
 }
 
@@ -758,6 +790,13 @@ fn new_mig_array(init: u8) -> Box<[AtomicU8; CLUSTER_SLOTS as usize]> {
         .expect("the vec is exactly CLUSTER_SLOTS long")
 }
 
+/// The same for numbers of 8 bytes, all [`STAYS_AWAY`].
+fn new_move_array() -> Box<[AtomicU64; CLUSTER_SLOTS as usize]> {
+    let slots = (0..CLUSTER_SLOTS).map(|_| AtomicU64::new(STAYS_AWAY));
+    let slots: Box<[AtomicU64]> = slots.collect();
+    slots.try_into().expect("there is one for each slot")
+}
+
 /// One node's slot-balance position in a [`SlotMap::rebalance_plan`] (#371): how many slots it owns
 /// now versus the balanced target. `target_slots - current_slots` is the signed move count (positive
 /// = the node should RECEIVE that many slots, negative = it should give that many up). The plan is a
@@ -775,8 +814,7 @@ pub struct RebalanceTarget {
 
 /// One concrete slot relocation in a rebalance APPLY plan (#371, REBALANCE_APPLY.md): move `slot`
 /// from `src_node_id` to `dst_node_id`. [`SlotMap::rebalance_moves`] derives the ordered list from
-/// [`SlotMap::rebalance_plan`]'s per-node targets; the APPLY driver drives each move (committed
-/// `SETSLOT MIGRATING`/`IMPORTING` -> key drain -> `SETSLOT NODE`).
+/// [`SlotMap::rebalance_plan`]'s per-node targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotMove {
     /// The slot to relocate (`0..=16383`).
@@ -785,100 +823,6 @@ pub struct SlotMove {
     pub src_node_id: String,
     /// The balanced-target owner (the migration DESTINATION).
     pub dst_node_id: String,
-}
-
-/// The NEXT committed step the rebalance-APPLY controller should take for ONE [`SlotMove`] (#371,
-/// REBALANCE_APPLY.md). The controller loops [`apply_step`] per move against the AUTHORITATIVE
-/// committed state + the live copy progress, so it is RESUMABLE: a restart re-derives the step from
-/// the committed map + the counts, holding no private controller checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApplyStep {
-    /// The slot is not yet migrating: propose the committed `SETSLOT <slot> MIGRATING <dst>` (source)
-    /// + `SETSLOT <slot> IMPORTING <src>` (destination). HA-6 then auto-copies the slot's data + tail.
-    StartMigration,
-    /// Migration is committed and HA-6 is still copying (the destination is not yet caught up): do
-    /// nothing, poll again. The scoped tail keeps the destination converging as the source serves
-    /// writes.
-    AwaitCopy,
-    /// The destination has SAFELY caught up (the driver's in-sync verdict): propose the committed
-    /// `SETSLOT <slot> NODE <dst>`, the epoch-bumping ownership flip.
-    Commit,
-    /// Ownership has flipped to the destination: this move is complete.
-    Done,
-}
-
-/// Decide the next rebalance-APPLY step for a move (#371, REBALANCE_APPLY.md), PURELY from the
-/// authoritative committed state + a caught-up verdict the driver supplies:
-/// - `owner_is_destination`: has the committed owner already flipped to the destination?
-/// - `migration_in_flight`: has `MIGRATING`/`IMPORTING` been committed (and not yet flipped)?
-/// - `destination_caught_up`: has HA-6 finished copying the slot to the destination such that it is
-///   SAFE to flip ownership?
-///
-/// IMPORTANT: this function does NOT decide "caught up" itself, because the SAFE flip condition is a
-/// data-safety judgement (a last-moment source write must not race the flip), not a coarse count
-/// compare. The DRIVER computes `destination_caught_up` with the strongest signal available -- the
-/// import being IN-SYNC on the source's offset (the ADR-0026 in-sync posture, not just
-/// `COUNTKEYSINSLOT` parity, which is only a progress hint) and/or a brief source-write quiesce at the
-/// flip -- and passes the verdict in. Keeping that judgement in the driver (where the live repl/import
-/// state lives) and the STATE TRANSITION here (pure) is the clean split.
-///
-/// Because every input is read fresh from the committed map + the live import state, the controller
-/// needs no durable checkpoint: after a crash it re-reads and resumes at the same step.
-#[must_use]
-pub fn apply_step(
-    owner_is_destination: bool,
-    migration_in_flight: bool,
-    destination_caught_up: bool,
-) -> ApplyStep {
-    if owner_is_destination {
-        ApplyStep::Done
-    } else if !migration_in_flight {
-        ApplyStep::StartMigration
-    } else if destination_caught_up {
-        ApplyStep::Commit
-    } else {
-        ApplyStep::AwaitCopy
-    }
-}
-
-/// A single committed `CLUSTER SETSLOT` action the rebalance-APPLY driver proposes through the raft
-/// path (#371, REBALANCE_APPLY.md). The driver translates each into the corresponding
-/// `ConfigCmd::SetSlot*` proposal; keeping the MAPPING pure (here) and the raft I/O in the driver
-/// keeps the decision logic unit-testable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SetSlotAction {
-    /// `SETSLOT <slot> MIGRATING <dest>` (tag the SOURCE, which still owns the slot).
-    Migrating { slot: u16, dest: String },
-    /// `SETSLOT <slot> IMPORTING <src>` (tag the DESTINATION, which HA-6 then pulls into).
-    Importing { slot: u16, src: String },
-    /// `SETSLOT <slot> NODE <owner>` (the committed, epoch-bumping ownership flip to the destination).
-    Node { slot: u16, owner: String },
-}
-
-/// The committed `SETSLOT` action(s) the driver must propose for `step` of one `mv` (#371): the
-/// concrete realization of an [`ApplyStep`]. `StartMigration` proposes BOTH the source-side
-/// `MIGRATING` and the destination-side `IMPORTING` (which arms HA-6's auto-copy); `Commit` proposes
-/// the `NODE` flip; `AwaitCopy` / `Done` propose nothing (the driver just polls / advances). Pure, so
-/// the driver's proposal set is unit-tested without a raft quorum.
-#[must_use]
-pub fn apply_actions(step: ApplyStep, mv: &SlotMove) -> Vec<SetSlotAction> {
-    match step {
-        ApplyStep::StartMigration => vec![
-            SetSlotAction::Migrating {
-                slot: mv.slot,
-                dest: mv.dst_node_id.clone(),
-            },
-            SetSlotAction::Importing {
-                slot: mv.slot,
-                src: mv.src_node_id.clone(),
-            },
-        ],
-        ApplyStep::Commit => vec![SetSlotAction::Node {
-            slot: mv.slot,
-            owner: mv.dst_node_id.clone(),
-        }],
-        ApplyStep::AwaitCopy | ApplyStep::Done => Vec::new(),
-    }
 }
 
 impl SlotMap {
@@ -973,6 +917,7 @@ impl SlotMap {
                 runs,
                 patience,
                 my_primary: None,
+                moves: BTreeMap::new(),
             }),
             mine,
             // A static topology has no replicas.
@@ -982,6 +927,7 @@ impl SlotMap {
             // static routing is byte-unchanged until a SETSLOT MIGRATING/IMPORTING commits.
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
+            arriving: new_move_array(),
             role: AtomicU64::new(0),
             is_copied: AtomicBool::new(false),
             self_idx: AtomicU16::new(self_idx_u16),
@@ -1012,6 +958,7 @@ impl SlotMap {
                 runs: vec![None],
                 patience: vec![None],
                 my_primary: None,
+                moves: BTreeMap::new(),
             }),
             // A fresh node owns ZERO slots, so the self-ownership bitmap is all-false.
             mine: new_bitmap(),
@@ -1021,6 +968,7 @@ impl SlotMap {
             // No migration at boot (HA-6); the cold redirect path stays inert (see the field docs).
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
+            arriving: new_move_array(),
             role: AtomicU64::new(0),
             is_copied: AtomicBool::new(false),
             self_idx: AtomicU16::new(0),
@@ -1144,7 +1092,7 @@ impl SlotMap {
     }
 
     /// The run with which the primary `node_id` serves its clients: `None` as long as it has not said so
-    /// ([`Self::serves`]), and for a node without replicas.
+    /// ([`Self::serves`]), and for a node from which nobody copies anything.
     #[must_use]
     pub fn run_of(&self, node_id: &str) -> Option<u64> {
         let table = self.table.lock().expect("slot-map node lock poisoned");
@@ -1196,15 +1144,37 @@ impl SlotMap {
         table.primaries.iter().any(Option::is_some)
     }
 
-    /// Whether this node is a primary that has to ask before it serves: it has slots and replicas, and others
-    /// know it with another run than `run`. So it was started again, or has only just got its first replica
-    /// or the place of its primary.
+    /// Whether this node is a primary that has to ask before it serves: it has slots, another node copies something of
+    /// them, and others know it with another run than `run`. So it was started again, or it has only just got its first
+    /// replica or the place of its primary, or some of its slots are about to move since a moment ago.
     #[must_use]
     pub fn is_unknown_as(&self, run: u64) -> bool {
         let table = self.table.lock().expect("slot-map node lock poisoned");
         let me = self.self_idx.load(Ordering::Acquire) as usize;
         let has_slots = || (self.mine.iter()).any(|mine| mine.load(Ordering::Acquire));
-        table.run_of(me) != Some(run) && table.is_copied(me) && has_slots()
+        table.run_of(me) != Some(run) && self.is_followed(&table, me) && has_slots()
+    }
+
+    /// Whether another node copies something of `node`: it has a replica, or some of its slots are about to move. Then the
+    /// others have to know with which run it serves ([`Self::serves`]), because what they do next may depend on what that
+    /// node had in this run. For whoever holds the lock.
+    fn is_followed(&self, table: &NodeTable, node: usize) -> bool {
+        table.is_copied(node) || {
+            let owners = table.moves.keys().map(|&slot| &self.owner[slot as usize]);
+            let owners: BTreeSet<u16> = owners.map(|its| its.load(Ordering::Acquire)).collect();
+            let mut owners = owners.into_iter().map(usize::from);
+            owners.any(|owner| table.is_same(owner, node))
+        }
+    }
+
+    /// Forgets the runs of the nodes from which nobody copies anything any more: from now on they may be started again and
+    /// serve without telling anybody. For whoever holds the lock.
+    fn forget_runs(&self, table: &mut NodeTable) {
+        for node in 0..table.nodes.len() {
+            if table.runs[node].is_some() && !self.is_followed(table, node) {
+                table.runs[node] = None;
+            }
+        }
     }
 
     /// All nodes in table order, each with its primary and its slots, as of one moment.
@@ -1236,11 +1206,11 @@ impl SlotMap {
             .collect()
     }
 
-    // ----- HA-6: per-slot migration state (cold, additive; NEVER read by owns()) -----
+    // ----- What an operator moves by hand, without Raft (cold; NEVER read by owns()). With Raft: moves.rs -----
 
-    /// `slot`'s current migration phase (HA-6): [`MigrationState::None`] (not migrating),
-    /// [`MigrationState::Migrating`] (THIS node owns it but is shipping it OUT), or
-    /// [`MigrationState::Importing`] (THIS node is receiving it IN). A SINGLE relaxed-ordering
+    /// What this node has noted about `slot`: [`MigrationState::None`] (it does not move),
+    /// [`MigrationState::Migrating`] (THIS node owns it, and its keys go away), or
+    /// [`MigrationState::Importing`] (they come here). A SINGLE relaxed-ordering
     /// `AtomicU8` load of the parallel `migration_state[slot]`, allocation-free. COLD: the redirect
     /// path consults it ONLY for an already-foreign-or-owned slot decision; the hot `owns()` path
     /// never reads it, so the default static path (all-NONE) is byte-unchanged.
@@ -1254,7 +1224,7 @@ impl SlotMap {
         }
     }
 
-    /// The advertised `(host, port)` of `slot`'s MIGRATION PEER (HA-6): the DEST when the slot is
+    /// The advertised `(host, port)` of the other node that [`Self::migration_state`] is about: the DEST when the slot is
     /// MIGRATING (the `-ASK` redirect target) or the SRC when IMPORTING, or `None` when the slot is
     /// not migrating / the peer index is unset / unknown. Computed under the node lock (cold path),
     /// returning an OWNED `(String, u16)` so the caller holds no borrow into the locked table,
@@ -1276,28 +1246,19 @@ impl SlotMap {
             .map(|n| (n.host.to_string(), n.port))
     }
 
-    /// The NODE ID of `slot`'s MIGRATION PEER (HA-6): the DEST id when the slot is MIGRATING, the
-    /// SRC id when IMPORTING, or `None` when the slot is not migrating / the peer index is unset /
-    /// unknown. The id-typed companion to [`migration_peer_endpoint`](Self::migration_peer_endpoint),
-    /// used by the raft-mode `SETSLOT IMPORTING` proposal builder to fill the `dest` field: the
-    /// command names only `src`, but the slot is already MIGRATING toward a known DEST (the MIGRATING
-    /// step of the handshake committed first), so the leader reads the recorded DEST here and tags
-    /// IMPORTING on EXACTLY that node (via `is_self(dest)`), never on the leader or a bystander.
-    /// Cold path (a node-lock read, only on a SETSLOT proposal).
-    #[must_use]
-    pub fn migration_peer_id(&self, slot: u16) -> Option<String> {
-        if self.migration_state[slot as usize].load(Ordering::Acquire) == MIG_NONE {
-            return None;
-        }
-        let table = self.table.lock().expect("slot-map node lock poisoned");
-        let idx = self.migration_peer[slot as usize].load(Ordering::Acquire);
-        if idx == UNASSIGNED {
-            return None;
-        }
-        table.nodes.get(idx as usize).map(|n| n.id.to_string())
+    /// What this node has noted about `slot`: whether it is about to come here, and the place of the other node in the
+    /// table. For whoever holds the lock.
+    fn note_of(&self, slot: u16) -> Option<(bool, u16)> {
+        let is_arriving = match self.migration_state(slot) {
+            MigrationState::None => return None,
+            MigrationState::Migrating => false,
+            MigrationState::Importing => true,
+        };
+        let other = self.migration_peer[slot as usize].load(Ordering::Acquire);
+        Some((is_arriving, other))
     }
 
-    /// `CLUSTER SETSLOT <slot> MIGRATING <dest>` apply ([`ConfigCmd::SetSlotMigrating`]): tag `slot`
+    /// `CLUSTER SETSLOT <slot> MIGRATING <dest>` without Raft: tag `slot`
     /// MIGRATING with `dest` as the peer (the `-ASK` target). `dest` must be a known node. Writes
     /// ONLY the parallel `migration_state` / `migration_peer` arrays; it does NOT touch `owner`,
     /// `mine`, or `owns()`, so the slot stays OWNED by whoever owned it (this node, in
@@ -1320,7 +1281,7 @@ impl SlotMap {
         Ok(())
     }
 
-    /// `CLUSTER SETSLOT <slot> IMPORTING <src>` apply ([`ConfigCmd::SetSlotImporting`]): tag `slot`
+    /// `CLUSTER SETSLOT <slot> IMPORTING <src>` without Raft: tag `slot`
     /// IMPORTING with `src` as the peer (the current owner the importer adopts from). `src` must be
     /// a known node. Writes ONLY the parallel arrays; it does NOT touch `owner`, `mine`,
     /// or `owns()`, so the slot is NOT yet owned by this node until the committed FLIP.
@@ -1340,11 +1301,11 @@ impl SlotMap {
         Ok(())
     }
 
-    /// `CLUSTER SETSLOT <slot> STABLE` apply ([`ConfigCmd::SetSlotStable`]) AND the FLIP-side
+    /// `CLUSTER SETSLOT <slot> STABLE` without Raft AND the FLIP-side
     /// migration clear: reset `slot` to [`MigrationState::None`] (clears both the phase tag and the
     /// peer index). Idempotent (clearing an already-clear slot is a no-op). Writes ONLY the parallel
-    /// arrays; never touches `owner`, `mine`, or `owns()`. Called by `SetSlotStable`
-    /// (abort a migration) and by [`set_slot_node`](Self::set_slot_node)'s caller after a committed
+    /// arrays; never touches `owner`, `mine`, or `owns()`. Called to
+    /// abort a migration, and by [`set_slot_node`](Self::set_slot_node)'s caller after a committed
     /// FLIP (the migration is complete once ownership transfers).
     pub fn clear_migration(&self, slot: u16) {
         // Clear the phase FIRST (so a cold reader stops treating the slot as migrating), then the
@@ -1361,11 +1322,11 @@ impl SlotMap {
         table.nodes[idx].clone()
     }
 
-    /// Whether `node_id` names THIS node (HA-6). Self is recognized FIRST by an exact id match, then
+    /// Whether `node_id` names THIS node. Self is recognized FIRST by an exact id match, then
     /// by the advertised `(host, port)` ENDPOINT against `me()` -- the SAME dual-identity recognition
     /// that ownership and replicas use: the same physical node can appear in the table
     /// under MORE THAN ONE id (its own `empty_self` announce id AND a host:port-synthesized id that a
-    /// `CLUSTER MEET` has added, see `NodeTable::is_same`), so a committed `SetSlotImporting { dest }` that named the synth
+    /// `CLUSTER MEET` has added, see `NodeTable::is_same`), so whatever names the synth
     /// id must still be recognized as self by endpoint. Returns false when `node_id` is unknown or
     /// either entry is missing (a non-self / defensive case). It reads ONLY the node table, NEVER the
     /// hot `mine[]` bitmap, so `owns()` is untouched.
@@ -1456,14 +1417,14 @@ impl SlotMap {
     /// Serialize THIS map's COMMITTED CONFIG STATE to a compact, deterministic,
     /// NODE-INDEPENDENT byte form (HA-3c Raft snapshot, CONTROL_PLANE.md). The bytes
     /// capture the committed slot-ownership view -- the node table, owner-per-slot,
-    /// migration-per-slot, the primary of each replica, the runs with which primaries serve, and the
+    /// the primary of each replica, the runs with which primaries serve, the slots that are about to move, and the
     /// cluster epoch -- so a fresh node fed the SAME committed `ConfigCmd` prefix produces the SAME bytes and a
     /// [`restore_committed`](Self::restore_committed) of those bytes reaches an
     /// IDENTICAL committed view. This is the `SlotMap` half of the config state
     /// machine's `StateMachine::snapshot`.
     ///
-    /// NODE-INDEPENDENCE is the whole point: `owner[]` / `migration_peer[]`
-    /// hold table INDICES, which differ per node's table order (each
+    /// NODE-INDEPENDENCE is the whole point: `owner[]`
+    /// holds table INDICES, which differ per node's table order (each
     /// node lists ITSELF first via `empty_self`), so the on-the-wire form is keyed by
     /// node-ID STRING instead, and the node list is sorted by id, so two nodes at the
     /// same committed prefix emit byte-identical snapshots. THIS node's own identity
@@ -1515,23 +1476,8 @@ impl SlotMap {
         }
         // Here older versions have a replica for each slot that has one. Now the primaries say it, below.
         ser_u64(&mut out, 0);
-        // Migration-per-slot, as (slot, state_byte, peer_id) for each migrating slot.
-        let mut migs: Vec<(u16, u8, &str)> = Vec::new();
-        for slot in 0..CLUSTER_SLOTS {
-            let st = self.migration_state[slot as usize].load(Ordering::Acquire);
-            if st == MIG_NONE {
-                continue;
-            }
-            if let Some(id) = id_of(self.migration_peer[slot as usize].load(Ordering::Acquire)) {
-                migs.push((slot, st, id));
-            }
-        }
-        ser_u64(&mut out, migs.len() as u64);
-        for (slot, st, id) in &migs {
-            ser_u16(&mut out, *slot);
-            out.push(*st);
-            ser_str(&mut out, id);
-        }
+        // And here what the node itself has noted about slots that move. Now all nodes know that, and it comes at the end.
+        ser_u64(&mut out, 0);
         // The primary of each replica, as (replica_id, primary_id), SORTED BY the first. Older versions
         // do not read this far.
         let mut primaries: Vec<(&str, &str)> = Vec::new();
@@ -1569,13 +1515,20 @@ impl SlotMap {
             ser_u64(&mut out, run);
             ser_u64(&mut out, millis);
         }
+        // The slots that are about to move, as (slot, since, node_id), in order.
+        ser_u64(&mut out, table.moves.len() as u64);
+        for (&slot, Move { to, since }) in &table.moves {
+            ser_u16(&mut out, slot);
+            ser_u64(&mut out, *since);
+            ser_str(&mut out, to);
+        }
         out
     }
 
     /// REPLACE this map's committed config state with the one serialized in `data`
     /// (HA-3c Raft snapshot restore). The inverse of
     /// [`serialize_committed`](Self::serialize_committed): after a restore the map's
-    /// committed view (node table, owner / migration per slot, primaries, runs, epoch) is
+    /// committed view (node table, owners, moves, primaries, runs, epoch) is
     /// IDENTICAL to a map that had applied the same committed prefix, EXCEPT it keeps
     /// THIS node's own `empty_self` self-identity (so `owns()` / `me()` stay
     /// node-relative). Used when the config state machine installs a leader's snapshot
@@ -1625,10 +1578,10 @@ impl SlotMap {
             epoch,
             snap_nodes,
             owners,
-            migs,
             primaries,
             runs,
             patience,
+            moves,
         }) = decode_committed_snapshot(data)
         else {
             return;
@@ -1668,20 +1621,20 @@ impl SlotMap {
         // pass of one-store-per-atomic with no transient clear.
         let n_slots = CLUSTER_SLOTS as usize;
         let mut owner_of = vec![UNASSIGNED; n_slots];
-        let mut mig_state_of = vec![MIG_NONE; n_slots];
-        let mut mig_peer_of = vec![UNASSIGNED; n_slots];
 
         for (slot, id) in &owners {
             if let (true, Some(idx)) = ((*slot as usize) < n_slots, index_of(id)) {
                 owner_of[*slot as usize] = idx;
             }
         }
-        for (slot, st, id) in &migs {
-            if (*slot as usize) < n_slots && (*st == MIG_MIGRATING || *st == MIG_IMPORTING) {
-                if let Some(idx) = index_of(id) {
-                    mig_state_of[*slot as usize] = *st;
-                    mig_peer_of[*slot as usize] = idx;
-                }
+        // A slot only moves if somebody has it, and that is not the node that gets it.
+        let mut new_moves = BTreeMap::new();
+        for (slot, since, to) in moves {
+            let owner = owner_of.get(slot as usize).copied();
+            let owner = owner.filter(|&owner| owner != UNASSIGNED);
+            if (index_of(&to).zip(owner)).is_some_and(|(to, owner)| to != owner) {
+                let to = to.into();
+                new_moves.insert(slot, Move { to, since });
             }
         }
 
@@ -1705,14 +1658,14 @@ impl SlotMap {
         table.patience = new_nodes.iter().map(patience_of).collect();
         table.nodes = new_nodes;
         table.config_epochs = new_epochs;
+        table.moves = new_moves;
         self.self_idx.store(0, Ordering::Release);
         self.note_role(&mut table);
         let shares = self.shares(&table);
-        for slot in 0..n_slots {
-            self.store_owner(slot, owner_of[slot], &shares);
-            self.migration_state[slot].store(mig_state_of[slot], Ordering::Release);
-            self.migration_peer[slot].store(mig_peer_of[slot], Ordering::Release);
+        for (slot, &owner) in owner_of.iter().enumerate() {
+            self.store_owner(slot, owner, &shares);
         }
+        self.note_moves(&table, 0..CLUSTER_SLOTS);
         self.note_copies(&table);
         // Publish the committed epoch (the log-driven counter) under the SAME lock, so a
         // reader that already holds a consistent table also reads the matching epoch.
@@ -2066,15 +2019,9 @@ impl SlotMap {
     /// can briefly still be served locally by an in-flight request that read `owns()` just before
     /// this store (and, symmetrically, a slot flipped TO self may be served a moment late). This is
     /// the inherent SETSLOT window; it is NOT a torn read (each atomic is internally consistent).
-    /// The HA-6 MIGRATING / IMPORTING / ASK state machine gates serving during the handoff so the
-    /// per-key cutover is clean; this single FLIP is the atomic ownership-transfer step at its end.
     ///
-    /// HA-6: a committed FLIP also CLEARS any in-flight migration state on the slot (the migration
-    /// is complete once ownership transfers), so the source stops sending ASK and serves MOVED, and
-    /// the destination stops requiring ASKING. Clearing here keeps the FLIP atomic with the
-    /// migration teardown on EVERY node's apply (idempotent: clearing an already-clear slot is a
-    /// no-op), which is what makes a committed FLIP leave EXACTLY one owner and no stale migration
-    /// tag, on both endpoints, after they catch their logs up.
+    /// Whatever was about to happen with the slot is over then: it does not move any more, and nothing that an operator has
+    /// noted about it by hand counts.
     ///
     /// Self is recognized by table INDEX (the common case) OR by advertised ENDPOINT (the dual-identity
     /// case): the SAME physical node can appear in the table under MORE THAN ONE id -- its own `empty_self`
@@ -2099,33 +2046,38 @@ impl SlotMap {
         let was_replica = table.primary_of(node).is_some() && !slots.is_empty();
         if was_replica {
             table.stop_copying(node);
-            table.forget_runs();
             self.note_role(&mut table);
             self.share_out(&table);
         }
+        let slots = slots.iter().copied();
+        let slots: Vec<u16> = slots.filter(|&slot| slot < CLUSTER_SLOTS).collect();
         let shares = self.shares(&table);
-        for &slot in slots.iter().filter(|&&slot| slot < CLUSTER_SLOTS) {
+        for &slot in &slots {
             self.store_owner(slot as usize, node as u16, &shares);
-            // HA-6: the FLIP completes (or aborts) any migration on this slot. Clear the parallel
-            // migration arrays in lockstep with the owner store (cold path, never read by owns()).
             self.clear_migration(slot);
         }
+        // Wherever they were about to go, they are here now.
+        self.end_moves(&mut table, &slots);
         if was_replica {
+            self.forget_runs(&mut table);
             self.note_copies(&table);
         }
         Ok(())
     }
 
-    /// UN-assign `slot`: clear its owner so it is owned by NOBODY (the [`ConfigCmd::UnassignSlots`]
+    /// UN-assign `slots`: clear their owner so that NOBODY owns them (the [`ConfigCmd::UnassignSlots`]
     /// apply; the committed-log analog of `CLUSTER DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS`). So a node
-    /// that owned the slot loses it (`owns()` goes false) and a node that did not is unaffected. Unlike
+    /// that owned one of them loses it (`owns()` goes false) and a node that did not is unaffected. Unlike
     /// [`SlotMap::del_slots`] (the Redis-client mutator, which ERRORS if a slot is already unassigned),
     /// this is UNCONDITIONAL and IDEMPOTENT: clearing an already-unassigned slot is a no-op, so
     /// re-applying a committed entry yields the identical map. Always succeeds (no node-id lookup, no
     /// precondition).
-    pub fn clear_slot_owner(&self, slot: u16) {
-        let _guard = self.table.lock().expect("slot-map node lock poisoned");
-        self.store_owner(slot as usize, UNASSIGNED, &[]);
+    pub fn clear_slot_owners(&self, slots: &[u16]) {
+        let mut table = self.table.lock().expect("slot-map node lock poisoned");
+        for &slot in slots {
+            self.store_owner(slot as usize, UNASSIGNED, &[]);
+        }
+        self.end_moves(&mut table, slots);
     }
 
     /// Whether [`set_primary`](Self::set_primary) with these two nodes would work.
@@ -2159,7 +2111,12 @@ impl SlotMap {
             .map(|entry| entry as u16)
             .collect();
         let mut owners = self.owner.iter().map(|owner| owner.load(Ordering::Acquire));
-        if owners.any(|owner| entries.contains(&owner)) {
+        // It has slots, or gets some.
+        let names = table.names_of(node);
+        let mut moves = table.moves.values();
+        if owners.any(|owner| entries.contains(&owner))
+            || moves.any(|its| names.contains(&&*its.to))
+        {
             return Err(SlotMutError::ReplicaNotEmpty);
         }
         Ok((node, primary))
@@ -2172,12 +2129,13 @@ impl SlotMap {
     /// # Errors
     ///
     /// [`SlotMutError::UnknownNode`] for an id that is not in the table; [`SlotMutError::ReplicateSelf`],
-    /// [`SlotMutError::ReplicateReplica`], or [`SlotMutError::ReplicaNotEmpty`] if `node_id` has slots.
+    /// [`SlotMutError::ReplicateReplica`], or [`SlotMutError::ReplicaNotEmpty`] if `node_id` has slots, or some are
+    /// about to move there.
     pub fn set_primary(&self, node_id: &str, primary_id: &str) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let (node, primary) = self.replica_and_primary(&table, node_id, primary_id)?;
         table.copy_from(node, primary);
-        table.forget_runs();
+        self.forget_runs(&mut table);
         self.note_role(&mut table);
         self.share_out(&table);
         self.note_copies(&table);
@@ -2185,20 +2143,21 @@ impl SlotMap {
     }
 
     /// From now on the primary `node_id` serves its clients with what it has in its run `run`. A failover that
-    /// was ordered by somebody who does not know that yet has no effect any more ([`Self::fail_over`]).
+    /// was ordered by somebody who does not know that yet has no effect any more ([`Self::fail_over`]), and what that node
+    /// itself has said about slots in an earlier run does not either ([`Self::hand_over_slots`]).
     ///
     /// `patience` (in milliseconds): the primary goes on for this time without contact with the others, less a little,
     /// and they wait for this time before one of its replicas may take its place ([`Self::patience_of`]).
     ///
     /// # Errors
     ///
-    /// [`SlotMutError::UnknownNode`] for an id that is not in the table, [`SlotMutError::HasNoReplicas`] if
-    /// there is nobody (any more) who could take the place of the node.
+    /// [`SlotMutError::UnknownNode`] for an id that is not in the table, [`SlotMutError::NobodyCopies`] if
+    /// there is nobody (any more) who could take the place of the node, or some of its slots.
     pub fn serves(&self, node_id: &str, run: u64, patience: u64) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let node = table.find(node_id)?;
-        if !table.is_copied(node) {
-            return Err(SlotMutError::HasNoReplicas(node_id.to_owned()));
+        if !self.is_followed(&table, node) {
+            return Err(SlotMutError::NobodyCopies(node_id.to_owned()));
         }
         table.set_run(node, Some(run));
         let millis = patience;
@@ -2207,7 +2166,8 @@ impl SlotMap {
     }
 
     /// A failover: the replica `to_id` takes the place of its primary `from_id`. It gets all slots that one
-    /// has, and that one and its other replicas are replicas of `to_id` from now on.
+    /// has, and that one and its other replicas are replicas of `to_id` from now on. Slots that were about to move from
+    /// there, or to there, still are, but now it is about the new primary.
     ///
     /// Only the replica of `from_id` can do that. So if two replicas want to take over at the same time, the
     /// second order changes nothing: by then both are replicas of the first one, or its primary. `run` is what
@@ -2249,6 +2209,7 @@ impl SlotMap {
                 self.store_owner(slot as usize, owner, &shares);
             }
         }
+        self.move_on(&mut table, from, to);
         self.note_copies(&table);
         Ok(())
     }
@@ -2356,6 +2317,8 @@ impl SlotMap {
         table.primaries.remove(removed);
         table.runs.remove(removed);
         table.patience.remove(removed);
+        // What was about to move there stays where it is.
+        table.moves.retain(|_, its| *its.to != *node_id);
         for primary in &mut table.primaries {
             if primary.as_deref() == Some(node_id) {
                 primary.clone_from(&other_id);
@@ -2367,7 +2330,7 @@ impl SlotMap {
                 o.store(idx - 1, Ordering::Release);
             }
         }
-        // Renumber `migration_peer[]` identically (HA-6): a peer index strictly above `removed`
+        // Renumber `migration_peer[]` identically: a peer index strictly above `removed`
         // shifts down by one, and any slot whose migration PEER (dest/src) was the removed node has
         // its migration CLEARED (the peer is gone, so the in-flight migration can no longer
         // complete). `migration_state[]` is the phase TAG (not a node index), so a slot whose peer
@@ -2385,8 +2348,9 @@ impl SlotMap {
         if me > removed {
             self.self_idx.store((me - 1) as u16, Ordering::Release);
         }
-        table.forget_runs();
+        self.forget_runs(&mut table);
         self.note_role(&mut table);
+        self.note_moves(&table, 0..CLUSTER_SLOTS);
         self.note_copies(&table);
         Ok(())
     }
@@ -2468,10 +2432,10 @@ pub enum BumpEpoch {
 mod tests {
     use super::*;
 
-    const ID0: &str = "0000000000000000000000000000000000000000";
-    const ID1: &str = "1111111111111111111111111111111111111111";
-    const ID2: &str = "2222222222222222222222222222222222222222";
-    const ID3: &str = "3333333333333333333333333333333333333333";
+    pub(crate) const ID0: &str = "0000000000000000000000000000000000000000";
+    pub(crate) const ID1: &str = "1111111111111111111111111111111111111111";
+    pub(crate) const ID2: &str = "2222222222222222222222222222222222222222";
+    pub(crate) const ID3: &str = "3333333333333333333333333333333333333333";
 
     fn node(id: &str, host: &str, port: u16) -> NodeEntry {
         NodeEntry {
@@ -2654,75 +2618,6 @@ mod tests {
         slots.dedup();
         assert_eq!(slots.len(), n, "no slot moved twice");
         assert_eq!(n, 8192, "both donors' surplus is relocated");
-    }
-
-    #[test]
-    fn apply_step_walks_a_move_start_to_done() {
-        // Not migrating yet -> start (the caught-up verdict is irrelevant here).
-        assert_eq!(apply_step(false, false, false), ApplyStep::StartMigration);
-        assert_eq!(apply_step(false, false, true), ApplyStep::StartMigration);
-
-        // Migrating but not yet caught up -> keep waiting for HA-6 to copy.
-        assert_eq!(apply_step(false, true, false), ApplyStep::AwaitCopy);
-
-        // Migrating and safely caught up (the driver's verdict) -> commit the flip.
-        assert_eq!(apply_step(false, true, true), ApplyStep::Commit);
-
-        // Ownership flipped -> done, regardless of the (now stale) migrating / caught-up flags.
-        assert_eq!(apply_step(true, false, false), ApplyStep::Done);
-        assert_eq!(apply_step(true, true, false), ApplyStep::Done);
-        assert_eq!(apply_step(true, true, true), ApplyStep::Done);
-    }
-
-    #[test]
-    fn apply_actions_maps_each_step_to_the_right_setslot_proposals() {
-        let mv = SlotMove {
-            slot: 42,
-            src_node_id: "src".to_owned(),
-            dst_node_id: "dst".to_owned(),
-        };
-        // StartMigration -> BOTH the source MIGRATING and the destination IMPORTING (arms HA-6).
-        assert_eq!(
-            apply_actions(ApplyStep::StartMigration, &mv),
-            vec![
-                SetSlotAction::Migrating {
-                    slot: 42,
-                    dest: "dst".to_owned()
-                },
-                SetSlotAction::Importing {
-                    slot: 42,
-                    src: "src".to_owned()
-                },
-            ]
-        );
-        // Commit -> the NODE flip to the destination.
-        assert_eq!(
-            apply_actions(ApplyStep::Commit, &mv),
-            vec![SetSlotAction::Node {
-                slot: 42,
-                owner: "dst".to_owned()
-            }]
-        );
-        // AwaitCopy / Done -> nothing to propose (poll / advance).
-        assert!(apply_actions(ApplyStep::AwaitCopy, &mv).is_empty());
-        assert!(apply_actions(ApplyStep::Done, &mv).is_empty());
-    }
-
-    #[test]
-    fn apply_step_is_a_pure_function_of_committed_state_so_it_resumes() {
-        // The controller holds no checkpoint: the SAME inputs always yield the SAME step, so a
-        // restart re-deriving from the committed map + the live import state picks up at the same
-        // place. Exhaustive over the 8-point input space.
-        for &owner in &[false, true] {
-            for &mig in &[false, true] {
-                for &caught in &[false, true] {
-                    assert_eq!(
-                        apply_step(owner, mig, caught),
-                        apply_step(owner, mig, caught)
-                    );
-                }
-            }
-        }
     }
 
     #[test]
@@ -3307,8 +3202,8 @@ mod tests {
         check(&map, "after set_primary");
         map.give_slots(&[7, 8, 9], ID2).unwrap();
         check(&map, "after slots for the primary");
-        map.clear_slot_owner(8);
-        check(&map, "after clear_slot_owner");
+        map.clear_slot_owners(&[8]);
+        check(&map, "after clear_slot_owners");
         // FORGET a slotless node (ID1 owns nothing now) and re-check the invariant holds.
         map.forget(ID1).unwrap();
         check(&map, "after forget");
@@ -3361,7 +3256,7 @@ mod tests {
         }
     }
 
-    fn four_nodes(me: &str) -> SlotMap {
+    pub(crate) fn four_nodes(me: &str) -> SlotMap {
         let nodes = [ID0, ID1, ID2, ID3].map(|id| {
             let last = id.as_bytes()[0] - b'0';
             node(id, &format!("h{last}"), 7000 + u16::from(last))
@@ -3412,7 +3307,7 @@ mod tests {
         // Whatever the primary gets or loses later.
         map.give_slots(&[7, 9], ID1).unwrap();
         map.set_slot_node(5, ID2).unwrap();
-        map.clear_slot_owner(6);
+        map.clear_slot_owners(&[6]);
         assert_eq!(copied(&map), [7, 9]);
         assert!((0..CLUSTER_SLOTS).all(|slot| !map.owns(slot)));
 
@@ -3439,7 +3334,7 @@ mod tests {
         // What others are does not matter, and neither do slots.
         map.set_primary(ID3, ID1).unwrap();
         map.give_slots(&[7], ID0).unwrap();
-        map.clear_slot_owner(7);
+        map.clear_slot_owners(&[7]);
         map.forget(ID3).unwrap();
         assert_eq!(role(), first);
 
@@ -3466,7 +3361,7 @@ mod tests {
         map.give_slots(&[9], ID0).unwrap();
         let with_slots = role();
         assert!(with_slots.0 > again.0 && with_slots.1 == "-");
-        map.clear_slot_owner(9);
+        map.clear_slot_owners(&[9]);
         map.set_primary(ID0, ID1).unwrap();
         map.restore_committed(&before);
         let restored = role();
@@ -3475,7 +3370,7 @@ mod tests {
         // The primary goes away, without slots.
         map.fail_over(ID0, ID1, None).unwrap();
         for slot in 0..CLUSTER_SLOTS {
-            map.clear_slot_owner(slot);
+            map.clear_slot_owners(&[slot]);
         }
         let last = role();
         assert_eq!(last.1, ID1);
@@ -3568,7 +3463,7 @@ mod tests {
         let map = four_nodes(ID1);
         map.give_slots(&[7], ID0).unwrap();
         let again = SlotMutError::ServesAgain(ID0.to_owned());
-        let nobody_copies = |id: &str| Err(SlotMutError::HasNoReplicas(id.to_owned()));
+        let nobody_copies = |id: &str| Err(SlotMutError::NobodyCopies(id.to_owned()));
         assert_eq!(map.serves(ID0, 5, 5000), nobody_copies(ID0));
         assert_eq!(map.run_of(ID0), None);
 
@@ -3605,7 +3500,7 @@ mod tests {
             ("it gets slots", |map| map.set_slot_node(7, ID2).unwrap()),
             ("it is gone", |map| map.forget(ID2).unwrap()),
             ("the primary becomes a replica", |map| {
-                map.clear_slot_owner(5);
+                map.clear_slot_owners(&[5]);
                 map.set_primary(ID0, ID3).unwrap();
             }),
         ];
@@ -3704,7 +3599,7 @@ mod tests {
         map.forget(ID2).unwrap();
         assert_eq!(roles(&map), (false, false, false));
 
-        map.clear_slot_owner(5);
+        map.clear_slot_owners(&[5]);
         map.give_slots(&[6], ID0).unwrap();
         map.set_primary(ID1, ID0).unwrap();
         let before = map.serialize_committed();
@@ -3890,16 +3785,23 @@ mod tests {
         map.add_slots(&[5]).unwrap();
         assert_eq!(map.migration_state(5), MigrationState::None);
         assert!(map.migration_peer_endpoint(5).is_none());
-        assert!(map.migration_peer_id(5).is_none());
 
         // SETSLOT 5 MIGRATING ID1: the slot is tagged MIGRATING with ID1 as the dest (ASK target);
         // ownership is UNCHANGED (owns() still true) -- migration state never feeds owns().
         map.set_migrating(5, ID1).unwrap();
         assert_eq!(map.migration_state(5), MigrationState::Migrating);
         assert_eq!(map.migration_peer_endpoint(5), Some(("h1".to_owned(), 2)));
-        // The id-typed peer accessor (HA-6 Finding 2: the IMPORTING proposal builder reads this for
-        // the dest) names the recorded migration peer.
-        assert_eq!(map.migration_peer_id(5).as_deref(), Some(ID1));
+        let [
+            OwnMove {
+                slot,
+                is_arriving,
+                other,
+            },
+        ] = &map.own_moves()[..]
+        else {
+            panic!("there is one");
+        };
+        assert_eq!((*slot, *is_arriving, &*other.id), (5, false, ID1));
         assert!(map.owns(5), "MIGRATING must not change owns()");
         assert_eq!(map.owner_id(5).unwrap().as_ref(), ID0);
 
@@ -3907,7 +3809,7 @@ mod tests {
         map.clear_migration(5);
         assert_eq!(map.migration_state(5), MigrationState::None);
         assert!(map.migration_peer_endpoint(5).is_none());
-        assert!(map.migration_peer_id(5).is_none());
+        assert!(map.own_moves().is_empty());
         map.clear_migration(5); // idempotent no-op
         assert_eq!(map.migration_state(5), MigrationState::None);
 
@@ -4026,11 +3928,11 @@ mod tests {
         src.set_slot_node(2, ID0).unwrap();
         src.set_slot_node(100, ID1).unwrap();
         src.set_slot_node(200, ID2).unwrap();
-        // ID3 copies ID0; slot 2 is MIGRATING from ID0 -> ID1 (ID0 owns it, so the tag holds).
+        // ID3 copies ID0; slot 2 is about to move from ID0 to ID1.
         src.meet(node(ID3, "10.0.0.3", 7003));
         src.set_primary(ID3, ID0).unwrap();
-        src.set_migrating(2, ID1).unwrap();
         src.set_committed_epoch(7);
+        src.move_slots(&[2], None, ID1).unwrap();
 
         let bytes = src.serialize_committed();
 
@@ -4046,8 +3948,7 @@ mod tests {
         assert_eq!(dst.owner_id(100).as_deref(), Some(ID1));
         assert_eq!(dst.owner_id(200).as_deref(), Some(ID2));
         assert_eq!(dst.primary_of(ID3).as_deref(), Some(ID0));
-        assert_eq!(dst.migration_state(2), MigrationState::Migrating);
-        assert_eq!(dst.migration_peer_id(2).as_deref(), Some(ID1));
+        assert_eq!(dst.departures_to(ID1), BTreeMap::from([(2, 7)]));
         assert_eq!(dst.current_epoch(), 7);
         // Re-serializing the restored map yields the SAME bytes (a fixed point: the form is a
         // deterministic function of the committed view, so a round-trip is idempotent).

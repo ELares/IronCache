@@ -510,14 +510,11 @@ pub(crate) fn leave(place: u64) {
     });
 }
 
-/// Send away the clients in line whose keys this node does not have any more, because it has become a replica, or may not
-/// have any more, because it is cut off from the others ([`replication::is_down`]). They get the reply that their
-/// command would get if it came now. As long as that is so, this has to be done again and again: another shard may have
-/// such a client for a moment.
+/// Send away the clients in line whose keys this node does not have any more, because their slots have moved or it has
+/// become a replica, or may not have any more ([`replication::is_uncertain`]). They get the reply that their command would
+/// get if it came now. As long as this node is a replica or is cut off, this has to be done again and again: another shard
+/// may have such a client for a moment.
 pub(crate) fn send_away(ctx: &ServerContext) {
-    if !ctx.is_replica() && !replication::is_down(ctx) {
-        return;
-    }
     let waiting: Vec<(u64, Rc<Waiter>)> = LINES.with_borrow(|lines| {
         let waiting = lines.waiting.iter();
         waiting
@@ -525,7 +522,7 @@ pub(crate) fn send_away(ctx: &ServerContext) {
             .collect()
     });
     for (place, waiter) in waiting {
-        let Err(refusal) = replication::check(ctx, || waiter.touches.clone()) else {
+        let Err(refusal) = replication::check_slots(ctx, &waiter.touches) else {
             continue;
         };
         match waiter.client.status.take() {

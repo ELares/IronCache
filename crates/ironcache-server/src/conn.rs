@@ -159,29 +159,12 @@ pub struct ConnState {
     /// node role, so on a non-replica / standalone node it is harmless (the routing only consults
     /// it on the cold replica-read path). RESET clears it back to read-write (Redis parity).
     pub readonly: bool,
-    /// The per-connection ONE-SHOT `ASKING` flag (HA-6 online slot migration). `ASKING` sets it;
-    /// the VERY NEXT command consumes it (whether or not it was a keyed command). When set, a keyed
-    /// command on a slot THIS node is IMPORTING is served LOCALLY instead of being redirected with
-    /// `-MOVED` to the (still-)owner -- this is the second leg of an `-ASK` redirect (the client
-    /// sends `ASKING` then re-issues the command at the destination). It is independent of node role
-    /// and consulted ONLY on the cold migration redirect path, so a non-importing / standalone node
-    /// is unaffected. RESET clears it (Redis parity), and the router clears it after each command.
+    /// The client has just sent `ASKING`. The next command takes this away, whichever it is. If the slot of its keys is one
+    /// that an operator moves to this node by hand (`CLUSTER SETSLOT … IMPORTING`, only without Raft), it is served here,
+    /// although another node still has the slot: that one has sent the client here (`-ASK`).
     pub asking: bool,
-    /// The TRANSACTION-SCOPED `ASKING` state for the in-`MULTI` QUEUE-TIME cluster redirect (HA-6).
-    /// The one-shot [`Self::asking`] is consumed PER COMMAND at the top of the router (so it can
-    /// never LEAK past a command), which means the flag a client set with `ASKING` BEFORE `MULTI`
-    /// would otherwise be gone by the time the transaction's commands are QUEUED. Redis keeps the
-    /// single `CLIENT_ASKING` flag live across the MULTI queueing phase (its cluster redirect runs
-    /// at queue time, BEFORE the flag is cleared per executed command), so an `ASKING; MULTI; <cmd
-    /// on an IMPORTING slot>; EXEC` queues + serves on the importing destination. We mirror that by
-    /// CARRYING the ASKING in effect when `MULTI` opens into this transaction-scoped field: the
-    /// queue-time redirect in `route_in_multi` consults THIS (not the per-command one-shot) so every
-    /// command queued inside the transaction honors the pre-MULTI `ASKING`. It is bounded to the
-    /// transaction lifetime -- `enter_multi` initializes it from the pre-MULTI one-shot, and
-    /// `clear_txn` / `reset` clear it on EXEC / DISCARD / RESET -- so it can NEVER leak past the
-    /// transaction (the leak-fix invariant is preserved). On a non-cluster / non-migrating node it
-    /// is always `false` and is consulted only on the cold migration redirect, so the default path
-    /// is unaffected.
+    /// Whether the client had just sent `ASKING` when it began this transaction. As in Redis, it counts for all the commands
+    /// of it. Without this, `MULTI` itself would have used it up ([`Self::asking`]).
     pub txn_asking: bool,
 }
 

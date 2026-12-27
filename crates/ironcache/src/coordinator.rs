@@ -35,7 +35,7 @@ use crate::session::Refusal;
 use ironcache_env::Clock;
 use ironcache_observe::ClientHandle;
 use ironcache_persist::SaveMode;
-use ironcache_protocol::ErrorReply;
+use ironcache_protocol::{ErrorReply, key_slot};
 use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
@@ -778,10 +778,16 @@ pub(crate) fn watch_here(ctx: &ServerContext, db: u32, keys: &[bytes::Bytes]) ->
         .collect()
 }
 
-/// Whether a client's watch on `watched`, keys of this shard, has caught a change.
+/// Whether a client's watch on `watched`, keys of this shard, has caught a change. If the slot of a key has moved, that is
+/// one, too: whoever has it now does not tell this node what happens to the key.
 pub(crate) fn has_changed(ctx: &ServerContext, watched: &[WatchEntry]) -> bool {
     if watched.is_empty() {
         return false;
+    }
+    // Without Raft, whoever moves a slot by hand also removes its keys.
+    let map = ctx.cluster.as_deref().filter(|_| ctx.raft.is_some());
+    if map.is_some_and(|map| watched.iter().any(|entry| !map.owns(key_slot(&entry.key)))) {
+        return true;
     }
     let now = UnixMillis(shard_env().borrow().now_unix_millis());
     let store = this_shards_store(ctx);

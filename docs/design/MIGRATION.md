@@ -10,6 +10,10 @@ map that owns the ownership flip), REPLICATION.md (#77, whose connections bring 
 slot to its new node today), DISTRIBUTION.md (#68, clustering umbrella),
 #148 (rebalancing policy, out of scope here), #70 (client MOVED/ASK contract).
 
+**This is the first design. What is built follows its outline, but not its details:** a slot is
+copied as for a replica, and at the end the old node holds up all of its clients for a moment, not one
+key after the other. See "Slots that move" in REPLICATION.md, and ADR-0046.
+
 ## Goal and scope
 
 Move a hash slot, and every key hashing to it, from a source node to a

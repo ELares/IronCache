@@ -239,6 +239,26 @@ fn a_replica_sends_those_away_who_wait() {
     assert_nobody_waits();
 }
 
+/// A slot has moved to another node, and this one still has the others.
+#[test]
+fn whoever_waits_for_a_key_is_sent_after_its_slot() {
+    let ctx = one_of_two(PRIMARY);
+    let mut waiting = ["BLPOP a 0", "BLPOP b 0"].map(|command| {
+        let (waiting, client, spec) = a_client(command);
+        (waiting, line_up(LAYOUT, HERE, 0, &spec, client))
+    });
+    let map = ctx.cluster.as_ref().unwrap();
+    map.give_slots(&[15495], REPLICA).unwrap();
+    send_away(&ctx);
+    let [(a, _), (b, place)] = &mut waiting;
+    let moved = ErrorReply::moved(15495, "10.0.0.5:7005");
+    let expected = Outcome::Reply(Value::error(moved));
+    assert_eq!(poll(pin!(a.answer())), Some(expected));
+    assert_eq!(poll(pin!(b.answer())), None);
+    leave(*place);
+    assert_nobody_waits();
+}
+
 /// It may have been replaced without its knowledge.
 #[test]
 fn a_primary_that_is_cut_off_sends_those_away_who_wait() {

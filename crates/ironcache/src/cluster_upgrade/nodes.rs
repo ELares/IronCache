@@ -97,12 +97,15 @@ impl Seen {
 }
 
 /// From a line of `CLUSTER NODES`:
-/// `<id> <host>:<port>@<bus port> <flags> <id of the primary, or -> 0 0 0 connected <slots>...`.
+/// `<id> <host>:<port>@<bus port> <flags> <id of the primary, or -> 0 0 0 connected <slots>...`. A node also says which
+/// slots are about to leave it or to come to it, such as `[5->-<id>]`, but only of itself.
 fn member(line: &str) -> Option<Member> {
     let words: Vec<&str> = line.split(' ').collect();
     let [id, address, _, primary, _, _, _, _, slots @ ..] = words.as_slice() else {
         return None;
     };
+    let slots = slots.iter().filter(|slot| !slot.starts_with('['));
+    let slots: Vec<&str> = slots.copied().collect();
     Some(Member {
         id: (*id).to_owned(),
         address: address.split_once('@')?.0.to_owned(),
@@ -246,7 +249,7 @@ mod tests {
     #[test]
     fn a_node_says_how_the_cluster_is() {
         let nodes = "bb 10.0.0.2:6379@16379 slave,leader aa 0 0 0 connected\n\
-                     cc ::1:6379@16379 master - 0 0 0 connected\n\
+                     cc ::1:6379@16379 master - 0 0 0 connected [5-<-aa]\n\
                      aa a.example:6379@16379 myself,master - 0 0 0 connected 0-100 102\n\
                      nonsense\n";
         let member = |id: &str, address: &str, primary: Option<&str>, slots: &str| Member {
@@ -306,6 +309,7 @@ mod tests {
         for (what, instead, agrees) in [
             ("master", "myself,master,leader", true),
             ("h:1@10001", "other:7@10007", true),
+            ("0-100", "0-100 [5->-cc] [200-<-cc]", true),
             ("0-100", "0-101", false),
             ("bb", "cc", false),
             ("slave aa", "master -", false),

@@ -53,3 +53,9 @@ Adopt these headline scale-out targets for the multi-node system:
   per node, so one slot move is about a quarter of a node's data); the migration
   design (#75) must account for sub-slot or streaming migration if the
   single-digit-second per-partition rebalance budget is to hold at that scale.
+
+## Amendment (2026-12-27): moving a slot holds up clients for a moment
+
+"Without a write freeze" was the target for moving a partition. What is built comes close to it, but not all the way: while a
+slot is copied, nobody has to wait, and at the end all clients of the old node wait for some milliseconds, so that nothing is
+lost that was confirmed to them (ADR-0046).

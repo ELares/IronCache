@@ -53,7 +53,10 @@ routing, which is split to #147 (PR-20).
   ASK <slot> <host:port> during an in-flight move, and the client retries only
   that one query at the target after sending ASKING, without updating its map
   [redis-cluster-moved-ask]. MOVED, ASK, and CROSSSLOT are RESP error frames
-  carried over the wire framing in PROTOCOL.md. Proxy-side rerouting that hides
+  carried over the wire framing in PROTOCOL.md. With Raft there is no ASK: the owner
+  of a slot has all its keys until it has moved, and the new node copies them
+  (REPLICATION.md, "Slots that move"). Without Raft an operator moves the keys by
+  hand, and there it is as in Redis. Proxy-side rerouting that hides
   moves is rejected: it defeats the client-side slot cache the contract feeds.
 
 ### CLUSTER SLOTS / CLUSTER SHARDS projection

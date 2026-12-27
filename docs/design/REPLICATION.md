@@ -5,7 +5,7 @@ Decisions: ADR-0026 (replication is asynchronous, and `WAIT` limits what can be 
 without being strong consistency), ADR-0036 (a replica copies a whole node), ADR-0037
 (it gets what has changed, not a log of writes), ADR-0038 (a primary that was started
 again asks its replicas first), ADR-0039 (a primary that is cut off stops), ADR-0042 (a primary
-hands over its place itself). Related: REPLICA_READ.md (#147, reading
+hands over its place itself), ADR-0046 (the owner of a slot gives it away itself). Related: REPLICA_READ.md (#147, reading
 from a replica), CONTROL_PLANE.md (#73, the Raft log, which says who copies whom),
 MIGRATION.md (#75), LIVE_UPGRADE.md (a new process copies the old one in much the same
 way), #78 (an opt-in tier with strong consistency, which is not built).
@@ -297,6 +297,10 @@ primary that is allowed to go on cannot lose its place because of something that
 A replica that says nothing may be gone for good. The answer "connection refused" says that no server is there, so there
 is no copy either, for a copy is only in memory.
 
+A primary without replicas goes on at once. But if some of its slots are about to move to another node, it has to write
+its new run to the log before it does: what it had said in its last run about these slots may still arrive ("Slots that
+move" below).
+
 ### When a primary is stopped
 
 A primary that is told to stop gives its place to one of its replicas first (ADR-0043,
@@ -325,10 +329,49 @@ later. Then it has saved more.
 
 ### Slots that move
 
-`CLUSTER SETSLOT <slot> IMPORTING <node>` makes the shards of the destination open such connections,
-too, but only for these slots. What comes is added to what is there. When the nodes agree that a slot
-belongs to the destination, nothing is applied to it any more from this moment on. If they agree that
-it stays where it is, its keys are removed from the destination a second later.
+A slot can move to another node while clients use it (ADR-0046). The nodes agree on that through the Raft log
+(`MoveSlots`), so all of
+them know the same: this slot is about to move to that node (`crates/ironcache-cluster/src/moves.rs`). Who has it now is
+not part of this. It is whoever owns the slot, also after a failover.
+
+The shards of the new node open connections as those of a replica do, but only for these slots
+(`crates/ironcache/src/replication/import.rs`). First they remove what they have in them, so nothing can come back
+that was left from an earlier attempt. Then they copy the keys, and whatever changes in them. Until the slot
+has moved, its owner serves all of its keys, and the new node sends clients there (`-MOVED`).
+
+Every move has a number: that of the entry in the log that began it. If a move is called off (`KeepSlots`) and
+begun again, it has a new one. A copy says which numbers its slots had when it began, and is no good for a move with a
+greater number. So a copy that has missed the time in between is never taken for a complete one. It is the same if
+the owner of the slot fails and a replica takes its place, because that one may not have had everything.
+
+Slots that begin to move later get a copy of their own, and the others go on. When the nodes agree that a slot
+belongs to the new node, nothing is applied to it any more from this moment on. If they agree that it stays where it
+is, the new node removes its keys.
+
+When the new node has everything, it is the owner that makes the switch, because only the owner can hold up its clients
+(`crates/ironcache/src/replication/export.rs`). It goes like handing over a place ("When somebody wants a replica to take
+over" above):
+
+1. It waits until the new node has everything that has changed up to now. Nobody has to wait for that.
+2. It holds up all writes. When those that have begun are done, nothing changes any more. It waits until the new node has
+   the rest, and has said so after this moment. Then it holds up all other commands as well.
+3. It proposes an entry that gives the slots away (`HandOverSlots`), with the numbers of their moves and its own run. So
+   nothing comes of it if somebody has called a move off in the meantime, if the owner was started again, or if a replica
+   has its place.
+4. With everything that the new node confirms, it says how many of these slots are still on their way, as far as it knows.
+   When it has heard that they are its own, the clients of the old owner go on. It sends them there.
+
+After the third step the new node may be the owner, although the old one has not heard of it yet. So the old one refuses all
+commands about these slots with `-CLUSTERDOWN The cluster is down` until it knows what has become of them. If that takes
+longer than two seconds, the clients go on with all other slots. In this time the new node gets no copy from scratch
+either. It would begin with removing what it has, and it might be the owner before it has everything again.
+
+Slots that move to the same node change their owner together if they are ready within five seconds, so the clients have to
+wait only once. A client that waits for a key in one of these slots (`BLPOP`) gets `-MOVED`. A transaction with a watched
+key in one of them is not executed: what happens to this key from now on, the old owner does not hear.
+
+If something goes wrong before the third step, the owner goes on with the slots, and tries it again later: after one second,
+then after two, and so on, but at least every 30 seconds. The log says why.
 
 ## What can be lost, and other limits
 
@@ -353,6 +396,8 @@ it stays where it is, its keys are removed from the destination a second later.
   more. A replica may have saved a newer snapshot, but it does not load that to take over.
 - **Parts of a transaction over several shards.** A replica gets every shard for itself. After a failover,
   what the transaction did on one shard may be there, and what it did on another one may not.
+- **The keys of a slot that has just moved, if its new node crashes** before its next snapshot, and has no replica. It has
+  copied them into its memory. What the old node still has of them does not count any more.
 - **Two slots of a replica can show different moments,** if they are on different shards. Two keys of the
   same slot cannot.
 - A value is sent as a whole when something in it has changed. With lists or sets of many megabytes that
@@ -380,6 +425,8 @@ it stays where it is, its keys are removed from the destination a second later.
 | For how long a primary may have gone on without a replica that takes its place on its own | `failover_max_age_secs` (60 s) |
 | How long the clients of a primary may have to wait while it hands over its place | 5 s for the replica, 2 s for the other nodes, 1 s until the replica serves them |
 | How long a primary that is stopped tries to give its place away | `shutdown_failover_timeout_secs` (10 s) |
+| How long the clients of a node may have to wait when some of its slots move | 1 s for the new node, twice as long each time that this is not enough, but at most 5 s; 2 s for the other nodes; 1 s until the new node has heard of it |
+| How long slots that are ready to move wait for others that move to the same node | 5 s |
 | How long a primary remembers a shard that is away | 300 s |
 | Connections of a node that have only just begun | 256 |
 
@@ -389,8 +436,6 @@ it stays where it is, its keys are removed from the destination a second later.
 - A unit does not end if clients change more than can be sent in the same time. The rounds get shorter only
   up to a point. It could be ended with frozen tables, as a snapshot is.
 - Going on without a new copy after a failover or a restart, if a replica had everything.
-- A key that is deleted while a slot begins to move can come back at the destination, because what comes is
-  added to what is there.
 
 ## Acceptance and test hooks
 
@@ -398,7 +443,8 @@ it stays where it is, its keys are removed from the destination a second later.
   Whatever breaks, and whatever clients do meanwhile, the copy has the same as the shard in the end, byte for
   byte, and at the end of every unit it has what the shard had at one moment.
 - `replication/control.rs`: when a replica takes over, and when it lets another one go first. `replication/import.rs`: slots
-  that come, and stay away.
+  that come, and stay away. `replication/export.rs`: how they get to their new node, against one that the test plays, and
+  others that agree, say nothing, or have decided something else in the meantime.
 - `tests/replicas.rs`: whole nodes with different numbers of shards, each of which is the primary once. Readers
   never see half of a transaction, and no value goes back.
 - `replication/comeback.rs`: which data is the newest after a start.

@@ -49,7 +49,7 @@ use crate::dispatch::ServerContext;
 use crate::replication::replication_info;
 use crate::subcommands::{help, no_such, split, syntax_error};
 use bytes::Bytes;
-use ironcache_cluster::{Member, NodeEntry};
+use ironcache_cluster::{Member, NodeEntry, OwnMove};
 use ironcache_observe::ReplicationInfo;
 use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
 use std::fmt::Write as _;
@@ -306,7 +306,7 @@ fn cluster_delslotsrange(ctx: &ServerContext, ranges: &[Bytes]) -> Value {
 }
 
 /// `CLUSTER SETSLOT <slot> <NODE|MIGRATING|IMPORTING> <node-id>` / `<slot> STABLE` -> flip the
-/// slot's owner (NODE) or drive the HA-6 online-migration state machine (MIGRATING / IMPORTING /
+/// slot's owner (NODE) or note that an operator moves its keys by hand (MIGRATING / IMPORTING /
 /// STABLE) on the LOCAL static slot map. NODE/MIGRATING/IMPORTING take a node id; STABLE
 /// takes none. In RAFT mode these become committed proposals (handled in the serve
 /// router, not here); this static-path arm mutates the node-local view directly (slice 3 semantics),
@@ -928,6 +928,9 @@ fn shard_node_map(host: &str, port: u16, id: &str) -> Value {
 /// `<id> <ip>:<port>@<cport> myself,master - 0 0 0 connected 0-5460 6000\n` or
 /// `<id> <ip>:<port>@<cport> slave <id of its primary> 0 0 0 connected\n`, where `cport = port + 10000`.
 ///
+/// The line of this node itself also says which slots are about to leave it, `[<slot>->-<id of the other node>]`, and
+/// which ones are about to come, `[<slot>-<-<id>]`.
+///
 /// Redis replies CLUSTER NODES via `addReplyVerbatim(..., "txt")`, so this is a `VerbatimString` (it
 /// degrades to a bulk string under RESP2 automatically).
 ///
@@ -944,8 +947,10 @@ fn cluster_nodes(ctx: &ServerContext) -> Value {
     let mut text = String::new();
     for member in map.members() {
         let mut flags = Vec::new();
+        let mut moves = Vec::new();
         if member.node.id == my_id {
             flags.push("myself");
+            moves = map.own_moves();
         }
         flags.push(if member.primary.is_some() {
             "slave"
@@ -955,7 +960,7 @@ fn cluster_nodes(ctx: &ServerContext) -> Value {
         if leader_id.as_deref() == Some(&*member.node.id) {
             flags.push("leader");
         }
-        text.push_str(&node_line(&member, &flags.join(",")));
+        text.push_str(&node_line(&member, &flags.join(","), &moves));
     }
     verbatim_txt(text.as_bytes())
 }
@@ -972,15 +977,15 @@ fn cluster_nodes_singlenode(ctx: &ServerContext) -> Value {
         primary: None,
         slots: vec![(0, CLUSTER_SLOTS - 1)],
     };
-    verbatim_txt(node_line(&myself, "myself,master").as_bytes())
+    verbatim_txt(node_line(&myself, "myself,master", &[]).as_bytes())
 }
 
 /// One line of `CLUSTER NODES`, as in Redis:
-/// `<id> <host>:<port>@<cport> <flags> <primary or -> 0 0 0 connected[ <slots>...]\n`.
+/// `<id> <host>:<port>@<cport> <flags> <primary or -> 0 0 0 connected[ <slots>...][ <moves>...]\n`.
 ///
 /// The cluster bus port is the listen port + 10000 (Redis's fixed offset). The trailing `\n` (NOT `\r\n`)
 /// terminates each line in the Redis NODES text format.
-fn node_line(member: &Member, flags: &str) -> String {
+fn node_line(member: &Member, flags: &str, moves: &[OwnMove]) -> String {
     let NodeEntry { id, host, port } = &member.node;
     let cport = u32::from(*port) + 10_000;
     let primary = member.primary.as_deref().unwrap_or("-");
@@ -991,6 +996,15 @@ fn node_line(member: &Member, flags: &str) -> String {
         } else {
             let _ = write!(line, " {first}-{last}");
         }
+    }
+    for OwnMove {
+        slot,
+        is_arriving,
+        other,
+    } in moves
+    {
+        let way = if *is_arriving { "-<-" } else { "->-" };
+        let _ = write!(line, " [{slot}{way}{}]", other.id);
     }
     line.push('\n');
     line
@@ -1914,6 +1928,30 @@ mod tests {
         map.add_slots(&[6000, 6002, 6003]).unwrap();
         let body = text_body(&run(&c, &[b"CLUSTER", b"NODES"]));
         assert!(body.contains(" connected 6000 6002-6003\n"), "{body}");
+    }
+
+    #[test]
+    fn nodes_shows_which_slots_are_about_to_move() {
+        let c = ctx_with_map();
+        let map = c.cluster.as_ref().unwrap();
+        map.flush_slots();
+        map.add_slots(&[6000, 6002]).unwrap();
+        // Without Raft, these are notes of this node.
+        map.set_migrating(6002, MAP_ID2).unwrap();
+        map.set_importing(5, MAP_ID0).unwrap();
+        let expected = |line: &str| {
+            let body = text_body(&run(&c, &[b"CLUSTER", b"NODES"]));
+            assert!(body.contains(&format!(" connected {line}\n")), "{body}");
+        };
+        expected(&format!("6000 6002 [5-<-{MAP_ID0}] [6002->-{MAP_ID2}]"));
+        map.clear_migration(5);
+        map.clear_migration(6002);
+        map.move_slots(&[5], None, MAP_ID1).unwrap();
+        map.move_slots(&[6002], None, MAP_ID2).unwrap();
+        expected(&format!("6000 6002 [5-<-{MAP_ID0}] [6002->-{MAP_ID2}]"));
+        // The other nodes do not tell that of themselves here.
+        let body = text_body(&run(&c, &[b"CLUSTER", b"NODES"]));
+        assert_eq!(body.matches('[').count(), 2, "{body}");
     }
 
     #[test]

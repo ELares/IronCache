@@ -3414,6 +3414,7 @@ impl StateMachine for ConfigSm {
         // log-driven counter and would let distinct ownership states share an
         // epoch (and trip the no-two-owners-per-epoch invariant).
         self.epoch += 1;
+        self.map.set_committed_epoch(self.epoch);
         match cmd {
             ConfigCmd::Form { nodes } => {
                 if self.epoch == 1 {
@@ -3448,9 +3449,7 @@ impl StateMachine for ConfigSm {
                 // mine[] cleared in lockstep) so it is owned by NOBODY. NODE-RELATIVE is
                 // automatic (every node clears the same slots) + idempotent. Mirrors the
                 // production ConfigSm.
-                for &slot in slots {
-                    self.map.clear_slot_owner(slot);
-                }
+                self.map.clear_slot_owners(slots);
             }
             ConfigCmd::SetPrimary { node, primary } => {
                 let _ = self.map.set_primary(node, primary);
@@ -3466,31 +3465,25 @@ impl StateMachine for ConfigSm {
             } => {
                 let _ = self.map.serves(node, *run, *patience);
             }
-            ConfigCmd::AssignReplica { .. } | ConfigCmd::PromoteReplica { .. } => {
+            ConfigCmd::MoveSlots { slots, from, to } => {
+                let _ = self.map.move_slots(slots, from.as_deref(), to);
+            }
+            ConfigCmd::KeepSlots { slots } => self.map.keep_slots(slots),
+            ConfigCmd::HandOverSlots {
+                slots,
+                from,
+                to,
+                run,
+                as_of,
+            } => {
+                let _ = self.map.hand_over_slots(slots, from, to, *run, *as_of);
+            }
+            ConfigCmd::AssignReplica { .. }
+            | ConfigCmd::PromoteReplica { .. }
+            | ConfigCmd::SetSlotMigrating { .. }
+            | ConfigCmd::SetSlotImporting { .. }
+            | ConfigCmd::SetSlotStable { .. } => {
                 unreachable!("only in the logs of older versions, which no test here has")
-            }
-            ConfigCmd::SetSlotMigrating { slot, dest } => {
-                // HA-6: NODE-RELATIVE -- only the slot's current OWNER (the SOURCE) carries a
-                // MIGRATING tag (committed cmds apply on every node, so the tag must be scoped
-                // by `owns()`). Parallel arrays only; owns() unchanged. Mirrors the production
-                // ConfigSm.
-                if self.map.owns(*slot) {
-                    let _ = self.map.set_migrating(*slot, dest);
-                }
-            }
-            ConfigCmd::SetSlotImporting { slot, src, dest } => {
-                // HA-6: NODE-RELATIVE -- ONLY the `dest` node carries an IMPORTING tag, gated on
-                // `is_self(dest)` (endpoint compare). The old `!owns()` form tagged EVERY non-
-                // owner, so a BYSTANDER (a third non-owner that is not the dest) was wrongly
-                // tagged too; gating on the dest tags exactly the one importer. Parallel arrays
-                // only. Mirrors the production ConfigSm.
-                if self.map.is_self(dest) {
-                    let _ = self.map.set_importing(*slot, src);
-                }
-            }
-            ConfigCmd::SetSlotStable { slot } => {
-                // HA-6: clear the slot's migration state (abort path; idempotent).
-                self.map.clear_migration(*slot);
             }
             ConfigCmd::SetConfigEpoch(_epoch) => {
                 // The Raft-driven config epoch is the log-driven counter above;
@@ -4533,8 +4526,8 @@ fn failover_split_brain_gate() {
 //
 // It reuses the SAME owns()-property checkers as the HA-8 failover gate (the migration FLIP and
 // the failover promotion both transfer ownership through one committed ConfigCmd, so the
-// split-brain property is identical), driven by the migration handshake (SetSlotMigrating /
-// SetSlotImporting then the SetSlotOwner FLIP). The data MOVE itself is not modeled in the pure
+// split-brain property is identical), driven by a slot move (MoveSlots, then the SetSlotOwner
+// FLIP). The data MOVE itself is not modeled in the pure
 // engine (it has no store / replication link); this gate proves the STATE MACHINE + the
 // committed FLIP + the crash-at-FLIP safety, which is the part that cannot be stubbed.
 // =====================================================================
@@ -4573,7 +4566,7 @@ fn run_migration_crash_at_flip_gate(
     cluster.run_steps(3_000);
     assert_3e_invariants(&cluster, &mut epochs);
 
-    // The migrating slots. SRC claims them, then begins the migration handshake to DEST.
+    // The migrating slots. SRC claims them, then they are about to move to DEST.
     let slots: [u16; 3] = [0, 6000, 12000];
     let dest = *cluster
         .ids
@@ -4589,42 +4582,29 @@ fn run_migration_crash_at_flip_gate(
             },
         );
     }
-    // SRC MIGRATING the slots to DEST; DEST IMPORTING from SRC (the per-slot handshake). These
-    // tag migration STATE (the parallel arrays), NOT ownership -- SRC still owns throughout.
-    for &s in &slots {
-        cluster.propose(
-            src,
-            ConfigCmd::SetSlotMigrating {
-                slot: s,
-                dest: slot_id(dest),
-            },
-        );
-        cluster.propose(
-            src,
-            ConfigCmd::SetSlotImporting {
-                slot: s,
-                src: slot_id(src),
-                // Finding 2: the IMPORTING tag is set on EXACTLY the dest (DEST here), never on
-                // the third bystander voter -- so only DEST records IMPORTING during the handshake.
-                dest: slot_id(dest),
-            },
-        );
-    }
+    // SRC still owns them.
+    cluster.propose(
+        src,
+        ConfigCmd::MoveSlots {
+            slots: slots.to_vec(),
+            from: None,
+            to: slot_id(dest),
+        },
+    );
     cluster.run_steps(3_000);
     assert_3e_invariants(&cluster, &mut epochs);
     assert_at_most_one_owner_per_slot(&cluster);
-    // SRC still owns every migrating slot (the handshake never transfers ownership).
     for &s in &slots {
         assert!(
             cluster.map(src).owns(s),
-            "seed {seed}: SRC must still own slot {s} during the migration handshake"
+            "seed {seed}: SRC must still own slot {s} while it is only about to move"
         );
     }
 
     let pre_flip_epoch = cluster.current_epoch(src);
 
     // Run a randomized number of chunks BEFORE the partition, so it lands at different points
-    // relative to in-flight replication of the handshake.
+    // relative to in-flight replication of the entries.
     for _ in 0..partition_after {
         cluster.run_steps(200);
         assert_at_most_one_owner_per_slot(&cluster);
@@ -4645,8 +4625,7 @@ fn run_migration_crash_at_flip_gate(
     cluster.net.partition(&[to_sim(src)], &majority);
 
     // The majority elects a leader, then proposes THE FLIP: SetSlotOwner(slot -> DEST). On
-    // commit, DEST owns and the migration clears (set_slot_node clears the migration in
-    // lockstep). A spurious FLIP (SRC alive across the partition) is SAFE for split-brain: the
+    // commit, DEST owns, and nothing is about to move any more. A spurious FLIP (SRC alive across the partition) is SAFE for split-brain: the
     // committed entry atomically transfers ownership and SRC steps down on apply.
     let maj_leader = run_to_leader_in_group(&mut cluster, &majority, 200)
         .expect("the majority side must elect a leader");
@@ -4665,8 +4644,7 @@ fn run_migration_crash_at_flip_gate(
         assert_3e_invariants(&cluster, &mut epochs);
     }
 
-    // The majority committed the FLIP: DEST now OWNS the slots (committed there) and the
-    // migration state is cleared on the majority side.
+    // The majority committed the FLIP: DEST now OWNS the slots (committed there).
     for &s in &slots {
         assert!(
             cluster.map(dest).owns(s),
@@ -4680,7 +4658,7 @@ fn run_migration_crash_at_flip_gate(
     );
 
     // HEAL. SRC, catching its Raft log up, applies the committed FLIP: its owns() for the slots
-    // goes FALSE (it serves MOVED, not ASK -- the migration is cleared). The split-brain checker
+    // goes FALSE (it serves MOVED). The split-brain checker
     // runs through the entire reconciliation.
     cluster.net.heal();
     for _ in 0..30 {
@@ -4696,19 +4674,12 @@ fn run_migration_crash_at_flip_gate(
     // one -- but here the majority committed it, so DEST is the converged owner).
     assert_exactly_one_owner_after_convergence(&cluster);
 
-    // SRC lost ownership and resolves MOVED to DEST for every migrated slot (NOT ASK: the FLIP
-    // cleared the migration tag, so the cold redirect path no longer treats the slot as
-    // migrating). We assert the OWNERSHIP fence here; the ASK-vs-MOVED redirect itself is unit-
-    // and loopback-tested where the redirect lives (the pure engine has no redirect path).
+    // SRC lost ownership and resolves MOVED to DEST for every migrated slot.
+    assert_nothing_moves(&cluster, seed);
     for &s in &slots {
         assert!(
             !cluster.map(src).owns(s),
-            "seed {seed}: SRC must lose ownership of slot {s} after heal (MOVED, not ASK)"
-        );
-        assert_eq!(
-            cluster.map(src).migration_state(s),
-            ironcache_cluster::MigrationState::None,
-            "seed {seed}: the committed FLIP cleared SRC's migration tag for slot {s}"
+            "seed {seed}: SRC must lose ownership of slot {s} after heal (MOVED)"
         );
         assert_eq!(
             cluster.map(src).moved_target(s),
@@ -4731,25 +4702,33 @@ fn run_migration_crash_at_flip_gate(
         .collect()
 }
 
+/// No node believes that a slot is about to move.
+fn assert_nothing_moves(cluster: &ConfigCluster, seed: u64) {
+    for &id in &cluster.ids {
+        let moves = cluster.map(id).own_moves();
+        assert!(moves.is_empty(), "seed {seed}: {id:?} still has {moves:?}");
+    }
+}
+
 /// Replay the HA-6 crash-at-FLIP gate's COMPLEMENTARY half: the ABORT timeline, where the FLIP
 /// does NOT commit. The `run_migration_crash_at_flip_gate` above always lands the FLIP on the
 /// majority (so it always commits and DEST always becomes the owner); it never exercises the
 /// other branch its comment claims -- "SRC remains the sole clean owner if the FLIP did not
 /// commit (migration safely abortable)". This gate proves that branch:
 ///
-///   1. Drive the migration handshake (SRC owns; SRC MIGRATING -> DEST; DEST IMPORTING from SRC).
+///   1. Slots of SRC are about to move to DEST.
 ///   2. Partition SRC (the leader, a minority of 1) away from the majority {DEST, bystander}.
 ///   3. PROPOSE THE FLIP on the ISOLATED SRC. With only 1 of 3 it can NEVER reach quorum, so the
 ///      FLIP is appended to SRC's local log but is NEVER committed (and never applied anywhere).
-///   4. The MAJORITY elects a leader and commits `SetSlotStable{slot}` -- the ABORT.
+///   4. The MAJORITY elects a leader and commits `KeepSlots` -- the ABORT.
 ///   5. HEAL. Raft log reconciliation OVERWRITES SRC's uncommitted FLIP tail with the majority
-///      leader's log (which carries the committed STABLE, not the FLIP), so the FLIP is discarded.
+///      leader's log (which carries the committed abort, not the FLIP), so the FLIP is discarded.
 ///
 /// Asserts, with the SAME checkers as the commit gate: at every quiescent step NEVER two owners
 /// per slot per epoch (`assert_at_most_one_owner_per_slot`); epoch monotone (`assert_3e_invariants`
 /// via `EpochMonotonic`); and after heal EXACTLY ONE owner per slot (`assert_exactly_one_owner_
 /// after_convergence`) which is the SOURCE (the un-committed FLIP was discarded -> ownership never
-/// transferred), with SRC's migration_state back to None (the committed STABLE cleared it) and
+/// transferred), with nothing about to move any more and
 /// every node's committed prefix agreeing. Randomized partition timing over the seed sweep.
 #[allow(clippy::too_many_lines)]
 fn run_migration_abort_leaves_one_owner_gate(
@@ -4781,19 +4760,19 @@ fn run_migration_abort_leaves_one_owner_gate(
     cluster.run_steps(3_000);
     assert_3e_invariants(&cluster, &mut epochs);
 
-    // SRC claims the slots, then begins the migration handshake to DEST.
+    // SRC claims the slots, then they are about to move to DEST.
     let slots: [u16; 3] = [0, 6000, 12000];
     let dest = *cluster
         .ids
         .iter()
         .find(|&&id| id != src)
         .expect("a peer to migrate to");
-    // The handshake is ORDER-SENSITIVE per slot (the owner claim must apply BEFORE the MIGRATING
-    // tag, which `set_migrating` gates on `owns()`). Proposals are delivered fire-and-forget and
+    // The order matters: only a slot that somebody has can be about to move. Proposals are delivered
+    // fire-and-forget and
     // the sim REORDERS them, so we propose each step and SETTLE it (run until it commits) before
-    // the next -- a deterministic, in-order handshake. `propose_and_settle` returns when the
+    // the next. `propose_and_settle` returns when the
     // leader's commit index has advanced past the proposal (bounded), so the abort timeline below
-    // starts from a known LIVE migration on SRC, not a reordered partial.
+    // starts from a known LIVE migration, not a reordered partial.
     let propose_and_settle = |cluster: &mut ConfigCluster, cmd: ConfigCmd| {
         let before = cluster.commit_index(src);
         cluster.propose(src, cmd);
@@ -4804,7 +4783,7 @@ fn run_migration_abort_leaves_one_owner_gate(
                 return;
             }
         }
-        panic!("seed {seed}: a handshake proposal did not commit on SRC");
+        panic!("seed {seed}: a proposal did not commit on SRC");
     };
     for &s in &slots {
         propose_and_settle(
@@ -4815,41 +4794,23 @@ fn run_migration_abort_leaves_one_owner_gate(
             },
         );
     }
-    // SRC MIGRATING the slots to DEST; DEST IMPORTING from SRC (the per-slot handshake). These
-    // tag migration STATE only -- SRC still owns throughout (no ownership transfer yet).
-    for &s in &slots {
-        propose_and_settle(
-            &mut cluster,
-            ConfigCmd::SetSlotMigrating {
-                slot: s,
-                dest: slot_id(dest),
-            },
-        );
-        propose_and_settle(
-            &mut cluster,
-            ConfigCmd::SetSlotImporting {
-                slot: s,
-                src: slot_id(src),
-                dest: slot_id(dest),
-            },
-        );
-    }
+    let to_dest = ConfigCmd::MoveSlots {
+        slots: slots.to_vec(),
+        from: Some(slot_id(src)),
+        to: slot_id(dest),
+    };
+    propose_and_settle(&mut cluster, to_dest);
     assert_3e_invariants(&cluster, &mut epochs);
     assert_at_most_one_owner_per_slot(&cluster);
-    // The handshake is fully applied + IN-ORDER: SRC owns every slot AND is tagged MIGRATING (a
-    // LIVE migration to then abort). DEST is NOT tagged (it only applies its own IMPORTING, and
-    // we drive the abort before any data move) -- the bystander is never tagged (Finding 2).
+    // SRC owns every slot, and knows that it is about to lose them (a LIVE migration to then abort).
     for &s in &slots {
         assert!(
             cluster.map(src).owns(s),
-            "seed {seed}: SRC must still own slot {s} during the migration handshake"
-        );
-        assert_eq!(
-            cluster.map(src).migration_state(s),
-            ironcache_cluster::MigrationState::Migrating,
-            "seed {seed}: SRC is tagged MIGRATING during the handshake (a live migration to abort)"
+            "seed {seed}: SRC must still own slot {s} while it is only about to move"
         );
     }
+    let leaving = cluster.map(src).departures_to(&slot_id(dest));
+    assert!(leaving.keys().eq(&slots), "seed {seed}: {leaving:?}");
 
     // Run a randomized number of chunks BEFORE the partition (randomized abort timing).
     for _ in 0..partition_after {
@@ -4883,7 +4844,7 @@ fn run_migration_abort_leaves_one_owner_gate(
         cluster.run_steps(200);
         assert_at_most_one_owner_per_slot(&cluster);
     }
-    // The isolated SRC's FLIP did NOT commit: SRC still owns and is still tagged MIGRATING (no
+    // The isolated SRC's FLIP did NOT commit: SRC still owns (no
     // apply happened), and DEST has NOT become the owner.
     for &s in &slots {
         assert!(
@@ -4896,12 +4857,11 @@ fn run_migration_abort_leaves_one_owner_gate(
         );
     }
 
-    // The MAJORITY elects a leader and commits the ABORT: SetSlotStable on each slot. STABLE
-    // clears the migration tag WITHOUT transferring ownership.
+    // The MAJORITY elects a leader and commits the ABORT: each slot stays where it is.
     let maj_leader = run_to_leader_in_group(&mut cluster, &majority, 200)
         .expect("the majority side must elect a leader");
     for &s in &slots {
-        cluster.propose(maj_leader, ConfigCmd::SetSlotStable { slot: s });
+        cluster.propose(maj_leader, ConfigCmd::KeepSlots { slots: vec![s] });
     }
     for _ in 0..25 {
         cluster.run_steps(500);
@@ -4911,7 +4871,7 @@ fn run_migration_abort_leaves_one_owner_gate(
 
     // HEAL. SRC, catching its Raft log up, has its uncommitted FLIP tail OVERWRITTEN by the
     // majority leader's log (Figure-8 reconciliation): the FLIP is discarded and the committed
-    // STABLE is applied, so SRC's migration tag clears and its ownership is UNCHANGED.
+    // abort is applied, so its ownership is UNCHANGED.
     cluster.net.heal();
     for _ in 0..30 {
         cluster.run_steps(500);
@@ -4925,6 +4885,7 @@ fn run_migration_abort_leaves_one_owner_gate(
     // Post-heal: EXACTLY ONE owner per slot, and it is the SOURCE -- the un-committed FLIP was
     // discarded, so ownership never transferred; the migration aborted cleanly.
     assert_exactly_one_owner_after_convergence(&cluster);
+    assert_nothing_moves(&cluster, seed);
     for &s in &slots {
         assert!(
             cluster.map(src).owns(s),
@@ -4934,15 +4895,6 @@ fn run_migration_abort_leaves_one_owner_gate(
             !cluster.map(dest).owns(s),
             "seed {seed}: DEST never owns slot {s} when the FLIP did not commit"
         );
-        // The STABLE abort cleared the SOURCE's migration tag back to None on EVERY node.
-        for &id in &cluster.ids {
-            assert_eq!(
-                cluster.map(id).migration_state(s),
-                ironcache_cluster::MigrationState::None,
-                "seed {seed}: the committed STABLE abort cleared the migration tag on node {id:?} \
-                     for slot {s}"
-            );
-        }
         // SRC, still the owner, resolves MOVED to ITSELF (it never gave the slot up).
         assert_eq!(
             cluster.map(src).moved_target(s),
@@ -4968,7 +4920,7 @@ fn run_migration_abort_leaves_one_owner_gate(
 #[test]
 fn migration_abort_leaves_one_owner_gate() {
     // THE COMPLEMENTARY HALF of the crash-at-FLIP gate: across (seed, partition-timing) pairs,
-    // an ABORTED migration (the FLIP proposed on an isolated minority, never committed; a STABLE
+    // an ABORTED migration (the FLIP proposed on an isolated minority, never committed; the abort
     // committed on the majority) must leave the SOURCE the SOLE clean owner with the migration
     // cleared -- never two owners, never a lost SOURCE, never a half-applied FLIP. 200 seeds x 5
     // partition-timing offsets = 1000 distinct abort timelines, each scanning all assigned slots
@@ -5001,8 +4953,8 @@ fn migration_crash_at_flip_gate() {
     // - the split-brain checker (`assert_at_most_one_owner_per_slot`) runs at every quiescent
     //   step -> two simultaneous owners of a migrating/flipped slot would panic immediately;
     // - the epoch is monotone everywhere and the FLIP advances it past the pre-FLIP epoch;
-    // and after heal all nodes converge to ONE ownership view (SRC having lost the slots, the
-    // migration tag cleared, MOVED to DEST). A committed FLIP is never lost.
+    // and after heal all nodes converge to ONE ownership view (SRC having lost the slots, nothing
+    // about to move, MOVED to DEST). A committed FLIP is never lost.
     //
     // 200 seeds x 5 partition-timing offsets = 1000 distinct migration timelines, each scanning
     // all 3 nodes' ASSIGNED slots (epoch-keyed) for two owners at every quiescent chunk across
@@ -5173,10 +5125,10 @@ fn config_sm_snapshot_restore_round_trips() {
             node: slot_id(peer3),
             primary: slot_id(id),
         },
-        // slot 2 is owned by self, so MIGRATING toward peer2 holds (gated on owns()).
-        ConfigCmd::SetSlotMigrating {
-            slot: 2,
-            dest: slot_id(peer2),
+        ConfigCmd::MoveSlots {
+            slots: vec![2],
+            from: Some(slot_id(id)),
+            to: slot_id(peer2),
         },
     ];
     for (i, cmd) in seq.iter().enumerate() {
@@ -5209,14 +5161,7 @@ fn config_sm_snapshot_restore_round_trips() {
         b.primary_of(&slot_id(peer3)).as_deref(),
         Some(slot_id(id).as_str())
     );
-    assert_eq!(
-        b.migration_state(2),
-        ironcache_cluster::MigrationState::Migrating
-    );
-    assert_eq!(
-        b.migration_peer_id(2).as_deref(),
-        Some(slot_id(peer2).as_str())
-    );
+    assert_eq!(b.departures_to(&slot_id(peer2)), BTreeMap::from([(2, 6)]));
     // The serialized form is a fixed point (deterministic function of the view).
     assert_eq!(
         fresh.map().serialize_committed(),

@@ -663,8 +663,8 @@ pub const REBALANCE_APPLY_CONFIRM: &str = "REBALANCE";
 
 /// `POST /api/cluster/rebalance` (#361, the rebalance-APPLY rail over engine #371): arm a planned
 /// rebalance by issuing a bare `CLUSTER REBALANCE APPLY` to the configured node. In raft mode the
-/// engine proposes, per planned move, a committed `SETSLOT MIGRATING`/`IMPORTING` (which drives the
-/// HA-6 auto-copy); it does NOT flip ownership, so this cannot lose a write. The operator inspects the
+/// nodes agree which slots are about to move where, and those that get them begin to copy them; it does
+/// NOT flip ownership, so this cannot lose a write. The operator inspects the
 /// plan first via `GET /api/cluster/rebalance-plan` (the dry-run rail, #445).
 ///
 /// SAFE BY ENGINE CONSTRUCTION: `REBALANCE` is admin + dangerous-tier, the moves are capped per call,

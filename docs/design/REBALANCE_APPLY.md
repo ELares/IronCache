@@ -16,7 +16,7 @@ This doc's first draft assumed the cross-node slot data-copy was UNBUILT and pro
 new push-based transport (an internal encoding + a bus verb + a source drain loop). That
 was WRONG: IronCache ALREADY has a complete, architecturally-correct PULL-based
 slot-migration data-copy in **HA-6** (`replication/import.rs`, which every shard runs). When
-a committed `SetSlotImporting` names this node, each of its shards connects to those of the
+the nodes have agreed that a slot moves to this one (`MoveSlots`), each of its shards connects to those of the
 source that have keys of this slot (peer-authenticated: TLS + shared secret), and pulls a
 SCOPED copy of them PLUS a scoped TAIL of ongoing writes to that slot. The scoped tail is
 exactly what makes "write consistency during the drain" (flagged below as the controller's
@@ -25,7 +25,7 @@ already send what changes meanwhile.
 
 So the transport is DONE. The remaining #371 APPLY work is ONLY the CONTROLLER + the
 `CLUSTER REBALANCE APPLY` wiring: given `rebalance_moves` (landed, #470), for each move
-propose committed `SETSLOT MIGRATING` (source) + `SETSLOT IMPORTING` (dest), let HA-6
+propose one committed `MoveSlots` for each pair of nodes, let HA-6
 auto-copy the slot's data + tail, wait until the destination is caught up
 (`COUNTKEYSINSLOT` parity / the import's in-sync signal), then propose the committed
 `SETSLOT NODE` flip. No new encoding, no new transport, no source drain loop. The

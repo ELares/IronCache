@@ -17,6 +17,7 @@
 //! The answers to the questions of other nodes ([`Question`]) come from here, too.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::{pending, poll_fn};
 use std::io::{self, Write};
@@ -31,7 +32,7 @@ use ironcache_cluster::SlotMap;
 use ironcache_env::Monotonic;
 use ironcache_protocol::key_slot;
 use ironcache_repl::pairing::Pairing;
-use ironcache_repl::status::{Link, Replication};
+use ironcache_repl::status::{Link, Replication, SlotLink};
 use ironcache_repl::wire::{
     self, Ack, Answer, Has, Hello, Preamble, Question, Refusal, VERSION, Wants, Welcome,
 };
@@ -108,23 +109,26 @@ struct OnItsWay {
 
 impl Session {
     /// The session for `hello`, and whether it goes on with an earlier one. If the same shard has another
-    /// connection, that one ends: when this is over, nothing is sent there any more. The new one ends with the
-    /// receiver.
+    /// connection for the same, that one ends: when this is over, nothing is sent there any more. The new one ends with
+    /// the receiver. `leaving`: the slots that are about to move to its node, and since which change.
     fn take_up(
         ctx: &ServerContext,
         run: u64,
         hello: &Hello,
+        leaving: &BTreeMap<u16, u64>,
         wanted: impl FnOnce() -> Option<Wanted>,
     ) -> (Rc<Self>, bool, oneshot::Receiver<()>) {
         let (connection, stopped) = oneshot::channel();
-        let before = SESSIONS.with_borrow_mut(|sessions| {
-            let at = sessions.iter().position(|session| session.is_of(hello))?;
-            Some(sessions.swap_remove(at))
+        let mut earlier: Vec<Rc<Session>> = Vec::new();
+        SESSIONS.with_borrow_mut(|sessions| {
+            let all = take(sessions).into_iter();
+            (earlier, *sessions) = all.partition(|session| session.is_of(hello, leaving));
         });
-        if let Some(before) = &before {
-            before.connection.take();
+        for session in &earlier {
+            session.connection.take();
         }
-        let before = before.filter(|before| before.can_go_on(run, hello));
+        let mut earlier = earlier.into_iter();
+        let before = earlier.find(|session| session.can_go_on(run, hello));
         let goes_on = before.is_some();
         let session = before.unwrap_or_else(|| {
             let store = this_shards_store(ctx);
@@ -158,12 +162,19 @@ impl Session {
         }
     }
 
-    /// Whether this is about the same shard, and a copy of the same kind.
-    fn is_of(&self, hello: &Hello) -> bool {
-        let is_replica = |hello: &Hello| hello.wants == Wants::Everything;
-        self.hello.node == hello.node
+    /// Whether this is about the same shard, and a copy of the same. A shard can have several copies of slots at a time.
+    /// So these are the same if there is a slot for which both are good.
+    fn is_of(&self, hello: &Hello, leaving: &BTreeMap<u16, u64>) -> bool {
+        let is_same = match (&self.hello.wants, &hello.wants) {
+            (Wants::Everything, Wants::Everything) => true,
+            (own @ Wants::Slots { .. }, Wants::Slots { slots, .. }) => {
+                still_to_go(own, leaving).any(|slot| slots.has(slot))
+            }
+            _ => false,
+        };
+        is_same
+            && self.hello.node == hello.node
             && self.hello.preamble.target == hello.preamble.target
-            && is_replica(&self.hello) == is_replica(hello)
     }
 
     /// Whether the other shard has asked for this one, and there is nothing that it can't get any more.
@@ -172,9 +183,13 @@ impl Session {
         let has_enough = match (&self.hello.wants, &hello.wants) {
             (Wants::Everything, Wants::Everything) => true,
             // Some of them may have moved in the meantime.
-            (Wants::Slots(slots), Wants::Slots(wanted)) => {
-                wanted.iter().all(|slot| slots.has(slot))
-            }
+            (
+                Wants::Slots { slots, as_of },
+                Wants::Slots {
+                    slots: wanted,
+                    as_of: same,
+                },
+            ) => as_of == same && wanted.iter().all(|slot| slots.has(slot)),
             _ => false,
         };
         asked.is_some_and(|asked| asked.run == run && asked.number == self.number)
@@ -196,8 +211,8 @@ impl Session {
         }
     }
 
-    /// Something is on its way now that can't be sent again.
-    fn note_table(&self) {
+    /// There is something now that can't be sent again.
+    fn note_loss(&self) {
         let mut on_its_way = self.on_its_way.borrow_mut();
         on_its_way.is_lost = true;
         on_its_way.rounds.clear();
@@ -309,17 +324,15 @@ impl Source {
             }
         };
         let run = self.replication.run();
+        let leaving = self.map.departures_to(&hello.node);
         let wanted = || wanted_by(&hello, pairing);
-        let (session, goes_on, mut stopped) = Session::take_up(&self.ctx, run, &hello, wanted);
-        let link = (hello.wants == Wants::Everything).then(|| {
-            let shards = (self.index, hello.preamble.target);
-            let link = (self.replication).link_to_replica(&hello.node, pairing, shards);
-            match session.done.get().filter(|_| goes_on) {
-                Some((position, at)) => link.complete(position, at),
-                None => link.begin(),
-            }
-            link
-        });
+        let (session, goes_on, mut stopped) =
+            Session::take_up(&self.ctx, run, &hello, &leaving, wanted);
+        let progress = Progress::of(&self.replication, &hello, pairing, self.index);
+        match session.done.get().filter(|_| goes_on) {
+            Some((position, at)) => progress.complete(position, at),
+            None => progress.begin(),
+        }
         let welcome = Welcome {
             session: wire::Session {
                 run,
@@ -330,9 +343,24 @@ impl Source {
         let service = Service {
             source: self,
             session,
-            link,
+            progress,
             work: Cell::default(),
         };
+        // Everybody can see already that this connection is there, so the one who makes the switch does, too, unless it has
+        // said before that it has begun with that.
+        if !goes_on && service.source.may_have_moved(&hello) {
+            service.leave();
+            let why = "this node is about to hand over some of these slots, and nobody gets them from scratch now";
+            let refusal = Err(Refusal {
+                why: why.to_owned(),
+                is_up: true,
+            });
+            return in_time(
+                PATIENCE,
+                service.source.answer(&mut stream, &hello, refusal),
+            )
+            .await;
+        }
         let answer = service.source.answer(&mut stream, &hello, Ok(welcome));
         let answered = tokio::select! {
             biased;
@@ -377,9 +405,12 @@ impl Source {
         if pairing.source(target, k) != Some(self.index) {
             return Err("no shard of this node has these keys".to_owned());
         }
-        if let Wants::Slots(slots) = &hello.wants {
-            if !slots.iter().all(|slot| self.map.owns(slot)) {
-                return Err("this node does not have all of these slots".to_owned());
+        if let wants @ Wants::Slots { slots, .. } = &hello.wants {
+            let leaving = self.map.departures_to(&hello.node);
+            if !still_to_go(wants, &leaving).eq(slots.iter()) {
+                let why =
+                    "as far as this node knows, not all of these slots are about to move there";
+                return Err(why.to_owned());
             }
         }
         if self.ctx.is_cut_off() {
@@ -394,6 +425,16 @@ impl Source {
     fn is_up(&self) -> bool {
         let raft = self.ctx.raft.as_ref();
         raft.is_none_or(|raft| raft.status().view == View::Shown)
+    }
+
+    /// Whether this is about slots that the other node may have by now, without this one knowing it
+    /// ([`Replication::unsettle`]).
+    fn may_have_moved(&self, hello: &Hello) -> bool {
+        let Wants::Slots { slots, .. } = &hello.wants else {
+            return false;
+        };
+        let unsettled = self.replication.unsettled();
+        unsettled.is_some_and(|unsettled| unsettled.iter().any(|slot| slots.has(slot)))
     }
 
     /// How much this node has of `node`.
@@ -425,11 +466,11 @@ impl Source {
                     format!("as far as {me} knows, the other node is not its replica")
                 })
             }
-            // As long as there is one that has not moved yet.
-            Wants::Slots(slots) => {
-                let has_any = slots.iter().any(|slot| self.map.owns(slot));
-                let why = || "this node does not have these slots any more".to_owned();
-                has_any.then_some(()).ok_or_else(why)
+            wants @ Wants::Slots { .. } => {
+                let leaving = self.map.departures_to(&hello.node);
+                let is_any = still_to_go(wants, &leaving).next().is_some();
+                let why = || "none of these slots is about to move there any more".to_owned();
+                is_any.then_some(()).ok_or_else(why)
             }
         }
     }
@@ -454,6 +495,21 @@ pub(super) async fn say(stream: &mut SecureStream, bytes: &[u8]) -> io::Result<(
     stream.flush().await
 }
 
+/// Which of these slots are still about to move to the other node, in the same move as when its copy of them began.
+/// `leaving`: all slots that are about to move there, and since which change.
+fn still_to_go<'a>(
+    wants: &'a Wants,
+    leaving: &'a BTreeMap<u16, u64>,
+) -> impl Iterator<Item = u16> + 'a {
+    let is_good_for = move |slot: u16, since: u64| match wants {
+        Wants::Everything => false,
+        Wants::Slots { slots, as_of } => slots.has(slot) && since <= *as_of,
+    };
+    let its = leaving.iter().map(|(&slot, &since)| (slot, since));
+    its.filter(move |&(slot, since)| is_good_for(slot, since))
+        .map(|(slot, _)| slot)
+}
+
 /// Which of the keys of this shard the other one wants, if that is not all of them.
 fn wanted_by(hello: &Hello, pairing: Pairing) -> Option<Wanted> {
     let (target, targets) = (hello.preamble.target, hello.preamble.targets);
@@ -461,7 +517,7 @@ fn wanted_by(hello: &Hello, pairing: Pairing) -> Option<Wanted> {
     match &hello.wants {
         Wants::Everything if pairing.targets_of_each() == 1 => None,
         Wants::Everything => Some(Wanted::new(move |key| is_its_own(key_slot(key)))),
-        Wants::Slots(slots) => {
+        Wants::Slots { slots, .. } => {
             let slots = slots.clone();
             Some(Wanted::new(move |key| {
                 let slot = key_slot(key);
@@ -471,12 +527,58 @@ fn wanted_by(hello: &Hello, pairing: Pairing) -> Option<Wanted> {
     }
 }
 
+/// Here everybody on this node can see how far the other shard is.
+enum Progress {
+    Replica(Link),
+    /// Its node is about to get some slots.
+    Slots(SlotLink),
+}
+
+impl Progress {
+    /// For the shard `index` of this node and the one that has said `hello`.
+    fn of(replication: &Arc<Replication>, hello: &Hello, pairing: Pairing, index: u32) -> Self {
+        let (node, shards) = (&hello.node, (index, hello.preamble.target));
+        match &hello.wants {
+            Wants::Everything => {
+                Progress::Replica(replication.link_to_replica(node, pairing, shards))
+            }
+            Wants::Slots { slots, as_of } => {
+                let its = (slots.clone(), *as_of);
+                Progress::Slots(replication.link_to_destination(node, pairing, shards, its))
+            }
+        }
+    }
+
+    /// The other shard gets everything from scratch.
+    fn begin(&self) {
+        // The one for slots is always new.
+        if let Progress::Replica(link) = self {
+            link.begin();
+        }
+    }
+
+    /// The other shard has everything up to the change `position`, which was the last one at the time `at`.
+    fn complete(&self, position: u64, at: Monotonic) {
+        match self {
+            Progress::Replica(link) => link.complete(position, at),
+            Progress::Slots(link) => link.complete(position, at),
+        }
+    }
+
+    /// The other shard has said this now.
+    fn heard(&self, ack: Ack, now: Monotonic) {
+        match self {
+            Progress::Replica(link) => link.heard(now),
+            Progress::Slots(link) => link.set_left(ack.left),
+        }
+    }
+}
+
 /// A connection to a shard that gets the data of this one.
 struct Service {
     source: Source,
     session: Rc<Session>,
-    /// If the other node is a replica, everybody can see here how far it is.
-    link: Option<Link>,
+    progress: Progress,
     /// How long the clients of this shard had to wait for the current unit.
     work: Cell<Duration>,
 }
@@ -541,9 +643,7 @@ impl Service {
         loop {
             in_time(SILENCE, reader.read_exact(&mut bytes)).await?;
             let ack = Ack::from_bytes(bytes).ok_or_else(unknown)?;
-            if let Some(link) = &self.link {
-                link.heard(self.now());
-            }
+            self.progress.heard(ack, self.now());
             acks.send_replace(ack);
             // This counts even if the connection breaks now, so `send_units` hears of it before anything else is read.
             yield_now().await;
@@ -554,6 +654,10 @@ impl Service {
     async fn look_after_it(&self) -> io::Result<Infallible> {
         loop {
             sleep(SIGN_OF_LIFE).await;
+            if self.source.may_have_moved(&self.session.hello) {
+                // This connection is still good for one thing: here that node says that it knows of it.
+                continue;
+            }
             let checked = self.source.check_again(&self.session.hello);
             checked.map_err(io::Error::other)?;
         }
@@ -576,11 +680,9 @@ impl Service {
                 }
             }
             self.session.note_arrival(position, at);
-            if let Some(link) = &self.link {
-                link.complete(position, at);
-                self.source.replication.tell_waiting();
-            }
-            self.wait_for_news(position).await;
+            self.progress.complete(position, at);
+            self.source.replication.tell_waiting();
+            self.wait_for_news(position, at).await;
         }
     }
 
@@ -615,6 +717,13 @@ impl Service {
                 changed,
             } = news.ok_or_else(|| io::Error::other("the data of this shard was replaced"))?;
             let mut piece = Vec::new();
+            if !emptied.is_empty() && self.has_given_some() {
+                // The other shard might not know yet which ones, and would remove their keys, too.
+                self.session.note_loss();
+                return Err(io::Error::other(
+                    "some of the slots have moved, and the copy of the others begins again",
+                ));
+            }
             for &db in &emptied {
                 wire::emptied(&mut piece, db);
             }
@@ -622,7 +731,7 @@ impl Service {
             let mut keys = changed.iter();
             if let Some(table) = table {
                 drop(turn.take());
-                self.session.note_table();
+                self.session.note_loss();
                 out.send(take(&mut piece)).await?;
                 out.send_table(table).await?;
             } else {
@@ -651,6 +760,27 @@ impl Service {
                 }
                 yield_now().await;
             }
+        }
+    }
+
+    /// Whether the other node has got some of the slots that this copy was for, or they do not move there after all.
+    fn has_given_some(&self) -> bool {
+        let Hello { node, wants, .. } = &self.session.hello;
+        match wants {
+            Wants::Everything => false,
+            Wants::Slots { slots, .. } => {
+                let leaving = self.source.map.departures_to(node);
+                !still_to_go(wants, &leaving).eq(slots.iter())
+            }
+        }
+    }
+
+    /// Whether the other shard has to hear what happens to `key`. If its slot has moved, this node still has the key for a
+    /// while, but what it does with it is nothing to the new owner.
+    fn is_to_be_told(&self, key: &[u8]) -> bool {
+        match self.session.hello.wants {
+            Wants::Everything => true,
+            Wants::Slots { .. } => self.source.map.owns(key_slot(key)),
         }
     }
 
@@ -695,6 +825,7 @@ impl Service {
                 break true;
             };
             match store.peek(db, key) {
+                _ if !self.is_to_be_told(key) => {}
                 Some(entry) if !entry.is_expired(now) => wire::put(piece, db, entry)?,
                 _ => wire::gone(piece, db, key),
             }
@@ -703,15 +834,16 @@ impl Service {
         Ok(is_all)
     }
 
-    /// Wait until the next unit makes sense. The other shard has everything up to the change `position`.
-    async fn wait_for_news(&self, position: u64) {
+    /// Wait until the next unit makes sense. The other shard has everything up to the change `position`, which was the last
+    /// one at the time `at`.
+    async fn wait_for_news(&self, position: u64, at: Monotonic) {
         let shard = self.source.index as usize;
         let replication = &self.source.replication;
         // Clients get at least ten times as much time as this, unless one of them waits for just that.
         let pause = 10 * self.work.take();
         let pause = pause.clamp(Duration::from_millis(1), Duration::from_millis(100));
         let hurry = replication.hurry();
-        if !replication.is_waited_for(shard, position) {
+        if !replication.is_waited_for(shard, position, at) {
             tokio::select! {
                 () = sleep(pause) => {}
                 () = hurry => {}
@@ -720,7 +852,7 @@ impl Service {
         let mut next = pin!(sleep(SIGN_OF_LIFE));
         loop {
             let hurry = replication.hurry();
-            if replication.is_waited_for(shard, position) {
+            if replication.is_waited_for(shard, position, at) {
                 return;
             }
             let news = poll_fn(|context| {
@@ -896,6 +1028,7 @@ pub(super) mod tests {
     use ironcache_repl::status::Point;
     use ironcache_repl::wire::{Change, Decoder, Message};
     use ironcache_server::RaftHandle;
+    use ironcache_storage::Keyspace as _;
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
     use tokio::sync::Semaphore;
@@ -915,6 +1048,8 @@ pub(super) mod tests {
         position: u64,
         /// What time it is, as it has said on this connection.
         time: Monotonic,
+        /// How many slots are still about to move to its node, as far as that one knows.
+        pub(crate) left: u32,
     }
 
     /// Connect with the only shard of this node, and begin with these words.
@@ -979,7 +1114,15 @@ pub(super) mod tests {
                 news: Vec::new(),
                 position: 0,
                 time: Monotonic::ZERO,
+                left: 0,
             }
+        }
+
+        /// It gets only these slots, which are about to move to its node, in moves with numbers up to `as_of`.
+        pub(crate) fn wants(mut self, slots: &[u16], as_of: u64) -> Self {
+            let slots = slots.iter().copied().collect();
+            self.hello.wants = Wants::Slots { slots, as_of };
+            self
         }
 
         /// Connect with the shard. It says whether it goes on with the session, or why there is nothing to get.
@@ -1019,7 +1162,12 @@ pub(super) mod tests {
 
         /// Take what comes next. Whether that was the end of a unit: nobody tells the shard that it has arrived.
         pub(crate) async fn take_next(&mut self) -> bool {
-            match self.message().await.expect("the connection is closed") {
+            let message = self.message().await;
+            self.take(message.expect("the connection is closed"))
+        }
+
+        fn take(&mut self, message: Message) -> bool {
+            match message {
                 Message::Change(change) => {
                     self.change(change);
                     false
@@ -1067,8 +1215,10 @@ pub(super) mod tests {
             let ack = Ack {
                 position: self.position,
                 time: self.time,
+                left: self.left,
             };
-            stream.write_all(&ack.to_bytes()).await.unwrap();
+            // If the connection is closed, that is clear from what comes next.
+            let _ = stream.write_all(&ack.to_bytes()).await;
             let mut news = take(&mut self.news);
             news.sort_unstable();
             news
@@ -1084,14 +1234,20 @@ pub(super) mod tests {
             }
         }
 
-        /// Take one unit after the other until this is so.
-        async fn go_on_until(&mut self, is_so: impl Fn() -> bool) {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = until(&is_so) => return,
-                    _ = self.unit() => {}
+        /// Take one unit after the other until this is so. It does not matter if the shard closes the connection.
+        pub(crate) async fn go_on_until(&mut self, is_so: impl Fn() -> bool) {
+            let goes_on = async {
+                while let Some(message) = self.message().await {
+                    if self.take(message) {
+                        self.confirm().await;
+                    }
                 }
+                pending::<()>().await;
+            };
+            tokio::select! {
+                biased;
+                () = until(&is_so) => {}
+                () = goes_on => {}
             }
         }
 
@@ -1388,30 +1544,123 @@ pub(super) mod tests {
             for command in ["SET a 1", "SET b 1", "SET c 1", "SET d 1"] {
                 send(&ctx, command);
             }
-            let slots = |slots: &[u16]| Wants::Slots(slots.iter().copied().collect());
+            let slots = |slots: &[u16], as_of| Wants::Slots {
+                slots: slots.iter().copied().collect(),
+                as_of,
+            };
             let mut target = Target::new(&ctx, 0, 1);
-            target.hello.wants = slots(&[3300, 15495]);
+            target.hello.wants = slots(&[3300, 15495], 7);
+            // Nobody gets slots that are not about to move there.
+            let map = ctx.cluster.clone().unwrap();
+            let why = "as far as this node knows, not all of these slots are about to move there";
+            assert_eq!(target.connect().await, Err(why.to_owned()));
+            map.give_slots(&[0], REPLICA).unwrap();
+            map.set_committed_epoch(5);
+            map.move_slots(&[3300], None, REPLICA).unwrap();
+            assert_eq!(target.connect().await, Err(why.to_owned()));
+            map.set_committed_epoch(7);
+            map.move_slots(&[15495], None, REPLICA).unwrap();
             assert_eq!(target.connect().await, Ok(false));
             assert_eq!(target.unit().await, ["0 a", "0 b"]);
             let replication = ctx.replication.as_ref().unwrap();
             assert!(replication.replicas().is_empty(), "it is no replica");
 
-            // One of them has moved.
-            let map = ctx.cluster.clone().unwrap();
+            // One of them has moved. What this node does with its keys from now on is nothing to the new owner.
             map.give_slots(&[15495], REPLICA).unwrap();
-            for command in ["SET b 2", "SET c 2"] {
+            for command in ["DEL a", "SET b 2", "SET c 2"] {
                 send(&ctx, command);
             }
             assert_eq!(target.changes().await, ["0 b"]);
-            let why = "this node does not have all of these slots";
             assert_eq!(target.connect().await, Err(why.to_owned()));
-            target.hello.wants = slots(&[3300]);
+            target.hello.wants = slots(&[3300], 7);
             assert_eq!(target.connect().await, Ok(true));
 
-            // This was the last one, so nobody will come back.
+            // This was the last one, so nobody will come back. But at a switch the other node has to say that it knows it.
+            replication.unsettle([3300].into_iter().collect());
             map.give_slots(&[3300], REPLICA).unwrap();
+            // If nothing is new, there is a unit every second.
+            for _ in 0..3 {
+                target.unit().await;
+            }
+            replication.settle();
             while target.message().await.is_some() {}
             until(|| SESSIONS.with_borrow(Vec::is_empty)).await;
+        });
+    }
+
+    /// A shard of the other node can have several copies here, each for the slots that began to move at about the same time.
+    #[test]
+    fn a_copy_of_slots_is_good_for_nothing_else() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            for command in ["SET a 1", "SET b 1", "SET c 1"] {
+                send(&ctx, command);
+            }
+            let (a, b, c) = (15495, 3300, 7365);
+            let map = ctx.cluster.clone().unwrap();
+            map.give_slots(&[0], REPLICA).unwrap();
+            let begin = |slots: &[u16], since| {
+                map.set_committed_epoch(since);
+                map.move_slots(slots, None, REPLICA).unwrap();
+            };
+            begin(&[a], 5);
+            let mut first = Target::new(&ctx, 0, 1).wants(&[a], 5);
+            assert_eq!(first.connect().await, Ok(false));
+            assert_eq!(first.unit().await, ["0 a"]);
+            first.confirm().await;
+
+            // The next one has nothing to do with it.
+            begin(&[b, c], 6);
+            let mut second = Target::new(&ctx, 0, 1).wants(&[b], 6);
+            assert_eq!(second.connect().await, Ok(false));
+            assert_eq!(second.unit().await, ["0 b"]);
+            second.confirm().await;
+            send(&ctx, "SET a 2");
+            assert_eq!(first.changes().await, ["0 a"]);
+
+            // Nobody has sent the keys of the other slot in this session.
+            let mut second = second.wants(&[b, c], 6);
+            assert_eq!(second.connect().await, Ok(false));
+            assert_eq!(second.unit().await, ["0 b", "0 c"]);
+            second.confirm().await;
+
+            // Somebody calls one of them off and begins again. In between, the other node did not listen.
+            map.keep_slots(&[c]);
+            begin(&[c], 8);
+            let mut second = second.wants(&[b, c], 6);
+            let why = "as far as this node knows, not all of these slots are about to move there";
+            assert_eq!(second.connect().await, Err(why.to_owned()));
+            let mut second = second.wants(&[b, c], 8);
+            assert_eq!(second.connect().await, Ok(false));
+            assert_eq!(second.unit().await, ["0 b", "0 c"]);
+        });
+    }
+
+    /// Until the other node has heard that a slot is there, it takes the word of this one for its keys.
+    #[test]
+    fn nobody_empties_a_slot_that_has_moved() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let map = ctx.cluster.clone().unwrap();
+            map.give_slots(&[0], REPLICA).unwrap();
+            map.set_committed_epoch(7);
+            map.move_slots(&[3300, 15495], None, REPLICA).unwrap();
+            let empty = || this_shards_store(&ctx).borrow_mut().flush_db(0);
+            for command in ["SET a 1", "SET b 1"] {
+                send(&ctx, command);
+            }
+            let mut target = Target::new(&ctx, 0, 1).wants(&[3300, 15495], 7);
+            assert_eq!(target.connect().await, Ok(false));
+            assert_eq!(target.unit().await, ["0 a", "0 b"]);
+            empty();
+            send(&ctx, "SET a 2");
+            assert_eq!(target.changes().await, ["0 a", "0 is empty"]);
+
+            map.give_slots(&[15495], REPLICA).unwrap();
+            empty();
+            while target.message().await.is_some() {}
+            // It still has to hear that nothing is left of the other one.
+            let mut target = target.wants(&[3300], 7);
+            assert_eq!(target.connect().await, Ok(false));
+            assert!(target.unit().await.is_empty());
         });
     }
 
@@ -1562,11 +1811,12 @@ pub(super) mod tests {
         let expected = "as far as aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa knows, the other node is not its replica";
         assert_eq!(another, expected);
 
-        let one_slot = |hello: &mut Hello| hello.wants = Wants::Slots([5].into_iter().collect());
-        assert_eq!(says(one_slot), "");
-        map.clear_slot_owner(5);
-        let gone = "this node does not have all of these slots";
-        assert_eq!(says(one_slot), gone);
+        let one_slot = |hello: &mut Hello| {
+            let slots = [5].into_iter().collect();
+            hello.wants = Wants::Slots { slots, as_of: 0 };
+        };
+        let expected = "as far as this node knows, not all of these slots are about to move there";
+        assert_eq!(says(one_slot), expected);
         assert_eq!(says(|_| ()), "");
         map.fail_over(PRIMARY, REPLICA, None).unwrap();
         let expected = "this node is a replica of bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb itself";

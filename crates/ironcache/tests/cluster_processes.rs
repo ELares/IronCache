@@ -1507,6 +1507,84 @@ fn a_replica_takes_over_from_a_primary_whose_shards_say_nothing() {
     a_replica_takes_over("busy", Trouble::Busy);
 }
 
+/// Write [`COUNT`] keys that are all in the slot of the key `tag`. They have the same value.
+async fn fill(client: &mut Client, tag: &str, value: usize) {
+    let commands = (0..COUNT).map(|n| format!("SET {{{tag}}}:{n} {value}"));
+    client.send(commands).await;
+    for _ in 0..COUNT {
+        assert_eq!(client.reply().await, "+OK");
+    }
+}
+
+/// Check that this node has them.
+async fn check_filled(cluster: &Processes, node: usize, tag: &str, value: usize) {
+    let mut client = cluster.nodes[node].client().await;
+    let commands = (0..COUNT).map(|n| format!("GET {{{tag}}}:{n}"));
+    client.send(commands).await;
+    for _ in 0..COUNT {
+        assert_eq!(client.reply().await, format!("${value}"));
+    }
+}
+
+/// Until the new node has all of a slot, the old one goes on with it, whatever happens to either of them.
+#[test]
+fn slots_arrive_although_a_node_was_gone_in_the_meantime() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(2, ALL), (3, &[]), (1, &[])];
+        let mut cluster = Processes::new("arrivals", "", nodes);
+        cluster.start().await;
+        let mut client = cluster.nodes[0].client().await;
+        // Their slots are 15495, 3300 and 7365.
+        for tag in ["a", "b", "c"] {
+            fill(&mut client, tag, 1).await;
+        }
+        let moves = |slot: u16, to| format!("CLUSTER SETSLOT {slot} MIGRATING {}", id(to));
+
+        // The new node says nothing at the moment. Nobody has to wait for it, and one slot stays after all.
+        cluster.nodes[1].freeze();
+        for slot in [3300, 15495] {
+            change(&mut client, moves(slot, 1)).await;
+        }
+        let expected = "0 has 0-16383 [3300->-1] [15495->-1], 1 has nothing, 2 has nothing";
+        assert_eq!(view(&mut client).await, expected);
+        for tag in ["a", "b"] {
+            fill(&mut client, tag, 2).await;
+        }
+        change(&mut client, "CLUSTER SETSLOT 3300 STABLE").await;
+        cluster.nodes[1].kill();
+        cluster.nodes[1].start();
+        let expected = "0 has 0-15494 15496-16383, 1 has 15495, 2 has nothing";
+        cluster.until(expected).await;
+        check_filled(&cluster, 1, "a", 2).await;
+
+        // The old node crashes, and comes back with what it has saved.
+        assert_eq!(client.ask("SAVE").await, "+OK");
+        cluster.nodes[1].freeze();
+        change(&mut client, moves(7365, 1)).await;
+        drop(client);
+        cluster.nodes[0].kill();
+        cluster.nodes[0].start();
+        cluster.nodes[1].thaw();
+        let expected = "0 has 0-7364 7366-15494 15496-16383, 1 has 7365 15495, 2 has nothing";
+        cluster.until(expected).await;
+        check_filled(&cluster, 1, "c", 1).await;
+        check_filled(&cluster, 0, "b", 2).await;
+
+        // Somebody stops them as usual, first the new node, and then the old one.
+        for (slot, from, stops) in [(3300, 0, 2), (15495, 1, 1)] {
+            change(&mut cluster.nodes[from].client().await, moves(slot, 2)).await;
+            cluster.nodes[stops].stop();
+            cluster.nodes[stops].start();
+        }
+        let expected =
+            "0 has 0-3299 3301-7364 7366-15494 15496-16383, 1 has 7365, 2 has 3300 15495";
+        cluster.until(expected).await;
+        for tag in ["a", "b"] {
+            check_filled(&cluster, 2, tag, 2).await;
+        }
+    });
+}
+
 /// The others may have replaced it, and it could not hear of that. In this test they have not, so it goes on later.
 #[test]
 fn a_primary_that_hears_nothing_from_the_others_stops_until_they_are_back() {

@@ -187,8 +187,9 @@ Specs added as the M1 milestone progresses.
   compression decision model (offline table, zero per-request model calls) (#92).
 - [DISTRIBUTION.md](DISTRIBUTION.md): the single-node to multi-node distribution
   staircase umbrella binding ADR-0011/0012/0025/0026 (#68).
-- [MIGRATION.md](MIGRATION.md): atomic, snapshot-streamed online slot migration
-  without write freeze (single Raft SETSLOT flip, fence cutover) (#75).
+- [MIGRATION.md](MIGRATION.md): the first design for moving slots without a write freeze
+  (single Raft SETSLOT flip, fence cutover) (#75). What is built is in REPLICATION.md, and
+  in ADR-0046.
 - [REPLICATION.md](REPLICATION.md): how a replica copies its primary, shard by shard:
   it gets what has changed, not a log of writes. Also failover, and what can be lost (#77).
 - [REBALANCING.md](REBALANCING.md): rebalancing policy and orchestration (trigger,
