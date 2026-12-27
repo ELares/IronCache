@@ -13,12 +13,14 @@
 //!   what the nodes have agreed on. It also notices that a primary is gone.
 //! - [`import`] does the same for slots that are about to move to this node.
 //! - [`comeback`] is about a primary that was started again. It asks its replicas for newer data before it serves.
+//! - [`asking`] is how nodes find out what others have of a primary.
 //! - [`contact`] is about a primary that is cut off from the rest of the cluster. It gives up, so that one of its
 //!   replicas can take its place.
 //! - [`hand_over`] is what the two do if a replica takes the place of its primary because somebody wants that.
 //! - [`leave`] is about a primary that is about to stop. It gives its place to a replica first.
 //! - [`serving`] says what clients can do on a replica, and whether it has everything.
 
+mod asking;
 mod comeback;
 mod contact;
 mod control;
@@ -47,7 +49,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ironcache_cluster::{NodeEntry, SlotMap};
-use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
+use ironcache_clusterbus::{BusError, ClusterSecurity, PeerEndpoint};
 use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_repl::status::Replication;
@@ -236,12 +238,30 @@ async fn dial(
 ) -> io::Result<SecureStream> {
     let endpoint = PeerEndpoint::new(node.host.clone(), listener::port_for(node.port));
     let connected = endpoint.connect(&TokioRuntime::new()).await;
-    let mut tcp = connected.map_err(|why| io::Error::other(why.to_string()))?;
+    let mut tcp = connected.map_err(|why| not_reached(&why))?;
     tcp.write_all(&preamble.to_bytes()).await?;
     match security {
         Some(security) => security.dial(tcp).await,
         None => Ok(SecureStream::plain(tcp)),
     }
+}
+
+/// Why there is no connection to a node. If nobody listens at any of its addresses, this has the kind
+/// [`ConnectionRefused`](io::ErrorKind::ConnectionRefused): then its server is not running.
+fn not_reached(why: &BusError<io::Error>) -> io::Error {
+    let refused = io::ErrorKind::ConnectionRefused;
+    let is_refused =
+        |why: &BusError<io::Error>| matches!(why, BusError::Io(e) if e.kind() == refused);
+    let is_nobody_there = match why {
+        BusError::Unreachable(failed) => failed.iter().all(|(_, why)| is_refused(why)),
+        _ => false,
+    };
+    let kind = if is_nobody_there {
+        refused
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(kind, why.to_string())
 }
 
 /// Read something that begins with its length.

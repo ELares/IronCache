@@ -32,6 +32,16 @@ pub struct Point {
     pub position: u64,
 }
 
+impl Point {
+    /// Of two copies of the same node, the one with the greater newness is newer. What the last run with which the node has
+    /// served has left behind is newer than everything from the runs before, because each of them began with the best that
+    /// there was.
+    #[must_use]
+    pub fn newness(self, last_run: Option<u64>) -> (bool, u64, u64) {
+        (Some(self.run) == last_run, self.run, self.position)
+    }
+}
+
 /// The number of a run of a node that begins `millis` milliseconds after the beginning of 1970. That of a later run is
 /// greater, and `random` sees to it that no other one has the same, whatever somebody does to the clock.
 #[must_use]

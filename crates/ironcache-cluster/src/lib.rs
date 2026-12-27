@@ -1123,6 +1123,21 @@ impl SlotMap {
         Some(table.nodes[primary].id.clone())
     }
 
+    /// The replicas of the node `node_id`. One that is known under two ids is there with both.
+    #[must_use]
+    pub fn replicas_of(&self, node_id: &str) -> Vec<NodeEntry> {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let Some(node) = table.position(node_id) else {
+            return Vec::new();
+        };
+        let nodes = table.nodes.iter().enumerate();
+        let replicas = nodes.filter(|&(other, _)| {
+            let primary = table.primary_of(other);
+            primary.is_some_and(|primary| table.is_same(primary, node))
+        });
+        replicas.map(|(_, replica)| replica.clone()).collect()
+    }
+
     /// The run with which the primary `node_id` serves its clients: `None` as long as it has not said so
     /// ([`Self::serves`]), and for a node without replicas.
     #[must_use]
@@ -3300,7 +3315,23 @@ mod tests {
 
     /// The primary of each of these nodes, as `CLUSTER NODES` shows it.
     fn primaries(map: &SlotMap) -> [String; 4] {
-        [ID0, ID1, ID2, ID3].map(|id| map.primary_of(id).map_or("-".to_owned(), String::from))
+        let nodes = [ID0, ID1, ID2, ID3];
+        for node in nodes {
+            // It looks the same from the other side.
+            let is_its = |id: &&str| map.primary_of(id).as_deref() == Some(node);
+            let its: Vec<&str> = nodes.into_iter().filter(is_its).collect();
+            assert_eq!(replicas_of(map, node), its);
+        }
+        nodes.map(|id| map.primary_of(id).map_or("-".to_owned(), String::from))
+    }
+
+    /// The ids of the replicas of a node.
+    fn replicas_of(map: &SlotMap, node: &str) -> Vec<String> {
+        let replicas = map.replicas_of(node).into_iter();
+        let mut ids: Vec<String> = replicas.map(|replica| replica.id.into()).collect();
+        // Every node has itself in front.
+        ids.sort_unstable();
+        ids
     }
 
     #[test]
@@ -3672,6 +3703,9 @@ mod tests {
 
         // This node is a replica, whichever of its ids the order named, and copies both parts.
         assert_eq!(map.my_primary().unwrap().id.as_ref(), ID1);
+        for primary in [ID1, MADE_UP_1] {
+            assert_eq!(replicas_of(&map, primary), [ID0, MADE_UP_0]);
+        }
         assert!(map.copies(5) && map.copies(6));
         let refused = |node: &str, primary: &str| map.set_primary(node, primary).unwrap_err();
         assert_eq!(refused(ID1, MADE_UP_1), SlotMutError::ReplicateSelf);
