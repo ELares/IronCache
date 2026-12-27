@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ironcache_cluster::NodeEntry;
+use ironcache_config::Config;
 use ironcache_env::Monotonic;
 use ironcache_raft::{Claim, ConfigCmd, ProposeOutcome};
 use ironcache_repl::status::Point;
@@ -95,9 +96,8 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
     let mut quiet = Quiet::new();
     // It asks them while its primary says nothing.
     let mut others = None;
+    let mut logged = Logged::default();
     let mut next_attempt = replication.now();
-    // What the log says about this silence already.
-    let (mut says_why, mut says_why_not) = (None, false);
     loop {
         sleep(LOOK).await;
         let now = replication.now();
@@ -110,10 +110,7 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
             continue;
         };
         let run = shard.map.run_of(&primary.id);
-        let limits = Limits {
-            silence: shard.map.patience_of(&primary.id),
-            lag: boot.replica_max_lag,
-        };
+        let limits = Limits::new(boot, shard.map.patience_of(&primary.id));
         let own = replication.own(role.number);
         let ahead = if quiet.lasted + IN_GOOD_TIME < limits.silence {
             others = None;
@@ -126,71 +123,120 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
         let missing = ahead.as_ref().map_or(0, |ahead| ahead.changes);
         let seen = own.map(|copy| Seen {
             silence: copy.silence(now),
-            lag: copy.age(now).map(|_| copy.lag().max(missing)),
+            age: copy.age(now),
+            lag: copy.lag().max(missing),
         });
         let has_leader = raft.leader_id().is_some();
         let whom = (role.number, run);
         let is_too_long = quiet.is_too_long(now, whom, seen, has_leader, limits);
         if quiet.lasted < limits.silence {
-            (says_why, says_why_not) = (None, false);
+            logged = Logged::default();
         }
-        if !is_too_long || now < next_attempt || replication.is_leaving() {
+        // For so long nobody else has heard from the primary either.
+        let silence = raft.silence_of(&primary.id);
+        let age = seen.and_then(|seen| seen.age);
+        let Some((age, silence)) = age.zip(silence).filter(|_| is_too_long) else {
             continue;
-        }
-        let claim = Claim {
-            others_first: ahead.is_some(),
         };
-        let seconds = quiet.lasted.as_secs();
-        if says_why.replace(claim) != Some(claim) {
-            say_why(&primary, seconds, ahead);
-        }
-        let take_over = ConfigCmd::FailOver {
-            from: primary.id.clone().into(),
-            to: shard.map.me().id.into(),
-            run,
-            on_its_own: Some(claim),
-        };
-        // If the others do not agree, there is another attempt.
-        let mut pause = NEXT_ATTEMPT;
-        if let ProposeOutcome::TooEarly(left) = raft.propose(take_over).await {
-            // The node that leads the cluster has heard from the primary a little later than this one, or it does not
-            // lead for long enough to tell. But that is not so for ever.
-            pause = pause.min(left);
-            // Otherwise it only waits for the other replica.
-            let is_there = left > claim.extra_time(limits.silence);
-            let is_long = quiet.lasted >= limits.silence.saturating_mul(2);
-            if is_there && is_long && !replace(&mut says_why_not, true) {
-                tracing::warn!(
-                    node = %primary.id,
-                    seconds,
-                    "ironcache: the others still hear from the primary, so this replica does not take its place. Only \
-                     the connection between these two seems to be broken"
-                );
+        let next = limits.next(quiet.lasted, silence, age, ahead.is_some());
+        match next {
+            _ if replication.is_leaving() => {}
+            Next::Wait => {}
+            Next::OthersHearIt { is_too_old } => {
+                logged.others_hear_it(&primary, quiet.lasted, is_too_old);
+            }
+            Next::IsTooOld => logged.is_too_old(&primary, age.saturating_sub(silence)),
+            Next::Claim(_) if now < next_attempt => {}
+            Next::Claim(claim) => {
+                logged.claims(claim, &primary, quiet.lasted, ahead);
+                let take_over = ConfigCmd::FailOver {
+                    from: primary.id.into(),
+                    to: shard.map.me().id.into(),
+                    run,
+                    on_its_own: Some(claim),
+                };
+                // If the others do not agree, there is another attempt.
+                let mut pause = NEXT_ATTEMPT;
+                if let ProposeOutcome::TooEarly(left) = raft.propose(take_over).await {
+                    // The node that leads the cluster has heard from the primary a little later than this one, or it
+                    // does not lead for long enough to tell, or it waits for another replica.
+                    pause = pause.min(left);
+                }
+                next_attempt = replication.now().saturating_add(pause);
             }
         }
-        next_attempt = replication.now().saturating_add(pause);
     }
 }
 
-/// The log says that this replica wants the place of its primary.
-fn say_why(primary: &NodeEntry, seconds: u64, ahead: Option<Ahead>) {
-    let node = &primary.id;
-    if let Some(Ahead { replica, changes }) = ahead {
-        let changes = Some(changes).filter(|&changes| changes < u64::MAX);
-        tracing::warn!(
-            %node,
-            seconds,
-            %replica,
-            changes,
-            "ironcache: the primary has not said anything for too long. Another replica has a newer copy than this one, \
-             so this one only takes its place if that one does not"
-        );
-    } else {
-        tracing::warn!(
-            %node,
-            seconds,
-            "ironcache: the primary has not said anything for too long, so this replica wants to take its place"
-        );
+/// What the log says already about the silence of the primary. It says everything only once.
+#[derive(Debug, Default)]
+struct Logged {
+    claim: Option<Claim>,
+    /// Whether the copy was too old by then.
+    others_hear_it: Option<bool>,
+    is_too_old: bool,
+}
+
+impl Logged {
+    /// This replica wants the place of its primary. It says why, and again only if that changes.
+    fn claims(&mut self, claim: Claim, primary: &NodeEntry, quiet: Duration, ahead: Option<Ahead>) {
+        if self.claim.replace(claim) == Some(claim) {
+            return;
+        }
+        let (node, seconds) = (&primary.id, quiet.as_secs());
+        if let Some(Ahead { replica, changes }) = ahead {
+            let changes = Some(changes).filter(|&changes| changes < u64::MAX);
+            tracing::warn!(
+                %node,
+                seconds,
+                %replica,
+                changes,
+                "ironcache: the primary has not said anything for too long. Another replica has a newer copy than this \
+                 one, so this one only takes its place if that one does not"
+            );
+        } else {
+            tracing::warn!(
+                %node,
+                seconds,
+                "ironcache: the primary has not said anything for too long, so this replica wants to take its place"
+            );
+        }
+    }
+
+    /// Only this node does not hear from the primary.
+    fn others_hear_it(&mut self, primary: &NodeEntry, quiet: Duration, is_too_old: bool) {
+        if self.others_hear_it.replace(is_too_old) == Some(is_too_old) {
+            return;
+        }
+        let (node, seconds) = (&primary.id, quiet.as_secs());
+        if is_too_old {
+            tracing::warn!(
+                %node,
+                seconds,
+                "ironcache: the others still hear from the primary, but this replica has not got anything from it for so \
+                 long that it does not take its place on its own any more. Only the connection between these two seems to \
+                 be broken"
+            );
+        } else {
+            tracing::warn!(
+                %node,
+                seconds,
+                "ironcache: the others still hear from the primary, so this replica does not take its place. Only the \
+                 connection between these two seems to be broken"
+            );
+        }
+    }
+
+    /// The primary is gone, and the copy was so old by then.
+    fn is_too_old(&mut self, primary: &NodeEntry, age: Duration) {
+        if !replace(&mut self.is_too_old, true) {
+            tracing::error!(
+                node = %primary.id,
+                seconds = age.as_secs(),
+                "ironcache: the primary is gone, but it had gone on for too long without this replica, so this one does \
+                 not take its place on its own. If its old copy is better than none, send it CLUSTER FAILOVER FORCE"
+            );
+        }
     }
 }
 
@@ -245,8 +291,10 @@ fn missing(own: Option<Point>, other: Point, run: Option<u64>) -> u64 {
 struct Seen {
     /// Nothing has come from it for so long.
     silence: Duration,
-    /// So many changes are missing in the copy. `None`: it is not complete.
-    lag: Option<u64>,
+    /// So long ago the copy had everything. `None`: it is not complete.
+    age: Option<Duration>,
+    /// So many changes are missing in it.
+    lag: u64,
 }
 
 /// When a replica takes the place of its primary.
@@ -256,6 +304,59 @@ struct Limits {
     silence: Duration,
     /// Its copy lacks no more changes than this. 0: that does not matter.
     lag: u64,
+    /// The copy was not older than this when the primary was last well.
+    age: Duration,
+}
+
+/// What a replica does that has not heard from its primary for too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// It wants to take its place.
+    Claim(Claim),
+    /// Only this node does not hear from the primary. If that one fails now, the copy may be too old for its place.
+    OthersHearIt { is_too_old: bool },
+    /// The primary is gone, and nobody else has taken its place either. But the copy is too old for that.
+    IsTooOld,
+    /// Nothing yet.
+    Wait,
+}
+
+impl Limits {
+    /// `patience` is that of the primary.
+    fn new(boot: &Config, patience: Duration) -> Self {
+        let age = match boot.failover_max_age_secs {
+            0 => Duration::MAX,
+            seconds => Duration::from_secs(seconds).max(patience),
+        };
+        Limits {
+            silence: patience,
+            lag: boot.replica_max_lag,
+            age,
+        }
+    }
+
+    /// What a replica does with a copy that is so old, if it has heard nothing from its primary for `quiet`, and nobody
+    /// else for `silence`. Another replica may have a newer copy.
+    fn next(self, quiet: Duration, silence: Duration, age: Duration, others_first: bool) -> Next {
+        // What the primary has done since is lost if this replica takes its place.
+        let is_too_old = age.saturating_sub(silence) > self.age;
+        if silence.saturating_add(IN_GOOD_TIME) < self.silence {
+            // The others would not agree. But it may have failed just now.
+            let is_long = is_too_old || quiet >= self.silence.saturating_mul(2);
+            if is_long {
+                Next::OthersHearIt { is_too_old }
+            } else {
+                Next::Wait
+            }
+        } else if !is_too_old {
+            Next::Claim(Claim { others_first })
+        } else {
+            // Another replica takes its place, if there is one with a newer copy.
+            let last = Claim { others_first: true }.extra_time(self.silence);
+            let is_over = silence > self.silence.saturating_add(last);
+            if is_over { Next::IsTooOld } else { Next::Wait }
+        }
+    }
 }
 
 /// Whom a replica waits for: the number of its role, and the run with which its primary serves, as far as it knows.
@@ -304,8 +405,12 @@ impl Quiet {
         } else if has_leader {
             self.lasted += since.min(2 * LOOK);
         }
-        let is_close = |lag| limits.lag == 0 || lag <= limits.lag;
-        has_leader && self.lasted >= limits.silence && seen.lag.is_some_and(is_close)
+        if since > IN_GOOD_TIME {
+            // This node stood still, and what the other replicas have said is old by now. It has to ask them once more.
+            self.lasted = (self.lasted).min(limits.silence.saturating_sub(IN_GOOD_TIME));
+        }
+        let is_close = limits.lag == 0 || seen.lag <= limits.lag;
+        has_leader && self.lasted >= limits.silence && seen.age.is_some() && is_close
     }
 }
 
@@ -329,6 +434,7 @@ mod tests {
     const LIMITS: Limits = Limits {
         silence: Duration::from_secs(5),
         lag: 100,
+        age: Duration::from_secs(60),
     };
 
     /// A replica that has looked at its primary once in a while.
@@ -360,7 +466,8 @@ mod tests {
             self.now += after;
             let seen = Seen {
                 silence: Duration::from_millis(self.now - self.heard),
-                lag: self.lag,
+                age: self.lag.map(|_| Duration::ZERO),
+                lag: self.lag.unwrap_or_default(),
             };
             let now = Monotonic::from_since_origin(Duration::from_millis(self.now));
             let (whom, has_leader) = ((3, self.run), self.has_leader);
@@ -454,6 +561,40 @@ mod tests {
             sleep(SHORTEST_PATIENCE + Duration::from_secs(1)).await;
             assert_eq!(asked.load(Ordering::Relaxed), 0);
             drop(leaving);
+            until(|| asked.load(Ordering::Relaxed) > 0).await;
+        });
+    }
+
+    #[test]
+    fn a_replica_does_not_take_over_while_the_others_hear_from_the_primary() {
+        with_a_primary(|shard, _primary| async move {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let mut shard = Rc::into_inner(shard).unwrap();
+            let raft = RaftHandle::that_decides(NodeId(1), {
+                let asked = Arc::clone(&asked);
+                move |_| {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    ProposeOutcome::NotLeader
+                }
+            });
+            shard.ctx.raft = Some(raft.clone());
+            let link = link_to_primary(&shard.ctx);
+            link.begin();
+            link.complete(1, shard.replication.now());
+            spawn_local(keep_watch(Rc::new(shard)));
+            let looking = async {
+                loop {
+                    raft.is_well_for_test(PRIMARY);
+                    sleep(LOOK).await;
+                }
+            };
+            let time = SHORTEST_PATIENCE + Duration::from_secs(1);
+            let _: Result<(), _> = timeout(time, looking).await;
+            // Now they do not hear from it any more either, but this node does not know that.
+            raft.cut_off_for_test(true);
+            sleep(SHORTEST_PATIENCE).await;
+            assert_eq!(asked.load(Ordering::Relaxed), 0);
+            raft.cut_off_for_test(false);
             until(|| asked.load(Ordering::Relaxed) > 0).await;
         });
     }
@@ -552,6 +693,18 @@ mod tests {
     }
 
     #[test]
+    fn a_replica_that_stood_still_asks_the_others_once_more() {
+        with_another_replica(0, 100, async |mut other| {
+            assert!(!other.is_first().await);
+            // Meanwhile the primary goes on, and the other one gets everything.
+            other.has(200, false);
+            std::thread::sleep(IN_GOOD_TIME + 5 * LOOK);
+            while other.claims.try_recv().is_ok() {}
+            assert!(other.is_first().await);
+        });
+    }
+
+    #[test]
     fn a_replica_does_not_take_over_if_another_one_has_much_more() {
         with_another_replica(10, 111, async |mut other| {
             let wants = SHORTEST_PATIENCE + Duration::from_secs(1);
@@ -560,6 +713,62 @@ mod tests {
             other.has(110, false);
             assert!(other.is_first().await);
         });
+    }
+
+    #[test]
+    fn a_replica_does_not_take_over_if_its_copy_was_too_old() {
+        let first = Next::Claim(Claim {
+            others_first: false,
+        });
+        let others_hear_it = |is_too_old| Next::OthersHearIt { is_too_old };
+        for (quiet, silence, age, expected) in [
+            // The others have not heard from the primary for as long as this one.
+            (5, 5, 5, first),
+            // Whether that is long enough is up to the leader.
+            (5, 4, 5, first),
+            // It has gone on without this one, but not for long.
+            (70, 10, 70, first),
+            (71, 10, 71, Next::Wait),
+            // It is still there.
+            (5, 0, 5, Next::Wait),
+            (9, 3, 9, Next::Wait),
+            (10, 3, 10, others_hear_it(false)),
+            (60, 0, 60, others_hear_it(false)),
+            (61, 0, 61, others_hear_it(true)),
+            // Then it fails. Somebody else may have a newer copy.
+            (3605, 5, 3605, Next::Wait),
+            (3612, 12, 3612, Next::Wait),
+            (3613, 13, 3613, Next::IsTooOld),
+            // This node stood still, so its copy is older than it seemed to be.
+            (5, 5, 65, first),
+            (5, 5, 66, Next::Wait),
+            (5, 0, 61, others_hear_it(true)),
+        ] {
+            let [quiet, silence, age] = [quiet, silence, age].map(Duration::from_secs);
+            let next = LIMITS.next(quiet, silence, age, false);
+            assert_eq!(next, expected, "{quiet:?} {silence:?} {age:?}");
+        }
+        // Nobody knows for how long the primary has been gone.
+        let hour = Duration::from_secs(3600);
+        let next = LIMITS.next(hour, Duration::MAX, hour, true);
+        assert_eq!(next, Next::Claim(Claim { others_first: true }));
+    }
+
+    #[test]
+    fn a_copy_may_be_as_old_as_the_setting_says() {
+        for (setting, patience, expected) in [
+            (60, 5, Duration::from_secs(60)),
+            // The primary may be away for so long anyway.
+            (1, 5, Duration::from_secs(5)),
+            (0, 5, Duration::MAX),
+        ] {
+            let config = Config {
+                failover_max_age_secs: setting,
+                ..Config::default()
+            };
+            let limits = Limits::new(&config, Duration::from_secs(patience));
+            assert_eq!(limits.age, expected, "{setting}");
+        }
     }
 
     #[test]
@@ -636,11 +845,14 @@ mod tests {
     #[test]
     fn a_replica_that_was_busy_itself_does_not_take_over() {
         let mut replica = Replica::new();
-        for _ in 0..20 {
+        for _ in 0..100 {
             assert!(!replica.look(60_000));
         }
         replica.heard = replica.now + 50;
         assert_eq!(replica.waits(), Some(5100));
+        // It was about to take over. Now it needs a second for new answers of the other replicas.
+        assert!(!replica.look(60_000));
+        assert_eq!(replica.waits(), Some(1000));
     }
 
     #[test]

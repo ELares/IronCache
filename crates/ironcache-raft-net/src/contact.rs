@@ -59,6 +59,20 @@
 //! ([`HEARS_NOBODY`]). If it is not, its messages are no sign of life, and for itself such times don't count
 //! either.
 //!
+//! # When a node was last well
+//!
+//! If the connection between a primary and one of its replicas is broken, the copy of the replica gets older while the
+//! primary goes on. The replica has to know for how long, or it would take over with an old copy when the primary fails.
+//! So the leader says with its log which nodes have not told it for a while that they are well, and for how long
+//! ([`Envelope::silent`](crate::Envelope::silent)). All members that it does not name were well just before. That way
+//! every node still knows it if the leader fails, too. The others say the same with their answers, because the leader may
+//! have been away itself, or have been started again. It hears that long before it lets a replica take over
+//! ([`Heard::too_early`]).
+//!
+//! No node ever seems to be well at a time when it was not: as with the contact, what a message says was so when the last
+//! message from here had arrived at the other end, however long the answer was on its way. A node that was away itself says
+//! nothing about the others before the leader has told it more ([`Well::told`]).
+//!
 //! # What this does not cover
 //!
 //! - A process that stands still exactly between its last look at its contact and the system call that sends the reply.
@@ -73,6 +87,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ironcache_env::{Clock, Monotonic, SystemEnv};
 use ironcache_raft::{
@@ -97,21 +112,61 @@ pub(crate) const SOON: Duration = Duration::from_millis(100);
 /// take, and it is not longer than any primary goes on.
 const HEARS_NOBODY: Duration = Duration::from_secs(3);
 
+/// The leader only names those nodes that have been silent for longer than this. The others know it from the leader, so for
+/// them it is [`HEARS_NOBODY`].
+const NOT_LONG_AGO: Duration = Duration::from_secs(1);
+
+/// Nobody watches the contact of this node, so it always is as if somebody had just told it everything.
+const FOR_EVER: Monotonic = Monotonic::from_since_origin(Duration::MAX);
+
 /// Says whether the shards of a node are at work.
 pub type IsAtWork = Box<dyn Fn() -> bool + Send>;
 
 /// `time` in nanoseconds. There is room for 584 years.
-fn nanos(time: Duration) -> u64 {
+pub(crate) fn nanos(time: Duration) -> u64 {
     u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Until when a node may go on. The Raft task says it, and everybody else may ask.
+/// Until when a node may go on, and when the others were well. The Raft task says it, and everybody else may ask.
 #[derive(Debug)]
 pub(crate) struct Contact {
     /// The clock of all times in this module. Its origin is that of this node alone.
     clock: SystemEnv,
     /// In nanoseconds since the origin of the clock.
     until: AtomicU64,
+    well: Mutex<Well>,
+}
+
+/// When the others were well, as far as this node knows.
+#[derive(Debug, Default)]
+pub(crate) struct Well {
+    /// As of when each of them was certainly well for the last time.
+    last: BTreeMap<NodeId, Monotonic>,
+    /// As of when this node knew as much about that as the leader, or was the leader.
+    told: Option<Monotonic>,
+}
+
+impl Well {
+    /// As of `at`, `node` had been silent for so long.
+    pub(crate) fn note(&mut self, node: NodeId, at: Monotonic, silence: Duration) {
+        if let Some(at) = at.checked_sub(silence) {
+            let last = self.last.entry(node).or_insert(at);
+            *last = at.max(*last);
+        }
+    }
+
+    fn note_told(&mut self, at: Monotonic) {
+        self.told = self.told.max(Some(at));
+    }
+
+    /// For how long nobody has heard from `node` that it is well. That is [`Duration::MAX`] if nobody ever has. `None`: this
+    /// node does not know what the others have heard lately.
+    fn silence_of(&self, node: NodeId, now: Monotonic) -> Option<Duration> {
+        let since = |at| now.saturating_duration_since(at);
+        let is_recent = |&at: &Monotonic| since(at) < HEARS_NOBODY;
+        self.told.filter(is_recent)?;
+        Some(self.last.get(&node).map_or(Duration::MAX, |&at| since(at)))
+    }
 }
 
 impl Contact {
@@ -120,7 +175,17 @@ impl Contact {
         Contact {
             clock: SystemEnv::new(),
             until: AtomicU64::new(u64::MAX),
+            well: Mutex::new(Well {
+                last: BTreeMap::new(),
+                told: Some(FOR_EVER),
+            }),
         }
+    }
+
+    /// From now on somebody does, but nothing is known yet.
+    fn begin(&self) {
+        self.lasts_until(None);
+        *self.well() = Well::default();
     }
 
     pub(crate) fn now(&self) -> Monotonic {
@@ -141,8 +206,18 @@ impl Contact {
         nanos(self.now().since_origin()) >= until
     }
 
+    pub(crate) fn well(&self) -> MutexGuard<'_, Well> {
+        self.well.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The same as [`Well::silence_of`] at this moment.
+    pub(crate) fn silence_of(&self, node: NodeId) -> Option<Duration> {
+        self.well().silence_of(node, self.now())
+    }
+
     /// Only for tests.
     pub(crate) fn set_lost(&self, is_lost: bool) {
+        self.well().told = (!is_lost).then_some(FOR_EVER);
         let until = if is_lost { 0 } else { u64::MAX };
         self.until.store(until, Ordering::Release);
     }
@@ -195,38 +270,61 @@ impl Times {
     }
 }
 
+/// The members of a cluster that have not said for a while that they are well, and for how long.
+pub type Silent = BTreeMap<NodeId, Duration>;
+
 /// What a message says about the contact of its receiver, should the engine take it.
 #[derive(Debug)]
 pub(crate) enum Word {
-    /// The leader of `term` has sent its log. The first `committed` entries were committed.
+    /// The leader of `term` has sent its log, which ends with the entry `last`. The first `committed` entries were
+    /// committed.
     Log {
         term: u64,
+        last: u64,
         committed: u64,
         known: Option<u64>,
+        silent: Option<Silent>,
     },
     /// `from` follows the leader of `term`.
     Answer {
         from: NodeId,
         term: u64,
         known: Option<u64>,
+        silent: Silent,
     },
 }
 
 impl Word {
-    pub(crate) fn of(from: NodeId, msg: &RaftMsg, times: Option<&Times>) -> Option<Self> {
+    pub(crate) fn of(
+        from: NodeId,
+        msg: &RaftMsg,
+        times: Option<&Times>,
+        silent: Option<Silent>,
+    ) -> Option<Self> {
         let known = times.and_then(|times| times.known);
-        match *msg {
+        match msg {
             RaftMsg::AppendEntries {
                 term,
+                prev_log_index,
+                entries,
                 leader_commit,
                 ..
             } => Some(Word::Log {
-                term,
-                committed: leader_commit,
+                term: *term,
+                last: prev_log_index + entries.len() as u64,
+                committed: *leader_commit,
                 known,
+                silent,
             }),
-            RaftMsg::AppendEntriesResp { term, .. } | RaftMsg::InstallSnapshotResp { term, .. } => {
-                Some(Word::Answer { from, term, known })
+            &(RaftMsg::AppendEntriesResp { term, .. }
+            | RaftMsg::InstallSnapshotResp { term, .. }) => {
+                let silent = silent.unwrap_or_default();
+                Some(Word::Answer {
+                    from,
+                    term,
+                    known,
+                    silent,
+                })
             }
             _ => None,
         }
@@ -303,15 +401,20 @@ impl Heard {
         }
     }
 
-    /// The node `from` has sent a message with these times.
-    pub(crate) fn note(&mut self, from: NodeId, times: &Times, now: Monotonic) {
-        let Some(sent) = times.sent else {
-            return;
-        };
-        self.sent.insert(from, sent);
-        if times.is_well {
-            self.well.insert(from, now);
+    /// The node `from` has sent a message with these times. Returns as of when it was well, if that is certain.
+    pub(crate) fn note(
+        &mut self,
+        from: NodeId,
+        times: &Times,
+        now: Monotonic,
+    ) -> Option<Monotonic> {
+        self.sent.insert(from, times.sent?);
+        if !times.is_well {
+            return None;
         }
+        self.well.insert(from, now);
+        // It has sent this after it had heard `known` from this node.
+        self.to_moment(times.known?, now)
     }
 
     /// This node leads the cluster in this term, or it does not.
@@ -381,7 +484,7 @@ where
     pub fn watch_contact(&mut self, is_at_work: IsAtWork) {
         self.is_watched = true;
         self.is_at_work = is_at_work;
-        self.contact.lasts_until(None);
+        self.contact.begin();
     }
 
     /// After every step of the engine, and before anybody hears what it has led to: until when may this node go
@@ -403,8 +506,10 @@ where
         match word {
             Some(&Word::Log {
                 term: of,
+                last,
                 committed,
                 known,
+                ref silent,
             }) if of == term => {
                 let is_taken = effects.sends.iter().any(|(_, msg)| {
                     matches!(msg, RaftMsg::AppendEntriesResp { success: true, .. })
@@ -412,18 +517,36 @@ where
                 if is_taken && raft.commit_index() >= committed && log.term_at(committed) == term {
                     let at = moment(heard, known);
                     heard.note_contact(at, now);
+                    // With the same log, both know the same members.
+                    let is_whole = log.last_log_index() == last;
+                    if let Some((at, silent)) = at.zip(silent.as_ref()).filter(|_| is_whole) {
+                        let mut well = self.contact.well();
+                        for node in raft.members().all() {
+                            let silence = silent.get(&node).copied().unwrap_or(NOT_LONG_AGO);
+                            well.note(node, at, silence);
+                        }
+                        well.note_told(at);
+                    }
                 }
             }
             Some(&Word::Answer {
                 from,
                 term: of,
                 known,
+                ref silent,
             }) if of == term && raft.is_leader() => {
                 if let Some(at) = moment(heard, known) {
                     heard.note_follower(from, at);
+                    let mut well = self.contact.well();
+                    for (&node, &silence) in silent {
+                        well.note(node, at, silence);
+                    }
                 }
             }
             _ => {}
+        }
+        if raft.is_leader() {
+            self.contact.well().note_told(now);
         }
 
         let me = raft.id();
@@ -489,6 +612,30 @@ where
             is_well: heard.well_since.is_some(),
             known,
         })
+    }
+
+    /// The members of the cluster that have not said for a while that they are well, and this node: of itself, it says that
+    /// with every message ([`Times::is_well`]). This goes with `msg` if it is the log of the leader, or the answer to that,
+    /// and its receiver learns from `times` as of when it is so.
+    pub(crate) fn silent_with(
+        &self,
+        msg: &RaftMsg,
+        times: Option<&Times>,
+        now: Monotonic,
+    ) -> Option<Silent> {
+        let not_named = match msg {
+            RaftMsg::AppendEntries { .. } => NOT_LONG_AGO,
+            RaftMsg::AppendEntriesResp { .. } => HEARS_NOBODY,
+            _ => return None,
+        };
+        times?.known?;
+        let (raft, well) = (&self.raft, self.contact.well());
+        let silent = raft.members().all().filter_map(|node| {
+            let since = |&at| now.saturating_duration_since(at);
+            let silence = well.last.get(&node).map_or(Duration::MAX, since);
+            (silence > not_named).then_some((node, silence))
+        });
+        Some(silent.collect())
     }
 
     /// Whether this is a replica that wants to take the place of its primary on its own, although it is too

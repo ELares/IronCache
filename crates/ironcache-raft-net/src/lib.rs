@@ -94,7 +94,7 @@ mod entry;
 
 mod contact;
 use contact::{Contact, Heard, Word};
-pub use contact::{IsAtWork, Times};
+pub use contact::{IsAtWork, Silent, Times};
 
 mod envelope;
 pub use envelope::Envelope;
@@ -755,9 +755,11 @@ where
                 // Of strangers, nothing else is kept.
                 if self.is_member(from) {
                     if let Some(times) = &times {
-                        self.heard.note(from, times, now);
+                        if let Some(at) = self.heard.note(from, times, now) {
+                            self.contact.well().note(from, at, Duration::ZERO);
+                        }
                     }
-                    word = Word::of(from, &msg, times.as_ref());
+                    word = Word::of(from, &msg, times.as_ref(), envelope.silent);
                 }
                 // Those about proposals are not for the engine.
                 match msg {

@@ -136,10 +136,12 @@ where
 
     /// What goes with `msg` to `to`.
     pub(crate) fn envelope_for(&self, to: NodeId, msg: &RaftMsg, now: Monotonic) -> Envelope {
+        let times = self.times_for(to, msg, now);
         Envelope {
             to: Some(to),
             address: self.address.clone(),
-            times: self.times_for(to, msg, now),
+            silent: self.silent_with(msg, times.as_ref(), now),
+            times,
             cluster: cluster_of(&self.raft, msg, self.asked),
         }
     }

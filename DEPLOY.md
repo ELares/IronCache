@@ -91,6 +91,7 @@ pass `--metrics-addr off`.
 | `cluster_topology.nodes` | (TOML only) | the peer list + slot ownership |
 | `failover_timeout_secs` | `IRONCACHE_FAILOVER_TIMEOUT_SECS` | if this node is a primary and says nothing for so many seconds, one of its replicas takes its place (default 5; less than 4 count as 4). If it hears nothing from the majority of the nodes, it stops one second earlier. As a replica it serves reads until its copy is twice as old. The nodes may have different values: that of the primary counts |
 | `replica_max_lag` | `IRONCACHE_REPLICA_MAX_LAG` | how many changes a replica may lack for these two things (default 0 = that does not matter) |
+| `failover_max_age_secs` | `IRONCACHE_FAILOVER_MAX_AGE_SECS` | if the connection between a primary and this node, its replica, is broken for more seconds than this, and then the primary fails, the replica does not take its place on its own (default 60; 0 = that does not matter). What the primary has taken in this time would be lost. `CLUSTER FAILOVER FORCE` does it all the same |
 | `min_replicas_to_write` | `IRONCACHE_MIN_REPLICAS_TO_WRITE` | a primary refuses writes if fewer replicas than this have a recent copy (default 0 = off) |
 | `min_replicas_max_lag` | `IRONCACHE_MIN_REPLICAS_MAX_LAG` | how old such a copy may be, in seconds (default 10; 0 switches the check off) |
 | `raft_snapshot_threshold` | `IRONCACHE_RAFT_SNAPSHOT_THRESHOLD` | Raft-log compaction threshold |
@@ -890,7 +891,8 @@ the data of its primary. There is a second form, `CLUSTER REPLICATE <node-id> <s
 owns these slots. (There is no `REPLICAOF`/`SLAVEOF`.) The replica then copies the data over
 the replication port, serves reads on connections that have sent `READONLY`, and takes over
 all slots of its primary when that has said nothing for `failover_timeout_secs`, neither to it
-nor to the node that leads the cluster. A primary that
+nor to the node that leads the cluster. (It does not if it had already been without a connection for
+more than `failover_max_age_secs` by then.) A primary that
 is started again sooner than that asks its replicas before it serves. If one of them has newer
 data than the last snapshot, which is what mostly happens after a crash, that one takes over.
 

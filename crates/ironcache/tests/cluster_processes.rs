@@ -974,6 +974,46 @@ fn the_replica_with_the_newest_copy_takes_over() {
     });
 }
 
+/// The primary has gone on without the replica. How long that was, the replica only hears from the others.
+#[test]
+fn a_replica_with_an_old_copy_does_not_take_over_by_itself() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, ALL), (2, &[]), (1, &[]), (1, &[])];
+        let settings = "failover_timeout_secs = 4\nfailover_max_age_secs = 4";
+        let mut cluster = Processes::new("old", settings, nodes);
+        cluster.start().await;
+        let replicate = format!("CLUSTER REPLICATE {}", id(0));
+        change(&mut cluster.nodes[1].client().await, replicate).await;
+        let view = "0 has 0-16383, 1 copies 0, 2 has nothing, 3 has nothing";
+        cluster.until(view).await;
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+
+        cluster.nodes[1].freeze();
+        sleep(Duration::from_secs(6)).await;
+        set_all(&mut client, 1_000_000).await;
+        cluster.nodes[0].kill();
+        cluster.nodes[1].thaw();
+        let says_so = async {
+            while !cluster.log(1).contains("its old copy is better than none") {
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, says_so).await;
+        in_time.expect("it does not say why it does nothing");
+        cluster.until_one_of(1..4, &[view]).await;
+
+        // Somebody decides that this is better than nothing.
+        let mut client = cluster.nodes[1].client().await;
+        change(&mut client, "CLUSTER FAILOVER FORCE").await;
+        until_it_serves(&mut client).await;
+        let view = "0 copies 1, 1 has 0-16383, 2 has nothing, 3 has nothing";
+        cluster.until_one_of(1..4, &[view]).await;
+        check_all(&mut client, 0).await;
+    });
+}
+
 /// For [`a_primary_with_two_replicas`]: longer than any test takes.
 const NEVER: u32 = 60;
 

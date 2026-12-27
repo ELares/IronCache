@@ -50,6 +50,7 @@ in [OPEN.md](OPEN.md); research questions in [QUESTIONS.md](QUESTIONS.md).
 | [0042](0042-a-primary-hands-over-its-place-itself.md) | A primary hands over its place itself | Accepted | #77 |
 | [0043](0043-a-primary-that-is-stopped-gives-its-place-away.md) | A primary that is stopped gives its place to a replica first | Accepted | #139 |
 | [0044](0044-the-newest-copy-takes-over.md) | The replica with the newest copy takes over | Accepted | #77 |
+| [0045](0045-an-old-copy-does-not-take-over.md) | A replica with an old copy does not take over on its own | Accepted | #77 |
 
 As `[DECISION]` issues close, each adds its row here and its `NNNN-*.md` record.
 The numbering is monotonic and never reused, even after supersession.

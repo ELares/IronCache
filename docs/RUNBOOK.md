@@ -567,6 +567,14 @@ indexed below with the file that emits them. Message text is verbatim.
   between these two seems to be broken` (the same fields) -> the replica can't reach the port of its primary + 20000, or
   is cut off from it in some other way. Clients notice nothing, but the copy gets older and older, and what is not in it
   is lost if the primary fails now. So look at the network between the two.
+- WARN `ironcache: the others still hear from the primary, but this replica has not got anything from it for so long that it
+  does not take its place on its own any more. Only the connection between these two seems to be broken` (the same fields)
+  -> the same, for longer than `failover_max_age_secs`. If the primary fails now, and has no other replica, nobody serves
+  its slots until somebody decides.
+- ERROR `ironcache: the primary is gone, but it had gone on for too long without this replica, so this one does not take its
+  place on its own. If its old copy is better than none, send it CLUSTER FAILOVER FORCE` (fields `node`; `seconds`: for how
+  long it had gone on) -> now it has failed, and no replica with a newer copy has taken its place:
+  [A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place).
 - INFO `ironcache: a replica is to have the place of this node, which holds up its clients until then` (field `replica`) ->
   somebody has sent `CLUSTER FAILOVER` to that replica, or this node is about to stop. What comes next is one of these:
   - INFO `ironcache: a replica has the place of this node now, and has everything` -> it has worked, usually after some
@@ -754,8 +762,9 @@ it has been away for longer than its `failover_timeout_secs`, and has replicas.
    whatever is newest.
 3. A replica takes over by itself if it had a complete copy when the primary went away. (With `replica_max_lag`, it must not
    lack more changes than that, either, also compared with the other replicas.) So it does not if it was started again since
-   then, or if it had not copied everything yet. If another one has a newer copy, but can't take the place, it takes a little
-   more than twice `failover_timeout_secs`.
+   then, or if it had not copied everything yet. It does not, either, if its connection with the primary had been broken for
+   longer than `failover_max_age_secs` (60) by then: its log says so. If another one has a newer copy, but can't take the
+   place, it takes a little more than twice `failover_timeout_secs`.
 4. Send `CLUSTER FAILOVER` to each of its replicas. It is refused as long as the primary is gone, and the error says what
    that replica has:
    - `it last had everything <n> seconds ago`: take the one with the smallest number.

@@ -646,9 +646,9 @@ pub struct Config {
     /// How many changes a replica may lack, as far as its primary has told it, and still show its copy to clients
     /// (`READONLY`), or take the place of its primary on its own (ADR-0026). For the latter, it also asks the other
     /// replicas (ADR-0044). `0`, the default, means that the number does not matter, as in Redis: on a busy node a thousand
-    /// changes are a moment, and a replica that lacks them is better than none when its primary is gone. How old the copy is matters in any case, see
-    /// [`Self::failover_timeout_secs`]. Meaningful ONLY in raft-governance mode. TOML (`replica_max_lag = N`) + the
-    /// `IRONCACHE_REPLICA_MAX_LAG` env var.
+    /// changes are a moment, and a replica that lacks them is better than none when its primary is gone. How old the copy is
+    /// matters in any case, see [`Self::failover_timeout_secs`] and [`Self::failover_max_age_secs`]. Meaningful ONLY in
+    /// raft-governance mode. TOML (`replica_max_lag = N`) + the `IRONCACHE_REPLICA_MAX_LAG` env var.
     pub replica_max_lag: u64,
     /// How long (in SECONDS) nobody must have heard anything from this node, if it is a primary, before one of its
     /// replicas takes its place (HA-8). A larger value tolerates longer blips, a smaller one fails over faster; less than
@@ -659,6 +659,14 @@ pub struct Config {
     /// [`DEFAULT_FAILOVER_TIMEOUT_SECS`]. TOML (`failover_timeout_secs = N`) + the `IRONCACHE_FAILOVER_TIMEOUT_SECS` env
     /// var.
     pub failover_timeout_secs: u64,
+    /// How old (in SECONDS) the copy of this node, a replica, may have been when its primary was last well, so that it still
+    /// takes its place on its own (ADR-0045). If the connection between the two is broken while clients go on writing, a
+    /// failover would lose all of that. So after this time somebody has to decide whether it is worth it (`CLUSTER FAILOVER
+    /// FORCE`). `0` means that it does not matter: an old copy is better than none. Less than the
+    /// [`Self::failover_timeout_secs`] of the primary counts as that. Meaningful ONLY in raft-governance mode. Defaults to
+    /// [`DEFAULT_FAILOVER_MAX_AGE_SECS`]. TOML (`failover_max_age_secs = N`) + the `IRONCACHE_FAILOVER_MAX_AGE_SECS` env
+    /// var.
+    pub failover_max_age_secs: u64,
     /// The WRITE-SIDE replication guardrail (Redis `min-replicas-to-write`, ADR-0026): the minimum number of replicas
     /// with a recent copy ([`Self::min_replicas_max_lag`]) that a primary must have to ACCEPT a write. With fewer it
     /// answers `-NOREPLICAS Not enough good replicas to write.`, so a failover can only lose the writes of the last
@@ -972,6 +980,7 @@ impl Default for Config {
             // never reads them, so they do not perturb the default posture).
             replica_max_lag: DEFAULT_REPLICA_MAX_LAG,
             failover_timeout_secs: DEFAULT_FAILOVER_TIMEOUT_SECS,
+            failover_max_age_secs: DEFAULT_FAILOVER_MAX_AGE_SECS,
             // The WRITE-SIDE guardrail is DISABLED by default, as in Redis. How old a copy may be is only read
             // when it is enabled. Meaningful only in raft-mode.
             min_replicas_to_write: 0,
@@ -1103,6 +1112,9 @@ pub const DEFAULT_REPLICA_MAX_LAG: u64 = 0;
 /// Default [`Config::failover_timeout_secs`]: a primary may miss a few of its signs of life, one per second, before a
 /// replica takes its place.
 pub const DEFAULT_FAILOVER_TIMEOUT_SECS: u64 = 5;
+
+/// Default [`Config::failover_max_age_secs`]: the connection between two nodes may be broken for a moment.
+pub const DEFAULT_FAILOVER_MAX_AGE_SECS: u64 = 60;
 
 /// Default [`Config::min_replicas_max_lag`] (seconds), the same as in Redis.
 pub const DEFAULT_MIN_REPLICAS_MAX_LAG: u64 = 10;
@@ -1927,6 +1939,10 @@ pub struct ConfigOverlay {
     /// `IRONCACHE_FAILOVER_TIMEOUT_SECS` env var. `None` leaves the lower layer (default
     /// [`DEFAULT_FAILOVER_TIMEOUT_SECS`]).
     pub failover_timeout_secs: Option<u64>,
+    /// How old (seconds) the copy of a replica may be that takes the place of its primary on its own
+    /// ([`Config::failover_max_age_secs`]). TOML (`failover_max_age_secs = N`) + the `IRONCACHE_FAILOVER_MAX_AGE_SECS` env
+    /// var. `None` leaves the lower layer (default [`DEFAULT_FAILOVER_MAX_AGE_SECS`]).
+    pub failover_max_age_secs: Option<u64>,
     /// The WRITE-SIDE replication guardrail `min-replicas-to-write` (ADR-0026): how many replicas with a recent copy
     /// a primary needs to accept a write. TOML (`min_replicas_to_write = N`) + the
     /// `IRONCACHE_MIN_REPLICAS_TO_WRITE` env var. `None` leaves the lower layer (default 0 = DISABLED).
@@ -2088,6 +2104,7 @@ const KNOWN_TOML_KEYS: &[&str] = &[
     "cluster_raft_joining",
     "replica_max_lag",
     "failover_timeout_secs",
+    "failover_max_age_secs",
     "min_replicas_to_write",
     "min_replicas_max_lag",
     "raft_snapshot_threshold",
@@ -2434,6 +2451,12 @@ impl ConfigOverlay {
                 reason: format!("not a number: {v}"),
             })?);
         }
+        if let Ok(v) = env_var("IRONCACHE_FAILOVER_MAX_AGE_SECS") {
+            o.failover_max_age_secs = Some(v.parse().map_err(|_| ConfigError::Invalid {
+                field: "failover-max-age-secs",
+                reason: format!("not a number: {v}"),
+            })?);
+        }
         // The write-side replication guardrail knobs (single scalars, env-encodable for per-pod
         // injection). Both are meaningful only in raft-mode AND only when the guardrail is
         // enabled; a malformed value hard-fails boot rather than silently picking a default.
@@ -2751,6 +2774,9 @@ impl ConfigOverlay {
         }
         if let Some(v) = self.failover_timeout_secs {
             cfg.failover_timeout_secs = v;
+        }
+        if let Some(v) = self.failover_max_age_secs {
+            cfg.failover_max_age_secs = v;
         }
         if let Some(v) = self.min_replicas_to_write {
             cfg.min_replicas_to_write = v;
@@ -3158,6 +3184,7 @@ mod tests {
         // HA-8 knobs default to the documented constants (meaningful only in raft-mode).
         assert_eq!(c.replica_max_lag, DEFAULT_REPLICA_MAX_LAG);
         assert_eq!(c.failover_timeout_secs, DEFAULT_FAILOVER_TIMEOUT_SECS);
+        assert_eq!(c.failover_max_age_secs, DEFAULT_FAILOVER_MAX_AGE_SECS);
         // The WRITE-SIDE guardrail is DISABLED by default (0 = the Redis default): the write hot
         // path is byte-unchanged. The lag bound carries a sane default (only read when enabled).
         assert_eq!(c.min_replicas_to_write, 0);
@@ -3566,6 +3593,7 @@ mod tests {
         let c = Config::resolve(&[ConfigOverlay {
             replica_max_lag: Some(1024),
             failover_timeout_secs: Some(12),
+            failover_max_age_secs: Some(600),
             raft_snapshot_threshold: Some(256),
             raft_snapshot_chunk_bytes: Some(64 * 1024),
             ..Default::default()
@@ -3573,6 +3601,7 @@ mod tests {
         .unwrap();
         assert_eq!(c.replica_max_lag, 1024);
         assert_eq!(c.failover_timeout_secs, 12);
+        assert_eq!(c.failover_max_age_secs, 600);
         assert_eq!(c.raft_snapshot_threshold, 256);
         assert_eq!(c.raft_snapshot_chunk_bytes, 64 * 1024);
         let unset = Config::resolve(&[ConfigOverlay::default()]).unwrap();
@@ -3596,11 +3625,12 @@ mod tests {
         // TOML form.
         let o = ConfigOverlay::from_toml_str(
             "replica_max_lag = 64\nfailover_timeout_secs = 3\nraft_snapshot_threshold = 2048\n\
-             raft_snapshot_chunk_bytes = 131072\n",
+             raft_snapshot_chunk_bytes = 131072\nfailover_max_age_secs = 0\n",
         )
         .unwrap();
         assert_eq!(o.replica_max_lag, Some(64));
         assert_eq!(o.failover_timeout_secs, Some(3));
+        assert_eq!(o.failover_max_age_secs, Some(0));
         assert_eq!(o.raft_snapshot_threshold, Some(2048));
         assert_eq!(o.raft_snapshot_chunk_bytes, Some(131_072));
     }

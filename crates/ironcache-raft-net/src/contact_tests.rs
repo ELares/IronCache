@@ -4,7 +4,8 @@
 //!
 //! All that matters is one slot. At first node 0 has it, and the others are its replicas. They want to take its
 //! place all the time, so it is up to the leader to say no. After everything that happens, whoever serves the
-//! slot has to be the one that has it by the newest decision that anybody knows of.
+//! slot has to be the one that has it by the newest decision that anybody knows of. And nobody may think that another
+//! node was well at a time when it was not any more.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -126,6 +127,8 @@ struct Made {
     /// one.
     owner: Option<usize>,
     decisions: u64,
+    /// When each node was well for the last time, as it knows itself.
+    was_well: Vec<Duration>,
     /// So often the slot has gone from one node to another one.
     failovers: u32,
     history: Vec<String>,
@@ -153,6 +156,7 @@ impl Made {
             broken: BTreeMap::new(),
             owner: None,
             decisions: 0,
+            was_well: vec![Duration::ZERO; patience.len()],
             failovers: 0,
             history: vec![format!("seed {seed}, patience {patience:?}")],
             patience: patience.to_vec(),
@@ -212,7 +216,21 @@ impl Made {
         panic!("{history}\n{:9.3} s: {why}", self.now.as_secs_f64());
     }
 
-    /// Nobody may serve the slot but the one that has it.
+    /// When `other` was well for the last time, as far as `node` knows.
+    fn was_well(&self, node: usize, other: usize) -> Option<Duration> {
+        let Node { raft, since, .. } = &self.nodes[node];
+        let at = raft.contact.well().last.get(&id(other)).copied()?;
+        Some(*since + at.since_origin())
+    }
+
+    /// Since when `other` has not been well any more, if `node` can say that now.
+    fn is_silent_since(&self, node: usize, other: usize) -> Option<Duration> {
+        let well = self.nodes[node].raft.contact.well();
+        let silence = well.silence_of(id(other), self.time_of(node))?;
+        Some(self.now.saturating_sub(silence))
+    }
+
+    /// Nobody may serve the slot but the one that has it, and nobody may know more of another node than that one does.
     fn check(&mut self) {
         for node in 0..self.nodes.len() {
             let applied = self.nodes[node].applied();
@@ -230,6 +248,21 @@ impl Made {
         for node in 0..self.nodes.len() {
             if self.owner != Some(node) && self.serves(node) {
                 self.fail(&format!("node {node} still serves the slot"));
+            }
+            let Node { raft, since, .. } = &self.nodes[node];
+            if let Some(at) = raft.heard.well.get(&id(node)) {
+                let last = self.was_well[node].max(*since + at.since_origin());
+                self.was_well[node] = last;
+            }
+        }
+        for node in 0..self.nodes.len() {
+            for (other, &last) in self.was_well.iter().enumerate() {
+                let known = self.was_well(node, other);
+                if other != node && known > Some(last) {
+                    self.fail(&format!(
+                        "node {node} takes node {other} for well at {known:?}, but that was only so until {last:?}"
+                    ));
+                }
             }
         }
     }
@@ -659,6 +692,63 @@ fn a_replica_with_less_gets_the_place_if_nobody_else_takes_it() {
     }
 }
 
+/// Then a replica that has lost its connection with the primary knows for how long that one went on without it.
+#[test]
+fn everybody_knows_when_the_primary_was_last_well() {
+    for leader in 0..3 {
+        // Nobody takes the place of anybody.
+        made_up(11, leader, 5, &[60; 5], |made| {
+            made.freeze(4);
+            made.go_on_for(SECOND * 20);
+            made.cut_off(0, true);
+            let end = made.now;
+            let is_right = |made: &Made, node| {
+                let since = made.is_silent_since(node, 0);
+                since.is_some_and(|since| since <= end && since + SECOND * 2 > end)
+            };
+            made.go_on_for(SECOND * 5);
+            let first = (1..4).find(|&node| made.leads(node)).unwrap();
+            for node in 1..4 {
+                assert!(is_right(made, node), "{node}: {}", made.history.join("\n"));
+            }
+            // The one that was with the primary for the last time is gone as well, and somebody who has not heard
+            // anything for a long time is back.
+            assert!(!is_right(made, 4));
+            made.freeze(first);
+            made.thaw(4);
+            made.go_on_for(SECOND * 5);
+            let next = (1..5).find(|&node| node != first && made.leads(node));
+            assert!(next.is_some());
+            for node in (1..5).filter(|&node| node != first) {
+                assert!(is_right(made, node), "{node}: {}", made.history.join("\n"));
+            }
+        });
+    }
+}
+
+/// If a replica was cut off from everybody, it may be back before it hears for how long the primary has gone on.
+#[test]
+fn a_node_that_was_away_says_nothing_about_the_others_at_first() {
+    for leader in 0..3 {
+        made_up(12, leader, 5, &[60; 5], |made| {
+            made.cut_off(4, true);
+            made.go_on_for(SECOND * 20);
+            assert_eq!(made.is_silent_since(4, 0), None, "it does not know it");
+            made.freeze(0);
+            let end = made.now;
+            made.go_on_for(SECOND * 5);
+            made.repair();
+            let time = made.until("it knows more", |made| made.is_silent_since(4, 0).is_some());
+            let since = made.is_silent_since(4, 0).unwrap();
+            assert!(
+                since <= end && since + SECOND * 2 > end,
+                "{since:?} {end:?}"
+            );
+            assert!(time < SECOND * 5, "{time:?}");
+        });
+    }
+}
+
 #[test]
 fn a_primary_that_stood_still_does_not_go_on_where_it_was() {
     for leader in 0..3 {
@@ -852,6 +942,15 @@ fn in_all_kinds_of_trouble(voters: usize, count: usize) {
             made.recover();
             made.until("everybody is well again", Made::is_well);
             failovers += made.failovers;
+            made.go_on_for(SECOND * 3);
+            for (node, other) in (0..count * count).map(|pair| (pair / count, pair % count)) {
+                let since = made.is_silent_since(node, other);
+                if node != other && since.is_none_or(|since| since + SECOND * 3 < made.now) {
+                    made.fail(&format!(
+                        "node {node} does not know that node {other} is well"
+                    ));
+                }
+            }
         });
     }
     assert!(failovers >= 10, "only {failovers} failovers");

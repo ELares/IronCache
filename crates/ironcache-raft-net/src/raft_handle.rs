@@ -10,7 +10,7 @@ use core::time::Duration;
 use ironcache_raft::{EntryPayload, NodeId, ProposeOutcome};
 use tokio::sync::mpsc;
 
-use crate::{ClusterConfig, Event, NodeHandle, Status, View};
+use crate::{ClusterConfig, Event, NodeHandle, Status, View, node_id_from_announce};
 
 /// So long whoever needs a leader waits for one if there is none. An election takes one to two seconds, and now and
 /// then nobody wins the first one.
@@ -134,6 +134,24 @@ impl RaftHandle {
     #[must_use]
     pub fn is_cut_off(&self) -> bool {
         self.inner.contact.is_lost()
+    }
+
+    /// For how long nobody in the cluster has heard from the node with this id that it is well. If that one is a primary with
+    /// replicas, it was serving its clients until then. That is [`Duration::MAX`] if nobody who is there ever has. `None`:
+    /// this node does not know at the moment what the others have heard, or there are no replicas in the cluster.
+    ///
+    /// It can be longer than it really was, by a few seconds at most, but not shorter.
+    #[must_use]
+    pub fn silence_of(&self, id: &str) -> Option<Duration> {
+        self.inner.contact.silence_of(node_id_from_announce(id))
+    }
+
+    /// For a test: the node with this id is well now.
+    #[doc(hidden)]
+    pub fn is_well_for_test(&self, id: &str) {
+        let contact = &self.inner.contact;
+        let (node, now) = (node_id_from_announce(id), contact.now());
+        contact.well().note(node, now, Duration::ZERO);
     }
 
     /// The node of a test loses contact, or has it again.
