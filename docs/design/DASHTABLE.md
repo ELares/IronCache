@@ -131,6 +131,9 @@ the serve layer, encodings, and command handlers are untouched.
   keys (the fingerprint win).
 - **Insert.** Place into the least-loaded of (target, probing); on a full pair,
   use a stash slot; on a full segment, SPLIT (cache-mode: EVICT instead, below).
+  In `DashIndex` a segment knows with which bits its hashes begin. So a split or a
+  merge changes the few entries of the directory that belong to it, and does not go
+  through the whole directory to find them.
 - **Delete.** Clear the slot + its fingerprint. In the store's index (`DashIndex`),
   two buddy segments that together are at most five eighths full are merged, a
   directory that no segment needs any more in its full length is halved, and an

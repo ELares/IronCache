@@ -133,10 +133,14 @@ struct Segment<T> {
     /// stale/meaningless (the branchless [`Self::match_mask`] scans them, then provably
     /// masks their bits off). FIRST field, line-0-aligned: see the layout note above.
     fps: [u8; SEGMENT_CAP],
+    /// How many of the first bits all hashes of its records have in common.
     local_depth: u8,
     /// The number of initialized inline records: `items[0..len]` are initialized,
     /// `fps[0..len]` are their fingerprints. Always `<= SEGMENT_CAP`.
     len: u8,
+    /// These bits, as a number. With them a segment knows its part of the directory
+    /// ([`DashIndex::point_to`]). This takes no space, the slots begin at a multiple of 8 anyway.
+    prefix: u32,
     items: [MaybeUninit<T>; SEGMENT_CAP],
     /// The FORCE-PLACE spill (see [`DashIndex::entry`]'s guards): `None` in every
     /// non-pathological segment (one pointer-width), a boxed `(fingerprint, record)` list
@@ -151,10 +155,11 @@ struct Segment<T> {
 }
 
 impl<T> Segment<T> {
-    fn new(local_depth: u8) -> Self {
+    fn new(local_depth: u8, prefix: u32) -> Self {
         Segment {
             local_depth,
             len: 0,
+            prefix,
             fps: [0; SEGMENT_CAP],
             items: [const { MaybeUninit::uninit() }; SEGMENT_CAP],
             overflow: None,
@@ -381,6 +386,7 @@ impl<T: Clone> Clone for Segment<T> {
         Segment {
             local_depth: self.local_depth,
             len: self.len,
+            prefix: self.prefix,
             fps: self.fps,
             items,
             overflow,
@@ -409,6 +415,9 @@ impl<T> core::fmt::Debug for Segment<T> {
 #[derive(Debug)]
 pub struct DashIndex<T> {
     global_depth: u8,
+    /// How many segments have a local depth equal to the global one. Without any, the directory is
+    /// twice as long as it has to be.
+    deepest: u32,
     /// `2^global_depth` entries (or EMPTY before the first insert -- the zero-allocation
     /// empty state), each an index into [`Self::segments`]. `u32`: the directory is the one
     /// structure aliasing multiplies, so halving its entry width vs `usize` matters at high
@@ -428,6 +437,7 @@ where
     fn clone(&self) -> Self {
         DashIndex {
             global_depth: self.global_depth,
+            deepest: self.deepest,
             directory: self.directory.clone(),
             segments: self.segments.clone(),
             len: self.len,
@@ -450,6 +460,7 @@ impl<T> DashIndex<T> {
     pub fn new() -> Self {
         DashIndex {
             global_depth: 0,
+            deepest: 0,
             directory: Vec::new(),
             segments: Vec::new(),
             len: 0,
@@ -519,7 +530,8 @@ impl<T> DashIndex<T> {
     fn ensure_init(&mut self) {
         if self.directory.is_empty() {
             self.directory.push(0);
-            self.segments.push(Segment::new(0));
+            self.segments.push(Segment::new(0, 0));
+            self.deepest = 1;
         }
     }
 
@@ -697,11 +709,11 @@ impl<T> DashIndex<T> {
             self.global_depth = target_depth;
             #[allow(clippy::cast_possible_truncation)]
             // target_segments = 2^target_depth <= 2^MAX_GLOBAL_DEPTH < u32::MAX.
-            {
-                self.directory = (0..target_segments as u32).collect();
-            }
-            self.segments = (0..target_segments)
-                .map(|_| Segment::new(target_depth))
+            let segments = 0..target_segments as u32;
+            self.deepest = segments.end;
+            self.directory = segments.clone().collect();
+            self.segments = segments
+                .map(|prefix| Segment::new(target_depth, prefix))
                 .collect();
             return;
         }
@@ -746,13 +758,28 @@ impl<T> DashIndex<T> {
         }
         self.directory = next;
         self.global_depth += 1;
+        self.deepest = 0;
+    }
+
+    /// Point the directory entries that belong to a segment to it: those whose number begins with
+    /// its prefix. They are next to each other, and there are only a few, however large the table is.
+    fn point_to(&mut self, segment: usize) {
+        let Segment {
+            local_depth,
+            prefix,
+            ..
+        } = self.segments[segment];
+        let shift = self.global_depth - local_depth;
+        let first = (prefix as usize) << shift;
+        #[allow(clippy::cast_possible_truncation)] // < u32::MAX (directory entry width).
+        self.directory[first..first + (1 << shift)].fill(segment as u32);
     }
 
     /// Split the segment routed to by directory entry `dir_idx`: allocate a buddy at
     /// `local_depth + 1`, repartition the records between the two by the
     /// `(local_depth + 1)`-th top hash bit (hashes recomputed via `hasher` -- the table
-    /// stores only fingerprints), and re-point the directory entries whose prefix has that
-    /// bit set at the buddy. Doubles the directory first if the segment is already at the
+    /// stores only fingerprints), and point the second half of the directory entries that led to
+    /// the segment at the buddy. Doubles the directory first if the segment is already at the
     /// global depth. Mechanics identical to [`crate::Dashtable::split`]; the records move
     /// through [`Segment::drain_all`] + [`Segment::push`] (which re-fills inline slots
     /// first, so a split of a force-placed segment shrinks its overflow back inline).
@@ -777,8 +804,15 @@ impl<T> DashIndex<T> {
             let grow = (self.segments.len() / 8).max(1);
             self.segments.reserve_exact(grow);
         }
-        self.segments.push(Segment::new(new_local));
-        self.segments[seg_idx].local_depth = new_local;
+        let segment = &mut self.segments[seg_idx];
+        segment.local_depth = new_local;
+        segment.prefix *= 2;
+        let buddy = Segment::new(new_local, segment.prefix + 1);
+        self.segments.push(buddy);
+        if new_local == self.global_depth {
+            self.deepest += 2;
+        }
+        self.point_to(buddy_idx);
         // Repartition: records whose new-local-th top hash bit is 1 move to the buddy.
         // SELF-ACCOUNTING len across the move: debit the drained records up front and
         // credit each one back as it is re-placed, so a `hasher` panic mid-loop (which
@@ -796,20 +830,6 @@ impl<T> DashIndex<T> {
             };
             self.segments[target].push(fp, item);
             self.len += 1;
-        }
-        // Re-point the directory: an entry that pointed at the old segment and whose
-        // prefix has the new-local-th top bit set now points at the buddy. For directory
-        // index `i` (a top `global_depth`-bit prefix), that bit is bit
-        // `global_depth - new_local` of `i`.
-        #[allow(clippy::cast_possible_truncation)] // buddy_idx < u32::MAX (directory entry width).
-        let buddy_u32 = buddy_idx as u32;
-        #[allow(clippy::cast_possible_truncation)] // seg_idx came out of the directory.
-        let seg_u32 = seg_idx as u32;
-        let shift = u32::from(self.global_depth - new_local);
-        for (i, entry) in self.directory.iter_mut().enumerate() {
-            if *entry == seg_u32 && (i >> shift) & 1 == 1 {
-                *entry = buddy_u32;
-            }
         }
     }
 
@@ -838,32 +858,32 @@ impl<T> DashIndex<T> {
         for (fp, item) in self.segments[buddy_idx].drain_all() {
             self.segments[seg_idx].push(fp, item);
         }
-        self.segments[seg_idx].local_depth = local - 1;
+        let segment = &mut self.segments[seg_idx];
+        segment.local_depth = local - 1;
+        segment.prefix /= 2;
+        if local == self.global_depth {
+            self.deepest -= 2;
+        }
         // The last segment fills the hole. That can be the one that was just added to.
         self.segments.swap_remove(buddy_idx);
-        let last_idx = self.segments.len();
-        let merged_idx = if seg_idx == last_idx {
+        let merged_idx = if seg_idx == self.segments.len() {
             buddy_idx
         } else {
             seg_idx
         };
-        for entry in &mut self.directory {
-            let old = *entry as usize;
-            if old == buddy_idx || old == last_idx {
-                #[allow(clippy::cast_possible_truncation)] // both came out of the directory.
-                {
-                    *entry = if old == buddy_idx {
-                        merged_idx
-                    } else {
-                        buddy_idx
-                    } as u32;
-                }
-            }
+        self.point_to(merged_idx);
+        if buddy_idx < self.segments.len() {
+            self.point_to(buddy_idx);
         }
-        // Without a segment at the global depth, every two neighbours in the directory are equal.
-        while self.global_depth > 0 && self.directory.chunks_exact(2).all(|two| two[0] == two[1]) {
+        while self.deepest == 0 && self.global_depth > 0 {
+            // Every two neighbours in the directory are equal.
             self.directory = self.directory.iter().step_by(2).copied().collect();
             self.global_depth -= 1;
+            let at_full_depth = |segment: &&Segment<T>| segment.local_depth == self.global_depth;
+            #[allow(clippy::cast_possible_truncation)] // < u32::MAX (directory entry width).
+            {
+                self.deepest = self.segments.iter().filter(at_full_depth).count() as u32;
+            }
         }
         // Growth leaves up to an eighth of the array unused (see `split`). Do not shrink before
         // it is twice that.
@@ -1016,6 +1036,40 @@ mod tests {
         }
     }
 
+    /// Every directory entry leads to the segment for its hashes, and the directory is as short as it
+    /// can be.
+    fn check(t: &DashIndex<Rec>) {
+        check_with(t, hash_of);
+    }
+
+    fn check_with(t: &DashIndex<Rec>, hash: fn(u64) -> u64) {
+        let depth = u32::from(t.global_depth);
+        assert_eq!(t.directory.len(), 1 << depth);
+        let mut entries = 0;
+        for (number, segment) in t.segments.iter().enumerate() {
+            let local = u32::from(segment.local_depth);
+            let first_bits = |hash: u64| hash.checked_shr(64 - local).unwrap_or(0);
+            for record in segment.iter() {
+                assert_eq!(first_bits(hash(record.key)), u64::from(segment.prefix));
+            }
+            let first = (segment.prefix as usize) << (depth - local);
+            let own = &t.directory[first..first + (1 << (depth - local))];
+            assert!(own.iter().all(|&entry| entry as usize == number));
+            entries += own.len();
+        }
+        assert_eq!(entries, t.directory.len());
+        let deepest = t
+            .segments
+            .iter()
+            .filter(|s| s.local_depth == t.global_depth);
+        assert_eq!(deepest.count(), t.deepest as usize);
+        assert!(t.deepest > 0);
+        assert_eq!(
+            t.segments.iter().map(super::Segment::count).sum::<usize>(),
+            t.len
+        );
+    }
+
     #[test]
     fn empty_table_allocates_nothing_and_answers_lookups() {
         let t: DashIndex<Rec> = DashIndex::new();
@@ -1060,6 +1114,7 @@ mod tests {
         let n = (SEGMENT_CAP * scale) as u64; // forces many splits + directory doublings
         for k in 0..n {
             assert_eq!(insert(&mut t, k, k * 2), None);
+            check(&t);
         }
         assert_eq!(t.len(), n as usize);
         assert!(t.segment_count() > 1, "growth must have split segments");
@@ -1103,11 +1158,17 @@ mod tests {
         let n = (SEGMENT_CAP * if cfg!(miri) { 4 } else { 100 }) as u64;
         for k in 0..n {
             insert(&mut t, k, k);
+            if k % 7 == 0 {
+                check(&t);
+            }
         }
         let (full, depth) = (t.allocation_sizes(), t.global_depth());
         // `hash_of` scatters the keys, so going through them in order empties the segments evenly.
         for k in 0..n {
             assert_eq!(remove(&mut t, k), Some(k));
+            if k % 7 == 0 && !t.is_empty() {
+                check(&t);
+            }
             if k % 97 == 0 {
                 for left in (k + 1)..n {
                     assert_eq!(get(&t, left), Some(left), "key {left} lost at {k}");
@@ -1135,6 +1196,38 @@ mod tests {
     }
 
     #[test]
+    fn segments_of_very_different_depths_split_and_merge() {
+        // Each of these is its own hash. The first ones are all at the beginning, so that the table is
+        // deep there while it has a single segment for the whole second half.
+        let first = (0..100).map(|k| k << 52);
+        let others = (0..1_000).map(|k| k * (u64::MAX / 1_000) + 1);
+        let keys: Vec<u64> = first.chain(others).collect();
+        let itself = |k| k;
+        let mut t: DashIndex<Rec> = DashIndex::new();
+        for (i, &key) in keys.iter().enumerate() {
+            match t.entry(key, |r| r.key == key, |r| r.key) {
+                Entry::Occupied(_) => panic!("{key} is there already"),
+                Entry::Vacant(e) => drop(e.insert(Rec { key, val: 0 })),
+            }
+            check_with(&t, itself);
+            if i + 1 == 100 {
+                assert_eq!((t.global_depth(), t.segment_count()), (6, 7));
+            }
+        }
+        // They go in the same order: first everything where it is deep.
+        for (i, &key) in keys.iter().enumerate() {
+            assert!(
+                t.find_entry(key, |r| r.key == key)
+                    .is_ok_and(|e| e.remove().0.key == key)
+            );
+            if i + 1 < keys.len() {
+                check_with(&t, itself);
+            }
+        }
+        assert_eq!(t.allocation_sizes(), [0, 0]);
+    }
+
+    #[test]
     fn a_full_table_does_not_split_and_merge_all_the_time() {
         // Records come and go one for one, as in a cache at its limit.
         let mut t = DashIndex::new();
@@ -1150,6 +1243,9 @@ mod tests {
             let before = t.segment_count();
             insert(&mut t, k, k);
             changes += u64::from(t.segment_count() != before);
+            if k % 16 == 0 {
+                check(&t);
+            }
         }
         // Each one moves some tens of records, so one in 40 replacements costs next to nothing.
         assert!(changes * 40 < n * 3, "{changes} in {} replacements", n * 3);
@@ -1460,6 +1556,7 @@ mod tests {
             insert(&mut a, k, k);
         }
         let mut b = a.clone();
+        check(&b);
         // Mutations on each side are invisible to the other (the #576 COW requirement).
         insert(&mut a, 9999, 1);
         remove(&mut b, 0);
@@ -1477,6 +1574,7 @@ mod tests {
         let depth_after_reserve = t.global_depth();
         let segs_after_reserve = t.segment_count();
         assert!(segs_after_reserve.is_power_of_two());
+        check(&t);
         // A PERFECTLY uniform fill: keys whose hashes are evenly spread over the top bits
         // (crafted, not hashed), so segment occupancy is exactly balanced and NO split or
         // doubling can occur -- proving the pre-size actually pre-sized.
