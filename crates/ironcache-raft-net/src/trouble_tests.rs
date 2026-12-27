@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Made-up clusters in which everything goes wrong that can. Messages are lost, come twice, or come so late that they are
 //! from another time. Nodes are cut off for a while, or stand still, or go down, also in the middle of something, and start
-//! again, and then their configurations may name other nodes than before. Or they have lost their disks, and have to ask
-//! the others first. Meanwhile the leader goes on deciding things, also who belongs to the cluster, and that may not be
-//! itself.
+//! again, and then their configurations may name other nodes than before. Or they have lost their disks. Whoever has nothing
+//! in its log asks the others first. Meanwhile the leader goes on deciding things, also who belongs to the cluster, and that
+//! may not be itself.
 //!
 //! All nodes have to agree on what was decided, and once nothing goes wrong any more, everybody has to get on.
 //!
@@ -26,8 +26,8 @@ use ironcache_raft::{
 
 use crate::codec::{decode_raft_msg, encode_raft_msg};
 use crate::envelope::{cluster_of, is_answer};
-use crate::roll_call::{Next, RollCall};
-use crate::{Envelope, MEMBERSHIP_TICK_INTERVAL, Status, Who};
+use crate::roll_call::RollCall;
+use crate::{Envelope, MEMBERSHIP_TICK_INTERVAL, Who};
 
 /// So many clusters are made up.
 const CLUSTERS: u64 = 200;
@@ -222,7 +222,7 @@ impl What {
 struct Made {
     random: SplitMix64,
     config: RaftConfig,
-    /// So many nodes begin the cluster, as long as they have nothing on their disks. 0: such a node waits for a leader.
+    /// So many nodes begin the cluster, as long as they have nothing on their disks. 0: there is one already.
     first: u64,
     /// Nobody makes it smaller than that.
     least: u64,
@@ -240,7 +240,7 @@ struct Made {
     lives: BTreeMap<NodeId, u64>,
     /// These nodes have lost their disks, and still lack something that somebody knew then: the log goes on until here.
     blank: BTreeMap<NodeId, LogEnd>,
-    /// What the nodes that have to ask the others know about them.
+    /// What the nodes that may have forgotten something know about the others.
     calls: BTreeMap<NodeId, RollCall>,
     /// What they are waiting for.
     questions: BTreeSet<Question>,
@@ -333,39 +333,37 @@ impl Made {
         self.agenda.insert((self.now + after, self.count), what);
     }
 
-    /// Who belongs to the cluster, according to the configuration of this node. If there is nothing in its log, that has to
-    /// be right, or it names nobody. Then the node waits until a cluster lets it in.
-    fn configuration(&mut self, id: NodeId, has: &MemStorage) -> BTreeSet<NodeId> {
+    /// The nodes that the configuration of this one names, and whether it may begin a cluster with them, if there is nothing in
+    /// its log.
+    fn configuration(&mut self, id: NodeId, has: &MemStorage) -> (BTreeSet<NodeId>, bool) {
+        let all = (1..=NODES).map(NodeId);
+        let some = all.filter(|_| self.random.gen_below(2) == 0).collect();
         if has.last_log_index() != 0 {
-            let all = (1..=NODES).map(NodeId);
-            return all.filter(|_| self.random.gen_below(2) == 0).collect();
+            return (some, false);
         }
         let first: BTreeSet<_> = (1..=self.first).map(NodeId).collect();
-        let is_first = first.contains(&id);
-        if !self.has_begun() || !self.blank.contains_key(&id) || self.is_fixed {
-            return if is_first { first } else { BTreeSet::new() };
+        let is_first = !self.has_begun() || !self.blank.contains_key(&id) || self.is_fixed;
+        if is_first && first.contains(&id) {
+            return (first, true);
         }
         // Who knows what somebody has written into it since then.
-        let now = self.nodes[&self.newest()].voters().clone();
         let nodes = match self.random.gen_below(3) {
             0 => first,
-            1 => now,
-            _ => BTreeSet::new(),
+            1 if self.has_begun() => self.nodes[&self.newest()].voters().clone(),
+            _ => some,
         };
-        if nodes.contains(&id) && self.names_somebody(&nodes, [id, id]) {
-            nodes
-        } else {
-            BTreeSet::new()
-        }
+        let is_known =
+            self.has_begun() && nodes.contains(&id) && self.names_somebody(&nodes, [id, id]);
+        (nodes, is_known && self.one_in(2))
     }
 
     /// All that a node still has from before is what is on its disk.
     fn start(&mut self, id: NodeId, has: MemStorage) {
         let writes = Cell::default();
-        let configuration = self.configuration(id, &has);
+        let (configuration, may_begin) = self.configuration(id, &has);
         // As in a server (`raft_boot.rs`).
-        let has_to_ask = has.last_log_index() == 0 && configuration.len() > 1;
-        let voters = if has_to_ask {
+        let is_lone = may_begin && configuration.len() == 1;
+        let voters = if has.last_log_index() == 0 && !is_lone {
             BTreeSet::new()
         } else {
             configuration.clone()
@@ -377,8 +375,9 @@ impl Made {
         };
         let node = RaftNode::with_state_machine(id, voters, storage, self.config, applied);
         self.calls.remove(&id);
-        if has_to_ask {
-            self.calls.insert(id, RollCall::new(&node, configuration));
+        if !node.is_whole() {
+            let call = RollCall::new(&node, configuration, may_begin);
+            self.calls.insert(id, call);
         }
         self.nodes.insert(id, node);
         self.still.remove(&id);
@@ -445,9 +444,13 @@ impl Made {
         let mut others = self.nodes.values().filter(|node| node.id() != id);
         let can_vote = |node: &Node| self.has_majority(node.voters(), Some(id));
         let mut calls = self.calls.iter().filter(|(node, _)| **node != id);
+        let knows_somebody = |(node, call): (&NodeId, &RollCall)| {
+            let nodes = call.begins_with();
+            nodes.is_none_or(|nodes| self.names_somebody(nodes, [*node, id]))
+        };
         others.any(|node| self.is_whole(node.id()) && has_everything(node))
             && (self.is_fixed || self.nodes.values().all(can_vote))
-            && calls.all(|(node, call)| self.names_somebody(call.nodes(), [*node, id]))
+            && calls.all(knows_somebody)
     }
 
     fn loses_its_disk(&mut self, id: NodeId) {
@@ -458,19 +461,15 @@ impl Made {
         self.start(id, MemStorage::new());
     }
 
-    /// If this node may have forgotten something, and does not have to wait until somebody lets it in, it asks the others.
-    fn asks(&mut self, from: NodeId, is_time: impl FnOnce(&RollCall, Monotonic) -> bool) {
+    /// If this node may have forgotten something, it asks the others.
+    fn asks(&mut self, from: NodeId) {
         if self.nodes[&from].is_whole() {
             self.calls.remove(&from);
         }
         let now = Monotonic::from_since_origin(self.now);
-        let call = self.calls.get_mut(&from);
-        let Some(call) = call.filter(|call| is_time(call, now)) else {
-            return;
-        };
-        let others = call.begin_round(now);
+        let others = self.calls.get_mut(&from).map(|call| call.asks(now));
         let life = self.lives[&from];
-        for to in others {
+        for to in others.into_iter().flatten() {
             let question = Question {
                 from,
                 life,
@@ -484,11 +483,11 @@ impl Made {
         }
     }
 
-    /// How far this node has got.
+    /// What this node says about itself.
     fn who(&self, node: NodeId) -> Vec<u8> {
-        let status = Status::of(&self.nodes[&node], self.calls.get(&node));
         let id = format!("{:016x}{:024}", node.0, 0);
-        Who::new(&id, self.lives[&node], &status).to_bytes()
+        let (raft, call) = (&self.nodes[&node], self.calls.get(&node));
+        Who::new(&id, self.lives[&node], raft, call, |_| None).to_bytes()
     }
 
     fn hears(&mut self, question: Question, answer: Option<Vec<u8>>) {
@@ -501,22 +500,16 @@ impl Made {
         };
         let answer = answer.map(|bytes| Who::from_bytes(&bytes).unwrap());
         let answer = answer.ok_or_else(|| "it does not answer".to_owned());
-        let mut next = Next::Wait;
+        let mut takes_part = None;
         self.step(from, |node, now, random, out| {
-            next = call.hears(node, (to, answer), now, random, out);
+            takes_part = call.hears(node, (to, answer), now, random, out);
         });
         if self.lives[&from] != life {
             return;
         }
         self.calls.insert(from, call);
-        match next {
-            Next::Wait => {}
-            Next::AskAgain => self.asks(from, |_, _| true),
-            Next::Begin(_) if self.nodes[&from].is_whole() => {
-                self.calls.remove(&from);
-            }
-            Next::Begin(_) => self.helped += 1,
-        }
+        self.helped += u64::from(takes_part.is_some() && !self.nodes[&from].is_whole());
+        self.asks(from);
     }
 
     /// Something happens at a node.
@@ -610,7 +603,8 @@ impl Made {
         }
         if let Some(call) = self.calls.get_mut(&to) {
             let now = Monotonic::from_since_origin(self.now);
-            if !call.listens_to(from, &msg, cluster, now) {
+            if !call.listens_to(from, now) {
+                self.asks(to);
                 return false;
             }
         }
@@ -670,7 +664,7 @@ impl Made {
                 }
                 What::Tick(node, life) => {
                     if self.lives[&node] == life {
-                        self.asks(node, RollCall::is_due);
+                        self.asks(node);
                         self.later(MEMBERSHIP_TICK_INTERVAL, What::Tick(node, life));
                     }
                 }
@@ -757,19 +751,27 @@ impl Made {
         leader.last_applied()
     }
 
-    /// All nodes but one lose their disks, and the one that is left has all that was decided. If it can't help the others
-    /// up again, it goes on alone, and lets them in later. Returns whether it has come to that.
+    /// All nodes but one lose their disks, and the one that is left has all that was decided. It helps the others up again. But
+    /// if they are gone for good, it has to go on alone, and lets in others later. Returns whether it has come to that.
     fn all_but_one_begin_again(&mut self) -> bool {
         // From now on nobody begins a cluster any more, so somebody has to have done that.
         while self.nodes[&self.newest()].storage().last_log_index() == 0 {
             self.go_on_for(Duration::from_secs(1));
         }
         (self.first, self.is_fixed) = (0, false);
-        self.others_lose_everything(self.newest());
+        let last = self.newest();
+        let are_gone = self.one_in(2);
+        self.others_lose_everything(last);
 
         // One can only tell what will become of them if nothing goes wrong meanwhile, and no leader has to go.
         (self.has_trouble, self.is_at_work) = (false, false);
-        self.go_on_for(Duration::from_secs(20));
+        let time = Duration::from_secs(20);
+        if are_gone {
+            let until = self.now + time;
+            let others = (1..=NODES).map(NodeId).filter(|node| *node != last);
+            self.still.extend(others.map(|node| (node, until)));
+        }
+        self.go_on_for(time);
         (self.has_trouble, self.is_at_work) = (true, true);
         for what in [What::Work, What::Trouble] {
             self.later(Duration::from_secs(1), what);
@@ -777,7 +779,8 @@ impl Made {
         if !self.leaders().is_empty() {
             return false;
         }
-        let last = self.newest();
+        let voters = self.nodes[&last].voters();
+        assert!(are_gone || !voters.contains(&last), "they only need votes");
         let cluster = self.nodes[&last].members().cluster;
         while self.nodes[&last].members().cluster == cluster {
             // It may go down in the middle of it.

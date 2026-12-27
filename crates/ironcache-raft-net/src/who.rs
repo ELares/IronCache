@@ -4,24 +4,28 @@
 //! `CLUSTER MEET` names no more than an address. Before a cluster lets in the node that is there, somebody has to ask it
 //! for its id, and whether it is free: if it belongs to another cluster, or is about to begin one, it takes nothing from
 //! the leader of this one. And a node that has just been started with nothing in its log asks the others how far they have
-//! got ([`crate::roll_call`]). The question goes to the port where the nodes listen for each other. There, both have the same
-//! certificates and the same secret, if they have any, and it takes no password.
+//! got, and who belongs to the cluster ([`crate::roll_call`]). The question goes to the port where the nodes listen for each
+//! other. There, both have the same certificates and the same secret, if they have any, and it takes no password.
 //!
 //! Version 0.1.0 does not know the question, and closes the connection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ironcache_cluster::is_valid_node_id;
 use ironcache_clusterbus::{BusError, ClusterSecurity, PeerConn, PeerEndpoint, Reply};
-use ironcache_raft::{LogEnd, NodeId, Reached};
+use ironcache_raft::{LogEnd, NodeId, RaftNode, RaftStorage, Reached, StateMachine};
 use ironcache_runtime::Runtime;
 
 use crate::codec::is_place;
-use crate::entry::{Cursor, put_str, put_u64};
-use crate::{Status, fnv, latest_term};
+use crate::entry::{Cursor, put_str, put_u16, put_u64};
+use crate::latest_term;
+use crate::roll_call::RollCall;
 
 /// The question. It has no other words than this one.
 pub(crate) const RAFTWHO: &[u8] = b"RAFTWHO";
+
+/// Nobody names more nodes than this.
+const MOST_MEMBERS: u64 = 1000;
 
 /// The answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,35 +42,129 @@ pub struct Who {
     pub reached: Reached,
     /// Whether it has everything that it has ever confirmed, as far as it knows ([`ironcache_raft::RaftNode::is_whole`]).
     pub is_whole: bool,
-    /// The nodes whose votes count, if it is whole. If not, those that it would begin a cluster with ([`mark_of`]).
-    pub voters: Option<u64>,
+    /// Who belongs to the cluster. If nobody has told it that yet, the nodes that it would begin a cluster with.
+    pub members: BTreeMap<NodeId, Member>,
+    /// As long as it asks the others: which of them has the most in its log, if that is more than it has itself, and where
+    /// that one is. So there is a cluster already.
+    pub heard_from: Option<(NodeId, Option<PeerEndpoint>)>,
 }
 
-/// One number for all these nodes. Whoever has the same number means the same nodes.
-pub(crate) fn mark_of(nodes: &BTreeSet<NodeId>) -> u64 {
-    fnv(nodes.iter().flat_map(|node| node.0.to_be_bytes()))
+/// What a node knows about one of the members of its cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// Whether its vote counts. If not, it only hears of everything.
+    pub votes: bool,
+    /// Whether it has counted before the last change of the members, as long as nobody knows whether that change is decided.
+    /// Otherwise there is no difference.
+    pub voted: bool,
+    /// Where the others find it.
+    pub place: Option<PeerEndpoint>,
+}
+
+impl Member {
+    const VOTES: u8 = 1;
+    const VOTED: u8 = 2;
+    const HAS_PLACE: u8 = 4;
+
+    fn put(&self, node: NodeId, out: &mut Vec<u8>) {
+        put_u64(out, node.0);
+        let flags = [
+            (self.votes, Self::VOTES),
+            (self.voted, Self::VOTED),
+            (self.place.is_some(), Self::HAS_PLACE),
+        ];
+        let set = flags.iter().filter(|(is_set, _)| *is_set);
+        out.push(set.map(|(_, flag)| flag).sum());
+        if let Some(PeerEndpoint { host, port }) = &self.place {
+            put_str(out, host);
+            put_u16(out, *port);
+        }
+    }
+
+    fn get(cur: &mut Cursor<'_>) -> Option<(NodeId, Self)> {
+        let node = NodeId(cur.u64()?);
+        let flags = cur.u8()?;
+        let place = if flags & Self::HAS_PLACE == 0 {
+            None
+        } else {
+            Some(PeerEndpoint::new(cur.string()?, cur.u16()?))
+        };
+        let member = Member {
+            votes: flags & Self::VOTES != 0,
+            voted: flags & Self::VOTED != 0,
+            place,
+        };
+        Some((node, member))
+    }
 }
 
 impl Who {
     const HAS_CLUSTER: u8 = 1;
     const IS_WAITING: u8 = 2;
-    const HAS_VOTERS: u8 = 4;
-    const IS_WHOLE: u8 = 8;
+    const IS_WHOLE: u8 = 4;
+    const HAS_HEARD: u8 = 8;
 
-    /// What the node with this id says in this life, with this status.
-    pub(crate) fn new(id: &str, life: u64, status: &Status) -> Self {
+    /// What the node with this `id` says in this `life`. The others find a node where `place_of` says.
+    pub(crate) fn new<S, M>(
+        id: &str,
+        life: u64,
+        raft: &RaftNode<S, M>,
+        roll_call: Option<&RollCall>,
+        place_of: impl Fn(NodeId) -> Option<PeerEndpoint>,
+    ) -> Self
+    where
+        S: RaftStorage,
+        M: StateMachine,
+    {
+        let all = raft.members();
+        let mut members = BTreeMap::new();
+        if all.are_known() {
+            let before = raft.voters_before();
+            let before = before.as_ref().unwrap_or(&all.voters);
+            for node in all.all().chain(before.iter().copied()) {
+                let member = Member {
+                    votes: all.voters.contains(&node),
+                    voted: before.contains(&node),
+                    place: place_of(node),
+                };
+                members.insert(node, member);
+            }
+        } else if let Some(nodes) = roll_call.and_then(RollCall::begins_with) {
+            for &node in nodes {
+                let member = Member {
+                    votes: true,
+                    voted: true,
+                    place: place_of(node),
+                };
+                members.insert(node, member);
+            }
+        }
+        let reached = raft.reached();
+        let heard_from = roll_call.and_then(|call| {
+            let (node, who) = call.knows_most()?;
+            let place = place_of(node).or_else(|| call.places_of(node).next().cloned());
+            (who.reached.log > reached.log).then_some((node, place))
+        });
         Who {
             id: id.to_owned(),
-            cluster: status.cluster,
-            is_waiting: status.is_waiting,
+            cluster: raft.cluster(),
+            is_waiting: !all.are_known() && roll_call.is_none_or(RollCall::has_to_be_let_in),
             life,
-            reached: Reached {
-                term: status.current_term,
-                log: status.log_end,
-            },
-            is_whole: status.is_whole,
-            voters: status.voters,
+            reached,
+            is_whole: raft.is_whole(),
+            members,
+            heard_from,
         }
+    }
+
+    /// Whose votes count, and whose votes counted before the last change ([`Member::voted`]).
+    pub(crate) fn voters(&self) -> [BTreeSet<NodeId>; 2] {
+        let those = |counts: fn(&Member) -> bool| {
+            let members = self.members.iter();
+            let those = members.filter(move |(_, member)| counts(member));
+            those.map(|(node, _)| *node).collect()
+        };
+        [those(|member| member.votes), those(|member| member.voted)]
     }
 
     /// Whether there is anything in its log.
@@ -89,12 +187,21 @@ impl Who {
             out[0] |= Self::IS_WHOLE;
         }
         let Reached { term, log } = self.reached;
-        for number in [self.life, term, log.term, log.index] {
+        let count = self.members.len() as u64;
+        for number in [self.life, term, log.term, log.index, count] {
             put_u64(&mut out, number);
         }
-        if let Some(voters) = self.voters {
-            out[0] |= Self::HAS_VOTERS;
-            put_u64(&mut out, voters);
+        for (node, member) in &self.members {
+            member.put(*node, &mut out);
+        }
+        if let Some((node, place)) = self.heard_from.clone() {
+            out[0] |= Self::HAS_HEARD;
+            let member = Member {
+                votes: false,
+                voted: false,
+                place,
+            };
+            member.put(node, &mut out);
         }
         out
     }
@@ -119,10 +226,14 @@ impl Who {
         if !is_place(log.index, log.term) {
             return None;
         }
-        let voters = if flags & Self::HAS_VOTERS == 0 {
+        let count = cur.u64().filter(|count| *count <= MOST_MEMBERS)?;
+        let members = (0..count).map(|_| Member::get(&mut cur));
+        let members = members.collect::<Option<_>>()?;
+        let heard_from = if flags & Self::HAS_HEARD == 0 {
             None
         } else {
-            Some(cur.u64()?)
+            let (node, member) = Member::get(&mut cur)?;
+            Some((node, member.place))
         };
         Some(Who {
             id,
@@ -131,7 +242,8 @@ impl Who {
             life,
             reached: Reached { term, log },
             is_whole: flags & Self::IS_WHOLE != 0,
-            voters,
+            members,
+            heard_from,
         })
     }
 }
@@ -165,6 +277,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ironcache_raft::{
+        EntryPayload, LogEntry, MemStorage, Members, MembershipChange, RaftConfig,
+    };
 
     const ID: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -180,19 +295,77 @@ mod tests {
                 log: LogEnd { term: last, index },
             },
             is_whole: false,
-            voters: None,
+            members: BTreeMap::new(),
+            heard_from: None,
+        }
+    }
+
+    /// So many members, in all their variety.
+    fn members(count: u64) -> BTreeMap<NodeId, Member> {
+        let member = |number: u64| Member {
+            votes: number & 1 == 0,
+            voted: number & 2 == 0,
+            place: (number & 4 == 0).then(|| PeerEndpoint::new(format!("n{number}"), 65535)),
+        };
+        (0..count).map(|nth| (NodeId(nth), member(nth))).collect()
+    }
+
+    /// Nobody knows whether the last change is decided: this node has just been started again.
+    #[test]
+    fn a_node_names_all_who_belong_to_the_cluster() {
+        let first = Members {
+            cluster: 7,
+            learners: [NodeId(4)].into(),
+            ..Members::of([1, 2, 3].map(NodeId).into())
+        };
+        for (change, votes, voted) in [
+            (MembershipChange::PromoteLearner(NodeId(4)), true, false),
+            (MembershipChange::RemoveVoter(NodeId(3)), false, false),
+        ] {
+            let mut storage = MemStorage::new();
+            storage.set_current_term(1);
+            let entries = [EntryPayload::Members(first.clone()), change.into()];
+            let entries = entries.into_iter().zip(1..);
+            let entry = |(payload, index): (EntryPayload, u64)| LogEntry {
+                term: 1,
+                index,
+                payload,
+            };
+            storage.append_entries(&entries.map(entry).collect::<Vec<_>>());
+            let none = BTreeSet::new();
+            let raft = RaftNode::new(NodeId(1), none, storage, RaftConfig::default());
+            let place_of = |NodeId(node)| Some(PeerEndpoint::new("n", 7000 + node as u16));
+            let who = Who::new(ID, 7, &raft, None, place_of);
+            let third = !matches!(change, MembershipChange::RemoveVoter(_));
+            for (node, expected) in [
+                (1, (true, true)),
+                (2, (true, true)),
+                (3, (third, true)),
+                (4, (votes, voted)),
+            ] {
+                let member = &who.members[&NodeId(node)];
+                assert_eq!((member.votes, member.voted), expected, "{node}: {change:?}");
+                assert_eq!(member.place, place_of(NodeId(node)));
+            }
+            assert_eq!(who.members.len(), 4);
         }
     }
 
     #[test]
     fn a_node_is_understood_by_whoever_has_asked() {
-        for number in [None, Some(0), Some(u64::MAX)] {
-            for (is_waiting, voters) in [(false, number), (true, number), (true, None)] {
+        let place = PeerEndpoint::new("n5", 5);
+        for (cluster, heard_from) in [
+            (None, Some((NodeId(4), None))),
+            (Some(0), Some((NodeId(5), Some(place)))),
+            (Some(u64::MAX), None),
+        ] {
+            for (is_waiting, count) in [(false, 9), (true, 1), (true, 0)] {
                 let who = Who {
-                    cluster: number,
+                    cluster,
                     is_waiting,
                     is_whole: !is_waiting,
-                    voters,
+                    members: members(count),
+                    heard_from: heard_from.clone(),
                     ..who(ID, 5, 3, 9)
                 };
                 let mut bytes = who.to_bytes();
@@ -218,6 +391,14 @@ mod tests {
         ] {
             let who = who(ID, term, last, index);
             assert_eq!(Who::from_bytes(&who.to_bytes()), None, "{who:?}");
+        }
+        // Nobody has to look for more nodes than this.
+        for (count, is_taken) in [(MOST_MEMBERS, true), (MOST_MEMBERS + 1, false)] {
+            let who = Who {
+                members: members(count),
+                ..who(ID, 5, 3, 9)
+            };
+            assert_eq!(Who::from_bytes(&who.to_bytes()).is_some(), is_taken);
         }
     }
 }

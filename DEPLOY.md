@@ -741,18 +741,19 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
   the cluster, so a node RESTART does not take back any runtime change / migration.
   The same is true of who has a vote: the first leader writes that to the log, and after
   that only `CLUSTER MEET` and `CLUSTER FORGET` change it. So the topology has to be the
-  same on all nodes when the cluster begins. Later on it says where the nodes are, and whom
-  a node has to ask that has lost its disk.
+  same on all nodes when the cluster begins. Later on it only says where a node finds the
+  others, and whom it asks first if it has lost its disk.
 - **Why all of them have to be up at first**: a node with nothing in its log can't tell
   whether it is new, or has lost its disk. So it asks the others how far they have got
   (ADR-0041). One that does not answer may be the only one that knows more. If that takes
   longer than 5 seconds, the log of each waiting node says which one is missing, and why. Once
   the cluster has begun, a majority is enough.
 - **A node that has lost its disk** only has to be started again, with the same
-  configuration. It asks the others, and the leader tells it everything. If most of the nodes
-  have lost their disks, and all are up again, they go on with what the one knows that
-  knows the most. As long as too many are missing for that, the node waits, and says so
-  in its log.
+  configuration. It asks the others, and the leader tells it everything. The topology may be
+  out of date, as long as one of the nodes in it is still there: that one names the others. If
+  most of the nodes have lost their disks, and all are up again, they go on with what the one
+  knows that knows the most. As long as too many are missing for that, the node waits, and
+  says so in its log.
 - **Names**: peer DNS is resolved LAZILY at dial time, so a peer that is not up yet does not
   abort another node's boot -- the others try again and again. If a name has an IPv4 and
   an IPv6 address, both are tried, the IPv4 one first. (If a topology declares
@@ -900,13 +901,14 @@ tells it where the others are. It asks them, hears that there is a cluster witho
 waits as a NON-VOTER. Its log says so. The operator runs
 `CLUSTER MEET <host> <client-port>` on any node of the cluster, the joiner is staged as a
 non-voting LEARNER (the quorum stays 3), and AUTO-PROMOTES to a voter once its log catches
-up. The other nodes find the new one through the log, so the cluster goes on without a change
-of their files. But add the new node to them, too, when there is an occasion: they are what a
-node goes by that has lost its disk.
+up. The other nodes find the new one through the log, so their files can stay as they are. A
+node that has lost its disk asks the nodes in its file, and they name all others. Only a node
+whose file names nobody else needs a change, like the first one of a cluster that had only
+one at the beginning. Without its disk, it would begin a cluster of its own.
 
 With `cluster_raft_joining = true` (or `IRONCACHE_CLUSTER_RAFT_JOINING=true`), the new node
-asks nobody, and only waits until it is let in. It is not needed, but it makes sure that the
-node does not begin a cluster, whatever is in its topology.
+never begins a cluster, whatever is in its topology. That is not needed if a node of the
+cluster is in there.
 
 The node that gets the command asks the new one on its cluster-bus port (client port + 10000)
 for its id, and whether it is free. If it gets no answer within a few seconds, or if the node belongs to

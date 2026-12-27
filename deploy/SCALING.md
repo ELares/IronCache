@@ -107,9 +107,9 @@ If you must grow in place and accept the manual steps and risks:
    topology that names all pods, and starts the new ones with it. (`kubectl scale` does not
    touch the topology, so there they refuse to start.) A new pod has nothing in its log, so
    it asks the others, and hears that there is a cluster that does not count on it. It owns
-   **zero** slots, and its log says `raft: there is a cluster already, and its members are
-   not the nodes in the configuration of this one`. Nothing has to be edited by hand for
-   that, and `cluster_raft_joining` is not needed. Until step 2, the new pods are not ready
+   **zero** slots, and its log says `raft: there is a cluster already, and this node does not
+   belong to it`. Nothing has to be edited by hand for that, and `cluster_raft_joining` is not
+   needed. Until step 2, the new pods are not ready
    (`/readyz` says `raft: no leader recognized`), and Kubernetes does not restart the other
    pods with the new topology before that. So leave out `--wait` and `--atomic` here.
 2. **Admit it to the quorum.** On any pod of the cluster:

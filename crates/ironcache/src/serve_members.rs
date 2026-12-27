@@ -268,6 +268,7 @@ mod tests {
     use ironcache_cluster::NodeEntry;
     use ironcache_config::Config;
     use ironcache_raft::{EntryPayload, Reached};
+    use std::collections::BTreeMap;
     use std::sync::{Arc, mpsc};
     use tokio::net::TcpListener;
 
@@ -345,7 +346,8 @@ mod tests {
             life: 0,
             reached: Reached::default(),
             is_whole: false,
-            voters: None,
+            members: BTreeMap::new(),
+            heard_from: None,
         };
         let lets_in = |who: &Who, is_member| objection(who, 7, is_member, &map).is_none();
         for id in [&a, &b] {

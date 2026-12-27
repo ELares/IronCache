@@ -232,10 +232,9 @@ pub fn spawn_control_plane(
 }
 
 /// Boot the control plane for a node that is JOINING an already-formed cluster at runtime
-/// (HA-prod-membership). It does not know who the members of the cluster are ([`voters_to_begin_with`]), and asks nobody, so
-/// it does not vote or campaign until a leader has told it. EVERY topology node is a peer, so the joiner can receive
-/// replication and reply. It learns it is a member itself only when the leader's committed `AddLearner` (then
-/// `PromoteLearner`) entry replicates to it.
+/// (HA-prod-membership). If there is nothing in its log, it asks the others like any other node, but it never begins a
+/// cluster with them. EVERY topology node is a peer, so the joiner can receive replication and reply. If it is new, it
+/// learns that it is a member only when the leader's committed `AddLearner` (then `PromoteLearner`) entry replicates to it.
 ///
 /// # Errors
 ///
@@ -427,7 +426,7 @@ struct ControlPlaneParams {
 /// The voters that the node `me` goes by as long as its log does not say who the members of the cluster are.
 ///
 /// If there is nothing in its log, it does not know any. Either somebody who leads the cluster tells it, or it finds out
-/// from the others that they are about to begin one together ([`RaftClusterBusNode::begin_with`]). Only if there are no
+/// from the others that they are about to begin one together ([`RaftClusterBusNode::ask_first`]). Only if there are no
 /// others in its topology, there is nobody to ask, and nobody to wait for.
 ///
 /// If there is something in its log, a leader has told it already. But older versions did not write it down in there, and
@@ -542,11 +541,9 @@ fn run_control_plane_thread(
             peers,
             security.clone(),
         );
-        let handle = handle.with_name(&name);
+        node.set_name(name);
         node.set_address(own);
-        if !joining {
-            node.begin_with(topology_node_ids);
-        }
+        node.ask_first(topology_node_ids, !joining);
         // This comes before anybody else has the handle: a node that has just started has no contact yet.
         node.watch_contact(is_at_work);
 
