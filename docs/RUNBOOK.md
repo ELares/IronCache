@@ -62,11 +62,13 @@ three fixed routes. Semantics are in `crates/ironcache/src/metrics_http.rs`.
 |-------|-------------|---------|
 | `GET /livez` | `200` `OK` | Process is up and serving, with all its shards. Set once at end of boot; never flips back. |
 | `GET /livez` | `503` `starting` | Process is still booting (has not reached "ready" in `main`). |
-| `GET /readyz` | `200` `OK` | Load-on-boot is complete for EVERY shard AND (raft mode) a leader is recognized and the node knows the state of the cluster. |
+| `GET /readyz` | `200` `OK` | Load-on-boot is complete for EVERY shard AND (raft mode) a leader is recognized, the node knows the state of the cluster, and has a complete copy of its primary if it is a replica. |
 | `GET /readyz` | `503` `not ready: load-on-boot incomplete` | At least one shard has not finished restoring its snapshot. |
 | `GET /readyz` | `503` `not ready: raft: no leader recognized` | Raft mode: the node has not yet joined a formed cluster / an election is unresolved. |
 | `GET /readyz` | `503` `not ready: raft: the state of the cluster is not known yet` | Raft mode: there is a leader, but this node has not heard from it yet which slots it has. Until then it refuses every key. This only takes a moment after a start. |
 | `GET /readyz` | `503` `not ready: replication: asking the replicas for newer data` | Raft mode: this primary was started again, and one of its replicas may have more than it has loaded. It refuses every key until that is clear. This only takes a moment if all its replicas answer. If one does not, it takes `failover_timeout_secs`, but 10 seconds at most. |
+| `GET /readyz` | `503` `not ready: replication: this replica does not have everything from its primary yet` | Raft mode: until then it can neither serve anybody nor take the place of its primary. See [below](#a-readyz-stuck-at-not-ready-replication-this-replica-does-not-have-everything-from-its-primary-yet). |
+| `GET /readyz?exclude=copy` | as above | The same without the last one: whether the server has started. This is for a **startup** probe, and `ironcache upgrade` asks for it. |
 | `GET /metrics` | `200` | Prometheus exposition (see [Key metrics](#key-metrics-to-watch)). |
 | `GET /topology` | `200` (JSON) | Structured membership/slots/epoch/raft state (read-only). |
 
@@ -95,6 +97,20 @@ Only in raft-governance mode. Evaluated live from the raft handle at scrape time
 reflects the CURRENT leader state (a node can lose its leader after boot). See
 [Lost raft quorum](#lost-raft-quorum-no-leader). If the node is new, or has lost its disk, see
 [A node with nothing in its log waits](#a-node-with-nothing-in-its-log-waits).
+
+### A `/readyz` stuck at `not ready: replication: this replica does not have everything from its primary yet`
+
+After every start, and whenever it gets another primary, a replica copies everything from scratch. How long that takes
+depends on the data and on the network.
+
+- Check `INFO replication` on the replica. `master_link_status:down` with `master_sync_in_progress:1` means that it is
+  copying. With `0` it has no connection with its primary: look whether that one is up, and whether the replication port
+  (client port + 20000) can be reached. The log says why it does not work ([Replication](#replication-cratesironcachesrcreplication)).
+- A rolling update stands still until the replica is ready. That is on purpose: if the primary were stopped now, nobody
+  could take its place. If the primary is gone for good, a replica with an incomplete copy never gets ready by itself. Then
+  somebody has to decide, see [A primary is gone](#a-primary-is-gone-and-no-replica-takes-its-place).
+- If a replica is started again and again while it copies, its **startup** probe asks for `/readyz`. It has to ask for
+  `/readyz?exclude=copy`.
 
 ---
 

@@ -8,7 +8,7 @@ Client endpoint (in-cluster):
 
 Health / metrics (per pod, on the metrics port {{ int .Values.metrics.port }}):
   GET /livez   -> liveness
-  GET /readyz  -> readiness (load-on-boot done; in raft mode a leader is known)
+  GET /readyz  -> readiness (load-on-boot done; in raft mode a leader is known, and a replica has its copy)
   GET /metrics -> Prometheus exposition
 
 Quick checks:

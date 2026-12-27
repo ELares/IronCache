@@ -275,6 +275,11 @@ It tries this for `shutdown_failover_timeout_secs`, but it does not wait if no r
 are about to stop. Everything else that belongs to a stop comes after that, so its clients notice nothing before it is a
 replica. `SHUTDOWN NOW` is without all this.
 
+So nobody has to wait either if all nodes are restarted one after the other, as long as each one has a complete copy again
+before the next one is stopped. That is why a replica says that it is not ready (`/readyz`) before it has one. A rolling update
+of Kubernetes waits for that, and so does whoever moves the pods away from a machine (`kubectl drain`) if there is a
+PodDisruptionBudget.
+
 ### When a replica is stopped
 
 Before a node that is told to stop takes its last snapshots, it ends its copying, and from this moment on it confirms

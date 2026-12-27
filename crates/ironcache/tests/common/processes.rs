@@ -14,6 +14,9 @@ use tokio::net::TcpStream;
 
 pub const PROGRAM: &str = env!("CARGO_BIN_EXE_ironcache");
 
+/// What a node answers that is ready begins with this ([`Node::readiness`]).
+pub const READY: &str = "HTTP/1.1 200 ";
+
 /// While something is waited for.
 const LOOK: Duration = Duration::from_millis(20);
 
@@ -348,6 +351,19 @@ impl Node {
     /// What its metrics endpoint says when it is asked whether it is ready.
     pub async fn readiness(&self) -> String {
         self.page("readyz").await
+    }
+
+    /// Wait until its answer to this question has `expected` in it.
+    pub async fn until_readiness(&self, expected: &str) {
+        let mut answer = String::new();
+        let asking = async {
+            while !answer.contains(expected) {
+                tokio::time::sleep(LOOK).await;
+                answer = self.readiness().await;
+            }
+        };
+        let in_time = tokio::time::timeout(AGREEMENT, asking).await;
+        assert!(in_time.is_ok(), "{answer}");
     }
 
     /// A page of its metrics endpoint.

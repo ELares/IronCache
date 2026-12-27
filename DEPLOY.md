@@ -567,10 +567,12 @@ The endpoint is ON by default at `127.0.0.1:9091` (override with `--metrics-addr
 - `GET /livez` -> `200` once the process is up and serving (liveness). The
   Kubernetes livenessProbe uses this.
 - `GET /readyz` -> `200` only when EVERY shard has finished load-on-boot AND, in
-  raft mode, a leader is known; `503` otherwise. The readinessProbe uses this -- a
-  node with a large snapshot to load, or one that has not yet joined a quorum,
+  raft mode, a leader is known and a replica has a complete copy of its primary;
+  `503` otherwise. The readinessProbe uses this -- a node with a large snapshot to
+  load, one that has not yet joined a quorum, or a replica that is still copying
   stays out of the client Service and pauses the rolling update until it is
-  genuinely ready.
+  genuinely ready. The startupProbe uses `GET /readyz?exclude=copy`, which does not
+  wait for the copy: Kubernetes would start a pod again that takes too long for it.
 - `GET /metrics` -> Prometheus exposition (per-shard counter rollup + process and
   raft gauges). Scrape it directly, or enable the chart's `metrics.serviceMonitor`.
 

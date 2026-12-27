@@ -4,7 +4,7 @@
 mod common;
 
 use common::cluster::{AGREEMENT, change, id, view, with_slots};
-use common::processes::{PROGRAM, Processes};
+use common::processes::{PROGRAM, Processes, READY};
 use common::{Client, free_port, run};
 use ironcache::cluster_upgrade::inventory::{self, Target};
 use ironcache::cluster_upgrade::nodes::{Seen, Servers, World, normalize_version};
@@ -176,13 +176,7 @@ fn a_node_says_that_the_others_have_forgotten_something() {
         }
         one_leader(&cluster, &[0, 1], None).await;
         cluster.nodes[2].thaw();
-        let says_it = async {
-            while !cluster.nodes[2].readiness().await.contains("contradicts") {
-                sleep(Duration::from_millis(50)).await;
-            }
-        };
-        let in_time = timeout(AGREEMENT, says_it).await;
-        in_time.expect("it says nothing");
+        cluster.nodes[2].until_readiness("contradicts").await;
         assert!(cluster.log(2).contains("The leader contradicts a node"));
         let mut client = cluster.nodes[2].client().await;
         let is_well = async {
@@ -1102,6 +1096,48 @@ fn a_primary_gives_its_place_away_first(name: &str, stop: Option<&'static str>) 
 }
 
 #[test]
+fn a_replica_is_not_ready_before_it_has_a_copy() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("ready", [2, 1, 3], NEVER).await;
+        set_all(&mut cluster.nodes[0].client().await, 0).await;
+        let [primary, replica, _] = &mut cluster.nodes[..] else {
+            unreachable!()
+        };
+        replica.stop();
+        primary.freeze();
+        replica.start();
+        let why = "this replica does not have everything from its primary yet";
+        replica.until_readiness(why).await;
+        let has_started = replica.page("readyz?exclude=copy").await;
+        assert!(has_started.starts_with(READY), "{has_started}");
+
+        primary.thaw();
+        replica.until_readiness(READY).await;
+        check_all_nodes(&cluster, 0, 0).await;
+    });
+}
+
+/// This is what Kubernetes does with new settings, or with a new version. The nodes would not notice for a long time that
+/// the primary is gone.
+#[test]
+fn nobody_waits_when_one_node_is_restarted_after_the_other() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("rolling", [2, 1, 3], NEVER).await;
+        let writers = Writers::start(&cluster);
+        for node in cluster.nodes.iter_mut().rev() {
+            node.is_to_stop();
+            node.until_stopped().await;
+            node.start();
+            node.until_readiness(READY).await;
+        }
+        let views = [led_by(1), led_by(2)];
+        let views = views.each_ref().map(String::as_str);
+        let primary = 1 + cluster.until_one_of(0..3, &views).await;
+        writers.have_lost_nothing(&cluster, primary).await;
+    });
+}
+
+#[test]
 fn a_cluster_whose_nodes_all_stop_at_once_loses_nothing() {
     run(async {
         let mut cluster = a_primary_with_two_replicas("all", [2, 1, 3], NEVER).await;
@@ -1268,13 +1304,7 @@ fn a_primary_does_not_wait_for_ever_for_a_replica_that_says_nothing() {
         let mut client = cluster.nodes[0].client().await;
         assert_eq!(client.ask("GET 0").await, NOT_SERVED);
         let reason = "not ready: replication: asking the replicas for newer data";
-        let is_asking = async {
-            while !cluster.nodes[0].readiness().await.contains(reason) {
-                sleep(Duration::from_millis(20)).await;
-            }
-        };
-        let in_time = timeout(AGREEMENT, is_asking).await;
-        in_time.expect("it does not say that it asks");
+        cluster.nodes[0].until_readiness(reason).await;
         let view = "0 has 0-16383, 1 has nothing, 2 copies 0";
         cluster.until_one_of(0..2, &[view]).await;
         check_all(&mut client, 0).await;
