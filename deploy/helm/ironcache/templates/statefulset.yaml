@@ -183,11 +183,13 @@ spec:
               containerPort: {{ $metricsPort }}
           # Startup: gates liveness + readiness until load-on-boot completes, so a slow
           # (multi-GB) snapshot RELOAD does not trip the liveness budget and CrashLoopBackOff
-          # a healthy node mid-load. Hits /readyz (the same load-complete signal). Size
+          # a healthy node mid-load. Hits /readyz (the same load-complete signal), but does not wait
+          # until a replica has copied everything: Kubernetes would start it again if that takes too
+          # long. (Older images ignore what comes after the question mark.) Size
           # failureThreshold * periodSeconds to the worst-case reload time (values.startupProbe).
           startupProbe:
             httpGet:
-              path: /readyz
+              path: /readyz?exclude=copy
               port: metrics
             periodSeconds: {{ .Values.startupProbe.periodSeconds | default 10 }}
             timeoutSeconds: {{ .Values.startupProbe.timeoutSeconds | default 3 }}
@@ -202,8 +204,8 @@ spec:
             timeoutSeconds: 3
             failureThreshold: 6
           # Readiness: every shard finished load-on-boot AND (in raft mode) a leader is
-          # known AND the node is not draining. Gates traffic + the rolling update on a
-          # genuinely ready node.
+          # known AND a replica has a complete copy of its primary AND the node is not draining.
+          # Gates traffic + the rolling update on a genuinely ready node.
           readinessProbe:
             httpGet:
               path: /readyz

@@ -279,10 +279,11 @@ spec:
               containerPort: 9121
           # Startup: gates liveness+readiness until load-on-boot finishes, so a slow
           # snapshot reload does not trip liveness (60*10s = 10 min budget; raise for
-          # multi-GB datasets).
+          # multi-GB datasets). It does not wait until a replica has copied everything from its
+          # primary: Kubernetes would start it again if that takes too long.
           startupProbe:
             httpGet:
-              path: /readyz
+              path: /readyz?exclude=copy
               port: metrics
             periodSeconds: 10
             timeoutSeconds: 3

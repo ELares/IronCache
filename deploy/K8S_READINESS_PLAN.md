@@ -87,8 +87,8 @@ not stale text). The chart is production-safe for **fixed-size** clusters.
 | `topologySpreadConstraints` (zone spread) | **DONE** | Opt-in `topologySpread.enabled` passthrough (#746); CI renders it. |
 | Resource requests + limits; no CPU limit | **DONE** | Burstable posture, memory-limit-above-maxmemory documented. |
 | Guaranteed-QoS opt-in documented | **DONE** | values.yaml documents the memory-request lower bound + requests==limits, incl. the cpu-limit/CFS caveat (needs the kubelet `static` policy) (#750). |
-| Liveness `/livez` + readiness `/readyz` (membership-aware) | **DONE** | `/readyz` = per-shard AND-reduce + leader-known  -- best-in-class. Verify listener binds *before* snapshot reload (C3). |
-| `startupProbe` for slow snapshot reload | **DONE** | `/readyz` startupProbe, default 60*10 = 10 min budget, sized to worst-case reload (#745). |
+| Liveness `/livez` + readiness `/readyz` (membership-aware) | **DONE** | `/readyz` = per-shard AND-reduce + leader-known + a complete copy if it is a replica  -- best-in-class. Verify listener binds *before* snapshot reload (C3). |
+| `startupProbe` for slow snapshot reload | **DONE** | `/readyz?exclude=copy` startupProbe, default 60*10 = 10 min budget, sized to worst-case reload (#745). |
 | `preStop` lame-duck hook (native SleepAction) | **DONE** | Native `SleepAction` (shell-free image). Version-gated `>=1.30-0` -- originally shipped as `>=1.29` which was a BUG (SleepAction is alpha-off in 1.29 -> invalid pod); caught by the kind e2e and fixed + regression-guarded (#745, #759). |
 | Readiness flips to 503 on drain | **DONE** | `readiness()` checks the shutdown `AtomicBool` first; test-covered (#745). |
 | `terminationGracePeriodSeconds` sized to drain+save | **DONE** | Size-aware guidance (preStopSleep + drain + snapshot/throughput + margin) in values.yaml (#745). |
@@ -186,7 +186,7 @@ This is the single biggest correctness gap. Two halves; **prefer the Downward-AP
 
 **P1-6 · Failover before a pod stops**  -- **DONE**, by the server itself (ADR-0043)
 - A primary with replicas gives its place to one of them when it is stopped, and nothing is lost. So a *plain* StatefulSet rollout does this, too, and so does every other restart. No preStop step is needed.
-- What is left: a rollout goes on as soon as a pod is ready, and a replica is ready before it has copied everything again. `ironcache upgrade --cluster` waits for that.
+- A replica is not ready before it has a complete copy of its primary. So a rollout does not stop the next pod earlier.
 
 **P1-7 · Scaling / reslot runbook (interim) + hard safety documentation**  -- effort **M**
 
@@ -264,13 +264,12 @@ k3s is a *named* target (edge/ARM/single-node/air-gapped) but has **zero** curre
 
 **Why the chart + #392 suffices for most deployments:**
 - The chart already does everything a *declarative* renderer *can* do correctly: discovery, turnkey fresh-cluster formation (fresh-only + idempotent, integration-tested), quorum PDB (for involuntary disruption), readiness-gated one-at-a-time rolling upgrades, TLS/secrets, hardened security context.
-- For a **symmetric, fixed-size** cluster (the common case), a readiness-gated `RollingUpdate` + one-at-a-time ordinal serialization + `minReadySeconds` is a genuinely safe in-place upgrade. **(Note the corrected mechanism: the safety comes from the readiness gate + ordinal serialization + minReadySeconds, NOT from the PDB  -- the PDB does not limit rolling updates.)** The #392 `ironcache upgrade --cluster` driver adds the *RPO=0, election-free* path when operators want it  -- the piece a naive Helm rollout lacks, and it exists today.
+- For a **symmetric, fixed-size** cluster (the common case), a readiness-gated `RollingUpdate` + one-at-a-time ordinal serialization + `minReadySeconds` is a genuinely safe in-place upgrade. **(Note the corrected mechanism: the safety comes from the readiness gate + ordinal serialization + minReadySeconds, NOT from the PDB  -- the PDB does not limit rolling updates.)** With replicas it is also free of data loss and of waiting: a primary that is stopped gives its place away first (ADR-0043), and a new replica is not ready before it has a complete copy.
 - An operator is a **long-term maintenance commitment**. The coreos etcd-operator is the cautionary tale (effectively abandoned; the ecosystem moved to static-pod/learner-mode management). Scope creep here would be expensive.
 
 **Where the chart genuinely can't reach  -- the operator's real charter (observe→decide→act loops Helm cannot express):**
 1. **Safe scale-out / scale-in**  -- learner-join, online reshard (`REBALANCE APPLY` arms the copies + per-slot `SETSLOT NODE` finalized by polling `COUNTKEYSINSLOT`), and drain-slots-then-`FORGET`-then-scale-then-retain-PVC. This is the biggest chart shortfall (§P1-7) and the classic Bitnami redis-cluster failure mode. **The decisive sharp edge: after any online reshard the runtime slot map diverges from the static ConfigMap (S2).** The Raft log wins on restart (turnkey bootstrap is fresh-only gated, and a conflicting topology refuses to boot rather than overwriting committed membership), so a routine `helm upgrade`/pod-roll does **not** silently revert ownership  -- but the stale ConfigMap becomes a misleading source of truth, a *fresh re-provision* (wiped PVCs/logs) falls back to the pre-reshard layout, and a conflicting topology edit can block boot (see `SCALING.md` §5). A declarative chart *cannot* own a slot map that mutates at runtime; an operator reconciling desired-vs-actual slot ownership is the only correct home for it. This is the strongest single argument for the operator.
-2. **Waiting for a complete copy before the next pod is stopped.** A primary gives its place to a replica by itself when it is stopped (ADR-0043), but only a replica that has everything can have it.
-3. **Rebalance orchestration, health-regression-paused rolling upgrades, and snapshot+raft-log backup/restore (P1-8) driven from cluster state.**
+2. **Rebalance orchestration, health-regression-paused rolling upgrades, and snapshot+raft-log backup/restore (P1-8) driven from cluster state.**
 
 **The decisive fact:** IronCache is *unusually well-positioned* for an operator because **the hard runtime mechanisms already exist and are tested**  -- RPO=0 failover-freeze fence, learner-join (MEET-stages-a-learner-auto-promotes-then-FORGET), online `REBALANCE`/`SETSLOT`. An operator would be a **thin control loop** invoking existing primitives from a desired-state `IronCacheCluster` CRD  -- *not* new data-plane work. That lowers the risk/cost and changes the recommendation from "maybe someday" to "a well-bounded, high-value follow-on once P0/P1 land."
 

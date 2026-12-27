@@ -351,7 +351,8 @@ terminationGracePeriodSeconds: 75
 # --- Graceful lifecycle (P0 hardening) ----------------------------------------
 # Startup probe: a large snapshot RELOAD on boot can take far longer than the liveness
 # budget, which would CrashLoopBackOff a healthy node mid-load. The startupProbe hits
-# /readyz and SUSPENDS liveness+readiness until load-on-boot completes. Size
+# /readyz?exclude=copy and SUSPENDS liveness+readiness until load-on-boot completes. (Without
+# the last part it would also wait until a replica has copied everything from its primary.) Size
 # failureThreshold * periodSeconds to the worst-case reload time (default 60*10 = 10 min;
 # raise failureThreshold for multi-GB datasets or slow/edge storage). IN RAFT MODE /readyz
 # also waits for a leader, so the budget must cover the worst-case leader-election time too
@@ -381,10 +382,10 @@ preStop:
 #
 # UPGRADE SEMANTICS: a `helm upgrade` that changes image.tag rolls the StatefulSet.
 # With the default no-replica topology, each node's slots are briefly UNAVAILABLE during its
-# graceful restart (RPO=0 -- save-on-exit + retained PVC). A node with replicas gives its place to
-# one of them when it is stopped, but the rollout does not wait until a new pod has copied everything
-# again. For a zero-downtime upgrade of a REPLICATED cluster, use `ironcache upgrade --cluster`, which
-# does, not a bare `helm upgrade`. See docs/UPGRADE.md "Kubernetes (Helm) rolling upgrades".
+# graceful restart (RPO=0 -- save-on-exit + retained PVC). In releases after 2026.0921.1, a node with
+# replicas gives its place to one of them when it is stopped, and a replica is not ready before it has
+# copied everything again. So in a REPLICATED cluster nobody has to wait. See docs/UPGRADE.md
+# "Kubernetes (Helm) rolling upgrades".
 updateStrategy:
   partition: 0
 # A "ready" pod must stay ready this long before the rollout advances to the next ordinal, so a

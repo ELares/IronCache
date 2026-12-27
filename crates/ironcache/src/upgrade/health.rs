@@ -20,7 +20,9 @@
 //! 3. READINESS: `GET /readyz` returns `200` (strict status-line parse). `/readyz` is load-gated (it
 //!    is `200` only once every shard's load-on-boot has returned), so a `200` confirms the snapshot
 //!    RELOADED -- the "working set reattached" condition UPGRADE.md wants (the v1 reattach is the
-//!    persistence reload of the SAVE-first snapshot; the #62 mmap warm-restart is deferred).
+//!    persistence reload of the SAVE-first snapshot; the #62 mmap warm-restart is deferred). A
+//!    replica is not ready before it has copied everything from its primary, too. How long that
+//!    takes says nothing about the new version, so the gate does not wait for it ([`READYZ`]).
 //! 4. LIVENESS: `PING -> +PONG` over RESP confirms the server is actually accepting connections and
 //!    answering commands, not merely that the ops port is up.
 //! 5. VERSION: the on-disk `<target> --version` equals the EXPECTED target version. The running
@@ -52,6 +54,10 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 /// binary that passes one poll then crash-loops (each restart resets uptime toward 0, so it never
 /// crosses the window).
 pub const STABILIZATION_WINDOW: Duration = Duration::from_secs(5);
+
+/// Whether the server is ready, except that a replica may still be copying its primary. A server that
+/// does not know this difference ignores what comes after the question mark.
+const READYZ: &str = "/readyz?exclude=copy";
 
 /// What the health gate probes: the ops `/readyz`+`/metrics` address, the RESP address (for `PING`),
 /// the on-disk binary path (for the `--version` check), the expected version, an optional auth
@@ -143,7 +149,7 @@ impl HealthProbe for LoopbackProbe {
         // server may be loading), what matters is that the readyz endpoint EXISTS so the gate can
         // run. A connect refusal means the unit does not expose /readyz.
         rt.block_on(async {
-            match http_get(readyz_addr, "/readyz").await {
+            match http_get(readyz_addr, READYZ).await {
                 Ok(_) => Ok(()),
                 Err(e) => Err(ProbeError::NotHealthy {
                     reason: format!(
@@ -312,7 +318,7 @@ async fn probe_once(target: &HealthTarget) -> Result<u64, String> {
 /// `HTTP/x.y <code> <reason>`, requiring the code token to be exactly `200`. Any connect/IO error or
 /// non-200 is a failing reason.
 async fn http_readyz(addr: &str) -> Result<(), String> {
-    let raw = http_get(addr, "/readyz").await?;
+    let raw = http_get(addr, READYZ).await?;
     let text = String::from_utf8_lossy(&raw);
     let status_line = text.lines().next().unwrap_or_default();
     if status_code(status_line) == Some(200) {
@@ -495,7 +501,8 @@ mod tests {
 
     /// A fake ops server that answers `/readyz` and `/metrics` (with a scripted uptime sequence) and
     /// a RESP `PING`. Each accepted connection serves one request. `uptimes` is consumed per
-    /// `/metrics` scrape (the last value repeats once exhausted).
+    /// `/metrics` scrape (the last value repeats once exhausted). It is a replica that is still
+    /// copying its primary, so it has the `readyz_status` only for whoever does not ask for the copy.
     fn spawn_ops_server(
         readyz_status: &'static str,
         uptimes: Vec<u64>,
@@ -517,8 +524,13 @@ mod tests {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     if req.starts_with("GET /readyz") {
+                        let status = if req.starts_with("GET /readyz?exclude=copy ") {
+                            readyz_status
+                        } else {
+                            "503 Service Unavailable"
+                        };
                         let body = format!(
-                            "HTTP/1.1 {readyz_status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         );
                         let _ = s.write_all(body.as_bytes()).await;
                     } else if req.starts_with("GET /metrics") {

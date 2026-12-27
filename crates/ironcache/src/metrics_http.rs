@@ -7,9 +7,11 @@
 //!     raft-mode the control-plane role/term/commit/voters),
 //!   * `GET /livez`   -> `200 OK` once the process is up (a Kubernetes liveness probe), and
 //!   * `GET /readyz`  -> `200 OK` when load-on-boot has finished AND (in raft-mode) a leader is
-//!     recognized and this node knows the state of the cluster AND the node is not draining, else
-//!     `503` with a short reason (a readiness probe; a draining node fails readiness so k8s
-//!     deprograms its endpoint before shutdown).
+//!     recognized and this node knows the state of the cluster AND, if it is a replica, it has a
+//!     complete copy of its primary AND the node is not draining, else `503` with a short reason (a
+//!     readiness probe; a draining node fails readiness so k8s deprograms its endpoint before
+//!     shutdown). `GET /readyz?exclude=copy` does not ask for the copy. That is for whoever wants
+//!     to know whether the server has started.
 //!
 //! ## Why hand-rolled instead of a web framework
 //!
@@ -37,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ironcache_env::{Clock, Monotonic, SystemEnv};
-use ironcache_observe::{MetricsGauges, MetricsRegistry, RaftGauges};
+use ironcache_observe::{MetricsGauges, MetricsRegistry, RaftGauges, ReplicationInfo};
 use ironcache_server::View;
 use ironcache_store::process_memory;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -73,10 +75,9 @@ pub struct MetricsState {
     /// shard can be missing from a process that is up: the start fails if one of them cannot be
     /// started, and a panic ends the process.
     live: Arc<AtomicBool>,
-    /// Readiness: set `true` when load-on-boot has finished AND (raft-mode) a leader is known.
-    /// `/readyz` returns 200 when set, 503 otherwise. Distinct from `live` so a booted-but-not
-    /// -ready node (still loading a snapshot, or a raft node with no leader yet) is correctly
-    /// kept out of a load-balancer rotation.
+    /// Whether load-on-boot has finished, which is the first part of readiness. Distinct from
+    /// `live` so a booted-but-not-ready node (still loading a snapshot, or a raft node with no
+    /// leader yet) is correctly kept out of a load-balancer rotation.
     ready: Arc<ReadyState>,
     /// The metrics task's OWN env (the determinism seam, ADR-0003): its monotonic origin anchors
     /// `uptime` and its clock answers each scrape. `SystemEnv::now()` takes `&self`, so a shared
@@ -274,15 +275,22 @@ impl MetricsState {
     /// missing. For a primary the first is always true, and the second is about the replica that lacks the most. This
     /// is what `INFO` shows, too.
     fn replication_gauges(&self) -> (bool, u64) {
-        let (map, replication) = (&self.topology.cluster, &self.topology.replication);
-        let info = ironcache_server::replication_info(map.as_deref(), replication.as_deref());
+        let info = self.replication();
         (info.is_up(), info.missing())
+    }
+
+    fn replication(&self) -> ReplicationInfo {
+        let (map, replication) = (&self.topology.cluster, &self.topology.replication);
+        ironcache_server::replication_info(map.as_deref(), replication.as_deref())
     }
 
     /// Whether the node is READY to serve traffic. Returns `Ok(())` when load-on-boot is done AND
     /// (raft-mode) a leader is recognized and the state of the cluster is known; otherwise
-    /// `Err(reason)` with a short cause string the `/readyz` body reports.
-    fn readiness(&self) -> Result<(), &'static str> {
+    /// `Err(reason)` with a short cause string the `/readyz` body reports. A replica also
+    /// `needs_copy`: until it has everything from its primary, it can neither serve anybody nor
+    /// take its place. So whoever restarts one node after the other has to wait for that, or the
+    /// next one that is stopped may be the only one that has the data.
+    fn readiness(&self, needs_copy: bool) -> Result<(), &'static str> {
         // Draining (P0-5): fail readiness the instant graceful shutdown begins so k8s stops routing
         // NEW clients here BEFORE the drain -- deprogramming the Service endpoint. Checked FIRST so a
         // draining node is never reported ready regardless of load / leader state. Belt-and-suspenders
@@ -314,7 +322,14 @@ impl MetricsState {
                 View::Shown => {}
             }
         }
-        Ok(())
+        match self.replication() {
+            ReplicationInfo::Replica {
+                is_complete: false, ..
+            } if needs_copy => {
+                Err("replication: this replica does not have everything from its primary yet")
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Render the response (status line + headers + body) for a parsed request `(method, path)`.
@@ -326,8 +341,8 @@ impl MetricsState {
         if method != "GET" && method != "HEAD" {
             return http_response(405, "Method Not Allowed", "text/plain; charset=utf-8", b"");
         }
-        // Strip any query string from the path (probes may append one).
-        let path = path.split('?').next().unwrap_or(path);
+        // Any page can have a query string (probes may append one). Only one of them means something.
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
         match path {
             "/metrics" => {
                 // The node rollup (unchanged), then the additive per-shard labeled detail (#362):
@@ -387,18 +402,21 @@ impl MetricsState {
                     )
                 }
             }
-            "/readyz" => match self.readiness() {
-                Ok(()) => http_response(200, "OK", "text/plain; charset=utf-8", b"OK\n"),
-                Err(reason) => {
-                    let body = format!("not ready: {reason}\n");
-                    http_response(
-                        503,
-                        "Service Unavailable",
-                        "text/plain; charset=utf-8",
-                        body.as_bytes(),
-                    )
+            "/readyz" => {
+                let needs_copy = !query.split('&').any(|part| part == "exclude=copy");
+                match self.readiness(needs_copy) {
+                    Ok(()) => http_response(200, "OK", "text/plain; charset=utf-8", b"OK\n"),
+                    Err(reason) => {
+                        let body = format!("not ready: {reason}\n");
+                        http_response(
+                            503,
+                            "Service Unavailable",
+                            "text/plain; charset=utf-8",
+                            body.as_bytes(),
+                        )
+                    }
                 }
-            },
+            }
             _ => http_response(
                 404,
                 "Not Found",
@@ -644,9 +662,10 @@ fn serve(listener: std::net::TcpListener, state: MetricsState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{REPLICA, link_to_primary, one_of_two};
+    use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two};
     use crate::topology::tests::handle_of;
     use ironcache_observe::ShardCounters;
+    use ironcache_server::ServerContext;
 
     fn test_state() -> (
         MetricsState,
@@ -811,6 +830,55 @@ mod tests {
         );
     }
 
+    /// A node of a cluster that has loaded its data.
+    fn state_of(ctx: &ServerContext) -> MetricsState {
+        MetricsState::new(
+            MetricsRegistry::new(2),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(ReadyState::with_shards(0)),
+            2,
+            Arc::new(|| 0),
+            None,
+            None,
+            handle_of(ctx),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_replica_is_ready_when_it_has_a_copy() {
+        let ctx = one_of_two(REPLICA);
+        let now = || ctx.replication.as_ref().unwrap().now();
+        let state = state_of(&ctx);
+        let get = |page| String::from_utf8(state.respond("GET", page)).unwrap();
+        let is_ready = || {
+            for page in ["/readyz?exclude=copy", "/readyz?a=b&exclude=copy"] {
+                assert!(get(page).starts_with("HTTP/1.1 200 "), "it has started");
+            }
+            let answer = get("/readyz");
+            assert_eq!(get("/readyz?exclude=copying"), answer);
+            let is_ready = answer.starts_with("HTTP/1.1 200 ");
+            let why = "not ready: replication: this replica does not have everything from its primary yet\n";
+            assert!(is_ready || answer.ends_with(why), "{answer}");
+            is_ready
+        };
+        assert!(!is_ready(), "it has no connection yet");
+        let link = link_to_primary(&ctx);
+        assert!(!is_ready(), "nothing has come yet");
+        link.complete(100, now());
+        assert!(is_ready());
+        link.begin();
+        assert!(!is_ready(), "it begins again");
+        link.complete(100, now());
+        drop(link);
+        assert!(is_ready(), "it still has everything up to a moment ago");
+
+        let map = ctx.cluster.as_deref().unwrap();
+        map.fail_over(PRIMARY, REPLICA, None).unwrap();
+        assert!(is_ready(), "it is a primary now");
+    }
+
     #[test]
     fn metrics_route_includes_replication_gauges() {
         // #549: the replication gauges appear in a scrape. Without replication: link up, no lag.
@@ -831,18 +899,7 @@ mod tests {
         let link = link_to_primary(&ctx);
         link.complete(100, ctx.replication.as_ref().unwrap().now());
         link.set_head(150);
-        let state = MetricsState::new(
-            MetricsRegistry::new(2),
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(ReadyState::with_shards(0)),
-            2,
-            Arc::new(|| 0),
-            None,
-            None,
-            handle_of(&ctx),
-            None,
-            None,
-        );
+        let state = state_of(&ctx);
         let text = String::from_utf8(state.respond("GET", "/metrics")).unwrap();
         assert!(text.contains("ironcache_replication_link_up 1\n"), "{text}");
         assert!(

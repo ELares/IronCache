@@ -761,14 +761,15 @@ for a pod that is replaced. The chart does not deploy such a cluster: every one 
 and a replica is a node without any. It takes manifests of your own, with more nodes in the topology
 than there are slot ranges.
 
-**In a bare rollout** a primary gives its place to a replica before its pod stops, and nothing is lost. But the
-rollout does not know how much a replica has. A new pod is ready before it has copied everything from its primary, and if that
-primary is stopped too early, it only has `shutdown_failover_timeout_secs` (default 10) to wait for it. After that nobody
-serves its slots until a replica takes over (`failover_timeout_secs`, default 5) or it is back. So `minReadySeconds`
-has to be longer than it takes to copy everything.
+**A bare rollout** is enough for that. A primary gives its place to a replica before its pod stops, and nothing is lost.
+And a new pod that is a replica is not ready before it has copied everything from its primary, so Kubernetes does not stop the
+next one earlier. The probes have to be those of the chart: the readiness probe asks for `/readyz`, and the startup probe for
+`/readyz?exclude=copy`. If that one asked for `/readyz`, too, Kubernetes would start a pod again that takes longer to copy
+than the probe allows.
 
-**`ironcache upgrade --cluster`** waits until every replica has everything before it goes on with the
-next node. The StatefulSet must not replace pods on its own then:
+**`ironcache upgrade --cluster`** also looks before every step whether the other nodes are well, and stops as soon as
+something is wrong. It replaces all replicas first, so that every primary changes as rarely as possible, while a rollout goes by
+the numbers of the pods. The StatefulSet must not replace pods on its own then:
 
 1. Give it `updateStrategy: {type: OnDelete}`, and then the new image. Nothing happens yet.
 2. Run the command in a place from where it reaches all pods and may delete them. In the
@@ -821,9 +822,11 @@ After any upgrade, confirm the NEW binary is the one serving:
 2. **Readiness.** `/readyz` returns `200` only once load-on-boot finished for every shard
    AND (in raft mode) a leader is recognized and the node has heard from it which slots it
    has; otherwise `503` with the reason: `not ready: load-on-boot incomplete`, `not ready:
-   raft: no leader recognized`, `not ready: raft: the state of the cluster is not known yet`, or for
-   a primary `not ready: replication: asking the replicas for newer data`
-   (`ReadyState` in `crates/ironcache/src/metrics_http.rs`). Liveness is `/livez`; both plus
+   raft: no leader recognized`, `not ready: raft: the state of the cluster is not known yet`, for
+   a primary `not ready: replication: asking the replicas for newer data`, or for a replica
+   `not ready: replication: this replica does not have everything from its primary yet`
+   (`readiness` in `crates/ironcache/src/metrics_http.rs`). `ironcache upgrade` does not wait for
+   the last one. Liveness is `/livez`; both plus
    `/metrics` are served on the ops endpoint (boot log `metrics: serving /metrics, /livez,
    /readyz`).
 
@@ -938,7 +941,7 @@ rot as the code moves; symbols are greppable.
 | `/metrics` latency histogram (#546) | `render_latency_histogram` in `crates/ironcache-observe/src/lib.rs` |
 | `/metrics` hop counters + inbox depth (#556) | `render_prometheus` / `render_inbox_depth` in `crates/ironcache-observe/src/lib.rs` |
 | `/metrics` `ironcache_uptime_seconds`, repl gauges (#549) | `render_prometheus` in `crates/ironcache-observe/src/lib.rs` |
-| `/readyz` / `/livez` semantics | `ReadyState` in `crates/ironcache/src/metrics_http.rs` |
+| `/readyz` / `/livez` semantics | `readiness` and `ReadyState` in `crates/ironcache/src/metrics_http.rs` |
 | `CLUSTER REPLICATE` -> `SetPrimary` + refusals | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve_cluster_cmd.rs`; `SlotMap::may_replicate` in `crates/ironcache-cluster/src/lib.rs` |
 | `CLUSTER FAILOVER [FORCE]` -> `FailOver` + refusals | `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs`; `for_replica` and `take_over` in `crates/ironcache/src/replication/hand_over.rs` |
 | A primary that is stopped gives its place away first | `leave_for_good` and `give_place_away` in `crates/ironcache/src/replication/leave.rs` |
