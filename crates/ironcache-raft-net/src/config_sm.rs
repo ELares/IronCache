@@ -648,7 +648,7 @@ mod tests {
             from: from.to_owned(),
             to: to.to_owned(),
             run,
-            on_its_own: false,
+            on_its_own: None,
         }
     }
 

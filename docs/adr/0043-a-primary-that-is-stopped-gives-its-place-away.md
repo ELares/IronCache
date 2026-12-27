@@ -47,7 +47,7 @@ Until then it serves its clients as always, and it stops as a replica.
 - **The primary tells a replica to ask for the place.** That is one more message in each direction, and one more thing that
   can get lost, for the same result.
 - **A replica that is about to stop says that it has nothing.** Then the primary would not need to know why. But a
-  primary that was just started asks the same question to find out who has the newest data (ADR-0036), and would throw
+  primary that was just started asks the same question to find out who has the newest data (ADR-0038), and would throw
   away what only this replica has.
 
 ## Consequences

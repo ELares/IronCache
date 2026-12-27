@@ -559,6 +559,10 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `ironcache: the primary has not said anything for too long, so this replica wants to take its
   place` (fields `node`, `seconds`) -> an automatic failover. `CLUSTER NODES` shows whether most of the
   nodes have agreed.
+- WARN `ironcache: the primary has not said anything for too long. Another replica has a newer copy than this one, so this
+  one only takes its place if that one does not` (the same fields; `replica`: the other one; `changes`: how many this one
+  lacks, if somebody can say that) -> the same. The other replica should have the place soon. If this one gets it all the
+  same, after about twice the time, then the other one has failed as well, and what this one lacks is lost.
 - WARN `ironcache: the others still hear from the primary, so this replica does not take its place. Only the connection
   between these two seems to be broken` (the same fields) -> the replica can't reach the port of its primary + 20000, or
   is cut off from it in some other way. Clients notice nothing, but the copy gets older and older, and what is not in it
@@ -749,8 +753,9 @@ it has been away for longer than its `failover_timeout_secs`, and has replicas.
 2. If the primary can be started again with its `data_dir`, do that. It asks its replicas for newer data, and goes on with
    whatever is newest.
 3. A replica takes over by itself if it had a complete copy when the primary went away. (With `replica_max_lag`, it must not
-   lack more changes than that, either.) So it does not if it was started again since then, or if it had not copied
-   everything yet.
+   lack more changes than that, either, also compared with the other replicas.) So it does not if it was started again since
+   then, or if it had not copied everything yet. If another one has a newer copy, but can't take the place, it takes a little
+   more than twice `failover_timeout_secs`.
 4. Send `CLUSTER FAILOVER` to each of its replicas. It is refused as long as the primary is gone, and the error says what
    that replica has:
    - `it last had everything <n> seconds ago`: take the one with the smallest number.

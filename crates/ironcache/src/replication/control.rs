@@ -5,11 +5,14 @@ use std::mem::replace;
 use std::rc::Rc;
 use std::time::Duration;
 
+use ironcache_cluster::NodeEntry;
 use ironcache_env::Monotonic;
-use ironcache_raft::{ConfigCmd, ProposeOutcome};
+use ironcache_raft::{Claim, ConfigCmd, ProposeOutcome};
+use ironcache_repl::status::Point;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
+use super::asking::Asking;
 use super::target::{self, What};
 use super::{LOOK, Shard, import, source};
 use crate::blocking;
@@ -19,6 +22,13 @@ const CERTAIN: Duration = Duration::from_secs(1);
 
 /// If a node could not take the place of its primary, it tries that again after this time at the latest.
 const NEXT_ATTEMPT: Duration = Duration::from_secs(1);
+
+/// So long before a replica may want the place of its primary, it begins to ask the others how much they have. Then
+/// nobody has to wait for the answers.
+const IN_GOOD_TIME: Duration = Duration::from_secs(1);
+
+/// How often it asks them.
+const ASK_AGAIN: Duration = Duration::from_millis(500);
 
 /// Do on this shard what its node has to do in its role, as long as the server runs.
 pub(super) async fn run(shard: Rc<Shard>) {
@@ -83,9 +93,11 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
     let needs_replicas = boot.min_replicas_to_write > 0 && boot.min_replicas_max_lag > 0;
     let most_age = Duration::from_secs(boot.min_replicas_max_lag);
     let mut quiet = Quiet::new();
+    // It asks them while its primary says nothing.
+    let mut others = None;
     let mut next_attempt = replication.now();
     // What the log says about this silence already.
-    let (mut says_why, mut says_why_not) = (false, false);
+    let (mut says_why, mut says_why_not) = (None, false);
     loop {
         sleep(LOOK).await;
         let now = replication.now();
@@ -93,42 +105,50 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
             replication.count_good_replicas(now, most_age);
         }
         let role = shard.map.role();
-        let primary = role.primary.as_ref();
-        let run = primary.and_then(|primary| shard.map.run_of(&primary.id));
+        let Some(primary) = role.primary else {
+            (quiet, others) = (Quiet::new(), None);
+            continue;
+        };
+        let run = shard.map.run_of(&primary.id);
         let limits = Limits {
-            silence: primary.map_or(Duration::MAX, |its| shard.map.patience_of(&its.id)),
+            silence: shard.map.patience_of(&primary.id),
             lag: boot.replica_max_lag,
         };
         let own = replication.own(role.number);
+        let ahead = if quiet.lasted + IN_GOOD_TIME < limits.silence {
+            others = None;
+            None
+        } else {
+            let others = others.get_or_insert_with(|| Asking::about(&primary.id, ASK_AGAIN));
+            let point = own.as_ref().and_then(|copy| copy.point());
+            who_is_ahead(&shard, others, &primary, point, run)
+        };
+        let missing = ahead.as_ref().map_or(0, |ahead| ahead.changes);
         let seen = own.map(|copy| Seen {
             silence: copy.silence(now),
-            lag: copy.age(now).map(|_| copy.lag()),
+            lag: copy.age(now).map(|_| copy.lag().max(missing)),
         });
         let has_leader = raft.leader_id().is_some();
         let whom = (role.number, run);
         let is_too_long = quiet.is_too_long(now, whom, seen, has_leader, limits);
         if quiet.lasted < limits.silence {
-            (says_why, says_why_not) = (false, false);
+            (says_why, says_why_not) = (None, false);
         }
         if !is_too_long || now < next_attempt || replication.is_leaving() {
             continue;
         }
-        let Some(primary) = role.primary else {
-            continue;
+        let claim = Claim {
+            others_first: ahead.is_some(),
         };
-        let (node, seconds) = (primary.id.clone(), quiet.lasted.as_secs());
-        if !replace(&mut says_why, true) {
-            tracing::warn!(
-                %node,
-                seconds,
-                "ironcache: the primary has not said anything for too long, so this replica wants to take its place"
-            );
+        let seconds = quiet.lasted.as_secs();
+        if says_why.replace(claim) != Some(claim) {
+            say_why(&primary, seconds, ahead);
         }
         let take_over = ConfigCmd::FailOver {
-            from: primary.id.into(),
+            from: primary.id.clone().into(),
             to: shard.map.me().id.into(),
             run,
-            on_its_own: true,
+            on_its_own: Some(claim),
         };
         // If the others do not agree, there is another attempt.
         let mut pause = NEXT_ATTEMPT;
@@ -136,10 +156,12 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
             // The node that leads the cluster has heard from the primary a little later than this one, or it does not
             // lead for long enough to tell. But that is not so for ever.
             pause = pause.min(left);
+            // Otherwise it only waits for the other replica.
+            let is_there = left > claim.extra_time(limits.silence);
             let is_long = quiet.lasted >= limits.silence.saturating_mul(2);
-            if is_long && !replace(&mut says_why_not, true) {
+            if is_there && is_long && !replace(&mut says_why_not, true) {
                 tracing::warn!(
-                    %node,
+                    node = %primary.id,
                     seconds,
                     "ironcache: the others still hear from the primary, so this replica does not take its place. Only \
                      the connection between these two seems to be broken"
@@ -148,6 +170,74 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
         }
         next_attempt = replication.now().saturating_add(pause);
     }
+}
+
+/// The log says that this replica wants the place of its primary.
+fn say_why(primary: &NodeEntry, seconds: u64, ahead: Option<Ahead>) {
+    let node = &primary.id;
+    if let Some(Ahead { replica, changes }) = ahead {
+        let changes = Some(changes).filter(|&changes| changes < u64::MAX);
+        tracing::warn!(
+            %node,
+            seconds,
+            %replica,
+            changes,
+            "ironcache: the primary has not said anything for too long. Another replica has a newer copy than this one, \
+             so this one only takes its place if that one does not"
+        );
+    } else {
+        tracing::warn!(
+            %node,
+            seconds,
+            "ironcache: the primary has not said anything for too long, so this replica wants to take its place"
+        );
+    }
+}
+
+/// Another replica of the same primary has a newer copy than this one.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Ahead {
+    /// So many changes this one does not have.
+    changes: u64,
+    /// The id of the other one.
+    replica: Box<str>,
+}
+
+/// Which of the other replicas of `primary` is the furthest ahead of this one. Only those count that could take the place of
+/// the primary now. `own` is what this one has ([`missing`]), and `run` the last run with which the primary has served.
+fn who_is_ahead(
+    shard: &Rc<Shard>,
+    others: &mut Asking,
+    primary: &NodeEntry,
+    own: Option<Point>,
+    run: Option<u64>,
+) -> Option<Ahead> {
+    let replicas = shard.map.replicas_of(&primary.id).into_iter();
+    let ahead = replicas.filter_map(|node| {
+        if shard.map.is_self(&node.id) {
+            return None;
+        }
+        let said = others.last_answer(shard, &node)?;
+        let is_ready = said.is_fresh && !said.has.is_leaving;
+        let copy = said.has.copy.filter(|_| is_ready)?;
+        let (changes, replica) = (missing(own, copy, run), node.id);
+        (changes > 0).then_some(Ahead { changes, replica })
+    });
+    ahead.max()
+}
+
+/// How many changes `other` has that `own` does not have. If they are from two runs, nobody can say that, and it could be
+/// any number. `run` is the last run with which the primary has served. If `own` is `None`, then a part of that copy is
+/// from this run, and the rest from one before.
+fn missing(own: Option<Point>, other: Point, run: Option<u64>) -> u64 {
+    let newness = own.map_or((false, u64::MAX, u64::MAX), |own| own.newness(run));
+    if other.newness(run) <= newness {
+        return 0;
+    }
+    let position = own
+        .filter(|own| own.run == other.run)
+        .map(|own| own.position);
+    position.map_or(u64::MAX, |position| other.position - position)
 }
 
 /// What a replica sees of its primary.
@@ -221,15 +311,19 @@ impl Quiet {
 
 #[cfg(test)]
 mod tests {
-    use super::super::made_up::{complete, held, put, with_a_primary, write};
+    use super::super::PATIENCE;
+    use super::super::made_up::{OtherNode, complete, held, listener, put, with_a_primary, write};
     use super::*;
-    use crate::test_shard::until;
+    use crate::test_shard::{LONG, until};
     use crate::test_support::{PRIMARY, REPLICA, link_to_primary};
     use ironcache_cluster::SHORTEST_PATIENCE;
-    use ironcache_raft::NodeId;
+    use ironcache_raft::{EntryPayload, NodeId};
+    use ironcache_repl::wire::{Has, Question};
     use ironcache_server::RaftHandle;
+    use std::cell::Cell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use tokio::task::spawn_local;
 
     const LIMITS: Limits = Limits {
@@ -362,6 +456,132 @@ mod tests {
             drop(leaving);
             until(|| asked.load(Ordering::Relaxed) > 0).await;
         });
+    }
+
+    /// Another replica of the same primary.
+    struct OtherReplica {
+        /// What it answers if somebody asks how much it has. `None`: nothing.
+        says: Rc<Cell<Option<Has>>>,
+        /// What this replica has said since then, whenever it wanted the place of the primary.
+        claims: UnboundedReceiver<Claim>,
+    }
+
+    impl OtherReplica {
+        /// It has so many changes, and may be about to stop.
+        fn has(&self, position: u64, is_leaving: bool) {
+            let copy = Some(Point { run: 0, position });
+            self.says.set(Some(Has { copy, is_leaving }));
+        }
+
+        /// Whether this replica says next that the other one should have the place first.
+        async fn is_first(&mut self) -> bool {
+            let claim = timeout(LONG, self.claims.recv()).await;
+            claim.expect("nobody wants the place").unwrap().others_first
+        }
+
+        /// Go on until this replica says that. It has to notice it before it forgets what the other one has said.
+        async fn until_first(&mut self, is_first: bool) {
+            let looking = async { while self.is_first().await != is_first {} };
+            let in_time = timeout(PATIENCE / 2, looking).await;
+            assert!(in_time.is_ok(), "it does not say {is_first}");
+        }
+    }
+
+    /// `test` runs next to a replica that has 100 changes of its primary, which does not say anything any more. The replica
+    /// may lack so many changes. There is another one, which has `position` changes at first. The leader does not agree to
+    /// anything.
+    fn with_another_replica(
+        lag: u64,
+        position: u64,
+        test: impl AsyncFnOnce(OtherReplica) + Send + 'static,
+    ) {
+        with_a_primary(move |shard, _primary| async move {
+            const OTHER: &str = "cccccccccccccccccccccccccccccccccccccccc";
+            let (listener, port) = listener();
+            let (id, host) = (OTHER.into(), "127.0.0.1".into());
+            shard.map.meet(NodeEntry { id, host, port });
+            shard.map.set_primary(OTHER, PRIMARY).unwrap();
+
+            let mut shard = Rc::into_inner(shard).unwrap();
+            let (claimed, claims) = unbounded_channel();
+            shard.ctx.boot.replica_max_lag = lag;
+            shard.ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |command| {
+                let EntryPayload::Config(ConfigCmd::FailOver { on_its_own, .. }) = command else {
+                    panic!("{command:?}");
+                };
+                let _ = claimed.send(on_its_own.unwrap());
+                ProposeOutcome::TooEarly(LOOK)
+            }));
+            let link = link_to_primary(&shard.ctx);
+            link.begin();
+            link.complete(100, shard.replication.now());
+
+            let says = Rc::new(Cell::new(None));
+            let other = OtherReplica {
+                says: Rc::clone(&says),
+                claims,
+            };
+            other.has(position, false);
+            spawn_local(OtherNode::new(listener).answers(move |question| {
+                assert_eq!(question, Question::CopyOf(PRIMARY.to_owned()));
+                says.get()
+            }));
+            spawn_local(keep_watch(Rc::new(shard)));
+            test(other).await;
+        });
+    }
+
+    #[test]
+    fn a_replica_lets_one_with_a_newer_copy_go_first() {
+        with_another_replica(0, 101, async |mut other| {
+            // It has asked in time, so it knows that from the beginning.
+            assert!(other.is_first().await);
+            other.has(100, false);
+            other.until_first(false).await;
+            other.has(150, false);
+            other.until_first(true).await;
+            // Whoever is about to stop does not take over.
+            other.has(150, true);
+            other.until_first(false).await;
+            other.has(150, false);
+            other.until_first(true).await;
+            // It is not there any more.
+            other.says.set(None);
+            other.until_first(false).await;
+        });
+    }
+
+    #[test]
+    fn a_replica_does_not_take_over_if_another_one_has_much_more() {
+        with_another_replica(10, 111, async |mut other| {
+            let wants = SHORTEST_PATIENCE + Duration::from_secs(1);
+            let claim = timeout(wants, other.is_first()).await;
+            assert!(claim.is_err(), "it lacks 11 changes, and says {claim:?}");
+            other.has(110, false);
+            assert!(other.is_first().await);
+        });
+    }
+
+    #[test]
+    fn a_copy_of_the_last_run_is_newer_than_any_other() {
+        let point = |(run, position)| Point { run, position };
+        for (own, other, expected) in [
+            (Some((5, 7)), (5, 7), 0),
+            (Some((5, 7)), (5, 6), 0),
+            (Some((5, 7)), (5, 9), 2),
+            // The primary has served in the run 5 last. How much that was, nobody knows.
+            (Some((4, 900)), (5, 1), u64::MAX),
+            (Some((5, 1)), (4, 900), 0),
+            (Some((3, 900)), (4, 1), u64::MAX),
+            // The clock was wrong at some time.
+            (Some((6, 900)), (5, 1), u64::MAX),
+            // It was about to copy everything again.
+            (None, (5, 1), u64::MAX),
+            (None, (4, 900), 0),
+        ] {
+            let found = missing(own.map(point), point(other), Some(5));
+            assert_eq!(found, expected, "{own:?} {other:?}");
+        }
     }
 
     #[test]

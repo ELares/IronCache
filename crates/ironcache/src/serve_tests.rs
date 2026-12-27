@@ -1408,7 +1408,7 @@ fn a_replica_takes_over_with_its_primary_or_by_force() {
                         from: PRIMARY.to_owned(),
                         to: REPLICA.to_owned(),
                         run: map.run_of(PRIMARY),
-                        on_its_own: false,
+                        on_its_own: None,
                     };
                     assert_eq!(build_failover(&ctx, &[word]).await.unwrap(), [take_over]);
                 }

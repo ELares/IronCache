@@ -929,7 +929,7 @@ impl RaftStorage for FileStorage {
 mod tests {
     use super::*;
     use ironcache_env::{Rng, SplitMix64};
-    use ironcache_raft::{ConfigCmd, EntryPayload, FoundingNode, MemStorage};
+    use ironcache_raft::{Claim, ConfigCmd, EntryPayload, FoundingNode, MemStorage};
     use std::collections::BTreeSet;
 
     /// A deterministic temp-file path for a test, derived from the TEST NAME plus this
@@ -1131,13 +1131,15 @@ mod tests {
                 from: "b".repeat(40),
                 to: "a".repeat(40),
                 run: Some(u64::MAX - 7),
-                on_its_own: true,
+                on_its_own: Some(Claim {
+                    others_first: false,
+                }),
             },
             ConfigCmd::FailOver {
                 from: "a".repeat(40),
                 to: "b".repeat(40),
                 run: None,
-                on_its_own: false,
+                on_its_own: None,
             },
             ConfigCmd::Serves {
                 node: "b".repeat(40),
