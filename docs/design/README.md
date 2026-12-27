@@ -49,11 +49,9 @@ Specs added as the M1 milestone progresses.
 
 - [AUTH.md](AUTH.md): the AUTH handshake and credential model (HELLO AUTH, AUTH,
   requirepass, SHA-256 password storage, default user) (#104).
-- [COLLECTIONS.md](COLLECTIONS.md): the universal contiguous collection container
-  (listpack-equivalent, cascade-update designed out, SIMD-scannable) for small
-  list/hash/set/zset, plus the intset-style sorted-array analog (#113). The
-  per-shard bucket geometry and rehash policy are an addendum in HASHTABLE.md
-  (#110).
+- [COLLECTIONS.md](COLLECTIONS.md): what hashes, sets and sorted sets are made of: a
+  list of members, whole numbers in order, or a table that finds a member by its name,
+  and which `OBJECT ENCODING` goes with which size (#113).
 - [WTINYLFU.md](WTINYLFU.md) (not implemented): the W-TinyLFU frequency-admission filter
   (4-bit CM-sketch, halving aging, optional doorkeeper off by default,
   admission/eviction-only decision path, incumbent-wins tie-break) as the non-ML

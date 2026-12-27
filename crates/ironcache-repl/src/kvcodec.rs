@@ -207,7 +207,8 @@ impl Record<'_> {
                     put_bytes(out, value)
                 };
                 if sorted {
-                    let pairs = hash.pairs();
+                    let mut pairs = hash.pairs();
+                    pairs.sort_unstable();
                     pairs
                         .iter()
                         .try_for_each(|(field, value)| put(field, value))?;
@@ -230,7 +231,8 @@ impl Record<'_> {
             Value::Set(set) => {
                 put_count(out, set.len())?;
                 if sorted {
-                    let members = set.members();
+                    let mut members = set.members();
+                    members.sort_unstable();
                     members.iter().try_for_each(|member| put_bytes(out, member))
                 } else {
                     set.try_each(|member| put_bytes(out, member))
@@ -551,12 +553,16 @@ mod tests {
         object("list", NewValueOwned::list(elements))
     }
 
-    fn hash(count: usize) -> KvObj {
+    fn hash_of(fields: Vec<Vec<u8>>) -> KvObj {
         let pair = |name: Vec<u8>| (name.clone(), name);
         object(
             "hash",
-            NewValueOwned::hash(names(count).into_iter().map(pair).collect()),
+            NewValueOwned::hash(fields.into_iter().map(pair).collect()),
         )
+    }
+
+    fn hash(count: usize) -> KvObj {
+        hash_of(names(count))
     }
 
     fn set(members: Vec<Vec<u8>>) -> KvObj {
@@ -671,10 +677,15 @@ mod tests {
     /// Two stores with the same data have to be able to find that out.
     #[test]
     fn the_same_object_always_has_the_same_record() {
-        let mut members = names(200);
-        let one = encode_kvobj(&set(members.clone()));
-        members.reverse();
-        assert!(encode_kvobj(&set(members)) == one);
+        // Small ones, which are in the order in which they were filled, and large ones.
+        for count in [20, 600] {
+            for object_of in [set, hash_of] {
+                let mut members = names(count);
+                let one = encode_kvobj(&object_of(members.clone()));
+                members.reverse();
+                assert!(encode_kvobj(&object_of(members)) == one);
+            }
+        }
     }
 
     /// For every element, a small form looks at all that it has already. If a large collection was put

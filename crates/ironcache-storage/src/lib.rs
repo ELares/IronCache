@@ -713,12 +713,12 @@ pub trait ListValue {
 /// The method set is designed to cover ALL the hash commands: HSET
 /// ([`set`](HashValue::set)), HSETNX ([`set_nx`](HashValue::set_nx)), HGET
 /// ([`get`](HashValue::get)), HMGET (repeated [`get`](HashValue::get)), HDEL
-/// ([`del`](HashValue::del)), HGETALL/HKEYS/HVALS ([`iter`](HashValue::iter) /
+/// ([`del`](HashValue::del)), HGETALL/HKEYS/HVALS ([`pairs`](HashValue::pairs) /
 /// [`fields`](HashValue::fields) / [`values`](HashValue::values)), HLEN
 /// ([`len`](HashValue::len)), HEXISTS ([`contains`](HashValue::contains)), HSTRLEN
 /// ([`strlen`](HashValue::strlen)), HINCRBY/HINCRBYFLOAT ([`get`](HashValue::get) +
 /// [`set`](HashValue::set) compose the read-modify-write), HRANDFIELD + HSCAN (over the
-/// field order [`iter`](HashValue::iter) / [`fields`](HashValue::fields) exposes).
+/// fields that [`pairs`](HashValue::pairs) returns).
 ///
 /// A hash value is NEVER stored empty: when the last field is removed the store deletes
 /// the key (the empty-collection-deletes-key backstop), so an empty hash is never
@@ -769,13 +769,9 @@ pub trait HashValue {
     /// [`fields`](HashValue::fields)).
     fn values(&self) -> Vec<Vec<u8>>;
 
-    /// All `(field, value)` pairs (HGETALL / HSCAN / HRANDFIELD), in the hash's
-    /// iteration order. The order is STABLE for a given representation (the listpack
-    /// small form preserves insertion order; the hashtable form is sorted by the
-    /// fixed-seed stable field hash so the order is deterministic across a resize, the
-    /// same resize-invariant order SCAN uses, ADR-0003). The store and command layer
-    /// rely on this stability for deterministic HSCAN/HRANDFIELD. (Named `pairs` rather
-    /// than `iter` because it returns an OWNED snapshot Vec, not an `Iterator`.)
+    /// A copy of all `(field, value)` pairs (HGETALL / HSCAN / HRANDFIELD). A small hash has them in the
+    /// order in which they were added, and a large one in no particular order, which only changes when
+    /// a field is removed.
     fn pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)>;
 
     /// Whether the hash is in the small `listpack` encoding (vs the large `hashtable`
@@ -881,14 +877,9 @@ pub trait SetValue {
         self.len() == 0
     }
 
-    /// All members (SMEMBERS / SSCAN / SINTER / SUNION / SDIFF / SPOP / SRANDMEMBER), in
-    /// the set's iteration order. The order is STABLE for a given representation (the
-    /// intset form is ascending-integer order; the listpack form is insertion order; the
-    /// hashtable form is sorted by the fixed-seed stable member hash so the order is
-    /// deterministic across a resize, the same resize-invariant order SCAN uses,
-    /// ADR-0003). The store and command layer rely on this stability for deterministic
-    /// SPOP/SRANDMEMBER/SSCAN. (Named `members` rather than `iter` because it returns an
-    /// OWNED snapshot Vec, not an `Iterator`.)
+    /// A copy of all members (SMEMBERS / SSCAN / SINTER / SUNION / SDIFF / SPOP / SRANDMEMBER). Whole
+    /// numbers (`intset`) are in order, and the members of a small set as they were added. A large set has
+    /// no particular order, and it only changes when a member is removed.
     fn members(&self) -> Vec<Vec<u8>>;
 
     /// Whether the set is in a SMALL encoding (`intset` or `listpack`) vs the large

@@ -2,13 +2,10 @@
 //! The concrete per-shard store (HASHTABLE.md #35, OBJECT_LAYOUT.md #111,
 //! ADR-0005), implementing the [`ironcache_storage::Store`] narrow waist.
 //!
-//! [`ShardStore`] holds one unsynchronized `hashbrown::HashMap` per logical
-//! database (KEYSPACE.md per-DB keyspace), mapping key bytes to a [`kvobj::KvObj`].
-//! The map is owned by exactly one core and touched with no lock, no atomic, and no
-//! CAS on the hot path (ADR-0002/0005); `hashbrown`'s power-of-two all-at-once
-//! resize is the growth policy (HASHTABLE.md "Growth and rehash"). Per-shard state
-//! is held via `&mut self`, so the binary wires it as `Rc<RefCell<ShardStore>>`
-//! (the same pattern as the per-shard `Env`).
+//! [`ShardStore`] has tables for each logical database, with an entry ([`kvobj::Entry`]) for
+//! every key. A store belongs to one core, which uses it without a lock or an atomic
+//! (ADR-0002/0005). Per-shard state is held via `&mut self`, so the binary wires it as
+//! `Rc<RefCell<ShardStore>>` (the same pattern as the per-shard `Env`).
 //!
 //! ## Slot partitioning (#570, the bounded-resize tail-latency lever)
 //!
@@ -51,6 +48,7 @@
 pub mod encoding;
 mod evict;
 mod expire;
+mod fields;
 mod follow;
 mod freeze;
 mod hash;
@@ -61,7 +59,9 @@ mod name;
 mod order;
 mod ranked;
 pub mod ready;
+mod rows;
 mod scan;
+mod set;
 mod zset;
 
 /// A key with its value as it is in a table, and the same on its own ([`ShardStore::insert_object`]).
@@ -77,12 +77,11 @@ use hash::TableHash;
 use hashbrown::HashMap;
 use hashbrown::hash_map::Entry as WatchMapEntry;
 
-// THE INDEX BACKEND SEAM (#285). The per-slot INDEX table is the ONLY hashbrown role
-// these cfg'd imports swap: the `HashData::HashTable` VALUE encoding (with its
-// user-visible OBJECT ENCODING name) and the WATCH map above stay hashbrown under either
-// backend, which is why the hashbrown dependency itself is unconditional. Every index call
-// site below is written against the shared API surface (find / find_mut / entry /
-// find_entry / iter / len / is_empty / reserve / Clone / Debug -- see
+// THE INDEX BACKEND SEAM (#285). The per-slot INDEX table is the ONLY thing that these
+// cfg'd imports swap: large collections have a `DashIndex`, and the WATCH map above is
+// hashbrown's, under either backend, which is why both dependencies are unconditional.
+// Every index call site below is written against the shared API surface (find / find_mut /
+// entry / find_entry / iter / len / is_empty / reserve / Clone / Debug -- see
 // ironcache-dashtable's index module doc, whose parity the oracle suite proves), so the
 // backend choice is THESE IMPORTS plus nothing else.
 //

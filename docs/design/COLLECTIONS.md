@@ -1,131 +1,119 @@
-# Design: Universal collection container and intset analog
+# Design: Hashes, sets and sorted sets: a list of members, or a table
 
-Issue: #113 (split from #35). Decisions: ADR-0005 (per-shard unsynchronized map),
-ADR-0018 (encoding thresholds), ADR-0009 (behavioral equivalence). Related: #111
-(object layout), #112 (scalar encodings), #35 (index), #37 (conversion
-thresholds, the numeric entry/value caps), #40 (`OBJECT ENCODING` reporting map,
-the name strings), #134/#135 (large representations), #8 (harness). Thresholds
-and reporting are two distinct deferrals: the numbers live in #37/ADR-0018, the
-encoding-name strings live in #40; this spec restates neither.
+Issue: #113 (split from #35). Decisions: ADR-0048 (the table of members), ADR-0018
+(encoding thresholds), ADR-0034 (memory is counted by its real cost), ADR-0009
+(behavioral equivalence). Related: #134 (the order of a large sorted set,
+ZSET_LARGE.md),
+#135 (lists, LIST_LARGE.md), #40 (`OBJECT ENCODING`), #408 (deadlines of hash fields).
 
 ## Goal and scope
 
-Small list/hash/set/zset values share one compact contiguous container instead of
-four bespoke ones, and all-integer sets get a sorted-array analog. This spec fixes
-the container's byte layout, its scan model, and the property that makes it cheap
-to mutate; it does not set the conversion thresholds (those are ADR-0018/#37) nor
-the `OBJECT ENCODING` strings (#40). The container is a value living inside a
-kvobj (#111); the index (#35, ADR-0005) is unaffected. Frozen against Redis 8.x
-and Valkey 9.x as oracles (the house version line; specific layout numbers are
-pinned to the exact source in each cited claim).
+Most hashes, sets and sorted sets have a few members, and some have millions. A small
+one should take little memory. In a large one, a command about one member should not
+have to look at the others, and no command should have to wait while the collection
+grows. This describes how both are done. How a large sorted set keeps its members in
+order is described in ZSET_LARGE.md, and what a list is made of in LIST_LARGE.md.
+
+The code is in the crate `ironcache-store`: `set.rs`, `fields.rs` (a hash) and `zset.rs`
+are the three types. `rows.rs` is a list or a table of members, for sets and hashes,
+`members.rs` is the table, and `name.rs` a name.
 
 ## Design
 
-### One contiguous container (the listpack-equivalent)
+### A name
 
-- A single contiguous byte blob, the `pack`, backs the small encoding of hash,
-  set, zset, and one list chunk, the way Redis collapsed ziplist into one
-  listpack reused across types (a 6-byte header: 32-bit total bytes + 16-bit
-  element count, then entries, then a 1-byte EOF) [redis-listpack-header-6-bytes].
-  IronCache keeps that compact ~6-byte header (total-bytes + element-count) so
-  the whole value is one allocation owned by one core (ADR-0005), with no
-  per-element node and no chaining (contrast the 32-byte-per-node quicklist
-  [redis-quicklist-node-32-bytes]).
-- Type mapping: a hash stores field/value as adjacent entry pairs; a zset stores
-  member/score pairs kept sorted by score; a set stores members; a list chunk
-  stores elements in order. The count and the per-type pairing are the only
-  type-specific logic; the byte layout and the scanner are shared.
+- The name of a member takes 24 bytes. If it has up to 22 bytes, it is in there itself,
+  and two of them are compared with three comparisons of machine words. A longer name
+  has an allocation of its own.
+- The value of a hash field is kept in the same way.
 
-### Cascade update designed out (fixed-width-or-length-prefixed entries)
+### A list of members
 
-- Redis's listpack stores a trailing back-length on each entry for reverse
-  traversal [redis-listpack-header-6-bytes]; its ziplist ancestor (which listpack
-  replaced) stored a prevlen that could change width when a neighbor grew,
-  causing a chained recopy (the cascade update) on insert. IronCache designs this
-  out: each entry is either fixed-width (integers, by a small type tag in the
-  first byte) or a forward length-prefix only (a varint length then the bytes),
-  with no back-pointer and no neighbor-dependent field. An insert or update
-  therefore touches at most the entry plus a single tail memmove, never a width
-  cascade across predecessors. Reverse iteration, when needed (RPOP, ZRANGE REV),
-  is a forward scan to a remembered offset or a maintained tail cursor, not a
-  per-entry back-length.
+- A small collection is an array of its members: 24 bytes for a member of a set, 48 for
+  a field of a hash and its value, 32 for a member of a sorted set and its score. As
+  long as the names and values are short, the whole collection is one allocation.
+- The members of a set and the fields of a hash are in the order in which they were
+  added, as in the listpack of Redis. Those of a sorted set are in its order.
+- To find a member, all of them are looked at, one after the other.
+- The array starts with the room that its first members need. The room doubles when it
+  is full, and three quarters that are not used any more are given back.
+- A listpack of Redis is a string of bytes in which each entry follows the one before
+  [redis-listpack-header-6-bytes]. It takes less memory for short names, but whoever
+  looks for an entry has to decode those before it, and each change moves all bytes that
+  follow.
 
-### SIMD-scannable linear layout
+### Whole numbers
 
-- Because entries are laid out head-to-tail with a leading type/length byte and
-  no interior pointers, membership and field lookup are a linear forward scan,
-  which vectorizes: a single core (ADR-0005) can probe the type tags and
-  fixed-width keys with SIMD over the contiguous bytes, the same cache-friendly
-  linear shape the index buckets use (7 entries per 64-byte bucket, Swiss-table
-  inspired) [valkey-hashtable-bucket-layout]. SIMD here is IronCache's
-  forward-looking design property, not a claim about the listpack source; the
-  cited claim records the contiguous layout and bucket geometry, and the
-  vectorized scan is the lever IronCache draws from it. At the small sizes these
-  encodings are bounded to (ADR-0018), a linear SIMD scan beats a pointer-chasing
-  structure, which is exactly why Redis keeps small collections in a flat pack at
-  all.
+- As long as all members of a set are whole numbers, it is an array of these numbers in
+  order, with 8 bytes for each. (Redis takes 2, 4 or 8 bytes, whatever the largest one
+  needs [redis-intset-layout].) A binary search finds one.
+- "7" is a whole number, and "07" is none: only what comes back as the same bytes. With
+  the first member that is none, the numbers become names, in the same order.
 
-### intset analog (all-integer sets)
+### A table of members
 
-- An all-integer set uses a sorted packed-integer array, mirroring Redis's intset
-  (an 8-byte header of encoding + length then a sorted `contents[]` of
-  int16/int32/int64 that upgrades width in place; binary-search lookup, O(n)
-  insert) [redis-intset-layout]. IronCache keeps the same shape: a tiny header
-  recording element width and count, then a width-homogeneous sorted array, width
-  promoted in place when a wider integer is added. SISMEMBER is a branchless
-  binary search (and SIMD-checkable for the narrow widths, again an IronCache
-  scan property, not a property of the intset source); this is the all-integer
-  fast path distinct from the mixed-member `pack` above.
-- Selection: a set is an intset while every member parses as an integer; the
-  first non-integer member converts it to the `pack` set encoding, and growth
-  past the size thresholds converts either to the large hashtable set (ADR-0018,
-  #134), matching Redis's intset/listpack/hashtable ladder
-  [redis-set-encodings-thresholds].
+- The members are in an array without gaps, in no order. When one goes, the last one
+  gets its place. So each number below the count stands for one member.
+- The array consists of parts with 512 members, so it grows without copying anything.
+- An index says at which place a name is. It is the same kind of table as those for keys
+  (DASHTABLE.md), with 4 bytes for each entry. It grows by one segment at a time, so
+  nobody has to wait for it either.
+- The table keeps the sum of what the array and the index cost, and only works it out
+  again if one of them has got another size. The store asks for it with every command.
 
-### Conversion and reporting (owned elsewhere)
+### Which form, and which name
 
-- When a collection exceeds the ADR-0018 thresholds (hash 512/64
-  [redis-hash-max-listpack-entries-512], zset 128/64
-  [redis-zset-max-listpack-entries-128], set intset 512 / listpack 128/64
-  [redis-set-encodings-thresholds], list node ~8 KB
-  [redis-list-max-listpack-size-neg2]) it converts to its large representation
-  (#134/#135). Those numeric thresholds are the #37/ADR-0018 deferral and are not
-  restated here. `OBJECT ENCODING` reports the Redis-compatible name
-  (listpack/intset/quicklist/...) for the active container regardless of the
-  shared internal layout [valkey-assert-encoding-vocab] (ADR-0009); the exact
-  name-string reporting map is the separate #40 deferral.
+- `OBJECT ENCODING` has the names of Redis for what a collection is, with the thresholds
+  of Redis (ADR-0018) [valkey-assert-encoding-vocab]:
+  - A hash is a `listpack` until it has more than `hash-max-listpack-entries` fields, or
+    a field or a value that is longer than `hash-max-listpack-value`
+    [redis-hash-max-listpack-entries-512]. Then it is a `hashtable`. A `listpack` in
+    which a field has a deadline is a `listpackex`.
+  - A set of whole numbers is an `intset`, until it has more than
+    `set-max-intset-entries` of them. Another one is a `listpack` until it has more than
+    `set-max-listpack-entries` members or one that is longer than
+    `set-max-listpack-value`. Then it is a `hashtable` [redis-set-encodings-thresholds].
+  - A sorted set is a `listpack` or a `skiplist` [redis-zset-max-listpack-entries-128].
+- Which of them it is only changes in this direction, also if members are removed. The
+  thresholds count when a member is added, or a field gets another value.
+- What it says of itself and what it is are two things. A `hashtable` or a `skiplist`
+  with up to 32 members is still a list, because going through 32 of them takes no
+  longer than finding one in a table. It gets its table with the 33rd, and gives it up
+  again when only 16 are left. So a hash with a few fields does not become larger
+  because one of its values is long.
+
+### Deadlines of fields
+
+- The fields of a hash that have a deadline are in a table of their own, with the name
+  and the deadline. A hash without deadlines has no such table.
+- The hash remembers the earliest one. Until then no command has to look at the others.
+
+### Memory
+
+- With names of 10 bytes, each of a million members of a set takes about 35 bytes, and
+  each field of a hash with a value of 10 bytes about 58.
+- A collection knows what it costs at any time, without counting its members (ADR-0034).
 
 ## Open questions
 
-- The in-entry integer type-tag set and the varint length encoding (how many
-  fixed widths to special-case for SIMD vs a uniform length-prefix), tuned on the
-  memory harness (#8).
-- Whether the list small-chunk reuses this exact `pack` or a length-only variant
-  sized to the ~8 KB node cap [redis-list-max-listpack-size-neg2], and how a
-  large list chains chunks (#135).
-- Whether a maintained tail cursor is worth its bytes for reverse-heavy commands
-  vs an offset re-scan (#8).
+- Whether the deadlines of fields should be in an array in the order of the places. That
+  would be 8 bytes for each field, without a second copy of the name.
+- Whether very small collections should be a string of bytes after all. That would save
+  about half of the memory that a hash with a few short fields takes.
 
 ## Acceptance and test hooks
 
-- An insert into the middle of a `pack` performs at most one tail memmove and no
-  predecessor rewrite (a cascade-free property test): the designed-out cascade
-  never occurs.
-- A small hash/set/zset/list occupies one allocation with the ~6-byte header and
-  no per-element node, measured below the Redis listpack/quicklist baseline on the
-  value-size corpus (memory harness #8, Efficient gate ADR-0016/0017).
-- An all-integer set uses the intset analog with in-place width promotion;
-  SISMEMBER is a binary search; adding a non-integer converts to the `pack`
-  (oracle parity #97/#98).
-- `OBJECT ENCODING` matches the pinned oracle across the size ladder and at each
-  conversion boundary (#40, #97/#98).
+- Random changes of every kind, compared with a simple list after each of them, for each
+  type and for the table (`set.rs`, `fields.rs`, `zset.rs`, `members.rs`).
+- What a collection says it costs is what the allocator has handed out, to the byte
+  (`tests/memory_count.rs`).
+- `OBJECT ENCODING` is that of a real Redis at every threshold (`tests/differential.rs`,
+  #97/#98).
 
 ## References
 
-- ADR-0005, ADR-0009, ADR-0018; issues #35, #111, #112, #37, #40, #134, #135, #8,
-  #97, #98.
-- Claims: [redis-listpack-header-6-bytes], [redis-quicklist-node-32-bytes],
-  [redis-intset-layout], [redis-set-encodings-thresholds],
-  [redis-hash-max-listpack-entries-512], [redis-zset-max-listpack-entries-128],
-  [redis-list-max-listpack-size-neg2], [valkey-hashtable-bucket-layout],
-  [valkey-assert-encoding-vocab].
+- ADR-0009, ADR-0018, ADR-0034, ADR-0048; issues #35, #40, #97, #98, #113, #134, #135,
+  #408.
+- Claims: [redis-listpack-header-6-bytes], [redis-intset-layout],
+  [redis-set-encodings-thresholds], [redis-hash-max-listpack-entries-512],
+  [redis-zset-max-listpack-entries-128], [valkey-assert-encoding-vocab].
