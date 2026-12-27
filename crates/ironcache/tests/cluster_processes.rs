@@ -933,6 +933,47 @@ fn a_replica_takes_over(name: &str, trouble: Trouble) {
     });
 }
 
+/// It does so although the other one is the first to notice that the primary is gone.
+#[test]
+fn the_replica_with_the_newest_copy_takes_over() {
+    run(async {
+        // With the last two there is a majority while two others are missing.
+        let nodes: &[(usize, &[[u16; 2]])] = &[(2, ALL), (1, &[]), (3, &[]), (1, &[]), (1, &[])];
+        let mut cluster = Processes::new("newest", "failover_timeout_secs = 4", nodes);
+        cluster.start().await;
+        for replica in &cluster.nodes[1..3] {
+            let replicate = format!("CLUSTER REPLICATE {}", id(0));
+            change(&mut replica.client().await, replicate).await;
+        }
+        let rest = "3 has nothing, 4 has nothing";
+        let view = format!("0 has 0-16383, 1 copies 0, 2 copies 0, {rest}");
+        cluster.until(&view).await;
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+
+        // Only the first part of this can be on its way to the first replica.
+        cluster.nodes[1].freeze();
+        for more in [1_000_000, 2_000_000] {
+            set_all(&mut client, more).await;
+            assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+        }
+        cluster.nodes[0].kill();
+        cluster.nodes[2].freeze();
+        cluster.nodes[1].thaw();
+        // It waits from the moment when it knows a leader. The other one could still be that for a moment.
+        while one_leader(&cluster, &[1, 3, 4], Some(0)).await == 2 {
+            sleep(Duration::from_millis(50)).await;
+        }
+        sleep(Duration::from_secs(1)).await;
+        cluster.nodes[2].thaw();
+
+        let view = format!("0 copies 2, 1 copies 2, 2 has 0-16383, {rest}");
+        cluster.until_one_of(1..5, &[&view]).await;
+        check_all(&mut cluster.nodes[2].client().await, 2_000_000).await;
+    });
+}
+
 /// For [`a_primary_with_two_replicas`]: longer than any test takes.
 const NEVER: u32 = 60;
 

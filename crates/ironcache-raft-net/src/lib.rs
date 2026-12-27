@@ -1294,7 +1294,7 @@ mod tests {
 
     use crate::codec::MOST;
     use ironcache_clusterbus::encode_command;
-    use ironcache_raft::{ConfigCmd, MemStorage, Members, RaftConfig, RaftMsg, RaftNode};
+    use ironcache_raft::{Claim, ConfigCmd, MemStorage, Members, RaftConfig, RaftMsg, RaftNode};
     use ironcache_runtime::{RecvResult, TokioRuntime};
 
     /// The first command in `buf`, which has to be a [`RAFTMSG`], and its length.
@@ -1439,7 +1439,9 @@ mod tests {
                 from: "abababababababababababababababababababab".to_owned(),
                 to: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".to_owned(),
                 run: None,
-                on_its_own: true,
+                on_its_own: Some(Claim {
+                    others_first: false,
+                }),
             }),
         });
 

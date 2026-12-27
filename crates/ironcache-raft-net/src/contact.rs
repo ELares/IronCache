@@ -496,7 +496,7 @@ where
     pub(crate) fn is_too_early(&self, payload: &EntryPayload, now: Monotonic) -> Option<Duration> {
         let EntryPayload::Config(ConfigCmd::FailOver {
             from,
-            on_its_own: true,
+            on_its_own: Some(claim),
             ..
         }) = payload
         else {
@@ -511,6 +511,7 @@ where
             return Some(SOON);
         }
         let patience = raft.state_machine().patience_of(from);
+        let patience = patience.saturating_add(claim.extra_time(patience));
         let primary = node_id_from_announce(from);
         self.heard.too_early(primary, patience, now)
     }

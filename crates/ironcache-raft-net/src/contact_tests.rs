@@ -12,8 +12,8 @@ use std::sync::atomic::AtomicBool;
 use ironcache_cluster::SlotMap;
 use ironcache_env::{Rng, SplitMix64};
 use ironcache_raft::{
-    ELECTION_TIMEOUT, FoundingNode, MemStorage, MembershipChange, ProposeOutcome, RaftConfig,
-    RaftNode, TimerOp,
+    Claim, ELECTION_TIMEOUT, FoundingNode, MemStorage, MembershipChange, ProposeOutcome,
+    RaftConfig, RaftNode, TimerOp,
 };
 use ironcache_runtime::TokioRuntime;
 use tokio::sync::oneshot;
@@ -113,6 +113,8 @@ struct Made {
     has_replicas: bool,
     /// The setting of each node, in seconds.
     patience: Vec<u64>,
+    /// Whether it thinks that another replica has a newer copy.
+    has_less: Vec<bool>,
     random: SplitMix64,
     /// What arrives when, and where. The number is another one for each message.
     on_their_way: BTreeMap<(Duration, u64), (usize, Event)>,
@@ -154,6 +156,7 @@ impl Made {
             failovers: 0,
             history: vec![format!("seed {seed}, patience {patience:?}")],
             patience: patience.to_vec(),
+            has_less: vec![false; patience.len()],
         };
         for node in 0..made.nodes.len() {
             made.start(node);
@@ -422,11 +425,12 @@ impl Made {
     fn takeover(&self, node: usize, on_its_own: bool) -> Option<ConfigCmd> {
         let Node { map, copy_of, .. } = &self.nodes[node];
         let primary = map.my_primary().filter(|_| copy_of.is_some())?;
+        let others_first = self.has_less[node];
         Some(ConfigCmd::FailOver {
             run: map.run_of(&primary.id),
             from: primary.id.into(),
             to: name(node),
-            on_its_own,
+            on_its_own: on_its_own.then_some(Claim { others_first }),
         })
     }
 
@@ -534,7 +538,7 @@ impl Made {
             Some(owner) if self.random.gen_below(2) == 0 => owner,
             _ => self.pick(),
         };
-        match self.random.gen_below(12) {
+        match self.random.gen_below(13) {
             0 => self.cut(node, other, is_lost),
             1 => self.cut(other, node, is_lost),
             2..=4 => self.cut_off(node, is_lost),
@@ -547,6 +551,7 @@ impl Made {
             8 => self.work(node, false),
             9 => self.work(node, true),
             10 => self.repair(),
+            11 => self.has_less[node] = !self.has_less[node],
             _ => self.recover(),
         }
     }
@@ -628,6 +633,28 @@ fn a_replica_that_does_not_hear_its_primary_is_not_enough() {
                 };
                 assert!(wait > SECOND * 4 && wait <= SECOND * 9 / 2, "{wait:?}");
             }
+        });
+    }
+}
+
+#[test]
+fn a_replica_with_less_gets_the_place_if_nobody_else_takes_it() {
+    for leader in 0..3 {
+        // Both of them want the place all the time.
+        made_up(9, leader, 3, &[5, 5, 5], |made| {
+            made.has_less[1] = true;
+            made.cut_off(0, true);
+            made.until("it is replaced", has_lost_its_place);
+            assert_eq!(made.owner, Some(2));
+        });
+        // The primary has 5 seconds, then the other replica 5 more, and a little longer.
+        made_up(10, leader, 3, &[5, 5, 5], |made| {
+            made.has_less = vec![true; 3];
+            made.go_on_for(SECOND * 20);
+            assert!(made.serves(0), "{}", made.history.join("\n"));
+            made.cut_off(0, true);
+            let took = made.until("it is replaced", has_lost_its_place);
+            assert!(took > SECOND * 11 && took < SECOND * 15, "{took:?}");
         });
     }
 }

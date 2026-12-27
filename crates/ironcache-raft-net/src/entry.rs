@@ -8,7 +8,7 @@
 //! it is, and something new gets a new byte.
 
 use ironcache_raft::{
-    ConfigCmd, EntryPayload, FoundingNode, LogEntry, Members, MembershipChange, NodeId,
+    Claim, ConfigCmd, EntryPayload, FoundingNode, LogEntry, Members, MembershipChange, NodeId,
 };
 
 // Payload discriminants (the `EntryPayload` variant tag).
@@ -200,7 +200,9 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             put_str(out, to);
             out.push(u8::from(run.is_some()));
             put_u64(out, run.unwrap_or(0));
-            out.push(u8::from(*on_its_own));
+            // 0: somebody has asked for it.
+            let claim = on_its_own.map_or(0, |claim| 1 + u8::from(claim.others_first));
+            out.push(claim);
         }
         ConfigCmd::Serves {
             node,
@@ -471,7 +473,13 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
                 let is_known = cur.bool()?;
                 Some(cur.u64()?).filter(|_| is_known)
             },
-            on_its_own: cur.bool()?,
+            on_its_own: match cur.u8()? {
+                0 => None,
+                claim @ (1 | 2) => Some(Claim {
+                    others_first: claim == 2,
+                }),
+                _ => return None,
+            },
         }),
         CFG_SERVES => Some(ConfigCmd::Serves {
             node: cur.string()?,
@@ -680,7 +688,7 @@ pub(crate) mod tests {
                     from: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
                     to: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
                     run: Some(u64::MAX - 7),
-                    on_its_own: false,
+                    on_its_own: None,
                 }),
             },
             LogEntry {
@@ -745,6 +753,16 @@ pub(crate) mod tests {
                     learners: [NodeId(7)].into(),
                 }),
             },
+            LogEntry {
+                term: 12,
+                index: 33,
+                payload: EntryPayload::Config(ConfigCmd::FailOver {
+                    from: "a".repeat(40),
+                    to: "b".repeat(40),
+                    run: None,
+                    on_its_own: Some(Claim { others_first: true }),
+                }),
+            },
         ]
     }
 
@@ -787,6 +805,6 @@ pub(crate) mod tests {
             assert_eq!(get_entry(&mut cur), Some(entry));
             assert!(cur.at_end());
         }
-        assert_eq!((bytes.len(), crc32(&bytes)), (1882, 0xb058_c46b));
+        assert_eq!((bytes.len(), crc32(&bytes)), (2006, 0x2e66_bcab));
     }
 }

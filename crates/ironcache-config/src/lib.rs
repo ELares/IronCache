@@ -644,9 +644,9 @@ pub struct Config {
     /// none of the nodes in its topology is in the cluster. As soon as there is something in its log, it has no effect any more.
     pub cluster_raft_joining: bool,
     /// How many changes a replica may lack, as far as its primary has told it, and still show its copy to clients
-    /// (`READONLY`), or take the place of its primary on its own (ADR-0026). `0`, the default, means that the number
-    /// does not matter, as in Redis: on a busy node a thousand changes are a moment, and a replica that lacks them
-    /// is better than none when its primary is gone. How old the copy is matters in any case, see
+    /// (`READONLY`), or take the place of its primary on its own (ADR-0026). For the latter, it also asks the other
+    /// replicas (ADR-0044). `0`, the default, means that the number does not matter, as in Redis: on a busy node a thousand
+    /// changes are a moment, and a replica that lacks them is better than none when its primary is gone. How old the copy is matters in any case, see
     /// [`Self::failover_timeout_secs`]. Meaningful ONLY in raft-governance mode. TOML (`replica_max_lag = N`) + the
     /// `IRONCACHE_REPLICA_MAX_LAG` env var.
     pub replica_max_lag: u64,

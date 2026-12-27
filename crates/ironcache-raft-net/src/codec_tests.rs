@@ -9,7 +9,7 @@ use ironcache_cluster::SlotMap;
 use ironcache_clusterbus::PeerEndpoint;
 use ironcache_env::{Monotonic, Rng, SplitMix64, SystemEnv};
 use ironcache_raft::{
-    ConfigCmd, ELECTION_TIMEOUT, Effects, FoundingNode, HEARTBEAT, MemStorage, Members,
+    Claim, ConfigCmd, ELECTION_TIMEOUT, Effects, FoundingNode, HEARTBEAT, MemStorage, Members,
     MembershipChange, NodeId, RaftConfig, RaftNode, RaftStorage, StateMachine, TimerOp,
 };
 use ironcache_runtime::TokioRuntime;
@@ -194,7 +194,9 @@ impl Nonsense {
                 from: self.name(),
                 to: self.name(),
                 run: self.one_of(&[None, Some(0), Some(1), Some(u64::MAX)]),
-                on_its_own: self.below(2) == 0,
+                on_its_own: self
+                    .one_of(&[None, Some(false), Some(true)])
+                    .map(|others_first| Claim { others_first }),
             },
             9 => ConfigCmd::Serves {
                 node: self.name(),

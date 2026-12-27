@@ -230,7 +230,6 @@ impl Replica {
 mod tests {
     use super::super::hand_over::tests::{Others, Pair, with_a_replica_of};
     use super::super::made_up::{OtherNode, listener};
-    use super::super::source::say;
     use super::super::source::tests::Target;
     use super::*;
     use crate::test_shard::{LONG, until};
@@ -261,27 +260,18 @@ mod tests {
     }
 
     impl Answers {
-        async fn give(&self, replica: OtherNode) {
-            let mut unanswered = Vec::new();
-            loop {
-                let (mut stream, question) = replica.hears().await;
-                assert_eq!(question, Question::CopyOf(PRIMARY.to_owned()));
-                self.asked.set(self.asked.get() + 1);
-                let (run, position) = (5, 1);
-                let (is_complete, is_leaving) = match self.says.get() {
-                    Says::Silence => {
-                        unanswered.push(stream);
-                        continue;
-                    }
-                    Says::Nothing => (false, false),
-                    Says::Everything => (true, false),
-                    Says::Goodbye => (true, true),
-                };
-                let copy = is_complete.then_some(Point { run, position });
-                let has = Has { copy, is_leaving };
-                // Whoever has asked may not want to know it any more.
-                let _ = say(&mut stream, &has.to_bytes()).await;
-            }
+        fn next(&self, question: &Question) -> Option<Has> {
+            assert_eq!(*question, Question::CopyOf(PRIMARY.to_owned()));
+            self.asked.set(self.asked.get() + 1);
+            let (run, position) = (5, 1);
+            let (is_complete, is_leaving) = match self.says.get() {
+                Says::Silence => return None,
+                Says::Nothing => (false, false),
+                Says::Everything => (true, false),
+                Says::Goodbye => (true, true),
+            };
+            let copy = is_complete.then_some(Point { run, position });
+            Some(Has { copy, is_leaving })
         }
     }
 
@@ -303,7 +293,7 @@ mod tests {
             });
             let its = Rc::clone(&answers);
             let replica = OtherNode::new(listener);
-            spawn_local(async move { its.give(replica).await });
+            spawn_local(replica.answers(move |question| its.next(&question)));
             test(pair, &answers).await;
         });
     }

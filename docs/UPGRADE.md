@@ -676,6 +676,7 @@ done that, as in step 2, and upgrade it. Then go on with the next primary.
 
 If a primary says nothing any more for its `failover_timeout_secs` (default 5), a replica that has a complete
 copy proposes to take its place, and does it if most of the nodes agree (`crates/ironcache/src/replication/control.rs`).
+If there are several, the one with the newest copy goes first (ADR-0044).
 What the old primary has confirmed just before, and the replica did not have yet, is lost: see
 `min_replicas_to_write` and `WAIT` above. When the old primary is back, it is a replica of the new one.
 
@@ -684,7 +685,7 @@ If the primary itself is well, but cut off from most of the nodes, it stops befo
 or the primaries that have replicas stop as well (ADR-0039).
 
 With `replica_max_lag` a replica does not take over if it lacks more changes than that, as far as it
-knows. This is off by default: on a busy node that many changes are a moment, and nobody would serve the
+knows from the primary and from its other replicas. This is off by default: on a busy node that many changes are a moment, and nobody would serve the
 slots.
 
 For an upgrade a `CLUSTER FAILOVER` is better: nobody waits for the timeout, and nothing is lost.

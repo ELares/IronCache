@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 
 use ironcache_repl::wire::{
-    self, ACK_LEN, Answer, Hello, Preamble, Question, Refusal, Session, VERSION, Welcome,
+    self, ACK_LEN, Answer, Has, Hello, Preamble, Question, Refusal, Session, VERSION, Welcome,
 };
 use ironcache_runtime::SecureStream;
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
@@ -17,6 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 use super::listener::port_for;
+use super::source::say;
 use super::{Shard, read_block, unix_now};
 use crate::coordinator::build_inboxes;
 use crate::test_shard::{LONG, on_a_shard};
@@ -101,6 +102,20 @@ impl OtherNode {
         let (preamble, words, stream) = beginning(self.next().await).await.unwrap();
         assert_eq!(preamble, Preamble::QUESTION);
         (stream, Question::from_bytes(&words).unwrap())
+    }
+
+    /// This is what it says whenever somebody asks it something, from now on. `None`: it takes the question, and says nothing.
+    pub(super) async fn answers(self, says: impl Fn(Question) -> Option<Has>) {
+        let mut unanswered = Vec::new();
+        loop {
+            let (mut stream, question) = self.hears().await;
+            if let Some(has) = says(question) {
+                // Whoever has asked may not want to know it any more.
+                let _ = say(&mut stream, &has.to_bytes()).await;
+            } else {
+                unanswered.push(stream);
+            }
+        }
     }
 
     async fn next(&self) -> TcpStream {

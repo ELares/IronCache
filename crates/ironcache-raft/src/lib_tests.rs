@@ -4400,7 +4400,9 @@ fn run_failover_split_brain_gate(
             from: slot_id(owner),
             to: slot_id(new_primary),
             run: None,
-            on_its_own: true,
+            on_its_own: Some(Claim {
+                others_first: false,
+            }),
         },
     );
     for _ in 0..25 {
@@ -6654,4 +6656,18 @@ fn a_node_that_joined_later_stays_the_leader_after_a_start_of_the_whole_cluster(
     };
     assert_eq!(hear(1, answer.clone()), (true, 0));
     assert_eq!(hear(2, answer), (true, 3));
+}
+
+/// A primary that is cut off closes its connections when its time is over. Only then does the replica with the newest copy
+/// begin to wait, and it waits for as long.
+#[test]
+fn a_replica_with_less_gives_the_others_their_turn_first() {
+    let extra = |others_first, patience| Claim { others_first }.extra_time(patience);
+    for seconds in [4, 5, 60] {
+        let patience = Duration::from_secs(seconds);
+        assert_eq!(extra(false, patience), Duration::ZERO);
+        assert!(extra(true, patience) > patience + Duration::from_secs(1));
+    }
+    // Some set this time so high that nobody ever takes over.
+    assert_eq!(extra(true, Duration::MAX), Duration::MAX);
 }

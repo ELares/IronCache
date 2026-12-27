@@ -204,8 +204,24 @@ The leader of the cluster only agrees if it has not heard from the primary for a
 well, and what it has taken since then would be lost. Then the replica goes on trying to connect, and
 says so in its log. `CLUSTER FAILOVER` does not depend on any of this.
 
-If several replicas do that, the first entry in the log is the one that counts, since the others are
-no replicas of this primary any more when their turn comes.
+**Several replicas.** The connection of one of them may have been broken for a long time. It waits for nothing any more, so
+it asks first when the primary fails, although others have a newer copy. The newest one is to get the place (ADR-0044):
+
+1. One second before its time is over, each replica begins to ask the others: how much do you have of this primary? A
+   primary that was started again asks the same (below), and what is the newest is decided in the same way. Nobody waits
+   for the answers. Whoever does not say anything, has no complete copy, or is about to stop does not count.
+2. If another one has a newer copy, the replica says so in its proposal. The leader only agrees to that one after twice the
+   time and two seconds more. By then the others have had their turn, even those that have heard from the primary for
+   longer: if it was cut off, it has closed the connections with its replicas when its own time was over, and from then on
+   they had to wait for the same time once more.
+3. If the one with the newest copy does not take the place, because it fails as well, the next one gets it that way.
+
+What another replica has also counts for `replica_max_lag`. If several replicas have the same, the first entry in the log
+is the one that counts, since the others are no replicas of this primary any more when their turn comes.
+
+How much a replica has is one number for all shards. In the last moment before a failure, each of two replicas can have
+something that the other one lacks. So a write is only sure to survive if `WAIT` has counted all replicas that could take
+over.
 
 **The old primary** becomes a replica as soon as it hears of that, removes its data and copies the new
 one. A node that was cut off hears of all changes in a row, and may have been a replica for a moment
@@ -300,8 +316,8 @@ it stays where it is, its keys are removed from the destination a second later.
 ## What can be lost, and other limits
 
 - **Writes that the replica did not have yet when its primary failed.** That is what asynchronous means
-  (ADR-0026) [redis-cluster-async-replication]. With `WAIT`, a client knows that a write is not one of
-  them.
+  (ADR-0026) [redis-cluster-async-replication]. With `WAIT` for all replicas, a client knows that a write is not one of
+  them. If it only waits for some of them, another one may take over, but mostly that is the one with the newest copy.
 - **What a primary takes between the moment when it is cut off and the moment when it stops,** if a replica
   has its place after that. This is up to one second less than `failover_timeout_secs`. With
   `min_replicas_to_write` it can be shorter: such a primary takes no writes any more after
@@ -341,6 +357,7 @@ it stays where it is, its keys are removed from the destination a second later.
 | Silence before a replica connects again, or a primary closes the connection | 10 s, 30 s |
 | How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
 | How long a primary with replicas goes on without contact with the majority | 1 s less than `failover_timeout_secs` |
+| How long the leader has not heard from a primary before it agrees that a replica takes its place | 0.5 s less than `failover_timeout_secs`; if another one has a newer copy, `failover_timeout_secs` and 2 s more than that |
 | How long the clients of a primary may have to wait while it hands over its place | 5 s for the replica, 2 s for the other nodes, 1 s until the replica serves them |
 | How long a primary that is stopped tries to give its place away | `shutdown_failover_timeout_secs` (10 s) |
 | How long a primary remembers a shard that is away | 300 s |
@@ -360,7 +377,8 @@ it stays where it is, its keys are removed from the destination a second later.
 - `replication/source.rs`, `replication/target.rs`: each end of a connection against one that the test plays.
   Whatever breaks, and whatever clients do meanwhile, the copy has the same as the shard in the end, byte for
   byte, and at the end of every unit it has what the shard had at one moment.
-- `replication/control.rs`: when a replica takes over. `replication/import.rs`: slots that come, and stay away.
+- `replication/control.rs`: when a replica takes over, and when it lets another one go first. `replication/import.rs`: slots
+  that come, and stay away.
 - `tests/replicas.rs`: whole nodes with different numbers of shards, each of which is the primary once. Readers
   never see half of a transaction, and no value goes back.
 - `replication/comeback.rs`: which data is the newest after a start.
@@ -369,12 +387,12 @@ it stays where it is, its keys are removed from the destination a second later.
   takes nothing or goes away, or if the others say nothing or do not agree. In `tests/replicas.rs`, clients go on writing
   while the nodes hand over to each other several times. Nothing that was confirmed is lost.
 - `tests/cluster_processes.rs`: nodes that crash, stand still, are started again at once, or are upgraded one after the
-  other while clients write. Nothing that was confirmed with `WAIT` is lost in a failover or a restart, and nothing at
-  all in an upgrade.
+  other while clients write. Nothing that was confirmed with `WAIT` is lost in a failover or a restart, also if only one of
+  two replicas has it, and nothing at all in an upgrade.
 - `ironcache-store/src/follow.rs`: whoever passes on all news has the same as the store.
 
 ## References
 
-- ADR-0002, ADR-0026, ADR-0036, ADR-0037, ADR-0038; issues #77, #365, #147, #73, #75, #78; specs REPLICA_READ.md,
+- ADR-0002, ADR-0026, ADR-0036, ADR-0037, ADR-0038, ADR-0044; issues #77, #365, #147, #73, #75, #78; specs REPLICA_READ.md,
   CONTROL_PLANE.md, MIGRATION.md, LIVE_UPGRADE.md.
 - Claims: [redis-cluster-async-replication].

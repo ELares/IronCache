@@ -298,10 +298,10 @@ pub enum ConfigCmd {
         to: String,
         /// The run with which `from` serves, as far as the node knew that has proposed this.
         run: Option<u64>,
-        /// Nobody has asked for it: `to` has not heard from `from` for too long. The leader only takes such a
-        /// proposal if it has not heard from `from` either ([`ProposeOutcome::TooEarly`]). In the log it makes
-        /// no difference.
-        on_its_own: bool,
+        /// `None`: somebody has asked for it. Otherwise `to` has not heard from `from` for too long. The leader only takes
+        /// such a proposal if it has not heard from `from` either ([`ProposeOutcome::TooEarly`]). In the log it makes no
+        /// difference.
+        on_its_own: Option<Claim>,
     },
     /// The primary `node` serves its clients with what it has in its run `run` from now on (drives
     /// `SlotMap::serves`). A run lasts from a start of the server to its end, and every one has another number.
@@ -404,6 +404,28 @@ pub struct LogEntry {
     pub index: u64,
     /// The entry's payload (only [`EntryPayload::Noop`] in 3a).
     pub payload: EntryPayload,
+}
+
+/// What a replica says if it wants to take the place of its primary on its own ([`ConfigCmd::FailOver`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    /// Another replica has a newer copy. So this one only gets the place if nobody else has taken it by then.
+    pub others_first: bool,
+}
+
+impl Claim {
+    /// For how much longer than usual the leader must not have heard from the primary. The usual time is `patience`.
+    ///
+    /// The replica with the newer copy may still have heard from the primary when the leader has not any more: a primary
+    /// that is cut off closes its connections when `patience` is over. Only then does this replica begin to wait.
+    #[must_use]
+    pub fn extra_time(self, patience: Duration) -> Duration {
+        if self.others_first {
+            patience.saturating_add(Duration::from_secs(2))
+        } else {
+            Duration::ZERO
+        }
+    }
 }
 
 /// What has become of a proposal.

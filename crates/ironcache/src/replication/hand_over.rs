@@ -157,7 +157,7 @@ impl<'a> Ready<'a> {
             run: map.run_of(&me),
             from: me.into(),
             to: to.clone(),
-            on_its_own: false,
+            on_its_own: None,
         };
         // From here on, this node may have been replaced at any moment, until it is certain that nothing has come of it.
         replication.hand_over(role, &to);
@@ -366,7 +366,7 @@ pub(super) mod tests {
                         from: PRIMARY.to_owned(),
                         to: REPLICA.to_owned(),
                         run: Some(5),
-                        on_its_own: false,
+                        on_its_own: None,
                     };
                     assert_eq!(what, EntryPayload::Config(expected));
                     match *others.lock().unwrap() {

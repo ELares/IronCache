@@ -136,7 +136,7 @@ impl Replicas {
                     from: me.into(),
                     to: replica.into(),
                     run: situation.known,
-                    on_its_own: false,
+                    on_its_own: None,
                 })
             }
             Next::GoOn => {

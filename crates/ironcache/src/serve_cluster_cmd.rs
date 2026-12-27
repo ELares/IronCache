@@ -371,7 +371,7 @@ pub(crate) async fn build_failover(
         from: primary.id.clone().into(),
         to: self_node_endpoint(ctx).0,
         run,
-        on_its_own: false,
+        on_its_own: None,
     }])
 }
 
