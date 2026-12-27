@@ -27,6 +27,9 @@ pub(crate) struct Move {
     pub(crate) since: u64,
 }
 
+/// Slots that are to move, the id of the node that has them, and that of the node that gets them ([`SlotMap::move_slots`]).
+pub type SlotsTo<'a> = (&'a [u16], Option<&'a str>, &'a str);
+
 /// A slot that is about to come to this node, or to leave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnMove {
@@ -115,6 +118,13 @@ impl SlotMap {
         table.moves.get(&slot).map(|its| its.to.clone())
     }
 
+    /// For each slot that is about to move the id of the node that gets it.
+    pub(crate) fn destinations(&self) -> BTreeMap<u16, Box<str>> {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let moves = table.moves.iter();
+        moves.map(|(&slot, its)| (slot, its.to.clone())).collect()
+    }
+
     /// All slots that are about to come to this node or to leave it, in order. Without Raft, these are the ones that this
     /// node has a note of ([`Self::migration_state`]).
     #[must_use]
@@ -163,36 +173,35 @@ impl SlotMap {
         })
     }
 
-    /// From now on these slots are about to move to the node `to`. Those that it has already just stay there, and
-    /// a move that goes on already goes on. `from`: only if they belong to this node, as whoever orders it believes.
+    /// From now on these slots are about to move. Those that are there already just stay, and a move that goes on already goes
+    /// on. If the node that has them is named, they only move if that is right.
     ///
     /// # Errors
     ///
-    /// Then nothing has changed: [`SlotMutError::UnknownNode`], [`SlotMutError::MoveToReplica`],
-    /// [`SlotMutError::NobodysSlot`], or [`SlotMutError::NotItsSlot`] if one of them is not the slot of `from`.
-    pub fn move_slots(
-        &self,
-        slots: &[u16],
-        from: Option<&str>,
-        to: &str,
-    ) -> Result<(), SlotMutError> {
+    /// Then nothing has changed, for none of them: [`SlotMutError::UnknownNode`], [`SlotMutError::MoveToReplica`],
+    /// [`SlotMutError::NobodysSlot`], or [`SlotMutError::NotItsSlot`] if somebody else has a slot than was said.
+    pub fn move_slots(&self, moves: &[SlotsTo<'_>]) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
-        let place = self.where_to(&table, slots, from, to)?;
+        let place_of = |&(slots, from, to): &SlotsTo<'_>| self.where_to(&table, slots, from, to);
+        let places = moves.iter().map(place_of);
+        let places: Vec<usize> = places.collect::<Result<_, _>>()?;
         let since = self.current_epoch.load(Ordering::Acquire);
         let mut are_over = Vec::new();
-        for &slot in slots {
-            let owner = self.owner[slot as usize].load(Ordering::Acquire);
-            let before = if table.is_same(owner as usize, place) {
-                table.moves.remove(&slot)
-            } else if (table.moves.get(&slot)).is_none_or(|its| *its.to != *to) {
-                let to = to.into();
-                table.moves.insert(slot, Move { to, since })
-            } else {
-                None
-            };
-            are_over.extend(before.map(|its| (slot, its.to)));
+        for (&(slots, _, to), place) in moves.iter().zip(places) {
+            for &slot in slots {
+                let owner = self.owner[slot as usize].load(Ordering::Acquire);
+                let before = if table.is_same(owner as usize, place) {
+                    table.moves.remove(&slot)
+                } else if (table.moves.get(&slot)).is_none_or(|its| *its.to != *to) {
+                    let to = to.into();
+                    table.moves.insert(slot, Move { to, since })
+                } else {
+                    None
+                };
+                are_over.extend(before.map(|its| (slot, its.to)));
+            }
+            self.note_moves(&table, slots.iter().copied());
         }
-        self.note_moves(&table, slots.iter().copied());
         for (slot, to) in are_over {
             self.has_not_arrived(&mut table, slot, &to);
         }
@@ -200,19 +209,16 @@ impl SlotMap {
         Ok(())
     }
 
-    /// Whether [`move_slots`](Self::move_slots) with these words would work.
+    /// Whether [`move_slots`](Self::move_slots) with the same would work.
     ///
     /// # Errors
     ///
     /// The same.
-    pub fn may_move_slots(
-        &self,
-        slots: &[u16],
-        from: Option<&str>,
-        to: &str,
-    ) -> Result<(), SlotMutError> {
+    pub fn may_move_slots(&self, moves: &[SlotsTo<'_>]) -> Result<(), SlotMutError> {
         let table = self.table.lock().expect("slot-map node lock poisoned");
-        self.where_to(&table, slots, from, to)?;
+        for &(slots, from, to) in moves {
+            self.where_to(&table, slots, from, to)?;
+        }
         Ok(())
     }
 
@@ -413,7 +419,7 @@ pub(crate) mod tests {
     #[test]
     fn all_nodes_know_the_same_about_a_move() {
         let cluster = Cluster::new();
-        cluster.change(1, |map| map.move_slots(&[5, 7], None, ID1).unwrap());
+        cluster.change(1, |map| map.move_slots(&[(&[5, 7], None, ID1)]).unwrap());
         let [zero, one, two, _] = cluster.moves();
         assert_eq!(zero, ["5 to 1", "7 to 1"]);
         assert_eq!(one, ["5 from 0", "7 from 0"]);
@@ -449,11 +455,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn slots_of_several_nodes_go_to_several_ones_with_one_change() {
+        let cluster = Cluster::new();
+        let moves: [SlotsTo<'_>; 3] = [
+            (&[5, 16000], None, ID3),
+            (&[6000], Some(ID1), ID3),
+            (&[6, 11000], None, ID2),
+        ];
+        cluster.change(3, |map| map.move_slots(&moves).unwrap());
+        let [zero, one, two, three] = cluster.moves();
+        assert_eq!(zero, ["5 to 3", "6 to 2"]);
+        assert_eq!(one, ["6000 to 3"]);
+        assert_eq!(two, ["6 from 0", "16000 to 3"], "it has one already");
+        assert_eq!(three, ["5 from 0", "6000 from 1", "16000 from 2"]);
+        let since = [(3, 5), (3, 6000), (3, 16000), (2, 6)];
+        let since = since.map(|(node, slot): (usize, _)| cluster.0[node].arriving_since(slot));
+        assert_eq!(since, [Some(3); 4]);
+    }
+
+    #[test]
     fn it_is_known_which_move_it_is() {
         let cluster = Cluster::new();
         let since = |slot| cluster.0[1].arriving_since(slot);
         let begin = |epoch, slots: &[u16]| {
-            cluster.change(epoch, |map| map.move_slots(slots, None, ID1).unwrap());
+            cluster.change(epoch, |map| map.move_slots(&[(slots, None, ID1)]).unwrap());
         };
         begin(1, &[5]);
         begin(2, &[5, 6]);
@@ -467,7 +492,7 @@ pub(crate) mod tests {
         cluster.change(3, |map| map.keep_slots(&[5]));
         begin(4, &[5, 6]);
         assert_eq!((since(5), since(6)), (Some(4), Some(2)), "one began again");
-        cluster.change(5, |map| map.move_slots(&[5], None, ID2).unwrap());
+        cluster.change(5, |map| map.move_slots(&[(&[5], None, ID2)]).unwrap());
         begin(6, &[5]);
         assert_eq!(since(5), Some(6), "it was about to go somewhere else");
     }
@@ -486,8 +511,8 @@ pub(crate) mod tests {
         };
         let its_way = (ID0, ID1);
         cluster.change(1, |map| {
-            map.move_slots(&[5, 6, 7, 8, 9], None, ID1).unwrap();
-            map.move_slots(&[16000], Some(ID2), ID1).unwrap();
+            map.move_slots(&[(&[5, 6, 7, 8, 9], None, ID1)]).unwrap();
+            map.move_slots(&[(&[16000], Some(ID2), ID1)]).unwrap();
         });
         assert!(zero.is_unknown_as(11), "from now on it matters");
         let again = format!("Node {ID0} has been started again and serves");
@@ -497,8 +522,8 @@ pub(crate) mod tests {
 
         // One stays, one begins again, and one goes to another node.
         cluster.change(4, |map| map.keep_slots(&[5, 6]));
-        cluster.change(5, |map| map.move_slots(&[6], None, ID1).unwrap());
-        cluster.change(6, |map| map.move_slots(&[7], None, ID2).unwrap());
+        cluster.change(5, |map| map.move_slots(&[(&[6], None, ID1)]).unwrap());
+        cluster.change(6, |map| map.move_slots(&[(&[7], None, ID2)]).unwrap());
         for (epoch, run) in [(7, 10), (8, 12)] {
             assert_eq!(hand_over(epoch, &[8], its_way, run, 1), Err(again.clone()));
         }
@@ -531,7 +556,7 @@ pub(crate) mod tests {
     fn a_replica_that_gets_the_place_of_a_node_does_not_let_its_slots_go() {
         let cluster = Cluster::new();
         cluster.change(1, |map| map.set_primary(ID3, ID0).unwrap());
-        cluster.change(2, |map| map.move_slots(&[5], None, ID1).unwrap());
+        cluster.change(2, |map| map.move_slots(&[(&[5], None, ID1)]).unwrap());
         cluster.change(3, |map| map.serves(ID0, 11, 5000).unwrap());
         cluster.change(4, |map| map.fail_over(ID0, ID3, Some(11)).unwrap());
         // The old one has said this before it was gone.
@@ -545,11 +570,17 @@ pub(crate) mod tests {
     #[test]
     fn what_can_not_move() {
         let map = one_of_four(ID0);
-        let refuses = |slots: &[u16], from, to| {
-            let why = map.may_move_slots(slots, from, to).unwrap_err();
-            assert_eq!(map.move_slots(slots, from, to), Err(why.clone()));
-            assert!(map.own_moves().is_empty(), "nothing has changed");
-            why.to_string()
+        let refuses = |slots: &[u16], from: Option<&str>, to: &str| {
+            let good: SlotsTo<'_> = (&[4], None, ID2);
+            let bad = (slots, from, to);
+            let mut whys = [&[bad][..], &[good, bad], &[bad, good]].map(|moves| {
+                let why = map.may_move_slots(moves).unwrap_err();
+                assert_eq!(map.move_slots(moves), Err(why.clone()));
+                assert!(map.own_moves().is_empty(), "nothing has changed");
+                why.to_string()
+            });
+            assert!(whys[1] == whys[0] && whys[2] == whys[0]);
+            std::mem::take(&mut whys[0])
         };
         map.clear_slot_owners(&[9]);
         assert_eq!(
@@ -565,20 +596,20 @@ pub(crate) mod tests {
 
         // It is there already, whoever has had it before.
         for from in [None, Some(ID0), Some(ID2)] {
-            map.move_slots(&[5], from, ID0).unwrap();
+            map.move_slots(&[(&[5], from, ID0)]).unwrap();
         }
         assert!(map.own_moves().is_empty());
         // The owner keeps it after all.
-        map.move_slots(&[5], Some(ID0), ID1).unwrap();
+        map.move_slots(&[(&[5], Some(ID0), ID1)]).unwrap();
         assert_eq!(moves(&map), ["5 to 1"]);
-        map.move_slots(&[5], None, ID0).unwrap();
+        map.move_slots(&[(&[5], None, ID0)]).unwrap();
         assert!(map.own_moves().is_empty());
     }
 
     #[test]
     fn a_move_ends_with_its_slot_and_with_its_node() {
         let cluster = Cluster::new();
-        cluster.change(1, |map| map.move_slots(&[5, 6, 7], None, ID3).unwrap());
+        cluster.change(1, |map| map.move_slots(&[(&[5, 6, 7], None, ID3)]).unwrap());
         cluster.change(2, |map| map.clear_slot_owners(&[5]));
         assert_eq!(cluster.moves()[3], ["6 from 0", "7 from 0"]);
         // Somebody gives it to another node by hand.
@@ -595,7 +626,7 @@ pub(crate) mod tests {
             map.forget(ID3).unwrap();
             assert!(map.own_moves().is_empty());
             assert!(map.are_going_to(ID0, &[7]));
-            assert!(map.move_slots(&[7], None, ID2).is_ok());
+            assert!(map.move_slots(&[(&[7], None, ID2)]).is_ok());
         }
         assert_eq!(moves(&cluster.0[2]), ["7 from 0"]);
     }
@@ -605,8 +636,8 @@ pub(crate) mod tests {
         let cluster = Cluster::new();
         // The last node is a replica of the first one, then of the second one.
         cluster.change(1, |map| map.set_primary(ID3, ID0).unwrap());
-        cluster.change(2, |map| map.move_slots(&[5, 6], None, ID1).unwrap());
-        cluster.change(3, |map| map.move_slots(&[16000], None, ID0).unwrap());
+        cluster.change(2, |map| map.move_slots(&[(&[5, 6], None, ID1)]).unwrap());
+        cluster.change(3, |map| map.move_slots(&[(&[16000], None, ID0)]).unwrap());
         cluster.change(4, |map| map.fail_over(ID0, ID3, None).unwrap());
         let [zero, one, two, three] = cluster.moves();
         assert_eq!(zero, NONE);
@@ -625,8 +656,8 @@ pub(crate) mod tests {
     #[test]
     fn a_snapshot_has_the_moves_in_it() {
         let cluster = Cluster::new();
-        cluster.change(7, |map| map.move_slots(&[5, 6], None, ID1).unwrap());
-        cluster.change(8, |map| map.move_slots(&[16000], None, ID0).unwrap());
+        cluster.change(7, |map| map.move_slots(&[(&[5, 6], None, ID1)]).unwrap());
+        cluster.change(8, |map| map.move_slots(&[(&[16000], None, ID0)]).unwrap());
         let snapshot = cluster.0[2].serialize_committed();
         for (id, map) in [ID0, ID1, ID2, ID3].iter().zip(&cluster.0) {
             let NodeEntry { host, port, .. } = map.me();
@@ -635,7 +666,7 @@ pub(crate) mod tests {
             restored.meet(cluster.0[usize::from(*id == ID0)].me());
             let [one, other] = [0, 1].map(|n| restored.nodes()[n].id.clone());
             restored.give_slots(&[1, 2], &one).unwrap();
-            restored.move_slots(&[1, 2], None, &other).unwrap();
+            restored.move_slots(&[(&[1, 2], None, &other)]).unwrap();
             restored.restore_committed(&snapshot);
             assert_eq!(moves(&restored), moves(map));
             assert_eq!(restored.arrivals(), map.arrivals());
@@ -648,7 +679,7 @@ pub(crate) mod tests {
         let odd = Cluster::new().0;
         let [stays, nobodys, goes] = [5, 6, 7];
         odd[0]
-            .move_slots(&[stays, nobodys, goes], None, ID1)
+            .move_slots(&[(&[stays, nobodys, goes], None, ID1)])
             .unwrap();
         odd[0].owner[usize::from(stays)].store(1, Ordering::Release);
         odd[0].owner[usize::from(nobodys)].store(UNASSIGNED, Ordering::Release);

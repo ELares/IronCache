@@ -92,11 +92,13 @@ const CLIENT: &[SubcommandSpec] = &[
     sub(b"UNPAUSE", Exact(2), CONNECTION_ADMINS),
 ];
 
-/// `REBALANCE` and `RECOVER` are ours. `REPLICATE` takes more words than in Redis, too: `<node-id> <slot> [<slot> ...]`.
+/// `REBALANCE` and `RECOVER` are ours, `MIGRATESLOTS` and `CANCELSLOTMIGRATIONS` are from Valkey 9. `REPLICATE` takes more words
+/// than in Redis, too: `<node-id> <slot> [<slot> ...]`.
 const CLUSTER: &[SubcommandSpec] = &[
     sub(b"ADDSLOTS", Min(3), ADMINS),
     sub(b"ADDSLOTSRANGE", Min(4), ADMINS),
     sub(b"BUMPEPOCH", Exact(2), ADMINS),
+    sub(b"CANCELSLOTMIGRATIONS", Exact(2), ADMINS),
     sub(b"COUNTKEYSINSLOT", Exact(3), ANYBODY),
     sub(b"DELSLOTS", Min(3), ADMINS),
     sub(b"DELSLOTSRANGE", Min(4), ADMINS),
@@ -108,6 +110,7 @@ const CLUSTER: &[SubcommandSpec] = &[
     sub(b"INFO", Exact(2), ANYBODY),
     sub(b"KEYSLOT", Exact(3), ANYBODY),
     sub(b"MEET", Min(4), ADMINS),
+    sub(b"MIGRATESLOTS", Min(4), ADMINS),
     sub(b"MYID", Exact(2), ANYBODY),
     sub(b"NODES", Exact(2), ANYBODY),
     sub(b"REBALANCE", Min(2), ADMINS),

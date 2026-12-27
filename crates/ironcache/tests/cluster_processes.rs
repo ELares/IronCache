@@ -1189,12 +1189,18 @@ impl Writers {
         Writers { stop, writing }
     }
 
-    /// Everything that a node has confirmed is on the one that has all slots now.
-    async fn have_lost_nothing(self, cluster: &Processes, primary: usize) {
+    /// Everything that a node has confirmed is on the one that has the slot now. These are the nodes that have some.
+    async fn have_lost_nothing(self, cluster: &Processes, owners: &[(usize, &[[u16; 2]])]) {
         self.stop.set(true);
-        let mut client = cluster.nodes[primary].client().await;
+        let mut done = Vec::new();
         for (writer, writing) in self.writing {
-            check(writer, writing.await.unwrap(), ALL, &mut client).await;
+            done.push((writer, writing.await.unwrap()));
+        }
+        for &(node, slots) in owners {
+            let mut client = cluster.nodes[node].client().await;
+            for &(writer, done) in &done {
+                check(writer, done, slots, &mut client).await;
+            }
         }
     }
 }
@@ -1228,7 +1234,7 @@ fn a_primary_gives_its_place_away_first(name: &str, stop: Option<&'static str>) 
         // It is a replica when it is back.
         cluster.nodes[0].start();
         cluster.until(&led_by(primary)).await;
-        writers.have_lost_nothing(&cluster, primary).await;
+        writers.have_lost_nothing(&cluster, &[(primary, ALL)]).await;
         let mut client = cluster.nodes[primary].client().await;
         assert_eq!(client.ask("WAIT 2 15000").await, ":2");
         let size = client.ask("DBSIZE").await;
@@ -1274,7 +1280,7 @@ fn nobody_waits_when_one_node_is_restarted_after_the_other() {
         let views = [led_by(1), led_by(2)];
         let views = views.each_ref().map(String::as_str);
         let primary = 1 + cluster.until_one_of(0..3, &views).await;
-        writers.have_lost_nothing(&cluster, primary).await;
+        writers.have_lost_nothing(&cluster, &[(primary, ALL)]).await;
     });
 }
 
@@ -1304,7 +1310,7 @@ fn a_cluster_whose_nodes_all_stop_at_once_loses_nothing() {
         let views = [0, 1, 2].map(led_by);
         let views = views.each_ref().map(String::as_str);
         let primary = cluster.until_one_of(0..3, &views).await;
-        writers.have_lost_nothing(&cluster, primary).await;
+        writers.have_lost_nothing(&cluster, &[(primary, ALL)]).await;
     });
 }
 
@@ -1605,6 +1611,53 @@ fn slots_arrive_although_a_node_was_gone_in_the_meantime() {
         for (node, slots) in [(0, 0), (1, 1), (2, 2)] {
             until_it_has(&cluster, node, slots * COUNT).await;
         }
+    });
+}
+
+/// Whoever needs more room lets another node in, and has the slots divided evenly. If a node has to go, its slots go first. The
+/// clients only notice that they are sent to another node now and then.
+#[test]
+fn a_cluster_grows_and_gets_smaller_again() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[
+            (2, &[[0, 5460]]),
+            (1, &[[5461, 10921]]),
+            (3, &[[10922, 16383]]),
+        ];
+        let mut cluster = Processes::new("resized", "", nodes);
+        cluster.start().await;
+        cluster.add(2);
+        let writers = Writers::start(&cluster);
+        cluster.nodes[3].start();
+        let_in(&cluster, 0, 3).await;
+        let mut client = cluster.nodes[1].client().await;
+        change(&mut client, "CLUSTER REBALANCE APPLY").await;
+        cluster
+            .until(
+                "0 has 1365-5460, 1 has 6826-10921, 2 has 12288-16383, \
+                 3 has 0-1364 5461-6825 10922-12287",
+            )
+            .await;
+
+        let all_go = [(0, 1364), (5461, 6825), (10922, 12287)].into_iter();
+        let all_go = all_go.enumerate().map(|(node, (first, last))| {
+            let node = id(node);
+            format!("SLOTSRANGE {first} {last} NODE {node}")
+        });
+        let all_go = all_go.collect::<Vec<_>>().join(" ");
+        change(&mut client, format!("CLUSTER MIGRATESLOTS {all_go}")).await;
+        cluster
+            .until("0 has 0-5460, 1 has 5461-10921, 2 has 10922-16383, 3 has nothing")
+            .await;
+        until_it_has(&cluster, 3, 0).await;
+        change(&mut client, format!("CLUSTER FORGET {}", id(3))).await;
+        for node in 0..3 {
+            until_it_counts(&cluster, node, 3).await;
+        }
+        cluster.nodes[3].stop();
+        let owners = nodes.iter().enumerate();
+        let owners: Vec<_> = owners.map(|(node, &(_, slots))| (node, slots)).collect();
+        writers.have_lost_nothing(&cluster, &owners).await;
     });
 }
 

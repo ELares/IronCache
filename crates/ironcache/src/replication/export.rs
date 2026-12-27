@@ -359,7 +359,7 @@ mod tests {
             // With a slot of its own, the other one is no replica any more.
             map.give_slots(&[0], REPLICA).unwrap();
             map.set_committed_epoch(SINCE);
-            map.move_slots(&[A, B], None, REPLICA).unwrap();
+            map.move_slots(&[(&[A, B], None, REPLICA)]).unwrap();
             map.serves(PRIMARY, replication.run(), 5000).unwrap();
             let others = Arc::new(Mutex::new(others));
             let asked = Arc::new(AtomicUsize::new(0));
@@ -594,7 +594,7 @@ mod tests {
         let begins_again = |shard: &Shard| {
             shard.map.keep_slots(&[A]);
             shard.map.set_committed_epoch(9);
-            shard.map.move_slots(&[A], None, REPLICA).unwrap();
+            shard.map.move_slots(&[(&[A], None, REPLICA)]).unwrap();
         };
         let has_another_run = |shard: &Shard| {
             let run = shard.replication.run();
@@ -793,7 +793,7 @@ mod tests {
                 .await;
             node.goes_on().await;
             *node.others.lock().unwrap() = Others::Agree;
-            map.move_slots(&[A, B], None, REPLICA).unwrap();
+            map.move_slots(&[(&[A, B], None, REPLICA)]).unwrap();
             let mut target = node.target(&[A, B]).await;
             sleep(2 * LOOK).await;
             assert_eq!(node.has_asked(), 1, "the others do not know its run yet");

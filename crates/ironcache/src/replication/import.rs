@@ -149,7 +149,7 @@ mod tests {
             spawn_local(leftovers::run(Rc::clone(&shard)));
             let import = |slot, since| {
                 shard.map.set_committed_epoch(since);
-                shard.map.move_slots(&[slot], None, REPLICA).unwrap();
+                shard.map.move_slots(&[(&[slot], None, REPLICA)]).unwrap();
             };
             for (slot, since) in [(A, 5), (B, 6)] {
                 import(slot, since);

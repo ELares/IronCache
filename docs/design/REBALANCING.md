@@ -1,5 +1,8 @@
 # Design: Rebalancing policy and orchestration
 
+> **This controller is not built.** Slots only move when somebody says so. A single command begins all moves that are needed
+> to divide the slots evenly, or those that somebody has chosen: [REBALANCE_APPLY.md](REBALANCE_APPLY.md).
+
 Issue: #148. Decisions: ADR-0012 (scale-out targets: per-partition rebalance
 budget, slots-per-node, max-node count), ADR-0025 (the 16384-slot partition is
 the single migration unit, no slot-to-partition translation). Related: #75

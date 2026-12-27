@@ -1559,10 +1559,10 @@ pub(super) mod tests {
             assert_eq!(target.connect().await, Err(why.to_owned()));
             map.give_slots(&[0], REPLICA).unwrap();
             map.set_committed_epoch(5);
-            map.move_slots(&[3300], None, REPLICA).unwrap();
+            map.move_slots(&[(&[3300], None, REPLICA)]).unwrap();
             assert_eq!(target.connect().await, Err(why.to_owned()));
             map.set_committed_epoch(7);
-            map.move_slots(&[15495], None, REPLICA).unwrap();
+            map.move_slots(&[(&[15495], None, REPLICA)]).unwrap();
             assert_eq!(target.connect().await, Ok(false));
             assert_eq!(target.unit().await, ["0 a", "0 b"]);
             let replication = ctx.replication.as_ref().unwrap();
@@ -1603,7 +1603,7 @@ pub(super) mod tests {
             map.give_slots(&[0], REPLICA).unwrap();
             let begin = |slots: &[u16], since| {
                 map.set_committed_epoch(since);
-                map.move_slots(slots, None, REPLICA).unwrap();
+                map.move_slots(&[(slots, None, REPLICA)]).unwrap();
             };
             begin(&[a], 5);
             let mut first = Target::new(&ctx, 0, 1).wants(&[a], 5);
@@ -1642,7 +1642,7 @@ pub(super) mod tests {
             let map = ctx.cluster.clone().unwrap();
             map.give_slots(&[0], REPLICA).unwrap();
             map.set_committed_epoch(7);
-            map.move_slots(&[3300, 15495], None, REPLICA).unwrap();
+            map.move_slots(&[(&[3300, 15495], None, REPLICA)]).unwrap();
             let empty = || this_shards_store(&ctx).borrow_mut().flush_db(0);
             for command in ["SET a 1", "SET b 1"] {
                 send(&ctx, command);

@@ -176,11 +176,10 @@ pub struct FailoverBody {
     pub confirm: String,
 }
 
-/// `POST /api/cluster/rebalance` body (#361): the typed destructive-confirmation for arming a
+/// `POST /api/cluster/rebalance` body (#361): the typed destructive-confirmation for a
 /// planned rebalance. The operator must echo the literal token [`REBALANCE_APPLY_CONFIRM`]
 /// (`"REBALANCE"`) so a stray or replayed POST cannot start moving slots. No options are accepted:
-/// the console only ever issues a bare `CLUSTER REBALANCE APPLY`, and the engine caps the moves per
-/// call + refuses a non-admin.
+/// the console only ever issues a bare `CLUSTER REBALANCE APPLY`, and the engine refuses a non-admin.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RebalanceApplyBody {
     /// Must equal [`REBALANCE_APPLY_CONFIRM`] or the request is a `400`.
@@ -212,16 +211,16 @@ pub struct ForgetBody {
     pub confirm: String,
 }
 
-/// `POST /api/cluster/setslot` body (#361): the online-migration / slot-FLIP control
-/// (`CLUSTER SETSLOT <slot> {NODE|MIGRATING|IMPORTING} <node-id>` or `<slot> STABLE`).
+/// `POST /api/cluster/setslot` body (#361): move one slot with its keys
+/// (`CLUSTER SETSLOT <slot> {NODE|MIGRATING|IMPORTING} <node-id>`), or keep it where it is (`<slot> STABLE`).
 /// DESTRUCTIVE (it changes slot ownership / migration state), so `confirm` must ECHO the
 /// `slot` number. `node_id` is required for every action EXCEPT `STABLE`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SetslotBody {
     /// The slot to act on (`0..=16383`).
     pub slot: u16,
-    /// `NODE` (the committed FLIP), `MIGRATING`, `IMPORTING`, or `STABLE`
-    /// (case-insensitive).
+    /// `MIGRATING` (it begins to move to that node), `NODE` (the same, but the reply comes when it is there), `IMPORTING` (it
+    /// begins to move to the node that the console asks), or `STABLE` (it does not move after all). Case-insensitive.
     pub action: String,
     /// The target / source node id (required for NODE / MIGRATING / IMPORTING; ignored
     /// for STABLE).
@@ -396,7 +395,7 @@ struct RebalanceTargetView {
 /// would change owner (the sum of the positive deltas, which equals the absolute sum
 /// of the negative ones because rebalancing conserves slots); `balanced` is true when
 /// the cluster already needs no moves. `dry_run` is always true: this endpoint never
-/// mutates (the engine refuses APPLY).
+/// mutates.
 #[derive(Debug, Clone, Serialize)]
 struct RebalancePlanResponse {
     ok: bool,
@@ -595,7 +594,7 @@ pub async fn config_set(client: &mut NodeClient, body: &ConfigSetBody) -> ApiRes
 /// `GET /api/cluster/rebalance-plan` (#361, the rebalance dry-run rail over engine
 /// #444): issue `CLUSTER REBALANCE DRYRUN` and render the per-node slot-balance plan
 /// so an operator sees the slot diff BEFORE any apply. READ-ONLY: the engine mutates
-/// nothing and refuses APPLY, and this is a GET. Admin-tier (the HTTP gate enforces
+/// nothing, and this is a GET. Admin-tier (the HTTP gate enforces
 /// the privileged role); routed through the configured node, which re-checks the
 /// committed epoch in raft mode.
 ///
@@ -661,14 +660,13 @@ fn failover_confirmed(body: &FailoverBody) -> bool {
 /// The destructive-confirmation token for [`cluster_rebalance_apply`].
 pub const REBALANCE_APPLY_CONFIRM: &str = "REBALANCE";
 
-/// `POST /api/cluster/rebalance` (#361, the rebalance-APPLY rail over engine #371): arm a planned
+/// `POST /api/cluster/rebalance` (#361, the rebalance-APPLY rail over engine #371): begin a planned
 /// rebalance by issuing a bare `CLUSTER REBALANCE APPLY` to the configured node. In raft mode the
-/// nodes agree which slots are about to move where, and those that get them begin to copy them; it does
-/// NOT flip ownership, so this cannot lose a write. The operator inspects the
+/// nodes agree which slots are about to move where. Those that get them copy them, and as soon as they have everything, the
+/// old ones give them away. No write is lost, and the reply does not wait for all that. The operator inspects the
 /// plan first via `GET /api/cluster/rebalance-plan` (the dry-run rail, #445).
 ///
-/// SAFE BY ENGINE CONSTRUCTION: `REBALANCE` is admin + dangerous-tier, the moves are capped per call,
-/// and the ownership flip stays a separate committed `SETSLOT NODE` step; a rejection (e.g. cluster
+/// `REBALANCE` is admin + dangerous-tier. A rejection (e.g. cluster
 /// support disabled, or no leader) returns the node's verbatim `-ERR` (a `502`).
 ///
 /// DESTRUCTIVE-CONFIRMATION: the body must carry `{"confirm":"REBALANCE"}`
@@ -685,7 +683,7 @@ pub async fn cluster_rebalance_apply(
 ) -> ApiResponse {
     if !rebalance_apply_confirmed(body) {
         return ApiResponse::bad_request(
-            "destructive action: re-send with {\"confirm\":\"REBALANCE\"} to arm a rebalance",
+            "destructive action: re-send with {\"confirm\":\"REBALANCE\"} to begin a rebalance",
         );
     }
     let apply: &[&[u8]] = &[b"CLUSTER", b"REBALANCE", b"APPLY"];
@@ -766,8 +764,8 @@ fn forget_confirmed(body: &ForgetBody) -> bool {
     !id.is_empty() && body.confirm.trim() == id
 }
 
-/// `POST /api/cluster/setslot` (#361): the online-migration / slot-FLIP control. In raft
-/// mode each transition is a committed `SETSLOT` through the leader. DESTRUCTIVE, so
+/// `POST /api/cluster/setslot` (#361): move one slot with its keys, or keep it where it is ([`SetslotBody`]). In raft
+/// mode the nodes agree on it, and then the slot moves by itself. DESTRUCTIVE, so
 /// `confirm` must echo the slot number; `node_id` is required for every action except
 /// `STABLE`. Admin-tier + audit-logged.
 ///
@@ -1710,7 +1708,7 @@ mod tests {
             confirm: confirm.to_owned(),
         };
         let id = "2222222222222222222222222222222222222222";
-        // NODE (the FLIP): confirm echoes the slot, node_id present; action upper-cased.
+        // NODE: confirm echoes the slot, node_id present; action upper-cased.
         assert_eq!(
             build_setslot_args(&body(42, "node", Some(id), "42")).unwrap(),
             vec![

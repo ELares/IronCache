@@ -58,7 +58,8 @@ impl SlotMap {
         self.left_over[slot as usize].load(Ordering::Acquire) != NEVER
     }
 
-    /// Those of these slots that are left over, and since which change. A replica has none: it does what its primary does.
+    /// Those of these slots that are left over, and since which change. A replica has none: when a node becomes one, whatever it
+    /// has goes, and then it does what its primary does.
     pub fn leftovers(&self, slots: impl Iterator<Item = u16>) -> Vec<(u16, u64)> {
         let since = |slot: u16| self.left_over[slot as usize].load(Ordering::Acquire);
         let all = slots.map(|slot| (slot, since(slot)));
@@ -87,10 +88,7 @@ impl SlotMap {
     /// Works out for each slot whether it is left over here, when this node has got another role, or a whole new state. For
     /// whoever holds the lock.
     pub(crate) fn note_leftovers(&self, table: &NodeTable) {
-        let me = self.self_idx.load(Ordering::Acquire) as usize;
-        let is_replica = table.primary_of(me).is_some();
-        let names = (!is_replica).then(|| table.names_of(me));
-        let names = names.unwrap_or_default();
+        let names = table.names_of(self.self_idx.load(Ordering::Acquire) as usize);
         let its = names.iter().filter_map(|name| table.leftovers.get(*name));
         let its: BTreeSet<u16> = its.flatten().copied().collect();
         let since = self.current_epoch.load(Ordering::Acquire);
@@ -132,6 +130,16 @@ mod tests {
         cluster.0.each_ref().map(slots_left)
     }
 
+    /// What it would be if the nodes were started again, each with an old snapshot of its data.
+    fn left_after_a_start(cluster: &Cluster) -> [Vec<u16>; 4] {
+        cluster.0.each_ref().map(|map| {
+            let me = map.me();
+            let restored = SlotMap::empty_self(&me.id, &me.host, me.port);
+            restored.restore_committed(&map.serialize_committed());
+            slots_left(&restored)
+        })
+    }
+
     fn slots_left(map: &SlotMap) -> Vec<u16> {
         let left = map.leftovers(0..CLUSTER_SLOTS).into_iter();
         let left: Vec<u16> = left.map(|(slot, _)| slot).collect();
@@ -142,7 +150,7 @@ mod tests {
 
     /// These slots move from one node to another, with the changes from `epoch` to `epoch + 2`.
     fn hand_over(cluster: &Cluster, epoch: u64, slots: &[u16], (from, to): (&str, &str)) {
-        cluster.change(epoch, |map| map.move_slots(slots, None, to).unwrap());
+        cluster.change(epoch, |map| map.move_slots(&[(slots, None, to)]).unwrap());
         cluster.change(epoch + 1, |map| map.serves(from, epoch, 5000).unwrap());
         cluster.change(epoch + 2, |map| {
             map.hand_over_slots(slots, from, to, epoch, epoch).unwrap();
@@ -158,7 +166,7 @@ mod tests {
         assert_eq!(zero.leftovers(4..7), [(5, 3), (6, 3)]);
 
         // One comes back. The copy of it begins with removing what is there.
-        cluster.change(4, |map| map.move_slots(&[5], None, ID0).unwrap());
+        cluster.change(4, |map| map.move_slots(&[(&[5], None, ID0)]).unwrap());
         assert_eq!(left(&cluster), [vec![6, 9], vec![], vec![], vec![]]);
         // Not after all. Now there may be a part of it.
         cluster.change(5, |map| map.keep_slots(&[5]));
@@ -185,7 +193,7 @@ mod tests {
         assert_eq!(zero.leftovers(5..8), [(6, 3), (7, 6)]);
 
         // While it did that, one of them came, and was called off. It does not know whether it has removed all of that.
-        cluster.change(8, |map| map.move_slots(&[6], None, ID0).unwrap());
+        cluster.change(8, |map| map.move_slots(&[(&[6], None, ID0)]).unwrap());
         cluster.change(9, |map| map.keep_slots(&[6]));
         zero.note_removed(6, 3);
         assert_eq!(zero.leftovers(5..8), [(6, 9), (7, 6)]);
@@ -199,8 +207,8 @@ mod tests {
         type Change = fn(&SlotMap);
         let ways: [(Change, bool); 6] = [
             (|map| map.keep_slots(&[5]), true),
-            (|map| map.move_slots(&[5], None, ID0).unwrap(), true),
-            (|map| map.move_slots(&[5], None, ID2).unwrap(), true),
+            (|map| map.move_slots(&[(&[5], None, ID0)]).unwrap(), true),
+            (|map| map.move_slots(&[(&[5], None, ID2)]).unwrap(), true),
             (|map| map.give_slots(&[5], ID2).unwrap(), true),
             (|map| map.clear_slot_owners(&[5]), true),
             // This way it does not get everything, but it belongs to that node.
@@ -208,7 +216,7 @@ mod tests {
         ];
         for (i, (change, is_left_over)) in ways.into_iter().enumerate() {
             let cluster = Cluster::new();
-            cluster.change(1, |map| map.move_slots(&[5, 6], None, ID1).unwrap());
+            cluster.change(1, |map| map.move_slots(&[(&[5, 6], None, ID1)]).unwrap());
             assert_eq!(left(&cluster), NONE);
             cluster.change(2, change);
             let its = if is_left_over { vec![5] } else { vec![] };
@@ -231,8 +239,14 @@ mod tests {
         cluster.change(8, |map| map.add_slots_to(ID0, &[7]).unwrap());
         cluster.change(9, |map| map.give_slots(&[9], ID0).unwrap());
         assert_eq!(left(&cluster), [vec![8], vec![], vec![], vec![]]);
-        cluster.change(10, |map| map.clear_slot_owners(&[7, 9]));
-        assert_eq!(left(&cluster), [vec![8], vec![], vec![], vec![]]);
+        // It is the same with one that has moved, there and back, or only there.
+        hand_over(&cluster, 10, &[10, 11], (ID0, ID1));
+        hand_over(&cluster, 13, &[10], (ID1, ID0));
+        // So if nobody has them any more, each of them stays where it was last.
+        cluster.change(16, |map| map.clear_slot_owners(&[7, 9, 10, 11]));
+        let its = [vec![8, 11], vec![10], vec![], vec![]];
+        assert_eq!(left(&cluster), its);
+        assert_eq!(left_after_a_start(&cluster), its);
     }
 
     #[test]
@@ -273,8 +287,8 @@ mod tests {
         let cluster = Cluster::new();
         cluster.change(1, |map| map.set_primary(ID3, ID0).unwrap());
         hand_over(&cluster, 2, &[5, 6, 7, 9, 5460], (ID0, ID1));
-        cluster.change(5, |map| map.move_slots(&[6, 8], None, ID2).unwrap());
-        cluster.change(6, |map| map.move_slots(&[9], None, ID0).unwrap());
+        cluster.change(5, |map| map.move_slots(&[(&[6, 8], None, ID2)]).unwrap());
+        cluster.change(6, |map| map.move_slots(&[(&[9], None, ID0)]).unwrap());
         cluster.change(7, |map| map.keep_slots(&[8]));
         let snapshot = cluster.0[1].serialize_committed();
         for (id, map) in [ID0, ID1, ID2, ID3].iter().zip(&cluster.0) {
@@ -324,9 +338,12 @@ mod tests {
         // The first run of the first node: what stands before it is its length, the id, and the number of runs.
         let run = without.len() + 8 + 40 + 8;
         assert_eq!(all[run..run + 8], [5, 0, 7, 0, 9, 0, 9, 0]);
-        for wrong in [[7, 0, 5, 0], [5, 0, 9, 0], [5, 0, 255, 255]] {
+        let backwards = (run, [7, 0, 5, 0]);
+        let into_the_next = (run, [5, 0, 9, 0]);
+        let too_far = (run + 4, [9, 0, 0, 64]);
+        for (at, wrong) in [backwards, into_the_next, too_far] {
             let mut odd = all.clone();
-            odd[run..run + 4].copy_from_slice(&wrong);
+            odd[at..at + 4].copy_from_slice(&wrong);
             restored.restore_committed(&odd);
             assert_eq!(restored.serialize_committed(), without, "{wrong:?}");
         }

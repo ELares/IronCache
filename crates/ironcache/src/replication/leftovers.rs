@@ -88,7 +88,7 @@ mod tests {
             // These slots move to the other node.
             let goes = |slots: &[u16], epoch| {
                 map.set_committed_epoch(epoch);
-                map.move_slots(slots, None, REPLICA).unwrap();
+                map.move_slots(&[(slots, None, REPLICA)]).unwrap();
                 map.serves(PRIMARY, 1, 5000).unwrap();
                 map.hand_over_slots(slots, PRIMARY, REPLICA, 1, epoch)
                     .unwrap();

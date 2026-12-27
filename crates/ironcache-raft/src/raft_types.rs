@@ -185,6 +185,24 @@ pub struct FoundingNode {
     pub slots: Vec<[u16; 2]>,
 }
 
+/// Slots that are about to move to one node ([`ConfigCmd::MoveSlots`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotMove {
+    /// The slots.
+    pub slots: Vec<u16>,
+    /// The id of the node that has them, as far as the one knew that has ordered this. `None`: whoever has them.
+    pub from: Option<String>,
+    /// The id of the node that gets them.
+    pub to: String,
+}
+
+impl SlotMove {
+    /// The same as `SlotMap::move_slots` takes it.
+    pub fn parts(&self) -> (&[u16], Option<&str>, &str) {
+        (&self.slots, self.from.as_deref(), &self.to)
+    }
+}
+
 /// A committed cluster-configuration command (CONTROL_PLANE.md #73): the deltas
 /// that, replayed in committed-log order on every node, converge each node's
 /// `SlotMap` to one identical global ownership view.
@@ -346,19 +364,15 @@ pub enum ConfigCmd {
         /// The id of their new owner.
         new_primary: String,
     },
-    /// These slots are about to move to the node `to` (drives `SlotMap::move_slots`). Nothing else is different until
-    /// they are there: the node that has one of them goes on serving it, and `to` copies its keys. When it has all of them,
-    /// the first one gives it the slot ([`ConfigCmd::HandOverSlots`]).
+    /// These slots are about to move to other nodes (drives `SlotMap::move_slots`). Nothing else is different until they are
+    /// there: the node that has one of them goes on serving it, and the one that gets it copies its keys. When that has all
+    /// of them, the first one gives it the slot ([`ConfigCmd::HandOverSlots`]). A slot that is there already just stays.
     ///
-    /// Without effect if `to` is unknown or a replica, if nobody has one of these slots, or if somebody else than `from`
-    /// has it. What `to` has already just stays there.
+    /// Without effect, for all of them, if one of the nodes that get some is unknown or a replica, if nobody has one of these
+    /// slots, or if somebody else has it than whoever ordered this believed.
     MoveSlots {
-        /// The slots.
-        slots: Vec<u16>,
-        /// The id of the node that has them, as far as the one knew that has ordered this. `None`: whoever has them.
-        from: Option<String>,
-        /// The id of the node that gets them.
-        to: String,
+        /// Which ones, and where they go.
+        moves: Vec<SlotMove>,
     },
     /// These slots stay where they are, if they were about to move (drives `SlotMap::keep_slots`).
     KeepSlots {

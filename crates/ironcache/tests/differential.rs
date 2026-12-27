@@ -2315,6 +2315,8 @@ fn what_a_client_sends_is_read_as_in_redis() {
 
 /// The commands that Redis does not have.
 const ONLY_OURS: &[&str] = &[
+    "cluster|cancelslotmigrations",
+    "cluster|migrateslots",
     "cluster|rebalance",
     "cluster|recover",
     "delifeq",

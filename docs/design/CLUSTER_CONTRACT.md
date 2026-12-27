@@ -113,9 +113,11 @@ slot projection, gated on `cluster-enabled` exactly like Redis's `clusterCommand
   DIVERGENCE: Redis errors `DB must be empty to perform CLUSTER FLUSHSLOTS.` when
   the keyspace is non-empty, but IronCache has no per-slot / per-DB key-count index
   yet, so it always returns `+OK` (the emptiness gate lands with that index in a
-  later slice). Only the replication / failover subcommands (REPLICATE / FAILOVER /
-  RESET) and the live-resharding SETSLOT states (MIGRATING / IMPORTING / STABLE)
-  remain `-ERR <SUBCOMMAND> is not supported on a single-node cluster` (slice 4).
+  later slice). UPDATED: with Raft (`cluster_mode = "raft"`) all of these are decided by the
+  nodes together. Without it, whatever they would have to agree on (REPLICATE / FAILOVER /
+  RECOVER / MIGRATESLOTS / CANCELSLOTMIGRATIONS / REBALANCE APPLY) is refused with
+  `-ERR CLUSTER <SUBCOMMAND> needs a cluster whose nodes decide together (cluster_mode = "raft")`.
+  RESET does not exist (`-ERR CLUSTER RESET is not supported`).
 
 This single-node auto-slots behavior was the ONE deliberate divergence from Redis:
 a fresh real-Redis cluster-enabled node owns NO slots until `CLUSTER ADDSLOTS`,

@@ -522,32 +522,6 @@ fn redirect_map() -> ironcache_cluster::SlotMap {
     .expect("a two-way split is valid")
 }
 
-#[test]
-fn slots_move_until_all_nodes_have_the_same_number_of_them() {
-    use super::moves_to_balance;
-    use ironcache_raft::ConfigCmd;
-
-    // Two nodes have the same number of slots. A third one that has come has none.
-    let map = redirect_map();
-    assert_eq!(moves_to_balance(&map, 128), []);
-    let c = "c".repeat(40);
-    map.meet(ironcache_cluster::NodeEntry {
-        id: c.as_str().into(),
-        host: "10.0.0.3".into(),
-        port: 7003,
-    });
-    let moves = |from: &str, slots: std::ops::Range<u16>| ConfigCmd::MoveSlots {
-        slots: slots.collect(),
-        from: Some(from.to_owned()),
-        to: c.clone(),
-    };
-    assert_eq!(moves_to_balance(&map, 3), [moves(RID_A, 0..3)]);
-    // What moves already is left out, and the rest comes from both.
-    map.move_slots(&[0, 1], None, &c).unwrap();
-    let rest = [moves(RID_A, 2..2730), moves(RID_B, 8192..10923)];
-    assert_eq!(moves_to_balance(&map, 16384), rest);
-}
-
 fn rreq(parts: &[&[u8]]) -> Request {
     Request {
         args: parts
@@ -1459,10 +1433,11 @@ fn a_node_says_why_a_slot_does_not_move() {
                 map.give_slots(&[0], REPLICA).unwrap();
             }
             match what {
-                EntryPayload::Config(ConfigCmd::MoveSlots { slots, from, to }) => {
-                    let _ = map.move_slots(&slots, from.as_deref(), &to);
+                EntryPayload::Config(ConfigCmd::MoveSlots { moves }) => {
+                    let its = &moves[0];
+                    let _ = map.move_slots(&[its.parts()]);
                     // Of this one, the node never hears that it is decided.
-                    ProposeOutcome::Committed(slots.contains(&9).into())
+                    ProposeOutcome::Committed(its.slots.contains(&9).into())
                 }
                 EntryPayload::Config(ConfigCmd::KeepSlots { slots }) => {
                     map.keep_slots(&slots);
@@ -1526,6 +1501,107 @@ fn a_node_says_why_a_slot_does_not_move() {
     });
 }
 
+#[test]
+fn many_slots_begin_to_move_with_one_command() {
+    use ironcache_raft::{ConfigCmd, EntryPayload, NodeId, SlotMove};
+    use ironcache_server::{ProposeOutcome, RaftHandle};
+
+    on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
+        let map = ctx.cluster.clone().unwrap();
+        let new = "c".repeat(40);
+        map.meet(ironcache_cluster::NodeEntry {
+            id: new.as_str().into(),
+            host: "10.0.0.6".into(),
+            port: 7006,
+        });
+        let its: Vec<u16> = (8192..16384).collect();
+        map.give_slots(&its, REPLICA).unwrap();
+        let (orders, heard) = std::sync::mpsc::channel();
+        ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |what| {
+            match &what {
+                EntryPayload::Config(ConfigCmd::MoveSlots { moves }) => {
+                    let order =
+                        |its: &SlotMove| (its.from.clone(), its.to.clone(), its.slots.len());
+                    orders.send(moves.iter().map(order).collect()).unwrap();
+                    let moves: Vec<_> = moves.iter().map(SlotMove::parts).collect();
+                    let _ = map.move_slots(&moves);
+                }
+                EntryPayload::Config(ConfigCmd::KeepSlots { slots }) => {
+                    let order = (None, String::new(), slots.len());
+                    orders.send(vec![order]).unwrap();
+                    map.keep_slots(slots);
+                }
+                EntryPayload::Config(ConfigCmd::AddNode { id, .. }) => {
+                    orders.send(vec![(None, id.clone(), 0)]).unwrap();
+                }
+                other => panic!("nobody wants that: {other:?}"),
+            }
+            ProposeOutcome::Committed(0)
+        }));
+        let map = ctx.cluster.as_ref().unwrap();
+        let heard = || heard.try_iter().collect::<Vec<_>>();
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        let nothing = "-ERR No migrations ongoing";
+        assert_eq!(client.ask("CLUSTER CANCELSLOTMIGRATIONS").await, nothing);
+
+        // They may come from several nodes, and go to several ones. One of these is there already.
+        let command = format!(
+            "CLUSTER MIGRATESLOTS SLOTSRANGE 0 99 8192 8192 NODE {REPLICA} SLOTSRANGE 100 299 9000 9001 NODE {new}"
+        );
+        assert_eq!(client.ask(&command).await, "+OK");
+        let orders = [[(None, REPLICA.to_owned(), 101), (None, new.clone(), 202)]];
+        assert_eq!(heard(), orders);
+        assert!(map.are_going_to(&new, &[100, 299, 9000, 9001]));
+        assert!(map.are_going_to(REPLICA, &[0, 99, 8192, 8999]));
+        // Whoever is not sure whether that has worked sends it again.
+        assert_eq!(client.ask(&command).await, "+OK");
+        assert_eq!(heard(), orders);
+
+        // Maybe the others do not know this one yet.
+        let command = format!(
+            "CLUSTER MIGRATESLOTS SLOTSRANGE 9000 9000 NODE {new} SLOTSRANGE 9002 9002 NODE {PRIMARY}"
+        );
+        assert_eq!(client.ask(&command).await, "+OK");
+        let its = (None, PRIMARY.to_owned(), 1);
+        let orders = [
+            vec![(None, PRIMARY.to_owned(), 0)],
+            vec![(None, new.clone(), 1), its],
+        ];
+        assert_eq!(heard(), orders);
+        assert!(map.are_going_to(PRIMARY, &[9002]));
+        map.keep_slots(&[9002]);
+
+        // Only those that leave this node.
+        assert_eq!(client.ask("CLUSTER CANCELSLOTMIGRATIONS").await, "+OK");
+        assert_eq!(heard(), [[(None, String::new(), 300)]]);
+        assert!(map.are_going_to(PRIMARY, &[0, 99, 100, 299]));
+        assert!(map.are_going_to(&new, &[9000]));
+        assert_eq!(client.ask("CLUSTER CANCELSLOTMIGRATIONS").await, nothing);
+
+        // If one part of it is a mistake, nothing begins.
+        let unknown = "d".repeat(40);
+        let command = format!(
+            "CLUSTER MIGRATESLOTS SLOTSRANGE 0 9 NODE {new} SLOTSRANGE 10 19 NODE {unknown}"
+        );
+        let why = format!("-ERR Unknown node {unknown}");
+        assert_eq!(client.ask(&command).await, why);
+        assert_eq!(heard(), [[(None, new.clone(), 10), (None, unknown, 10)]]);
+        assert!(map.are_going_to(PRIMARY, &[0, 9]));
+        let words = "CLUSTER MIGRATESLOTS SLOTSRANGE 0 9 TO x";
+        assert_eq!(client.ask(words).await, "-ERR syntax error");
+
+        // 8192 and 8190 slots stay for the time being, and 2 are on their way to the new node. The two can keep 5461 each.
+        assert_eq!(client.ask("CLUSTER REBALANCE APPLY").await, "+OK");
+        let (one, two) = (Some(PRIMARY.to_owned()), Some(REPLICA.to_owned()));
+        let orders = [[(one, new.clone(), 2730), (two, new.clone(), 2729)]];
+        assert_eq!(heard(), orders);
+        // They are on their way, so there is nothing left to do.
+        assert_eq!(client.ask("CLUSTER REBALANCE APPLY").await, "+OK");
+        assert!(heard().is_empty());
+    });
+}
+
 /// `CLUSTER SETSLOT <slot> NODE <id>` is over when the slot is there. It moves with its keys, so that can take a while.
 #[test]
 fn a_node_waits_until_a_slot_has_arrived() {
@@ -1538,9 +1614,9 @@ fn a_node_waits_until_a_slot_has_arrived() {
         map.del_slots(&[8, 9]).unwrap();
         ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |what| {
             match what {
-                EntryPayload::Config(ConfigCmd::MoveSlots { slots, from, to }) => {
-                    assert_eq!(from, None);
-                    map.move_slots(&slots, None, &to).unwrap();
+                EntryPayload::Config(ConfigCmd::MoveSlots { moves }) => {
+                    assert_eq!(moves[0].from, None);
+                    map.move_slots(&[moves[0].parts()]).unwrap();
                 }
                 EntryPayload::Config(ConfigCmd::AddSlots { node, slots }) => {
                     // Somebody was faster with the second one.

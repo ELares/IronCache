@@ -73,6 +73,7 @@
 
 mod leftovers;
 mod moves;
+mod rebalance;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -82,7 +83,8 @@ use std::time::Duration;
 
 use leftovers::{NEVER, runs_of};
 use moves::Move;
-pub use moves::OwnMove;
+pub use moves::{OwnMove, SlotsTo};
+pub use rebalance::RebalanceTarget;
 
 /// The number of hash slots in the Redis-Cluster wire space (16384), re-exported from the
 /// protocol crate (the single source of the wire constant). A key's slot is its
@@ -825,34 +827,6 @@ fn new_change_array() -> Box<[AtomicU64; CLUSTER_SLOTS as usize]> {
     let slots = (0..CLUSTER_SLOTS).map(|_| AtomicU64::new(NEVER));
     let slots: Box<[AtomicU64]> = slots.collect();
     slots.try_into().expect("there is one for each slot")
-}
-
-/// One node's slot-balance position in a [`SlotMap::rebalance_plan`] (#371): how many slots it owns
-/// now versus the balanced target. `target_slots - current_slots` is the signed move count (positive
-/// = the node should RECEIVE that many slots, negative = it should give that many up). The plan is a
-/// DRY-RUN summary; applying it (driving committed `SETSLOT` migrations) is a separate step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RebalanceTarget {
-    /// The node id (40-hex announce id).
-    pub node_id: String,
-    /// How many slots the node owns in the committed map now.
-    pub current_slots: u32,
-    /// The balanced target slot count (the assigned slots spread as evenly as possible across the
-    /// known nodes; the first `total % nodes` nodes get one extra so the targets sum to `total`).
-    pub target_slots: u32,
-}
-
-/// One concrete slot relocation in a rebalance APPLY plan (#371, REBALANCE_APPLY.md): move `slot`
-/// from `src_node_id` to `dst_node_id`. [`SlotMap::rebalance_moves`] derives the ordered list from
-/// [`SlotMap::rebalance_plan`]'s per-node targets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SlotMove {
-    /// The slot to relocate (`0..=16383`).
-    pub slot: u16,
-    /// The current owner (the migration SOURCE).
-    pub src_node_id: String,
-    /// The balanced-target owner (the migration DESTINATION).
-    pub dst_node_id: String,
 }
 
 impl SlotMap {
@@ -1685,11 +1659,6 @@ impl SlotMap {
             }
         }
 
-        let is_known = |(node, _): &(String, _)| index_of(node).is_some();
-        let new_leftovers = leftovers.into_iter().filter(is_known);
-        let new_leftovers = new_leftovers.map(|(node, slots)| (node.into(), slots));
-        let new_leftovers = new_leftovers.collect();
-
         let primary_of = |node: &NodeEntry| -> Option<Box<str>> {
             let (_, primary) = (primaries.iter()).find(|(replica, _)| *replica == *node.id)?;
             Some(primary.as_str().into())
@@ -1711,7 +1680,10 @@ impl SlotMap {
         table.nodes = new_nodes;
         table.config_epochs = new_epochs;
         table.moves = new_moves;
-        table.leftovers = new_leftovers;
+        let leftovers = leftovers.into_iter();
+        table.leftovers = leftovers
+            .map(|(node, slots)| (node.into(), slots))
+            .collect();
         self.self_idx.store(0, Ordering::Release);
         self.note_role(&mut table);
         let shares = self.shares(&table);
@@ -1767,118 +1739,6 @@ impl SlotMap {
             out.push((start, CLUSTER_SLOTS - 1, owner_idx as usize));
         }
         out
-    }
-
-    /// Compute a slot-balance plan (#371, the rebalance DRY-RUN): for every known node that is no
-    /// replica, how many slots it owns now versus a balanced target (the assigned slots spread as evenly
-    /// as possible across these nodes). PURE + read-only (it mutates nothing); the caller renders it for
-    /// the operator to inspect BEFORE any apply. Applying it (driving committed `SETSLOT` migrations) is
-    /// a separate, gated step.
-    ///
-    /// One pass to count, then one pass over the nodes to assign targets. The targets sum to the total
-    /// assigned slots (the first `total % nodes` nodes get one extra), so the plan is
-    /// conservation-preserving: balancing moves slots, never creates or drops them.
-    #[must_use]
-    pub fn rebalance_plan(&self) -> Vec<RebalanceTarget> {
-        let nodes = self.primaries_and_their_slots();
-        if nodes.is_empty() {
-            return Vec::new();
-        }
-        let current: Vec<u32> = nodes.iter().map(|(_, slots)| slots.len() as u32).collect();
-        let total: u32 = current.iter().sum();
-        let n = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
-        let base = total / n;
-        let extra = total % n;
-        nodes
-            .iter()
-            .enumerate()
-            .map(|(i, (node, _))| RebalanceTarget {
-                node_id: node.id.to_string(),
-                current_slots: current[i],
-                // The first `extra` nodes get one extra slot so the targets sum to `total`.
-                target_slots: base + u32::from(u32::try_from(i).unwrap_or(u32::MAX) < extra),
-            })
-            .collect()
-    }
-
-    /// The nodes that are no replicas, in table order, each with all its slots in ascending order.
-    fn primaries_and_their_slots(&self) -> Vec<(NodeEntry, Vec<u16>)> {
-        self.members()
-            .into_iter()
-            .filter(|member| member.primary.is_none())
-            .map(|member| {
-                let runs = member.slots.into_iter();
-                let slots = runs.flat_map(|(first, last)| first..=last).collect();
-                (member.node, slots)
-            })
-            .collect()
-    }
-
-    /// Derive the CONCRETE slot moves that realize [`rebalance_plan`](Self::rebalance_plan)'s
-    /// per-node targets (#371, REBALANCE_APPLY.md slice 1): an ordered `{slot, src, dst}` list the
-    /// APPLY driver drives one at a time. PURE + read-only over ONE consistent snapshot; the caller
-    /// (a dry-run render or the driver) decides what to do with it.
-    ///
-    /// Each DONOR (a node over its balanced target) sheds its lowest-numbered surplus slots to the
-    /// RECEIVERS (nodes under target) in node order, until every node reaches its target. Conservation
-    /// holds: the targets sum to the assigned-slot total (the first `total % nodes` nodes get one
-    /// extra), so `sum(surplus over donors) == sum(deficit over receivers)` and every surplus slot is
-    /// placed. DETERMINISTIC: donors + receivers walk node index order, a donor's slots ascend, so the
-    /// same map always yields the same moves. Returns empty for a single node (nothing to balance) and
-    /// for a map already at the plan's exact targets. It realizes [`rebalance_plan`]'s CANONICAL
-    /// (index-based) target, so a map balanced only WITHIN the rounding (its `base + 1` slots sit on
-    /// different nodes than the canonical `first extra` choice) yields a few cosmetic moves, matching
-    /// the plan's within-one deltas; the APPLY driver may skip a trivially-small plan. O(slots + nodes).
-    #[must_use]
-    pub fn rebalance_moves(&self) -> Vec<SlotMove> {
-        // One snapshot: the slots each node owns, ascending. An unassigned slot belongs to nobody, so a
-        // rebalance does not move it, matching `rebalance_plan`.
-        let (nodes, owned): (Vec<NodeEntry>, Vec<Vec<u16>>) =
-            self.primaries_and_their_slots().into_iter().unzip();
-        if nodes.len() < 2 {
-            return Vec::new();
-        }
-        // The balanced targets, computed the SAME way as `rebalance_plan`: base each, the first
-        // `extra` nodes get one more, so the targets sum to the assigned total.
-        let total: u32 = owned
-            .iter()
-            .map(|v| u32::try_from(v.len()).unwrap_or(u32::MAX))
-            .sum();
-        let n = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
-        let base = total / n;
-        let extra = total % n;
-        // surplus[i] = current - target: a DONOR is > 0, a RECEIVER is < 0.
-        let mut surplus: Vec<i64> = (0..nodes.len())
-            .map(|i| {
-                let target = base + u32::from(u32::try_from(i).unwrap_or(u32::MAX) < extra);
-                i64::from(u32::try_from(owned[i].len()).unwrap_or(u32::MAX)) - i64::from(target)
-            })
-            .collect();
-        let mut moves = Vec::new();
-        let mut recv = 0usize; // monotonic receiver cursor (a filled receiver is never revisited).
-        for donor in 0..nodes.len() {
-            let mut slot_iter = owned[donor].iter();
-            while surplus[donor] > 0 {
-                // The next node that still NEEDS slots (surplus < 0); skip donors + filled receivers.
-                while recv < nodes.len() && surplus[recv] >= 0 {
-                    recv += 1;
-                }
-                if recv >= nodes.len() {
-                    break; // conserved maps never hit this; defensive.
-                }
-                let Some(&slot) = slot_iter.next() else {
-                    break;
-                };
-                moves.push(SlotMove {
-                    slot,
-                    src_node_id: nodes[donor].id.to_string(),
-                    dst_node_id: nodes[recv].id.to_string(),
-                });
-                surplus[donor] -= 1;
-                surplus[recv] += 1;
-            }
-        }
-        moves
     }
 
     // ----- MUTATORS (slice 3; validate-the-whole-batch-first, then mutate; all-or-nothing) -----
@@ -2560,203 +2420,6 @@ mod tests {
         assert!(map.owns(10922));
         assert!(!map.owns(10923));
         assert_eq!(map.me().id.as_ref(), ID1);
-    }
-
-    #[test]
-    fn rebalance_moves_realize_the_plan_targets_and_conserve_slots() {
-        // ID0 owns the whole space; ID1 + ID2 are empty. The moves must level ownership to the plan.
-        let map = SlotMap::build(
-            vec![
-                (node(ID0, "h0", 1), vec![[0, 16383]]),
-                (node(ID1, "h1", 2), vec![]),
-                (node(ID2, "h2", 3), vec![]),
-            ],
-            ID0,
-        )
-        .unwrap();
-        let plan = map.rebalance_plan();
-        let moves = map.rebalance_moves();
-        let idx = |id: &str| plan.iter().position(|t| t.node_id == id).unwrap();
-
-        // Applying the moves to the current counts yields EXACTLY the balanced targets.
-        let mut count: Vec<i64> = plan.iter().map(|t| i64::from(t.current_slots)).collect();
-        for m in &moves {
-            assert_eq!(m.src_node_id, ID0, "ID0 is the only donor");
-            assert_ne!(m.src_node_id, m.dst_node_id, "a move changes owner");
-            count[idx(&m.src_node_id)] -= 1;
-            count[idx(&m.dst_node_id)] += 1;
-        }
-        for (i, t) in plan.iter().enumerate() {
-            assert_eq!(
-                count[i],
-                i64::from(t.target_slots),
-                "node {} reaches its target",
-                t.node_id
-            );
-        }
-
-        // Every moved slot is distinct (no slot moves twice) and was one of ID0's slots.
-        let mut slots: Vec<u16> = moves.iter().map(|m| m.slot).collect();
-        let move_count = slots.len();
-        slots.sort_unstable();
-        slots.dedup();
-        assert_eq!(slots.len(), move_count, "no slot is moved twice");
-        // The move count equals ID0's surplus (current - target).
-        let d0 = idx(ID0);
-        assert_eq!(
-            u32::try_from(move_count).unwrap(),
-            plan[d0].current_slots - plan[d0].target_slots,
-            "moves == the donor's surplus"
-        );
-    }
-
-    #[test]
-    fn rebalance_moves_of_an_exactly_balanced_or_single_node_map_is_empty() {
-        // A map already at the CANONICAL target (base+1 on the first node, base on the rest, since
-        // 16384 % 3 == 1) needs no moves: node0 owns 5462, node1 + node2 own 5461 each.
-        let canonical = SlotMap::build(
-            vec![
-                (node(ID0, "h0", 1), vec![[0, 5461]]),
-                (node(ID1, "h1", 2), vec![[5462, 10922]]),
-                (node(ID2, "h2", 3), vec![[10923, 16383]]),
-            ],
-            ID0,
-        )
-        .unwrap();
-        assert!(
-            canonical.rebalance_moves().is_empty(),
-            "an exactly-balanced map moves nothing"
-        );
-        // A single node has nothing to balance against.
-        let solo = SlotMap::build(vec![(node(ID0, "h0", 1), vec![[0, 16383]])], ID0).unwrap();
-        assert!(solo.rebalance_moves().is_empty());
-    }
-
-    #[test]
-    fn rebalance_moves_is_deterministic() {
-        let map = SlotMap::build(
-            vec![
-                (node(ID0, "h0", 1), vec![[0, 16383]]),
-                (node(ID1, "h1", 2), vec![]),
-                (node(ID2, "h2", 3), vec![]),
-            ],
-            ID0,
-        )
-        .unwrap();
-        assert_eq!(
-            map.rebalance_moves(),
-            map.rebalance_moves(),
-            "the same map yields the same moves"
-        );
-    }
-
-    #[test]
-    fn rebalance_moves_handle_multiple_donors_and_receivers() {
-        // Two overloaded owners (8192 each) + two empty; 16384/4 = 4096 exactly (no remainder), so
-        // each donor sheds 4096 and each receiver gains 4096. Exercises the receiver cursor spanning
-        // more than one donor and more than one receiver.
-        let map = SlotMap::build(
-            vec![
-                (node(ID0, "h0", 1), vec![[0, 8191]]),
-                (node(ID1, "h1", 2), vec![[8192, 16383]]),
-                (node(ID2, "h2", 3), vec![]),
-                (node(ID3, "h3", 4), vec![]),
-            ],
-            ID0,
-        )
-        .unwrap();
-        let plan = map.rebalance_plan();
-        let moves = map.rebalance_moves();
-        let idx = |id: &str| plan.iter().position(|t| t.node_id == id).unwrap();
-
-        let mut count: Vec<i64> = plan.iter().map(|t| i64::from(t.current_slots)).collect();
-        for m in &moves {
-            // Only the two loaded owners donate; only the two empties receive.
-            assert!(
-                m.src_node_id == ID0 || m.src_node_id == ID1,
-                "donor is a loaded owner"
-            );
-            assert!(
-                m.dst_node_id == ID2 || m.dst_node_id == ID3,
-                "receiver is an empty owner"
-            );
-            count[idx(&m.src_node_id)] -= 1;
-            count[idx(&m.dst_node_id)] += 1;
-        }
-        for (i, t) in plan.iter().enumerate() {
-            assert_eq!(
-                count[i],
-                i64::from(t.target_slots),
-                "node {} reaches 4096",
-                t.node_id
-            );
-            assert_eq!(t.target_slots, 4096, "an even 4-way split");
-        }
-        // No slot moved twice; the total moved is the summed surplus (4096 + 4096).
-        let mut slots: Vec<u16> = moves.iter().map(|m| m.slot).collect();
-        let n = slots.len();
-        slots.sort_unstable();
-        slots.dedup();
-        assert_eq!(slots.len(), n, "no slot moved twice");
-        assert_eq!(n, 8192, "both donors' surplus is relocated");
-    }
-
-    #[test]
-    fn rebalance_plan_of_a_balanced_map_proposes_no_moves() {
-        let plan = three_node().rebalance_plan();
-        assert_eq!(plan.len(), 3);
-        // A 16384/3 split is 5461 + 5462 + 5461 (CLUSTER_SLOTS is not divisible by 3), so the
-        // targets are within one slot of the current counts: a balanced map asks for no real moves.
-        for t in &plan {
-            let delta = i64::from(t.target_slots) - i64::from(t.current_slots);
-            assert!(
-                delta.abs() <= 1,
-                "balanced node {} moves {delta}",
-                t.node_id
-            );
-        }
-        let total: u32 = plan.iter().map(|t| t.target_slots).sum();
-        assert_eq!(
-            total,
-            u32::from(CLUSTER_SLOTS),
-            "targets conserve every slot"
-        );
-    }
-
-    #[test]
-    fn rebalance_plan_of_a_skewed_map_levels_the_owners() {
-        // ID0 owns the whole space; ID1 and ID2 are known but empty.
-        let map = SlotMap::build(
-            vec![
-                (node(ID0, "h0", 1), vec![[0, 16383]]),
-                (node(ID1, "h1", 2), vec![]),
-                (node(ID2, "h2", 3), vec![]),
-            ],
-            ID0,
-        )
-        .unwrap();
-        let plan = map.rebalance_plan();
-        assert_eq!(plan[0].current_slots, u32::from(CLUSTER_SLOTS));
-        assert_eq!(plan[1].current_slots, 0);
-        assert_eq!(plan[2].current_slots, 0);
-        // Targets even out (5462 + 5461 + 5461) and still sum to the whole space, so the overloaded
-        // owner sheds ~2/3 of its slots while conservation holds.
-        let total: u32 = plan.iter().map(|t| t.target_slots).sum();
-        assert_eq!(total, u32::from(CLUSTER_SLOTS));
-        assert!(
-            plan[0].target_slots < plan[0].current_slots,
-            "ID0 sheds slots"
-        );
-        assert!(
-            plan[1].target_slots > 0 && plan[2].target_slots > 0,
-            "empty nodes gain slots"
-        );
-        assert!(
-            plan.iter().map(|t| t.target_slots).max().unwrap()
-                - plan.iter().map(|t| t.target_slots).min().unwrap()
-                <= 1,
-            "targets differ by at most one slot"
-        );
     }
 
     #[test]
@@ -3839,23 +3502,6 @@ mod tests {
         assert_eq!(shown(&map)[2], format!("{ID2} {MADE_UP} []"));
     }
 
-    #[test]
-    fn replicas_get_no_slots_when_the_slots_are_shared_out_again() {
-        let map = four_nodes(ID0);
-        let all: Vec<u16> = (0..10).collect();
-        map.give_slots(&all, ID0).unwrap();
-        map.set_primary(ID1, ID0).unwrap();
-        map.set_primary(ID3, ID2).unwrap();
-        let plan = map.rebalance_plan();
-        let targets: Vec<(&str, u32)> = (plan.iter())
-            .map(|t| (t.node_id.as_str(), t.target_slots))
-            .collect();
-        assert_eq!(targets, [(ID0, 5), (ID2, 5)]);
-        let moves = map.rebalance_moves();
-        assert_eq!(moves.len(), 5);
-        assert!(moves.iter().all(|m| m.dst_node_id == ID2));
-    }
-
     // ----- HA-6: online slot migration state (the new parallel migration_state/peer arrays) -----
 
     #[test]
@@ -4013,7 +3659,7 @@ mod tests {
         src.meet(node(ID3, "10.0.0.3", 7003));
         src.set_primary(ID3, ID0).unwrap();
         src.set_committed_epoch(7);
-        src.move_slots(&[2], None, ID1).unwrap();
+        src.move_slots(&[(&[2], None, ID1)]).unwrap();
 
         let bytes = src.serialize_committed();
 

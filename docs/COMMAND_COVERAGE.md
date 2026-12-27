@@ -106,7 +106,10 @@ HISTOGRAM`, `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an em
   command is enough to move a slot with its keys: `CLUSTER SETSLOT <slot> MIGRATING <id>` sent to any node, or
   `IMPORTING <id>` sent to the destination. When that one has everything, the owner gives the slot away by
   itself. `CLUSTER SETSLOT <slot> NODE <id>` does the same, and answers when the slot is there, or with an error
-  after 10 seconds, while the slot is still on its way. When a slot has moved, a client that waits for one of its
+  after 10 seconds, while the slot is still on its way. `CLUSTER MIGRATESLOTS` moves many slots at once, also to
+  several nodes, and `CLUSTER CANCELSLOTMIGRATIONS` calls that off. They are commands of Valkey 9, but here any node
+  can get the first one, and it has no `AUTH`. `CLUSTER REBALANCE APPLY`, which is our own, divides all slots
+  evenly ([REBALANCE_APPLY.md](design/REBALANCE_APPLY.md)). When a slot has moved, a client that waits for one of its
   keys (`BLPOP`) gets `-MOVED`, and a transaction with a watched key in it is not executed. The old node removes
   the keys of the slot. As long as a slot is on its way, `FLUSHALL` and `FLUSHDB` at the destination leave its
   keys alone, because they are still those of the owner. So whoever wants to empty a whole cluster does that when no

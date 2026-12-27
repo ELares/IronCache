@@ -767,7 +767,8 @@ Symptom: clients see constant `-MOVED <slot> <ip:port>` redirects and throughput
 
 ### Slots do not arrive at their new node
 Symptom: `CLUSTER NODES` on their owner still shows slots on their way to another node (`[5->-<id>]` at the end of its own line)
-long after `CLUSTER REBALANCE APPLY` or `CLUSTER SETSLOT`. The owner goes on with them, so nothing is lost, and there is time.
+long after `CLUSTER REBALANCE APPLY`, `MIGRATESLOTS`, or `SETSLOT`. The owner goes on with them, so nothing is lost, and there
+is time.
 1. Look at the log of the new node. `ironcache: this shard can't copy from the other node now, and tries again` says why it gets
    nothing. Mostly it can't reach the replication port of the owner (its port + 20000).
 2. If it does copy, large slots take their time. `CLUSTER COUNTKEYSINSLOT <slot>` on both nodes shows how far it is.
@@ -776,8 +777,8 @@ long after `CLUSTER REBALANCE APPLY` or `CLUSTER SETSLOT`. The owner goes on wit
    for what clients write, or takes nothing at the moment. The owner tries it again by itself.
 4. If the owner is gone for good, and has no replica, its slots can't move any more, and their keys are lost. `CLUSTER
    DELSLOTSRANGE` takes the slots away from it, and `CLUSTER ADDSLOTSRANGE` at another node gives them to that one.
-5. `CLUSTER SETSLOT <slot> STABLE` calls a move off. The new node then removes what it has copied (`ironcache: removed the
-   keys of slots that another node has` in its log).
+5. `CLUSTER SETSLOT <slot> STABLE` calls a move off, and `CLUSTER CANCELSLOTMIGRATIONS` at the owner all moves of its slots. The
+   new node then removes what it has copied (`ironcache: removed the keys of slots that another node has` in its log).
 
 ### A primary is gone, and no replica takes its place
 Symptom: clients can't reach the owner of some slots. `CLUSTER NODES` on the others still names it with these slots, although

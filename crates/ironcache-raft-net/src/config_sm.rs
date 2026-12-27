@@ -53,7 +53,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironcache_cluster::{CLUSTER_SLOTS, NodeEntry, SHORTEST_PATIENCE, SlotMap};
-use ironcache_raft::{ConfigCmd, EntryPayload, FoundingNode, LogEntry, NodeId, StateMachine};
+use ironcache_raft::{
+    ConfigCmd, EntryPayload, FoundingNode, LogEntry, NodeId, SlotMove, StateMachine,
+};
 
 use crate::node_id_from_announce;
 
@@ -259,8 +261,9 @@ impl StateMachine for ConfigSm {
                     let _ = self.map.set_primary(&owner, new_primary);
                 }
             }
-            ConfigCmd::MoveSlots { slots, from, to } => {
-                let _ = self.map.move_slots(slots, from.as_deref(), to);
+            ConfigCmd::MoveSlots { moves } => {
+                let moves: Vec<_> = moves.iter().map(SlotMove::parts).collect();
+                let _ = self.map.move_slots(&moves);
             }
             ConfigCmd::KeepSlots { slots } => self.map.keep_slots(slots),
             ConfigCmd::HandOverSlots {
@@ -363,11 +366,11 @@ fn has_real_slots(cmd: &ConfigCmd) -> bool {
     match cmd {
         ConfigCmd::AddSlots { slots, .. }
         | ConfigCmd::UnassignSlots { slots }
-        | ConfigCmd::MoveSlots { slots, .. }
         | ConfigCmd::KeepSlots { slots }
         | ConfigCmd::HandOverSlots { slots, .. }
         | ConfigCmd::AssignReplica { slots, .. }
         | ConfigCmd::PromoteReplica { slots, .. } => slots.iter().all(is_real),
+        ConfigCmd::MoveSlots { moves } => moves.iter().all(|its| its.slots.iter().all(is_real)),
         ConfigCmd::Form { nodes } => can_form(nodes),
         _ => true,
     }
@@ -862,6 +865,15 @@ mod tests {
         let commands = [
             move_slots(&[0, slot], None, ID1),
             move_slots(&[u16::MAX], Some(ID0), ID1),
+            ConfigCmd::MoveSlots {
+                moves: [0, slot]
+                    .map(|slot| SlotMove {
+                        slots: vec![slot],
+                        from: None,
+                        to: ID1.to_owned(),
+                    })
+                    .to_vec(),
+            },
             ConfigCmd::KeepSlots { slots: vec![slot] },
             ConfigCmd::UnassignSlots {
                 slots: vec![slot, u16::MAX],
@@ -882,7 +894,7 @@ mod tests {
         ];
         apply_all(&mut sm, 3, &commands);
         // They only count, like every entry.
-        assert_eq!(map.current_epoch(), 10);
+        assert_eq!(map.current_epoch(), 11);
         assert!(map.serialize_committed()[8..] == before[8..]);
     }
 
@@ -1042,11 +1054,12 @@ mod tests {
     }
 
     fn move_slots(slots: &[u16], from: Option<&str>, to: &str) -> ConfigCmd {
-        ConfigCmd::MoveSlots {
+        let its = SlotMove {
             slots: slots.to_vec(),
             from: from.map(str::to_owned),
             to: to.to_owned(),
-        }
+        };
+        ConfigCmd::MoveSlots { moves: vec![its] }
     }
 
     #[test]
@@ -1083,6 +1096,33 @@ mod tests {
         assert_eq!(owners(&maps, 7), [false, true, false]);
         assert_eq!(owners(&maps, 8), [true, false, false]);
         assert!(maps.iter().all(|map| map.own_moves().is_empty()));
+    }
+
+    #[test]
+    fn all_slots_of_one_entry_begin_to_move_or_none_of_them() {
+        let moves = |moves: [(u16, &str); 2]| {
+            let moves = moves.map(|(slot, to)| SlotMove {
+                slots: vec![slot],
+                from: None,
+                to: to.to_owned(),
+            });
+            ConfigCmd::MoveSlots {
+                moves: moves.to_vec(),
+            }
+        };
+        let mut log = vec![assign(ID0, &[7]), assign(ID1, &[8])];
+        // Nobody has the slot 9.
+        log.push(moves([(7, ID2), (9, ID2)]));
+        let maps = three_views(&log);
+        assert!(maps.iter().all(|map| map.own_moves().is_empty()));
+
+        log.push(moves([(7, ID2), (8, ID0)]));
+        let maps = three_views(&log);
+        let since = maps[0].current_epoch();
+        assert_eq!(maps[0].departures_to(ID2), BTreeMap::from([(7, since)]));
+        assert_eq!(maps[1].departures_to(ID0), BTreeMap::from([(8, since)]));
+        assert_eq!(maps[0].arriving_since(8), Some(since));
+        assert_eq!(maps[2].arriving_since(7), Some(since));
     }
 
     #[test]
