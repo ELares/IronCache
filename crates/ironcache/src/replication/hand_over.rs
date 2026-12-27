@@ -304,15 +304,13 @@ pub(super) mod tests {
     use super::*;
     use crate::coordinator::{build_inboxes, this_shards_store};
     use crate::locks::{self, Access, LockSet};
-    use crate::test_shard::{LONG, connect_to, on_a_shard, run, until};
+    use crate::test_shard::{Client, LONG, on_a_shard, run, until};
     use crate::test_support::{PRIMARY, REPLICA, one_of_two};
     use ironcache_cluster::{NodeEntry, SlotMap};
     use ironcache_raft::{EntryPayload, NodeId};
     use ironcache_server::RaftHandle;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncWriteExt as _;
-    use tokio::net::TcpStream;
 
     const DOWN: &str = "-CLUSTERDOWN The cluster is down";
     /// The replica has the slot of the key `a`.
@@ -467,44 +465,6 @@ pub(super) mod tests {
         let answer = timeout(LONG, read_block(stream)).await;
         let answer = answer.expect("nothing has come").unwrap();
         Objection::from_bytes(&answer).unwrap().0
-    }
-
-    /// A client whose commands all have a reply of one line.
-    pub(crate) struct Client(TcpStream);
-
-    impl Client {
-        async fn connect(ctx: &ServerContext, inbox: &Inbox) -> Self {
-            Client(
-                connect_to(ctx, inbox, ShardId { index: 0, total: 1 })
-                    .await
-                    .0,
-            )
-        }
-
-        pub(crate) async fn send(&mut self, command: &str) {
-            let line = format!("{command}\r\n");
-            self.0.write_all(line.as_bytes()).await.unwrap();
-        }
-
-        pub(crate) async fn reply(&mut self) -> String {
-            let mut line = Vec::new();
-            while !line.ends_with(b"\r\n") {
-                let next = timeout(LONG, self.0.read_u8()).await;
-                line.push(next.expect("nothing has come").unwrap());
-            }
-            String::from_utf8_lossy(&line).trim_end().to_owned()
-        }
-
-        pub(crate) async fn ask(&mut self, command: &str) -> String {
-            self.send(command).await;
-            self.reply().await
-        }
-
-        /// Whether nothing comes for a while.
-        pub(crate) async fn has_to_wait(&self) -> bool {
-            let while_ = Duration::from_millis(50);
-            timeout(while_, self.0.peek(&mut [0])).await.is_err()
-        }
     }
 
     #[test]

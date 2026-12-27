@@ -12,10 +12,11 @@
 //!   ([`HomeShard::run_in_session`]).
 
 use super::{
-    Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, dispatch_at_home,
-    encode_into, handle_acl_command, handle_publish, handle_pubsub, handle_request,
-    handle_spublish, info_reply_includes_keyspace, is_subscribe_command, node_keyspace,
-    redirect_elsewhere, run_spanning, tell_shards, try_raft_cluster_mutator, write_guardrail,
+    Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, comes_too_late,
+    dispatch_at_home, encode_into, handle_acl_command, handle_publish, handle_pubsub,
+    handle_request, handle_spublish, info_reply_includes_keyspace, is_subscribe_command,
+    node_keyspace, redirect_elsewhere, run_spanning, tell_shards, try_raft_cluster_mutator,
+    write_guardrail,
 };
 use crate::coordinator::{
     self, Inbox, ShardWork, publish_pending_keyspace_events, shard_unavailable_error,
@@ -378,11 +379,10 @@ impl HomeShard<'_> {
     /// Check once more what may have changed since the commands were queued.
     async fn refuses(self, conn: &ConnState) -> Option<Refused> {
         let guarded = self.ctx.boot.min_replicas_to_write > 0;
-        if self.ctx.cluster.is_none() && !guarded {
-            return None;
-        }
         let mut too_few_replicas = None;
-        for request in &conn.queued {
+        let has_to_look = self.ctx.cluster.is_some() || guarded;
+        let queued: &[Request] = if has_to_look { &conn.queued } else { &[] };
+        for request in queued {
             let cmd_upper = ascii_upper(request.command());
             let class = route::classify(&cmd_upper);
             if let Some(error) =
@@ -398,6 +398,9 @@ impl HomeShard<'_> {
             if guarded && too_few_replicas.is_none() {
                 too_few_replicas = write_guardrail(self.ctx, class, &cmd_upper, request);
             }
+        }
+        if comes_too_late(conn, b"EXEC") {
+            return Some(Refused::Because(ErrorReply::loading()));
         }
         too_few_replicas.map(Refused::Because)
     }

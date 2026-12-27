@@ -14,6 +14,7 @@ use ironcache_runtime::tls::ClientStream;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{Keyspace as _, UnixMillis};
 use ironcache_store::{Entry, KvObj};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, LocalSet, spawn_local};
 use tokio::time::{sleep, timeout};
@@ -103,6 +104,41 @@ pub(crate) async fn connect_to(
     let (proto, stop) = (ProtoVersion::Resp2, Arc::default());
     let serving = serve_connection(stream, home, ctx.clone(), proto, inbox.clone(), None, stop);
     (client.unwrap(), spawn_local(serving))
+}
+
+/// A client of a server with one shard. All its commands have a reply of one line.
+pub(crate) struct Client(TcpStream);
+
+impl Client {
+    pub(crate) async fn connect(ctx: &ServerContext, inbox: &Inbox) -> Self {
+        let home = ShardId { index: 0, total: 1 };
+        Client(connect_to(ctx, inbox, home).await.0)
+    }
+
+    pub(crate) async fn send(&mut self, command: &str) {
+        let line = format!("{command}\r\n");
+        self.0.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    pub(crate) async fn reply(&mut self) -> String {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n") {
+            let next = timeout(LONG, self.0.read_u8()).await;
+            line.push(next.expect("nothing has come").unwrap());
+        }
+        String::from_utf8_lossy(&line).trim_end().to_owned()
+    }
+
+    pub(crate) async fn ask(&mut self, command: &str) -> String {
+        self.send(command).await;
+        self.reply().await
+    }
+
+    /// Whether nothing comes for a while.
+    pub(crate) async fn has_to_wait(&self) -> bool {
+        let while_ = Duration::from_millis(50);
+        timeout(while_, self.0.peek(&mut [0])).await.is_err()
+    }
 }
 
 /// What clients do. For each `#` they take one of a few numbers, so it is about the same keys all the time.

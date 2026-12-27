@@ -702,21 +702,25 @@ fn refusal(
     }
 
     // -- A SUBSCRIBER THAT SPEAKS RESP2 (SERVER_PUSH.md #20) can hardly do anything else.
-    if let Some(error) = ironcache_server::subscription_denies(conn, cmd_upper, request) {
-        return Some((error, false));
-    }
+    let error = ironcache_server::subscription_denies(conn, cmd_upper, request)?;
+    Some((error, false))
+}
 
-    // -- NO WRITES AT THE MOMENT: a new process is about to take over from this one ([`crate::live_upgrade`]),
-    // or the save before the end has begun. What changes now would be in neither, so a client must not hear that
-    // it was done. Reads (and admin like PING/INFO) go on. The write classifier is the SAME
-    // [`ironcache_server::request_is_write_for_pause`] the CLIENT PAUSE gate uses: a command merely being QUEUED
-    // inside a MULTI is not a write here (it is held at its EXEC), and an EXEC whose staged batch contains any
-    // write IS a write, so the whole transaction is refused. Normally this is a core-local `Cell<bool>` load and
-    // one relaxed load that short-circuit the `&&`. This is DELIBERATELY not CLIENT PAUSE: a paused write would
-    // be done later, by a process that has nothing to say any more.
-    let is_held = is_shard_loading()
-        && ironcache_server::request_is_write_for_pause(cmd_upper, conn.in_multi, &conn.queued);
-    is_held.then(|| (ErrorReply::loading(), false))
+/// Whether a command comes too late, because it writes, and there are NO WRITES AT THE MOMENT: a new process is about to
+/// take over from this one ([`crate::live_upgrade`]), or the save before the end has begun. What changes now would be in
+/// neither, so a client must not hear that it was done. Reads (and admin like PING/INFO) go on. This is DELIBERATELY not
+/// CLIENT PAUSE: a paused write would be done later, by a process that has nothing to say any more.
+///
+/// The write classifier is the SAME [`ironcache_server::request_is_write_for_pause`] the CLIENT PAUSE gate uses: a
+/// command merely being QUEUED inside a MULTI is not a write here (it is held at its EXEC), and an EXEC whose staged
+/// batch contains any write IS a write, so the whole transaction is refused. Normally this is a core-local `Cell<bool>`
+/// load and one relaxed load that short-circuit the `&&`.
+///
+/// The reply is `-LOADING`, so the client tries it again. But if another node has the keys, it has to hear that first
+/// ([`redirect_elsewhere`]). This node may have given its place to that one before it stops.
+pub(crate) fn comes_too_late(conn: &ConnState, cmd_upper: &[u8]) -> bool {
+    is_shard_loading()
+        && ironcache_server::request_is_write_for_pause(cmd_upper, conn.in_multi, &conn.queued)
 }
 
 /// Whether this is no command, but a line of a web request.
@@ -801,7 +805,23 @@ pub(crate) async fn route_and_dispatch(
     // SET would write a key that nobody finds again. Only the redirect looks at `asking`.
     let asking = consume_one_shot_asking(&cmd_upper, conn);
 
-    if let Some((error, close)) = refusal(ctx, conn, &cmd_upper, request, planned) {
+    let here = HomeShard {
+        ctx,
+        id: home,
+        inbox,
+        env,
+        store_rc,
+        state_rc,
+        persist,
+    };
+
+    let mut refused = refusal(ctx, conn, &cmd_upper, request, planned);
+    // `EXEC` has the keys of all its commands, and looks after this itself.
+    if refused.is_none() && cmd_upper != b"EXEC" && comes_too_late(conn, &cmd_upper) {
+        let elsewhere = redirect_elsewhere(here, conn, class, &cmd_upper, request, asking).await;
+        refused = Some((elsewhere.unwrap_or_else(ErrorReply::loading), false));
+    }
+    if let Some((error, close)) = refused {
         state_rc.borrow_mut().counters.on_command();
         if is_web_request(&cmd_upper) {
             log_web_request(&env.borrow(), conn);
@@ -925,16 +945,6 @@ pub(crate) async fn route_and_dispatch(
             return close;
         }
     }
-
-    let here = HomeShard {
-        ctx,
-        id: home,
-        inbox,
-        env,
-        store_rc,
-        state_rc,
-        persist,
-    };
 
     // -- BLOCKING COMMANDS (BLOCKING_COMMANDS.md): BLPOP and its relatives, and WAIT. If there is nothing
     // for the client yet, the serve loop has to wait for it, because it has the connection's stream and
