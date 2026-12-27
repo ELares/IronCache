@@ -90,7 +90,7 @@ impl PairCopy {
         self.run.store(run, Ordering::Release);
     }
 
-    /// The target has everything that had changed up to `position`, which was the last change at the time `at`.
+    /// The target has everything that had changed up to `position`, which was the last change at the time `at`, or later.
     pub fn complete(&self, position: u64, at: Monotonic) {
         self.position.store(position, Ordering::Release);
         self.complete_at.store(to_time(at), Ordering::Release);

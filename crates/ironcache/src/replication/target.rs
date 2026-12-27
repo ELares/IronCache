@@ -22,7 +22,7 @@ use ironcache_protocol::key_slot;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::Link;
 use ironcache_repl::wire::{
-    self, Answer, Change, Decoder, Hello, Message, Preamble, Refusal, Session, SlotSet, VERSION,
+    Ack, Answer, Change, Decoder, Hello, Message, Preamble, Refusal, Session, SlotSet, VERSION,
     Wants, Welcome,
 };
 use ironcache_runtime::SecureStream;
@@ -189,6 +189,8 @@ impl From<io::Error> for End {
 /// The other shard has agreed to send what this one wants.
 struct Agreement {
     stream: SecureStream,
+    /// This shard has asked for it after this time.
+    asked_after: Monotonic,
     welcome: Welcome,
     pairing: Pairing,
     /// The number of the other shard.
@@ -263,13 +265,19 @@ impl Stream {
             wants: self.what.wants(map),
             session: self.session.as_ref().map(|(session, _)| session.clone()),
         };
+        let asked_after = self.shard.replication.now();
         stream.write_all(&hello.to_bytes()).await?;
         stream.flush().await?;
         let answer = in_time(PATIENCE, read_block(&mut stream)).await?;
-        self.agree(stream, Answer::from_bytes(&answer))
+        self.agree(stream, asked_after, Answer::from_bytes(&answer))
     }
 
-    fn agree(&self, stream: SecureStream, answer: Option<Answer>) -> Result<Agreement, End> {
+    fn agree(
+        &self,
+        stream: SecureStream,
+        asked_after: Monotonic,
+        answer: Option<Answer>,
+    ) -> Result<Agreement, End> {
         let Answer {
             version,
             sources,
@@ -310,6 +318,7 @@ impl Stream {
         };
         Ok(Agreement {
             stream,
+            asked_after,
             welcome,
             pairing,
             source,
@@ -323,6 +332,7 @@ impl Stream {
     async fn copy_from(&mut self, agreement: Agreement) -> End {
         let Agreement {
             stream,
+            asked_after,
             welcome,
             pairing,
             source,
@@ -341,6 +351,7 @@ impl Stream {
             source,
             writer,
             session: welcome.session,
+            asked_after,
             unit: Vec::new(),
             applied: 0,
         };
@@ -358,6 +369,8 @@ struct Copying<'a> {
     source: u32,
     writer: WriteHalf<SecureStream>,
     session: Session,
+    /// The other shard has sent nothing before this time.
+    asked_after: Monotonic,
     /// This has come of the current unit, but it is not applied yet.
     unit: Vec<Change>,
     /// So many bytes had come up to there.
@@ -483,10 +496,11 @@ impl Copying<'_> {
                     return Err(unknown().into());
                 }
                 Message::Change(change) => self.unit.push(change),
-                Message::Complete(position) => {
+                Message::Complete { position, after } => {
                     self.apply(true).await?;
                     self.applied = decoder.taken();
-                    self.complete(position, now);
+                    // If this node stood still, that may be long ago.
+                    self.complete(position, after.clamp(self.asked_after, now));
                     self.say_position().await?;
                 }
                 Message::Ping(position) => {
@@ -569,7 +583,7 @@ impl Copying<'_> {
         }
     }
 
-    /// The copy has everything up to the change `position`, which was the last one at the time `at`.
+    /// The copy has everything up to the change `position`, which was the last one at the time `at` or later.
     fn complete(&mut self, position: u64, at: Monotonic) {
         if let Some(link) = &self.link {
             link.complete(position, at);
@@ -591,7 +605,9 @@ impl Copying<'_> {
         }
         let session = self.stream.session.as_ref();
         let position = session.map_or(0, |&(_, position)| position);
-        self.writer.write_all(&wire::ack(position)).await?;
+        let time = self.now();
+        let ack = Ack { position, time };
+        self.writer.write_all(&ack.to_bytes()).await?;
         self.writer.flush().await?;
         self.said_at = self.now();
         Ok(())
@@ -601,7 +617,8 @@ impl Copying<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::made_up::{
-        RUN, Source, complete, emptied, gone, held, ping, put, session, with_a_primary, write,
+        RUN, Source, complete, complete_after, emptied, gone, held, ping, put, session,
+        with_a_primary, write,
     };
     use super::super::{is_current, is_incomplete, may_read};
     use super::*;
@@ -664,6 +681,65 @@ mod tests {
             source.send(&unit).await;
             source.arrives(12).await;
             assert_eq!(held(&shard), ["d=1"]);
+        });
+    }
+
+    #[test]
+    fn a_copy_is_as_old_as_the_answer_that_its_primary_has_had() {
+        with_a_primary(|shard, primary| async move {
+            let now = || shard.replication.now();
+            let a_moment = || sleep(Duration::from_millis(20));
+            a_moment().await;
+            let before = now();
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            let asked = now();
+            a_moment().await;
+            source.welcome(1, 7, false).await;
+            // So far the shard has only said that it wants a copy.
+            source.send(&[put("a", "1"), complete(5)]).await;
+            let said = source.arrives(5).await;
+            let own = own(&shard);
+            // A minute after `at`.
+            let age = |at: Monotonic| own.age(at.saturating_add(LONG)).unwrap();
+            assert!(age(before) <= LONG && LONG <= age(asked));
+
+            // The next one is on its way for a while.
+            a_moment().await;
+            source.send(&[complete_after(6, said)]).await;
+            let next = source.arrives(6).await;
+            assert_eq!(age(said), LONG);
+
+            // Nothing can come from the future.
+            let wrong = next.saturating_add(LONG);
+            source.send(&[complete_after(7, wrong)]).await;
+            source.arrives(7).await;
+            assert!(age(next) <= LONG && LONG <= age(now()));
+        });
+    }
+
+    /// If nothing is new, a copy is up to two seconds old, and a bit more if the primary has other things to do.
+    #[test]
+    fn a_copy_is_current_for_three_seconds() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            source.send(&[complete(5)]).await;
+            source.arrives(5).await;
+            let own = own(&shard);
+            let age = || own.age(shard.replication.now()).unwrap();
+            let limit = Duration::from_secs(3);
+            loop {
+                let before = age();
+                let is_current = is_current(&shard.ctx, shard.map.role_number());
+                assert!(is_current || age() > limit, "not after {before:?}");
+                assert!(!is_current || before <= limit, "still after {before:?}");
+                if !is_current {
+                    return;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
         });
     }
 

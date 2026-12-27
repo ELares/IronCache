@@ -5,8 +5,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
+use ironcache_env::Monotonic;
 use ironcache_repl::wire::{
-    self, ACK_LEN, Answer, Has, Hello, Preamble, Question, Refusal, Session, VERSION, Welcome,
+    self, Ack, Answer, Has, Hello, Preamble, Question, Refusal, Session, VERSION, Welcome,
 };
 use ironcache_runtime::SecureStream;
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
@@ -180,26 +181,32 @@ impl Source {
         let _ = self.stream.write_all(&messages.concat()).await;
     }
 
-    /// Wait until the shard says that it has everything up to the change `position`.
-    pub(super) async fn arrives(&mut self, position: u64) {
-        while self.hears().await.expect("the connection is closed") != position {}
+    /// Wait until the shard says that it has everything up to the change `position`. The answer is what time it says that
+    /// it is.
+    pub(super) async fn arrives(&mut self, position: u64) -> Monotonic {
+        loop {
+            let ack = self.hears().await.expect("the connection is closed");
+            if ack.position == position {
+                return ack.time;
+            }
+        }
     }
 
     /// Wait until the shard has closed the connection. The answer is where it was then, if it has said that.
     pub(super) async fn until_closed(&mut self) -> Option<u64> {
         let mut last = None;
-        while let Some(position) = self.hears().await {
-            last = Some(position);
+        while let Some(ack) = self.hears().await {
+            last = Some(ack.position);
         }
         last
     }
 
-    /// Where the shard says that it is. `None`: the connection is closed.
-    async fn hears(&mut self) -> Option<u64> {
-        let mut bytes = [0; ACK_LEN];
+    /// What the shard says next. `None`: the connection is closed.
+    async fn hears(&mut self) -> Option<Ack> {
+        let mut bytes = [0; Ack::LEN];
         let read = tokio::io::AsyncReadExt::read_exact(&mut self.stream, &mut bytes);
         let read = timeout(LONG, read).await.expect("nothing has come");
-        read.is_ok().then(|| wire::acked(bytes).unwrap())
+        read.is_ok().then(|| Ack::from_bytes(bytes).unwrap())
     }
 }
 
@@ -238,10 +245,15 @@ pub(super) fn emptied(db: u32) -> Vec<u8> {
     out
 }
 
-/// The unit is over.
+/// The unit is over. The shard has not said yet what time it is.
 pub(super) fn complete(position: u64) -> Vec<u8> {
+    complete_after(position, Monotonic::ZERO)
+}
+
+/// The unit is over. The shard has said last that it is `time`.
+pub(super) fn complete_after(position: u64, time: Monotonic) -> Vec<u8> {
     let mut out = Vec::new();
-    wire::complete(&mut out, position);
+    wire::complete(&mut out, position, time);
     out
 }
 

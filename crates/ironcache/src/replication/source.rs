@@ -33,7 +33,7 @@ use ironcache_protocol::key_slot;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication};
 use ironcache_repl::wire::{
-    self, ACK_LEN, Answer, Has, Hello, Preamble, Question, Refusal, VERSION, Wants, Welcome,
+    self, Ack, Answer, Has, Hello, Preamble, Question, Refusal, VERSION, Wants, Welcome,
 };
 use ironcache_runtime::{SecureStream, ShardId};
 use ironcache_server::View;
@@ -491,7 +491,7 @@ impl Service {
         tracing::info!(shard, node, "ironcache: another node copies from this one");
         let (reader, writer) = tokio::io::split(stream);
         let (line, pieces) = mpsc::channel(PIECES);
-        let acks = watch::Sender::new(0);
+        let acks = watch::Sender::new(Ack::NONE);
         let Err(why) = tokio::select! {
             // If this shard is about to become a copy itself, nothing more may be sent.
             biased;
@@ -535,16 +535,16 @@ impl Service {
     async fn read_acks(
         &self,
         mut reader: impl AsyncRead + Unpin,
-        acks: &watch::Sender<u64>,
+        acks: &watch::Sender<Ack>,
     ) -> io::Result<Infallible> {
-        let mut bytes = [0; ACK_LEN];
+        let mut bytes = [0; Ack::LEN];
         loop {
             in_time(SILENCE, reader.read_exact(&mut bytes)).await?;
-            let position = wire::acked(bytes).ok_or_else(unknown)?;
+            let ack = Ack::from_bytes(bytes).ok_or_else(unknown)?;
             if let Some(link) = &self.link {
                 link.heard(self.now());
             }
-            acks.send_replace(position);
+            acks.send_replace(ack);
             // This counts even if the connection breaks now, so `send_units` hears of it before anything else is read.
             yield_now().await;
         }
@@ -563,7 +563,7 @@ impl Service {
     async fn send_units(
         &self,
         line: &Line,
-        mut acks: watch::Receiver<u64>,
+        mut acks: watch::Receiver<Ack>,
     ) -> io::Result<Infallible> {
         loop {
             let (position, at) = self.send_unit(line, &mut acks).await?;
@@ -571,7 +571,7 @@ impl Service {
             // if the position is the same: it may be gone since.
             loop {
                 acks.changed().await.map_err(|_| closed())?;
-                if *acks.borrow_and_update() >= position {
+                if acks.borrow_and_update().position >= position {
                     break;
                 }
             }
@@ -589,7 +589,7 @@ impl Service {
     async fn send_unit(
         &self,
         line: &Line,
-        acks: &mut watch::Receiver<u64>,
+        acks: &mut watch::Receiver<Ack>,
     ) -> io::Result<(u64, Monotonic)> {
         let mut out = Out {
             service: self,
@@ -632,8 +632,8 @@ impl Service {
                 let is_all = self.look_up(&mut piece, &mut keys, at_once)?;
                 let (position, at) = (self.position(), self.now());
                 if is_all {
-                    wire::complete(&mut piece, position);
-                    acks.mark_unchanged();
+                    let last = *acks.borrow_and_update();
+                    wire::complete(&mut piece, position, last.time);
                 }
                 drop(turn);
                 out.send(take(&mut piece)).await?;
@@ -913,6 +913,8 @@ pub(super) mod tests {
         news: Vec<String>,
         /// The last unit ended with this change.
         position: u64,
+        /// What time it is, as it has said on this connection.
+        time: Monotonic,
     }
 
     /// Connect with the only shard of this node, and begin with these words.
@@ -976,6 +978,7 @@ pub(super) mod tests {
                 contents: Contents::new(),
                 news: Vec::new(),
                 position: 0,
+                time: Monotonic::ZERO,
             }
         }
 
@@ -991,6 +994,7 @@ pub(super) mod tests {
                 self.position = 0;
             }
             self.news.clear();
+            self.time = Monotonic::ZERO;
             self.hello.session = Some(session);
             self.decoder = Decoder::default();
             self.stream = Some(stream);
@@ -1020,7 +1024,8 @@ pub(super) mod tests {
                     self.change(change);
                     false
                 }
-                Message::Complete(position) => {
+                Message::Complete { position, after } => {
+                    assert_eq!(after, self.time);
                     self.position = position;
                     true
                 }
@@ -1057,7 +1062,13 @@ pub(super) mod tests {
         /// Tell the shard that the last unit has arrived. What was in it?
         pub(crate) async fn confirm(&mut self) -> Vec<String> {
             let stream = self.stream.as_mut().unwrap();
-            stream.write_all(&wire::ack(self.position)).await.unwrap();
+            // Its clock has nothing to do with that of the shard.
+            self.time = self.time.saturating_add(LONG);
+            let ack = Ack {
+                position: self.position,
+                time: self.time,
+            };
+            stream.write_all(&ack.to_bytes()).await.unwrap();
             let mut news = take(&mut self.news);
             news.sort_unstable();
             news
@@ -1094,6 +1105,21 @@ pub(super) mod tests {
     /// Run a command in the database 0.
     fn send(ctx: &ServerContext, command: &str) {
         assert_eq!(run(ctx, 0, command), Some(true), "{command}");
+    }
+
+    #[test]
+    fn what_was_said_before_a_unit_does_not_confirm_it() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            send(&ctx, "SET a 1");
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            assert_eq!(target.unit().await, ["0 a"]);
+            // It may say more than once where it is.
+            target.confirm().await;
+            assert!(target.take_next().await, "nothing is new");
+            let next = timeout(2 * SIGN_OF_LIFE, target.message()).await;
+            assert!(next.is_err(), "the shard goes on: {next:?}");
+        });
     }
 
     #[test]
