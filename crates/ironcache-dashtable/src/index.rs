@@ -171,16 +171,26 @@ impl<T> Segment<T> {
         usize::from(self.len) + self.overflow.as_ref().map_or(0, |ov| ov.len())
     }
 
-    /// The branchless fingerprint pre-scan: one match bit per inline slot. Scanning the
-    /// WHOLE fixed `[u8; 64]` with no early exit and no calls is the shape LLVM
-    /// auto-vectorizes (a byte-compare + movemask idiom); the mask is then trimmed to the
-    /// initialized prefix. This two-phase probe (mask, THEN `eq` on set bits) is what
-    /// closes the gap on hashbrown's SIMD group probe -- a fused scan with the `eq` call
-    /// inside the loop defeats vectorization and measured ~6x slower.
+    /// The branchless fingerprint pre-scan: one match bit per inline slot. This two-phase
+    /// probe (mask, THEN `eq` on set bits) is what closes the gap on hashbrown's SIMD group
+    /// probe -- a fused scan with the `eq` call inside the loop defeats vectorization and
+    /// measured ~6x slower.
+    ///
+    /// The scan goes over the WHOLE fixed `[u8; 64]` with no early exit, and in two steps: a
+    /// byte per slot that is 1 or 0, which are four vector comparisons, and then eight bits out
+    /// of each eight bytes with one multiplication. That is 66 instructions on x86-64 and 48 on
+    /// aarch64. (With one step, `mask |= u64::from(f == fp) << i`, the compiler widens every
+    /// byte to 64 bits before it shifts it, which took about 600 and 196.)
     fn match_mask(&self, fp: u8) -> u64 {
-        let mut mask = 0u64;
-        for (i, &f) in self.fps.iter().enumerate() {
-            mask |= u64::from(f == fp) << i;
+        // It moves the lowest bit of byte `i` to bit 56 + `i`. No two bits get to the same place.
+        const GATHER: u64 = 0x0102_0408_1020_4080;
+        let mut matches = [[0; 8]; SEGMENT_CAP / 8];
+        for (matches, f) in matches.as_flattened_mut().iter_mut().zip(&self.fps) {
+            *matches = u8::from(*f == fp);
+        }
+        let mut mask = 0;
+        for (i, eight) in matches.into_iter().enumerate() {
+            mask |= (u64::from_le_bytes(eight).wrapping_mul(GATHER) >> 56) << (8 * i);
         }
         let len = usize::from(self.len);
         if len < SEGMENT_CAP {
@@ -994,7 +1004,7 @@ pub struct Absent;
 
 #[cfg(test)]
 mod tests {
-    use super::{DashIndex, Entry, PLACE_BITS, SEGMENT_CAP};
+    use super::{DashIndex, Entry, PLACE_BITS, SEGMENT_CAP, Segment};
 
     /// The test record: key-in-object, like the store's `Entry` (key + payload in one
     /// object; the table stores only the object).
@@ -1193,6 +1203,28 @@ mod tests {
         // And it goes on as a new one.
         assert_eq!(insert(&mut t, 1, 10), None);
         assert_eq!(get(&t, 1), Some(10));
+    }
+
+    #[test]
+    fn the_comparison_finds_exactly_the_slots_with_the_fingerprint() {
+        let mut random = 0;
+        for round in 0..2_000 {
+            let mut segment: Segment<u8> = Segment::new(0, 0);
+            // From a few different ones up to all, so that there are many matches and none at all.
+            let kinds = 1 + round % 256;
+            for f in &mut segment.fps {
+                random += 1;
+                *f = (hash_of(random) % kinds) as u8;
+            }
+            segment.len = (round % (SEGMENT_CAP as u64 + 1)) as u8;
+            for fp in [0, 1, (kinds - 1) as u8, 0x7F, 0x80, 0xFF] {
+                let slots = (0..segment.len).filter(|&i| segment.fps[usize::from(i)] == fp);
+                let expected = slots.fold(0, |mask, i| mask | 1 << i);
+                assert_eq!(segment.match_mask(fp), expected, "{:?}", segment.fps);
+            }
+            // There is no record in the slots.
+            segment.len = 0;
+        }
     }
 
     #[test]
