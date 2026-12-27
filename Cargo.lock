@@ -678,6 +678,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "ironcache-config",
  "ironcache-dashtable",
+ "ironcache-env",
  "ironcache-eviction",
  "ironcache-expiry",
  "ironcache-storage",

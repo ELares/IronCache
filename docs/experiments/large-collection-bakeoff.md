@@ -1,5 +1,11 @@
 # Experiment: Large-collection structure bake-off (zset ordered index and list deque)
 
+> **Result for sorted sets (2026-12-27): ADR-0048.** A B+ tree that counts, with an
+> index over an array of members. It was measured on its own against the structure that
+> was there (a B-tree and a hash table), and in a server against that and against
+> Redis's skip list, with 200 to 1,000,000 members and random, rising and few different
+> scores. An ART has not been built. What this document says about lists is still open.
+
 Issue: #136. Provisional baselines: skiplist plus parallel hashtable for the zset
 ordered index, and a quicklist-style chunked deque for lists. The list baseline is
 the one recorded as "adapt" in the redis-datastructures research doc; the zset

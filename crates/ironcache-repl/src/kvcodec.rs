@@ -461,7 +461,7 @@ impl RecordHead {
                 }
                 for _ in 0..source.take_u32()? {
                     copy_to(&mut name, source.take_string()?);
-                    zset.put(&name, f64::from_bits(source.take_u64()?), limits);
+                    zset.put(&name, take_score(source)?, limits);
                 }
                 KvObj::from_zset(key, zset, expire_at)
             }
@@ -477,13 +477,13 @@ impl RecordHead {
     }
 
     fn skip_value(&self, source: &mut impl RecordSource) -> Option<()> {
-        // Skip elements that have so many strings each, and then a number or not.
-        let mut elements = |strings: usize, number: bool| {
+        // Skip elements that have so many strings each, and then a deadline or not.
+        let mut elements = |strings: usize, deadline: bool| {
             for _ in 0..source.take_u32()? {
                 for _ in 0..strings {
                     source.skip_string()?;
                 }
-                if number {
+                if deadline {
                     source.skip_bytes(8)?;
                 }
             }
@@ -499,10 +499,22 @@ impl RecordHead {
                 }
                 Some(())
             }
-            type_tag::ZSET => elements(1, true),
+            type_tag::ZSET => {
+                for _ in 0..source.take_u32()? {
+                    source.skip_string()?;
+                    take_score(source)?;
+                }
+                Some(())
+            }
             _ => None,
         }
     }
+}
+
+/// The next score. No command gives a member one that is not a number, and the order of a sorted set has
+/// no place for it.
+fn take_score(source: &mut impl RecordSource) -> Option<f64> {
+    Some(f64::from_bits(source.take_u64()?)).filter(|score| !score.is_nan())
 }
 
 fn copy_to(copy: &mut Vec<u8>, bytes: &[u8]) {
@@ -704,6 +716,21 @@ mod tests {
             assert!(!is_readable(&too_long) && decode_kvobj(&too_long).is_none());
         }
         assert!(unreadable > 1_000, "{unreadable}");
+    }
+
+    #[test]
+    fn a_score_that_is_no_number_is_not_read() {
+        for count in [3, 200] {
+            let record = encode_kvobj(&zset(count));
+            // The score of the last member is at the end.
+            let (rest, _) = record.split_at(record.len() - 8);
+            for (score, is_right) in [(f64::INFINITY, true), (f64::NAN, false), (-f64::NAN, false)]
+            {
+                let changed = [rest, &score.to_le_bytes()].concat();
+                assert_eq!(is_readable(&changed), is_right, "{score}");
+                assert_eq!(decode_kvobj(&changed).is_some(), is_right, "{score}");
+            }
+        }
     }
 
     #[test]

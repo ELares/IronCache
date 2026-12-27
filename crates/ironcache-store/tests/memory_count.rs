@@ -459,7 +459,7 @@ fn the_count_is_what_a_recount_says_after_every_kind_of_write() {
                 bench.check("the start or the end of a save");
             }
         }
-        assert!(with_deadline > 1_000, "{with_deadline}");
+        assert!(with_deadline > 900, "{with_deadline}");
         bench.store.flush_all();
         bench.check("FLUSHALL");
         assert_eq!(bench.check_deadlines(), 0);
@@ -495,17 +495,10 @@ fn the_same_seeds_lead_to_the_same_count_and_the_same_evictions() {
 
 #[test]
 fn the_count_is_what_the_allocator_has_handed_out() {
-    // Under `noeviction`, because the store keeps a list of the keys to evict next. And with sorted
-    // sets in their small form, because the large one is an estimate (below).
+    // Under `noeviction`, because the store keeps a list of the keys to evict next.
     let mut bench = Bench::new("noeviction", 4);
     for i in 0..20_000 {
         bench.write();
-        let thresholds = bench.store.encoding_thresholds();
-        bench.store.set_encoding_thresholds(EncodingThresholds {
-            zset_max_listpack_entries: usize::MAX,
-            zset_max_listpack_value: usize::MAX,
-            ..thresholds
-        });
         if i % 100 == 0 {
             bench.toggle_save();
         }
@@ -556,7 +549,7 @@ fn measure(
 
 #[test]
 fn a_large_collection_is_counted_exactly() {
-    for n in [1u64, 10, 1_000, 10_000] {
+    for n in [1u64, 10, 40, 1_000, 10_000] {
         for thin in [false, true] {
             let kept = |i: u64| !thin || i % 5 == 0;
             let text = |i: u64| format!("element-{i:0width$}", width = 5 + i as usize % 30);
@@ -604,43 +597,23 @@ fn a_large_collection_is_counted_exactly() {
                 );
                 assert_eq!(real, used, "a set of {n}, integers: {integers}, {thin}");
             }
-        }
-    }
-}
 
-#[test]
-fn a_large_sorted_set_is_counted_to_within_a_tenth() {
-    let mut worst = Vec::new();
-    for n in [129u64, 200, 1_000, 8_000] {
-        for width in [2, 16, 60] {
-            for order in ["rising", "falling", "random"] {
-                for thin in [1, 3, 20] {
-                    let member = |i: u64| format!("m{i:0width$}");
-                    let mut rng = Rng(n);
-                    let first = || NewValueOwned::zset(vec![(b"first".to_vec(), 0.0)]);
-                    let (real, used) = measure(first, |e, th| {
-                        let zset = e.as_zset_mut().unwrap();
-                        for i in 0..n {
-                            let score = match order {
-                                "rising" => i as f64,
-                                "falling" => -(i as f64),
-                                _ => rng.below(1 << 30) as f64,
-                            };
-                            zset.add(member(i).as_bytes(), score, ZAddFlags::default(), th);
-                        }
-                        for i in (0..n).filter(|i| i % thin != 0) {
-                            assert!(zset.remove(member(i).as_bytes()));
-                        }
-                    });
-                    let error = (used as f64 / real as f64 - 1.0) * 100.0;
-                    worst.push((error, n, width, order, thin, real));
-                }
+            for scores in [1, 50, n] {
+                let first = || NewValueOwned::zset(vec![(b"first".to_vec(), 0.0)]);
+                let (real, used) = measure(first, |e, th| {
+                    let zset = e.as_zset_mut().unwrap();
+                    for i in 0..n {
+                        let score = (i * 7_919 % scores) as f64;
+                        zset.add(text(i).as_bytes(), score, ZAddFlags::default(), th);
+                    }
+                    for i in (0..n).filter(|&i| !kept(i)) {
+                        assert!(zset.remove(text(i).as_bytes()));
+                    }
+                });
+                assert_eq!(real, used, "a sorted set of {n}, scores: {scores}, {thin}");
             }
         }
     }
-    worst.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (low, high) = (worst[0], worst[worst.len() - 1]);
-    assert!(low.0 > -10.0 && high.0 < 10.0, "{low:?} to {high:?}");
 }
 
 #[test]

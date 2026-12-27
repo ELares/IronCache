@@ -56,8 +56,13 @@ mod freeze;
 mod hash;
 mod key_set;
 pub mod kvobj;
+mod members;
+mod name;
+mod order;
+mod ranked;
 pub mod ready;
 mod scan;
+mod zset;
 
 /// A key with its value as it is in a table, and the same on its own ([`ShardStore::insert_object`]).
 pub use kvobj::{Entry, KvObj};

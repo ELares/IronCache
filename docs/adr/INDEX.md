@@ -53,6 +53,7 @@ in [OPEN.md](OPEN.md); research questions in [QUESTIONS.md](QUESTIONS.md).
 | [0045](0045-an-old-copy-does-not-take-over.md) | A replica with an old copy does not take over on its own | Accepted | #77 |
 | [0046](0046-the-owner-of-a-slot-gives-it-away-itself.md) | The owner of a slot gives it away itself | Accepted | #75 |
 | [0047](0047-a-scan-goes-in-the-order-of-the-tables.md) | A scan goes through the keys in the order of the tables | Accepted | #129 |
+| [0048](0048-a-large-sorted-set-counts-its-members.md) | A large sorted set is a table and a tree that counts its members | Accepted | #134 |
 
 As `[DECISION]` issues close, each adds its row here and its `NNNN-*.md` record.
 The numbering is monotonic and never reused, even after supersession.

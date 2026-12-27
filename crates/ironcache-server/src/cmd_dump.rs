@@ -3006,7 +3006,14 @@ mod tests {
                     let command = req(&[b"RESTORE", key, b"0", &blob, b"REPLACE"]);
                     assert_eq!(cmd_restore(&mut to, 0, NOW, &command), Value::ok());
                     assert_eq!(to.used_memory(), to.recounted_memory());
-                    assert_eq!(to.memory_of(0, key, NOW), from.memory_of(0, b"k", NOW));
+                    // How full the nodes of a sorted set are is a matter of the order in which the
+                    // members came.
+                    let original = from.memory_of(0, b"k", NOW).unwrap();
+                    let restored = to.memory_of(0, key, NOW).unwrap();
+                    assert!(
+                        restored.abs_diff(original) <= original / 4,
+                        "{restored}, {original}"
+                    );
                 }
             }
         }

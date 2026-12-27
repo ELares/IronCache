@@ -71,3 +71,5 @@ tikv-jemallocator = { workspace = true }
 # the test targets.
 [dev-dependencies]
 ironcache-eviction = { workspace = true }
+# Seeded random numbers for the tests that compare a structure with a simple one (ADR-0003).
+ironcache-env = { workspace = true }
