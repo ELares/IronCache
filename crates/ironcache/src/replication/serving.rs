@@ -41,7 +41,8 @@ pub(crate) fn is_current(ctx: &ServerContext, role: u64) -> bool {
     let now = replication.now();
     replication.own(role).is_some_and(|copy| {
         let age = copy.age(now);
-        copy.is_linked() && age.is_some_and(|age| age <= 2 * SIGN_OF_LIFE)
+        // If nothing is new, there is a unit every second, and that says how it was at most a second before.
+        copy.is_linked() && age.is_some_and(|age| age <= 3 * SIGN_OF_LIFE)
     })
 }
 

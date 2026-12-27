@@ -13,14 +13,19 @@
 //! | source | `[1]` `[db u32]` `[length u64]` `[record]`: a key with its value |
 //! | source | `[2]` `[db u32]` `[key]`: a key that is gone |
 //! | source | `[3]` `[db u32]`: all keys of this database are gone |
-//! | source | `[4]` `[position u64]`: with this the target has everything up to that change |
+//! | source | `[4]` `[position u64]` `[time u64]`: with this the target has everything up to that change |
 //! | source | `[5]` `[position u64]`: there is more to come, and the source is at that change |
-//! | target | `[1]` `[position u64]`: it has everything up to that change |
+//! | target | `[1]` `[position u64]` `[time u64]`: it has everything up to that change |
 //!
 //! The source sends a *unit*: some keys, and then the `[4]`, which completes it. The next unit does not begin
 //! before the target has answered that. A target that applies a unit as a whole always has what was in the
 //! shard at one moment. If there is nothing new, there is an empty unit every second, so that both know that
 //! the other one is alive. During a long unit the target says once in a while where it is.
+//!
+//! **How old a copy is.** A target that stood still for a while finds what the source had sent before that, and nothing
+//! tells it how long that was on its way. So it says with every `[1]` what time it is, by its own clock, and the source
+//! sends the last such time back with `[4]` (0: there was none on this connection). The change was the last one at some later
+//! time than that.
 //!
 //! **Questions.** A node may also want no copy, but something else. Then it sends [`Preamble::QUESTION`],
 //! which is for no shard, and a [`Question`] in place of the [`Hello`]. The connection is over with the answer
@@ -35,7 +40,9 @@
 //! this table can only change with [`VERSION`].
 
 use std::io::{self, Write};
+use std::time::Duration;
 
+use ironcache_env::Monotonic;
 use ironcache_store::{Entry, KvObj};
 
 use crate::kvcodec::{RecordSource, decode_kvobj, record_len, write_entry};
@@ -464,10 +471,12 @@ pub fn emptied(out: &mut Vec<u8>, db: u32) {
     begin(out, EMPTIED, db);
 }
 
-/// Add to `out` that the target has everything up to the change `position` with this.
-pub fn complete(out: &mut Vec<u8>, position: u64) {
+/// Add to `out` that the target has everything up to the change `position` with this. It has said last that it is `after`
+/// ([`Ack::time`]).
+pub fn complete(out: &mut Vec<u8>, position: u64, after: Monotonic) {
     out.push(COMPLETE);
     out.extend_from_slice(&position.to_le_bytes());
+    out.extend_from_slice(&nanos(after).to_le_bytes());
 }
 
 /// Add to `out` that there is more to come, and that the source is at the change `position`.
@@ -481,21 +490,52 @@ fn begin(out: &mut Vec<u8>, tag: u8, db: u32) {
     out.extend_from_slice(&db.to_le_bytes());
 }
 
-/// The length of what the target sends.
-pub const ACK_LEN: usize = 9;
-
-/// The target has everything up to the change `position`.
-#[must_use]
-pub fn ack(position: u64) -> [u8; ACK_LEN] {
-    let mut bytes = [ACK; ACK_LEN];
-    bytes[1..].copy_from_slice(&position.to_le_bytes());
-    bytes
+/// What the target says once in a while.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ack {
+    /// It has everything up to this change.
+    pub position: u64,
+    /// The time by its own clock. The source does not know what that means, but it sends it back
+    /// ([`Message::Complete`]).
+    pub time: Monotonic,
 }
 
-/// The position in an [`ack`]. `None`: this is something else.
-#[must_use]
-pub fn acked([tag, position @ ..]: [u8; ACK_LEN]) -> Option<u64> {
-    (tag == ACK).then(|| u64::from_le_bytes(position))
+impl Ack {
+    /// Its length.
+    pub const LEN: usize = 17;
+
+    /// Nothing has come yet.
+    pub const NONE: Self = Ack {
+        position: 0,
+        time: Monotonic::ZERO,
+    };
+
+    /// What it looks like.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; Self::LEN] {
+        let mut bytes = [ACK; Self::LEN];
+        bytes[1..9].copy_from_slice(&self.position.to_le_bytes());
+        bytes[9..].copy_from_slice(&nanos(self.time).to_le_bytes());
+        bytes
+    }
+
+    /// `None`: this is something else.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; Self::LEN]) -> Option<Self> {
+        let mut rest = &bytes[..];
+        rest.take_u8().filter(|&tag| tag == ACK)?;
+        let position = rest.take_u64()?;
+        let time = time(rest.take_u64()?);
+        Some(Ack { position, time })
+    }
+}
+
+fn nanos(at: Monotonic) -> u64 {
+    u64::try_from(at.since_origin().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn time(nanos: u64) -> Monotonic {
+    Monotonic::from_since_origin(Duration::from_nanos(nanos))
 }
 
 /// What the source sends after its [`Answer`].
@@ -504,7 +544,12 @@ pub enum Message {
     /// Something in its copy is not the same any more.
     Change(Change),
     /// The unit is over ([`complete`]).
-    Complete(u64),
+    Complete {
+        /// The target has everything up to this change.
+        position: u64,
+        /// That was the last change at some later time than this, by the clock of the target ([`Ack::time`]).
+        after: Monotonic,
+    },
     /// It is not over yet ([`ping`]).
     Ping(u64),
 }
@@ -598,7 +643,13 @@ fn take_message(rest: &mut &[u8]) -> io::Result<Option<Message>> {
             let db = rest.take_u32();
             db.map(|db| Message::Change(Change::Emptied(db)))
         }
-        COMPLETE => rest.take_u64().map(Message::Complete),
+        COMPLETE => {
+            let numbers = rest.take_u64().zip(rest.take_u64());
+            numbers.map(|(position, after)| Message::Complete {
+                position,
+                after: time(after),
+            })
+        }
         PING => rest.take_u64().map(Message::Ping),
         _ => return Err(unknown()),
     })
@@ -785,13 +836,13 @@ mod tests {
         gone(&mut out, 8, b"");
         emptied(&mut out, 9);
         ping(&mut out, 1 << 33);
-        complete(&mut out, u64::MAX);
+        complete(&mut out, u64::MAX, time(12));
         let others = [
             "gone 7 a key",
             "gone 8 ",
             "emptied 9",
             "ping 8589934592",
-            "complete 18446744073709551615",
+            "complete 18446744073709551615 after 12",
         ];
         expected.extend(others.map(str::to_owned));
         (out, expected)
@@ -807,7 +858,9 @@ mod tests {
                     Change::Emptied(_) => format!("emptied {db}"),
                 }
             }
-            Message::Complete(position) => format!("complete {position}"),
+            Message::Complete { position, after } => {
+                format!("complete {position} after {}", nanos(*after))
+            }
             Message::Ping(position) => format!("ping {position}"),
         }
     }
@@ -838,9 +891,10 @@ mod tests {
         wrong.extend_from_slice(b"???");
         for bytes in [&[6][..], &[0][..], &wrong[..]] {
             let mut decoder = Decoder::default();
-            complete(decoder.room(), 1);
+            complete(decoder.room(), 1, time(2));
             decoder.room().extend_from_slice(bytes);
-            assert!(matches!(decoder.message(), Ok(Some(Message::Complete(1)))));
+            let first = decoder.message().unwrap().unwrap();
+            assert_eq!(text(&first), "complete 1 after 2");
             let error = decoder.message().unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
@@ -848,9 +902,11 @@ mod tests {
 
     #[test]
     fn the_target_says_where_it_is() {
-        for position in [0, 1, u64::MAX] {
-            assert_eq!(acked(ack(position)), Some(position));
+        for (position, nanos) in [(0, 0), (1, 2), (u64::MAX, u64::MAX - 1)] {
+            let time = time(nanos);
+            let ack = Ack { position, time };
+            assert_eq!(Ack::from_bytes(ack.to_bytes()), Some(ack));
         }
-        assert_eq!(acked([0; ACK_LEN]), None);
+        assert_eq!(Ack::from_bytes([0; Ack::LEN]), None);
     }
 }

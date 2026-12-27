@@ -144,6 +144,11 @@ figures come from that, and none of them from what was sent:
   may not have had that write. Then the client gets the same error as in Redis (`-UNBLOCKED force
   unblock from blocking operation, instance state changed (master -> replica?)`), but its connection
   stays.
+- A replica also knows how old its copy is, and only shows it to clients as long as it is recent
+  (REPLICA_READ.md). When a message has come says little about that: a node that stood still finds what was sent to
+  it before. So a replica says with every confirmation what time it is, by its own clock, and the primary sends the last
+  such time back with the next unit. The copy is from some later moment than that. So it counts as a little older than it is,
+  by about a second if nothing is new.
 - `INFO replication` has the fields of Redis. The offset of a primary is the sum of the numbers of
   its shards, that of a replica is as much less as there are changes missing. `lag` is the time
   since the copy was up to date, in seconds.
@@ -165,7 +170,7 @@ that they would get for the same command now. The same goes for a primary that i
 ### When somebody wants a replica to take over
 
 `CLUSTER FAILOVER`, sent to a replica, gives it the place of its primary, and nothing is lost (ADR-0042,
-`replication/hand_over.rs`). It has to have all of its connections, and a copy that is at most two seconds old. Then it
+`replication/hand_over.rs`). It has to have all of its connections, and a copy that is at most three seconds old. Then it
 asks the primary, on the port from which it copies, and that one does the rest:
 
 1. It waits until the replica has everything that has changed by now. Clients do not notice that. If this takes longer than
