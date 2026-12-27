@@ -19,32 +19,22 @@
 //! **A replica that says nothing** may be gone for good. This node waits for it as long as a replica waits for a primary
 //! that says nothing, but not longer than [`PATIENCE`]. If the replica has more after all, that is lost.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironcache_cluster::{NodeEntry, SlotMap};
-use ironcache_clusterbus::ClusterSecurity;
+use ironcache_cluster::SlotMap;
 use ironcache_env::Monotonic;
 use ironcache_raft::ConfigCmd;
 use ironcache_repl::status::Point;
-use ironcache_repl::wire::{Has, Preamble, Question};
 use ironcache_server::{ProposeOutcome, RaftHandle, View};
-use tokio::io::AsyncWriteExt as _;
-use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-use super::{LOOK, PATIENCE, Shard, dial, in_time, read_block, unknown};
+use super::asking::{Asking, Said};
+use super::{LOOK, PATIENCE, Shard};
 
 /// How often a replica is asked. Its answer can change, for example because it is started again itself.
 const ASK_AGAIN: Duration = Duration::from_millis(200);
-
-/// Only a replica that has said something in this time can take over. Otherwise it may be gone by now, and nobody else
-/// would have the slots.
-const FRESH: Duration = Duration::from_secs(1);
 
 /// See to it that this node is known with its present run whenever it is a primary with replicas, and that it does not
 /// serve before that if it was started again. `applied` is what the nodes have agreed on, also while the rest of this
@@ -63,7 +53,10 @@ pub(super) async fn run(shard: Rc<Shard>, applied: Arc<SlotMap>) {
                     tracing::info!(
                         "ironcache: this primary was started again, and asks its replicas for newer data"
                     );
-                    Replicas::new(shard.replication.now())
+                    Replicas {
+                        since: shard.replication.now(),
+                        asking: Asking::about(&applied.me().id, ASK_AGAIN),
+                    }
                 });
                 if let Some(command) = replicas.look(&shard, &applied) {
                     propose(raft, command).await;
@@ -104,61 +97,23 @@ async fn propose(raft: &RaftHandle, command: ConfigCmd) {
     let _ = timeout(PATIENCE, is_applied).await;
 }
 
-/// How much replicas have said last that they have, and when.
-type Answers = Rc<RefCell<BTreeMap<Box<str>, (Monotonic, Option<Point>)>>>;
-
 /// The replicas of a primary that was started again.
 struct Replicas {
     /// Since when this node asks them.
     since: Monotonic,
-    /// Whom it asks.
-    asked: BTreeSet<Box<str>>,
-    asking: JoinSet<()>,
-    answers: Answers,
+    asking: Asking,
 }
 
 impl Replicas {
-    fn new(now: Monotonic) -> Self {
-        Replicas {
-            since: now,
-            asked: BTreeSet::new(),
-            asking: JoinSet::new(),
-            answers: Rc::default(),
-        }
-    }
-
     /// What the nodes have to agree on now, if that is clear yet.
     fn look(&mut self, shard: &Rc<Shard>, applied: &SlotMap) -> Option<ConfigCmd> {
         let me = applied.me().id;
-        let members = applied.members().into_iter();
-        let replicas = members.filter(|member| {
-            let primary = member.primary.as_deref();
-            primary.is_some_and(|primary| applied.is_self(primary))
+        let replicas = applied.replicas_of(&me).into_iter().map(|replica| {
+            let said = self.asking.last_answer(shard, &replica);
+            (replica.id, said)
         });
-        let replicas: Vec<NodeEntry> = replicas.map(|member| member.node).collect();
-        for replica in &replicas {
-            if self.asked.insert(replica.id.clone()) {
-                let answers = Rc::clone(&self.answers);
-                let asking = ask_again_and_again(
-                    Rc::clone(shard),
-                    replica.clone(),
-                    me.clone().into(),
-                    answers,
-                );
-                self.asking.spawn_local(asking);
-            }
-        }
-
         let now = shard.replication.now();
         let waited = now.saturating_duration_since(self.since);
-        let answers = self.answers.borrow();
-        let said = |replica: &NodeEntry| {
-            let &(at, copy) = answers.get(&replica.id)?;
-            let age = now.saturating_duration_since(at);
-            let is_fresh = age <= FRESH;
-            (age <= PATIENCE).then_some(Said { copy, is_fresh })
-        };
-        let replicas = replicas.iter();
         let persist = shard.persist.as_ref();
         let situation = Situation {
             known: applied.run_of(&me),
@@ -166,9 +121,7 @@ impl Replicas {
             has_loaded: shard.replication.has_all_heads(),
             // Some set the time for failovers to hours, so that there are none.
             is_late: waited >= shard.ctx.boot.failover_timeout().min(PATIENCE),
-            replicas: replicas
-                .map(|replica| (replica.id.clone(), said(replica)))
-                .collect(),
+            replicas: replicas.collect(),
         };
         match situation.decide() {
             Next::Wait => None,
@@ -205,49 +158,6 @@ impl Replicas {
     }
 }
 
-/// Ask `replica` how much it has of the node `me`, and write down what it says, until nobody wants to know that any
-/// more.
-async fn ask_again_and_again(shard: Rc<Shard>, replica: NodeEntry, me: String, answers: Answers) {
-    let question = Question::CopyOf(me);
-    loop {
-        let copy = match ask(&replica, &question, shard.security.as_ref()).await {
-            Ok(has) => Some(has.copy),
-            // Nobody is there, and a copy is only in the memory of a server.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Some(None),
-            Err(e) => {
-                tracing::debug!(node = %replica.id, error = %e, "ironcache: this replica does not answer");
-                None
-            }
-        };
-        if let Some(copy) = copy {
-            let answer = (shard.replication.now(), copy);
-            answers.borrow_mut().insert(replica.id.clone(), answer);
-        }
-        sleep(ASK_AGAIN).await;
-    }
-}
-
-/// Ask `node` how much it has of another one.
-pub(super) async fn ask(
-    node: &NodeEntry,
-    question: &Question,
-    security: Option<&ClusterSecurity>,
-) -> io::Result<Has> {
-    let mut stream = dial(node, Preamble::QUESTION, security).await?;
-    stream.write_all(&question.to_bytes()).await?;
-    stream.flush().await?;
-    let answer = in_time(PATIENCE, read_block(&mut stream)).await?;
-    Has::from_bytes(&answer).ok_or_else(unknown)
-}
-
-/// The last answer of a replica.
-#[derive(Debug, Clone, Copy)]
-struct Said {
-    copy: Option<Point>,
-    /// It is not older than [`FRESH`].
-    is_fresh: bool,
-}
-
 /// What a primary knows after a start.
 struct Situation {
     /// The last run with which it has served its replicas.
@@ -277,16 +187,18 @@ impl Situation {
         if !self.is_late && !self.silent().is_empty() {
             return Next::Wait;
         }
-        let worth = |point: Point| (Some(point.run) == self.known, point.run, point.position);
         let copies = self.replicas.iter().filter_map(|(id, said)| {
             let said = (*said)?;
-            Some((worth(said.copy?), said.is_fresh, &**id))
+            let copy = said.has.copy?.newness(self.known);
+            Some((copy, said.is_fresh, &**id))
         });
         // Of a node that had nothing there is nothing to have.
         let copies = copies.filter(|((_, _, position), ..)| *position > 0);
         match copies.max() {
-            Some((copy, is_fresh, id)) if self.kept.is_none_or(|kept| copy > worth(kept)) => {
-                // If it is not there any more, that shows soon.
+            Some((copy, is_fresh, id))
+                if (self.kept).is_none_or(|kept| copy > kept.newness(self.known)) =>
+            {
+                // It may be gone by now, and nobody else would have the slots then. But that shows soon.
                 if is_fresh {
                     Next::GiveWay(id)
                 } else {
@@ -309,6 +221,7 @@ impl Situation {
 mod tests {
     use super::Next::{GiveWay, GoOn, Wait};
     use super::*;
+    use ironcache_repl::wire::Has;
 
     /// What a replica says.
     #[derive(Debug, Clone, Copy)]
@@ -334,8 +247,9 @@ mod tests {
                 Nothing => None,
                 Says::Has(run, position) | Says::Had(run, position) => Some(point((run, position))),
             };
+            let is_leaving = false;
             Some(Said {
-                copy,
+                has: Has { copy, is_leaving },
                 is_fresh: !matches!(says, Says::Had(..)),
             })
         };

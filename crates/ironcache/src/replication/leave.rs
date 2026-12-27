@@ -26,7 +26,7 @@ use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
-use super::comeback::ask;
+use super::asking::ask;
 use super::hand_over::{Ready, parts};
 use super::{LOOK, SIGN_OF_LIFE, in_time};
 use crate::coordinator::{Inbox, ShardWork};

@@ -41,7 +41,7 @@ pub(crate) fn on_a_shard<F: Future<Output = ()>>(
 pub(crate) const LONG: Duration = Duration::from_secs(60);
 
 /// Wait until this is so.
-pub(crate) async fn until(is_so: impl Fn() -> bool) {
+pub(crate) async fn until(mut is_so: impl FnMut() -> bool) {
     let looking = async {
         while !is_so() {
             sleep(Duration::from_millis(1)).await;

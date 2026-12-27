@@ -249,7 +249,8 @@ it asks them first (ADR-0038, `replication/comeback.rs`):
    the number of a *run* and a position in it, or nothing. The run is the one in which the primary was when the copy was
    made. Every start of a server begins a new one with a greater number. The manifest of its own snapshot has the same
    two numbers.
-3. When all have answered, or after `failover_timeout_secs` (at most 10 seconds), it compares. The log says in which run
+3. When all have answered, or after `failover_timeout_secs` (at most 10 seconds), it compares. If nobody listens at the
+   port of a replica, its server is not running, so it has nothing, and nobody waits for it. The log says in which run
    it has served its replicas for the last time. Data from this run is newer than any other, and otherwise the greater
    run and the greater position count.
 4. If a replica has more, the node proposes to give its place to that one, and becomes a replica itself. Otherwise it
@@ -363,6 +364,7 @@ it stays where it is, its keys are removed from the destination a second later.
 - `tests/replicas.rs`: whole nodes with different numbers of shards, each of which is the primary once. Readers
   never see half of a transaction, and no value goes back.
 - `replication/comeback.rs`: which data is the newest after a start.
+- `replication/asking.rs`: nodes are asked how much they have of a primary.
 - `replication/hand_over.rs`: what a primary does with its clients when a replica is to have its place, also if the replica
   takes nothing or goes away, or if the others say nothing or do not agree. In `tests/replicas.rs`, clients go on writing
   while the nodes hand over to each other several times. Nothing that was confirmed is lost.
