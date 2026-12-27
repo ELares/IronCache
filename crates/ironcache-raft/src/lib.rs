@@ -1243,7 +1243,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // CHECK-QUORUM (Ongaro section 6.2 / 9.6): the peer has heard from this leader and follows it.
         self.quorum_contact.insert(from, now);
         if success {
-            self.note_match(from, match_index, out);
+            self.note_match(now, from, match_index, out);
             // It has answered what was sent long after the piece, but not the piece. So that is lost, or the answer to
             // it is.
             let is_late = |piece: &Piece| {
@@ -1266,14 +1266,14 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     }
 
     /// `peer` has all entries up to `index`, so maybe a majority has now.
-    fn note_match(&mut self, peer: NodeId, index: u64, out: &mut Effects) {
+    fn note_match(&mut self, now: Monotonic, peer: NodeId, index: u64, out: &mut Effects) {
         // Nobody has more of this log than its leader.
         let index = index.min(self.storage.last_log_index());
         let known = self.match_index.entry(peer).or_insert(0);
         // An answer that comes late does not take anything back.
         *known = (*known).max(index);
         self.next_index.insert(peer, *known + 1);
-        self.maybe_advance_commit(out);
+        self.maybe_advance_commit(now, out);
     }
 
     /// Where the log of this node may still be the same as that of its leader, if it is not at `prev_log_index`:
@@ -1509,7 +1509,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         out.set_timer(HEARTBEAT, self.config.heartbeat_interval);
         // Alone it is a majority already, and nobody is going to answer. Without this it would not know what is in
         // its own log until somebody proposes something.
-        self.maybe_advance_commit(out);
+        self.maybe_advance_commit(now, out);
     }
 
     /// Broadcast a replication `AppendEntries` to every other voter AND learner (Figure
@@ -1647,7 +1647,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// A prior-term entry becomes committed only TRANSITIVELY: once a current-term
     /// entry above it reaches a majority and commits, every entry below it is
     /// committed by the Log Matching Property. Advancing commit then drives apply.
-    fn maybe_advance_commit(&mut self, out: &mut Effects) {
+    fn maybe_advance_commit(&mut self, now: Monotonic, out: &mut Effects) {
         if self.role != Role::Leader {
             return;
         }
@@ -1692,6 +1692,9 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
         if new_commit > self.commit_index {
             self.commit_index = new_commit;
+            // The others hear of it now, and not only with the next heartbeat. This has to come first: what one of them has
+            // not confirmed yet may be in the snapshot afterwards, and not in the log any more.
+            self.broadcast_heartbeat(now, out);
             self.apply_committed();
             // That was an entry of this term, so there is no older one above it.
             self.note_caught_up();
@@ -2189,7 +2192,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             return;
         }
         // It has everything up to the entry that it names, and only that, also if there is a newer snapshot by now.
-        self.note_match(from, installed_index, out);
+        self.note_match(now, from, installed_index, out);
         // Go on with what comes after the snapshot at once.
         self.send_append_entries_to(from, now, out);
     }
@@ -2254,7 +2257,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // Replicate at once so a quiet cluster does not wait a heartbeat interval,
         // and so a single-voter leader's own append commits immediately.
         self.broadcast_heartbeat(now, out);
-        self.maybe_advance_commit(out);
+        self.maybe_advance_commit(now, out);
         Some(index)
     }
 

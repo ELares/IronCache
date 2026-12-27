@@ -172,6 +172,8 @@ mechanics (#75).
   seconds without a leader (a primary without replicas for as long as it likes), and a `CLUSTER` command that changes
   something waits for the next one. In return, a node that has to wait for the processor or the disk for a moment
   stays the leader.
+- As soon as something is decided, the leader tells all others. So whoever has asked for it has to wait for the disks of a
+  majority and for two round trips, and all nodes change at nearly the same moment.
 - A leader stays the leader as long as a majority answers it, whatever the answers are. Somebody who wants to be elected
   meanwhile gets no votes, not even the leader's own if it is in a newer term: it may be a node that was cut off for a
   while, or one that was removed from the cluster and has not heard of it.

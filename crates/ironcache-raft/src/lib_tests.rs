@@ -2355,15 +2355,53 @@ fn leader_of_three(now: Monotonic) -> RaftNode<MemStorage> {
     node
 }
 
-/// Node `from` has the log of this leader up to `match_index`.
-fn follows(leader: &mut RaftNode<MemStorage>, from: u64, match_index: u64, now: Monotonic) {
+/// Node `from` has the log of this leader up to `match_index`. Returns what the leader sends then.
+fn follows(
+    leader: &mut RaftNode<MemStorage>,
+    from: u64,
+    match_index: u64,
+    now: Monotonic,
+) -> Vec<(NodeId, RaftMsg)> {
     let answer = RaftMsg::AppendEntriesResp {
         term: leader.current_term(),
         success: true,
         match_index,
     };
-    let out = &mut Effects::new();
-    leader.on_message(now, &mut ZeroRng, NodeId(from), answer, out);
+    let mut out = Effects::new();
+    leader.on_message(now, &mut ZeroRng, NodeId(from), answer, &mut out);
+    out.sends
+}
+
+/// The others do not have to wait for the next heartbeat.
+#[test]
+fn everybody_hears_at_once_what_is_decided() {
+    let now = Monotonic::ZERO;
+    let mut leader = leader_of_three(now);
+    leader.config.snapshot_threshold = 1;
+    // To whom, how many entries after which one, and up to where that is decided.
+    let mut hears = |from, match_index, proposal: Option<EntryPayload>| {
+        if let Some(proposal) = proposal {
+            let index = leader.propose(proposal, now, &mut ZeroRng, &mut Effects::new());
+            assert_eq!(index, Some(2));
+        }
+        let sends = follows(&mut leader, from, match_index, now).into_iter();
+        let about = sends.map(|(to, msg)| match msg {
+            RaftMsg::AppendEntries {
+                prev_log_index,
+                entries,
+                leader_commit,
+                ..
+            } => (to.0, prev_log_index, entries.len(), leader_commit),
+            other => panic!("{other:?}"),
+        });
+        (about.collect::<Vec<_>>(), leader.storage.log_start_index())
+    };
+    assert_eq!(hears(2, 1, None), (vec![(2, 1, 0, 1), (3, 0, 1, 1)], 1));
+    // This is nothing new.
+    assert_eq!(hears(3, 1, None), (vec![], 1));
+    // The log begins after the second entry now. But node 2 still gets that one, and not a whole snapshot.
+    let sent = vec![(2, 1, 1, 2), (3, 2, 0, 2)];
+    assert_eq!(hears(3, 2, Some(EntryPayload::Noop)), (sent, 3));
 }
 
 #[test]
