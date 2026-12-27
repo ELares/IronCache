@@ -738,8 +738,6 @@ fn cmd_upgrade_cluster(args: &cli::UpgradeArgs) -> anyhow::Result<()> {
     };
     let limits = Limits {
         most_missing: args.max_lag,
-        last_changes: Duration::from_secs(args.drain_timeout),
-        least_hold: Duration::from_millis(args.pause_ms),
         looks: args.max_ticks,
     };
     let servers = Servers::new(Duration::from_secs(args.per_node_timeout), installer)?;

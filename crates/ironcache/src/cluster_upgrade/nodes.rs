@@ -159,36 +159,11 @@ pub trait World {
     /// If that fails.
     fn upgrade(&mut self, node: &Target) -> Result<(), String>;
 
-    /// Let the clients of `node` wait with whatever they want to write, for so long or until
-    /// [`Self::release_writes`]. When this is back, all that they have written before is done.
-    ///
-    /// # Errors
-    /// If it is not certain that they do.
-    fn hold_writes(&mut self, node: &Target, time: Duration) -> Result<(), AskError>;
-
-    /// Let the clients of `node` go on.
-    ///
-    /// # Errors
-    /// If it is not certain that they do.
-    fn release_writes(&mut self, node: &Target) -> Result<(), AskError>;
-
-    /// Wait until so many replicas have everything that `node` has had until now, but no longer than for this time.
-    /// Returns how many replicas have it then.
-    ///
-    /// # Errors
-    /// If `node` does not say that.
-    fn wait_for_replicas(
-        &mut self,
-        node: &Target,
-        count: usize,
-        time: Duration,
-    ) -> Result<usize, AskError>;
-
-    /// Let `node` take the place of its primary, and wait for that no longer than for this time.
+    /// Let `node` take the place of its primary (`CLUSTER FAILOVER`), and wait for that.
     ///
     /// # Errors
     /// If it does not, or if that is not certain.
-    fn take_over(&mut self, node: &Target, time: Duration) -> Result<(), AskError>;
+    fn take_over(&mut self, node: &Target) -> Result<(), AskError>;
 
     /// The time, from any moment on.
     fn now(&self) -> Monotonic;
@@ -224,7 +199,6 @@ impl Servers {
     fn ask<const N: usize>(
         &self,
         node: &Target,
-        patience: Duration,
         commands: [&[&str]; N],
     ) -> Result<[String; N], AskError> {
         let all = async {
@@ -235,21 +209,16 @@ impl Servers {
             }
             Ok(replies)
         };
-        let limited = async { tokio::time::timeout(patience, all).await };
+        let limited = async { tokio::time::timeout(self.patience, all).await };
         let replies = self.runtime.block_on(limited);
         replies.unwrap_or_else(|_| Err(io::Error::from(ErrorKind::TimedOut).into()))
     }
 }
 
-/// As commands want it. 0 would mean "without a limit" for some.
-fn millis(time: Duration) -> String {
-    time.as_millis().max(1).to_string()
-}
-
 impl World for Servers {
     fn look(&mut self, node: &Target) -> Result<Seen, AskError> {
         let commands: [&[&str]; 2] = [&["INFO"], &["CLUSTER", "NODES"]];
-        let [info, nodes] = self.ask(node, self.patience, commands)?;
+        let [info, nodes] = self.ask(node, commands)?;
         Ok(Seen::new(&info, &nodes))
     }
 
@@ -257,32 +226,8 @@ impl World for Servers {
         self.installer.run(node)
     }
 
-    fn hold_writes(&mut self, node: &Target, time: Duration) -> Result<(), AskError> {
-        let pause = ["CLIENT", "PAUSE", &millis(time), "WRITE"];
-        self.ask(node, self.patience, [&pause]).map(|_ok| ())
-    }
-
-    fn release_writes(&mut self, node: &Target) -> Result<(), AskError> {
-        let unpause = ["CLIENT", "UNPAUSE"];
-        self.ask(node, self.patience, [&unpause]).map(|_ok| ())
-    }
-
-    fn wait_for_replicas(
-        &mut self,
-        node: &Target,
-        count: usize,
-        time: Duration,
-    ) -> Result<usize, AskError> {
-        let wait = ["WAIT", &count.to_string(), &millis(time)];
-        let patience = time.saturating_add(self.patience);
-        let [count] = self.ask(node, patience, [&wait])?;
-        count.parse().map_err(|why| io::Error::other(why).into())
-    }
-
-    fn take_over(&mut self, node: &Target, time: Duration) -> Result<(), AskError> {
-        let failover = ["CLUSTER", "FAILOVER"];
-        let patience = time.min(self.patience);
-        self.ask(node, patience, [&failover]).map(|_ok| ())
+    fn take_over(&mut self, node: &Target) -> Result<(), AskError> {
+        self.ask(node, [&["CLUSTER", "FAILOVER"]]).map(|_ok| ())
     }
 
     fn now(&self) -> Monotonic {

@@ -77,8 +77,8 @@ echo "  $verify_line"
 
 # --- 6. assert the properties --------------------------------------------------------------------
 # The RPO=0 GUARANTEE is zero acked-write LOSS. It is NOT zero write-outage: writes wait while a
-# replica takes over (CLIENT PAUSE), and this single-entry writer additionally blips when its entry
-# node (node-1) is recreated as the last upgrade step. So a BRIEF, BOUNDED write-pause is expected +
+# replica takes over, and this single-entry writer additionally blips when its entry node (node-1)
+# is recreated as the last upgrade step. So a BRIEF, BOUNDED write-pause is expected +
 # correct; a SUSTAINED outage (a large fraction of writes) would mean the cluster went unavailable,
 # which is the real failure to catch.
 v1=$(rc ironcache-1 INFO server | sed -n 's/.*ironcache_version:\([0-9.]*\).*/\1/p' | tr -d '\r')
