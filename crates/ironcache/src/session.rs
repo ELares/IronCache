@@ -80,6 +80,8 @@ pub enum Refusal {
     Loading,
     /// Another node has one of the keys now. This is what sends the client there.
     Elsewhere(ErrorReply),
+    /// Another node may have one of the keys by now, or all of them. This one is going to hear of that, mostly in a moment.
+    Uncertain,
     /// It would change all the data of a replica.
     ReadOnly,
     /// The server is over its memory limit, and a shard that the transaction adds data to can evict
@@ -95,6 +97,7 @@ impl Refusal {
         match self {
             Refusal::Loading => ErrorReply::loading(),
             Refusal::Elsewhere(error) => error,
+            Refusal::Uncertain => ErrorReply::clusterdown("The cluster is down"),
             Refusal::ReadOnly => ErrorReply::read_only(),
             Refusal::OutOfMemory => ErrorReply::oom(),
             // Without watched keys, nothing has changed.

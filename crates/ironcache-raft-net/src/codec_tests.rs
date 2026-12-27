@@ -165,7 +165,7 @@ impl Nonsense {
     }
 
     fn command(&mut self) -> ConfigCmd {
-        match self.below(17) {
+        match self.below(20) {
             0 => ConfigCmd::Form {
                 nodes: (0..self.below(4)).map(|_| self.founding_node()).collect(),
             },
@@ -224,6 +224,21 @@ impl Nonsense {
             15 => ConfigCmd::AddSlots {
                 node: self.name(),
                 slots: self.slots(),
+            },
+            16 => ConfigCmd::MoveSlots {
+                slots: self.slots(),
+                from: (self.below(2) == 0).then(|| self.name()),
+                to: self.name(),
+            },
+            17 => ConfigCmd::KeepSlots {
+                slots: self.slots(),
+            },
+            18 => ConfigCmd::HandOverSlots {
+                slots: self.slots(),
+                from: self.name(),
+                to: self.name(),
+                run: self.near(1),
+                as_of: self.near(1),
             },
             _ => ConfigCmd::SetConfigEpoch(self.near(1)),
         }

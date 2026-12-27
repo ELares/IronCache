@@ -11,6 +11,7 @@ use ironcache_repl::wire::{
 };
 use ironcache_runtime::SecureStream;
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
+use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{EncodingThresholds, ExpireWrite, NewValue, NewValueOwned, Store as _};
 use ironcache_store::{KvObj, ShardStore};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -24,6 +25,19 @@ use crate::coordinator::build_inboxes;
 use crate::test_shard::{LONG, on_a_shard};
 use crate::test_support::{REPLICA, one_of_two_at};
 
+/// The only shard of the node that `ctx` is about.
+pub(super) fn shard_of(ctx: ServerContext) -> Shard {
+    Shard {
+        inbox: build_inboxes(1).0,
+        index: 0,
+        persist: None,
+        map: ctx.cluster.clone().unwrap(),
+        replication: ctx.replication.clone().unwrap(),
+        security: None,
+        ctx,
+    }
+}
+
 /// Run `test` on the only shard of a replica. Its primary is on this machine, too.
 pub(super) fn with_a_primary<F: Future<Output = ()>>(
     test: impl FnOnce(Rc<Shard>, OtherNode) -> F + Send + 'static,
@@ -31,17 +45,7 @@ pub(super) fn with_a_primary<F: Future<Output = ()>>(
     let (listener, port) = listener();
     let ctx = one_of_two_at("127.0.0.1", port, REPLICA);
     on_a_shard(ctx, move |ctx| async move {
-        let primary = OtherNode::new(listener);
-        let shard = Shard {
-            inbox: build_inboxes(1).0,
-            index: 0,
-            persist: None,
-            map: ctx.cluster.clone().unwrap(),
-            replication: ctx.replication.clone().unwrap(),
-            security: None,
-            ctx,
-        };
-        test(Rc::new(shard), primary).await;
+        test(Rc::new(shard_of(ctx)), OtherNode::new(listener)).await;
     });
 }
 
@@ -139,6 +143,8 @@ pub(super) struct Source {
     stream: SecureStream,
     /// What the shard that copies has said.
     pub(super) hello: Hello,
+    /// How many slots its node still waits for, as it has said last.
+    pub(super) left: u32,
 }
 
 impl Source {
@@ -146,7 +152,12 @@ impl Source {
         let (preamble, hello, stream) = beginning(tcp).await?;
         let hello = Hello::from_bytes(&hello).unwrap();
         assert_eq!(preamble, hello.preamble);
-        Ok(Source { stream, hello })
+        let left = 0;
+        Ok(Source {
+            stream,
+            hello,
+            left,
+        })
     }
 
     /// It gets what it wants. The other node has so many shards, and this is the number of the session.
@@ -206,7 +217,10 @@ impl Source {
         let mut bytes = [0; Ack::LEN];
         let read = tokio::io::AsyncReadExt::read_exact(&mut self.stream, &mut bytes);
         let read = timeout(LONG, read).await.expect("nothing has come");
-        read.is_ok().then(|| Ack::from_bytes(bytes).unwrap())
+        read.ok()?;
+        let ack = Ack::from_bytes(bytes).unwrap();
+        self.left = ack.left;
+        Some(ack)
     }
 }
 

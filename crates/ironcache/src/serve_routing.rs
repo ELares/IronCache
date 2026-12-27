@@ -27,30 +27,13 @@ use std::time::Duration;
 /// ([`replication::may_read`]). `None` if the client has not said that this is good enough for it (`READONLY`).
 pub(crate) type MayRead<'a> = Option<&'a dyn Fn(u16) -> bool>;
 
-/// The HA-6 migration context the redirect needs that the static/WATCH paths do NOT: whether the
-/// connection set the one-shot `ASKING` flag, and a resolver telling whether a given CLIENT-VISIBLE
-/// key is PRESENT (and live) on the shard that OWNS it. The resolver is the only store-touching part
-/// of the redirect; the serve path supplies it, so [`cluster_redirect`] / [`redirect_for_keys`]
-/// stay pure functions over `(map, keys, ...)` plus this borrowed context. `None` (the static path,
-/// raft-without-migration, and the WATCH guard) makes the redirect byte-identical to pre-HA-6: the
-/// migration arms are reached ONLY when a slot is actually tagged MIGRATING/IMPORTING.
-///
-/// MULTI-SHARD EXACTNESS (COORDINATOR.md #107): the resolver is now EXACT on a multi-shard node. The
-/// keys of a migrating slot live on the shard that has the slot ([`route::Layout`]), which on a
-/// multi-shard node may be a SIBLING of the accept shard. The serve path pre-resolves any such
-/// non-home key on its owner shard via the coordinator presence hop ([`coordinator::presence_via`])
-/// and feeds the EXACT owner-shard answer here, so the source ASKs only for genuinely absent keys
-/// (no more spurious `-ASK` for a present sibling-shard key). With `shards == 1` every key is home,
-/// so the resolver is a pure local `contains_live` read -- byte-identical to before this fix.
+/// What the redirect has to know about slots that an operator moves by hand. There only are such slots in a cluster without
+/// Raft (`SlotMap::set_migrating`). The operator moves the keys there, too, so each of them is at one of the two nodes, and
+/// that one answers for it. With Raft the owner of a slot has all its keys until it has moved.
 pub(crate) struct MigrationCtx<'a> {
-    /// Whether the connection's one-shot `ASKING` flag is set for THIS command (consumed by the
-    /// caller after dispatch). Gates serving an IMPORTING slot locally. `pub(crate)` so the in-MULTI
-    /// queue-time redirect (`serve_txn_block::route_in_multi`) constructs the same ctx (#625).
+    /// Whether the client has sent `ASKING` just before this command, or before the `MULTI` of its transaction.
     pub(crate) asking: bool,
-    /// Resolve whether a CLIENT-VISIBLE key is present-and-live on the shard that OWNS it (the home
-    /// shard for a home key; a sibling shard's pre-resolved answer for a non-home key on a
-    /// multi-shard node). Used to decide ASK (all keys gone) vs serve (all present) vs TRYAGAIN
-    /// (mixed) on a MIGRATING slot.
+    /// Whether this node has this key: the shard that has its slot ([`route::Layout`]), whichever that is.
     pub(crate) key_present: &'a dyn Fn(&[u8]) -> bool,
 }
 
@@ -158,10 +141,7 @@ pub(crate) fn cluster_redirect(
 /// An EMPTY key sequence yields `None` (no routable key: the home handler errors properly); it
 /// cannot occur for a well-formed command but is handled defensively rather than indexing.
 ///
-/// HA-6: when `migration` is `Some`, the single resolved slot's MIGRATING / IMPORTING state is
-/// consulted AFTER CROSSSLOT but BEFORE the plain MOVED, producing `-ASK` / serve-locally /
-/// `-TRYAGAIN` per [`migration_decision`]. When `None` (static / WATCH path) the migration arm is
-/// skipped entirely and the result is byte-identical to pre-HA-6.
+/// With `migration`, a slot that is being moved by hand is another matter: [`migration_decision`].
 pub(crate) fn redirect_for_keys<'a, I>(
     map: &ironcache_cluster::SlotMap,
     keys: I,
@@ -184,10 +164,6 @@ where
             return Some(ironcache_protocol::ErrorReply::crossslot());
         }
     }
-    // HA-6: if the slot is mid-migration AND the caller supplied a migration context, the per-key
-    // cutover decision (ASK / serve / TRYAGAIN / IMPORTING-ASKING) replaces the plain MOVED. The
-    // function returns None to FALL THROUGH to the static decision below when the slot is not
-    // migrating, so the default path is unchanged.
     if let Some(mig) = migration {
         if let Some(decision) = migration_decision(map, first_slot, &key_vec, mig) {
             return decision.into_reply();
@@ -230,9 +206,7 @@ pub(crate) fn write_guardrail(
     (changes_data && !has_enough).then(ErrorReply::no_replicas)
 }
 
-/// The outcome of the HA-6 migration redirect decision for one slot's keys. Distinct from a bare
-/// `Option<ErrorReply>` so the "serve locally" outcome (None reply) is explicit and cannot be
-/// confused with "not migrating, fall through to the static decision".
+/// What to do with a command whose slot is being moved by hand.
 enum MigrationDecision {
     /// Serve the command locally (the keys are present here on a MIGRATING slot, or this is an
     /// IMPORTING slot with ASKING set). The redirect returns `None`.
@@ -254,36 +228,8 @@ impl MigrationDecision {
     }
 }
 
-/// THE HA-6 per-slot migration redirect decision (the heart of online slot migration). Returns
-/// `Some(decision)` when `slot` is mid-migration in a way that overrides the plain MOVED/serve, or
-/// `None` when the slot is NOT migrating (the caller falls through to the static MOVED/owns/replica
-/// decision, so the default path is byte-unchanged).
-///
-/// The decision table (real Redis Cluster semantics, adapted to the Raft-committed map):
-///
-/// - Slot is MIGRATING toward `dest` AND THIS node still OWNS it (the SOURCE side):
-///   * EVERY key is present locally -> Serve (the key has not migrated yet; serve it here).
-///   * EVERY key is absent locally -> `-ASK <slot> <dest>` (migrated already / never existed; the
-///     destination is where it lives now -- a ONE-TIME hint, NOT MOVED, ownership unchanged).
-///   * MIXED (some present, some absent; only possible for a multi-key command) -> `-TRYAGAIN`
-///     (cannot serve atomically on either side; the client retries as the migration converges).
-/// - Slot is IMPORTING from `src` AND THIS node does NOT yet own it (the DESTINATION side):
-///   * the connection set `ASKING` -> Serve (the migrated key has arrived; this is the second leg
-///     of the ASK redirect).
-///   * `ASKING` NOT set -> `None` (fall through to the static MOVED-to-owner: a client that lands
-///     here without ASKING is talking to the wrong node for a slot it does not own yet).
-/// - Any other combination (not migrating, or MIGRATING but this node does not own it, or IMPORTING
-///   but already owns it) -> `None` (fall through to the static decision).
-///
-/// SAFETY: this never grants ownership; it only decides WHERE a request is served DURING the
-/// migration window. Ownership transfers solely through the committed FLIP, after which the slot is
-/// no longer MIGRATING/IMPORTING (the FLIP clears it) and this returns `None` -> the source serves
-/// MOVED and the destination owns. So there is never a state where two nodes both serve a key as
-/// owner: the source serves only present keys (handing absent ones to dest via ASK), and the dest
-/// serves only under ASKING (or after it owns).
-/// The NON-HOME keys whose presence the HA-6 migration ASK decision must resolve on a SIBLING
-/// shard (COORDINATOR.md #107, the multi-shard exactness fix), each paired with its OWNER shard
-/// index, or `None` when no cross-shard presence resolution is needed (so the caller uses the
+/// The keys that another shard has to look up for [`migration_decision`] (COORDINATOR.md #107), each with the index of that
+/// shard, or `None` if there are none (so the caller uses the
 /// byte-identical LOCAL `contains_live` resolver). The fast `None` short-circuit keeps the
 /// `shards == 1` / default / hot path untouched.
 ///
@@ -365,6 +311,13 @@ pub(crate) fn xshard_presence_keys(
     }
 }
 
+/// What to do with a command whose keys are all in `slot`, while an operator moves that by hand. As in Redis. `None`: nobody
+/// does, so all that counts is who has the slot.
+///
+/// - The node that the slot leaves has it until the end. It serves a command if it has all the keys. If it has none of them,
+///   the client has to ask the other node this one time (`-ASK`). If it only has some, the client has to try again later
+///   (`-TRYAGAIN`).
+/// - The node to which it goes only serves a client that was sent there like that (`ASKING`).
 fn migration_decision(
     map: &ironcache_cluster::SlotMap,
     slot: u16,
@@ -465,7 +418,7 @@ pub(crate) fn moved_if_unowned(
     }
 }
 
-/// HA-6: consume the one-shot `ASKING` flag for THIS command and return whether it was set.
+/// Consume the one-shot `ASKING` flag for THIS command and return whether it was set.
 ///
 /// `ASKING` itself just SETS the flag (handled in the router) and must NOT consume the flag it is
 /// about to set, so for the `ASKING` command this returns `false` WITHOUT touching `conn.asking`.
@@ -490,7 +443,7 @@ pub(crate) fn consume_one_shot_asking(cmd_upper: &[u8], conn: &mut ConnState) ->
 /// A command that changes everything on a node, like `FLUSHALL`, belongs to no node in particular. A replica only
 /// refuses it: `-READONLY`.
 ///
-/// A node that can't tell whether it still has its slots ([`replication::is_down`]) refuses what it would have done:
+/// A node that can't tell whether it still has its slots ([`replication::is_uncertain`]) refuses what it would have done:
 /// `-CLUSTERDOWN`.
 ///
 /// `ctx.cluster` is `Some` ONLY when cluster mode is enabled AND a topology is configured, so a
@@ -509,12 +462,14 @@ pub(crate) async fn redirect_elsewhere(
     if map.is_replica() && whole_shard(cmd_upper, request) == Some(Access::Write) {
         return Some(ErrorReply::read_only());
     }
+    // This comes before the look at the slots. When it is over, the slot map says what has become of them.
+    let was_uncertain = replication::is_uncertain(ctx);
     let redirect = redirect_by_slots(here, map, conn, class, cmd_upper, request, asking).await;
-    if redirect.is_some() || !replication::is_down(ctx) {
+    if redirect.is_some() || !(was_uncertain || replication::is_uncertain(ctx)) {
         return redirect;
     }
     // The shard that runs the command says the same then. But a transaction should hear of it before it is complete.
-    let refusal = replication::check(ctx, || LockSet::of_all([request])).err()?;
+    let refusal = replication::check_slots(ctx, &LockSet::of_all([request])).err()?;
     Some(refusal.into_error())
 }
 
@@ -540,10 +495,10 @@ async fn redirect_by_slots(
         };
         return redirect_for_keys(map, keys, None, None, shard_owner_home(ctx, home));
     }
-    // HA-6 MULTI-SHARD EXACT PRESENCE (COORDINATOR.md #107): while a slot is on its way to another node,
-    // each key of it is served by the node that has it, so this node has to know which it has. A key may
-    // be on another shard; ask that shard before the decision, which cannot wait. This is a COLD path:
-    // `xshard_presence_keys` returns `None` unless a command is about such a slot.
+    // While an operator moves a slot by hand (COORDINATOR.md #107), each key of it is served by the node that
+    // has it, so this node has to know which it has. A key may be on another shard; ask that shard before the
+    // decision, which cannot wait. This is a COLD path: `xshard_presence_keys` returns `None` unless a command
+    // is about such a slot.
     let db = conn.db;
     let mut elsewhere: Vec<(Vec<u8>, bool)> = Vec::new();
     let layout = ctx.layout();

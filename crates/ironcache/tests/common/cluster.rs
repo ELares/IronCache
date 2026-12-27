@@ -116,7 +116,8 @@ pub async fn change(client: &mut Client, command: impl AsRef<str>) {
     );
 }
 
-/// How the node of this client sees the cluster, for example `0 has 0-100 102, 1 copies 0, 2 has nothing`.
+/// How the node of this client sees the cluster, for example `0 has 0-100 102, 1 copies 0, 2 has nothing`. If some of its
+/// own slots are about to move, or some of others come to it, that is there, too: `0 has 0-100 102 [100->-2]`.
 pub async fn view(client: &mut Client) -> String {
     let nodes = client.ask("CLUSTER NODES").await;
     let mut nodes: Vec<String> = super::others::lines(&nodes)
@@ -127,7 +128,13 @@ pub async fn view(client: &mut Client) -> String {
             let node = &words[0][..1];
             match (words[3], words.get(8..).unwrap_or_default()) {
                 ("-", []) => format!("{node} has nothing"),
-                ("-", slots) => format!("{node} has {}", slots.join(" ")),
+                ("-", slots) => {
+                    let short = slots.iter().map(|slot| match slot.strip_suffix(']') {
+                        Some(its) => format!("{}]", &its[..=its.len() - id(0).len()]),
+                        None => (*slot).to_owned(),
+                    });
+                    format!("{node} has {}", short.collect::<Vec<_>>().join(" "))
+                }
                 (primary, []) => format!("{node} copies {}", &primary[..1]),
                 (_, _) => format!("what is {line:?}?"),
             }

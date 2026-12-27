@@ -39,10 +39,10 @@ use crate::session::wait_for_all;
 
 /// So long the clients of the primary may have to wait until the replica has everything. It is the same in Redis. And so
 /// long it has time for that before they have to wait.
-const CATCH_UP: Duration = Duration::from_secs(5);
+pub(super) const CATCH_UP: Duration = Duration::from_secs(5);
 
 /// So long they may have to wait until the nodes have agreed. After that they hear that the cluster is down.
-const AGREEMENT: Duration = Duration::from_secs(2);
+pub(super) const AGREEMENT: Duration = Duration::from_secs(2);
 
 /// The replica waits for so long until it has the place, or knows why not.
 const LONGEST: Duration = Duration::from_secs(20);
@@ -116,7 +116,7 @@ impl<'a> Ready<'a> {
         }
 
         let hold = ctx.clients.hold_writes();
-        let hold = hold.ok_or("the primary is about to give its place to a replica already")?;
+        let hold = hold.ok_or("the primary holds up its clients for something else already")?;
         tracing::info!(
             replica = to,
             "ironcache: a replica is to have the place of this node, which holds up its clients until then"
@@ -431,7 +431,7 @@ pub(super) mod tests {
             while !self.replica.take_next().await {}
             let begun = begins(self).await;
             let replication = self.ctx.replication.as_ref().unwrap();
-            until(|| replication.is_waited_for(0, 0)).await;
+            until(|| replication.is_waited_for(0, 0, replication.now())).await;
             assert_eq!(self.client.ask("SET a 2").await, "+OK");
             assert_eq!(self.is_holding_up(), None);
             assert_eq!(self.replica.confirm().await, ["0 a"]);
@@ -640,7 +640,7 @@ pub(super) mod tests {
 
             // One at a time.
             let hold = ctx.clients.hold_writes().unwrap();
-            let why = "the primary is about to give its place to a replica already";
+            let why = "the primary holds up its clients for something else already";
             assert_eq!(says(ctx, REPLICA).await, why);
             assert_eq!(pair.is_holding_up(), Some("writes"));
             drop(hold);

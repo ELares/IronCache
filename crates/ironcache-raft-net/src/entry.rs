@@ -35,7 +35,7 @@ const CFG_ASSIGN_SLOTS: u8 = 3;
 const CFG_SET_CONFIG_EPOCH: u8 = 4;
 const CFG_ASSIGN_REPLICA: u8 = 5;
 const CFG_PROMOTE_REPLICA: u8 = 6;
-// HA-6 online slot migration: new discriminants continue from 7 (the next free value).
+// What each node once noted for itself about slots that were moving.
 const CFG_SET_SLOT_MIGRATING: u8 = 7;
 const CFG_SET_SLOT_IMPORTING: u8 = 8;
 const CFG_SET_SLOT_STABLE: u8 = 9;
@@ -50,6 +50,11 @@ const CFG_FORM: u8 = 13;
 const CFG_SERVES: u8 = 14;
 // Slots that nobody has.
 const CFG_ADD_SLOTS: u8 = 15;
+// Slots that are about to move, and slots that stay after all.
+const CFG_MOVE_SLOTS: u8 = 16;
+const CFG_KEEP_SLOTS: u8 = 17;
+// Slots that have moved.
+const CFG_HAND_OVER_SLOTS: u8 = 18;
 
 /// Append a [`LogEntry`]: its term, index, then its payload.
 pub(crate) fn put_entry(out: &mut Vec<u8>, entry: &LogEntry) {
@@ -151,49 +156,64 @@ fn put_slots(out: &mut Vec<u8>, slots: &[u16]) {
     }
 }
 
+/// What kind of command it is.
+fn kind_of(cmd: &ConfigCmd) -> u8 {
+    match cmd {
+        ConfigCmd::Form { .. } => CFG_FORM,
+        ConfigCmd::AddNode { .. } => CFG_ADD_NODE,
+        ConfigCmd::RemoveNode { .. } => CFG_REMOVE_NODE,
+        ConfigCmd::SetSlotOwner { .. } => CFG_SET_SLOT_OWNER,
+        ConfigCmd::AddSlots { .. } => CFG_ADD_SLOTS,
+        ConfigCmd::AssignSlots { .. } => CFG_ASSIGN_SLOTS,
+        ConfigCmd::UnassignSlots { .. } => CFG_UNASSIGN_SLOTS,
+        ConfigCmd::SetConfigEpoch(_) => CFG_SET_CONFIG_EPOCH,
+        ConfigCmd::SetPrimary { .. } => CFG_SET_PRIMARY,
+        ConfigCmd::FailOver { .. } => CFG_FAIL_OVER,
+        ConfigCmd::Serves { .. } => CFG_SERVES,
+        ConfigCmd::AssignReplica { .. } => CFG_ASSIGN_REPLICA,
+        ConfigCmd::PromoteReplica { .. } => CFG_PROMOTE_REPLICA,
+        ConfigCmd::MoveSlots { .. } => CFG_MOVE_SLOTS,
+        ConfigCmd::KeepSlots { .. } => CFG_KEEP_SLOTS,
+        ConfigCmd::HandOverSlots { .. } => CFG_HAND_OVER_SLOTS,
+        ConfigCmd::SetSlotMigrating { .. } => CFG_SET_SLOT_MIGRATING,
+        ConfigCmd::SetSlotImporting { .. } => CFG_SET_SLOT_IMPORTING,
+        ConfigCmd::SetSlotStable { .. } => CFG_SET_SLOT_STABLE,
+    }
+}
+
 /// Append a [`ConfigCmd`] led by its discriminant byte.
 fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
+    out.push(kind_of(cmd));
     match cmd {
-        ConfigCmd::Form { nodes } => {
-            out.push(CFG_FORM);
-            put_founding_nodes(out, nodes);
-        }
+        ConfigCmd::Form { nodes } => put_founding_nodes(out, nodes),
         ConfigCmd::AddNode { id, host, port } => {
-            out.push(CFG_ADD_NODE);
             put_str(out, id);
             put_str(out, host);
             put_u16(out, *port);
         }
-        ConfigCmd::RemoveNode { id } => {
-            out.push(CFG_REMOVE_NODE);
-            put_str(out, id);
-        }
-        ConfigCmd::SetSlotOwner { slot, node } => {
-            out.push(CFG_SET_SLOT_OWNER);
+        ConfigCmd::RemoveNode { id } => put_str(out, id),
+        ConfigCmd::SetSlotOwner { slot, node }
+        | ConfigCmd::SetSlotMigrating { slot, dest: node } => {
             put_u16(out, *slot);
             put_str(out, node);
         }
-        ConfigCmd::AddSlots { node, slots } => {
-            out.push(CFG_ADD_SLOTS);
+        ConfigCmd::AddSlots { node, slots }
+        | ConfigCmd::AssignSlots { node, slots }
+        | ConfigCmd::AssignReplica { node, slots } => {
             put_str(out, node);
             put_slots(out, slots);
         }
-        ConfigCmd::AssignSlots { node, slots } => {
-            out.push(CFG_ASSIGN_SLOTS);
-            put_str(out, node);
+        ConfigCmd::PromoteReplica { slots, new_primary } => {
+            // Here the slots come first.
+            put_slots(out, slots);
+            put_str(out, new_primary);
+        }
+        // Without a node: every node does the same with the same slots.
+        ConfigCmd::UnassignSlots { slots } | ConfigCmd::KeepSlots { slots } => {
             put_slots(out, slots);
         }
-        ConfigCmd::UnassignSlots { slots } => {
-            // Without a node: every node clears the same slots.
-            out.push(CFG_UNASSIGN_SLOTS);
-            put_slots(out, slots);
-        }
-        ConfigCmd::SetConfigEpoch(epoch) => {
-            out.push(CFG_SET_CONFIG_EPOCH);
-            put_u64(out, *epoch);
-        }
+        ConfigCmd::SetConfigEpoch(epoch) => put_u64(out, *epoch),
         ConfigCmd::SetPrimary { node, primary } => {
-            out.push(CFG_SET_PRIMARY);
             put_str(out, node);
             put_str(out, primary);
         }
@@ -203,7 +223,6 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             run,
             on_its_own,
         } => {
-            out.push(CFG_FAIL_OVER);
             put_str(out, from);
             put_str(out, to);
             out.push(u8::from(run.is_some()));
@@ -217,43 +236,37 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             run,
             patience,
         } => {
-            out.push(CFG_SERVES);
             put_str(out, node);
             put_u64(out, *run);
             put_u64(out, *patience);
         }
-        ConfigCmd::AssignReplica { node, slots } => {
-            out.push(CFG_ASSIGN_REPLICA);
-            put_str(out, node);
+        ConfigCmd::MoveSlots { slots, from, to } => {
             put_slots(out, slots);
+            out.push(u8::from(from.is_some()));
+            if let Some(from) = from {
+                put_str(out, from);
+            }
+            put_str(out, to);
         }
-        ConfigCmd::PromoteReplica { slots, new_primary } => {
-            // Here the slots come first.
-            out.push(CFG_PROMOTE_REPLICA);
+        ConfigCmd::HandOverSlots {
+            slots,
+            from,
+            to,
+            run,
+            as_of,
+        } => {
             put_slots(out, slots);
-            put_str(out, new_primary);
-        }
-        ConfigCmd::SetSlotMigrating { slot, dest } => {
-            // HA-6: a single slot + the dest node id (slot-then-node, matching the variant's field
-            // order); a distinct discriminant keeps it unambiguous on the wire + in the log.
-            out.push(CFG_SET_SLOT_MIGRATING);
-            put_u16(out, *slot);
-            put_str(out, dest);
+            put_str(out, from);
+            put_str(out, to);
+            put_u64(out, *run);
+            put_u64(out, *as_of);
         }
         ConfigCmd::SetSlotImporting { slot, src, dest } => {
-            // HA-6: a single slot + the src node id + the dest node id (slot-then-src-then-dest,
-            // matching the variant's field order). The discriminant is UNCHANGED; the `dest` field
-            // is appended, so the decoder reads src then dest in the same order.
-            out.push(CFG_SET_SLOT_IMPORTING);
             put_u16(out, *slot);
             put_str(out, src);
             put_str(out, dest);
         }
-        ConfigCmd::SetSlotStable { slot } => {
-            // HA-6: just the slot (clears its migration state).
-            out.push(CFG_SET_SLOT_STABLE);
-            put_u16(out, *slot);
-        }
+        ConfigCmd::SetSlotStable { slot } => put_u16(out, *slot),
     }
 }
 
@@ -496,13 +509,30 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
             slots: get_slots(cur)?,
             new_primary: cur.string()?,
         }),
+        CFG_MOVE_SLOTS => Some(ConfigCmd::MoveSlots {
+            slots: get_slots(cur)?,
+            from: if cur.bool()? {
+                Some(cur.string()?)
+            } else {
+                None
+            },
+            to: cur.string()?,
+        }),
+        CFG_KEEP_SLOTS => Some(ConfigCmd::KeepSlots {
+            slots: get_slots(cur)?,
+        }),
+        CFG_HAND_OVER_SLOTS => Some(ConfigCmd::HandOverSlots {
+            slots: get_slots(cur)?,
+            from: cur.string()?,
+            to: cur.string()?,
+            run: cur.u64()?,
+            as_of: cur.u64()?,
+        }),
         CFG_SET_SLOT_MIGRATING => Some(ConfigCmd::SetSlotMigrating {
             slot: cur.u16()?,
             dest: cur.string()?,
         }),
         CFG_SET_SLOT_IMPORTING => Some(ConfigCmd::SetSlotImporting {
-            // Read in WIRE order: slot, then src, then the appended dest. The struct-literal field
-            // order here matches the encode order so the cursor reads sequentially correct.
             slot: cur.u16()?,
             src: cur.string()?,
             dest: cur.string()?,
@@ -763,6 +793,42 @@ pub(crate) mod tests {
                     slots: vec![0, 1, 8192, 16_383],
                 }),
             },
+            LogEntry {
+                term: 12,
+                index: 35,
+                payload: EntryPayload::Config(ConfigCmd::MoveSlots {
+                    slots: vec![16_383, 0, 77],
+                    from: Some("d".repeat(40)),
+                    to: "e".repeat(40),
+                }),
+            },
+            LogEntry {
+                term: 12,
+                index: 36,
+                payload: EntryPayload::Config(ConfigCmd::MoveSlots {
+                    slots: vec![],
+                    from: None,
+                    to: "f".repeat(40),
+                }),
+            },
+            LogEntry {
+                term: 12,
+                index: 37,
+                payload: EntryPayload::Config(ConfigCmd::KeepSlots {
+                    slots: vec![77, 16_383],
+                }),
+            },
+            LogEntry {
+                term: 12,
+                index: 38,
+                payload: EntryPayload::Config(ConfigCmd::HandOverSlots {
+                    slots: vec![8192, 1],
+                    from: "0".repeat(40),
+                    to: "1".repeat(40),
+                    run: 0x1122_3344_5566_7788,
+                    as_of: 3,
+                }),
+            },
         ]
     }
 
@@ -798,6 +864,8 @@ pub(crate) mod tests {
             (31, 1817, 0x2efa_d382),
             (33, 2006, 0x2e66_bcab),
             (34, 2088, 0xd2cc_b71d),
+            (37, 2322, 0xa975_341d),
+            (38, 2464, 0xfde2_3a33),
         ]
         .into_iter()
         .peekable();

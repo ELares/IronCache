@@ -117,7 +117,7 @@ pub(crate) use serve_cluster_cmd::{just_changed, try_raft_cluster_mutator};
 // (via `use super::*`), so their re-exports are `#[cfg(test)]` (mirrors the serve_shard_state /
 // serve_signal test-only re-exports).
 #[cfg(test)]
-pub(crate) use serve_cluster_cmd::{build_failover, build_flushslots, rebalance_apply_cmds};
+pub(crate) use serve_cluster_cmd::{build_failover, build_flushslots, moves_to_balance};
 // #625: the serve-layer Pub/Sub command handlers. `pub(crate)` re-export of the entrypoints so
 // route_and_dispatch (interception), the transactions (the handlers of what they may contain) + the
 // connection close path resolve them unchanged.

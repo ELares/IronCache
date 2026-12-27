@@ -497,6 +497,11 @@ forgets what was decided since, and a node that still knows it does not follow t
 - If you have to go back, stop all nodes, and start all of them with the older version and with these copies. What
   clients have written since is not in them.
 
+**Moves of slots have to be complete before that**, whichever way it is done: `CLUSTER SETSLOT <slot> NODE <id>` for each
+slot that is on its way (`migrations` in the `/topology` of a node). The older versions send clients on to the new node
+of such a slot (`-ASK`), so some of its keys are only there. This version begins every move with a new copy of
+what the owner of the slot has, and removes whatever else the new node has in this slot.
+
 Some of what scripts and settings may count on is now as in Redis:
 
 - `INFO replication` says `role:slave` on a replica (before: `role:replica`). `master_link_status:up`
@@ -511,6 +516,11 @@ Some of what scripts and settings may count on is now as in Redis:
 - `CLUSTER ADDSLOTS` and `ADDSLOTSRANGE` refuse slots that another node has (`-ERR Slot 5 is already busy`).
   They took them away from it before, and its keys in there could not be reached any more. `CLUSTER SETSLOT`
   refuses an id that no node has. It said `OK` before, and did nothing.
+- `CLUSTER SETSLOT <slot> MIGRATING <id>` or `IMPORTING <id>` is enough to move a slot to another node. Those who send
+  both can go on doing so. The owner serves all keys of the slot until that node has everything, and there is no `-ASK`
+  any more. Then it gives the slot away by itself. `CLUSTER SETSLOT <slot> NODE <id>` waits for that, and moves the slot
+  with its keys also if nobody has begun with that before. It gave the slot away at once, and keys that were not there yet
+  could not be reached any more.
 - A replica refuses `FLUSHALL` and `FLUSHDB` with `-READONLY`, and `WAIT` with an error. While it does not
   have everything yet, it refuses `SAVE` and `BGSAVE` with `-LOADING`.
 

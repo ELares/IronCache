@@ -358,7 +358,7 @@ mod tests {
             assert_eq!(pair.client.ask("SET a 1").await, "+OK");
             let stops = stops(pair);
             let replication = pair.ctx.replication.clone().unwrap();
-            until(|| replication.is_waited_for(0, 0)).await;
+            until(|| replication.is_waited_for(0, 0, replication.now())).await;
             pair.replica = Target::new(&pair.ctx, 0, 1);
             is_over(stops).await;
             assert_eq!(proposed(pair), 0);

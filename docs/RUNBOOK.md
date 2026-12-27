@@ -346,8 +346,8 @@ leading token, so the spelling is fixed. The catalog lives in
 | Wire line | Means | Check / fix |
 |-----------|-------|-------------|
 | `-MOVED <slot> <ip:port>` | The key's slot is permanently owned by another node; the client should refresh its slot map and retry at the address. | Normal in cluster mode. A MOVED STORM (constant redirects) means a stale client slot cache or an unstable map -- see [Cluster MOVED storm](#cluster-moved-storm). |
-| `-ASK <slot> <ip:port>` | Transient migration redirect: the key already moved to the destination while the slot is migrating. Client sends `ASKING` then the command once to the destination. | Expected during an online slot migration; transient. |
-| `-TRYAGAIN Multiple keys request during rehashing of slot` | A multi-key command hit a migrating slot whose keys are split across source and destination. | Transient; the client retries as the migration converges. |
+| `-ASK <slot> <ip:port>` | Only in a cluster without Raft (`cluster_mode = "static"`), where an operator moves the keys of a slot by hand: the key is at the other node already. The client sends `ASKING`, and then the command once to that node. With Raft, the owner of a slot has all its keys until it has moved. | Expected until all keys are there and `CLUSTER SETSLOT <slot> NODE <id>` was sent to all nodes. |
+| `-TRYAGAIN Multiple keys request during rehashing of slot` | As with `-ASK`, only without Raft: one node has some of the keys, and the other node the rest. | The client tries again until all of them are in one place. |
 | `-CROSSSLOT Keys in request don't hash to the same slot` | A multi-key command's keys do not all hash to one slot (cluster mode). | Application must group keys with hash tags `{...}` so multi-key ops stay in one slot. |
 | `-CLUSTERDOWN Hash slot not served` | The addressed slot has no owner, as far as this node knows. | From one node only (raft mode): it has just started, or cannot reach the others; look at its `/readyz`. From all nodes: the slot map has a gap, see `CLUSTER SLOTS` / `CLUSTER INFO`; `CLUSTER ADDSLOTS` gives the slots to a node. |
 | `-CLUSTERDOWN NOTLEADER <message>` | Raft mode: a change of the cluster was not confirmed. Nobody has led the cluster for 3 seconds, or the leader was lost just now. | It may have been made all the same, so look at `CLUSTER NODES` before you send it again. If it goes on, see [Lost raft quorum](#lost-raft-quorum-no-leader). |
@@ -357,6 +357,7 @@ leading token, so the spelling is fixed. The catalog lives in
 | `-ERR CLUSTER FAILOVER refused: the primary does not answer: <why>. ...` | Only the primary can see to it that nothing is lost, and the replica can't reach it (port + 20000). | If it is there, look at the network between the two, and at the log of the replica. If it is gone, see [A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place). |
 | `-ERR CLUSTER FAILOVER refused by the primary: <why>` | The primary keeps its place, and goes on as before. The reason is in its log, too. | `the replica has not caught up within 5s`: it is too slow for what clients write, or takes nothing at the moment. Try again later. The other reasons say what to wait for. |
 | `-CLUSTERDOWN The primary was asked to hand over, but it is not certain yet what has come of that. ...` | The connection with the primary broke at that moment, or the nodes have not agreed yet. | The replica may still get the place, so look at `CLUSTER NODES` before you try again. |
+| `-CLUSTERDOWN Hash slot <slot> is still on its way to node <id>, ...` | `CLUSTER SETSLOT <slot> NODE <id>` waits for 10 seconds until the slot is there with all its keys. | It goes on without the command, so look at `CLUSTER NODES` later. If the slot does not arrive, see [Slots do not arrive at their new node](#slots-do-not-arrive-at-their-new-node). |
 | `-ERR This instance has cluster support disabled` | A CLUSTER mutator (MEET/ADDSLOTS/SETSLOT/...) was run on a `cluster-enabled no` node. | Expected on a standalone node; the CLUSTER introspection verbs still work. |
 
 ### Internal degradation
@@ -587,6 +588,15 @@ indexed below with the file that emits them. Message text is verbatim.
     lost its majority or its leader at that moment, see [Lost raft quorum](#lost-raft-quorum-no-leader).
 - WARN `ironcache: somebody wants this replica to take the place of its primary, whatever it lacks (CLUSTER FAILOVER
   FORCE)` (fields `primary`; `has`: what it goes on with) -> somebody has sent this command. Everything else is lost.
+- INFO `ironcache: slots of this node have moved to another one, which has everything that was in them` (fields `to`; `slots`:
+  how many; `held_up`: how long the clients of this node had to wait) -> a move is complete.
+- WARN `ironcache: another node does not get the slots yet that are about to move there from this one. This node goes on with
+  them, and tries it again` (fields `to`, `why`) -> it says so again only if the reason changes. See
+  [Slots do not arrive at their new node](#slots-do-not-arrive-at-their-new-node).
+- WARN `ironcache: some slots were to move to another node now, but the others do not say whether they agree. Until they do,
+  this node refuses all commands about them` (fields `to`, `slots`) -> clients get `-CLUSTERDOWN The cluster is down` for these
+  slots, and only for these. The cluster has lost its majority or its leader at that moment, see
+  [Lost raft quorum](#lost-raft-quorum-no-leader).
 - WARN `ironcache: this primary has no contact with the majority of the cluster, so it refuses all commands about its
   keys, and one of its replicas may take its place` -> clients get `-CLUSTERDOWN The cluster is down`. See
   [Lost raft quorum](#lost-raft-quorum-no-leader). Later INFO `ironcache: this node has contact with the majority of the
@@ -746,13 +756,27 @@ Symptom: clients see constant `-MOVED <slot> <ip:port>` redirects and throughput
    client is not caching the map, or the map is changing under it.
 2. `CLUSTER SLOTS` / `CLUSTER NODES` (or `GET /topology`) on each node -- confirm they agree
    on ownership.
-3. If ownership is unstable (a migration or a leadership flap), let it converge; `-ASK` /
-   `-TRYAGAIN` during a migration are expected and transient.
+3. If ownership is changing (slots are being moved, or replicas take over), let it come to an end.
+   Each change costs every client one MOVED.
 4. If a slot is unowned you will see `-CLUSTERDOWN Hash slot not served` -- the map has a
    gap, or the node has just started and does not know the map yet.
 5. `-CLUSTERDOWN The cluster is down` comes from a primary with replicas that does not hear from
    the majority of the nodes: see [Lost raft quorum](#lost-raft-quorum-no-leader). For a moment it also comes from one that
-   is just being replaced after a failure, or that has just become a primary.
+   is just being replaced after a failure, or that has just become a primary. If a node only says it about some of its slots,
+   these were about to move to another node when the majority was lost.
+
+### Slots do not arrive at their new node
+Symptom: `CLUSTER NODES` on their owner still shows slots on their way to another node (`[5->-<id>]` at the end of its own line)
+long after `CLUSTER REBALANCE APPLY` or `CLUSTER SETSLOT`. The owner goes on with them, so nothing is lost, and there is time.
+1. Look at the log of the new node. `ironcache: this shard can't copy from the other node now, and tries again` says why it gets
+   nothing. Mostly it can't reach the replication port of the owner (its port + 20000).
+2. If it does copy, large slots take their time. `CLUSTER COUNTKEYSINSLOT <slot>` on both nodes shows how far it is.
+3. Look at the log of the owner. `ironcache: another node does not get the slots yet ...` says what has gone wrong at the end.
+   With `it has not caught up within 5s` or `it still lacked something after ... without new writes`, the new node is too slow
+   for what clients write, or takes nothing at the moment. The owner tries it again by itself.
+4. If the owner is gone for good, and has no replica, its slots can't move any more, and their keys are lost. `CLUSTER
+   DELSLOTSRANGE` takes the slots away from it, and `CLUSTER ADDSLOTSRANGE` at another node gives them to that one.
+5. `CLUSTER SETSLOT <slot> STABLE` calls a move off.
 
 ### A primary is gone, and no replica takes its place
 Symptom: clients can't reach the owner of some slots. `CLUSTER NODES` on the others still names it with these slots, although

@@ -946,13 +946,27 @@ raft quorum" in [docs/RUNBOOK.md](docs/RUNBOOK.md#lost-raft-quorum-no-leader).
 
 **Moving slots after growth**: `CLUSTER REBALANCE` (or `... DRYRUN`) prints the
 read-only per-node plan (`current_slots` / `target_slots` / `slots_to_move`).
-`CLUSTER REBALANCE APPLY` (raft mode only) ARMS up to 128 moves per call as
-committed MIGRATING + IMPORTING pairs, which auto-copies each slot's keys to the
-destination; it deliberately does NOT flip ownership. Finalize each slot with
-`CLUSTER SETSLOT <slot> NODE <dest-id>` once `CLUSTER COUNTKEYSINSLOT <slot>` on
-the destination shows it caught up, then re-run APPLY for the next batch
-(idempotent and resumable; clients see standard `-ASK` redirects during the move,
-which `redis-cli -c` and real cluster clients follow).
+`CLUSTER REBALANCE APPLY` (raft mode only) begins up to 128 moves per call, and the nodes do the
+rest. The new node of a slot copies its keys, and then everything that changes in them, while the old
+one serves them as before. As soon as the new node has everything, the old one gives it the slot. For
+that, all clients of the old node wait for a moment, usually some milliseconds, and whoever wants something of the
+slot is sent on (`-MOVED`). Everything that was confirmed to them is there. Run APPLY again for
+the next slots when no more are on their way.
+
+`CLUSTER SETSLOT <slot> MIGRATING <dest-id>` moves a single slot in the same way. Any node can get this
+command, and it answers at once. `CLUSTER SETSLOT <slot> NODE <dest-id>` does the same, but answers when the
+slot is there. If that takes longer than 10 seconds, it says so with an error, and the slot is still on
+its way. `CLUSTER SETSLOT <slot> STABLE` calls a move off, and the new node removes what it has copied.
+`CLUSTER NODES` shows the moves of the node that you ask, at the end of its own line: `[5->-<id>]` for a slot
+that is about to move to that node, and `[5-<-<id>]` for one that is about to come from it.
+
+- If slots do not arrive, the log of the new node says why it can't copy them, and the log of the old node
+  why it does not give them away. Until then the old one goes on with them.
+- The new node has the keys only in its memory at first, like everything that clients write. A replica or a
+  snapshot (`BGSAVE`) keeps them if it crashes.
+- A node that is gone for good can't give its slots away. If it had no replica,
+  `CLUSTER DELSLOTSRANGE` takes them away from it, and `CLUSTER ADDSLOTSRANGE` at another node gives them
+  to that one, without their keys.
 
 ---
 

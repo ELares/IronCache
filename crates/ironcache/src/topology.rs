@@ -198,41 +198,28 @@ pub fn render_topology_json(handle: &TopologyHandle, raft: Option<&RaftHandle>) 
     o
 }
 
-/// Render the `,"migrations":[...]` array into the cluster object (#354): one entry per slot that is
-/// currently MIGRATING out of or IMPORTING into this node, with its peer id + endpoint, so the
-/// console can detect a migration and refresh faster. Empty in standalone / when nothing is
-/// migrating. O(slots) on the rare `/topology` read: the per-slot `migration_state` pre-check is a
-/// relaxed atomic load (the node lock is taken ONLY for the few actively-migrating slots), so the hot
-/// `owns()` path and the default static answer are untouched.
+/// Render the `,"migrations":[...]` array into the cluster object (#354): one entry per slot that is about to leave this
+/// node ("migrating") or to come to it ("importing"), with the id and the address of the other node. As long as there is
+/// one, the console looks more often.
 fn render_migrations(o: &mut String, h: &TopologyHandle) {
     use core::fmt::Write as _;
     o.push_str(",\"migrations\":[");
-    let Some(map) = h.cluster.as_ref() else {
-        o.push(']');
-        return;
-    };
-    let mut first = true;
-    for slot in 0..=CLUSTER_SLOTS_MAX {
-        let state = match map.migration_state(slot) {
-            ironcache_cluster::MigrationState::Migrating => "migrating",
-            ironcache_cluster::MigrationState::Importing => "importing",
-            ironcache_cluster::MigrationState::None => continue,
-        };
-        if !first {
+    let moves = h.cluster.as_ref().map(|map| map.own_moves());
+    for (i, its) in moves.iter().flatten().enumerate() {
+        if i > 0 {
             o.push(',');
         }
-        first = false;
-        let _ = write!(o, "{{\"slot\":{slot},\"state\":\"{state}\"");
-        if let Some(id) = map.migration_peer_id(slot) {
-            o.push_str(",\"peer_id\":");
-            json_str(o, &id);
-        }
-        if let Some((host, port)) = map.migration_peer_endpoint(slot) {
-            o.push_str(",\"peer_host\":");
-            json_str(o, &host);
-            let _ = write!(o, ",\"peer_port\":{port}");
-        }
-        o.push('}');
+        let state = if its.is_arriving {
+            "importing"
+        } else {
+            "migrating"
+        };
+        let slot = its.slot;
+        let _ = write!(o, "{{\"slot\":{slot},\"state\":\"{state}\",\"peer_id\":");
+        json_str(o, &its.other.id);
+        o.push_str(",\"peer_host\":");
+        json_str(o, &its.other.host);
+        let _ = write!(o, ",\"peer_port\":{}}}", its.other.port);
     }
     o.push(']');
 }
@@ -366,87 +353,26 @@ pub(crate) mod tests {
         shows("down");
     }
 
-    /// #354: a slot actively migrating out of this node appears in the `migrations` array with its
-    /// state + peer, so the console can detect the migration. A non-migrating cluster reports `[]`.
+    /// #354: this is how the console hears of them.
     #[test]
-    fn topology_reports_actively_migrating_slots() {
-        let self_id = "1111111111111111111111111111111111111111";
-        let dest_id = "2222222222222222222222222222222222222222";
-        let map = ironcache_cluster::SlotMap::build(
-            vec![
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: self_id.into(),
-                        host: "10.0.0.1".into(),
-                        port: 7001,
-                    },
-                    vec![[0, 16383]],
-                ),
-                (
-                    ironcache_cluster::NodeEntry {
-                        id: dest_id.into(),
-                        host: "10.0.0.2".into(),
-                        port: 7002,
-                    },
-                    vec![],
-                ),
-            ],
-            self_id,
-        )
-        .unwrap();
-        // Idle: the migrations array is empty.
-        let h0 = TopologyHandle {
-            node_id: self_id,
-            cluster_enabled: true,
-            raft_mode: false,
-            tcp_port: 7001,
-            shards: 1,
-            cluster: Some(Arc::new(
-                ironcache_cluster::SlotMap::build(
-                    vec![(
-                        ironcache_cluster::NodeEntry {
-                            id: self_id.into(),
-                            host: "10.0.0.1".into(),
-                            port: 7001,
-                        },
-                        vec![[0, 16383]],
-                    )],
-                    self_id,
-                )
-                .unwrap(),
-            )),
-            replication: None,
+    fn topology_shows_slots_that_are_about_to_move() {
+        let ctx = one_of_two(PRIMARY);
+        let h = handle_of(&ctx);
+        let shows = |moves: &str| {
+            let json = render_topology_json(&h, None);
+            let expected = format!("\"migrations\":[{moves}]");
+            assert!(json.contains(&expected), "{json}");
         };
-        assert!(
-            render_topology_json(&h0, None).contains("\"migrations\":[]"),
-            "an idle cluster reports no migrations"
-        );
-
-        // Mark slot 42 MIGRATING toward dest, then it shows up.
-        map.set_migrating(42, dest_id).expect("set_migrating");
-        let h = TopologyHandle {
-            node_id: self_id,
-            cluster_enabled: true,
-            raft_mode: false,
-            tcp_port: 7001,
-            shards: 1,
-            cluster: Some(Arc::new(map)),
-            replication: None,
-        };
-        let json = render_topology_json(&h, None);
-        assert!(
-            json.contains("\"migrations\":[{\"slot\":42,\"state\":\"migrating\""),
-            "{json}"
-        );
-        assert!(
-            json.contains("\"peer_id\":\"2222222222222222222222222222222222222222\""),
-            "{json}"
-        );
-        assert_eq!(
-            json.matches('{').count(),
-            json.matches('}').count(),
-            "{json}"
-        );
+        shows("");
+        let map = ctx.cluster.as_ref().unwrap();
+        map.give_slots(&[42], REPLICA).unwrap();
+        map.move_slots(&[42], None, PRIMARY).unwrap();
+        map.move_slots(&[7], None, REPLICA).unwrap();
+        let other =
+            format!("\"peer_id\":\"{REPLICA}\",\"peer_host\":\"10.0.0.5\",\"peer_port\":7005");
+        shows(&format!(
+            "{{\"slot\":7,\"state\":\"migrating\",{other}}},{{\"slot\":42,\"state\":\"importing\",{other}}}"
+        ));
     }
 
     #[test]

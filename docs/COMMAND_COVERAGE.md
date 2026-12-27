@@ -97,8 +97,14 @@ HISTOGRAM`, `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an em
   time is up are told when the hash is written to the next time
   ([CLIENT_TRACKING.md](design/CLIENT_TRACKING.md)).
 - **Cluster routing.** In cluster mode, keyed commands hash to one of 16384 CRC16 slots and route
-  with `-MOVED` / `-ASK` exactly like Redis Cluster; a multi-key command that spans slots is
-  rejected with `CROSSSLOT`.
+  with `-MOVED` like Redis Cluster; a multi-key command that spans slots is
+  rejected with `CROSSSLOT`. With Raft there is no `-ASK` and no `-TRYAGAIN`: while a slot moves to
+  another node, its owner has all its keys, and that node copies them. So `ASKING` has no effect, and one
+  command is enough to move a slot with its keys: `CLUSTER SETSLOT <slot> MIGRATING <id>` sent to any node, or
+  `IMPORTING <id>` sent to the destination. When that one has everything, the owner gives the slot away by
+  itself. `CLUSTER SETSLOT <slot> NODE <id>` does the same, and answers when the slot is there, or with an error
+  after 10 seconds, while the slot is still on its way. When a slot has moved, a client that waits for one of its
+  keys (`BLPOP`) gets `-MOVED`, and a transaction with a watched key in it is not executed.
 - **Commands that change a cluster with Raft** are sent to one node, and all nodes hear of it. If the reply is
   `-CLUSTERDOWN`, it is not certain whether it has happened. Then the same command can be sent again: a
   `CLUSTER ADDSLOTS`, for example, may name slots that the node has already, unlike in Redis.

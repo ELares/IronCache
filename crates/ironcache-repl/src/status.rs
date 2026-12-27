@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! How far the copies of a node are: those that its replicas have, and the one that it has of its primary.
+//! How far the copies of a node are: those that its replicas have, and the one that it has of its primary. And those that
+//! other nodes make of slots that are about to move there.
 //!
 //! The tasks that do the copying write it. `INFO`, `WAIT`, `min-replicas-to-write`, the reads on a replica
 //! and the failover look at it, from every thread.
@@ -11,6 +12,7 @@
 //! **Time.** A copy is as old as the last moment at which nothing was missing. All times are those of one
 //! clock ([`Replication::now`]).
 
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -22,6 +24,7 @@ use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 
 use crate::pairing::{Pairing, Pairs};
+use crate::wire::SlotSet;
 
 /// Everything that a node had at one moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +72,11 @@ pub struct PairCopy {
 /// In milliseconds, and one more, so that 0 is no time.
 fn to_time(at: Monotonic) -> u64 {
     at.as_millis().saturating_add(1)
+}
+
+/// The same for somebody who asks again as soon as there is an answer. There may be many of them in a millisecond.
+fn to_exact_time(at: Monotonic) -> u64 {
+    u64::try_from(at.since_origin().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn time_since(time: &AtomicU64, now: Monotonic) -> Option<Duration> {
@@ -316,6 +324,73 @@ impl Drop for Link {
     }
 }
 
+/// How far a shard of another node is with its copy of slots that are about to move there. Unlike a replica, that one does
+/// not count for anybody who waits for replicas.
+#[derive(Debug)]
+pub struct SlotCopy {
+    /// The id of the other node.
+    node: Box<str>,
+    /// All slots that its shard copies, also those that other shards of this node have.
+    slots: SlotSet,
+    /// The copy is good for moves with numbers up to this one.
+    as_of: u64,
+    pairing: Pairing,
+    /// The shard of this node and that of the other one.
+    shards: (u32, u32),
+    copy: PairCopy,
+    /// When it had everything for the last time ([`to_exact_time`]).
+    said_at: AtomicU64,
+    /// As far as the other node has said, so many of `slots` are still about to move there.
+    left: AtomicU32,
+}
+
+impl SlotCopy {
+    /// The other shard has everything that had changed up to `position`, which was the last change at the time `at`.
+    pub fn complete(&self, position: u64, at: Monotonic) {
+        self.copy.complete(position, at);
+        self.said_at.store(to_exact_time(at), Ordering::Release);
+    }
+
+    /// The other node has said how many of these slots are still about to move there.
+    pub fn set_left(&self, left: u32) {
+        self.left.store(left, Ordering::Release);
+    }
+
+    /// Whether it is good for the slot `slot`, if that is about to move since the change `since`.
+    fn is_for(&self, slot: u16, since: u64) -> bool {
+        self.slots.has(slot) && since <= self.as_of
+    }
+
+    /// Whether these two shards have the keys of `slot`, too.
+    fn has(&self, slot: u16, since: u64) -> bool {
+        self.is_for(slot, since) && self.pairing.of_slot(slot) == self.shards
+    }
+}
+
+/// Another node copies some slots as long as this is there.
+#[derive(Debug)]
+pub struct SlotLink {
+    replication: Arc<Replication>,
+    copy: Arc<SlotCopy>,
+}
+
+impl Deref for SlotLink {
+    type Target = SlotCopy;
+
+    fn deref(&self) -> &SlotCopy {
+        &self.copy
+    }
+}
+
+impl Drop for SlotLink {
+    fn drop(&mut self) {
+        let mut copies = lock(&self.replication.slot_copies);
+        copies.retain(|copy| !Arc::ptr_eq(copy, &self.copy));
+        drop(copies);
+        self.replication.tell_waiting();
+    }
+}
+
 /// The copy that a node has of its primary.
 #[derive(Debug)]
 struct Own {
@@ -349,6 +424,8 @@ pub struct Replication {
     beat: AtomicU64,
     /// The copies of the replicas that have a connection. Whoever makes a [`Link`] of any kind has this lock.
     replicas: Mutex<Vec<Arc<NodeCopy>>>,
+    /// The copies of slots that are about to move away, as far as there is a connection.
+    slot_copies: Mutex<Vec<Arc<SlotCopy>>>,
     /// The copy that this node has, or had in an earlier role. Every read on a replica looks at it.
     own: ArcSwapOption<Own>,
     /// See [`Self::begun`].
@@ -357,12 +434,18 @@ pub struct Replication {
     good_replicas: AtomicUsize,
     /// See [`Self::hand_over`].
     handed_over: ArcSwapOption<HandedOver>,
+    /// See [`Self::unsettle`].
+    unsettled: ArcSwapOption<SlotSet>,
+    /// Whether there are any. Every command asks this.
+    has_unsettled: AtomicBool,
     /// How many there are who want this node to stop ([`Self::leave`]).
     leaving: AtomicUsize,
     /// How many clients wait in [`Self::wait_for_acks`].
     waiting: AtomicUsize,
     /// They wait for all changes up to this one, or an earlier one, for each shard.
     waited_for: Box<[AtomicU64]>,
+    /// Somebody only counts on what others have said after this time ([`to_exact_time`]).
+    asked_at: AtomicU64,
     /// Another client waits.
     hurry: Notify,
     /// A replica has got something.
@@ -379,13 +462,17 @@ impl Replication {
             heads: (0..shards).map(|_| OnceLock::new()).collect(),
             beat: AtomicU64::new(0),
             replicas: Mutex::default(),
+            slot_copies: Mutex::default(),
             own: ArcSwapOption::empty(),
             begun: AtomicU64::new(0),
             good_replicas: AtomicUsize::new(NOT_COUNTED),
             handed_over: ArcSwapOption::empty(),
+            unsettled: ArcSwapOption::empty(),
+            has_unsettled: AtomicBool::new(false),
             leaving: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             waited_for: (0..shards).map(|_| AtomicU64::new(0)).collect(),
+            asked_at: AtomicU64::new(0),
             hurry: Notify::new(),
             acked: Notify::new(),
         }
@@ -514,6 +601,75 @@ impl Replication {
         }
     }
 
+    /// The shard `target` of the node `node` has connected with the shard `source` of this node, to copy these slots. They
+    /// are about to move there, in moves with numbers up to `as_of`.
+    #[must_use]
+    pub fn link_to_destination(
+        self: &Arc<Self>,
+        node: &str,
+        pairing: Pairing,
+        shards: (u32, u32),
+        (slots, as_of): (SlotSet, u64),
+    ) -> SlotLink {
+        let copy = Arc::new(SlotCopy {
+            node: node.into(),
+            slots,
+            as_of,
+            pairing,
+            shards,
+            copy: PairCopy::default(),
+            said_at: AtomicU64::new(0),
+            left: AtomicU32::new(u32::MAX),
+        });
+        lock(&self.slot_copies).push(Arc::clone(&copy));
+        SlotLink {
+            replication: Arc::clone(self),
+            copy,
+        }
+    }
+
+    /// The copies of slots that the node with these ids makes at the moment. For the same slot there can be two for a while:
+    /// if that node has connected again, the first connection is about to end.
+    fn slot_copies_of(&self, names: &[Box<str>]) -> Vec<Arc<SlotCopy>> {
+        let copies = lock(&self.slot_copies);
+        let its = copies.iter().filter(|copy| names.contains(&copy.node));
+        its.cloned().collect()
+    }
+
+    /// Those of these slots of which the node with these ids has a complete copy, however old that is. They are about to
+    /// move there, and each has the number of its move.
+    #[must_use]
+    pub fn copied_slots(
+        &self,
+        names: &[Box<str>],
+        moves: &BTreeMap<u16, u64>,
+    ) -> BTreeMap<u16, u64> {
+        let copies = self.slot_copies_of(names);
+        let is_copied = |slot, since| {
+            let mut its = copies
+                .iter()
+                .filter(|copy| copy.has(slot, since))
+                .peekable();
+            its.peek().is_some() && its.all(|copy| copy.copy.is_complete())
+        };
+        let moves = moves.iter().map(|(&slot, &since)| (slot, since));
+        moves
+            .filter(|&(slot, since)| is_copied(slot, since))
+            .collect()
+    }
+
+    /// Whether the node with these ids knows by now which slots are still about to move from here to there. `left` are
+    /// those, with the numbers of their moves. As long as it has not heard of it, it does not serve what has moved.
+    #[must_use]
+    pub fn has_heard(&self, names: &[Box<str>], left: &BTreeMap<u16, u64>) -> bool {
+        self.slot_copies_of(names).iter().all(|copy| {
+            let left = left
+                .iter()
+                .filter(|&(&slot, &since)| copy.is_for(slot, since));
+            copy.left.load(Ordering::Acquire) as usize <= left.count()
+        })
+    }
+
     /// The copies of all replicas that have a connection.
     #[must_use]
     pub fn replicas(&self) -> Vec<Arc<NodeCopy>> {
@@ -606,6 +762,29 @@ impl Replication {
         Some(Arc::clone(&its.to))
     }
 
+    /// Another node has everything that there is in these slots, and may have them from now on. So this node must not do
+    /// anything any more with them, until it knows what has become of them ([`Self::settle`]).
+    pub fn unsettle(&self, slots: SlotSet) {
+        self.unsettled.store(Some(Arc::new(slots)));
+        self.has_unsettled.store(true, Ordering::SeqCst);
+    }
+
+    /// The slot map says again who has them.
+    pub fn settle(&self) {
+        self.has_unsettled.store(false, Ordering::SeqCst);
+        self.unsettled.store(None);
+    }
+
+    /// The slots that this node may have lost, without knowing it ([`Self::unsettle`]). Whoever wants to do something with a
+    /// slot asks this first, and then the slot map.
+    #[must_use]
+    pub fn unsettled(&self) -> Option<Arc<SlotSet>> {
+        if !self.has_unsettled.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.unsettled.load_full()
+    }
+
     /// This node is about to stop, until the answer is dropped.
     ///
     /// Its last snapshot may be there already. So from now on it says nothing any more about how far its copy is: others
@@ -638,25 +817,40 @@ impl Replication {
     /// Wait until some replicas have everything that has changed by now.
     #[must_use]
     pub fn wait_for_acks(&self) -> Waiter<'_> {
+        self.wait_from(0)
+    }
+
+    /// The same, but what others have said before now does not count. If nothing has changed since, that only shows that
+    /// they were there then.
+    #[must_use]
+    pub fn wait_for_signs(&self) -> Waiter<'_> {
+        self.wait_from(to_exact_time(self.now()))
+    }
+
+    fn wait_from(&self, asked_at: u64) -> Waiter<'_> {
         let heads = self.heads();
-        // Whoever is told to hurry must find the client that waits, and what for.
+        // Whoever is told to hurry must find the one that waits, and what for.
         for (waited_for, &head) in self.waited_for.iter().zip(&heads) {
             waited_for.fetch_max(head, Ordering::AcqRel);
         }
+        self.asked_at.fetch_max(asked_at, Ordering::AcqRel);
         self.waiting.fetch_add(1, Ordering::AcqRel);
         self.hurry.notify_waiters();
         Waiter {
             replication: self,
             heads,
+            asked_at,
         }
     }
 
-    /// Whether a client may wait for a change of `shard` that is not among those up to `position`. Then a replica that
-    /// has no more than those should get the rest at once.
+    /// Whether somebody may wait for a change of `shard` that is not among those up to `position`, or for a sign from a
+    /// time after `at`. Then whoever had everything at that time, and that was up to this change, should get the rest at
+    /// once, even if there is none.
     #[must_use]
-    pub fn is_waited_for(&self, shard: usize, position: u64) -> bool {
+    pub fn is_waited_for(&self, shard: usize, position: u64, at: Monotonic) -> bool {
         self.waiting.load(Ordering::Acquire) > 0
-            && self.waited_for[shard].load(Ordering::Acquire) > position
+            && (self.waited_for[shard].load(Ordering::Acquire) > position
+                || self.asked_at.load(Ordering::Acquire) > to_exact_time(at))
     }
 
     /// Is over as soon as another client waits for replicas.
@@ -680,11 +874,13 @@ impl Drop for Leaving<'_> {
     }
 }
 
-/// Somebody waits until replicas have everything that had changed when this was made.
+/// Somebody waits until others have everything that had changed when this was made.
 #[derive(Debug)]
 pub struct Waiter<'a> {
     replication: &'a Replication,
     heads: Vec<u64>,
+    /// What they have said before this time does not count ([`to_exact_time`]).
+    asked_at: u64,
 }
 
 impl Waiter<'_> {
@@ -706,6 +902,26 @@ impl Waiter<'_> {
     /// ([`Replication::tell_waiting`]). So this comes first, and then the look.
     pub fn news(&self) -> Notified<'_> {
         self.replication.acked.notified()
+    }
+
+    /// Whether the node with these ids has all of these slots as they were then. They are about to move there, and each has
+    /// the number of its move.
+    #[must_use]
+    pub fn have_come_to(&self, names: &[Box<str>], moves: &BTreeMap<u16, u64>) -> bool {
+        let is_there = |copy: &SlotCopy| {
+            let head = self.heads.get(copy.shards.0 as usize);
+            head.is_some_and(|&head| copy.copy.has(head))
+                && copy.said_at.load(Ordering::Acquire) >= self.asked_at
+        };
+        let copies = self.replication.slot_copies_of(names);
+        let mut late = copies.iter().filter(|copy| !is_there(copy));
+        // This is asked again and again. Mostly the answer is no, and that is clear before each slot is looked at.
+        let is_any_late =
+            late.any(|copy| moves.iter().any(|(&slot, &since)| copy.has(slot, since)));
+        !is_any_late && {
+            let is_copied = |slot, since| copies.iter().any(|copy| copy.has(slot, since));
+            moves.iter().all(|(&slot, &since)| is_copied(slot, since))
+        }
     }
 }
 
@@ -1031,11 +1247,13 @@ mod tests {
             first.complete(10, at(0));
             second.complete(19, at(0));
         }
-        assert!(!replication.is_waited_for(1, 19));
+        assert!(!replication.is_waited_for(1, 19, at(0)));
         let hurry = replication.hurry();
         let waiter = replication.wait_for_acks();
-        assert!(replication.is_waited_for(1, 19));
-        assert!(!replication.is_waited_for(1, 20) && !replication.is_waited_for(0, 10));
+        assert!(replication.is_waited_for(1, 19, at(0)));
+        assert!(
+            !replication.is_waited_for(1, 20, at(0)) && !replication.is_waited_for(0, 10, at(0))
+        );
         assert!(is_over(hurry), "those who send are told");
         assert_eq!(waiter.count(), 0);
 
@@ -1055,9 +1273,158 @@ mod tests {
         assert_eq!(replication.count_up_to_date(), 0);
         links[1][0].complete(11, at(0));
         assert_eq!(replication.count_up_to_date(), 1);
-        assert!(replication.is_waited_for(1, 19));
+        assert!(replication.is_waited_for(1, 19, at(0)));
         drop(waiter);
-        assert!(!replication.is_waited_for(1, 19));
+        assert!(!replication.is_waited_for(1, 19, at(0)));
+    }
+
+    /// The number of each move is the same.
+    fn moves(slots: &[u16], since: u64) -> BTreeMap<u16, u64> {
+        slots.iter().map(|&slot| (slot, since)).collect()
+    }
+
+    /// The node with the names `a` and `b` copies the slots 0 to 3, in moves with numbers up to 7. This node has two shards,
+    /// and that one has four, of which this is number `target`.
+    fn link_to(replication: &Arc<Replication>, node: &str, target: u32) -> SlotLink {
+        let slots = ((0..4).collect(), 7);
+        let shards = (target % 2, target);
+        replication.link_to_destination(node, pairing(2, 4), shards, slots)
+    }
+
+    fn names() -> [Box<str>; 2] {
+        ["a", "b"].map(Box::from)
+    }
+
+    #[test]
+    fn a_node_has_a_slot_when_the_shard_that_has_its_keys_has_it() {
+        let (replication, heads) = at_changes([10, 20]);
+        let names = names();
+        let all = moves(&[0, 1, 2, 3], 7);
+        let copied = |wanted: &BTreeMap<u16, u64>| {
+            let copied = replication.copied_slots(&names, wanted);
+            copied.into_keys().collect::<Vec<_>>()
+        };
+        let nothing: [u16; 0] = [];
+        assert_eq!(copied(&all), nothing);
+        let mut links = [0, 1, 2, 3].map(|target| {
+            let name = if target == 2 { "b" } else { "a" };
+            link_to(&replication, name, target)
+        });
+        assert!(replication.replicas().is_empty(), "that is something else");
+        assert_eq!(copied(&all), nothing);
+        links[0].complete(9, at(5));
+        links[1].complete(20, at(5));
+        links[2].complete(10, at(5));
+        assert_eq!(copied(&all), [0, 1, 2]);
+        assert_eq!(copied(&moves(&[0, 1], 8)), nothing, "this is a later move");
+        assert_eq!(copied(&moves(&[1, 5], 6)), [1], "nobody copies the other");
+
+        // A shard has less than there was when somebody began to wait.
+        let changes = replication.wait_for_acks();
+        assert!(changes.have_come_to(&names, &moves(&[1, 2], 7)));
+        assert!(!changes.have_come_to(&names, &moves(&[0, 1], 7)));
+        links[0].complete(10, at(6));
+        heads[0].store(11, Ordering::Relaxed);
+        assert!(changes.have_come_to(&names, &moves(&[0, 1], 7)));
+        assert!(!changes.have_come_to(&names, &moves(&[0, 1], 8)));
+        assert!(!changes.have_come_to(&names, &moves(&[0, 5], 7)));
+        assert!(!changes.have_come_to(&names, &all), "one shard has nothing");
+        links[3].complete(20, at(6));
+        assert!(changes.have_come_to(&names, &all));
+        assert!(
+            !changes.have_come_to(&names[..1], &all),
+            "this is another node"
+        );
+
+        // It has connected again, and gets everything from scratch. The old connection may still be there.
+        let again = link_to(&replication, "a", 0);
+        assert!(!changes.have_come_to(&names, &all));
+        assert_eq!(copied(&all), [1, 2, 3]);
+        let news = changes.news();
+        links[0] = again;
+        assert!(
+            is_over(news),
+            "somebody may wait for the end of a connection"
+        );
+        assert!(!changes.have_come_to(&names, &all));
+        links[0].complete(10, at(7));
+        assert!(changes.have_come_to(&names, &all));
+        drop(links);
+        assert!(!changes.have_come_to(&names, &all));
+        assert_eq!(copied(&all), nothing);
+    }
+
+    #[test]
+    fn what_was_said_before_the_question_is_no_answer() {
+        let (replication, _heads) = at_changes([10, 20]);
+        let (names, slot) = (names(), moves(&[0], 7));
+        let link = link_to(&replication, "a", 0);
+        let before = replication.now();
+        link.complete(10, before);
+        assert!(!replication.is_waited_for(0, 10, before));
+        let hurry = replication.hurry();
+        let signs = replication.wait_for_signs();
+        assert!(is_over(hurry));
+        assert!(!signs.have_come_to(&names, &slot));
+        assert!(replication.is_waited_for(0, 10, before));
+        let now = replication.now();
+        link.complete(10, now);
+        assert!(signs.have_come_to(&names, &slot));
+        assert!(!replication.is_waited_for(0, 10, now));
+        drop(signs);
+        assert!(!replication.is_waited_for(0, 10, before));
+    }
+
+    #[test]
+    fn a_node_knows_which_slots_it_has_when_it_says_how_many_are_left() {
+        let (replication, _heads) = at_changes([10, 20]);
+        let names = names();
+        let links = [0, 1].map(|target| link_to(&replication, "a", target));
+        let left = |slots: &[u16]| moves(slots, 7);
+        assert!(
+            !replication.has_heard(&names, &left(&[0, 1, 2, 3])),
+            "not a word"
+        );
+        for link in &links {
+            link.set_left(4);
+        }
+        assert!(replication.has_heard(&names, &left(&[0, 1, 2, 3])));
+        assert!(replication.has_heard(&names, &left(&[0, 1, 2, 3, 9])));
+        // One of them has moved, or is about to move once more.
+        for left in [left(&[0, 1, 2]), left(&[0, 1, 2, 9]), {
+            let mut left = left(&[0, 1, 2]);
+            left.insert(3, 8);
+            left
+        }] {
+            links[0].set_left(4);
+            assert!(!replication.has_heard(&names, &left));
+            links[0].set_left(3);
+            assert!(
+                !replication.has_heard(&names, &left),
+                "every shard has to say it"
+            );
+            links[1].set_left(3);
+            assert!(replication.has_heard(&names, &left));
+            links[1].set_left(4);
+        }
+        assert!(
+            replication.has_heard(&names[1..], &left(&[])),
+            "this is another node"
+        );
+        // Whoever has closed the connection knows it, or is gone.
+        drop(links);
+        assert!(replication.has_heard(&names, &left(&[])));
+    }
+
+    #[test]
+    fn slots_may_be_unsettled_for_a_while() {
+        let (replication, _heads) = at_changes([10]);
+        assert_eq!(replication.unsettled(), None);
+        let slots: SlotSet = [1, 2].into_iter().collect();
+        replication.unsettle(slots.clone());
+        assert_eq!(replication.unsettled().as_deref(), Some(&slots));
+        replication.settle();
+        assert_eq!(replication.unsettled(), None);
     }
 
     #[test]

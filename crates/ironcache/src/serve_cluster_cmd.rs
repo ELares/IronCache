@@ -20,6 +20,7 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::split;
 use ironcache_server::{ConnState, LeaderHint, ProposeOutcome, RaftHandle, Request, Value};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -32,7 +33,10 @@ use std::time::Duration;
 /// The caller has already established `cluster_mode == Raft` and `ctx.raft.is_some()`. The
 /// mutator -> ConfigCmd mapping (CONTROL_PLANE.md / the HA-3e `ConfigCmd` taxonomy):
 ///   * `ADDSLOTS` / `ADDSLOTSRANGE`  -> `AddSlots { node: self_id, slots }`
-///   * `SETSLOT <slot> NODE <id>`    -> `SetSlotOwner { slot, node: id }`
+///   * `SETSLOT <slot> NODE <id>`    -> `AddSlots { node: id, slots }` if nobody has the slot. Otherwise
+///     `MoveSlots { slots, to: id }`, and the reply comes when it has arrived
+///   * `SETSLOT <slot> MIGRATING <id>` / `IMPORTING <id>` -> `MoveSlots { slots, from, to }`
+///   * `SETSLOT <slot> STABLE`       -> `KeepSlots { slots }`
 ///   * `MEET <ip> <port> [bus]`      -> `AddNode { id, host, port }`, and the node becomes a member
 ///   * `FORGET <id>`                 -> `RemoveNode { id }`, and the node is no member any more
 ///   * `RECOVER`                     -> no `ConfigCmd`: this node is the only member from now on
@@ -66,6 +70,9 @@ pub(crate) async fn try_raft_cluster_mutator(
         (b"MEET", [host, port, bus_port]) => meet(ctx, raft, host, port, Some(bus_port)).await,
         (b"FORGET", [id]) => forget(ctx, raft, id).await,
         (b"RECOVER", []) => recover(raft).await,
+        (b"SETSLOT", [slot, action, node]) if ascii_upper(action) == b"NODE" => {
+            bring_slot(ctx, raft, slot, node).await
+        }
         (sub, args) => match build(ctx, inbox, home, sub, args).await? {
             Ok(cmds) => commit(ctx, raft, introducing_this_node(ctx, cmds)).await,
             // A validation error (bad slot / node id): nothing is proposed.
@@ -111,9 +118,7 @@ async fn build(
             parse_slot_ranges(ranges, "cluster|delslotsrange").map(build_unassign)
         }
         (b"FLUSHSLOTS", []) => Ok(build_flushslots(ctx)),
-        // #371: `CLUSTER REBALANCE APPLY` ARMS the planned slot migrations (a committed
-        // MIGRATING + IMPORTING per move, driving HA-6's auto-copy); the DRYRUN / default form is a
-        // read-only plan handled by the home dispatch.
+        // The DRYRUN / default form only shows the plan, which the home dispatch does.
         (b"REBALANCE", [mode]) if ascii_upper(mode) == b"APPLY" => build_rebalance_apply(ctx),
         // Any other subcommand (the introspection set, BUMPEPOCH, HELP, ...) is NOT a
         // mutator: fall through to the unchanged home dispatch.
@@ -200,10 +205,9 @@ async fn applied_here(
             map.primary_of(node).as_deref() == Some(primary.as_str())
         }
         ConfigCmd::FailOver { to, .. } => map.primary_of(to).is_none(),
-        // Only for this node ([`build_self_assign`]).
-        ConfigCmd::AddSlots { slots, .. } => slots.iter().all(|&slot| map.owns(slot)),
-        ConfigCmd::SetSlotOwner { slot, node } => {
-            map.owner_id(*slot).as_deref() == Some(node.as_str())
+        ConfigCmd::AddSlots { node, slots } => slots.iter().all(|&slot| has_slot(map, node, slot)),
+        ConfigCmd::MoveSlots { slots, from, to } => {
+            map.may_move_slots(slots, from.as_deref(), to).is_ok() && map.are_going_to(to, slots)
         }
         _ => true,
     };
@@ -217,9 +221,18 @@ async fn applied_here(
     }
     let why = match cmd {
         ConfigCmd::AddSlots { node, slots } => map.may_add_slots_to(node, slots).err(),
+        ConfigCmd::MoveSlots { slots, from, to } => {
+            map.may_move_slots(slots, from.as_deref(), to).err()
+        }
         _ => None,
     };
     Err(why.map_or_else(just_changed, |why| refused(&why)))
+}
+
+/// Whether the node `node` has `slot`.
+fn has_slot(map: &SlotMap, node: &str, slot: u16) -> bool {
+    let owner = map.owner_id(slot);
+    owner.is_some_and(|owner| map.names_of(node).contains(&owner))
 }
 
 /// The reply when somebody else was faster.
@@ -247,9 +260,8 @@ pub(super) fn refused(why: &SlotMutError) -> ErrorReply {
 fn introducing_this_node(ctx: &ServerContext, mut cmds: Vec<ConfigCmd>) -> Vec<ConfigCmd> {
     let (id, host, port) = self_node_endpoint(ctx);
     let names_it = |cmd: &ConfigCmd| match cmd {
-        ConfigCmd::AddSlots { node, .. } | ConfigCmd::SetSlotOwner { node, .. } => *node == id,
-        ConfigCmd::SetSlotMigrating { dest, .. } => *dest == id,
-        ConfigCmd::SetSlotImporting { src, dest, .. } => *src == id || *dest == id,
+        ConfigCmd::AddSlots { node, .. } => *node == id,
+        ConfigCmd::MoveSlots { to, .. } => *to == id,
         ConfigCmd::SetPrimary { node, primary } => *node == id || *primary == id,
         _ => false,
     };
@@ -413,19 +425,16 @@ pub(crate) fn build_flushslots(ctx: &ServerContext) -> Vec<ConfigCmd> {
     })
 }
 
-/// Build the SETSLOT ConfigCmd for raft-mode `CLUSTER SETSLOT` (HA-4c + HA-6). Four forms:
-/// - `<slot> NODE <id>`      -> [`ConfigCmd::SetSlotOwner`]   (the committed FLIP, HA-4c).
-/// - `<slot> MIGRATING <id>` -> [`ConfigCmd::SetSlotMigrating`] (source-side handshake, HA-6).
-/// - `<slot> IMPORTING <id>` -> [`ConfigCmd::SetSlotImporting`] (destination-side handshake, HA-6).
-/// - `<slot> STABLE`         -> [`ConfigCmd::SetSlotStable`]    (clear/abort, HA-6).
+/// `CLUSTER SETSLOT <slot> ...`:
+/// - `MIGRATING <dest>`: the slot is about to move to that node, from the one that has it.
+/// - `IMPORTING <src>`: it is about to move from that node to this one. If it is known already where it goes, it goes on
+///   doing that.
+/// - `STABLE`: it stays where it is.
+/// - `NODE <id>`: see [`bring_slot`].
 ///
-/// NODE/MIGRATING/IMPORTING take the id of a known node, which must not be a replica; STABLE takes none.
-///
-/// HA-6 (Finding 2): the `IMPORTING <src>` proposal carries an explicit `dest` so apply tags
-/// IMPORTING on EXACTLY the destination node (via `SlotMap::is_self`), never on a bystander
-/// non-owner. The wire command stays `SETSLOT <slot> IMPORTING <src>`, as in Redis, where it is sent
-/// to the destination. Here the SOURCE may get it too: it knows the destination from the MIGRATING
-/// step (`migration_peer_id`). Any other node takes itself for the destination.
+/// In Redis, the first two are notes of one node each, and somebody has to tell both nodes. Here all nodes hear of
+/// everything. So one of the two is enough, and the other one does no harm. Whether a slot can move is only certain when
+/// the nodes apply the command ([`applied_here`]): what this one knows may be a moment old.
 fn build_setslot(
     ctx: &ServerContext,
     slot: &[u8],
@@ -433,99 +442,105 @@ fn build_setslot(
     node: &[Bytes],
 ) -> Result<ConfigCmd, ErrorReply> {
     let slot = parse_slot_strict(slot)?;
-    let master = |node: &Bytes| {
-        let map = slot_map(ctx)?;
-        let node = String::from_utf8_lossy(node).into_owned();
-        if map.find_node(|known| known == node).is_none() {
-            return Err(refused(&SlotMutError::UnknownNode(node)));
-        }
-        match map.primary_of(&node) {
-            None => Ok(node),
-            Some(_) => Err(ErrorReply::err("Target node is not a master")),
-        }
-    };
+    let id = |node: &Bytes| String::from_utf8_lossy(node).into_owned();
+    let map = slot_map(ctx)?;
     match (ascii_upper(action).as_slice(), node) {
-        (b"NODE", [node]) => Ok(ConfigCmd::SetSlotOwner {
-            slot,
-            node: master(node)?,
-        }),
-        (b"MIGRATING", [dest]) => Ok(ConfigCmd::SetSlotMigrating {
-            slot,
-            dest: master(dest)?,
+        (b"MIGRATING", [dest]) => Ok(ConfigCmd::MoveSlots {
+            slots: vec![slot],
+            from: None,
+            to: id(dest),
         }),
         (b"IMPORTING", [src]) => {
-            // The node that this slot is MIGRATING toward, which only its source knows, else this one.
-            let dest = ctx
-                .cluster
-                .as_deref()
-                .and_then(|m| m.migration_peer_id(slot))
-                .unwrap_or_else(|| self_node_endpoint(ctx).0);
-            Ok(ConfigCmd::SetSlotImporting {
-                slot,
-                src: master(src)?,
-                dest,
+            let to = match map.destination_of(slot) {
+                Some(to) => to.into(),
+                None if map.owns(slot) => {
+                    let why = format!("I'm already the owner of hash slot {slot}");
+                    return Err(ErrorReply::err(why));
+                }
+                None => self_node_endpoint(ctx).0,
+            };
+            Ok(ConfigCmd::MoveSlots {
+                slots: vec![slot],
+                from: Some(id(src)),
+                to,
             })
         }
-        (b"STABLE", []) => Ok(ConfigCmd::SetSlotStable { slot }),
+        (b"STABLE", []) => Ok(ConfigCmd::KeepSlots { slots: vec![slot] }),
         _ => Err(setslot_error()),
     }
 }
 
-/// The MAX slot moves one `CLUSTER REBALANCE APPLY` ARMS per call. The command proposes + awaits each
-/// `ConfigCmd` synchronously, so this bounds the command's latency; a large rebalance is armed over
-/// several calls (re-running arms the next batch of not-yet-migrating moves). `* 2` because each move
-/// is a MIGRATING + an IMPORTING proposal.
-const MAX_REBALANCE_APPLY_MOVES: usize = 128;
+/// The reply to `CLUSTER SETSLOT <slot> NODE <id>` waits for so long until the slot has arrived.
+const ARRIVAL: Duration = Duration::from_secs(10);
 
-/// Build the committed `ConfigCmd` batch for `CLUSTER REBALANCE APPLY` (#371, REBALANCE_APPLY.md).
+/// `CLUSTER SETSLOT <slot> NODE <id>`: the slot belongs to that node when this is over.
 ///
-/// For each planned move ([`SlotMap::rebalance_moves`]) whose slot is NOT already migrating (up to the
-/// per-call cap), it tags the SOURCE `MIGRATING <dest>` and the DESTINATION `IMPORTING <src>` -- which
-/// ARMS HA-6's `run_import_control` to auto-copy the slot's keys + tail to the destination. It does
-/// NOT propose the ownership FLIP (`SETSLOT NODE`): the operator finalizes each slot with
-/// `CLUSTER SETSLOT <slot> NODE <dest>` once `CLUSTER COUNTKEYSINSLOT` shows the destination caught up
-/// (a background auto-flip controller is a tracked follow-up). Leaving the flip out is the SAFE choice
-/// -- APPLY never races a last-moment source write against the flip.
-///
-/// Idempotent + resumable: every `SetSlot*` apply is idempotent, and re-running APPLY skips slots
-/// already migrating and arms the NEXT batch, so a big rebalance is driven over repeated calls (the
-/// operator flips caught-up slots in between, which lets `rebalance_moves` recompute). An empty batch
-/// (already balanced, or every move already in flight) commits nothing and replies `+OK`.
-fn build_rebalance_apply(ctx: &ServerContext) -> Result<Vec<ConfigCmd>, ErrorReply> {
-    Ok(rebalance_apply_cmds(
-        slot_map(ctx)?,
-        MAX_REBALANCE_APPLY_MOVES,
-    ))
+/// In Redis, that is an order to change a note, and whoever gives it has moved the keys before. Here the keys move with the
+/// slot. So if another node has it, it moves from there as after `MIGRATING`, and this only waits for it. If it takes too
+/// long, it goes on all the same. Nothing happens if that node has the slot already.
+async fn bring_slot(
+    ctx: &ServerContext,
+    raft: &RaftHandle,
+    slot: &[u8],
+    node: &[u8],
+) -> Result<(), ErrorReply> {
+    let slot = parse_slot_strict(slot)?;
+    let node = String::from_utf8_lossy(node).into_owned();
+    let map = slot_map(ctx)?;
+    let slots = vec![slot];
+    let command = if map.owner_id(slot).is_none() {
+        let node = node.clone();
+        ConfigCmd::AddSlots { node, slots }
+    } else {
+        let (from, to) = (None, node.clone());
+        ConfigCmd::MoveSlots { slots, from, to }
+    };
+    commit(ctx, raft, introducing_this_node(ctx, vec![command])).await?;
+    let has_arrived = async {
+        while !has_slot(map, &node, slot) {
+            if !map.are_going_to(&node, &[slot]) {
+                // Somebody has called it off, or wants it to go somewhere else.
+                return Err(just_changed());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    };
+    tokio::time::timeout(ARRIVAL, has_arrived).await.unwrap_or_else(|_| {
+        Err(ErrorReply::clusterdown(format!(
+            "Hash slot {slot} is still on its way to node {node}, and this goes on without the command. Look at CLUSTER \
+             NODES, and at the logs of both nodes"
+        )))
+    })
 }
 
-/// The PURE core of [`build_rebalance_apply`] (#371): the `MIGRATING` + `IMPORTING` `ConfigCmd`s for
-/// up to `max_moves` of `map`'s planned moves whose slot is not already migrating. Pure over the slot
-/// map, so the batch is unit-tested without a raft quorum. Deterministic (it walks
-/// [`SlotMap::rebalance_moves`]'s deterministic order).
-pub(crate) fn rebalance_apply_cmds(
-    map: &ironcache_cluster::SlotMap,
-    max_moves: usize,
-) -> Vec<ConfigCmd> {
-    let mut cmds = Vec::new();
-    for mv in map.rebalance_moves() {
-        if cmds.len() >= max_moves * 2 {
-            break;
-        }
-        // Skip slots already migrating (armed by a prior APPLY): re-running arms the NEXT batch.
-        if map.migration_state(mv.slot) != ironcache_cluster::MigrationState::None {
-            continue;
-        }
-        cmds.push(ConfigCmd::SetSlotMigrating {
-            slot: mv.slot,
-            dest: mv.dst_node_id.clone(),
-        });
-        cmds.push(ConfigCmd::SetSlotImporting {
-            slot: mv.slot,
-            src: mv.src_node_id,
-            dest: mv.dst_node_id,
-        });
+/// So many slots begin to move with one `CLUSTER REBALANCE APPLY`.
+const MOST_MOVES: usize = 128;
+
+/// `CLUSTER REBALANCE APPLY` (#371, REBALANCE_APPLY.md): the slots that have to move so that all nodes have the same number
+/// of them are about to do so from now on. With the next call, the next ones begin.
+fn build_rebalance_apply(ctx: &ServerContext) -> Result<Vec<ConfigCmd>, ErrorReply> {
+    Ok(moves_to_balance(slot_map(ctx)?, MOST_MOVES))
+}
+
+/// The first `most` of the [planned moves](SlotMap::rebalance_moves) that have not begun yet, one command for each pair of
+/// nodes.
+pub(crate) fn moves_to_balance(map: &SlotMap, most: usize) -> Vec<ConfigCmd> {
+    let planned = map.rebalance_moves().into_iter();
+    let new = planned.filter(|its| map.destination_of(its.slot).is_none());
+    let mut moves: BTreeMap<(String, String), Vec<u16>> = BTreeMap::new();
+    for its in new.take(most) {
+        let nodes = (its.src_node_id, its.dst_node_id);
+        moves.entry(nodes).or_default().push(its.slot);
     }
-    cmds
+    let moves = moves.into_iter();
+    moves
+        .map(|((from, to), slots)| ConfigCmd::MoveSlots {
+            slots,
+            from: Some(from),
+            to,
+        })
+        .collect()
 }
 
 /// THIS node's committed identity `(id, host, port)` for a self-`AddNode` / `AddSlots`,

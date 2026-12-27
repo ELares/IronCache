@@ -523,73 +523,29 @@ fn redirect_map() -> ironcache_cluster::SlotMap {
 }
 
 #[test]
-fn rebalance_apply_cmds_arms_migrating_and_importing_pairs_capped() {
-    // Node A owns everything, node B is empty: the plan moves ~half of A's slots to B.
-    let map = ironcache_cluster::SlotMap::build(
-        vec![
-            (
-                ironcache_cluster::NodeEntry {
-                    id: RID_A.into(),
-                    host: "10.0.0.1".into(),
-                    port: 7001,
-                },
-                vec![[0, 16383]],
-            ),
-            (
-                ironcache_cluster::NodeEntry {
-                    id: RID_B.into(),
-                    host: "10.0.0.2".into(),
-                    port: 7002,
-                },
-                vec![],
-            ),
-        ],
-        RID_A,
-    )
-    .unwrap();
+fn slots_move_until_all_nodes_have_the_same_number_of_them() {
+    use super::moves_to_balance;
+    use ironcache_raft::ConfigCmd;
 
-    // Cap of 3 moves -> 6 cmds, each a MIGRATING(dest=B) then IMPORTING(src=A, dest=B) pair.
-    let cmds = super::rebalance_apply_cmds(&map, 3);
-    assert_eq!(cmds.len(), 6, "3 moves, capped, is 6 config cmds");
-    for pair in cmds.chunks(2) {
-        match (&pair[0], &pair[1]) {
-            (
-                ironcache_raft::ConfigCmd::SetSlotMigrating { slot: ms, dest },
-                ironcache_raft::ConfigCmd::SetSlotImporting {
-                    slot: is,
-                    src,
-                    dest: idest,
-                },
-            ) => {
-                assert_eq!(ms, is, "the MIGRATING + IMPORTING are for the same slot");
-                assert_eq!(dest, RID_B, "MIGRATING toward B");
-                assert_eq!(src, RID_A, "IMPORTING from A");
-                assert_eq!(idest, RID_B, "IMPORTING onto B");
-            }
-            other => panic!("expected a MIGRATING+IMPORTING pair, got {other:?}"),
-        }
-    }
-
-    // Re-running skips a slot already MIGRATING (idempotent progress): arm one, re-plan.
-    let armed = match &cmds[0] {
-        ironcache_raft::ConfigCmd::SetSlotMigrating { slot, .. } => *slot,
-        _ => unreachable!("cmds[0] is a MIGRATING"),
+    // Two nodes have the same number of slots. A third one that has come has none.
+    let map = redirect_map();
+    assert_eq!(moves_to_balance(&map, 128), []);
+    let c = "c".repeat(40);
+    map.meet(ironcache_cluster::NodeEntry {
+        id: c.as_str().into(),
+        host: "10.0.0.3".into(),
+        port: 7003,
+    });
+    let moves = |from: &str, slots: std::ops::Range<u16>| ConfigCmd::MoveSlots {
+        slots: slots.collect(),
+        from: Some(from.to_owned()),
+        to: c.clone(),
     };
-    map.set_migrating(armed, RID_B).unwrap();
-    let after = super::rebalance_apply_cmds(&map, 3);
-    assert!(
-        after.iter().all(|c| !matches!(
-            c,
-            ironcache_raft::ConfigCmd::SetSlotMigrating { slot, .. } if *slot == armed
-        )),
-        "an already-migrating slot is not re-armed"
-    );
-}
-
-#[test]
-fn rebalance_apply_cmds_of_a_balanced_map_is_empty() {
-    // A balanced two-way split (8192 / 8192) proposes no moves, so no cmds are armed.
-    assert!(super::rebalance_apply_cmds(&redirect_map(), 128).is_empty());
+    assert_eq!(moves_to_balance(&map, 3), [moves(RID_A, 0..3)]);
+    // What moves already is left out, and the rest comes from both.
+    map.move_slots(&[0, 1], None, &c).unwrap();
+    let rest = [moves(RID_A, 2..2730), moves(RID_B, 8192..10923)];
+    assert_eq!(moves_to_balance(&map, 16384), rest);
 }
 
 fn rreq(parts: &[&[u8]]) -> Request {
@@ -1163,7 +1119,7 @@ fn redirect_foreign_single_key_is_moved() {
 fn a_key_in_a_slot_that_nobody_has_is_refused() {
     let before = redirect_map();
     let key = key_in_slot_range(0, 8191);
-    before.clear_slot_owner(ironcache_protocol::key_slot(key.as_bytes()));
+    before.clear_slot_owners(&[ironcache_protocol::key_slot(key.as_bytes())]);
     let started = ironcache_cluster::SlotMap::empty_self(RID_A, "10.0.0.1", 7001);
     let key = key.as_bytes();
     let commands: [&[&[u8]]; 3] = [&[b"GET", key], &[b"SET", key, b"v"], &[b"DEL", key, key]];
@@ -1483,6 +1439,188 @@ fn a_node_gets_slots_that_were_given_away_a_moment_ago() {
         let reply = client.ask("CLUSTER ADDSLOTS 7").await;
         let uncertain = "-CLUSTERDOWN The nodes have agreed on this command, but";
         assert!(reply.starts_with(uncertain), "{reply}");
+    });
+}
+
+/// What a node says about an order to move slots depends on what the nodes have agreed on before.
+#[test]
+fn a_node_says_why_a_slot_does_not_move() {
+    use ironcache_raft::{ConfigCmd, EntryPayload, NodeId};
+    use ironcache_server::{ProposeOutcome, RaftHandle};
+
+    on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
+        let map = ctx.cluster.clone().unwrap();
+        let mut is_first = true;
+        let (orders, heard) = std::sync::mpsc::channel();
+        ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |what| {
+            orders.send(what.clone()).unwrap();
+            if std::mem::take(&mut is_first) {
+                // The others have agreed on this before, and this node has not heard of it yet.
+                map.give_slots(&[0], REPLICA).unwrap();
+            }
+            match what {
+                EntryPayload::Config(ConfigCmd::MoveSlots { slots, from, to }) => {
+                    let _ = map.move_slots(&slots, from.as_deref(), &to);
+                    // Of this one, the node never hears that it is decided.
+                    ProposeOutcome::Committed(slots.contains(&9).into())
+                }
+                EntryPayload::Config(ConfigCmd::KeepSlots { slots }) => {
+                    map.keep_slots(&slots);
+                    ProposeOutcome::Committed(0)
+                }
+                _ => ProposeOutcome::Committed(0),
+            }
+        }));
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        let map = ctx.cluster.as_ref().unwrap();
+        let goes = |slot| map.destination_of(slot);
+        // As far as this node knows when it is asked, that one is a replica.
+        let to = |slot, node: &str| format!("CLUSTER SETSLOT {slot} MIGRATING {node}");
+        assert_eq!(client.ask(&to(5, REPLICA)).await, "+OK");
+        assert_eq!(client.ask(&to(5, REPLICA)).await, "+OK");
+        assert_eq!(goes(5).as_deref(), Some(REPLICA));
+        // It is no error if it is there already.
+        assert_eq!(client.ask(&to(0, REPLICA)).await, "+OK");
+        assert_eq!(goes(0), None);
+
+        // The one that has it may be told the rest of it, too, if that is true.
+        let from = |slot, node: &str| format!("CLUSTER SETSLOT {slot} IMPORTING {node}");
+        assert_eq!(client.ask(&from(5, PRIMARY)).await, "+OK");
+        let another = format!("-ERR Hash slot 5 does not belong to node {REPLICA}");
+        assert_eq!(client.ask(&from(5, REPLICA)).await, another);
+        assert_eq!(goes(5).as_deref(), Some(REPLICA));
+        let own = "-ERR I'm already the owner of hash slot 6";
+        assert_eq!(client.ask(&from(6, PRIMARY)).await, own);
+        assert_eq!(goes(0), None);
+        let introduces = |what| matches!(what, EntryPayload::Config(ConfigCmd::AddNode { id, .. }) if id == PRIMARY);
+        assert!(!heard.try_iter().any(introduces));
+        assert_eq!(client.ask(&from(0, REPLICA)).await, "+OK");
+        assert_eq!(goes(0).as_deref(), Some(PRIMARY));
+        // Maybe the others do not know this one yet.
+        let orders: Vec<bool> = heard.try_iter().map(introduces).collect();
+        assert_eq!(orders, [true, false]);
+
+        for slot in [0, 5, 6] {
+            let stays = format!("CLUSTER SETSLOT {slot} STABLE");
+            assert_eq!(client.ask(&stays).await, "+OK");
+            assert_eq!(goes(slot), None);
+        }
+
+        let nobodys = "-ERR Hash slot 8 belongs to no node";
+        map.del_slots(&[8]).unwrap();
+        assert_eq!(client.ask(&to(8, REPLICA)).await, nobodys);
+        let unknown = "c".repeat(40);
+        let expected = format!("-ERR Unknown node {unknown}");
+        assert_eq!(client.ask(&to(5, &unknown)).await, expected);
+        let reply = client.ask(&to(9, REPLICA)).await;
+        assert_eq!(reply, "+OK", "it is so, however this node has heard of it");
+        let all: Vec<u16> = (0..ironcache_protocol::CLUSTER_SLOTS).collect();
+        map.give_slots(&all, PRIMARY).unwrap();
+        map.set_primary(REPLICA, PRIMARY).unwrap();
+        let refused = "-ERR Target node is not a master";
+        assert_eq!(client.ask(&to(5, REPLICA)).await, refused);
+        let reply = client.ask(&to(9, REPLICA)).await;
+        let uncertain = "-CLUSTERDOWN The nodes have agreed on this command, but";
+        assert!(reply.starts_with(uncertain), "{reply}");
+    });
+}
+
+/// `CLUSTER SETSLOT <slot> NODE <id>` is over when the slot is there. It moves with its keys, so that can take a while.
+#[test]
+fn a_node_waits_until_a_slot_has_arrived() {
+    use ironcache_raft::{ConfigCmd, EntryPayload, NodeId};
+    use ironcache_server::{ProposeOutcome, RaftHandle};
+
+    on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
+        let map = ctx.cluster.clone().unwrap();
+        map.give_slots(&[0], REPLICA).unwrap();
+        map.del_slots(&[8, 9]).unwrap();
+        ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |what| {
+            match what {
+                EntryPayload::Config(ConfigCmd::MoveSlots { slots, from, to }) => {
+                    assert_eq!(from, None);
+                    map.move_slots(&slots, None, &to).unwrap();
+                }
+                EntryPayload::Config(ConfigCmd::AddSlots { node, slots }) => {
+                    // Somebody was faster with the second one.
+                    let node = if slots == [9] { PRIMARY } else { &*node };
+                    map.add_slots_to(node, &slots).unwrap();
+                }
+                other => panic!("nobody wants that: {other:?}"),
+            }
+            ProposeOutcome::Committed(0)
+        }));
+        let map = ctx.cluster.as_ref().unwrap();
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        let bring = |slot: u16| format!("CLUSTER SETSLOT {slot} NODE {REPLICA}");
+        assert_eq!(client.ask(&bring(0)).await, "+OK", "it is there already");
+        assert_eq!(client.ask(&bring(8)).await, "+OK", "nobody has had it");
+        assert!(map.are_going_to(REPLICA, &[8]) && map.destination_of(8).is_none());
+        let busy = "-ERR Slot 9 is already busy";
+        assert_eq!(client.ask(&bring(9)).await, busy);
+
+        client.send(&bring(5)).await;
+        until(|| map.destination_of(5).is_some()).await;
+        assert!(client.has_to_wait().await);
+        map.give_slots(&[5], REPLICA).unwrap();
+        assert_eq!(client.reply().await, "+OK");
+
+        // Somebody calls it off.
+        client.send(&bring(6)).await;
+        until(|| map.destination_of(6).is_some()).await;
+        map.keep_slots(&[6]);
+        let reply = client.reply().await;
+        let changed = "-ERR Nothing was done, because the cluster has just changed";
+        assert!(reply.starts_with(changed), "{reply}");
+        // This one does not arrive at all.
+        let reply = client.ask(&bring(7)).await;
+        let expected =
+            format!("-CLUSTERDOWN Hash slot 7 is still on its way to node {REPLICA}, and");
+        assert!(reply.starts_with(&expected), "{reply}");
+        assert_eq!(map.destination_of(7).as_deref(), Some(REPLICA));
+    });
+}
+
+/// Without Raft, `ASKING` lets a client get at a slot that is about to come. That is good for one command, whatever comes of
+/// that, or for one transaction.
+#[test]
+fn asking_counts_for_the_next_command() {
+    on_a_shard(one_of_two(REPLICA), |ctx| async move {
+        let map = ctx.cluster.clone().unwrap();
+        map.give_slots(&[0], REPLICA).unwrap();
+        // The slot of `a`.
+        map.set_importing(15495, PRIMARY).unwrap();
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        let moved = "-MOVED 15495 10.0.0.1:7001";
+        let expected = [
+            ("SET a 1", moved),
+            ("ASKING", "+OK"),
+            ("SET a 1", "+OK"),
+            ("STRLEN a", moved),
+            ("ASKING", "+OK"),
+            ("STRLEN a", ":1"),
+            // This one is refused, and that was it.
+            ("ASKING", "+OK"),
+            (
+                "STRLEN",
+                "-ERR wrong number of arguments for 'strlen' command",
+            ),
+            ("STRLEN a", moved),
+            ("ASKING", "+OK"),
+            ("MULTI", "+OK"),
+            ("STRLEN a", "+QUEUED"),
+            ("STRLEN a", "+QUEUED"),
+            ("DISCARD", "+OK"),
+            ("STRLEN a", moved),
+            ("MULTI", "+OK"),
+            ("STRLEN a", moved),
+        ];
+        for (command, reply) in expected {
+            assert_eq!(client.ask(command).await, reply, "{command}");
+        }
     });
 }
 

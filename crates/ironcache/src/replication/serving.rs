@@ -6,11 +6,15 @@
 //! becomes a replica in the meantime, the command must not change anything any more: that would be lost without a
 //! word. So the shard that runs it asks again, at the very moment when it does ([`check`]).
 //!
-//! The same goes for a primary that can't hear of its end, because it is cut off from the others ([`is_down`]).
+//! The same goes for a primary that can't hear of its end, because it is cut off from the others ([`is_down`]). And for
+//! slots that another node may have by now ([`Replication::unsettle`]).
+
+use std::sync::Arc;
 
 use ironcache_cluster::SlotMap;
-use ironcache_protocol::{ErrorReply, key_slot};
+use ironcache_protocol::key_slot;
 use ironcache_repl::status::{Point, Replication};
+use ironcache_repl::wire::SlotSet;
 use ironcache_server::View;
 use ironcache_server::dispatch::ServerContext;
 
@@ -90,7 +94,7 @@ pub(crate) fn point_of_a_save(ctx: &ServerContext, loaded: Option<Point>) -> Opt
 /// ([`ServerContext::is_cut_off`]), or it was started a moment ago, and has not heard yet what the nodes have agreed on.
 ///
 /// It is so for as long as nobody has waited for anything since.
-pub(crate) fn is_down(ctx: &ServerContext) -> bool {
+fn is_down(ctx: &ServerContext) -> bool {
     let is_new = |map: &SlotMap| {
         let raft = ctx.raft.as_ref();
         // The first thing that they agree on is the first epoch.
@@ -99,25 +103,43 @@ pub(crate) fn is_down(ctx: &ServerContext) -> bool {
     ctx.is_cut_off() || ctx.cluster.as_deref().is_some_and(is_new)
 }
 
-/// Whether something that `touches` this may happen on this shard now, or why not.
+/// The slots that another node may have by now, without this one knowing it ([`Replication::unsettle`]).
+fn unsettled(ctx: &ServerContext) -> Option<Arc<SlotSet>> {
+    ctx.replication.as_deref()?.unsettled()
+}
+
+/// Whether this node can't tell at the moment whether it still has all of its slots. Whoever wants to know that of some
+/// has to ask this before the slot map. If the answer changes in between, the slot map has the truth.
+pub(crate) fn is_uncertain(ctx: &ServerContext) -> bool {
+    is_down(ctx) || unsettled(ctx).is_some()
+}
+
+/// Whether something that `touches` this may happen on this shard now, or why not. The router has looked at the slots
+/// already, and those of a primary only move while no such thing is on its way.
 pub(crate) fn check(ctx: &ServerContext, touches: impl FnOnce() -> LockSet) -> Result<(), Refusal> {
+    let is_certain = !is_uncertain(ctx) && !ctx.is_replica();
+    if is_certain {
+        return Ok(());
+    }
+    check_slots(ctx, &touches())
+}
+
+/// The same for somebody who may have waited for so long that some slots have moved since the router has looked.
+pub(crate) fn check_slots(ctx: &ServerContext, touches: &LockSet) -> Result<(), Refusal> {
     let Some(map) = ctx.cluster.as_deref() else {
         return Ok(());
     };
-    // This comes before the look at the role and at the slots. If they change in between, it was the truth.
-    let is_down = is_down(ctx);
-    if !is_down && !map.is_replica() {
-        return Ok(());
-    }
-    let down = || Refusal::Elsewhere(ErrorReply::clusterdown("The cluster is down"));
-    let touches = touches();
+    // These come before the look at the role and at the slots.
+    let (is_down, unsettled) = (is_down(ctx), unsettled(ctx));
     if touches.changes_everything() {
-        let is_replica = map.is_replica();
-        return Err(if is_replica {
-            Refusal::ReadOnly
+        if map.is_replica() {
+            return Err(Refusal::ReadOnly);
+        }
+        return if is_down || unsettled.is_some() {
+            Err(Refusal::Uncertain)
         } else {
-            down()
-        });
+            Ok(())
+        };
     }
     for (key, access) in touches.uses() {
         let slot = key_slot(key);
@@ -125,8 +147,9 @@ pub(crate) fn check(ctx: &ServerContext, touches: impl FnOnce() -> LockSet) -> R
         if let Some(error) = moved_if_unowned(map, slot, may_read, None) {
             return Err(Refusal::Elsewhere(error));
         }
-        if is_down && !map.copies(slot) {
-            return Err(down());
+        let may_have_moved = is_down || unsettled.as_ref().is_some_and(|slots| slots.has(slot));
+        if may_have_moved && !map.copies(slot) {
+            return Err(Refusal::Uncertain);
         }
     }
     Ok(())
@@ -236,7 +259,7 @@ mod tests {
 
         // Nobody has the slot any more. If a replica took something for it, that would be lost.
         let map = ctx.cluster.as_ref().unwrap();
-        map.clear_slot_owner(15495);
+        map.clear_slot_owners(&[15495]);
         assert_says(&ctx, &["GET a", "SET a v"], NOT_SERVED);
         assert_says(&ctx, &["GET b"], "nothing");
         assert!(!may_read(&ctx, 15495) && may_read(&ctx, 3300));
@@ -286,6 +309,29 @@ mod tests {
         let map = ctx.cluster.as_ref().unwrap();
         map.forget(REPLICA).unwrap();
         assert_says(&ctx, ABOUT_KEYS, "nothing");
+    }
+
+    #[test]
+    fn a_node_does_nothing_about_slots_that_it_may_have_lost() {
+        let ctx = one_of_two(PRIMARY);
+        let (map, replication) = (
+            ctx.cluster.clone().unwrap(),
+            ctx.replication.clone().unwrap(),
+        );
+        replication.unsettle([15495].into_iter().collect());
+        assert_says(&ctx, ABOUT_KEYS, DOWN);
+        assert_says(&ctx, HARMLESS, "nothing");
+        assert_says(&ctx, &["GET b", "SET b v", "BLPOP b 0"], "nothing");
+        // Now it hears of it.
+        map.give_slots(&[0, 15495], REPLICA).unwrap();
+        let moved = "-MOVED 15495 10.0.0.5:7005";
+        assert_says(&ctx, &["GET a", "SET a v", "BLPOP a 0"], moved);
+        assert_says(&ctx, &["FLUSHALL"], DOWN);
+        replication.settle();
+        assert_says(&ctx, &["FLUSHALL", "SET b v"], "nothing");
+        // The router has looked at the slots just before. But somebody who has waited since then has to look again.
+        let late = check_slots(&ctx, &LockSet::of_all([&request("BLPOP a 0")]));
+        assert_eq!(late.unwrap_err().into_error().line(), moved);
     }
 
     #[test]

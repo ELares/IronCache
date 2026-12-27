@@ -32,7 +32,6 @@ use tokio::sync::watch;
 use tokio::task::{JoinSet, yield_now};
 use tokio::time::sleep;
 
-use super::import::is_importing;
 use super::{
     MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, TURN, closed, dial, in_time, read_block,
     unix_now, unknown,
@@ -65,6 +64,9 @@ pub(super) enum What {
         /// The id of the node that has them.
         owner: Box<str>,
         slots: SlotSet,
+        /// The greatest number that a move of one of them had when this copy began. It is no good for a later move: there
+        /// was a time in between in which this node did not listen.
+        as_of: u64,
     },
 }
 
@@ -81,7 +83,9 @@ impl What {
     fn is_wanted(&self, map: &SlotMap) -> bool {
         match self {
             What::Everything { role, .. } => map.role_number() == *role,
-            What::Slots { slots, .. } => slots.iter().any(|slot| is_importing(map, slot)),
+            What::Slots { slots, as_of, .. } => {
+                slots.iter().any(|slot| is_arriving(map, slot, *as_of))
+            }
         }
     }
 
@@ -89,9 +93,24 @@ impl What {
     fn wants(&self, map: &SlotMap) -> Wants {
         match self {
             What::Everything { .. } => Wants::Everything,
-            What::Slots { slots, .. } => {
-                let left = slots.iter().filter(|&slot| is_importing(map, slot));
-                Wants::Slots(left.collect())
+            What::Slots { slots, as_of, .. } => {
+                let as_of = *as_of;
+                let left = slots.iter().filter(|&slot| is_arriving(map, slot, as_of));
+                Wants::Slots {
+                    slots: left.collect(),
+                    as_of,
+                }
+            }
+        }
+    }
+
+    /// How many slots are still about to move to this node ([`Ack::left`]).
+    fn left(&self, map: &SlotMap) -> u32 {
+        match self {
+            What::Everything { .. } => 0,
+            What::Slots { slots, as_of, .. } => {
+                let left = slots.iter().filter(|&slot| is_arriving(map, slot, *as_of));
+                left.count() as u32
             }
         }
     }
@@ -100,9 +119,14 @@ impl What {
     fn has(&self, map: &SlotMap, slot: u16) -> bool {
         match self {
             What::Everything { .. } => true,
-            What::Slots { slots, .. } => slots.has(slot) && is_importing(map, slot),
+            What::Slots { slots, as_of, .. } => slots.has(slot) && is_arriving(map, slot, *as_of),
         }
     }
+}
+
+/// Whether `slot` is about to move to this node, and a copy with this number is good for it.
+pub(super) fn is_arriving(map: &SlotMap, slot: u16, as_of: u64) -> bool {
+    map.arriving_since(slot).is_some_and(|since| since <= as_of)
 }
 
 /// Copy the part of `what` that belongs to this shard, until `stop` says that this is over, or the slot map. When this
@@ -448,15 +472,14 @@ impl Copying<'_> {
             node,
             "ironcache: this shard begins to copy from another node"
         );
-        let Some(link) = &self.link else {
-            // Slots that move get here key by key, and there may be new ones already that clients have written here.
-            return Ok(());
-        };
-        // Whatever is here is worth nothing from now on, so nobody reads it or saves it any more.
-        let turn = self.turn().await?;
-        link.begin();
-        link.set_run(self.session.run);
-        drop(turn);
+        // Whatever is here is worth nothing from now on, so nobody reads it or saves it any more. There can also be
+        // something of a slot that is about to move here: from an earlier copy, or because this node has had it before.
+        if let Some(link) = &self.link {
+            let turn = self.turn().await?;
+            link.begin();
+            link.set_run(self.session.run);
+            drop(turn);
+        }
         if !self.is_alone() {
             let is_wanted = || self.stream.what.is_wanted(&shard.map);
             let is_done = shard.remove_keys(is_wanted, |key| self.has(key)).await;
@@ -604,9 +627,11 @@ impl Copying<'_> {
             return Err(End::Stopped);
         }
         let session = self.stream.session.as_ref();
-        let position = session.map_or(0, |&(_, position)| position);
-        let time = self.now();
-        let ack = Ack { position, time };
+        let ack = Ack {
+            position: session.map_or(0, |&(_, position)| position),
+            time: self.now(),
+            left: self.stream.what.left(&self.stream.shard.map),
+        };
         self.writer.write_all(&ack.to_bytes()).await?;
         self.writer.flush().await?;
         self.said_at = self.now();
@@ -946,38 +971,49 @@ mod tests {
     #[test]
     fn slots_that_move_here_are_added_to_what_is_here() {
         with_a_primary(|shard, primary| async move {
-            // These are the slots of `a`, `b` and `c`. The last one does not move any more.
+            // With a slot of its own it is no replica any more. The others are those of `a`, `b`, `c` and `d`.
+            shard.map.give_slots(&[0, 11298], REPLICA).unwrap();
             let (a, b, c) = (15495, 3300, 7365);
-            for slot in [a, b] {
-                shard.map.set_importing(slot, PRIMARY).unwrap();
+            shard.map.set_committed_epoch(6);
+            shard.map.move_slots(&[a, b], None, REPLICA).unwrap();
+            // This is another move than the one that the copy is for.
+            shard.map.set_committed_epoch(8);
+            shard.map.move_slots(&[c], None, REPLICA).unwrap();
+            // What was here of the slots that come is worth nothing.
+            for key in ["b", "c", "d"] {
+                write(&shard, key);
             }
-            write(&shard, "b");
             let what = What::Slots {
                 owner: PRIMARY.into(),
                 slots: [a, b, c].into_iter().collect(),
+                as_of: 7,
             };
             let stop = watch::Sender::new(false);
             let copying = copy(Rc::clone(&shard), what, stop.subscribe());
             let copying = spawn_local(copying);
             let mut source = primary.accept().await;
-            let expected = Wants::Slots([a, b].into_iter().collect());
-            assert_eq!(source.hello.wants, expected);
+            let slots = [a, b].into_iter().collect();
+            assert_eq!(source.hello.wants, Wants::Slots { slots, as_of: 7 });
+            assert_eq!(held(&shard), ["b=0", "c=0", "d=0"]);
             source.welcome(1, 7, false).await;
-            let unit = [put("a", "1"), put("c", "1"), complete(3)];
+            until(|| held(&shard) == ["c=0", "d=0"]).await;
+            let unit = [put("a", "1"), put("c", "1"), put("d", "1"), complete(3)];
             source.send(&unit).await;
             source.arrives(3).await;
-            assert_eq!(held(&shard), ["a=1", "b=0"]);
+            assert_eq!(held(&shard), ["a=1", "c=0", "d=0"]);
 
             // This slot is here now, so the other node has no say in it any more.
             shard.map.give_slots(&[a], REPLICA).unwrap();
-            source.send(&[gone("a"), gone("b"), complete(4)]).await;
+            source.send(&[gone("a"), put("b", "2"), complete(4)]).await;
             source.arrives(4).await;
-            assert_eq!(held(&shard), ["a=1"]);
-            shard.map.clear_migration(b);
-            source.send(&[put("b", "1"), complete(5)]).await;
+            assert_eq!(held(&shard), ["a=1", "b=2", "c=0", "d=0"]);
+            // Somebody has called this one off, and has begun again at once.
+            shard.map.keep_slots(&[b]);
+            shard.map.move_slots(&[b], None, REPLICA).unwrap();
+            source.send(&[gone("b"), complete(5)]).await;
             source.until_closed().await;
             timeout(LONG, copying).await.unwrap().unwrap();
-            assert_eq!(held(&shard), ["a=1"]);
+            assert_eq!(held(&shard), ["a=1", "b=2", "c=0", "d=0"]);
         });
     }
 

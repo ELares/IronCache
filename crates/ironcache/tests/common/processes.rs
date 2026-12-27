@@ -318,7 +318,12 @@ impl Node {
 
     /// From now on it does nothing at all, but it does not end either.
     pub fn freeze(&mut self) {
-        self.signal(libc::SIGSTOP);
+        let pid = self.signal(libc::SIGSTOP);
+        // Its threads go on until each of them has noticed. Then the system says that it stands still.
+        let mut status = 0;
+        // SAFETY: waitpid(2) only writes to this number. It does not take a process away that has not ended.
+        let changed = unsafe { libc::waitpid(pid, &raw mut status, libc::WUNTRACED) };
+        assert!(changed == pid && libc::WIFSTOPPED(status), "it has ended");
     }
 
     /// It goes on after a [`Node::freeze`].
@@ -326,12 +331,14 @@ impl Node {
         self.signal(libc::SIGCONT);
     }
 
-    fn signal(&self, signal: libc::c_int) {
+    /// Returns the number of the process.
+    fn signal(&self, signal: libc::c_int) -> libc::pid_t {
         let process = self.process.as_ref().expect("it does not run");
         let pid = i32::try_from(process.id()).unwrap();
         // SAFETY: kill(2) only takes these two numbers.
         let sent = unsafe { libc::kill(pid, signal) };
         assert_eq!(sent, 0, "it has ended");
+        pid
     }
 
     /// Connect with it as soon as that is possible.

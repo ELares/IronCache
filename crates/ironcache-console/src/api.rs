@@ -1279,7 +1279,7 @@ const OPENAPI_JSON: &str = r##"{
     },
     "/api/cluster/rebalance": {
       "post": {
-        "summary": "Arm a planned rebalance: CLUSTER REBALANCE APPLY (ADMIN, MUTATING). Proposes committed MIGRATING/IMPORTING per planned move (drives HA-6 auto-copy); does NOT flip ownership. Requires confirm=REBALANCE. #361 over engine #371.",
+        "summary": "Arm a planned rebalance: CLUSTER REBALANCE APPLY (ADMIN, MUTATING). The nodes that get the planned slots begin to copy them; does NOT flip ownership. Requires confirm=REBALANCE. #361 over engine #371.",
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RebalanceApplyBody" } } } },
         "responses": {
           "200": { "description": "The rebalance migrations were armed (committed).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },

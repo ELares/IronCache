@@ -16,6 +16,10 @@
 //! this node has served has left behind is newer than everything from the runs before, because each of them began with the
 //! best that there was. If two have the same, this node goes on.
 //!
+//! The same goes for a node without replicas if some of its slots are about to move to another one ([`super::export`]). An
+//! earlier run of it may have said that they can go, and nobody knows whether that has got anywhere. If this node served
+//! them before everybody knows its present run, and they went after all, what it has done since would be lost.
+//!
 //! **A replica that says nothing** may be gone for good. This node waits for it as long as a replica waits for a primary
 //! that says nothing, but not longer than [`PATIENCE`]. If the replica has more after all, that is lost.
 
@@ -36,7 +40,7 @@ use super::{LOOK, PATIENCE, Shard};
 /// How often a replica is asked. Its answer can change, for example because it is started again itself.
 const ASK_AGAIN: Duration = Duration::from_millis(200);
 
-/// See to it that this node is known with its present run whenever it is a primary with replicas, and that it does not
+/// See to it that this node is known with its present run whenever another one copies something from it, and that it does not
 /// serve before that if it was started again. `applied` is what the nodes have agreed on, also while the rest of this
 /// node does not see it yet. One shard does this for all of them, as soon as it has loaded its data.
 pub(super) async fn run(shard: Rc<Shard>, applied: Arc<SlotMap>) {
@@ -50,12 +54,20 @@ pub(super) async fn run(shard: Rc<Shard>, applied: Arc<SlotMap>) {
             View::Unknown => {}
             View::Held => {
                 let replicas = replicas.get_or_insert_with(|| {
-                    tracing::info!(
-                        "ironcache: this primary was started again, and asks its replicas for newer data"
-                    );
+                    let me = applied.me().id;
+                    if applied.replicas_of(&me).is_empty() {
+                        tracing::info!(
+                            "ironcache: this node was started again while some of its slots are about to move, so the others \
+                             have to know that first"
+                        );
+                    } else {
+                        tracing::info!(
+                            "ironcache: this primary was started again, and asks its replicas for newer data"
+                        );
+                    }
                     Replicas {
                         since: shard.replication.now(),
-                        asking: Asking::about(&applied.me().id, ASK_AGAIN),
+                        asking: Asking::about(&me, ASK_AGAIN),
                     }
                 });
                 if let Some(command) = replicas.look(&shard, &applied) {
@@ -64,7 +76,7 @@ pub(super) async fn run(shard: Rc<Shard>, applied: Arc<SlotMap>) {
             }
             View::Shown => {
                 replicas = None;
-                // It has just got its first replica, or the place of its primary.
+                // It has just got its first replica, or the place of its primary, or some of its slots are about to move.
                 if shard.map.is_unknown_as(run) {
                     propose(raft, serves(&shard)).await;
                 }
@@ -141,7 +153,9 @@ impl Replicas {
             }
             Next::GoOn => {
                 let silent = situation.silent();
-                if silent.is_empty() {
+                if situation.replicas.is_empty() {
+                    tracing::info!("ironcache: this node goes on with what it has");
+                } else if silent.is_empty() {
                     tracing::info!(
                         "ironcache: no replica has newer data than this primary, so it goes on"
                     );

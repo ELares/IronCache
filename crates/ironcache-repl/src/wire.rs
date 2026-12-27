@@ -15,7 +15,7 @@
 //! | source | `[3]` `[db u32]`: all keys of this database are gone |
 //! | source | `[4]` `[position u64]` `[time u64]`: with this the target has everything up to that change |
 //! | source | `[5]` `[position u64]`: there is more to come, and the source is at that change |
-//! | target | `[1]` `[position u64]` `[time u64]`: it has everything up to that change |
+//! | target | `[1]` `[position u64]` `[time u64]` `[left u32]`: it has everything up to that change |
 //!
 //! The source sends a *unit*: some keys, and then the `[4]`, which completes it. The next unit does not begin
 //! before the target has answered that. A target that applies a unit as a whole always has what was in the
@@ -26,6 +26,9 @@
 //! tells it how long that was on its way. So it says with every `[1]` what time it is, by its own clock, and the source
 //! sends the last such time back with `[4]` (0: there was none on this connection). The change was the last one at some later
 //! time than that.
+//!
+//! **Slots that move.** A node that copies slots because they are about to move to it also says with every `[1]` how many of
+//! them still are. So the source knows whether the other node has heard of it when some have moved, and serves them.
 //!
 //! **Questions.** A node may also want no copy, but something else. Then it sends [`Preamble::QUESTION`],
 //! which is for no shard, and a [`Question`] in place of the [`Hello`]. The connection is over with the answer
@@ -147,7 +150,12 @@ impl SlotSet {
 
     /// All slots that are in it, in order.
     pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
-        (0..SLOTS).filter(|&slot| self.has(slot))
+        let bytes = (0_u16..).step_by(8).zip(&self.0);
+        let bytes = bytes.filter(|&(_, &byte)| byte != 0);
+        bytes.flat_map(|(first, byte)| {
+            let bits = (0..8).filter(move |bit| byte & (1 << bit) != 0);
+            bits.map(move |bit| first + bit)
+        })
     }
 
     /// Whether there is no slot in it.
@@ -174,8 +182,14 @@ impl FromIterator<u16> for SlotSet {
 pub enum Wants {
     /// Everything. It is a replica of the source.
     Everything,
-    /// These slots, which are about to move to it.
-    Slots(SlotSet),
+    /// Slots that are about to move to it.
+    Slots {
+        /// These.
+        slots: SlotSet,
+        /// The greatest number that a move of one of them had when the copy began (`SlotMap::arriving_since`). If a move
+        /// has a greater one, then it is another move, and the copy is no good for it.
+        as_of: u64,
+    },
 }
 
 /// What a source remembers about a target, so that they can go on after the connection has broken.
@@ -215,7 +229,9 @@ impl Hello {
             out.extend_from_slice(&self.sources.to_le_bytes());
             match &self.wants {
                 Wants::Everything => put_string(out, &[]),
-                Wants::Slots(slots) => put_string(out, &slots.0),
+                Wants::Slots { slots, as_of } => {
+                    put_string(out, &[&*slots.0, &as_of.to_le_bytes()].concat());
+                }
             }
             out.push(u8::from(self.session.is_some()));
             if let Some(session) = &self.session {
@@ -235,8 +251,13 @@ impl Hello {
             sources: source.take_u32()?,
             wants: match source.take_string()? {
                 [] => Wants::Everything,
-                slots if slots.len() == SlotSet::LEN => Wants::Slots(SlotSet(slots.into())),
-                _ => return None,
+                slots => {
+                    let (slots, as_of) = slots.split_at_checked(SlotSet::LEN)?;
+                    Wants::Slots {
+                        slots: SlotSet(slots.into()),
+                        as_of: u64::from_le_bytes(as_of.try_into().ok()?),
+                    }
+                }
             },
             session: match source.take_u8()? {
                 0 => None,
@@ -498,16 +519,20 @@ pub struct Ack {
     /// The time by its own clock. The source does not know what that means, but it sends it back
     /// ([`Message::Complete`]).
     pub time: Monotonic,
+    /// How many of the slots that it copies ([`Wants::Slots`]) are still about to move to its node, as far as that one
+    /// knows. It serves the others itself by now, or they stay where they are.
+    pub left: u32,
 }
 
 impl Ack {
     /// Its length.
-    pub const LEN: usize = 17;
+    pub const LEN: usize = 21;
 
     /// Nothing has come yet.
     pub const NONE: Self = Ack {
         position: 0,
         time: Monotonic::ZERO,
+        left: u32::MAX,
     };
 
     /// What it looks like.
@@ -515,7 +540,8 @@ impl Ack {
     pub fn to_bytes(self) -> [u8; Self::LEN] {
         let mut bytes = [ACK; Self::LEN];
         bytes[1..9].copy_from_slice(&self.position.to_le_bytes());
-        bytes[9..].copy_from_slice(&nanos(self.time).to_le_bytes());
+        bytes[9..17].copy_from_slice(&nanos(self.time).to_le_bytes());
+        bytes[17..].copy_from_slice(&self.left.to_le_bytes());
         bytes
     }
 
@@ -524,9 +550,11 @@ impl Ack {
     pub fn from_bytes(bytes: [u8; Self::LEN]) -> Option<Self> {
         let mut rest = &bytes[..];
         rest.take_u8().filter(|&tag| tag == ACK)?;
-        let position = rest.take_u64()?;
-        let time = time(rest.take_u64()?);
-        Some(Ack { position, time })
+        Some(Ack {
+            position: rest.take_u64()?,
+            time: time(rest.take_u64()?),
+            left: rest.take_u32()?,
+        })
     }
 }
 
@@ -721,11 +749,12 @@ mod tests {
 
     #[test]
     fn who_a_target_is_and_what_it_gets_come_through() {
-        let slots: SlotSet = [0, 7, 8, 16_383].into_iter().collect();
+        let slots = [0, 7, 8, 16_383].into_iter().collect();
+        let as_of = 1 << 33;
         let hellos = [
             hello(Wants::Everything, None),
             hello(Wants::Everything, Some(session())),
-            hello(Wants::Slots(slots), Some(session())),
+            hello(Wants::Slots { slots, as_of }, Some(session())),
         ];
         for hello in hellos {
             let bytes = hello.to_bytes();
@@ -904,7 +933,12 @@ mod tests {
     fn the_target_says_where_it_is() {
         for (position, nanos) in [(0, 0), (1, 2), (u64::MAX, u64::MAX - 1)] {
             let time = time(nanos);
-            let ack = Ack { position, time };
+            let left = position as u32;
+            let ack = Ack {
+                position,
+                time,
+                left,
+            };
             assert_eq!(Ack::from_bytes(ack.to_bytes()), Some(ack));
         }
         assert_eq!(Ack::from_bytes([0; Ack::LEN]), None);

@@ -1831,8 +1831,9 @@ claims:
   system: Valkey
   version: Valkey 9.0
   claim: 'Valkey 9.0 ships atomic slot migration: a child process snapshots migrating slots, the source
-    streams incremental mutations, then ownership is atomically handed off and broadcast — avoiding the
-    legacy per-key approach''s ~213000 round-trips and large-key OOM risk.'
+    streams incremental mutations and briefly pauses mutations at the end, then ownership is atomically
+    handed off and broadcast — avoiding the legacy per-key approach''s ~213000 round-trips and large-key
+    OOM risk.'
   value: fork snapshot + stream + atomic handoff; replaces ~213k round-trips
   source_url: https://valkey.io/blog/atomic-slot-migration/
   accessed_date: '2026-06-13'

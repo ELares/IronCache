@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::task::spawn_local;
+use tokio::task::{JoinHandle, spawn_local};
 use tokio::time::{sleep, timeout};
 
 #[test]
@@ -132,10 +132,15 @@ fn nobody_gets_the_slots_of_another_node_by_adding_them() {
             }
         }
 
-        for how in ["NODE", "MIGRATING", "IMPORTING"] {
+        for (node, how) in [
+            (0, "NODE"),
+            (0, "MIGRATING"),
+            (1, "MIGRATING"),
+            (1, "IMPORTING"),
+        ] {
             let command = format!("CLUSTER SETSLOT 5 {how} {}", id(15));
             let unknown = format!("-ERR Unknown node {}", id(15));
-            assert_eq!(nodes[0].ask(command).await, unknown);
+            assert_eq!(nodes[node].ask(command).await, unknown);
         }
         drop(nodes);
         cluster.stop();
@@ -288,7 +293,9 @@ async fn write_on(
     stop: Rc<Cell<bool>>,
 ) {
     let (mut port, mut next) = (ports[0], 1);
-    while !stop.get() {
+    loop {
+        // In the end it only looks once more.
+        let is_over = stop.get();
         let mut client = Client::connect(port).await;
         let found = client.ask(format!("GET {key}")).await;
         let mut moved = found.starts_with("-MOVED ").then_some(found.clone());
@@ -299,6 +306,9 @@ async fn write_on(
                 sure => format!("${sure}"),
             };
             assert_eq!(found, expected, "{key} at {port}");
+            if is_over {
+                return;
+            }
         }
         while moved.is_none() && !stop.get() {
             let numbers = next..next + depth;
@@ -325,6 +335,56 @@ async fn write_on(
     }
 }
 
+/// Clients that write all the time, each to a key of its own ([`write_on`]).
+struct Writers {
+    /// For each key the last number that somebody has confirmed.
+    sure: Vec<Rc<Cell<u64>>>,
+    stop: Rc<Cell<bool>>,
+    writing: Vec<JoinHandle<()>>,
+}
+
+impl Writers {
+    fn start(ports: &[u16], keys: impl IntoIterator<Item = String>) -> Self {
+        let stop = Rc::new(Cell::new(false));
+        let mut writers = Writers {
+            sure: Vec::new(),
+            stop: Rc::clone(&stop),
+            writing: Vec::new(),
+        };
+        for (client, key) in keys.into_iter().enumerate() {
+            let sure = Rc::new(Cell::new(0));
+            writers.sure.push(Rc::clone(&sure));
+            let (ports, depth) = (ports.to_vec(), [1, 10][client % 2]);
+            let writing = write_on(ports, key, depth, sure, Rc::clone(&stop));
+            writers.writing.push(spawn_local(writing));
+        }
+        writers
+    }
+
+    /// Wait until each of them has written something since this was called.
+    async fn go_on(&self) {
+        for sure in &self.sure {
+            let before = sure.get();
+            let goes_on = async {
+                while sure.get() == before {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let in_time = timeout(DEADLINE, goes_on).await.is_ok();
+            assert!(in_time, "somebody can not write any more");
+        }
+    }
+
+    /// The last thing that each of them does is to see whether everything is there.
+    async fn end(self) {
+        self.go_on().await;
+        self.stop.set(true);
+        for writing in self.writing {
+            writing.await.unwrap();
+        }
+    }
+}
+
 /// `CLUSTER FAILOVER` while clients write all the time. They have to wait for a moment, and then they go where the keys are.
 /// Everything that they have written is there.
 #[test]
@@ -336,41 +396,14 @@ fn nothing_is_lost_when_a_replica_takes_the_place_of_its_primary() {
         for replica in [1, 2] {
             change(&mut nodes[replica], format!("CLUSTER REPLICATE {}", id(0))).await;
         }
-        let stop = Rc::new(Cell::new(false));
-        let (mut confirmed, mut writers) = (Vec::new(), Vec::new());
-        for (client, key) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
-            let sure = Rc::new(Cell::new(0));
-            confirmed.push(Rc::clone(&sure));
-            let depth = [1, 10][client % 2];
-            let (ports, stop) = (cluster.ports.clone(), Rc::clone(&stop));
-            writers.push(spawn_local(write_on(
-                ports,
-                key.to_owned(),
-                depth,
-                sure,
-                stop,
-            )));
+        let keys = ["a", "b", "c", "d", "e", "f"].map(str::to_owned);
+        let writers = Writers::start(&cluster.ports, keys);
+        writers.go_on().await;
+        for primary in [1, 0, 2, 1, 2, 0] {
+            take_over(&mut nodes[primary]).await;
+            writers.go_on().await;
         }
-        for primary in [0, 1, 0, 2, 1, 2, 0] {
-            if primary > 0 || confirmed[0].get() > 0 {
-                take_over(&mut nodes[primary]).await;
-            }
-            // Everybody has written something there before it goes on.
-            for sure in &confirmed {
-                let before = sure.get();
-                let goes_on = async {
-                    while sure.get() == before {
-                        sleep(Duration::from_millis(1)).await;
-                    }
-                };
-                let in_time = timeout(DEADLINE, goes_on).await.is_ok();
-                assert!(in_time, "nobody can write to node {primary}");
-            }
-        }
-        stop.set(true);
-        for writer in writers {
-            writer.await.unwrap();
-        }
+        writers.end().await;
 
         drop(nodes);
         cluster.stop();
@@ -571,81 +604,152 @@ fn replicas_have_what_their_primary_has() {
     });
 }
 
-/// Wait until the last key of each of these slots has this value in the node that they are about to move to.
-async fn until_copied(node: &mut Client, tags: &[(u16, String)], value: &str) {
-    for (slot, tag) in tags {
-        let copied = async {
-            loop {
-                node.ask_well("ASKING").await;
-                if node.ask(format!("GET {{{tag}}}:9")).await == value {
-                    break;
-                }
-                sleep(Duration::from_millis(20)).await;
-            }
-        };
-        let in_time = timeout(DEADLINE, copied).await.is_ok();
-        assert!(in_time, "the slot {slot} does not come");
-    }
+/// These slots, and for each of them a tag that belongs to it.
+fn with_tags(slots: Range<u16>) -> Vec<(u16, String)> {
+    let with_tag = slots.map(|slot| {
+        let mut tags = (0..).map(|n: u32| n.to_string());
+        let tag = tags.find(|tag| key_slot(tag.as_bytes()) == slot);
+        (slot, tag.unwrap())
+    });
+    with_tag.collect()
 }
 
+/// The clients have to wait for a moment, and then they go where the keys are. Everything that they have written is there.
 #[test]
 fn slots_move_with_all_their_keys() {
     run(async {
-        let slots: [&[[u16; 2]]; 2] = [&[[0, 16383]], &[]];
-        let cluster = Cluster::start(&slots, with_shards(&[2, 3])).await;
+        let slots: [&[[u16; 2]]; 3] = [&[[0, 16383]], &[], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 3, 1])).await;
         let mut nodes = cluster.clients().await;
-        // Ten keys in each of these slots. In both nodes they are on all shards.
-        let tags = (100..112).map(|slot| {
-            let mut tags = (0..).map(|n: u32| n.to_string());
-            let tag = tags.find(|tag| key_slot(tag.as_bytes()) == slot);
-            (slot, tag.unwrap())
-        });
-        let tags: Vec<(u16, String)> = tags.collect();
-        for (_, tag) in &tags {
+        // Ten keys in each of these slots. In the first two nodes they are on all shards.
+        let slots = with_tags(100..112);
+        for (_, tag) in &slots {
             for n in 0..10 {
                 nodes[0].ask_well(format!("SET {{{tag}}}:{n} old")).await;
             }
         }
-        let [source, destination] = [0, 1].map(id);
-        for (slot, _) in &tags {
-            for (state, node) in [("MIGRATING", &destination), ("IMPORTING", &source)] {
-                let set = format!("CLUSTER SETSLOT {slot} {state} {node}");
-                change(&mut nodes[0], set).await;
+        let keys = slots.iter().map(|(_, tag)| format!("{{{tag}}}:new"));
+        let writers = Writers::start(&cluster.ports, keys);
+        writers.go_on().await;
+
+        // These clients are in the middle of something when the slots go.
+        let (first, tag) = &slots[0];
+        let mut waiting = Client::connect(cluster.ports[0]).await;
+        waiting.send([format!("BLPOP {{{tag}}}:list 0")]).await;
+        nodes[0].until_waiting(1).await;
+        let queue = format!("SET {{{tag}}}:1 new");
+        let mut queueing = Client::connect(cluster.ports[0]).await;
+        for command in ["MULTI", &queue] {
+            queueing.ask_well(command).await;
+        }
+        // The key `a` has another slot, which stays.
+        let watch = format!("WATCH {{{tag}}}:1");
+        let mut watching = Client::connect(cluster.ports[0]).await;
+        for command in [&watch, "MULTI", "SET a 1"] {
+            watching.ask_well(command).await;
+        }
+
+        // Everybody may be told where a slot goes, and the node that gets it may be told where it comes from. Whoever
+        // knows Redis tells both.
+        let to = format!("MIGRATING {}", id(1));
+        let from = format!("IMPORTING {}", id(0));
+        for (slot, _) in &slots {
+            let told: &[(usize, &String)] = match slot % 4 {
+                0 => &[(0, &to)],
+                1 => &[(2, &to)],
+                2 => &[(1, &from)],
+                _ => &[(1, &to), (2, &to)],
+            };
+            for (node, what) in told {
+                change(&mut nodes[*node], format!("CLUSTER SETSLOT {slot} {what}")).await;
             }
         }
-        // As long as there are new slots, the copy begins again.
-        until_copied(&mut nodes[1], &tags, "$old").await;
-        // What is there is still changed in its old place.
-        for (_, tag) in &tags {
-            assert_eq!(nodes[0].ask(format!("DEL {{{tag}}}:0")).await, ":1");
-            for n in 1..10 {
-                nodes[0].ask_well(format!("SET {{{tag}}}:{n} new")).await;
-            }
+        cluster
+            .until("0 has 0-99 112-16383, 1 has 100-111, 2 has nothing")
+            .await;
+        let moved = |slot, node: usize| format!("-MOVED {slot} 127.0.0.1:{}", cluster.ports[node]);
+        assert_eq!(waiting.reply().await, moved(first, 1));
+        assert_eq!(queueing.ask("EXEC").await, moved(first, 1));
+        // Nobody tells this node any more what happens to the key that the client watches.
+        assert_eq!(watching.ask("EXEC").await, "*-1");
+        assert_eq!(nodes[0].ask("GET a").await, "$-1");
+        writers.go_on().await;
+        // Whoever goes to another one is sent back, whatever they say.
+        let get = format!("GET {{{tag}}}:1");
+        for node in [0, 2] {
+            nodes[node].ask_well("ASKING").await;
+            assert_eq!(nodes[node].ask(&get).await, moved(first, 1));
         }
-        until_copied(&mut nodes[1], &tags, "$new").await;
-        // The last one stays after all.
-        let (stays, moves) = tags.split_last().unwrap();
-        for (slot, _) in moves {
-            let set = format!("CLUSTER SETSLOT {slot} NODE {destination}");
-            change(&mut nodes[0], set).await;
+
+        // Whoever says at once whose they are only hears of it when they are there.
+        let (some, rest) = slots.split_at(3);
+        for (slot, tag) in some {
+            let bring = format!("CLUSTER SETSLOT {slot} NODE {}", id(2));
+            change(&mut nodes[0], bring).await;
+            let get = format!("GET {{{tag}}}:9");
+            assert_eq!(nodes[0].ask(get).await, moved(slot, 2));
         }
-        let set = format!("CLUSTER SETSLOT {} STABLE", stays.0);
-        change(&mut nodes[0], set).await;
-        cluster.until("0 has 0-99 111-16383, 1 has 100-110").await;
-        let count = format!(":{}", moves.len() * 9);
-        until(&mut nodes[1], "DBSIZE", &count).await;
-        for (place, tags) in [(1, moves), (0, std::slice::from_ref(stays))] {
-            for (slot, tag) in tags {
-                let node = &mut nodes[place];
-                assert_eq!(node.ask(format!("GET {{{tag}}}:0")).await, "$-1");
-                for n in 1..10 {
-                    assert_eq!(node.ask(format!("GET {{{tag}}}:{n}")).await, "$new");
+        for (slot, _) in rest {
+            let back = format!("CLUSTER SETSLOT {slot} MIGRATING {}", id(0));
+            change(&mut nodes[2], back).await;
+        }
+        cluster
+            .until("0 has 0-99 103-16383, 1 has nothing, 2 has 100-102")
+            .await;
+        writers.end().await;
+        for (node, slots) in [(2, some), (0, rest)] {
+            for (_, tag) in slots {
+                for n in 0..10 {
+                    let get = format!("GET {{{tag}}}:{n}");
+                    assert_eq!(nodes[node].ask(get).await, "$old");
                 }
-                let port = cluster.ports[place];
-                let elsewhere = nodes[1 - place].ask(format!("GET {{{tag}}}:1")).await;
-                assert_eq!(elsewhere, format!("-MOVED {slot} 127.0.0.1:{port}"));
             }
         }
+
+        drop((nodes, waiting, queueing, watching));
+        cluster.stop();
+    });
+}
+
+/// Wherever the slots are at this moment, nothing is lost, and in the end they are where they were to go.
+#[test]
+fn slots_go_on_moving_after_a_failover() {
+    run(async {
+        let slots: [&[[u16; 2]]; 4] = [&[[0, 16383]], &[], &[], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 3, 1, 2])).await;
+        let mut nodes = cluster.clients().await;
+        for (replica, primary) in [(2, 0), (3, 1)] {
+            let copy = format!("CLUSTER REPLICATE {}", id(primary));
+            change(&mut nodes[replica], copy).await;
+        }
+        let slots = with_tags(100..104);
+        let keys = slots.iter().map(|(_, tag)| format!("{{{tag}}}:new"));
+        let writers = Writers::start(&cluster.ports, keys.chain(["a".to_owned()]));
+        writers.go_on().await;
+        for (to, replica, expected) in [
+            // First somebody takes the place of the node that has the slots, then of the one that gets them.
+            (
+                1,
+                2,
+                "0 copies 2, 1 has 100-103, 2 has 0-99 104-16383, 3 copies 1",
+            ),
+            (2, 0, "0 has 0-16383, 1 has nothing, 2 copies 0, 3 copies 1"),
+            (
+                1,
+                3,
+                "0 has 0-99 104-16383, 1 copies 3, 2 copies 0, 3 has 100-103",
+            ),
+        ] {
+            for (slot, _) in &slots {
+                let moves = format!("CLUSTER SETSLOT {slot} MIGRATING {}", id(to));
+                change(&mut nodes[1], moves).await;
+            }
+            take_over(&mut nodes[replica]).await;
+            writers.go_on().await;
+            cluster.until(expected).await;
+            writers.go_on().await;
+        }
+        writers.end().await;
 
         drop(nodes);
         cluster.stop();

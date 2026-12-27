@@ -12,6 +12,8 @@
 //! - [`control`] finds out what this node has to copy, and from which one. That is what the slot map says, and so
 //!   what the nodes have agreed on. It also notices that a primary is gone.
 //! - [`import`] does the same for slots that are about to move to this node.
+//! - [`export`] is about slots of this node that are about to move to another one. It makes the switch when that one has
+//!   everything.
 //! - [`comeback`] is about a primary that was started again. It asks its replicas for newer data before it serves.
 //! - [`asking`] is how nodes find out what others have of a primary.
 //! - [`contact`] is about a primary that is cut off from the rest of the cluster. It gives up, so that one of its
@@ -24,6 +26,7 @@ mod asking;
 mod comeback;
 mod contact;
 mod control;
+mod export;
 mod hand_over;
 mod import;
 mod leave;
@@ -38,7 +41,8 @@ pub(crate) use hand_over::take_over;
 pub(crate) use leave::give_place_away;
 pub use leave::leave_for_good;
 pub(crate) use serving::{
-    check, copies_begun, is_current, is_down, is_incomplete, may_read, point_of_a_save, what_it_has,
+    check, check_slots, copies_begun, is_current, is_incomplete, is_uncertain, may_read,
+    point_of_a_save, what_it_has,
 };
 
 use std::cell::RefCell;
@@ -212,6 +216,7 @@ pub(crate) fn start(
         let applied = Arc::clone(&setup.applied);
         runtime.spawn_on_shard(comeback::run(Rc::clone(&shard), applied));
         runtime.spawn_on_shard(control::keep_watch(Rc::clone(&shard)));
+        runtime.spawn_on_shard(export::run(Rc::clone(&shard)));
     }
     runtime.spawn_on_shard(contact::run(Rc::clone(&shard)));
     runtime.spawn_on_shard(control::run(shard));
