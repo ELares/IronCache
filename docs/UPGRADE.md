@@ -964,7 +964,7 @@ rot as the code moves; symbols are greppable.
 | `/metrics` hop counters + inbox depth (#556) | `render_prometheus` / `render_inbox_depth` in `crates/ironcache-observe/src/lib.rs` |
 | `/metrics` `ironcache_uptime_seconds`, repl gauges (#549) | `render_prometheus` in `crates/ironcache-observe/src/lib.rs` |
 | `/readyz` / `/livez` semantics | `readiness` and `ReadyState` in `crates/ironcache/src/metrics_http.rs` |
-| `CLUSTER REPLICATE` -> `SetPrimary` + refusals | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve_cluster_cmd.rs`; `SlotMap::may_replicate` in `crates/ironcache-cluster/src/lib.rs` |
+| `CLUSTER REPLICATE` -> `SetPrimary` + refusals | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve_cluster_cmd.rs`; `SlotMap::set_primary` in `crates/ironcache-cluster/src/lib.rs`, and `ConfigSm::outcomes` in `crates/ironcache-raft-net/src/config_sm.rs`, where the reply comes from |
 | `CLUSTER FAILOVER [FORCE]` -> `FailOver` + refusals | `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs`; `for_replica` and `take_over` in `crates/ironcache/src/replication/hand_over.rs` |
 | A primary that is stopped gives its place away first | `leave_for_good` and `give_place_away` in `crates/ironcache/src/replication/leave.rs` |
 | Older releases cannot read the new entries of the Raft log, this one can read theirs | `get_config` in `codec.rs` and `storage.rs`, `ConfigSm::apply` in `config_sm.rs`, all in `crates/ironcache-raft-net/src/` |

@@ -12,6 +12,7 @@ use bytes::Bytes;
 use ironcache_cluster::{SlotMap, SlotMutError};
 use ironcache_protocol::ErrorReply;
 use ironcache_raft::{ConfigCmd, SlotMove};
+use ironcache_raft_net::Outcome;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_cluster::{
     parse_config_epoch, parse_slot_list, parse_slot_moves, parse_slot_ranges, parse_slot_strict,
@@ -132,24 +133,39 @@ async fn build(
     })
 }
 
-/// Commits these commands one after the other, and waits until this node has applied the last one.
+/// Commits these commands one after the other, and says what has come of them.
 ///
-/// The FIRST that can not be committed ends it with `-CLUSTERDOWN`. The ones before it stay, and do no harm: the client
+/// The first one that can not be committed, or has no effect, ends it. The ones before it stay, and do no harm: the client
 /// sends the whole command again, and they have no effect twice.
 pub(super) async fn commit(
     ctx: &ServerContext,
     raft: &RaftHandle,
     cmds: Vec<ConfigCmd>,
 ) -> Result<(), ErrorReply> {
-    let mut last = None;
     for cmd in cmds {
-        let index = index_of(ctx, raft.propose(cmd.clone()).await)?;
-        last = Some((index, cmd));
+        let outcome = decide(ctx, raft, cmd).await?;
+        outcome.map_err(|why| refused(&why))?;
     }
-    match last {
-        Some((index, cmd)) => applied_here(ctx, raft, index, &cmd).await,
-        None => Ok(()),
-    }
+    Ok(())
+}
+
+/// Commits `cmd`, and returns what has come of it, once this node has applied it. So whoever asks this node after the reply
+/// finds the change.
+///
+/// If it was not possible (any more), nothing has happened, on no node. What this one knew when it was asked does not matter: that
+/// may have been a moment old.
+pub(super) async fn decide(
+    ctx: &ServerContext,
+    raft: &RaftHandle,
+    cmd: ConfigCmd,
+) -> Result<Outcome, ErrorReply> {
+    let index = index_of(ctx, raft.propose(cmd).await)?;
+    let outcome = tokio::time::timeout(OWN_COPY, raft.outcome_of(index)).await;
+    outcome.ok().flatten().ok_or_else(|| {
+        ErrorReply::clusterdown(
+            "The nodes have agreed on this command, but this one has not heard yet what has come of it. Look at CLUSTER NODES",
+        )
+    })
 }
 
 /// The index of the entry with a change that somebody has proposed, or the reply if it has not been made.
@@ -194,50 +210,6 @@ const OWN_COPY: Duration = Duration::from_secs(2);
 /// whether it has: if that takes too long, the change has been made all the same.
 pub(super) async fn has_own_copy(raft: &RaftHandle, index: u64) -> bool {
     tokio::time::timeout(OWN_COPY, raft.applied(index)).await == Ok(true)
-}
-
-/// Waits until this node has applied the entry `index`, `cmd`, and looks whether that had an effect. If not, the map says
-/// why, or somebody else has changed the cluster at the same time.
-async fn applied_here(
-    ctx: &ServerContext,
-    raft: &RaftHandle,
-    index: u64,
-    cmd: &ConfigCmd,
-) -> Result<(), ErrorReply> {
-    let is_applied = has_own_copy(raft, index).await;
-    let map = slot_map(ctx)?;
-    let has_worked = match cmd {
-        ConfigCmd::SetPrimary { node, primary } => {
-            map.primary_of(node).as_deref() == Some(primary.as_str())
-        }
-        ConfigCmd::FailOver { to, .. } => map.primary_of(to).is_none(),
-        ConfigCmd::AddSlots { node, slots } => slots.iter().all(|&slot| has_slot(map, node, slot)),
-        ConfigCmd::MoveSlots { moves } => {
-            let is_so = |its: &SlotMove| map.are_going_to(&its.to, &its.slots);
-            may_move(map, moves).is_ok() && moves.iter().all(is_so)
-        }
-        _ => true,
-    };
-    if has_worked {
-        return Ok(());
-    }
-    if !is_applied {
-        return Err(ErrorReply::clusterdown(
-            "The nodes have agreed on this command, but this one has not heard yet what has come of it. Look at CLUSTER NODES",
-        ));
-    }
-    let why = match cmd {
-        ConfigCmd::AddSlots { node, slots } => map.may_add_slots_to(node, slots).err(),
-        ConfigCmd::MoveSlots { moves } => may_move(map, moves).err(),
-        _ => None,
-    };
-    Err(why.map_or_else(just_changed, |why| refused(&why)))
-}
-
-/// Whether these slots may move.
-fn may_move(map: &SlotMap, moves: &[SlotMove]) -> Result<(), SlotMutError> {
-    let moves: Vec<_> = moves.iter().map(SlotMove::parts).collect();
-    map.may_move_slots(&moves)
 }
 
 /// Whether the node `node` has `slot`.
@@ -286,7 +258,7 @@ fn introducing_this_node(ctx: &ServerContext, mut cmds: Vec<ConfigCmd>) -> Vec<C
 /// has already do no harm, unlike in Redis: the client may have sent the command twice, because the answer to the first
 /// one was uncertain.
 ///
-/// Whether nobody has them is only certain when the nodes apply the command ([`applied_here`]): somebody may have given them
+/// Whether nobody has them is only certain when the nodes apply the command ([`decide`]): somebody may have given them
 /// away at another node a moment ago, and this one has not heard of that yet.
 fn build_self_assign(ctx: &ServerContext, slots: Vec<u16>) -> Vec<ConfigCmd> {
     let node = self_node_endpoint(ctx).0;
@@ -304,8 +276,6 @@ async fn build_replicate(
     let map = slot_map(ctx)?;
     let primary = String::from_utf8_lossy(primary).into_owned();
     let node = self_node_endpoint(ctx).0;
-    map.may_replicate(&node, &primary)
-        .map_err(|why| refused(&why))?;
     match map.primary_of(&node) {
         Some(already) if *already == *primary => return Ok(Vec::new()),
         Some(_) => {}
@@ -313,10 +283,13 @@ async fn build_replicate(
             let databases = ctx.databases;
             let keyspace = gather_node_keyspace(inbox, ctx, databases, 0, home.index).await;
             if keyspace.iter().any(|db| db.keys > 0) {
-                return Err(refused(&SlotMutError::ReplicaNotEmpty));
+                // In Redis, this is the last thing that it looks at.
+                let other = map.may_replicate(&node, &primary).err();
+                return Err(refused(&other.unwrap_or(SlotMutError::ReplicaNotEmpty)));
             }
         }
     }
+    // Everything else is only certain when the nodes apply it.
     Ok(vec![ConfigCmd::SetPrimary { node, primary }])
 }
 
@@ -340,8 +313,6 @@ fn build_replicate_for(
             "These slots do not belong to one node, and a replica copies all that one node has",
         ));
     }
-    map.may_replicate(&node, &primary)
-        .map_err(|why| refused(&why))?;
     let primary = String::from(primary);
     Ok(vec![ConfigCmd::SetPrimary { node, primary }])
 }
@@ -445,7 +416,7 @@ pub(crate) fn build_flushslots(ctx: &ServerContext) -> Vec<ConfigCmd> {
 ///
 /// In Redis, the first two are notes of one node each, and somebody has to tell both nodes. Here all nodes hear of
 /// everything. So one of the two is enough, and the other one does no harm. Whether a slot can move is only certain when
-/// the nodes apply the command ([`applied_here`]): what this one knows may be a moment old.
+/// the nodes apply the command ([`decide`]): what this one knows may be a moment old.
 fn build_setslot(
     ctx: &ServerContext,
     slot: &[u8],

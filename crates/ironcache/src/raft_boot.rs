@@ -365,6 +365,7 @@ fn spawn_control_plane_inner(
     // BootResult (the Send NodeHandle, or a fatal F1 BootError) back over a std mpsc, mirroring the
     // HA-4a loopback proof's spawn pattern.
     let (handle_tx, handle_rx) = std::sync::mpsc::channel::<BootResult>();
+    let outcomes = state.outcomes();
     let name = self_id.to_owned();
     std::thread::Builder::new()
         .name("ironcache-raft".to_string())
@@ -394,7 +395,7 @@ fn spawn_control_plane_inner(
         .recv()
         .expect("the raft control-plane thread must hand back its BootResult")?;
 
-    Ok(RaftHandle::new(handle))
+    Ok(RaftHandle::new(handle, outcomes))
 }
 
 /// The inputs the control-plane thread needs to STAND UP THE ENGINE: this node's id, the nodes of
