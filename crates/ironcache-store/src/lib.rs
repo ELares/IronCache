@@ -116,6 +116,8 @@ enum Removal {
     Evicted,
     /// Its time is up.
     Due,
+    /// This node has no right to have it (any more).
+    Foreign,
 }
 
 /// A hash of a key that is the same in every process and at every time (ADR-0003). It says which table of
@@ -995,11 +997,13 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.touch_watch(db, entry.key());
         changes::tell(match why {
             Removal::Asked => Changed::Key(entry.key()),
-            Removal::Evicted | Removal::Due => Changed::Dropped(entry.key()),
+            Removal::Evicted | Removal::Due | Removal::Foreign => Changed::Dropped(entry.key()),
         });
         // Every single key that goes comes through here, whoever removes it.
         match why {
-            Removal::Asked | Removal::Evicted => self.tell_followers(place.0, entry.key()),
+            Removal::Asked | Removal::Evicted | Removal::Foreign => {
+                self.tell_followers(place.0, entry.key());
+            }
             Removal::Due => self.tell_followers_of_expiry(place.0, entry.key()),
         }
         Some(entry)
@@ -1613,6 +1617,19 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
         removed
     }
 
+    fn remove_where(&mut self, db: u32, goes: impl Fn(&[u8]) -> bool) -> u64 {
+        let (mut cursor, mut removed) = (ScanCursor::START, 0);
+        loop {
+            // Many at a time, but not all of their names at once.
+            let (next, gone) = self.remove_some(db, cursor, 1024, &goes);
+            removed += gone;
+            if next == ScanCursor::START {
+                return removed;
+            }
+            cursor = next;
+        }
+    }
+
     fn move_object(
         &mut self,
         src_db: u32,
@@ -1917,55 +1934,31 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.put_object(db, db_idx, &key, entry);
     }
 
-    /// Remove all keys for which `pred` is true, in all databases, and return how many those were. This is for
-    /// keys that this node has no right to have (any more), such as those of a slot that it has not got in the
-    /// end.
+    /// One step of a walk through `db`, in which all keys go that `goes` is true for: this node has no right to have them, for
+    /// example because their slots are at another one. It looks at about `count` keys from `cursor` on. Returns where the
+    /// next step begins ([`ScanCursor::START`]: nothing is left), and how many keys have gone.
     ///
-    /// Whoever WATCHes, tracks or copies such a key is told that it is gone.
-    ///
-    /// A large store takes a while for this. [`Self::remove_from_table`] does it piece by piece.
-    pub fn remove_keys_where<P: Fn(&[u8]) -> bool>(&mut self, pred: P) -> usize {
-        let (databases, tables) = (self.dbs.len() as u32, self.tables());
-        let all = (0..databases).flat_map(|db| (0..tables).map(move |table| (db, table)));
-        all.map(|(db, table)| self.remove_from_table(db, table, &pred))
-            .sum()
-    }
-
-    /// How many tables each database has, for [`Self::remove_from_table`].
-    #[must_use]
-    pub fn tables(&self) -> usize {
-        self.slots
-    }
-
-    /// [`Self::remove_keys_where`] for one of the tables of the database `db`. A key is always in the same one.
-    pub fn remove_from_table<P: Fn(&[u8]) -> bool>(
+    /// Whoever WATCHes, tracks or copies one of them is told that it is gone.
+    pub fn remove_some(
         &mut self,
         db: u32,
-        table: usize,
-        pred: P,
-    ) -> usize {
+        cursor: ScanCursor,
+        count: usize,
+        goes: impl Fn(&[u8]) -> bool,
+    ) -> (ScanCursor, u64) {
         let db_idx = self.db_index(db);
-        // A database that nobody has written to has no tables yet.
-        let keys = self.dbs[db_idx].get(table).into_iter();
-        let keys = keys.flat_map(|table| table.iter()).map(Entry::key);
-        let victims: Vec<Box<[u8]>> = keys.filter(|key| pred(key)).map(Box::from).collect();
-        if victims.is_empty() {
-            return 0;
-        }
-        // #515 P2 fence: `take_entry` frees the value without `remove_object`, which would do this.
-        self.drain_barrier();
-        let mut removed = 0;
-        for key in victims {
-            self.touch_watch(db, &key);
-            changes::tell(Changed::Dropped(&key));
-            let hash = self.key_hash(&key);
-            let place = (db_idx, table);
-            if self.take_entry(place, hash, |e| e.key() == &*key).is_some() {
-                self.tell_followers(db_idx, &key);
-                removed += 1;
+        let mut going: Vec<Box<[u8]>> = Vec::new();
+        let tables = &self.dbs[db_idx];
+        let next = scan::step(tables, &self.hasher, cursor, count, |entry| {
+            if goes(entry.key()) {
+                going.push(entry.key().into());
             }
+        });
+        let mut gone = 0;
+        for key in going {
+            gone += u64::from(self.remove_object(db, db_idx, &key, Removal::Foreign));
         }
-        removed
+        (next, gone)
     }
 }
 
@@ -2265,39 +2258,56 @@ mod policy_swap_tests {
         assert_ne!(survivors(12345), survivors(54321));
     }
 
-    /// M2 (the abort-purge primitive): `remove_keys_where` removes EVERY matching key across all
-    /// databases, leaves non-matching keys intact, credits accounting (used_memory drops), and
-    /// returns the count removed. (The HA-6 importer passes a slot predicate; here we use a key
-    /// prefix to test the primitive directly.)
     #[test]
-    fn remove_keys_where_purges_matching_keys_across_dbs_and_credits_accounting() {
+    fn only_those_keys_go_that_a_node_has_no_right_to() {
         let mut store = store_with("noeviction");
-        let now = UnixMillis(0);
-        // Two "doomed" keys (prefix d) in different dbs, and two "kept" keys (prefix k).
-        store.upsert(0, b"d-one", NewValue::Bytes(b"x"), ExpireWrite::Clear, now);
-        store.upsert(1, b"d-two", NewValue::Bytes(b"y"), ExpireWrite::Clear, now);
-        store.upsert(0, b"k-one", NewValue::Bytes(b"a"), ExpireWrite::Clear, now);
-        store.upsert(2, b"k-two", NewValue::Bytes(b"b"), ExpireWrite::Clear, now);
-        assert_eq!(store.len(), 4);
-        let used_before = store.used_memory();
+        let is_there = |store: &ShardStore<_, _>, i: u32| store.peek(0, &i.to_be_bytes()).is_some();
+        for i in 0..3000u32 {
+            let expire = match i % 5 {
+                0 => ExpireWrite::Set(UnixMillis(1)),
+                _ => ExpireWrite::Clear,
+            };
+            let value = NewValue::Bytes(b"some value");
+            store.upsert(0, &i.to_be_bytes(), value, expire, UnixMillis(0));
+            store.upsert(
+                1,
+                &i.to_be_bytes(),
+                NewValue::Int(1),
+                ExpireWrite::Clear,
+                UnixMillis(0),
+            );
+        }
+        let all = store.used_memory();
+        let is_even = |key: &[u8]| key[3] % 2 == 0;
+        // Step by step, and other keys come in between.
+        let (mut cursor, mut gone, mut steps) = (ScanCursor::START, 0, 0u32);
+        loop {
+            let before = store.len();
+            let (next, its) = store.remove_some(0, cursor, 100, is_even);
+            assert_eq!(store.len() as u64, before as u64 - its);
+            assert!(its < 200, "a step is a small one");
+            (cursor, gone, steps) = (next, gone + its, steps + 1);
+            if cursor == ScanCursor::START {
+                break;
+            }
+            let new = (10_001 + 2 * steps).to_be_bytes();
+            store.upsert(0, &new, NewValue::Int(1), ExpireWrite::Clear, UnixMillis(0));
+        }
+        // Those whose time is up are among them, although nobody has removed them before.
+        assert_eq!((gone, steps > 10), (1500, true));
+        assert!((0..3000).all(|i| is_there(&store, i) == (i % 2 == 1)));
+        assert_eq!(store.db_len(1), 3000);
+        assert!(store.used_memory() < all);
 
-        let removed = store.remove_keys_where(|key| key.starts_with(b"d-"));
-        assert_eq!(removed, 2, "both doomed keys removed");
-        assert_eq!(store.len(), 2, "only the kept keys remain");
-        // The doomed keys are gone; the kept keys survive (across the dbs they were in).
-        assert!(store.read(0, b"d-one", now).is_none());
-        assert!(store.read(1, b"d-two", now).is_none());
-        assert_eq!(store.read(0, b"k-one", now).unwrap().as_bytes(), b"a");
-        assert_eq!(store.read(2, b"k-two", now).unwrap().as_bytes(), b"b");
-        // Accounting was credited (the purged bytes left the per-shard counter).
-        assert!(
-            store.used_memory() < used_before,
-            "purged bytes credited from used_memory"
+        // Or all at once.
+        assert_eq!(store.remove_where(1, is_even), 1500);
+        assert_eq!(store.remove_where(1, is_even), 0);
+        assert_eq!(store.db_len(1), 1500);
+        assert_eq!(
+            store.remove_where(3, |_| true),
+            0,
+            "nobody has used this one"
         );
-
-        // A predicate matching nothing is a no-op returning 0.
-        assert_eq!(store.remove_keys_where(|_| false), 0);
-        assert_eq!(store.len(), 2);
     }
 }
 
@@ -2583,11 +2593,11 @@ mod zc_fence_tests {
         assert_eq!(drained.get(), 2, "delete drained");
         assert_eq!(store.zc_inflight(), 0);
 
-        // remove_keys_where: the DIRECT-free bypass (its own fence).
+        // Or because this node has no right to have it.
         store.upsert(0, b"j", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
         store.note_zc_inflight();
-        assert_eq!(store.remove_keys_where(|key| key == b"j"), 1);
-        assert_eq!(drained.get(), 3, "remove_keys_where (direct free) drained");
+        assert_eq!(store.remove_where(0, |key| key == b"j"), 1);
+        assert_eq!(drained.get(), 3);
         assert_eq!(store.zc_inflight(), 0);
     }
 
@@ -2600,7 +2610,7 @@ mod zc_fence_tests {
         store.upsert(0, b"k", NewValue::Bytes(b"v2"), ExpireWrite::Clear, NOW); // overwrite
         assert!(store.delete(0, b"k", NOW)); // remove
         store.upsert(0, b"j", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
-        store.remove_keys_where(|key| key == b"j");
+        store.remove_where(0, |key| key == b"j");
         assert_eq!(
             drained.get(),
             0,

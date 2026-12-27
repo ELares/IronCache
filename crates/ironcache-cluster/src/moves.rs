@@ -12,13 +12,11 @@
 //! number: that of the change of the cluster ([`SlotMap::current_epoch`]) since which the slot is about to move from this
 //! owner to that node. A later move has a greater one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
+use crate::leftovers::NEVER;
 use crate::{CLUSTER_SLOTS, NodeEntry, NodeTable, SlotMap, SlotMutError, UNASSIGNED};
-
-/// What stands for a slot that is not about to move to this node. No change ever has this number.
-pub(crate) const STAYS_AWAY: u64 = u64::MAX;
 
 /// A slot is about to move. It always has an owner, and that is another node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +45,14 @@ impl SlotMap {
     pub fn arriving_since(&self, slot: u16) -> Option<u64> {
         let since = self.arriving[slot as usize].load(Ordering::Acquire);
         // When it arrives, it first belongs to this node, and after that it is not about to come any more.
-        (since != STAYS_AWAY && !self.owns(slot)).then_some(since)
+        (since != NEVER && !self.owns(slot)).then_some(since)
+    }
+
+    /// All slots that are about to move to this node. This takes no lock.
+    #[must_use]
+    pub fn arriving_slots(&self) -> BTreeSet<u16> {
+        let is_arriving = |slot: &u16| self.arriving_since(*slot).is_some();
+        (0..CLUSTER_SLOTS).filter(is_arriving).collect()
     }
 
     /// The slots that are about to move to this node: for the id of each node that has some of them now these slots,
@@ -174,16 +179,23 @@ impl SlotMap {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let place = self.where_to(&table, slots, from, to)?;
         let since = self.current_epoch.load(Ordering::Acquire);
+        let mut are_over = Vec::new();
         for &slot in slots {
             let owner = self.owner[slot as usize].load(Ordering::Acquire);
-            if table.is_same(owner as usize, place) {
-                table.moves.remove(&slot);
+            let before = if table.is_same(owner as usize, place) {
+                table.moves.remove(&slot)
             } else if (table.moves.get(&slot)).is_none_or(|its| *its.to != *to) {
                 let to = to.into();
-                table.moves.insert(slot, Move { to, since });
-            }
+                table.moves.insert(slot, Move { to, since })
+            } else {
+                None
+            };
+            are_over.extend(before.map(|its| (slot, its.to)));
         }
         self.note_moves(&table, slots.iter().copied());
+        for (slot, to) in are_over {
+            self.has_not_arrived(&mut table, slot, &to);
+        }
         self.forget_runs(&mut table);
         Ok(())
     }
@@ -274,7 +286,11 @@ impl SlotMap {
         for &slot in &slots {
             self.store_owner(slot as usize, to as u16, &shares);
         }
+        table.forget_leftovers(to, &slots);
         self.end_moves(&mut table, &slots);
+        for &slot in &slots {
+            self.note_leftover(&mut table, from, slot);
+        }
         Ok(())
     }
 
@@ -282,14 +298,25 @@ impl SlotMap {
     /// ([`Self::arriving_since`]).
     pub(crate) fn end_moves(&self, table: &mut NodeTable, slots: &[u16]) {
         let mut is_any = false;
-        for slot in slots {
-            if table.moves.remove(slot).is_some() {
-                self.arriving[*slot as usize].store(STAYS_AWAY, Ordering::Release);
+        for &slot in slots {
+            if let Some(its) = table.moves.remove(&slot) {
+                self.arriving[slot as usize].store(NEVER, Ordering::Release);
+                self.has_not_arrived(table, slot, &its.to);
                 is_any = true;
             }
         }
         if is_any {
             self.forget_runs(table);
+        }
+    }
+
+    /// `slot` is not about to move to the node `to` any more. Unless it is there now, that one has got a part of it at most.
+    fn has_not_arrived(&self, table: &mut NodeTable, slot: u16, to: &str) {
+        let owner = self.owner[slot as usize].load(Ordering::Acquire);
+        if let Some(to) = table.position(to) {
+            if owner == UNASSIGNED || !table.is_same(owner as usize, to) {
+                self.note_leftover(table, to, slot);
+            }
         }
     }
 
@@ -320,14 +347,18 @@ impl SlotMap {
         for slot in slots {
             let its = table.moves.get(&slot);
             let its = its.filter(|its| my_names.contains(&&*its.to));
-            let since = its.map_or(STAYS_AWAY, |its| its.since);
+            let since = its.map_or(NEVER, |its| its.since);
+            if since != NEVER {
+                // This comes first ([`Self::is_left_over`]).
+                self.left_over[slot as usize].store(NEVER, Ordering::Release);
+            }
             self.arriving[slot as usize].store(since, Ordering::Release);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tests::{ID0, ID1, ID2, ID3, four_nodes};
     use std::cell::Cell;
@@ -346,10 +377,10 @@ mod tests {
     }
 
     /// Four nodes that have heard the same. The slots are divided evenly among the first three.
-    struct Cluster([SlotMap; 4]);
+    pub(crate) struct Cluster(pub(crate) [SlotMap; 4]);
 
     /// A node of such a cluster.
-    fn one_of_four(id: &str) -> SlotMap {
+    pub(crate) fn one_of_four(id: &str) -> SlotMap {
         let map = four_nodes(id);
         for (id, slots) in [(ID0, 0..5461), (ID1, 5461..10922), (ID2, 10922..16384)] {
             map.give_slots(&slots.collect::<Vec<u16>>(), id).unwrap();
@@ -358,12 +389,12 @@ mod tests {
     }
 
     impl Cluster {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Cluster([ID0, ID1, ID2, ID3].map(one_of_four))
         }
 
         /// The change with the number `epoch`.
-        fn change(&self, epoch: u64, change: impl Fn(&SlotMap)) {
+        pub(crate) fn change(&self, epoch: u64, change: impl Fn(&SlotMap)) {
             for map in &self.0 {
                 map.set_committed_epoch(epoch);
                 change(map);
@@ -398,6 +429,8 @@ mod tests {
             (map[2].arriving_since(5), map[1].arriving_since(5)),
             (None, Some(1))
         );
+        assert_eq!(map[1].arriving_slots(), BTreeSet::from([5, 7]));
+        assert!(map[0].arriving_slots().is_empty());
         assert_eq!(map[2].destination_of(5).as_deref(), Some(ID1));
         assert_eq!(map[2].destination_of(6), None);
         // Until it is there, nothing else is different.

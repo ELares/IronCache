@@ -216,6 +216,6 @@ fn keys_that_come_and_go_without_a_command_are_told() {
     copy.key = b"b".as_slice().into();
     store.insert_object(1, copy);
     assert_eq!(heard(), ["b"]);
-    assert_eq!(store.remove_keys_where(|key| key == b"a"), 1);
+    assert_eq!(store.remove_where(0, |key| key == b"a"), 1);
     assert_eq!(heard(), ["dropped a"]);
 }

@@ -2131,6 +2131,10 @@ pub trait Keyspace {
     /// Returns the total number of entries removed.
     fn flush_all(&mut self) -> u64;
 
+    /// Remove all keys of `db` that `goes` is true for, and return how many those were. Whoever WATCHes, tracks or copies
+    /// one of them is told that it is gone.
+    fn remove_where(&mut self, db: u32, goes: impl Fn(&[u8]) -> bool) -> u64;
+
     /// Move or copy the value object at `(src_db, src)` to `(dst_db, dst)`,
     /// PRESERVING the value object intact (encoding + remaining TTL), for
     /// RENAME/RENAMENX/COPY/MOVE (KEYSPACE.md "moves the value object INTACT"). `mode`

@@ -245,7 +245,7 @@ impl Bench {
             }
             96 => {
                 let last = b'0' + self.rng.below(10) as u8;
-                self.store.remove_keys_where(|key| key.contains(&last));
+                self.store.remove_where(db, |key| key.contains(&last));
                 "a purge"
             }
             97 => {

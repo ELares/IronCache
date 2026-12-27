@@ -12,6 +12,7 @@
 //! - [`control`] finds out what this node has to copy, and from which one. That is what the slot map says, and so
 //!   what the nodes have agreed on. It also notices that a primary is gone.
 //! - [`import`] does the same for slots that are about to move to this node.
+//! - [`leftovers`] removes the keys of slots that another node has.
 //! - [`export`] is about slots of this node that are about to move to another one. It makes the switch when that one has
 //!   everything.
 //! - [`comeback`] is about a primary that was started again. It asks its replicas for newer data before it serves.
@@ -30,6 +31,7 @@ mod export;
 mod hand_over;
 mod import;
 mod leave;
+mod leftovers;
 pub mod listener;
 #[cfg(test)]
 mod made_up;
@@ -56,6 +58,7 @@ use ironcache_cluster::{NodeEntry, SlotMap};
 use ironcache_clusterbus::{BusError, ClusterSecurity, PeerEndpoint};
 use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
+use ironcache_protocol::CLUSTER_SLOTS;
 use ironcache_repl::status::Replication;
 use ironcache_repl::wire::{LONGEST_BLOCK, Preamble};
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
@@ -64,7 +67,7 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{ScanCursor, UnixMillis};
 use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
 use tokio::task::yield_now;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::coordinator::{self, Inbox, this_shards_store};
 use crate::locks::{self, Access, Held, LockSet};
@@ -151,31 +154,56 @@ impl Shard {
         coordinator::follow_up(&self.ctx, &self.inbox, self.index as usize, Some(turn));
     }
 
-    /// Remove all keys that `goes` is true for. Clients get their turn in between, so `is_right` has to say before
-    /// every step whether that is still right. The answer is whether it always was.
-    async fn remove_keys(&self, is_right: impl Fn() -> bool, goes: impl Fn(&[u8]) -> bool) -> bool {
+    /// The slots of this shard, in order.
+    fn slots(&self) -> impl Iterator<Item = u16> {
+        let slots = self.index..u32::from(CLUSTER_SLOTS);
+        slots.step_by(self.count() as usize).map(|slot| slot as u16)
+    }
+
+    /// Remove all keys that `goes` is true for, and say how many those were. Clients get their turn in between, and `rest`
+    /// times as long as each step has taken. So `is_right` has to say before every step whether that is still right. If not,
+    /// the answer is `None`.
+    async fn remove_keys(
+        &self,
+        is_right: impl Fn() -> bool,
+        goes: impl Fn(&[u8]) -> bool,
+        rest: u32,
+    ) -> Option<u64> {
         let store = self.store();
-        let tables = store.borrow().tables();
-        let tables =
-            (0..self.ctx.databases).flat_map(|db| (0..tables).map(move |table| (db, table)));
-        let mut tables = tables.peekable();
-        while tables.peek().is_some() {
-            let turn = locks::take(LockSet::whole(Access::Write)).await;
-            if !is_right() {
-                return false;
-            }
-            let began = self.replication.now();
-            while self.replication.now().saturating_duration_since(began) < TURN {
-                let Some((db, table)) = tables.next() else {
+        let mut removed = 0;
+        for db in 0..self.ctx.databases {
+            let mut cursor = ScanCursor::START;
+            loop {
+                let turn = locks::take(LockSet::whole(Access::Write)).await;
+                if !is_right() {
+                    return None;
+                }
+                let began = self.replication.now();
+                let (mut took, mut gone) = (Duration::ZERO, 0);
+                while took < TURN {
+                    let (next, its) = store.borrow_mut().remove_some(db, cursor, 256, &goes);
+                    (cursor, gone) = (next, gone + its);
+                    took = self.replication.now().saturating_duration_since(began);
+                    if cursor == ScanCursor::START {
+                        break;
+                    }
+                }
+                self.follow_up(&turn);
+                drop(turn);
+                removed += gone;
+                if let Some(persist) = self.persist.as_ref().filter(|_| gone > 0) {
+                    persist.note_writes(gone);
+                }
+                match rest {
+                    0 => yield_now().await,
+                    _ => sleep(took * rest).await,
+                }
+                if cursor == ScanCursor::START {
                     break;
-                };
-                store.borrow_mut().remove_from_table(db, table, &goes);
+                }
             }
-            self.follow_up(&turn);
-            drop(turn);
-            yield_now().await;
         }
-        true
+        Some(removed)
     }
 }
 
@@ -219,6 +247,7 @@ pub(crate) fn start(
         runtime.spawn_on_shard(export::run(Rc::clone(&shard)));
     }
     runtime.spawn_on_shard(contact::run(Rc::clone(&shard)));
+    runtime.spawn_on_shard(leftovers::run(Rc::clone(&shard)));
     runtime.spawn_on_shard(control::run(shard));
 }
 

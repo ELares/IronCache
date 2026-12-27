@@ -2326,6 +2326,32 @@ fn a_node_that_takes_no_writes_first_says_who_has_the_keys() {
     });
 }
 
+/// Its slot may be at another node by now. A single command says so, and so does a transaction that has waited for a key.
+#[test]
+fn a_transaction_does_not_say_that_it_is_its_own_fault() {
+    use crate::locks::{self, Access, LockSet};
+    on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+        let (inbox, _shard) = coordinator::build_inboxes(1);
+        let mut client = Client::connect(&ctx, &inbox).await;
+        let key = bytes::Bytes::from_static(b"a");
+        let held = locks::take(LockSet::of_keys([&key], Access::Write)).await;
+        assert_eq!(client.ask("MULTI").await, "+OK");
+        assert_eq!(client.ask("SET a 1").await, "+QUEUED");
+        client.send("EXEC").await;
+        assert!(client.has_to_wait().await);
+
+        let replication = ctx.replication.as_ref().unwrap();
+        replication.unsettle([15495].into_iter().collect());
+        drop(held);
+        let down = "-CLUSTERDOWN The cluster is down";
+        assert_eq!(client.reply().await, down);
+        assert_eq!(client.ask("SET a 1").await, down);
+        assert_eq!(client.ask("SET b 1").await, "+OK");
+        replication.settle();
+        assert_eq!(client.ask("SET a 1").await, "+OK");
+    });
+}
+
 /// A long reply goes out in parts, whenever the client has read something.
 #[test]
 fn nobody_hears_the_rest_of_it_either() {

@@ -68,6 +68,9 @@ remembers what, and who hears of what, and when. What the frames look like is in
   does `WATCH`, nor what `KEYS` and `SCAN` find, nor the keys that a pattern of `SORT_RO` leads to.
 - **As a change** counts what counts for `WATCH`, and that a key expires or is evicted. Only the name
   of a key matters, not its database.
+- When a slot has moved to another node of the cluster, the old one removes its keys, and tells this for
+  each of them, like for any key that goes (REPLICATION.md). What happens to a key after that, a client only
+  hears from its new node.
 - `FLUSHALL`, `FLUSHDB`, `SWAPDB`, and a replica that takes a new copy of all data from its primary
   tell every client with tracking to forget everything.
 

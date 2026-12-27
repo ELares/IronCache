@@ -5,7 +5,7 @@ mod common;
 
 use common::cluster::{AGREEMENT, change, id, view, with_slots};
 use common::processes::{PROGRAM, Processes, READY};
-use common::{Client, free_port, run};
+use common::{Client, DEADLINE, free_port, run};
 use ironcache::cluster_upgrade::inventory::{self, Target};
 use ironcache::cluster_upgrade::nodes::{Seen, Servers, World, normalize_version};
 use ironcache::cluster_upgrade::programs::Installer;
@@ -1526,6 +1526,21 @@ async fn check_filled(cluster: &Processes, node: usize, tag: &str, value: usize)
     }
 }
 
+/// Wait until this node has so many keys.
+async fn until_it_has(cluster: &Processes, node: usize, keys: usize) {
+    let mut client = cluster.nodes[node].client().await;
+    let expected = format!(":{keys}");
+    let mut reply = String::new();
+    let asking = async {
+        while reply != expected {
+            sleep(Duration::from_millis(20)).await;
+            reply = client.ask("DBSIZE").await;
+        }
+    };
+    let in_time = timeout(DEADLINE, asking).await.is_ok();
+    assert!(in_time, "node {node} has {reply} keys, not {expected}");
+}
+
 /// Until the new node has all of a slot, the old one goes on with it, whatever happens to either of them.
 #[test]
 fn slots_arrive_although_a_node_was_gone_in_the_meantime() {
@@ -1581,6 +1596,14 @@ fn slots_arrive_although_a_node_was_gone_in_the_meantime() {
         cluster.until(expected).await;
         for tag in ["a", "b"] {
             check_filled(&cluster, 2, tag, 2).await;
+        }
+
+        // In its last snapshot the first node still has everything that has gone.
+        cluster.nodes[0].kill();
+        cluster.nodes[0].start();
+        cluster.until(expected).await;
+        for (node, slots) in [(0, 0), (1, 1), (2, 2)] {
+            until_it_has(&cluster, node, slots * COUNT).await;
         }
     });
 }

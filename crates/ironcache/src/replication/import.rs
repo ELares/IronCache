@@ -3,15 +3,14 @@
 //!
 //! Until they are here, the other node has them and serves its clients, and this one copies their keys. When the nodes
 //! agree that a slot belongs to this one, the copy of it ends in the same moment. If they agree on something else, its keys
-//! have to go.
+//! have to go ([`super::leftovers`]).
 //!
 //! There can be several copies at a time: slots for which there is none yet get one of their own, and the others go on.
 //! And whoever calls a move off and begins again gets a new copy ([`What::Slots`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use ironcache_protocol::{CLUSTER_SLOTS, key_slot};
 use ironcache_repl::wire::SlotSet;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, spawn_local};
@@ -90,9 +89,9 @@ pub(super) async fn run(shard: &Rc<Shard>, role: u64) {
     let map = &shard.map;
     let mut running: Vec<Running> = Vec::new();
     let mut patience = Patience::default();
-    let mut leftovers = Leftovers::default();
     while map.role_number() == role {
-        let arriving = arriving(shard);
+        let since = |slot: u16| Some((slot, map.arriving_since(slot)?));
+        let arriving: Slots = shard.slots().filter_map(since).collect();
         let is_needed =
             |copy: &Running| arriving.iter().any(|(&slot, &since)| copy.has(slot, since));
         let (needed, over): (Vec<_>, Vec<_>) = running.into_iter().partition(is_needed);
@@ -100,7 +99,7 @@ pub(super) async fn run(shard: &Rc<Shard>, role: u64) {
         for copy in over {
             copy.end().await;
         }
-        let mut new = arriving.clone();
+        let mut new = arriving;
         new.retain(|&slot, since| !running.iter().any(|copy| copy.has(slot, *since)));
         if patience.is_over(&new, running.len()) {
             for (owner, mut slots) in map.arrivals() {
@@ -110,9 +109,6 @@ pub(super) async fn run(shard: &Rc<Shard>, role: u64) {
                 }
             }
         }
-        // There are some keys of these now.
-        leftovers.slots.extend(arriving.keys());
-        leftovers.remove(shard, role).await;
         source::tidy(shard.replication.now());
         sleep(LOOK).await;
     }
@@ -121,53 +117,12 @@ pub(super) async fn run(shard: &Rc<Shard>, role: u64) {
     }
 }
 
-/// The slots of this shard that are about to move to it.
-fn arriving(shard: &Shard) -> Slots {
-    let slots = (shard.index..u32::from(CLUSTER_SLOTS)).step_by(shard.count() as usize);
-    let since = |slot: u16| Some((slot, shard.map.arriving_since(slot)?));
-    slots.filter_map(|slot| since(slot as u16)).collect()
-}
-
-/// Slots that were about to move here, so there may be keys of them.
-#[derive(Default)]
-struct Leftovers {
-    slots: BTreeSet<u16>,
-}
-
-impl Leftovers {
-    /// Remove the keys of those slots that do not move here any more, and have not arrived either.
-    async fn remove(&mut self, shard: &Shard, role: u64) {
-        let map = &shard.map;
-        // In this order: when a slot arrives, it first belongs to this node, and after that it is not about to come any
-        // more.
-        let is_foreign = |slot| map.arriving_since(slot).is_none() && !map.owns(slot);
-        self.slots.retain(|&slot| !map.owns(slot));
-        let slots = self.slots.iter().copied();
-        let gone: BTreeSet<u16> = slots.filter(|&slot| is_foreign(slot)).collect();
-        if gone.is_empty() {
-            return;
-        }
-        let goes = |key: &[u8]| {
-            let slot = key_slot(key);
-            gone.contains(&slot) && is_foreign(slot)
-        };
-        if shard.remove_keys(|| map.role_number() == role, goes).await {
-            tracing::info!(
-                shard = shard.index,
-                slots = gone.len(),
-                "ironcache: removed what was here of slots that do not move to this node after all"
-            );
-            self.slots.retain(|slot| !gone.contains(slot));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::PATIENCE;
-    use super::super::made_up::{Source, complete, held, put, with_a_primary};
+    use super::super::made_up::{Source, complete, emptied, held, put, with_a_primary};
+    use super::super::{PATIENCE, leftovers};
     use super::*;
-    use crate::test_shard::until;
+    use crate::test_shard::{Client, until};
     use crate::test_support::REPLICA;
     use ironcache_repl::wire::Wants;
 
@@ -191,6 +146,7 @@ mod tests {
             shard.map.give_slots(&[0], REPLICA).unwrap();
             let (its, role) = (Rc::clone(&shard), shard.map.role_number());
             spawn_local(async move { run(&its, role).await });
+            spawn_local(leftovers::run(Rc::clone(&shard)));
             let import = |slot, since| {
                 shard.map.set_committed_epoch(since);
                 shard.map.move_slots(&[slot], None, REPLICA).unwrap();
@@ -262,6 +218,21 @@ mod tests {
             again.send(&[put("c", "3"), complete(5)]).await;
             again.arrives(5).await;
             assert_eq!(held(&shard), ["a=2", "c=3"]);
+
+            // If somebody empties this node, the keys of that slot stay: the other one still serves them, and it would not
+            // know that they are not here any more.
+            let mut client = Client::connect(&shard.ctx, &shard.inbox).await;
+            for (command, left) in [("FLUSHDB", &["a=1", "c=3"][..]), ("FLUSHALL", &["c=3"])] {
+                for command in ["SELECT 1", "SET a 1", "SELECT 0", "SET a 1", command] {
+                    assert_eq!(client.ask(command).await, "+OK", "{command}");
+                }
+                assert_eq!(held(&shard), left, "{command}");
+            }
+            // If somebody empties that one, they go.
+            assert_eq!(client.ask("SET a 1").await, "+OK");
+            again.send(&[emptied(0), complete(6)]).await;
+            again.arrives(6).await;
+            assert_eq!(held(&shard), ["a=1"]);
 
             // This one is called off before the other node has even answered. Nobody waits for that.
             import(B, 11);

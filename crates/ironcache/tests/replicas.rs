@@ -6,6 +6,7 @@ mod common;
 
 use common::cluster::{Cluster, change, id, view, with_slots};
 use common::made_up::{Like, Script, everything};
+use common::tracking::{changed_keys, tracked};
 use common::{Client, DEADLINE, run};
 use ironcache::raft_boot::bus_port;
 use ironcache_config::{Config, TlsMode};
@@ -648,6 +649,10 @@ fn slots_move_with_all_their_keys() {
         for command in [&watch, "MULTI", "SET a 1"] {
             watching.ask_well(command).await;
         }
+        // And this one has a copy of a value.
+        let copied = format!("{{{tag}}}:2");
+        let mut copying = tracked(cluster.ports[0], "").await;
+        copying.ask_well(format!("GET {copied}")).await;
 
         // Everybody may be told where a slot goes, and the node that gets it may be told where it comes from. Whoever
         // knows Redis tells both.
@@ -674,6 +679,9 @@ fn slots_move_with_all_their_keys() {
         assert_eq!(watching.ask("EXEC").await, "*-1");
         assert_eq!(nodes[0].ask("GET a").await, "$-1");
         writers.go_on().await;
+        // It must not keep that for ever.
+        let news = changed_keys(&copying.value().await);
+        assert_eq!(news, Some(vec![copied]));
         // Whoever goes to another one is sent back, whatever they say.
         let get = format!("GET {{{tag}}}:1");
         for node in [0, 2] {
@@ -705,8 +713,12 @@ fn slots_move_with_all_their_keys() {
                 }
             }
         }
+        // Nothing is left of them where they have been before.
+        for (node, slots) in [(0, 9), (1, 0), (2, 3)] {
+            until(&mut nodes[node], "DBSIZE", &format!(":{}", 11 * slots)).await;
+        }
 
-        drop((nodes, waiting, queueing, watching));
+        drop((nodes, waiting, queueing, watching, copying));
         cluster.stop();
     });
 }
@@ -750,6 +762,10 @@ fn slots_go_on_moving_after_a_failover() {
             writers.go_on().await;
         }
         writers.end().await;
+        // The replicas have not kept anything either.
+        for (node, keys) in [(0, 1), (2, 1), (1, 4), (3, 4)] {
+            until(&mut nodes[node], "DBSIZE", &format!(":{keys}")).await;
+        }
 
         drop(nodes);
         cluster.stop();

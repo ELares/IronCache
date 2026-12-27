@@ -71,6 +71,7 @@
 //!   the epochs are scalar counters). ADR-0003 determinism holds: no rand, no `std::time`, no
 //!   clock; atomics and `std::sync::Mutex` carry no nondeterminism.
 
+mod leftovers;
 mod moves;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,8 +80,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
 
+use leftovers::{NEVER, runs_of};
+use moves::Move;
 pub use moves::OwnMove;
-use moves::{Move, STAYS_AWAY};
 
 /// The number of hash slots in the Redis-Cluster wire space (16384), re-exported from the
 /// protocol crate (the single source of the wire constant). A key's slot is its
@@ -187,6 +189,9 @@ struct NodeTable {
     my_primary: Option<Box<str>>,
     /// The slots that are about to move ([`SlotMap::move_slots`]).
     moves: BTreeMap<u16, Move>,
+    /// For the id of each node those slots of which it may still have keys that are somewhere else as well
+    /// ([`SlotMap::is_left_over`]). There is no node with none.
+    leftovers: BTreeMap<Box<str>, BTreeSet<u16>>,
 }
 
 /// For how long a primary goes on without contact with the others.
@@ -383,9 +388,13 @@ pub struct SlotMap {
     /// the removed clears the migration). NEVER read by `owns()`.
     migration_peer: Box<[AtomicU16; CLUSTER_SLOTS as usize]>,
     /// For each slot that is about to move to this node the number of the change since which that is so, and otherwise
-    /// [`STAYS_AWAY`] ([`arriving_since`](Self::arriving_since)). It follows from the moves in `table`, and is written with
+    /// [`NEVER`] ([`arriving_since`](Self::arriving_since)). It follows from the moves in `table`, and is written with
     /// them.
     arriving: Box<[AtomicU64; CLUSTER_SLOTS as usize]>,
+    /// For each slot of which this node may have keys that are somewhere else as well the number of the change since which
+    /// that is so, and otherwise [`NEVER`] ([`is_left_over`](Self::is_left_over)). It follows from the leftovers in `table`,
+    /// until this node has removed the keys.
+    left_over: Box<[AtomicU64; CLUSTER_SLOTS as usize]>,
     /// The number of the role that this node has ([`Role::number`]). Written with `table`.
     role: AtomicU64,
     /// Whether this node has replicas ([`is_copied`](Self::is_copied)). Written with `table`.
@@ -627,6 +636,20 @@ impl<'a> De<'a> {
         usize::try_from(count).ok().filter(|_| count <= most.into())
     }
 
+    /// Slots, as runs of neighbours in order ([`runs_of`]).
+    fn slots(&mut self) -> Option<BTreeSet<u16>> {
+        let mut slots = BTreeSet::new();
+        for _ in 0..self.count(CLUSTER_SLOTS)? {
+            let (first, last) = (self.u16()?, self.u16()?);
+            let is_next = slots.last().is_none_or(|&before| before < first);
+            if !is_next || first > last || last >= CLUSTER_SLOTS {
+                return None;
+            }
+            slots.extend(first..=last);
+        }
+        Some(slots)
+    }
+
     fn string(&mut self) -> Option<String> {
         let len = usize::try_from(self.u64()?).ok()?;
         let end = self.pos.checked_add(len)?;
@@ -660,6 +683,8 @@ struct CommittedSnapshot {
     patience: Vec<(String, Patience)>,
     /// `(slot, since, node_id)` for each slot that is about to move to that node.
     moves: Vec<(u16, u64, String)>,
+    /// `(node_id, slots)` for each node that may have keys of slots that are at another one.
+    leftovers: Vec<(String, BTreeSet<u16>)>,
 }
 
 /// Who copies whom, according to a snapshot of a version that knew a replica for each SLOT: a replica belongs
@@ -722,6 +747,7 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
     let mut runs: Vec<(String, u64)> = Vec::new();
     let mut patience: Vec<(String, Patience)> = Vec::new();
     let mut moves: Vec<(u16, u64, String)> = Vec::new();
+    let mut leftovers: Vec<(String, BTreeSet<u16>)> = Vec::new();
     if cur.is_at_the_end() {
         // An older version ends here.
         primaries = primaries_of_slots(&owners, &reps);
@@ -739,6 +765,9 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
         for _ in 0..cur.count(CLUSTER_SLOTS)? {
             moves.push((cur.u16()?, cur.u64()?, cur.string()?));
         }
+        for _ in 0..cur.count(MOST_NODES)? {
+            leftovers.push((cur.string()?, cur.slots()?));
+        }
     }
     Some(CommittedSnapshot {
         epoch,
@@ -748,6 +777,7 @@ fn decode_committed_snapshot(data: &[u8]) -> Option<CommittedSnapshot> {
         runs,
         patience,
         moves,
+        leftovers,
     })
 }
 
@@ -790,9 +820,9 @@ fn new_mig_array(init: u8) -> Box<[AtomicU8; CLUSTER_SLOTS as usize]> {
         .expect("the vec is exactly CLUSTER_SLOTS long")
 }
 
-/// The same for numbers of 8 bytes, all [`STAYS_AWAY`].
-fn new_move_array() -> Box<[AtomicU64; CLUSTER_SLOTS as usize]> {
-    let slots = (0..CLUSTER_SLOTS).map(|_| AtomicU64::new(STAYS_AWAY));
+/// The same for numbers of changes, all [`NEVER`].
+fn new_change_array() -> Box<[AtomicU64; CLUSTER_SLOTS as usize]> {
+    let slots = (0..CLUSTER_SLOTS).map(|_| AtomicU64::new(NEVER));
     let slots: Box<[AtomicU64]> = slots.collect();
     slots.try_into().expect("there is one for each slot")
 }
@@ -918,6 +948,7 @@ impl SlotMap {
                 patience,
                 my_primary: None,
                 moves: BTreeMap::new(),
+                leftovers: BTreeMap::new(),
             }),
             mine,
             // A static topology has no replicas.
@@ -927,7 +958,8 @@ impl SlotMap {
             // static routing is byte-unchanged until a SETSLOT MIGRATING/IMPORTING commits.
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
-            arriving: new_move_array(),
+            arriving: new_change_array(),
+            left_over: new_change_array(),
             role: AtomicU64::new(0),
             is_copied: AtomicBool::new(false),
             self_idx: AtomicU16::new(self_idx_u16),
@@ -959,6 +991,7 @@ impl SlotMap {
                 patience: vec![None],
                 my_primary: None,
                 moves: BTreeMap::new(),
+                leftovers: BTreeMap::new(),
             }),
             // A fresh node owns ZERO slots, so the self-ownership bitmap is all-false.
             mine: new_bitmap(),
@@ -968,7 +1001,8 @@ impl SlotMap {
             // No migration at boot (HA-6); the cold redirect path stays inert (see the field docs).
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
-            arriving: new_move_array(),
+            arriving: new_change_array(),
+            left_over: new_change_array(),
             role: AtomicU64::new(0),
             is_copied: AtomicBool::new(false),
             self_idx: AtomicU16::new(0),
@@ -1522,6 +1556,18 @@ impl SlotMap {
             ser_u64(&mut out, *since);
             ser_str(&mut out, to);
         }
+        // The slots that nodes may still have keys of, although those are somewhere else: for each such node, in order, its id
+        // and the runs of neighbours, as (first, last).
+        ser_u64(&mut out, table.leftovers.len() as u64);
+        for (node, slots) in &table.leftovers {
+            ser_str(&mut out, node);
+            let runs = runs_of(slots);
+            ser_u64(&mut out, runs.len() as u64);
+            for (first, last) in runs {
+                ser_u16(&mut out, first);
+                ser_u16(&mut out, last);
+            }
+        }
         out
     }
 
@@ -1582,6 +1628,7 @@ impl SlotMap {
             runs,
             patience,
             moves,
+            leftovers,
         }) = decode_committed_snapshot(data)
         else {
             return;
@@ -1638,6 +1685,11 @@ impl SlotMap {
             }
         }
 
+        let is_known = |(node, _): &(String, _)| index_of(node).is_some();
+        let new_leftovers = leftovers.into_iter().filter(is_known);
+        let new_leftovers = new_leftovers.map(|(node, slots)| (node.into(), slots));
+        let new_leftovers = new_leftovers.collect();
+
         let primary_of = |node: &NodeEntry| -> Option<Box<str>> {
             let (_, primary) = (primaries.iter()).find(|(replica, _)| *replica == *node.id)?;
             Some(primary.as_str().into())
@@ -1659,6 +1711,7 @@ impl SlotMap {
         table.nodes = new_nodes;
         table.config_epochs = new_epochs;
         table.moves = new_moves;
+        table.leftovers = new_leftovers;
         self.self_idx.store(0, Ordering::Release);
         self.note_role(&mut table);
         let shares = self.shares(&table);
@@ -1670,6 +1723,7 @@ impl SlotMap {
         // Publish the committed epoch (the log-driven counter) under the SAME lock, so a
         // reader that already holds a consistent table also reads the matching epoch.
         self.current_epoch.store(epoch, Ordering::Release);
+        self.note_leftovers(&table);
         drop(table);
     }
 
@@ -1845,23 +1899,25 @@ impl SlotMap {
         (0..table.nodes.len()).map(share_of).collect()
     }
 
-    /// Gives the role of this node another number if it has another primary now than before. For whoever holds
-    /// the lock, before the slots change ([`Self::store_owner`], and see [`Self::role_number`]). After that comes
-    /// [`Self::note_copies`].
-    fn note_role(&self, table: &mut NodeTable) {
+    /// Gives the role of this node another number if it has another primary now than before, which is the answer. For
+    /// whoever holds the lock, before the slots change ([`Self::store_owner`], and see [`Self::role_number`]). After that
+    /// comes [`Self::note_copies`], and if it is another role [`Self::note_leftovers`].
+    fn note_role(&self, table: &mut NodeTable) -> bool {
         let me = self.self_idx.load(Ordering::Acquire) as usize;
         if table.is_copied(me) {
             // This comes first ([`Self::is_copied`]).
             self.is_copied.store(true, Ordering::Release);
         }
         let primary = table.primary_of(me).map(|its| table.nodes[its].id.clone());
-        if primary != table.my_primary {
+        let is_new = primary != table.my_primary;
+        if is_new {
             // The next number that is odd for a replica, and even for a node without a primary.
             let pairs = self.role.load(Ordering::Acquire) / 2 + 1;
             let number = 2 * pairs + u64::from(primary.is_some());
             table.my_primary = primary;
             self.role.store(number, Ordering::Release);
         }
+        is_new
     }
 
     /// Stores whether this node has replicas now. For whoever holds the lock, after the slots have changed.
@@ -1879,6 +1935,10 @@ impl SlotMap {
     fn store_owner(&self, slot: usize, owner: u16, shares: &[Share]) {
         let share = shares.get(owner as usize).copied();
         let share = share.unwrap_or(Share::Elsewhere);
+        if share == Share::Mine {
+            // This comes first ([`Self::is_left_over`]).
+            self.left_over[slot].store(NEVER, Ordering::Release);
+        }
         self.owner[slot].store(owner, Ordering::Release);
         self.mine[slot].store(share == Share::Mine, Ordering::Release);
         self.copied[slot].store(share == Share::Copied, Ordering::Release);
@@ -1944,13 +2004,14 @@ impl SlotMap {
     /// Then nothing has changed: [`SlotMutError::UnknownNode`], [`SlotMutError::SlotsForReplica`],
     /// [`SlotMutError::SlotBusy`] if one of them belongs to another node, or [`SlotMutError::SlotDuplicate`].
     pub fn add_slots_to(&self, node_id: &str, slots: &[u16]) -> Result<(), SlotMutError> {
-        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let (node, free) = self.free_slots(&table, node_id, slots)?;
         let shares = self.shares(&table);
-        for slot in free {
+        for &slot in &free {
             self.store_owner(slot as usize, node, &shares);
             self.clear_migration(slot);
         }
+        table.forget_leftovers(node as usize, &free);
         Ok(())
     }
 
@@ -2044,9 +2105,10 @@ impl SlotMap {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let node = table.find(node_id)?;
         let was_replica = table.primary_of(node).is_some() && !slots.is_empty();
+        let mut has_new_role = false;
         if was_replica {
             table.stop_copying(node);
-            self.note_role(&mut table);
+            has_new_role = self.note_role(&mut table);
             self.share_out(&table);
         }
         let slots = slots.iter().copied();
@@ -2056,11 +2118,15 @@ impl SlotMap {
             self.store_owner(slot as usize, node as u16, &shares);
             self.clear_migration(slot);
         }
+        table.forget_leftovers(node, &slots);
         // Wherever they were about to go, they are here now.
         self.end_moves(&mut table, &slots);
         if was_replica {
             self.forget_runs(&mut table);
             self.note_copies(&table);
+        }
+        if has_new_role {
+            self.note_leftovers(&table);
         }
         Ok(())
     }
@@ -2135,10 +2201,15 @@ impl SlotMap {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let (node, primary) = self.replica_and_primary(&table, node_id, primary_id)?;
         table.copy_from(node, primary);
+        // It gets a copy of what the other one has, and everything else goes.
+        table.take_leftovers(node);
         self.forget_runs(&mut table);
-        self.note_role(&mut table);
+        let has_new_role = self.note_role(&mut table);
         self.share_out(&table);
         self.note_copies(&table);
+        if has_new_role {
+            self.note_leftovers(&table);
+        }
         Ok(())
     }
 
@@ -2198,7 +2269,10 @@ impl SlotMap {
         table.copy_from(from, to);
         // The new primary has not said anything yet, and the old one is none any more.
         table.set_run(from, None);
-        self.note_role(&mut table);
+        // It has a copy of whatever was there.
+        let leftovers = table.take_leftovers(from);
+        table.add_leftovers(to, leftovers);
+        let has_new_role = self.note_role(&mut table);
         let shares = self.shares(&table);
         for slot in 0..CLUSTER_SLOTS {
             let owner = self.owner[slot as usize].load(Ordering::Acquire);
@@ -2211,6 +2285,9 @@ impl SlotMap {
         }
         self.move_on(&mut table, from, to);
         self.note_copies(&table);
+        if has_new_role {
+            self.note_leftovers(&table);
+        }
         Ok(())
     }
 
@@ -2319,6 +2396,7 @@ impl SlotMap {
         table.patience.remove(removed);
         // What was about to move there stays where it is.
         table.moves.retain(|_, its| *its.to != *node_id);
+        table.leftovers.remove(node_id);
         for primary in &mut table.primaries {
             if primary.as_deref() == Some(node_id) {
                 primary.clone_from(&other_id);
@@ -2349,9 +2427,12 @@ impl SlotMap {
             self.self_idx.store((me - 1) as u16, Ordering::Release);
         }
         self.forget_runs(&mut table);
-        self.note_role(&mut table);
+        let has_new_role = self.note_role(&mut table);
         self.note_moves(&table, 0..CLUSTER_SLOTS);
         self.note_copies(&table);
+        if has_new_role {
+            self.note_leftovers(&table);
+        }
         Ok(())
     }
 

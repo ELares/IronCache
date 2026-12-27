@@ -565,7 +565,7 @@ mod tests {
             put(&mut store, db, key);
         }
         assert!(store.delete(0, b"b", NOW));
-        assert_eq!(store.remove_keys_where(|key| key == b"c"), 1);
+        assert_eq!(store.remove_where(0, |key| key == b"c"), 1);
         store.read(0, b"a", NOW);
         assert_eq!(store.changed_keys(id), Some(5));
         let changed = [(0, "new"), (0, "a"), (0, "b"), (0, "c"), (1, "a")];
@@ -849,7 +849,7 @@ mod tests {
             },
             |store| store.swap_db(0, 1),
             |store| {
-                store.remove_keys_where(|key| key == b"0");
+                store.remove_where(0, |key| key == b"0");
             },
         ];
         for (i, change) in changes.into_iter().enumerate() {
@@ -1017,7 +1017,7 @@ mod tests {
                         store.move_object(db, &key, to, &other, mode, true, now);
                     }
                     60 => drop(store.evict_to_fit(store.used_memory() / 10 * 9, now)),
-                    61 => drop(store.remove_keys_where(|key| key.len() % 7 == 0)),
+                    61 => drop(store.remove_where(db, |key| key.len() % 7 == 0)),
                     62 if below(6) == 0 => drop(store.flush_db(db)),
                     63 if below(20) == 0 => drop(store.flush_all()),
                     64 if below(6) == 0 => store.swap_db(db, below(3) as u32),
