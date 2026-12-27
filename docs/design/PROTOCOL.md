@@ -116,10 +116,10 @@ A command is refused before it has begun if
 2. there is no such command or subcommand, or it has the wrong number of words,
 3. the user has no right to it (`NOPERM`, ACL.md),
 4. the client has subscribed to something under RESP2, and would take the reply for a message,
-5. it writes, and the server takes no more writes, because it is about to stop (`LOADING`),
-6. it cannot be in a transaction and there is one (`SAVE`, `SHUTDOWN`, the `SUBSCRIBE` family),
-7. its keys are not served here (`MOVED`, `ASK`, `CROSSSLOT`, `TRYAGAIN`, `CLUSTERDOWN`), or it changes all the
+5. it cannot be in a transaction and there is one (`SAVE`, `SHUTDOWN`, the `SUBSCRIBE` family),
+6. its keys are not served here (`MOVED`, `ASK`, `CROSSSLOT`, `TRYAGAIN`, `CLUSTERDOWN`), or it changes all the
    data and this node is a replica (`READONLY`) or can't tell what it is now (`CLUSTERDOWN`),
+7. it writes, and the server takes no more writes, because it is about to stop (`LOADING`),
 8. it writes, and too few replicas are up to date (`NOREPLICAS`),
 9. it adds data, and the memory is full (`OOM`, ADMISSION.md).
 

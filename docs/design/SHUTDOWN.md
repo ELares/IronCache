@@ -88,9 +88,10 @@ there is no cross-core stop barrier:
    in-flight set can only shrink.
 2. **Refuse writes.** With a `data_dir`, newly arriving write commands are rejected
    with `-LOADING`, the error that a live upgrade uses as well, because clients know that
-   they have to try again after it. So every write that a client got an `OK` for is in
-   the snapshot. After a signal this starts at once; for `SHUTDOWN` it starts right
-   before the snapshot and ends if the save fails. Reads continue. Without a
+   they have to try again after it. If this node has given its place to a replica by then,
+   they hear `-MOVED` instead, and go there at once. So every write that a client got an
+   `OK` for is in the snapshot. After a signal this starts at once; for `SHUTDOWN` it starts
+   right before the snapshot and ends if the save fails. Reads continue. Without a
    `data_dir` there is nothing to protect, and writes go on until the end.
 3. **Complete in flight.** Commands already accepted and executing are allowed to
    finish; the server does not abandon a half-run multi-key command. The save waits for

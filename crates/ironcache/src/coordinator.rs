@@ -344,14 +344,15 @@ pub(crate) async fn turn(
 /// same before, but it may have had to wait since then.
 ///
 /// # Errors
+/// - This node has become a replica ([`crate::replication::check`]).
 /// - It writes, and the shard takes no writes any more. A live upgrade stands in the same line as the commands, and
 ///   what is written after its turn never gets to the new server; nor is it in the snapshot of a server that stops.
-/// - This node has become a replica ([`crate::replication::check`]).
 pub(crate) fn may_run(ctx: &ServerContext, touches: impl Fn() -> LockSet) -> Result<(), Refusal> {
+    crate::replication::check(ctx, &touches)?;
     if crate::serve::is_shard_closed() && touches().writes() {
         return Err(Refusal::Loading);
     }
-    crate::replication::check(ctx, touches)
+    Ok(())
 }
 
 /// The receiver end of a single cross-shard hop (from [`dispatch_via_send_owned`]).
@@ -979,23 +980,23 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     // dispatch_remote_* refuses a mis-routed command defensively.
     let cmd_upper = crate::serve::ascii_upper(request.command());
 
-    // -- NO WRITES AT THE MOMENT, for what comes from another shard. The router of that shard has asked the same
-    // before it sent this, but shards don't stop their writes at the same instant, so the shard that has the key
-    // has to ask itself. Nothing that comes here is being queued in a MULTI (a transaction's commands are sent
-    // once it runs), so the classifier runs with `in_multi = false` / no staged batch. Reads pass straight
-    // through, and so does a session, which had its turn when it got its locks.
-    if !in_session
-        && crate::serve::is_shard_closed()
-        && ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[])
-    {
-        return ShardReply::refused(ErrorReply::loading());
-    }
-    // The same goes for a node that has become a replica in the meantime.
+    // The router of another shard has sent this. It has asked before whether this node has the keys, but that may have
+    // changed in the meantime. A session had its turn when it got its locks.
     if !in_session {
         let touches = || LockSet::of_all([request]);
         if let Err(refusal) = crate::replication::check(ctx, touches) {
             return ShardReply::refused(refusal.into_error());
         }
+    }
+    // -- NO WRITES AT THE MOMENT. That router has asked for this, too, but shards don't stop their writes at the same
+    // instant, so the shard that has the key has to ask itself. Nothing that comes here is being queued in a MULTI (a
+    // transaction's commands are sent once it runs), so the classifier runs with `in_multi = false` / no staged batch.
+    // Reads pass straight through.
+    if !in_session
+        && crate::serve::is_shard_closed()
+        && ironcache_server::request_is_write_for_pause(&cmd_upper, false, &[])
+    {
+        return ShardReply::refused(ErrorReply::loading());
     }
 
     // The internal whole-keyspace partials run `cmd_keyspace` / `db_len` reads over THIS shard's
@@ -2510,6 +2511,7 @@ type _ShardHandles = (Rc<RefCell<ShardStoreImpl>>, Rc<RefCell<ShardState>>);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{PRIMARY, REPLICA, one_of_two};
 
     #[test]
     fn build_inboxes_makes_one_queue_per_shard() {
@@ -2522,5 +2524,27 @@ mod tests {
     #[should_panic(expected = "at least one shard")]
     fn build_inboxes_rejects_zero() {
         let _ = build_inboxes(0);
+    }
+
+    /// A write that another shard has sent, or that had to wait for its turn, comes when this node has just given its
+    /// place to a replica, and is about to stop.
+    #[test]
+    fn a_write_that_comes_too_late_first_hears_who_has_its_key() {
+        let ctx = one_of_two(PRIMARY);
+        let request = Request {
+            args: ["SET", "a", "1"].map(bytes::Bytes::from).to_vec(),
+        };
+        let says = || {
+            let sent = run_remote(&ctx, &request, 0, false).value;
+            let waited = may_run(&ctx, || LockSet::of_all([&request]));
+            [sent, Value::error(waited.unwrap_err().into_error())]
+        };
+        crate::serve::set_shard_loading(true);
+        let loading = || Value::error(ErrorReply::loading());
+        assert_eq!(says(), [loading(), loading()]);
+        let map = ctx.cluster.as_ref().unwrap();
+        map.fail_over(PRIMARY, REPLICA, None).unwrap();
+        let moved = || Value::error(ErrorReply::moved(15495, "10.0.0.5:7005"));
+        assert_eq!(says(), [moved(), moved()]);
     }
 }

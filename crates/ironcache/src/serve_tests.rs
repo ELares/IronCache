@@ -2,11 +2,12 @@
 
 use super::*;
 use crate::coordinator::{ShardReply, ShardWork};
-use crate::test_shard::{connect_to, on_a_shard, run, until};
+use crate::test_shard::{Client, connect_to, on_a_shard, run, until};
 use crate::test_support::{
     PRIMARY, REPLICA, context_of, link_to_primary, one_of_two, one_of_two_at, one_of_two_with_raft,
 };
 use ironcache_env::{Clock, Env, Rng};
+use ironcache_protocol::ErrorReply;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication};
 use ironcache_runtime::{ShardId, TokioRuntime};
@@ -2089,6 +2090,63 @@ fn nobody_hears_of_a_write_that_may_be_lost_by_then() {
         let expected = "$-1\r\n-CLUSTERDOWN The cluster is down\r\n+PONG\r\n";
         assert_eq!(refused, expected);
     }
+}
+
+/// A primary that is about to stop gives its place to a replica first, and takes no writes after that. Its clients must
+/// not wait until it does again, but go to the other node.
+#[test]
+fn a_node_that_takes_no_writes_first_says_who_has_the_keys() {
+    let mut ctx = one_of_two(PRIMARY);
+    ctx.boot.min_replicas_to_write = 1;
+    on_a_shard(ctx, |ctx| async move {
+        let (inbox, _shard) = coordinator::build_inboxes(1);
+        let replication = ctx.replication.as_ref().unwrap();
+        let count = || replication.count_good_replicas(replication.now(), Duration::from_secs(10));
+        let link = replication.link_to_replica(REPLICA, one_shard(), (0, 0));
+        link.complete(0, replication.now());
+        count();
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            clients.push(Client::connect(&ctx, &inbox).await);
+        }
+        let [client, early, late] = &mut clients[..] else {
+            unreachable!()
+        };
+        assert_eq!(client.ask("SET a 1").await, "+OK");
+        for client in [&mut *early, &mut *late] {
+            assert_eq!(client.ask("MULTI").await, "+OK");
+            assert_eq!(client.ask("SET a 2").await, "+QUEUED");
+        }
+        drop(link);
+        count();
+        assert_eq!(
+            client.ask("SET a 2").await,
+            ErrorReply::no_replicas().line()
+        );
+
+        // This is a better reason than that there are too few replicas.
+        set_shard_loading(true);
+        let loading = ErrorReply::loading();
+        for command in ["SET a 2", "DEL a", "BLPOP a 0", "FLUSHALL"] {
+            assert_eq!(client.ask(command).await, loading.line(), "{command}");
+        }
+        assert_eq!(client.ask("EXISTS a").await, ":1");
+        let aborted = ErrorReply::exec_abort_because(&loading);
+        assert_eq!(early.ask("EXEC").await, aborted.line());
+
+        // And this is an even better one.
+        replace(&ctx);
+        let moved = ErrorReply::moved(15495, "10.0.0.5:7005").line();
+        for command in ["SET a 2", "DEL a", "BLPOP a 0", "EXISTS a"] {
+            assert_eq!(client.ask(command).await, moved, "{command}");
+        }
+        assert_eq!(client.ask("FLUSHALL").await, ErrorReply::read_only().line());
+        assert_eq!(late.ask("EXEC").await, moved);
+        // Neither is in a transaction any more.
+        for client in [early, late] {
+            assert_eq!(client.ask("PING").await, "+PONG");
+        }
+    });
 }
 
 /// A long reply goes out in parts, whenever the client has read something.
