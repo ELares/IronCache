@@ -62,6 +62,47 @@ fn a_cluster_of_one_node_goes_on_after_a_restart() {
 }
 
 #[test]
+fn a_node_says_after_a_start_which_keys_nobody_can_reach() {
+    const TOLD: &str = "has keys of slots that belong to other nodes";
+    run(async {
+        let mut cluster = Processes::new("unreachable", "", &[(2, ALL), (1, &[])]);
+        cluster.start().await;
+        let mut clients = [
+            cluster.nodes[0].client().await,
+            cluster.nodes[1].client().await,
+        ];
+        fill(&mut clients[0], "a", 1).await;
+        fill(&mut clients[0], "b", 1).await;
+        // Somebody gives the slot of the first ones to the other node. In this way, no keys move.
+        change(&mut clients[0], "CLUSTER DELSLOTS 15495").await;
+        change(&mut clients[1], "CLUSTER ADDSLOTS 15495").await;
+        let slots = "0 has 0-15494 15496-16383, 1 has 15495";
+        cluster.until(slots).await;
+        drop(clients);
+
+        let node = &mut cluster.nodes[0];
+        node.stop();
+        node.start();
+        cluster.until(slots).await;
+        let asking = async {
+            loop {
+                let log = cluster.log(0);
+                if let Some(line) = log.lines().find(|line| line.contains(TOLD)) {
+                    return line.to_owned();
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let line = timeout(AGREEMENT, asking).await;
+        let line = line.expect("nobody hears of it");
+        assert!(line.contains("keys=1000 slots=1 slot=15495"), "{line}");
+        let mut client = cluster.nodes[0].client().await;
+        let count = "CLUSTER COUNTKEYSINSLOT 15495";
+        assert_eq!(client.ask(count).await, ":1000", "they are still there");
+    });
+}
+
+#[test]
 fn a_node_serves_nothing_before_it_has_heard_from_the_others() {
     run(async {
         let mut cluster = Processes::new("two", "", &[(2, LOW), (2, HIGH)]);

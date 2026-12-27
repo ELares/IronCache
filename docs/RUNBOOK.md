@@ -421,6 +421,9 @@ indexed below with the file that emits them. Message text is verbatim.
   ceiling and the eviction policy could not free enough); the node is over budget`
   (fields `shard`, `budget_bytes`, `used_bytes`) -> raise `maxmemory` or the snapshot will
   not fully load; writes will hit `-OOM`.
+- WARN `ironcache: the snapshot of this node has keys of slots that belong to other nodes. All clients go there, so nobody can
+  reach these keys here. This node keeps them` (fields `shard`; `keys`, `slots`: how many; `slot`, `node`: one of the slots,
+  and who has it) -> see [Keys that nobody can reach](#keys-that-nobody-can-reach).
 
 ### Saves (`crates/ironcache/src/persist.rs`)
 - ERROR `ironcache: A SAVE HAS FAILED. The snapshot before it is still there; what was written
@@ -779,6 +782,20 @@ is time.
    DELSLOTSRANGE` takes the slots away from it, and `CLUSTER ADDSLOTSRANGE` at another node gives them to that one.
 5. `CLUSTER SETSLOT <slot> STABLE` calls a move off, and `CLUSTER CANCELSLOTMIGRATIONS` at the owner all moves of its slots. The
    new node then removes what it has copied (`ironcache: removed the keys of slots that another node has` in its log).
+
+### Keys that nobody can reach
+Symptom: a node says at its start that its snapshot has keys of slots that belong to other nodes. For clients these keys are
+missing, because they are sent to the other nodes.
+1. This happens if a server with data becomes one of several nodes that share the slots from the beginning. For the right way
+   see "From a single server to a cluster" in [DEPLOY.md](../DEPLOY.md). It also happens if somebody has given slots to another node
+   with `CLUSTER DELSLOTS` and `CLUSTER ADDSLOTS`, which moves no keys. If version 0.1.0 has moved the slots, the other node
+   has the keys as well, and those here are only old copies.
+2. `CLUSTER COUNTKEYSINSLOT <slot>` and `CLUSTER GETKEYSINSLOT <slot> <count>` on this node show what there is.
+3. If you need these keys, copy the `data_dir` of the node, and start a server without `cluster_enabled` with this copy, on
+   another port. All keys can be read there, and a client can write them into the cluster.
+4. If you do not need them, they only take up room. To remove them in raft mode, let the slots move here and back again:
+   `CLUSTER MIGRATESLOTS SLOTSRANGE <first> <last> NODE <this node>`, and then the same for the other node. The keys of the other node
+   take the place of the old ones, and when the slots have gone back, this node removes everything that it has of them.
 
 ### A primary is gone, and no replica takes its place
 Symptom: clients can't reach the owner of some slots. `CLUSTER NODES` on the others still names it with these slots, although

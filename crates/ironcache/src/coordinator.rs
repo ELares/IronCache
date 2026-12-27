@@ -485,7 +485,10 @@ pub async fn run_drain_loop(
     if let Some(arrival) = &arrival {
         arrival.take_over(&ctx, shard_index);
     } else if let Some(persist) = &persist {
-        load_shard_on_boot(&ctx, persist, shard_index);
+        if load_shard_on_boot(&ctx, persist, shard_index) > 0 && ctx.cluster.is_some() {
+            let look = crate::foreign_keys::look(ctx.clone(), shard_index);
+            ironcache_runtime::TokioRuntime::new().spawn_on_shard(look);
+        }
     }
     if let Some(persist) = persist.as_ref().filter(|_| shard_index == 0) {
         // LASTSAVE seed (durability footgun fix #2): once, on shard 0, seed the node-level last-save
@@ -1895,12 +1898,12 @@ pub async fn run_local_save(ctx: &ServerContext, request: &Request) -> ShardRepl
 /// that have some. A file that is missing or damaged is left out, and [`crate::boot_snapshot`] reports that.
 ///
 /// The store is borrowed and released here, without an `.await` in between. `now` comes from the clock of
-/// this shard's env (ADR-0003). A key that has expired by then is left out.
+/// this shard's env (ADR-0003). A key that has expired by then is left out. Returns how many keys there were.
 fn load_shard_on_boot(
     ctx: &ServerContext,
     persist: &Arc<crate::persist::PersistState>,
     shard_index: usize,
-) {
+) -> u64 {
     let env = shard_env();
     let store_rc = this_shards_store(ctx);
     let now = UnixMillis(env.borrow().now_unix_millis());
@@ -1971,6 +1974,7 @@ fn load_shard_on_boot(
              ceiling and the eviction policy could not free enough); the node is over budget"
         );
     }
+    loaded.keys
 }
 
 /// The coarse poll cadence the periodic-save loop ticks on while the save policy is OFF (or between
