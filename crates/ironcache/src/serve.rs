@@ -697,9 +697,10 @@ pub fn run_server_observed(
         let copies = Arc::new(ironcache_repl::status::Replication::new(run, shards));
         replication = Some(Arc::clone(&copies));
         let is_at_work = Box::new(move || copies.is_at_work(copies.now()));
-        // A JOINING node (HA-prod-membership) boots as a non-voter that learns its membership from
-        // the replicated log (after an operator CLUSTER MEET); the default boot makes every topology
-        // node an initial voter (byte-unchanged). The F1 node-id-scheme guard can REFUSE boot here
+        // If there is nothing in its log, a node asks the other nodes of its topology whether they are
+        // to begin a cluster together, or have one already (ADR-0041). A JOINING node asks nobody, and
+        // learns who the members are from a leader (after an operator CLUSTER MEET). The F1
+        // node-id-scheme guard can REFUSE boot here
         // (an in-place upgrade onto persisted state written under the old NodeId scheme); propagate
         // it as a fatal boot error so the operator gets the actionable message instead of a silent
         // split brain.

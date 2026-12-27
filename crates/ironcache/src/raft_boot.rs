@@ -227,15 +227,15 @@ pub fn spawn_control_plane(
     state: ConfigSm,
     is_at_work: IsAtWork,
 ) -> Result<RaftHandle, BootError> {
-    // The default boot: every topology node (including self) is an initial VOTER (`joining = false`).
+    // If there is nothing in its log, it asks the other nodes of the topology first.
     spawn_control_plane_inner(config, self_id, state, is_at_work, false)
 }
 
 /// Boot the control plane for a node that is JOINING an already-formed cluster at runtime
-/// (HA-prod-membership). It does not know who the members of the cluster are ([`voters_to_begin_with`]), so it does not vote or
-/// campaign until a leader has told it. EVERY topology node is a peer, so the joiner can receive replication and reply. It
-/// learns it is a member itself only when the
-/// leader's committed `AddLearner` (then `PromoteLearner`) entry replicates to it.
+/// (HA-prod-membership). It does not know who the members of the cluster are ([`voters_to_begin_with`]), and asks nobody, so
+/// it does not vote or campaign until a leader has told it. EVERY topology node is a peer, so the joiner can receive
+/// replication and reply. It learns it is a member itself only when the leader's committed `AddLearner` (then
+/// `PromoteLearner`) entry replicates to it.
 ///
 /// # Errors
 ///
@@ -426,22 +426,26 @@ struct ControlPlaneParams {
 
 /// The voters that the node `me` goes by as long as its log does not say who the members of the cluster are.
 ///
-/// In a new cluster these are all nodes of its topology. A node that joins one waits until a leader tells it. The cluster has
-/// gone on since somebody wrote the topology of this node, and a few nodes like it could take themselves for the
-/// majority of those in there. If there is anything in its log, a leader has told it already. But older versions did not write
-/// it down in there, and then the topology is all there is.
+/// If there is nothing in its log, it does not know any. Either somebody who leads the cluster tells it, or it finds out
+/// from the others that they are about to begin one together ([`RaftClusterBusNode::begin_with`]). Only if there are no
+/// others in its topology, there is nobody to ask, and nobody to wait for.
+///
+/// If there is something in its log, a leader has told it already. But older versions did not write it down in there, and
+/// then the topology is all there is. That of a node that has joined names this node, too, but then nobody has given it a
+/// vote yet.
 fn voters_to_begin_with(
     topology: &BTreeSet<NodeId>,
     me: NodeId,
     joining: bool,
     storage: &impl RaftStorage,
 ) -> BTreeSet<NodeId> {
+    let is_new = storage.last_log_index() == 0;
     let mut voters = topology.clone();
     if joining {
         voters.remove(&me);
-        if storage.last_log_index() == 0 {
-            voters.clear();
-        }
+    }
+    if is_new && (joining || topology.len() > 1) {
+        voters.clear();
     }
     voters
 }
@@ -540,6 +544,9 @@ fn run_control_plane_thread(
         );
         let handle = handle.with_name(&name);
         node.set_address(own);
+        if !joining {
+            node.begin_with(topology_node_ids);
+        }
         // This comes before anybody else has the handle: a node that has just started has no contact yet.
         node.watch_contact(is_at_work);
 
@@ -734,11 +741,15 @@ mod tests {
     }
 
     #[test]
-    fn a_node_that_joins_does_not_go_by_its_topology() {
+    fn a_node_goes_by_its_topology_only_if_there_is_no_other_way() {
         let (all, me) = (ids(&[1, 2, 3, 4]), NodeId(4));
         let mut storage = MemStorage::new();
-        assert_eq!(voters_to_begin_with(&all, me, false, &storage), all);
+        // It has to ask the others first, or it waits for one of them, or there are no others.
+        assert_eq!(voters_to_begin_with(&all, me, false, &storage), ids(&[]));
         assert_eq!(voters_to_begin_with(&all, me, true, &storage), ids(&[]));
+        let (alone, nobody) = (ids(&[4]), ids(&[]));
+        assert_eq!(voters_to_begin_with(&alone, me, false, &storage), alone);
+        assert_eq!(voters_to_begin_with(&alone, me, true, &storage), nobody);
         // An older version has started this log. It may not say who the members are.
         storage.append(LogEntry {
             term: 1,

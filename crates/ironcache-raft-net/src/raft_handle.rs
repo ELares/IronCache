@@ -180,9 +180,7 @@ impl RaftHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Contact;
-    use ironcache_raft::{ConfigCmd, Role};
-    use std::sync::Arc;
+    use ironcache_raft::ConfigCmd;
     use tokio::sync::watch;
 
     #[test]
@@ -193,25 +191,14 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let (inbox, mut events) = mpsc::unbounded_channel();
-            let (status, status_now) = watch::channel(Status {
-                role: Role::Follower,
-                current_term: 1,
-                commit_index: 0,
-                last_applied: 0,
-                applied_count: 0,
-                view: View::Unknown,
-                leader_id: None,
-                cluster: None,
-                contradicted_by: None,
-            });
+            let handle = NodeHandle::for_test(NodeId(1), None);
+            let (status, status_now) = watch::channel(handle.status());
             let (config, config_now) = watch::channel(ClusterConfig::default());
             let raft = RaftHandle::new(NodeHandle {
-                id: NodeId(1),
-                name: None,
                 inbox,
                 status: status_now,
                 config: config_now,
-                contact: Arc::new(Contact::for_ever()),
+                ..handle
             });
             // What the node answers to the next proposal.
             let mut answer = async |outcome| {

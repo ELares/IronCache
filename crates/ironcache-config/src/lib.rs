@@ -638,12 +638,10 @@ pub struct Config {
     /// [`ClusterMode::Raft`] opts the node into the Raft-governed control plane. TOML
     /// (`cluster_mode = "raft"`) + the `IRONCACHE_CLUSTER_MODE` env var.
     pub cluster_mode: ClusterMode,
-    /// Whether this node is JOINING an already-formed Raft cluster at runtime (HA-prod-membership),
-    /// rather than being one of the cluster's initial (boot-time) voters. When `true` (and
-    /// `cluster_mode = raft`), the node boots as a NON-VOTER: it does not campaign and is not in the
-    /// initial voter set; it learns it is a member only when the leader's committed `AddLearner`
-    /// (then auto-promote `PromoteLearner`) entry replicates to it after an operator `CLUSTER MEET`.
-    /// Defaults to `false` (a normal boot voter), so the established boot path is byte-unchanged.
+    /// Whether this node only waits until a cluster lets it in (`CLUSTER MEET`), if there is nothing in its Raft log. It
+    /// neither begins one with the other nodes of its `cluster_topology`, nor helps them to elect a leader, before a leader
+    /// has told it who has a vote. By default (`false`), it asks these nodes first, and finds out by itself whether it is
+    /// one of them, or has to wait (ADR-0041). As soon as there is something in its log, this has no effect any more.
     pub cluster_raft_joining: bool,
     /// How many changes a replica may lack, as far as its primary has told it, and still show its copy to clients
     /// (`READONLY`), or take the place of its primary on its own (ADR-0026). `0`, the default, means that the number
@@ -1907,11 +1905,9 @@ pub struct ConfigOverlay {
     /// How the slot map is governed (HA-4c). TOML (`cluster_mode = "raft"`) + the
     /// `IRONCACHE_CLUSTER_MODE` env var. `None` leaves the lower layer (default `Static`).
     pub cluster_mode: Option<ClusterMode>,
-    /// Whether this node is JOINING an already-formed Raft cluster at runtime as a non-voter
-    /// learner (HA-prod-membership), rather than a boot-time voter. TOML (`cluster_raft_joining =
-    /// true`) + the `IRONCACHE_CLUSTER_RAFT_JOINING` env var (useful for per-pod scale-out in a
-    /// stateful set). `None` leaves the lower layer (default `false`, a normal boot voter). See
-    /// [`Config::cluster_raft_joining`].
+    /// Whether this node only waits until a cluster lets it in, without asking the others first
+    /// ([`Config::cluster_raft_joining`]). TOML (`cluster_raft_joining = true`) + the
+    /// `IRONCACHE_CLUSTER_RAFT_JOINING` env var. `None` leaves the lower layer (default `false`).
     pub cluster_raft_joining: Option<bool>,
     /// How many changes a replica may lack to be read from or to take over ([`Config::replica_max_lag`]). TOML
     /// (`replica_max_lag = N`) + the `IRONCACHE_REPLICA_MAX_LAG` env var. `None` leaves the lower layer (default
@@ -2401,9 +2397,8 @@ impl ConfigOverlay {
                 reason: format!("not a cluster mode (expected static/raft/shard-owners): {v}"),
             })?);
         }
-        // Runtime scale-out (HA-prod-membership): a joining node boots as a non-voter learner.
-        // A single scalar, so env-encodable for per-pod injection in a stateful set -- the exact
-        // knob a scale-out job flips before `CLUSTER MEET`. Meaningful only in raft mode.
+        // A single scalar, so env-encodable for per-pod injection in a stateful set. Meaningful only
+        // in raft mode.
         if let Ok(v) = env_var("IRONCACHE_CLUSTER_RAFT_JOINING") {
             o.cluster_raft_joining = Some(parse_bool(&v).ok_or_else(|| ConfigError::Invalid {
                 field: "cluster-raft-joining",
@@ -4488,7 +4483,7 @@ mod tests {
             cfg.cluster_raft_joining,
             "cluster_raft_joining = true must thread through to the resolved Config"
         );
-        // The default (absent) stays a normal boot voter.
+        // Without it, a node asks the others first.
         let empty = ConfigOverlay::from_toml_str("").unwrap();
         assert_eq!(empty.cluster_raft_joining, None);
         assert!(!Config::resolve(&[empty]).unwrap().cluster_raft_joining);

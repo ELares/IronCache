@@ -337,7 +337,7 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg> {
 pub(crate) const MOST: u64 = 1 << 62;
 
 /// Whether the log of a node can have an entry of this term at this index. Only where a log begins, there is none.
-fn is_place(index: u64, term: u64) -> bool {
+pub(crate) fn is_place(index: u64, term: u64) -> bool {
     index <= MOST && term <= MOST && (index == 0) == (term == 0)
 }
 

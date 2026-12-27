@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! How a new cluster gets its nodes and slots.
 //!
-//! In raft mode, nodes that start for the first time know whom to vote with: the nodes of `cluster_topology` in their
-//! configuration. But which nodes the cluster has, and who has which slots, is decided in the Raft log, like every
-//! change of it later on, so at first it has none. If the configuration says who gets which slots, whoever leads the
-//! cluster proposes exactly that. Otherwise it is up to the operator, with `CLUSTER MEET` and `CLUSTER ADDSLOTS`.
+//! In raft mode, the nodes of `cluster_topology` in the configuration begin a cluster together as soon as all of them are
+//! there (ADR-0041). From then on they vote with each other. But which nodes the cluster shows to its clients, and who has
+//! which slots, is decided in the Raft log, like every change of it later on, so at first it has none. If the
+//! configuration says who gets which slots, whoever leads the cluster proposes exactly that. Otherwise it is up to the
+//! operator, with `CLUSTER MEET` and `CLUSTER ADDSLOTS`.
 //!
 //! It is a single entry ([`ConfigCmd::Form`]), so a cluster has all of it or nothing, whoever is lost in the middle.
 //! And it has an effect only if it is the first decision about the cluster. The nodes see that when they carry it out,

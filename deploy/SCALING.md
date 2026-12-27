@@ -6,7 +6,7 @@
 store: the 16384 hash slots are partitioned across nodes and consensus membership
 is quorum-sensitive. That makes it fundamentally different from a stateless
 Deployment -- `kubectl scale`, HPA, and VPA are **not** safe scaling tools here.
-A bare scale-up leaves the new pod **crash-looping** (it is not in the cluster
+After a `kubectl scale` up, the new pod is **crash-looping** (it is not in the cluster
 topology, so it refuses to boot); a bare scale-down **orphans a slot range and
 yanks a Raft voter**. This document is the runbook for doing it correctly.
 
@@ -34,8 +34,9 @@ Three properties of IronCache make blunt replica-count changes unsafe:
    `cluster_topology` ConfigMap. An init container stamps each pod's stable
    `cluster_announce_id` from its ordinal, and **boot requires that id to be
    present in the topology** -- a cluster-enabled pod whose id is not listed
-   (e.g. a freshly added ordinal `-3` in a 3-node cluster) fails config
-   validation and **crash-loops**; it does not come up as an idle empty node.
+   (e.g. the ordinal `-3` that `kubectl scale` adds to a 3-node cluster) fails config
+   validation and **crash-loops**. `helm upgrade` renders a topology that names it. Then
+   it comes up as an idle empty node, and waits until somebody lets it in.
 
 2. **Membership is a Raft quorum.** Availability requires a majority of voters.
    Deleting a voter without first demoting it shrinks the quorum abruptly and can
@@ -102,15 +103,15 @@ least-surprising path for most operators is:
 
 If you must grow in place and accept the manual steps and risks:
 
-1. **Make the new pod bootable first.** A new pod cannot boot until it is in the
-   topology, so a bare `kubectl scale`/replica bump alone yields a crash-looping
-   pod. Add the new node's `[[cluster_topology.nodes]]` entry (its stamped id +
-   headless-Service host; `slots = []`) to the rendered topology, and set the new
-   pod's `cluster_raft_joining = true` (env `IRONCACHE_CLUSTER_RAFT_JOINING`, #663)
-   so it joins as a non-voter and learns membership from the log instead of
-   expecting to be a founding voter. **The chart does not template this grow path
-   today -- it is a hand-edited ConfigMap change.** Roll so the new pod boots; it
-   comes up owning **zero** slots.
+1. **Start the new pods.** `helm upgrade` with the larger number of `replicas` renders a
+   topology that names all pods, and starts the new ones with it. (`kubectl scale` does not
+   touch the topology, so there they refuse to start.) A new pod has nothing in its log, so
+   it asks the others, and hears that there is a cluster that does not count on it. It owns
+   **zero** slots, and its log says `raft: there is a cluster already, and its members are
+   not the nodes in the configuration of this one`. Nothing has to be edited by hand for
+   that, and `cluster_raft_joining` is not needed. Until step 2, the new pods are not ready
+   (`/readyz` says `raft: no leader recognized`), and Kubernetes does not restart the other
+   pods with the new topology before that. So leave out `--wait` and `--atomic` here.
 2. **Admit it to the quorum.** On any pod of the cluster:
    `CLUSTER MEET <new-pod-dns> <clientPort>`. It enters as a non-voting **learner**
    and is auto-promoted to voter once caught up (`docs/design/NODE_LIFECYCLE.md`).
@@ -131,11 +132,20 @@ If you must grow in place and accept the manual steps and risks:
 6. **Reconcile the rendered topology** (section 5) so a future re-provision does
    not fall back to the old layout.
 
-**Gaps to be aware of (all pending the planned operator):** (a) a new pod cannot
-boot until it is hand-added to the topology; (b) `REBALANCE APPLY` never
+**Gaps to be aware of (all pending the planned operator):** (a) a new pod takes no part
+until somebody lets it in; (b) `REBALANCE APPLY` never
 finalizes -- you flip every slot by hand; (c) letting new nodes in is tested with
 real processes (`crates/ironcache/tests/cluster_processes.rs`), but not together
 with the move of the slots, and not on Kubernetes, so exercise it in staging.
+
+### A single node is not a cluster of one
+
+With `cluster.enabled=false` there is no Raft log to grow, so a new cluster beside the single
+node is the way to go. If you switch that release to `cluster.enabled=true` nevertheless, with
+three `replicas` for example, the new pods wait for the first one, and Kubernetes does not
+restart that one before they are ready. `kubectl delete pod <name>-0` makes it start with the
+new configuration, and the cluster begins. But of the data in it, only the keys in its own
+third of the slots are served from then on.
 
 ---
 
@@ -197,7 +207,9 @@ has an effect only if it is the very first decision about the cluster
 restart does **not** re-apply the layout. Who has a vote is in the log as well
 (ADR-0040), so a changed topology does not change what a majority is. So a routine
 `helm upgrade`, `kubectl rollout restart`, or single-pod reschedule after an online
-reshard does **not** revert your slot moves.
+reshard does **not** revert your slot moves. A pod that has lost its volume asks the others
+what has been decided, and does not begin anything of its own (ADR-0041). The data of its
+slots is another matter: the chart does not set up replicas, so that is gone.
 
 **What is genuinely at risk after a reshard:**
 
@@ -209,9 +221,7 @@ reshard does **not** revert your slot moves.
    (delete the PVCs / Raft logs) and reinstall, the cluster bootstraps from the
    ConfigMap's slot ranges, which are the *pre-reshard* layout, not your live one.
 3. **A changed `replicas` does not change the cluster.** Pods that a larger number
-   adds are not let in by themselves. They start as if all nodes of the new topology
-   were to begin a new cluster. If they are more than half of them (from 3 to 7, for
-   example), they do begin one of their own, which gives out all slots once more.
+   adds are not let in by themselves, they wait for that (section 3, step 2).
    Nodes that a smaller number leaves out are gone, but the cluster still counts
    their votes, and their slots are still theirs (section 4).
 
@@ -258,13 +268,13 @@ that pipeline and spread across nodes, not reactive replica autoscaling.
 | --- | --- | --- |
 | More CPU / RAM per node | `helm upgrade` (resources.*), replicas unchanged | -- |
 | Bigger disk | `helm upgrade` (persistence.size) + expandable StorageClass | PVC shrink |
-| Add a node | expand topology ConfigMap + roll -> MEET -> REBALANCE APPLY -> **manual per-slot SETSLOT NODE** -> reconcile | `kubectl scale`, HPA |
+| Add a node | `helm upgrade` (replicas) -> MEET -> REBALANCE APPLY -> **manual per-slot SETSLOT NODE** -> reconcile | `kubectl scale`, HPA |
 | Remove a node | drain slots (manual per-slot SETSLOT) -> FORGET -> `kubectl scale N-1` -> reconcile | `kubectl scale` first |
 | Autoscaling | none (size correctly; vertical headroom) | HPA (any), VPA Auto/Recreate |
 
 Online scale-out and scale-in are **manual, operator-supervised** procedures
 today: the Raft primitives (MEET / REBALANCE APPLY / SETSLOT / FORGET) each work,
-but stitching them into a safe end-to-end resize -- making a new pod bootable,
+but stitching them into a safe end-to-end resize -- letting a new pod in,
 finalizing each slot flip, draining a node -- is not yet automated or
 end-to-end-tested. When in doubt, prefer standing up a correctly-sized new cluster
 and migrating clients. See `deploy/K8S_READINESS_PLAN.md` for the broader

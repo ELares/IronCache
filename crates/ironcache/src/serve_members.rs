@@ -186,27 +186,33 @@ fn not_agreed() -> ErrorReply {
 }
 
 /// Asks the node that listens for the others at `place` who it is. It may only just be starting, so whatever goes
-/// wrong is tried again.
+/// wrong is tried again. And if there is nothing in its log, it may still be about to find out from others that it has to
+/// wait until a cluster lets it in.
 async fn ask(ctx: &ServerContext, place: &PeerEndpoint) -> Result<Who, ErrorReply> {
     let security = build_cluster_security(&ctx.boot);
     let security = security.map_err(|why| ErrorReply::err(why.to_string()))?;
-    let mut problem = None;
+    let mut last = Err("it does not answer".to_owned());
     let answer = async {
         loop {
-            match who_is(&TokioRuntime::new(), place, security.as_ref()).await {
-                Ok(who) => return who,
-                Err(why) => problem = Some(why.to_string()),
+            let who = who_is(&TokioRuntime::new(), place, security.as_ref()).await;
+            last = who.map_err(|why| why.to_string());
+            if last.as_ref().is_ok_and(knows_what_it_is) {
+                return;
             }
             sleep(PAUSE).await;
         }
     };
-    let answer = timeout(PATIENCE, answer).await;
-    answer.map_err(|_| {
-        let why = problem.unwrap_or_else(|| "it does not answer".to_owned());
+    let _ = timeout(PATIENCE, answer).await;
+    last.map_err(|why| {
         ErrorReply::err(format!(
             "Nothing was changed. The node that should listen for the others at {place} can not be asked who it is: {why}"
         ))
     })
+}
+
+/// Whether there is no point in asking this node again in a moment.
+fn knows_what_it_is(who: &Who) -> bool {
+    who.is_waiting || who.cluster.is_some() || who.reached.log.index != 0
 }
 
 /// Why the cluster with the number `own` does not let in a node that says this of itself, if it doesn't.
@@ -261,7 +267,7 @@ mod tests {
     use crate::test_support::context_of;
     use ironcache_cluster::NodeEntry;
     use ironcache_config::Config;
-    use ironcache_raft::EntryPayload;
+    use ironcache_raft::{EntryPayload, Reached};
     use std::sync::{Arc, mpsc};
     use tokio::net::TcpListener;
 
@@ -336,6 +342,10 @@ mod tests {
             id: id.clone(),
             cluster,
             is_waiting,
+            life: 0,
+            reached: Reached::default(),
+            is_whole: false,
+            voters: None,
         };
         let lets_in = |who: &Who, is_member| objection(who, 7, is_member, &map).is_none();
         for id in [&a, &b] {

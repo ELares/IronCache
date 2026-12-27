@@ -709,3 +709,222 @@ fn a_learner_that_has_heard_nothing_yet_does_not_get_a_vote() {
     follows(&mut leader, 4, 1, now);
     assert!(leader.learner_caught_up(NodeId(4)));
 }
+
+/// Where a log ends.
+fn end(term: u64, index: u64) -> LogEnd {
+    LogEnd { term, index }
+}
+
+/// Whether the node 3 would vote for the node 1 in its next term, if the log of that one ended there.
+fn votes(few: &mut Few, its: LogEnd) -> bool {
+    let term = few.node(3).current_term() + 1;
+    let (candidate, last_log_index, last_log_term) = (NodeId(1), its.index, its.term);
+    let asks = [
+        RaftMsg::PreVote {
+            term,
+            candidate,
+            last_log_index,
+            last_log_term,
+        },
+        RaftMsg::RequestVote {
+            term,
+            candidate,
+            last_log_index,
+            last_log_term,
+        },
+    ];
+    let answers = asks.map(|ask| match few.hears(3, 1, ask) {
+        Some(
+            RaftMsg::PreVoteResp { vote_granted, .. }
+            | RaftMsg::RequestVoteResp { vote_granted, .. },
+        ) => vote_granted,
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(answers[0], answers[1]);
+    answers[0]
+}
+
+/// The node 1 leads in the term 5, and sends the entries from one index to another.
+fn tells(from: u64, to: u64) -> RaftMsg {
+    let entry = |index| match index {
+        1 => LogEntry {
+            payload: EntryPayload::Members(members(9, &[1, 2, 3], &[])),
+            ..noop(5, 1)
+        },
+        _ => noop(5, index),
+    };
+    RaftMsg::AppendEntries {
+        term: 5,
+        leader: NodeId(1),
+        prev_log_index: from - 1,
+        prev_log_term: if from == 1 { 0 } else { 5 },
+        entries: (from..=to).map(entry).collect(),
+        leader_commit: to,
+    }
+}
+
+/// The first four entries, in one piece.
+fn first_part() -> RaftMsg {
+    RaftMsg::InstallSnapshot {
+        term: 5,
+        leader_id: NodeId(1),
+        last_included_index: 4,
+        last_included_term: 5,
+        offset: 0,
+        data: CountingSm::new().snapshot(),
+        done: true,
+        members: members(9, &[1, 2, 3], &[]),
+    }
+}
+
+/// It may have lost its disk. If it has got back only a part of what it had confirmed, it could help somebody to lead who
+/// lacks the rest, or lead the others itself.
+#[test]
+fn a_node_has_no_vote_before_it_has_everything() {
+    let mut few = Few::new([started(3, &[], MemStorage::new())]);
+    few.hears(3, 1, first_part()).unwrap();
+    // This only says that the leader is still there.
+    few.hears(3, 1, tells(1, 0)).unwrap();
+    few.wait(PATIENCE);
+    assert_eq!(few.node(3).reached().log, end(5, 4));
+    assert_eq!(few.node(3).members(), &members(9, &[1, 2, 3], &[]));
+    assert!(!few.node(3).is_whole());
+    assert!(!votes(&mut few, end(9, 100)));
+    few.goes_off(3, ELECTION_TIMEOUT);
+    assert_eq!(few.node(3).pre_votes, None);
+
+    let mut few = Few::new([started(3, &[], MemStorage::new())]);
+    few.hears(3, 1, first_part()).unwrap();
+    few.hears(3, 1, tells(5, 7)).unwrap();
+    few.wait(PATIENCE);
+    assert!(few.node(3).is_whole());
+    assert!(!votes(&mut few, end(5, 6)));
+    assert!(votes(&mut few, end(5, 7)));
+    few.goes_off(3, ELECTION_TIMEOUT);
+    assert!(few.node(3).pre_votes.is_some());
+}
+
+/// Before it asked the others, it may have helped to elect somebody whom the leader before has not heard of yet. And what
+/// comes from a leader may have been on its way for so long that there is more by now.
+#[test]
+fn a_node_goes_by_what_the_others_have_reached() {
+    let mut few = Few::new([started(3, &[], MemStorage::new())]);
+    let hears_of = |few: &mut Few, term, log| {
+        let other = Reached { term, log };
+        few.node(3)
+            .hears_of(other, &mut ZeroRng, &mut Effects::new());
+    };
+    hears_of(&mut few, 5, end(5, 7));
+    hears_of(&mut few, 4, end(3, 90));
+    few.hears(3, 1, tells(1, 6)).unwrap();
+    assert!(!few.node(3).is_whole());
+    few.hears(3, 1, tells(7, 7)).unwrap();
+    assert!(few.node(3).is_whole());
+
+    hears_of(&mut few, 6, end(6, 8));
+    let refuses = RaftMsg::AppendEntriesResp {
+        term: 6,
+        success: false,
+        match_index: 7,
+    };
+    assert_eq!(few.hears(3, 1, tells(8, 9)), Some(refuses));
+    // It has forgotten nothing by now, so whatever the others have does not concern its vote.
+    few.wait(PATIENCE);
+    assert!(votes(&mut few, end(5, 7)));
+}
+
+/// Nobody leads the others, and maybe nobody can without this node.
+#[test]
+fn a_node_that_has_heard_from_all_others_votes_for_those_who_know_enough() {
+    let begins = |few: &mut Few, term, log| {
+        let voters = [1, 2, 3].map(NodeId).into();
+        let others = Reached { term, log };
+        let node = few.node(3);
+        node.begin_with(voters, others, &mut ZeroRng, &mut Effects::new())
+    };
+    let new = || Few::new([started(3, &[], MemStorage::new())]);
+
+    let mut few = new();
+    assert!(begins(&mut few, 7, end(6, 20)));
+    assert_eq!(few.node(3).members(), &members(0, &[1, 2, 3], &[]));
+    // Somebody may have got its vote in this term already.
+    let asks = RaftMsg::RequestVote {
+        term: 7,
+        candidate: NodeId(1),
+        last_log_index: 99,
+        last_log_term: 6,
+    };
+    let refuses = RaftMsg::RequestVoteResp {
+        term: 7,
+        vote_granted: false,
+    };
+    assert_eq!(few.hears(3, 1, asks), Some(refuses));
+    assert!(!votes(&mut few, end(6, 19)));
+    assert!(votes(&mut few, end(6, 20)));
+    assert!(votes(&mut few, end(7, 1)));
+    // It lacks what it wants to see with others.
+    assert_eq!(few.goes_off(3, ELECTION_TIMEOUT), 0);
+    assert_eq!(few.node(3).pre_votes, None);
+
+    // The one who knows the most has lost its disk, too. But if somebody knows more now, that does not matter.
+    assert!(!begins(&mut few, 12, end(9, 40)));
+    let more = Reached {
+        term: 9,
+        log: end(9, 40),
+    };
+    few.node(3)
+        .hears_of(more, &mut ZeroRng, &mut Effects::new());
+    assert!(!votes(&mut few, end(6, 19)));
+    assert!(votes(&mut few, end(6, 20)));
+    assert!(begins(&mut few, 7, end(6, 10)));
+    assert!(!votes(&mut few, end(6, 9)));
+    assert!(votes(&mut few, end(6, 10)));
+    assert!(!few.node(3).is_whole());
+
+    // It has got a part of the log before the leader went down. Whoever has less than that does not get its vote.
+    let mut few = new();
+    few.hears(3, 1, first_part()).unwrap();
+    few.wait(PATIENCE);
+    assert!(begins(&mut few, 5, end(5, 2)));
+    assert_eq!(few.node(3).members(), &members(9, &[1, 2, 3], &[]));
+    assert!(!votes(&mut few, end(5, 3)));
+    assert!(votes(&mut few, end(5, 4)));
+    few.goes_off(3, ELECTION_TIMEOUT);
+    assert!(few.node(3).pre_votes.is_some());
+
+    // Nobody has anything, so there is nothing to forget.
+    let mut few = new();
+    assert!(begins(&mut few, 0, end(0, 0)));
+    assert!(few.node(3).is_whole());
+    assert!(!begins(&mut few, 0, end(0, 0)));
+    assert!(votes(&mut few, end(0, 0)));
+}
+
+/// What such a node has in its log is all that there is from now on.
+#[test]
+fn whoever_leads_has_everything() {
+    let mut few = Few::new([started(3, &[], MemStorage::new())]);
+    few.hears(3, 1, first_part()).unwrap();
+    few.wait(PATIENCE);
+    let (now, mut out) = (few.now, Effects::new());
+    assert!(few.node(3).go_on_alone(now, &mut ZeroRng, &mut out));
+    assert!(few.node(3).is_whole());
+
+    let mut few = Few::new([
+        started(1, &[1, 2, 3], MemStorage::new()),
+        started(3, &[], MemStorage::new()),
+    ]);
+    few.hears(3, 1, first_part()).unwrap();
+    few.wait(PATIENCE);
+    let (voters, others) = ([1, 2, 3].map(NodeId).into(), few.node(1).reached());
+    let others = Reached {
+        log: end(1, 1),
+        ..others
+    };
+    let node = few.node(3);
+    assert!(node.begin_with(voters, others, &mut ZeroRng, &mut Effects::new()));
+    assert!(!few.node(3).is_whole());
+    few.goes_off(3, ELECTION_TIMEOUT);
+    assert_eq!(few.view().0, [3]);
+    assert!(few.node(3).is_whole());
+}

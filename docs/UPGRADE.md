@@ -482,7 +482,9 @@ nodes do not understand what the ones with this version say (whose log then has 
 can't be reached`, because `the other node has closed the connection`). So a node of this version only
 leads once most of them have it, and from then on the ones that are left hear nothing new, although they
 go on serving their keys. Upgrade all of them one soon after the other, and do not add nodes or move
-slots meanwhile.
+slots meanwhile. If a node comes back without its Raft log, because its `data_dir` was not kept, it has to
+ask the others how much they know before it can be ready, and the older ones do not answer. Then go on with
+the next node all the same.
 
 No node may go back to its older version alone after that. It can't read what the nodes with this version have
 written into the Raft log, and cuts it off there without a word. If it is needed for a majority then, the cluster

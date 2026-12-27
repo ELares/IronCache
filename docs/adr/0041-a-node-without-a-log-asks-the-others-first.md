@@ -1,0 +1,90 @@
+# ADR-0041: A node with nothing in its log asks the others first
+
+Status: Accepted
+Issue: #149
+
+## Context
+
+The log says who has a vote (ADR-0040), but somebody has to write that down first. So a node
+with nothing in its log took the nodes in its configuration file for the members of a new
+cluster, and voted. But it can't tell why there is nothing in its log. It may be one of the
+first nodes of a new cluster. Or the cluster has been there for years, and only this node is
+new, or has lost its disk.
+
+Raft relies on every node to remember what it has voted for, and what it has confirmed
+[raft-overview]. A node that has lost its disk and votes as if it were new breaks that:
+
+- One of three nodes had lost its disk while another one was down. The two that were up were
+  a majority again. What the lost disk and the node that was down had decided together was
+  forgotten without a word.
+- Two of three nodes had lost their disks. The two were a majority, so they could begin a
+  second cluster, and the one that still knew everything was left alone.
+- A cluster with one node was to get two more, with a larger number of `replicas` in the Helm
+  chart. The two new ones were a majority of the three in their files. Afterwards there were two
+  clusters, and both said that all was well.
+
+There was a setting for these cases (`cluster_raft_joining`). Somebody had to think of it each
+time, and it must not be set on the first nodes of a new cluster.
+
+## Decision
+
+**A node with nothing in its log asks all nodes in its configuration how far they have got.
+What it does next depends on their answers.**
+
+- **Nobody has anything.** If all of them are there, and all files name the same nodes, they
+  begin a cluster together.
+- **Some have a log, and its members are the nodes in the file.** Then this node is one of
+  them, and has lost its disk. Whoever leads the others tells it everything. If nobody has led
+  them for a while (3 seconds), and all of them are there, it takes part in the election. But it
+  votes only for a node whose log goes at least as far as the furthest one of all, and in no
+  term that somebody has reached already, since it may have voted in that one.
+- **Somebody belongs to a cluster with other members.** Then this node begins nothing. It is let
+  in with `CLUSTER MEET`, or it is a member already, and the leader tells it everything.
+
+Four rules make sure that the answers can be relied on:
+
+- All have to answer twice, one round after the other, and nobody may have been started again
+  in between. Then there was a moment between the two at which all of them were there. If one
+  round were enough, one node could lose its disk after its answer, and what it had said would
+  not be true any more.
+- Before the node listens to a leader, so many others that know everything have to have said in
+  which term they are that one of them has heard of the latest leader. This node may have
+  helped to elect that one before it lost its disk, and the leader before may not know it yet.
+- The node goes on asking until a leader has sent it all of the log. If it has only got a
+  snapshot when that leader goes down, it still lacks the entries after it.
+- Until then, the others do not rely on its answers either, except for how far it has got.
+
+## Rejected Alternatives
+
+- **Most of the first nodes are enough to begin a cluster.** Then the one that is missing may
+  be the one that knows a cluster that is there already.
+- **A node without a log never votes before a leader has told it everything.** That is safe,
+  but if most of the nodes lose their disks, there is no leader any more. Without persistent
+  disks it is enough if two of three pods are replaced at the same time. The third one knows
+  everything, and would wait for ever.
+- **Somebody has to give the node its vote back.** The most common case would need a person,
+  too: one disk is lost, and all the others are fine.
+- **A setting says at each start whether the cluster is a new one.** Nobody can check whether
+  it is right. It is still there, for a node that must not begin a cluster in any case.
+- **A snapshot is enough to vote again.** In a simulation, such nodes elected a leader that
+  lacked something that was decided, and one of them was elected itself.
+
+## Consequences
+
+- All nodes that the files name have to be up once at the same time before a new cluster
+  begins. Until then their logs say who is missing. A node that will not come has to be taken
+  out of the files. As soon as the cluster has begun, a majority is enough, as before.
+- A node that has lost its disk only has to be started again. If all nodes are up, that is
+  true even if most of them have lost their disks. Then the cluster goes on with what the one
+  knows that knows the most.
+- If too many are missing for that, there still is `CLUSTER RECOVER` (ADR-0040).
+- Pods that a larger number of `replicas` adds wait until they are let in, and do not begin a
+  second cluster.
+- A node whose file names no others asks nobody. If it loses its disk, it begins a cluster of
+  its own. So the files should name all nodes that the cluster has by now.
+- If the file names other nodes than those with a vote, and there is no leader without this
+  node, it waits for ever. Then the file has to be corrected.
+- Version 0.1.0 does not know the question. While a cluster is upgraded, a node that has lost
+  its log waits until the others have the new version, too.
+- If the node is started again before it has got all of the log, it takes the part that it has
+  for everything. It would have to write down that this is not so.

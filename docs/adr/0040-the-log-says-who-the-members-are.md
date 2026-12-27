@@ -126,3 +126,9 @@ What else was possible:
   cut off from it.
 - **An option at the start.** The node would have to be stopped, and it may have keys that are
   not saved.
+
+## Amendment (2026-12-26): how a cluster begins
+
+What this record says about the first nodes has changed with ADR-0041. A node with nothing in its
+log does not go by its file at once, but asks the others first. So if the files of the first
+nodes do not agree, no cluster begins, and the logs say why.
