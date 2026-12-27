@@ -11,14 +11,17 @@
 //!   somebody has given a node a new configuration without taking its old log away, or has begun a second cluster beside
 //!   the first one. Their logs look the same to Raft, which only compares terms and places in the log. So a node that
 //!   belongs to a cluster takes nothing that is about another one ([`Envelope::is_about_another`]), and says so.
-//! - **The time** ([`Times`]).
+//! - **The time** ([`Times`]), and who has not said anything for a while (the module `contact`).
 //!
 //! Version 0.1.0 has no envelopes. It says nothing of all this, and does not take messages that do.
+
+use core::time::Duration;
 
 use ironcache_clusterbus::PeerEndpoint;
 use ironcache_raft::{NodeId, RaftMsg, RaftNode, RaftStorage, StateMachine};
 
 use crate::Times;
+use crate::contact::{Silent, nanos};
 use crate::entry::{Cursor, put_node, put_str, put_u16, put_u64};
 
 /// See the module docs. The sender says what it knows.
@@ -33,6 +36,9 @@ pub struct Envelope {
     /// The number of the cluster that the message is about ([`cluster_of`]). 0: whoever asks has nothing in its log yet
     /// that says where it belongs.
     pub cluster: Option<u64>,
+    /// If this is the log of the leader, or the answer to that: the members of the cluster that have not said for a while
+    /// that they are well.
+    pub silent: Option<Silent>,
 }
 
 /// Whether `msg` asks for something for the log of its sender: for a vote, or that somebody takes what is in it.
@@ -81,6 +87,7 @@ impl Envelope {
     const HAS_ADDRESS: u8 = 2;
     const HAS_TIMES: u8 = 4;
     const HAS_CLUSTER: u8 = 8;
+    const HAS_SILENT: u8 = 16;
 
     /// Whether the node of `raft` does not take `msg`, which goes with this, because of the cluster that it is about.
     ///
@@ -127,6 +134,14 @@ impl Envelope {
             out[0] |= Self::HAS_CLUSTER;
             put_u64(&mut out, cluster);
         }
+        if let Some(silent) = &self.silent {
+            out[0] |= Self::HAS_SILENT;
+            put_u64(&mut out, silent.len() as u64);
+            for (&node, &silence) in silent {
+                put_node(&mut out, node);
+                put_u64(&mut out, nanos(silence));
+            }
+        }
         out
     }
 
@@ -147,6 +162,13 @@ impl Envelope {
         }
         if flags & Self::HAS_CLUSTER != 0 {
             envelope.cluster = Some(cur.u64()?);
+        }
+        if flags & Self::HAS_SILENT != 0 {
+            let mut silent = Silent::new();
+            for _ in 0..cur.u64()? {
+                silent.insert(cur.node()?, Duration::from_nanos(cur.u64()?));
+            }
+            envelope.silent = Some(silent);
         }
         Some(envelope)
     }
@@ -316,18 +338,26 @@ mod tests {
                 known,
             }));
         }
+        let silent = [
+            None,
+            Some(Silent::new()),
+            Some(Silent::from([
+                (NodeId(0), Duration::from_nanos(1)),
+                (NodeId(u64::MAX), Duration::from_nanos(u64::MAX)),
+            ])),
+        ];
         let mut envelopes = Vec::new();
         for to in to {
             for address in &address {
                 for times in &times {
-                    for cluster in [None, Some(u64::MAX)] {
-                        let (address, times) = (address.clone(), *times);
-                        envelopes.push(Envelope {
+                    for silent in &silent {
+                        envelopes.extend([None, Some(u64::MAX)].map(|cluster| Envelope {
                             to,
-                            address,
-                            times,
+                            address: address.clone(),
+                            times: *times,
                             cluster,
-                        });
+                            silent: silent.clone(),
+                        }));
                     }
                 }
             }

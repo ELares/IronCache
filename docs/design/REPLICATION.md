@@ -198,8 +198,8 @@ restart. A majority of the nodes has to agree, as always. `TAKEOVER`, which does
 of the primary: it writes it to the log of the cluster when it begins to serve its replicas, so
 everybody goes by the same time. Three things have to be true:
 
-- Its copy is complete. How old it is does not matter, unless `replica_max_lag` says so. That is a
-  number of changes that may be missing, and 0, the default, means that there is no limit.
+- Its copy is complete. With `replica_max_lag`, it lacks no more changes than that, as far as this
+  node knows. 0, the default, means that the number does not matter.
 - The node could see a Raft leader for all of this time. Otherwise it may be the one that is cut
   off, and not the primary.
 - It was awake itself: only the time counts in which it looked.
@@ -208,6 +208,18 @@ The leader of the cluster only agrees if it has not heard from the primary for a
 (ADR-0039). If only the connection between the primary and this replica is broken, the primary is
 well, and what it has taken since then would be lost. Then the replica goes on trying to connect, and
 says so in its log. `CLUSTER FAILOVER` does not depend on any of this.
+
+**An old copy.** If the primary fails later, all that it has taken since that connection broke is lost with it. After a
+while, this is more than anybody would want to give up without having been asked. So a replica does not take over on its
+own if the primary has gone on without it for longer than `failover_max_age_secs` (60; 0 means that this does not matter).
+Its log says so, and that `CLUSTER FAILOVER FORCE` does it all the same (ADR-0045).
+
+The time is the difference between two others: how old the copy is, and for how long nobody in the cluster has heard from
+the primary that it is well. Every node knows the second one, since the leader says it with its log
+(`ironcache-raft-net/src/contact.rs`). A node that was away itself does nothing until it has heard that again. The time
+after the failure does not count. A copy that was good enough when the primary failed still is an hour later, if it took
+so long until there was a majority again. The value of the replica counts, and it is at least the
+`failover_timeout_secs` of the primary, since that one may be gone for so long before anybody takes its place.
 
 **Several replicas.** The connection of one of them may have been broken for a long time. It waits for nothing any more, so
 it asks first when the primary fails, although others have a newer copy. The newest one is to get the place (ADR-0044):
@@ -323,6 +335,8 @@ it stays where it is, its keys are removed from the destination a second later.
 - **Writes that the replica did not have yet when its primary failed.** That is what asynchronous means
   (ADR-0026) [redis-cluster-async-replication]. With `WAIT` for all replicas, a client knows that a write is not one of
   them. If it only waits for some of them, another one may take over, but mostly that is the one with the newest copy.
+- **What a primary has taken while its only replica had no connection with it,** if it fails then, and this was not longer
+  than `failover_max_age_secs`. `min_replicas_to_write` prevents that, too.
 - **What a primary takes between the moment when it is cut off and the moment when it stops,** if a replica
   has its place after that. This is up to one second less than `failover_timeout_secs`. With
   `min_replicas_to_write` it can be shorter: such a primary takes no writes any more after
@@ -363,6 +377,7 @@ it stays where it is, its keys are removed from the destination a second later.
 | How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
 | How long a primary with replicas goes on without contact with the majority | 1 s less than `failover_timeout_secs` |
 | How long the leader has not heard from a primary before it agrees that a replica takes its place | 0.5 s less than `failover_timeout_secs`; if another one has a newer copy, `failover_timeout_secs` and 2 s more than that |
+| For how long a primary may have gone on without a replica that takes its place on its own | `failover_max_age_secs` (60 s) |
 | How long the clients of a primary may have to wait while it hands over its place | 5 s for the replica, 2 s for the other nodes, 1 s until the replica serves them |
 | How long a primary that is stopped tries to give its place away | `shutdown_failover_timeout_secs` (10 s) |
 | How long a primary remembers a shard that is away | 300 s |

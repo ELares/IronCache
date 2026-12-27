@@ -685,8 +685,12 @@ If the primary itself is well, but cut off from most of the nodes, it stops befo
 or the primaries that have replicas stop as well (ADR-0039).
 
 With `replica_max_lag` a replica does not take over if it lacks more changes than that, as far as it
-knows from the primary and from its other replicas. This is off by default: on a busy node that many changes are a moment, and nobody would serve the
-slots.
+knows from the primary and from its other replicas. This is off by default: on a busy node that many changes are a moment,
+and nobody would serve the slots.
+
+If the connection between a replica and its primary had been broken for more than `failover_max_age_secs` (default 60) when
+the primary failed, the replica does not take over on its own (ADR-0045). Then somebody has to decide whether its old copy
+is better than none (`CLUSTER FAILOVER FORCE`).
 
 For an upgrade a `CLUSTER FAILOVER` is better: nobody waits for the timeout, and nothing is lost.
 
@@ -948,7 +952,7 @@ rot as the code moves; symbols are greppable.
 | A primary that is stopped gives its place away first | `leave_for_good` and `give_place_away` in `crates/ironcache/src/replication/leave.rs` |
 | Older releases cannot read the new entries of the Raft log, this one can read theirs | `get_config` in `codec.rs` and `storage.rs`, `ConfigSm::apply` in `config_sm.rs`, all in `crates/ironcache-raft-net/src/` |
 | What `ironcache upgrade --cluster` does next, and when it stops | `Cluster::next` in `crates/ironcache/src/cluster_upgrade/plan.rs`; `Roll` in `roll.rs`; `UpgradeError` in `mod.rs` |
-| `failover_timeout_secs` (5, at least 4), `replica_max_lag` (0: no limit), `min_replicas_to_write` (0), `min_replicas_max_lag` (10, in seconds), `shutdown_failover_timeout_secs` (10) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
+| `failover_timeout_secs` (5, at least 4), `replica_max_lag` (0: no limit), `failover_max_age_secs` (60), `min_replicas_to_write` (0), `min_replicas_max_lag` (10, in seconds), `shutdown_failover_timeout_secs` (10) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
 | #530 error text | `Problem::TooNew` and `Checked::log` in `crates/ironcache-persist/src/check.rs` |
 | #530 fail-closed at boot | `BootSnapshot::choose` in `crates/ironcache/src/boot_snapshot.rs` |
 | #530 `refuse_empty_start_on_version_mismatch` key | `Config::refuse_empty_start_on_version_mismatch` in `crates/ironcache-config/src/lib.rs` |
