@@ -15,11 +15,11 @@ the other planned-restart path). Part of the vision EPIC #1.
 A single static binary that is redeployed often (ECS task replacement, a
 Kubernetes rollout, a `systemctl restart`, an `ironcache upgrade` #83) is told to
 stop far more often than it crashes, so the planned-stop path is the one operators
-actually exercise. This spec owns that path: the `SHUTDOWN [NOSAVE|SAVE]` command,
-SIGTERM and SIGINT as graceful-stop signals, in-flight command completion plus
+actually exercise. This spec owns that path: the `SHUTDOWN [NOSAVE|SAVE] [NOW]` command,
+SIGTERM and SIGINT as graceful-stop signals, the replica that gets the place of a primary
+before it stops, in-flight command completion plus
 connection drain plus write refusal during drain, an optional save-on-exit that
-composes with the durability tiers rather than inventing a new one, the
-WAIT-for-replicas-on-shutdown question, and the exit-code plus grace-timeout
+composes with the durability tiers rather than inventing a new one, and the exit-code plus grace-timeout
 contract an orchestrator needs to stop the process cleanly instead of SIGKILLing
 it. It does not re-decide the durability stance (ADR-0014 owns that) or the
 warm-restart mechanism and its SIGUSR1/RESP trigger boundary (#62 owns that); it
@@ -43,10 +43,9 @@ and the binary swap choreography of self-upgrade (#83).
   point, so a bare `SHUTDOWN` on a default deployment exits without writing anything,
   which is the correct cache behavior and matches the Redis
   default-when-no-save-point branch exactly.
-- `SAVE` and `NOSAVE` are the only two modifiers v1 honors. The Redis ABORT and
-  FORCE/NOW spelling and the `SHUTDOWN` reply-or-no-reply edge are deferred to the
-  admin command surface (#150); this spec fixes the save semantics and the drain
-  contract, not the full modifier grammar.
+- With `NOW`, a primary does not try to give its place to a replica first (below). The words can come in
+  any order, as in Redis. `SAVE` together with `NOSAVE` is a syntax error. Redis also has `FORCE` and `ABORT`,
+  which do not exist here (#150).
 
 ### SIGTERM and SIGINT as graceful stop
 
@@ -65,6 +64,19 @@ and the binary swap choreography of self-upgrade (#83).
   modifiers and the signals are just two doors into it. They differ in one point: if
   the save fails, `SHUTDOWN` answers with an error and the server stays up, whereas
   after a signal the process always ends.
+
+### A primary with replicas
+
+- A primary with replicas gives its place to one of them before anything else happens (ADR-0043; REPLICATION.md,
+  "When a primary is stopped"). It tries that for `shutdown_failover_timeout_secs`, 10 seconds by default, and mostly
+  it takes some milliseconds. Until then it serves its clients as always, `/readyz` says that it is ready, and no phase
+  of the stop has begun. After that it stops as a replica.
+- From the moment when it is told to stop, a node confirms nothing any more that it copies as a replica, and does not take
+  the place of its primary by itself (REPLICATION.md, "When a replica is stopped").
+- `SHUTDOWN NOW`, `shutdown_failover_timeout_secs = 0`, or a second signal while it tries leave this out.
+- If no replica gets the place in time, the node stops as a primary, with a WARN in the log. That does not change the exit
+  code: whatever it has confirmed is in its last snapshot, if there is a `data_dir`.
+- If a `SHUTDOWN` can't save after that, the server stays up as a replica, and copies the new primary.
 
 ### In-flight completion, connection drain, and write refusal
 
@@ -126,18 +138,6 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
   reopened. Save-on-exit (a durable snapshot) and warm-restart (a fast-reattach
   heap image) can both run on the same stop and are not the same artifact.
 
-### WAIT for replicas on shutdown
-
-- When the node is a replication source, a graceful stop should optionally hold
-  until in-flight writes have reached N replicas before it exits, so a planned
-  failover does not silently drop the tail of the write stream. This reuses the
-  WAIT durability-floor semantics, not a strong-consistency guarantee: WAIT is a
-  replica-acknowledgement floor, not linearizability (JEPSEN_PLAN.md, ADR-0026),
-  so shutdown-WAIT inherits exactly that contract and advertises nothing stronger.
-  Whether the wait is bounded by the same grace timeout (below) and what the
-  default replica count is are open questions; the v1 floor is that shutdown can
-  refuse to exit-0 until either the replica floor or the grace timeout is reached.
-
 ### Raft node-id scheme: fresh-cluster-only across the in-place upgrade
 
 - A graceful stop persists the Raft committed configuration baseline + log so the
@@ -160,17 +160,18 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
 - The process exits `0` only if the resolved save, if any, is durable. A save that
   failed, ran out of time or was cut off by a second signal exits with `1` and an
   error in the log, so a supervisor can distinguish a clean stop from one that lost
-  data. Whether an unmet replica floor gets a code of its own is an open question.
+  data.
 - A stop during the boot, before every shard has loaded its part of the snapshot and
   with nothing written since, has nothing to save: it exits `0` at once.
 - The save, together with the wait for a save that is already running, is bounded by
-  `shutdown_save_timeout_secs`, 45 seconds by default. That fits inside the
+  `shutdown_save_timeout_secs`, 45 seconds by default. Before that, a primary has
+  `shutdown_failover_timeout_secs`, 10 seconds, to give its place away. Together that fits inside the
   supervisors IronCache is deployed under:
   - **Kubernetes** sends SIGTERM, runs the optional preStop hook first, waits
     `terminationGracePeriodSeconds` (default 30 seconds), then SIGKILLs the
     container if it has not exited [k8s-termination-grace-period-default-30s-sigterm-sigkill].
-    The Helm chart and the manifests here set it to 60 seconds and use 10 of them for
-    the preStop hook, which leaves 50. Whoever needs longer for a large dataset has to
+    The Helm chart and the manifests here set it to 75 seconds and use 10 of them for
+    the preStop hook, which leaves 65. Whoever needs longer for a large dataset has to
     raise both values.
   - **systemd** sends the stop signal (SIGTERM by default) and, if the unit has
     not stopped within `TimeoutStopSec` (default 90 seconds, from
@@ -178,25 +179,23 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
     [systemd-timeoutstopsec-default-90s-sigterm-sigkill]. Some distributions ship a
     shorter default, so the unit file sets the 90 seconds itself.
   - **Docker** waits only 10 seconds by default. The compose files set
-    `stop_grace_period` to 60 seconds.
+    `stop_grace_period` to 60 seconds, and to 75 for the cluster.
 - So the process always ends on its own terms, with an exit code that says whether the
   data is saved, before the supervisor's SIGKILL fires.
 
 ### Shutdown observability
 
 - The stop sequence emits its phase (stop-admitting, refuse-writes, draining,
-  saving, waiting-replicas, exiting) and the resolved save decision through the
+  saving, exiting) and the resolved save decision through the
   OBSERVABILITY.md (#86) registry, and the final exit reason is logged, so an
   operator can see why a stop took the time it did and whether it completed cleanly
   or hit the grace deadline.
 
 ## Open questions
 
-- Whether a slow drain and an unmet replica floor get exit codes of their own.
-- Whether shutdown-WAIT shares the global grace timeout or has its own bound, and
-  the default replica count it waits for (interacts with ADR-0026 and #147).
-- The full `SHUTDOWN` modifier grammar beyond SAVE/NOSAVE (ABORT, FORCE/NOW) and
-  its reply edge, deferred to the admin command surface (#150).
+- Whether a slow drain gets an exit code of its own.
+- `SHUTDOWN FORCE` and `SHUTDOWN ABORT`, and the reply edge of the command, deferred to the admin command
+  surface (#150).
 - Coordinating the stop sequence with the #83 binary swap so a self-upgrade reuses
   this drain rather than a parallel one.
 
@@ -222,9 +221,10 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
   `shutdown_save_timeout_secs` or is cut off by a second signal exits non-zero.
 - The default of that limit is below what the shipped Pod spec (with preStop), the
   compose files and the unit file grant.
-- A replication source with shutdown-WAIT enabled holds exit until the replica
-  floor or the grace timeout is reached, and advertises only the WAIT floor, not
-  strong consistency (ADR-0026, JEPSEN_PLAN.md).
+- If a primary with replicas is stopped while clients write to it, by a signal or by `SHUTDOWN`, one of the replicas has all
+  slots and everything that was confirmed before the old primary has ended. A replica that stands still does not get
+  them. If all nodes are stopped at the same time, no primary waits, and nothing is lost either. `SHUTDOWN NOW` leaves the
+  slots where they are.
 - The stop sequence emits phase and exit-reason telemetry through the #86 registry.
 
 ## References

@@ -81,6 +81,7 @@ pass `--metrics-addr off`.
 | `save_interval_secs` | `IRONCACHE_SAVE_INTERVAL_SECS` | periodic save cadence (0 = off) |
 | `save_min_changes` | `IRONCACHE_SAVE_MIN_CHANGES` | min writes before a periodic save fires |
 | `shutdown_save_timeout_secs` | `IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS` | how long the save on a graceful stop may take (default 45; 0 = no limit), see section 8 |
+| `shutdown_failover_timeout_secs` | `IRONCACHE_SHUTDOWN_FAILOVER_TIMEOUT_SECS` | for how long a primary with replicas tries to give its place to one of them when it is stopped, before that save (default 10; 0 = not at all) |
 | `persist_cpu` | `IRONCACHE_PERSIST_CPU` | dedicate a core to the persist thread: `off` (default) / `auto` / a cpu list (`8`, `6-7`); Linux-only, see below |
 | `handoff_socket` | `IRONCACHE_HANDOFF_SOCKET` | the path of a unix socket for live upgrades (unset by default, then there are none); see `docs/UPGRADE.md`, "Live upgrade" |
 | `refuse_empty_start_on_version_mismatch` | `IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH` | refuse to boot if nothing of the snapshot can be loaded (too new, damaged), instead of a loud empty start |
@@ -644,10 +645,14 @@ cost of more I/O.
 A graceful shutdown (SIGTERM, SIGINT, `SHUTDOWN`) performs a final save. From its
 start the node refuses writes with `-LOADING`, so whatever was acknowledged is in the
 snapshot. The save may take `shutdown_save_timeout_secs` (default 45). If it fails or
-takes longer, the process logs `STOPPED WITHOUT SAVING` and exits with code 1. The
-supervisor has to grant that time and a little more: the StatefulSet's
-`terminationGracePeriodSeconds` (60s, 10s of which go to the preStop sleep), systemd's
-`TimeoutStopSec` (90s in the unit), `stop_grace_period` in the compose files (60s).
+takes longer, the process logs `STOPPED WITHOUT SAVING` and exits with code 1. In a cluster,
+a primary with replicas first gives its place to one of them, so nobody has to wait and
+nothing is lost while it is away. For that it has `shutdown_failover_timeout_secs`
+(default 10), but mostly it takes some milliseconds. The
+supervisor has to grant these times and a little more: the StatefulSet's
+`terminationGracePeriodSeconds` (75s, 10s of which go to the preStop sleep), systemd's
+`TimeoutStopSec` (90s in the unit), `stop_grace_period` in the compose files (60s, and 75s
+for the cluster).
 `docker stop` waits for 10s only, unless the container was started with
 `--stop-timeout 60`. Raise the limit and the supervisor's time together for a large
 dataset.

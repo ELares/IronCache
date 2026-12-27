@@ -4997,46 +4997,37 @@ fn watch_arity_and_multi_key() {
     );
 }
 
-// -- SHUTDOWN [NOSAVE|SAVE] grammar (#139, SHUTDOWN.md). The serve layer drives the actual stop;
+// -- SHUTDOWN [NOSAVE|SAVE] [NOW] grammar (#139, SHUTDOWN.md). The serve layer drives the actual stop;
 // these cover the SHARED modifier parser + the never-intercepted dispatch fallback. --
 
 #[test]
-fn parse_shutdown_resolves_the_three_modes() {
-    // Bare SHUTDOWN -> Default (save iff there is a data_dir).
-    assert_eq!(
-        parse_shutdown(&req(&[b"SHUTDOWN"])),
-        Ok(ShutdownMode::Default)
-    );
-    // SAVE / NOSAVE, case-insensitive (RESP args are byte slices; Redis matches case-insensitive).
-    assert_eq!(
-        parse_shutdown(&req(&[b"SHUTDOWN", b"SAVE"])),
-        Ok(ShutdownMode::Save)
-    );
-    assert_eq!(
-        parse_shutdown(&req(&[b"SHUTDOWN", b"save"])),
-        Ok(ShutdownMode::Save)
-    );
-    assert_eq!(
-        parse_shutdown(&req(&[b"SHUTDOWN", b"NOSAVE"])),
-        Ok(ShutdownMode::NoSave)
-    );
-    assert_eq!(
-        parse_shutdown(&req(&[b"SHUTDOWN", b"NoSave"])),
-        Ok(ShutdownMode::NoSave)
-    );
-}
-
-#[test]
-fn parse_shutdown_rejects_a_bad_or_extra_modifier() {
-    // An unknown modifier is a syntax error...
-    match parse_shutdown(&req(&[b"SHUTDOWN", b"FORCE"])) {
-        Err(e) => assert_eq!(e.line(), "-ERR syntax error"),
-        Ok(m) => panic!("unknown modifier must be a syntax error, got {m:?}"),
+fn shutdown_says_whether_to_save_and_whether_to_wait_for_a_replica() {
+    use ShutdownMode::{Default, NoSave, Save};
+    let parse = |line: &str| {
+        let words: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+        parse_shutdown(&req(&words)).map_err(|error| error.line())
+    };
+    for (line, mode, is_now) in [
+        // Whether there is a `data_dir` decides.
+        ("SHUTDOWN", Default, false),
+        ("SHUTDOWN SAVE", Save, false),
+        ("SHUTDOWN save", Save, false),
+        ("SHUTDOWN NoSave", NoSave, false),
+        ("SHUTDOWN NOW", Default, true),
+        ("SHUTDOWN NOSAVE now", NoSave, true),
+        ("SHUTDOWN now SAVE", Save, true),
+        ("SHUTDOWN SAVE SAVE", Save, false),
+    ] {
+        assert_eq!(parse(line), Ok(Shutdown { mode, is_now }), "{line}");
     }
-    // ...and so is more than one modifier.
-    match parse_shutdown(&req(&[b"SHUTDOWN", b"SAVE", b"NOSAVE"])) {
-        Err(e) => assert_eq!(e.line(), "-ERR syntax error"),
-        Ok(m) => panic!("two modifiers must be a syntax error, got {m:?}"),
+    for line in [
+        "SHUTDOWN FORCE",
+        "SHUTDOWN ABORT",
+        "SHUTDOWN SAVE NOSAVE",
+        "SHUTDOWN NOSAVE NOW SAVE",
+        "SHUTDOWN ",
+    ] {
+        assert_eq!(parse(line), Err("-ERR syntax error".to_owned()), "{line}");
     }
 }
 

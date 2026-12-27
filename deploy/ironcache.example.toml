@@ -57,6 +57,11 @@ save_min_changes = 1
 # stop -t), and raise both for a large dataset.
 shutdown_save_timeout_secs = 45
 
+# In a cluster, a primary with replicas gives its place to one of them before it stops. This is
+# for how long it tries that, in seconds, if no replica is ready (0 = not at all). It comes on
+# top of the time for the save.
+shutdown_failover_timeout_secs = 10
+
 # --- Keyspace notifications --------------------------------------------------------
 # Redis `notify-keyspace-events` flags (e.g. "KEA" for all key + event classes).
 # Empty disables notifications and the write hot path pays nothing. Off by default.

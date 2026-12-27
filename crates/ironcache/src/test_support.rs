@@ -121,7 +121,11 @@ pub(crate) const REPLICA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 /// [`REPLICA`] (10.0.0.5:7005) is its replica. Each of them has one shard.
 #[cfg(test)]
 pub(crate) fn one_of_two(me: &'static str) -> ironcache_server::dispatch::ServerContext {
-    one_of_two_at("10.0.0.1", 7001, me)
+    if me == PRIMARY {
+        one_of_two_at("10.0.0.5", 7005, me)
+    } else {
+        one_of_two_at("10.0.0.1", 7001, me)
+    }
 }
 
 /// The same, but the node also has its part in the decisions of the cluster, and knows who leads it.
@@ -140,7 +144,7 @@ pub(crate) fn one_of_two_with_raft(
     (ctx, raft)
 }
 
-/// The same as [`one_of_two`], with [`PRIMARY`] at another address.
+/// The same as [`one_of_two`], with the other node at another address.
 #[cfg(test)]
 pub(crate) fn one_of_two_at(
     host: &str,
@@ -148,13 +152,20 @@ pub(crate) fn one_of_two_at(
     me: &'static str,
 ) -> ironcache_server::dispatch::ServerContext {
     use ironcache_cluster::{NodeEntry, SlotMap};
-    let node = |id: &str, host: &str, port| NodeEntry {
-        id: id.into(),
-        host: host.into(),
-        port,
+    let node = |id: &str, own_host, own_port| {
+        let (host, port) = if id == me {
+            (own_host, own_port)
+        } else {
+            (host, port)
+        };
+        NodeEntry {
+            id: id.into(),
+            host: host.into(),
+            port,
+        }
     };
     let nodes = vec![
-        (node(PRIMARY, host, port), vec![[0, 16383]]),
+        (node(PRIMARY, "10.0.0.1", 7001), vec![[0, 16383]]),
         (node(REPLICA, "10.0.0.5", 7005), vec![]),
     ];
     let map = SlotMap::build(nodes, me).unwrap();

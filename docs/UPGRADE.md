@@ -689,6 +689,10 @@ slots.
 
 For an upgrade a `CLUSTER FAILOVER` is better: nobody waits for the timeout, and nothing is lost.
 
+A primary that is stopped (SIGTERM, SIGINT, `SHUTDOWN`) does that by itself: it gives its place to a replica with a complete
+copy before it stops, and tries that for up to `shutdown_failover_timeout_secs` (default 10). So a restart without the steps
+above costs nothing either, if such a replica is there. After it, the node is a replica. `SHUTDOWN NOW` stops it as a primary.
+
 ### How this is verified
 
 - `an_upgrade_of_a_cluster_loses_nothing` (`crates/ironcache/tests/cluster_processes.rs`) has a real cluster
@@ -711,9 +715,8 @@ For an upgrade a `CLUSTER FAILOVER` is better: nobody waits for the timeout, and
 A `helm upgrade` that changes `image.tag` triggers a **StatefulSet RollingUpdate**: the
 controller deletes and recreates pods one at a time, highest ordinal first, gated by the
 readiness probe + `minReadySeconds` (see `deploy/SCALING.md` for why the readiness gate --
-NOT the PodDisruptionBudget -- is what paces the roll). **The native rollout has no
-failover-before-drain hook**, so what an image bump costs a slot-owner depends entirely on
-whether that slot has an in-sync replica.
+NOT the PodDisruptionBudget -- is what paces the roll). What an image bump costs a slot-owner depends
+entirely on whether it has an in-sync replica, which gets its place when it is stopped.
 
 ### Case A -- the chart (no replicas)
 
@@ -758,12 +761,14 @@ for a pod that is replaced. The chart does not deploy such a cluster: every one 
 and a replica is a node without any. It takes manifests of your own, with more nodes in the topology
 than there are slot ranges.
 
-**A bare rollout** deletes the pod of a primary without telling the others. A replica takes over only
-when the primary has said nothing for `failover_timeout_secs` (default 5). Until then nobody serves its
-slots, and what it has confirmed in its last moments can be missing on the replica.
+**In a bare rollout** a primary gives its place to a replica before its pod stops, and nothing is lost. But the
+rollout does not know how much a replica has. A new pod is ready before it has copied everything from its primary, and if that
+primary is stopped too early, it only has `shutdown_failover_timeout_secs` (default 10) to wait for it. After that nobody
+serves its slots until a replica takes over (`failover_timeout_secs`, default 5) or it is back. So `minReadySeconds`
+has to be longer than it takes to copy everything.
 
-**`ironcache upgrade --cluster`** lets a replica take over before the pod is deleted. So nobody waits for
-the timeout, and nothing is lost. The StatefulSet must not replace pods on its own then:
+**`ironcache upgrade --cluster`** waits until every replica has everything before it goes on with the
+next node. The StatefulSet must not replace pods on its own then:
 
 1. Give it `updateStrategy: {type: OnDelete}`, and then the new image. Nothing happens yet.
 2. Run the command in a place from where it reaches all pods and may delete them. In the
@@ -784,10 +789,8 @@ the timeout, and nothing is lost. The StatefulSet must not replace pods on its o
    kubectl wait --for=condition=Ready pod "$1" --timeout=15m
    ```
 
-The chart's `preStop` hook does nothing of that. It only sleeps for a moment, until the Service sends no
-more clients there. For a replica to take over before *any* pod is deleted, whoever deletes it, somebody
-has to watch the cluster all the time. That is a task for the planned operator
-(`deploy/K8S_READINESS_PLAN.md`).
+The chart's `preStop` hook only sleeps for a moment, until the Service sends no more clients there. The server
+gives its place away after that.
 
 ### RPO knob
 
@@ -938,9 +941,10 @@ rot as the code moves; symbols are greppable.
 | `/readyz` / `/livez` semantics | `ReadyState` in `crates/ironcache/src/metrics_http.rs` |
 | `CLUSTER REPLICATE` -> `SetPrimary` + refusals | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve_cluster_cmd.rs`; `SlotMap::may_replicate` in `crates/ironcache-cluster/src/lib.rs` |
 | `CLUSTER FAILOVER [FORCE]` -> `FailOver` + refusals | `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs`; `for_replica` and `take_over` in `crates/ironcache/src/replication/hand_over.rs` |
+| A primary that is stopped gives its place away first | `leave_for_good` and `give_place_away` in `crates/ironcache/src/replication/leave.rs` |
 | Older releases cannot read the new entries of the Raft log, this one can read theirs | `get_config` in `codec.rs` and `storage.rs`, `ConfigSm::apply` in `config_sm.rs`, all in `crates/ironcache-raft-net/src/` |
 | What `ironcache upgrade --cluster` does next, and when it stops | `Cluster::next` in `crates/ironcache/src/cluster_upgrade/plan.rs`; `Roll` in `roll.rs`; `UpgradeError` in `mod.rs` |
-| `failover_timeout_secs` (5, at least 4), `replica_max_lag` (0: no limit), `min_replicas_to_write` (0), `min_replicas_max_lag` (10, in seconds) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
+| `failover_timeout_secs` (5, at least 4), `replica_max_lag` (0: no limit), `min_replicas_to_write` (0), `min_replicas_max_lag` (10, in seconds), `shutdown_failover_timeout_secs` (10) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |
 | #530 error text | `Problem::TooNew` and `Checked::log` in `crates/ironcache-persist/src/check.rs` |
 | #530 fail-closed at boot | `BootSnapshot::choose` in `crates/ironcache/src/boot_snapshot.rs` |
 | #530 `refuse_empty_start_on_version_mismatch` key | `Config::refuse_empty_start_on_version_mismatch` in `crates/ironcache-config/src/lib.rs` |

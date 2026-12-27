@@ -24,18 +24,12 @@ use crate::test_support::{REPLICA, one_of_two_at};
 
 /// Run `test` on the only shard of a replica. Its primary is on this machine, too.
 pub(super) fn with_a_primary<F: Future<Output = ()>>(
-    test: impl FnOnce(Rc<Shard>, Primary) -> F + Send + 'static,
+    test: impl FnOnce(Rc<Shard>, OtherNode) -> F + Send + 'static,
 ) {
-    let listener = bind_exclusive_std(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    // The system gives out large numbers.
-    let port_for_clients = port - 20_000;
-    assert_eq!(port_for(port_for_clients), port);
-    let ctx = one_of_two_at("127.0.0.1", port_for_clients, REPLICA);
+    let (listener, port) = listener();
+    let ctx = one_of_two_at("127.0.0.1", port, REPLICA);
     on_a_shard(ctx, move |ctx| async move {
-        let primary = Primary {
-            listener: TcpListener::from_std(listener).unwrap(),
-        };
+        let primary = OtherNode::new(listener);
         let shard = Shard {
             inbox: build_inboxes(1).0,
             index: 0,
@@ -71,12 +65,27 @@ pub(super) fn write(shard: &Shard, key: &str) {
     store.upsert(0, key.as_bytes(), value, ExpireWrite::Clear, now);
 }
 
+/// Where the other node listens, and the port that it has for clients.
+pub(super) fn listener() -> (std::net::TcpListener, u16) {
+    let listener = bind_exclusive_std(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The system gives out large numbers.
+    let port_for_clients = port - 20_000;
+    assert_eq!(port_for(port_for_clients), port);
+    (listener, port_for_clients)
+}
+
 /// The other node.
-pub(super) struct Primary {
+pub(super) struct OtherNode {
     listener: TcpListener,
 }
 
-impl Primary {
+impl OtherNode {
+    pub(super) fn new(listener: std::net::TcpListener) -> Self {
+        let listener = TcpListener::from_std(listener).unwrap();
+        OtherNode { listener }
+    }
+
     /// The next connection.
     pub(super) async fn accept(&self) -> Source {
         loop {

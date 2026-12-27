@@ -790,6 +790,13 @@ pub struct Config {
     /// `TimeoutStopSec`, `docker stop -t`). TOML (`shutdown_save_timeout_secs = 45`) + the
     /// `IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS` env var.
     pub shutdown_save_timeout_secs: u64,
+    /// For how long, in seconds, a primary with replicas tries to give its place to one of them when it is stopped
+    /// (SIGTERM, SIGINT or `SHUTDOWN`), before anything else happens. Until then it serves its clients as always, and
+    /// mostly that is over after some milliseconds. It ends earlier if no replica is there. `0`: it does not try, so nobody
+    /// has its slots until a replica notices that it is gone ([`Self::failover_timeout_secs`]), or until it is back. The time
+    /// for the save comes on top of this ([`Self::shutdown_save_timeout_secs`]). Meaningful ONLY in raft-governance mode.
+    /// TOML (`shutdown_failover_timeout_secs = 10`) + the `IRONCACHE_SHUTDOWN_FAILOVER_TIMEOUT_SECS` env var.
+    pub shutdown_failover_timeout_secs: u64,
     /// INCREMENTAL DELTA SNAPSHOTS (#676, the during-snapshot p99.9 tail lever). When `true`, each
     /// shard keeps a list of the keys that have changed since its last save, and a save writes a
     /// small DELTA (only those keys) instead of re-reading the whole keyspace, shrinking the
@@ -1007,9 +1014,11 @@ impl Default for Config {
             // persist, and only when a data_dir is set). A non-zero interval + a data_dir enables the cadence.
             save_interval_secs: 0,
             save_min_changes: 0,
-            // Fits the 60 s that the Helm chart and the k8s manifest give the pod, 10 s of which go to
-            // the preStop hook, and systemd's 90 s.
+            // Together these fit the 75 s that the Helm chart and the k8s manifest give the pod, 10 s of which go
+            // to the preStop hook, and systemd's 90 s.
             shutdown_save_timeout_secs: 45,
+            // As the shutdown-timeout of Redis.
+            shutdown_failover_timeout_secs: 10,
             // Incremental delta snapshots (#676) are OFF by default: the full-base save is
             // byte-unchanged and no per-write dirty tracking runs until an operator opts in.
             snapshot_deltas: false,
@@ -1985,6 +1994,10 @@ pub struct ConfigOverlay {
     /// (`shutdown_save_timeout_secs = 45`) + the `IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS` env var.
     /// `None` leaves the lower layer (default `45`).
     pub shutdown_save_timeout_secs: Option<u64>,
+    /// The time in which a primary that is stopped gives its place to a replica, in seconds. TOML
+    /// (`shutdown_failover_timeout_secs = 10`) + the `IRONCACHE_SHUTDOWN_FAILOVER_TIMEOUT_SECS` env
+    /// var. `None` leaves the lower layer (default `10`).
+    pub shutdown_failover_timeout_secs: Option<u64>,
     /// Incremental delta snapshots (#676). TOML (`snapshot_deltas = true`) + the
     /// `IRONCACHE_SNAPSHOT_DELTAS` env var. `None` leaves the lower layer (default `false`).
     pub snapshot_deltas: Option<bool>,
@@ -2092,6 +2105,7 @@ const KNOWN_TOML_KEYS: &[&str] = &[
     "save_interval_secs",
     "save_min_changes",
     "shutdown_save_timeout_secs",
+    "shutdown_failover_timeout_secs",
     "snapshot_deltas",
     "persist_cpu",
     "notify_keyspace_events",
@@ -2584,6 +2598,13 @@ impl ConfigOverlay {
                 reason: format!("not a number: {v}"),
             })?);
         }
+        if let Ok(v) = env_var("IRONCACHE_SHUTDOWN_FAILOVER_TIMEOUT_SECS") {
+            o.shutdown_failover_timeout_secs =
+                Some(v.parse().map_err(|_| ConfigError::Invalid {
+                    field: "shutdown-failover-timeout-secs",
+                    reason: format!("not a number: {v}"),
+                })?);
+        }
         // The dedicated persist core (#589): a string knob (`off`/`auto`/a cpu list). Validity is
         // checked once on the RESOLVED value in Config::validate (like notify-keyspace-events), so an
         // env override folds through and is validated together with any TOML/CLI layer.
@@ -2781,6 +2802,9 @@ impl ConfigOverlay {
         }
         if let Some(v) = self.shutdown_save_timeout_secs {
             cfg.shutdown_save_timeout_secs = v;
+        }
+        if let Some(v) = self.shutdown_failover_timeout_secs {
+            cfg.shutdown_failover_timeout_secs = v;
         }
         if let Some(v) = self.snapshot_deltas {
             cfg.snapshot_deltas = v;
@@ -3461,18 +3485,22 @@ mod tests {
     }
 
     #[test]
-    fn the_time_for_the_save_at_the_end_has_a_default_and_can_be_set() {
+    fn the_times_at_the_end_have_a_default_and_can_be_set() {
         let resolve = |toml: &str| {
             let overlay = ConfigOverlay::from_toml_str(toml).unwrap();
-            Config::resolve(&[overlay]).unwrap()
+            let config = Config::resolve(&[overlay]).unwrap();
+            config.validate().unwrap();
+            (
+                config.shutdown_save_timeout_secs,
+                config.shutdown_failover_timeout_secs,
+            )
         };
-        assert_eq!(resolve("").shutdown_save_timeout_secs, 45);
-        let set = resolve("shutdown_save_timeout_secs = 600");
-        assert_eq!(set.shutdown_save_timeout_secs, 600);
-        // No limit.
-        let zero = resolve("shutdown_save_timeout_secs = 0");
-        assert_eq!(zero.shutdown_save_timeout_secs, 0);
-        zero.validate().unwrap();
+        assert_eq!(resolve(""), (45, 10));
+        assert_eq!(resolve("shutdown_save_timeout_secs = 600"), (600, 10));
+        assert_eq!(resolve("shutdown_failover_timeout_secs = 30"), (45, 30));
+        // For one of them this means that there is no limit, and for the other one that it does not happen.
+        let zero = "shutdown_save_timeout_secs = 0\nshutdown_failover_timeout_secs = 0";
+        assert_eq!(resolve(zero), (0, 0));
     }
 
     #[test]

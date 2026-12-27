@@ -38,7 +38,9 @@ use dispatch_introspect::{
 // so the crate root's `pub use dispatch::{...}` keeps resolving them.
 #[path = "dispatch_conn_cmd.rs"]
 mod dispatch_conn_cmd;
-pub use dispatch_conn_cmd::{ShutdownMode, parse_bgsave, parse_shutdown, replicas_up_to_date};
+pub use dispatch_conn_cmd::{
+    Shutdown, ShutdownMode, parse_bgsave, parse_shutdown, replicas_up_to_date,
+};
 use dispatch_conn_cmd::{
     cmd_auth, cmd_bgsave_fallback, cmd_echo, cmd_hello, cmd_lolwut, cmd_persist_lastsave_fallback,
     cmd_ping, cmd_save_fallback, cmd_select, cmd_shutdown_fallback, cmd_wait_fallback,

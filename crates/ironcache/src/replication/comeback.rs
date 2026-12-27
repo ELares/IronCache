@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironcache_cluster::{NodeEntry, SlotMap};
+use ironcache_clusterbus::ClusterSecurity;
 use ironcache_env::Monotonic;
 use ironcache_raft::ConfigCmd;
 use ironcache_repl::status::Point;
@@ -103,8 +104,8 @@ async fn propose(raft: &RaftHandle, command: ConfigCmd) {
     let _ = timeout(PATIENCE, is_applied).await;
 }
 
-/// What replicas have said last, and when.
-type Answers = Rc<RefCell<BTreeMap<Box<str>, (Monotonic, Has)>>>;
+/// How much replicas have said last that they have, and when.
+type Answers = Rc<RefCell<BTreeMap<Box<str>, (Monotonic, Option<Point>)>>>;
 
 /// The replicas of a primary that was started again.
 struct Replicas {
@@ -152,10 +153,10 @@ impl Replicas {
         let waited = now.saturating_duration_since(self.since);
         let answers = self.answers.borrow();
         let said = |replica: &NodeEntry| {
-            let &(at, has) = answers.get(&replica.id)?;
+            let &(at, copy) = answers.get(&replica.id)?;
             let age = now.saturating_duration_since(at);
             let is_fresh = age <= FRESH;
-            (age <= PATIENCE).then_some(Said { has, is_fresh })
+            (age <= PATIENCE).then_some(Said { copy, is_fresh })
         };
         let replicas = replicas.iter();
         let persist = shard.persist.as_ref();
@@ -209,26 +210,30 @@ impl Replicas {
 async fn ask_again_and_again(shard: Rc<Shard>, replica: NodeEntry, me: String, answers: Answers) {
     let question = Question::CopyOf(me);
     loop {
-        let has = match ask(&shard, &replica, &question).await {
-            Ok(has) => Some(has),
+        let copy = match ask(&replica, &question, shard.security.as_ref()).await {
+            Ok(has) => Some(has.copy),
             // Nobody is there, and a copy is only in the memory of a server.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Some(Has(None)),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Some(None),
             Err(e) => {
                 tracing::debug!(node = %replica.id, error = %e, "ironcache: this replica does not answer");
                 None
             }
         };
-        if let Some(has) = has {
-            let answer = (shard.replication.now(), has);
+        if let Some(copy) = copy {
+            let answer = (shard.replication.now(), copy);
             answers.borrow_mut().insert(replica.id.clone(), answer);
         }
         sleep(ASK_AGAIN).await;
     }
 }
 
-/// Ask `node` something.
-async fn ask(shard: &Shard, node: &NodeEntry, question: &Question) -> io::Result<Has> {
-    let mut stream = dial(node, Preamble::QUESTION, shard.security.as_ref()).await?;
+/// Ask `node` how much it has of another one.
+pub(super) async fn ask(
+    node: &NodeEntry,
+    question: &Question,
+    security: Option<&ClusterSecurity>,
+) -> io::Result<Has> {
+    let mut stream = dial(node, Preamble::QUESTION, security).await?;
     stream.write_all(&question.to_bytes()).await?;
     stream.flush().await?;
     let answer = in_time(PATIENCE, read_block(&mut stream)).await?;
@@ -238,7 +243,7 @@ async fn ask(shard: &Shard, node: &NodeEntry, question: &Question) -> io::Result
 /// The last answer of a replica.
 #[derive(Debug, Clone, Copy)]
 struct Said {
-    has: Has,
+    copy: Option<Point>,
     /// It is not older than [`FRESH`].
     is_fresh: bool,
 }
@@ -275,8 +280,7 @@ impl Situation {
         let worth = |point: Point| (Some(point.run) == self.known, point.run, point.position);
         let copies = self.replicas.iter().filter_map(|(id, said)| {
             let said = (*said)?;
-            let Has(copy) = said.has;
-            Some((worth(copy?), said.is_fresh, &**id))
+            Some((worth(said.copy?), said.is_fresh, &**id))
         });
         // Of a node that had nothing there is nothing to have.
         let copies = copies.filter(|((_, _, position), ..)| *position > 0);
@@ -331,7 +335,7 @@ mod tests {
                 Says::Has(run, position) | Says::Had(run, position) => Some(point((run, position))),
             };
             Some(Said {
-                has: Has(copy),
+                copy,
                 is_fresh: !matches!(says, Says::Had(..)),
             })
         };

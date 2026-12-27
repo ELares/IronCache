@@ -16,6 +16,7 @@
 //! - [`contact`] is about a primary that is cut off from the rest of the cluster. It gives up, so that one of its
 //!   replicas can take its place.
 //! - [`hand_over`] is what the two do if a replica takes the place of its primary because somebody wants that.
+//! - [`leave`] is about a primary that is about to stop. It gives its place to a replica first.
 //! - [`serving`] says what clients can do on a replica, and whether it has everything.
 
 mod comeback;
@@ -23,6 +24,7 @@ mod contact;
 mod control;
 mod hand_over;
 mod import;
+mod leave;
 pub mod listener;
 #[cfg(test)]
 mod made_up;
@@ -31,6 +33,8 @@ pub(crate) mod source;
 mod target;
 
 pub(crate) use hand_over::take_over;
+pub(crate) use leave::give_place_away;
+pub use leave::leave_for_good;
 pub(crate) use serving::{
     check, copies_begun, is_current, is_down, is_incomplete, may_read, point_of_a_save, what_it_has,
 };

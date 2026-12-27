@@ -263,6 +263,18 @@ primary that is allowed to go on cannot lose its place because of something that
 A replica that says nothing may be gone for good. The answer "connection refused" says that no server is there, so there
 is no copy either, for a copy is only in memory.
 
+### When a primary is stopped
+
+A primary that is told to stop gives its place to one of its replicas first (ADR-0043,
+`crates/ironcache/src/replication/leave.rs`). That goes as after a `CLUSTER FAILOVER` ("When somebody wants a replica to
+take over" above), only that the primary chooses the replica itself: it asks them how much they have, the one that lacks the
+least first. One that does not have a complete copy yet is asked again later. One that is about to stop itself, or does not
+answer within a second, does not get it.
+
+It tries this for `shutdown_failover_timeout_secs`, but it does not wait if no replica is connected, or if all of them
+are about to stop. Everything else that belongs to a stop comes after that, so its clients notice nothing before it is a
+replica. `SHUTDOWN NOW` is without all this.
+
 ### When a replica is stopped
 
 Before a node that is told to stop takes its last snapshots, it ends its copying, and from this moment on it confirms
@@ -291,6 +303,9 @@ it stays where it is, its keys are removed from the destination a second later.
 - **Everything that a replica lacks if it takes the place of its primary with `CLUSTER FAILOVER FORCE`.** Nobody asks the
   primary. If it is still there, and only can't be reached, it goes on until its time is over. As soon as it hears of the
   failover, it copies the new one, and what only it had is gone.
+- **The last writes of a primary that was stopped without giving its place away,** because no replica could have it in time,
+  or because of `SHUTDOWN NOW`. They are in its last snapshot. But if a replica takes its place before it is back, that one's
+  copy counts.
 - **What only a replica has that does not answer** when its primary is started again. The primary waits for it for
   `failover_timeout_secs`, but at most for 10 seconds, and then goes on without it.
 - **What came after the last snapshot of the primary, if all nodes were started again.** Then nobody has it in memory any
@@ -321,6 +336,7 @@ it stays where it is, its keys are removed from the destination a second later.
 | How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
 | How long a primary with replicas goes on without contact with the majority | 1 s less than `failover_timeout_secs` |
 | How long the clients of a primary may have to wait while it hands over its place | 5 s for the replica, 2 s for the other nodes, 1 s until the replica serves them |
+| How long a primary that is stopped tries to give its place away | `shutdown_failover_timeout_secs` (10 s) |
 | How long a primary remembers a shard that is away | 300 s |
 | Connections of a node that have only just begun | 256 |
 
