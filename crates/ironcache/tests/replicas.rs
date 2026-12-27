@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::cluster::{Cluster, change, id, view};
+use common::cluster::{Cluster, change, id, view, with_slots};
 use common::made_up::{Like, Script, everything};
 use common::{Client, DEADLINE, run};
 use ironcache::raft_boot::bus_port;
@@ -68,6 +68,75 @@ fn who_may_become_a_replica_of_whom() {
         let all = "0 has 0-16383, 1 copies 0, 2 copies 0";
         cluster.until(all).await;
 
+        drop(nodes);
+        cluster.stop();
+    });
+}
+
+#[test]
+fn nobody_gets_the_slots_of_another_node_by_adding_them() {
+    run(async {
+        let cluster = Cluster::start(&[&[[0, 16383]], &[]], |_| ()).await;
+        let mut nodes = cluster.clients().await;
+        change(&mut nodes[0], "CLUSTER DELSLOTSRANGE 100 16383").await;
+        cluster.until("0 has 0-99, 1 has nothing").await;
+
+        for (command, why) in [
+            ("ADDSLOTS 200 5", "Slot 5 is already busy"),
+            ("ADDSLOTSRANGE 99 110", "Slot 99 is already busy"),
+            ("ADDSLOTS 200 200", "Slot 200 specified multiple times"),
+        ] {
+            let refusal = nodes[1].ask(format!("CLUSTER {command}")).await;
+            assert_eq!(refusal, format!("-ERR {why}"));
+        }
+        // Somebody may send it twice.
+        for _ in 0..2 {
+            change(&mut nodes[1], "CLUSTER ADDSLOTSRANGE 100 110").await;
+        }
+        cluster.until("0 has 0-99, 1 has 100-110").await;
+
+        // Both want the same one at the same time.
+        let [first, second] = &mut nodes[..] else {
+            unreachable!();
+        };
+        let mut has: [Vec<u16>; 2] = [(0..100).collect(), (100..111).collect()];
+        for slot in 200..230 {
+            let command = format!("CLUSTER ADDSLOTS {slot}");
+            let replies = tokio::join!(first.ask(&command), second.ask(&command));
+            let (winner, refusal) = match (&*replies.0, &*replies.1) {
+                ("+OK", refusal) => (0, refusal),
+                (refusal, "+OK") => (1, refusal),
+                _ => panic!("{replies:?}"),
+            };
+            assert_eq!(refusal, format!("-ERR Slot {slot} is already busy"));
+            has[winner].push(slot);
+        }
+        let [first, second] = has.map(|slots| {
+            let mut runs: Vec<[u16; 2]> = Vec::new();
+            for slot in slots {
+                match runs.last_mut() {
+                    Some([_, last]) if *last + 1 == slot => *last = slot,
+                    _ => runs.push([slot, slot]),
+                }
+            }
+            runs
+        });
+        let expected = [with_slots(0, &first), with_slots(1, &second)];
+        cluster.until(&expected.join(", ")).await;
+
+        // One of them gives a slot away, and the other one gets it at once.
+        for _ in 0..20 {
+            for (from, to) in [(0, 1), (1, 0)] {
+                change(&mut nodes[from], "CLUSTER DELSLOTS 5").await;
+                change(&mut nodes[to], "CLUSTER ADDSLOTS 5").await;
+            }
+        }
+
+        for how in ["NODE", "MIGRATING", "IMPORTING"] {
+            let command = format!("CLUSTER SETSLOT 5 {how} {}", id(15));
+            let unknown = format!("-ERR Unknown node {}", id(15));
+            assert_eq!(nodes[0].ask(command).await, unknown);
+        }
         drop(nodes);
         cluster.stop();
     });

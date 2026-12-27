@@ -214,7 +214,7 @@ pub enum ConfigCmd {
         nodes: Vec<FoundingNode>,
     },
     /// Add a node to the cluster's node table (drives `SlotMap::meet`). Must be
-    /// committed BEFORE any [`ConfigCmd::SetSlotOwner`] / [`ConfigCmd::AssignSlots`]
+    /// committed BEFORE any [`ConfigCmd::SetSlotOwner`] / [`ConfigCmd::AddSlots`]
     /// that names this node; the committed-log order guarantees that ordering.
     AddNode {
         /// The node's stable 40-hex id (the `SlotMap` node identity).
@@ -240,9 +240,18 @@ pub enum ConfigCmd {
         /// The id of the node that should own it.
         node: String,
     },
-    /// Assign a batch of slots to one node: equivalent to a [`ConfigCmd::SetSlotOwner`]
-    /// per slot, applied in `slots` order. A single committed entry so a whole shard
-    /// hand-off is one atomic log record; it advances the config epoch ONCE on apply.
+    /// `node` gets all of `slots`, which nobody has so far (drives `SlotMap::add_slots_to`). Without effect if one of
+    /// them belongs to another node by then, or if `node` is a replica. If two nodes want the same slots at the same
+    /// time, only the first one gets them.
+    AddSlots {
+        /// The id of the node that wants them.
+        node: String,
+        /// The slots. The node may have some of them already.
+        slots: Vec<u16>,
+    },
+    /// From the logs of older versions, which used it for `CLUSTER ADDSLOTS`: `node` gets all of `slots`, whoever has
+    /// them. Equivalent to a [`ConfigCmd::SetSlotOwner`] per slot, applied in `slots` order; it advances the config
+    /// epoch ONCE on apply.
     AssignSlots {
         /// The id of the node that should own every slot in `slots`.
         node: String,
@@ -254,7 +263,7 @@ pub enum ConfigCmd {
     /// `CLUSTER DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS`: once committed, EVERY node's config state
     /// machine sets each slot UNASSIGNED, so the slot disappears from `cluster_slots_assigned` and a
     /// key on it is served the unassigned (CLUSTERDOWN) behavior instead of being owned. The inverse
-    /// of [`ConfigCmd::AssignSlots`]: a single committed entry so a whole release is one atomic log
+    /// of [`ConfigCmd::AddSlots`]: a single committed entry so a whole release is one atomic log
     /// record, applied in `slots` order, advancing the config epoch ONCE on apply.
     ///
     /// On apply (in committed-log order, on EVERY node) each slot's `owner` is set UNASSIGNED and its

@@ -3437,6 +3437,9 @@ impl StateMachine for ConfigSm {
             ConfigCmd::SetSlotOwner { slot, node } => {
                 let _ = self.map.set_slot_node(*slot, node);
             }
+            ConfigCmd::AddSlots { node, slots } => {
+                let _ = self.map.add_slots_to(node, slots);
+            }
             ConfigCmd::AssignSlots { node, slots } => {
                 let _ = self.map.give_slots(slots, node);
             }

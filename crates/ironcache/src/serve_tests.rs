@@ -1447,6 +1447,45 @@ fn a_primary_has_nobody_to_take_over_from() {
     });
 }
 
+/// Whether slots are free is not up to the node that wants them: what it knows may be a moment old.
+#[test]
+fn a_node_gets_slots_that_were_given_away_a_moment_ago() {
+    use ironcache_raft::{ConfigCmd, EntryPayload, NodeId};
+    use ironcache_server::{ProposeOutcome, RaftHandle};
+
+    on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
+        let map = ctx.cluster.clone().unwrap();
+        map.meet(ironcache_cluster::NodeEntry {
+            id: "c".repeat(40).into(),
+            host: "10.0.0.6".into(),
+            port: 7006,
+        });
+        map.give_slots(&[5, 6, 7], &"c".repeat(40)).unwrap();
+        let mut is_first = true;
+        ctx.raft = Some(RaftHandle::that_decides(NodeId(1), move |what| {
+            if std::mem::take(&mut is_first) {
+                // The others have agreed on this before.
+                map.del_slots(&[5]).unwrap();
+            }
+            let EntryPayload::Config(ConfigCmd::AddSlots { node, slots }) = what else {
+                return ProposeOutcome::Committed(0);
+            };
+            let _ = map.add_slots_to(&node, &slots);
+            // Of this one, the node never hears that it is decided.
+            ProposeOutcome::Committed(slots.contains(&7).into())
+        }));
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        // It has the first one already.
+        assert_eq!(client.ask("CLUSTER ADDSLOTS 4 5").await, "+OK");
+        let busy = "-ERR Slot 6 is already busy";
+        assert_eq!(client.ask("CLUSTER ADDSLOTS 5 6").await, busy);
+        let reply = client.ask("CLUSTER ADDSLOTS 7").await;
+        let uncertain = "-CLUSTERDOWN The nodes have agreed on this command, but";
+        assert!(reply.starts_with(uncertain), "{reply}");
+    });
+}
+
 #[test]
 fn replica_serves_readonly_read_locally() {
     let (map, key) = redirect_map_of_a_replica();

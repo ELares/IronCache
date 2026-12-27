@@ -869,8 +869,11 @@ fn nodes_that_have_joined_find_the_others_whoever_leads_them() {
             let_in(&cluster, first, node).await;
         }
         // The first one is a primary with a replica, so it needs the others.
+        let half = "0 8191";
+        let mut client = cluster.nodes[0].client().await;
+        change(&mut client, format!("CLUSTER DELSLOTSRANGE {half}")).await;
         let mut client = cluster.nodes[3].client().await;
-        change(&mut client, "CLUSTER ADDSLOTSRANGE 0 8191").await;
+        change(&mut client, format!("CLUSTER ADDSLOTSRANGE {half}")).await;
         let replicate = format!("CLUSTER REPLICATE {}", id(3));
         change(&mut cluster.nodes[4].client().await, replicate).await;
         let view = "0 has 8192-16383, 1 has nothing, 2 has nothing, 3 has 0-8191, 4 copies 3";
