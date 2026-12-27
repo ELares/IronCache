@@ -11,9 +11,8 @@
 //! doublings (and, under the default backend, several hashbrown resizes -- the tests are
 //! backend-neutral and run under both, exercising whichever growth machinery is compiled
 //! in). The mid-SCAN test is the split analog of keyspace.rs's
-//! `scan_spans_a_forced_hashbrown_resize_and_returns_every_key`: the SCAN cursor is
-//! ordered by the growth-invariant `scan_hash`, so records physically MOVING between
-//! segments (a split) must never skip a key that was present throughout.
+//! `scan_spans_a_forced_hashbrown_resize_and_returns_every_key`: records physically MOVING
+//! between segments (a split) must never make it skip a key that was present throughout.
 
 use ironcache_storage::{ExpireWrite, Keyspace, NewValue, ScanCursor, Store, UnixMillis};
 use ironcache_store::ShardStore;
@@ -71,7 +70,7 @@ fn scan_spans_forced_single_slot_growth_and_returns_every_initial_key() {
     // The split-mid-SCAN analog of keyspace.rs's forced-resize test: start a scan over a
     // small set, then insert enough keys mid-flight to force heavy index growth in the
     // ONE table the scan is walking. Every key present throughout must be returned at
-    // least once: the cursor orders by the growth-invariant scan_hash, so physical record
+    // least once: the cursor names a place in the order of the hashes, so physical record
     // movement (dash splits / hashbrown rehash) must not skip.
     let mut s = single_slot_store();
     let initial: Vec<Vec<u8>> = (0..16).map(|i| format!("s:{i}").into_bytes()).collect();
@@ -103,6 +102,32 @@ fn scan_spans_forced_single_slot_growth_and_returns_every_initial_key() {
             seen.contains(k),
             "key {k:?} present throughout was skipped across index growth"
         );
+    }
+}
+
+#[test]
+fn scan_returns_every_key_that_stays_while_the_table_shrinks() {
+    let mut s = single_slot_store();
+    for i in 0..3000 {
+        set(&mut s, format!("s:{i}").as_bytes());
+    }
+    let mut gone = (300..3000).map(|i| format!("s:{i}"));
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut cursor = ScanCursor::START;
+    loop {
+        let (next, batch) = s.scan_step(0, cursor, 4, NOW, |_, _| true);
+        seen.extend(batch.into_iter().map(<[u8]>::into_vec));
+        for key in gone.by_ref().take(200) {
+            assert!(s.delete(0, key.as_bytes(), NOW));
+        }
+        if next.is_start() {
+            break;
+        }
+        cursor = next;
+    }
+    assert_eq!(gone.next(), None, "they went while it was on its way");
+    for i in 0..300 {
+        assert!(seen.contains(format!("s:{i}").as_bytes()), "s:{i}");
     }
 }
 

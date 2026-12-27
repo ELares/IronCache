@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! #371 `CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` acceptance (SLOT_KEY_ENUMERATION.md, slice 2):
-//! a single CLUSTER-ENABLED node with MULTIPLE internal shards, with keys placed (via a shared
-//! `{hashtag}`) into ONE cluster slot. The client CRC16 slot is the same for every `{t}i` (the
-//! hashtag rule). All keys of a slot are on ONE internal shard, which is almost never the one that the
-//! client is connected to. So this verifies that every shard is asked and that the count and the list
-//! of keys are the right ones. The server is driven over real sockets, so the serve-loop rewrite ->
-//! whole-keyspace fan-out -> merge path is executed end to end.
+//! #371 `CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` acceptance (SLOT_KEY_ENUMERATION.md): a single
+//! CLUSTER-ENABLED node with MULTIPLE internal shards, with keys placed (via a shared `{hashtag}`)
+//! into ONE cluster slot. The client CRC16 slot is the same for every `{t}i` (the hashtag rule). All
+//! keys of a slot are on ONE internal shard, which is almost never the one that the client is
+//! connected to. So this verifies that the right one is asked. The server is driven over real sockets.
 
 use ironcache::test_support::run_cluster_node_for_test_shards;
 use ironcache_config::{ClusterNode, ClusterTopology};
@@ -124,7 +122,7 @@ fn empty_slot(a: u16, b: u16) -> u16 {
 }
 
 #[test]
-fn countkeysinslot_aggregates_the_count_across_internal_shards() {
+fn countkeysinslot_asks_the_shard_that_has_the_slot() {
     with_runtime(async {
         let port = free_port();
         let _node: ShardSet =
@@ -133,13 +131,8 @@ fn countkeysinslot_aggregates_the_count_across_internal_shards() {
 
         let (slot_a, slot_b) = seed(&mut c, "alpha", 12, "beta", 5).await;
 
-        // The count is the one of the shard that has the slot, whichever the client is connected to.
         let r = cmd(&mut c, &["CLUSTER", "COUNTKEYSINSLOT", &slot_a.to_string()]).await;
-        assert_eq!(
-            as_integer(&r),
-            12,
-            "slot_a count must aggregate across shards"
-        );
+        assert_eq!(as_integer(&r), 12, "slot_a count");
 
         let r = cmd(&mut c, &["CLUSTER", "COUNTKEYSINSLOT", &slot_b.to_string()]).await;
         assert_eq!(as_integer(&r), 5, "slot_b count");
@@ -152,7 +145,7 @@ fn countkeysinslot_aggregates_the_count_across_internal_shards() {
 }
 
 #[test]
-fn getkeysinslot_returns_the_bounded_keys_across_internal_shards() {
+fn getkeysinslot_returns_no_more_keys_than_somebody_wants() {
     with_runtime(async {
         let port = free_port();
         let _node: ShardSet =

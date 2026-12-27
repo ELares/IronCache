@@ -36,9 +36,8 @@
 //!
 //! ## HSCAN cursor (KEYSPACE.md)
 //!
-//! For a HASHTABLE-encoded hash, HSCAN reuses the SAME hash-ordered cursor mechanism the
-//! keyspace SCAN uses (`scan_plan`'s algorithm), applied to the hash's OWN field table:
-//! the fields are ordered by a fixed-seed stable field hash ([`field_scan_hash`], the
+//! For a HASHTABLE-encoded hash, HSCAN goes through the fields in the order of their
+//! hashes: the fields are ordered by a fixed-seed stable field hash ([`field_scan_hash`], the
 //! command-layer analog of the store's `scan_hash`, kept here because the command layer
 //! cannot name the concrete store, the layering contract), the cursor is the resume
 //! threshold in that order, and an equal-hash group is never split.
@@ -826,9 +825,6 @@ pub fn cmd_hscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 /// One bounded HSCAN batch over the hash's `(field, value)` pairs in ascending
 /// [`field_scan_hash`] order, starting after `cursor`, applying the MATCH glob to the
 /// field. Returns the next cursor (`ScanCursor(0)` = complete) and the kept pairs.
-/// This is the hash analog of the keyspace `scan_step` + `scan_plan` (the same cursor
-/// algorithm), implemented at the command layer because the command layer cannot name
-/// the concrete store's `scan_plan` (the layering contract).
 ///
 /// `is_listpack` selects the Redis small-collection behavior: a LISTPACK-encoded hash
 /// returns the WHOLE hash in ONE batch with next-cursor 0, IGNORING COUNT (Redis returns

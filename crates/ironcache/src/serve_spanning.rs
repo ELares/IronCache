@@ -10,6 +10,7 @@ use crate::coordinator::{Inbox, follow_up};
 use crate::locks::{self, Access};
 use crate::session::{Part, Refusal, Session};
 use crate::shards::{Shards, command};
+use crate::whole_keyspace::{run_on_shard, scan_shards};
 use bytes::Bytes;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
@@ -98,8 +99,7 @@ fn leads_elsewhere(cmd_upper: &[u8], request: &Request, shard: usize, layout: La
 pub(crate) enum Spanning {
     /// It is about all the keys there are: `KEYS`, `DBSIZE`, `FLUSHALL`.
     WholeKeyspace,
-    /// `CLUSTER COUNTKEYSINSLOT` and `GETKEYSINSLOT` (#371). One shard has the slot; the others are asked
-    /// too, and have nothing to add.
+    /// `CLUSTER COUNTKEYSINSLOT` and `GETKEYSINSLOT` (#371). They are for the shard that has the slot.
     Slot(SlotScan),
     /// Every key is a matter of its own: `MGET`, `MSET`, `DEL`.
     EachKey,
@@ -276,7 +276,7 @@ pub(crate) async fn run_spanning(
         Spanning::WholeKeyspace => {
             return run_whole_keyspace(shards, conn, cmd_upper, request, out).await;
         }
-        Spanning::Slot(scan) => return run_slot_scan(shards, conn, scan, out).await,
+        Spanning::Slot(scan) => Ok(run_slot_scan(shards, scan).await),
         Spanning::EachKey => {
             return crate::multikey::fan_out_multikey(
                 inbox, home.ctx, cmd_upper, request, conn.db, home.id, out, conn.proto,
@@ -326,11 +326,9 @@ async fn run_whole_keyspace(
     let proto = conn.proto;
     let home_only = shards_are_nodes(ctx);
     if cmd_upper == b"SCAN" {
-        // Each call walks one shard; the cursor says which. With `home_only` it never moves on to another.
-        crate::whole_keyspace::scan_cross_shard(
-            inbox, ctx, request, db, home.index, out, proto, home_only,
-        )
-        .await;
+        let shard = home.index;
+        let reply = scan_shards(inbox, ctx, request, db, shard, home_only).await;
+        encode_into(out, &reply, proto);
     } else if home_only {
         crate::whole_keyspace::run_home_only(inbox, ctx, request, db, out, proto).await;
     } else {
@@ -349,29 +347,22 @@ async fn run_whole_keyspace(
     }
 }
 
-/// Ask every shard with the internal form of the command, and add up or join the answers.
-async fn run_slot_scan(shards: Shards<'_>, conn: &ConnState, scan: SlotScan, out: &mut Vec<u8>) {
-    let (verb, args) = match scan {
-        SlotScan::Count { slot } => (ironcache_server::ICCOUNTKEYSINSLOT, vec![slot.to_string()]),
-        SlotScan::Get { slot, count } => (
-            ironcache_server::ICGETKEYSINSLOT,
-            vec![slot.to_string(), count.to_string()],
-        ),
+/// Ask the shard that has the slot, with the internal form of the command.
+async fn run_slot_scan(shards: Shards<'_>, scan: SlotScan) -> Value {
+    let Shards {
+        ctx,
+        home,
+        inbox,
+        db,
+    } = shards;
+    let (verb, slot, count) = match scan {
+        SlotScan::Count { slot } => (ironcache_server::ICCOUNTKEYSINSLOT, slot, None),
+        SlotScan::Get { slot, count } => (ironcache_server::ICGETKEYSINSLOT, slot, Some(count)),
     };
-    let args: Vec<Bytes> = args.into_iter().map(Bytes::from).collect();
-    let internal = command(verb, &args);
-    crate::whole_keyspace::fan_out_and_merge(
-        shards.inbox,
-        shards.ctx,
-        verb,
-        &internal,
-        shards.db,
-        shards.home.index,
-        0,
-        out,
-        conn.proto,
-    )
-    .await;
+    let numbers = std::iter::once(usize::from(slot)).chain(count);
+    let args: Vec<Bytes> = numbers.map(|number| number.to_string().into()).collect();
+    let shard = ctx.layout().shard_of_slot(slot);
+    run_on_shard(inbox, ctx, &command(verb, &args), db, home.index, shard).await
 }
 
 #[cfg(test)]

@@ -1019,35 +1019,27 @@ fn verbatim_txt(data: &[u8]) -> Value {
     }
 }
 
-/// `CLUSTER COUNTKEYSINSLOT <slot>` -> the number of keys in `<slot>` as an integer.
+/// `CLUSTER COUNTKEYSINSLOT <slot>` if there is something wrong with it. A well-formed one goes to the
+/// shard that has the slot instead ([`parse_slot_scan`]).
 ///
 /// The slot arg is parsed as an integer FIRST (a non-integer is Redis's default
 /// `-ERR value is not an integer or out of range`), THEN range-checked to `[0, 16384)`
 /// (out of range is `-ERR Invalid slot`, matching `getSlotOrReply`).
-///
-/// DOCUMENTED PLACEHOLDER: the count is always `0`. An accurate per-slot count needs a
-/// cross-shard slot index (a slot -> key-count map maintained as keys are written), which
-/// is a later slice (slice 2, alongside real slot ownership). Slice 1 keeps no such index,
-/// so it returns 0 rather than silently pretending an accurate count.
 fn cluster_countkeysinslot(slot: &[u8]) -> Value {
     if let Err(e) = parse_slot(slot) {
         return Value::error(e);
     }
-    // Placeholder: no per-slot index in slice 1 (see the doc comment above).
     Value::Integer(0)
 }
 
-/// `CLUSTER GETKEYSINSLOT <slot> <count>` -> the (up to `<count>`) keys in `<slot>` as an
-/// array.
+/// `CLUSTER GETKEYSINSLOT <slot> <count>` if there is something wrong with it. A well-formed one goes to
+/// the shard that has the slot instead ([`parse_slot_scan`]).
 ///
 /// Both args are parsed as integers FIRST (a non-integer is Redis's default
 /// `-ERR value is not an integer or out of range`). Then a bad slot OR a negative count is
 /// the SINGLE Redis error `-ERR Invalid slot or number of keys` (src/cluster.c
 /// `clusterCommand` GETKEYSINSLOT path validates both with one message; there is no separate
 /// "Invalid number of keys" string in Redis).
-///
-/// DOCUMENTED PLACEHOLDER: the result is always EMPTY for the same reason as
-/// COUNTKEYSINSLOT (no cross-shard slot index in slice 1).
 fn cluster_getkeysinslot(slot: &[u8], count: &[u8]) -> Value {
     // Parse both as integers first (non-integer -> the default not-an-integer error).
     let Some(slot) = parse_i64(slot) else {
@@ -1060,7 +1052,6 @@ fn cluster_getkeysinslot(slot: &[u8], count: &[u8]) -> Value {
     if !(0..i64::from(CLUSTER_SLOTS)).contains(&slot) || count < 0 {
         return Value::error(ErrorReply::err("Invalid slot or number of keys"));
     }
-    // Placeholder: no per-slot index in slice 1 (see the doc comment above).
     Value::Array(Some(Vec::new()))
 }
 
@@ -1138,8 +1129,8 @@ fn parse_slot(arg: &[u8]) -> Result<u16, ErrorReply> {
     }
 }
 
-/// A FULLY-VALID cross-shard slot-scan `CLUSTER` subcommand the serve loop fans out (#371): the slot,
-/// plus `GETKEYSINSLOT`'s `<count>` bound.
+/// A FULLY-VALID slot-scan `CLUSTER` subcommand, which is for the shard that has the slot (#371): the
+/// slot, plus `GETKEYSINSLOT`'s `<count>` bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotScan {
     /// `CLUSTER COUNTKEYSINSLOT <slot>`.
@@ -1152,10 +1143,9 @@ pub enum SlotScan {
 ///
 /// `None` covers anything that is NOT one of those two well-formed (correct arity, valid slot, and
 /// for GET a non-negative count) -- including the wrong subcommand. The serve loop uses this to
-/// decide whether to fan the command out across shards (Some, in cluster mode) or leave it on the
+/// decide whether to ask the shard that has the slot (Some, in cluster mode) or leave it on the
 /// normal `CLUSTER` home path (None), which returns the EXACT Redis error for a malformed one. The
-/// valid set is identical to what [`cluster_countkeysinslot`] / [`cluster_getkeysinslot`] accept, so
-/// a fanned-out command is exactly one those handlers would have answered (vs the placeholder).
+/// valid set is identical to what [`cluster_countkeysinslot`] / [`cluster_getkeysinslot`] accept.
 #[must_use]
 pub fn parse_slot_scan(req: &Request) -> Option<SlotScan> {
     let (sub, args) = split(req);
@@ -1541,7 +1531,7 @@ mod tests {
     #[test]
     fn enabled_countkeysinslot_validates_bounds_and_returns_zero() {
         let c = enabled(6390);
-        // In-range slots -> :0 (documented placeholder; no per-slot index in slice 1).
+        // In-range slots never get here in a server.
         assert_eq!(
             run(&c, &[b"CLUSTER", b"COUNTKEYSINSLOT", b"0"]),
             Value::Integer(0)

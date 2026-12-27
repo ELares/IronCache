@@ -211,7 +211,7 @@ mod tests {
     }
 
     fn store() -> ShardStoreImpl {
-        fresh_shard_store(2, "noeviction", 0)
+        fresh_shard_store(2, "noeviction")
     }
 
     fn set(store: &mut ShardStoreImpl, key: &str, value: &str) {

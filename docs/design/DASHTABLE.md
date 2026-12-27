@@ -121,9 +121,10 @@ the serve layer, encodings, and command handlers are untouched.
 ### Lookup / insert / delete
 
 - **Hash split.** Reuse the existing key hasher for the directory index (top `G`
-  bits) and derive the 1-byte fingerprint from a disjoint hash byte. `scan_hash`
-  (ADR-0003) stays the SCAN cursor hash and is independent of the index hash, so
-  SCAN cursor stability is unaffected by the table change.
+  bits) and derive the 1-byte fingerprint from a disjoint hash byte. Since a
+  segment holds all keys whose hashes begin with the same bits, going through the
+  segments in the order of the directory is going through the keys in an order that
+  no split and no merge changes. `SCAN` uses that (KEYSPACE.md, ADR-0047).
 - **Probe.** Index the directory, then within the segment compare the target +
   probing buckets' fingerprints, touching only matching slots; fall to the stash on
   a double miss. Negative lookups and insert uniqueness-checks usually read zero
@@ -166,10 +167,9 @@ side state, versus today's O(N/CAP)-amortized full-table scan.
 - **Accounting (ADR-0034).** The table can say how large its allocations are
   (`allocation_sizes`: the segments and the directory). The shard counts them, at
   the allocator's block sizes, together with the entries.
-- **Determinism (ADR-0003).** SCAN walks segments + slots in directory-index then
-  slot order, emitting `scan_hash`-ordered cursors as today; the eviction victim
-  tie-break is the same `(freq, scan_hash, key, db)` total order. Two shards with
-  identical histories produce identical SCAN cursors and identical eviction.
+- **Determinism (ADR-0003).** Two shards with the same seed and identical histories
+  give their keys in the same order and evict the same ones. The seed is another one
+  in every process.
 - **Unsafe + miri.** Raw segment slots and `NonNull` directory entries are
   hand-rolled `unsafe`; the whole table must pass `miri` under strict provenance,
   and the slot lifecycle (init / overwrite / evict / drop) must be leak-free and

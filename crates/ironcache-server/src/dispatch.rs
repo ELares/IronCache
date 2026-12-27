@@ -1259,9 +1259,9 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
 /// returns its slice's result, which the home core MERGES:
 ///   - DBSIZE: this shard's key count (the home core sums the per-shard integers).
 ///   - KEYS pattern: this shard's matching keys (the home core concatenates the arrays).
-///   - SCAN cursor ...: this shard's scan_step batch over the per-shard INNER cursor the
-///     home core rewrote into `args[1]` before sending (the home core decodes/encodes the
-///     COMPOSITE cursor; each shard runs the plain single-shard SCAN against its partition).
+///   - SCAN cursor ...: one step on this shard. The home core has taken the number of the shard
+///     out of the cursor and puts it back into the next one. It is also told how many keys of
+///     `COUNT` are left, and may go on with the next shard ([`cmd_keyspace::cmd_scan_part`]).
 ///   - FLUSHDB / FLUSHALL: clear this shard's selected db / all dbs, returning `+OK`.
 ///   - RANDOMKEY: a random live key from this shard's selected db, or nil if it has none.
 ///
@@ -1287,9 +1287,8 @@ pub fn dispatch_remote_whole_keyspace<E: Env, S: Store + Keyspace>(
     // Defense in depth: only WholeKeyspace commands are fanned out here. Anything else is
     // a coordinator classification bug; refuse it rather than run it on a wrong path. The three
     // internal verbs are allow-listed: they are NOT in `spec_of` (so `classify` returns
-    // `AlwaysHome`), but the serve loop only ever emits them in exactly the whole-keyspace
-    // broadcast shape -- the two #371 slot-scans (rewritten from a cluster-mode CLUSTER slot-scan)
-    // and the #531 `__ICINFOKEYSPACE` node-wide INFO keyspace gather.
+    // `AlwaysHome`), but only the coordinator ever sends them: the two #371 slot-scans to the shard
+    // that has the slot, and the #531 `__ICINFOKEYSPACE` of a node-wide INFO to all of them.
     let is_internal_whole_keyspace = cmd == crate::command_spec::ICCOUNTKEYSINSLOT
         || cmd == crate::command_spec::ICGETKEYSINSLOT
         || cmd == crate::command_spec::ICINFOKEYSPACE;
@@ -1308,7 +1307,7 @@ pub fn dispatch_remote_whole_keyspace<E: Env, S: Store + Keyspace>(
         // Per-shard partials over the Keyspace seam (no ConnState, no admission/expiry).
         b"DBSIZE" => cmd_keyspace::cmd_dbsize(store, db, req),
         b"KEYS" => cmd_keyspace::cmd_keys(store, db, now, req),
-        b"SCAN" => cmd_keyspace::cmd_scan(store, db, now, req),
+        b"SCAN" => cmd_keyspace::cmd_scan_part(store, db, now, req),
         b"FLUSHDB" => cmd_keyspace::cmd_flushdb(store, db, req),
         b"FLUSHALL" => cmd_keyspace::cmd_flushall(store, req),
         b"RANDOMKEY" => {
@@ -1323,8 +1322,8 @@ pub fn dispatch_remote_whole_keyspace<E: Env, S: Store + Keyspace>(
             };
             cmd_keyspace::cmd_randomkey(store, db, pick, now, req)
         }
-        // #371: the per-shard partials of CLUSTER COUNTKEYSINSLOT / GETKEYSINSLOT, which the serve
-        // loop rewrites into these internal whole-keyspace verbs. `args[1]` is the (pre-validated)
+        // #371: CLUSTER COUNTKEYSINSLOT / GETKEYSINSLOT, which the serve loop rewrites into these
+        // internal verbs for the shard that has the slot. `args[1]` is the (pre-validated)
         // slot; for GET `args[2]` is the count. The slot/count parses are defensive (the serve loop
         // only routes a validated command here), falling back to an empty answer, never a panic.
         b"__ICCOUNTKEYSINSLOT" => match whole_keyspace_slot_arg(req) {

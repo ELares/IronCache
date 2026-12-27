@@ -137,8 +137,8 @@ pub(crate) use serve_hooks::{
 // (`crate::coordinator`, `crate::replication`, `crate::upgrade`, INFO) resolve them unchanged.
 pub(crate) use serve_shard_state::{
     STORE_SLOTS_PER_DB, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge, begin_steps,
-    ensure_shard_started, is_shard_closed, is_shard_loading, scan_reserved_bits, set_shard_loading,
-    shard_env, shard_pubsub, shard_started_at, shard_state, shard_store,
+    ensure_shard_started, is_shard_closed, is_shard_loading, set_shard_loading, shard_env,
+    shard_pubsub, shard_started_at, shard_state, shard_store,
 };
 // These shard-state items are referenced ONLY by unit tests (those in `serve_tests.rs` via
 // `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal

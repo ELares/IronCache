@@ -11,8 +11,8 @@ use super::{
     RoutePlan, adopt_metrics_cell, adopt_process_memory_gauge, count_error,
     deregister_all_subscriptions, drain_deferred_hops, encode_into, end_watches,
     ensure_shard_started, hides_reply, note_write, record_command_stats, record_hotkeys,
-    record_slow_command, release_watches, route_and_dispatch, scan_reserved_bits, shard_env,
-    shard_started_at, shard_state, shard_store, stop_tracking, tell_shards,
+    record_slow_command, release_watches, route_and_dispatch, shard_env, shard_started_at,
+    shard_state, shard_store, stop_tracking, tell_shards,
 };
 use crate::connection::{Connection, LargeValues};
 use crate::coordinator;
@@ -63,11 +63,7 @@ pub(crate) async fn serve_connection<C: Connection>(
     // #1/#2) so this shard's expiry tick publishes the live jemalloc figure the admission gate reads.
     adopt_process_memory_gauge(&ctx.process_memory);
     let state_rc = shard_state();
-    // The reserved-band width is derived from the configured TOTAL shard count so SCAN's
-    // composite cursor is band-aligned when shards > 1 (FIX 1); 0 keeps single-shard SCAN
-    // byte-identical.
-    let reserved_bits = scan_reserved_bits(ctx.shards);
-    let store_rc = shard_store(ctx.databases, ctx.info.maxmemory_policy, reserved_bits);
+    let store_rc = shard_store(ctx.databases, ctx.info.maxmemory_policy);
     // Seed this shard store's collection-encoding thresholds (#40) from the runtime overlay (which
     // was itself seeded from the boot config). The store is built lazily with the COMPILED defaults;
     // this idempotent per-connection field write installs the BOOT-configured thresholds so a node

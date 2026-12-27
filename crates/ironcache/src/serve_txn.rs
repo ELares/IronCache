@@ -506,8 +506,8 @@ impl HomeShard<'_> {
             let from = replies.encoded.len();
             let to = &mut replies.encoded;
             if let Place::Spanning(spanning) = runs_at {
-                // This one asks the shards something that no lock stands in the way of, and it asks all
-                // of them. The session only leads to those that it has locks on.
+                // This one asks a shard something that no lock stands in the way of. The session only
+                // leads to those that it has locks on.
                 let inbox = match spanning {
                     Spanning::Slot(_) => self.inbox,
                     _ => &session.inbox,

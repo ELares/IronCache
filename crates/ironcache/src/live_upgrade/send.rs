@@ -385,7 +385,7 @@ mod tests {
     /// A new process that takes everything, and then says what it has.
     fn takes_all(ctx: ServerContext) -> impl FnOnce(UnixStream) -> Result<Contents, String> {
         move |link| {
-            let mut store = fresh_shard_store(ctx.databases, "noeviction", 0);
+            let mut store = fresh_shard_store(ctx.databases, "noeviction");
             let received = receive(&link, &mut store, &settings(&ctx), None);
             let answer = match &received {
                 Ok(()) => Answer::Done,
@@ -407,7 +407,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let persist = Arc::new(PersistState::in_dir(dir.clone()));
             let save = TakeoverSave::begin(&persist).unwrap();
-            let empty = || fresh_shard_store(ctx.databases, "noeviction", 0);
+            let empty = || fresh_shard_store(ctx.databases, "noeviction");
             let (mut store, mut loaded) = (empty(), empty());
             let of_shard = Some(save.of_shard(0));
             receive(&link, &mut store, &settings(&ctx), of_shard).unwrap();

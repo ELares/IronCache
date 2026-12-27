@@ -16,19 +16,11 @@
 //! - **RANDOMKEY**: [`fan_out_all`] -> collect the NON-nil per-shard keys -> pick ONE
 //!   UNIFORMLY among the shards-that-have-a-key using the HOME shard's Env RNG seam
 //!   (ADR-0003; NO std rand), or nil if every shard was empty.
-//! - **SCAN cursor [MATCH] [COUNT] [TYPE]**: NOT a broadcast. A COMPOSITE cursor walks
-//!   shards one at a time (high bits = shard index, low bits = that shard's inner
-//!   [`ScanCursor`]); each call hops to ONE shard via [`dispatch_one_value`]. See
-//!   [`scan_cross_shard`] for the composite-cursor algorithm and its full-traversal /
-//!   termination / single-shard-byte-identity guarantees.
+//! - **SCAN cursor [MATCH] [COUNT] [TYPE]**: NOT a broadcast. It goes through one shard after the
+//!   other ([`scan_shards`]).
 //!
-//! ## shards == 1 parity (byte-identical)
-//!
-//! With one shard the home shard IS the only shard: [`fan_out_all`] degenerates to the
-//! single local call (no channel), and the SCAN composite cursor passes the inner cursor
-//! through verbatim ([`ScanCursor::compose`]/[`ScanCursor::decompose`] are identities at
-//! `n_shards == 1`). So every merge is the single-shard reply unchanged and the wire SCAN
-//! token is bit-identical to before this layer.
+//! With one shard the home shard IS the only shard: [`fan_out_all`] degenerates to the single local
+//! call (no channel), and every merge is the reply of that shard.
 //!
 //! ## shard-owners: HOME-ONLY scope (#526)
 //!
@@ -38,14 +30,15 @@
 //! per-node Redis Cluster view -- NOT the global fan-out (which would make a per-node
 //! aggregator over-count DBSIZE by N and return N copies from SCAN). The serve loop routes
 //! those commands to [`run_home_only`] (DBSIZE / KEYS / RANDOMKEY / FLUSHDB / FLUSHALL) and
-//! [`scan_cross_shard`] with `home_only` (SCAN pinned to the home shard). Static/Raft keep
+//! [`scan_shards`] with `home_only` (SCAN pinned to the home shard). Static/Raft keep
 //! the global scatter-gather above (one logical keyspace), byte-unchanged.
 
 use crate::coordinator::{self, Inbox, ShardReply};
+use bytes::Bytes;
 use ironcache_env::{Env, Rng};
 use ironcache_observe::KeyspaceDbLine;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ProtoVersion, Request, ScanCursor, Value};
+use ironcache_server::{ErrorReply, ProtoVersion, Request, ScanCursor, Value};
 use std::collections::BTreeMap;
 
 /// MERGE the per-shard `DBSIZE` partials into one Integer: SUM the per-shard counts, or the
@@ -80,23 +73,6 @@ pub fn merge_keys(replies: Vec<(usize, ShardReply)>) -> Value {
         }
     }
     Value::Array(Some(out))
-}
-
-/// MERGE the per-shard `__ICGETKEYSINSLOT <slot> <count>` partials (#371, the cross-shard half of
-/// `CLUSTER GETKEYSINSLOT`): CONCATENATE the per-shard key arrays (each already bounded to `limit`)
-/// and TRUNCATE the union to `limit`, so the client never receives more than it asked for even though
-/// every shard could supply up to `limit`. Order across shards is irrelevant (Redis promises no
-/// `GETKEYSINSLOT` order); within a shard it is the stable scan order, so the result is deterministic.
-/// The error of a shard is surfaced.
-#[must_use]
-pub fn merge_getkeysinslot(replies: Vec<(usize, ShardReply)>, limit: usize) -> Value {
-    match merge_keys(replies) {
-        Value::Array(Some(mut keys)) => {
-            keys.truncate(limit);
-            Value::Array(Some(keys))
-        }
-        error => error,
-    }
 }
 
 /// MERGE the per-shard `FLUSHDB`/`FLUSHALL` partials: `+OK` IFF EVERY shard succeeded; any
@@ -201,21 +177,6 @@ pub async fn gather_node_keyspace(
     merge_keyspace_lines(&replies)
 }
 
-/// The `<count>` limit of an `__ICGETKEYSINSLOT <slot> <count>` internal request: `args[2]` as a
-/// non-negative count. The serve loop only routes a VALIDATED command here (the slot + count already
-/// parsed by `parse_slot_scan`), so this re-read is defensive and falls back to `0` (an empty result,
-/// never a panic) if the arg is somehow missing or malformed.
-fn getkeysinslot_limit(request: &Request) -> usize {
-    request
-        .args
-        .get(2)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .and_then(|s| s.parse::<i64>().ok())
-        .filter(|&n| n >= 0)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0)
-}
-
 /// The home-core SCATTER-GATHER for a broadcast whole-keyspace command (DBSIZE / KEYS /
 /// FLUSHDB / FLUSHALL / RANDOMKEY): [`fan_out_all`] then the per-command merge, encoding
 /// the merged [`Value`] into `out` with the home connection's `proto`.
@@ -223,7 +184,7 @@ fn getkeysinslot_limit(request: &Request) -> usize {
 /// `cmd_upper` is the uppercased command token (the caller already computed it for
 /// routing). `randomkey_pick` is a u64 the caller drew from the home Env RNG seam, used
 /// ONLY by RANDOMKEY to choose a shard (ignored otherwise). SCAN is NOT handled here (it
-/// is a single-target walk, see [`scan_cross_shard`]).
+/// asks one shard after the other, see [`scan_shards`]).
 ///
 /// Each argument is a distinct orthogonal seam (inbox/ctx/cmd/request/db/home/pick/out/
 /// proto) the fan-out threads through, mirroring the serve loop's dispatch call shape;
@@ -249,15 +210,11 @@ pub async fn fan_out_and_merge(
     .await;
 
     let merged = match cmd_upper {
-        // `__ICCOUNTKEYSINSLOT` (#371) SUMS the per-shard counts exactly like DBSIZE: same merge.
-        b"DBSIZE" | b"__ICCOUNTKEYSINSLOT" => merge_dbsize(replies),
+        b"DBSIZE" => merge_dbsize(replies),
         b"KEYS" => merge_keys(replies),
         b"FLUSHDB" | b"FLUSHALL" => merge_flush(&replies),
         b"RANDOMKEY" => merge_randomkey(replies, randomkey_pick),
-        // `__ICGETKEYSINSLOT` (#371) concatenates the per-shard key arrays and truncates the union
-        // to the `<count>` arg (the cross-shard half of CLUSTER GETKEYSINSLOT).
-        b"__ICGETKEYSINSLOT" => merge_getkeysinslot(replies, getkeysinslot_limit(request)),
-        // SCAN is routed to `scan_cross_shard`, never here; any other token cannot reach
+        // SCAN is routed to `scan_shards`, never here; any other token cannot reach
         // here (the serve loop only sends WholeKeyspace commands to the fan-out path).
         _ => Value::error(ironcache_protocol::ErrorReply::err(
             "non-fan-out whole-keyspace command",
@@ -299,181 +256,112 @@ pub async fn run_home_only(
     encode_into(out, &reply, proto);
 }
 
-/// The cross-shard `SCAN cursor [MATCH] [COUNT] [TYPE]` (COORDINATOR.md #107). SCAN routes
-/// to ONE shard per call (the current composite-cursor shard index), NOT a broadcast, so
-/// it uses a SINGLE-TARGET hop ([`dispatch_one_value`]) for the remote case and the home
-/// local partial for the home shard.
-///
-/// ## The composite cursor (the full-traversal contract)
-///
-/// The wire cursor is COMPOSITE ([`ScanCursor::compose`]/[`ScanCursor::decompose`]): high
-/// bits = the current shard index, low bits = that shard's inner [`ScanCursor`] position.
-/// Per call:
-///   1. DECODE the wire cursor into `(shard_idx, inner_resume)`.
-///   2. Rewrite `args[1]` to `inner_resume`'s decimal token and run SCAN's per-shard step
-///      on shard `shard_idx` (LOCAL if it is home, else a single hop to that ONE shard).
-///   3. Read the returned `(next_inner, batch)` from the shard's reply.
-///   4. If `next_inner == 0` (that shard is fully scanned): if `shard_idx` is the LAST
-///      shard, return the composite cursor `"0"` (DONE); else ADVANCE to
-///      `(shard_idx + 1, START)`. Otherwise STAY on `(shard_idx, next_inner)`.
-///   5. ENCODE the composite cursor back to the wire token; reply `[cursor, batch]`.
-///
-/// This preserves SCAN's full-traversal-across-calls guarantee (every key visited at least
-/// once) shard by shard, and TERMINATES at composite `0` (finite per-shard steps x finite
-/// shards). The inner resume threshold is rounded DOWN by [`ScanCursor::decompose`], which
-/// under the store's INCLUSIVE `scan_hash >= cursor` resume only re-visits keys, never
-/// skips (see [`ScanCursor::compose`]'s safety argument). With `n_shards == 1` the
-/// composite cursor IS the inner cursor (byte-identical), so a single-shard SCAN is
-/// unchanged.
-///
-/// A malformed cursor (non-decimal / out-of-range) surfaces the canonical invalid-cursor
-/// error WITHOUT hopping (the home shard's own SCAN handler would return the same).
-///
-/// ## `home_only` (shard-owners, #526)
-///
-/// When `home_only` is set (`cluster_mode = shard-owners`), the walk is PINNED to the
-/// connecting `home` shard: the decoded cursor's shard field is IGNORED (only its inner
-/// position is used) and the scan NEVER advances to a sibling shard -- it terminates at the
-/// composite `"0"` as soon as the home shard is exhausted. Since each internal shard's store
-/// holds EXACTLY its slot range (#520), this enumerates precisely the keys THIS per-shard
-/// port owns (the per-node Redis Cluster view), never the global fan-out. `home_only == false`
-/// is the Static/Raft global walk across every shard, byte-unchanged.
-// One cohesive scatter-gather over the SCAN state (cursor/count/match/type/db) plus the
-// shard-owners `home_only` scoping bit; splitting it into a params struct would just shuffle the
-// same fields. Same allowance the cluster-redirect path uses (#517 PR4).
-#[allow(clippy::too_many_arguments)]
-pub async fn scan_cross_shard(
+/// Run `request`, which is about all the keys of a shard, on `shard`: right here if that is `home`,
+/// else by a hop.
+pub(crate) async fn run_on_shard(
     inbox: &Inbox,
     ctx: &ServerContext,
     request: &Request,
     db: u32,
     home: usize,
-    out: &mut Vec<u8>,
-    proto: ProtoVersion,
-    home_only: bool,
-) {
-    let n_shards = inbox.len();
-
-    // ARITY first (FIX 4): SCAN is arity -2, so a bare `SCAN` (no cursor) is a
-    // wrong-arity error, NOT an invalid-cursor error. The home `cmd_scan` checks arity
-    // before parsing the cursor, so this match keeps the cross-shard path byte-identical
-    // to the single-shard reply (and correct at shards == 1, preserving parity).
-    if request.args.len() < 2 {
-        encode_into(
-            out,
-            &Value::error(ironcache_protocol::ErrorReply::wrong_arity("scan")),
-            proto,
-        );
-        return;
+    shard: usize,
+) -> Value {
+    if shard != home {
+        return coordinator::dispatch_one_value(inbox, shard, request, db).await;
     }
-
-    // Parse + validate the COMPOSITE wire cursor up front (args[1]); a bad token is the
-    // canonical invalid-cursor error, matching the single-shard handler, with no hop.
-    let Some(composite) = request.args.get(1).and_then(|a| ScanCursor::from_token(a)) else {
-        encode_into(
-            out,
-            &Value::error(ironcache_protocol::ErrorReply::invalid_cursor()),
-            proto,
-        );
-        return;
-    };
-    let (decoded_shard, inner_resume) = composite.decompose(n_shards);
-    // shard-owners (#526): PIN the walk to the home shard -- ignore the cursor's shard field
-    // and only ever scan `home`, so this per-shard port enumerates its OWN slice and stops
-    // there. The inner resume is still taken from the cursor (it is `START` for the initial
-    // "0" token and the home shard's mid-scan position otherwise). In the Static/Raft global
-    // walk the decoded shard drives the cross-shard advance, unchanged.
-    let shard_idx = if home_only { home } else { decoded_shard };
-    // Defensive: a composite cursor whose decoded shard index is out of range (a corrupted
-    // / hand-crafted token) is treated as the invalid-cursor error rather than indexing OOB.
-    // (In `home_only` mode `shard_idx == home` is always in range, so this never fires there;
-    // a garbage inner cursor is rounded DOWN and only re-visits keys, never skips.)
-    if shard_idx >= n_shards {
-        encode_into(
-            out,
-            &Value::error(ironcache_protocol::ErrorReply::invalid_cursor()),
-            proto,
-        );
-        return;
+    match inbox.turn(ctx, request).await {
+        Ok(_turn) => coordinator::run_local_whole_keyspace(ctx, request, db).value,
+        Err(error) => Value::error(error),
     }
-
-    // Rewrite args[1] to the per-shard INNER cursor token, leaving the MATCH/COUNT/TYPE
-    // option tail untouched, so the targeted shard runs the plain single-shard SCAN over
-    // ITS partition with the inner cursor.
-    let mut inner_req = request.clone();
-    inner_req.args[1] = bytes::Bytes::from(inner_resume.to_token().into_bytes());
-
-    // Run the per-shard SCAN step: LOCAL on the home shard, else a single hop to shard_idx.
-    let reply_value = if shard_idx == home {
-        match inbox.turn(ctx, &inner_req).await {
-            Ok(_turn) => coordinator::run_local_whole_keyspace(ctx, &inner_req, db).value,
-            Err(error) => Value::error(error),
-        }
-    } else {
-        coordinator::dispatch_one_value(inbox, shard_idx, &inner_req, db).await
-    };
-
-    // Decode the per-shard reply `[next_inner_cursor_bulkstring, [keys...]]`, rewrite the
-    // inner cursor into the COMPOSITE wire cursor advancing shard-by-shard, and re-emit.
-    // In `home_only` mode the rewrite stays on `home` and finishes when it is exhausted
-    // (never advancing to a sibling shard).
-    let merged = rewrite_scan_reply(reply_value, shard_idx, n_shards, home_only);
-    encode_into(out, &merged, proto);
 }
 
-/// Rewrite a per-shard SCAN reply `[next_inner_bulkstring, [keys...]]` into the cross-shard
-/// reply with the COMPOSITE wire cursor (COORDINATOR.md #107). Pure (no I/O), so it is
-/// unit-testable: it embodies the advance-shard-or-stay decision and the composite encode.
+/// `SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]`: one step through all the keys of the node.
 ///
-/// - If the shard's `next_inner` is 0 (that shard is fully scanned): advance to the NEXT
-///   shard at its START cursor, encoded as `compose(shard_idx + 1, 0)`; or, if this was the
-///   LAST shard, the global-complete sentinel `"0"`.
-/// - Else stay on this shard at `compose(shard_idx, next_inner)`.
+/// It goes through one shard after the other, and the cursor says how far it has got: on which shard
+/// it is, and where it goes on there ([`ScanCursor::on_shard`]). A shard that has no more keys passes
+/// on what is left of `COUNT` to the next one. So a client gets a small database with a single call,
+/// as from Redis, however many shards there are.
 ///
-/// When `home_only` (shard-owners, #526) the walk is PINNED to `shard_idx` (the home shard):
-/// exhausting it returns the global-complete `"0"` DIRECTLY (never advancing to a sibling),
-/// so a per-shard port enumerates ONLY its own slice and then terminates.
-///
-/// A non-array reply (a shard-unavailable Error, or a wrong-arity Error from the per-shard
-/// handler) is passed through unchanged so the client sees a well-formed error.
-#[must_use]
-fn rewrite_scan_reply(reply: Value, shard_idx: usize, n_shards: usize, home_only: bool) -> Value {
-    // Decompose the per-shard reply shape; anything else (an Error) passes through.
-    let Value::Array(Some(items)) = reply else {
-        return reply;
-    };
-    if items.len() != 2 {
-        return Value::Array(Some(items));
+/// With `home_only` (shard-owners, #526) this port stands for one node of the cluster, which has the keys
+/// of the shard `home` and no others. So the scan never leaves that one, whatever the cursor says.
+pub(crate) async fn scan_shards(
+    inbox: &Inbox,
+    ctx: &ServerContext,
+    request: &Request,
+    db: u32,
+    home: usize,
+    home_only: bool,
+) -> Value {
+    if request.args.len() < 2 {
+        return Value::error(ErrorReply::wrong_arity("scan"));
     }
-    let mut it = items.into_iter();
-    let cursor_item = it.next().expect("len checked == 2");
-    let keys_item = it.next().expect("len checked == 2");
-
-    // The per-shard next-inner cursor is a decimal bulk string; parse it back.
-    let next_inner = match &cursor_item {
-        Value::BulkString(Some(b)) => ScanCursor::from_token(b).unwrap_or(ScanCursor::START),
-        _ => ScanCursor::START,
+    let Some(cursor) = ScanCursor::from_token(&request.args[1]) else {
+        return Value::error(ErrorReply::invalid_cursor());
     };
-
-    let composite_next = if next_inner.is_start() {
-        // This shard is fully scanned. In `home_only` mode the walk is pinned to the home
-        // shard, so an exhausted home shard is the WHOLE per-node scan complete -> "0"
-        // (#526), never advancing to a sibling. Otherwise advance to the next shard's START,
-        // or finish if this was the last shard (the Static/Raft global walk).
-        if home_only || shard_idx + 1 >= n_shards {
-            ScanCursor::START // global complete: the wire cursor "0".
-        } else {
-            ScanCursor::compose(shard_idx + 1, ScanCursor::START, n_shards)
+    let (mut shard, mut cursor) = cursor.split();
+    let mut last = inbox.len() - 1;
+    if home_only {
+        (shard, last) = (home, home);
+    }
+    if shard > last {
+        // There were more shards when the client got this one.
+        return Value::error(ErrorReply::invalid_cursor());
+    }
+    let mut step = request.clone();
+    let mut keys = Vec::new();
+    let next = loop {
+        step.args[1] = cursor.to_token().into();
+        let reply = run_on_shard(inbox, ctx, &step, db, home, shard).await;
+        let (next, more, left) = match parts_of_a_step(reply) {
+            Ok(parts) => parts,
+            Err(error) => return error,
+        };
+        keys.extend(more);
+        if !next.is_start() {
+            break next.on_shard(shard);
         }
-    } else {
-        // Stay on this shard, resuming at its next inner position.
-        ScanCursor::compose(shard_idx, next_inner, n_shards)
+        if shard == last {
+            break ScanCursor::START;
+        }
+        shard += 1;
+        cursor = ScanCursor::START;
+        if left == 0 {
+            break cursor.on_shard(shard);
+        }
+        // If there are two, the last `COUNT` is the one that counts.
+        step.args.truncate(request.args.len());
+        let count = [Bytes::from_static(b"COUNT"), left.to_string().into()];
+        step.args.extend(count);
     };
+    let next = Value::bulk(next.to_token().into_bytes());
+    Value::Array(Some(vec![next, Value::Array(Some(keys))]))
+}
 
-    Value::Array(Some(vec![
-        Value::bulk(composite_next.to_token().into_bytes()),
-        keys_item,
-    ]))
+/// What a shard has answered to one step ([`cmd_scan_part`]): where it goes on there, the keys, and how
+/// many keys of `COUNT` are left.
+///
+/// [`cmd_scan_part`]: ironcache_server::cmd_keyspace::cmd_scan_part
+///
+/// # Errors
+/// It has answered with an error, and this is it.
+fn parts_of_a_step(reply: Value) -> Result<(ScanCursor, Vec<Value>, i64), Value> {
+    let Value::Array(Some(parts)) = reply else {
+        return Err(reply);
+    };
+    if let Ok(
+        [
+            Value::BulkString(Some(next)),
+            Value::Array(Some(keys)),
+            Value::Integer(left),
+        ],
+    ) = <[Value; 3]>::try_from(parts)
+    {
+        if let Some(next) = ScanCursor::from_token(&next) {
+            return Ok((next, keys, left));
+        }
+    }
+    let error = ErrorReply::err(coordinator::SHARD_UNAVAILABLE_MSG);
+    Err(Value::error(error))
 }
 
 /// Encode `value` for `proto` and append to `out` (the home-core encode; mirrors the serve
@@ -546,42 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn getkeysinslot_merge_concatenates_then_truncates_to_the_limit() {
-        // A generous limit returns the whole cross-shard union.
-        let replies = vec![
-            (0, reply(Value::Array(Some(vec![bulk("a"), bulk("b")])))),
-            (1, reply(Value::Array(Some(vec![bulk("c")])))),
-            (2, reply(Value::Array(Some(vec![bulk("d"), bulk("e")])))),
-        ];
-        assert_eq!(
-            merge_getkeysinslot(replies, 10),
-            Value::Array(Some(vec![
-                bulk("a"),
-                bulk("b"),
-                bulk("c"),
-                bulk("d"),
-                bulk("e")
-            ]))
-        );
-        // The limit BOUNDS the union even though each shard supplied at most `limit` (so the union
-        // could be `n_shards * limit`): 3 of the 4 keys.
-        let replies = vec![
-            (0, reply(Value::Array(Some(vec![bulk("a"), bulk("b")])))),
-            (1, reply(Value::Array(Some(vec![bulk("c"), bulk("d")])))),
-        ];
-        assert_eq!(
-            merge_getkeysinslot(replies, 3),
-            Value::Array(Some(vec![bulk("a"), bulk("b"), bulk("c")]))
-        );
-        // A 0 limit yields the empty array.
-        let replies = vec![(0, reply(Value::Array(Some(vec![bulk("a")]))))];
-        assert_eq!(
-            merge_getkeysinslot(replies, 0),
-            Value::Array(Some(Vec::new()))
-        );
-    }
-
-    #[test]
     fn an_answer_without_the_part_of_a_shard_is_an_error() {
         let gone = || {
             let error = ErrorReply::err(coordinator::SHARD_UNAVAILABLE_MSG);
@@ -591,18 +443,10 @@ mod tests {
         missing(merge_dbsize(vec![(0, reply(Value::Integer(4))), gone()]));
         let keys = || (0, reply(Value::Array(Some(vec![bulk("a")]))));
         missing(merge_keys(vec![keys(), gone()]));
-        missing(merge_getkeysinslot(vec![keys(), gone()], 10));
         missing(merge_randomkey(vec![(0, reply(bulk("a"))), gone()], 7));
         missing(merge_flush(&[(0, reply(Value::ok())), gone()]));
-    }
-
-    #[test]
-    fn getkeysinslot_merge_surfaces_an_error() {
-        let replies = vec![
-            (0, reply(Value::Array(Some(vec![bulk("a")])))),
-            (1, reply(Value::error(ErrorReply::err("Invalid slot")))),
-        ];
-        assert!(matches!(merge_getkeysinslot(replies, 10), Value::Error(_)));
+        missing(parts_of_a_step(gone().1.value).unwrap_err());
+        missing(parts_of_a_step(Value::Array(Some(vec![bulk("0")]))).unwrap_err());
     }
 
     #[test]
@@ -655,145 +499,5 @@ mod tests {
         // pick 0 -> first candidate (k0); pick 1 -> second candidate (k2).
         assert_eq!(merge_randomkey(some(), 0), bulk("k0"));
         assert_eq!(merge_randomkey(some(), 1), bulk("k2"));
-    }
-
-    #[test]
-    fn scan_rewrite_advances_to_next_shard_when_inner_complete() {
-        // Shard 0 returns inner 0 (complete) with some keys; not the last shard (n=3) ->
-        // the composite cursor advances to (shard 1, START).
-        let per_shard = Value::Array(Some(vec![
-            Value::bulk(b"0".to_vec()), // inner complete
-            Value::Array(Some(vec![bulk("a")])),
-        ]));
-        let Value::Array(Some(items)) = rewrite_scan_reply(per_shard, 0, 3, false) else {
-            panic!("expected array reply");
-        };
-        let Value::BulkString(Some(tok)) = &items[0] else {
-            panic!("expected cursor bulkstring");
-        };
-        let composite = ScanCursor::from_token(tok).unwrap();
-        let (shard, inner) = composite.decompose(3);
-        assert_eq!(shard, 1, "advance to the next shard");
-        assert!(inner.is_start(), "next shard starts at START");
-    }
-
-    #[test]
-    fn scan_rewrite_stays_on_shard_when_inner_incomplete() {
-        // Shard 1 returns a non-zero inner cursor -> stay on shard 1 at that inner position.
-        let inner_hash = 0x1234_5678_9ABC_DEF0u64;
-        let per_shard = Value::Array(Some(vec![
-            Value::bulk(ScanCursor(inner_hash).to_token().into_bytes()),
-            Value::Array(Some(vec![bulk("x")])),
-        ]));
-        let Value::Array(Some(items)) = rewrite_scan_reply(per_shard, 1, 4, false) else {
-            panic!("expected array reply");
-        };
-        let Value::BulkString(Some(tok)) = &items[0] else {
-            panic!("expected cursor bulkstring");
-        };
-        let composite = ScanCursor::from_token(tok).unwrap();
-        let (shard, inner) = composite.decompose(4);
-        assert_eq!(shard, 1, "stay on the same shard");
-        assert!(!inner.is_start(), "resume mid-shard");
-        // The resume is the inner hash rounded DOWN to a SHARD_BITS multiple.
-        let expected = inner_hash & !((1u64 << ScanCursor::SHARD_BITS) - 1);
-        assert_eq!(inner.0, expected);
-    }
-
-    #[test]
-    fn scan_rewrite_last_shard_complete_returns_global_zero() {
-        // The LAST shard (index 2 of 3) returning inner 0 -> the global complete cursor "0".
-        let per_shard = Value::Array(Some(vec![
-            Value::bulk(b"0".to_vec()),
-            Value::Array(Some(vec![])),
-        ]));
-        let Value::Array(Some(items)) = rewrite_scan_reply(per_shard, 2, 3, false) else {
-            panic!("expected array reply");
-        };
-        let Value::BulkString(Some(tok)) = &items[0] else {
-            panic!("expected cursor bulkstring");
-        };
-        assert_eq!(tok.as_ref(), b"0", "last shard complete -> global cursor 0");
-    }
-
-    #[test]
-    fn scan_rewrite_home_only_stops_at_the_home_shard() {
-        // shard-owners (#526): the home shard is NOT the last shard (index 1 of 4), but with
-        // `home_only` an exhausted home shard is the whole per-node scan complete -> "0",
-        // NEVER advancing to shard 2. This is what pins a per-shard port to its own slice.
-        let per_shard = Value::Array(Some(vec![
-            Value::bulk(b"0".to_vec()), // home shard inner complete
-            Value::Array(Some(vec![bulk("a")])),
-        ]));
-        let Value::Array(Some(items)) = rewrite_scan_reply(per_shard, 1, 4, true) else {
-            panic!("expected array reply");
-        };
-        let Value::BulkString(Some(tok)) = &items[0] else {
-            panic!("expected cursor bulkstring");
-        };
-        assert_eq!(
-            tok.as_ref(),
-            b"0",
-            "home_only: exhausting the home shard finishes the scan (no sibling advance)"
-        );
-
-        // Mid-scan the home_only walk STAYS on the home shard (same as the global walk): a
-        // non-zero inner cursor re-composes onto shard 1, resuming there next call.
-        let inner_hash = 0x0BAD_F00D_0000_2222u64;
-        let per_shard = Value::Array(Some(vec![
-            Value::bulk(ScanCursor(inner_hash).to_token().into_bytes()),
-            Value::Array(Some(vec![bulk("x")])),
-        ]));
-        let Value::Array(Some(items)) = rewrite_scan_reply(per_shard, 1, 4, true) else {
-            panic!("expected array reply");
-        };
-        let Value::BulkString(Some(tok)) = &items[0] else {
-            panic!("expected cursor bulkstring");
-        };
-        let (shard, inner) = ScanCursor::from_token(tok).unwrap().decompose(4);
-        assert_eq!(shard, 1, "home_only stays on the home shard mid-scan");
-        assert!(!inner.is_start(), "resume mid-shard");
-    }
-
-    #[test]
-    fn scan_rewrite_single_shard_cursor_is_byte_identical() {
-        // n_shards == 1: a mid-scan inner cursor passes through UNCHANGED (the composite
-        // cursor IS the inner cursor), so the single-shard wire token is byte-identical.
-        let inner_hash = 0xDEAD_BEEF_0000_1234u64;
-        let per_shard = Value::Array(Some(vec![
-            Value::bulk(ScanCursor(inner_hash).to_token().into_bytes()),
-            Value::Array(Some(vec![bulk("k")])),
-        ]));
-        let Value::Array(Some(items)) = rewrite_scan_reply(per_shard, 0, 1, false) else {
-            panic!("expected array reply");
-        };
-        let Value::BulkString(Some(tok)) = &items[0] else {
-            panic!("expected cursor bulkstring");
-        };
-        // The token must be exactly the inner hash's token (no shard bits, no rounding).
-        assert_eq!(tok.as_ref(), ScanCursor(inner_hash).to_token().as_bytes());
-
-        // And a completed single-shard scan returns "0".
-        let done = Value::Array(Some(vec![
-            Value::bulk(b"0".to_vec()),
-            Value::Array(Some(vec![])),
-        ]));
-        let Value::Array(Some(items)) = rewrite_scan_reply(done, 0, 1, false) else {
-            panic!("expected array reply");
-        };
-        let Value::BulkString(Some(tok)) = &items[0] else {
-            panic!("expected cursor bulkstring");
-        };
-        assert_eq!(tok.as_ref(), b"0");
-    }
-
-    #[test]
-    fn scan_rewrite_passes_through_error_replies() {
-        // A shard-unavailable / wrong-arity Error from the per-shard step passes through.
-        let err = Value::error(ErrorReply::err("cross-shard target unavailable"));
-        assert!(matches!(
-            rewrite_scan_reply(err, 0, 4, false),
-            Value::Error(_)
-        ));
     }
 }
