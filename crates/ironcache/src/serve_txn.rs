@@ -167,7 +167,7 @@ pub(crate) async fn watch_across_shards(
 
 /// Why `EXEC` does not run a transaction that has no error of its own.
 enum Refused {
-    /// Another node of the cluster has one of the keys now. The client gets the same reply as for a
+    /// Another node of the cluster has one of the keys now, or may have it. The client gets the same reply as for a
     /// single command.
     Elsewhere(ErrorReply),
     /// This server does not take such commands at the moment.
@@ -180,7 +180,7 @@ impl From<Refusal> for Refused {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Changed => Refused::Changed,
-            Refusal::Elsewhere(error) => Refused::Elsewhere(error),
+            Refusal::Elsewhere(_) | Refusal::Uncertain => Refused::Elsewhere(refusal.into_error()),
             refusal => Refused::Because(refusal.into_error()),
         }
     }

@@ -100,10 +100,12 @@ pub(crate) async fn connect_to(
 ) -> (TcpStream, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).await;
+    let client = client.unwrap();
+    client.set_nodelay(true).unwrap();
     let stream = ClientStream::plain(listener.accept().await.unwrap().0);
     let (proto, stop) = (ProtoVersion::Resp2, Arc::default());
     let serving = serve_connection(stream, home, ctx.clone(), proto, inbox.clone(), None, stop);
-    (client.unwrap(), spawn_local(serving))
+    (client, spawn_local(serving))
 }
 
 /// A client of a server with one shard. All its commands have a reply of one line.

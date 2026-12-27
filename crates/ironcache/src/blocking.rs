@@ -510,11 +510,22 @@ pub(crate) fn leave(place: u64) {
     });
 }
 
-/// Send away the clients in line whose keys this node does not have any more, because their slots have moved or it has
-/// become a replica, or may not have any more ([`replication::is_uncertain`]). They get the reply that their command would
-/// get if it came now. As long as this node is a replica or is cut off, this has to be done again and again: another shard
-/// may have such a client for a moment.
+/// Send away the clients in line whose keys are at another node now, because their slots have moved or this node has become
+/// a replica. They get the reply that their command would get if it came now. As long as this node is a replica, this has to
+/// be done again and again: another shard may have such a client for a moment.
+///
+/// Whoever waits for a key that another node may have by now ([`replication::is_uncertain`]) goes on waiting. Mostly that is
+/// clear in a moment, and then it hears where to go.
 pub(crate) fn send_away(ctx: &ServerContext) {
+    send_away_unless(ctx, |refusal| *refusal == Refusal::Uncertain);
+}
+
+/// The same, but nobody goes on waiting because something is not clear. It does not look as if that would change soon.
+pub(crate) fn give_up(ctx: &ServerContext) {
+    send_away_unless(ctx, |_| false);
+}
+
+fn send_away_unless(ctx: &ServerContext, goes_on: impl Fn(&Refusal) -> bool) {
     let waiting: Vec<(u64, Rc<Waiter>)> = LINES.with_borrow(|lines| {
         let waiting = lines.waiting.iter();
         waiting
@@ -522,8 +533,9 @@ pub(crate) fn send_away(ctx: &ServerContext) {
             .collect()
     });
     for (place, waiter) in waiting {
-        let Err(refusal) = replication::check_slots(ctx, &waiter.touches) else {
-            continue;
+        let refusal = match replication::check_slots(ctx, &waiter.touches) {
+            Err(refusal) if !goes_on(&refusal) => refusal,
+            _ => continue,
         };
         match waiter.client.status.take() {
             Ok(()) => {
@@ -665,7 +677,7 @@ async fn move_away(ctx: &ServerContext, inbox: &Inbox, here: ShardId, place: u64
         }
         // Writes are refused at the moment. The key is still among those to look at, so the shard's timer
         // is going to try again.
-        Err(Refusal::Loading | Refusal::Unavailable | Refusal::Changed) => {
+        Err(Refusal::Loading | Refusal::Uncertain | Refusal::Unavailable | Refusal::Changed) => {
             return finish(place, &waiter.client, None);
         }
     };

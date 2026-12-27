@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use ironcache_cluster::SlotMap;
-use ironcache_protocol::{ErrorReply, key_slot};
+use ironcache_protocol::key_slot;
 use ironcache_repl::status::{Point, Replication};
 use ironcache_repl::wire::SlotSet;
 use ironcache_server::View;
@@ -131,13 +131,12 @@ pub(crate) fn check_slots(ctx: &ServerContext, touches: &LockSet) -> Result<(), 
     };
     // These come before the look at the role and at the slots.
     let (is_down, unsettled) = (is_down(ctx), unsettled(ctx));
-    let down = || Refusal::Elsewhere(ErrorReply::clusterdown("The cluster is down"));
     if touches.changes_everything() {
         if map.is_replica() {
             return Err(Refusal::ReadOnly);
         }
         return if is_down || unsettled.is_some() {
-            Err(down())
+            Err(Refusal::Uncertain)
         } else {
             Ok(())
         };
@@ -150,7 +149,7 @@ pub(crate) fn check_slots(ctx: &ServerContext, touches: &LockSet) -> Result<(), 
         }
         let may_have_moved = is_down || unsettled.as_ref().is_some_and(|slots| slots.has(slot));
         if may_have_moved && !map.copies(slot) {
-            return Err(down());
+            return Err(Refusal::Uncertain);
         }
     }
     Ok(())

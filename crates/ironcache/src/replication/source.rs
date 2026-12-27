@@ -1072,7 +1072,10 @@ pub(super) mod tests {
         };
         spawn_local(serve(ctx.clone(), build_inboxes(1).0, 0, connection));
 
-        let mut stream = SecureStream::plain(stream.unwrap());
+        let tcp = stream.unwrap();
+        // What is said twice should arrive twice, and not when the first word has been confirmed.
+        tcp.set_nodelay(true).unwrap();
+        let mut stream = SecureStream::plain(tcp);
         stream.write_all(words).await.unwrap();
         stream
     }
@@ -1606,14 +1609,12 @@ pub(super) mod tests {
             let mut first = Target::new(&ctx, 0, 1).wants(&[a], 5);
             assert_eq!(first.connect().await, Ok(false));
             assert_eq!(first.unit().await, ["0 a"]);
-            first.confirm().await;
 
             // The next one has nothing to do with it.
             begin(&[b, c], 6);
             let mut second = Target::new(&ctx, 0, 1).wants(&[b], 6);
             assert_eq!(second.connect().await, Ok(false));
             assert_eq!(second.unit().await, ["0 b"]);
-            second.confirm().await;
             send(&ctx, "SET a 2");
             assert_eq!(first.changes().await, ["0 a"]);
 
@@ -1621,7 +1622,6 @@ pub(super) mod tests {
             let mut second = second.wants(&[b, c], 6);
             assert_eq!(second.connect().await, Ok(false));
             assert_eq!(second.unit().await, ["0 b", "0 c"]);
-            second.confirm().await;
 
             // Somebody calls one of them off and begins again. In between, the other node did not listen.
             map.keep_slots(&[c]);

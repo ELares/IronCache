@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 use crate::test_support::{PRIMARY, REPLICA, one_of_two, one_of_two_with_raft};
+use ironcache_cluster::SlotMap;
+use ironcache_repl::status::Replication;
 use ironcache_server::{ProtoVersion, parse_block};
 use std::pin::pin;
 use std::task::Poll;
@@ -208,6 +210,12 @@ fn only_one_can_have_a_client() {
     assert_eq!(status.take(), Err(Status::OVER));
 }
 
+/// What the nodes have agreed on, and how far the copies of this one are.
+fn parts(ctx: &ServerContext) -> (&SlotMap, &Replication) {
+    let (map, replication) = (&ctx.cluster, &ctx.replication);
+    (map.as_ref().unwrap(), replication.as_ref().unwrap())
+}
+
 /// Look whether something is over by now.
 fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Option<F::Output> {
     match future.poll(&mut Context::from_waker(Waker::noop())) {
@@ -225,7 +233,10 @@ fn a_replica_sends_those_away_who_wait() {
     send_away(&ctx);
     assert_eq!(poll(pin!(waiting.answer())), None);
 
-    let map = ctx.cluster.as_ref().unwrap();
+    let (map, replication) = parts(&ctx);
+    replication.hand_over(map.role_number(), REPLICA);
+    send_away(&ctx);
+    assert_eq!(poll(pin!(waiting.answer())), None, "nobody has agreed yet");
     map.fail_over(PRIMARY, REPLICA, None).unwrap();
     // Another shard may have something for it at this moment.
     client.status.take().unwrap();
@@ -247,10 +258,13 @@ fn whoever_waits_for_a_key_is_sent_after_its_slot() {
         let (waiting, client, spec) = a_client(command);
         (waiting, line_up(LAYOUT, HERE, 0, &spec, client))
     });
-    let map = ctx.cluster.as_ref().unwrap();
+    let [(a, _), (b, place)] = &mut waiting;
+    let (map, replication) = parts(&ctx);
+    replication.unsettle([15495].into_iter().collect());
+    send_away(&ctx);
+    assert_eq!(poll(pin!(a.answer())), None, "nobody has agreed yet");
     map.give_slots(&[15495], REPLICA).unwrap();
     send_away(&ctx);
-    let [(a, _), (b, place)] = &mut waiting;
     let moved = ErrorReply::moved(15495, "10.0.0.5:7005");
     let expected = Outcome::Reply(Value::error(moved));
     assert_eq!(poll(pin!(a.answer())), Some(expected));
@@ -269,6 +283,8 @@ fn a_primary_that_is_cut_off_sends_those_away_who_wait() {
     assert_eq!(poll(pin!(waiting.answer())), None);
     raft.cut_off_for_test(true);
     send_away(&ctx);
+    assert_eq!(poll(pin!(waiting.answer())), None, "it may be over soon");
+    give_up(&ctx);
     let down = ErrorReply::clusterdown("The cluster is down");
     let expected = Outcome::Reply(Value::error(down));
     assert_eq!(poll(pin!(waiting.answer())), Some(expected));
