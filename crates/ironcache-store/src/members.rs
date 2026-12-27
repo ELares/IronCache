@@ -9,15 +9,19 @@
 //! collection of any size does that without a pause.
 
 use crate::hash::TableHash;
-use crate::name::{Name, Sought};
+use crate::name::Name;
 use ironcache_dashtable::index::{DashIndex, Entry};
 use ironcache_storage::allocated_size;
 use std::hash::BuildHasher;
 use std::mem;
 
-/// The members in one part of the array. With members of 16, 24 or 32 bytes this is one of the sizes
+/// The members in one part of the array. With members of 24, 32 or 48 bytes this is one of the sizes
 /// that the allocator hands out.
 const PART: usize = 512;
+
+/// A large collection is a list of its members all the same if there are at most this many. Going through
+/// them takes no longer than finding one in a table.
+pub(crate) const FEW: usize = 32;
 
 /// What the array of a `Vec` or `VecDeque` with room for `capacity` elements costs.
 pub(crate) fn array_bytes<T>(capacity: usize) -> usize {
@@ -44,6 +48,12 @@ pub(crate) trait Named {
     fn name(&self) -> &Name;
 }
 
+impl Named for Name {
+    fn name(&self) -> &Name {
+        self
+    }
+}
+
 impl<V> Named for (Name, V) {
     fn name(&self) -> &Name {
         &self.0
@@ -51,7 +61,7 @@ impl<V> Named for (Name, V) {
 }
 
 /// See the module documentation.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Members<T> {
     /// The parts of the array. All but the last one are full.
     parts: Vec<Vec<T>>,
@@ -59,6 +69,51 @@ pub(crate) struct Members<T> {
     /// The place of each member.
     places: DashIndex<u32>,
     hasher: TableHash,
+    /// What the array and the table cost. The store asks for that twice with every command.
+    bytes: usize,
+}
+
+impl<T: Clone> Clone for Members<T> {
+    fn clone(&self) -> Self {
+        let mut copy = Members {
+            parts: self.parts.clone(),
+            len: self.len,
+            places: self.places.clone(),
+            hasher: self.hasher.clone(),
+            bytes: 0,
+        };
+        // It only has as much room as it needs.
+        copy.count_bytes([0; 5]);
+        copy
+    }
+}
+
+impl<T> Members<T> {
+    /// The sizes of all allocations. Most of the time they are the same after an edit.
+    fn sizes(&self) -> [usize; 5] {
+        let last = self.parts.last().map_or(0, Vec::capacity);
+        let [directory, segments] = self.places.allocation_sizes();
+        [
+            self.parts.len(),
+            self.parts.capacity(),
+            last,
+            directory,
+            segments,
+        ]
+    }
+
+    /// Put `bytes` right after an edit before which the sizes were these.
+    fn count_bytes(&mut self, before: [usize; 5]) {
+        let sizes = self.sizes();
+        if sizes != before {
+            let [parts, room, last, directory, segments] = sizes;
+            self.bytes = array_bytes::<Vec<T>>(room)
+                + parts.saturating_sub(1) * array_bytes::<T>(PART)
+                + array_bytes::<T>(last)
+                + allocated_size(directory)
+                + allocated_size(segments);
+        }
+    }
 }
 
 impl<T: Named> Members<T> {
@@ -68,6 +123,7 @@ impl<T: Named> Members<T> {
             len: 0,
             places: DashIndex::new(),
             hasher: TableHash::default(),
+            bytes: 0,
         }
     }
 
@@ -78,6 +134,17 @@ impl<T: Named> Members<T> {
     /// All members, in the order of their places.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
         self.parts.iter().flatten()
+    }
+
+    /// The parts of the array, with all members in the order of their places.
+    pub(crate) fn parts(&self) -> &[Vec<T>] {
+        &self.parts
+    }
+
+    /// Take out all members, in the order of their places.
+    pub(crate) fn take_all(&mut self) -> Vec<T> {
+        let all = mem::replace(self, Members::new());
+        all.parts.into_iter().flatten().collect()
     }
 
     /// The member at a place.
@@ -97,14 +164,21 @@ impl<T: Named> Members<T> {
     }
 
     /// The place of the member with this name, which has this hash.
-    pub(crate) fn place_of(&self, hash: u64, name: &Sought<'_>) -> Option<u32> {
-        let is_it = |&place: &u32| self.get(place).name() == name;
+    pub(crate) fn place_of(&self, hash: u64, name: &[u8]) -> Option<u32> {
+        let is_it = |&place: &u32| self.get(place).name()[..] == *name;
         self.places.find(hash, is_it).copied()
+    }
+
+    /// The member with this name.
+    pub(crate) fn find(&self, name: &[u8]) -> Option<&T> {
+        let place = self.place_of(self.hash(name), name)?;
+        Some(self.get(place))
     }
 
     /// Add a member whose name, with this hash, is not there yet. This returns its place.
     pub(crate) fn add(&mut self, hash: u64, member: T) -> u32 {
-        let place = u32::try_from(self.len).expect("4 billion members take more than 150 GB");
+        let place = u32::try_from(self.len).expect("4 billion members take more than 140 GB");
+        let sizes = self.sizes();
         if self.len % PART == 0 {
             // The first part grows with the collection.
             let room = if self.len == 0 { 0 } else { PART };
@@ -126,6 +200,7 @@ impl<T: Named> Members<T> {
         if let Entry::Vacant(entry) = self.places.entry(hash, |_| false, hash_at) {
             entry.insert(place);
         }
+        self.count_bytes(sizes);
         place
     }
 
@@ -133,6 +208,7 @@ impl<T: Named> Members<T> {
     /// one is there afterwards.
     pub(crate) fn remove(&mut self, hash: u64, place: u32) -> T {
         let last = (self.len - 1) as u32;
+        let sizes = self.sizes();
         if let Ok(entry) = self.places.find_entry(hash, |&other| other == place) {
             entry.remove();
         }
@@ -155,19 +231,13 @@ impl<T: Named> Members<T> {
         if let [only] = &mut self.parts[..] {
             give_back(only);
         }
+        self.count_bytes(sizes);
         member
     }
 
-    /// What the array and the table cost, without the members' own allocations. This takes the same
-    /// time for a collection of any size.
+    /// What the array and the table cost, without the members' own allocations.
     pub(crate) fn bytes(&self) -> usize {
-        let full = self.parts.len().saturating_sub(1);
-        let last = self.parts.last().map_or(0, Vec::capacity);
-        let table = self.places.allocation_sizes().map(allocated_size);
-        array_bytes::<Vec<T>>(self.parts.capacity())
-            + full * array_bytes::<T>(PART)
-            + array_bytes::<T>(last)
-            + table.iter().sum::<usize>()
+        self.bytes
     }
 }
 
@@ -184,7 +254,7 @@ mod tests {
             0 => format!("a rather long name for number {number}"),
             _ => format!("m{number}"),
         };
-        (Sought::from(name.as_bytes()).to_name(), number)
+        (Name::new(name.as_bytes()), number)
     }
 
     fn add(members: &mut Members<Member>, member: Member) -> u32 {
@@ -197,7 +267,7 @@ mod tests {
     }
 
     fn place_of(members: &Members<Member>, name: &[u8]) -> Option<u32> {
-        members.place_of(members.hash(name), &Sought::from(name))
+        members.place_of(members.hash(name), name)
     }
 
     fn members(count: u32) -> Members<Member> {
@@ -226,6 +296,17 @@ mod tests {
         let mut full = parts.iter().rev().skip(1);
         assert!(full.all(|part| (part.len(), part.capacity()) == (PART, PART)));
         assert!(parts.iter().all(|part| part.capacity() <= PART));
+        // It has noticed every change of what it costs.
+        let costs = parts
+            .iter()
+            .map(|part| array_bytes::<Member>(part.capacity()));
+        let table = members.places.allocation_sizes().map(allocated_size);
+        assert_eq!(
+            members.bytes(),
+            array_bytes::<Vec<Member>>(parts.capacity())
+                + costs.sum::<usize>()
+                + table.iter().sum::<usize>()
+        );
     }
 
     #[test]

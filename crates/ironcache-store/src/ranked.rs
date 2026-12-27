@@ -107,13 +107,12 @@ impl Ranked {
         self.order.len()
     }
 
-    pub(crate) fn score(&self, name: &Sought<'_>) -> Option<f64> {
-        let place = self.members.place_of(self.members.hash(name), name)?;
-        Some(self.members.get(place).1)
+    pub(crate) fn score(&self, name: &[u8]) -> Option<f64> {
+        Some(self.members.find(name)?.1)
     }
 
     /// How many members come before the one with this name.
-    pub(crate) fn rank(&self, name: &Sought<'_>) -> Option<usize> {
+    pub(crate) fn rank(&self, name: &[u8]) -> Option<usize> {
         let place = self.members.place_of(self.members.hash(name), name)?;
         self.order
             .count(&Behind::member(&self.members, place))
@@ -161,7 +160,7 @@ impl Ranked {
     /// that is `None`, nothing changes. This says whether the member is new.
     pub(crate) fn change(
         &mut self,
-        name: &Sought<'_>,
+        name: &[u8],
         change: impl FnOnce(Option<f64>) -> Option<f64>,
     ) -> bool {
         let hash = self.members.hash(name);
@@ -170,7 +169,7 @@ impl Ranked {
             return false;
         };
         let Some(place) = known else {
-            self.add_with(hash, name.to_name(), score);
+            self.add_with(hash, Name::new(name), score);
             return true;
         };
         let mut behind = Behind::member(&self.members, place);
@@ -198,7 +197,7 @@ impl Ranked {
         self.members.add(hash, (name, score));
     }
 
-    pub(crate) fn remove(&mut self, name: &Sought<'_>) -> bool {
+    pub(crate) fn remove(&mut self, name: &[u8]) -> bool {
         let hash = self.members.hash(name);
         let Some(place) = self.members.place_of(hash, name) else {
             return false;
@@ -278,8 +277,8 @@ mod tests {
                 .eq(expected_pairs().rev())
         );
         for (rank, (name, score)) in expected.iter().enumerate() {
-            assert_eq!(ranked.score(&sought(name)), Some(*score));
-            assert_eq!(ranked.rank(&sought(name)), Some(rank), "{name}");
+            assert_eq!(ranked.score(name.as_bytes()), Some(*score));
+            assert_eq!(ranked.rank(name.as_bytes()), Some(rank), "{name}");
         }
         let costs = ranked.range(0..len).map(|(name, _)| name.cost());
         assert_eq!(ranked.cost_of_names(), costs.sum());
@@ -318,7 +317,7 @@ mod tests {
                         };
                         let old = known.map(|at| expected[at].1);
                         let is_wanted = rng.gen_below(5) > 0;
-                        let is_new = ranked.change(&sought(&name), |score_before| {
+                        let is_new = ranked.change(name.as_bytes(), |score_before| {
                             assert_eq!(score_before, old);
                             is_wanted.then_some(score)
                         });
@@ -332,7 +331,7 @@ mod tests {
                             expected.insert(at, (name, score));
                         }
                     } else if rng.gen_below(2) == 0 {
-                        assert_eq!(ranked.remove(&sought(&name)), known.is_some());
+                        assert_eq!(ranked.remove(name.as_bytes()), known.is_some());
                         if let Some(at) = known {
                             expected.remove(at);
                         }
@@ -356,10 +355,7 @@ mod tests {
                 check(&ranked, &expected);
             }
             assert_eq!(ranked.remove_rank(0), None);
-            assert_eq!(
-                (ranked.score(&sought("1")), ranked.rank(&sought("1"))),
-                (None, None)
-            );
+            assert_eq!((ranked.score(b"1"), ranked.rank(b"1")), (None, None));
         }
     }
 

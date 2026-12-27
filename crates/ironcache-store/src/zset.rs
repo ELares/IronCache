@@ -16,8 +16,8 @@
 //! A score is never NaN: no command takes one, and a sum that would be one is not stored
 //! ([`IncrOutcome::Nan`]). 0 and -0 are the same score.
 
-use crate::members::{array_bytes, give_back, make_room};
-use crate::name::{Name, Sought};
+use crate::members::{FEW, array_bytes, give_back, make_room};
+use crate::name::{self, Name, Sought};
 use crate::ranked::Ranked;
 use ironcache_storage::{
     Encoding, EncodingThresholds, IncrOutcome, LexBound, ScoreBound, ZAddFlags, ZAddOutcome,
@@ -26,10 +26,6 @@ use ironcache_storage::{
 use std::cmp::Ordering;
 use std::iter;
 use std::ops::Range;
-
-/// A set that is no `listpack` is a list all the same with up to this many members. Going through them
-/// takes no longer than finding one in a table.
-const FEW: usize = 32;
 
 /// Which of two scores comes first.
 fn compare(one: f64, other: f64) -> Ordering {
@@ -190,9 +186,9 @@ impl ZSetVal {
         t: &EncodingThresholds,
         change: impl FnOnce(Option<f64>) -> Option<f64>,
     ) -> bool {
-        let name = Sought::from(member);
         let is_new = match &mut self.form {
             Form::List(list) => {
+                let name = Sought::from(member);
                 let known = list.iter().position(|(other, _)| *other == name);
                 let Some(score) = change(known.map(|at| list[at].1)) else {
                     return false;
@@ -209,10 +205,10 @@ impl ZSetVal {
                 list.insert(at, (name.to_name(), score));
                 known.is_none()
             }
-            Form::Ranked(ranked) => ranked.change(&name, change),
+            Form::Ranked(ranked) => ranked.change(member, change),
         };
         if is_new {
-            self.names += name.cost();
+            self.names += name::cost(member);
             self.is_large |= self.len() > t.zset_max_listpack_entries
                 || member.len() > t.zset_max_listpack_value;
             self.fit();
@@ -392,17 +388,19 @@ impl ZSetValue for ZSetVal {
     }
 
     fn score(&self, member: &[u8]) -> Option<f64> {
-        let name = Sought::from(member);
         match &self.form {
-            Form::List(list) => list.iter().find(|(other, _)| *other == name).map(|m| m.1),
-            Form::Ranked(ranked) => ranked.score(&name),
+            Form::List(list) => {
+                let name = Sought::from(member);
+                list.iter().find(|(other, _)| *other == name).map(|m| m.1)
+            }
+            Form::Ranked(ranked) => ranked.score(member),
         }
     }
 
     fn remove(&mut self, member: &[u8]) -> bool {
-        let name = Sought::from(member);
         let is_removed = match &mut self.form {
             Form::List(list) => {
+                let name = Sought::from(member);
                 let place = list.iter().position(|(other, _)| *other == name);
                 if let Some(at) = place {
                     list.remove(at);
@@ -410,10 +408,10 @@ impl ZSetValue for ZSetVal {
                 }
                 place.is_some()
             }
-            Form::Ranked(ranked) => ranked.remove(&name),
+            Form::Ranked(ranked) => ranked.remove(member),
         };
         if is_removed {
-            self.names -= name.cost();
+            self.names -= name::cost(member);
             self.fit();
         }
         is_removed
@@ -431,10 +429,12 @@ impl ZSetValue for ZSetVal {
     }
 
     fn rank(&self, member: &[u8], rev: bool) -> Option<usize> {
-        let name = Sought::from(member);
         let rank = match &self.form {
-            Form::List(list) => list.iter().position(|(other, _)| *other == name),
-            Form::Ranked(ranked) => ranked.rank(&name),
+            Form::List(list) => {
+                let name = Sought::from(member);
+                list.iter().position(|(other, _)| *other == name)
+            }
+            Form::Ranked(ranked) => ranked.rank(member),
         }?;
         Some(if rev { self.len() - 1 - rank } else { rank })
     }
@@ -955,9 +955,14 @@ mod tests {
         assert_eq!(set.bytes(), 2 * 32);
         let set = set_of(&[("a", 1.0), ("a name with 23 bytes...", 2.0)]);
         assert_eq!(set.bytes(), 2 * 32 + 32);
-        // It gives back what it does not need any more.
+        // With one member after the other, the room doubles.
         let mut set = ZSetVal::new();
-        for number in 0..100 {
+        for (number, room) in [1, 2, 4, 4, 8].into_iter().enumerate() {
+            set.put(format!("{number}").as_bytes(), 1.0, T);
+            assert_eq!(set.bytes(), room * 32);
+        }
+        // It gives back what it does not need any more.
+        for number in 5..100 {
             set.put(format!("{number}").as_bytes(), 1.0, T);
         }
         for number in 0..98 {

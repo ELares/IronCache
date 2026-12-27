@@ -64,3 +64,22 @@ their order, and each of its nodes knows how many members are below each child.*
 - 0 and -0 are the same score now. Members with them are in the order of their names, as in Redis.
 - The memory that a sorted set takes is counted exactly. It was an estimate that could be wrong by a tenth.
 - A sorted set can have at most 4,294,967,295 members.
+
+## Amendment (2026-12-27): sets and hashes have the same table
+
+Issue: #113. A large set or hash was a hash table of the usual kind, and each name and each value had an allocation of
+its own. When such a table is full, all of its entries move to one of twice the size at once. On the way to two million
+members, a hundred at a time, the longest command took 28 ms for a set and 42 ms for a hash, and nobody else on the
+shard was served meanwhile. With names and values of 10 bytes, each member of the set took 58 bytes and each field of
+the hash 116. Redis takes 48 and 64.
+
+**Now they are the same array with the same index, without a tree.** The row of a set is a name. That of a hash is a
+name and a value, which is in the row itself if it has up to 22 bytes. With up to 32 members there is no index here,
+either.
+
+- The longest of those commands takes 1.6 ms. Each member of the set takes 35 bytes, and each field of the hash 59.
+- To look for one member, to add, to change or to remove one takes about as long as before. With a million members it is
+  between 14 % less and 19 % more, everything included that the server does for a command.
+- The members are in no particular order, as in Redis, and no command sorts them any more. A reply with all of them
+  takes about 20 to 35 % less time.
+- Rejected: hashbrown's table with the rows in it. That saves the allocations of the names, but not the pauses.

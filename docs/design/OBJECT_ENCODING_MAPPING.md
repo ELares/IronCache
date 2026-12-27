@@ -23,8 +23,9 @@ it does not decide the representation.
 
 - The reported vocabulary is the eight Redis synthetic names the conformance
   suite asserts on [valkey-assert-encoding-vocab]: embstr, int, raw, listpack,
-  intset, hashtable, skiplist, quicklist. The mapping is a total function: each
-  internal representation maps to exactly one name, never two. Issue #40's
+  intset, hashtable, skiplist, quicklist, and `listpackex` for a hash with
+  deadlines of fields (Redis 7.4). The mapping is a total function: each value has
+  exactly one name, never two. Issue #40's
   acceptance table collapsed embstr/raw into a single bullet and left the
   embstr-vs-raw split as an open decision; this spec keeps both names, matching
   ENCODINGS.md, which reports out-of-line strings as the `raw`-class.
@@ -34,21 +35,22 @@ it does not decide the representation.
   variable-width header [redis-sds-header-variants] reports `raw`. The embstr/raw
   boundary is the inline-value threshold (#111), reported off the current
   representation, not recomputed from config.
-- Collection types: the small universal `pack` container (#113) reports
-  `listpack` for hash, list, set, and zset alike; the all-integer sorted-array
-  analog [redis-intset-layout] reports `intset`. The large hash and set report
-  `hashtable`, the large sorted set (#134) reports `skiplist`, and the chunked
-  list deque (#135) reports `quicklist`. The borrowed name `quicklist` describes
-  the chunked shape, not the 32-byte Redis node layout [redis-quicklist-node-32-bytes].
+- Collection types: a small hash, list, set or sorted set reports `listpack`,
+  and `listpackex` if it is a hash in which a field has a deadline. A set of
+  whole numbers, which is an array of them in order [redis-intset-layout],
+  reports `intset`. A large hash or set reports `hashtable`, a large sorted set
+  `skiplist`, and a large list `quicklist`. These are borrowed names: no node
+  looks like one of Redis [redis-quicklist-node-32-bytes].
 
-### Name derives from representation, not from thresholds
+### The name comes from what a value has been, not from the thresholds
 
-- The reported name is a pure function of the active internal representation, so
-  reconfiguring an ADR-0018 threshold (which changes WHEN a value converts) never
-  changes the name reported for a value that has not converted. Two keys of the
-  same logical type report different names exactly when their representations
-  differ (for example a 50-member zset listpack vs a 5000-member zset skiplist),
-  matching the oracle (ADR-0009).
+- A value converts at the moment when something is added that goes over a
+  threshold (ADR-0018), and hashes, sets and sorted sets never convert back.
+  So another threshold never changes the name of a value that is there, and two
+  keys with the same members can report different names, as in Redis (ADR-0009).
+- A hash, set or sorted set remembers that it has converted. What it is made of
+  is another question: a `hashtable` or `skiplist` with a few members is a list
+  of them, as a `listpack` is (COLLECTIONS.md).
 
 ### DEBUG OBJECT field synthesis
 
@@ -82,9 +84,8 @@ it does not decide the representation.
 
 ## Acceptance and test hooks
 
-- Every internal representation maps to exactly one name from {embstr, int, raw,
-  listpack, intset, hashtable, skiplist, quicklist} (a documented total-function
-  table, unit-tested for totality).
+- Every value has exactly one name from {embstr, int, raw, listpack, listpackex,
+  intset, hashtable, skiplist, quicklist}.
 - OBJECT ENCODING and DEBUG OBJECT agree on the name for the same key, and the
   name does not change when only thresholds are reconfigured (property test).
 - assert_encoding passes against IronCache across the size ladder and at every

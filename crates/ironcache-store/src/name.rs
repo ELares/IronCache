@@ -20,8 +20,17 @@ pub(crate) enum Name<L = Box<[u8]>> {
     Long(L),
 }
 
-/// A name that somebody looks for.
+/// A name that somebody compares with many others.
 pub(crate) type Sought<'a> = Name<&'a [u8]>;
+
+/// What a name costs in the memory of a collection, besides the place where it is.
+pub(crate) fn cost(name: &[u8]) -> usize {
+    if name.len() <= SHORT {
+        0
+    } else {
+        allocated_size(name.len())
+    }
+}
 
 impl<'a> From<&'a [u8]> for Sought<'a> {
     fn from(name: &'a [u8]) -> Self {
@@ -37,6 +46,12 @@ impl<'a> From<&'a [u8]> for Sought<'a> {
     }
 }
 
+impl Name {
+    pub(crate) fn new(name: &[u8]) -> Self {
+        Sought::from(name).to_name()
+    }
+}
+
 impl Sought<'_> {
     /// The name with its own memory.
     pub(crate) fn to_name(&self) -> Name {
@@ -48,12 +63,9 @@ impl Sought<'_> {
 }
 
 impl<L: Deref<Target = [u8]>> Name<L> {
-    /// What it costs in the memory of a collection, besides the place where it is.
+    /// What it costs ([`cost`]).
     pub(crate) fn cost(&self) -> usize {
-        match self {
-            Name::Short(_) => 0,
-            Name::Long(name) => allocated_size(name.len()),
-        }
+        cost(self)
     }
 
     /// Which of the two comes first: the one with the lower byte where they differ, or the shorter one.
