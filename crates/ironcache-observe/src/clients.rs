@@ -496,14 +496,23 @@ impl Nudges {
     }
 }
 
-/// A `CLIENT PAUSE` in force.
+/// A `CLIENT PAUSE` or a [`Hold`] in force.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pause {
-    /// How much longer it takes, in milliseconds.
+    /// How much longer it takes, in milliseconds. Nobody knows that of a [`Hold`]: then it is the greatest number.
     pub left_ms: u64,
     /// Whether it holds up writes only. If not, it holds up all commands.
     pub writes_only: bool,
 }
+
+/// This is about [`ClientRegistry::pause`]: the `CLIENT PAUSE` there is only about writes.
+const WRITES_ONLY: u64 = 1;
+/// There is a [`Hold`]. It is about writes at least.
+const HOLDS_WRITES: u64 = 2;
+/// It is about all commands.
+const HOLDS_ALL: u64 = 4;
+/// The time comes above these bits.
+const TIME: u32 = 3;
 
 /// All clients of the node.
 #[derive(Debug, Default)]
@@ -512,7 +521,7 @@ pub struct ClientRegistry {
     /// The number of the latest client, whichever shard it is on.
     latest_id: AtomicU64,
     /// Until when `CLIENT PAUSE` holds up commands, in milliseconds of the monotonic clock. That is
-    /// shifted by one bit, and the lowest bit says whether it is only about writes. 0 without a pause.
+    /// shifted by [`TIME`] bits, and those below say what this is about. 0 if nothing is held up.
     /// It is one figure, so that nobody finds the end of one pause with the kind of another.
     pause: AtomicU64,
 }
@@ -584,53 +593,93 @@ impl ClientRegistry {
     /// this can only add to a pause that is in force: neither does it end earlier, nor does it let
     /// through what it has held up so far.
     pub fn pause(&self, now_ms: u64, ms: u64, writes_only: bool) {
-        let until_ms = now_ms.saturating_add(ms).min(u64::MAX >> 1);
+        let until_ms = now_ms.saturating_add(ms).min(u64::MAX >> TIME);
         let add = |earlier: u64| {
-            let (earlier_until_ms, earlier_writes_only) = (earlier >> 1, earlier & 1 == 1);
+            let earlier_until_ms = earlier >> TIME;
+            let earlier_writes_only = earlier & WRITES_ONLY != 0;
             let (until_ms, writes_only) = if earlier_until_ms > now_ms {
                 let writes_only = writes_only && earlier_writes_only;
                 (until_ms.max(earlier_until_ms), writes_only)
             } else {
                 (until_ms, writes_only)
             };
-            Some((until_ms << 1) | u64::from(writes_only))
+            let kind = if writes_only { WRITES_ONLY } else { 0 };
+            let hold = earlier & (HOLDS_WRITES | HOLDS_ALL);
+            Some((until_ms << TIME) | hold | kind)
         };
         let _ = self
             .pause
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
     }
 
-    /// `CLIENT UNPAUSE`: let everybody go on.
+    /// `CLIENT UNPAUSE`: let everybody go on, unless there is a [`Hold`].
     pub fn unpause(&self) {
-        if self.pause.swap(0, Ordering::Relaxed) != 0 {
+        let hold = HOLDS_WRITES | HOLDS_ALL;
+        if self.pause.fetch_and(hold, Ordering::Relaxed) & !hold != 0 {
             self.nudge_all();
         }
+    }
+
+    /// Hold up all writes until the [`Hold`] is gone. `None`: somebody does that already.
+    ///
+    /// As with a `CLIENT PAUSE`, commands that have begun go on.
+    pub fn hold_writes(&self) -> Option<Hold<'_>> {
+        let before = self.pause.fetch_or(HOLDS_WRITES, Ordering::Relaxed);
+        (before & HOLDS_WRITES == 0).then(|| Hold { clients: self })
     }
 
     /// The pause that is in force, if there is one. Without one this is a single load, and the clock is
     /// not read.
     pub fn paused(&self, now_ms: impl FnOnce() -> u64) -> Option<Pause> {
-        let pause = self.pause.load(Ordering::Relaxed);
+        // Whoever finds that a hold is over also finds what was done before its end.
+        let pause = self.pause.load(Ordering::Acquire);
         if pause == 0 {
             return None;
         }
-        let left_ms = (pause >> 1).saturating_sub(now_ms());
-        if left_ms == 0 {
-            // It is over. The next command does not have to look at the clock any more.
+        let (holds_writes, holds_all) = (pause & HOLDS_WRITES != 0, pause & HOLDS_ALL != 0);
+        let left_ms = (pause >> TIME).saturating_sub(now_ms());
+        let is_over = left_ms == 0;
+        if is_over && !holds_writes {
+            // The next command does not have to look at the clock any more.
             let _ = self
                 .pause
                 .compare_exchange(pause, 0, Ordering::Relaxed, Ordering::Relaxed);
             return None;
         }
-        let writes_only = pause & 1 == 1;
+        let writes_only = !holds_all && (is_over || pause & WRITES_ONLY != 0);
+        // If a hold is only about writes, a pause of everything comes first, and whoever has waited for that looks again.
+        let is_hold = holds_all || holds_writes && writes_only;
         Some(Pause {
-            left_ms,
+            left_ms: if is_hold { u64::MAX } else { left_ms },
             writes_only,
         })
     }
 
     fn clients(&self) -> MutexGuard<'_, BTreeMap<u64, Arc<ClientHandle>>> {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The server holds up commands for a reason of its own ([`ClientRegistry::hold_writes`]), until this is gone. For clients
+/// it is like a `CLIENT PAUSE`, but it has nothing to do with one that somebody else has asked for: neither of them ends
+/// the other one.
+#[derive(Debug)]
+pub struct Hold<'a> {
+    clients: &'a ClientRegistry,
+}
+
+impl Hold<'_> {
+    /// From now on it holds up all commands, and not only writes.
+    pub fn hold_all(&self) {
+        self.clients.pause.fetch_or(HOLDS_ALL, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        let hold = HOLDS_WRITES | HOLDS_ALL;
+        self.clients.pause.fetch_and(!hold, Ordering::Release);
+        self.clients.nudge_all();
     }
 }
 
@@ -911,7 +960,7 @@ mod tests {
         registry.pause(3000, 0, false);
         assert_eq!(at(3000), None);
         registry.pause(4000, u64::MAX, true);
-        assert!(at(u64::MAX >> 2).is_some_and(|pause| pause.writes_only));
+        assert!(at(u64::MAX >> 4).is_some_and(|pause| pause.writes_only));
     }
 
     #[test]
@@ -930,5 +979,47 @@ mod tests {
         // That one is over, so the next one begins from scratch.
         registry.pause(2200, 100, true);
         assert_eq!(left(at(2200)), Some((100, true)));
+    }
+
+    #[test]
+    fn neither_a_hold_nor_a_pause_ends_the_other_one() {
+        const FOR_NOW: u64 = u64::MAX;
+        let registry = ClientRegistry::new();
+        let client = connect(&registry, "1.1.1.1:1");
+        let mut nudges = Nudges::of(&client);
+        let mut was_nudged = || {
+            let mut context = Context::from_waker(Waker::noop());
+            is_ready(pin!(nudges.wait()), &mut context)
+        };
+        let at = |now_ms| {
+            let pause = registry.paused(move || now_ms);
+            pause.map(|pause| (pause.left_ms, pause.writes_only))
+        };
+
+        let hold = registry.hold_writes().unwrap();
+        assert!(registry.hold_writes().is_none(), "one at a time");
+        assert_eq!(at(1000), Some((FOR_NOW, true)));
+        registry.unpause();
+        assert_eq!(at(1000), Some((FOR_NOW, true)));
+        assert!(!was_nudged(), "nobody can go on");
+
+        registry.pause(1000, 500, false);
+        assert_eq!(at(1200), Some((300, false)));
+        assert_eq!(at(1500), Some((FOR_NOW, true)));
+        registry.pause(2000, 500, true);
+        assert_eq!(at(2100), Some((FOR_NOW, true)));
+        hold.hold_all();
+        assert_eq!(at(2100), Some((FOR_NOW, false)));
+        registry.unpause();
+        assert!(was_nudged());
+        assert_eq!(at(2100), Some((FOR_NOW, false)));
+
+        registry.pause(2200, 500, true);
+        drop(hold);
+        assert!(was_nudged());
+        assert_eq!(at(2300), Some((400, true)));
+        assert_eq!(at(2700), None);
+        let _hold = registry.hold_writes().unwrap();
+        assert_eq!(at(2700), Some((FOR_NOW, true)), "only writes again");
     }
 }

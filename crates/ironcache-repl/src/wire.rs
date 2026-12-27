@@ -22,16 +22,16 @@
 //! shard at one moment. If there is nothing new, there is an empty unit every second, so that both know that
 //! the other one is alive. During a long unit the target says once in a while where it is.
 //!
-//! **Questions.** A node may also want no copy, but only to know something. Then it sends [`Preamble::QUESTION`],
+//! **Questions.** A node may also want no copy, but something else. Then it sends [`Preamble::QUESTION`],
 //! which is for no shard, and a [`Question`] in place of the [`Hello`]. The connection is over with the answer
-//! ([`Has`]).
+//! ([`Has`], [`Objection`]).
 //!
 //! Numbers are little-endian. A key is its length as a u32 and then its bytes. A record is what a snapshot has
 //! for a key, too ([`crate::kvcodec`]).
 //!
 //! **Another version.** The preamble has the newest version that the target understands, the answer has the one
-//! that the source goes on with, which is the older one of both. A [`Hello`], an [`Answer`], a [`Question`] and a
-//! [`Has`] begin with their length, and a later version may add something at the end of them. Everything else in
+//! that the source goes on with, which is the older one of both. A [`Hello`], an [`Answer`], a [`Question`] and the
+//! answers to one begin with their length, and a later version may add something at the end of them. Everything else in
 //! this table can only change with [`VERSION`].
 
 use std::io::{self, Write};
@@ -47,7 +47,7 @@ pub const VERSION: u16 = 1;
 /// What a [`Preamble`] begins with.
 const GREETING: [u8; 4] = *b"ICRP";
 
-/// No [`Hello`], [`Answer`], [`Question`] or [`Has`] is longer than this.
+/// No [`Hello`], [`Answer`] or [`Question`] is longer than this, and no answer to one.
 pub const LONGEST_BLOCK: u32 = 64 * 1024;
 
 /// The number of slots of a cluster.
@@ -65,6 +65,7 @@ const ACK: u8 = 1;
 
 // The kinds of questions.
 const COPY_OF: u8 = 1;
+const HAND_OVER: u8 = 2;
 
 /// How the target begins a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,22 +311,28 @@ impl Answer {
     }
 }
 
-/// What a node wants to know from another one.
+/// What a node wants to know from another one, or wants it to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Question {
     /// How much does it have of the node with this id? [`Has`] is the answer.
     CopyOf(String),
+    /// Will it give its place to this replica of it, as soon as that one has everything? If not, [`Objection`] is the
+    /// answer. If it does, the replica hears that from the cluster, and closes the connection when it serves clients. If
+    /// it closes the connection earlier, it does not want that any more.
+    HandOver(String),
 }
 
 impl Question {
     /// What it looks like, with its length in front of it.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        block(|out| match self {
-            Question::CopyOf(node) => {
-                out.push(COPY_OF);
-                put_string(out, node.as_bytes());
-            }
+        let (kind, node) = match self {
+            Question::CopyOf(node) => (COPY_OF, node),
+            Question::HandOver(node) => (HAND_OVER, node),
+        };
+        block(|out| {
+            out.push(kind);
+            put_string(out, node.as_bytes());
         })
     }
 
@@ -335,6 +342,7 @@ impl Question {
         let source = &mut bytes;
         match source.take_u8()? {
             COPY_OF => Some(Question::CopyOf(take_text(source)?)),
+            HAND_OVER => Some(Question::HandOver(take_text(source)?)),
             _ => None,
         }
     }
@@ -367,6 +375,24 @@ impl Has {
         }
         let (run, position) = (source.take_u64()?, source.take_u64()?);
         Some(Has(Some(Point { run, position })))
+    }
+}
+
+/// Why a node does not do what another one wants ([`Question::HandOver`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Objection(pub String);
+
+impl Objection {
+    /// What it looks like, with its length in front of it.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        block(|out| put_string(out, self.0.as_bytes()))
+    }
+
+    /// The same without the length. `None`: this is something else.
+    #[must_use]
+    pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
+        take_text(&mut bytes).map(Objection)
     }
 }
 
@@ -683,14 +709,16 @@ mod tests {
 
     #[test]
     fn questions_and_their_answers_come_through() {
-        let question = Question::CopyOf("0123456789abcdef".to_owned());
-        let bytes = question.to_bytes();
-        let block = &bytes[4..];
-        assert_eq!(Question::from_bytes(block), Some(question));
-        for len in 0..block.len() {
-            assert_eq!(Question::from_bytes(&block[..len]), None, "{len}");
+        let id = || "0123456789abcdef".to_owned();
+        for question in [Question::CopyOf(id()), Question::HandOver(id())] {
+            let bytes = question.to_bytes();
+            let block = &bytes[4..];
+            assert_eq!(Question::from_bytes(block), Some(question));
+            for len in 0..block.len() {
+                assert_eq!(Question::from_bytes(&block[..len]), None, "{len}");
+            }
         }
-        assert_eq!(Question::from_bytes(b"\x02what is this?"), None);
+        assert_eq!(Question::from_bytes(b"\x03what is this?"), None);
 
         let (run, position) = (1 << 60, 5);
         for has in [Has(None), Has(Some(Point { run, position }))] {
@@ -700,6 +728,14 @@ mod tests {
             for len in 0..block.len() {
                 assert_eq!(Has::from_bytes(&block[..len]), None, "{len}");
             }
+        }
+
+        let objection = Objection("it has changed its mind".to_owned());
+        let bytes = objection.to_bytes();
+        let block = &bytes[4..];
+        assert_eq!(Objection::from_bytes(block), Some(objection));
+        for len in 0..block.len() {
+            assert_eq!(Objection::from_bytes(&block[..len]), None, "{len}");
         }
     }
 

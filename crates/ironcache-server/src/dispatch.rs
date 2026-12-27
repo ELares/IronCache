@@ -262,11 +262,35 @@ impl ServerContext {
     }
 
     /// Whether another node may have the slots of this one by now without its knowledge: it has replicas, and no contact
-    /// with the majority of the cluster ([`ironcache_raft_net::RaftHandle::is_cut_off`]).
+    /// with the majority of the cluster ([`RaftHandle::is_cut_off`](ironcache_raft_net::RaftHandle::is_cut_off)). Or it
+    /// has just handed over everything itself ([`Replication::hand_over`](ironcache_repl::status::Replication::hand_over)).
     ///
     /// Whoever acts on it must not wait for anything in between. The slots have to be looked at after this, not before.
     #[must_use]
     pub fn is_cut_off(&self) -> bool {
+        self.has_no_contact() || self.has_successor()
+    }
+
+    /// Whether something may be lost of what this node has written in the role with this number
+    /// ([`SlotMap::role_number`]): another node has its place now, or may have it without its knowledge. But nothing is, if
+    /// that is the one to which it has handed over everything.
+    #[must_use]
+    pub fn may_have_lost(&self, role: u64) -> bool {
+        // Once it is in contact again, it has heard of what the others have decided. So the role comes last.
+        if self.has_no_contact() {
+            return true;
+        }
+        if self.role_number() == Some(role) {
+            return false;
+        }
+        let primary = self.cluster.as_ref().and_then(|map| map.my_primary());
+        let replication = self.replication.as_ref();
+        let successor = replication.and_then(|replication| replication.successor(role));
+        successor.is_none_or(|successor| primary.is_none_or(|its| *its.id != *successor))
+    }
+
+    /// Whether this node has something to lose, and can't hear of it.
+    fn has_no_contact(&self) -> bool {
         let (Some(map), Some(raft)) = (&self.cluster, &self.raft) else {
             return false;
         };
@@ -274,12 +298,11 @@ impl ServerContext {
         (map.is_replica() || map.is_copied()) && raft.is_cut_off()
     }
 
-    /// Whether this node certainly has the same role as when that had this number ([`SlotMap::role_number`]). `false` if
-    /// another node may have its place by now without its knowledge.
-    #[must_use]
-    pub fn still_has_role(&self, number: u64) -> bool {
-        // Once it is in contact again, it has heard of what the others have decided. So the role comes last.
-        !self.is_cut_off() && self.role_number() == Some(number)
+    fn has_successor(&self) -> bool {
+        let (Some(map), Some(replication)) = (&self.cluster, &self.replication) else {
+            return false;
+        };
+        map.is_copied() && replication.successor(map.role_number()).is_some()
     }
 
     /// Which shard of this node has which keys. A node of a cluster has only some of the slots, so its shards

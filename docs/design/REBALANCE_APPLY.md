@@ -37,8 +37,8 @@ sections below are SUPERSEDED by this correction and kept only for the record.
 `#371` asks for an operator-triggered, epoch-checked failover AND a planned rebalance
 that can be dry-run and then APPLIED. Delivered so far:
 
-- Failover: `CLUSTER FAILOVER` proposes a committed `FailOver`, gated on the same
-  in-sync check the auto path uses (#443).
+- Failover: `CLUSTER FAILOVER` on a replica that has a current copy (#443). Its primary hands over its
+  place (ADR-0042).
 - Rebalance PLAN / DRYRUN: `CLUSTER REBALANCE [DRYRUN]` + `SlotMap::rebalance_plan`
   (pure, conservation-preserving per-node target counts) (#444), surfaced in the console
   (#445 / #446).

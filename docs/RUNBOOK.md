@@ -338,6 +338,9 @@ leading token, so the spelling is fixed. The catalog lives in
 | `-NOREPLICAS Not enough good replicas to write.` | Fewer replicas than `min-replicas-to-write` have a recent copy. | `INFO replication`: `connected_slaves`, and `state` and `lag` of each. A replica is away, has not copied everything yet, or its copy is older than `min-replicas-max-lag` seconds; recover it or relax the guard. |
 | `-READONLY You can't write against a read only replica.` | A command for the whole database, such as `FLUSHALL`, was sent to a replica. | Send it to the primary (`INFO replication`, `master_host`). |
 | `-ERR CLUSTER FAILOVER refused: this replica is not in sync: <what it has>. ...` | A replica that lacks something does not take the place of its primary, since that would be lost. | Wait for `master_link_status:up` in its `INFO replication`. If the primary is gone, see [A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place). |
+| `-ERR CLUSTER FAILOVER refused: the primary does not answer: <why>. ...` | Only the primary can see to it that nothing is lost, and the replica can't reach it (port + 20000). | If it is there, look at the network between the two, and at the log of the replica. If it is gone, see [A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place). |
+| `-ERR CLUSTER FAILOVER refused by the primary: <why>` | The primary keeps its place, and goes on as before. The reason is in its log, too. | `the replica has not caught up within 5s`: it is too slow for what clients write, or takes nothing at the moment. Try again later. The other reasons say what to wait for. |
+| `-CLUSTERDOWN The primary was asked to hand over, but it is not certain yet what has come of that. ...` | The connection with the primary broke at that moment, or the nodes have not agreed yet. | The replica may still get the place, so look at `CLUSTER NODES` before you try again. |
 | `-ERR This instance has cluster support disabled` | A CLUSTER mutator (MEET/ADDSLOTS/SETSLOT/...) was run on a `cluster-enabled no` node. | Expected on a standalone node; the CLUSTER introspection verbs still work. |
 
 ### Internal degradation
@@ -536,6 +539,16 @@ indexed below with the file that emits them. Message text is verbatim.
   between these two seems to be broken` (the same fields) -> the replica can't reach the port of its primary + 20000, or
   is cut off from it in some other way. Clients notice nothing, but the copy gets older and older, and what is not in it
   is lost if the primary fails now. So look at the network between the two.
+- INFO `ironcache: a replica is to have the place of this node, which holds up its clients until then` (field `replica`) ->
+  somebody has sent `CLUSTER FAILOVER` to that replica. What comes next is one of these:
+  - INFO `ironcache: a replica has the place of this node now, and has everything` -> it has worked, usually after some
+    milliseconds. This node is a replica now.
+  - INFO `ironcache: a replica does not get the place of this node` (field `why`), or `ironcache: a replica does not want the
+    place of this node any more` -> this node keeps its place, and its clients go on. If these lines come alone, nobody had
+    to wait. Only if `why` is `the cluster has changed in the meantime`, look at `CLUSTER NODES`.
+  - WARN `ironcache: a replica was to have the place of this node, but the others do not say whether they agree. Until they
+    do, this node refuses all commands about its keys` -> clients get `-CLUSTERDOWN The cluster is down`. The cluster has
+    lost its majority or its leader at that moment, see [Lost raft quorum](#lost-raft-quorum-no-leader).
 - WARN `ironcache: somebody wants this replica to take the place of its primary, whatever it lacks (CLUSTER FAILOVER
   FORCE)` (fields `primary`; `has`: what it goes on with) -> somebody has sent this command. Everything else is lost.
 - WARN `ironcache: this primary has no contact with the majority of the cluster, so it refuses all commands about its
@@ -700,8 +713,8 @@ Symptom: clients see constant `-MOVED <slot> <ip:port>` redirects and throughput
 4. If a slot is unowned you will see `-CLUSTERDOWN Hash slot not served` -- the map has a
    gap, or the node has just started and does not know the map yet.
 5. `-CLUSTERDOWN The cluster is down` comes from a primary with replicas that does not hear from
-   the majority of the nodes: see the next section. For a moment it also comes from one that is
-   just being replaced.
+   the majority of the nodes: see [Lost raft quorum](#lost-raft-quorum-no-leader). For a moment it also comes from one that
+   is just being replaced after a failure, or that has just become a primary.
 
 ### A primary is gone, and no replica takes its place
 Symptom: clients can't reach the owner of some slots. `CLUSTER NODES` on the others still names it with these slots, although
@@ -712,7 +725,8 @@ it has been away for longer than its `failover_timeout_secs`, and has replicas.
 3. A replica takes over by itself if it had a complete copy when the primary went away. (With `replica_max_lag`, it must not
    lack more changes than that, either.) So it does not if it was started again since then, or if it had not copied
    everything yet.
-4. Send `CLUSTER FAILOVER` to each of its replicas. The error says what that one has:
+4. Send `CLUSTER FAILOVER` to each of its replicas. It is refused as long as the primary is gone, and the error says what
+   that replica has:
    - `it last had everything <n> seconds ago`: take the one with the smallest number.
    - `it has had no connection with its primary yet, and only has what was here before`: that is its own last snapshot, if
      it has a `data_dir`. `LASTSAVE` says when that was, and `DBSIZE` how many keys are there.

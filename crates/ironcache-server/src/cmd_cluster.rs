@@ -1084,7 +1084,7 @@ fn cluster_help() -> Value {
         "REPLICATE <node-id> <slot> [<slot> ...]",
         "    Make <node-id> a replica of the node that owns these slots.",
         "FAILOVER [FORCE]",
-        "    Let this replica take the place of its primary. FORCE: also if it lacks something (raft mode).",
+        "    Let this replica take the place of its primary, which hands over everything. FORCE: without asking it (raft mode).",
         "ADDSLOTS <slot> [<slot> ...]",
         "    Assign the named slots to this node.",
         "ADDSLOTSRANGE <start> <end> [<start> <end> ...]",

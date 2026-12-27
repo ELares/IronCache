@@ -20,8 +20,8 @@ use tokio::time::sleep;
 use super::{LOOK, Shard, source};
 use crate::blocking;
 
-/// A primary only gives up on the others after this time. When somebody asks for a failover, it is cut off for a moment
-/// as well, and then the last changes are still on their way to the replica.
+/// A primary only gives up on the others after this time. When a replica gets its place, it is cut off for a moment as well,
+/// and if that one has not asked it before, the last changes are still on their way.
 const CERTAIN: Duration = Duration::from_secs(1);
 
 /// Do that on this shard, as long as the server runs.

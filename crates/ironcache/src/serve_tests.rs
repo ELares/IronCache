@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
-use crate::coordinator::{Inbox, ShardReply, ShardWork};
-use crate::test_shard::{on_a_shard, run, until};
+use crate::coordinator::{ShardReply, ShardWork};
+use crate::test_shard::{connect_to, on_a_shard, run, until};
 use crate::test_support::{
-    PRIMARY, REPLICA, context_of, link_to_primary, one_of_two, one_of_two_with_raft,
+    PRIMARY, REPLICA, context_of, link_to_primary, one_of_two, one_of_two_at, one_of_two_with_raft,
 };
 use ironcache_env::{Clock, Env, Rng};
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication};
-use ironcache_runtime::tls::ClientStream;
 use ironcache_runtime::{ShardId, TokioRuntime};
 use ironcache_server::{CounterDeltas, Value};
 use ironcache_storage::{ExpireWrite, NewValue, Store};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
 
 /// The per-shard handles that the steps of the background task work on.
 type TimerFixtures = (
@@ -1380,76 +1378,84 @@ fn complete(ctx: &ServerContext, link: &Link) {
 }
 
 /// What `CLUSTER FAILOVER` with these words says to the node of `ctx`.
-fn failover_error(ctx: &ServerContext, words: &[&'static str]) -> String {
+async fn failover_error(ctx: &ServerContext, words: &[&'static str]) -> String {
     let words: Vec<_> = words.iter().map(|&word| bytes::Bytes::from(word)).collect();
-    build_failover(ctx, &words).unwrap_err().line()
+    build_failover(ctx, &words).await.unwrap_err().line()
 }
 
 #[test]
 fn nobody_takes_over_without_a_majority() {
-    let ctx = one_of_two(REPLICA);
-    let link = link_to_primary(&ctx);
-    complete(&ctx, &link);
-    for word in ["TAKEOVER", "takeover"] {
-        let error = failover_error(&ctx, &[word]);
-        assert!(error.contains("TAKEOVER is not supported"), "{error}");
-    }
-    for words in [&["NOW"][..], &["FORCE", "TAKEOVER"]] {
-        assert_eq!(failover_error(&ctx, words), "-ERR syntax error");
-    }
+    on_a_shard(one_of_two(REPLICA), |ctx| async move {
+        let link = link_to_primary(&ctx);
+        complete(&ctx, &link);
+        for word in ["TAKEOVER", "takeover"] {
+            let error = failover_error(&ctx, &[word]).await;
+            assert!(error.contains("TAKEOVER is not supported"), "{error}");
+        }
+        for words in [&["NOW"][..], &["FORCE", "TAKEOVER"]] {
+            assert_eq!(failover_error(&ctx, words).await, "-ERR syntax error");
+        }
+    });
 }
 
-/// A replica that lacks something does not take the place of its primary: that would be lost. If the primary is gone,
-/// somebody may want that all the same.
+/// A replica that lacks something does not take the place of its primary: that would be lost. And if it lacks nothing, only
+/// the primary can see to it that this stays so. If that one is gone, somebody may want it all the same.
 #[test]
-fn a_replica_takes_over_if_it_has_everything_or_by_force() {
-    let ctx = one_of_two(REPLICA);
-    let map = ctx.cluster.as_ref().unwrap();
-    let take_over = || ironcache_raft::ConfigCmd::FailOver {
-        from: PRIMARY.to_owned(),
-        to: REPLICA.to_owned(),
-        run: map.run_of(PRIMARY),
-        on_its_own: false,
-    };
-    let by_force = || {
-        for word in ["FORCE", "force"] {
-            let word = bytes::Bytes::from(word);
-            assert_eq!(build_failover(&ctx, &[word]).unwrap(), [take_over()]);
-        }
-    };
-    let is_refused = |has: &str| {
-        let error = failover_error(&ctx, &[]);
-        let begin = format!("-ERR CLUSTER FAILOVER refused: this replica is not in sync: {has}");
-        assert!(error.starts_with(&begin), "{error}");
-        assert!(error.contains("CLUSTER FAILOVER FORCE"), "{error}");
-        by_force();
-    };
-    is_refused("it has had no connection with its primary yet, and only has what was here before.");
-    let link = link_to_primary(&ctx);
-    is_refused("it has only got a part of what its primary has.");
-    complete(&ctx, &link);
-    for run in [None, Some(5)] {
-        if let Some(run) = run {
-            map.serves(PRIMARY, run, 5000).unwrap();
-        }
-        assert_eq!(map.run_of(PRIMARY), run);
-        assert_eq!(build_failover(&ctx, &[]).unwrap(), [take_over()]);
-        by_force();
-    }
-    link.begin();
-    is_refused("it has only got a part of what its primary has.");
-    complete(&ctx, &link);
-    drop(link);
-    is_refused("it last had everything 0 seconds ago.");
+fn a_replica_takes_over_with_its_primary_or_by_force() {
+    // Nobody listens there.
+    let port = ironcache_runtime::test_ports::port_for_node();
+    on_a_shard(
+        one_of_two_at("127.0.0.1", port, REPLICA),
+        |ctx| async move {
+            let map = ctx.cluster.as_ref().unwrap();
+            let is_refused = async |why: &str| {
+                let error = failover_error(&ctx, &[]).await;
+                let begin = format!("-ERR CLUSTER FAILOVER refused: {why}");
+                assert!(error.starts_with(&begin), "{error}");
+                assert!(error.contains("CLUSTER FAILOVER FORCE"), "{error}");
+                for word in ["FORCE", "force"] {
+                    let word = bytes::Bytes::from(word);
+                    let take_over = ironcache_raft::ConfigCmd::FailOver {
+                        from: PRIMARY.to_owned(),
+                        to: REPLICA.to_owned(),
+                        run: map.run_of(PRIMARY),
+                        on_its_own: false,
+                    };
+                    assert_eq!(build_failover(&ctx, &[word]).await.unwrap(), [take_over]);
+                }
+            };
+            let is_new = "this replica is not in sync: it has had no connection with its primary yet, and only has what was \
+                      here before.";
+            is_refused(is_new).await;
+            let link = link_to_primary(&ctx);
+            let has_a_part =
+                "this replica is not in sync: it has only got a part of what its primary has.";
+            is_refused(has_a_part).await;
+            complete(&ctx, &link);
+            for run in [None, Some(5)] {
+                if let Some(run) = run {
+                    map.serves(PRIMARY, run, 5000).unwrap();
+                }
+                assert_eq!(map.run_of(PRIMARY), run);
+                is_refused("the primary does not answer: ").await;
+            }
+            link.begin();
+            is_refused(has_a_part).await;
+            complete(&ctx, &link);
+            drop(link);
+            is_refused("this replica is not in sync: it last had everything 0 seconds ago.").await;
+        },
+    );
 }
 
 #[test]
 fn a_primary_has_nobody_to_take_over_from() {
-    let primary = guardrail_ctx(0, 1);
-    let expected = "-ERR You should send CLUSTER FAILOVER to a replica";
-    for words in [&[][..], &["FORCE"], &["TAKEOVER"]] {
-        assert_eq!(failover_error(&primary, words), expected);
-    }
+    on_a_shard(guardrail_ctx(0, 1), |primary| async move {
+        let expected = "-ERR You should send CLUSTER FAILOVER to a replica";
+        for words in [&[][..], &["FORCE"], &["TAKEOVER"]] {
+            assert_eq!(failover_error(&primary, words).await, expected);
+        }
+    });
 }
 
 #[test]
@@ -1980,20 +1986,6 @@ fn in_multi_non_migrating_slot_is_byte_identical_to_pre_fix() {
     }
 }
 
-/// A client of the shard `home`, and the task that serves it.
-async fn connect_to(
-    ctx: &ServerContext,
-    inbox: &Inbox,
-    home: ShardId,
-) -> (TokioTcpStream, tokio::task::JoinHandle<()>) {
-    let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = TokioTcpStream::connect(listener.local_addr().unwrap()).await;
-    let stream = ClientStream::plain(listener.accept().await.unwrap().0);
-    let (proto, stop) = (ProtoVersion::Resp2, Arc::default());
-    let serving = serve_connection(stream, home, ctx.clone(), proto, inbox.clone(), None, stop);
-    (client.unwrap(), tokio::task::spawn_local(serving))
-}
-
 /// What a client is sent for `commands`, up to the reply to a `PING` that it sends afterwards. Or it is cut off before
 /// that.
 ///
@@ -2044,6 +2036,18 @@ fn is_sent(
     told.recv().unwrap()
 }
 
+/// [`REPLICA`] has the place of [`PRIMARY`] now.
+fn replace(ctx: &ServerContext) {
+    let map = ctx.cluster.as_ref().unwrap();
+    map.fail_over(PRIMARY, REPLICA, None).unwrap();
+}
+
+/// The node of `ctx` has handed over everything to the replica with this id.
+fn hand_over(ctx: &ServerContext, to: &str) {
+    let role = ctx.role_number().unwrap();
+    ctx.replication.as_ref().unwrap().hand_over(role, to);
+}
+
 /// If a machine stands still for a while, another node can have its place when it goes on, without the last writes.
 #[test]
 fn nobody_hears_of_a_write_that_may_be_lost_by_then() {
@@ -2051,10 +2055,7 @@ fn nobody_hears_of_a_write_that_may_be_lost_by_then() {
     let cut_off = |_: &ServerContext, raft: &ironcache_server::RaftHandle| {
         raft.cut_off_for_test(true);
     };
-    let replaced = |ctx: &ServerContext, _: &ironcache_server::RaftHandle| {
-        let map = ctx.cluster.as_ref().unwrap();
-        map.fail_over(PRIMARY, REPLICA, None).unwrap();
-    };
+    let replaced = |ctx: &ServerContext, _: &ironcache_server::RaftHandle| replace(ctx);
     let (ok, nil) = (Some(Value::ok()), Some(Value::Null));
     let down = ironcache_server::ErrorReply::clusterdown("The cluster is down");
     let error = Some(Value::error(down));
@@ -2065,6 +2066,23 @@ fn nobody_hears_of_a_write_that_may_be_lost_by_then() {
     let waits = "BLPOP b 0\r\n";
     let element = "*2\r\n$1\r\nb\r\n$1\r\n1\r\n+PONG\r\n";
     assert_eq!(is_sent(waits, nothing, None), element);
+    // The other node has everything if this one has given it the place itself.
+    let has_given_it = |ctx: &ServerContext, _: &ironcache_server::RaftHandle| {
+        hand_over(ctx, REPLICA);
+        replace(ctx);
+    };
+    let another_one_has_it = |ctx: &ServerContext, _: &ironcache_server::RaftHandle| {
+        hand_over(ctx, "another");
+        replace(ctx);
+    };
+    let does_not_hear_who_has_it = |ctx: &ServerContext, raft: &ironcache_server::RaftHandle| {
+        hand_over(ctx, REPLICA);
+        raft.cut_off_for_test(true);
+    };
+    assert_eq!(is_sent(writes, has_given_it, ok.clone()), all);
+    for happens in [another_one_has_it, does_not_hear_who_has_it] {
+        assert_eq!(is_sent(writes, happens, ok.clone()), "");
+    }
     for happens in [cut_off, replaced] {
         for (commands, answer) in [
             (writes, &ok),

@@ -47,6 +47,7 @@ in [OPEN.md](OPEN.md); research questions in [QUESTIONS.md](QUESTIONS.md).
 | [0039](0039-a-primary-that-is-cut-off-stops-first.md) | A primary that is cut off stops before a replica takes its place | Accepted | #77 |
 | [0040](0040-the-log-says-who-the-members-are.md) | The log says who the members of a cluster are | Accepted | #149 |
 | [0041](0041-a-node-without-a-log-asks-the-others-first.md) | A node with nothing in its log asks the others first | Accepted | #149 |
+| [0042](0042-a-primary-hands-over-its-place-itself.md) | A primary hands over its place itself | Accepted | #77 |
 
 As `[DECISION]` issues close, each adds its row here and its `NNNN-*.md` record.
 The numbering is monotonic and never reused, even after supersession.

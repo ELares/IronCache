@@ -623,10 +623,11 @@
                 <span class="card-sub">admin, destructive</span>
               </div>
               <p class="card-note">
-                Promote THIS node to primary for the slots it replicates. The engine
-                refuses it unless this node is an in-sync replica. If the primary is
-                gone for good, CLUSTER FAILOVER FORCE on the command line goes on with
-                whatever this node has. Type FAILOVER to confirm.
+                Promote THIS node to primary for the slots it replicates. Its primary
+                lets clients wait for a moment and hands over everything, so nothing is
+                lost. The engine refuses it unless this node is an in-sync replica. If
+                the primary is gone for good, CLUSTER FAILOVER FORCE on the command line
+                goes on with whatever this node has. Type FAILOVER to confirm.
               </p>
               <p id="failover-gate" class="ks-status" hidden>
                 Admin token required to trigger a failover.

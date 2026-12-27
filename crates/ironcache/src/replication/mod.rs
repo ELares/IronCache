@@ -15,11 +15,13 @@
 //! - [`comeback`] is about a primary that was started again. It asks its replicas for newer data before it serves.
 //! - [`contact`] is about a primary that is cut off from the rest of the cluster. It gives up, so that one of its
 //!   replicas can take its place.
+//! - [`hand_over`] is what the two do if a replica takes the place of its primary because somebody wants that.
 //! - [`serving`] says what clients can do on a replica, and whether it has everything.
 
 mod comeback;
 mod contact;
 mod control;
+mod hand_over;
 mod import;
 pub mod listener;
 #[cfg(test)]
@@ -28,6 +30,7 @@ mod serving;
 pub(crate) mod source;
 mod target;
 
+pub(crate) use hand_over::take_over;
 pub(crate) use serving::{
     check, copies_begun, is_current, is_down, is_incomplete, may_read, point_of_a_save, what_it_has,
 };

@@ -441,9 +441,9 @@ there are these two (`crates/ironcache/src/serve_cluster_cmd.rs`):
 
 - `CLUSTER REPLICATE <node-id>` makes the node that gets the command a replica of the other one
   (`build_replicate`). As in Redis, it must have neither slots nor keys.
-- `CLUSTER FAILOVER`, sent to a replica with a current copy, gives it all slots of its primary.
-  From then on the old primary and its other replicas copy from it. All of that is one entry in
-  the Raft log (`build_failover`).
+- `CLUSTER FAILOVER`, sent to a replica with a current copy, gives it all slots of its primary, and nothing
+  is lost: the primary lets its clients wait for a moment, until the replica has everything
+  (`crates/ironcache/src/replication/hand_over.rs`). From then on the old primary and its other replicas copy from it.
 
 The strategy: **before a primary is stopped, one of its replicas takes its place.** The command
 `ironcache upgrade --cluster` does that for all nodes
@@ -651,26 +651,28 @@ that with `-LOADING`: its last snapshot has more than it has itself.
 **3. Let a replica take the place of the primary.**
 
 ```sh
-redis-cli -h <primary> CLIENT PAUSE 30000 WRITE      # its clients wait with what they want to write
-redis-cli -h <primary> WAIT 1 10000                  # all of its replicas, if it has several
 redis-cli -h <replica> CLUSTER FAILOVER              # has to say OK
-redis-cli -h <primary> CLUSTER NODES | grep myself   # repeat it until this is a slave
-redis-cli -h <primary> CLIENT UNPAUSE
+redis-cli -h <primary> CLUSTER NODES | grep myself   # is a slave now
 ```
 
-`WAIT` says how many replicas have everything that has been written until now, by whatever client. If it
-says less than you asked for, call it off with `CLIENT UNPAUSE`. Without the pause, writes can be lost
-that the old primary still confirms before it knows that it is none any more.
+The primary lets its clients wait until the replica has everything, and then the replica gets its place. Usually that takes
+some milliseconds, and the clients go on at the new primary. After an `OK` it has happened, and nothing that was confirmed is
+lost.
 
-`CLUSTER FAILOVER` refuses if
+After an error that begins with `ERR`, everything is as before, and the error says why:
 
-- the node is not a replica: `You should send CLUSTER FAILOVER to a replica`;
-- the replica is not connected, or does not have everything: `CLUSTER FAILOVER refused: this replica is
-  not in sync: ...`, and then what it has. `FORCE` would let it take over all the same. That is for a primary that is
-  gone for good (docs/RUNBOOK.md, "A primary is gone, and no replica takes its place"), and not for an upgrade;
-- there is a `TAKEOVER`: this is not supported.
+- `You should send CLUSTER FAILOVER to a replica`: this node is a primary.
+- `CLUSTER FAILOVER refused: this replica is not in sync: ...`, and then what it has: it is not connected with its primary, or
+  has not got everything yet. Wait until it has, as in step 2.
+- `CLUSTER FAILOVER refused: the primary does not answer: ...`: the replica can't reach it just now.
+- `CLUSTER FAILOVER refused by the primary: ...`: it says itself what is wrong. Mostly the replica did not get the last
+  changes within 5 seconds.
 
-An error that begins with `CLUSTERDOWN` means that the nodes have no leader at the moment. The replica
+The errors for a replica that lacks something, and for a primary that does not answer, name `CLUSTER FAILOVER FORCE`. That is
+for a primary that is gone for good (docs/RUNBOOK.md, "A primary is gone, and no replica takes its place"), and not for an
+upgrade: whatever the replica lacks is lost with it. `TAKEOVER` is not supported.
+
+An error that begins with `CLUSTERDOWN` means that nobody knows yet whether it has happened. The replica
 may still take over a little later, so look at `CLUSTER NODES` before you try again.
 
 **4. Upgrade the old primary.** It is a replica now, and copies everything from the new one. Wait until it has
@@ -941,7 +943,7 @@ rot as the code moves; symbols are greppable.
 | `/metrics` `ironcache_uptime_seconds`, repl gauges (#549) | `render_prometheus` in `crates/ironcache-observe/src/lib.rs` |
 | `/readyz` / `/livez` semantics | `ReadyState` in `crates/ironcache/src/metrics_http.rs` |
 | `CLUSTER REPLICATE` -> `SetPrimary` + refusals | `try_raft_cluster_mutator` / `build_replicate` in `crates/ironcache/src/serve_cluster_cmd.rs`; `SlotMap::may_replicate` in `crates/ironcache-cluster/src/lib.rs` |
-| `CLUSTER FAILOVER [FORCE]` -> `FailOver` + refusals | `try_raft_cluster_mutator` / `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs` |
+| `CLUSTER FAILOVER [FORCE]` -> `FailOver` + refusals | `build_failover` in `crates/ironcache/src/serve_cluster_cmd.rs`; `for_replica` and `take_over` in `crates/ironcache/src/replication/hand_over.rs` |
 | Older releases cannot read the new entries of the Raft log, this one can read theirs | `get_config` in `codec.rs` and `storage.rs`, `ConfigSm::apply` in `config_sm.rs`, all in `crates/ironcache-raft-net/src/` |
 | What `ironcache upgrade --cluster` does next, and when it stops | `Cluster::next` in `crates/ironcache/src/cluster_upgrade/plan.rs`; `Roll` in `roll.rs`; `UpgradeError` in `mod.rs` |
 | `failover_timeout_secs` (5, at least 4), `replica_max_lag` (0: no limit), `min_replicas_to_write` (0), `min_replicas_max_lag` (10, in seconds) | `Config` fields + `DEFAULT_FAILOVER_TIMEOUT_SECS` / `DEFAULT_REPLICA_MAX_LAG` / `DEFAULT_MIN_REPLICAS_MAX_LAG` in `crates/ironcache-config/src/lib.rs` |

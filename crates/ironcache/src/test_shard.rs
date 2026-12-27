@@ -3,19 +3,23 @@
 //! what there is in the end.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ironcache_env::{Clock as _, SystemEnv};
-use ironcache_protocol::{Request, Value};
+use ironcache_protocol::{ProtoVersion, Request, Value};
 use ironcache_repl::encode_kvobj;
+use ironcache_runtime::bootstrap::ShardId;
+use ironcache_runtime::tls::ClientStream;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{Keyspace as _, UnixMillis};
 use ironcache_store::{Entry, KvObj};
-use tokio::task::LocalSet;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinHandle, LocalSet, spawn_local};
 use tokio::time::{sleep, timeout};
 
-use crate::coordinator::{run_transaction, this_shards_store};
-use crate::serve::{ShardStoreImpl, is_shard_closed};
+use crate::coordinator::{Inbox, run_transaction, this_shards_store};
+use crate::serve::{ShardStoreImpl, is_shard_closed, serve_connection};
 
 /// Run `test` on a thread of its own. That is the only shard of the server `ctx`, and has no data yet.
 pub(crate) fn on_a_shard<F: Future<Output = ()>>(
@@ -85,6 +89,20 @@ pub(crate) fn run(ctx: &ServerContext, db: u32, command: &str) -> Option<bool> {
     };
     let replies = run_transaction(ctx, &[], db, &[request], false).ok()?;
     Some(!matches!(replies[0], Value::Error(_)))
+}
+
+/// A client of the shard `home`, and the task that serves it.
+pub(crate) async fn connect_to(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    home: ShardId,
+) -> (TcpStream, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).await;
+    let stream = ClientStream::plain(listener.accept().await.unwrap().0);
+    let (proto, stop) = (ProtoVersion::Resp2, Arc::default());
+    let serving = serve_connection(stream, home, ctx.clone(), proto, inbox.clone(), None, stop);
+    (client.unwrap(), spawn_local(serving))
 }
 
 /// What clients do. For each `#` they take one of a few numbers, so it is about the same keys all the time.

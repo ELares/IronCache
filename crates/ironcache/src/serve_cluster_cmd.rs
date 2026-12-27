@@ -103,7 +103,7 @@ async fn build(
         }
         (b"REPLICATE", [primary]) => build_replicate(ctx, inbox, home, primary).await,
         (b"REPLICATE", [node, slots @ ..]) => build_replicate_for(ctx, node, slots),
-        (b"FAILOVER", how) => build_failover(ctx, how),
+        (b"FAILOVER", how) => build_failover(ctx, how).await,
         // DELSLOTS / DELSLOTSRANGE UN-assign the parsed / range-expanded slots (the inverse of
         // ADDSLOTS / ADDSLOTSRANGE; the SAME slot-parse helpers). FLUSHSLOTS UN-assigns every slot
         // THIS node owns in the committed map. Each commits an `UnassignSlots` ConfigCmd, so the
@@ -214,7 +214,7 @@ async fn applied_here(
 }
 
 /// The reply when somebody else was faster.
-pub(super) fn just_changed() -> ErrorReply {
+pub(crate) fn just_changed() -> ErrorReply {
     ErrorReply::err(
         "Nothing was done, because the cluster has just changed. Look at CLUSTER NODES and try again",
     )
@@ -315,12 +315,13 @@ fn build_replicate_for(
 
 /// `CLUSTER FAILOVER [FORCE]` (#371): THIS node, a replica, takes the place of its primary, if the nodes agree on that.
 ///
-/// What it lacks is lost then. So it has to have everything from its primary up to a moment ago
-/// ([`crate::replication::is_current`], ADR-0026). If the primary is gone, somebody else has to decide whether what the
-/// replica has is good enough. So the error says how much that is, and with `FORCE` the replica goes on with it.
+/// The primary itself sees to it that nothing is lost ([`crate::replication::take_over`]). When this is over, it has
+/// happened, and there is nothing left to commit. That only works if this node has everything up to a moment ago
+/// (ADR-0026). If the primary is gone, somebody else has to decide whether what the replica has is good enough. So the
+/// error says how much that is, and with `FORCE` the replica goes on with it, without the primary.
 ///
 /// In Redis, `TAKEOVER` does not even ask the others. Here nothing happens without a majority of them.
-pub(crate) fn build_failover(
+pub(crate) async fn build_failover(
     ctx: &ServerContext,
     how: &[Bytes],
 ) -> Result<Vec<ConfigCmd>, ErrorReply> {
@@ -335,7 +336,7 @@ pub(crate) fn build_failover(
     };
     let map = slot_map(ctx)?;
     let role = map.role();
-    let Some(primary) = role.primary else {
+    let Some(primary) = &role.primary else {
         return Err(ErrorReply::err(
             "You should send CLUSTER FAILOVER to a replica",
         ));
@@ -362,8 +363,12 @@ pub(crate) fn build_failover(
              FAILOVER FORCE)"
         );
     }
+    if !by_force {
+        crate::replication::take_over(ctx, &role).await?;
+        return Ok(Vec::new());
+    }
     Ok(vec![ConfigCmd::FailOver {
-        from: primary.id.into(),
+        from: primary.id.clone().into(),
         to: self_node_endpoint(ctx).0,
         run,
         on_its_own: false,

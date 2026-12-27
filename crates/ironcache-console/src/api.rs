@@ -1267,10 +1267,10 @@ const OPENAPI_JSON: &str = r##"{
     },
     "/api/cluster/failover": {
       "post": {
-        "summary": "Trigger a bare CLUSTER FAILOVER (ADMIN, MUTATING). Engine-gated to an in-sync replica; FORCE is not offered. Requires confirm=FAILOVER. #361.",
+        "summary": "Trigger a bare CLUSTER FAILOVER (ADMIN, MUTATING): the primary hands over its place to this replica, and nothing is lost. Engine-gated to an in-sync replica; FORCE is not offered. Requires confirm=FAILOVER. #361.",
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FailoverBody" } } } },
         "responses": {
-          "200": { "description": "The failover was proposed/accepted by the node.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
+          "200": { "description": "The failover has happened: this node is the primary now.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ok" } } } },
           "400": { "description": "Missing / wrong confirmation token.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "403": { "description": "Admin tier required.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "502": { "description": "The node refused the failover (e.g. not an in-sync replica) or is unreachable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
