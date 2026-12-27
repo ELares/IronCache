@@ -92,6 +92,10 @@ pub use codec::{decode_raft_msg, encode_raft_msg};
 
 mod entry;
 
+mod alone;
+use alone::Others;
+pub use alone::{Other, WhyNot};
+
 mod contact;
 use contact::{Contact, Heard, Word};
 pub use contact::{IsAtWork, Silent, Times};
@@ -220,6 +224,11 @@ pub enum Event {
     /// It is time to look whether a node that has joined can get a vote. This comes to every node four times a second,
     /// whatever else happens.
     MembershipTick,
+    /// Somebody wants to know what the others say before this node goes on without them ([`RaftHandle::go_on_alone`]).
+    AskOthers {
+        /// Gets all of it after a few seconds, at the latest.
+        answer: oneshot::Sender<Others>,
+    },
     /// The others are gone for good. This node is to go on without them ([`RaftNode::go_on_alone`]).
     GoOnAlone {
         /// Gets whether it does.
@@ -442,9 +451,16 @@ impl NodeHandle {
         outcome.await.unwrap_or(ProposeOutcome::NotLeader)
     }
 
+    /// Asks all the others who they are. Whoever waits for the answer gets it after a few seconds, at the latest.
+    fn ask_others(&self) -> oneshot::Receiver<Others> {
+        let (answer, others) = oneshot::channel();
+        let _ = self.inbox.send(Event::AskOthers { answer });
+        others
+    }
+
     /// The others are gone for good. This node goes on without them, as the only member of a new cluster, unless it hears
     /// from a leader or knows nothing itself ([`RaftNode::go_on_alone`]). Returns whether it does.
-    pub async fn go_on_alone(&self) -> bool {
+    async fn go_on_alone(&self) -> bool {
         let (ack, goes_on) = oneshot::channel();
         let _ = self.inbox.send(Event::GoOnAlone { ack });
         goes_on.await.unwrap_or(false)
@@ -804,6 +820,10 @@ where
                 return None;
             }
             Event::Answer { from, answer } => self.on_answer(from, answer, now, &mut effects),
+            Event::AskOthers { answer } => {
+                self.ask_others(answer);
+                return None;
+            }
             Event::GoOnAlone { ack } => {
                 let rng: &mut dyn RaftRng = self.env.rng();
                 let goes_on = self.raft.go_on_alone(now, rng, &mut effects);

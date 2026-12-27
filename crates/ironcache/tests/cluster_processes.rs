@@ -366,6 +366,17 @@ fn a_node_of_another_cluster_is_not_let_in_before_its_log_is_gone() {
     });
 }
 
+/// Too few of them are left, and this node has noticed it.
+async fn until_nobody_leads(cluster: &Processes, node: usize) {
+    let nobody_leads = async {
+        while leader(cluster, node).await.is_some() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let in_time = timeout(AGREEMENT, nobody_leads).await;
+    in_time.expect("nobody can lead them any more");
+}
+
 /// The others have lost their logs of the cluster, but not their keys. This is what docs/RUNBOOK.md says under "Lost raft
 /// quorum".
 #[test]
@@ -390,13 +401,7 @@ fn a_node_goes_on_alone_and_lets_the_others_in_again() {
             cluster.nodes[node].stop();
             cluster.loses_its_log(node);
         }
-        let nobody_leads = async {
-            while leader(&cluster, 0).await.is_some() {
-                sleep(Duration::from_millis(50)).await;
-            }
-        };
-        let in_time = timeout(AGREEMENT, nobody_leads).await;
-        in_time.expect("it can not lead anybody");
+        until_nobody_leads(&cluster, 0).await;
         // Alone, this one can't help. For all that it knows, the last one has more in its log.
         cluster.nodes[1].start();
         let mut other = cluster.nodes[1].client().await;
@@ -426,6 +431,58 @@ fn a_node_goes_on_alone_and_lets_the_others_in_again() {
         // From now on it is a cluster like any other.
         cluster.nodes[0].kill();
         one_leader(&cluster, &[1, 2], Some(0)).await;
+    });
+}
+
+/// Most of them are gone for good. One of the two that are left has been away for a while.
+#[test]
+fn only_the_node_that_knows_the_most_goes_on_alone() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[]), (1, &[]), (1, &[])];
+        let mut cluster = Processes::new("most", "", nodes);
+        cluster.start().await;
+        cluster.nodes[0].stop();
+        let first = one_leader(&cluster, &[1, 2, 3, 4], Some(0)).await;
+        let mut client = cluster.nodes[first].client().await;
+        change(&mut client, "CLUSTER SETSLOT 0 STABLE").await;
+        let last = epoch(&mut client).await;
+        let mut client = cluster.nodes[1].client().await;
+        while epoch(&mut client).await < last {
+            sleep(Duration::from_millis(20)).await;
+        }
+        drop(client);
+        for node in [2, 3, 4] {
+            cluster.nodes[node].kill();
+        }
+        until_nobody_leads(&cluster, 1).await;
+        cluster.nodes[0].start();
+
+        let ask = async |node: usize| {
+            let mut client = cluster.nodes[node].client().await;
+            client.ask("CLUSTER RECOVER").await
+        };
+        let other = format!(
+            "-ERR Nothing was changed. The node {}, which listens for the others at 127.0.0.1:{},",
+            id(1),
+            cluster.nodes[1].port + 10_000
+        );
+        let refusal = ask(0).await;
+        let why = format!("{other} knows more about the cluster than this one");
+        assert!(refusal.starts_with(&why), "{refusal}");
+        assert_eq!(ask(1).await, "+OK");
+        let now = number_of(&cluster, 1).await;
+        // Somebody sends it to all that are left.
+        let refusal = ask(0).await;
+        let why = format!("{other} belongs to the cluster {now}, and this one to ");
+        assert!(refusal.starts_with(&why), "{refusal}");
+
+        cluster.nodes[0].stop();
+        cluster.loses_its_log(0);
+        cluster.nodes[0].start();
+        let_in(&cluster, 1, 0).await;
+        let all = "0 has 0-8191, 1 has 8192-16383, 2 has nothing, 3 has nothing, 4 has nothing";
+        cluster.until_one_of(0..2, &[all]).await;
+        assert_eq!(number_of(&cluster, 0).await, now);
     });
 }
 

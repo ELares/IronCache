@@ -120,7 +120,9 @@ mechanics (#75).
   more which of the last entries in its log were committed, so from then on all of them are. It writes a snapshot of that
   state, with itself as the only member and with a new number for the cluster. This one write is the beginning of a new
   cluster that has the nodes and slots of the old one. The others join it without a log. If they were not gone after all,
-  there are two clusters, which take nothing from each other.
+  there are two clusters, which take nothing from each other. So the node asks all of them who they are before that
+  (`crates/ironcache-raft-net/src/alone.rs`), and changes nothing if enough of them are there to elect a leader, if one of
+  them knows more, or if one of them has gone on alone before.
 - No node does that by itself, as it can't tell whether the others are gone or only cut off. It is not needed if the others
   have only lost their disks, and are all up again.
 - Which nodes the slot map has, and who owns which slots, is decided in the log, too, like every later change of it. At

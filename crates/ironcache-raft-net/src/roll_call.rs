@@ -547,12 +547,7 @@ where
         }
         let nodes = self.roll_call.as_mut().map(|call| call.asks(now));
         for from in nodes.into_iter().flatten() {
-            let mut places = self.places_of(from);
-            for place in self.roll_call.iter().flat_map(|call| call.places_of(from)) {
-                if !places.contains(place) {
-                    places.push(place.clone());
-                }
-            }
+            let places = self.all_places_of(from);
             let (rt, inbox) = (self.rt.clone(), self.inbox_tx.clone());
             let security = self.security.clone();
             self.rt.spawn_on_shard(async move {
@@ -638,7 +633,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Envelope, Member, NodeHandle, run_listener};
     use ironcache_env::{SplitMix64, SystemEnv};
@@ -781,7 +776,7 @@ mod tests {
     }
 
     /// A node that has nothing in its log either, and is in this one of its lives.
-    fn blank(life: u64) -> Who {
+    pub(crate) fn blank(life: u64) -> Who {
         Who {
             id: String::new(),
             cluster: None,
@@ -795,7 +790,7 @@ mod tests {
     }
 
     /// A node that belongs to a cluster of these ones, and whose log ends there.
-    fn member((term, index): (u64, u64), nodes: impl IntoIterator<Item = u64>) -> Who {
+    pub(crate) fn member((term, index): (u64, u64), nodes: impl IntoIterator<Item = u64>) -> Who {
         Who {
             reached: reached(term, index),
             is_whole: true,
@@ -821,7 +816,7 @@ mod tests {
         }
     }
 
-    fn run(test: impl Future<Output = ()>) {
+    pub(crate) fn run(test: impl Future<Output = ()>) {
         let mut runtime = tokio::runtime::Builder::new_current_thread();
         let runtime = runtime.enable_all().build().unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, test);
@@ -1452,9 +1447,14 @@ mod tests {
     }
 
     /// A node with this name, which says this about itself. Returns where it is.
-    async fn says(name: u64, who: Who) -> PeerEndpoint {
+    pub(crate) async fn says(name: u64, who: Who) -> PeerEndpoint {
+        says_at(0, name, who).await
+    }
+
+    /// The same, at this port of this machine. 0: at any one.
+    pub(crate) async fn says_at(port: u16, name: u64, who: Who) -> PeerEndpoint {
         let id = name.to_string().repeat(40);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (inbox, mut events) = mpsc::unbounded_channel();
         let handle = NodeHandle {
@@ -1473,7 +1473,7 @@ mod tests {
         PeerEndpoint::new("127.0.0.1", port)
     }
 
-    fn id(name: u64) -> NodeId {
+    pub(crate) fn id(name: u64) -> NodeId {
         node_id_from_announce(&name.to_string().repeat(40))
     }
 
