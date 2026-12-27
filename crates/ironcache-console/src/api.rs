@@ -1168,7 +1168,7 @@ const OPENAPI_JSON: &str = r##"{
         "parameters": [
           { "name": "pattern", "in": "query", "required": false, "description": "MATCH glob (default *).", "schema": { "type": "string" } },
           { "name": "cursor", "in": "query", "required": false, "description": "SCAN cursor (default 0).", "schema": { "type": "string" } },
-          { "name": "count", "in": "query", "required": false, "description": "COUNT hint (default 100, clamped).", "schema": { "type": "integer", "format": "int64" } }
+          { "name": "count", "in": "query", "required": false, "description": "COUNT hint (default 100, at most 1000). If no key matches, the scan goes on, so an empty page with a cursor other than 0 stands for about 100000 keys.", "schema": { "type": "integer", "format": "int64" } }
         ],
         "responses": {
           "200": { "description": "A SCAN page.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ScanResponse" } } } },
@@ -1594,8 +1594,8 @@ const OPENAPI_JSON: &str = r##"{
         "type": "object",
         "properties": {
           "key": { "type": "string" },
-          "type": { "type": "string" },
-          "ttl": { "type": "integer", "format": "int64", "description": "-1 no expiry, -2 missing." }
+          "type": { "type": "string", "description": "unknown if the node does not say it." },
+          "ttl": { "type": "integer", "format": "int64", "nullable": true, "description": "-1 no expiry, -2 missing, null if the node does not say it." }
         }
       },
       "ScanResponse": {
@@ -1622,7 +1622,7 @@ const OPENAPI_JSON: &str = r##"{
           "type": { "type": "string" },
           "ttl": { "type": "integer", "format": "int64" },
           "value": { "$ref": "#/components/schemas/KeyValue" },
-          "truncated": { "type": "boolean" }
+          "truncated": { "type": "boolean", "description": "Whether there is more: the value has the first 256 elements, or 64 KiB of a string." }
         }
       },
       "KeySetBody": {

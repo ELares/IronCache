@@ -1061,8 +1061,8 @@
       }
       if (r.status === 200 && r.body && Array.isArray(r.body.keys)) {
         setStatus("ks-browse-status", null);
-        appendKeys(r.body.keys);
         ksCursor = r.body.cursor == null ? "0" : String(r.body.cursor);
+        appendKeys(r.body.keys);
         var more = byId("ks-scan-more");
         if (more) {
           more.hidden = ksCursor === "0";
@@ -1097,7 +1097,9 @@
     if (keys.length === 0 && host.children.length === 0) {
       var none = document.createElement("p");
       none.className = "placeholder";
-      none.appendChild(document.createTextNode("No matching keys."));
+      none.appendChild(document.createTextNode(
+        ksCursor === "0" ? "No matching keys." : "No matching keys so far. More looks further."
+      ));
       host.appendChild(none);
       return;
     }

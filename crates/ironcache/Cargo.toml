@@ -140,6 +140,9 @@ tikv-jemalloc-ctl = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros", "sync"] }
+# What the console shows of the keys of a real server (tests/console_keys.rs).
+ironcache-console = { path = "../ironcache-console" }
+serde_json = { workspace = true }
 # The TLS acceptance test (tests/tls.rs, #105) drives a tokio-rustls CLIENT that trusts the
 # checked-in self-signed test cert; it parses that cert via rustls-pki-types' `PemObject`,
 # re-exported through tokio-rustls (already a normal dependency above), so it needs no extra

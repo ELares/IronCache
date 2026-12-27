@@ -640,12 +640,11 @@ async fn management_surface_over_tcp() {
     let del_denied = http_send(addr2, "DELETE", "/api/keys/foo", Some("read-tok"), "").await;
     assert!(del_denied.starts_with("HTTP/1.1 403"), "{del_denied}");
 
-    // GET /api/keys (SCAN) returns the {cursor, keys} shape; the stub answers SCAN
-    // then TYPE + TTL for the one key.
+    // GET /api/keys (SCAN) returns the {cursor, keys} shape; the stub answers SCAN,
+    // then TYPE and TTL for the one key, which are asked at once.
     let scan_node = spawn_stub_node(vec![
         b"*2\r\n$1\r\n0\r\n*1\r\n$6\r\nuser:1\r\n",
-        b"+string\r\n",
-        b":-1\r\n",
+        b"+string\r\n:-1\r\n",
     ])
     .await;
     let scan_state = state_with_node(

@@ -53,20 +53,21 @@ const LONG: Duration = Duration::from_secs(30);
 /// The default `SCAN COUNT` hint when the request omits `?count=`. Used by the
 /// HTTP dispatch when the query has no `count` parameter.
 pub(crate) const DEFAULT_SCAN_COUNT: u64 = 100;
-/// The maximum keys returned in one SCAN page. The handler stops collecting once
-/// this many keys are gathered (a SCAN can over-return, and each key costs a
-/// `TYPE` + `TTL` round trip), so one page never fans out unboundedly.
-const MAX_SCAN_KEYS: usize = 200;
 /// The maximum `SCAN COUNT` hint a request may pass (clamped, not rejected) so a
 /// huge `?count=` cannot ask the node to scan an enormous slice in one call.
 const MAX_SCAN_COUNT: u64 = 1000;
+/// How many `SCAN`s are sent for one page, at most, if none of them has found a key
+/// yet. All but the first have [`MAX_SCAN_COUNT`]. (Without this, somebody who looks
+/// for a rare key among many would have to turn thousands of empty pages.)
+const MAX_SCANS: usize = 100;
 /// The maximum byte length of a SCAN `MATCH` pattern (bounded so a pathological
 /// pattern cannot be sent to the node).
 const MAX_PATTERN_LEN: usize = 512;
-/// The maximum element count read back when inspecting a collection key
-/// (`LRANGE 0 N`, `HGETALL`-then-cap, `SMEMBERS`-then-cap, `ZRANGE 0 N`). A larger
-/// collection is truncated and the inspector notes it.
-const MAX_INSPECT_ELEMENTS: i64 = 256;
+/// How many elements the inspector shows of a collection. If there are more, it says
+/// so.
+const MAX_INSPECT_ELEMENTS: usize = 256;
+/// How many bytes the inspector shows of a string. If there are more, it says so.
+const MAX_INSPECT_BYTES: usize = 64 * 1024;
 /// The maximum number of args in an arbitrary `/api/command` request.
 const MAX_COMMAND_ARGS: usize = 64;
 /// The maximum byte length of a single arbitrary-command arg.
@@ -270,10 +271,12 @@ struct ConfigResponse {
 #[derive(Debug, Clone, Serialize)]
 struct ScanKey {
     key: String,
-    /// The key TYPE (`string`/`list`/`hash`/`set`/`zset`/`stream`/`none`).
+    /// The key TYPE (`string`/`list`/`hash`/`set`/`zset`/`stream`/`none`), or
+    /// `unknown` if the node does not say it.
     r#type: String,
-    /// The TTL in seconds: `-1` = no expiry, `-2` = the key is gone.
-    ttl: i64,
+    /// The TTL in seconds: `-1` = no expiry, `-2` = the key is gone. `None` if the
+    /// node does not say it.
+    ttl: Option<i64>,
 }
 
 /// `GET /api/keys` body: a SCAN page plus the continuation cursor.
@@ -293,7 +296,8 @@ struct KeyDetail {
     /// The rendered value: a string for `string`, or the (capped) element list for
     /// a collection, each element a lossy-UTF-8 string.
     value: KeyValue,
-    /// Whether the collection value was truncated to [`MAX_INSPECT_ELEMENTS`].
+    /// Whether there is more of it than [`MAX_INSPECT_ELEMENTS`] elements, or
+    /// [`MAX_INSPECT_BYTES`] bytes of a string.
     truncated: bool,
 }
 
@@ -302,7 +306,7 @@ struct KeyDetail {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum KeyValue {
-    /// A scalar string value (the `GET` result).
+    /// A scalar string value.
     String { data: String },
     /// A list/set/zset element list (each a lossy string; zset interleaves
     /// member then score).
@@ -885,7 +889,8 @@ fn parse_rebalance_row(row: &RespValue) -> Option<RebalanceTargetView> {
 }
 
 /// `GET /api/keys?pattern=&cursor=&count=`: `SCAN cursor MATCH pattern COUNT count`,
-/// then a bounded `TYPE` + `TTL` per returned key (capped at [`MAX_SCAN_KEYS`]).
+/// then the `TYPE` and the `TTL` of each key that it returns. As long as that is none,
+/// it looks further, up to a limit ([`MAX_SCANS`]).
 ///
 /// # Errors
 ///
@@ -903,66 +908,70 @@ pub async fn keys_scan(
         return ApiResponse::bad_request("SCAN pattern/cursor must not contain CR or LF");
     }
     // The cursor is a node-supplied opaque integer string; default to "0".
-    let cursor = if cursor.trim().is_empty() {
-        "0"
-    } else {
-        cursor
+    let mut cursor = match cursor.trim() {
+        "" => "0".to_owned(),
+        cursor => cursor.to_owned(),
     };
-    let count = count.clamp(1, MAX_SCAN_COUNT);
+    let mut count = count.clamp(1, MAX_SCAN_COUNT);
     let pattern = if pattern.is_empty() { "*" } else { pattern };
-    let count_s = count.to_string();
-    let reply = match client
-        .command(&[
+    let mut names = Vec::new();
+    for _ in 0..MAX_SCANS {
+        let scan: [&[u8]; 6] = [
             b"SCAN",
             cursor.as_bytes(),
             b"MATCH",
             pattern.as_bytes(),
             b"COUNT",
-            count_s.as_bytes(),
-        ])
-        .await
-    {
-        Ok(r) => r,
+            &count.to_string().into_bytes(),
+        ];
+        let reply = match client.command(&scan).await {
+            Ok(r) => r,
+            Err(e) => return node_error_response(&e),
+        };
+        let Some((next, found)) = scan_reply(reply) else {
+            return ApiResponse::error(502, "unexpected SCAN reply (no cursor and keys)");
+        };
+        (cursor, names) = (next, found);
+        if cursor == "0" || !names.is_empty() {
+            break;
+        }
+        count = MAX_SCAN_COUNT;
+    }
+    // What SCAN has returned must all be in the page, since it does not come again.
+    let names = names.iter().filter_map(RespValue::as_text_bytes);
+    let names: Vec<&[u8]> = names.collect();
+    let about_them = names
+        .iter()
+        .flat_map(|&name| [[&b"TYPE"[..], name], [b"TTL", name]]);
+    let replies = match client.commands(&about_them.collect::<Vec<_>>()).await {
+        Ok(replies) => replies,
         Err(e) => return node_error_response(&e),
     };
-    // SCAN replies `[next_cursor, [key, key, ...]]`.
-    let RespValue::Array(top) = reply else {
-        return ApiResponse::error(502, "unexpected SCAN reply (not an array)");
-    };
-    let next_cursor = top
-        .first()
-        .and_then(text_of)
-        .unwrap_or_else(|| "0".to_owned());
-    let key_names: Vec<String> = match top.get(1) {
-        Some(RespValue::Array(items)) => items
-            .iter()
-            .filter_map(text_of)
-            .take(MAX_SCAN_KEYS)
-            .collect(),
-        _ => Vec::new(),
-    };
-    let mut keys = Vec::with_capacity(key_names.len());
-    for name in key_names {
-        // TYPE + TTL per key, each bounded by the node op timeout. A per-key error
-        // degrades that key's metadata rather than failing the whole page.
-        let ktype = match client.command(&[b"TYPE", name.as_bytes()]).await {
-            Ok(r) => text_of(&r).unwrap_or_else(|| "unknown".to_owned()),
-            Err(e) => return node_error_response(&e),
-        };
-        let ttl = match client.command(&[b"TTL", name.as_bytes()]).await {
-            Ok(r) => int_of(&r).unwrap_or(-2),
-            Err(e) => return node_error_response(&e),
-        };
-        keys.push(ScanKey {
-            key: name,
-            r#type: ktype,
-            ttl,
+    // An error is about one key: the user may have no right to look at it, for example.
+    let keys = names
+        .iter()
+        .zip(replies.chunks(2))
+        .map(|(name, about_it)| ScanKey {
+            key: String::from_utf8_lossy(name).into_owned(),
+            r#type: text_of(&about_it[0]).unwrap_or_else(|| "unknown".to_owned()),
+            ttl: int_of(&about_it[1]),
         });
-    }
     ApiResponse::ok(&ScanResponse {
-        cursor: next_cursor,
-        keys,
+        cursor,
+        keys: keys.collect(),
     })
+}
+
+/// The reply to `SCAN`, `SSCAN` or `HSCAN`: the next cursor, and what has been found.
+fn scan_reply(reply: RespValue) -> Option<(String, Vec<RespValue>)> {
+    let RespValue::Array(parts) = reply else {
+        return None;
+    };
+    let mut parts = parts.into_iter();
+    match (parts.next(), parts.next()) {
+        (Some(cursor), Some(RespValue::Array(found))) => Some((text_of(&cursor)?, found)),
+        _ => None,
+    }
 }
 
 /// `GET /api/keys/{k}`: `TYPE` + `TTL` + value (per type, bounded). 404 if missing.
@@ -987,79 +996,9 @@ pub async fn key_get(client: &mut NodeClient, key: &str) -> ApiResponse {
         Ok(r) => int_of(&r).unwrap_or(-1),
         Err(e) => return node_error_response(&e),
     };
-    let cap = MAX_INSPECT_ELEMENTS.to_string();
-    let (value, truncated) = match ktype.as_str() {
-        "string" => match client.command(&[b"GET", kb]).await {
-            Ok(r) => (
-                KeyValue::String {
-                    data: text_of(&r).unwrap_or_default(),
-                },
-                false,
-            ),
-            Err(e) => return node_error_response(&e),
-        },
-        "list" => match client.command(&[b"LRANGE", kb, b"0", cap.as_bytes()]).await {
-            Ok(RespValue::Array(items)) => {
-                let trunc = items.len() as i64 > MAX_INSPECT_ELEMENTS;
-                (
-                    KeyValue::Elements {
-                        items: items.iter().filter_map(text_of).collect(),
-                    },
-                    trunc,
-                )
-            }
-            Ok(_) => (KeyValue::Elements { items: Vec::new() }, false),
-            Err(e) => return node_error_response(&e),
-        },
-        "set" => match client
-            .command(&[b"SSCAN", kb, b"0", b"COUNT", cap.as_bytes()])
-            .await
-        {
-            // SSCAN returns [cursor, [members...]]; render the members page.
-            Ok(RespValue::Array(top)) => {
-                let items: Vec<String> = match top.get(1) {
-                    Some(RespValue::Array(m)) => m.iter().filter_map(text_of).collect(),
-                    _ => Vec::new(),
-                };
-                let trunc = top.first().and_then(text_of).as_deref() != Some("0");
-                (KeyValue::Elements { items }, trunc)
-            }
-            Ok(_) => (KeyValue::Elements { items: Vec::new() }, false),
-            Err(e) => return node_error_response(&e),
-        },
-        "hash" => match client.command(&[b"HGETALL", kb]).await {
-            Ok(RespValue::Array(items)) => {
-                let trunc = items.len() as i64 > MAX_INSPECT_ELEMENTS * 2;
-                let taken: Vec<String> = items
-                    .iter()
-                    .take((MAX_INSPECT_ELEMENTS * 2) as usize)
-                    .filter_map(text_of)
-                    .collect();
-                (KeyValue::Pairs { items: taken }, trunc)
-            }
-            Ok(_) => (KeyValue::Pairs { items: Vec::new() }, false),
-            Err(e) => return node_error_response(&e),
-        },
-        "zset" => {
-            match client
-                .command(&[b"ZRANGE", kb, b"0", cap.as_bytes(), b"WITHSCORES"])
-                .await
-            {
-                Ok(RespValue::Array(items)) => {
-                    let trunc = items.len() as i64 > MAX_INSPECT_ELEMENTS * 2;
-                    (
-                        KeyValue::Elements {
-                            items: items.iter().filter_map(text_of).collect(),
-                        },
-                        trunc,
-                    )
-                }
-                Ok(_) => (KeyValue::Elements { items: Vec::new() }, false),
-                Err(e) => return node_error_response(&e),
-            }
-        }
-        // An unmodeled type (stream etc.): report the type, leave the value None.
-        _ => (KeyValue::None, false),
+    let (value, truncated) = match beginning_of(client, kb, &ktype).await {
+        Ok(shown) => shown,
+        Err(e) => return node_error_response(&e),
     };
     ApiResponse::ok(&KeyDetail {
         key: key.to_owned(),
@@ -1068,6 +1007,53 @@ pub async fn key_get(client: &mut NodeClient, key: &str) -> ApiResponse {
         value,
         truncated,
     })
+}
+
+/// What the inspector shows of the value at `key`, and whether there is more of it.
+///
+/// Nothing else is asked for. A value can be far larger than the longest reply that
+/// the console reads, and the node would have to put all of it together.
+async fn beginning_of(
+    client: &mut NodeClient,
+    key: &[u8],
+    ktype: &str,
+) -> Result<(KeyValue, bool), NodeError> {
+    // One more than is shown: the last place is part of a range.
+    let last_byte = MAX_INSPECT_BYTES.to_string().into_bytes();
+    let last = MAX_INSPECT_ELEMENTS.to_string().into_bytes();
+    let command: &[&[u8]] = match ktype {
+        "string" => &[b"GETRANGE", key, b"0", &last_byte],
+        "list" => &[b"LRANGE", key, b"0", &last],
+        "zset" => &[b"ZRANGE", key, b"0", &last, b"WITHSCORES"],
+        "set" => &[b"SSCAN", key, b"0", b"COUNT", &last],
+        "hash" => &[b"HSCAN", key, b"0", b"COUNT", &last],
+        // An unmodeled type (stream etc.): report the type, leave the value None.
+        _ => return Ok((KeyValue::None, false)),
+    };
+    let reply = client.command(command).await?;
+    if ktype == "string" {
+        let bytes = reply.as_text_bytes().unwrap_or_default();
+        let shown = &bytes[..bytes.len().min(MAX_INSPECT_BYTES)];
+        let data = String::from_utf8_lossy(shown).into_owned();
+        return Ok((KeyValue::String { data }, shown.len() < bytes.len()));
+    }
+    let (next, mut items) = match reply {
+        RespValue::Array(items) if matches!(ktype, "list" | "zset") => ("0".to_owned(), items),
+        scan => scan_reply(scan)
+            .ok_or_else(|| NodeError::Protocol("no cursor and elements in the reply".to_owned()))?,
+    };
+    // A step of a scan may return a few more than it was asked for.
+    let is_pairs = matches!(ktype, "hash" | "zset");
+    let most = MAX_INSPECT_ELEMENTS * if is_pairs { 2 } else { 1 };
+    let truncated = items.len() > most || next != "0";
+    items.truncate(most);
+    let items = items.iter().filter_map(text_of).collect();
+    let value = if ktype == "hash" {
+        KeyValue::Pairs { items }
+    } else {
+        KeyValue::Elements { items }
+    };
+    Ok((value, truncated))
 }
 
 /// `POST /api/keys/{k}`: `SET k value` -> `{ok}`.
