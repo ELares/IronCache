@@ -698,8 +698,8 @@ pub fn run_server_observed(
         replication = Some(Arc::clone(&copies));
         let is_at_work = Box::new(move || copies.is_at_work(copies.now()));
         // If there is nothing in its log, a node asks the other nodes of its topology whether they are
-        // to begin a cluster together, or have one already (ADR-0041). A JOINING node asks nobody, and
-        // learns who the members are from a leader (after an operator CLUSTER MEET). The F1
+        // to begin a cluster together, or have one already (ADR-0041). A JOINING node asks as well, but
+        // never begins one. It waits until an operator lets it in (CLUSTER MEET). The F1
         // node-id-scheme guard can REFUSE boot here
         // (an in-place upgrade onto persisted state written under the old NodeId scheme); propagate
         // it as a fatal boot error so the operator gets the actionable message instead of a silent

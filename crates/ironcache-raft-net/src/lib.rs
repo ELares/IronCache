@@ -58,8 +58,8 @@ use std::sync::Arc;
 use ironcache_clusterbus::PeerEndpoint;
 use ironcache_env::{Env, Monotonic, Rng, SystemEnv};
 use ironcache_raft::{
-    ELECTION_TIMEOUT, Effects, EntryPayload, LogEnd, LogEntry, RaftMsg, RaftNode, RaftRng,
-    RaftStorage, Role, StateMachine, TimerOp,
+    ELECTION_TIMEOUT, Effects, EntryPayload, LogEntry, RaftMsg, RaftNode, RaftRng, RaftStorage,
+    Role, StateMachine, TimerOp,
 };
 // `NodeId` and `ProposeOutcome` are part of this adapter's PUBLIC surface (`Status::leader_id`,
 // `RaftHandle::node_id` / `leader_id` / `propose`, `node_id_from_announce`), so re-export them for
@@ -109,7 +109,7 @@ mod roll_call;
 use roll_call::RollCall;
 
 mod who;
-pub use who::{Who, who_is};
+pub use who::{Member, Who, who_is};
 
 pub mod storage;
 pub use storage::FileStorage;
@@ -225,8 +225,13 @@ pub enum Event {
         /// Gets whether it does.
         ack: oneshot::Sender<bool>,
     },
+    /// Somebody wants to know who this node is.
+    Who {
+        /// Gets what the node says about itself. Nothing, if it has no name ([`RaftClusterBusNode::set_name`]).
+        answer: oneshot::Sender<Who>,
+    },
     /// This node may have forgotten something, and has asked another one how far that has got
-    /// ([`RaftClusterBusNode::begin_with`]).
+    /// ([`RaftClusterBusNode::ask_first`]).
     Answer {
         /// Who was asked.
         from: NodeId,
@@ -268,14 +273,6 @@ pub struct Status {
     /// The leader that has decided something else than what this node knows to be decided, if there is one, and at which
     /// entry of the log ([`RaftNode::contradicted_by`]).
     pub contradicted_by: Option<(NodeId, u64)>,
-    /// Where the log of this node ends.
-    pub log_end: LogEnd,
-    /// Whether this node has everything in it that it has ever confirmed ([`RaftNode::is_whole`]).
-    pub is_whole: bool,
-    /// A number for the nodes whose votes count, or for those that this one would begin a cluster with ([`Who::voters`]).
-    pub voters: Option<u64>,
-    /// Whether this node waits for a cluster that lets it in ([`Who::is_waiting`]).
-    pub is_waiting: bool,
 }
 
 /// What the rest of a node sees of what the cluster has decided.
@@ -304,16 +301,7 @@ impl View {
 }
 
 impl Status {
-    fn of<S: RaftStorage, M: StateMachine>(
-        raft: &RaftNode<S, M>,
-        roll_call: Option<&RollCall>,
-    ) -> Self {
-        let are_known = raft.members().are_known();
-        let voters = if are_known && raft.is_whole() {
-            Some(raft.voters())
-        } else {
-            roll_call.map(RollCall::nodes)
-        };
+    fn of<S: RaftStorage, M: StateMachine>(raft: &RaftNode<S, M>) -> Self {
         Status {
             role: raft.role(),
             current_term: raft.current_term(),
@@ -324,10 +312,6 @@ impl Status {
             leader_id: raft.leader_id(),
             cluster: raft.cluster(),
             contradicted_by: raft.contradicted_by(),
-            log_end: raft.reached().log,
-            is_whole: raft.is_whole(),
-            voters: voters.map(who::mark_of),
-            is_waiting: !are_known && roll_call.is_none_or(RollCall::is_elsewhere),
         }
     }
 
@@ -366,10 +350,6 @@ pub struct ClusterConfig {
 #[derive(Clone)]
 pub struct NodeHandle {
     id: NodeId,
-    /// All 40 digits of the id (`cluster_announce_id`), if somebody has told them ([`Self::with_name`]).
-    name: Option<Arc<str>>,
-    /// See [`Who::life`].
-    life: u64,
     inbox: mpsc::UnboundedSender<Event>,
     status: watch::Receiver<Status>,
     /// The live cluster CONFIGURATION (voter + learner sets) the run loop publishes after every
@@ -381,22 +361,17 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
-    /// The same for a node whose id has these 40 digits. Whoever asks the node who it is gets them ([`who_is`]).
-    #[must_use]
-    pub fn with_name(mut self, name: &str) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
     /// This node's id.
     #[must_use]
     pub fn id(&self) -> NodeId {
         self.id
     }
 
-    /// What this node says about itself.
-    fn who(&self) -> Option<Who> {
-        Some(Who::new(self.name.as_deref()?, self.life, &self.status()))
+    /// What this node says about itself. `None`: it has no name, or it has stopped.
+    async fn who(&self) -> Option<Who> {
+        let (answer, who) = oneshot::channel();
+        self.inbox.send(Event::Who { answer }).ok()?;
+        who.await.ok()
     }
 
     /// The inbox sender, for feeding [`Event`]s (the listener forwards decoded
@@ -441,10 +416,6 @@ impl NodeHandle {
             leader_id,
             cluster: None,
             contradicted_by: None,
-            log_end: LogEnd::default(),
-            is_whole: false,
-            voters: None,
-            is_waiting: false,
         };
         let (status_tx, status_rx) = watch::channel(status);
         // Keep the published value readable: leak the sender so the receiver never observes a closed
@@ -454,8 +425,6 @@ impl NodeHandle {
         std::mem::forget(config_tx);
         NodeHandle {
             id,
-            name: None,
-            life: 0,
             inbox,
             status: status_rx,
             config: config_rx,
@@ -524,6 +493,10 @@ where
     /// The runtime seam: all socket I/O (outbound connect/send/recv) and every timer
     /// go through this, never raw tokio.
     rt: R,
+    /// All 40 digits of its id, if anybody has said so ([`RaftClusterBusNode::set_name`]).
+    name: Option<String>,
+    /// See [`Who::life`].
+    life: u64,
     /// Where the others can reach this one, if anybody has said so ([`RaftClusterBusNode::set_address`]).
     address: Option<PeerEndpoint>,
     /// The nodes in the configuration of this one, and where they listen. That is not all there is to know
@@ -537,7 +510,7 @@ where
     strangers: BTreeSet<(NodeId, u64)>,
     /// Which cluster the message is about that this node takes in right now ([`Envelope::cluster`]).
     asked: Option<u64>,
-    /// As long as this node may have forgotten something, and does not have to wait until somebody lets it in.
+    /// As long as this node may have forgotten something ([`RaftClusterBusNode::ask_first`]).
     roll_call: Option<RollCall>,
     /// The proposals that this node, the leader, has added to its log, by the index of the entry. It is not certain yet
     /// whether they count.
@@ -624,7 +597,7 @@ where
         let contact = Arc::new(Contact::for_ever());
         let heard = Heard::new(id, env.rng().next_u64());
 
-        let (status_tx, status_rx) = watch::channel(Status::of(&raft, None));
+        let (status_tx, status_rx) = watch::channel(Status::of(&raft));
 
         // The initial cluster configuration (HA-prod-membership): the engine's boot voter / learner
         // sets. Published on its own watch channel so readers observe membership without racing the
@@ -638,8 +611,6 @@ where
 
         let handle = NodeHandle {
             id,
-            name: None,
-            life: env.rng().next_u64(),
             inbox: inbox_tx.clone(),
             status: status_rx,
             config: config_rx,
@@ -647,12 +618,14 @@ where
         };
         let node = RaftClusterBusNode {
             raft,
+            life: env.rng().next_u64(),
             env,
             contact,
             heard,
             is_watched: false,
             is_at_work: Box::new(|| true),
             rt,
+            name: None,
             address: None,
             peers,
             told: BTreeMap::new(),
@@ -671,6 +644,12 @@ where
             security,
         };
         (node, handle)
+    }
+
+    /// The id of this node (`cluster_announce_id`) has these 40 digits. Whoever asks the node who it is gets them
+    /// ([`who_is`]).
+    pub fn set_name(&mut self, name: String) {
+        self.name = Some(name);
     }
 
     /// The others can reach this node here. It tells them with every message.
@@ -763,13 +742,14 @@ where
                 if codec::term_of(&msg).is_some_and(|term| term > latest) {
                     return None;
                 }
-                if let Some(call) = &mut self.roll_call {
-                    if !call.listens_to(from, &msg, envelope.cluster, now) {
-                        return None;
-                    }
-                }
                 if let Some(address) = envelope.address {
                     self.note_address(from, address);
+                }
+                if let Some(call) = &mut self.roll_call {
+                    if !call.listens_to(from, now) {
+                        self.call_the_roll(now);
+                        return None;
+                    }
                 }
                 let times = envelope.times;
                 // Of strangers, nothing else is kept.
@@ -814,6 +794,12 @@ where
             Event::MembershipTick => {
                 self.on_membership_tick(now, &mut effects);
                 self.call_the_roll(now);
+            }
+            Event::Who { answer } => {
+                if let Some(who) = self.who() {
+                    let _ = answer.send(who);
+                }
+                return None;
             }
             Event::Answer { from, answer } => self.on_answer(from, answer, now, &mut effects),
             Event::GoOnAlone { ack } => {
@@ -880,7 +866,7 @@ where
 
     /// Publish a fresh [`Status`] snapshot from the live engine to the watch channel.
     fn publish_status(&self) {
-        let status = Status::of(&self.raft, self.roll_call.as_ref());
+        let status = Status::of(&self.raft);
         let before = *self.status_tx.borrow();
         if status.leader_id != before.leader_id {
             let term = status.current_term;
@@ -1048,7 +1034,7 @@ where
         match parse_command_array(&pending) {
             Ok(Some((command, consumed))) => {
                 pending.drain(..consumed);
-                let Some(answer) = answer(node, &command) else {
+                let Some(answer) = answer(node, &command).await else {
                     return;
                 };
                 if stream.send(rt, answer).await.is_err() {
@@ -1077,9 +1063,9 @@ where
 
 /// What `node` answers to a command: who it is, or to a [`RAFTMSG`] `+OK`, or why it does not take that one ([`refusal`]).
 /// `None`: the command makes no sense, or the node has stopped.
-fn answer(node: &NodeHandle, command: &[Vec<u8>]) -> Option<Vec<u8>> {
+async fn answer(node: &NodeHandle, command: &[Vec<u8>]) -> Option<Vec<u8>> {
     if matches!(command, [verb] if verb.eq_ignore_ascii_case(who::RAFTWHO)) {
-        let who = node.who()?.to_bytes();
+        let who = node.who().await?.to_bytes();
         let length = format!("${}\r\n", who.len());
         return Some([length.as_bytes(), &who, b"\r\n"].concat());
     }
@@ -1823,13 +1809,12 @@ mod tests {
         }
     }
 
-    /// The handle of the node `id`, which belongs to `cluster`, or waits to be let in by one, and what arrives at that node.
+    /// The handle of the node `id`, which belongs to `cluster`, and what arrives at that node.
     fn a_node(id: u64, cluster: Option<u64>) -> (NodeHandle, mpsc::UnboundedReceiver<Event>) {
         let (inbox, events) = mpsc::unbounded_channel();
         let handle = NodeHandle::for_test(NodeId(id), None);
         let mut status = handle.status();
         status.cluster = cluster;
-        status.is_waiting = cluster.is_none();
         let (_, status) = watch::channel(status);
         let node = NodeHandle {
             inbox,
@@ -1847,26 +1832,31 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let name = "0123456789abcdef0123456789abcdef01234567";
-            // One waits, one begins a cluster of its own, and one knows its cluster.
-            let (waits, _events) = a_node(1, None);
-            let (_node, founds) = lone_voter_node();
-            let (knows, _events) = a_node(1, Some(5));
-            let nodes = [
-                (waits, None, true),
-                (founds, None, false),
-                (knows, Some(5), false),
-            ];
-            for (node, cluster, is_waiting) in nodes {
+            let waits = {
+                let (id, storage) = (NodeId(1), MemStorage::new());
+                let (config, state) = (RaftConfig::default(), RecordingSm::new());
+                let raft =
+                    RaftNode::with_state_machine(id, BTreeSet::new(), storage, config, state);
+                RaftClusterBusNode::new(
+                    raft,
+                    SystemEnv::new(),
+                    TokioRuntime::new(),
+                    BTreeMap::new(),
+                )
+            };
+            // One waits until a cluster lets it in, and the other one is a cluster of its own.
+            for ((mut node, handle), is_waiting) in [(waits, true), (lone_voter_node(), false)] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let place = PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
-                let node = node.with_name(name);
-                let who = node.who().unwrap();
-                assert_eq!((who.cluster, who.is_waiting), (cluster, is_waiting));
-                let ends =
-                    tokio::task::spawn_local(run_listener(TokioRuntime::new(), listener, node));
-                let answer = who_is(&TokioRuntime::new(), &place, None).await;
-                assert_eq!(answer.map_err(|why| why.to_string()), Ok(who));
-                ends.abort();
+                tokio::task::spawn_local(run_listener(TokioRuntime::new(), listener, handle));
+                node.set_name(name.to_owned());
+                node.ask_first(BTreeSet::new(), false);
+                tokio::task::spawn_local(node.run());
+                let who = who_is(&TokioRuntime::new(), &place, None).await.unwrap();
+                assert_eq!((who.id.as_str(), who.is_waiting), (name, is_waiting));
+                assert_eq!(who.cluster.is_none(), is_waiting);
+                let voters: Vec<_> = who.members.into_keys().collect();
+                assert_eq!(voters.is_empty(), is_waiting);
             }
 
             // An older version closes the connection.

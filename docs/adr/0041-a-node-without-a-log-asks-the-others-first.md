@@ -88,3 +88,46 @@ Four rules make sure that the answers can be relied on:
   its log waits until the others have the new version, too.
 - If the node is started again before it has got all of the log, it takes the part that it has
   for everything. It would have to write down that this is not so.
+
+## Amendment (2026-12-26): if there is a cluster, it says who belongs to it, not the file
+
+By this record, a node went by its file even if there was a cluster already: it only took part if
+the members were the nodes in the file. If they were others, or with `cluster_raft_joining`, it
+listened to every leader at once. That was meant for new nodes. But a node that has joined long
+ago can lose its disk, too, and nobody has changed its file since then. In a simulation, such a
+node had helped to elect a leader, lost its disk, and then confirmed entries for the leader before
+that one, which had stood still and did not know about it yet. So the cluster decided the same
+thing twice. That happened to 1 of 22,000 made-up clusters, and to 4 of 4,000 in which nodes lost
+their disks much more often.
+
+Now the file only says whom to ask first.
+
+- The node also asks those that the others name, and everybody who writes to it.
+- If anybody has something in its log, there is a cluster, and the one whose log goes on the
+  furthest says who belongs to it. Nobody can lead the others who knows less. If this node is none
+  of them, it waits until it is let in. If it is one of them, everything is as above, but with the
+  members in place of the nodes in the file.
+- A node with `cluster_raft_joining` asks as well. The setting only means that it never begins a
+  cluster.
+- A node that has heard of a cluster says so when another one asks it. So the first nodes only begin
+  a new one if none of them knows of one that is there already.
+
+Two of the rules above have become more exact:
+
+- Before the node listens to a leader, more than half of those with a vote have to have said in
+  which term they are, this node not among them. (If only one other node has a vote, that one is
+  enough.) As long as nobody knows whether the last change of the members is decided, this goes for
+  the votes before it as well.
+- If more than half of those with a vote have never forgotten anything, this node not among them,
+  one of them has everything that was decided. Then only those with a vote have to be there, and it
+  does not count what somebody else knows beyond that. Otherwise everybody has to be there who
+  belongs to the cluster, since a node without a vote may be the only one that still knows something.
+
+At first, what anybody had in its log counted in any case. Then 2 of 33,000 made-up clusters never had
+a leader again. A leader had written something that only a node without a vote had got, and then it
+lost its disk. After that it voted only for somebody who knew this, and nobody with a vote did.
+
+So a file that is out of date does no harm any more, as long as one of the nodes in it is still
+there. Two things are still true. A node whose file names no others begins a cluster of its own if it
+has lost its disk. And if most of those with a vote have forgotten something, and somebody without a
+vote knows the most, nobody can lead them. Then `CLUSTER RECOVER` has to go on with that one.

@@ -498,9 +498,11 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `raft cluster-bus: can't take the connection of another node` (field `why`) -> too many open files,
   most likely; it tries again.
 - WARN `raft: there was nothing in the log of this node, so it waits until all nodes in its configuration are there, and
-  agree on who belongs to the cluster` (fields `node`, `why`) / WARN `raft: there is a cluster already, and its members are
-  not the nodes in the configuration of this one` (fields `node`, `cluster`) -> [A node with nothing in its log
-  waits](#a-node-with-nothing-in-its-log-waits).
+  agree on who belongs to the cluster` (fields `node`, `why`) / WARN `raft: this node has lost its log, or a part of it, and
+  no leader has told it everything again. If the others can't elect one without its vote, it can only vote once all of them
+  are there` (fields `node`, `why`) / WARN `raft: there is a cluster already, and this node does not belong to it. It waits
+  until the cluster lets it in (CLUSTER MEET)` (fields `node`, `cluster`) / INFO `raft: this node waits until a cluster lets
+  it in (CLUSTER MEET)` -> [A node with nothing in its log waits](#a-node-with-nothing-in-its-log-waits).
 - INFO `raft: all nodes in the configuration of this one are there, and have nothing in their logs, so the cluster begins`
   -> once in the life of a cluster, on each of its first nodes.
 - INFO `raft: this node has lost its log, or a part of it, and nobody leads the others. It votes only for those who know
@@ -715,7 +717,8 @@ answer `-CLUSTERDOWN The cluster is down`.
    served` until it has one.
 6. Nodes that have only lost their disks are not gone. Start them again with the same configuration. They ask the others how
    much they know, and once all nodes are up, it takes a few seconds until the one leads them that knows the most. What
-   nobody knows any more is lost.
+   nobody knows any more is lost. If all of them are up, and there still is no leader after a minute, the one that knows the
+   most has no vote. It had just been let in, most likely. Then go on with that one, as in the next step.
 7. If so many of them are gone for good that there will never be a majority again, one node has to go on without the others:
    1. Compare `cluster_current_epoch` in `CLUSTER INFO` on the nodes that are left. The one with the highest number has
       heard of the most changes. Whatever the others have decided without it is lost.
@@ -796,30 +799,31 @@ Symptom: a raft-mode node that is new, or has lost its disk, does not get ready.
 recognized`, its `CLUSTER INFO` says `cluster_raft_id:none`, and its log says why.
 1. Such a node can't tell whether the cluster is a new one, or has been there for a long time. If it did not care, it could
    begin a second one beside the first, or help to forget what was decided (ADR-0041). So it asks the nodes in its
-   `cluster_topology`, again and again. If they have a leader, that one tells it everything. If not, this node has to know
-   how much each of them knows, so it waits until all of them have answered. That is why a new cluster only begins once all
-   of its first nodes are up. Later on, a majority is enough.
-2. After 5 seconds the log says `raft: there was nothing in the log of this node, so it waits until all nodes in its
-   configuration are there, and agree on who belongs to the cluster`, with the first 16 digits of an id (`node`), and the
-   reason (`why`):
+   `cluster_topology`, and those that they name, again and again. If they have a leader, that one tells it everything. If
+   not, this node has to know how much each of them knows, so it waits until all of them have answered. That is why a new
+   cluster only begins once all of its first nodes are up. Later on, a majority is enough.
+2. After 5 seconds its log says for which node it waits (`node`, the first 16 digits of an id), and for what reason (`why`).
+   For a new cluster that is `raft: there was nothing in the log of this node, so it waits until all nodes in its
+   configuration are there, and agree on who belongs to the cluster`. If there is a cluster already, and this node belongs
+   to it, it is `raft: this node has lost its log, or a part of it, and no leader has told it everything again`. These are
+   the reasons:
    - `<host>:<port>: <reason>`: that node can't be asked. The port is the one of its cluster bus (client port + 10000). Is it
      up, and is the address right? It also has to have the same `cluster_secret` and `cluster_tls`, and at least the same
      version: 0.1.0 does not know this question.
    - `<host>:<port>: this is the node <id>`: there is another one at this address.
-   - `there are other nodes in its configuration than in this one`: the `cluster_topology` of all nodes has to name the same
-     ones. Correct it where it is wrong, and start that node again.
+   - `there are other nodes in its configuration than in this one`: the `cluster_topology` of all first nodes has to name the
+     same ones. Correct it where it is wrong, and start that node again.
    - `it waits to be let in by a cluster, and does not begin one`: it has `cluster_raft_joining = true`, which none of the
-     first nodes of a cluster may have. Or it has heard of a cluster with other members, and its log says so (step 4).
+     first nodes of a cluster may have. Or it has heard of a cluster that it does not belong to, and its log says so.
+   - `it has heard from the node <id> that there is a cluster already`: this node wants to ask that one, too, but can't.
    - `it belongs to the cluster <a>, and the node <b> to <c>`: [A node of another cluster](#a-node-of-another-cluster).
 3. If a node is gone for good before a new cluster has begun, take it out of the `cluster_topology` of all the others, give
    its slots to one of them there, and start them again. If the cluster has been there before, and too few are left to
    elect a leader: [Lost raft quorum](#lost-raft-quorum-no-leader), step 7.
-4. After `raft: there is a cluster already, and its members are not the nodes in the configuration of this one`, it depends
-   on what the node is:
-   - A new one waits to be let in. Send `CLUSTER MEET <host> <port>` to any node of the cluster (DEPLOY.md, "Scale-out").
-   - One that was a member before gets everything from the leader, although its configuration is out of date. If the others
-     have no leader although all of them are up, write all nodes that have a vote into its `cluster_topology` (see
-     `CLUSTER NODES` on one of the others), and start it again.
+4. After `raft: there is a cluster already, and this node does not belong to it`, or `raft: this node waits until a cluster
+   lets it in`, send `CLUSTER MEET <host> <port>` to any node of the cluster (DEPLOY.md, "Scale-out").
+5. A member that has lost its disk only has to be started again. Its `cluster_topology` may be out of date, as long as one of
+   the nodes in it is still there: that one names the others.
 
 ### A node of another cluster
 Symptom: a raft-mode node logs `raft cluster-bus: a node of another cluster sends messages to this one,
@@ -843,7 +847,7 @@ says that the node can't be let in, because it belongs to another cluster, or do
    node had its keys before that.) Start it with a `cluster_topology` that names the nodes of the cluster that stays, and
    itself. If `CLUSTER NODES` there does not have it yet, let it in with `CLUSTER MEET <host> <port>`.
 6. A node that has no `cluster_raft_id` yet, but does not wait to be let in either, waits for the nodes in its configuration,
-   to begin a cluster with them. So that has to name the nodes of the cluster that is there:
+   to begin a cluster with them. So that has to name a node of the cluster that is there:
    [A node with nothing in its log waits](#a-node-with-nothing-in-its-log-waits).
 
 ### Full-disk SAVE failure

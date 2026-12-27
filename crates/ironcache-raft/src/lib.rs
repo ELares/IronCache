@@ -1743,12 +1743,19 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// even have heard of the change. Then nobody else can win an election: to them it is a voter,
     /// and it has the newest log.
     fn is_still_needed(&self) -> bool {
-        let is_voter = |members: &Members| members.voters.contains(&self.id);
         let was_voter = || {
-            let change = self.membership_change_in_flight();
-            change.is_some_and(|at| is_voter(&self.members_at(at - 1)))
+            let before = self.voters_before();
+            before.is_some_and(|voters| voters.contains(&self.id))
         };
-        is_voter(&self.members) || was_voter()
+        self.members.voters.contains(&self.id) || was_voter()
+    }
+
+    /// Whose votes counted before the last change of the members, if that is not committed yet, as far as this node knows.
+    /// Then the others may never hear of the change, and decide something without it.
+    #[must_use]
+    pub fn voters_before(&self) -> Option<BTreeSet<NodeId>> {
+        let change = self.membership_change_in_flight()?;
+        Some(self.members_at(change - 1).voters)
     }
 
     /// Arm the election timer with NO rng (HA-3d step-down convenience). The leader

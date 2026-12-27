@@ -585,6 +585,50 @@ fn nodes_that_have_lost_their_logs_only_have_to_be_started_again() {
     });
 }
 
+/// One of them has joined later. Its configuration names only a node that has lost its log, too, and the configuration of
+/// that one is as old as the cluster. So each of them has to hear from the others who belongs to the cluster by now.
+#[test]
+fn nodes_that_have_lost_their_logs_find_the_others_with_an_old_configuration() {
+    run(async {
+        let mut cluster = Processes::new("outdated", "", &[(1, LOW), (1, HIGH)]);
+        cluster.start().await;
+        let first = one_leader(&cluster, &[0, 1], None).await;
+        cluster.add(1);
+        cluster.nodes[2].start();
+        let_in(&cluster, first, 2).await;
+        let waits = "this node waits until a cluster lets it in";
+        assert!(cluster.log(2).contains(waits));
+        let mut client = cluster.nodes[0].client().await;
+        change(&mut client, "CLUSTER DELSLOTSRANGE 0 99").await;
+        drop(client);
+        let mut client = cluster.nodes[2].client().await;
+        change(&mut client, "CLUSTER ADDSLOTSRANGE 0 99").await;
+        drop(client);
+        let last_view = "0 has 100-8191, 1 has 8192-16383, 2 has 0-99";
+        cluster.until(last_view).await;
+        let number = number_of(&cluster, 0).await;
+
+        for node in &mut cluster.nodes {
+            node.stop();
+        }
+        for node in [1, 2] {
+            cluster.loses_its_log(node);
+        }
+        cluster.names_only(2, 1..3);
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        // The node 0 has only one vote of three.
+        cluster.until(last_view).await;
+        for node in 0..3 {
+            assert_eq!(number_of(&cluster, node).await, number);
+            until_it_counts(&cluster, node, 3).await;
+        }
+        let helps = "this node has lost its log, or a part of it, and nobody leads the others";
+        assert!([1, 2].iter().any(|&node| cluster.log(node).contains(helps)));
+    });
+}
+
 /// If some of them began before that, the last one could take the place of one that has lost its log, and nobody would
 /// know.
 #[test]

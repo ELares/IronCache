@@ -84,18 +84,20 @@ mechanics (#75).
   (`EntryPayload::Members`, ADR-0040). From then on, a node goes by its log, whatever its configuration says. This entry
   also gives the cluster a number, drawn at random.
 - A node with nothing in its log can't tell whether it is one of the first nodes of a new cluster, or has lost its disk, or
-  is to join a cluster that is there already. So it asks the others in its topology how far they have got (ADR-0041,
-  `crates/ironcache-raft-net/src/roll_call.rs`):
-  1. All of them are there, have nothing in their logs either, and name the same nodes. Then they begin a cluster.
-  2. Some have a log, and the members in there are the nodes that this one names. Then it is one of them, and whoever leads
-     them tells it everything. If nobody leads them, and all are there, it takes part in the election after a while. But it
-     votes only for those who know enough (`RaftNode::begin_with`, `crates/ironcache-raft/src/beginning.rs`).
-  3. One of them belongs to a cluster with other members. Then this node waits until a leader tells it everything, because
-     it is a member of that one, or somebody lets it in.
+  is to join a cluster that is there already. So it asks the others how far they have got, and who belongs to the cluster
+  (ADR-0041, `crates/ironcache-raft-net/src/roll_call.rs`): the nodes in its topology, those that they name, and whoever
+  writes to it.
+  1. All nodes in its topology are there, have nothing in their logs either, and name the same nodes. Then they begin a
+     cluster.
+  2. Somebody has something in its log. Then the one whose log goes on the furthest says who the members are, whatever is in
+     the topology. If this node is one of them, whoever leads them tells it everything. If nobody leads them, and all are
+     there, it takes part in the election after a while. But it votes only for those who know enough
+     (`RaftNode::begin_with`, `crates/ironcache-raft/src/beginning.rs`).
+  3. It is none of them. Then it waits until somebody lets it in.
 - Until a leader has sent it the whole log, a node like this has no vote of its own (`RaftNode::is_whole`), except in the
-  second case. It may have voted for somebody before, and confirmed something, without knowing it now.
-- With `cluster_raft_joining` a node does not ask, and begins nothing. It only waits until a leader has told it who the
-  members are.
+  second case. It may have voted for somebody before, and confirmed something, without knowing it now. For the same reason it
+  takes nothing from a leader before most of those with a vote have said in which term they are.
+- With `cluster_raft_joining`, a node never begins a cluster. It asks the others all the same.
 - A new node is let in with `CLUSTER MEET`, which names no more than an address. Whoever gets the command asks the node that
   listens for the others there (`RAFTWHO`, `crates/ironcache-raft-net/src/who.rs`) for its id, for its cluster, and whether
   it waits to be let in. If it belongs to another cluster, or is about to begin one, or can't be asked, nothing changes. At

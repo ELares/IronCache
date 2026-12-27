@@ -638,10 +638,10 @@ pub struct Config {
     /// [`ClusterMode::Raft`] opts the node into the Raft-governed control plane. TOML
     /// (`cluster_mode = "raft"`) + the `IRONCACHE_CLUSTER_MODE` env var.
     pub cluster_mode: ClusterMode,
-    /// Whether this node only waits until a cluster lets it in (`CLUSTER MEET`), if there is nothing in its Raft log. It
-    /// neither begins one with the other nodes of its `cluster_topology`, nor helps them to elect a leader, before a leader
-    /// has told it who has a vote. By default (`false`), it asks these nodes first, and finds out by itself whether it is
-    /// one of them, or has to wait (ADR-0041). As soon as there is something in its log, this has no effect any more.
+    /// Whether this node never begins a cluster with the other nodes of its `cluster_topology`, if there is nothing in its
+    /// Raft log, but always waits until one lets it in (`CLUSTER MEET`). With and without this, it asks the others first, and
+    /// finds out by itself whether there is a cluster already, and whether it belongs to it (ADR-0041). So this only matters if
+    /// none of the nodes in its topology is in the cluster. As soon as there is something in its log, it has no effect any more.
     pub cluster_raft_joining: bool,
     /// How many changes a replica may lack, as far as its primary has told it, and still show its copy to clients
     /// (`READONLY`), or take the place of its primary on its own (ADR-0026). `0`, the default, means that the number
@@ -1905,7 +1905,7 @@ pub struct ConfigOverlay {
     /// How the slot map is governed (HA-4c). TOML (`cluster_mode = "raft"`) + the
     /// `IRONCACHE_CLUSTER_MODE` env var. `None` leaves the lower layer (default `Static`).
     pub cluster_mode: Option<ClusterMode>,
-    /// Whether this node only waits until a cluster lets it in, without asking the others first
+    /// Whether this node never begins a cluster, but waits until one lets it in
     /// ([`Config::cluster_raft_joining`]). TOML (`cluster_raft_joining = true`) + the
     /// `IRONCACHE_CLUSTER_RAFT_JOINING` env var. `None` leaves the lower layer (default `false`).
     pub cluster_raft_joining: Option<bool>,
@@ -4483,7 +4483,7 @@ mod tests {
             cfg.cluster_raft_joining,
             "cluster_raft_joining = true must thread through to the resolved Config"
         );
-        // Without it, a node asks the others first.
+        // Without it, a node may begin a cluster.
         let empty = ConfigOverlay::from_toml_str("").unwrap();
         assert_eq!(empty.cluster_raft_joining, None);
         assert!(!Config::resolve(&[empty]).unwrap().cluster_raft_joining);
