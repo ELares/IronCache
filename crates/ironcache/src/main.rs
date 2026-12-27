@@ -364,13 +364,13 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     live.store(true, std::sync::atomic::Ordering::SeqCst);
     tracing::info!("ironcache: ready (PING -> +PONG). Ctrl-C to stop. SIGUSR1 -> live upgrade.");
 
-    // THE SIGNAL LOOP. Only a stop ends it (#139): `wait_for_signal` has then already set the flag and armed the
-    // second-signal force-exit watcher. A SIGUSR1 (#638) starts a new process that takes over; this one ends as
+    // THE SIGNAL LOOP. Only a stop ends it (#139): `wait_for_signal` has then already armed the second-signal
+    // force-exit watcher. A SIGUSR1 (#638) starts a new process that takes over; this one ends as
     // soon as that has happened, so `run` only comes back if it has not. A SIGHUP (#563) rotates a soon-to-expire
     // cert after the operator has replaced the configured cert/key files: no restart, no dropped connections.
     let persist = handles.persist.as_ref();
     loop {
-        match serve::wait_for_signal(signals.as_mut(), &flag, persist) {
+        match serve::wait_for_signal(signals.as_mut(), persist) {
             serve::SignalOutcome::Shutdown => break,
             serve::SignalOutcome::Reload => {
                 serve::reload_on_sighup(handles.tls_reload.as_ref());
@@ -383,11 +383,15 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
         }
     }
     tracing::info!("ironcache: shutting down");
+    if let Some(replication) = &handles.ctx.replication {
+        // For good, and before the shards take their last snapshots.
+        std::mem::forget(replication.leave());
+    }
 
-    // GRACEFUL STOP (#139, SHUTDOWN.md). The shutdown flag is set (by `wait_for_signal`). With
-    // persistence the server saves first, and the process ends as soon as that is over: it does not wait
-    // for connections that are still open. Without persistence there is nothing to save, and
-    // `shutdown_and_join` drives the bounded per-shard drain.
+    // GRACEFUL STOP (#139, SHUTDOWN.md). From now on the shards know of it. With persistence the server saves
+    // first, and the process ends as soon as that is over: it does not wait for connections that are still open.
+    // Without persistence there is nothing to save, and `shutdown_and_join` drives the bounded per-shard drain.
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Some(persist) = persist {
         if let Err(reason) = ironcache::final_save::wait(persist) {
             tracing::error!(

@@ -6,7 +6,6 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::runtime::{Builder, Runtime};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -17,8 +16,7 @@ use crate::persist::PersistState;
 /// What a signal asks the server to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalOutcome {
-    /// SIGINT or SIGTERM: stop. [`wait_for_signal`] has already set the shutdown flag, and a second signal ends
-    /// the process at once. The caller waits until the shards are done.
+    /// SIGINT or SIGTERM: stop. A second one ends the process at once.
     Shutdown,
     /// SIGUSR1: start a process that takes over ([`crate::live_upgrade`]). If that does not work the server just
     /// goes on.
@@ -55,13 +53,6 @@ async fn recv_if_caught(signal: &mut Option<Signal>) {
             signal.recv().await;
         }
         None => std::future::pending().await,
-    }
-}
-
-/// Only a stop sets the shutdown flag. A live upgrade that does not work leaves the server as it was.
-pub(crate) fn apply_signal_flag(outcome: SignalOutcome, flag: &AtomicBool) {
-    if matches!(outcome, SignalOutcome::Shutdown) {
-        flag.store(true, Ordering::SeqCst);
     }
 }
 
@@ -150,20 +141,17 @@ impl Signals {
     }
 }
 
-/// Block the main thread until a signal arrives that the server has to do something about. For a stop, the shards
-/// learn of it by `flag`, and from then on a second signal ends the process at once (SHUTDOWN.md), with a non-zero
-/// code if the save of `persist` is not done. The signal handler itself does not end anything, as in Redis
-/// [redis-sigterm-sigint-graceful-shutdown].
+/// Block the main thread until a signal arrives that the server has to do something about. If that is a stop, a second
+/// signal ends the process at once from then on (SHUTDOWN.md), with a non-zero code if the save of `persist` is not
+/// done. The signal handler itself does not end anything, as in Redis [redis-sigterm-sigint-graceful-shutdown].
 ///
 /// Without `signals` this is a stop.
 #[must_use]
 pub fn wait_for_signal(
     signals: Option<&mut Signals>,
-    flag: &Arc<AtomicBool>,
     persist: Option<&Arc<PersistState>>,
 ) -> SignalOutcome {
     let outcome = signals.map_or(SignalOutcome::Shutdown, Signals::wait);
-    apply_signal_flag(outcome, flag);
     if outcome == SignalOutcome::Shutdown {
         // Without this thread the server still stops, only not faster.
         let persist = persist.cloned();

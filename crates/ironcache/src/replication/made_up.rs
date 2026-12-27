@@ -161,9 +161,13 @@ impl Source {
         while self.hears().await.expect("the connection is closed") != position {}
     }
 
-    /// Wait until the shard has closed the connection.
-    pub(super) async fn until_closed(&mut self) {
-        while self.hears().await.is_some() {}
+    /// Wait until the shard has closed the connection. The answer is where it was then, if it has said that.
+    pub(super) async fn until_closed(&mut self) -> Option<u64> {
+        let mut last = None;
+        while let Some(position) = self.hears().await {
+            last = Some(position);
+        }
+        last
     }
 
     /// Where the shard says that it is. `None`: the connection is closed.

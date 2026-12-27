@@ -1080,6 +1080,56 @@ fn a_replica_takes_over_by_force_with_what_it_has() {
 }
 
 #[test]
+fn a_replica_that_gets_a_signal_to_stop_has_saved_all_that_it_has_confirmed() {
+    a_replica_has_saved_all_that_it_has_confirmed("signal", None);
+}
+
+#[test]
+fn a_replica_that_is_shut_down_has_saved_all_that_it_has_confirmed() {
+    a_replica_has_saved_all_that_it_has_confirmed("shutdown", Some("SHUTDOWN"));
+}
+
+/// Stop a replica with this command, or with a signal, while a client writes and waits for the replicas every time.
+/// The primary never comes back, so what the replica has saved is all that is left.
+fn a_replica_has_saved_all_that_it_has_confirmed(name: &str, stop: Option<&'static str>) {
+    run(async move {
+        let mut cluster = a_primary_with_two_replicas(name, [2, 1, 3], NEVER).await;
+        let mut client = cluster.nodes[0].client().await;
+        let writing = spawn_local(async move {
+            let mut confirmed = 0;
+            loop {
+                let write = format!("SET {confirmed} {confirmed}");
+                assert_eq!(client.ask(write).await, "+OK");
+                if client.ask("WAIT 2 1000").await != ":2" {
+                    return confirmed;
+                }
+                confirmed += 1;
+            }
+        });
+        sleep(Duration::from_millis(300)).await;
+        let replica = &mut cluster.nodes[2];
+        match stop {
+            Some(command) => replica.client().await.send([command]).await,
+            None => replica.is_to_stop(),
+        }
+        replica.until_stopped().await;
+        let confirmed = writing.await.unwrap();
+
+        cluster.nodes[0].kill();
+        cluster.nodes[2].start();
+        cluster.until_one_of(1..3, &[&led_by(0)]).await;
+        let mut replica = cluster.nodes[2].client().await;
+        change(&mut replica, "CLUSTER FAILOVER FORCE").await;
+        until_it_serves(&mut replica).await;
+        assert!(confirmed > 0);
+        for n in 0..confirmed {
+            let value = replica.ask(format!("GET {n}")).await;
+            assert_eq!(value, format!("${n}"), "{n} of {confirmed}");
+        }
+    });
+}
+
+#[test]
 fn a_primary_does_not_wait_for_ever_for_a_replica_that_says_nothing() {
     run(async {
         let settings = "failover_timeout_secs = 4";

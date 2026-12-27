@@ -583,8 +583,12 @@ impl Copying<'_> {
         tracing::info!(shard, node, "ironcache: this shard has a complete copy now");
     }
 
-    /// Tell the other shard how far the copy is.
-    async fn say_position(&mut self) -> io::Result<()> {
+    /// Tell the other shard how far the copy is. It may count on that, so this is the end if it may not be in the last
+    /// snapshot of this node.
+    async fn say_position(&mut self) -> Result<(), End> {
+        if self.stream.shard.replication.is_leaving() {
+            return Err(End::Stopped);
+        }
         let session = self.stream.session.as_ref();
         let position = session.map_or(0, |&(_, position)| position);
         self.writer.write_all(&wire::ack(position)).await?;
@@ -660,6 +664,21 @@ mod tests {
             source.send(&unit).await;
             source.arrives(12).await;
             assert_eq!(held(&shard), ["d=1"]);
+        });
+    }
+
+    #[test]
+    fn a_node_that_is_about_to_stop_confirms_nothing_any_more() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            source.send(&[put("a", "1"), complete(5)]).await;
+            source.arrives(5).await;
+            let _leaving = shard.replication.leave();
+            source.send(&[put("a", "2"), complete(6)]).await;
+            assert!(source.until_closed().await.is_none_or(|said| said == 5));
+            copying.await.unwrap();
         });
     }
 

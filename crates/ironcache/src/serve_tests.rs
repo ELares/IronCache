@@ -85,18 +85,6 @@ async fn resolve_signal_maps_each_arm() {
     );
 }
 
-/// Only a stop sets the shutdown flag (#139). After a SIGUSR1 or a SIGHUP the server goes on.
-#[test]
-fn apply_signal_flag_sets_only_on_shutdown() {
-    let flag = std::sync::atomic::AtomicBool::new(false);
-    for harmless in [SignalOutcome::LiveUpgrade, SignalOutcome::Reload] {
-        apply_signal_flag(harmless, &flag);
-        assert!(!flag.load(Ordering::SeqCst), "{harmless:?}");
-    }
-    apply_signal_flag(SignalOutcome::Shutdown, &flag);
-    assert!(flag.load(Ordering::SeqCst));
-}
-
 #[test]
 fn an_idle_shard_removes_expired_keys_in_short_turns() {
     // Without any command.
