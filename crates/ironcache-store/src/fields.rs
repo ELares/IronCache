@@ -249,8 +249,9 @@ impl HashValue for HashVal {
         had_one
     }
 
-    fn min_field_ttl(&self) -> Option<UnixMillis> {
-        self.deadlines().map(|(_, deadline)| deadline).min()
+    fn may_have_expired(&self, now: UnixMillis) -> bool {
+        let deadlines = self.deadlines.as_ref();
+        deadlines.is_some_and(|deadlines| deadlines.earliest <= now)
     }
 
     fn has_field_ttls(&self) -> bool {
@@ -413,6 +414,7 @@ mod tests {
             let mut expired = hash.reap_expired_fields(now);
             expired.sort_unstable();
             assert_eq!(expired, simple.expire(now));
+            assert!(!hash.may_have_expired(now));
         }
     }
 
@@ -423,10 +425,10 @@ mod tests {
         assert_eq!(hash.bytes(), hash.recounted_bytes());
         let deadlines = simple.deadlines();
         assert_eq!(hash.has_field_ttls(), !deadlines.is_empty());
-        assert_eq!(
-            hash.min_field_ttl(),
-            deadlines.iter().map(|(_, d)| *d).min()
-        );
+        // It says so if a field's time is up.
+        for (_, deadline) in &deadlines {
+            assert!(hash.may_have_expired(*deadline));
+        }
         assert_eq!(hash.field_ttl_pairs(), deadlines);
         let encoding = match deadlines.len() {
             _ if is_large => Encoding::HashTable,
@@ -576,16 +578,14 @@ mod tests {
     #[test]
     fn a_deadline_goes_with_its_field() {
         let mut hash = hash_of(&[("a", "1"), ("b", "2"), ("c", "3")]);
-        assert_eq!((hash.has_field_ttls(), hash.min_field_ttl()), (false, None));
+        assert!(!hash.has_field_ttls() && !hash.may_have_expired(UnixMillis(u64::MAX)));
         assert!(!hash.persist_field(b"a"));
         hash.set_field_ttl(b"a", UnixMillis(100));
         hash.set_field_ttl(b"b", UnixMillis(50));
         assert_eq!(hash.encoding(), Encoding::ListPackEx);
         assert_eq!(hash.field_ttl(b"a"), Some(UnixMillis(100)));
-        assert_eq!(
-            (hash.field_ttl(b"c"), hash.min_field_ttl()),
-            (None, Some(UnixMillis(50)))
-        );
+        assert_eq!(hash.field_ttl(b"c"), None);
+        assert!(!hash.may_have_expired(UnixMillis(49)) && hash.may_have_expired(UnixMillis(50)));
 
         // Without its deadline the field stays.
         assert!(hash.persist_field(b"a") && hash.contains(b"a"));

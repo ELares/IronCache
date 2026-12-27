@@ -9,13 +9,12 @@
 //! if the edit emptied the list), or [`RmwAction::Insert`] to create the list on a
 //! missing key (LPUSH/RPUSH/... on a vacant key), or [`RmwAction::Delete`] when the
 //! handler knows the post-edit count is zero (e.g. LPOP that drains the last element).
-//! READ-ONLY list commands (LLEN/LRANGE/LINDEX/LPOS) also go through `rmw_mut` with
-//! [`RmwAction::Keep`] (no write, no accounting change): the typed view is the only
-//! way to read list contents through the waist, and `Keep` leaves the value untouched.
+//! READ-ONLY list commands (LLEN/LRANGE/LINDEX/LPOS) only borrow the list
+//! ([`Store::read`]).
 //!
 //! WRONGTYPE is checked before any mutation: a list command on a non-list key returns
 //! `-WRONGTYPE` with no write (the typed [`OccupiedEntryMut::as_list_mut`] returns
-//! `None` for a non-list, and the handler maps that to WRONGTYPE + `Keep`).
+//! `None` for a non-list, and the handler maps that to WRONGTYPE + [`RmwAction::Keep`]).
 //!
 //! A list is NEVER stored empty: when the last element is removed (LPOP/RPOP/LREM/
 //! LTRIM to empty) the key is deleted (the store's empty-collection-deletes-key
@@ -26,13 +25,13 @@
 //! among the named keys). The BLOCKING variants (BLPOP/BRPOP/BLMOVE/BLMPOP) are in
 //! `cmd_block`.
 
-use crate::cmd_util::{ascii_upper, parse_i64_strict};
+use crate::cmd_util::{ascii_upper, look_at, parse_i64_strict};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
     DataType, ExpireWrite, ListValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store,
-    UnixMillis,
+    UnixMillis, ValueRef,
 };
 
 /// A no-write rmw step that returns `reply` (value untouched, TTL untouched). The
@@ -300,8 +299,7 @@ pub fn cmd_rpop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
 }
 
 // ---------------------------------------------------------------------------
-// Read commands: LLEN / LRANGE / LINDEX / LPOS. They use rmw_mut with Keep (no write):
-// the typed list view is the only way to read list contents through the waist.
+// Read commands: LLEN / LRANGE / LINDEX / LPOS.
 // ---------------------------------------------------------------------------
 
 /// `LLEN key` -> the list length, 0 if absent; WRONGTYPE on a non-list.
@@ -309,13 +307,8 @@ pub fn cmd_llen<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("llen"));
     }
-    store.rmw_mut(db, &req.args[1], now, |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Integer(0)),
-        RmwEntry::OccupiedMut(mut o) => match o.as_list_mut() {
-            Some(list) => keep(Value::Integer(list.len() as i64)),
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_list).map_or_else(Value::error, |list| {
+        Value::Integer(list.map_or(0, |list| list.len() as i64))
     })
 }
 
@@ -331,16 +324,9 @@ pub fn cmd_lrange<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     ) else {
         return Value::error(ErrorReply::not_an_integer());
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Array(Some(Vec::new()))),
-        RmwEntry::OccupiedMut(mut o) => match o.as_list_mut() {
-            Some(list) => {
-                let items = list.range(start, stop).into_iter().map(bulk).collect();
-                keep(Value::Array(Some(items)))
-            }
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_list).map_or_else(Value::error, |list| {
+        let items = list.map_or_else(Vec::new, |list| list.range(start, stop));
+        Value::Array(Some(items.into_iter().map(bulk).collect()))
     })
 }
 
@@ -353,13 +339,9 @@ pub fn cmd_lindex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     let Some(index) = parse_i64_strict(&req.args[2]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => keep(Value::Null),
-        RmwEntry::OccupiedMut(mut o) => match o.as_list_mut() {
-            Some(list) => keep(list.get(index).map_or(Value::Null, bulk)),
-            None => wrong_type(),
-        },
-        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_list).map_or_else(Value::error, |list| {
+        let element = list.and_then(|list| list.get(index));
+        element.map_or(Value::Null, bulk)
     })
 }
 
@@ -370,7 +352,7 @@ pub fn cmd_lpos<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("lpos"));
     }
-    let element = req.args[2].clone();
+    let element = &req.args[2];
     // Parse the option tail: RANK r (non-zero), COUNT c (>= 0), MAXLEN m (>= 0).
     let mut rank: i64 = 1;
     let mut count: Option<usize> = None;
@@ -423,38 +405,13 @@ pub fn cmd_lpos<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         }
     }
 
-    store.rmw_mut(db, &req.args[1], now, move |entry| {
-        let with_count = count.is_some();
-        match entry {
-            RmwEntry::Vacant => {
-                // Absent key: nil without COUNT, empty array with COUNT.
-                let reply = if with_count {
-                    Value::Array(Some(Vec::new()))
-                } else {
-                    Value::Null
-                };
-                keep(reply)
-            }
-            RmwEntry::OccupiedMut(mut o) => {
-                let Some(view) = o.as_list_mut() else {
-                    return wrong_type();
-                };
-                let positions = view.pos(&element, rank, count, maxlen);
-                let reply = if with_count {
-                    Value::Array(Some(
-                        positions
-                            .into_iter()
-                            .map(|p| Value::Integer(p as i64))
-                            .collect(),
-                    ))
-                } else {
-                    positions
-                        .first()
-                        .map_or(Value::Null, |&p| Value::Integer(p as i64))
-                };
-                keep(reply)
-            }
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+    look_at(store, db, now, &req.args[1], ValueRef::as_list).map_or_else(Value::error, |list| {
+        let positions = list.map_or_else(Vec::new, |list| list.pos(element, rank, count, maxlen));
+        let mut positions = positions.into_iter().map(|at| Value::Integer(at as i64));
+        if count.is_some() {
+            Value::Array(Some(positions.collect()))
+        } else {
+            positions.next().unwrap_or(Value::Null)
         }
     })
 }

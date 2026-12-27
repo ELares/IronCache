@@ -311,73 +311,94 @@ impl Default for EncodingThresholds {
 // the serializer"). Valid for the duration of one command on the owning core.
 // ---------------------------------------------------------------------------
 
-/// A read-only view of a live value, borrowed for the duration of one command.
+/// A live value, to look at. It is borrowed for the duration of one command, and nothing is copied.
 ///
-/// The command layer always sees BYTES and never the int encoding: an int-encoded
-/// value materializes its decimal bytes into the view (carried as an owned
-/// [`Bytes`] so the borrow can outlive the formatting scratch) while still
-/// reporting [`Encoding::Int`] from [`ValueRef::encoding`]. A string-encoded value
-/// borrows the stored bytes directly.
+/// A string shows its bytes, also if it is stored as a number ([`Encoding::Int`]): then they are its
+/// decimal digits. A collection shows itself as what it is ([`Self::as_set`] and the others), and only
+/// lets the caller read it.
 ///
 /// Because the shard is single-owner (ADR-0005) and the borrow is tied to the
 /// store borrow that produced it, Rust's borrow checker statically prevents a
 /// concurrent mutation from invalidating the view (OBJECT_LAYOUT.md borrow
 /// -lifetime contract).
-#[derive(Debug, Clone)]
+#[derive(Clone, Copy)]
 pub struct ValueRef<'a> {
-    data_type: DataType,
     encoding: Encoding,
     expire_at: Option<UnixMillis>,
-    bytes: ValueBytes<'a>,
+    value: Shown<'a>,
 }
 
-/// The byte source behind a [`ValueRef`]: either a direct borrow into the stored
-/// buffer (string encodings) or owned decimal bytes materialized from an int.
-#[derive(Debug, Clone)]
-enum ValueBytes<'a> {
-    /// A borrow into the stored value buffer (embstr/raw).
-    Borrowed(&'a [u8]),
-    /// Decimal bytes materialized from an int-encoded value.
-    Owned(Bytes),
+/// What a [`ValueRef`] shows.
+#[derive(Clone, Copy)]
+enum Shown<'a> {
+    String(&'a [u8]),
+    List(&'a dyn ListValue),
+    Hash(&'a dyn HashValue),
+    Set(&'a dyn SetValue),
+    ZSet(&'a dyn ZSetValue),
 }
 
 impl<'a> ValueRef<'a> {
-    /// Construct a view that borrows the stored bytes directly (embstr/raw).
-    #[must_use]
-    pub fn borrowed(
-        data_type: DataType,
-        encoding: Encoding,
-        expire_at: Option<UnixMillis>,
-        bytes: &'a [u8],
-    ) -> Self {
+    fn new(encoding: Encoding, expire_at: Option<UnixMillis>, value: Shown<'a>) -> Self {
         ValueRef {
-            data_type,
             encoding,
             expire_at,
-            bytes: ValueBytes::Borrowed(bytes),
+            value,
         }
     }
 
-    /// Construct a view over decimal bytes materialized from an int-encoded value.
-    /// The reported encoding is still [`Encoding::Int`]; only the bytes are owned.
+    /// A string with these bytes.
     #[must_use]
-    pub fn from_int_bytes(
-        data_type: DataType,
+    pub fn string(encoding: Encoding, expire_at: Option<UnixMillis>, bytes: &'a [u8]) -> Self {
+        Self::new(encoding, expire_at, Shown::String(bytes))
+    }
+
+    /// A list.
+    #[must_use]
+    pub fn list(
+        encoding: Encoding,
         expire_at: Option<UnixMillis>,
-        bytes: Bytes,
+        list: &'a dyn ListValue,
     ) -> Self {
-        ValueRef {
-            data_type,
-            encoding: Encoding::Int,
-            expire_at,
-            bytes: ValueBytes::Owned(bytes),
-        }
+        Self::new(encoding, expire_at, Shown::List(list))
+    }
+
+    /// A hash.
+    #[must_use]
+    pub fn hash(
+        encoding: Encoding,
+        expire_at: Option<UnixMillis>,
+        hash: &'a dyn HashValue,
+    ) -> Self {
+        Self::new(encoding, expire_at, Shown::Hash(hash))
+    }
+
+    /// A set.
+    #[must_use]
+    pub fn set(encoding: Encoding, expire_at: Option<UnixMillis>, set: &'a dyn SetValue) -> Self {
+        Self::new(encoding, expire_at, Shown::Set(set))
+    }
+
+    /// A sorted set.
+    #[must_use]
+    pub fn zset(
+        encoding: Encoding,
+        expire_at: Option<UnixMillis>,
+        zset: &'a dyn ZSetValue,
+    ) -> Self {
+        Self::new(encoding, expire_at, Shown::ZSet(zset))
     }
 
     /// The logical data type (for WRONGTYPE checks).
     #[must_use]
     pub fn data_type(&self) -> DataType {
-        self.data_type
+        match self.value {
+            Shown::String(_) => DataType::String,
+            Shown::List(_) => DataType::List,
+            Shown::Hash(_) => DataType::Hash,
+            Shown::Set(_) => DataType::Set,
+            Shown::ZSet(_) => DataType::ZSet,
+        }
     }
 
     /// The internal encoding (for `OBJECT ENCODING`).
@@ -392,13 +413,12 @@ impl<'a> ValueRef<'a> {
         self.expire_at
     }
 
-    /// The value bytes. For an int-encoded value these are the canonical decimal
-    /// digits; the command layer never sees the int representation.
+    /// The bytes of a string. A collection has none.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        match &self.bytes {
-            ValueBytes::Borrowed(b) => b,
-            ValueBytes::Owned(b) => b,
+    pub fn as_bytes(&self) -> &'a [u8] {
+        match self.value {
+            Shown::String(bytes) => bytes,
+            _ => &[],
         }
     }
 
@@ -413,6 +433,52 @@ impl<'a> ValueRef<'a> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.as_bytes().is_empty()
+    }
+
+    /// The list, or `None` if this is something else.
+    #[must_use]
+    pub fn as_list(self) -> Option<&'a dyn ListValue> {
+        match self.value {
+            Shown::List(list) => Some(list),
+            _ => None,
+        }
+    }
+
+    /// The hash, or `None` if this is something else.
+    #[must_use]
+    pub fn as_hash(self) -> Option<&'a dyn HashValue> {
+        match self.value {
+            Shown::Hash(hash) => Some(hash),
+            _ => None,
+        }
+    }
+
+    /// The set, or `None` if this is something else.
+    #[must_use]
+    pub fn as_set(self) -> Option<&'a dyn SetValue> {
+        match self.value {
+            Shown::Set(set) => Some(set),
+            _ => None,
+        }
+    }
+
+    /// The sorted set, or `None` if this is something else.
+    #[must_use]
+    pub fn as_zset(self) -> Option<&'a dyn ZSetValue> {
+        match self.value {
+            Shown::ZSet(zset) => Some(zset),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ValueRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValueRef")
+            .field("data_type", &self.data_type())
+            .field("encoding", &self.encoding)
+            .field("expire_at", &self.expire_at)
+            .finish_non_exhaustive()
     }
 }
 
@@ -566,9 +632,9 @@ pub enum ExpireWrite {
 pub enum RmwEntry<'a> {
     /// No live value for the key.
     Vacant,
-    /// A live value; observe it READ-ONLY through [`OccupiedEntry`] before deciding
+    /// A live value; observe it READ-ONLY through [`ValueRef`] before deciding
     /// the write (the string-command path: the write is a whole owned value).
-    Occupied(OccupiedEntry<'a>),
+    Occupied(ValueRef<'a>),
     /// A live value held with a TYPED MUTABLE view ([`OccupiedEntryMut`]) for a
     /// value-internal in-place edit (the collection path, PR-5). The handler edits
     /// through the typed accessor and returns [`RmwAction::Mutated`]; the store
@@ -596,7 +662,7 @@ impl core::fmt::Debug for RmwEntry<'_> {
 // The value-internal in-place-mutation surface (PR-5 collection extension,
 // COLLECTIONS.md / STORAGE_API.md "the RMW in-place-mutation contract").
 //
-// `OccupiedEntryMut` is the MUTABLE analog of `OccupiedEntry`: it exposes the same
+// `OccupiedEntryMut` is the MUTABLE analog of `ValueRef`: it exposes the same
 // read accessors PLUS a typed mutable view of the stored collection. The `*Value`
 // traits (`ListValue` here; `HashValue`/`SetValue`/`ZSetValue` in PR-6/7/8) are the
 // ABSTRACT collection-op vocabulary the command layer calls -- the value-layer
@@ -808,10 +874,10 @@ pub trait HashValue {
         false
     }
 
-    /// The nearest field deadline across the hash, or `None` if no field has a TTL. (Nothing needs
-    /// it yet: a field that has expired is removed when the hash is used.)
-    fn min_field_ttl(&self) -> Option<UnixMillis> {
-        None
+    /// Whether there may be a field whose time is up, without looking at each one. If there is none,
+    /// this can still be `true`, but only until [`Self::reap_expired_fields`] has looked.
+    fn may_have_expired(&self, _now: UnixMillis) -> bool {
+        false
     }
 
     /// Whether any field carries a TTL. The hash reports `listpackex` and the wire codec
@@ -1212,7 +1278,7 @@ pub trait ZSetValue {
 
 /// A MUTABLE observation of an occupied entry inside a [`Store::rmw_mut`] closure
 /// (the collection in-place-mutation arm, PR-5). It exposes the same read accessors
-/// as [`OccupiedEntry`] PLUS typed mutable views of the stored collection.
+/// as [`ValueRef`] PLUS typed mutable views of the stored collection.
 ///
 /// A handler edits through the typed accessor (e.g. [`Self::as_list_mut`]) and
 /// returns [`RmwAction::Mutated`]; the store measures the byte delta around the
@@ -1447,86 +1513,6 @@ impl<'a> OccupiedEntryMut<'a> {
     }
 }
 
-/// A read-only observation of the occupied entry inside an [`Store::rmw`] closure.
-///
-/// The closure observes the current value (type/bytes/encoding/TTL) and then
-/// returns an [`RmwStep`] describing the write; observation and write are atomic on
-/// the owning core (no lock). The same int-materialization rule as [`ValueRef`]
-/// applies to [`OccupiedEntry::as_bytes`]: the closure sees decimal bytes for an
-/// int-encoded value.
-///
-/// PR-2a observation is READ-ONLY (the write is expressed as the whole owned value
-/// in [`RmwAction`]). A mutable, value-internal accessor for collection in-place
-/// edits (LPUSH/HSET) and the PR-2b APPEND/SETRANGE efficiency path is the additive
-/// extension noted in the module docs; it is not present yet.
-#[derive(Debug)]
-pub struct OccupiedEntry<'a> {
-    data_type: DataType,
-    encoding: Encoding,
-    expire_at: Option<UnixMillis>,
-    bytes: ValueBytes<'a>,
-}
-
-impl<'a> OccupiedEntry<'a> {
-    /// Construct from a direct borrow into the stored bytes (embstr/raw).
-    #[must_use]
-    pub fn borrowed(
-        data_type: DataType,
-        encoding: Encoding,
-        expire_at: Option<UnixMillis>,
-        bytes: &'a [u8],
-    ) -> Self {
-        OccupiedEntry {
-            data_type,
-            encoding,
-            expire_at,
-            bytes: ValueBytes::Borrowed(bytes),
-        }
-    }
-
-    /// Construct over decimal bytes materialized from an int-encoded value.
-    #[must_use]
-    pub fn from_int_bytes(
-        data_type: DataType,
-        expire_at: Option<UnixMillis>,
-        bytes: Bytes,
-    ) -> Self {
-        OccupiedEntry {
-            data_type,
-            encoding: Encoding::Int,
-            expire_at,
-            bytes: ValueBytes::Owned(bytes),
-        }
-    }
-
-    /// The logical data type (for WRONGTYPE checks inside the closure).
-    #[must_use]
-    pub fn data_type(&self) -> DataType {
-        self.data_type
-    }
-
-    /// The internal encoding.
-    #[must_use]
-    pub fn encoding(&self) -> Encoding {
-        self.encoding
-    }
-
-    /// The TTL deadline, if any.
-    #[must_use]
-    pub fn expire_at(&self) -> Option<UnixMillis> {
-        self.expire_at
-    }
-
-    /// The current value bytes (decimal digits for an int-encoded value).
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        match &self.bytes {
-            ValueBytes::Borrowed(b) => b,
-            ValueBytes::Owned(b) => b,
-        }
-    }
-}
-
 /// The write decision an [`Store::rmw`] closure returns: an [`RmwAction`] on the
 /// value, an [`ExpireWrite`] on the TTL, and the `reply` to hand back to the
 /// command layer. The store applies the action and TTL atomically and returns
@@ -1675,6 +1661,10 @@ pub trait Store {
     /// entry whose deadline has strictly passed (`now > expire_at`, the Valkey
     /// boundary; alive at `now == expire_at`) is removed and reported as `None`
     /// (the lazy backstop, EXPIRATION.md).
+    ///
+    /// Every command that only wants to know something takes this one, for collections too. While
+    /// another thread reads the table that the key is in, for a save or a replica, [`Self::rmw_mut`]
+    /// has to copy that table first, whatever it is asked for.
     fn read(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<ValueRef<'_>>;
 
     /// Whether this store is the copy of another node's data. Then neither keys nor fields of hashes go because
@@ -2181,27 +2171,13 @@ mod tests {
 
     #[test]
     fn value_ref_borrowed_exposes_bytes_and_meta() {
-        let v = ValueRef::borrowed(DataType::String, Encoding::Raw, None, b"hello");
+        let v = ValueRef::string(Encoding::Raw, None, b"hello");
         assert_eq!(v.as_bytes(), b"hello");
         assert_eq!(v.len(), 5);
         assert!(!v.is_empty());
         assert_eq!(v.data_type(), DataType::String);
         assert_eq!(v.encoding(), Encoding::Raw);
         assert_eq!(v.expire_at(), None);
-    }
-
-    #[test]
-    fn value_ref_int_materializes_decimal_bytes_but_reports_int() {
-        // The command layer must see decimal bytes while encoding stays int.
-        let v = ValueRef::from_int_bytes(
-            DataType::String,
-            Some(UnixMillis(42)),
-            Bytes::from_static(b"-12345"),
-        );
-        assert_eq!(v.as_bytes(), b"-12345");
-        assert_eq!(v.len(), 6); // decimal length includes the sign
-        assert_eq!(v.encoding(), Encoding::Int);
-        assert_eq!(v.expire_at(), Some(UnixMillis(42)));
     }
 
     #[test]

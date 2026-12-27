@@ -807,8 +807,8 @@ impl KvObj {
     /// PR-8 NOTE: when the zset repr lands, add its arm to the THREE collection sites that
     /// share this enum -- [`Self::collection_len`] (which backs
     /// [`Self::is_empty_collection`]), the `rmw_mut` type-dispatch in `lib.rs`
-    /// ([`crate::ShardStore`] selecting `as_*_mut`), and (if a read view is needed) the
-    /// store's `view_of`/`occupied_of` collection arms -- IN LOCKSTEP.
+    /// ([`crate::ShardStore`] selecting `as_*_mut`), and the
+    /// store's `view_of` -- IN LOCKSTEP.
     #[must_use]
     pub fn is_collection(&self) -> bool {
         matches!(

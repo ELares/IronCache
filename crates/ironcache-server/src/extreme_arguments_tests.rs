@@ -11,8 +11,9 @@
 //! What the commands answer is only looked at in the test with very many elements.
 
 use super::*;
-use crate::command_spec::CLIENT_COMMAND_NAMES;
-use std::collections::BTreeMap;
+use crate::command_spec::{CLIENT_COMMAND_NAMES, CommandClass, spec_of};
+use ironcache_store::{Entry, FrozenSlot};
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 const NUMBERS: &[&str] = &[
@@ -125,6 +126,7 @@ const DATA: &[&str] = &[
     "SADD set a b c",
     "ZADD zset 1 a 2.5 b inf c",
     "HSET hash f 1 g x",
+    "HPEXPIREAT hash 4102444800000 FIELDS 1 g",
     "PFADD hll a b c",
 ];
 
@@ -172,12 +174,22 @@ const FORMS: &[&str] = &[
     "ZRANGE zset ? ? BYSCORE LIMIT # #",
     "ZRANGE zset - + BYLEX LIMIT # #",
     "ZREVRANGE zset # #",
+    "ZRANGEBYSCORE zset ? ? LIMIT # #",
+    "ZREVRANGEBYSCORE zset inf -inf LIMIT # #",
+    "ZRANGEBYLEX zset - + LIMIT # #",
+    "ZREVRANGEBYLEX zset + - LIMIT # #",
+    "ZCOUNT zset -inf (1",
+    "ZLEXCOUNT zset - [a",
+    "ZINTER 2 zset set WEIGHTS ? 1",
+    "ZDIFF 2 zset none WITHSCORES",
+    "ZINTERCARD 2 zset set LIMIT #",
     "ZREMRANGEBYRANK zset # #",
     "ZPOPMIN zset #",
     "ZMPOP # zset MAX COUNT #",
     "ZRANDMEMBER zset #",
     "ZRANDMEMBER zset # WITHSCORES",
     "ZUNIONSTORE none 2 zset set WEIGHTS ? ?",
+    "ZUNION 2 zset set WEIGHTS 1 ?",
     "ZSCAN zset # COUNT #",
     "HINCRBY hash f #",
     "HINCRBYFLOAT hash f ?",
@@ -198,6 +210,8 @@ const FORMS: &[&str] = &[
     "SWAPDB # #",
     "SCAN # COUNT #",
     "OBJECT FREQ str",
+    "OBJECT ENCODING list",
+    "DEBUG OBJECT list",
     "MEMORY USAGE str SAMPLES #",
     "RESTORE none # xx",
     "CLUSTER GETKEYSINSLOT # #",
@@ -266,12 +280,11 @@ impl Server {
     }
 }
 
-#[test]
-fn no_command_brings_the_server_down() {
-    let mut dice = Dice(2026);
+/// So `many` of each of [`FORMS`], and as many of every command with arguments of any kind.
+fn made_up_commands(dice: &mut Dice, many: usize) -> Vec<Vec<&'static str>> {
     let mut commands: Vec<Vec<&str>> = Vec::new();
     for form in FORMS {
-        for _ in 0..150 {
+        for _ in 0..many {
             let parts = form.split(' ').map(|part| match part {
                 "#" => dice.one_of(NUMBERS),
                 "?" => dice.argument(),
@@ -282,7 +295,7 @@ fn no_command_brings_the_server_down() {
     }
     for name in CLIENT_COMMAND_NAMES {
         let name = std::str::from_utf8(name).expect("a name");
-        for _ in 0..150 {
+        for _ in 0..many {
             let mut command = vec![name];
             if dice.below(4) > 0 {
                 command.push(dice.one_of(KEYS));
@@ -291,7 +304,13 @@ fn no_command_brings_the_server_down() {
             commands.push(command);
         }
     }
+    commands
+}
 
+#[test]
+fn no_command_brings_the_server_down() {
+    let mut dice = Dice(2026);
+    let commands = made_up_commands(&mut dice, 150);
     let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (at, command) in commands.iter().enumerate() {
         by_name.entry(command[0]).or_default().push(at);
@@ -324,6 +343,44 @@ fn no_command_brings_the_server_down() {
     problems.sort();
     problems.dedup();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// While a save or a copy for a replica reads the tables of a shard, the first write to each of them has
+/// to make a copy of it, with everything that is in it. Whoever only wants to know something must not
+/// have to wait for that.
+#[test]
+fn a_command_that_only_reads_copies_no_table_during_a_save() {
+    let mut server = Server::with_data();
+    // Holding on to them is what a save does.
+    let lent = server.store.freeze();
+    let places = |tables: &[FrozenSlot]| -> Vec<*const Entry> {
+        let entries = tables.iter().flat_map(FrozenSlot::entries);
+        entries.map(std::ptr::from_ref).collect()
+    };
+    let before = places(&lent);
+    let (mut names, mut worked) = (BTreeSet::new(), BTreeSet::new());
+    for command in made_up_commands(&mut Dice(2027), 50) {
+        let spec = spec_of(command[0].as_bytes()).expect("a command");
+        let has_a_key = matches!(
+            spec.class,
+            CommandClass::KeyedSingle | CommandClass::KeyedMulti
+        );
+        if spec.is_write || !has_a_key {
+            continue;
+        }
+        names.insert(command[0]);
+        if !matches!(server.run(&command), Value::Error(_)) {
+            worked.insert(command[0]);
+        }
+        let after = places(&server.store.freeze());
+        assert_eq!(after, before, "{}", command.join(" "));
+    }
+    let never: Vec<_> = names.difference(&worked).collect();
+    assert!(never.is_empty(), "only errors from {never:?}");
+
+    // Here it is seen that a table was copied.
+    server.run(&["SADD", "set", "d"]);
+    assert_ne!(places(&server.store.freeze()), before);
 }
 
 #[test]

@@ -67,6 +67,11 @@ coordinator (#29) into per-shard primitive calls.
 - Because access is exclusive, `Read` can hand out a borrow into the stored bytes
   (zero-copy to the serializer) for the duration of the command, and `RMW` can
   mutate in place.
+- A command that only reads uses `Read`, for a collection too: the view that it
+  gets has the reading half of the collection's operations. `RMW` is not a
+  substitute. While a save or a copy for a replica reads the same table on
+  another thread, `RMW` has to copy that table before it hands out something
+  that can be changed.
 
 ### Callback hooks
 
@@ -105,8 +110,6 @@ may assume a single backend.
 
 - Whether `RMW`'s mutator is a closure or a trait object (closure is simpler and
   monomorphizes; trait object eases dynamic command tables); decided with #35.
-- The exact `Read` view lifetime/borrow type (raw slice vs a guard) pending the
-  object layout (#111).
 
 ## Acceptance and test hooks
 

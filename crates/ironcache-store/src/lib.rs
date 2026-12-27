@@ -76,6 +76,7 @@ use freeze::may_count;
 use hash::TableHash;
 use hashbrown::HashMap;
 use hashbrown::hash_map::Entry as WatchMapEntry;
+use kvobj::CollVal;
 
 // THE INDEX BACKEND SEAM (#285). The per-slot INDEX table is the ONLY thing that these
 // cfg'd imports swap: large collections have a `DashIndex`, and the WATCH map above is
@@ -103,8 +104,8 @@ use ironcache_storage::changes::{self, Changed};
 use ironcache_storage::{
     AccountingHook, ActiveExpiry, CountingAccounting, DataType, EncodingThresholds, EvictionHook,
     ExpireWrite, Keyspace, MAX_TABLES, MoveMode, MoveOutcome, NewValue, NullEviction,
-    OccupiedEntry, OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis,
-    ValueRef, WatchEntry, allocated_size,
+    OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis, ValueRef,
+    WatchEntry, allocated_size,
 };
 use std::hash::BuildHasher;
 use std::ops::ControlFlow;
@@ -1236,36 +1237,17 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         })
     }
 
-    /// Build the read-borrow view for an entry. Memory Round 3: an int-encoded value
-    /// stores its CANONICAL DECIMAL bytes INLINE in the blob (encoding reported as
-    /// `int` from the header), so the view borrows them directly with NO per-read
-    /// allocation (the prior `int_decimal_bytes` allocation the FOLLOW-UP note flagged
-    /// is now eliminated). A string borrows its stored bytes; a collection borrows an
-    /// empty slice (only its data_type / encoding are read for GET / OBJECT ENCODING).
-    fn view_of(obj: &Entry) -> ValueRef<'_> {
-        // `str_value_bytes()` is the int decimal digits / embstr / raw bytes for a Str
-        // entry and an empty slice for a Coll entry (which is not byte-readable as a
-        // string: GET checks the String data_type; OBJECT ENCODING reads the encoding).
-        ValueRef::borrowed(
-            obj.data_type(),
-            obj.encoding(),
-            obj.expire_at(),
-            obj.str_value_bytes(),
-        )
-    }
-
-    /// Build the rmw observation handle for an entry (same borrow rule as
-    /// [`Self::view_of`]: int decimal bytes are inline, so no per-read allocation).
-    /// A collection observed through the READ-ONLY rmw arm exposes empty bytes; the
-    /// closure sees the collection data_type and returns WRONGTYPE. In-place collection
-    /// edits use the MUTABLE arm (`rmw_mut` -> OccupiedEntryMut), not this handle.
-    fn occupied_of(obj: &Entry) -> OccupiedEntry<'_> {
-        OccupiedEntry::borrowed(
-            obj.data_type(),
-            obj.encoding(),
-            obj.expire_at(),
-            obj.str_value_bytes(),
-        )
+    /// What a reader gets to see of an entry. The digits of a number are in the entry itself, so there
+    /// is nothing to copy for any value.
+    fn view_of(entry: &Entry) -> ValueRef<'_> {
+        let (encoding, expire_at) = (entry.encoding(), entry.expire_at());
+        match entry.as_coll_val() {
+            None => ValueRef::string(encoding, expire_at, entry.str_value_bytes()),
+            Some(CollVal::List(list)) => ValueRef::list(encoding, expire_at, list),
+            Some(CollVal::Hash(hash)) => ValueRef::hash(encoding, expire_at, hash),
+            Some(CollVal::Set(set)) => ValueRef::set(encoding, expire_at, set),
+            Some(CollVal::ZSet(zset)) => ValueRef::zset(encoding, expire_at, zset),
+        }
     }
 }
 
@@ -1335,7 +1317,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         // Observe (atomically with the write that follows, on the owning core).
         let step = if live {
             let obj = self.touch(db_idx, key).expect("live entry present");
-            let entry = RmwEntry::Occupied(Self::occupied_of(obj));
+            let entry = RmwEntry::Occupied(Self::view_of(obj));
             f(entry)
         } else {
             f(RmwEntry::Vacant)
@@ -1415,7 +1397,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             // Read the REAL pre-edit metadata BEFORE taking the typed mutable borrow
             // (these are Copy scalars; `as_*_mut` then borrows the value mutably). The
             // mutable handle carries the same type/encoding/TTL the read-only
-            // `occupied_of()` path exposes. The store still recomputes the POST-edit
+            // `view_of()` path exposes. The store still recomputes the POST-edit
             // encoding after a `Mutated` return; this is the PRE-edit snapshot.
             let data_type = obj.data_type();
             let encoding = obj.encoding();
@@ -1433,16 +1415,16 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             // each take and drop a fresh `&mut` and obscure the dispatch) so each
             // collection type maps to exactly one arm.
             let entry = match obj.as_coll_val_mut() {
-                Some(kvobj::CollVal::List(l)) => RmwEntry::OccupiedMut(
+                Some(CollVal::List(l)) => RmwEntry::OccupiedMut(
                     OccupiedEntryMut::list(encoding, expire_at, l).with_thresholds(thresholds),
                 ),
-                Some(kvobj::CollVal::Hash(h)) => RmwEntry::OccupiedMut(
+                Some(CollVal::Hash(h)) => RmwEntry::OccupiedMut(
                     OccupiedEntryMut::hash(encoding, expire_at, h).with_thresholds(thresholds),
                 ),
-                Some(kvobj::CollVal::Set(s)) => RmwEntry::OccupiedMut(
+                Some(CollVal::Set(s)) => RmwEntry::OccupiedMut(
                     OccupiedEntryMut::set(encoding, expire_at, s).with_thresholds(thresholds),
                 ),
-                Some(kvobj::CollVal::ZSet(z)) => RmwEntry::OccupiedMut(
+                Some(CollVal::ZSet(z)) => RmwEntry::OccupiedMut(
                     OccupiedEntryMut::zset(encoding, expire_at, z).with_thresholds(thresholds),
                 ),
                 // A Str entry yields the non-collection arm (the handler's `as_*_mut`
