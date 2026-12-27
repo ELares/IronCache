@@ -1197,10 +1197,13 @@ pub trait ZSetValue {
     /// (ZREMRANGEBYLEX). Returns the number removed.
     fn remove_range_by_lex(&mut self, min: &LexBound, max: &LexBound) -> usize;
 
-    /// All `(member, score)` pairs in `(score, member)` order (ZSCAN / aggregation
-    /// source read / ZRANDMEMBER). A deterministic, stable order (the score order, with
-    /// member-byte tiebreak), so ZSCAN / ZRANDMEMBER are deterministic (ADR-0003).
+    /// All `(member, score)` pairs in `(score, member)` order (ZSCAN / aggregation source read).
     fn members_with_scores(&self) -> Vec<(Vec<u8>, f64)>;
+
+    /// The member with this number and its score (ZRANDMEMBER). Each number below [`Self::len`] stands
+    /// for another member. Which one that is says nothing, and any change of the zset can change it.
+    /// This takes the same time for a zset of any size.
+    fn member_at(&self, place: usize) -> Option<(&[u8], f64)>;
 
     /// Whether the zset is in the small `listpack` encoding (vs the large `skiplist`
     /// encoding). ZSCAN uses this to match Redis's small-collection behavior: a

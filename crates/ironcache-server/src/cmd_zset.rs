@@ -65,7 +65,8 @@
 use crate::cmd_keyspace::remove_key;
 use crate::cmd_set::parse_limit;
 use crate::cmd_util::{
-    ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_with_repeats,
+    ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_distinct,
+    pick_with_repeats,
 };
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -490,7 +491,7 @@ pub fn cmd_zcard<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 
 /// `ZRANK key member [WITHSCORE]` / `ZREVRANK key member [WITHSCORE]` -> the 0-based rank
 /// (forward / reverse), or nil if the member/key is absent. With WITHSCORE (Redis 7.2) the
-/// reply is `[rank, score]` (or nil). WRONGTYPE on a non-zset.
+/// reply is `[rank, score]`, or a nil array. WRONGTYPE on a non-zset.
 fn rank_generic<S: Store>(
     store: &mut S,
     db: u32,
@@ -512,16 +513,19 @@ fn rank_generic<S: Store>(
         false
     };
     let member = req.args[2].clone();
+    let nothing = if with_score {
+        Value::Array(None)
+    } else {
+        Value::Null
+    };
     store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
-        // A missing key/member replies nil (Redis: a nil rank, no [rank, score] array
-        // even with WITHSCORE).
-        RmwEntry::Vacant => keep(Value::Null),
+        RmwEntry::Vacant => keep(nothing),
         RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
             Some(z) => {
                 let r = z.rank(&member, rev);
                 let s = z.score(&member);
                 keep(match r {
-                    None => Value::Null,
+                    None => nothing,
                     Some(rank) if with_score => Value::Array(Some(vec![
                         Value::Integer(rank as i64),
                         Value::Double(s.unwrap_or(0.0)),
@@ -1240,67 +1244,51 @@ pub fn cmd_zrandmember<S: Store>(
     } else {
         false
     };
-    store.rmw_mut(db, &req.args[1], now, move |entry| {
-        let members = match entry {
-            RmwEntry::Vacant => {
-                return keep(match count {
-                    None => Value::Null,
-                    Some(_) => Value::Array(Some(Vec::new())),
-                });
-            }
-            RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-                Some(zset) => zset.members_with_scores(),
-                None => return wrong_type(),
-            },
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        keep(zrandmember_reply(&members, count, with_scores, seed))
+    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+        RmwEntry::Vacant => keep(match count {
+            None => Value::Null,
+            Some(_) => Value::Array(Some(Vec::new())),
+        }),
+        RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
+            Some(zset) => keep(zrandmember_reply(zset, count, with_scores, seed)),
+            None => wrong_type(),
+        },
+        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
 }
 
-/// Build the ZRANDMEMBER reply from the deterministic `members` order, the parsed `count`,
-/// the WITHSCORES flag, and the caller-drawn `seed`.
+/// The reply to ZRANDMEMBER with this `count`. `seed` stands for the random numbers.
 fn zrandmember_reply(
-    members: &[(Vec<u8>, f64)],
+    zset: &dyn ZSetValue,
     count: Option<i64>,
     with_scores: bool,
     seed: u64,
 ) -> Value {
-    let n = members.len();
-    if n == 0 {
-        return match count {
-            None => Value::Null,
-            Some(_) => Value::Array(Some(Vec::new())),
-        };
-    }
     let mut rng = SeedRng::new(seed);
-    match count {
-        // No count: a single bulk member (never WITHSCORES; arity forbids it).
-        None => bulk(members[(rng.next() % n as u64) as usize].0.clone()),
-        Some(c) if c >= 0 => {
-            // Positive: DISTINCT, up to min(c, n). A partial Fisher-Yates of the indices.
-            let want = (c as usize).min(n);
-            let mut idxs: Vec<usize> = (0..n).collect();
-            for i in 0..want {
-                let j = i + (rng.next() % (n - i) as u64) as usize;
-                idxs.swap(i, j);
-            }
-            let chosen: Vec<(Vec<u8>, f64)> =
-                idxs[..want].iter().map(|&i| members[i].clone()).collect();
-            members_reply(chosen, with_scores)
+    let len = zset.len();
+    let member = |place| {
+        zset.member_at(place)
+            .map(|(name, score)| (name.to_vec(), score))
+    };
+    let picks = match count {
+        // One member, or none if there is none.
+        None => {
+            let pick = pick_distinct(1, len, || rng.next())
+                .first()
+                .and_then(|&place| member(place));
+            return pick.map_or(Value::Null, |(name, _)| bulk(name));
         }
-        Some(c) => {
-            // Negative: WITH REPEATS, exactly |count|, each drawn independently.
-            let size = |pick: usize| members[pick].0.len();
-            match pick_with_repeats(c.unsigned_abs(), n, || rng.next(), size) {
-                Ok(chosen) => {
-                    let chosen = chosen.into_iter().map(|pick| members[pick].clone());
-                    members_reply(chosen.collect(), with_scores)
-                }
-                Err(error) => Value::error(error),
+        Some(count) if count >= 0 => pick_distinct(count as usize, len, || rng.next()),
+        // The same one can come up again.
+        Some(count) => {
+            let size = |place| zset.member_at(place).map_or(0, |(name, _)| name.len());
+            match pick_with_repeats(count.unsigned_abs(), len, || rng.next(), size) {
+                Ok(picks) => picks,
+                Err(error) => return Value::error(error),
             }
         }
-    }
+    };
+    members_reply(picks.into_iter().filter_map(member).collect(), with_scores)
 }
 
 // ===========================================================================
@@ -1823,8 +1811,7 @@ impl Aggregation {
 ///   combining its scores left-to-right with AGGREGATE.
 /// - **Diff**: members of the FIRST source not present in any other (scores from the first).
 /// - SUM coerces a NaN result to 0 ([`combine`]); MIN/MAX never produce a NaN.
-/// - The result is sorted by `(score, member)` with `f64::total_cmp` so the reply / stored
-///   value is deterministic.
+/// - The result is sorted by `(score, member)`, as a sorted set is: 0 and -0 are the same score.
 ///
 /// An empty `sources` yields the empty result for every op (the single-shard callers
 /// validate arity before gathering, so this is the defensive floor).
@@ -1887,9 +1874,9 @@ pub fn zset_combine(
             }
         }
     }
-    // Order by (score, member).
+    // They are in the order of their names, and stay so where the score is the same. (-0 + 0 is 0.)
     let mut out: Vec<(Vec<u8>, f64)> = acc.into_iter().collect();
-    out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out.sort_by(|a, b| (a.1 + 0.0).total_cmp(&(b.1 + 0.0)));
     out
 }
 
@@ -2321,6 +2308,16 @@ mod tests {
             cmd_zrank(&mut s, 0, NOW, &req(&[b"ZRANK", b"z", b"zzz"])),
             Value::Null
         );
+        // With WITHSCORE, the nil is an array.
+        for (key, member) in [("z", "zzz"), ("nope", "a")] {
+            let command = ["ZRANK", key, member, "WITHSCORE"].map(str::as_bytes);
+            assert_eq!(
+                cmd_zrank(&mut s, 0, NOW, &req(&command)),
+                Value::Array(None)
+            );
+            let command = req(&command[..3]);
+            assert_eq!(cmd_zrevrank(&mut s, 0, NOW, &command), Value::Null);
+        }
         // WITHSCORE -> [rank, score].
         match cmd_zrank(&mut s, 0, NOW, &req(&[b"ZRANK", b"z", b"b", b"WITHSCORE"])) {
             Value::Array(Some(items)) => {
@@ -2853,6 +2850,31 @@ mod tests {
             !s.contains(0, b"pre", NOW),
             "empty inter result deletes dest"
         );
+    }
+
+    #[test]
+    fn a_combined_set_is_in_the_order_of_a_sorted_set() {
+        let one = |pairs: &[(&str, f64)]| {
+            let pairs = pairs
+                .iter()
+                .map(|(name, score)| (name.as_bytes().to_vec(), *score));
+            (pairs.collect::<Vec<_>>(), 1.0)
+        };
+        // 0 and -0 are the same score, so the names decide.
+        let sources = [
+            one(&[("d", -0.0), ("a", 0.0), ("e", f64::INFINITY), ("b", 1.0)]),
+            one(&[("c", -0.0), ("f", f64::NEG_INFINITY), ("b", -0.5)]),
+        ];
+        let names = |op| {
+            let combined = zset_combine(op, Aggregate::Sum, &sources);
+            let names = combined
+                .iter()
+                .map(|(name, _)| String::from_utf8_lossy(name).to_string());
+            names.collect::<String>()
+        };
+        assert_eq!(names(AggOp::Union), "facdbe");
+        assert_eq!(names(AggOp::Diff), "ade");
+        assert_eq!(names(AggOp::Inter), "b");
     }
 
     #[test]

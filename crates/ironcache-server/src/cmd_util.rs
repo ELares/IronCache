@@ -4,6 +4,7 @@
 //! modules do not each re-roll case-folding and integer parsing.
 
 use ironcache_protocol::ErrorReply;
+use std::collections::HashMap;
 
 /// The most memory a reply may take in which elements of a collection come up more than once
 /// (`SRANDMEMBER key -100`). How many the client gets has nothing to do with how much data there is, so
@@ -23,6 +24,9 @@ pub(crate) fn pick_with_repeats(
     mut random: impl FnMut() -> u64,
     size: impl Fn(usize) -> usize,
 ) -> Result<Vec<usize>, ErrorReply> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
     // Too many, however short they are.
     if count > (MAX_REPEATED / PER_ELEMENT) as u64 {
         return Err(ErrorReply::value_out_of_range());
@@ -35,6 +39,30 @@ pub(crate) fn pick_with_repeats(
             return Err(ErrorReply::value_out_of_range());
         }
         Ok(pick)
+    });
+    picks.collect()
+}
+
+/// Pick `count` different ones of `len` elements at random, by their numbers. If there are not more
+/// than that, these are all of them.
+///
+/// `random` gives the random numbers. This takes time and memory for what is picked, not for what is
+/// there.
+pub(crate) fn pick_distinct(
+    count: usize,
+    len: usize,
+    mut random: impl FnMut() -> u64,
+) -> Vec<usize> {
+    // The first ones after all numbers have been shuffled. Only those that are not where they were at
+    // the start have to be written down.
+    let mut moved = HashMap::new();
+    let picks = (0..count.min(len)).map(|at| {
+        let other = at + (random() % (len - at) as u64) as usize;
+        let here = moved.remove(&at).unwrap_or(at);
+        if other == at {
+            return here;
+        }
+        moved.insert(other, here).unwrap_or(other)
     });
     picks.collect()
 }
@@ -377,7 +405,40 @@ mod tests {
         // Four of 128 MB would do, if there were nothing but their bytes.
         let long = |_| MAX_REPEATED / 4;
         assert_eq!(pick_with_repeats(3, 1, || 0, long).unwrap(), [0, 0, 0]);
+        assert!(pick_with_repeats(3, 0, || 0, long).unwrap().is_empty());
         assert_eq!(pick_with_repeats(4, 1, || 0, long), Err(too_large));
+    }
+
+    #[test]
+    fn distinct_picks_are_the_first_ones_of_a_shuffled_deck() {
+        let mut seed = 1u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed >> 7
+        };
+        for len in [0, 1, 2, 3, 10, 500] {
+            for count in [0, 1, 2, 9, 10, 11, 499, 500, usize::MAX] {
+                let numbers: Vec<u64> = (0..len).map(|_| random()).collect();
+                let picks = pick_distinct(count, len, {
+                    let mut numbers = numbers.iter();
+                    move || *numbers.next().expect("one random number for each pick")
+                });
+                let mut deck: Vec<usize> = (0..len).collect();
+                for (at, number) in numbers.iter().enumerate().take(count) {
+                    deck.swap(at, at + (number % (len - at) as u64) as usize);
+                }
+                assert_eq!(picks, deck[..count.min(len)], "{count} of {len}");
+            }
+        }
+        // Each of three comes first about as often as the others.
+        let mut first = [0; 3];
+        for _ in 0..3_000 {
+            first[pick_distinct(2, 3, &mut random)[0]] += 1;
+        }
+        assert!(
+            first.iter().all(|times| (900..1_100).contains(times)),
+            "{first:?}"
+        );
     }
 
     #[test]

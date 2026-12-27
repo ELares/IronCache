@@ -349,6 +349,40 @@ fn a_new_key_with_very_many_elements_does_not_take_minutes() {
 }
 
 #[test]
+fn a_reply_with_repeats_has_a_limit_for_every_type() {
+    let long = "x".repeat(1 << 20);
+    let mut server = Server::with_data();
+    for command in [
+        &["SADD", "s", &long][..],
+        &["ZADD", "z", "1", &long],
+        &["HSET", "field", &long, "1"],
+        &["HSET", "value", "1", &long],
+    ] {
+        assert_eq!(server.run(command), Value::Integer(1));
+    }
+    for (name, key, more) in [
+        ("SRANDMEMBER", "s", &[][..]),
+        ("ZRANDMEMBER", "z", &[]),
+        ("ZRANDMEMBER", "z", &["WITHSCORES"]),
+        ("HRANDFIELD", "field", &[]),
+        ("HRANDFIELD", "value", &["WITHVALUES"]),
+    ] {
+        // A megabyte three times is fine, but not half a gigabyte.
+        for (count, is_fine) in [("-3", true), ("-512", false)] {
+            let mut command = vec![name, key, count];
+            command.extend(more);
+            // (Whole replies are too long to be shown.)
+            let is_right = match server.run(&command) {
+                Value::Array(Some(_)) | Value::Pairs(_) => is_fine,
+                Value::Error(error) => !is_fine && error == ErrorReply::value_out_of_range(),
+                _ => false,
+            };
+            assert!(is_right, "{name} {key} {count}");
+        }
+    }
+}
+
+#[test]
 fn no_setting_brings_the_server_down() {
     let Value::Map(settings) = Server::with_data().run(&["CONFIG", "GET", "*"]) else {
         panic!("no settings");
