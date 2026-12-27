@@ -168,8 +168,8 @@ impl Default for SaveBody {
 /// `POST /api/cluster/failover` body (#361): the typed destructive-confirmation. The
 /// operator must echo the literal token [`FAILOVER_CONFIRM`] (`"FAILOVER"`) so a stray
 /// or replayed POST cannot trigger a promotion. No options are accepted: the console
-/// only ever issues a BARE `CLUSTER FAILOVER` (the safe, in-sync-gated form), never
-/// `FORCE`/`TAKEOVER`, which the engine refuses anyway.
+/// only ever issues a BARE `CLUSTER FAILOVER` (the safe, in-sync-gated form). With
+/// `FORCE`, what the replica lacks is lost, so whoever wants that has to type it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FailoverBody {
     /// Must equal [`FAILOVER_CONFIRM`] or the request is a `400`.
@@ -625,9 +625,8 @@ pub const FAILOVER_CONFIRM: &str = "FAILOVER";
 /// committed `FailOver` from its primary to this node through the leader (#443).
 ///
 /// SAFE BY ENGINE CONSTRUCTION: the engine refuses the failover unless THIS node is an
-/// in-sync replica (the exact promotion gate the automatic path uses, ADR-0026) and
-/// rejects `FORCE`/`TAKEOVER`, so the console cannot bypass the data-safety gate; a
-/// rejected failover comes back as the node's verbatim `-ERR` (a `502`).
+/// in-sync replica (ADR-0026). A rejected failover comes back as the node's verbatim
+/// `-ERR` (a `502`), which says what the replica has.
 ///
 /// DESTRUCTIVE-CONFIRMATION: the body must carry `{"confirm":"FAILOVER"}` ([`FAILOVER_CONFIRM`])
 /// or it is a `400`, so a stray / replayed POST cannot trigger a promotion. The route is

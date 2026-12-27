@@ -337,6 +337,7 @@ leading token, so the spelling is fixed. The catalog lives in
 | `-CLUSTERDOWN NOTLEADER <message>` | Raft mode: a change of the cluster was not confirmed. Nobody has led the cluster for 3 seconds, or the leader was lost just now. | It may have been made all the same, so look at `CLUSTER NODES` before you send it again. If it goes on, see [Lost raft quorum](#lost-raft-quorum-no-leader). |
 | `-NOREPLICAS Not enough good replicas to write.` | Fewer replicas than `min-replicas-to-write` have a recent copy. | `INFO replication`: `connected_slaves`, and `state` and `lag` of each. A replica is away, has not copied everything yet, or its copy is older than `min-replicas-max-lag` seconds; recover it or relax the guard. |
 | `-READONLY You can't write against a read only replica.` | A command for the whole database, such as `FLUSHALL`, was sent to a replica. | Send it to the primary (`INFO replication`, `master_host`). |
+| `-ERR CLUSTER FAILOVER refused: this replica is not in sync: <what it has>. ...` | A replica that lacks something does not take the place of its primary, since that would be lost. | Wait for `master_link_status:up` in its `INFO replication`. If the primary is gone, see [A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place). |
 | `-ERR This instance has cluster support disabled` | A CLUSTER mutator (MEET/ADDSLOTS/SETSLOT/...) was run on a `cluster-enabled no` node. | Expected on a standalone node; the CLUSTER introspection verbs still work. |
 
 ### Internal degradation
@@ -535,6 +536,8 @@ indexed below with the file that emits them. Message text is verbatim.
   between these two seems to be broken` (the same fields) -> the replica can't reach the port of its primary + 20000, or
   is cut off from it in some other way. Clients notice nothing, but the copy gets older and older, and what is not in it
   is lost if the primary fails now. So look at the network between the two.
+- WARN `ironcache: somebody wants this replica to take the place of its primary, whatever it lacks (CLUSTER FAILOVER
+  FORCE)` (fields `primary`; `has`: what it goes on with) -> somebody has sent this command. Everything else is lost.
 - WARN `ironcache: this primary has no contact with the majority of the cluster, so it refuses all commands about its
   keys, and one of its replicas may take its place` -> clients get `-CLUSTERDOWN The cluster is down`. See
   [Lost raft quorum](#lost-raft-quorum-no-leader). Later INFO `ironcache: this node has contact with the majority of the
@@ -700,6 +703,27 @@ Symptom: clients see constant `-MOVED <slot> <ip:port>` redirects and throughput
    the majority of the nodes: see the next section. For a moment it also comes from one that is
    just being replaced.
 
+### A primary is gone, and no replica takes its place
+Symptom: clients can't reach the owner of some slots. `CLUSTER NODES` on the others still names it with these slots, although
+it has been away for longer than its `failover_timeout_secs`, and has replicas.
+1. If the others say `cluster_state:fail`, there is no majority: [Lost raft quorum](#lost-raft-quorum-no-leader).
+2. If the primary can be started again with its `data_dir`, do that. It asks its replicas for newer data, and goes on with
+   whatever is newest.
+3. A replica takes over by itself if it had a complete copy when the primary went away. (With `replica_max_lag`, it must not
+   lack more changes than that, either.) So it does not if it was started again since then, or if it had not copied
+   everything yet.
+4. Send `CLUSTER FAILOVER` to each of its replicas. The error says what that one has:
+   - `it last had everything <n> seconds ago`: take the one with the smallest number.
+   - `it has had no connection with its primary yet, and only has what was here before`: that is its own last snapshot, if
+     it has a `data_dir`. `LASTSAVE` says when that was, and `DBSIZE` how many keys are there.
+   - `it has only got a part of what its primary has`: its last snapshot may be better. If it has one (`dump.manifest` in
+     its `data_dir`), start the node again. Then it has that one, and says what is above. Without a snapshot it would have
+     nothing after that.
+5. Send `CLUSTER FAILOVER FORCE` to the one that you have chosen. It takes the slots as soon as most of the nodes have agreed,
+   and the other replicas copy it. Everything that it lacks is lost.
+6. When the old primary comes back, it copies the new one, and its own data is gone. If you still want something from it, copy
+   its `data_dir` before you start it. If it was only cut off, it may have taken writes until it heard of this.
+
 ### Lost raft quorum (no leader)
 Symptom: `/readyz` returns `not ready: raft: no leader recognized`, `CLUSTER INFO` says
 `cluster_state:fail`, CLUSTER mutators return `-CLUSTERDOWN <message>`, and primaries with replicas
@@ -731,7 +755,8 @@ answer `-CLUSTERDOWN The cluster is down`.
       member of a new cluster (`cluster_raft_id` is another one), and leads it. The nodes and slots in `CLUSTER NODES` are
       the same as before.
    4. If that node is a replica of one that is gone, and was not restarted since then, it takes its place by itself after
-      `failover_timeout_secs`.
+      `failover_timeout_secs`. If it was, `CLUSTER FAILOVER FORCE` lets it go on with what it has saved
+      ([A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place)).
    5. The other nodes that are left join the new cluster. On each of them, move `ironcache-raft-<port>.log` and, if they
       are there, the same name with `.snap` and `.cfg` out of the `data_dir`, and nothing else: its keys are in other files.
       Start it again, and send `CLUSTER MEET <host> <port>` to the new cluster. Then it has the same slots as before.

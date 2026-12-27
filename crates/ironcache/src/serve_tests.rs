@@ -1386,58 +1386,70 @@ fn failover_error(ctx: &ServerContext, words: &[&'static str]) -> String {
 }
 
 #[test]
-fn cluster_failover_refuses_force_and_takeover() {
-    // FORCE / TAKEOVER bypass the in-sync + committed-consensus safety gates: refuse them (#371).
+fn nobody_takes_over_without_a_majority() {
     let ctx = one_of_two(REPLICA);
     let link = link_to_primary(&ctx);
     complete(&ctx, &link);
-    for word in ["FORCE", "TAKEOVER", "takeover"] {
+    for word in ["TAKEOVER", "takeover"] {
         let error = failover_error(&ctx, &[word]);
-        assert!(error.contains("not supported"), "{word}: {error}");
+        assert!(error.contains("TAKEOVER is not supported"), "{error}");
     }
     for words in [&["NOW"][..], &["FORCE", "TAKEOVER"]] {
         assert_eq!(failover_error(&ctx, words), "-ERR syntax error");
     }
 }
 
-/// A replica that lacks something must not take the place of its primary: that would be lost.
+/// A replica that lacks something does not take the place of its primary: that would be lost. If the primary is gone,
+/// somebody may want that all the same.
 #[test]
-fn a_replica_only_takes_over_if_it_has_everything() {
+fn a_replica_takes_over_if_it_has_everything_or_by_force() {
     let ctx = one_of_two(REPLICA);
-    let is_refused = || {
-        let error = failover_error(&ctx, &[]);
-        assert!(error.contains("not in sync"), "{error}");
-    };
-    is_refused();
-    let link = link_to_primary(&ctx);
-    is_refused();
-    complete(&ctx, &link);
     let map = ctx.cluster.as_ref().unwrap();
+    let take_over = || ironcache_raft::ConfigCmd::FailOver {
+        from: PRIMARY.to_owned(),
+        to: REPLICA.to_owned(),
+        run: map.run_of(PRIMARY),
+        on_its_own: false,
+    };
+    let by_force = || {
+        for word in ["FORCE", "force"] {
+            let word = bytes::Bytes::from(word);
+            assert_eq!(build_failover(&ctx, &[word]).unwrap(), [take_over()]);
+        }
+    };
+    let is_refused = |has: &str| {
+        let error = failover_error(&ctx, &[]);
+        let begin = format!("-ERR CLUSTER FAILOVER refused: this replica is not in sync: {has}");
+        assert!(error.starts_with(&begin), "{error}");
+        assert!(error.contains("CLUSTER FAILOVER FORCE"), "{error}");
+        by_force();
+    };
+    is_refused("it has had no connection with its primary yet, and only has what was here before.");
+    let link = link_to_primary(&ctx);
+    is_refused("it has only got a part of what its primary has.");
+    complete(&ctx, &link);
     for run in [None, Some(5)] {
         if let Some(run) = run {
             map.serves(PRIMARY, run, 5000).unwrap();
         }
-        let expected = ironcache_raft::ConfigCmd::FailOver {
-            from: PRIMARY.to_owned(),
-            to: REPLICA.to_owned(),
-            run,
-            on_its_own: false,
-        };
-        assert_eq!(build_failover(&ctx, &[]).unwrap(), [expected]);
+        assert_eq!(map.run_of(PRIMARY), run);
+        assert_eq!(build_failover(&ctx, &[]).unwrap(), [take_over()]);
+        by_force();
     }
     link.begin();
-    is_refused();
+    is_refused("it has only got a part of what its primary has.");
     complete(&ctx, &link);
     drop(link);
-    is_refused();
+    is_refused("it last had everything 0 seconds ago.");
 }
 
 #[test]
 fn a_primary_has_nobody_to_take_over_from() {
     let primary = guardrail_ctx(0, 1);
     let expected = "-ERR You should send CLUSTER FAILOVER to a replica";
-    assert_eq!(failover_error(&primary, &[]), expected);
-    assert_eq!(failover_error(&primary, &["FORCE"]), expected);
+    for words in [&[][..], &["FORCE"], &["TAKEOVER"]] {
+        assert_eq!(failover_error(&primary, words), expected);
+    }
 }
 
 #[test]

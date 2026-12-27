@@ -41,7 +41,7 @@ use std::time::Duration;
 ///   * `FLUSHSLOTS`                  -> `UnassignSlots { slots }` (every slot THIS node owns in the
 ///     committed map; Redis FLUSHSLOTS clears the node's own slots)
 ///   * `REPLICATE`                   -> `SetPrimary { node, primary }`
-///   * `FAILOVER`                    -> `FailOver { from: the primary, to: self_id }`
+///   * `FAILOVER [FORCE]`            -> `FailOver { from: the primary, to: self_id }`
 ///
 /// Once this node has applied it -> `+OK`; when no leader can be reached -> `-CLUSTERDOWN ...` (the client
 /// tries again). The slot/argument validation mirrors the Redis error shapes the static
@@ -313,25 +313,24 @@ fn build_replicate_for(
     Ok(vec![ConfigCmd::SetPrimary { node, primary }])
 }
 
-/// `CLUSTER FAILOVER` (#371): THIS node, a replica, takes the place of its primary, proposed + committed
-/// through the leader (the same raft path every other `ConfigCmd` mutator uses).
+/// `CLUSTER FAILOVER [FORCE]` (#371): THIS node, a replica, takes the place of its primary, if the nodes agree on that.
 ///
-/// DATA-SAFETY (the crux): refuse unless this replica has got everything from its primary up to a moment ago
-/// ([`crate::replication::is_current`], ADR-0026), because what it lacks is lost. The
-/// committed `FailOver` then atomically transfers ownership + bumps the config epoch (the
-/// split-brain fence: at most one owner per slot per epoch), and the OLD owner steps down on apply.
-/// There is a small check-to-commit window (the replica could fall behind before the entry commits);
-/// the epoch fence still guarantees no two committed owners.
+/// What it lacks is lost then. So it has to have everything from its primary up to a moment ago
+/// ([`crate::replication::is_current`], ADR-0026). If the primary is gone, somebody else has to decide whether what the
+/// replica has is good enough. So the error says how much that is, and with `FORCE` the replica goes on with it.
 ///
-/// `FORCE` / `TAKEOVER` (which in Redis bypass the in-sync and committed-consensus safety) are
-/// REFUSED: the only supported form is the safe, gated, committed failover.
+/// In Redis, `TAKEOVER` does not even ask the others. Here nothing happens without a majority of them.
 pub(crate) fn build_failover(
     ctx: &ServerContext,
     how: &[Bytes],
 ) -> Result<Vec<ConfigCmd>, ErrorReply> {
-    let by_force = match how {
-        [] => false,
-        [word] if matches!(ascii_upper(word).as_slice(), b"FORCE" | b"TAKEOVER") => true,
+    let (by_force, without_the_others) = match how {
+        [] => (false, false),
+        [word] => match ascii_upper(word).as_slice() {
+            b"FORCE" => (true, false),
+            b"TAKEOVER" => (true, true),
+            _ => return Err(ErrorReply::syntax_error()),
+        },
         _ => return Err(ErrorReply::syntax_error()),
     };
     let map = slot_map(ctx)?;
@@ -341,18 +340,27 @@ pub(crate) fn build_failover(
             "You should send CLUSTER FAILOVER to a replica",
         ));
     };
-    let run = map.run_of(&primary.id);
-    if by_force {
+    if without_the_others {
         return Err(ErrorReply::err(
-            "CLUSTER FAILOVER FORCE/TAKEOVER is not supported (it would bypass the in-sync + \
-             committed-consensus safety gates); use a bare CLUSTER FAILOVER",
+            "CLUSTER FAILOVER TAKEOVER is not supported, because most of the nodes with a vote have to agree. FORCE \
+             only does without the primary. If too few of the nodes are left, CLUSTER RECOVER has to come first",
         ));
     }
+    let run = map.run_of(&primary.id);
     if !crate::replication::is_current(ctx, role.number) {
-        return Err(ErrorReply::err(
-            "CLUSTER FAILOVER refused: this replica is not in sync (it has no connection with its primary, or \
-             does not have everything yet); promoting it would risk losing committed writes",
-        ));
+        let has = crate::replication::what_it_has(ctx, role.number);
+        if !by_force {
+            return Err(ErrorReply::err(format!(
+                "CLUSTER FAILOVER refused: this replica is not in sync: {has}. If the primary is gone for good, \
+                 CLUSTER FAILOVER FORCE goes on with that, and everything else is lost"
+            )));
+        }
+        tracing::warn!(
+            primary = %primary.id,
+            has,
+            "ironcache: somebody wants this replica to take the place of its primary, whatever it lacks (CLUSTER \
+             FAILOVER FORCE)"
+        );
     }
     Ok(vec![ConfigCmd::FailOver {
         from: primary.id.into(),
