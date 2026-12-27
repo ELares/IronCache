@@ -1360,8 +1360,6 @@ fn restart_all(cluster: Processes, targets: Vec<Target>) -> (Processes, Vec<Stri
     let patience = Duration::from_secs(30);
     let limits = Limits {
         most_missing: 0,
-        last_changes: Duration::from_secs(20),
-        least_hold: Duration::ZERO,
         looks: 240,
     };
     let mut restarts = Restarts {
@@ -1402,25 +1400,8 @@ impl World for &mut Restarts {
         Ok(())
     }
 
-    fn hold_writes(&mut self, node: &Target, time: Duration) -> Result<(), AskError> {
-        self.servers.hold_writes(node, time)
-    }
-
-    fn release_writes(&mut self, node: &Target) -> Result<(), AskError> {
-        self.servers.release_writes(node)
-    }
-
-    fn wait_for_replicas(
-        &mut self,
-        node: &Target,
-        count: usize,
-        time: Duration,
-    ) -> Result<usize, AskError> {
-        self.servers.wait_for_replicas(node, count, time)
-    }
-
-    fn take_over(&mut self, node: &Target, time: Duration) -> Result<(), AskError> {
-        self.servers.take_over(node, time)
+    fn take_over(&mut self, node: &Target) -> Result<(), AskError> {
+        self.servers.take_over(node)
     }
 
     fn now(&self) -> Monotonic {

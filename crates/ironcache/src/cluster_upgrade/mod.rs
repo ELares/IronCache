@@ -95,28 +95,14 @@ pub enum UpgradeError {
         /// The version that it should have.
         expected: String,
     },
-    /// No replica has taken the place of a primary. Everything is as it was.
+    /// A replica has not taken the place of its primary, or nobody can say that it has.
     #[error("the replica {replica} has not taken the place of its primary {primary}: {why}")]
     NotReplaced {
         /// The id of the replica.
         replica: String,
         /// The id of the primary.
         primary: String,
-        /// What went wrong.
-        why: String,
-    },
-    /// It is not known whether a replica has taken the place of a primary.
-    #[error(
-        "the replica {replica} was told to take the place of its primary {primary}, but {primary} does not say that \
-         this has happened: {why}. Look at CLUSTER NODES on every node. If {primary} is cut off from the others, \
-         stop it, because what clients still write there is lost"
-    )]
-    NotSure {
-        /// The id of the replica.
-        replica: String,
-        /// The id of the primary.
-        primary: String,
-        /// The last answers.
-        why: String,
+        /// Its last answer.
+        why: AskError,
     },
 }

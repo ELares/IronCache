@@ -11,10 +11,10 @@ early) and #728/#735 (it lost track of the nodes after a failover).
 2. **every node -- including the old primary -- reaches the target version** (regression gate for
    [#733], where the old primary was silently left on the old binary);
 3. **zero acked-write loss** across the roll (RPO=0, the durability guarantee);
-4. only a **brief, bounded write-pause** (< 5% of writes): writes wait while a replica takes over
-   (`CLIENT PAUSE`), and this single-entry writer also blips when its entry node is recreated -- so a
-   short pause is expected + correct; a SUSTAINED outage (the cluster going unavailable) is the
-   real failure this catches.
+4. only a **brief, bounded write-pause** (< 5% of writes): writes wait while a replica takes over,
+   and this single-entry writer also blips when its entry node is recreated -- so a short pause is
+   expected + correct; a SUSTAINED outage (the cluster going unavailable) is the real failure this
+   catches.
 
 ## Why its own topology
 

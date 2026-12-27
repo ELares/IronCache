@@ -13,12 +13,8 @@ use crate::upgrade::resp::AskError;
 
 /// How long to wait before the next look at the cluster.
 const LOOK: Duration = Duration::from_millis(500);
-/// The same while clients wait.
-const SHORT_LOOK: Duration = Duration::from_millis(50);
-/// So long a replica may take to become a primary while the writes on the old one are held.
-const TAKE_OVER: Duration = Duration::from_secs(10);
-/// So long the old one may take after that to hear of it.
-const HEAR_OF_IT: Duration = Duration::from_secs(5);
+/// If it is not clear whether a replica has taken the place of its primary, it is told again to do so, for so long.
+const UNCLEAR: Duration = Duration::from_secs(60);
 
 /// How patient an upgrade is.
 #[derive(Debug, Clone, Copy)]
@@ -26,10 +22,6 @@ pub struct Limits {
     /// The copy of a replica only counts as complete if it lacks no more changes than this. (0: that does not
     /// matter.)
     pub most_missing: u64,
-    /// So long the last changes of a primary may take on their way to its replicas while its writes are held.
-    pub last_changes: Duration,
-    /// The writes on a primary are held for at least so long, unless a replica takes its place earlier.
-    pub least_hold: Duration,
     /// How many times to look at the cluster (twice in a second) when there is nothing to do but wait.
     pub looks: usize,
 }
@@ -190,92 +182,38 @@ impl<W: World> Roll<W> {
         Err(UpgradeError::TooLong(format!("wait until {node} answers")))
     }
 
-    /// Let `replica` take the place of `primary`. No write is lost that a client has been told is done.
-    ///
-    /// For this the clients of the old primary have to wait with what they write until it knows itself that it is
-    /// none any more, and sends them to the new one. If it let them go on earlier, it would say that a write is
-    /// done, and throw it away a moment later.
+    /// Let `replica` take the place of `primary`. The two of them see to it that nothing is lost.
     fn replace(&mut self, primary: &Target, replica: &Target) -> Result<(), UpgradeError> {
-        let Limits { last_changes, .. } = self.limits;
-        let least = last_changes.saturating_add(TAKE_OVER + HEAR_OF_IT);
-        let hold = self.limits.least_hold.max(least);
-        // The writes are held at least until then, because they are not held yet.
-        let end = self.world.now().saturating_add(hold);
-        let failed = |why: String| UpgradeError::NotReplaced {
-            replica: replica.id.clone(),
-            primary: primary.id.clone(),
-            why,
-        };
-
-        let is_ready = match self.world.hold_writes(primary, hold) {
-            Ok(()) => self.has_everything(primary, replica),
-            Err(why) => Err(format!("its writes cannot be held ({why})")),
-        };
-        if let Err(why) = is_ready {
-            // If nobody hears this, the clients go on when the time is over.
-            let _ = self.world.release_writes(primary);
-            return Err(failed(why));
-        }
-
-        // The last answer of the replica.
-        let mut answer = None;
-        let mut why = String::from("it is a primary there");
-        while self.world.now() < end {
-            let time = end.saturating_duration_since(self.world.now());
-            let time = time.saturating_sub(HEAR_OF_IT);
-            if !matches!(answer, Some(Ok(()))) && !time.is_zero() {
-                let is_first = answer.is_none();
-                let result = self.world.take_over(replica, time);
-                if let Err(error) = &result {
-                    // Without a leader it is not certain that nothing comes of this. All others say no before they
-                    // do anything. Later on, it may say no because it has worked already.
-                    let is_certain = matches!(
-                        error,
-                        AskError::Refused(said) if !said.starts_with("CLUSTERDOWN")
-                    );
-                    if is_first && is_certain {
-                        let _ = self.world.release_writes(primary);
-                        return Err(failed(error.to_string()));
-                    }
-                    why = format!("{} says {error}", replica.id);
-                }
-                answer = Some(result);
+        let end = self.world.now().saturating_add(UNCLEAR);
+        let mut is_unclear = false;
+        let why = loop {
+            let Err(why) = self.world.take_over(replica) else {
+                return Ok(());
+            };
+            // It says so if it is not certain that nothing comes of this. If that was so before, it may say no now
+            // because it has worked already.
+            is_unclear |= match &why {
+                AskError::Refused(said) => said.starts_with("CLUSTERDOWN"),
+                AskError::Connection(_) => true,
+            };
+            if !is_unclear {
+                break why;
             }
-            match self.world.look(primary) {
-                Ok(seen) => {
-                    let itself = seen.member(&primary.id);
-                    if itself.is_some_and(|member| member.primary.is_some()) {
-                        let _ = self.world.release_writes(primary);
-                        return Ok(());
-                    }
-                }
-                Err(error) => why = format!("{} says {error}", primary.id),
+            let seen = self.world.look(replica).ok();
+            let itself = seen.as_ref().and_then(|seen| seen.member(&replica.id));
+            if itself.is_some_and(|itself| itself.primary.is_none()) {
+                return Ok(());
             }
-            self.world.sleep(SHORT_LOOK);
-        }
-        Err(UpgradeError::NotSure {
+            if self.world.now() >= end {
+                break why;
+            }
+            self.world.sleep(LOOK);
+        };
+        Err(UpgradeError::NotReplaced {
             replica: replica.id.clone(),
             primary: primary.id.clone(),
             why,
         })
-    }
-
-    /// Whether `replica` has everything from `primary`, whose writes are held.
-    fn has_everything(&mut self, primary: &Target, replica: &Target) -> Result<(), String> {
-        let no_answer =
-            |why: AskError| format!("{} does not say how far it is ({why})", primary.id);
-        let seen = self.world.look(primary).map_err(no_answer)?;
-        let all = seen.replicas.len();
-        if seen.missing(&replica.id).is_none() {
-            return Err("it has no complete copy any more".to_owned());
-        }
-        // The primary counts all of them, and does not say which ones have everything.
-        let time = self.limits.last_changes;
-        let count = self.world.wait_for_replicas(primary, all, time);
-        if count.map_err(no_answer)? < all {
-            return Err(format!("the last changes have not arrived within {time:?}"));
-        }
-        Ok(())
     }
 }
 
@@ -285,10 +223,6 @@ mod tests {
     use crate::cluster_upgrade::nodes::{Member, Seen};
     use ironcache_env::Monotonic;
     use std::io::{Error, ErrorKind};
-    use std::ops::Range;
-
-    /// How long it takes until a replica has what clients have written.
-    const DELAY: Duration = Duration::from_millis(300);
 
     /// Something that goes wrong once.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,23 +231,19 @@ mod tests {
         NotInstalled,
         /// A node gets a wrong version.
         WrongVersion,
-        /// A primary does not hold the writes.
-        NotHeld,
-        /// The last changes do not come to the replicas.
-        Stuck,
         /// A replica does not want to take over.
         Refused,
         /// There is no leader.
         NoLeader,
         /// Nothing comes of it when a replica is told to take over, and it does not say so.
-        Forgotten,
-        /// A replica takes over, but does not say so.
         NoAnswer,
-        /// A primary does not hear that another node has taken its place.
-        CutOff,
+        /// A replica takes over, but its answer is lost.
+        LostAnswer,
+        /// A replica that is told to take over is gone for good.
+        Gone,
     }
 
-    /// A made-up cluster whose clients write all the time. The clock stands still unless something is done.
+    /// A made-up cluster. The clock stands still unless something is done.
     struct Made {
         now: Duration,
         nodes: Vec<Node>,
@@ -321,8 +251,6 @@ mod tests {
         before: Vec<Member>,
         log: Vec<String>,
         fault: Option<Fault>,
-        /// Whether a write is lost that a client was told is done.
-        has_lost: bool,
     }
 
     struct Node {
@@ -335,8 +263,6 @@ mod tests {
         copied_at: Duration,
         /// Until then it does not know of the last change.
         hears_at: Duration,
-        /// In this time its clients wait with what they want to write.
-        held: Range<Duration>,
     }
 
     impl Made {
@@ -361,7 +287,6 @@ mod tests {
                     starts_at: Duration::ZERO,
                     copied_at: Duration::ZERO,
                     hears_at: Duration::ZERO,
-                    held: Duration::ZERO..Duration::ZERO,
                 }
             });
             Self {
@@ -370,7 +295,6 @@ mod tests {
                 before: Vec::new(),
                 log: Vec::new(),
                 fault: None,
-                has_lost: false,
             }
         }
 
@@ -384,19 +308,8 @@ mod tests {
             self.nodes.iter().map(|node| node.role.clone()).collect()
         }
 
-        /// So much time passes, and clients write wherever they can.
         fn pass(&mut self, time: Duration) {
-            let end = self.now + time;
-            for node in &self.nodes {
-                let mut before = self.before.iter().filter(|one| one.primary.is_none());
-                let was_primary = before.any(|one| one.id == node.role.id);
-                let is_replaced = was_primary && node.role.primary.is_some();
-                // As long as it has not heard of it, it takes what they write.
-                if is_replaced && self.now < node.hears_at {
-                    self.has_lost |= node.held.end < end.min(node.hears_at);
-                }
-            }
-            self.now = end;
+            self.now += time;
         }
 
         fn goes_wrong(&mut self, fault: Fault) -> bool {
@@ -469,71 +382,35 @@ mod tests {
             Ok(())
         }
 
-        fn hold_writes(&mut self, node: &Target, time: Duration) -> Result<(), AskError> {
-            if self.goes_wrong(Fault::NotHeld) {
-                return refused("ERR no");
-            }
-            self.log.push(format!("hold {}", node.id));
-            self.pass(millis(2));
-            let now = self.now;
-            self.node(node).held = now..now + time;
-            Ok(())
-        }
-
-        fn release_writes(&mut self, node: &Target) -> Result<(), AskError> {
-            self.log.push(format!("release {}", node.id));
-            let now = self.now;
-            self.node(node).held = now..now;
-            Ok(())
-        }
-
-        fn wait_for_replicas(
-            &mut self,
-            node: &Target,
-            count: usize,
-            time: Duration,
-        ) -> Result<usize, AskError> {
-            if self.goes_wrong(Fault::Stuck) {
-                self.pass(time);
-                return Ok(count - 1);
-            }
-            let end = self.node(node).held.start + DELAY;
-            self.pass(end.saturating_sub(self.now).min(time));
-            Ok(count)
-        }
-
-        fn take_over(&mut self, node: &Target, time: Duration) -> Result<(), AskError> {
-            self.pass(millis(3));
+        fn take_over(&mut self, node: &Target) -> Result<(), AskError> {
+            self.pass(millis(20));
             if self.goes_wrong(Fault::Refused) {
                 return refused("ERR no");
             }
             if self.goes_wrong(Fault::NoLeader) {
                 return refused("CLUSTERDOWN NOTLEADER");
             }
-            if self.goes_wrong(Fault::Forgotten) {
-                self.pass(time);
+            if self.goes_wrong(Fault::NoAnswer) {
+                self.pass(Duration::from_secs(30));
                 return Err(Error::from(ErrorKind::TimedOut).into());
+            }
+            if self.goes_wrong(Fault::Gone) {
+                self.node(node).starts_at = Duration::MAX;
+            }
+            let now = self.now;
+            if now < self.node(node).starts_at {
+                return Err(Error::from(ErrorKind::ConnectionRefused).into());
             }
             let Some(primary) = self.node(node).role.primary.clone() else {
                 return refused("ERR You should send CLUSTER FAILOVER to a replica");
             };
             self.log.push(format!("{} takes over", node.id));
             self.before = self.roles();
-            let is_cut_off = self.goes_wrong(Fault::CutOff);
-            let now = self.now;
+            // Without an answer it may be a moment too early to see that.
+            let is_lost = self.goes_wrong(Fault::LostAnswer);
+            let hears_at = now + millis(if is_lost { 40 } else { 1 });
             for other in &mut self.nodes {
-                other.hears_at = now + millis(40);
-                if other.role.id == primary {
-                    // The replica must have everything, and nobody may write any more.
-                    let since = other.held.start + DELAY;
-                    self.has_lost |= now < since || other.held.end <= now;
-                    other.hears_at = now
-                        + if is_cut_off {
-                            Duration::MAX / 2
-                        } else {
-                            millis(170)
-                        };
-                }
+                other.hears_at = hears_at;
                 if other.role.id == node.id {
                     (other.role.primary, other.role.slots) = (None, "slots".to_owned());
                 } else if other.role.id == primary || other.role.primary.as_ref() == Some(&primary)
@@ -542,8 +419,7 @@ mod tests {
                     other.copied_at = now + millis(3100);
                 }
             }
-            if self.goes_wrong(Fault::NoAnswer) {
-                self.pass(millis(60));
+            if is_lost {
                 return Err(Error::from(ErrorKind::ConnectionReset).into());
             }
             Ok(())
@@ -560,8 +436,6 @@ mod tests {
 
     const LIMITS: Limits = Limits {
         most_missing: 0,
-        last_changes: Duration::from_secs(20),
-        least_hold: Duration::ZERO,
         looks: 100,
     };
 
@@ -590,30 +464,20 @@ mod tests {
     const FIVE: &str = "a has slots, b copies c, c has slots, d copies a, e votes";
 
     fn assert_is_done(roll: &Roll<Made>) {
-        let nodes = &roll.world.nodes;
-        assert!(nodes.iter().all(|node| node.version == "2"));
-        let now = roll.world.now;
-        assert!(
-            nodes.iter().all(|node| node.held.end <= now),
-            "nobody waits"
-        );
-        assert!(!roll.world.has_lost);
+        assert!(roll.world.nodes.iter().all(|node| node.version == "2"));
+        let steps =
+            "upgrade e, upgrade b, upgrade d, d takes over, upgrade a, b takes over, upgrade c";
+        assert_eq!(roll.world.log.join(", "), steps);
     }
 
     #[test]
-    fn all_nodes_are_upgraded_and_nothing_is_lost() {
+    fn all_nodes_are_upgraded() {
         let mut roll = roll(FIVE);
         assert_eq!(run(&mut roll).1, None);
         assert_is_done(&roll);
-        let done = roll.world.log.join(", ");
-        assert_eq!(
-            done,
-            "upgrade e, upgrade b, upgrade d, hold a, d takes over, release a, upgrade a, \
-             hold c, b takes over, release c, upgrade c"
-        );
         // There is nothing left to do.
         assert_eq!(run(&mut roll), (vec![], None));
-        assert_eq!(roll.world.log.join(", "), done);
+        assert_is_done(&roll);
     }
 
     #[test]
@@ -640,7 +504,6 @@ mod tests {
 
     #[test]
     fn after_a_mishap_it_goes_on_where_it_was() {
-        let not_replaced = "the replica d has not taken the place of its primary a: ";
         for (fault, error) in [
             (
                 Fault::NotInstalled,
@@ -650,21 +513,17 @@ mod tests {
                 Fault::WrongVersion,
                 "after its upgrade the node e has the version 1.5, and not 2",
             ),
-            (Fault::NotHeld, "its writes cannot be held (ERR no)"),
-            (Fault::Stuck, "the last changes have not arrived within 20s"),
-            (Fault::Refused, "ERR no"),
+            (
+                Fault::Refused,
+                "the replica d has not taken the place of its primary a: ERR no",
+            ),
         ] {
             let mut roll = roll(FIVE);
             roll.world.fault = Some(fault);
-            let is_failover = !error.contains("the node e");
-            let error = if is_failover {
-                format!("{not_replaced}{error}")
-            } else {
-                error.to_owned()
-            };
-            assert_eq!(run(&mut roll).1, Some(error));
-            if is_failover {
-                assert_eq!(roll.world.log.last().unwrap(), "release a", "{fault:?}");
+            assert_eq!(run(&mut roll).1.as_deref(), Some(error));
+            if fault == Fault::WrongVersion {
+                // This node gets the new version once more.
+                roll.world.log.clear();
             }
             assert_eq!(run(&mut roll).1, None, "{fault:?}");
             assert_is_done(&roll);
@@ -672,35 +531,31 @@ mod tests {
     }
 
     #[test]
-    fn without_a_clear_answer_the_old_primary_shows_what_has_happened() {
-        for fault in [Fault::NoLeader, Fault::Forgotten, Fault::NoAnswer] {
+    fn if_it_is_not_clear_what_a_replica_has_done_it_is_asked_again() {
+        let step = "let d take the place of a";
+        for fault in [Fault::NoLeader, Fault::NoAnswer, Fault::LostAnswer] {
             let mut roll = roll(FIVE);
             roll.world.fault = Some(fault);
-            let (_, error) = run(&mut roll);
-            if fault == Fault::Forgotten {
-                // It took so long that there was no time for another attempt. The clients had to wait as long,
-                // because it might have happened after all.
-                let start = "the replica d was told to take the place of its primary a, but a does not say that this \
-                             has happened: d says timed out. ";
-                assert!(error.unwrap().starts_with(start));
-                let hold = roll.world.nodes[0].held.clone();
-                assert_eq!(hold.end.saturating_sub(hold.start), Duration::from_secs(35));
-                assert_eq!(roll.world.log.last().unwrap(), "hold a");
-                assert_eq!(run(&mut roll).1, None);
-            } else {
-                assert_eq!(error, None, "{fault:?}");
-            }
+            let (told, error) = run(&mut roll);
+            assert_eq!(error, None, "{fault:?}");
             assert_is_done(&roll);
+            let count = told.iter().filter(|line| *line == step).count();
+            assert_eq!(count, 1, "it is one step");
         }
 
+        // But not for ever.
         let mut roll = roll(FIVE);
-        roll.world.fault = Some(Fault::CutOff);
-        let error = run(&mut roll).1.unwrap();
-        assert!(
-            error.contains("this has happened: it is a primary there. "),
-            "{error}"
-        );
-        assert_eq!(roll.world.log.last().unwrap(), "d takes over");
+        roll.world.fault = Some(Fault::Gone);
+        let (told, error) = run(&mut roll);
+        let why = "the replica d has not taken the place of its primary a: connection refused";
+        assert_eq!(error.as_deref(), Some(why));
+        assert_eq!(told.last().unwrap(), step);
+        let gone_at = roll.world.nodes[3].copied_at;
+        let waited = roll.world.now.saturating_sub(gone_at);
+        assert!(waited >= UNCLEAR && waited < UNCLEAR + Duration::from_secs(1));
+        roll.world.nodes[3].starts_at = Duration::ZERO;
+        assert_eq!(run(&mut roll).1, None);
+        assert_is_done(&roll);
     }
 
     #[test]

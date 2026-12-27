@@ -268,18 +268,6 @@ pub struct UpgradeArgs {
     #[arg(long, value_name = "N", default_value_t = 0)]
     pub max_lag: u64,
 
-    /// With `--cluster`: when a replica is to take the place of its primary, clients have to wait with what they
-    /// want to write, until it has the last changes. If that takes longer than this (in seconds), they go on, and
-    /// the upgrade stops.
-    #[arg(long, value_name = "SECS", default_value_t = 20)]
-    pub drain_timeout: u64,
-
-    /// With `--cluster`: when nobody knows whether a replica has taken the place of its primary, clients wait with
-    /// what they want to write for at least so long (in milliseconds). They always do for 15 seconds longer than
-    /// `--drain-timeout`.
-    #[arg(long, value_name = "MS", default_value_t = 0)]
-    pub pause_ms: u64,
-
     /// With `--cluster`: how long (in seconds) a node may take for an answer.
     #[arg(long, value_name = "SECS", default_value_t = 30)]
     pub per_node_timeout: u64,
@@ -457,10 +445,6 @@ mod tests {
             "v1.2.3",
             "--max-lag",
             "8",
-            "--drain-timeout",
-            "15",
-            "--pause-ms",
-            "45000",
             "--per-node-timeout",
             "20",
             "--max-ticks",
@@ -475,8 +459,6 @@ mod tests {
         );
         assert_eq!(args.to.as_deref(), Some("v1.2.3"));
         assert_eq!(args.max_lag, 8);
-        assert_eq!(args.drain_timeout, 15);
-        assert_eq!(args.pause_ms, 45_000);
         assert_eq!(args.per_node_timeout, 20);
         assert_eq!(args.max_ticks, 500);
     }
@@ -485,8 +467,6 @@ mod tests {
     fn cluster_tuning_flags_have_sensible_defaults() {
         let args = parse_upgrade(&["--cluster", "--inventory", "/tmp/inv.toml", "--to", "v1"]);
         assert_eq!(args.max_lag, 0);
-        assert_eq!(args.drain_timeout, 20);
-        assert_eq!(args.pause_ms, 0);
         assert_eq!(args.per_node_timeout, 30);
         assert_eq!(args.max_ticks, 7200);
         assert!(!args.dry_run);

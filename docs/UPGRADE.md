@@ -524,12 +524,10 @@ them how the cluster is, does the next thing, and asks again:
 
 A node that has slots is never stopped, and no two nodes are down at the same time.
 
-**No write is lost that a client was told is done.** While a replica takes over, the old primary
-lets its clients wait with their writes (`CLIENT PAUSE <ms> WRITE`), and the replicas get the last
-changes (`WAIT`). Only then the replica is told to take over (`CLUSTER FAILOVER`). The writes go on
-when the old primary says itself that it is a replica now, so it sends them to the new one
-(`-MOVED`). If the last changes do not arrive within `--drain-timeout`, the writes go on at the old
-primary, nothing has changed, and the upgrade stops.
+**No write is lost that a client was told is done.** A replica takes over with `CLUSTER FAILOVER`: the
+old primary lets its clients wait for a moment until the replica has the last changes, gives it its
+place, and sends the clients there (`-MOVED`). If the last changes do not arrive in time, nothing has
+changed, and the upgrade stops.
 
 **Every primary needs a replica.** If one has none, the command says so before it changes
 anything. Give it one, or run `ironcache upgrade` on this node: then nobody serves its slots for as
@@ -585,9 +583,7 @@ ironcache upgrade --cluster --inventory cluster.toml --to v1.2.3
 
 It prints each step when it begins. If something does not work, it says what, and stops. The cluster
 goes on. It can also be broken off at any time. In both cases, run the same command again: it sees
-how far the nodes are, and goes on from there. If writes were held at that moment, they go on by
-themselves after 35 seconds at most (`--drain-timeout` and 15 seconds, or `--pause-ms` if that is
-longer).
+how far the nodes are, and goes on from there.
 
 | Flag | Default | Purpose |
 |------|---------|---------|
@@ -596,8 +592,6 @@ longer).
 | `--dry-run` | off | show the steps, and change nothing |
 | `--actuator-command <COMMAND>` | off (ssh) | how a node gets the new version, see below |
 | `--max-lag <N>` | `0` | go on only while no replica lacks more changes than this. With `0` it is enough that each of them is connected and has a complete copy |
-| `--drain-timeout <SECS>` | `20` | how long the last changes may take to get to the replicas while clients wait |
-| `--pause-ms <MS>` | `0` | how long writes are held if it does not get clear whether a replica has taken over. It is never less than `--drain-timeout` and 15 seconds |
 | `--per-node-timeout <SECS>` | `30` | how long a node may take for an answer |
 | `--max-ticks <N>` | `7200` | how many times to look, twice in a second, while there is nothing to do but wait, for example for a complete copy (7200: an hour). Then the upgrade stops |
 
