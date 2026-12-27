@@ -31,7 +31,7 @@ use std::time::Duration;
 ///
 /// The caller has already established `cluster_mode == Raft` and `ctx.raft.is_some()`. The
 /// mutator -> ConfigCmd mapping (CONTROL_PLANE.md / the HA-3e `ConfigCmd` taxonomy):
-///   * `ADDSLOTS` / `ADDSLOTSRANGE`  -> `AssignSlots { node: self_id, slots }`
+///   * `ADDSLOTS` / `ADDSLOTSRANGE`  -> `AddSlots { node: self_id, slots }`
 ///   * `SETSLOT <slot> NODE <id>`    -> `SetSlotOwner { slot, node: id }`
 ///   * `MEET <ip> <port> [bus]`      -> `AddNode { id, host, port }`, and the node becomes a member
 ///   * `FORGET <id>`                 -> `RemoveNode { id }`, and the node is no member any more
@@ -90,11 +90,9 @@ async fn build(
     args: &[Bytes],
 ) -> Option<Result<Vec<ConfigCmd>, ErrorReply>> {
     Some(match (sub, args) {
-        (b"ADDSLOTS", slots) => {
-            parse_slot_list(slots).and_then(|slots| build_self_assign(ctx, slots))
-        }
+        (b"ADDSLOTS", slots) => parse_slot_list(slots).map(|slots| build_self_assign(ctx, slots)),
         (b"ADDSLOTSRANGE", ranges) => parse_slot_ranges(ranges, "cluster|addslotsrange")
-            .and_then(|slots| build_self_assign(ctx, slots)),
+            .map(|slots| build_self_assign(ctx, slots)),
         (b"SETSLOT", [slot, action, node @ ..]) => {
             build_setslot(ctx, slot, action, node).map(|c| vec![c])
         }
@@ -187,30 +185,41 @@ pub(super) async fn has_own_copy(raft: &RaftHandle, index: u64) -> bool {
     tokio::time::timeout(OWN_COPY, raft.applied(index)).await == Ok(true)
 }
 
-/// Waits until this node has applied the entry `index`, `cmd`, and looks whether the entry had an effect: it was
-/// checked before, but somebody else may have changed the cluster at the same time.
+/// Waits until this node has applied the entry `index`, `cmd`, and looks whether that had an effect. If not, the map says
+/// why, or somebody else has changed the cluster at the same time.
 async fn applied_here(
     ctx: &ServerContext,
     raft: &RaftHandle,
     index: u64,
     cmd: &ConfigCmd,
 ) -> Result<(), ErrorReply> {
-    if !has_own_copy(raft, index).await {
-        return Ok(());
-    }
+    let is_applied = has_own_copy(raft, index).await;
     let map = slot_map(ctx)?;
     let has_worked = match cmd {
         ConfigCmd::SetPrimary { node, primary } => {
             map.primary_of(node).as_deref() == Some(primary.as_str())
         }
         ConfigCmd::FailOver { to, .. } => map.primary_of(to).is_none(),
+        // Only for this node ([`build_self_assign`]).
+        ConfigCmd::AddSlots { slots, .. } => slots.iter().all(|&slot| map.owns(slot)),
+        ConfigCmd::SetSlotOwner { slot, node } => {
+            map.owner_id(*slot).as_deref() == Some(node.as_str())
+        }
         _ => true,
     };
     if has_worked {
-        Ok(())
-    } else {
-        Err(just_changed())
+        return Ok(());
     }
+    if !is_applied {
+        return Err(ErrorReply::clusterdown(
+            "The nodes have agreed on this command, but this one has not heard yet what has come of it. Look at CLUSTER NODES",
+        ));
+    }
+    let why = match cmd {
+        ConfigCmd::AddSlots { node, slots } => map.may_add_slots_to(node, slots).err(),
+        _ => None,
+    };
+    Err(why.map_or_else(just_changed, |why| refused(&why)))
 }
 
 /// The reply when somebody else was faster.
@@ -238,7 +247,7 @@ pub(super) fn refused(why: &SlotMutError) -> ErrorReply {
 fn introducing_this_node(ctx: &ServerContext, mut cmds: Vec<ConfigCmd>) -> Vec<ConfigCmd> {
     let (id, host, port) = self_node_endpoint(ctx);
     let names_it = |cmd: &ConfigCmd| match cmd {
-        ConfigCmd::AssignSlots { node, .. } | ConfigCmd::SetSlotOwner { node, .. } => *node == id,
+        ConfigCmd::AddSlots { node, .. } | ConfigCmd::SetSlotOwner { node, .. } => *node == id,
         ConfigCmd::SetSlotMigrating { dest, .. } => *dest == id,
         ConfigCmd::SetSlotImporting { src, dest, .. } => *src == id || *dest == id,
         ConfigCmd::SetPrimary { node, primary } => *node == id || *primary == id,
@@ -250,14 +259,15 @@ fn introducing_this_node(ctx: &ServerContext, mut cmds: Vec<ConfigCmd>) -> Vec<C
     cmds
 }
 
-/// `CLUSTER ADDSLOTS` / `ADDSLOTSRANGE` (HA-4c): the slots belong to this node from now on. Not on a replica:
-/// with slots of its own it would not be one any more.
-fn build_self_assign(ctx: &ServerContext, slots: Vec<u16>) -> Result<Vec<ConfigCmd>, ErrorReply> {
-    if slot_map(ctx)?.my_primary().is_some() {
-        return Err(ErrorReply::err("Please use ADDSLOTS only with masters."));
-    }
+/// `CLUSTER ADDSLOTS` / `ADDSLOTSRANGE`: the slots belong to this node from now on, if nobody has them. Those that it
+/// has already do no harm, unlike in Redis: the client may have sent the command twice, because the answer to the first
+/// one was uncertain.
+///
+/// Whether nobody has them is only certain when the nodes apply the command ([`applied_here`]): somebody may have given them
+/// away at another node a moment ago, and this one has not heard of that yet.
+fn build_self_assign(ctx: &ServerContext, slots: Vec<u16>) -> Vec<ConfigCmd> {
     let node = self_node_endpoint(ctx).0;
-    Ok(vec![ConfigCmd::AssignSlots { node, slots }])
+    vec![ConfigCmd::AddSlots { node, slots }]
 }
 
 /// `CLUSTER REPLICATE <primary>`, as in Redis: THIS node becomes a replica of `primary`. It has to be empty,
@@ -409,7 +419,7 @@ pub(crate) fn build_flushslots(ctx: &ServerContext) -> Vec<ConfigCmd> {
 /// - `<slot> IMPORTING <id>` -> [`ConfigCmd::SetSlotImporting`] (destination-side handshake, HA-6).
 /// - `<slot> STABLE`         -> [`ConfigCmd::SetSlotStable`]    (clear/abort, HA-6).
 ///
-/// NODE/MIGRATING/IMPORTING take a node id, which must not be that of a replica; STABLE takes none.
+/// NODE/MIGRATING/IMPORTING take the id of a known node, which must not be a replica; STABLE takes none.
 ///
 /// HA-6 (Finding 2): the `IMPORTING <src>` proposal carries an explicit `dest` so apply tags
 /// IMPORTING on EXACTLY the destination node (via `SlotMap::is_self`), never on a bystander
@@ -423,9 +433,13 @@ fn build_setslot(
     node: &[Bytes],
 ) -> Result<ConfigCmd, ErrorReply> {
     let slot = parse_slot_strict(slot)?;
-    let no_replica = |node: &Bytes| {
+    let master = |node: &Bytes| {
+        let map = slot_map(ctx)?;
         let node = String::from_utf8_lossy(node).into_owned();
-        match slot_map(ctx)?.primary_of(&node) {
+        if map.find_node(|known| known == node).is_none() {
+            return Err(refused(&SlotMutError::UnknownNode(node)));
+        }
+        match map.primary_of(&node) {
             None => Ok(node),
             Some(_) => Err(ErrorReply::err("Target node is not a master")),
         }
@@ -433,11 +447,11 @@ fn build_setslot(
     match (ascii_upper(action).as_slice(), node) {
         (b"NODE", [node]) => Ok(ConfigCmd::SetSlotOwner {
             slot,
-            node: no_replica(node)?,
+            node: master(node)?,
         }),
         (b"MIGRATING", [dest]) => Ok(ConfigCmd::SetSlotMigrating {
             slot,
-            dest: no_replica(dest)?,
+            dest: master(dest)?,
         }),
         (b"IMPORTING", [src]) => {
             // The node that this slot is MIGRATING toward, which only its source knows, else this one.
@@ -448,7 +462,7 @@ fn build_setslot(
                 .unwrap_or_else(|| self_node_endpoint(ctx).0);
             Ok(ConfigCmd::SetSlotImporting {
                 slot,
-                src: no_replica(src)?,
+                src: master(src)?,
                 dest,
             })
         }
@@ -514,7 +528,7 @@ pub(crate) fn rebalance_apply_cmds(
     cmds
 }
 
-/// THIS node's committed identity `(id, host, port)` for a self-`AddNode` / `AssignSlots`,
+/// THIS node's committed identity `(id, host, port)` for a self-`AddNode` / `AddSlots`,
 /// read from the shared map's self entry (the advertised endpoint a MOVED redirect points at).
 /// Falls back to the boot node id + bind/port if the map is somehow absent (unreachable in
 /// raft-mode, which always installs the shared map as `ctx.cluster`).

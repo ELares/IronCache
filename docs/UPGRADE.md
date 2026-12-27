@@ -508,6 +508,9 @@ Some of what scripts and settings may count on is now as in Redis:
 - A key in a slot that no node has is refused with `-CLUSTERDOWN Hash slot not served`. A node without
   a topology in its configuration needs `CLUSTER ADDSLOTS` before it takes any key. A raft node that
   has just been started answers like this until it has heard from the others; `/readyz` waits for that.
+- `CLUSTER ADDSLOTS` and `ADDSLOTSRANGE` refuse slots that another node has (`-ERR Slot 5 is already busy`).
+  They took them away from it before, and its keys in there could not be reached any more. `CLUSTER SETSLOT`
+  refuses an id that no node has. It said `OK` before, and did nothing.
 - A replica refuses `FLUSHALL` and `FLUSHDB` with `-READONLY`, and `WAIT` with an error. While it does not
   have everything yet, it refuses `SAVE` and `BGSAVE` with `-LOADING`.
 

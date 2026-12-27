@@ -99,6 +99,9 @@ HISTOGRAM`, `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an em
 - **Cluster routing.** In cluster mode, keyed commands hash to one of 16384 CRC16 slots and route
   with `-MOVED` / `-ASK` exactly like Redis Cluster; a multi-key command that spans slots is
   rejected with `CROSSSLOT`.
+- **Commands that change a cluster with Raft** are sent to one node, and all nodes hear of it. If the reply is
+  `-CLUSTERDOWN`, it is not certain whether it has happened. Then the same command can be sent again: a
+  `CLUSTER ADDSLOTS`, for example, may name slots that the node has already, unlike in Redis.
 - **Keyspace notifications.** `notify-keyspace-events` drives keyspace / keyevent Pub/Sub messages
   (including `expired` / `evicted`); disabled by default so the write hot path pays nothing. Every
   command makes the events that it makes in Redis 7.4, also the `del` of a key whose last element is

@@ -474,6 +474,8 @@ pub enum SlotMutError {
     /// REPLICATE for a node that has data of its own: slots or, in Redis and at the node itself, keys.
     /// Redis: `addReplyError(c,"To set a master the node must be empty and without assigned slots.")`.
     ReplicaNotEmpty,
+    /// ADDSLOTS on a replica. With slots of its own it would not be one any more.
+    SlotsForReplica,
     /// A failover to a node that is no replica of the one it should replace. Redis does not have this one:
     /// its nodes do not agree on a failover before it happens. Carries the ids of both.
     NotItsReplica(String, String),
@@ -512,6 +514,9 @@ impl core::fmt::Display for SlotMutError {
                 f,
                 "To set a master the node must be empty and without assigned slots."
             ),
+            SlotMutError::SlotsForReplica => {
+                write!(f, "Please use ADDSLOTS only with masters.")
+            }
             SlotMutError::NotItsReplica(to, from) => {
                 write!(f, "Node {to} is not a replica of {from}")
             }
@@ -1965,6 +1970,62 @@ impl SlotMap {
             self.store_owner(slot as usize, me, &shares);
         }
         Ok(())
+    }
+
+    /// Whether [`add_slots_to`](Self::add_slots_to) with this node and these slots would work.
+    ///
+    /// # Errors
+    ///
+    /// The same.
+    pub fn may_add_slots_to(&self, node_id: &str, slots: &[u16]) -> Result<(), SlotMutError> {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        self.free_slots(&table, node_id, slots)?;
+        Ok(())
+    }
+
+    /// `CLUSTER ADDSLOTS / ADDSLOTSRANGE` in a cluster whose nodes decide together: from now on `node_id` has all of
+    /// `slots`. Those that it has already stay as they are, so the same command may come twice.
+    ///
+    /// # Errors
+    ///
+    /// Then nothing has changed: [`SlotMutError::UnknownNode`], [`SlotMutError::SlotsForReplica`],
+    /// [`SlotMutError::SlotBusy`] if one of them belongs to another node, or [`SlotMutError::SlotDuplicate`].
+    pub fn add_slots_to(&self, node_id: &str, slots: &[u16]) -> Result<(), SlotMutError> {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let (node, free) = self.free_slots(&table, node_id, slots)?;
+        let shares = self.shares(&table);
+        for slot in free {
+            self.store_owner(slot as usize, node, &shares);
+            self.clear_migration(slot);
+        }
+        Ok(())
+    }
+
+    /// The place of the node in the table, and those of `slots` that nobody has, if it may have all of them.
+    fn free_slots(
+        &self,
+        table: &NodeTable,
+        node_id: &str,
+        slots: &[u16],
+    ) -> Result<(u16, Vec<u16>), SlotMutError> {
+        let node = table.find(node_id)?;
+        if table.primary_of(node).is_some() {
+            return Err(SlotMutError::SlotsForReplica);
+        }
+        let mut seen = vec![false; CLUSTER_SLOTS as usize];
+        let mut free = Vec::new();
+        for &slot in slots {
+            let owner = self.owner[slot as usize].load(Ordering::Acquire);
+            if owner == UNASSIGNED {
+                free.push(slot);
+            } else if owner != node as u16 {
+                return Err(SlotMutError::SlotBusy(slot));
+            }
+            if std::mem::replace(&mut seen[slot as usize], true) {
+                return Err(SlotMutError::SlotDuplicate(slot));
+            }
+        }
+        Ok((node as u16, free))
     }
 
     /// `CLUSTER DELSLOTS / DELSLOTSRANGE`: release each slot (set it UNASSIGNED). ALL of `slots`
@@ -3659,6 +3720,54 @@ mod tests {
         assert_eq!(roles(&map), (true, false, true));
         map.restore_committed(&four_nodes(ID1).serialize_committed());
         assert_eq!(roles(&map), (false, false, false));
+    }
+
+    #[test]
+    fn a_node_only_gets_slots_that_nobody_else_has() {
+        let map = four_nodes(ID0);
+        map.give_slots(&[1, 2], ID0).unwrap();
+        map.give_slots(&[5, 6], ID1).unwrap();
+        map.set_primary(ID3, ID1).unwrap();
+        // One of its own is on its way to another node, and a free one once was.
+        map.set_migrating(2, ID2).unwrap();
+        map.set_importing(9, ID2).unwrap();
+        let before = map.serialize_committed();
+        for (node, slots, why) in [
+            (ID0, &[4, 5, 7][..], SlotMutError::SlotBusy(5)),
+            (ID1, &[4, 1], SlotMutError::SlotBusy(1)),
+            (ID2, &[4, 7, 4], SlotMutError::SlotDuplicate(4)),
+            (ID0, &[1, 1], SlotMutError::SlotDuplicate(1)),
+            (ID3, &[4], SlotMutError::SlotsForReplica),
+            // Not even those of its primary.
+            (ID3, &[5], SlotMutError::SlotsForReplica),
+            (
+                "nobody",
+                &[4],
+                SlotMutError::UnknownNode("nobody".to_owned()),
+            ),
+        ] {
+            assert_eq!(map.may_add_slots_to(node, slots), Err(why.clone()));
+            assert_eq!(map.add_slots_to(node, slots), Err(why));
+            assert_eq!(map.serialize_committed(), before, "nothing has changed");
+        }
+
+        // The second time, there is nothing left to do.
+        for _ in 0..2 {
+            assert_eq!(map.may_add_slots_to(ID0, &[1, 2, 8, 9]), Ok(()));
+            map.add_slots_to(ID0, &[1, 2, 8, 9]).unwrap();
+            map.add_slots_to(ID1, &[7, 6]).unwrap();
+            for slot in 0..CLUSTER_SLOTS {
+                let owner = match slot {
+                    1 | 2 | 8 | 9 => Some(ID0),
+                    5..=7 => Some(ID1),
+                    _ => None,
+                };
+                assert_eq!(map.owner_id(slot).as_deref(), owner, "{slot}");
+                assert_eq!(map.owns(slot), owner == Some(ID0), "{slot}");
+            }
+            assert_eq!(map.migration_state(2), MigrationState::Migrating);
+            assert_eq!(map.migration_state(9), MigrationState::None);
+        }
     }
 
     #[test]

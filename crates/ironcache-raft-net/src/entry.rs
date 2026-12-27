@@ -48,6 +48,8 @@ const CFG_FAIL_OVER: u8 = 12;
 const CFG_FORM: u8 = 13;
 // What a primary serves.
 const CFG_SERVES: u8 = 14;
+// Slots that nobody has.
+const CFG_ADD_SLOTS: u8 = 15;
 
 /// Append a [`LogEntry`]: its term, index, then its payload.
 pub(crate) fn put_entry(out: &mut Vec<u8>, entry: &LogEntry) {
@@ -141,6 +143,14 @@ fn put_founding_nodes(out: &mut Vec<u8>, nodes: &[FoundingNode]) {
     }
 }
 
+/// How many slots there are, then each of them.
+fn put_slots(out: &mut Vec<u8>, slots: &[u16]) {
+    put_u64(out, slots.len() as u64);
+    for &slot in slots {
+        put_u16(out, slot);
+    }
+}
+
 /// Append a [`ConfigCmd`] led by its discriminant byte.
 fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
     match cmd {
@@ -163,22 +173,20 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             put_u16(out, *slot);
             put_str(out, node);
         }
+        ConfigCmd::AddSlots { node, slots } => {
+            out.push(CFG_ADD_SLOTS);
+            put_str(out, node);
+            put_slots(out, slots);
+        }
         ConfigCmd::AssignSlots { node, slots } => {
             out.push(CFG_ASSIGN_SLOTS);
             put_str(out, node);
-            put_u64(out, slots.len() as u64);
-            for slot in slots {
-                put_u16(out, *slot);
-            }
+            put_slots(out, slots);
         }
         ConfigCmd::UnassignSlots { slots } => {
-            // The inverse of AssignSlots; a length-prefixed slot list with NO node string (every
-            // node clears the same slots). A distinct discriminant keeps it unambiguous on the wire.
+            // Without a node: every node clears the same slots.
             out.push(CFG_UNASSIGN_SLOTS);
-            put_u64(out, slots.len() as u64);
-            for slot in slots {
-                put_u16(out, *slot);
-            }
+            put_slots(out, slots);
         }
         ConfigCmd::SetConfigEpoch(epoch) => {
             out.push(CFG_SET_CONFIG_EPOCH);
@@ -215,24 +223,14 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
             put_u64(out, *patience);
         }
         ConfigCmd::AssignReplica { node, slots } => {
-            // Same shape as AssignSlots (node string + length-prefixed slot list); a distinct
-            // discriminant keeps the two unambiguous on the wire.
             out.push(CFG_ASSIGN_REPLICA);
             put_str(out, node);
-            put_u64(out, slots.len() as u64);
-            for slot in slots {
-                put_u16(out, *slot);
-            }
+            put_slots(out, slots);
         }
         ConfigCmd::PromoteReplica { slots, new_primary } => {
-            // Encoded length-prefixed-slots-then-node (the slots lead here, vs the
-            // node-then-slots shape of AssignSlots/AssignReplica, matching the variant's field
-            // order); a distinct discriminant keeps it unambiguous on the wire + in the log.
+            // Here the slots come first.
             out.push(CFG_PROMOTE_REPLICA);
-            put_u64(out, slots.len() as u64);
-            for slot in slots {
-                put_u16(out, *slot);
-            }
+            put_slots(out, slots);
             put_str(out, new_primary);
         }
         ConfigCmd::SetSlotMigrating { slot, dest } => {
@@ -428,6 +426,16 @@ fn get_founding_nodes(cur: &mut Cursor<'_>) -> Option<Vec<FoundingNode>> {
     Some(nodes)
 }
 
+/// The inverse of [`put_slots`].
+fn get_slots(cur: &mut Cursor<'_>) -> Option<Vec<u16>> {
+    let count = usize::try_from(cur.u64()?).ok()?;
+    let mut slots = Vec::with_capacity(count.min(16384));
+    for _ in 0..count {
+        slots.push(cur.u16()?);
+    }
+    Some(slots)
+}
+
 /// Read a [`ConfigCmd`] by its discriminant byte.
 fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
     match cur.u8()? {
@@ -444,24 +452,18 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
             slot: cur.u16()?,
             node: cur.string()?,
         }),
-        CFG_ASSIGN_SLOTS => {
-            let node = cur.string()?;
-            let count = usize::try_from(cur.u64()?).ok()?;
-            let mut slots = Vec::with_capacity(count.min(16384));
-            for _ in 0..count {
-                slots.push(cur.u16()?);
-            }
-            Some(ConfigCmd::AssignSlots { node, slots })
-        }
+        CFG_ADD_SLOTS => Some(ConfigCmd::AddSlots {
+            node: cur.string()?,
+            slots: get_slots(cur)?,
+        }),
+        CFG_ASSIGN_SLOTS => Some(ConfigCmd::AssignSlots {
+            node: cur.string()?,
+            slots: get_slots(cur)?,
+        }),
         CFG_SET_CONFIG_EPOCH => Some(ConfigCmd::SetConfigEpoch(cur.u64()?)),
-        CFG_UNASSIGN_SLOTS => {
-            let count = usize::try_from(cur.u64()?).ok()?;
-            let mut slots = Vec::with_capacity(count.min(16384));
-            for _ in 0..count {
-                slots.push(cur.u16()?);
-            }
-            Some(ConfigCmd::UnassignSlots { slots })
-        }
+        CFG_UNASSIGN_SLOTS => Some(ConfigCmd::UnassignSlots {
+            slots: get_slots(cur)?,
+        }),
         CFG_SET_PRIMARY => Some(ConfigCmd::SetPrimary {
             node: cur.string()?,
             primary: cur.string()?,
@@ -486,24 +488,14 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
             run: cur.u64()?,
             patience: cur.u64()?,
         }),
-        CFG_ASSIGN_REPLICA => {
-            let node = cur.string()?;
-            let count = usize::try_from(cur.u64()?).ok()?;
-            let mut slots = Vec::with_capacity(count.min(16384));
-            for _ in 0..count {
-                slots.push(cur.u16()?);
-            }
-            Some(ConfigCmd::AssignReplica { node, slots })
-        }
-        CFG_PROMOTE_REPLICA => {
-            let count = usize::try_from(cur.u64()?).ok()?;
-            let mut slots = Vec::with_capacity(count.min(16384));
-            for _ in 0..count {
-                slots.push(cur.u16()?);
-            }
-            let new_primary = cur.string()?;
-            Some(ConfigCmd::PromoteReplica { slots, new_primary })
-        }
+        CFG_ASSIGN_REPLICA => Some(ConfigCmd::AssignReplica {
+            node: cur.string()?,
+            slots: get_slots(cur)?,
+        }),
+        CFG_PROMOTE_REPLICA => Some(ConfigCmd::PromoteReplica {
+            slots: get_slots(cur)?,
+            new_primary: cur.string()?,
+        }),
         CFG_SET_SLOT_MIGRATING => Some(ConfigCmd::SetSlotMigrating {
             slot: cur.u16()?,
             dest: cur.string()?,
@@ -763,6 +755,14 @@ pub(crate) mod tests {
                     on_its_own: Some(Claim { others_first: true }),
                 }),
             },
+            LogEntry {
+                term: 12,
+                index: 34,
+                payload: EntryPayload::Config(ConfigCmd::AddSlots {
+                    node: "c".repeat(40),
+                    slots: vec![0, 1, 8192, 16_383],
+                }),
+            },
         ]
     }
 
@@ -793,18 +793,26 @@ pub(crate) mod tests {
     /// kind of entry, at the end.
     #[test]
     fn the_bytes_of_the_entries_stay_the_same() {
+        // What there is up to the entry with this index has been written by some version.
+        let mut known = [
+            (31, 1817, 0x2efa_d382),
+            (33, 2006, 0x2e66_bcab),
+            (34, 2088, 0xd2cc_b71d),
+        ]
+        .into_iter()
+        .peekable();
         let mut bytes = Vec::new();
         for entry in every_kind_of_entry() {
-            // What was there before this kind of entry is as it was.
-            if matches!(entry.payload, EntryPayload::Members(_)) {
-                assert_eq!((bytes.len(), crc32(&bytes)), (1817, 0x2efa_d382));
-            }
             let from = bytes.len();
             put_entry(&mut bytes, &entry);
+            let index = entry.index;
             let mut cur = Cursor::new(&bytes[from..]);
             assert_eq!(get_entry(&mut cur), Some(entry));
             assert!(cur.at_end());
+            if let Some((_, length, sum)) = known.next_if(|known| known.0 == index) {
+                assert_eq!((bytes.len(), crc32(&bytes)), (length, sum), "{index}");
+            }
         }
-        assert_eq!((bytes.len(), crc32(&bytes)), (2006, 0x2e66_bcab));
+        assert_eq!(known.next(), None);
     }
 }

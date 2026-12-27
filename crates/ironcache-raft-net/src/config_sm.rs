@@ -203,11 +203,15 @@ impl StateMachine for ConfigSm {
             ConfigCmd::SetSlotOwner { slot, node } => {
                 let _ = self.map.set_slot_node(*slot, node);
             }
+            ConfigCmd::AddSlots { node, slots } => {
+                // Without effect if somebody else was faster.
+                let _ = self.map.add_slots_to(node, slots);
+            }
             ConfigCmd::AssignSlots { node, slots } => {
                 let _ = self.map.give_slots(slots, node);
             }
             ConfigCmd::UnassignSlots { slots } => {
-                // The inverse of AssignSlots (the committed analog of CLUSTER DELSLOTS /
+                // The inverse of AddSlots (the committed analog of CLUSTER DELSLOTS /
                 // DELSLOTSRANGE / FLUSHSLOTS): clear each slot's owner so it is owned by NOBODY.
                 // `clear_slot_owner` sets owner[slot]=UNASSIGNED and mine[slot]=false in LOCKSTEP
                 // (the same invariant set_slot_node keeps), so a node that owned the slot loses it
@@ -382,7 +386,8 @@ fn has_real_slots(cmd: &ConfigCmd) -> bool {
         ConfigCmd::SetSlotMigrating { slot, .. }
         | ConfigCmd::SetSlotImporting { slot, .. }
         | ConfigCmd::SetSlotStable { slot } => is_real(slot),
-        ConfigCmd::UnassignSlots { slots }
+        ConfigCmd::AddSlots { slots, .. }
+        | ConfigCmd::UnassignSlots { slots }
         | ConfigCmd::AssignReplica { slots, .. }
         | ConfigCmd::PromoteReplica { slots, .. } => slots.iter().all(is_real),
         ConfigCmd::Form { nodes } => can_form(nodes),
@@ -726,6 +731,32 @@ mod tests {
                 assert_eq!(map2.moved_target(slot), there);
             }
         }
+    }
+
+    #[test]
+    fn only_the_first_node_gets_free_slots() {
+        let add_slots = |node: &str, slots: &[u16]| ConfigCmd::AddSlots {
+            node: node.to_owned(),
+            slots: slots.to_vec(),
+        };
+        let mut log = vec![add_slots(ID1, &[1, 2]), add_slots(ID2, &[2, 3])];
+        let owners = |log: &[ConfigCmd]| {
+            let slots_of = |map: Arc<SlotMap>| -> Vec<u16> {
+                (0..CLUSTER_SLOTS).filter(|&slot| map.owns(slot)).collect()
+            };
+            three_views(log).map(slots_of)
+        };
+        assert_eq!(owners(&log), [vec![], vec![1, 2], vec![]]);
+        // Neither one that does not exist, nor what a replica wants.
+        log.extend([
+            add_slots(ID2, &[3, CLUSTER_SLOTS]),
+            set_primary(ID0, ID1),
+            add_slots(ID0, &[3]),
+        ]);
+        assert_eq!(owners(&log), [vec![], vec![1, 2], vec![]]);
+        // In the log of an older version the last one gets them.
+        log.push(assign(ID2, &[2, 3]));
+        assert_eq!(owners(&log), [vec![], vec![1], vec![2, 3]]);
     }
 
     #[test]
