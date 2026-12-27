@@ -1013,7 +1013,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
         let v = if is_whole_keyspace {
             // The whole-keyspace partial reads no generation; it runs the SAME
             // cmd_keyspace::* handlers against THIS shard's partition.
-            dispatch_remote_whole_keyspace(&mut *env_ref, &mut *store, db, now, request)
+            dispatch_remote_whole_keyspace(ctx, &mut *env_ref, &mut *store, db, now, request)
         } else {
             dispatch_remote_keyed(
                 ctx,
@@ -1080,7 +1080,7 @@ pub fn run_local_whole_keyspace(ctx: &ServerContext, request: &Request, db: u32)
     let value = {
         let mut store = store_rc.borrow_mut();
         let mut env_ref = env.borrow_mut();
-        let v = dispatch_remote_whole_keyspace(&mut *env_ref, &mut *store, db, now, request);
+        let v = dispatch_remote_whole_keyspace(ctx, &mut *env_ref, &mut *store, db, now, request);
         drop(env_ref);
         // A whole-keyspace read may lazily expire keys it skips; drain + fold the backstop
         // count into THIS shard's expired_keys, exactly as run_remote / handle_request do.

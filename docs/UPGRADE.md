@@ -521,6 +521,8 @@ Some of what scripts and settings may count on is now as in Redis:
   any more. Then it gives the slot away by itself. `CLUSTER SETSLOT <slot> NODE <id>` waits for that, and moves the slot
   with its keys also if nobody has begun with that before. It gave the slot away at once, and keys that were not there yet
   could not be reached any more.
+- When a slot has moved, the old node removes its keys. They stayed there before. What is left from moves with an older
+  version still does, until the slot comes back.
 - A replica refuses `FLUSHALL` and `FLUSHDB` with `-READONLY`, and `WAIT` with an error. While it does not
   have everything yet, it refuses `SAVE` and `BGSAVE` with `-LOADING`.
 

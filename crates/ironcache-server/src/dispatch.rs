@@ -954,8 +954,8 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // UNLINK is DEL today: there is no async background free yet (#51), so it
         // removes synchronously and counts the same keys. Documented in the handler.
         b"UNLINK" => cmd_keyspace::cmd_unlink(store, db, now, req),
-        b"FLUSHDB" => cmd_keyspace::cmd_flushdb(store, db, req),
-        b"FLUSHALL" => cmd_keyspace::cmd_flushall(store, req),
+        b"FLUSHDB" => cmd_keyspace::cmd_flushdb(store, ctx, db, req),
+        b"FLUSHALL" => cmd_keyspace::cmd_flushall(store, ctx, req),
         // BLOCKING list/zset pops (PROD-9): BLPOP / BRPOP / BLMOVE / BRPOPLPUSH / BLMPOP /
         // BZPOPMIN / BZPOPMAX / BZMPOP. The LIVE blocking path (the park-until-pushed-or-timeout)
         // is handled in the BINARY's serve layer (it needs the per-connection waker + the runtime
@@ -1276,6 +1276,7 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
 /// internal error if handed a non-whole-keyspace command (a coordinator classification
 /// bug; the serve loop only fans out WholeKeyspace commands here).
 pub fn dispatch_remote_whole_keyspace<E: Env, S: Store + Keyspace>(
+    ctx: &ServerContext,
     env: &mut E,
     store: &mut S,
     db: u32,
@@ -1308,8 +1309,8 @@ pub fn dispatch_remote_whole_keyspace<E: Env, S: Store + Keyspace>(
         b"DBSIZE" => cmd_keyspace::cmd_dbsize(store, db, req),
         b"KEYS" => cmd_keyspace::cmd_keys(store, db, now, req),
         b"SCAN" => cmd_keyspace::cmd_scan_part(store, db, now, req),
-        b"FLUSHDB" => cmd_keyspace::cmd_flushdb(store, db, req),
-        b"FLUSHALL" => cmd_keyspace::cmd_flushall(store, req),
+        b"FLUSHDB" => cmd_keyspace::cmd_flushdb(store, ctx, db, req),
+        b"FLUSHALL" => cmd_keyspace::cmd_flushall(store, ctx, req),
         b"RANDOMKEY" => {
             // RANDOMKEY's index enters through the Env RNG seam (ADR-0003) on THIS shard,
             // mirroring the home `dispatch_keyed_data` arm: the caller draws it here; the

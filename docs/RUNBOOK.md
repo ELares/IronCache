@@ -776,7 +776,8 @@ long after `CLUSTER REBALANCE APPLY` or `CLUSTER SETSLOT`. The owner goes on wit
    for what clients write, or takes nothing at the moment. The owner tries it again by itself.
 4. If the owner is gone for good, and has no replica, its slots can't move any more, and their keys are lost. `CLUSTER
    DELSLOTSRANGE` takes the slots away from it, and `CLUSTER ADDSLOTSRANGE` at another node gives them to that one.
-5. `CLUSTER SETSLOT <slot> STABLE` calls a move off.
+5. `CLUSTER SETSLOT <slot> STABLE` calls a move off. The new node then removes what it has copied (`ironcache: removed the
+   keys of slots that another node has` in its log).
 
 ### A primary is gone, and no replica takes its place
 Symptom: clients can't reach the owner of some slots. `CLUSTER NODES` on the others still names it with these slots, although

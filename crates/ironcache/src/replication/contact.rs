@@ -88,12 +88,15 @@ mod tests {
             client.send("BLPOP a 0").await;
             assert!(client.has_to_wait().await);
             spawn_local(run(Rc::clone(&shard)));
+            // It has looked at everything once.
+            sleep(LOOK / 2).await;
 
             // When this node wants to give its place away, the nodes have just agreed on something else. Then they refuse.
             map.set_committed_epoch(5);
             replication.hand_over(map.role_number(), REPLICA);
             sleep(3 * LOOK).await;
             replication.keep_role();
+            sleep(2 * LOOK).await;
             assert!(client.has_to_wait().await);
 
             raft.cut_off_for_test(true);
@@ -102,12 +105,14 @@ mod tests {
             let took = replication.now().saturating_duration_since(began);
             assert!(took >= CERTAIN, "{took:?}");
             raft.cut_off_for_test(false);
+            sleep(2 * LOOK).await;
 
-            // The next time they agree.
+            // The next time they agree. The number of the change is there before the change itself.
             client.send("BLPOP a 0").await;
             assert!(client.has_to_wait().await);
             replication.hand_over(map.role_number(), REPLICA);
             map.set_committed_epoch(6);
+            sleep(LOOK).await;
             map.fail_over(PRIMARY, REPLICA, None).unwrap();
             assert_eq!(client.reply().await, "-MOVED 15495 10.0.0.5:7005");
         });

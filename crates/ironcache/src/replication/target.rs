@@ -482,8 +482,8 @@ impl Copying<'_> {
         }
         if !self.is_alone() {
             let is_wanted = || self.stream.what.is_wanted(&shard.map);
-            let is_done = shard.remove_keys(is_wanted, |key| self.has(key)).await;
-            return is_done.then_some(()).ok_or(End::Stopped);
+            let removed = shard.remove_keys(is_wanted, |key| self.has(key), 0).await;
+            return removed.map(drop).ok_or(End::Stopped);
         }
         for db in 0..shard.ctx.databases {
             let turn = self.turn().await?;
@@ -599,9 +599,7 @@ impl Copying<'_> {
                     store.flush_db(db);
                     return;
                 }
-                for table in 0..store.tables() {
-                    store.remove_from_table(db, table, |key| self.has(key));
-                }
+                store.remove_where(db, |key| self.has(key));
             }
         }
     }

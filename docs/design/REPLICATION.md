@@ -345,8 +345,7 @@ greater number. So a copy that has missed the time in between is never taken for
 the owner of the slot fails and a replica takes its place, because that one may not have had everything.
 
 Slots that begin to move later get a copy of their own, and the others go on. When the nodes agree that a slot
-belongs to the new node, nothing is applied to it any more from this moment on. If they agree that it stays where it
-is, the new node removes its keys.
+belongs to the new node, nothing is applied to it any more from this moment on.
 
 When the new node has everything, it is the owner that makes the switch, because only the owner can hold up its clients
 (`crates/ironcache/src/replication/export.rs`). It goes like handing over a place ("When somebody wants a replica to take
@@ -373,6 +372,14 @@ key in one of them is not executed: what happens to this key from now on, the ol
 If something goes wrong before the third step, the owner goes on with the slots, and tries it again later: after one second,
 then after two, and so on, but at least every 30 seconds. The log says why.
 
+When a slot has moved, the old owner still has its keys. If a move is called off, the new node has some of them. All nodes
+note which slots of a node that is about (`crates/ironcache-cluster/src/leftovers.rs`), and that node removes the keys
+(`crates/ironcache/src/replication/leftovers.rs`). After each step of about a millisecond, a shard serves its clients for
+nine times as long. The note stays until the slot comes back, so a node that was started again with an old snapshot removes
+them once more. Keys are only removed if another node has them as well. After a `CLUSTER DELSLOTS` they stay where they are.
+
+If somebody empties the new node (`FLUSHALL`), the keys that are on their way there stay. Only their owner can remove them.
+
 ## What can be lost, and other limits
 
 - **Writes that the replica did not have yet when its primary failed.** That is what asynchronous means
@@ -397,7 +404,7 @@ then after two, and so on, but at least every 30 seconds. The log says why.
 - **Parts of a transaction over several shards.** A replica gets every shard for itself. After a failover,
   what the transaction did on one shard may be there, and what it did on another one may not.
 - **The keys of a slot that has just moved, if its new node crashes** before its next snapshot, and has no replica. It has
-  copied them into its memory. What the old node still has of them does not count any more.
+  copied them into its memory. The old node does not serve them any more, and has begun to remove them.
 - **Two slots of a replica can show different moments,** if they are on different shards. Two keys of the
   same slot cannot.
 - A value is sent as a whole when something in it has changed. With lists or sets of many megabytes that

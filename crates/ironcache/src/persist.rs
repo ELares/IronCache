@@ -283,7 +283,8 @@ impl PersistState {
         self.stats.note_write();
     }
 
-    /// A replica has applied so many changes of its primary.
+    /// So many changes that no client has made here: a replica has applied those of its primary, or keys have gone because
+    /// their slots have.
     pub fn note_writes(&self, writes: u64) {
         self.stats.note_writes(writes);
     }

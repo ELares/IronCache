@@ -24,6 +24,7 @@ use crate::glob::glob_match;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, key_slot};
 use ironcache_storage::{DataType, Keyspace, MoveMode, MoveOutcome, ScanCursor, Store, UnixMillis};
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 /// The default COUNT hint for SCAN when none is given (Redis SCAN default is 10).
@@ -573,21 +574,47 @@ pub fn parse_swapdb(ctx: &ServerContext, req: &Request) -> Result<(u32, u32), Er
 /// `FLUSHDB [ASYNC|SYNC]` -> `+OK`. Empties the current DB. ASYNC/SYNC are accepted
 /// and treated as SYNC (there is no background free yet, #51); an unknown trailing
 /// option is a syntax error.
-pub fn cmd_flushdb<S: Store + Keyspace>(store: &mut S, db: u32, req: &Request) -> Value {
+pub fn cmd_flushdb<S: Store + Keyspace>(
+    store: &mut S,
+    ctx: &ServerContext,
+    db: u32,
+    req: &Request,
+) -> Value {
     if !flush_mode_ok(req) {
         return Value::error(ErrorReply::syntax_error());
     }
-    store.flush_db(db);
+    match slots_that_stay(ctx) {
+        None => store.flush_db(db),
+        Some(slots) => store.remove_where(db, |key| !slots.contains(&key_slot(key))),
+    };
     Value::ok()
 }
 
 /// `FLUSHALL [ASYNC|SYNC]` -> `+OK`. Empties EVERY DB. ASYNC/SYNC accepted as SYNC.
-pub fn cmd_flushall<S: Store + Keyspace>(store: &mut S, req: &Request) -> Value {
+pub fn cmd_flushall<S: Store + Keyspace>(
+    store: &mut S,
+    ctx: &ServerContext,
+    req: &Request,
+) -> Value {
     if !flush_mode_ok(req) {
         return Value::error(ErrorReply::syntax_error());
     }
-    store.flush_all();
+    let Some(slots) = slots_that_stay(ctx) else {
+        store.flush_all();
+        return Value::ok();
+    };
+    for db in 0..ctx.databases {
+        store.remove_where(db, |key| !slots.contains(&key_slot(key)));
+    }
     Value::ok()
+}
+
+/// The slots that are about to move to this node, if there are any. Another node still serves them, and here is a copy of
+/// their keys. If those went, that node would not know it, and would give the slots away although their keys are not here.
+/// When somebody empties that node, too, the copy is emptied with it.
+fn slots_that_stay(ctx: &ServerContext) -> Option<BTreeSet<u16>> {
+    let slots = ctx.cluster.as_ref()?.arriving_slots();
+    (!slots.is_empty()).then_some(slots)
 }
 
 /// Validate the optional FLUSHDB/FLUSHALL mode arg: nothing, or a single ASYNC/SYNC

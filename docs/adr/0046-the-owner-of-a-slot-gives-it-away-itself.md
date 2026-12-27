@@ -69,3 +69,28 @@ one has everything, the owner holds up its clients for a moment, and gives the s
 - The owner has to be there. Slots of a node that is gone for good can only be taken away from it (`CLUSTER DELSLOTS`), and
   given to another one without their keys (`CLUSTER ADDSLOTS`).
 - Scripts that begin a move at both nodes, and give the slot away when both have the same number of keys, go on working.
+
+## Amendment (2026-12-27): the keys go where nobody is served with them
+
+After a move, the old owner still had all keys of the slot. Nobody could reach them, but they needed room, they were in its
+snapshots, and `SCAN` and `KEYS` found them. And a client that keeps what it has read (`CLIENT TRACKING`) did not hear
+anything of the move. It could go on with an old value for ever.
+
+- All nodes note of which slots a node may still have keys that another one has as well: the old owner, when a slot has
+  moved, and the new node, when a move was called off. That follows from the entries in the log, and is part of the state
+  that they lead to. So a node knows it after a start, too, when it may have loaded an old snapshot of its data.
+- The node removes these keys by itself. Each shard spends at most a tenth of its time on that. Replicas and clients with
+  tracking hear of it as of any key that goes.
+- The note stays until the slot comes back, or the node becomes a replica. When the slot comes back, its copy begins with
+  removing what is there.
+- `FLUSHALL` and `FLUSHDB` at the new node of a slot leave the keys alone that are on their way. Their owner still serves
+  them. It would not hear that they are gone here, and would give the slot away without them.
+
+Rejected:
+
+- **The old owner removes everything in the moment of the switch.** If the slot has many keys, all of its clients have to
+  wait until that is done.
+- **Every node removes whatever is not in its slots.** If somebody takes slots away from a node (`CLUSTER DELSLOTS`) and
+  gives them to another one, or starts a node with the files of a server that was not in a cluster, these may be the only
+  copies. Such keys stay where they are.
+- **The old owner keeps a list of its own.** It could lose it at a restart, and nobody would remove the keys then.

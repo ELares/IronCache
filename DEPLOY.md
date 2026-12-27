@@ -950,7 +950,8 @@ read-only per-node plan (`current_slots` / `target_slots` / `slots_to_move`).
 rest. The new node of a slot copies its keys, and then everything that changes in them, while the old
 one serves them as before. As soon as the new node has everything, the old one gives it the slot. For
 that, all clients of the old node wait for a moment, usually some milliseconds, and whoever wants something of the
-slot is sent on (`-MOVED`). Everything that was confirmed to them is there. Run APPLY again for
+slot is sent on (`-MOVED`). Everything that was confirmed to them is there. After that the old node removes
+the keys of the slot, a few at a time, so its memory gets free a little later. Run APPLY again for
 the next slots when no more are on their way.
 
 `CLUSTER SETSLOT <slot> MIGRATING <dest-id>` moves a single slot in the same way. Any node can get this
