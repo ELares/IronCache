@@ -7,11 +7,32 @@
 //!
 //! The array grows by adding a part to it and the table by splitting one of its segments. A
 //! collection of any size does that without a pause.
+//!
+//! ## The steps of a scan
+//!
+//! `SSCAN`, `HSCAN` and `ZSCAN` go through the members in the order of their hashes, as `SCAN` does
+//! with the keys ([`crate::scan`]). Each step takes whole segments of the table, until it has seen
+//! enough members. The hash of a name does not change while the server runs, so nobody is missed who
+//! is there from the first step to the last, whatever else comes and goes, and even if there is
+//! another collection with the same members instead of the first one.
+//!
+//! | Bits of a cursor | |
+//! |---|---|
+//! | 0 to 31 | a mark of the hash function |
+//! | 32 | whether the scan has begun once more |
+//! | 33 to 52 | the place: what the hashes there begin with |
+//!
+//! So a cursor is less than 2^53, for clients that read it as a floating-point number.
+//!
+//! After a restart, or on another replica, the hashes are others, and a place means nothing. The mark
+//! shows that. Then the scan begins once more, still in small steps. If that happens to it again, the
+//! step returns all members at once, or a client that asks two replicas in turn would never get to the
+//! end.
 
 use crate::hash::TableHash;
 use crate::name::Name;
 use ironcache_dashtable::index::{DashIndex, Entry};
-use ironcache_storage::allocated_size;
+use ironcache_storage::{ScanCursor, allocated_size};
 use std::hash::BuildHasher;
 use std::mem;
 
@@ -22,6 +43,8 @@ const PART: usize = 512;
 /// A large collection is a list of its members all the same if there are at most this many. Going through
 /// them takes no longer than finding one in a table.
 pub(crate) const FEW: usize = 32;
+
+const MARK_BITS: u32 = 32;
 
 /// What the array of a `Vec` or `VecDeque` with room for `capacity` elements costs.
 pub(crate) fn array_bytes<T>(capacity: usize) -> usize {
@@ -41,6 +64,21 @@ pub(crate) fn give_back<T>(all: &mut Vec<T>) {
     if all.capacity() > 8 && all.len() <= all.capacity() / 4 {
         all.shrink_to(2 * all.len());
     }
+}
+
+/// Take out the elements at these places, which are in order, and call `gone` with each of them.
+pub(crate) fn remove_places<T>(all: &mut Vec<T>, places: &[usize], mut gone: impl FnMut(&T)) {
+    let mut places = places.iter().peekable();
+    let mut place = 0;
+    all.retain(|element| {
+        let goes = places.next_if_eq(&&place).is_some();
+        place += 1;
+        if goes {
+            gone(element);
+        }
+        !goes
+    });
+    give_back(all);
 }
 
 /// A member of a collection. No two members of one have the same name.
@@ -122,7 +160,7 @@ impl<T: Named> Members<T> {
             parts: Vec::new(),
             len: 0,
             places: DashIndex::new(),
-            hasher: TableHash::default(),
+            hasher: TableHash::of_members(),
             bytes: 0,
         }
     }
@@ -235,16 +273,68 @@ impl<T: Named> Members<T> {
         member
     }
 
+    /// Visit about `count` members from `cursor` on, up to 63 more. This returns where the next step
+    /// begins, or [`ScanCursor::START`] if nothing is left.
+    pub(crate) fn scan(
+        &self,
+        cursor: ScanCursor,
+        count: usize,
+        mut visit: impl FnMut(&T),
+    ) -> ScanCursor {
+        let mark = self.hasher.hash_one(b"mark") >> (64 - MARK_BITS);
+        let (its_mark, position) = (cursor.0 % (1 << MARK_BITS), cursor.0 >> MARK_BITS);
+        let (mut place, mut again) = (position >> 1, position % 2);
+        if cursor.is_start() {
+            // It has no mark.
+        } else if its_mark != mark {
+            if again == 1 {
+                self.iter().for_each(visit);
+                return ScanCursor::START;
+            }
+            (place, again) = (0, 1);
+        }
+        let mut visited = 0;
+        loop {
+            let next = self.places.visit_from(place as u32, |&at| {
+                visited += 1;
+                visit(self.get(at));
+            });
+            match next {
+                None => return ScanCursor::START,
+                Some(next) => place = u64::from(next),
+            }
+            if visited >= count {
+                return ScanCursor((place << 1 | again) << MARK_BITS | mark);
+            }
+        }
+    }
+
     /// What the array and the table cost, without the members' own allocations.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 }
 
+/// Go through all steps of a scan, for tests. `step` is one step from this cursor on. The next one has to
+/// come behind it, and it has to be a number that a floating-point number can be.
+#[cfg(test)]
+pub(crate) fn go_through(mut cursor: ScanCursor, mut step: impl FnMut(ScanCursor) -> ScanCursor) {
+    loop {
+        let next = step(cursor);
+        if next.is_start() {
+            return;
+        }
+        assert!(next > cursor && next.0 < 1 << 53, "{cursor:?} {next:?}");
+        cursor = next;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::seed_hashes;
     use ironcache_env::{Rng as _, SplitMix64};
+    use std::collections::BTreeSet;
 
     type Member = (Name, u32);
 
@@ -378,6 +468,132 @@ mod tests {
             }
             check(&copy, &expected);
             check(&members, &expected[..len as usize]);
+        }
+    }
+
+    /// One step of a scan: where it goes on, and who has been visited.
+    fn step(members: &Members<Member>, cursor: ScanCursor, count: usize) -> (ScanCursor, Vec<u32>) {
+        let mut seen = Vec::new();
+        let next = members.scan(cursor, count, |member| seen.push(member.1));
+        (next, seen)
+    }
+
+    /// Who has been visited by each step of a scan.
+    fn steps(members: &Members<Member>, count: usize) -> Vec<Vec<u32>> {
+        let mut steps = Vec::new();
+        go_through(ScanCursor::START, |cursor| {
+            let (next, seen) = step(members, cursor, count);
+            steps.push(seen);
+            next
+        });
+        steps
+    }
+
+    #[test]
+    fn a_step_costs_the_same_however_many_members_there_are() {
+        for count in [1, 10, 1_000] {
+            for len in [0, 1, 17, 100, 3_000, 100_000] {
+                let steps = steps(&members(len), count);
+                let (last, before) = steps.split_last().unwrap();
+                // There may be one segment more than somebody wants.
+                assert!(last.len() < count + 64);
+                let may_be = count..count + 64;
+                assert!(before.iter().all(|seen| may_be.contains(&seen.len())));
+                let mut seen = steps.concat();
+                seen.sort_unstable();
+                assert!(seen.into_iter().eq(0..len));
+            }
+        }
+    }
+
+    #[test]
+    fn a_scan_misses_nobody_who_is_there_all_the_time() {
+        let mut rng = SplitMix64::new(7);
+        for round in 0..60 {
+            let len = 100 + rng.gen_below(4_000) as u32;
+            // They have places anywhere. Those with an even number stay.
+            let mut members = members(len);
+            let mut others = len;
+            let mut seen = BTreeSet::new();
+            go_through(ScanCursor::START, |cursor| {
+                let (next, more) = step(&members, cursor, 10);
+                seen.extend(more);
+                match round % 3 {
+                    // Many come, so that the table splits, or go, so that it merges.
+                    0 => {
+                        for _ in 0..rng.gen_below(200) {
+                            others += 1;
+                            add(&mut members, member(others));
+                        }
+                    }
+                    1 => {
+                        for _ in 0..rng.gen_below(200) {
+                            let place = rng.gen_below(members.len() as u64) as u32;
+                            if members.get(place).1 % 2 == 1 {
+                                remove(&mut members, place);
+                            }
+                        }
+                    }
+                    // Another collection comes in place of this one.
+                    _ => {
+                        let mut all: Vec<Member> = members.iter().cloned().collect();
+                        all.reverse();
+                        members = Members::new();
+                        for member in all {
+                            add(&mut members, member);
+                        }
+                    }
+                }
+                next
+            });
+            assert!((0..len).step_by(2).all(|number| seen.contains(&number)));
+        }
+    }
+
+    #[test]
+    fn a_scan_begins_once_more_after_a_restart() {
+        let len = 1_000;
+        let [before, after] = [1, 2].map(|seed| {
+            seed_hashes(seed);
+            members(len)
+        });
+        let (cursor, _) = step(&before, ScanCursor::START, 10);
+        // The hashes are others there, but that does not mean one large step.
+        let (first, mut seen) = step(&after, cursor, 10);
+        assert!(!first.is_start() && seen.len() < 100);
+        go_through(first, |cursor| {
+            let (next, more) = step(&after, cursor, 10);
+            assert!(more.len() < 100);
+            seen.extend(more);
+            next
+        });
+        seen.sort_unstable();
+        assert!(seen.into_iter().eq(0..len));
+        // The second time it does, or two replicas could go on like this for ever.
+        let (cursor, seen) = step(&before, first, 10);
+        assert!(cursor.is_start() && seen.into_iter().eq(0..len));
+    }
+
+    #[test]
+    fn any_number_is_a_cursor() {
+        let members = members(1_000);
+        let mark = step(&members, ScanCursor::START, 0).0.0 % (1 << MARK_BITS);
+        let mut numbers = Vec::new();
+        for shift in 0..64 {
+            numbers.extend([1 << shift, u64::MAX >> shift, u64::MAX << shift]);
+        }
+        for number in numbers {
+            // Also with the right mark: then any place has to do.
+            for number in [number, number >> MARK_BITS << MARK_BITS | mark] {
+                let mut cursor = ScanCursor(number);
+                for left in (0..200).rev() {
+                    cursor = step(&members, cursor, 0).0;
+                    if cursor.is_start() {
+                        break;
+                    }
+                    assert!(left > 0, "it does not come to an end");
+                }
+            }
         }
     }
 }

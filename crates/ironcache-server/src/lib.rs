@@ -43,6 +43,7 @@ pub mod memory;
 pub mod rdb;
 pub mod replication;
 pub mod route;
+mod scan_options;
 pub mod subcommands;
 pub mod tracking;
 

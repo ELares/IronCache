@@ -34,8 +34,8 @@ their order, and each of its nodes knows how many members are below each child.*
 ## Rejected Alternatives
 
 - **A skip list with counts**, as in Redis. Every member is an allocation of its own there, and every step to another
-  member is a look at another place in memory [skiplist-vs-btree-cache]. With names of 10 bytes, Redis takes 102 bytes
-  for each member, this takes 61.
+  member is a look at another place in memory [skiplist-vs-btree-cache]. With names of 10 bytes, Redis takes 110 to 124
+  bytes for each member, this takes 61.
 - **An ART** [art-adaptive-radix-tree-icde13]. It would have the names in the order of (score, name) a second time, or a
   look at a row at the end of each search, and it does not count. It has not been built or measured. The tree answers
   every question in a time that a client cannot tell from that of the network, so there was nothing left to win.
@@ -50,7 +50,7 @@ their order, and each of its nodes knows how many members are below each child.*
 
 - Questions about ranks, scores and ranges take 0.07 to 0.13 ms with a million members, round trip included, instead of
   78 to 83. With 40,000 members it was 2 ms.
-- A set takes half of the memory: 61 bytes for each of a million members with names of 10 bytes instead of 138.
+- A set takes half of the memory: 61 bytes for each of a million members with names of 10 bytes instead of 134.
 - To add a member or to give one another score takes as long as before. To remove one takes 20 to 50 % more time (0.94
   instead of 0.80 microseconds with a million members), because the last row gets another place and the tree has to know
   it.
@@ -71,7 +71,7 @@ Issue: #113. A large set or hash was a hash table of the usual kind, and each na
 its own. When such a table is full, all of its entries move to one of twice the size at once. On the way to two million
 members, a hundred at a time, the longest command took 28 ms for a set and 42 ms for a hash, and nobody else on the
 shard was served meanwhile. With names and values of 10 bytes, each member of the set took 58 bytes and each field of
-the hash 116. Redis takes 48 and 64.
+the hash 116. Redis takes 30 to 45 and 72 to 87, depending on how full its table is.
 
 **Now they are the same array with the same index, without a tree.** The row of a set is a name. That of a hash is a
 name and a value, which is in the row itself if it has up to 22 bytes. With up to 32 members there is no index here,

@@ -81,14 +81,32 @@ are missed, and the client has to begin again.
 
 **What the order shows.** Whoever may run `SCAN` or `KEYS` sees which keys come
 together, and so a little of what the secret hash function does with them. The
-order of `HGETALL` and `SMEMBERS` shows the same.
+order in which `HSCAN`, `SSCAN` and `ZSCAN` return members shows the same.
 
-`HSCAN`, `SSCAN` and `ZSCAN` go through the members of one collection in the order
-of a hash that is the same everywhere, and the cursor is the next one of these
-hashes. For small listpack-encoded collections (below the ADR-0018 thresholds) the
-whole collection is returned in one reply with cursor 0, as Redis does. A large
-collection is sorted again for every call, which costs as much as reading all of
-it.
+### HSCAN, SSCAN and ZSCAN
+
+They go through the members of a large collection in the same way, in the order of
+its own table (COLLECTIONS.md). The same is true for their steps. A small collection
+is returned as a whole, whatever `COUNT` and the cursor say, as in Redis.
+
+All large collections of a shard have the same hash function. So the cursor stays the
+right one if another collection takes the place of the first one, as in
+`SUNIONSTORE s s t`. A replica does that with every change of a large collection.
+
+| Bits | |
+|---|---|
+| 0 to 31 | a mark of the hash function |
+| 32 | whether the scan has begun once more |
+| 33 to 52 | the place in the table: what the hashes there begin with |
+
+**After a restart, or at another replica,** the scan of a collection begins once more,
+still in small steps, because no part of a collection is the same everywhere. So
+members come twice, but none is missed. If it happens to the same scan again, the call
+returns all members at once. A client whose calls go to two replicas in turn comes to
+an end that way.
+
+The options are read as in Redis: first the cursor, then the key, and the rest only if
+there is something to scan. So a wrong `COUNT` is no error if the key does not exist.
 
 ### SCAN in a cluster
 

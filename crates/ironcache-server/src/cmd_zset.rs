@@ -42,15 +42,8 @@
 //!
 //! ZRANDMEMBER randomness enters through the Env RNG seam: the CALLER (dispatch) draws a
 //! seed `u64` and passes it in (mirroring SRANDMEMBER/HRANDFIELD); the store reads no
-//! RNG. The handler derives its index choices deterministically from that one seed (a
-//! splitmix64 step), so a seeded replay is byte-identical.
-//!
-//! ## ZSCAN cursor (KEYSPACE.md)
-//!
-//! For a SKIPLIST-encoded zset, ZSCAN reuses the SAME hash-ordered cursor mechanism the
-//! keyspace SCAN / SSCAN use, applied to the zset's members. For a SMALL (listpack) zset,
-//! ZSCAN returns the WHOLE zset in ONE reply with next-cursor `0`, IGNORING COUNT (Redis
-//! small-collection SCAN). ZSCAN interleaves member + score (like HSCAN's field+value).
+//! RNG. The handler picks members by their numbers ([`ZSetValue::member_at`]), with random
+//! numbers that all come from that one seed, so a seeded replay is byte-identical.
 //!
 //! ## Commands with several keys
 //!
@@ -65,9 +58,9 @@
 use crate::cmd_keyspace::remove_key;
 use crate::cmd_set::parse_limit;
 use crate::cmd_util::{
-    ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_distinct,
-    pick_with_repeats,
+    ascii_upper, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_random,
 };
+use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
@@ -128,27 +121,6 @@ pub fn members_reply(pairs: Vec<(Vec<u8>, f64)>, with_scores: bool) -> Value {
         Value::Pairs(out)
     } else {
         Value::Array(Some(pairs.into_iter().map(|(m, _)| bulk(m)).collect()))
-    }
-}
-
-/// A deterministic splitmix64 PRNG seeded from the caller's Env-drawn seed (ADR-0003: no
-/// std rand; the seed is the ONLY entropy and enters through the determinism seam). The
-/// ZSET analog of the set/hash handlers' `SeedRng`.
-struct SeedRng {
-    state: u64,
-}
-
-impl SeedRng {
-    fn new(seed: u64) -> Self {
-        SeedRng { state: seed }
-    }
-
-    fn next(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
     }
 }
 
@@ -1264,48 +1236,30 @@ fn zrandmember_reply(
     with_scores: bool,
     seed: u64,
 ) -> Value {
-    let mut rng = SeedRng::new(seed);
-    let len = zset.len();
-    let member = |place| {
-        zset.member_at(place)
-            .map(|(name, score)| (name.to_vec(), score))
+    let size = |place| zset.member_at(place).map_or(0, |(name, _)| name.len());
+    let picks = match pick_random(count, zset.len(), seed, size) {
+        Ok(picks) => picks,
+        Err(error) => return Value::error(error),
     };
-    let picks = match count {
-        // One member, or none if there is none.
-        None => {
-            let pick = pick_distinct(1, len, || rng.next())
-                .first()
-                .and_then(|&place| member(place));
-            return pick.map_or(Value::Null, |(name, _)| bulk(name));
-        }
-        Some(count) if count >= 0 => pick_distinct(count as usize, len, || rng.next()),
-        // The same one can come up again.
-        Some(count) => {
-            let size = |place| zset.member_at(place).map_or(0, |(name, _)| name.len());
-            match pick_with_repeats(count.unsigned_abs(), len, || rng.next(), size) {
-                Ok(picks) => picks,
-                Err(error) => return Value::error(error),
-            }
-        }
-    };
-    members_reply(picks.into_iter().filter_map(member).collect(), with_scores)
+    let members = picks.into_iter().filter_map(|place| zset.member_at(place));
+    let mut members = members.map(|(name, score)| (name.to_vec(), score));
+    match count {
+        None => members.next().map_or(Value::Null, |(name, _)| bulk(name)),
+        Some(_) => members_reply(members.collect(), with_scores),
+    }
 }
 
 // ===========================================================================
 // ZSCAN: cursored iteration over the zset's members (member + score interleaved).
 // ===========================================================================
 
-/// The default COUNT hint for ZSCAN when none is given (Redis SCAN-family default 10).
-const ZSCAN_DEFAULT_COUNT: usize = 10;
-
 /// `ZSCAN key cursor [MATCH pattern] [COUNT n]` -> the 2-element reply
 /// `[next_cursor_bulkstring, [member, score, member, score, ...]]`. The cursor is the
 /// decimal wire token; `0` starts and a returned `0` means complete. MATCH globs the
 /// member. A missing key is `[0, []]`. WRONGTYPE on a non-zset.
 ///
-/// A SMALL (listpack) zset returns ALL members at once with cursor 0, ignoring COUNT
-/// (Redis small-collection SCAN). A SKIPLIST-encoded zset reuses the SAME hash-ordered
-/// cursor mechanism the keyspace SCAN / SSCAN use over the zset's members.
+/// A small zset comes as a whole, whatever COUNT and the cursor say, as in Redis. In a large one
+/// COUNT is how many members a step looks at, more or less.
 pub fn cmd_zscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("zscan"));
@@ -1313,147 +1267,25 @@ pub fn cmd_zscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     let Some(cursor) = ScanCursor::from_token(&req.args[2]) else {
         return Value::error(ErrorReply::invalid_cursor());
     };
-    let mut pattern: Option<Bytes> = None;
-    let mut count: usize = ZSCAN_DEFAULT_COUNT;
-    let mut i = 3;
-    while i < req.args.len() {
-        match ascii_upper(&req.args[i]).as_slice() {
-            b"MATCH" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                pattern = Some(req.args[i + 1].clone());
-                i += 2;
+    let options = ScanOptions::parse(&req.args[3..], Scanned::Members);
+    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+        RmwEntry::Vacant => keep(scan_reply(ScanCursor::START, Vec::new())),
+        RmwEntry::OccupiedMut(mut o) => match (o.as_zset_mut(), options) {
+            (None, _) => wrong_type(),
+            (_, Err(error)) => keep(Value::error(error)),
+            (Some(zset), Ok(options)) => {
+                let mut found = Vec::new();
+                let next = zset.scan(cursor, options.count, &mut |member, score| {
+                    if options.matches(member) {
+                        found.push(bulk(member.to_vec()));
+                        found.push(score_bulk(score));
+                    }
+                });
+                keep(scan_reply(next, found))
             }
-            b"COUNT" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                match parse_i64(&req.args[i + 1]) {
-                    Some(n) if n > 0 => count = n as usize,
-                    _ => return Value::error(ErrorReply::syntax_error()),
-                }
-                i += 2;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    }
-
-    store.rmw_mut(db, &req.args[1], now, move |entry| {
-        let (members, is_small) = match entry {
-            RmwEntry::Vacant => {
-                return keep(zscan_reply(ScanCursor::START, Vec::new()));
-            }
-            RmwEntry::OccupiedMut(mut o) => match o.as_zset_mut() {
-                Some(zset) => (zset.members_with_scores(), zset.is_listpack()),
-                None => return wrong_type(),
-            },
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        let (next, batch) = zscan_step(&members, cursor, count, pattern.as_deref(), is_small);
-        keep(zscan_reply(next, batch))
+        },
+        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
-}
-
-/// One bounded ZSCAN batch over the zset's `members` in ascending [`member_scan_hash`]
-/// order, starting after `cursor`, applying the MATCH glob to the MEMBER. Returns the next
-/// cursor (`ScanCursor(0)` = complete) and the kept (member, score) pairs. A SMALL
-/// (listpack) zset returns the WHOLE zset in ONE batch with next-cursor 0, IGNORING COUNT.
-fn zscan_step(
-    members: &[(Vec<u8>, f64)],
-    cursor: ScanCursor,
-    count: usize,
-    pattern: Option<&[u8]>,
-    is_small: bool,
-) -> (ScanCursor, Vec<(Vec<u8>, f64)>) {
-    if is_small {
-        if !cursor.is_start() {
-            return (ScanCursor::START, Vec::new());
-        }
-        let kept: Vec<(Vec<u8>, f64)> = members
-            .iter()
-            .filter(|(m, _)| pattern.is_none_or(|p| crate::glob::glob_match(p, m)))
-            .cloned()
-            .collect();
-        return (ScanCursor::START, kept);
-    }
-    let mut order: Vec<(u64, usize)> = members
-        .iter()
-        .enumerate()
-        .map(|(idx, (m, _))| (member_scan_hash(m), idx))
-        .collect();
-    order.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| members[a.1].0.cmp(&members[b.1].0))
-    });
-    let total = order.len();
-    let start = if cursor.is_start() {
-        0
-    } else {
-        order.partition_point(|&(h, _)| h < cursor.0)
-    };
-    if start >= total {
-        return (ScanCursor::START, Vec::new());
-    }
-    let count = count.max(1);
-    let mut examined: Vec<usize> = Vec::new();
-    let mut i = start;
-    let mut n = 0usize;
-    while i < total {
-        let (h, _) = order[i];
-        if n >= count && i > start && h != order[i - 1].0 {
-            break;
-        }
-        examined.push(order[i].1);
-        n += 1;
-        i += 1;
-    }
-    let next = if i >= total {
-        ScanCursor::START
-    } else {
-        ScanCursor(order[i].0)
-    };
-    let kept: Vec<(Vec<u8>, f64)> = examined
-        .into_iter()
-        .filter(|&idx| pattern.is_none_or(|p| crate::glob::glob_match(p, &members[idx].0)))
-        .map(|idx| members[idx].clone())
-        .collect();
-    (next, kept)
-}
-
-/// Build the ZSCAN reply `[cursor, [member, score, member, score, ...]]`. The score is the
-/// HUMAN bulk spelling (Redis ZSCAN interleaves the member with its score as a bulk).
-fn zscan_reply(next: ScanCursor, batch: Vec<(Vec<u8>, f64)>) -> Value {
-    let mut items: Vec<Value> = Vec::with_capacity(batch.len() * 2);
-    for (m, s) in batch {
-        items.push(bulk(m));
-        items.push(score_bulk(s));
-    }
-    Value::Array(Some(vec![
-        Value::bulk(next.to_token().into_bytes()),
-        Value::Array(Some(items)),
-    ]))
-}
-
-/// The fixed-seed stable hash that orders a zset's MEMBERS for ZSCAN (the command-layer
-/// analog of the store's `scan_hash`, KEYSPACE.md). Identical construction to the set
-/// handler's `member_scan_hash` and the hash handler's `field_scan_hash`: a small
-/// FNV-style mix fully determined by the member bytes (no table state, no OS entropy,
-/// ADR-0003), so the ZSCAN order is stable and resize-invariant. Kept here (NOT imported
-/// from another command module) because each command module names only the storage waist.
-fn member_scan_hash(member: &[u8]) -> u64 {
-    const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-    const SECRET: u64 = 0xA076_1D64_78BD_642F;
-    let mut h: u64 = SEED ^ SECRET;
-    for &b in member {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        h ^= h >> 33;
-    }
-    h = h.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^ (h >> 31)
 }
 
 // ===========================================================================

@@ -53,11 +53,13 @@ are the three types. `rows.rs` is a list or a table of members, for sets and has
 ### A table of members
 
 - The members are in an array without gaps, in no order. When one goes, the last one
-  gets its place. So each number below the count stands for one member.
+  gets its place. So each number below the count stands for one member, and a random
+  number is a random member (`SRANDMEMBER`, `SPOP`, `HRANDFIELD`, `ZRANDMEMBER`).
 - The array consists of parts with 512 members, so it grows without copying anything.
 - An index says at which place a name is. It is the same kind of table as those for keys
   (DASHTABLE.md), with 4 bytes for each entry. It grows by one segment at a time, so
-  nobody has to wait for it either.
+  nobody has to wait for it either. `HSCAN`, `SSCAN` and `ZSCAN` go through it segment
+  by segment (KEYSPACE.md).
 - The table keeps the sum of what the array and the index cost, and only works it out
   again if one of them has got another size. The store asks for it with every command.
 
@@ -91,7 +93,7 @@ are the three types. `rows.rs` is a list or a table of members, for sets and has
 ### Memory
 
 - With names of 10 bytes, each of a million members of a set takes about 35 bytes, and
-  each field of a hash with a value of 10 bytes about 58.
+  each field of a hash with a value of 10 bytes about 59.
 - A collection knows what it costs at any time, without counting its members (ADR-0034).
 
 ## Open questions

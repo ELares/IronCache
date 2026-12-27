@@ -125,8 +125,7 @@ enum Removal {
 }
 
 /// A hash of a key that is the same in every process and at every time (ADR-0003). It says which table of
-/// its database a key is in ([`slot_index`]), and it orders the members of a collection for `SSCAN`,
-/// `HSCAN` and `ZSCAN`.
+/// its database a key is in ([`slot_index`]).
 ///
 /// Inside a table the keys are found by another hash, which nobody can know ahead (`hash.rs`): with
 /// this one a client could choose keys that all land in the same place.

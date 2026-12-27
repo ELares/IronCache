@@ -2212,6 +2212,136 @@ fn what_will_not_run_is_refused_as_in_redis() {
     });
 }
 
+/// What comes behind `SCAN`, or behind another scan and its key, and whether `SCAN` refuses it as well.
+const SCAN_WORDS: &[(&str, bool)] = &[
+    ("0", false),
+    ("0 COUNT 1", false),
+    ("0 match * count 2", false),
+    ("0 MATCH [a1]*", false),
+    ("0 MATCH nobody COUNT 3 MATCH *", false),
+    ("0 NOVALUES", true),
+    ("0 COUNT 1 novalues MATCH *", true),
+    ("0 TYPE string", false),
+    ("0 TYPE", true),
+    ("0 MATCH", true),
+    ("0 COUNT", true),
+    ("0 COUNT 0", true),
+    ("0 COUNT -1", true),
+    ("0 COUNT 1.5", true),
+    ("0 COUNT 99999999999999999999", true),
+    ("0 COUNT x BAD", true),
+    ("0 BAD COUNT x", true),
+    ("0 BAD", true),
+    ("BAD", true),
+    ("-1", true),
+    ("x COUNT 0", true),
+    ("18446744073709551616", true),
+];
+
+/// What a scan finds from its first step to the last, in order. Each element is with its value or score, if
+/// it has one.
+async fn scan(client: &mut common::Client, of: &str, options: &str) -> Vec<String> {
+    let is_alone = of.starts_with("SSCAN") || options.contains("NOVALUES");
+    let (mut cursor, mut found) = ("0".to_owned(), Vec::new());
+    loop {
+        let command = format!("{of} {cursor} {options}");
+        client.send([command.trim_end()]).await;
+        let common::Reply::Array(parts) = client.value().await else {
+            panic!("{command}");
+        };
+        let [next, common::Reply::Array(elements)] = &parts[..] else {
+            panic!("{parts:?}");
+        };
+        let elements = elements.chunks(if is_alone { 1 } else { 2 });
+        found.extend(elements.map(|element| format!("{element:?}")));
+        cursor = next.to_string().replace('$', "");
+        if cursor == "0" {
+            found.sort_unstable();
+            return found;
+        }
+    }
+}
+
+/// `HSCAN`, `SSCAN` and `ZSCAN`: a small collection comes as a whole, whatever the cursor is, the options are
+/// only looked at if there is something to scan, and a scan of a large one finds what it finds in Redis.
+#[test]
+fn a_collection_is_scanned_as_in_redis() {
+    let Some(redis) = redis_or_skip("a_collection_is_scanned_as_in_redis") else {
+        return;
+    };
+    common::run(async {
+        let (iron, port) = common::boot(4);
+        let mut ours = common::Client::connect(port).await;
+        let mut theirs = common::Client::connect(redis.port).await;
+        let numbers = |count, of: &str| -> String {
+            (0..count)
+                .map(|number| of.replace('#', &format!("{number}")))
+                .collect()
+        };
+        let made = [
+            "SET string 1".to_owned(),
+            "HSET h b 1 a 2 1 3".to_owned(),
+            "HSET hx b 1 a 2 1 3".to_owned(),
+            // Redis has the fields of a small hash in the order of their deadlines.
+            "HEXPIRE hx 1000 FIELDS 1 b".to_owned(),
+            "SADD s b a 1 0".to_owned(),
+            "SADD sn 30 1 100 20".to_owned(),
+            "ZADD z 2 b 1 a 1.5 1".to_owned(),
+            format!("HSET hh{}", numbers(3_000, " f# v#")),
+            format!("SADD ss{}", numbers(3_000, " m#")),
+            format!("SADD ssn{}", numbers(3_000, " #")),
+            format!("ZADD zz{}", numbers(3_000, " # m#")),
+        ];
+        for command in &made {
+            assert_eq!(ours.ask(command).await, theirs.ask(command).await);
+        }
+        let mut different = Vec::new();
+        let scans = "HSCAN h/HSCAN hx/SSCAN s/SSCAN sn/ZSCAN z/HSCAN no/SSCAN no/ZSCAN no/HSCAN string/\
+                     SSCAN string/ZSCAN string/HSCAN s/SSCAN z/ZSCAN h/SCAN";
+        for scan in scans.split('/') {
+            for &(words, is_wrong) in SCAN_WORDS {
+                if scan == "SCAN" && !is_wrong {
+                    continue;
+                }
+                let mut commands = vec![format!("{scan} {words}")];
+                if let Some(options) = words.strip_prefix("0 ") {
+                    // Any other cursor.
+                    commands.push(format!("{scan} 12345678901 {options}"));
+                }
+                for command in commands {
+                    let (ours, theirs) = (ours.ask(&command).await, theirs.ask(&command).await);
+                    if ours != theirs {
+                        different.push(format!("{command}: {ours} instead of {theirs}"));
+                    }
+                }
+            }
+        }
+        assert!(different.is_empty(), "{}", different.join("\n"));
+        for of in ["HSCAN hh", "SSCAN ss", "SSCAN ssn", "ZSCAN zz"] {
+            for options in [
+                "",
+                "COUNT 100",
+                "MATCH *9*",
+                "MATCH nobody",
+                "MATCH ?1* COUNT 1",
+            ] {
+                let theirs = scan(&mut theirs, of, options).await;
+                let ours = scan(&mut ours, of, options).await;
+                assert!(
+                    ours == theirs,
+                    "{of} {options}: {ours:?} instead of {theirs:?}"
+                );
+            }
+        }
+        let options = "COUNT 7 NOVALUES";
+        let theirs = scan(&mut theirs, "HSCAN hh", options).await;
+        assert_eq!(scan(&mut ours, "HSCAN hh", options).await, theirs);
+        assert_eq!(theirs.len(), 3_000);
+        drop(ours);
+        iron.shutdown_and_join().expect("ironcache shutdown");
+    });
+}
+
 /// What a client may send, byte for byte: whether it is written well or not.
 const SENT_AS_IT_IS: &[&str] = &[
     // Lines.

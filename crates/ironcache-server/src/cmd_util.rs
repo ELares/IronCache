@@ -67,6 +67,34 @@ pub(crate) fn pick_distinct(
     picks.collect()
 }
 
+/// Random numbers that all depend on `seed` (splitmix64). The seed comes from `Env` (ADR-0003), so with
+/// the same one a command picks the same elements again.
+pub(crate) fn random_numbers(mut seed: u64) -> impl FnMut() -> u64 {
+    move || {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// What `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` pick of `len` elements, by their numbers: one if
+/// there is no `count`, else so many different ones, and with a negative `count` so many that can be the
+/// same ones ([`pick_with_repeats`], which needs the `size`).
+pub(crate) fn pick_random(
+    count: Option<i64>,
+    len: usize,
+    seed: u64,
+    size: impl Fn(usize) -> usize,
+) -> Result<Vec<usize>, ErrorReply> {
+    let random = random_numbers(seed);
+    match count {
+        Some(count) if count < 0 => pick_with_repeats(count.unsigned_abs(), len, random, size),
+        Some(count) => Ok(pick_distinct(count as usize, len, random)),
+        None => Ok(pick_distinct(1, len, random)),
+    }
+}
+
 /// How many different ones there are among `names`.
 ///
 /// One command can bring hundreds of thousands, so this must not compare each with every other.
@@ -407,6 +435,29 @@ mod tests {
         assert_eq!(pick_with_repeats(3, 1, || 0, long).unwrap(), [0, 0, 0]);
         assert!(pick_with_repeats(3, 0, || 0, long).unwrap().is_empty());
         assert_eq!(pick_with_repeats(4, 1, || 0, long), Err(too_large));
+    }
+
+    #[test]
+    fn every_element_comes_up_at_random() {
+        let pick = |count, seed| pick_random(count, 5, seed, |_| 1).unwrap();
+        // One command picks others from one pick to the next, and so do two commands.
+        let mut picks = [
+            pick(Some(-1_000), 1),
+            (0..1_000).flat_map(|seed| pick(None, seed)).collect(),
+        ];
+        for picks in &mut picks {
+            picks.sort_unstable();
+            let times: Vec<usize> = picks.chunk_by(|a, b| a == b).map(<[_]>::len).collect();
+            assert_eq!(times.len(), 5, "{times:?}");
+            assert!(
+                times.iter().all(|times| (150..250).contains(times)),
+                "{times:?}"
+            );
+        }
+        // The same seed gives the same.
+        for count in [None, Some(3), Some(-3)] {
+            assert_eq!(pick(count, 7), pick(count, 7));
+        }
     }
 
     #[test]

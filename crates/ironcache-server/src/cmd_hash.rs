@@ -31,27 +31,14 @@
 //!
 //! HRANDFIELD's randomness enters through the Env RNG seam: the CALLER (dispatch)
 //! draws a seed `u64` and passes it in (mirroring RANDOMKEY); the store reads no RNG.
-//! The handler derives its index choices deterministically from that one seed, so a
-//! seeded replay is byte-identical.
-//!
-//! ## HSCAN cursor (KEYSPACE.md)
-//!
-//! For a HASHTABLE-encoded hash, HSCAN goes through the fields in the order of their
-//! hashes: the fields are ordered by a fixed-seed stable field hash ([`field_scan_hash`], the
-//! command-layer analog of the store's `scan_hash`, kept here because the command layer
-//! cannot name the concrete store, the layering contract), the cursor is the resume
-//! threshold in that order, and an equal-hash group is never split.
-//!
-//! For a LISTPACK-encoded (small) hash, HSCAN returns the WHOLE hash in ONE reply with
-//! next-cursor `0`, IGNORING COUNT, matching Redis's small-collection SCAN behavior
-//! (KEYSPACE.md). The handler distinguishes the encoding via [`HashValue::is_listpack`].
-//!
-//! [`HashValue::is_listpack`]: ironcache_storage::HashValue::is_listpack
+//! The handler picks fields by their numbers ([`HashValue::field_at`]), with random numbers
+//! that all come from that one seed, so a seeded replay is byte-identical.
 
 use crate::cmd_expire::{ExpireKind, resolve_expire_at};
 use crate::cmd_util::{
-    ascii_upper, count_distinct, parse_f64, parse_i64, parse_i64_strict, pick_with_repeats,
+    ascii_upper, count_distinct, parse_f64, parse_i64, parse_i64_strict, pick_random,
 };
+use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
@@ -60,11 +47,7 @@ use ironcache_storage::{
     ScanCursor, Store, UnixMillis,
 };
 
-/// One owned `(field, value)` byte pair, the shape [`HashValue::pairs`] returns and the
-/// HSCAN/HRANDFIELD helpers operate on. A type alias so the helper signatures do not
-/// repeat the (clippy-flagged) nested-tuple type.
-///
-/// [`HashValue::pairs`]: ironcache_storage::HashValue::pairs
+/// A field and its value.
 type FieldValue = (Vec<u8>, Vec<u8>);
 
 /// A no-write rmw step that returns `reply` (value untouched, TTL untouched). The
@@ -136,8 +119,34 @@ impl HashView<'_> {
         self.hash?.field_ttl(field)
     }
 
-    fn is_listpack(&self) -> bool {
-        self.hash.is_none_or(HashValue::is_listpack)
+    /// If there are fields to leave out, the numbers of the others ([`HashValue::field_at`]).
+    fn places(&self) -> Option<Vec<usize>> {
+        let hash = self.hash?;
+        if self.len() == hash.len() {
+            return None;
+        }
+        let is_there = |&place: &usize| {
+            hash.field_at(place)
+                .is_some_and(|(field, _)| !self.is_over(field))
+        };
+        Some((0..hash.len()).filter(is_there).collect())
+    }
+
+    /// See [`HashValue::scan`].
+    fn scan(
+        &self,
+        cursor: ScanCursor,
+        count: usize,
+        mut visit: impl FnMut(&[u8], &[u8]),
+    ) -> ScanCursor {
+        let Some(hash) = self.hash else {
+            return ScanCursor::START;
+        };
+        hash.scan(cursor, count, &mut |field, value| {
+            if !self.is_over(field) {
+                visit(field, value);
+            }
+        })
     }
 }
 
@@ -658,101 +667,49 @@ pub fn cmd_hrandfield<S: Store>(
     // 4 args for WITHVALUES, so a count is always present here.
 
     read_hash(store, db, now, &req.args[1], |hash| {
-        hrandfield_reply(&hash.pairs(), count, with_values, seed)
+        hrandfield_reply(hash, count, with_values, seed)
     })
 }
 
-/// Build the HRANDFIELD reply from the hash's (field, value) pairs in deterministic
-/// order, the parsed `count`, the WITHVALUES flag, and the caller-drawn `seed`.
+/// The reply to HRANDFIELD with this `count`. `seed` stands for the random numbers.
 ///
-/// Determinism (ADR-0003): every index is derived from `seed` via a pure splitmix64
-/// step, so a seeded replay is byte-identical. No std rand, no time.
+/// With values it is a [`Value::Pairs`]: under RESP3 an array of 2-element arrays, and under RESP2 a single
+/// `[field, value, ...]` array, as in Redis.
 fn hrandfield_reply(
-    pairs: &[FieldValue],
+    hash: &HashView<'_>,
     count: Option<i64>,
     with_values: bool,
     seed: u64,
 ) -> Value {
-    let n = pairs.len();
-    // There is no such key, or the time of all its fields is up: nil without a count, else empty.
-    if n == 0 {
-        return match count {
-            None => Value::Null,
-            Some(_) => Value::Array(Some(Vec::new())),
-        };
-    }
-    let mut rng = SeedRng::new(seed);
-    match count {
-        // No count: one random field as a bulk.
-        None => {
-            let idx = (rng.next() % n as u64) as usize;
-            bulk(pairs[idx].0.clone())
-        }
-        // Positive count: DISTINCT fields, up to min(count, n). A partial Fisher-Yates
-        // shuffle of the indices gives a uniform distinct sample deterministically.
-        Some(c) if c >= 0 => {
-            let want = (c as usize).min(n);
-            let mut idxs: Vec<usize> = (0..n).collect();
-            for i in 0..want {
-                let j = i + (rng.next() % (n - i) as u64) as usize;
-                idxs.swap(i, j);
-            }
-            let chosen = &idxs[..want];
-            build_field_array(pairs, chosen.iter().copied(), with_values)
-        }
-        // Negative count: WITH REPEATS, exactly |count| fields (each drawn independently).
-        Some(c) => {
-            let size = |pick: usize| {
-                let (field, value): &FieldValue = &pairs[pick];
-                field.len() + if with_values { value.len() } else { 0 }
-            };
-            match pick_with_repeats(c.unsigned_abs(), n, || rng.next(), size) {
-                Ok(chosen) => build_field_array(pairs, chosen.into_iter(), with_values),
-                Err(error) => Value::error(error),
-            }
-        }
-    }
-}
-
-/// Build the HRANDFIELD reply from the chosen indices into `pairs`.
-///
-/// WITHOUT values: a flat array of fields (`Value::Array`). WITH values: a
-/// [`Value::Pairs`] of `(field, value)` so the encoder NESTS each pair under RESP3 (an
-/// array of 2-element arrays) and FLATTENS to a single `[field, value, ...]` array under
-/// RESP2, matching Redis's WITHVALUES RESP2/RESP3 shapes.
-fn build_field_array(
-    pairs: &[FieldValue],
-    chosen: impl Iterator<Item = usize>,
-    with_values: bool,
-) -> Value {
+    let places = hash.places();
+    let len = places.as_ref().map_or(hash.len(), Vec::len);
+    let field_at = |pick: usize| {
+        let place = places.as_ref().map_or(pick, |places| places[pick]);
+        hash.hash?.field_at(place)
+    };
+    let size = |pick| {
+        field_at(pick).map_or(0, |(field, value)| {
+            field.len() + if with_values { value.len() } else { 0 }
+        })
+    };
+    let picks = match pick_random(count, len, seed, size) {
+        Ok(picks) => picks,
+        Err(error) => return Value::error(error),
+    };
+    let fields = picks.into_iter().filter_map(field_at);
+    let copy = |bytes: &[u8]| bulk(bytes.to_vec());
     if with_values {
-        let out: Vec<(Value, Value)> = chosen
-            .map(|i| (bulk(pairs[i].0.clone()), bulk(pairs[i].1.clone())))
-            .collect();
-        Value::Pairs(out)
-    } else {
-        let out: Vec<Value> = chosen.map(|i| bulk(pairs[i].0.clone())).collect();
-        Value::Array(Some(out))
+        return Value::Pairs(
+            fields
+                .map(|(field, value)| (copy(field), copy(value)))
+                .collect(),
+        );
     }
-}
-
-/// A deterministic splitmix64 PRNG seeded from the caller's Env-drawn seed (ADR-0003:
-/// no std rand; the seed is the ONLY entropy and enters through the determinism seam).
-struct SeedRng {
-    state: u64,
-}
-
-impl SeedRng {
-    fn new(seed: u64) -> Self {
-        SeedRng { state: seed }
-    }
-
-    fn next(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+    let mut fields = fields.map(|(field, _)| copy(field));
+    match count {
+        // There may be no such key, or the time of all its fields is up.
+        None => fields.next().unwrap_or(Value::Null),
+        Some(_) => Value::Array(Some(fields.collect())),
     }
 }
 
@@ -760,21 +717,14 @@ impl SeedRng {
 // HSCAN: cursored iteration over the hash's field table.
 // ---------------------------------------------------------------------------
 
-/// The default COUNT hint for HSCAN when none is given (Redis SCAN-family default 10).
-const HSCAN_DEFAULT_COUNT: usize = 10;
-
 /// `HSCAN key cursor [MATCH pattern] [COUNT n] [NOVALUES]` -> the 2-element reply
 /// `[next_cursor_bulkstring, [field, value, ...]]` (or `[next_cursor, [field, ...]]`
 /// with NOVALUES). The cursor is the decimal wire token; `0` starts and a returned `0`
 /// means complete. MATCH globs the FIELD; NOVALUES omits the values. A missing key is
 /// `[0, []]`. WRONGTYPE on a non-hash.
 ///
-/// A LISTPACK-encoded (small) hash returns ALL fields at once with cursor 0, ignoring
-/// COUNT (Redis small-collection SCAN). A HASHTABLE-encoded hash reuses the SAME
-/// hash-ordered cursor mechanism the keyspace SCAN uses: the fields are ordered by the
-/// fixed-seed stable [`field_scan_hash`], the cursor is the resume threshold in that
-/// order, and an equal-hash group is never split (so a colliding pair of fields is
-/// returned together).
+/// A small hash comes as a whole, whatever COUNT and the cursor say, as in Redis. In a large one
+/// COUNT is how many fields a step looks at, more or less.
 pub fn cmd_hscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("hscan"));
@@ -782,167 +732,24 @@ pub fn cmd_hscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     let Some(cursor) = ScanCursor::from_token(&req.args[2]) else {
         return Value::error(ErrorReply::invalid_cursor());
     };
-    // Parse the option tail: MATCH <pattern>, COUNT <n>, NOVALUES (a bare flag).
-    let mut pattern: Option<Bytes> = None;
-    let mut count: usize = HSCAN_DEFAULT_COUNT;
-    let mut novalues = false;
-    let mut i = 3;
-    while i < req.args.len() {
-        let opt = ascii_upper(&req.args[i]);
-        match opt.as_slice() {
-            b"MATCH" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                pattern = Some(req.args[i + 1].clone());
-                i += 2;
-            }
-            b"COUNT" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                match parse_i64(&req.args[i + 1]) {
-                    Some(n) if n > 0 => count = n as usize,
-                    _ => return Value::error(ErrorReply::syntax_error()),
-                }
-                i += 2;
-            }
-            b"NOVALUES" => {
-                novalues = true;
-                i += 1;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    }
-
+    let options = ScanOptions::parse(&req.args[3..], Scanned::Fields);
     read_hash(store, db, now, &req.args[1], |hash| {
-        let pattern = pattern.as_deref();
-        let (next, batch) = hscan_step(&hash.pairs(), cursor, count, pattern, hash.is_listpack());
-        hscan_reply(next, batch, novalues)
+        let options = match options {
+            Ok(options) => options,
+            Err(_) if hash.len() == 0 => return scan_reply(ScanCursor::START, Vec::new()),
+            Err(error) => return Value::error(error),
+        };
+        let mut found = Vec::new();
+        let next = hash.scan(cursor, options.count, |field, value| {
+            if options.matches(field) {
+                found.push(bulk(field.to_vec()));
+                if !options.no_values {
+                    found.push(bulk(value.to_vec()));
+                }
+            }
+        });
+        scan_reply(next, found)
     })
-}
-
-/// One bounded HSCAN batch over the hash's `(field, value)` pairs in ascending
-/// [`field_scan_hash`] order, starting after `cursor`, applying the MATCH glob to the
-/// field. Returns the next cursor (`ScanCursor(0)` = complete) and the kept pairs.
-///
-/// `is_listpack` selects the Redis small-collection behavior: a LISTPACK-encoded hash
-/// returns the WHOLE hash in ONE batch with next-cursor 0, IGNORING COUNT (Redis returns
-/// a small/listpack collection in a single SCAN reply); a HASHTABLE-encoded hash uses the
-/// COUNT-budgeted hash-ordered cursor below.
-fn hscan_step(
-    pairs: &[FieldValue],
-    cursor: ScanCursor,
-    count: usize,
-    pattern: Option<&[u8]>,
-    is_listpack: bool,
-) -> (ScanCursor, Vec<FieldValue>) {
-    // Small (listpack) hash: return everything at once with cursor 0, COUNT ignored
-    // (Redis small-collection HSCAN). The cursor is irrelevant for a one-shot reply, but a
-    // non-START resume cursor on a listpack hash yields nothing (the whole hash was already
-    // returned on the cursor-0 call), matching "the first reply completes".
-    if is_listpack {
-        if !cursor.is_start() {
-            return (ScanCursor::START, Vec::new());
-        }
-        let kept: Vec<FieldValue> = pairs
-            .iter()
-            .filter(|(f, _)| pattern.is_none_or(|p| crate::glob::glob_match(p, f)))
-            .cloned()
-            .collect();
-        return (ScanCursor::START, kept);
-    }
-    // Build the sorted (field_hash, index) order. Sorting by (hash, field bytes) gives a
-    // total order even for equal-hash fields, identical run-to-run (ADR-0003).
-    let mut order: Vec<(u64, usize)> = pairs
-        .iter()
-        .enumerate()
-        .map(|(idx, (f, _))| (field_scan_hash(f), idx))
-        .collect();
-    order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| pairs[a.1].0.cmp(&pairs[b.1].0)));
-
-    let total = order.len();
-    // Resume position: the first field whose hash is >= the cursor (group boundary; an
-    // equal-hash group is never split, so `>=` returns the whole resumed group).
-    let start = if cursor.is_start() {
-        0
-    } else {
-        order.partition_point(|&(h, _)| h < cursor.0)
-    };
-    if start >= total {
-        return (ScanCursor::START, Vec::new());
-    }
-    let count = count.max(1);
-    let mut examined: Vec<usize> = Vec::new();
-    let mut i = start;
-    let mut n = 0usize;
-    while i < total {
-        let (h, _) = order[i];
-        // Stop once the per-call budget is spent AND we are at a group boundary (the hash
-        // differs from the last examined), so an equal-hash group is never split.
-        if n >= count && i > start && h != order[i - 1].0 {
-            break;
-        }
-        examined.push(order[i].1);
-        n += 1;
-        i += 1;
-    }
-    // The next cursor: 0 (complete) if the whole order was consumed; else the hash of the
-    // first un-examined field (a strictly-greater group start, never 0 because a 0-hash
-    // field sorts first and is examined on the start batch).
-    let next = if i >= total {
-        ScanCursor::START
-    } else {
-        ScanCursor(order[i].0)
-    };
-    // Realize the examined fields, applying the MATCH glob to the field.
-    let kept: Vec<FieldValue> = examined
-        .into_iter()
-        .filter(|&idx| pattern.is_none_or(|p| crate::glob::glob_match(p, &pairs[idx].0)))
-        .map(|idx| pairs[idx].clone())
-        .collect();
-    (next, kept)
-}
-
-/// Build the HSCAN reply `[cursor, [field, value, ...]]` (or `[cursor, [field, ...]]`
-/// with NOVALUES).
-fn hscan_reply(next: ScanCursor, batch: Vec<FieldValue>, novalues: bool) -> Value {
-    let mut items: Vec<Value> = Vec::with_capacity(batch.len() * if novalues { 1 } else { 2 });
-    for (f, v) in batch {
-        items.push(bulk(f));
-        if !novalues {
-            items.push(bulk(v));
-        }
-    }
-    Value::Array(Some(vec![
-        Value::bulk(next.to_token().into_bytes()),
-        Value::Array(Some(items)),
-    ]))
-}
-
-/// The fixed-seed stable hash that orders a hash's FIELDS for HSCAN (the command-layer
-/// analog of the store's `scan_hash`, KEYSPACE.md "the same hash-ordered cursor within
-/// the collection"). It is a small wyhash/FNV-style mix over the field bytes, fully
-/// determined by the bytes (no table state, no OS entropy, ADR-0003): recomputable
-/// across calls and processes, so the HSCAN order is stable and resize-invariant.
-///
-/// Kept here (NOT imported from `ironcache-store`) because the command layer names only
-/// the storage waist, never the concrete store (the layering contract): the store's
-/// `scan_hash` is for KEY ordering and lives below the waist; this is the FIELD-ordering
-/// analog above it. They use the same construction so behavior is identical.
-fn field_scan_hash(field: &[u8]) -> u64 {
-    const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-    const SECRET: u64 = 0xA076_1D64_78BD_642F;
-    let mut h: u64 = SEED ^ SECRET;
-    for &b in field {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        h ^= h >> 33;
-    }
-    h = h.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^ (h >> 31)
 }
 
 // ---------------------------------------------------------------------------

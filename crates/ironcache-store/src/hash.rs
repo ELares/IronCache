@@ -23,6 +23,8 @@ static SHARED: OnceLock<SharedSeed> = OnceLock::new();
 thread_local! {
     /// The seed for the next table on this thread, if [`seed_hashes`] was called here.
     static NEXT: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The seed for all large collections on this thread.
+    static OF_MEMBERS: Cell<u64> = Cell::new(RandomState::default().hash_one(0));
 }
 
 /// Derive the seeds of all tables that this thread makes from now on from `seed`. The first call in
@@ -30,12 +32,26 @@ thread_local! {
 pub fn seed_hashes(seed: u64) {
     SHARED.get_or_init(|| SharedSeed::from_u64(seed));
     NEXT.set(Some(seed));
+    OF_MEMBERS.set(seed);
 }
 
 /// The hash function of one table. Each has another seed, or filling a table from another one, in
 /// the order that one is laid out in, would take quadratic time.
 #[derive(Debug, Clone)]
 pub(crate) struct TableHash(u64);
+
+impl TableHash {
+    /// The one for the members of a large collection. All collections of a shard have the same: the
+    /// cursor of a scan is a place in the order of the hashes, and it has to stay the right one if a
+    /// command puts another collection where the first one was (`SUNIONSTORE s s t`). A replica does
+    /// that with each change.
+    ///
+    /// Their tables split when they are full ([`ironcache_dashtable`]), so filling one in the order of
+    /// another one takes no longer.
+    pub(crate) fn of_members() -> Self {
+        TableHash(OF_MEMBERS.get())
+    }
+}
 
 impl Default for TableHash {
     fn default() -> Self {
@@ -76,6 +92,18 @@ mod tests {
         assert_eq!(hashes(1), first);
         assert!(hashes(2).iter().all(|h| !first.contains(h)));
         assert!(first[0] != first[1] && first[1] != first[2]);
+        // Large collections all have the same one, and it depends on the seed as well.
+        let two = || [(); 2].map(|()| TableHash::of_members().hash_one(b"key"));
+        let of_members = |seed| {
+            seed_hashes(seed);
+            two()
+        };
+        let [one, other] = of_members(1);
+        assert!(one == other && of_members(1) == [one; 2] && of_members(2) != [one; 2]);
+        assert!(!hashes(1).contains(&one));
+        // Without a seed they have the same one, too.
+        let [one, other] = std::thread::spawn(two).join().unwrap();
+        assert_eq!(one, other);
         // A clone of a table has to find what the original stored.
         let hash = TableHash::default();
         assert_eq!(hash.clone().hash_one(b"key"), hash.hash_one(b"key"));

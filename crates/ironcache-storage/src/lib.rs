@@ -94,6 +94,7 @@ mod size;
 pub use size::allocated_size;
 
 use bytes::Bytes;
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 // ---------------------------------------------------------------------------
@@ -717,8 +718,8 @@ pub trait ListValue {
 /// [`fields`](HashValue::fields) / [`values`](HashValue::values)), HLEN
 /// ([`len`](HashValue::len)), HEXISTS ([`contains`](HashValue::contains)), HSTRLEN
 /// ([`strlen`](HashValue::strlen)), HINCRBY/HINCRBYFLOAT ([`get`](HashValue::get) +
-/// [`set`](HashValue::set) compose the read-modify-write), HRANDFIELD + HSCAN (over the
-/// fields that [`pairs`](HashValue::pairs) returns).
+/// [`set`](HashValue::set) compose the read-modify-write), HRANDFIELD
+/// ([`field_at`](HashValue::field_at)) and HSCAN ([`scan`](HashValue::scan)).
 ///
 /// A hash value is NEVER stored empty: when the last field is removed the store deletes
 /// the key (the empty-collection-deletes-key backstop), so an empty hash is never
@@ -761,32 +762,32 @@ pub trait HashValue {
         self.get(field).map_or(0, <[u8]>::len)
     }
 
-    /// All fields (HKEYS), in the hash's iteration order. The order matches
-    /// [`pairs`](HashValue::pairs) and is what HSCAN/HRANDFIELD index into.
+    /// All fields (HKEYS), in the order of [`pairs`](HashValue::pairs).
     fn fields(&self) -> Vec<Vec<u8>>;
 
     /// All values (HVALS), in the hash's iteration order (paired 1:1 with
     /// [`fields`](HashValue::fields)).
     fn values(&self) -> Vec<Vec<u8>>;
 
-    /// A copy of all `(field, value)` pairs (HGETALL / HSCAN / HRANDFIELD). A small hash has them in the
-    /// order in which they were added, and a large one in no particular order, which only changes when
-    /// a field is removed.
+    /// A copy of all `(field, value)` pairs (HGETALL). A small hash has them in the order in which they
+    /// were added, and a large one in no particular order.
     fn pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)>;
 
-    /// Whether the hash is in the small `listpack` encoding (vs the large `hashtable`
-    /// encoding). HSCAN uses this to match Redis's small-collection behavior: a
-    /// listpack-encoded hash is returned in ONE reply with cursor 0 (COUNT ignored),
-    /// while a hashtable-encoded hash paginates by COUNT (KEYSPACE.md + Redis
-    /// small-collection SCAN). This is the encoding name [`encoding`] would report,
-    /// surfaced as a cheap accessor so the command layer need not parse the encoding
-    /// string. Default `true` is the conservative small-collection answer (return all at
-    /// once) for any implementor that has not specialized it.
-    ///
-    /// [`encoding`]: crate::Encoding
-    fn is_listpack(&self) -> bool {
-        true
-    }
+    /// The field with this number and its value (HRANDFIELD). Each number below [`Self::len`] stands for
+    /// another field. Which one that is says nothing, and any change of the hash can change it. This
+    /// takes the same time for a hash of any size.
+    fn field_at(&self, place: usize) -> Option<(&[u8], &[u8])>;
+
+    /// Visit about `count` fields with their values, from `cursor` on (HSCAN). This returns where the
+    /// next step begins, or [`ScanCursor::START`] if nothing is left. A field that is there from the
+    /// first step to the last is visited at least once, whatever else changes meanwhile. A small hash
+    /// is visited as a whole.
+    fn scan(
+        &self,
+        cursor: ScanCursor,
+        count: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> ScanCursor;
 
     // --- Per-field TTL (HEXPIRE family, Redis 7.4, #408). The defaults model a hash type
     // that carries no field TTLs; the concrete hash value overrides them. ---
@@ -845,10 +846,9 @@ pub trait HashValue {
 /// The method set is designed to cover ALL the set commands: SADD
 /// ([`add`](SetValue::add)), SREM ([`remove`](SetValue::remove)), SISMEMBER/SMISMEMBER
 /// ([`contains`](SetValue::contains)), SCARD ([`len`](SetValue::len)), SMEMBERS /
-/// SINTER / SUNION / SDIFF / SSCAN ([`members`](SetValue::members) snapshot), SPOP /
-/// SRANDMEMBER (the caller indexes [`members`](SetValue::members) with Env-drawn
-/// indices, then SPOP calls [`remove`](SetValue::remove) on the chosen members), and
-/// SSCAN small-collection behavior ([`is_listpack`](SetValue::is_listpack)).
+/// SINTER / SUNION / SDIFF ([`members`](SetValue::members) snapshot), SRANDMEMBER
+/// ([`member_at`](SetValue::member_at)), SPOP (the same, and then
+/// [`remove_at`](SetValue::remove_at)), and SSCAN ([`scan`](SetValue::scan)).
 ///
 /// A set value is NEVER stored empty: when the last member is removed the store deletes
 /// the key (the empty-collection-deletes-key backstop), so an empty set is never
@@ -877,20 +877,22 @@ pub trait SetValue {
         self.len() == 0
     }
 
-    /// A copy of all members (SMEMBERS / SSCAN / SINTER / SUNION / SDIFF / SPOP / SRANDMEMBER). Whole
-    /// numbers (`intset`) are in order, and the members of a small set as they were added. A large set has
-    /// no particular order, and it only changes when a member is removed.
+    /// A copy of all members (SMEMBERS / SINTER / SUNION / SDIFF). Whole numbers (`intset`) are in order,
+    /// and the members of a small set as they were added. A large set has no particular order.
     fn members(&self) -> Vec<Vec<u8>>;
 
-    /// Whether the set is in a SMALL encoding (`intset` or `listpack`) vs the large
-    /// `hashtable` encoding. SSCAN uses this to match Redis's small-collection behavior:
-    /// a small (intset/listpack) set is returned in ONE reply with cursor 0 (COUNT
-    /// ignored), while a hashtable-encoded set paginates by COUNT (KEYSPACE.md + Redis
-    /// small-collection SCAN). Default `true` is the conservative small-collection answer
-    /// (return all at once) for any implementor that has not specialized it.
-    fn is_listpack(&self) -> bool {
-        true
-    }
+    /// The member with this number (SRANDMEMBER / SPOP). Each number below [`Self::len`] stands for
+    /// another member. Which one that is says nothing, and any change of the set can change it. This
+    /// takes the same time for a set of any size.
+    fn member_at(&self, place: usize) -> Option<Cow<'_, [u8]>>;
+
+    /// Remove the members with these numbers ([`Self::member_at`], SPOP), which are all different.
+    fn remove_at(&mut self, places: Vec<usize>);
+
+    /// Visit about `count` members, from `cursor` on (SSCAN). This returns where the next step begins, or
+    /// [`ScanCursor::START`] if nothing is left. A member that is there from the first step to the last is
+    /// visited at least once, whatever else changes meanwhile. A small set is visited as a whole.
+    fn scan(&self, cursor: ScanCursor, count: usize, visit: &mut dyn FnMut(&[u8])) -> ScanCursor;
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,7 +1190,7 @@ pub trait ZSetValue {
     /// (ZREMRANGEBYLEX). Returns the number removed.
     fn remove_range_by_lex(&mut self, min: &LexBound, max: &LexBound) -> usize;
 
-    /// All `(member, score)` pairs in `(score, member)` order (ZSCAN / aggregation source read).
+    /// All `(member, score)` pairs in `(score, member)` order (aggregation source read).
     fn members_with_scores(&self) -> Vec<(Vec<u8>, f64)>;
 
     /// The member with this number and its score (ZRANDMEMBER). Each number below [`Self::len`] stands
@@ -1196,14 +1198,16 @@ pub trait ZSetValue {
     /// This takes the same time for a zset of any size.
     fn member_at(&self, place: usize) -> Option<(&[u8], f64)>;
 
-    /// Whether the zset is in the small `listpack` encoding (vs the large `skiplist`
-    /// encoding). ZSCAN uses this to match Redis's small-collection behavior: a
-    /// listpack-encoded zset is returned in ONE reply with cursor 0 (COUNT ignored),
-    /// while a skiplist-encoded zset paginates by COUNT. Default `true` is the
-    /// conservative small-collection answer.
-    fn is_listpack(&self) -> bool {
-        true
-    }
+    /// Visit about `count` members with their scores, from `cursor` on (ZSCAN). This returns where the
+    /// next step begins, or [`ScanCursor::START`] if nothing is left. A member that is there from the
+    /// first step to the last is visited at least once, whatever else changes meanwhile. A small zset
+    /// is visited as a whole.
+    fn scan(
+        &self,
+        cursor: ScanCursor,
+        count: usize,
+        visit: &mut dyn FnMut(&[u8], f64),
+    ) -> ScanCursor;
 }
 
 /// A MUTABLE observation of an occupied entry inside a [`Store::rmw_mut`] closure
@@ -1975,8 +1979,9 @@ pub trait Watch {
 /// decimal number ([`Self::to_token`]) and sends it back with the next call. 0 is the beginning, and
 /// in a reply it says that nothing is left.
 ///
-/// What it means is up to whoever has made it. That is the store for a `SCAN` (KEYSPACE.md), except
-/// for [`Self::SHARD_BITS`] bits: they say on which shard the scan is ([`Self::on_shard`]).
+/// What it means is up to whoever has made it (KEYSPACE.md): the store for a `SCAN`, except for
+/// [`Self::SHARD_BITS`] bits, which say on which shard the scan is ([`Self::on_shard`]), and the
+/// collection for the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ScanCursor(pub u64);
 

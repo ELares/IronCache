@@ -80,7 +80,7 @@ large form, `members.rs` the table of members, `order.rs` the tree, `name.rs` a 
 
 - For each member 32 bytes for the row, about 10 for the index, and 13 to 25 for the
   tree, plus its name if that is longer than 22 bytes. A skip list and a hash table with
-  an allocation for each member take 102 bytes for the same (Redis, ADR-0048).
+  an allocation for each member take 110 to 124 bytes for the same (Redis, ADR-0048).
 - The set knows what it costs at any time, without counting its members (ADR-0034).
 
 ## Open questions

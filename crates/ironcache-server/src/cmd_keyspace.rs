@@ -21,14 +21,12 @@
 use crate::cmd_util::parse_i64;
 use crate::dispatch::ServerContext;
 use crate::glob::glob_match;
+use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, key_slot};
 use ironcache_storage::{DataType, Keyspace, MoveMode, MoveOutcome, ScanCursor, Store, UnixMillis};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
-
-/// The default COUNT hint for SCAN when none is given (Redis SCAN default is 10).
-const SCAN_DEFAULT_COUNT: usize = 10;
 
 /// Delete `key`, and record the event if it was there. Returns whether it was.
 pub(crate) fn remove_key<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> bool {
@@ -171,71 +169,33 @@ pub fn cmd_scan_part<S: Store + Keyspace>(
     let Some(cursor) = ScanCursor::from_token(&req.args[1]) else {
         return Value::error(ErrorReply::invalid_cursor());
     };
+    let options = match ScanOptions::parse(&req.args[2..], Scanned::Keys) {
+        Ok(options) => options,
+        Err(error) => return Value::error(error),
+    };
+    let type_filter = options
+        .type_name
+        .as_ref()
+        .map_or(TypeFilter::Any, |name| type_filter_from_name(name));
 
-    // Parse the option tail: MATCH <pattern>, COUNT <n>, TYPE <name>, in any order.
-    let mut pattern: Option<bytes::Bytes> = None;
-    let mut count: usize = SCAN_DEFAULT_COUNT;
-    let mut type_filter = TypeFilter::Any;
-    let mut i = 2;
-    while i < req.args.len() {
-        let opt = crate::cmd_util::ascii_upper(&req.args[i]);
-        match opt.as_slice() {
-            b"MATCH" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                pattern = Some(req.args[i + 1].clone());
-                i += 2;
-            }
-            b"COUNT" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                // COUNT must be a positive integer (Redis errors on <= 0 / non-int with
-                // the syntax error).
-                match parse_i64(&req.args[i + 1]) {
-                    Some(n) if n > 0 => count = n as usize,
-                    _ => return Value::error(ErrorReply::syntax_error()),
-                }
-                i += 2;
-            }
-            b"TYPE" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                // The TYPE filter is matched against the canonical type name. A
-                // recognized name becomes `Is(DataType)` (an exact type comparison); an
-                // unknown name becomes `MatchNothing` so it yields no keys (Redis does
-                // not error; it just yields no keys of that type).
-                type_filter = type_filter_from_name(&req.args[i + 1]);
-                i += 2;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    }
-
-    let mut left = count;
-    let (next, batch) = store.scan_step(db, cursor, count, now, |key, ty| {
+    let mut left = options.count;
+    let (next, batch) = store.scan_step(db, cursor, options.count, now, |key, ty| {
         left = left.saturating_sub(1);
         let type_ok = match type_filter {
             TypeFilter::Any => true,
             TypeFilter::Is(want) => ty == want,
             TypeFilter::MatchNothing => false,
         };
-        let match_ok = pattern.as_ref().is_none_or(|p| glob_match(p, key));
-        type_ok && match_ok
+        type_ok && options.matches(key)
     });
 
-    let keys: Vec<Value> = batch
-        .into_iter()
-        .map(|k| Value::bulk(k.into_vec()))
-        .collect();
+    let keys = batch.into_iter().map(|key| Value::bulk(key.into_vec()));
     // The reply: [next_cursor_bulkstring, [key bulkstrings...], left].
-    Value::Array(Some(vec![
-        Value::bulk(next.to_token().into_bytes()),
-        Value::Array(Some(keys)),
-        Value::Integer(left as i64),
-    ]))
+    let mut reply = scan_reply(next, keys.collect());
+    if let Value::Array(Some(parts)) = &mut reply {
+        parts.push(Value::Integer(left as i64));
+    }
+    reply
 }
 
 /// The SCAN `TYPE` filter state. A dedicated enum (rather than overloading a real
