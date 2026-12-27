@@ -107,6 +107,13 @@ pub trait RaftStorage {
     /// enough, since everything in a snapshot is committed.
     fn set_cluster(&mut self, cluster: u64);
 
+    /// Whether this may be only a part of what the node has confirmed: it has lost the rest, and nobody has told it
+    /// everything again yet ([`RaftNode::is_whole`](crate::RaftNode::is_whole)). The part alone looks like any other log.
+    fn is_partial(&self) -> bool;
+
+    /// Persist whether that is so.
+    fn set_partial(&mut self, is_partial: bool);
+
     /// Drop every log entry with `entry.index <= index` (Raft section 7 log
     /// compaction). After compaction the log STARTS just above `index`; the dropped
     /// prefix's prev-log consistency is answered by the snapshot's
@@ -173,6 +180,8 @@ pub struct MemStorage {
     snap_members: Option<Members>,
     /// The cluster that this node is certain to belong to.
     cluster: Option<u64>,
+    /// Whether something may be missing.
+    is_partial: bool,
 }
 
 impl MemStorage {
@@ -342,6 +351,14 @@ impl RaftStorage for MemStorage {
 
     fn set_cluster(&mut self, cluster: u64) {
         self.cluster = Some(cluster);
+    }
+
+    fn is_partial(&self) -> bool {
+        self.is_partial
+    }
+
+    fn set_partial(&mut self, is_partial: bool) {
+        self.is_partial = is_partial;
     }
 
     fn compact_to(&mut self, index: u64) {

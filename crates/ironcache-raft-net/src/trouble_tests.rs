@@ -156,6 +156,12 @@ impl RaftStorage for Disk {
     fn set_cluster(&mut self, cluster: u64) {
         self.write(|disk| disk.set_cluster(cluster));
     }
+    fn is_partial(&self) -> bool {
+        self.has.is_partial()
+    }
+    fn set_partial(&mut self, is_partial: bool) {
+        self.write(|disk| disk.set_partial(is_partial));
+    }
     fn compact_to(&mut self, index: u64) {
         self.write(|disk| disk.compact_to(index));
     }
@@ -392,14 +398,8 @@ impl Made {
     }
 
     /// The process of this node ends, and there is another one with the same disk.
-    ///
-    /// If it had lost everything before and has not got back all of it, it loses it again.
     fn starts_again(&mut self, id: NodeId) {
-        let has = if self.blank.contains_key(&id) {
-            MemStorage::new()
-        } else {
-            self.nodes[&id].storage().has.clone()
-        };
+        let has = self.nodes[&id].storage().has.clone();
         self.start(id, has);
     }
 
@@ -531,9 +531,19 @@ impl Made {
             return self.starts_again(id);
         }
         assert_eq!(node.contradicted_by(), None, "nobody forgets anything");
-        let has = node.reached().log;
+        let (has, is_whole) = (node.reached().log, node.is_whole());
         if self.blank.get(&id).is_some_and(|all| has >= *all) {
             self.blank.remove(&id);
+        }
+        // It has got back a part of its log. If it took that for everything after a restart, it could help somebody to lead the
+        // others who lacks the rest.
+        let is_partial = !is_whole && has != LogEnd::default();
+        if is_partial && self.has_trouble && self.one_in(8) {
+            for leader in self.leaders() {
+                let until = self.now + self.at_most(5000);
+                self.still.insert(leader, until);
+            }
+            return self.starts_again(id);
         }
         for op in out.timer_ops {
             let (timer, after) = match op {
@@ -782,7 +792,8 @@ impl Made {
         let voters = self.nodes[&last].voters();
         assert!(are_gone || !voters.contains(&last), "they only need votes");
         let cluster = self.nodes[&last].members().cluster;
-        while self.nodes[&last].members().cluster == cluster {
+        let has_begun = |node: &Node| node.members().cluster != cluster && node.is_whole();
+        while !has_begun(&self.nodes[&last]) {
             // It may go down in the middle of it.
             let writes = self.random.gen_below(12);
             self.nodes[&last].storage().writes.set(writes);

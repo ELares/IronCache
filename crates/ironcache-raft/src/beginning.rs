@@ -39,8 +39,8 @@ impl Reached {
     }
 }
 
-/// What a node goes by as long as it may have forgotten something: there was nothing on its disk when it was started, and
-/// nobody has told it everything yet.
+/// What a node goes by as long as it may have forgotten something: there was nothing in its log when it was started, and
+/// nobody has told it everything yet, not even if it was started once more since then.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Blank {
     /// Whatever it has confirmed before that, somebody still has it in a log that goes on until here. If not, it is lost
@@ -53,7 +53,7 @@ pub(crate) struct Blank {
 impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// Whether this node has everything in its log that it has ever confirmed.
     ///
-    /// If there was nothing on its disk when it was started, it can't tell: maybe it is new, or maybe it was there before.
+    /// If there was nothing in it when the node was started, it can't tell: maybe it is new, or maybe it was there before.
     /// Then it has everything once somebody who leads the others has told it all that there is. A snapshot is not enough for
     /// that, because the rest of the log comes only after it.
     #[must_use]
@@ -61,10 +61,35 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         self.blank.is_none()
     }
 
+    /// The node is just starting. Its disk says whether something may be missing.
+    ///
+    /// If it does not even know who the members are, there is nothing in its log. Then it writes down that something may be
+    /// missing, before anything else. It may be started again when it has got a part of the log, and nobody could tell by
+    /// that part.
+    pub(crate) fn note_what_is_there(&mut self) {
+        let was_partial = self.storage.is_partial();
+        // If there is nothing, but the members were given to this node, it is meant to begin a cluster with them.
+        let is_partial =
+            !self.members.are_known() || (was_partial && self.log_end() != LogEnd::default());
+        if is_partial != was_partial {
+            self.storage.set_partial(is_partial);
+        }
+        self.blank = is_partial.then(Blank::default);
+    }
+
+    /// From now on there is nothing missing any more.
+    pub(crate) fn becomes_whole(&mut self) {
+        if self.blank.take().is_some() {
+            self.storage.set_partial(false);
+        }
+    }
+
     /// A leader has sent all that it has from some place on, and it goes well with what was here before that.
     pub(crate) fn note_everything(&mut self) {
         let end = self.log_end();
-        self.blank = self.blank.filter(|blank| end < blank.least);
+        if self.blank.is_some_and(|blank| end >= blank.least) {
+            self.becomes_whole();
+        }
     }
 
     /// Whether this node votes for somebody whose log ends there. (Section 5.4.1: that one has to know as much as this node,
@@ -144,12 +169,14 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             self.members = Members::of(voters);
             self.config_baseline = self.members.clone();
         }
-        let blank = Blank {
+        self.blank = Some(Blank {
             least: others.log,
             has_vote: true,
-        };
+        });
         // If the others have nothing, nobody knows any more than this node.
-        self.blank = Some(blank).filter(|blank| blank.least != LogEnd::default());
+        if others.log == LogEnd::default() {
+            self.becomes_whole();
+        }
         true
     }
 
