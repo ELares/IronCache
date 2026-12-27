@@ -96,7 +96,8 @@ mechanics (#75).
   3. It is none of them. Then it waits until somebody lets it in.
 - Until a leader has sent it the whole log, a node like this has no vote of its own (`RaftNode::is_whole`), except in the
   second case. It may have voted for somebody before, and confirmed something, without knowing it now. For the same reason it
-  takes nothing from a leader before most of those with a vote have said in which term they are.
+  takes nothing from a leader before most of those with a vote have said in which term they are. That something may be
+  missing is in its log, too (`RaftStorage::is_partial`), so a restart in between does not change anything about that.
 - With `cluster_raft_joining`, a node never begins a cluster. It asks the others all the same.
 - A new node is let in with `CLUSTER MEET`, which names no more than an address. Whoever gets the command asks the node that
   listens for the others there (`RAFTWHO`, `crates/ironcache-raft-net/src/who.rs`) for its id, for its cluster, and whether

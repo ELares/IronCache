@@ -16,7 +16,7 @@
 //! The on-disk file is the SOURCE OF TRUTH across restarts; an in-memory mirror (the
 //! same `(term, vote, Vec<LogEntry>)` shape as [`MemStorage`]) serves every READ so the
 //! hot path never touches the disk. Each persistent mutation appends exactly one record
-//! and is mirrored in memory. The five record kinds map one-to-one to the mutating
+//! and is mirrored in memory. The six record kinds map one-to-one to the mutating
 //! [`RaftStorage`] methods:
 //!
 //! - [`SetTerm`](Record::SetTerm) from [`set_current_term`](RaftStorage::set_current_term)
@@ -25,6 +25,7 @@
 //!   [`append_entries`](RaftStorage::append_entries) (one record for all of them)
 //! - [`Truncate`](Record::Truncate) from [`truncate_from`](RaftStorage::truncate_from)
 //! - [`SetCluster`](Record::SetCluster) from [`set_cluster`](RaftStorage::set_cluster)
+//! - [`SetPartial`](Record::SetPartial) from [`set_partial`](RaftStorage::set_partial)
 //!
 //! A log is never rewritten in place: a `truncate_from` is itself an APPENDED record
 //! (it shrinks the mirror's `Vec`, but the file only grows), so the file is strictly
@@ -81,6 +82,7 @@ const REC_SET_VOTE: u8 = 2;
 const REC_APPEND: u8 = 3;
 const REC_TRUNCATE: u8 = 4;
 const REC_SET_CLUSTER: u8 = 5;
+const REC_SET_PARTIAL: u8 = 6;
 
 // The fixed frame header: a u32 body length followed by a u32 CRC of the body.
 const FRAME_HEADER_LEN: usize = 8;
@@ -137,6 +139,8 @@ enum Record {
     Truncate(u64),
     /// `set_cluster(cluster)`: the node is certain now that it belongs to this cluster.
     SetCluster(u64),
+    /// `set_partial(is_partial)`: whether something may be missing here that the node has confirmed.
+    SetPartial(bool),
 }
 
 /// Encode a record's BODY (the bytes the frame's length + CRC cover): a kind byte then
@@ -172,6 +176,10 @@ fn encode_body(record: &Record) -> Vec<u8> {
         Record::SetCluster(cluster) => {
             out.push(REC_SET_CLUSTER);
             put_u64(&mut out, *cluster);
+        }
+        Record::SetPartial(is_partial) => {
+            out.push(REC_SET_PARTIAL);
+            out.push(u8::from(*is_partial));
         }
     }
     out
@@ -224,6 +232,7 @@ fn decode_body(body: &[u8]) -> Option<Record> {
         }
         REC_TRUNCATE => Record::Truncate(cur.u64()?),
         REC_SET_CLUSTER => Record::SetCluster(cur.u64()?),
+        REC_SET_PARTIAL => Record::SetPartial(cur.bool()?),
         _ => return None,
     };
     if cur.at_end() { Some(record) } else { None }
@@ -243,6 +252,8 @@ struct Mirror {
     voted_for: Option<NodeId>,
     /// The cluster that this node is certain to belong to, unless the snapshot says it.
     cluster: Option<u64>,
+    /// Whether something may be missing.
+    is_partial: bool,
     log: Vec<LogEntry>,
     /// The 1-based index of `log[0]` once a compaction has dropped a prefix (Raft
     /// section 7), mirroring [`MemStorage`](ironcache_raft::MemStorage)'s `log_start`.
@@ -293,6 +304,7 @@ impl Mirror {
             Record::SetTerm(term) => self.current_term = term,
             Record::SetVote(vote) => self.voted_for = vote,
             Record::SetCluster(cluster) => self.cluster = Some(cluster),
+            Record::SetPartial(is_partial) => self.is_partial = is_partial,
             // FIX 1 (snapshot-aware replay): DROP an entry that is BELOW the compacted
             // start. After `save_snapshot` writes the `.snap` sidecar at index K but BEFORE
             // `compact_log_to` physically rewrites the log, a crash leaves the sidecar PLUS
@@ -501,8 +513,8 @@ impl FileStorage {
 
     /// Compact the log to `index` (Raft section 7): drop every entry with index `<=
     /// index` from the mirror, then PHYSICALLY REWRITE the on-disk log so it holds only
-    /// the surviving suffix (plus the term, the vote and the cluster, re-stated as records so a fresh
-    /// reopen recovers them). The rewrite goes through a `.tmp` + atomic rename, so a crash
+    /// the surviving suffix (plus everything else that the mirror knows, re-stated as records so a fresh
+    /// reopen recovers it). The rewrite goes through a `.tmp` + atomic rename, so a crash
     /// leaves either the pre-compaction log or the compacted one. On reopen the snapshot
     /// sidecar supplies `log_start`, so the rewritten suffix lines up just above
     /// `last_included_index`. An `index` below the current start (a stale / duplicate
@@ -519,8 +531,8 @@ impl FileStorage {
         self.mirror.log.drain(..drop);
         self.mirror.log_start = index + 1;
 
-        // Rebuild the on-disk log from the surviving mirror state: term, vote, cluster, then the
-        // surviving entries. This is the ONE place the append-only file is rewritten; it
+        // Rebuild the on-disk log from the surviving mirror state: everything but the entries, then the
+        // surviving ones. This is the ONE place the append-only file is rewritten; it
         // is safe because the snapshot already holds the dropped prefix and the rewrite
         // is atomic (tmp + rename).
         let mut records = vec![
@@ -528,6 +540,9 @@ impl FileStorage {
             Record::SetVote(self.mirror.voted_for),
         ];
         records.extend(self.mirror.cluster.map(Record::SetCluster));
+        if self.mirror.is_partial {
+            records.push(Record::SetPartial(true));
+        }
         if !self.mirror.log.is_empty() {
             records.push(Record::Append(self.mirror.log.clone()));
         }
@@ -887,6 +902,15 @@ impl RaftStorage for FileStorage {
             .expect("FileStorage: fsync the number of the cluster to stable storage");
     }
 
+    fn is_partial(&self) -> bool {
+        self.mirror.is_partial
+    }
+
+    fn set_partial(&mut self, is_partial: bool) {
+        self.append_record(Record::SetPartial(is_partial))
+            .expect("FileStorage: fsync whether something is missing to stable storage");
+    }
+
     fn compact_to(&mut self, index: u64) {
         self.compact_log_to(index)
             .expect("FileStorage: rewrite compacted log to stable storage");
@@ -1009,6 +1033,8 @@ mod tests {
             ]),
             Record::Truncate(2),
             Record::SetCluster(99),
+            Record::SetPartial(false),
+            Record::SetPartial(true),
         ];
         let mut buf = Vec::new();
         for r in &records {
@@ -1021,6 +1047,7 @@ mod tests {
         assert_eq!(mirror.current_term, 42);
         assert_eq!(mirror.voted_for, None);
         assert_eq!(mirror.cluster, Some(99));
+        assert!(mirror.is_partial);
         assert_eq!(mirror.log.len(), 1);
         assert_eq!(mirror.log[0].index, 1);
     }
@@ -1402,7 +1429,7 @@ mod tests {
         }
 
         let mut content = right.clone();
-        content.extend(frame(&[REC_SET_CLUSTER + 1, 0]));
+        content.extend(frame(&[REC_SET_PARTIAL + 1, 0]));
         std::fs::write(&path, content).unwrap();
         let expected = format!("it has a record of a later version at byte {}", right.len());
         assert_eq!(why_not(&path), expected);
@@ -1437,13 +1464,14 @@ mod tests {
         let mut writes = vec![(0, knows.clone())];
         for _ in 0..20 {
             let next = knows.log.len() as u64 + 1;
-            let record = match random.gen_below(7) {
+            let record = match random.gen_below(8) {
                 0 => Record::SetTerm(knows.current_term + 1),
                 1 => Record::SetVote(Some(NodeId(random.next_u64()))),
                 2 => Record::Truncate(1 + random.gen_below(next)),
                 3 => Record::SetCluster(random.next_u64()),
+                4 => Record::SetPartial(!knows.is_partial),
                 kind => {
-                    let count = 1 + random.gen_below([1, 1, 12][kind as usize - 4]);
+                    let count = 1 + random.gen_below([1, 1, 12][kind as usize - 5]);
                     let mut one = |index| {
                         let mut some = vec![0; random.gen_below(2000) as usize];
                         let payload = match random.gen_below(5) {
@@ -1695,6 +1723,36 @@ mod tests {
         assert_eq!(s.entries_from(4), tail, "the surviving tail recovers");
         assert_eq!(s.last_log_index(), 5);
 
+        cleanup(&path);
+    }
+
+    /// Whatever comes into the log, and goes out of it, does not change anything about that.
+    #[test]
+    fn a_node_still_knows_after_a_restart_whether_something_is_missing() {
+        let path = fresh_path("a_node_still_knows_after_a_restart_whether_something_is_missing");
+        let mut storage = FileStorage::open(&path).unwrap();
+        assert!(!storage.is_partial());
+        let mut entries = sample_entries().into_iter();
+        for is_partial in [true, false] {
+            storage.set_partial(is_partial);
+            for _ in 0..2 {
+                storage = FileStorage::open(&path).unwrap();
+                assert_eq!(storage.is_partial(), is_partial);
+                let Some(entry) = entries.next() else {
+                    continue;
+                };
+                storage.set_current_term(entry.term);
+                let meta = SnapshotMeta {
+                    last_included_index: entry.index,
+                    last_included_term: entry.term,
+                };
+                storage.append(entry);
+                storage.save_snapshot(meta, &members(&[1, 2], &[]), b"state");
+                storage.compact_to(meta.last_included_index);
+                assert_eq!(storage.is_partial(), is_partial);
+            }
+        }
+        assert_eq!(storage.log_start_index(), 4);
         cleanup(&path);
     }
 

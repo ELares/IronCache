@@ -503,6 +503,9 @@ indexed below with the file that emits them. Message text is verbatim.
   are there` (fields `node`, `why`) / WARN `raft: there is a cluster already, and this node does not belong to it. It waits
   until the cluster lets it in (CLUSTER MEET)` (fields `node`, `cluster`) / INFO `raft: this node waits until a cluster lets
   it in (CLUSTER MEET)` -> [A node with nothing in its log waits](#a-node-with-nothing-in-its-log-waits).
+- WARN `raft: this node has lost its log, or a part of it, and the rest does not name any other node. It waits until it hears
+  from one. If there is none any more, CLUSTER RECOVER lets it go on alone` -> start the others, or see
+  [Lost raft quorum](#lost-raft-quorum-no-leader), step 7.
 - INFO `raft: all nodes in the configuration of this one are there, and have nothing in their logs, so the cluster begins`
   -> once in the life of a cluster, on each of its first nodes.
 - INFO `raft: this node has lost its log, or a part of it, and nobody leads the others. It votes only for those who know
@@ -823,7 +826,8 @@ recognized`, its `CLUSTER INFO` says `cluster_raft_id:none`, and its log says wh
 4. After `raft: there is a cluster already, and this node does not belong to it`, or `raft: this node waits until a cluster
    lets it in`, send `CLUSTER MEET <host> <port>` to any node of the cluster (DEPLOY.md, "Scale-out").
 5. A member that has lost its disk only has to be started again. Its `cluster_topology` may be out of date, as long as one of
-   the nodes in it is still there: that one names the others.
+   the nodes in it is still there: that one names the others. If it goes down before it has got everything back, it knows
+   that after the next start, and asks the others again.
 
 ### A node of another cluster
 Symptom: a raft-mode node logs `raft cluster-bus: a node of another cluster sends messages to this one,

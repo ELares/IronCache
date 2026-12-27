@@ -131,3 +131,26 @@ So a file that is out of date does no harm any more, as long as one of the nodes
 there. Two things are still true. A node whose file names no others begins a cluster of its own if it
 has lost its disk. And if most of those with a vote have forgotten something, and somebody without a
 vote knows the most, nobody can lead them. Then `CLUSTER RECOVER` has to go on with that one.
+
+## Amendment (2026-12-26): a node writes down that something is missing
+
+By this record, a node knew only as long as it ran that it had not got everything back yet. If it was
+started again at that moment, it took the part that it had for everything, and had a vote. A leader
+sends its log in two steps, first a snapshot and then what comes after it, so there is such a moment.
+
+In a test with three real nodes, two of them had lost their logs. They had got back 101 of 133
+entries when all three went down. When only these two were started again, they elected one of
+themselves, and a slot that had moved belonged to its old owner again. In a simulation in which
+nodes often went down at that moment, 20 of 7,000 clusters decided something twice.
+
+Now this is in the log of the node.
+
+- If there is nothing in its log when it is started, a node writes down that something may be missing,
+  before it writes anything else. It takes that back as soon as it has everything by the rules above.
+- If it is started again before that, it asks the others again, whatever it has by then, and has no
+  vote until they have answered. What is in its own log counts like the answer of another node.
+- If that does not name any other node, it waits until it hears from one. Whoever has sent it this part
+  has more, but may have joined only later. Only `CLUSTER RECOVER` makes the node go on alone.
+
+With this, none of 14,000 such clusters decided anything twice, and the two real nodes waited for the
+third one. The last of the consequences above is not true any more.

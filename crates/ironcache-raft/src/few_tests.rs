@@ -804,6 +804,49 @@ fn a_node_has_no_vote_before_it_has_everything() {
     assert!(few.node(3).pre_votes.is_some());
 }
 
+/// What it has got so far looks like any other log.
+#[test]
+fn a_node_still_knows_after_a_restart_that_something_is_missing() {
+    let again = |few: &mut Few| {
+        let storage = few.node(3).storage().clone();
+        // Now that its log says who the members are, its configuration does not matter.
+        few.nodes.insert(NodeId(3), started(3, &[3, 7], storage));
+        few.wait(PATIENCE);
+        few.node(3).is_whole()
+    };
+    let mut few = Few::new([started(3, &[], MemStorage::new())]);
+    few.hears(3, 1, first_part()).unwrap();
+    assert!(!again(&mut few));
+    assert_eq!(few.node(3).reached().log, end(5, 4));
+    assert_eq!(few.node(3).members(), &members(9, &[1, 2, 3], &[]));
+    assert!(!votes(&mut few, end(9, 100)));
+    few.goes_off(3, ELECTION_TIMEOUT);
+    assert_eq!(few.node(3).pre_votes, None);
+
+    // It has asked the others. That does not last any longer than the node.
+    let others = Reached {
+        term: 6,
+        log: end(5, 9),
+    };
+    let node = few.node(3);
+    assert!(node.begin_with([].into(), others, &mut ZeroRng, &mut Effects::new()));
+    assert!(votes(&mut few, end(5, 9)));
+    assert!(!again(&mut few));
+    assert!(!votes(&mut few, end(5, 9)));
+
+    // It has the vote that it has given somebody since then, so the leader has to come later.
+    let term = few.node(3).current_term();
+    let mut all = tells(5, 9);
+    if let RaftMsg::AppendEntries { term: its, .. } = &mut all {
+        *its = term;
+    }
+    few.hears(3, 1, all).unwrap();
+    assert!(few.node(3).is_whole());
+    assert!(again(&mut few));
+    assert!(!votes(&mut few, end(5, 8)));
+    assert!(votes(&mut few, end(5, 9)));
+}
+
 /// Before it asked the others, it may have helped to elect somebody whom the leader before has not heard of yet. And what
 /// comes from a leader may have been on its way for so long that there is more by now.
 #[test]
@@ -896,6 +939,7 @@ fn a_node_that_has_heard_from_all_others_votes_for_those_who_know_enough() {
     let mut few = new();
     assert!(begins(&mut few, 0, end(0, 0)));
     assert!(few.node(3).is_whole());
+    assert!(!few.node(3).storage().is_partial());
     assert!(!begins(&mut few, 0, end(0, 0)));
     assert!(votes(&mut few, end(0, 0)));
 }
@@ -909,6 +953,7 @@ fn whoever_leads_has_everything() {
     let (now, mut out) = (few.now, Effects::new());
     assert!(few.node(3).go_on_alone(now, &mut ZeroRng, &mut out));
     assert!(few.node(3).is_whole());
+    assert!(!few.node(3).storage().is_partial());
 
     let mut few = Few::new([
         started(1, &[1, 2, 3], MemStorage::new()),
@@ -927,4 +972,18 @@ fn whoever_leads_has_everything() {
     few.goes_off(3, ELECTION_TIMEOUT);
     assert_eq!(few.view().0, [3]);
     assert!(few.node(3).is_whole());
+    assert!(!few.node(3).storage().is_partial());
+}
+
+/// Its configuration named others, but they were never there. Then somebody has taken them out.
+#[test]
+fn a_node_can_begin_alone_after_it_has_waited_for_others() {
+    let storage = started(3, &[], MemStorage::new()).storage().clone();
+    assert!(storage.is_partial());
+    let mut few = Few::new([started(3, &[3], storage)]);
+    assert!(few.node(3).is_whole());
+    few.goes_off(3, ELECTION_TIMEOUT);
+    assert_eq!(few.view().0, [3]);
+    let storage = few.node(3).storage().clone();
+    assert!(started(3, &[], storage).is_whole());
 }

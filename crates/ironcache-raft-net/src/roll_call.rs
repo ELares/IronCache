@@ -32,7 +32,8 @@
 //! are. Then at least one of them has heard of the latest leader ([`RollCall::listens_to`]).
 //!
 //! It goes on asking until somebody has told it everything ([`RaftNode::is_whole`]). A snapshot alone is only a part of
-//! that, and whoever has sent it may be gone before the rest is there.
+//! that, and whoever has sent it may be gone before the rest is there. That something is missing is on its disk
+//! ([`RaftStorage::is_partial`]). So if it is started again with such a part, it asks the others again.
 //!
 //! The answers come through the inbox of the node like everything else, so its loop never waits for them.
 
@@ -123,6 +124,8 @@ enum Obstacle {
     IsNoMember(NodeId),
     /// The node belongs to a cluster, but it has no vote there.
     HasNoVote,
+    /// It has a part of the log, and that names nobody else. The rest may.
+    KnowsNobodyElse,
     /// Nobody knows of a cluster, and the node does not begin one.
     KnowsNobody,
 }
@@ -139,7 +142,7 @@ impl RollCall {
         M: StateMachine,
     {
         nodes.insert(raft.id());
-        RollCall {
+        let mut call = RollCall {
             me: raft.id(),
             nodes,
             may_begin,
@@ -152,7 +155,9 @@ impl RollCall {
             together: None,
             has_begun: false,
             trouble: Trouble::default(),
-        }
+        };
+        call.note_own(raft);
+        call
     }
 
     /// The nodes that this one would begin a cluster with.
@@ -309,8 +314,8 @@ impl RollCall {
             raft.hears_of(who.reached, rng, out);
             self.note(node, who.clone());
         }
-        // What this node has heard from a leader meanwhile counts as well.
-        self.note(self.me, Who::new("", 0, raft, None, |_| None));
+        // It may have heard something from a leader meanwhile.
+        self.note_own(raft);
         self.answers.insert(node, Some(answer));
         if !self.is_over() {
             return None;
@@ -320,6 +325,11 @@ impl RollCall {
         // If it takes part already, there may be nothing new in this.
         let is_new = raft.begin_with(all.voters, all.reached, rng, out);
         is_new.then_some(all.reached)
+    }
+
+    /// What is in the log of this node counts as well.
+    fn note_own<S: RaftStorage, M: StateMachine>(&mut self, raft: &RaftNode<S, M>) {
+        self.note(self.me, Who::new("", 0, raft, None, |_| None));
     }
 
     fn note(&mut self, node: NodeId, who: Who) {
@@ -386,6 +396,9 @@ impl RollCall {
         // Whoever writes to this node may know more than all others.
         needed.extend(self.unheard.keys());
         needed.remove(&self.me);
+        if needed.is_empty() {
+            return Err(Obstacle::KnowsNobodyElse);
+        }
 
         let is_new = most.is_none();
         let mut reached = match most {
@@ -482,8 +495,17 @@ impl RollCall {
                     );
                 }
             }
+            Err(Obstacle::KnowsNobodyElse) if self.takes_long(now) => {
+                if self.trouble.note("knows nobody else") {
+                    tracing::warn!(
+                        "raft: this node has lost its log, or a part of it, and the rest does not name any other node. It \
+                         waits until it hears from one. If there is none any more, CLUSTER RECOVER lets it go on alone \
+                         (docs/RUNBOOK.md, \"Lost raft quorum\")"
+                    );
+                }
+            }
             // The others are still starting, or it is only the word of the leader that is missing.
-            Ok(_) | Err(Obstacle::Node(..) | Obstacle::HasNoVote) => {}
+            Ok(_) | Err(Obstacle::Node(..) | Obstacle::HasNoVote | Obstacle::KnowsNobodyElse) => {}
         }
     }
 }
@@ -503,7 +525,8 @@ where
     S: RaftStorage,
     M: StateMachine,
 {
-    /// If there is nothing in the log of this node, it asks the others before it does anything else.
+    /// If there is nothing in the log of this node, or something may be missing there, it asks the others before it does
+    /// anything else.
     ///
     /// Its configuration names these `nodes`. If there is no cluster yet, and it `may_begin` one, it begins it with them.
     /// Otherwise it waits until a cluster lets it in.
@@ -652,7 +675,15 @@ mod tests {
     impl Asking {
         /// The configuration names these nodes.
         fn new(nodes: impl IntoIterator<Item = u64>, may_begin: bool) -> Self {
-            let storage = MemStorage::new();
+            Self::with(MemStorage::new(), nodes, may_begin)
+        }
+
+        /// This is on its disk.
+        fn with(
+            storage: MemStorage,
+            nodes: impl IntoIterator<Item = u64>,
+            may_begin: bool,
+        ) -> Self {
             let raft = RaftNode::new(NodeId(1), BTreeSet::new(), storage, RaftConfig::default());
             let nodes = nodes.into_iter().map(NodeId).collect();
             Asking {
@@ -1144,6 +1175,36 @@ mod tests {
         assert_eq!(node.who_and_why(), (4, silence()));
         let who = Who::new("", 0, &node.raft, Some(&node.call), |_| None);
         assert_eq!(who.heard_from, None);
+
+        // After a restart it knows from the beginning whom to ask, whatever its configuration says.
+        let storage = node.raft.storage().clone();
+        let mut node = Asking::with(storage, [3], true);
+        assert!(!node.raft.is_whole());
+        assert_eq!(node.asks(), [2, 3, 4]);
+    }
+
+    /// It has got the beginning of the log from somebody who has joined later than that. Then it was started again.
+    #[test]
+    fn a_node_does_not_go_on_alone_because_of_an_old_part_of_the_log() {
+        let mut node = Asking::new([1, 2], true);
+        let (mut random, mut out) = (SplitMix64::new(7), Effects::new());
+        let part = first_part(6, [1]);
+        node.raft
+            .on_message(node.now, &mut random, NodeId(2), part, &mut out);
+        let mut node = Asking::with(node.raft.storage().clone(), [1, 3], true);
+        let has_nothing = || [(3, blank(1))];
+        for _ in 0..3 {
+            assert_eq!(node.round(has_nothing()), Next::Wait);
+            assert_eq!(node.obstacle(), Obstacle::KnowsNobodyElse);
+            node.wait(node.call.patience);
+        }
+        assert!(!node.call.has_to_be_let_in());
+
+        assert!(!node.listens_to(2));
+        let leader = || (2, member((5, 9), [1, 2]));
+        let all = || [leader(), (3, blank(1))];
+        assert_eq!(node.round(all()), Next::AskAgain);
+        assert!(node.listens_to(2));
     }
 
     /// The one who knows the most was removed from the cluster, and that is the last entry in its log.
@@ -1293,8 +1354,9 @@ mod tests {
     fn a_node_asks_until_it_has_everything() {
         run(async {
             let now_there: BTreeSet<_> = [1, 2, 3, 4, 5].map(NodeId).into();
-            let begins = || {
-                let (raft, env) = (Asking::new(OURS, true).raft, SystemEnv::new());
+            let begins = |storage| {
+                let raft = Asking::with(storage, OURS, true).raft;
+                let env = SystemEnv::new();
                 let (mut node, _) =
                     RaftClusterBusNode::new(raft, env, TokioRuntime::new(), BTreeMap::new());
                 assert_eq!(node.who(), None);
@@ -1322,7 +1384,7 @@ mod tests {
                 envelope: Envelope::default(),
             };
 
-            let mut node = begins();
+            let mut node = begins(MemStorage::new());
             let who = node.who().unwrap();
             assert!(!who.is_waiting && !who.is_whole);
             assert_eq!(names(&who), OURS.map(NodeId).into());
@@ -1359,6 +1421,13 @@ mod tests {
                 entries: vec![entry],
                 leader_commit: 4,
             };
+            // If it is started again, it still has a part of the log, and asks the others again before it takes the rest.
+            let mut again = begins(node.raft.storage().clone());
+            let who = again.who().unwrap();
+            assert_eq!(who.reached, reached(5, 3));
+            assert!(!who.is_waiting && !who.is_whole && names(&who) == now_there);
+            assert!(!hears(&mut again, from_the_leader(rest.clone())));
+
             assert!(hears(&mut node, from_the_leader(rest)));
             let who = node.who().unwrap();
             assert!(who.is_whole && names(&who) == now_there);
@@ -1369,7 +1438,7 @@ mod tests {
             assert!(node.roll_call.is_none());
 
             // These are the first nodes of a new cluster.
-            let mut node = begins();
+            let mut node = begins(MemStorage::new());
             assert_ne!(node.who().unwrap().life, who.life);
             for from in [2, 3, 2, 3] {
                 assert!(node.roll_call.is_some());

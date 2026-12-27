@@ -375,9 +375,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // no `ConfigChange` entries this is exactly `config_baseline`, so the default /
         // static-membership path keeps `voters` == the constructor argument byte-for-byte.
         node.recompute_config_from_log();
-        if !node.members.are_known() {
-            node.blank = Some(Blank::default());
-        }
+        node.note_what_is_there();
         node
     }
 
@@ -1460,7 +1458,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // routed here proposes locally rather than chaining. A record only.
         self.leader_id = Some(self.id);
         self.contradicted_by = None;
-        self.blank = None;
+        self.becomes_whole();
         out.cancel_timer(ELECTION_TIMEOUT);
 
         // Initialize leader replication state for every peer (Figure 2, "Leaders":
