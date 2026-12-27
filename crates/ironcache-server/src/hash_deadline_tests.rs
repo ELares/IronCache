@@ -212,6 +212,13 @@ fn a_replica_hides_a_field_whose_time_is_up_and_keeps_it() {
     ] {
         assert_eq!(server.ask(command), answer, "{command}");
     }
+    // At random only the others come up, and both of them.
+    let all = server.ask("HRANDFIELD h 9");
+    assert!(["[b c]", "[c b]"].contains(&all.as_str()), "{all}");
+    let many = server.ask("HRANDFIELD h -50");
+    let times = |name| many.matches(name).count();
+    assert!((10..40).contains(&times('b')), "{many}");
+    assert_eq!(times('b') + times('c'), 50, "{many}");
     // It goes when the primary says so. As long as its time was not up, it was there: it still is.
     server.now -= 11;
     assert_eq!(server.ask("HGET h a"), "5");

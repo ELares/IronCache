@@ -58,3 +58,40 @@ the table itself has: by what their hashes begin with.**
   The order of `HGETALL` and `SMEMBERS` shows the same.
 - With the fallback index (`hashbrown-index`), which has no segments, a step goes through a whole table.
 - `HSCAN`, `SSCAN` and `ZSCAN` still sort all members of a large collection for every step.
+
+## Amendment (2026-12-27): the members of a collection are scanned in the same way
+
+`HSCAN`, `SSCAN` and `ZSCAN` went through the members in the order of a hash that is the same everywhere, which no table
+knows. So every step copied all members of a large collection and sorted them. With a million of them, that took 70 to
+130 ms.
+
+**Now they go through the table of the collection (ADR-0048) as `SCAN` goes through the tables of the keys:** in the
+order of the hashes, in steps of whole segments. What is said above is true for them as well. A step costs the same with
+any number of members, it can return up to 63 more than `COUNT`, and nobody is missed who is there all the time.
+
+- **All large collections of a shard have the same hash function.** While somebody scans a collection, a command can put
+  another one in its place (`SUNIONSTORE s s t`, `RESTORE`). A replica does that with every change of a large
+  collection. If each had a hash function of its own, as it was so far, a cursor would mean nothing after that.
+- The cursor has 20 bits for the place, 32 for a mark of the hash function, and one that says whether the scan has begun
+  once more. So it is less than 2^53, for clients that read it as a floating-point number.
+- **After a restart, or at another replica, the scan begins once more**, in small steps. The keys have tables that are
+  the same everywhere, and a collection has nothing like that. If it happens to the same scan again, the step returns
+  all members at once. Otherwise a client whose calls go to two replicas in turn would never come to an end.
+- A small collection is returned as a whole, whatever the cursor is, as in Redis. So nobody is missed if a collection
+  gets small while it is scanned. Before, such a step returned nothing.
+- `SRANDMEMBER`, `SPOP` and `HRANDFIELD` pick their members by their numbers in the array, as `ZRANDMEMBER` did already.
+
+Rejected:
+
+- **The cursor is a number in the array of the members.** Then each step could return exactly `COUNT` of them. But if a
+  member goes, the last one gets its number, so a scan would have to go backwards. And a collection that comes in the
+  place of another one has its members in another order.
+
+Consequences:
+
+- With a million members, a step takes 0.13 to 0.17 ms, with about 45 members in it. `SRANDMEMBER`, `SPOP` and
+  `HRANDFIELD` take 0.1 ms instead of 42 to 87.
+- A client that copies a set in the order of its scan fills the copy in the order of the hashes. In many hash tables
+  that takes a time that grows with the square of the size. Here a segment is split when it is full, and the copy takes
+  no longer than one in any other order.
+- If a client changes to another replica in the middle of a scan, members come twice.

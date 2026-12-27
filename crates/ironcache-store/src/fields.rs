@@ -12,7 +12,9 @@
 use crate::hash::HashMap;
 use crate::name::Name;
 use crate::rows::Rows;
-use ironcache_storage::{Encoding, EncodingThresholds, HashValue, UnixMillis, allocated_size};
+use ironcache_storage::{
+    Encoding, EncodingThresholds, HashValue, ScanCursor, UnixMillis, allocated_size,
+};
 use std::convert::Infallible;
 
 /// A value is kept as a name is: a short one has no allocation of its own.
@@ -201,8 +203,19 @@ impl HashValue for HashVal {
         self.copy(|field, value| (field.to_vec(), value.to_vec()))
     }
 
-    fn is_listpack(&self) -> bool {
-        !self.is_large
+    fn field_at(&self, place: usize) -> Option<(&[u8], &[u8])> {
+        let (field, value) = self.rows.get(place)?;
+        Some((field, value))
+    }
+
+    fn scan(
+        &self,
+        cursor: ScanCursor,
+        count: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> ScanCursor {
+        self.rows
+            .scan(cursor, count, |(field, value)| visit(field, value))
     }
 
     fn field_ttl(&self, field: &[u8]) -> Option<UnixMillis> {
@@ -278,7 +291,7 @@ impl HashValue for HashVal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::members::FEW;
+    use crate::members::{FEW, go_through};
     use ironcache_env::{Rng as _, SplitMix64};
 
     const T: &EncodingThresholds = &EncodingThresholds::defaults();
@@ -420,11 +433,15 @@ mod tests {
             0 => Encoding::ListPack,
             _ => Encoding::ListPackEx,
         };
-        assert_eq!((hash.encoding(), hash.is_listpack()), (encoding, !is_large));
+        assert_eq!(hash.encoding(), encoding);
 
         let mut pairs = hash.pairs();
         assert!(pairs.iter().map(|(field, _)| field).eq(&hash.fields()));
         assert!(pairs.iter().map(|(_, value)| value).eq(&hash.values()));
+        // Each number stands for another field.
+        let each = (0..len).map(|place| hash.field_at(place).unwrap());
+        assert!(each.eq(pairs.iter().map(|(field, value)| (&field[..], &value[..]))));
+        assert!(hash.field_at(len).is_none() && hash.field_at(usize::MAX).is_none());
         let mut expected: Vec<_> = simple
             .fields
             .iter()
@@ -443,6 +460,26 @@ mod tests {
         assert_eq!((count, all.is_ok()), (len.min(9), len < 9));
     }
 
+    /// The steps of a scan come to every field once, and a small hash is only one step.
+    fn check_scan(hash: &HashVal, is_large: bool) {
+        let mut scanned = Vec::new();
+        go_through(ScanCursor::START, |cursor| {
+            hash.scan(cursor, 10, &mut |field, value| {
+                scanned.push((field.to_vec(), value.to_vec()));
+            })
+        });
+        let mut pairs = hash.pairs();
+        if !is_large {
+            let mut count = 0;
+            let next = hash.scan(ScanCursor(1 << 40), 1, &mut |_, _| count += 1);
+            assert_eq!((next, count), (ScanCursor::START, hash.len()));
+            assert_eq!(scanned, pairs);
+        }
+        scanned.sort_unstable();
+        pairs.sort_unstable();
+        assert_eq!(scanned, pairs);
+    }
+
     #[test]
     fn it_does_what_a_simple_list_does() {
         let mut few = *T;
@@ -455,6 +492,9 @@ mod tests {
             for step in 0..8_000 {
                 change(&mut below, &mut hash, &mut simple, (step, most, grows), t);
                 compare_answers(&hash, &simple);
+                if step % 20 == 0 {
+                    check_scan(&hash, simple.is_large);
+                }
                 let len = simple.fields.len();
                 grows = if grows { len < most } else { len == 0 };
                 match &hash.rows {

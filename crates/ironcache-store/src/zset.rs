@@ -20,8 +20,8 @@ use crate::members::{FEW, array_bytes, give_back, make_room};
 use crate::name::{self, Name, Sought};
 use crate::ranked::Ranked;
 use ironcache_storage::{
-    Encoding, EncodingThresholds, IncrOutcome, LexBound, ScoreBound, ZAddFlags, ZAddOutcome,
-    ZSetValue, allocated_size,
+    Encoding, EncodingThresholds, IncrOutcome, LexBound, ScanCursor, ScoreBound, ZAddFlags,
+    ZAddOutcome, ZSetValue, allocated_size,
 };
 use std::cmp::Ordering;
 use std::iter;
@@ -510,14 +510,27 @@ impl ZSetValue for ZSetVal {
         Some((name, *score))
     }
 
-    fn is_listpack(&self) -> bool {
-        !self.is_large
+    fn scan(
+        &self,
+        cursor: ScanCursor,
+        count: usize,
+        visit: &mut dyn FnMut(&[u8], f64),
+    ) -> ScanCursor {
+        let visit = |(name, score): &(Name, f64)| visit(name, *score);
+        match &self.form {
+            Form::List(list) => {
+                list.iter().for_each(visit);
+                ScanCursor::START
+            }
+            Form::Ranked(ranked) => ranked.scan(cursor, count, visit),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::members::go_through;
     use ironcache_env::{Rng as _, SplitMix64};
 
     const T: &EncodingThresholds = &EncodingThresholds::defaults();
@@ -799,6 +812,24 @@ mod tests {
         }
     }
 
+    /// The steps of a scan come to everyone once, and a small set is only one step.
+    fn check_scan(set: &ZSetVal, is_large: bool) {
+        let mut scanned = Vec::new();
+        go_through(ScanCursor::START, |cursor| {
+            set.scan(cursor, 10, &mut |member, score| {
+                scanned.push((member.to_vec(), score));
+            })
+        });
+        let members = set.members_with_scores();
+        if !is_large {
+            let mut count = 0;
+            let next = set.scan(ScanCursor(1 << 40), 1, &mut |_, _| count += 1);
+            assert_eq!((next, count), (ScanCursor::START, set.len()));
+        }
+        scanned.sort_by(|one, other| compare(one.1, other.1).then_with(|| one.0.cmp(&other.0)));
+        assert_eq!(scanned, members);
+    }
+
     #[test]
     fn it_does_what_a_simple_list_does() {
         let mut few = *T;
@@ -816,7 +847,7 @@ mod tests {
             };
             let (mut set, mut simple) = (ZSetVal::new(), Simple::default());
             let (mut is_large, mut lists, mut ranked) = (false, 0, 0);
-            for _ in 0..6_000 {
+            for step in 0..6_000 {
                 change(&mut dice, &mut set, &mut simple, t);
                 compare_answers(&mut dice, &set, &simple);
 
@@ -825,7 +856,9 @@ mod tests {
                         .0
                         .iter()
                         .any(|m| m.0.len() > t.zset_max_listpack_value);
-                assert_eq!(set.is_listpack(), !is_large);
+                if step % 20 == 0 {
+                    check_scan(&set, is_large);
+                }
                 let encoding = if is_large {
                     Encoding::SkipList
                 } else {

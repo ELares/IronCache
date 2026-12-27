@@ -12,10 +12,11 @@
 
 use crate::encoding::parse_canonical_i64;
 use crate::kvobj::format_i64;
-use crate::members::{array_bytes, give_back, make_room};
+use crate::members::{array_bytes, give_back, make_room, remove_places};
 use crate::name::{self, Name};
 use crate::rows::Rows;
-use ironcache_storage::{Encoding, EncodingThresholds, SetValue};
+use ironcache_storage::{Encoding, EncodingThresholds, ScanCursor, SetValue};
+use std::borrow::Cow;
 use std::convert::Infallible;
 
 #[derive(Debug, Clone)]
@@ -202,10 +203,6 @@ impl SetValue for SetVal {
         }
     }
 
-    fn is_listpack(&self) -> bool {
-        !self.is_large
-    }
-
     fn members(&self) -> Vec<Vec<u8>> {
         let mut members = Vec::with_capacity(self.len());
         let _: Result<(), Infallible> = self.try_each(|member| {
@@ -214,12 +211,49 @@ impl SetValue for SetVal {
         });
         members
     }
+
+    fn member_at(&self, place: usize) -> Option<Cow<'_, [u8]>> {
+        match &self.form {
+            Form::Numbers(numbers) => {
+                let mut digits = [0; 20];
+                let digits = format_i64(*numbers.get(place)?, &mut digits);
+                Some(digits.to_vec().into())
+            }
+            Form::Names(rows) => rows.get(place).map(|name| name[..].into()),
+        }
+    }
+
+    fn remove_at(&mut self, mut places: Vec<usize>) {
+        match &mut self.form {
+            Form::Numbers(numbers) => {
+                places.sort_unstable();
+                remove_places(numbers, &places, |_| {});
+            }
+            Form::Names(rows) => {
+                rows.remove_at(places, |name| self.names -= name.cost());
+                rows.fit(self.is_large);
+            }
+        }
+    }
+
+    fn scan(&self, cursor: ScanCursor, count: usize, visit: &mut dyn FnMut(&[u8])) -> ScanCursor {
+        match &self.form {
+            Form::Numbers(_) => {
+                let _: Result<(), Infallible> = self.try_each(|member| {
+                    visit(member);
+                    Ok(())
+                });
+                ScanCursor::START
+            }
+            Form::Names(rows) => rows.scan(cursor, count, |name| visit(name)),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::members::FEW;
+    use crate::members::{FEW, go_through};
     use ironcache_env::{Rng as _, SplitMix64};
 
     const T: &EncodingThresholds = &EncodingThresholds::defaults();
@@ -281,12 +315,13 @@ mod tests {
     fn compare_answers(set: &SetVal, simple: &mut Simple) {
         let (len, encoding) = (simple.members.len(), simple.encoding());
         assert_eq!((set.len(), set.is_empty()), (len, len == 0));
-        assert_eq!(
-            (set.encoding(), set.is_listpack()),
-            (encoding, !simple.is_large)
-        );
+        assert_eq!(set.encoding(), encoding);
         assert_eq!(set.bytes(), set.recounted_bytes());
         let mut members = set.members();
+        // Each number stands for another member.
+        let each = (0..len).map(|place| set.member_at(place).unwrap().into_owned());
+        assert!(each.eq(members.iter().cloned()));
+        assert!(set.member_at(len).is_none() && set.member_at(usize::MAX).is_none());
         match encoding {
             Encoding::HashTable => {
                 members.sort_unstable();
@@ -306,6 +341,24 @@ mod tests {
         assert_eq!((count, all.is_ok()), (len.min(9), len < 9));
     }
 
+    /// The steps of a scan come to everyone once, and a small set is only one step.
+    fn check_scan(set: &SetVal, is_large: bool) {
+        let mut scanned = Vec::new();
+        go_through(ScanCursor::START, |cursor| {
+            set.scan(cursor, 10, &mut |member| scanned.push(member.to_vec()))
+        });
+        let mut members = set.members();
+        if !is_large {
+            let mut count = 0;
+            let next = set.scan(ScanCursor(1 << 40), 1, &mut |_| count += 1);
+            assert_eq!((next, count), (ScanCursor::START, set.len()));
+            assert_eq!(scanned, members);
+        }
+        scanned.sort_unstable();
+        members.sort_unstable();
+        assert_eq!(scanned, members);
+    }
+
     #[test]
     fn it_does_what_a_simple_list_does() {
         let mut few = *T;
@@ -321,7 +374,7 @@ mod tests {
             let mut below = |end: usize| rng.gen_below(end as u64) as usize;
             let (mut set, mut simple) = (SetVal::new(), Simple::default());
             let (mut lists, mut tables, mut grows) = (0, 0, true);
-            for _ in 0..8_000 {
+            for step in 0..8_000 {
                 let number = below(2 * most) as i64 - 50;
                 let mut name = match below(50) {
                     0 if !only_numbers => format!("a name with more than 22 bytes: {number}"),
@@ -345,6 +398,19 @@ mod tests {
                     if let Some(at) = known {
                         simple.members.remove(at);
                     }
+                }
+                if step % 200 == 0 {
+                    // Some of them go at once.
+                    let goes = |_: &usize| below(30) == 0;
+                    let mut places: Vec<usize> = (0..set.len()).filter(goes).collect();
+                    let gone = |place: &usize| set.member_at(*place).unwrap().into_owned();
+                    let gone: Vec<_> = places.iter().map(gone).collect();
+                    simple.members.retain(|member| !gone.contains(member));
+                    places.reverse();
+                    set.remove_at(places);
+                }
+                if step % 20 == 0 {
+                    check_scan(&set, simple.is_large);
                 }
                 compare_answers(&set, &mut simple);
                 let len = simple.members.len();
@@ -371,8 +437,21 @@ mod tests {
                     }
                 }
             }
-            assert!(lists > 100 && tables > 1_000, "{lists} {tables}");
+            assert!(lists > 50 && tables > 1_000, "{lists} {tables}");
         }
+    }
+
+    #[test]
+    fn a_large_set_is_a_list_again_if_nearly_all_go_at_once() {
+        let names: Vec<_> = (0..200).map(|i| format!("m{i}").into_bytes()).collect();
+        let mut set = SetVal::from_members(&names, T);
+        for (goes, is_list) in [(183, false), (1, true)] {
+            set.remove_at((0..goes).collect());
+            assert_eq!(matches!(set.form, Form::Names(Rows::List(_))), is_list);
+            assert_eq!(set.encoding(), Encoding::HashTable);
+            assert_eq!(set.bytes(), set.recounted_bytes());
+        }
+        assert_eq!(set.len(), 16);
     }
 
     #[test]

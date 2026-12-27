@@ -67,9 +67,10 @@ HISTOGRAM`, `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an em
   than `query-buffer-limit` (1 GiB) ahead of its replies, its connection is closed. Redis goes on, and
   keeps all the replies in memory. A single command may have 1,048,576 words, and in Redis 7.4 any
   number ([PROTOCOL.md](design/PROTOCOL.md), [HARDENING.md](design/HARDENING.md)).
-- **A step of `SCAN` may return up to 63 keys more than `COUNT`.** A scan can go on after a restart of the
-  server, and at a replica with as many shards. Then one reply can have a 256th of all keys of a shard
-  ([KEYSPACE.md](design/KEYSPACE.md)).
+- **A step of `SCAN`, `HSCAN`, `SSCAN` or `ZSCAN` may return up to 63 elements more than `COUNT`.** A `SCAN` can
+  go on after a restart of the server, and at a replica with as many shards. Then one reply can have a 256th
+  of all keys of a shard. The scan of a collection begins once more then, so elements come twice. In Redis they
+  can be missed ([KEYSPACE.md](design/KEYSPACE.md)).
 - **`SHUTDOWN` knows `SAVE`, `NOSAVE` and `NOW`**, but not `FORCE` and `ABORT`. If the node is a primary with
   replicas, it gives its place to one of them first, unless it is told to stop `NOW`. Redis only waits until they
   have everything ([SHUTDOWN.md](design/SHUTDOWN.md)).

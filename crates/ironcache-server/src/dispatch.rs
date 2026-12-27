@@ -991,8 +991,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // commands route through `rmw_mut` (OccupiedMut/Mutated) or Insert (create) /
         // Delete (emptied); reads through `rmw_mut` with Keep. WRONGTYPE on a non-hash.
         // HRANDFIELD's randomness enters through the Env RNG seam (the caller draws the
-        // seed here, like RANDOMKEY). HSCAN reuses the SCAN hash-ordered cursor over the
-        // hash's own field table. --
+        // seed here, like RANDOMKEY). --
         b"HSET" => cmd_hash::cmd_hset(store, db, now, req),
         b"HMSET" => cmd_hash::cmd_hmset(store, db, now, req),
         b"HSETNX" => cmd_hash::cmd_hsetnx(store, db, now, req),
@@ -1033,8 +1032,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // Delete (emptied); reads through `rmw_mut` with Keep. WRONGTYPE on a non-set; a
         // MISSING source key is treated as an EMPTY set for the read/algebra commands.
         // SPOP/SRANDMEMBER randomness enters through the Env RNG seam (the caller draws the
-        // seed here, like HRANDFIELD/RANDOMKEY). SSCAN reuses the SCAN hash-ordered cursor
-        // over the set's own member table. The multi-key reads (SINTER/...) and the *STORE
+        // seed here, like HRANDFIELD/RANDOMKEY). The multi-key reads (SINTER/...) and the *STORE
         // writes get here when all their keys are on this shard. --
         b"SADD" => cmd_set::cmd_sadd(store, db, now, req),
         b"SREM" => cmd_set::cmd_srem(store, db, now, req),

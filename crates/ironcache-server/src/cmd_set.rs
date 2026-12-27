@@ -30,17 +30,8 @@
 //!
 //! SPOP/SRANDMEMBER randomness enters through the Env RNG seam: the CALLER (dispatch)
 //! draws a seed `u64` and passes it in (mirroring RANDOMKEY/HRANDFIELD); the store reads
-//! no RNG. The handler derives its index choices deterministically from that one seed
-//! (a splitmix64 step), so a seeded replay is byte-identical.
-//!
-//! ## SSCAN cursor (KEYSPACE.md)
-//!
-//! For a HASHTABLE-encoded set, SSCAN goes through the members in the order of their
-//! hashes: members are ordered by the fixed-seed stable member hash ([`member_scan_hash`], the
-//! command-layer analog of the store's `scan_hash`), the cursor is the resume threshold
-//! in that order, and an equal-hash group is never split. For a SMALL (intset/listpack)
-//! set, SSCAN returns the WHOLE set in ONE reply with next-cursor `0`, IGNORING COUNT
-//! (Redis small-collection SCAN). The handler distinguishes via [`SetValue::is_listpack`].
+//! no RNG. The handler picks members by their numbers ([`SetValue::member_at`]), with random
+//! numbers that all come from that one seed, so a seeded replay is byte-identical.
 //!
 //! ## Commands with several keys
 //!
@@ -48,16 +39,20 @@
 //! (COORDINATOR.md) has each shard read or write its own keys with the parts the handlers are made of:
 //! [`read_members`], [`set_combine`], [`store_set`].
 //!
-//! [`SetValue::is_listpack`]: ironcache_storage::SetValue::is_listpack
+//! [`SetValue`]: ironcache_storage::SetValue
 //! [`OccupiedEntryMut::as_set_mut`]: ironcache_storage::OccupiedEntryMut::as_set_mut
 
 use crate::cmd_keyspace::remove_key;
-use crate::cmd_util::{ascii_upper, count_distinct, parse_i64, pick_with_repeats};
+use crate::cmd_util::{
+    ascii_upper, count_distinct, parse_i64, pick_distinct, pick_random, random_numbers,
+};
+use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
-    ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis,
+    ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor, SetValue, Store,
+    UnixMillis,
 };
 use std::collections::BTreeSet;
 
@@ -85,27 +80,6 @@ fn bulk(bytes: Vec<u8>) -> Value {
 /// builds the concrete set via [`NewValueOwned::Set`] (dedup + the encoding ladder).
 fn new_set(members: Vec<Vec<u8>>) -> NewValueOwned {
     NewValueOwned::set(members)
-}
-
-/// A deterministic splitmix64 PRNG seeded from the caller's Env-drawn seed (ADR-0003: no
-/// std rand; the seed is the ONLY entropy and enters through the determinism seam). The
-/// SET analog of the hash handler's `SeedRng`.
-struct SeedRng {
-    state: u64,
-}
-
-impl SeedRng {
-    fn new(seed: u64) -> Self {
-        SeedRng { state: seed }
-    }
-
-    fn next(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -319,10 +293,10 @@ pub fn cmd_spop<S: Store>(
     let key = &req.args[1];
     store.rmw_mut(db, key, now, move |entry| match entry {
         RmwEntry::Vacant => {
-            // Missing key: nil (no count) or empty array (with count).
+            // Missing key: nil (no count) or an empty set (with count).
             keep(match count {
                 None => Value::Null,
-                Some(_) => Value::Array(Some(Vec::new())),
+                Some(_) => Value::Set(Vec::new()),
             })
         }
         RmwEntry::OccupiedMut(mut o) => {
@@ -330,23 +304,20 @@ pub fn cmd_spop<S: Store>(
                 return wrong_type();
             };
             if count == Some(0) {
-                return keep(Value::Array(Some(Vec::new())));
+                return keep(Value::Set(Vec::new()));
             }
             record(EventClass::Set, "spop", key, db);
-            // Snapshot the deterministic member order, choose the members to pop, then
-            // remove them through the same typed view.
-            let members = set.members();
-            let chosen = choose_distinct(&members, count, seed);
-            for m in &chosen {
-                set.remove(m);
-            }
+            let wanted = count.map_or(1, |count| count as usize);
+            let places = pick_distinct(wanted, set.len(), random_numbers(seed));
+            let mut members = members_at(set, &places);
             let reply = match count {
-                None => chosen.into_iter().next().map_or(Value::Null, bulk),
-                Some(_) => Value::Array(Some(chosen.into_iter().map(bulk).collect())),
+                None => members.pop().unwrap_or(Value::Null),
+                Some(_) => Value::Set(members),
             };
-            let action = if set.is_empty() {
+            let action = if places.len() == set.len() {
                 RmwAction::Delete
             } else {
+                set.remove_at(places);
                 RmwAction::Mutated
             };
             RmwStep {
@@ -382,77 +353,35 @@ pub fn cmd_srandmember<S: Store>(
         None
     };
 
-    store.rmw_mut(db, &req.args[1], now, move |entry| {
-        let members = match entry {
-            RmwEntry::Vacant => {
-                return keep(match count {
-                    None => Value::Null,
-                    Some(_) => Value::Array(Some(Vec::new())),
-                });
+    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+        RmwEntry::Vacant => keep(match count {
+            None => Value::Null,
+            Some(_) => Value::Array(Some(Vec::new())),
+        }),
+        RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
+            Some(set) => {
+                let size = |place| set.member_at(place).map_or(0, |member| member.len());
+                let places = match pick_random(count, set.len(), seed, size) {
+                    Ok(places) => places,
+                    Err(error) => return keep(Value::error(error)),
+                };
+                let mut members = members_at(set, &places);
+                // An array and not a set, because a member can be in it more than once.
+                keep(match count {
+                    None => members.pop().unwrap_or(Value::Null),
+                    Some(_) => Value::Array(Some(members)),
+                })
             }
-            RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
-                Some(set) => set.members(),
-                None => return wrong_type(),
-            },
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        keep(srandmember_reply(&members, count, seed))
+            None => wrong_type(),
+        },
+        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
 }
 
-/// Choose DISTINCT members for SPOP from the deterministic `members` order: `None` ->
-/// one member; `Some(c)` (c >= 0) -> up to `min(c, len)` distinct members. A partial
-/// Fisher-Yates shuffle of the indices gives a uniform distinct sample deterministically
-/// from `seed`.
-fn choose_distinct(members: &[Vec<u8>], count: Option<i64>, seed: u64) -> Vec<Vec<u8>> {
-    let n = members.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut rng = SeedRng::new(seed);
-    let want = match count {
-        None => 1,
-        Some(c) => (c as usize).min(n),
-    };
-    let mut idxs: Vec<usize> = (0..n).collect();
-    for i in 0..want {
-        let j = i + (rng.next() % (n - i) as u64) as usize;
-        idxs.swap(i, j);
-    }
-    idxs[..want].iter().map(|&i| members[i].clone()).collect()
-}
-
-/// Build the SRANDMEMBER reply from the deterministic `members` order, the parsed `count`,
-/// and the caller-drawn `seed`. No count -> one bulk; positive count -> DISTINCT; negative
-/// count -> WITH REPEATS, exactly `|count|`.
-fn srandmember_reply(members: &[Vec<u8>], count: Option<i64>, seed: u64) -> Value {
-    let n = members.len();
-    if n == 0 {
-        return match count {
-            None => Value::Null,
-            Some(_) => Value::Array(Some(Vec::new())),
-        };
-    }
-    let mut rng = SeedRng::new(seed);
-    match count {
-        None => bulk(members[(rng.next() % n as u64) as usize].clone()),
-        Some(c) if c >= 0 => {
-            let chosen = choose_distinct(members, Some(c), seed);
-            Value::Array(Some(chosen.into_iter().map(bulk).collect()))
-        }
-        Some(c) => {
-            // Negative: WITH REPEATS, exactly |count| members (each drawn independently). Redis
-            // has no limit there; it runs out of memory instead.
-            let size = |pick: usize| members[pick].len();
-            match pick_with_repeats(c.unsigned_abs(), n, || rng.next(), size) {
-                Ok(chosen) => {
-                    let chosen = chosen.into_iter().map(|pick| bulk(members[pick].clone()));
-                    Value::Array(Some(chosen.collect()))
-                }
-                Err(error) => Value::error(error),
-            }
-        }
-    }
+/// The members at these places, as a client gets them.
+fn members_at(set: &dyn SetValue, places: &[usize]) -> Vec<Value> {
+    let members = places.iter().filter_map(|&place| set.member_at(place));
+    members.map(|member| bulk(member.into_owned())).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -932,19 +861,13 @@ pub fn cmd_sdiffstore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &R
 // SSCAN: cursored iteration over the set's member table.
 // ---------------------------------------------------------------------------
 
-/// The default COUNT hint for SSCAN when none is given (Redis SCAN-family default 10).
-const SSCAN_DEFAULT_COUNT: usize = 10;
-
 /// `SSCAN key cursor [MATCH pattern] [COUNT n]` -> the 2-element reply
 /// `[next_cursor_bulkstring, [member, ...]]`. The cursor is the decimal wire token; `0`
 /// starts and a returned `0` means complete. MATCH globs the member. A missing key is
 /// `[0, []]`. WRONGTYPE on a non-set.
 ///
-/// A SMALL (intset/listpack) set returns ALL members at once with cursor 0, ignoring COUNT
-/// (Redis small-collection SCAN). A HASHTABLE-encoded set reuses the SAME hash-ordered
-/// cursor mechanism the keyspace SCAN uses: members are ordered by the fixed-seed stable
-/// [`member_scan_hash`], the cursor is the resume threshold in that order, and an
-/// equal-hash group is never split.
+/// A small set comes as a whole, whatever COUNT and the cursor say, as in Redis. In a large one
+/// COUNT is how many members a step looks at, more or less.
 pub fn cmd_sscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("sscan"));
@@ -952,154 +875,24 @@ pub fn cmd_sscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     let Some(cursor) = ScanCursor::from_token(&req.args[2]) else {
         return Value::error(ErrorReply::invalid_cursor());
     };
-    // Parse the option tail: MATCH <pattern>, COUNT <n>.
-    let mut pattern: Option<Bytes> = None;
-    let mut count: usize = SSCAN_DEFAULT_COUNT;
-    let mut i = 3;
-    while i < req.args.len() {
-        let opt = ascii_upper(&req.args[i]);
-        match opt.as_slice() {
-            b"MATCH" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                pattern = Some(req.args[i + 1].clone());
-                i += 2;
+    let options = ScanOptions::parse(&req.args[3..], Scanned::Members);
+    store.rmw_mut(db, &req.args[1], now, move |entry| match entry {
+        RmwEntry::Vacant => keep(scan_reply(ScanCursor::START, Vec::new())),
+        RmwEntry::OccupiedMut(mut o) => match (o.as_set_mut(), options) {
+            (None, _) => wrong_type(),
+            (_, Err(error)) => keep(Value::error(error)),
+            (Some(set), Ok(options)) => {
+                let mut found = Vec::new();
+                let next = set.scan(cursor, options.count, &mut |member| {
+                    if options.matches(member) {
+                        found.push(bulk(member.to_vec()));
+                    }
+                });
+                keep(scan_reply(next, found))
             }
-            b"COUNT" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                match parse_i64(&req.args[i + 1]) {
-                    Some(n) if n > 0 => count = n as usize,
-                    _ => return Value::error(ErrorReply::syntax_error()),
-                }
-                i += 2;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    }
-
-    store.rmw_mut(db, &req.args[1], now, move |entry| {
-        let (members, is_small) = match entry {
-            RmwEntry::Vacant => {
-                return keep(sscan_reply(ScanCursor::START, Vec::new()));
-            }
-            RmwEntry::OccupiedMut(mut o) => match o.as_set_mut() {
-                Some(set) => (set.members(), set.is_listpack()),
-                None => return wrong_type(),
-            },
-            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
-        };
-        let (next, batch) = sscan_step(&members, cursor, count, pattern.as_deref(), is_small);
-        keep(sscan_reply(next, batch))
+        },
+        RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
-}
-
-/// One bounded SSCAN batch over the set's `members` in ascending [`member_scan_hash`]
-/// order, starting after `cursor`, applying the MATCH glob. Returns the next cursor
-/// (`ScanCursor(0)` = complete) and the kept members.
-///
-/// `is_small` selects the Redis small-collection behavior: a SMALL (intset/listpack) set
-/// returns the WHOLE set in ONE batch with next-cursor 0, IGNORING COUNT; a hashtable set
-/// uses the COUNT-budgeted hash-ordered cursor below.
-fn sscan_step(
-    members: &[Vec<u8>],
-    cursor: ScanCursor,
-    count: usize,
-    pattern: Option<&[u8]>,
-    is_small: bool,
-) -> (ScanCursor, Vec<Vec<u8>>) {
-    // Small (intset/listpack) set: everything at once, cursor 0, COUNT ignored. A
-    // non-START resume cursor on a small set yields nothing (the whole set was already
-    // returned on the cursor-0 call).
-    if is_small {
-        if !cursor.is_start() {
-            return (ScanCursor::START, Vec::new());
-        }
-        let kept: Vec<Vec<u8>> = members
-            .iter()
-            .filter(|m| pattern.is_none_or(|p| crate::glob::glob_match(p, m)))
-            .cloned()
-            .collect();
-        return (ScanCursor::START, kept);
-    }
-    // Build the sorted (member_hash, index) order. Sorting by (hash, member bytes) gives a
-    // total order even for equal-hash members, identical run-to-run (ADR-0003).
-    let mut order: Vec<(u64, usize)> = members
-        .iter()
-        .enumerate()
-        .map(|(idx, m)| (member_scan_hash(m), idx))
-        .collect();
-    order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| members[a.1].cmp(&members[b.1])));
-
-    let total = order.len();
-    let start = if cursor.is_start() {
-        0
-    } else {
-        order.partition_point(|&(h, _)| h < cursor.0)
-    };
-    if start >= total {
-        return (ScanCursor::START, Vec::new());
-    }
-    let count = count.max(1);
-    let mut examined: Vec<usize> = Vec::new();
-    let mut i = start;
-    let mut n = 0usize;
-    while i < total {
-        let (h, _) = order[i];
-        // Stop once the per-call budget is spent AND we are at a group boundary (the hash
-        // differs from the last examined), so an equal-hash group is never split.
-        if n >= count && i > start && h != order[i - 1].0 {
-            break;
-        }
-        examined.push(order[i].1);
-        n += 1;
-        i += 1;
-    }
-    let next = if i >= total {
-        ScanCursor::START
-    } else {
-        ScanCursor(order[i].0)
-    };
-    let kept: Vec<Vec<u8>> = examined
-        .into_iter()
-        .filter(|&idx| pattern.is_none_or(|p| crate::glob::glob_match(p, &members[idx])))
-        .map(|idx| members[idx].clone())
-        .collect();
-    (next, kept)
-}
-
-/// Build the SSCAN reply `[cursor, [member, ...]]`.
-fn sscan_reply(next: ScanCursor, batch: Vec<Vec<u8>>) -> Value {
-    let items: Vec<Value> = batch.into_iter().map(bulk).collect();
-    Value::Array(Some(vec![
-        Value::bulk(next.to_token().into_bytes()),
-        Value::Array(Some(items)),
-    ]))
-}
-
-/// The fixed-seed stable hash that orders a set's MEMBERS for SSCAN (the command-layer
-/// analog of the store's `scan_hash`, KEYSPACE.md "the same hash-ordered cursor within the
-/// collection"). A small wyhash/FNV-style mix over the member bytes, fully determined by
-/// the bytes (no table state, no OS entropy, ADR-0003): recomputable across calls and
-/// processes, so the SSCAN order is stable and resize-invariant. Kept here (NOT imported
-/// from `ironcache-store`) because the command layer names only the storage waist, never
-/// the concrete store (the layering contract); identical construction to the store's
-/// `scan_hash` and the hash handler's `field_scan_hash`.
-fn member_scan_hash(member: &[u8]) -> u64 {
-    const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-    const SECRET: u64 = 0xA076_1D64_78BD_642F;
-    let mut h: u64 = SEED ^ SECRET;
-    for &b in member {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        h ^= h >> 33;
-    }
-    h = h.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^ (h >> 31)
 }
 
 #[cfg(test)]
@@ -1149,8 +942,8 @@ mod tests {
         }
     }
 
-    /// Sorted members from an array OR set reply (SMEMBERS/SINTER/SUNION/SDIFF reply with a
-    /// `Value::Set`; SPOP/SRANDMEMBER-count reply with a `Value::Array`).
+    /// Sorted members from an array OR set reply (SMEMBERS/SINTER/SUNION/SDIFF and SPOP-count
+    /// reply with a `Value::Set`; SRANDMEMBER-count replies with a `Value::Array`).
     fn sorted_array(v: &Value) -> Vec<Vec<u8>> {
         let items = match v {
             Value::Array(Some(items)) | Value::Set(items) => items,
@@ -1327,14 +1120,14 @@ mod tests {
             !s.contains(0, b"k", NOW),
             "SPOP that drains deletes the key"
         );
-        // SPOP on a missing key: nil (no count) / empty array (with count).
+        // SPOP on a missing key: nil (no count) / empty set (with count).
         assert_eq!(
             cmd_spop(&mut s, 0, SEED, NOW, &req(&[b"SPOP", b"k"])),
             Value::Null
         );
         assert_eq!(
             cmd_spop(&mut s, 0, SEED, NOW, &req(&[b"SPOP", b"k", b"3"])),
-            Value::Array(Some(Vec::new()))
+            Value::Set(Vec::new())
         );
         // SPOP with a negative count is the value-out-of-range error.
         cmd_sadd(&mut s, 0, NOW, &req(&[b"SADD", b"k2", b"x"]));
@@ -1348,6 +1141,32 @@ mod tests {
             )),
             "-ERR value is out of range, must be positive"
         );
+    }
+
+    #[test]
+    fn spop_takes_as_many_as_asked_for() {
+        let mut s = test_store();
+        cmd_sadd(
+            &mut s,
+            0,
+            NOW,
+            &req(&[b"SADD", b"k", b"a", b"b", b"c", b"d", b"e"]),
+        );
+        let mut taken = Vec::new();
+        for (count, left) in [(0, 5), (1, 4), (3, 1)] {
+            let count = format!("{count}");
+            let spop = req(&[b"SPOP", b"k", count.as_bytes()]);
+            taken.extend(sorted_array(&cmd_spop(&mut s, 0, SEED, NOW, &spop)));
+            assert_eq!(
+                int(&cmd_scard(&mut s, 0, NOW, &req(&[b"SCARD", b"k"]))),
+                left
+            );
+        }
+        // Each of them was there, and is not any more.
+        let last = sorted_array(&cmd_smembers(&mut s, 0, NOW, &req(&[b"SMEMBERS", b"k"])));
+        taken.extend(last);
+        taken.sort_unstable();
+        assert_eq!(taken, [b"a", b"b", b"c", b"d", b"e"]);
     }
 
     // ---- SRANDMEMBER: +count distinct, -count repeats, nil. ----
@@ -1660,13 +1479,17 @@ mod tests {
             Value::Set(_)
         ));
 
+        // And so is SPOP with a count, also if it takes nothing out.
+        cmd_sadd(&mut s, 0, NOW, &req(&[b"SADD", b"c", b"p", b"q", b"r"]));
+        for count in [b"1", b"0"] {
+            assert!(matches!(
+                cmd_spop(&mut s, 0, SEED, NOW, &req(&[b"SPOP", b"c", count])),
+                Value::Set(_)
+            ));
+        }
+
         // The duplicate-/scan-/multi-bool replies STAY arrays in BOTH protocols (not sets):
-        // SPOP-with-count, SRANDMEMBER-with-count, SMISMEMBER, SSCAN.
-        cmd_sadd(&mut s, 0, NOW, &req(&[b"SADD", b"c", b"p", b"q"]));
-        assert!(matches!(
-            cmd_spop(&mut s, 0, SEED, NOW, &req(&[b"SPOP", b"c", b"1"])),
-            Value::Array(_)
-        ));
+        // SRANDMEMBER-with-count, SMISMEMBER, SSCAN.
         assert!(matches!(
             cmd_srandmember(&mut s, 0, SEED, NOW, &req(&[b"SRANDMEMBER", b"c", b"2"])),
             Value::Array(_)

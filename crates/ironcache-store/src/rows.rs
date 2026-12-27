@@ -2,9 +2,9 @@
 //! The members of a set or of a hash: a list of them, or a table that finds one by its name
 //! ([`crate::members`]).
 
-use crate::members::{FEW, Members, Named, array_bytes, give_back, make_room};
+use crate::members::{FEW, Members, Named, array_bytes, give_back, make_room, remove_places};
 use crate::name::Sought;
-use ironcache_storage::allocated_size;
+use ironcache_storage::{ScanCursor, allocated_size};
 use std::mem;
 use std::slice;
 
@@ -37,6 +37,31 @@ impl<T: Named> Rows<T> {
             Rows::Table(table) => table.parts(),
         };
         parts.iter().flatten()
+    }
+
+    /// The member at a place.
+    pub(crate) fn get(&self, place: usize) -> Option<&T> {
+        match self {
+            Rows::List(list) => list.get(place),
+            Rows::Table(table) => (place < table.len()).then(|| table.get(place as u32)),
+        }
+    }
+
+    /// Visit about `count` members from `cursor` on, and say where the next step begins
+    /// ([`Members::scan`]). A list is so short that one step has everything, wherever it begins.
+    pub(crate) fn scan(
+        &self,
+        cursor: ScanCursor,
+        count: usize,
+        visit: impl FnMut(&T),
+    ) -> ScanCursor {
+        match self {
+            Rows::List(list) => {
+                list.iter().for_each(visit);
+                ScanCursor::START
+            }
+            Rows::Table(table) => table.scan(cursor, count, visit),
+        }
     }
 
     /// The member with this name.
@@ -93,6 +118,22 @@ impl<T: Named> Rows<T> {
                 let hash = table.hash(name);
                 let place = table.place_of(hash, name)?;
                 Some(table.remove(hash, place))
+            }
+        }
+    }
+
+    /// Take out the members at these places, which are all different, and call `gone` with each of them.
+    pub(crate) fn remove_at(&mut self, mut places: Vec<usize>, mut gone: impl FnMut(&T)) {
+        places.sort_unstable();
+        match self {
+            Rows::List(list) => remove_places(list, &places, gone),
+            Rows::Table(table) => {
+                // The last one first: then those before it stay where they are.
+                for &place in places.iter().rev() {
+                    let place = place as u32;
+                    let hash = table.hash(table.get(place).name());
+                    gone(&table.remove(hash, place));
+                }
             }
         }
     }
@@ -183,6 +224,54 @@ mod tests {
             let name = name(number);
             let found = rows.find(&name).map(|name| name.to_vec());
             assert_eq!(found, (number != 3).then_some(name));
+        }
+    }
+
+    #[test]
+    fn several_members_can_go_at_once() {
+        // Both forms, and those that go are everywhere.
+        let ways: [fn(&usize) -> bool; 5] = [
+            |_| true,
+            |number| number % 2 == 0,
+            |number| number % 3 == 1,
+            |number| number % 7 == 6,
+            |number| number % 9 > 0,
+        ];
+        for (len, is_large) in [
+            (1, false),
+            (20, false),
+            (300, false),
+            (40, true),
+            (300, true),
+        ] {
+            for goes in ways {
+                let mut rows = Rows::with_room(0);
+                (0..len).for_each(|number| add(&mut rows, number, is_large));
+                rows.fit(is_large);
+                assert_eq!(is_list(&rows), !is_large);
+                let at = |place| rows.get(place).map(|name| name.to_vec());
+                assert!((0..len).all(|place| at(place) == Some(name(place))));
+                assert!(at(len).is_none() && at(usize::MAX).is_none());
+
+                let places = (0..len).filter(goes).rev().collect();
+                let mut gone = Vec::new();
+                rows.remove_at(places, |name| gone.push(name.to_vec()));
+                gone.sort_unstable();
+                let mut expected: Vec<_> = (0..len).filter(goes).map(name).collect();
+                expected.sort_unstable();
+                assert_eq!(gone, expected);
+                let mut rest: Vec<_> = rows.iter().map(|name| name.to_vec()).collect();
+                let stays = |number: &usize| !goes(number);
+                let mut expected: Vec<_> = (0..len).filter(stays).map(name).collect();
+                if is_large {
+                    rest.sort_unstable();
+                    expected.sort_unstable();
+                }
+                assert_eq!(rest, expected);
+                if let Rows::List(list) = &rows {
+                    assert!(list.capacity() <= 8.max(4 * list.len()));
+                }
+            }
         }
     }
 }

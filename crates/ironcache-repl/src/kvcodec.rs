@@ -183,7 +183,7 @@ impl Record<'_> {
     /// order of its table, which is another one in every process. Sorting them takes copies of all of them.
     fn write(&self, out: &mut impl Write, sorted: bool) -> io::Result<()> {
         let enc_tag = match self.value {
-            Value::Hash(hash) if hash.has_field_ttls() && !hash.is_listpack() => {
+            Value::Hash(hash) if hash.has_field_ttls() && self.encoding == Encoding::HashTable => {
                 enc_tag::HASHTABLEEX
             }
             _ => enc_to_tag(self.encoding),

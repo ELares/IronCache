@@ -8,6 +8,7 @@
 use crate::members::Members;
 use crate::name::{Name, Sought};
 use crate::order::{Item, Order, Point, below, up_to};
+use ironcache_storage::ScanCursor;
 use std::ops::Range;
 
 type Names = Members<(Name, f64)>;
@@ -150,6 +151,16 @@ impl Ranked {
     /// The member at a place in the table. The places are the numbers below [`Self::len`].
     pub(crate) fn member_at(&self, place: usize) -> Option<&(Name, f64)> {
         (place < self.len()).then(|| self.members.get(place as u32))
+    }
+
+    /// A step of a scan ([`Members::scan`]).
+    pub(crate) fn scan(
+        &self,
+        cursor: ScanCursor,
+        count: usize,
+        visit: impl FnMut(&(Name, f64)),
+    ) -> ScanCursor {
+        self.members.scan(cursor, count, visit)
     }
 
     fn member(&self, item: Item) -> (&Name, f64) {
